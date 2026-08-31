@@ -4316,3 +4316,161 @@ on the roadmap · the Windows pass.
 
 Device mode's spare dial 4 — it is Apps now, as part of the OS-nav move. The
 "track select is one line and the verb is already deployed" note is superseded.
+
+---
+
+## Batch 38 — V66: the service had no supervision, and that is why the surface kept greying out
+
+Adi, twice in two days: *"whatever you did made my device broken, the main screen is
+all darkened… nothing works anymore in the OS screen, not the dials, not the window
+buttons, not the green button and not the numpads, and where did the red exit button
+disappear?"* and then *"again this stopped working and greyed out, why?"*
+
+### IT WAS NEVER V65. It was the service process being dead, twice, for two different reasons
+
+Proven, not argued: `git show --stat ea04830` touches `js/modules/ableton.js`, its
+tests, `preview.mjs` and three docs. It does not touch `root.js`, `console.js`,
+`ipc.js`, `render.js`, `states.js`, `input.js`, `plugin.js` or anything under
+`service/` — and every control he named lives in those. The Root Hub was rendered
+twice through the real modules with the only difference being `IPC.isOnline()`, and
+the offline board is his screenshot exactly.
+
+**ONE dead process explains every symptom, and they are not separate bugs:**
+
+| Symptom | Cause |
+|---|---|
+| everything darkened | `dim: offline` on the OS dials and window keys; V64 made `dim` dim the WHOLE zone |
+| the red exit button GONE | the traffic lights are **probe-gated** — availability comes from the service, so no service means no tile |
+| Tasks and Chrome also gone | same probe gate |
+| scroll / zoom / apps / windows / green / numpad all inert | every one is a service call. The frontend can do neither OS input nor MIDI — that is why the service exists |
+| Ableton / DJ / Meters still worked | pure in-plugin navigation. **The only keys that never needed the service** |
+
+### THE TWO DEATHS
+
+1. **Aug 28, 23:00 — a reboot.** `service.log` ends `19:15:06 SIGTERM`, then the
+   machine shut down at 22:14 and rebooted at 23:00. The Stream Deck app is a login
+   item so *it* came back; the service is not, so it did not.
+2. **Aug 31, 11:09 — SIGTERM again**, ~9 hours after I restarted it by hand. It
+   logged its own shutdown handler, so it was terminated, not crashed.
+
+**And the second death was my fault in a way worth recording.** I restarted it with
+`nohup … & disown` from a shell in my own session. `nohup` ignores SIGHUP; it does
+**nothing** against a SIGTERM delivered to the process group, which is what a session
+teardown does. So the fix I shipped was structurally doomed from the moment I typed
+it — I named the LaunchAgent as the real fix in the same message and then left a
+process that could not survive. **A restart that is not supervised is not a fix.**
+
+### THE GAP: the LaunchAgent existed all along, behind a door Adi cannot open
+
+`install-mac.sh` has registered `com.adiariel.studioos.service` with `RunAtLoad` and
+`KeepAlive` since the beginning — behind an interactive prompt. But that script also
+**regenerates the Stream Deck profile**, which Adi has explicitly ruled out: *"Sync
+the plugin folder only. The full installer also regenerates my profile, which I do
+not want touched."*
+
+So the supervision was never a missing feature. It was **coupled to a script he was
+right to refuse**, and the consequence is that on this machine the service has only
+ever been whatever `deploy-mac.sh` last `nohup`'d. That is the whole defect, and it
+had been latent for the entire life of the project — the reboot merely exposed it.
+
+### `scripts/install-service-agent.sh` — the agent, and NOTHING else
+
+No plugin copy, no profile regeneration. The plist is **byte-for-byte the one
+`install-mac.sh` writes, under the same label**, so the two routes cannot drift into
+registering two different agents. `--status` and `--remove` included, and `--remove`
+prints the manual start line rather than leaving the reader to find it.
+
+It **verifies by executing**: it polls for the real process after `bootstrap` rather
+than trusting the exit code.
+
+### `deploy-mac.sh` STEP 4 HAD TO BECOME AGENT-AWARE, and this is not cosmetic
+
+With `KeepAlive` registered, the old step 4 would have been a race that lost:
+`pkill` no longer stops the service — launchd restarts it inside a second — and the
+script would then **also** `nohup` a second copy, so whichever lost the race to bind
+port 9011 would die. `launchctl kickstart -k` stops and restarts the one launchd
+owns, atomically. Verified: after a deploy there is exactly **one** copy.
+
+The `nohup` fallback stays for a machine with no agent (a fresh clone, the Windows
+pass) — but it now **prints a warning naming itself as the doomed path** and points
+at the installer script. A silent fallback is how this stayed invisible.
+
+### VERIFIED BY KILLING IT, which is the only test that means anything here
+
+* `SIGTERM` → launchd restarted it, new pid. The plugin logged `service offline`
+  then `service online` on its own.
+* `SIGKILL` (a hard crash) → restarted too. **My first check said it had not** — I
+  waited 4 s and launchd enforces a respawn throttle, so the honest result needed a
+  longer poll. `launchctl print` ends at `runs = 3, state = running`.
+* A deploy afterwards: `service restarted via LaunchAgent (supervised)`, one copy,
+  `surface COMPLETE — 36/36 keys, 6/6 dials`, clock at a true 1000 ms, zero error
+  lines.
+
+**Reboot survival is `RunAtLoad` plus the plist living in `~/Library/LaunchAgents`,
+which is the directory login-time launchd reads; `plutil -lint` passes and
+`launchctl print gui/501/...` shows it registered.** That is the mechanism rather
+than a live test, and it is the one claim here not proven by execution.
+
+### STILL OPEN, and it is the thing that turned a dead process into two lost days
+
+**The surface has no way to say "the service is down."** Offline and
+"not installed" look identical, because both simply remove the key — so a dead
+service is indistinguishable from a normal, healthy, probe-gated board. Something on
+the device that names the fault would have made this a ten-second diagnosis.
+**Adi has not ruled on this. Not started.**
+
+### A DOC CORRECTION I OWED HIM
+
+The TODO list, `CONTINUE.md` and `CONTINUE_PROMPT.md` all said Adi was still owed *"a
+route from the Root Hub to the Meters hub"*, quoting him: *"There is no button mapped
+to open the visualizer."* **That tile has existed since `961bab8`** — `root.js:82`,
+row 0, col 3, `screen: 'viz.hub'` — and it is visible, greyed, in his own screenshot.
+I repeated the stale claim instead of checking, and briefed him on work that was
+already done. What he is actually still owed is **only the BlackHole routing
+instructions**: the button was always there, it just had nothing to show until V64
+wrote the ring buffer for the first time.
+
+**1237 tests green** across all seven suites. No plugin code changed in this batch.
+
+---
+
+## THE OPEN TODO LIST — as of Batch 38
+
+Supersedes the Batch 37 list above it. Restated at the bottom per convention.
+
+### New in Batch 38
+
+* **The surface cannot say "the service is down."** Offline and "not installed" both
+  just remove the key, so a dead service looks like a healthy board. This is what
+  turned one dead process into two lost days. **Adi has not ruled. Not started.**
+* **The LaunchAgent pins a resolved node path.** An Elgato update that replaces
+  `NodeJS/20.20.0` will break the agent silently; `install-service-agent.sh` picks
+  the newest at register time, so it needs re-running after a Stream Deck update.
+  Worth a check inside the deploy script eventually.
+
+### Still owed to Adi
+
+1. **Written instructions for routing Ableton's audio into BlackHole.** V64 added the
+   input picker and fixed the never-written ring buffer, so the software side is
+   ready. **The Root Hub → Meters route is NOT owed — it has always existed**
+   (`root.js:82`); the older TODO entry claiming otherwise was wrong.
+
+### Added by Adi in Batch 36, unchanged
+
+1. **Troubleshoot Pro-Q 3 preset mapping.** The 34 roles ARE wired; **name
+   resolution** against Live's `all_params` is what fails. **The first step is running
+   V39's diagnostic and reporting its output, not writing code.** `OVERRIDES` has no
+   loader.
+2. **Optimize EQ8 layout.** **FROZEN until he rules.** Band 8 unreachable
+   (`EQ8_DIALS = 6` vs a frontend max of 4), Scale has no control, `_buildGraph`
+   complete and unreachable.
+
+### Still open from before
+
+Col 3 of the Ableton mode row is an empty hole where OS used to be — closing it means
+moving Delay, which needs his word (a test pins the hole) · `V37`'s two inferences
+(the keystone) · compact layouts for rekordbox / MIDI Control / Meters (**L2 and L6 —
+he asked to be prompted**) · Level 1's remaining empty cells · Sends A/B · the five
+VST controllers with no insert key · `midictl.cycleChannel`, a forgotten feature one
+line from working · `D12`'s dial · `L21`'s Saturate observation · whether Cubase is on
+the roadmap · the Windows pass.

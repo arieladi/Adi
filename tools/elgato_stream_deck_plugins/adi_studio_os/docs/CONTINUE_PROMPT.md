@@ -32,6 +32,25 @@ The AdiVST remote script lives in a **sibling** plugin folder — commit it sepa
 `service v2.5.0` — `surface COMPLETE — 36/36 keys, 6/6 dials`. V65 is frontend-only:
 no remote-script change, so it adds NO new Live restart of its own.
 
+**⚠️ THE SERVICE IS SUPERVISED NOW — never hand-start it (V66).**
+`~/Library/LaunchAgents/com.adiariel.studioos.service.plist` is registered (`RunAtLoad` +
+`KeepAlive`), so it starts at login and restarts if it dies. **Two outages came from it NOT
+being supervised** — a reboot, then a `nohup` I started from my own shell that a session
+teardown SIGTERM'd. `nohup` does nothing against a process-group SIGTERM: **a restart that
+is not supervised is not a fix.**
+
+* register / re-register: `./scripts/install-service-agent.sh` (agent ONLY — it does not
+  touch the profile, which is why `install-mac.sh` was never an option here)
+* check: `./scripts/install-service-agent.sh --status` · undo: `--remove`
+
+`deploy-mac.sh` step 4 is agent-aware and uses `launchctl kickstart -k`. **Never go back to
+`pkill` + `nohup` there** — with `KeepAlive` that leaves two copies racing for port 9011.
+
+**A DEAD SERVICE GREYS THE WHOLE OS SURFACE AND HIDES THE TRAFFIC LIGHTS**, because
+availability is probe-gated, and nothing on the device says why. If Adi reports "everything
+is dark and the red exit button is gone", check `pgrep -f studioos.service` FIRST — twice
+now that has looked exactly like a layout regression and been a dead process.
+
 **⚠️ ABLETON MUST STILL BE RESTARTED once.** V64 changed the remote script (handshake
 validation, `song` as a property, transport listeners) and Live loads remote scripts
 **at launch**. Until Adi restarts Live, those changes are inert. **V65 did not touch the
@@ -117,13 +136,18 @@ list; see the notes there for what the actual first step is (for Pro-Q 3 it is r
 V39's diagnostic, not writing code — the 34 roles are already wired, it is *name
 resolution* that fails).
 
-## Two things he is still owed
+## ONE thing he is still owed
 
-1. **A route from the Root Hub to the Meters hub.** He has never seen the visualizers run:
-   *"There is no button mapped to open the visualizer."*
-2. **Written instructions for routing Ableton's audio into BlackHole.** V64 added the input
-   picker and fixed the ring buffer, so the software side is ready — the routing
-   instructions are not written.
+**Written instructions for routing Ableton's audio into BlackHole.** V64 added the input
+picker and fixed the never-written ring buffer, so the software side is ready — the routing
+instructions are not.
+
+**THE ROOT HUB → METERS ROUTE IS NOT OWED. It has always existed** — `root.js:82`, row 0
+col 3, `screen: 'viz.hub'`. Three docs claimed otherwise for batches, quoting Adi's *"there
+is no button mapped to open the visualizer"*, and V66 corrected it: the tile has been there
+since `961bab8` and is visible (greyed, because the service was down) in his own screenshot.
+The reason he had never seen a visualizer run is the **ring buffer**, which V64 found had
+never been written since the original port — not a missing key.
 
 ## Known state to not re-discover
 

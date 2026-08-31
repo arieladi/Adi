@@ -304,6 +304,16 @@ in `ProQ3Controller.ROLES` need editing (`OVERRIDES` exists for pinning them).
 - **Glyphs outside the proven set render as tofu.** `⌷` (U+2337) came out as an empty box on the device. Stay inside the glyph set already in shipped use; there is a test pinning this.
 - **`keySpec()` in `states.js` must forward every new binding field.** It is a hand-written whitelist and a forgotten field paints a silently wrong key — this has now bitten twice (`size`/`subStrong`, then `segDim`). **There are THREE of these lists, not one:** `keySpec()` for keys, **`zoneUriFor()` for dials**, and `scripts/preview.mjs`, which mirrors both and has drifted twice. Add a field to all three in the same edit, and check `lastZoneFree()` too — it decides whether a zone is empty enough for the clock to take, so a new content field must count as content there as well.
 - **Key SVG ids must be derived from content, not a counter.** `SD.image()` dedupes by data URI; a per-call id makes every key look different every frame and turns a static surface into 36 writes at 15 fps.
+- **THE SERVICE IS SUPERVISED BY A LAUNCHAGENT NOW (V66), and it must be.** It went down
+  twice — once on a reboot, once when a `nohup` started from a Claude session's own shell
+  was SIGTERM'd on teardown — and each time the whole OS surface greyed out, the traffic
+  lights VANISHED (availability is probe-gated) and it read exactly like a layout
+  regression. `nohup` ignores SIGHUP and does nothing against a process-group SIGTERM:
+  **a restart that is not supervised is not a fix.** Register with
+  `./scripts/install-service-agent.sh` (agent only — it never touches the profile);
+  `--status` / `--remove` included. `deploy-mac.sh` step 4 now uses
+  `launchctl kickstart -k`, and must NEVER go back to `pkill` + `nohup`: with `KeepAlive`
+  that leaves two copies racing to bind port 9011.
 - **THE SERVICE IS A SEPARATE PROCESS. Restart it on EVERY deploy.** rsyncing new code does nothing to the one already running, and an unknown verb from a stale service fails silently (fire-and-forget has no reply). The plugin log now prints `service vX.Y.Z` on connect — check it matches.
 - **`osacompile` proves syntax, NOT behaviour.** Two AppleScript bugs compiled cleanly and failed only when run: `hidden` is reserved inside `dock preferences`, and `front window` raises -1719 when the frontmost process has no window (the Stream Deck app itself). Run the script, do not just compile it.
 - **`keystroke "<letter>"` IS LAYOUT-DEPENDENT. Send a `key code`.** This machine's
@@ -326,6 +336,11 @@ in `ProQ3Controller.ROLES` need editing (`OVERRIDES` exists for pinning them).
 - **The 14 Compact strips remain the least-proven code in the project.** State 2 is their only consumer (V14).
 - **The 5 un-ported Visualizer views** — bands, rme, gonio, corr, bal. Each paints a labelled "not ported" tile rather than a blank key.
 - **Windows pass** — installers written but never run there. Needs my machine: the active-profile pointer (the macOS route is a preferences plist key with no known Windows equivalent) and loopMIDI ports named `Adi RekordBox Controller` / `Adi Studio OS MIDI`.
-- **BlackHole 2ch is installed but needs a reboot** before the visualizers see audio.
+- **BlackHole 2ch does NOT need a reboot** — the standing answer for weeks, and it was
+  wrong. V64 found the port called `getUserMedia` with no constraint at all, so capture
+  always landed on the OS default input; the picker at (0,2) is the fix. And the **Root
+  Hub's Meters tile has always existed** (`root.js:82`) — no visualizer ever showed a
+  signal because the ring buffer had never been written (V64), not because a key was
+  missing. V66 corrected all three claims.
 - Service port is **9011**, not 9010 — Logitech G HUB permanently owns 9010 on this machine.
 - Pending, logged in DECISIONS: **D16** (rekordbox MIDI port name has no settings home — needed for Windows), **D17** (encoder level persistence unwired), **D14** flagged as derived-not-ruled and open to veto.
