@@ -32,12 +32,39 @@ The AdiVST remote script lives in a **sibling** plugin folder — commit it sepa
 `service v2.5.0` — `surface COMPLETE — 36/36 keys, 6/6 dials`. V65 is frontend-only:
 no remote-script change, so it adds NO new Live restart of its own.
 
-**⚠️ THE SERVICE IS SUPERVISED NOW — never hand-start it (V66).**
+**⚠️ TWO WAYS THE SERVICE FAILS, AND ONE OF THEM IS SILENT (V66/V67).**
+
+**Check BOTH before believing any report of "the surface is broken" — twice now that
+has looked like a layout regression and been neither.**
+
+1. **Service DOWN** → the whole OS surface greys out and the traffic lights VANISH
+   (availability is probe-gated). `pgrep -f studioos.service`.
+2. **Service UP but UNPERMITTED** → *everything looks perfectly healthy* — tiles lit,
+   dials painted, `service online`, `surface COMPLETE` — and **not one OS key does
+   anything.** macOS attributes Accessibility to the RESPONSIBLE PROCESS: a
+   terminal-launched service inherits the terminal's grant, a **launchd**-launched one
+   is its own responsible process and starts with none. Check:
+   `grep "not allowed to send keystrokes" ~/Library/Logs/StudioOS/service.log`
+   Fix: grant Accessibility to the binary the agent runs (System Settings > Privacy &
+   Security > Accessibility). **This is the worse failure of the two** — it is
+   indistinguishable from a working board.
+
+`./scripts/install-service-agent.sh` now PROBES for #2 by asking the service to send a
+real keystroke, and prints the exact binary to grant if it cannot. It never just says
+"registered".
+
+**RESIDUAL RISK, unruled:** the grant is pinned to
+`…/com.elgato.StreamDeck/NodeJS/20.20.0/node`. An Elgato update that ships a new Node
+silently re-breaks #2. The fix is an ad-hoc signed `StudioOSService.app` so
+Accessibility lists a stable named entry — **Adi's call, not started.**
+
+**⚠️ THE SERVICE IS SUPERVISED — never hand-start it (V66).**
 `~/Library/LaunchAgents/com.adiariel.studioos.service.plist` is registered (`RunAtLoad` +
 `KeepAlive`), so it starts at login and restarts if it dies. **Two outages came from it NOT
 being supervised** — a reboot, then a `nohup` I started from my own shell that a session
 teardown SIGTERM'd. `nohup` does nothing against a process-group SIGTERM: **a restart that
-is not supervised is not a fix.**
+is not supervised is not a fix** — and a third outage came from supervising it without the
+Accessibility grant, so **"running" is not "working" either.**
 
 * register / re-register: `./scripts/install-service-agent.sh` (agent ONLY — it does not
   touch the profile, which is why `install-mac.sh` was never an option here)

@@ -4474,3 +4474,107 @@ he asked to be prompted**) · Level 1's remaining empty cells · Sends A/B · th
 VST controllers with no insert key · `midictl.cycleChannel`, a forgotten feature one
 line from working · `D12`'s dial · `L21`'s Saturate observation · whether Cubase is on
 the roadmap · the Windows pass.
+
+---
+
+## Batch 38 (cont.) — V67: "running" is not "working". The LaunchAgent broke every OS key
+
+Adi, immediately after V66: *"none of the OS dials or buttons works… not the numpad,
+not the navigation or window buttons, not the dials. this is very bad."*
+
+**V66's LaunchAgent caused this, and it is the second thing I got wrong in two
+turns.** Recorded in full because the mechanism is a macOS trap that will catch the
+next reader, and because the failure mode is worse than the one it replaced.
+
+### THE MECHANISM: TCC follows the RESPONSIBLE PROCESS, not the code
+
+Every OS action in this project ends at `osascript` driving System Events. macOS
+attributes the Accessibility right ("send keystrokes") to the **responsible
+process** — the thing that launched the caller, not the caller itself.
+
+* Service started by `deploy-mac.sh` from a terminal → **inherits that terminal's
+  existing grant.** Worked for months.
+* Service started by **launchd** → it is its OWN responsible process, with no
+  grant. Every action returns
+
+```
+System Events got an error: osascript is not allowed to send keystrokes. (1002)
+```
+
+Measured, not inferred: **83 osascript failures on Aug 31, every one of them inside
+the launchd window, none before it.**
+
+### AND THE FAILURE MODE IS WORSE THAN A DEAD SERVICE
+
+A dead service greys the surface out and hides the traffic lights — ugly, but it
+*tells you something is wrong*. A launchd service with no Accessibility grant is
+**connected**: tiles lit, dials painted, nothing dimmed, `service online` in the
+log, `surface COMPLETE` — and not one OS key does anything. V66 traded a loud
+failure for a silent one, which is the wrong direction.
+
+### A WRONG TURN, RECORDED
+
+Mid-diagnosis I saw a 1002 from a *shell*-launched copy at 17:10:27 and concluded
+the grant was gone entirely, launch method irrelevant. That was **one request
+landing in the ~3-second window around the handover**. Three clean probes and a
+frozen error count immediately afterwards disproved it. The lesson is the one this
+project keeps relearning: **one observation inside a transition is not a
+measurement.**
+
+### THE PROBE — because the deploy script could not tell the difference
+
+`install-service-agent.sh` now asks the SERVICE to perform a real keystroke over the
+socket (`os.scroll`, one arrow key — the least intrusive action there is) and reports
+what came back. It cannot say "registered, done" any more; it says either VERIFIED or
+it prints the exact binary to grant Accessibility to and the one-line fallback to the
+unsupervised process.
+
+**Calling `os.js` directly from a test would have proved nothing** — it would measure
+the *test runner's* grant. Only a request across the socket measures the grant of the
+process that actually holds the keys, and that distinction is the whole bug.
+
+Also fixed: the readiness poll was 10 s, and **launchd enforces a ~10 s respawn
+throttle**, so a bootstrap following a recent stop legitimately took longer and the
+script died with "registered but not running" while launchd was two seconds from
+starting it. 30 s now.
+
+### THE END STATE — both problems solved, and one of them by Adi
+
+The grant now exists for the node binary the agent runs (macOS prompts on first
+attempt; it was approved during the session). So:
+
+* **supervised** — LaunchAgent registered, `RunAtLoad` + `KeepAlive`, survives reboot
+  and crash. V66's problem: fixed.
+* **working** — the launchd-owned service passes the keystroke probe **6/6 with zero
+  new 1002 errors**, `surface COMPLETE — 36/36 keys, 6/6 dials`, one copy, zero
+  plugin error lines. V67's problem: fixed.
+
+**THE ONE CLAIM NOT PROVEN BY EXECUTION:** that the grant survives a reboot. TCC.db
+is unreadable without Full Disk Access, so persistence is asserted from how TCC works
+rather than measured. **First reboot is the test.** If the OS keys are dead after one,
+the answer is the Accessibility pane, not the code.
+
+### A REAL RESIDUAL RISK, and it needs Adi's ruling
+
+**The grant is pinned to a version-pinned path**:
+`…/com.elgato.StreamDeck/NodeJS/20.20.0/node`. An Elgato update that ships a new Node
+gives the agent a different binary with **no grant**, and the surface goes silently
+dead again in exactly this way.
+
+The fix is to give the service a **stable identity of its own** — a small ad-hoc
+signed `StudioOSService.app` whose executable execs node, with the agent pointing at
+the bundle. Accessibility then lists a named "Studio OS Service" that survives Node
+version bumps, and the grant stops being attached to a generic interpreter (which is
+also a *narrower* grant than blessing every script `node` will ever run).
+
+**Not started. It changes how the service is launched and packaged, so it is Adi's
+call.**
+
+### STILL OPEN from V66, and now twice as well-earned
+
+**The surface has no way to say the service is unreachable OR unpermitted.** Two
+distinct faults, two silent presentations — one greys out, one looks perfectly
+healthy. A single indicator naming the actual fault would have saved both of these
+exchanges. **Awaiting his ruling.**
+
+**1237 tests green** across all seven suites. No plugin code changed in V66 or V67.

@@ -304,6 +304,16 @@ in `ProQ3Controller.ROLES` need editing (`OVERRIDES` exists for pinning them).
 - **Glyphs outside the proven set render as tofu.** `⌷` (U+2337) came out as an empty box on the device. Stay inside the glyph set already in shipped use; there is a test pinning this.
 - **`keySpec()` in `states.js` must forward every new binding field.** It is a hand-written whitelist and a forgotten field paints a silently wrong key — this has now bitten twice (`size`/`subStrong`, then `segDim`). **There are THREE of these lists, not one:** `keySpec()` for keys, **`zoneUriFor()` for dials**, and `scripts/preview.mjs`, which mirrors both and has drifted twice. Add a field to all three in the same edit, and check `lastZoneFree()` too — it decides whether a zone is empty enough for the clock to take, so a new content field must count as content there as well.
 - **Key SVG ids must be derived from content, not a counter.** `SD.image()` dedupes by data URI; a per-call id makes every key look different every frame and turns a static surface into 36 writes at 15 fps.
+- **A LAUNCHD-OWNED SERVICE HAS NO ACCESSIBILITY GRANT (V67), and that failure is
+  SILENT.** macOS attributes "send keystrokes" to the RESPONSIBLE PROCESS. Started from
+  a terminal the service inherits that terminal's grant; started by launchd it is its
+  own responsible process and every `osascript` action returns *"not allowed to send
+  keystrokes (1002)"* — while the surface looks completely healthy, because the service
+  IS connected. **That is worse than a dead service, which at least greys out.** 83
+  failures on Aug 31, all inside the launchd window. `install-service-agent.sh` now
+  probes by sending a REAL keystroke over the socket and names the binary to grant.
+  Calling `os.js` directly in a test proves nothing — it measures the test runner's
+  grant, not the service's.
 - **THE SERVICE IS SUPERVISED BY A LAUNCHAGENT NOW (V66), and it must be.** It went down
   twice — once on a reboot, once when a `nohup` started from a Claude session's own shell
   was SIGTERM'd on teardown — and each time the whole OS surface greyed out, the traffic
