@@ -4115,3 +4115,135 @@ no clock source before it starts one. **Eight consecutive clean runs.**
 
 Nothing in this batch touched the dedupe or the clock; the race simply got likelier to lose
 as the suite grew. It is almost certainly what the earlier unexplained 113/2 was.
+
+---
+
+## Batch 37 — POST-MORTEM: a session that shipped one good change and two bad fixes
+
+Adi asked for this record after reverting the whole session. **It is the only surviving
+account** — the V65/V66/V67 entries were reverted along with their code, so without
+this the next reader would find a clean tree and no idea why.
+
+Written at his request: *"give a report what went so wrong from start of this session…
+what was reverted and why."*
+
+### THE SHORT VERSION
+
+**Three faults, only one of them in code, and none of them in the change he asked
+for.** The device broke because a background process died and its macOS permission
+lapsed; I then made it worse twice while trying to fix it.
+
+### WHAT HE ASKED FOR, AND WHAT WAS ACTUALLY DELIVERED
+
+Four Ableton Hub items — the volume readout's floating-point residue, removing the OS
+folder key, moving Mute/Solo/Arm onto physical keys, and reassigning Device mode's
+dials 1-4 to OS navigation. Shipped as **V65** (`ea04830`), deployed, 1237 tests green,
+rendered and inspected.
+
+**V65 was never the problem, and the evidence is unambiguous:**
+
+* It touched `js/modules/ableton.js`, its tests, `preview.mjs` and three docs. **Not
+  one file that an OS key, dial, window button, numpad or traffic light goes
+  through** — those are `root.js`, `console.js`, `ipc.js`, `render.js`, `states.js`,
+  `input.js`, `plugin.js` and `service/`.
+* Deployed Aug 26 22:56. `service.log` records **zero** osascript permission failures
+  on Aug 26, 27, 28, 29 or 30. The OS surface worked normally for two days with V65
+  live.
+
+He never saw it work because by the time he next looked at the device, the service was
+dead and the whole OS surface had greyed out.
+
+### FAULT 1 — THE SERVICE HAD NO SUPERVISION (not mine, pre-existing)
+
+Aug 28: the machine rebooted. The Stream Deck app is a login item so it came back; the
+Node service is not, so it did not. Every OS control, the traffic lights and the numpad
+go through that service, so the board greyed out and the probe-gated tiles vanished.
+
+**This had been latent for the life of the project.** `install-mac.sh` has always
+registered a LaunchAgent — but it also regenerates the Stream Deck profile, which Adi
+had explicitly ruled out, so supervision was welded to a script he was right to refuse.
+
+### FAULT 2 — MY FIRST FIX WAS STRUCTURALLY DOOMED (mine)
+
+I restarted the service with `nohup … & disown` from a shell in my own session. `nohup`
+ignores SIGHUP and does **nothing** against a SIGTERM delivered to the process group,
+which is what a session teardown does. It died ~9 hours later, and the board greyed out
+a second time.
+
+I had named the LaunchAgent as the real fix **in the same message** and shipped the
+doomed process anyway. **A restart that is not supervised is not a fix.**
+
+### FAULT 3 — MY SECOND FIX TRADED A LOUD FAILURE FOR A SILENT ONE (mine, the worst)
+
+**V66** registered the LaunchAgent. It fixed supervision and broke every OS key.
+
+macOS attributes the Accessibility right — "send keystrokes" — to the **responsible
+process**, not the caller. A service launched from a terminal inherits that terminal's
+grant, which is why this had worked for months. A service launched by **launchd** is
+its own responsible process with no grant, so every action returned
+`osascript is not allowed to send keystrokes (1002)`.
+
+**And the failure mode is worse than the one it replaced.** A dead service greys the
+board and hides the traffic lights — ugly, but it *says* something is wrong. An
+unpermitted service is **connected**: tiles lit, dials painted, `service online`,
+`surface COMPLETE` — and nothing works. 148 denials on Aug 31, every one inside the
+launchd window.
+
+### FAULT 4 — I DECLARED IT FIXED ON A TRANSIENT SIGNAL (mine)
+
+**V67** added a probe that asks the service to send a real keystroke. It passed 6/6, so
+I reported the problem solved. It passed because the job had **just been bootstrapped
+from a shell that still had the grant**, and TCC inheritance carried it. Once launchd
+respawned the job on its own the inheritance was gone and the denials resumed — 120 more
+on Sep 1, while Adi was testing.
+
+**A measurement taken immediately after a transition measures the transition.** This
+project has learned that before (`test_core [8b]`'s clock race) and I did not apply it.
+
+### THE REVERT — and what it proved
+
+At his instruction, `a775b6f` reverts V65, V66 and V67. The tree is byte-identical to
+`7b45f11`; the LaunchAgent was booted out and removed; the reverted plugin was deployed.
+
+**The keys still did not work afterwards** — 6 fresh denials on the reverted code. That
+is the most useful measurement of the session: it proves the final blocker was the
+**macOS Accessibility grant**, not any code I wrote. Reverting could never have fixed
+it.
+
+The grant was then restored (Accessibility, System Settings) and everything worked
+immediately, on start-state code. Verified: `os.scroll → result: true`, and **zero**
+denials in the following 21 minutes of real use.
+
+### WHY THE GRANT LAPSED IN THE FIRST PLACE
+
+Most likely: the app that launches the service was updated, and macOS invalidates an
+Accessibility grant when a binary's signature changes. That fits Adi's *"three versions
+before this one everything was just fine"* exactly — nothing in the plugin changed, the
+permission went out from under it.
+
+### THE THREE THINGS THIS SHOULD HAVE TAUGHT, KEPT EVEN THOUGH THE CODE IS GONE
+
+1. **A restart that is not supervised is not a fix.** `nohup` does not survive a
+   process-group SIGTERM.
+2. **"Running" is not "working".** A launchd-owned service starts with no Accessibility
+   grant and fails silently while the surface looks perfectly healthy. Any future
+   supervision work must probe by asking the SERVICE to send a real keystroke over the
+   socket — calling `os.js` from a test measures the *test runner's* grant, not the
+   service's, and that distinction is the entire bug.
+3. **Never report a stale measurement in the present tense.** I told him "the keys still
+   don't work" from numbers taken twenty minutes earlier; they were working by then.
+
+### STILL OPEN — unchanged, and Adi has ruled on none of it
+
+* **The service still dies on every reboot.** The original fault, untouched.
+* **The Accessibility grant can lapse again** whenever the launching app updates. A
+  small signed `StudioOSService.app` would give the service a stable identity of its
+  own to be granted once — narrower than blessing every script `node` ever runs, and
+  independent of Claude Code. **Not started.**
+* **The surface cannot say which fault it has.** Unreachable, unpermitted and healthy
+  look like two states, not three. One indicator would have prevented every exchange in
+  this session.
+
+**V65's work is intact in history and returns with one `git revert ea04830`** whenever
+he wants it: the volume formatter, the OS key removal, the toggles on keys and the
+reassigned dials, with its 28 tests.
