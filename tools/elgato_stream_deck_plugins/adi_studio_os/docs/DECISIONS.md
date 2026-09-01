@@ -4338,3 +4338,87 @@ ad-hoc-signed `StudioOSService.app` giving the service a stable named identity i
 fix. **Not started — Adi's call.**
 
 **1237 tests green** across all seven suites. No plugin code changed.
+
+---
+
+## Batch 37 (cont.) — V69: the reboot test, and the USB fault that looked like ours
+
+The V68 entry above logged one claim it could not prove by execution: *"that the grant
+survives a reboot… the first restart is the test."* Adi restarted. **Both halves
+passed**, and a third, unrelated fault appeared and was mistaken for ours.
+
+### THE SERVICE AUTO-STARTED AT LOGIN. Measured, not asserted
+
+```
+machine booted   22:53:49
+service started  23:02:52     (i.e. at login)
+launchctl        state = running, runs = 1, never exited
+```
+
+Nobody started it. That is the original Aug 28 fault — the one that opened this whole
+session — closed and verified across a real reboot.
+
+### THE ACCESSIBILITY GRANT SURVIVED THE REBOOT
+
+The launchd-owned service that has been running since login can still send keystrokes:
+`--status` reports it, and the denial count is **278, unchanged from before the
+reboot**. So the grant persists across restarts and applies to the launchd-owned
+service, which was the exact combination V66 lacked and V68 could only assert.
+
+### AND THEN A THIRD FAULT, WHICH WAS NOT OURS
+
+Adi: *"the elgato software is stuck… the device itself is blank… its getting stuck each
+time, something here still very wrong."*
+
+The Elgato app's own log, every ~5 seconds:
+
+```
+DeviceComm err [AD4MA610111QFA]: Upload Image   Ignore error: FAILED
+```
+
+The device **enumerated fine** — HID present, firmware 1.0.2.2, `device status changed:
+connected` — and every image WRITE failed. That is precisely "blank device": the app
+holds the keys and cannot push pixels.
+
+**Upload Image failures per app launch, which is what settled it:**
+
+| Launch | Failures |
+|---|---|
+| 22:53 — before the reboot, **V65 deployed and the agent already live** | **0** |
+| 23:06 — after the reboot | 37 |
+| 23:10 — after the reboot | 43 |
+| 23:11 — my own clean restart, all helpers force-killed | 10 and climbing |
+
+Zero before the reboot with exactly this code and this agent; failures only after.
+
+**A CLEAN APP RESTART DOES NOT CLEAR IT — tested twice.** Adi wondered whether the
+cable pull had been necessary. It was: quitting the app and force-killing every
+QtWebEngine helper still produced failures within seconds. **Next time this appears, go
+straight for the cable; do not spend time relaunching the app.**
+
+Fixed by unplugging and reconnecting the USB cable. **It is not the hub's fault either**
+— Adi: *"it will be through the screen which is usb hub, that how it was always
+connected and it works."* The monitor hub is the normal, working setup; the device came
+up in a bad write state after the macOS update's reboot, and a replug reset it.
+
+### THE DIAGNOSTIC LESSON OF THE WHOLE SESSION
+
+**Three faults presented as one symptom, and each needed a different log:**
+
+| Fault | Where it shows | What the surface looks like |
+|---|---|---|
+| service down | `pgrep -f studioos.service` | greyed out, probe-gated tiles VANISH |
+| service unpermitted | `service.log` → `not allowed to send keystrokes (1002)` | **perfectly healthy, nothing works** |
+| device write failure | `StreamDeck.log` → `Upload Image FAILED` | **completely blank**, app looks stuck |
+
+None of the three is a plugin bug, and the plugin log alone identifies none of them —
+`surface COMPLETE` was present for the first two and *absent* for the third only as a
+downstream effect. **Read `StreamDeck.log` as well as the plugin log before concluding
+anything about a dead surface.**
+
+**Still open, and still Adi's call:** the surface cannot announce any of the three, the
+grant is pinned to `NodeJS/20.20.0/node` (re-run `install-service-agent.sh` after a
+Stream Deck update), and `--status` covers two of the three layers but not the device
+upload check.
+
+**1237 tests green.** No plugin code changed.
