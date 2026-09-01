@@ -4247,3 +4247,94 @@ permission went out from under it.
 **V65's work is intact in history and returns with one `git revert ea04830`** whenever
 he wants it: the volume formatter, the OS key removal, the toggles on keys and the
 reassigned dials, with its 28 tests.
+
+---
+
+## Batch 37 (cont.) — V68: the service survives a restart, and this time it is permitted
+
+Adi: *"so its still works, then i guess it was the update now make it so it will work on
+restart please."* He is right about the update — see the post-mortem above — and this is
+the durable fix, done the way V66 should have been done.
+
+### THE DIFFERENCE FROM V66 IS ONE MEASUREMENT TAKEN BEFORE TOUCHING ANYTHING
+
+V66 registered the LaunchAgent and hoped. It broke every OS key, because a
+launchd-owned service is its own TCC responsible process and had no Accessibility
+grant.
+
+V68 **tested that first, without disturbing the running service at all**: a one-shot
+temporary LaunchAgent that runs the SAME node binary and has it attempt
+`key code 179` (F18, unassigned), writing PASS/FAIL to a file. It binds no port, so
+the live service could not be affected either way.
+
+```
+PASS: launchd-spawned node MAY send keystrokes
+```
+
+So the grant Adi restored covers the **node binary itself**, not merely a terminal —
+which is exactly the condition V66 needed and did not have. Only then was the agent
+installed. **The order matters more than the code: measure the permission, then change
+the launch method.**
+
+### THE SCRIPT NOW ROLLS ITSELF BACK
+
+`install-service-agent.sh` registers, waits, then asks the SERVICE to send a real
+keystroke over the socket. On denial it **boots the agent out, deletes the plist and
+restarts the unsupervised copy**, then prints the binary to grant. A run of it can no
+longer leave the device less usable than it found it.
+
+Probing by calling `service/os.js` from a test would prove nothing — it measures the
+*test runner's* grant, not the service's, and that distinction IS the bug.
+
+### TWO BUGS IN MY OWN SAFETY NET, CAUGHT BY RUNNING IT
+
+1. **`probe_keystrokes; rc=$?` aborts under `set -e`** before `rc` is ever assigned. So
+   on its first real run the script exited silently after "service registered and
+   running" and **the self-revert never ran** — the one thing it existed for. Captured
+   with `&& rc=0 || rc=$?` now. A safety net that has never been fired is not a safety
+   net.
+2. **The probe judged a service that had not finished LISTENING.** The process existing
+   is not the socket accepting, so a slow start read as "denied" — which would have
+   rolled back a perfectly good install. The connect now retries for ~12 s, and only a
+   CONNECTED-then-denied result counts as denied.
+
+Both were found by running the script and reading what it actually printed, not by
+reasoning about it.
+
+### VERIFIED BY BREAKING IT ON PURPOSE
+
+| Test | Result |
+|---|---|
+| `SIGTERM` (what killed it on Aug 31) | relaunched, new pid, ~4 s |
+| `SIGKILL` (a hard crash) | relaunched, new pid, ~10 s (launchd throttle) |
+| keystrokes after those relaunches | 4/4 pass, **0 new denials** |
+| `deploy-mac.sh` with the agent live | "restarted via LaunchAgent", **exactly 1 copy** |
+| keystrokes after a full deploy | 4/4 pass, 0 new denials |
+| `launchctl print` | `state = running`, `runs = 3` |
+| surface | `COMPLETE — 36/36 keys, 6/6 dials`, 0 plugin error lines |
+
+`deploy-mac.sh` step 4 is agent-aware for a hard reason: with `KeepAlive`, `pkill` does
+not stop the service, so the old path would ALSO `nohup` a second copy and whichever
+lost the race to bind 9011 would die. `launchctl kickstart -k` instead. The `nohup`
+branch stays for a machine with no agent and now **says out loud that it dies on
+restart** — a silent fallback is how this stayed invisible for the life of the project.
+
+### THE ONE CLAIM NOT PROVEN BY EXECUTION
+
+**That the grant survives a reboot.** `TCC.db` needs Full Disk Access to read, so
+persistence is asserted from how TCC works. `RunAtLoad` plus a plist in
+`~/Library/LaunchAgents` is the login-time mechanism, `plutil -lint` passes, and
+`launchctl print gui/501/...` shows it registered — but **the first restart is the
+test.** If the OS keys are dead afterwards, `--status` now names which of the two
+faults it is in one line.
+
+### THE RESIDUAL RISK IS UNCHANGED AND STILL UNRULED
+
+The grant is pinned to a resolved path: `…/NodeJS/20.20.0/node`. An Elgato update that
+ships a new Node hands the agent an **ungranted** binary, and the surface goes silently
+dead in exactly the V66 way — except that `install-service-agent.sh` will now roll back
+and say so. Re-running it after a Stream Deck update is the workaround; a small
+ad-hoc-signed `StudioOSService.app` giving the service a stable named identity is the
+fix. **Not started — Adi's call.**
+
+**1237 tests green** across all seven suites. No plugin code changed.
