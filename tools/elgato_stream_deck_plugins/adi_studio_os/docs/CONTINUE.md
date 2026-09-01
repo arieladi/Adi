@@ -7,7 +7,7 @@ Paste the block below into a new session.
 We are continuing **Studio OS**, a single "Master Plugin" for my Elgato **Stream Deck + XL** that merges five of my older standalone Stream Deck plugins into one navigable surface.
 
 **Repo:** `~/Documents/GitHub/Adi/tools/elgato_stream_deck_plugins/adi_studio_os`
-**Read first:** `docs/DECISIONS.md` — every architectural crossroad, the options I was offered, and my ruling. It is the source of truth and it is append-only. **Batches 32-37 at the bottom are the most recent and supersede a lot above them**, and the **TODO list is always the file's last section** — restated per batch rather than edited, so the newest one wins. Then `docs/ARCHITECTURE.md`.
+**Read first:** `docs/DECISIONS.md` — every architectural crossroad, the options I was offered, and my ruling. It is the source of truth and it is append-only. Batches 11 and 12 at the bottom are the most recent and supersede a lot above them. Then `docs/ARCHITECTURE.md`.
 
 **Never `git push`.** Commit locally only, scoped to this plugin folder, and commit finished work in the same turn rather than making me ask. Trailer: `Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>`.
 
@@ -52,7 +52,7 @@ I do not memorise legacy mappings. You have perfect recall of the codebase — a
 
 ## Where things stand
 
-**1237 tests green** (1167 JS + 70 Python) (`node scripts/test_{core,service,console,modules,viz,ableton}.mjs` **and `python3 scripts/test_bridge.py`**). **Batch 37 (V65) IS DEPLOYED**, on Batch 36's `service v2.5.0` — `surface COMPLETE - 36/36 keys, 6/6 dials`. V65 is frontend-only and adds no new Live restart.
+**1220 tests green** (1150 JS + 70 Python) (`node scripts/test_{core,service,console,modules,viz,ableton}.mjs` **and `python3 scripts/test_bridge.py`**). **Batch 36 (V64) IS DEPLOYED** — `service v2.5.0`, `surface COMPLETE - 36/36 keys, 6/6 dials`, app idle ~1%, clock at a true 999 ms average.
 
 ### ⚠️ ABLETON MUST BE RESTARTED ONCE
 
@@ -89,33 +89,11 @@ transport keys are fire-and-forget messages into a script that has never heard o
 them — they will look dead and nothing will log. **The remote-script change is a
 separate commit in the sibling `adi_ableton_vst_controller` folder.**
 
-### Batch 37 (V65) — the Ableton Hub layout fixes
-
-Adi's four items, all done, all frontend-only:
-
-1. **The Volume readout snaps to the half-dB grid.** `vol_disp` is Live printing back
-   a value the remote script found by BISECTION (`_norm_for_db`), so it carries the
-   residue: `-0.001`, `-0.501`. `fmtDb()` rounds to one decimal — **exact**, because
-   every reachable value is a multiple of 0.5 dB — kills negative zero, and passes
-   `"-inf dB"` through untouched. More halvings on the Python side cannot fix this.
-2. **The OS folder key is REMOVED**, and `FOCUS.OS` with it. **Col 3 of the mode row
-   is now an empty HOLE** — closing it means moving Delay, which needs Adi's word.
-   A test pins the hole on purpose. **Awaiting his ruling.**
-3. **Mute / Solo / Arm are KEYS on row 2, cols 0-2**, and only while Device mode owns
-   the strip. `subStrong` makes ON/OFF the payload; unsupported (`null`) paints an em
-   dash, dims, and carries **no `tap` at all**. Nothing was added to the three
-   whitelists.
-4. **Device mode's dials 1-4 are the OS nav strip** — `Scroll Y · Scroll X · Zoom ·
-   Apps`, still MIRRORED from `Root.osNavDial`. `osDial` was not purged as dead; it
-   was renamed `osNav` and rehomed. Pan stays on 5, Volume on 6. **Tabs cannot fit**
-   (dial 5 is Pan here) — V57's trade, asserted as an absence.
-
 ### The Ableton module owns TWO screens now (V61)
 
 - **`ableton.hub`** — Level 1, the control centre. What the Root Hub tile opens.
-  Transport (Play/Stop/Loop) on row 0, four mode folders (VST · MIDI · Device ·
-  _hole_ · Delay) on row 3, row 1 and cols 5-8 deliberately empty, and row 2 cols
-  0-2 carrying Mute/Solo/Arm **only in Device mode** (V65).
+  Transport (Play/Stop/Loop) on row 0, the five mode folders (VST · MIDI · Device ·
+  OS · Delay) on row 3, rows 1-2 and cols 5-8 deliberately empty.
 - **`ableton.vst`** — Level 2, the VST page. The OLD hub, unchanged: four
   two-column bands, 8 cells each, all four rows, same artwork. **A test counts
   those 32 cells and fails if anything shrinks them.**
@@ -126,11 +104,11 @@ lit after BACK. The tint is just `active`, an existing keySpec field: **nothing 
 added to the three whitelists.** `stopPump()` lives on **Level 1's** `onExit` and
 nowhere else — see V61 in DECISIONS for why putting it on Level 2 breaks retention.
 
-### Mute / Solo / Record Arm — CLOSED (V62 added the verb, V65 moved the controls)
+### Mute / Solo / Record Arm need verbs that do not exist
 
-The section that used to sit here said the remote script had no mute/solo/arm verb.
-V62 added `track_toggle` (one verb, three targets) and V65 moved the three controls
-from dials 1-3 onto **row 2 keys**. Nothing further is needed on the Python side.
+Device mode's dials 1-4 are empty on purpose, reserved for them. The remote script
+has **no mute/solo/arm verb of any kind** — checked. Three more additive verbs, a
+sibling-repo commit, and another Live restart.
 
 **`scripts/test_service.mjs` still flakes under SUSTAINED back-to-back full sweeps**: a
 `midi.ports` timeout cascades into six failures. Measured honestly — 10/10 clean isolated,
@@ -304,26 +282,6 @@ in `ProQ3Controller.ROLES` need editing (`OVERRIDES` exists for pinning them).
 - **Glyphs outside the proven set render as tofu.** `⌷` (U+2337) came out as an empty box on the device. Stay inside the glyph set already in shipped use; there is a test pinning this.
 - **`keySpec()` in `states.js` must forward every new binding field.** It is a hand-written whitelist and a forgotten field paints a silently wrong key — this has now bitten twice (`size`/`subStrong`, then `segDim`). **There are THREE of these lists, not one:** `keySpec()` for keys, **`zoneUriFor()` for dials**, and `scripts/preview.mjs`, which mirrors both and has drifted twice. Add a field to all three in the same edit, and check `lastZoneFree()` too — it decides whether a zone is empty enough for the clock to take, so a new content field must count as content there as well.
 - **Key SVG ids must be derived from content, not a counter.** `SD.image()` dedupes by data URI; a per-call id makes every key look different every frame and turns a static surface into 36 writes at 15 fps.
-- **A LAUNCHD-OWNED SERVICE HAS NO ACCESSIBILITY GRANT (V67), and that failure is
-  SILENT.** macOS attributes "send keystrokes" to the RESPONSIBLE PROCESS. Started from
-  a terminal the service inherits that terminal's grant; started by launchd it is its
-  own responsible process and every `osascript` action returns *"not allowed to send
-  keystrokes (1002)"* — while the surface looks completely healthy, because the service
-  IS connected. **That is worse than a dead service, which at least greys out.** 83
-  failures on Aug 31, all inside the launchd window. `install-service-agent.sh` now
-  probes by sending a REAL keystroke over the socket and names the binary to grant.
-  Calling `os.js` directly in a test proves nothing — it measures the test runner's
-  grant, not the service's.
-- **THE SERVICE IS SUPERVISED BY A LAUNCHAGENT NOW (V66), and it must be.** It went down
-  twice — once on a reboot, once when a `nohup` started from a Claude session's own shell
-  was SIGTERM'd on teardown — and each time the whole OS surface greyed out, the traffic
-  lights VANISHED (availability is probe-gated) and it read exactly like a layout
-  regression. `nohup` ignores SIGHUP and does nothing against a process-group SIGTERM:
-  **a restart that is not supervised is not a fix.** Register with
-  `./scripts/install-service-agent.sh` (agent only — it never touches the profile);
-  `--status` / `--remove` included. `deploy-mac.sh` step 4 now uses
-  `launchctl kickstart -k`, and must NEVER go back to `pkill` + `nohup`: with `KeepAlive`
-  that leaves two copies racing to bind port 9011.
 - **THE SERVICE IS A SEPARATE PROCESS. Restart it on EVERY deploy.** rsyncing new code does nothing to the one already running, and an unknown verb from a stale service fails silently (fire-and-forget has no reply). The plugin log now prints `service vX.Y.Z` on connect — check it matches.
 - **`osacompile` proves syntax, NOT behaviour.** Two AppleScript bugs compiled cleanly and failed only when run: `hidden` is reserved inside `dock preferences`, and `front window` raises -1719 when the frontmost process has no window (the Stream Deck app itself). Run the script, do not just compile it.
 - **`keystroke "<letter>"` IS LAYOUT-DEPENDENT. Send a `key code`.** This machine's
@@ -346,11 +304,6 @@ in `ProQ3Controller.ROLES` need editing (`OVERRIDES` exists for pinning them).
 - **The 14 Compact strips remain the least-proven code in the project.** State 2 is their only consumer (V14).
 - **The 5 un-ported Visualizer views** — bands, rme, gonio, corr, bal. Each paints a labelled "not ported" tile rather than a blank key.
 - **Windows pass** — installers written but never run there. Needs my machine: the active-profile pointer (the macOS route is a preferences plist key with no known Windows equivalent) and loopMIDI ports named `Adi RekordBox Controller` / `Adi Studio OS MIDI`.
-- **BlackHole 2ch does NOT need a reboot** — the standing answer for weeks, and it was
-  wrong. V64 found the port called `getUserMedia` with no constraint at all, so capture
-  always landed on the OS default input; the picker at (0,2) is the fix. And the **Root
-  Hub's Meters tile has always existed** (`root.js:82`) — no visualizer ever showed a
-  signal because the ring buffer had never been written (V64), not because a key was
-  missing. V66 corrected all three claims.
+- **BlackHole 2ch is installed but needs a reboot** before the visualizers see audio.
 - Service port is **9011**, not 9010 — Logitech G HUB permanently owns 9010 on this machine.
 - Pending, logged in DECISIONS: **D16** (rekordbox MIDI port name has no settings home — needed for Windows), **D17** (encoder level persistence unwired), **D14** flagged as derived-not-ruled and open to veto.

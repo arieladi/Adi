@@ -8,11 +8,9 @@ Read first, in this order:
 
 1. `docs/CONTINUE.md` — the full handoff: global rules, my protocols, the deploy
    sequence, and a field-notes section of traps that each cost real debugging time.
-   Current as of **Batch 37**.
-2. `docs/DECISIONS.md` — append-only ruling log and the source of truth, ~4,320 lines.
-   **Batches 32–37 at the bottom are the most recent and supersede a lot above them.**
-   The **TODO list is always the last section** — it is restated at the bottom on each
-   batch rather than edited in place, so the newest one wins.
+   Current as of **Batch 36**.
+2. `docs/DECISIONS.md` — append-only ruling log and the source of truth, ~4,050 lines.
+   **Batches 32–36 at the bottom are the most recent and supersede a lot above them.**
    It is append-only: correct a stale entry with a NEW entry that cites the old one by
    line number (`DECISIONS.md:2931`), never by editing it. Ten V-numbers are duplicated,
    so "see V55" is ambiguous four ways — always cite the line.
@@ -24,65 +22,16 @@ The AdiVST remote script lives in a **sibling** plugin folder — commit it sepa
 
 ## State
 
-**1237 tests green across seven suites** — six JS
+**1220 tests green across seven suites** — six JS
 (`node scripts/test_{core,service,console,modules,viz,ableton}.mjs`) plus
 `python3 scripts/test_bridge.py`.
 
-**Batch 37 (V65) is DEPLOYED and running on the hardware**, on top of Batch 36's
-`service v2.5.0` — `surface COMPLETE — 36/36 keys, 6/6 dials`. V65 is frontend-only:
-no remote-script change, so it adds NO new Live restart of its own.
+**Batch 36 (V64) is DEPLOYED and running on the hardware** — `service v2.5.0`,
+`surface COMPLETE — 36/36 keys, 6/6 dials`, app idle ~1%, clock at a true 999 ms.
 
-**⚠️ TWO WAYS THE SERVICE FAILS, AND ONE OF THEM IS SILENT (V66/V67).**
-
-**Check BOTH before believing any report of "the surface is broken" — twice now that
-has looked like a layout regression and been neither.**
-
-1. **Service DOWN** → the whole OS surface greys out and the traffic lights VANISH
-   (availability is probe-gated). `pgrep -f studioos.service`.
-2. **Service UP but UNPERMITTED** → *everything looks perfectly healthy* — tiles lit,
-   dials painted, `service online`, `surface COMPLETE` — and **not one OS key does
-   anything.** macOS attributes Accessibility to the RESPONSIBLE PROCESS: a
-   terminal-launched service inherits the terminal's grant, a **launchd**-launched one
-   is its own responsible process and starts with none. Check:
-   `grep "not allowed to send keystrokes" ~/Library/Logs/StudioOS/service.log`
-   Fix: grant Accessibility to the binary the agent runs (System Settings > Privacy &
-   Security > Accessibility). **This is the worse failure of the two** — it is
-   indistinguishable from a working board.
-
-`./scripts/install-service-agent.sh` now PROBES for #2 by asking the service to send a
-real keystroke, and prints the exact binary to grant if it cannot. It never just says
-"registered".
-
-**RESIDUAL RISK, unruled:** the grant is pinned to
-`…/com.elgato.StreamDeck/NodeJS/20.20.0/node`. An Elgato update that ships a new Node
-silently re-breaks #2. The fix is an ad-hoc signed `StudioOSService.app` so
-Accessibility lists a stable named entry — **Adi's call, not started.**
-
-**⚠️ THE SERVICE IS SUPERVISED — never hand-start it (V66).**
-`~/Library/LaunchAgents/com.adiariel.studioos.service.plist` is registered (`RunAtLoad` +
-`KeepAlive`), so it starts at login and restarts if it dies. **Two outages came from it NOT
-being supervised** — a reboot, then a `nohup` I started from my own shell that a session
-teardown SIGTERM'd. `nohup` does nothing against a process-group SIGTERM: **a restart that
-is not supervised is not a fix** — and a third outage came from supervising it without the
-Accessibility grant, so **"running" is not "working" either.**
-
-* register / re-register: `./scripts/install-service-agent.sh` (agent ONLY — it does not
-  touch the profile, which is why `install-mac.sh` was never an option here)
-* check: `./scripts/install-service-agent.sh --status` · undo: `--remove`
-
-`deploy-mac.sh` step 4 is agent-aware and uses `launchctl kickstart -k`. **Never go back to
-`pkill` + `nohup` there** — with `KeepAlive` that leaves two copies racing for port 9011.
-
-**A DEAD SERVICE GREYS THE WHOLE OS SURFACE AND HIDES THE TRAFFIC LIGHTS**, because
-availability is probe-gated, and nothing on the device says why. If Adi reports "everything
-is dark and the red exit button is gone", check `pgrep -f studioos.service` FIRST — twice
-now that has looked exactly like a layout regression and been a dead process.
-
-**⚠️ ABLETON MUST STILL BE RESTARTED once.** V64 changed the remote script (handshake
+**⚠️ ABLETON MUST BE RESTARTED once.** V64 changed the remote script (handshake
 validation, `song` as a property, transport listeners) and Live loads remote scripts
-**at launch**. Until Adi restarts Live, those changes are inert. **V65 did not touch the
-remote script** — every verb it uses is already deployed — so this is still the V64
-restart and not a second one.
+**at launch**. Until Adi restarts Live, those changes are inert.
 
 The surface, as of now:
 
@@ -90,23 +39,12 @@ The surface, as of now:
   **Never compare a state index to a literal** — ask `States.FULL` / `States.DELAY` /
   `States.isFullScreen()`. Two renumberings have already broken literals.
 * **Ableton owns TWO screens** (V61): `ableton.hub` = Level 1, transport (Play/Stop/Loop)
-  on row 0 and **four** mode folders (VST · MIDI · Device · _hole_ · Delay) on row 3;
+  on row 0 and five mode folders (VST · MIDI · Device · OS · Delay) on row 3;
   `ableton.vst` = Level 2, the VST grid unchanged. Strip ownership is `focus`
   (`none|vst|mix|os`) and **nav never touches it** — that is what keeps the VST key lit
   after BACK. Never compare `focus` to a literal outside `ableton.js`.
-* **Device mode** (V65, superseding V62): **Mute/Solo/Arm are KEYS on row 2, cols 0–2**,
-  and they exist only while Device mode owns the strip. The dials are
-  `Scroll Y · Scroll X · Zoom · Apps` (1–4, **mirrored from `Root.osNavDial`**, never
-  copied), Pan on 5, Volume on 6. **Tabs cannot fit** — dial 5 is Pan here; that is
-  V57's trade, and a test asserts the absence.
-* **The OS mode key and `FOCUS.OS` are GONE** (V65, Adi's instruction). `osDial` was
-  not purged — it was renamed `osNav` and rehomed onto Device mode's dials 1–4.
-  **Col 3 of the mode row is now an empty HOLE** and a test pins it: sliding Delay
-  left would be moving a key. **Awaiting Adi's ruling — one line either way.**
-* **The Volume readout goes through `fmtDb()`** (V65): Live's `vol_disp` carries the
-  remote script's bisection residue (`-0.001`, `-0.501`), so the frontend rounds to
-  one decimal — exact, because every reachable value is a multiple of 0.5 dB — and
-  passes `"-inf dB"` through untouched.
+* **Device mode** (V62): Mute/Solo/Arm on dials 1–3 (presses, not turns), dial 4 spare,
+  Pan on 5, Volume on 6.
 * **Settings** (V64): `js/core/settings.js` is the **single writer** for global settings.
   Modules read/write namespaced keys; nothing else may call `setGlobalSettings`.
 
@@ -125,8 +63,7 @@ Do not re-audit. Read the relevant one before touching an area:
 | `docs/AUDIT_PHASE4_FEATURES.md` | **the Feature Gap Report — what we forgot.** Read this one before proposing any new work. |
 
 **Everything the audits found that Adi authorised was repaired in Batch 36 (V64).**
-What is left is in the TODO section at the very bottom of `DECISIONS.md` — currently
-the **Batch 37** one.
+What is left is in the TODO section at the very bottom of `DECISIONS.md`.
 
 ## HOW ADI WANTS AGENTS USED — a hard rule
 
@@ -163,18 +100,13 @@ list; see the notes there for what the actual first step is (for Pro-Q 3 it is r
 V39's diagnostic, not writing code — the 34 roles are already wired, it is *name
 resolution* that fails).
 
-## ONE thing he is still owed
+## Two things he is still owed
 
-**Written instructions for routing Ableton's audio into BlackHole.** V64 added the input
-picker and fixed the never-written ring buffer, so the software side is ready — the routing
-instructions are not.
-
-**THE ROOT HUB → METERS ROUTE IS NOT OWED. It has always existed** — `root.js:82`, row 0
-col 3, `screen: 'viz.hub'`. Three docs claimed otherwise for batches, quoting Adi's *"there
-is no button mapped to open the visualizer"*, and V66 corrected it: the tile has been there
-since `961bab8` and is visible (greyed, because the service was down) in his own screenshot.
-The reason he had never seen a visualizer run is the **ring buffer**, which V64 found had
-never been written since the original port — not a missing key.
+1. **A route from the Root Hub to the Meters hub.** He has never seen the visualizers run:
+   *"There is no button mapped to open the visualizer."*
+2. **Written instructions for routing Ableton's audio into BlackHole.** V64 added the input
+   picker and fixed the ring buffer, so the software side is ready — the routing
+   instructions are not written.
 
 ## Known state to not re-discover
 
