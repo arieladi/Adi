@@ -576,12 +576,34 @@ struct Pass {
         }
         ordered[n] = flat;
 
-        std::string sk = node.kind;
-        sk += '\x1f';
-        sk += node.base_label;
-        for (const auto& a : node.attrs) { sk += '\x1f'; sk += a; }
-        for (const Ref& r : node.refs) { sk += '\x1f'; sk += r.role; sk += "=?"; }
-        for (std::size_t c : flat) { sk += '\x1e'; sk += skeleton[c]; }
+        // Length-prefixed, not separator-joined.
+        //
+        // This used to concatenate raw bytes around 0x1F and 0x1E, and a label
+        // containing one of those erased the boundary it was standing in for:
+        // a track named "a\x1Fb" with no attributes produced the same skeleton
+        // as a track named "a" with an attribute "b". Two genuinely different
+        // siblings then tied at K2, and the projection reported Ambiguous for
+        // an order it should have been able to certify.
+        //
+        // Escaping the separators would fix it. Length-prefixing removes the
+        // separator instead, so there is no delimiter for content to imitate
+        // and nothing to keep in sync between writer and comparer. Credit to
+        // win, whose digest hit the same class of bug from the other side.
+        auto field = [](std::string& dst, std::string_view part) {
+            dst += std::to_string(part.size());
+            dst += ':';
+            dst += part;
+        };
+
+        std::string sk;
+        field(sk, node.kind);
+        field(sk, node.base_label);
+        field(sk, std::to_string(node.attrs.size()));
+        for (const auto& a : node.attrs) field(sk, a);
+        field(sk, std::to_string(node.refs.size()));
+        for (const Ref& r : node.refs) field(sk, r.role);
+        field(sk, std::to_string(flat.size()));
+        for (std::size_t c : flat) field(sk, skeleton[c]);
         skeleton[n] = sk;
 
         visiting[n] = 0;
@@ -617,22 +639,55 @@ struct Pass {
     }
 
     // --- render ------------------------------------------------------------
+
+    /// Append text that is SUPPOSED to be safe already, and make sure it is.
+    ///
+    /// `kind` and a ref's `role` come from closed vocabularies, and `attrs` are
+    /// pre-rendered canonical values. So in correct use this escapes nothing.
+    /// It is here because the caller building those is the store adapter, and
+    /// the adapter reads TEXT columns: an attribute whose value carries a raw
+    /// newline would forge a line in a format whose nesting has no closing
+    /// delimiter, and one carrying U+202E would make the diff hunk display as
+    /// something other than what it says.
+    ///
+    /// Found by the fuzzer. The unit tests all passed clean attributes, so the
+    /// hole was invisible to them -- labels went through renderLabelToken and
+    /// everything else went out raw.
+    static void appendSafe(std::string& out, std::string_view s) {
+        for (std::size_t i = 0; i < s.size();) {
+            const Scalar sc = decodeUtf8(s, i);
+            if (sc.len == 0) { appendHex(out, static_cast<unsigned char>(s[i]), "\\x{"); ++i; continue; }
+            // The backslash goes too, or the escaping is not injective: an
+            // attribute containing the literal text \u{A} would otherwise be
+            // indistinguishable from one containing a newline.
+            if (sc.cp == '\\')        out += "\\\\";
+            else if (mustEscape(sc.cp)) appendHex(out, sc.cp, "\\u{");
+            else                        out.append(s.substr(i, sc.len));
+            i += sc.len;
+        }
+    }
+
     void emit(std::size_t n, int depth, std::string& out) const {
         const Node& node = tree.nodes[n];
         const std::string pad(static_cast<std::size_t>(depth) * 2, ' ');
 
         out += pad;
-        out += node.kind;
+        appendSafe(out, node.kind);
         out += ' ';
         out += renderLabelToken(label[n]);
         out += '\n';
 
-        for (const auto& a : node.attrs) { out += pad; out += "  "; out += a; out += '\n'; }
+        for (const auto& a : node.attrs) {
+            out += pad;
+            out += "  ";
+            appendSafe(out, a);
+            out += '\n';
+        }
 
         for (const Ref& r : node.refs) {
             out += pad;
             out += "  ";
-            out += r.role;
+            appendSafe(out, r.role);
             out += " -> ";
             out += (r.target == Ref::kDangling || r.target >= tree.nodes.size())
                    ? unresolved(r.target_kind)

@@ -259,21 +259,37 @@ identity of a media file, for dedup, integrity and relink. Media designators are
 `"/media/<hash prefix>"` — the shortest prefix of at least 16 hex digits unique
 in the pool, rounded up to a multiple of 4.
 
-**Caveat, verified:** `idx_media_hash` is a plain index, **not unique**
-(`schema.sql:526`), so two rows may share a hash. When they do, the prefix cannot
-disambiguate and the colliding rows take `~k` by §6.1.3. Worth `win` considering
-whether that index should be `UNIQUE`.
+**Resolved, ADR-0032.** `idx_media_hash` was a plain index when this was
+written, so two rows could share a hash and the prefix could not disambiguate
+them. It is now `UNIQUE`, partial on `WHERE hash_blake3 <> ''` so that un-hashed
+rows do not all collide with each other. Hash-as-designator is therefore
+well-founded.
+
+The `~k` fallback stays, and is now defensive rather than load-bearing: a
+partial index does not constrain the empty-string rows, and a projection that
+assumes uniqueness it does not itself enforce is one schema edit from being
+wrong.
 
 ### 6.4 Unresolvable references
 
 A dangling FK renders `"!unresolved(<kind>)"`, never a number, and `--strict`
 exits non-zero.
 
-**A schema finding, verified:** `routing.src_kind` and `routing.dst_kind` both
-permit `'bus'`, but **there is no `buses` table** in `schema.sql`. Every `bus`
-endpoint is therefore unresolvable by construction — a CHECK constraint that
-admits a reference kind with no referent. Either the table is missing or the
-enum member is. `win`'s call.
+**A finding I got wrong, left here as the correction.** This section previously
+asserted that `routing` still admitted a `'bus'` kind with no `buses` table. It
+does not, and it had already been fixed in PR #9 before I wrote that.
+
+The mistake is worth recording because the method caused it, not the facts. I
+tested the claim with `grep -c "'bus'" schema.sql`, got 2, and read that as "the
+kind is still admitted". Both hits were **comments documenting the removal** —
+the schema says `'bus' was in this list and is GONE`. I counted a substring as a
+proxy for a semantic property, and the substring appeared in the prose
+describing the very fix I claimed was absent.
+
+`unresolved()` keeps its place regardless: `routing` is a polymorphic
+`(kind, id)` reference that SQLite cannot enforce, ADR-0029 flags exactly that,
+and a row pointing at a deleted track is reachable today. The rendering was
+right; only the example justifying it was false.
 
 ---
 
@@ -507,5 +523,6 @@ Three schema findings surfaced while designing this, all verified against
    projection papering over it at read time.
 2. **Zero `STRICT` tables, 23 `REAL` columns.** Any of them can legally hold
    `TEXT`.
-3. **`routing` permits `src_kind`/`dst_kind` = `'bus'` and no `buses` table
-   exists.** A CHECK constraint admitting a referent that cannot exist.
+3. **Polymorphic `(kind, id)` references cannot be enforced by SQLite**, so a
+   `routing` row pointing at a deleted track is reachable and renders
+   `"!unresolved(track)"`. ADR-0029 flags this; `adi_tool check` is win's.

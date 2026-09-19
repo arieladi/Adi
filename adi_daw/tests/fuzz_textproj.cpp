@@ -29,6 +29,10 @@
 //   P8  MEDIA PREFIXES. Uniform length, and they separate exactly as well as
 //       the whole hashes do -- no more, which would be diff noise, and no
 //       less, which would merge two media files.
+//   P9  PIPELINE INVARIANCE. project() over a tree whose labels and attributes
+//       are arbitrary bytes is invariant under node-table order, and emits no
+//       raw control character. This is the property that covers skeleton
+//       construction, which the Member-level properties cannot see.
 //   P6  ESCAPE CLOSURE. A quoted string contains no raw LF, no raw control
 //       character and no bidi control, for ANY input bytes. Nesting is by
 //       indentation with no closing delimiter, so a name that can emit a raw
@@ -313,6 +317,71 @@ void checkDesignators(Bytes& b) {
     }
 }
 
+void checkPipeline(Bytes& b) {
+    // P9 -- THE WHOLE PROJECTION DOES NOT LEAK NODE-TABLE ORDER, with labels
+    // and attributes made of arbitrary bytes.
+    //
+    // The ordering properties above drive canonicalOrder directly, with tidy
+    // skeletons supplied by the harness. They therefore could not see the bug
+    // win's separator warning pointed at: the pipeline BUILT skeletons by
+    // joining raw label bytes around 0x1F, so a label containing one erased a
+    // boundary and two different siblings tied. Feeding real bytes through
+    // project() is what covers that.
+    const std::size_t n = 1 + b.below(6);
+    Tree base;
+    for (std::size_t i = 0; i < n; ++i) {
+        Node nd;
+        nd.kind = (b.u8() % 2) ? "trk" : "clip";
+        nd.selector = nd.kind == "clip" ? "clip" : "";
+        nd.base_label = b.text(8);                  // arbitrary bytes, 0x1F included
+        nd.keys = {SortKey::integer(static_cast<std::int64_t>(b.below(3)))};
+        const std::size_t na = b.below(3);
+        for (std::size_t k = 0; k < na; ++k) nd.attrs.push_back(b.text(6));
+        base.nodes.push_back(std::move(nd));
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        if (b.u8() % 3 == 0) {
+            const std::size_t tgt = b.below(n);
+            base.nodes[i].refs.push_back(Ref{"send", tgt, "track"});
+        }
+    }
+    for (std::size_t i = 0; i < n; ++i) base.roots.push_back(i);
+
+    const Projection r0 = project(base);
+    if (r0.text.empty() && n > 0) __builtin_trap();     // must always produce output
+    if (project(base).text != r0.text) __builtin_trap(); // idempotent
+
+    // Every line the projection emits must be a line -- a label carrying a raw
+    // newline would otherwise forge one, and nesting has no closing delimiter.
+    for (char c : r0.text)
+        if (c != '\n' && (static_cast<unsigned char>(c) < 0x20 || c == 0x7F)) __builtin_trap();
+
+    for (int attempt = 0; attempt < 3 && !b.empty(); ++attempt) {
+        std::vector<std::uint32_t> perm(n);
+        std::iota(perm.begin(), perm.end(), 0u);
+        for (std::size_t i = n; i > 1; --i) std::swap(perm[i - 1], perm[b.below(i)]);
+
+        std::vector<std::uint32_t> where(n);
+        for (std::uint32_t p = 0; p < n; ++p) where[perm[p]] = p;
+
+        Tree shuffled;
+        for (std::uint32_t p = 0; p < n; ++p) {
+            Node nd = base.nodes[perm[p]];
+            for (auto& rf : nd.refs)
+                if (rf.target < n) rf.target = where[rf.target];
+            shuffled.nodes.push_back(std::move(nd));
+        }
+        for (std::uint32_t p = 0; p < n; ++p) shuffled.roots.push_back(p);
+
+        const Projection r1 = project(shuffled);
+        if (r1.status != r0.status) __builtin_trap();
+        if (r1.largest_tied_class != r0.largest_tied_class) __builtin_trap();
+        // Only an Exact projection claims canonicity; comparing bytes otherwise
+        // would be testing a promise nobody made.
+        if (r0.status == OrderStatus::Exact && r1.text != r0.text) __builtin_trap();
+    }
+}
+
 }  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
@@ -320,5 +389,6 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     checkRenderers(b);
     checkDesignators(b);
     checkOrdering(b);
+    checkPipeline(b);
     return 0;
 }

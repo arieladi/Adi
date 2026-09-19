@@ -610,6 +610,81 @@ void testPipeline() {
     }
 }
 
+void testSkeletonCollision() {
+    section("a label cannot imitate the skeleton's own structure");
+    // Found by win, from the other side: his digest escapes its field and
+    // record separators because a track name containing one would make two
+    // different projects render identically. The same class of bug was here.
+    //
+    // These two siblings are genuinely different -- one carries "b" in its
+    // label, the other in an attribute -- and a separator-joined skeleton made
+    // both of them "trk" 0x1F "a" 0x1F "b". They tied at K2, and the projection
+    // reported Ambiguous for an order it should have been able to certify.
+    Tree t;
+    const auto p = addNode(t, "trk", "", "a\x1f" "b", {SortKey::integer(0)});
+    const auto q = addNode(t, "trk", "", "a",         {SortKey::integer(0)});
+    t.nodes[q].attrs = {"b"};
+    t.roots = {p, q};
+
+    const Projection r = project(t);
+    check(r.largest_tied_class == 1, "the two are separated, not tied");
+    check(r.status == OrderStatus::Exact, "so the order is certified");
+
+    // The record separator too, and the boundary between children and attrs.
+    Tree u;
+    const auto a = addNode(u, "trk", "", "x\x1e" "y", {SortKey::integer(0)});
+    const auto b = addNode(u, "trk", "", "x",         {SortKey::integer(0)});
+    addNode(u, "clip", "clip", "y", {SortKey::integer(0)});
+    u.nodes[b].children = {2};
+    u.roots = {a, b};
+    const Projection r2 = project(u);
+    check(r2.largest_tied_class == 1, "0x1E in a label does not imitate a child boundary");
+
+    // And the count fields: a label that is itself a length prefix.
+    Tree v;
+    addNode(v, "trk", "", "1:a", {SortKey::integer(0)});
+    addNode(v, "trk", "", "a",   {SortKey::integer(0)});
+    v.roots = {0, 1};
+    check(project(v).largest_tied_class == 1, "a label shaped like a length prefix is not one");
+}
+
+void testEmitSanitises() {
+    section("everything emit writes is sanitised, not just labels");
+    // Found by the fuzzer. Labels went through renderLabelToken; kind, attrs
+    // and a ref's role went out raw. The unit tests all passed clean
+    // attributes, so nothing here could see it. Attributes are built by the
+    // store adapter from TEXT columns, and a value carrying a newline forges a
+    // line in a format whose nesting has no closing delimiter.
+    Tree t;
+    const auto n = addNode(t, "trk", "", "Bass", {SortKey::integer(0)});
+    t.nodes[n].attrs = {"note a\nb", "tag x\x1fy"};
+    t.nodes[n].refs = {Ref{"send\nout", Ref::kDangling, "track"}};
+    t.roots = {n};
+
+    const Projection r = project(t);
+    // Exactly one line per emitted row: block, two attrs, one ref.
+    std::size_t lines = 0;
+    for (char c : r.text) if (c == '\n') ++lines;
+    eq(std::to_string(lines), "4", "a newline in an attribute does not add a line");
+
+    for (char c : r.text) {
+        const auto u = static_cast<unsigned char>(c);
+        check(c == '\n' || (u >= 0x20 && u != 0x7F),
+              "no raw control character survives into the text");
+    }
+    check(r.text.find("\\u{A}") != std::string::npos, "it is escaped rather than dropped");
+
+    // Injective: a literal backslash is escaped too, so an attribute whose text
+    // IS an escape sequence cannot be confused with one that was escaped.
+    Tree u;
+    const auto m = addNode(u, "trk", "", "X", {SortKey::integer(0)});
+    u.nodes[m].attrs = {"lit \\u{A}"};
+    u.roots = {m};
+    const Projection r2 = project(u);
+    check(r2.text.find("\\\\u{A}") != std::string::npos,
+          "a literal backslash is doubled, so the two cases stay distinct");
+}
+
 void testPipelineNoLeak() {
     section("the whole projection does not leak input order");
     // The same project, with its node table built in every one of the 24
@@ -660,6 +735,8 @@ int main() {
     testOrderingK4();
     testOrderingNoLeak();
     testPipeline();
+    testSkeletonCollision();
+    testEmitSanitises();
     testPipelineNoLeak();
     std::printf("\n%s -- %d checks, %d failure(s)\n",
                 g_failures ? "FAILED" : "PASS", g_checks, g_failures);
