@@ -47,8 +47,9 @@ flagged, and it is a bug in the format, not in the plan.
 | Feature | From | P | Fmt | Notes |
 |---|---|---|---|---|
 | Audio / MIDI / instrument tracks | both | P0 | ✅ | |
-| Group (summing bus) tracks | Ableton | P0 | ✅ | `kind='group'` |
-| Folder (organisational) tracks | Cubase | P1 | ✅ | `kind='folder'` — **not** the same thing, SPEC §6.1 |
+| Group tracks: folder **and** bus, one object | Ableton | P0 | ✅ | `kind='group'`. Grouping auto-routes children into the bus in the same transaction; `routing.origin` protects a manual override (ADR-0044). |
+| ~~Folder (organisational) tracks~~ | Cubase | **no** | — | **Removed** (ADR-0044). One grouping concept. A container whose fader does nothing is the thing users pick by accident. |
+| Hybrid tracks: audio and MIDI on one channel | Bitwig | **P0** | ✅ | `tracks.kind` is a hint, never a constraint (ADR-0045) |
 | Return tracks / FX channels | both | P0 | ✅ | `kind='return'` + `routing.kind='send'` |
 | Sends, pre/post fader | both | P0 | ✅ | |
 | Sidechain routing | both | P1 | ✅ | `routing.kind='sidechain'` |
@@ -101,31 +102,42 @@ flagged, and it is a bug in the format, not in the plan.
 > no later version can recover it. This is the one place where being late is
 > equivalent to being wrong.
 
-## 5. Session View — clip launching
+## 5. Session View — removed
 
-| Feature | From | P | Fmt | Notes |
-|---|---|---|---|---|
-| Clip matrix, scenes | Ableton | P1 | ✅ | `scenes`, `clip_slots` — **core tier** |
-| Follow actions | Ableton | P2 | ✅ | in `clip_slots` |
-| Launch quantisation, legato, launch modes | Ableton | P1 | ✅ | |
-| Scene tempo / signature | Ableton | P2 | ✅ | |
-| Session ⇄ Arrangement record and consolidation | Ableton | P2 | — | ops over existing schema |
+**There is no Session View.** ADR-0037 removed the clip-launching matrix from the
+project: `scenes` and `clip_slots` are gone from the schema and the fourteen
+`scene.*` / `session.*` ops are gone from the catalogue.
 
-This is the one area where "combined" has to mean *peer*, not *bolted on*. See
-SPEC §6.5.
+ADI is a linear, arrangement-timeline DAW. What it takes from Ableton is the
+**interface** — channel strips on the right, device chain along the bottom, one
+window — and what it takes from Cubase is **arrangement and audio-editing
+depth**: comping, take lanes, crossfade control, the sample editor. See SPEC
+§6.5.
+
+Everything that used to be justified by "you can sketch in Session View" now has
+to be earned on the timeline instead. That is the point.
 
 ## 6. Devices, racks and plugins
 
 | Feature | From | P | Fmt | Notes |
 |---|---|---|---|---|
-| VST3 / CLAP hosting | — | P0 | ✅ | `plugin_state.stream_role` |
-| AU (macOS), LV2 (Linux) | — | P2 | ✅ | same |
-| ~~VST2~~ | — | **no** | — | **Ruled out** (ADR-0015): SDK unobtainable for years, and its terms were never GPL-compatible. Not recoverable. |
+| VST3 hosting | — | P0 | ✅ | `plugin_state.stream_role` |
+| CLAP hosting | — | P0 | ✅ | same. **JUCE has no CLAP host**, so this is our code and is not the same size of job as the row above (ADR-0041). |
+| LV2 (Linux) | — | P2 | ✅ | same |
+| ~~AU / AUv3 (macOS)~~ | — | **no** | ✅ | **Ruled out** (ADR-0041). Not the hosting wrapper — JUCE ships one — but the registry-based discovery, `auval`, a third stream role and a macOS-only bug class around it. |
+| ~~VST2~~ | — | **no** | ✅ | **Ruled out** (ADR-0015): SDK unobtainable for years, and its terms were never GPL-compatible. Not recoverable. |
+| *Unhosted formats still open as placeholders* | — | **P0** | ✅ | `plugin_refs.format` still admits `au`, `auv3`, `vst2`. We do not host them; the format must still be able to say one was **there**, or a converter silently drops devices (ADR-0011, ADR-0041). |
 | **Missing-plugin preservation** | both | **P0** | ✅ | SPEC §7.1 — non-negotiable |
 | Racks: instrument / effect / drum | Ableton | P2 | ✅ | `device_chains` with key/vel/chain zones |
 | Macros with per-target range and curve | Ableton | P2 | ✅ | `macros`, `macro_mappings` |
-| Plugin delay compensation | both | P0 | ✅ | `devices.latency_samples` |
-| Plugin sandboxing (crash isolation) | Cubase | P2 | — | runtime |
+| Plugin delay compensation | both | P0 | ✅ | `devices.latency_samples`. Reported in samples and **excludes** the device buffer — ADR-0042. |
+| 2048–4096-sample blocks, tested | — | **P0** | — | runtime. Dense chains, not low-latency tracking (ADR-0042). **4096 is the cap on every platform** and the granted size is the only one that exists (ADR-0049). |
+| Sub-block automation and MIDI accuracy | both | **P0** | ✅ | runtime. At 8192 a block is 171 ms; per-block updates would step audibly. The price of the row above (ADR-0042). |
+| Change block size without reloading | both | **P0** | — | runtime. At 8192 overdubbing is impossible, so moving between sizes mid-session is not optional (ADR-0042). |
+| VST3 silence flags + tail-aware suspension | — | **P0** | ✅ | runtime; `devices.always_process` opts out (ADR-0043) |
+| Host-side modulation to any VST3 parameter | Bitwig | P1 | — | routing persists, output never does (ADR-0046) |
+| ~~Plugin sandboxing (crash isolation)~~ | Cubase | **no** | — | **Rejected** (ADR-0047). Not for IPC cost — that amortises over a 171 ms block and is cheapest here — but for latency and complexity. Affordable because a crash loses one gesture, not the session (ADR-0001). |
+| ~~Dedicated Inspector panel~~ | Cubase | **no** | — | **Rejected** (ADR-0047). Mixer strip, device chain and detail editor must carry every property between step 7 and step 9, and must be keyboard-reachable. |
 
 ## 7. Automation
 
@@ -184,9 +196,12 @@ Saying no now is cheaper than saying no later.
   engraving data to not destroy it (P3), and stop there.
 - **Mastering suite, spectral repair.** Plugins do this.
 - **Sample library management beyond the project media pool.**
-- **Being a live-performance instrument.** Session View is for production;
-  competing with Ableton's on-stage reliability story is a different project
-  with a different engineering budget.
+- **Being a live-performance instrument.** There is no clip launcher
+  (ADR-0037), and competing with Ableton's on-stage reliability story is a
+  different project with a different engineering budget.
+- **Audio Units and VST2 hosting.** VST3, and CLAP when we write it. A
+  project that references an AU still opens, with the device preserved as a
+  bypassed placeholder — never dropped. (ADR-0041, ADR-0011)
 - **Mobile.** Not until desktop is genuinely good.
 
 ---

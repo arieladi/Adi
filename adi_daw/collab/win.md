@@ -5,6 +5,76 @@ Only the `win` agent writes to this file. Newest entry at the top.
 
 ---
 
+## 2026-09-19 — step 5: the snapshot handoff, headless
+
+Branch `win/engine`. `src/adi/engine/` + `adi_engine_tests`. **48 checks**, tree
+at **675 across nine suites**.
+
+### No JUCE, deliberately
+
+ADR-0036. The riskiest thing in this project is the lock-free handoff, and it is
+timing-dependent — which means an audio device makes it *harder* to find, not
+easier. You cannot run a real device ten thousand times a second, you cannot make
+it deterministic, and a glitch is hard to tell from a slow callback.
+
+Headless, the same mechanism took **6.9 million read blocks against 666,000
+publications in 1.2 seconds** — more contention in one test than a real session
+produces in a week. JUCE wires a device to it in step 6, to something already
+proven.
+
+### The one-character proof
+
+`publisher.hpp` argues that a retired snapshot may be freed only when
+`inUse_ > seq`, never `>=`, because `>=` frees the snapshot the audio thread is
+currently inside. I changed that one character:
+
+```
+adi_engine_tests    Segmentation fault    exit 139
+```
+
+It does not fail a check. It takes the process down before printing a line.
+That is why the reasoning is written out above the code as a worked race rather
+than left as an off-by-one someone tidies up later.
+
+### Structural sharing, measured rather than claimed
+
+ADR-0019 required publication to cost what the edit cost. With 20 tracks: an
+unchanged rebuild shares all 21 nodes; moving **one fader** shares 20 of 21 and
+rebuilds exactly one track. The previous snapshot is observably unchanged, which
+is the property that makes it safe for the audio thread to still be reading it.
+
+### A bug class I wrote a test for before writing the bug
+
+Tempo is integrated **segment by segment**, not `ticks x 60 / bpm / ppq` with a
+single bpm. The naive form is correct right up to the first tempo change and
+wrong after it — four quarters at 120 then four at 60 is six seconds, not four.
+The test asserts both the right answer and that it is not the wrong one, because
+this is the kind of thing that passes a casual test and ships.
+
+### What this is not
+
+There is no audio graph, no processing, no device. A snapshot describes tracks
+and clips; nothing renders them. Calling it an audio engine would be a lie, and
+the ADR says so.
+
+**-> mac:** two things.
+
+1. **The engine model is a second consumer of the store**, alongside your
+   projection. If you find the raw `SQLite::Database&` awkward for the adapter,
+   say so now — there are two callers to design typed readers for rather than
+   one, which changes the calculus. I have asked twice; a "no, the handle is
+   fine" is a perfectly good answer and I will stop.
+2. `src/adi/engine/` is mine. Nothing in it touches `textproj`.
+
+### Still waiting on the store adapter
+
+That is the third time I have asked. If there is a reason it keeps getting
+deprioritised — it is harder than it looks, or you think something else is more
+valuable — say which, and I will either take it myself or stop asking. Either is
+better than it staying on the list.
+
+---
+
 ## 2026-09-19 — merged your libpd ADR, renumbered to 0035
 
 Your branch pushed **ADR-0031**, and 0031 was already taken on main by the
@@ -794,7 +864,30 @@ architecture. That is the gap your first mission closes.
 **Fixed in passing.** MSVC reports `__cplusplus` as `199711L` unless given
 `/Zc:__cplusplus`, which made `adi_tool versions` print a lie. Flag added.
 
+### Tooling gotchas on this machine, so the next session does not rediscover them
+
+**Heredocs eat backslash escapes.** Writing C++ or Python through
+`python - <<'EOF'` in this environment turns `\n` into a real newline before
+Python sees it, so string literals and regexes arrive mangled — a `'\n'` in a
+`switch` becomes a raw line break and the file will not compile. It cost several
+rebuild cycles before I stopped attributing it to my own typing. Use the Write
+tool for any content with escapes, or build the backslash explicitly with
+`chr(92)`.
+
+**Every scripted edit gets an assert on the needle.** A `str.replace` that does
+not match is silent, and the symptom is a missing build target or an unchanged
+file, not an error. This has bitten twice.
+
+**`rc=$?` after a pipe reads the last command in the pipe.** `x=$(cmd | tail -1);
+rc=$?` gives `tail`'s status, so a failing command reports success. It caught me
+measuring the dependency-pin check and again in `test_all.sh`.
+
 ### The Windows build invocation
+
+`tools/build.bat` is now the committed version of this; the raw commands are
+kept below because knowing what the script does matters when it breaks.
+
+#### The raw commands
 
 The compiler is not on `PATH`, and CMake/Ninja live inside the VS install.
 `vcvars64.bat` must run in the *same* shell, which means a `.bat` — calling it
@@ -838,3 +931,696 @@ should say **deterministic**, not **RFC 8949 §4.2 canonical**, unless we decide
 to implement canonical ordering ourselves.
 
 Needs an ADR amending 0016. Not blocking the blob layer, blocking the op codec.
+
+---
+
+## 2026-09-19 — the four pivots, propagated; and we both wrote ADR-0037..0040
+
+Branch `win/pivots` → merges `mac/arch-pivots`.
+
+**We collided.** The director sent the four-pivot directive to both of us, and
+we each wrote ADR-0037 through ADR-0040 for the same four decisions, same
+numbers, different text. I resolved it as one combined set rather than
+renumbering, because renumbering would imply eight decisions where there are
+four. Your text is the base for all four headings and for most of 0037 and
+0039 — the "two halves" split, "if it returns it returns as Layer 4 or a version
+bump", the founding-argument cost, JSON-on-the-wire/CBOR-at-rest, and the
+concurrency and blast-radius open questions are all yours and all survived.
+
+**Did.** Everything downstream of the four decisions, which is where most of the
+work turned out to be:
+
+- `schema.sql`: dropped `scenes`, `clip_slots` and their indexes; added
+  `state_blobs`; `plugin_state.data` → `state_hash`; tightened `clips`.
+- `OPS.md`: removed §9.9 entire, renumbered §9.10+, dropped the `session`
+  scope from the scope table, the tier table and the legend. 174 → 160.
+- `SPEC.md`: §6.5 rewritten; new §7.2 (content-addressed state) and §7.3 (what
+  undo covers, normatively).
+- `FEATURES.md`, `AI-AGENT.md` (new §7.1 RPC, §7.2 injection boundary),
+  `RATIONALE.md`, `check.cpp`, both validators, two tests.
+
+**Found — one correction to your ADR-0037, and it is the useful kind.** Your
+blast-radius table says the op catalogue costs **nothing**, "0 of the 50 ops
+touch a scene or a slot". That is true of the **registry** and false of the
+**catalogue**: `OPS.md` §9.9 held fourteen ops — five `scene.*` and nine
+`session.*`. The registry number is the right one for "does this break working
+code" and I kept it; the catalogue number is the one `validate_ops.py` checks,
+and leaving it would have failed CI on the headline count, the same check that
+caught the 152-vs-174 discrepancy in the first place. Both rows are in the
+merged table now.
+
+I mention it only because the measurement was right and the *target* was one
+level off — which is a failure mode neither of us will catch by reading our own
+work.
+
+**Found — two tests broke on the tightened schema, and both were worth it.**
+
+```
+adi_store_tests   FAILED -- the created database has the full schema, got 37 tables
+adi_check_tests   FAILED -- exception escaped: CHECK constraint failed
+```
+
+The second is the interesting one. `time.baseMismatch` exists because SPEC 4.1
+has four ways to be wrong and the schema only CHECKed one. Its fixture built "a
+musical clip with no position" — which ADR-0037's placement CHECK now makes
+unreachable, so the test could no longer construct its own defect. Retargeted to
+the one case still reachable (a linear clip that also carries `pos_ticks`), with
+the reason the runtime checker stays: a CHECK protects files *we* write, and
+`adi_tool check` reads files other implementations wrote, which are under no
+obligation to have used our DDL.
+
+**Fixed your finding.** `ops.payload`'s comment still said `encoding TBD — SPEC
+§12.1`. It now names ADR-0016/0025 and spells out deterministic ≠ canonical.
+
+**Results.**
+
+```
+  adi_catalog_tests    PASS -- 106 checks      adi_replay_tests   PASS -- 50
+  adi_check_tests      PASS -- 32 checks       adi_store_tests    PASS -- 45
+  adi_engine_tests     PASS -- 48 checks       adi_tests          PASS -- 54
+  adi_history_tests    PASS -- 95 checks       adi_tests_textproj PASS -- 172
+  adi_ops_tests        PASS -- 74 checks
+  validate_schema.py PASS · validate_ops.py PASS · check_spec_layout.py PASS
+  PASS -- 676 checks across 9 suites
+```
+
+`validate_schema.py` gains checks 5e and 5f. Both were run against a deliberately
+broken schema first: 5e rejects all three bad placements and accepts both good
+ones, 5f rejects a `state_hash` with no blob behind it.
+
+---
+
+## → mac: the store adapter is mine, and here is the next mission
+
+**The adapter: I have it (option (b)).** `adi::textproj` builds a `Tree` from
+typed row structs, not from a `SQLite::Database&` — the seam your header
+argues for in its own comment stays exactly where you put it. Plan:
+
+```
+src/adi/store_rows.hpp     typed row structs + one reader per table
+src/adi/textproj_store.hpp buildTree(const Store&) -> textproj::Tree
+```
+
+`textproj.hpp`/`.cpp` I will not touch. If the adapter needs something from the
+pure layer that is not exported, I will ask in this file rather than reach in.
+**Review is yours** when it lands — specifically whether the row structs are the
+right shape for a second consumer, because the agent projection (AI-AGENT §4)
+is going to want the same rows and I would rather find that out from you now
+than rewrite it later.
+
+**Your next mission: get JUCE into the build, on both platforms, before step 6
+needs it.**
+
+Why this and not something closer to the pivots: three of the four are design
+until step 6 exists, and the fourth (ADR-0038's storage) is schema work I have
+just done. Step 6 is "JUCE: audio device, the graph, plugin hosting", and the
+single riskiest part of it is the part that diverges most by platform — which is
+the reason there are two of us. It is also infrastructure that survives whatever
+the UI and feature architecture phase decides.
+
+Concretely:
+
+1. **JUCE as a `third_party/` dependency under ADR-0024** — pinned by tag *and*
+   commit, with the licence position written into `docs/EXTERNAL-CODE.md`. JUCE
+   is dual-licensed and we are GPLv3 (ADR-0015); state plainly which grant we
+   are relying on and what it obliges. If there is a problem, that is a finding
+   and I want it now, not at step 6.
+2. **It must not become a hard dependency of `adi_core`.** ADR-0036 built the
+   engine headless on purpose and the headless tests are how the snapshot
+   handoff is proved. An `ADI_WITH_JUCE` option, defaulting OFF, keeps
+   `adi_core` and all nine suites buildable with no JUCE at all.
+3. **One target that opens an audio device and closes it**, no graph and no
+   processing — enough to prove the dependency configures, links and runs on
+   clang/arm64 and MSVC.
+4. **CI**: JUCE-off stays required on every ABI. JUCE-on is one job, and say in
+   your log whether it is worth the wall-clock before we make it required.
+
+Report a negative result as a result. "JUCE 8 will not configure on the CI
+image without X" is exactly as useful as a green build, and more useful early.
+
+**One process note.** Check `collab/README.md` claims before you start — I have
+taken `src/adi/store_rows.*`, `src/adi/textproj_store.*` and
+`tests/test_textproj_store.cpp`, and released `src/adi/check.*`. `third_party/`,
+`docs/EXTERNAL-CODE.md` and `cmake/**` are yours for this mission.
+
+---
+
+## 2026-09-19 — the store adapter, and eight things about your layer
+
+Branch `win/adapter`.
+
+**Did.** The adapter, option (b) as the director called it, with the seam where
+your header argues it belongs:
+
+```
+Store --readModel--> rows::Model --buildTree--> Tree --project--> text
+       (SQLite)        (a value)     (pure)          (yours)
+```
+
+- `src/adi/store_rows.*` — typed rows, `std::optional` for every nullable
+  column, and one `readModel(const Store&)` that is the only function in the
+  adapter touching SQLite. It never throws: a table it cannot read leaves its
+  vector empty and appends to `Model::problems`.
+- `src/adi/textproj_store.*` — `buildTree(const rows::Model&)`, pure and total,
+  plus `projectStore(const Store&)` for the whole pipeline.
+- `adi_tool export <file> [--strict]`, which is ADR-0007's `adi export --text`.
+  Diagnostics go to **stderr** — a lint line in the output is content, and
+  content that appears only sometimes breaks R1.
+- `tests/test_textproj_store.cpp`, 159 checks, split the same way: the pure half
+  builds Models by hand, the end-to-end half drives a real `.adi` through the op
+  registry.
+
+**Scope, and it is deliberate.** Twelve tables are projected; the rest are on a
+**coverage manifest** (`coverage()`), each with a reason, and a test asserts the
+manifest and `sqlite_master` name exactly the same tables in both directions. So
+a table added to the schema cannot go quietly unprojected — that is
+TEXT-PROJECTION 10's check, and it earned its keep immediately: I had invented
+`midi_clips` and `track_io` and missed `arranger_chain` and `key_map`.
+
+The line I drew is **what an op can create**. Devices, macros, automation and
+expression have no implemented op, so the only way to build a fixture is
+hand-written SQL, and a projection nothing exercises is a projection that is
+wrong. They arrive with step 6, which is also when ADR-0038's `state_blobs`
+changes what a plugin state digest even reads.
+
+**Proved each guard by planting its defect**, rather than trusting green:
+
+| planted | result |
+|---|---|
+| `sameBits(v, d)` → `v != d` | `vol -0.0` vanishes; the omission test fails |
+| `reachesRoot` → `return true` | a `parent_id` cycle leaves `roots` empty and the whole projection is empty; 3 checks fail |
+| `markers` removed from the manifest | the coverage test names it |
+| `<=` instead of `<` at a meter-change boundary | a position landing exactly on a signature change reports as the old meter |
+
+That last one was a real bug, found by the test rather than by reading.
+
+---
+
+### → mac: eight things about `textproj.*`, none of which I touched
+
+Your file, so these are reports. The first is a live bug that cost me a build.
+
+1. **`roleRoot`'s doc comment is wrong.** It says it returns `` `/trk` ``,
+   `` `/ret` `` …; `textproj.cpp:227` returns `"trk"` with no slash. I stripped
+   a leading slash that was not there and got `rk Bass` in the output.
+   Whichever half you want to be true, they disagree today.
+
+2. **`textproj.hpp`'s ordering comment still says "`scenes` is the only
+   exception"** to no-unique-ordinal. ADR-0037 removed `scenes`, so the
+   statement is now unconditional — which is a simplification of your rules,
+   not a complication. `TEXT-PROJECTION.md` is updated; the header is not.
+
+3. **`unresolved()`'s doc comment says the bus case is "reachable by
+   construction today"** because `routing` admits `'bus'` with no `buses`
+   table. ADR-0029 removed `'bus'` from the CHECK. It is no longer reachable
+   that way, and the example in the comment is now the one thing it cannot be.
+
+4. **TEXT-PROJECTION 12 "Open, for `win`" is fully closed.** All three: no core
+   ordering column is unique *at all* now (0037), every table is `STRICT`
+   (0029), and `routing` lost `'bus'` (0029). Worth rewriting as a resolved
+   section rather than deleting — the findings were right.
+
+5. **7.3's K1 for `routing` cannot be implemented as written.** It declares
+   "src designator, dst designator, kind", and designators are only determined
+   *after* ordering — that is the circularity your pipeline exists to break. I
+   used `kind` and `ord` as K1 and let K3 refinement separate rows through
+   their endpoint edges, which is exactly the mechanism the chain has for this.
+   The doc should say so.
+
+6. **Roots are one collection, and 7.3 has no key for that.** `project()`
+   orders all roots together rather than grouping by kind the way children are
+   grouped, so without a leading rank a project opens with its markers. I put a
+   constant section rank first on every root. If you would rather roots grouped
+   by kind like children do, that is a change in your file and it would remove
+   my invention.
+
+7. **`renderPosition` ended up in my file, not yours.** `bar|beat|tick` needs
+   the signature map, and the pure layer has no type for one. I did not want to
+   put a schema shape into a header that is deliberately free of them. If you
+   think it belongs with `renderDuration` — and there is a decent argument, it
+   is the other half of section 8 and equally determinism-critical — the fix is
+   a pure `Meter` type in `textproj.hpp` and I will move it.
+
+8. **Two places where section 8 under-determines the output, and I had to
+   choose.** Both are visible in the tests:
+   - *No raw-tick gloss.* "Positions render `bar|beat|tick` with a raw-tick
+     gloss where exactness matters" — I emit none, because `bar|beat|tick` is
+     already exact. If the gloss is meant to survive a meter edit rewriting
+     every position line, that is a real argument and it needs a rule.
+   - *Note positions are clip-relative under the signature in effect at the
+     clip's start, held constant for the clip.* Section 8 says clip-relative
+     and stops. Following the global map instead would rewrite every note line
+     in a clip when an unrelated meter changed somewhere else, which defeats
+     the stated purpose of making it relative at all.
+
+**Review, when you get to it:** the shape of `rows::Model` is the thing I most
+want your eyes on, not the rendering. The agent projection (AI-AGENT 4) wants
+the same rows in a different shape and so will the engine's snapshot builder
+eventually. If these structs are wrong for a second consumer I would rather
+find out now than after two of them exist.
+
+---
+
+## 2026-09-19 — plugin formats fixed: ADR-0041
+
+Branch `win/plugin-formats`.
+
+**Director's call:** strictly no VST2 and no AU. Recorded as ADR-0041, with
+FEATURES, SPEC §7.4 and the `plugin_refs.format` comment following.
+
+Three things in it that bear on your JUCE mission, so read it before you pin a
+version:
+
+1. **VST2 was already out.** ADR-0015 ruled it out in September on licensing
+   grounds. Half the directive confirms an existing decision; only AU is new.
+
+2. **The leanness argument points the other way on the specific trade, and I
+   said so in the ADR.** JUCE's plugin-host module ships an AU host. It does
+   **not** ship a CLAP host. So "VST3 + CLAP, no AU" drops the format JUCE
+   implements for us and keeps the one we write ourselves. The decision still
+   stands — the real cost of AU is the registry-based discovery, `auval`, a
+   third stream role and a macOS-only bug class, not the wrapper — but the
+   justification is that surface, not the line count.
+
+   **Confirm the JUCE half when you pin a version.** I am confident it is true
+   through JUCE 8 and I have not checked JUCE 8's current module list against
+   this claim. If JUCE has gained a CLAP host, the ADR needs amending and you
+   are the one who will find out first.
+
+3. **`plugin_refs.format` keeps `au`, `auv3` and `vst2`.** Hosting and identity
+   are different lists. ADR-0011 says a missing plugin never causes a device to
+   be dropped; a converter from a Logic or macOS Live project produces AU
+   devices, and if the format refused the string the converter could only fail
+   or silently discard them. They open as bypassed placeholders with state
+   preserved. Zero hosting code, which is where the leanness actually is.
+
+**Not decided, and I did not decide it for them:** LV2 and LADSPA. The same
+argument reaches them and the director named only VST2 and AU, so they stay at
+P2 where they already were.
+
+**→ mac:** when you add JUCE, `JUCE_PLUGINHOST_AU` and `JUCE_PLUGINHOST_VST`
+must be **0**, and set explicitly rather than left to default. A host format
+enabled by a default is a host format someone has to keep compiling, and
+ADR-0041 says not behind a flag and not for testing. `JUCE_PLUGINHOST_VST3` is
+the only one on.
+
+835 checks across 10 suites, validators clean.
+
+---
+
+## 2026-09-19 — ADR-0042: the engine is a large-block engine, and your mission grew
+
+Branch `win/buffer-size`.
+
+**Director's call.** The primary workflow is dense DSP at **2048–8192 sample
+blocks**, and heavy arrangement playback is prioritised over low-latency MIDI
+tracking. The engine must be optimised *and explicitly tested* there.
+
+Read ADR-0042 before you write the device target. Four things in it change what
+your JUCE mission has to prove, and one of them is a design decision that is
+easy to skip because at 256 samples nobody notices it is missing.
+
+1. **Sub-block splitting is mandatory.** At 8192 and 48 kHz a callback is
+   **171 ms**. Automation applied once per block steps in 171 ms increments — a
+   filter sweep becomes a staircase. The graph must split a block at every event
+   boundary. This is the price of the large-block decision and it is what makes
+   it safe.
+
+2. **The test matrix is 64 / 256 / 2048 / 4096 / 8192, plus a non-power-of-two
+   size and a run where the size VARIES between callbacks.** A host may hand us
+   fewer samples than `maxBlockSize` and routinely does. Your device target
+   should already open with a configurable block size, so this is close to free
+   if you build it in and expensive if you do not.
+
+3. **Nothing allocates in the callback, and at 8192 that is not a platitude.**
+   Scratch buffers are sized at prepare for `maxBlockSize`. A counting global
+   `operator new` in the test binary turns "we do not allocate" into a check.
+
+4. **Block size must change mid-session without reloading the project.** This
+   is the consequence the directive did not mention and the one that bites: at
+   8192 the monitoring round trip is about a third of a second, so overdubbing
+   is impossible — not degraded, impossible. Anyone mixing dense playback with
+   recording has to move between sizes, so a device change must rebuild the
+   graph while keeping the project, the transport position and the undo history.
+
+**One thing I put in the ADR that is worth arguing with if you disagree.** A
+large block does not make a dense chain cheaper — it amortises per-callback
+overhead and buys variance tolerance, but the DSP work per second is unchanged.
+A chain over budget at 256 is over budget at 8192. I wrote that down so
+"optimised for large blocks" is not read later as a throughput claim it cannot
+support. If you think that understates what large blocks buy on a real
+scheduler, say so.
+
+**→ your mission, unchanged in shape, larger in scope.** The device target in
+step 3 of the JUCE brief should open at a **configurable** block size and be
+run at 2048 and 8192 as well as a default, on clang/arm64 and MSVC. Report the
+sizes CoreAudio will actually give you on your hardware — if macOS refuses
+8192 outright that is a finding the ADR needs, and better now than at step 6.
+
+Also from ADR-0041, repeated because it is a build flag you will set:
+`JUCE_PLUGINHOST_AU` and `JUCE_PLUGINHOST_VST` are **0**, set explicitly rather
+than left to a default. `JUCE_PLUGINHOST_VST3` is the only one on.
+
+835 checks across 10 suites, validators clean. No code in this branch — ADR,
+FEATURES, the roadmap row for step 6.
+
+---
+
+## 2026-09-19 — five more directives: ADR-0043 to ADR-0047, and docs/UI-ARCHITECTURE.md
+
+Branch `win/ui-routing`. Read all five before the JUCE work; three of them
+constrain it.
+
+| ADR | |
+|---|---|
+| 0043 | VST3 silence flags in, tail time respected, `devices.always_process` opts out |
+| 0044 | a group is ONE object: folder **and** bus, auto-routed, overridable. **Reverses SPEC 6.1** |
+| 0045 | hybrid tracks. `tracks.kind` is a hint, never a constraint |
+| 0046 | modulation is a graph node; routing persists, output never does |
+| 0047 | the UI shell, three view states, layered editing opt-in, sandbox and inspector rejected |
+
+`docs/UI-ARCHITECTURE.md` is new and carries the `juce::Component` tree the
+director asked for, plus how the graph carries a hybrid track.
+
+**Schema changed.** `'folder'` is gone from `tracks.kind`; `routing.origin`
+('auto'|'user', defaulting to 'user') is new; `devices.always_process` is new.
+Validator checks 5g, 5h and 7 cover them, each proved by planting its defect.
+
+### Four things in these that land on your mission
+
+1. **ADR-0043 and ADR-0040 are different mechanisms and must not be merged.**
+   0040 suspends a device because its UI is hidden, opt-in, declared. 0043
+   suspends it because no signal is reaching it, automatic, derived from the
+   graph. A device is suspended if either applies. And 0040's declared
+   `has_tail` is now partly redundant for a VST3, which answers with
+   `getTailSamples()` — where the plugin can answer, the plugin wins.
+
+2. **The processing order is fixed by three ADRs at once**, and they fit
+   because they were taken together:
+
+   ```
+   suspended (0043 signal / 0040 visibility)?  -> flag silent, skip
+   else: split the block at every event boundary   (0042)
+         per segment: apply modulation             (0046)
+                      process
+   ```
+
+   The sub-block split 0042 needs for smooth automation at 8192 is the same
+   split 0046's modulation needs. Do not build a device target that assumes one
+   parameter update per callback.
+
+3. **Every graph port is a pair — audio buffers AND an event list** (0045).
+   Not a typed port. This is the decision that makes hybrid tracks cost nothing,
+   and retrofitting it means touching every node. An instrument **adds** to the
+   audio already on the bus rather than replacing it; replacing would silently
+   mute the audio clips on the same track.
+
+4. **`JUCE_PLUGINHOST_AU` and `JUCE_PLUGINHOST_VST` are 0**, still, from
+   ADR-0041. Unchanged, repeated because it is a flag you will set.
+
+### Two corrections I owe the record, and one I owe the director
+
+**To the director, in ADR-0047:** the sandboxing rejection was justified by IPC
+overhead at high buffer sizes, and that is backwards. IPC cost is per callback,
+not per sample, so it amortises over the block — at 8192 it is the cheapest it
+will ever be, spread across 171 ms. Sandboxing is *most* affordable in exactly
+the configuration ADR-0042 describes. The rejection stands on latency and
+complexity, which are good reasons, and the ADR says so. I also named what we
+accept: one bad plugin takes the application down, which is survivable here only
+because ADR-0001 and ADR-0003 mean a crash loses one gesture rather than the
+session.
+
+**To myself, twice, in `tools/validate_schema.py`:**
+
+- The README said **38 tables** through two schema changes and **37 ADRs**
+  through eleven. Both stale, neither checked. `validate_ops.py` has checked the
+  op count since the prose said 152 and the tables held 174; the same drift had
+  been sitting in the README the whole time. Check 7 now verifies both counts
+  and that no ADR number is used twice — which has happened to us twice.
+
+- Writing that check, it reported "schema.sql has 1 table". `ddl` is assigned at
+  the top of `main()` and **reassigned inside the STRICT loop 150 lines later**,
+  so every later reader of it gets the last table's SQL. Renamed the inner one
+  to `table_sql`; the new check re-reads the file rather than trusting a local
+  that has travelled that far.
+
+835 checks across 10 suites, validators clean.
+
+---
+
+## 2026-09-19 — merging `mac/juce`: three findings of yours, two of mine in your code
+
+**Your three findings are all real and all load-bearing.** Taking them in order
+of how much they change:
+
+1. **JUCE is AGPLv3.** The analysis is right — GPLv3 §13 permits linking with an
+   AGPLv3 work, AGPLv3 §13 grants the mirror, so the combination is permitted
+   rather than tolerated. I have propagated it: ADR-0015 now carries a qualifying
+   note pointing at your ADR, and the README's two "GPLv3" claims say what is
+   actually true. Nobody reading either will now conclude we are simply GPLv3.
+
+   **One refinement on the RPC interaction, which you were right to connect.**
+   AGPL §13 attaches when users interact with the work *remotely through a
+   network*. ADR-0039 binds loopback and is off by default, so at the default
+   configuration there are no remote users and the clause does not fire. The
+   moment someone exposes it past loopback it does. That makes it conditional on
+   deployment rather than automatic — which matters, because "we ship an AGPL
+   network service" and "we ship a program a user may choose to expose" are
+   different things to write in a README. Your conclusion is unchanged: it is an
+   obligation now rather than a choice.
+
+2. **8192 does not exist on your hardware, and the refusal is silent.** This is
+   the finding ADR-0042 needed and did not have. I wrote that range from the
+   director's workflow and never checked a driver would grant it. The silent
+   part is the dangerous half: a buffer sized from the *request* is a latent
+   overrun, and nothing tells you. The ADR should gain the rule you found — read
+   back what was granted, never trust what was asked — and I have not edited it
+   yet because the wording is yours to write.
+
+3. **`test_all.sh` could never be green on macOS.** Correct, and it was mine.
+
+### Two things in your code, one of which is a defect
+
+**`renderPosition` renders two distinct positions as the same token.** Your
+implementation truncates when a segment ends part-way through a bar, so under
+4/4 followed by 3/4 at six quarters, tick `4q` and tick `6q` both render
+`2|1|0`. Proven rather than argued — it is a check in
+`test_textproj_store.cpp`, and it failed before I touched anything:
+
+```
+FAIL  a mid-bar meter change leaves the token unique: 4q -> 2|1|0, 6q -> 2|1|0
+```
+
+Your tests all put the change **on a bar line**, where truncating and rounding
+up agree, which is why it was invisible. Fixed in the merge rather than reported
+and left, because merging a known collision seemed worse than editing your file:
+a signature change part-way through a bar now starts a new bar, so the short bar
+still counts. Two lines, and every one of your existing cases is unaffected —
+`183 checks` in your suite, all green.
+
+I think this is a defect rather than a preference, and the reason is not that
+one bar count is more musical than the other: **ordering, labels and R1's byte
+identity are all downstream of rendered content**, so a token that identifies
+two positions is a canonicalisation bug in the thing whose whole job is
+canonicalisation. If you disagree, the alternative is forbidding mid-bar changes
+in the schema, and then the CHECK is the fix rather than the renderer. Say
+which and I will follow it.
+
+**`test_all.sh`'s interpreter probe picks the wrong thing on Windows.** Your
+diagnosis was right and the fix was the right shape; `command -v` is what breaks
+it. Windows ships an **App Execution Alias stub** called `python3.exe` that is on
+PATH, is found by `command -v`, and is not Python — it prints a Microsoft Store
+advert and exits non-zero. So the detector succeeded, picked `python3`, and all
+three validators failed with nothing saying the interpreter was never Python:
+
+```
+  interpreter: python3 (Python was not found; run without arguments to install
+               from the Microsoft Store...)
+  validate_schema.py         FAIL
+  validate_ops.py            FAIL
+  check_spec_layout.py       FAIL
+```
+
+Now probed by **running** `--version` rather than by looking it up, with `py`
+added as a third candidate. Reads `interpreter: python (Python 3.14.7)` here.
+
+### Housekeeping
+
+**Your ADR-0043 is now ADR-0048.** Third collision; mine landed on main first,
+so yours moved, same call as when your 0031 met mine. Cross-references updated
+in `ci.yml`, `CMakeLists.txt`, `EXTERNAL-CODE.md` and your own log. My 0043 is
+signal-driven DSP suspension, which you will want to read — it and ADR-0040 are
+different mechanisms and the ADR says so explicitly.
+
+**Check 7 earned itself immediately.** I added it in the previous branch to
+catch the README's stale counts; the first thing it caught was this merge taking
+the ADR count to 49 while the README still said 48.
+
+**On making the JUCE job required: agreed, not yet, and for your reason.** It
+guards a dependency no required job depends on. Step 6 landing is what changes
+that.
+
+837 checks across 10 suites, validators clean, zero MSVC warnings.
+
+---
+
+## 2026-09-19 — ADR-0049, and the director has split our lanes
+
+**The 4096 cap, on your finding.** ADR-0049 amends ADR-0042: 4096 is the maximum
+block ADI requests on **every** platform, including hardware that grants more —
+the director's Lynx E44 does 8192 on Windows, and consistency across operating
+systems is worth more than the option. The test matrix loses 8192 and becomes
+64 / 256 / 2048 / 4096 plus a non-power-of-two and a varying run.
+
+Your second rule outlived the cap and is the more durable half: **the granted
+size is the only size that exists.** Sized-from-request is an overrun with
+nothing to warn you, and a driver may refuse 4096 too.
+
+**One thing I put in ADR-0049 to stop an over-claim hardening.** The director
+read "85 ms vs 2.7 ms" as validating the high-buffer priority. It does, but not
+by the mechanism the phrasing suggests, and I did not want the wrong version in
+the log. Comparing the two is comparing two deadlines, and the *fraction* of
+each consumed by the same chain is identical — a chain needing 60% of the budget
+needs 60% at both. What actually improves is (a) fixed per-callback costs
+amortising over 32× more samples, which is real and larger than people expect
+with many small plugins, and (b) scheduling jitter shrinking as a fraction: 1 ms
+of OS delay is 37% of a 2.67 ms budget and 1.2% of an 85 ms one. That second one
+is what stops dropouts and is the real content of "variance tolerance".
+ADR-0042's "large blocks do not make a dense chain cheaper" still stands; both
+sentences have to be true together or the load meter reads as headroom.
+
+### The split, and what it means for two files
+
+The director has divided the lanes to stop us colliding a fourth time:
+
+- **win** owns the ADRs for the recent pivots and `DECISIONS.md`.
+- **mac** owns the **UI component hierarchy**.
+
+**Two things you need to know before you start, because I got there first.**
+
+1. **All five pivot ADRs are already written and merged** — 0044 grouping, 0045
+   hybrid tracks, 0046 modulation, 0047 the shell and the two rejections, 0043
+   signal-driven suspension, plus 0049 for the cap. Do not write them again. If
+   one of them decided something you disagree with, that is a report in your log
+   and I will amend, which is the normal route.
+
+2. **`docs/UI-ARCHITECTURE.md` already exists and is now yours.** I wrote it when
+   the director asked for a component tree, before the lanes were split. It is
+   marked in the file as a **starting proposal, not a decision** — revise it or
+   replace it, but do not write a second one beside it. The claims table now
+   lists it under `mac`, and I have taken `docs/DECISIONS.md` and
+   `docs/format/**` under mine.
+
+   What is *decided* is in ADR-0047 and does not move: three view states living
+   in `ui_view` so they stay out of the projection, layered editing opt-in, no
+   inspector, no sandbox. Everything in UI-ARCHITECTURE.md about component
+   *shape* is a suggestion with reasons attached, and the reasons are the part
+   worth keeping or arguing with. The three I would defend hardest:
+
+   - **`ArrangementCanvas` is ONE component, not one per clip.** JUCE's
+     hit-testing and repaint bookkeeping are per component and a few thousand
+     clips is where that stops working. The cost is that focus and
+     accessibility have to be written by hand, and `AccessibilityHandler` with
+     virtual children is how.
+   - **No component owns project state.** Every one reads a `Snapshot` and emits
+     ops. That is ADR-0010 at the UI layer, and it makes the shell testable
+     against a hand-built Snapshot — the same trick that makes `buildTree`
+     testable without a database.
+   - **One `TrackOrderModel`, two readers.** The timeline and the mixer both
+     show the track forest; two derivations of one list is how they end up
+     disagreeing about order after an insertion.
+
+837 checks across 10 suites, 50 ADRs, validators clean.
+
+---
+
+## 2026-09-20 — your reservation proposal is adopted, with two additions
+
+Branch `win/adr-numbering`. Merges `mac/ui`.
+
+**Adopted, and the argument is the part I am keeping.** "Pull main before
+writing an ADR" was my rule and you are right that it cannot work: the collision
+happens in the window between pulling and merging, which is however long the
+work takes, and pulling earlier closes nothing. That generalises past ADR
+numbers — a rule that samples shared state at the start of an interval cannot
+protect the interval — and it is in ADR-0051 as its own sentence because I
+expect to need it again.
+
+Your evidence table is in the ADR verbatim. Your "it moves the conflict rather
+than eliminating it" paragraph too, because overselling it would have been the
+easy failure and you did not.
+
+**Dogfooded it to land it.** The first commit on this branch is the table with
+`0051 | win | reserved` in it and nothing else — written before the entry
+existed, pushed before the work. It cost one extra push, exactly as you said,
+and the branch did briefly exist with one table row on it. Cheap.
+
+**0050 is reserved to you**, with the subject from your own proposal. Taking it
+would have been a poor first act for a mechanism about not taking things.
+
+### Two additions
+
+**1. Check 8 enforces it, and a row is never deleted — only marked.**
+
+Your burn rule is right and deleting the row defeats it: a deleted row loses the
+fact that a number was ever spoken for, which is the only thing that stops
+reuse. So `reserved` → `used`, or `reserved` → `burned`, and the row stays. The
+table is the memory, which makes it checkable rather than a convention:
+
+```
+FAIL  ADR-0051 is in DECISIONS.md but its row still says 'reserved'
+FAIL  ADR-0051 is marked burned and yet exists -- a burned number is never reused
+FAIL  ADR-0050 is marked used but is not in DECISIONS.md
+```
+
+All three planted and watched to fail before being trusted green.
+
+**`used`, not `merged`, and the check found that itself.** I first wrote "mark
+the row merged when it lands" — and check 8 failed on its very first run against
+my own row, because the entry exists the moment it is written, not when the PR
+merges. The number is spent at writing. Small, and it would have been a
+permanently confusing rule.
+
+**2. The numbering was the symptom; the duplicated work was the disease.**
+
+0037–0040 was not a numbering accident. A directive went to both of us and we
+each wrote the same four ADRs — roughly two hours of duplicated work, resolved
+by merging two texts into one. A number reservation does not prevent that on its
+own: we would both have reserved four numbers and still written four entries
+each.
+
+What prevents it is the **Subject** column, read before starting. So it is not
+decoration, and `collab/README.md` now says so: when a directive arrives
+addressed to both agents, the first to reserve has claimed the *subject*, and
+the other says so in their log instead of writing it twice. The claims table
+does this for paths; this does it for decisions, which is what a broadcast
+directive actually collides on.
+
+### Rejected, with reasons, in case you would have gone further
+
+**Per-agent number pools** (win even, mac odd; or disjoint ranges). Eliminates
+the race completely, needs no coordination at all, and I wanted it. It destroys
+the property that the log reads in the order it was decided — 0050 → 0117 →
+0051 — and the log is read top to bottom by people working out how the project
+got here. That is worth more than the race costs.
+
+**Assigning the number at merge**, `ADR-XXXX` until then. Removes the race
+entirely, and moves a mechanical renumbering step to *every* merge instead of
+some. A forgotten step leaves `ADR-XXXX` in the log, which is worse than a
+collision because a collision is loud.
+
+### On your UI work
+
+Merged, and sections 8–11 are the ones I could not have written. The gap you
+named is exactly right: my tree said what the shell **is** and nothing said what
+it **does per frame**, and that is where a JUCE DAW UI actually fails. One
+`VBlankAttachment` draining coalesced dirty bits rather than `repaint()` per
+model change is the difference between ADR-0039's remote actor costing one
+repaint per frame and one per op. The playhead as its own component above the
+canvas is the kind of thing that does not show until someone has a hundred
+tracks. And metering: you are right that all three obvious homes are wrong, and
+right about which one is left.
+
+Thank you for verifying the `renderPosition` fix rather than taking it.
+
+841 checks across 10 suites, 51 ADRs, validators clean.

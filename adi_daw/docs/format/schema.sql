@@ -161,11 +161,17 @@ CREATE TABLE tracks (
     id              INTEGER PRIMARY KEY,
     parent_id       INTEGER REFERENCES tracks(id) ON DELETE CASCADE,
     index_in_parent INTEGER NOT NULL DEFAULT 0,
-    -- 'folder' and 'group' are NOT the same thing (SPEC §6.1): a folder is an
-    -- organisational container with no signal path (Cubase), a group is a real
-    -- summing bus (Ableton). Merging them gets one of the two wrong.
+    -- ADR-0044 removed 'folder'. A group is ONE object: a container in the
+    -- timeline and a summing bus in the mixer, the Ableton model. Carrying a
+    -- signal-free folder alongside it is the Cubase split we are rejecting,
+    -- and it is the one users would pick by accident.
+    --
+    -- ADR-0045: 'audio', 'midi' and 'instrument' are HINTS. They set the icon
+    -- and the default device; nothing may infer from them what a track is
+    -- allowed to contain. A MIDI clip on an 'audio' track is legal and always
+    -- was. The other values name a role in the signal graph and do bind.
     kind            TEXT    NOT NULL CHECK (kind IN (
-                        'audio','midi','instrument','group','folder','return',
+                        'audio','midi','instrument','group','return',
                         'master','vca','marker','tempo','signature','chord',
                         'arranger','video','transposition')),
     name            TEXT    NOT NULL DEFAULT '',
@@ -249,6 +255,15 @@ CREATE TABLE routing (
     pan         REAL    NOT NULL DEFAULT 0.0,
     pre_fader   INTEGER NOT NULL DEFAULT 0,
     enabled     INTEGER NOT NULL DEFAULT 1,
+    -- Who owns this row (ADR-0044). Grouping creates, rewrites and deletes
+    -- 'auto' rows freely and MUST NOT touch a 'user' one, so redirecting a
+    -- child's output by hand survives every later regroup.
+    --
+    -- The default is 'user' on purpose. A row written by anything that has
+    -- not thought about this -- a converter, a migration, a hand-repaired
+    -- file -- is one automatic grouping must leave alone. The safe default
+    -- is the one that loses nothing.
+    origin      TEXT    NOT NULL DEFAULT 'user' CHECK (origin IN ('auto','user')),
     -- Channel mapping for partial / multichannel connections, NULL = straight.
     channel_map BLOB
 ) STRICT;
@@ -256,53 +271,20 @@ CREATE INDEX idx_routing_src ON routing(src_kind, src_id);
 CREATE INDEX idx_routing_dst ON routing(dst_kind, dst_id);
 
 -- ============================================================================
---  LAYER 1 — CORE: session view (SPEC §6.5 — core, not an extension)
--- ============================================================================
-
-CREATE TABLE scenes (
-    id          INTEGER PRIMARY KEY,
-    ord         INTEGER NOT NULL,
-    name        TEXT    NOT NULL DEFAULT '',
-    color       INTEGER,
-    tempo       REAL,               -- NULL = do not change tempo on launch
-    sig_num     INTEGER,
-    sig_den     INTEGER
-) STRICT;
-CREATE UNIQUE INDEX idx_scenes_ord ON scenes(ord);
-
-CREATE TABLE clip_slots (
-    id              INTEGER PRIMARY KEY,
-    track_id        INTEGER NOT NULL REFERENCES tracks(id)  ON DELETE CASCADE,
-    scene_id        INTEGER NOT NULL REFERENCES scenes(id)  ON DELETE CASCADE,
-    clip_id         INTEGER REFERENCES clips(id) ON DELETE SET NULL,
-    -- Launch behaviour
-    launch_mode     INTEGER NOT NULL DEFAULT 0 CHECK (launch_mode BETWEEN 0 AND 3), -- trigger/gate/toggle/repeat
-    launch_quant    INTEGER NOT NULL DEFAULT -1,  -- -1 = global, else ticks
-    legato          INTEGER NOT NULL DEFAULT 0,
-    velocity_to_vol REAL    NOT NULL DEFAULT 0.0,
-    -- Follow actions
-    follow_time_ticks   INTEGER,
-    follow_action_a     INTEGER NOT NULL DEFAULT 0,
-    follow_action_b     INTEGER NOT NULL DEFAULT 0,
-    follow_chance_a     INTEGER NOT NULL DEFAULT 1,
-    follow_chance_b     INTEGER NOT NULL DEFAULT 0,
-    follow_enabled      INTEGER NOT NULL DEFAULT 0
-) STRICT;
-CREATE UNIQUE INDEX idx_slot_cell ON clip_slots(track_id, scene_id);
-
--- ============================================================================
 --  LAYER 1 — CORE: clips and their content
 -- ============================================================================
 
 CREATE TABLE clips (
     id              INTEGER PRIMARY KEY,
-    track_id        INTEGER REFERENCES tracks(id) ON DELETE CASCADE,
+    track_id        INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
     lane_id         INTEGER REFERENCES lanes(id)  ON DELETE SET NULL,
     kind            TEXT    NOT NULL CHECK (kind IN ('audio','midi','automation','video','marker')),
     name            TEXT    NOT NULL DEFAULT '',
     color           INTEGER,
-    -- Placement. A clip owned only by a clip_slot has NULL position: it is not
-    -- on the arrangement timeline.
+    -- Placement. Every clip is on the timeline (ADR-0037): it has a position in
+    -- whichever domain it declares, enforced by the CHECK at the end of the
+    -- table. Both columns stay nullable because only one domain applies at a
+    -- time, not because a clip may be unplaced.
     time_base       INTEGER NOT NULL DEFAULT 0 CHECK (time_base IN (0,1)),
     pos_ticks       INTEGER,
     pos_ns          INTEGER,
@@ -325,7 +307,10 @@ CREATE TABLE clips (
     -- Non-NULL when this clip is an alias of another (Ableton linked clips,
     -- Cubase shared parts): edits propagate to every alias of the same source.
     alias_of        INTEGER REFERENCES clips(id) ON DELETE SET NULL,
-    CHECK (time_base = 1 OR pos_ns IS NULL)
+    CHECK (time_base = 1 OR pos_ns IS NULL),
+    -- ADR-0037: a clip is placed, in exactly the domain it declares.
+    CHECK ((time_base = 0 AND pos_ticks IS NOT NULL)
+        OR (time_base = 1 AND pos_ns    IS NOT NULL))
 ) STRICT;
 CREATE INDEX idx_clips_track ON clips(track_id, pos_ticks);
 CREATE INDEX idx_clips_lane  ON clips(lane_id);
@@ -424,6 +409,11 @@ CREATE UNIQUE INDEX idx_autodata ON automation_data(lane_id, IFNULL(clip_id, -1)
 
 CREATE TABLE plugin_refs (
     id          INTEGER PRIMARY KEY,
+    -- Every format this table can NAME, which is deliberately wider than the
+    -- set ADI can HOST (SPEC §7.4, ADR-0041). We host VST3, and CLAP once it
+    -- is written; an 'au' or 'vst2' row opens as a bypassed placeholder with
+    -- its state preserved, because a converter from a macOS project must be
+    -- able to say a device was there rather than silently discard it.
     format      TEXT    NOT NULL CHECK (format IN ('vst3','vst2','clap','au','auv3','lv2','ladspa','internal')),
     uid         TEXT    NOT NULL,       -- format-specific unique id, hex/URI
     vendor      TEXT    NOT NULL DEFAULT '',
@@ -467,6 +457,12 @@ CREATE TABLE devices (
     rack_kind       TEXT,
     preset_name     TEXT    NOT NULL DEFAULT '',
     latency_samples INTEGER NOT NULL DEFAULT 0,
+    -- Opt out of signal-driven suspension (ADR-0043). Plugins lie about
+    -- getTailSamples(): reporting kNoTail and then producing a tail is common,
+    -- and a tail that depends on a parameter is usually reported as whatever
+    -- it was at one setting. This is the escape hatch that turns a report of
+    -- a reverb being cut off from unfalsifiable into a two-click fix.
+    always_process  INTEGER NOT NULL DEFAULT 0 CHECK (always_process IN (0,1)),
     -- Set when the plugin could not be instantiated on last load (SPEC §7.1).
     -- The device stays in the chain as a bypassed placeholder; it is NEVER
     -- dropped, because dropping it silently rewires the signal path.
@@ -474,13 +470,33 @@ CREATE TABLE devices (
 ) STRICT;
 CREATE INDEX idx_devices_chain ON devices(chain_id, ord);
 
+-- Opaque device state, stored once per distinct value (ADR-0038).
+--
+-- A VST3 chunk is opaque and routinely large -- a sampler with embedded
+-- samples, a convolution impulse, a wavetable. Storing the bytes inline in
+-- plugin_state AND again in every ops.inverse that reverts to them makes the
+-- undo log the largest thing in the file, growing with the number of tweaks
+-- rather than the size of the project. Content addressing, exactly as ADR-0032
+-- does it for media: twenty tweaks that end where they started cost one blob.
+--
+-- Orphans are collected explicitly (SPEC §7.2) and `adi_tool check` verifies
+-- both directions -- no unreferenced row, no reference to an absent hash.
+-- Content addressing without a referential check is a slower way to lose data.
+CREATE TABLE state_blobs (
+    hash_blake3 TEXT    PRIMARY KEY,
+    data        BLOB    NOT NULL,
+    size_bytes  INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
 -- Plugin state is not always one stream (SPEC §7): VST3 has component +
 -- controller, LV2 has state + files, AU has a classinfo dict. Separate rows.
 CREATE TABLE plugin_state (
     id          INTEGER PRIMARY KEY,
     device_id   INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
     stream_role TEXT    NOT NULL,       -- 'component'|'controller'|'state'|'classinfo'|'chunk'|'files'
-    data        BLOB    NOT NULL,
+    -- The bytes live in state_blobs, shared with whatever op payloads and
+    -- inverses reference the same value (ADR-0038).
+    state_hash  TEXT    NOT NULL REFERENCES state_blobs(hash_blake3),
     format_hint TEXT    NOT NULL DEFAULT ''
 ) STRICT;
 CREATE UNIQUE INDEX idx_pstate ON plugin_state(device_id, stream_role);
@@ -588,7 +604,10 @@ CREATE TABLE ops (
     op_type     TEXT    NOT NULL,
     target_kind TEXT    NOT NULL DEFAULT '',
     target_id   INTEGER,
-    payload     BLOB,                   -- encoding TBD — SPEC §12.1
+    -- Deterministic CBOR with short string keys — ADR-0016, settled by
+    -- ADR-0025. Deterministic (lexicographic keys), NOT RFC 8949 §4.2
+    -- canonical (length-first); the two are different and we mean the first.
+    payload     BLOB,
     inverse     BLOB,                   -- enough to revert without replaying
     label       TEXT    NOT NULL DEFAULT '',   -- what the undo menu shows
     tags        TEXT    NOT NULL DEFAULT '',

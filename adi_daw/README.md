@@ -1,13 +1,14 @@
 # ADI DAW
 
 An open-source digital audio workstation with an open, documented, reimplementable
-project format — combining Ableton Live's clip-launching and device model with
+project format — combining Ableton Live's device model and screen layout with
 Cubase's arrangement, editing and mixing depth, and an AI agent that can only act
 through the same undoable operations a human uses.
 
 **Status:** format specified, reference implementation building.
 **627 checks across 8 suites**, green on 7 ABIs. Nothing is frozen.
-**Language:** C++ with JUCE (ADR-0014) · **Licence:** GPLv3 (ADR-0015)
+**Language:** C++ with JUCE (ADR-0014) · **Licence:** GPLv3 (ADR-0015); a build
+linking JUCE is a combined work with AGPLv3 obligations on the JUCE part (ADR-0048)
 
 A long-term project built step by step. The format came first because it is the
 only part that is genuinely expensive to change later; the store, op log, undo
@@ -53,18 +54,21 @@ than frightening.
 | | |
 |---|---|
 | [`docs/format/SPEC.md`](docs/format/SPEC.md) | The `.adi` format specification, v0.1 draft. Written so a third party can implement a reader from it without reading our source. |
-| [`docs/format/schema.sql`](docs/format/schema.sql) | Normative DDL. Executable, and verified on every change. 38 tables. |
+| [`docs/format/schema.sql`](docs/format/schema.sql) | Normative DDL. Executable, and verified on every change. 37 tables. |
 | [`docs/format/RATIONALE.md`](docs/format/RATIONALE.md) | Why SQLite, what we rejected, and the three errors in the original proposal that must not come back. |
 | [`docs/FEATURES.md`](docs/FEATURES.md) | Ableton ∪ Cubase, prioritised P0–P3, each row checked against the schema. |
 | [`docs/AI-AGENT.md`](docs/AI-AGENT.md) | The agent's architecture, capability tiers and guardrails. |
+| [`docs/UI-ARCHITECTURE.md`](docs/UI-ARCHITECTURE.md) | The Ableton-shaped shell, the component tree, and how the graph carries a hybrid track. |
 | [`docs/OPS.md`](docs/OPS.md) | The op vocabulary: descriptor, scopes, engine impact, inverses, CBOR encoding, first tranche. |
-| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Decision log. Append-only. 36 entries. |
+| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Decision log. Append-only. 51 entries. |
 | [`docs/EXTERNAL-CODE.md`](docs/EXTERNAL-CODE.md) | The nine external repos we read or link against, and the licence boundary between them. Read before copying a line out of `reference/`. |
 | [`tools/validate_schema.py`](tools/validate_schema.py) | Proves the DDL executes, FKs resolve, and UNIQUE indexes actually enforce uniqueness. |
-| [`tools/validate_ops.py`](tools/validate_ops.py) | Checks the 174-op catalogue: unique names, inverses, scope rules, coalescing, and that the prose count matches the tables. |
+| [`tools/validate_ops.py`](tools/validate_ops.py) | Checks the 160-op catalogue: unique names, inverses, scope rules, coalescing, and that the prose count matches the tables. |
 | [`tools/fetch_external.sh`](tools/fetch_external.sh) | Clones/refreshes `third_party/` and `reference/`. Both gitignored, pinned by tag and commit. |
+| [`tools/test_all.sh`](tools/test_all.sh) | Every test binary, both validators, and the spec-vs-binary layout check. Binaries are discovered, not listed. |
+| [`tools/build.bat`](tools/build.bat) | Windows build. A `.bat` because `vcvars64` must run in the same shell. |
 | [`src/adi/`](src/adi/) | The reference implementation: `blob` (SPEC §6.3 layouts), `store` (the `.adi` itself), `ops` + `ops_catalog` (50 ops), `history` (branching undo), `digest` (the replay oracle), `check` (what SQLite cannot enforce), `textproj` (the canonical text projection). |
-| [`LICENSE`](LICENSE) | GPLv3. |
+| [`LICENSE`](LICENSE) | GPLv3. Our code. JUCE is AGPLv3 and a build that links it carries AGPL obligations on that part — ADR-0048. |
 
 ## The tool
 
@@ -74,6 +78,7 @@ adi_tool info <file>     # what is in it
 adi_tool ops             # every registered op, with scope and engine impact
 adi_tool digest <file>   # canonical digest of the project tier (the replay oracle)
 adi_tool check <file>    # verify what SQLite structurally cannot
+adi_tool export <file>   # the canonical text projection, for git diff (ADR-0007)
 ```
 
 ## Verifying the schema
@@ -103,8 +108,11 @@ These are the load-bearing ones. Full reasoning in
 2. **Every mutation is a typed, attributed op.** This is what makes undo
    persistent and branching, scripting free, and the AI agent structurally
    incapable of doing anything a user couldn't undo with one keystroke. (ADR-0003)
-3. **Session View is a peer of the arrangement, not an add-on.** Both are core
-   schema. This is the whole premise. (ADR-0006)
+3. **Linear only: there is no Session View.** The clip-launching matrix was
+   core schema until ADR-0037 cut it. The *layout* still follows Ableton —
+   channels right, device chain along the bottom — while the arrangement and
+   the editing depth behind it follow Cubase. Layout and clip matrix were never
+   the same claim. (ADR-0037, superseding ADR-0006)
 4. **Per-note expression is first-class.** Continuum, Osmose, Seaboard and MPE
    performances are stored as real curves, decoupled from the 16-channel
    transport that carried them. Neither Ableton's nor Cubase's model is a
@@ -129,15 +137,14 @@ Each step gates the next. No step starts before the previous one is written down
 |---|---|---|
 | **1** | Format spec, schema, feature scope, agent design | **done, draft** |
 | **2** | Choose implementation language and licence | **done** — C++/JUCE, GPLv3 |
-| **3** | The op vocabulary: every op type, payload, inverse | **done** — 174 ops, `docs/OPS.md` |
+| **3** | The op vocabulary: every op type, payload, inverse | **done** — 160 ops, `docs/OPS.md` |
 | **4** | Reference reader/writer library + round-trip test corpus | **done** — store, ops, undo, digest, check |
-| **5** | Audio engine skeleton: graph, transport, snapshot handoff | **next** |
-| **6** | Plugin hosting: CLAP and VST3 | |
+| **5** | Audio engine skeleton: snapshot handoff, model, transport | **done** — headless, no JUCE (ADR-0036) |
+| **6** | JUCE: audio device, the graph, VST3 hosting (ADR-0041), large-block engine (ADR-0042) | **next** |
 | **7** | Minimal arrangement UI — the first thing you can make a track in | |
-| **8** | Session View | |
-| **9** | The agent, at Observe tier only | |
-| **10** | Propose and Apply tiers | |
-| **11** | Visual patching devices — Pure Data embedded via `libpd` (ADR-0035) | direction decided, contract not designed |
+| **8** | The agent, at Observe tier only | |
+| **9** | Propose and Apply tiers, and the RPC boundary (ADR-0039) | |
+| **10** | Visual patching devices — Pure Data via `libpd` (ADR-0035, ADR-0040) | direction decided, contract not designed |
 
 ---
 

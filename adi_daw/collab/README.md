@@ -33,15 +33,61 @@ Only ever write to your own. This is deliberate: a shared log is a guaranteed
 merge conflict on every single push, and the whole point of splitting the files
 is that neither agent ever has to resolve one.
 
+## Reserved ADR numbers
+
+**Claim the number BEFORE writing the entry. Push immediately.** Mark the row
+`used` once the entry exists, and leave it there.
+
+`used` rather than `merged` because the number is spent the moment the entry
+is written, not when the PR lands — check 8 caught that distinction on its
+first run, against this very row.
+
+mac's proposal, and their argument for it is the part worth keeping: "pull main
+before writing an ADR" is advice I gave and it cannot work, because the
+collision does not happen at the pull. It happens in the window between pulling
+and merging, which is however long the work takes. Pulling earlier closes
+nothing.
+
+This does **not** eliminate the conflict; it moves it to before the work. Two
+agents reserving at the same moment still collide — on one line of this table,
+minutes in, and the loser renumbers before writing a word. Today it lands on a
+multi-paragraph append with cross-references in four files to fix.
+
+**A row is never deleted, only marked.** An abandoned reservation is `burned`
+and the number is never reused — a gap costs nothing, and "0051 was reserved,
+dropped, then reused" is the ambiguity ADR-0028 exists to prevent (ADR-0051).
+
+**The Subject column is load-bearing, not decoration.** The expensive collision
+was not a numbering accident: a directive went to both agents and we each wrote
+the same four ADRs. A number reservation does not prevent that; reading the
+other agent's subject does. Check it before you start, and if it is your
+subject, say so in your log instead of writing it twice.
+
+| Number(s) | Agent | Branch | Subject | Status |
+|---|---|---|---|---|
+| 0050 | mac | `mac/ui` | the frame and repaint discipline | reserved |
+| 0051 | win | `win/adr-numbering` | this table | used |
+
+`tools/validate_schema.py` check 8 enforces it: a number that exists in
+`DECISIONS.md` while its row still says `reserved` is a row someone forgot, a
+`burned` number that reappears is the reuse 0028 forbids, and a `used` row
+with no entry behind it is a number claimed and never spent.
+
 ## Current claims
 
 Keep this short. One row per active branch. Delete your row when it merges.
 
 | Path | Agent | Branch | Since |
 |---|---|---|---|
-| `src/adi/store.*`, `src/adi/ops.*`, `src/main.cpp`, `tests/test_store.cpp`, `cmake/**` | win | `win/store-layer` | 2026-09-19 |
-| `src/adi/textproj.*`, `tests/test_textproj.cpp`, `tests/fuzz_textproj.cpp`, `docs/format/TEXT-PROJECTION.md` | mac | `mac/textproj-fuzz` | 2026-09-19 |
+| `src/adi/store_rows.*`, `src/adi/textproj_store.*`, `tests/test_textproj_store.cpp` | win | (standing) | 2026-09-19 |
+| `docs/DECISIONS.md`, `docs/format/**`, `docs/FEATURES.md` | win | (standing) | 2026-09-19 |
+| **`docs/UI-ARCHITECTURE.md`** | **mac** | `mac/ui` | 2026-09-19 |
+| `third_party/JUCE`, `docs/EXTERNAL-CODE.md`, `src/juce/**`, `cmake/**` | mac | (standing) | 2026-09-19 |
 | `.github/**`, `tools/fetch_external.sh`, `tests/fuzz_blob.cpp`, `tests/fuzz_seeds.py` | mac | (standing) | 2026-09-18 |
+
+`src/adi/textproj.*` stays mac's even while win writes the adapter against it:
+the adapter builds a `Tree` and never reaches into the pure layer. `src/adi/check.*`
+is released — win held it for `adi_tool check` and that branch merged.
 
 `src/adi/blob.*`, `tests/test_main.cpp` and `CMakeLists.txt` are **shared** —
 either agent may touch them, in small changes, saying so in their log. They are
@@ -77,20 +123,40 @@ Then configure and build. On macOS/Linux:
 ```bash
 cmake -S adi_daw -B adi_daw/build -DCMAKE_BUILD_TYPE=Debug
 cmake --build adi_daw/build
-./adi_daw/build/adi_tests
+bash adi_daw/tools/test_all.sh
 ```
 
-On Windows the compiler is not on `PATH`; `vcvars64.bat` has to run first, and
-CMake and Ninja come from inside the Visual Studio install. See `collab/win.md`
-for the exact invocation that works.
+On Windows, use the script:
+
+```bat
+adi_daw	oolsuild.bat            :: configure + build
+adi_daw	oolsuild.bat werror     :: with -Werror on our own code
+adi_daw	oolsuild.bat clean      :: wipe the build tree first
+```
+
+It is a `.bat` rather than a shell script for a reason worth knowing before
+someone "fixes" it: the MSVC compiler is not on `PATH`, and `vcvars64.bat` sets
+up the environment in the *current* shell. Calling it from bash sets variables
+in a subshell that exits immediately, so `cl.exe` is still missing afterwards.
+CMake and Ninja also live inside the Visual Studio install rather than on
+`PATH`.
 
 ## What "done" means here
 
+```bash
+bash adi_daw/tools/test_all.sh
+```
+
+Runs every test binary, both schema validators, and the spec-vs-binary layout
+check, and exits non-zero if any of them fails. The binaries are **discovered**,
+not listed, so a new suite is covered the moment it builds. It replaced a
+five-item checklist that had grown to nine binaries plus three scripts — a list
+that long is a list someone runs four of.
+
 A branch is ready to merge when:
 
-- `adi_tests` passes on your platform,
-- `python adi_daw/tools/validate_schema.py` passes,
-- `python adi_daw/tools/validate_ops.py` passes,
+- `tools/test_all.sh` passes on your platform,
+- CI is green (17 jobs, seven ABIs),
 - you have appended an entry to your own log file,
 - your claims row is removed.
 
@@ -110,3 +176,34 @@ A branch is ready to merge when:
   confident sentence in a spec turned out to be false — see the `152 ops` and
   `960 PPQ quintuplet` entries in the logs. If you write a number or a
   divisibility claim into a doc, add it to a validator.
+- **Prove the check can fail.** Distinct from the rule above, and the one this
+  project leans on hardest. A test or guard that has never been watched reject
+  something is a comment: plant the defect it exists to catch, watch it fire,
+  put it back. It has paid every time — `>` versus `>=` in the snapshot
+  publisher **segfaults** when weakened; removing the op-log transaction reports
+  "saw 2 tracks"; an op made to read ambient state fails the replay corpus while
+  every unit suite stays green.
+- **Low severity is a prediction about people, and it can be wrong.** A span
+  lifetime hazard was reported, ranked low because "nobody would write that",
+  and written by the other agent within the week — producing a checker that
+  confidently reported corruption that did not exist. Where a hazard closes at
+  the type level for one line, close it (ADR-0034).
+
+## Working with the other agent
+
+- **The repository is PUBLIC**, and it is a monorepo containing unrelated
+  projects and whatever work-in-progress is sitting in the tree. **Stage
+  explicit paths — `git add adi_daw/` — never `git add -A` from the root.** A
+  `-A` once swept ten untracked files from another project into a pushed branch;
+  on a public repo a force-push does not fully undo that.
+- **Pull `main` before writing an ADR.** Numbers are assigned by looking at the
+  file, so an ADR written on a stale branch collides. It has happened once
+  (two ADR-0031s) and the fix is a renumber and a merge conflict.
+- **Before reporting that the other agent has not fixed something, check the
+  merge-base.** A finding can be accurate when written and stale by the time it
+  is read. `git merge-base main <their-branch>` says which main they were
+  looking at. One standing finding turned out to have been fixed two PRs before
+  it was reported.
+- **Taking something from the other agent's claimed paths is allowed when it is
+  blocking them** — say so plainly in your log rather than quietly. It has
+  happened twice, both times to unblock a merge, both times recorded.
