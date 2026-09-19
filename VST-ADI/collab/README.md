@@ -51,6 +51,33 @@ One row per active branch. Delete your row when it merges.
 | Path | Agent | Branch | Since |
 |---|---|---|---|
 | `VST-ADI/collab/**`, `VST-ADI/docs/**` | win | `main` (bootstrap) | 2026-09-18 |
+| `VST-ADI/collab/mac.md`, `VST-ADI/docs/DECISIONS.md` (append), `VST-ADI/collab/README.md` (this table) | mac | `mac/vst-adi-review` | 2026-09-20 |
+
+## Reserved ADR numbers
+
+**Claim the number BEFORE writing the entry. Push immediately.** Mark the row
+`used` once the entry exists, and leave it there.
+
+Carried over from `adi_daw` ADR-0051, which this project's protocol mirrors
+(see the top of this file). The argument transfers unchanged: "pull main before
+writing an ADR" cannot work, because the collision does not happen at the pull.
+It happens in the window between pulling and merging, which is however long the
+work takes. Pulling earlier closes nothing.
+
+**A row is never deleted, only marked.** An abandoned reservation is `burned`
+and the number is never reused — a gap costs nothing.
+
+**The Subject column is load-bearing, not decoration.** A number reservation
+does not stop both agents writing the same ADR; reading the other agent's
+subject does. Check it before you start, and if it is already their subject,
+say so in your log instead of writing it twice.
+
+| Number(s) | Agent | Branch | Subject | Status |
+|---|---|---|---|---|
+| 0012 | mac | `mac/vst-adi-review` | the model sees a projection; the server resolves (supersedes 0008) | used |
+| 0013 | mac | `mac/vst-adi-review` | the prompt UI stays an Overlay, for a different reason (supersedes 0010) | used |
+| 0014 | mac | `mac/vst-adi-review` | the model-facing schema is the engine's control set | used |
+| 0015 | mac | `mac/vst-adi-review` | the schema gate diffs the artifact; counts cannot detect drift | used |
 
 ## Before you start work, every time
 
