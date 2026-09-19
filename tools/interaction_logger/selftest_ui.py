@@ -5,15 +5,19 @@ Drives the daemon's own signal queue instead of injecting keystrokes, so nothing
 is typed into whatever window you happen to have open. The bar will flash on
 screen for a second - that is the point.
 
-    .venv\\Scripts\\python.exe selftest_ui.py
+    .venv\\Scripts\\python.exe selftest_ui.py   (Windows)
+    .venv/bin/python selftest_ui.py             (macOS)
 """
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
+import osutil
 from logger_daemon import LoggerApp, load_settings
 
 DESCRIPTION = "ui flow check"
@@ -21,6 +25,12 @@ RECORD_MS = 2500
 
 
 def main() -> int:
+    problems = osutil.check_permissions()
+    if problems:
+        for line in problems:
+            print(line, file=sys.stderr)
+        return 3
+
     tmp = Path(tempfile.mkdtemp(prefix="ail_uitest_"))
     settings = load_settings([])
     settings["base_output_dir"] = str(tmp)
@@ -42,6 +52,18 @@ def main() -> int:
         record("bar opened on first toggle", app.bar.visible)
         record("bar latched the foreground window", bool(app.pending_window),
                (app.pending_window or {}).get("process_name", "none"))
+        # Nothing types into the bar in this test, so the only way to know the
+        # user could is to ask who holds the keyboard. focus_get() answers None
+        # when the focus has gone to another application entirely.
+        focused = app.bar.entry.focus_get()
+        record("bar holds the keyboard focus", focused is app.bar.entry,
+               f"focus is on {focused!r}")
+        if osutil.PLATFORM == "darwin":
+            # ...and on macOS a window can hold Tk's focus while the app itself
+            # is not active, in which case real keystrokes go elsewhere.
+            _, front = osutil.window_info()
+            record("bar is the frontmost window", bool(front) and front["pid"] == os.getpid(),
+                   f"{(front or {}).get('process_name', 'none')} pid={(front or {}).get('pid')}")
         app.bar.entry.insert(0, DESCRIPTION)
         app.bar._submit()
         record("bar hidden after submit", not app.bar.visible)

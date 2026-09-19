@@ -5,8 +5,15 @@ starts so it never appears in the recorded frames.
 """
 from __future__ import annotations
 
+import sys
 import tkinter as tk
 from tkinter import font as tkfont
+
+import osutil
+
+# Purely cosmetic, but a missing family renders as a Tk fallback that looks
+# nothing like a command bar, and Segoe UI does not exist on macOS.
+UI_FONT = "Segoe UI" if sys.platform == "win32" else "Helvetica Neue"
 
 BG = "#17181b"
 BORDER = "#3a3d44"
@@ -42,22 +49,22 @@ class CommandBar:
         top.pack(fill="x", padx=14, pady=(12, 0))
 
         tk.Label(top, text="●", bg=BG, fg=ACCENT,
-                 font=tkfont.Font(family="Segoe UI", size=11)).pack(side="left")
+                 font=tkfont.Font(family=UI_FONT, size=11)).pack(side="left")
         tk.Label(top, text="Record", bg=BG, fg=MUTED,
-                 font=tkfont.Font(family="Segoe UI", size=10)).pack(side="left", padx=(6, 10))
+                 font=tkfont.Font(family=UI_FONT, size=10)).pack(side="left", padx=(6, 10))
 
         self.target_label = tk.Label(top, text="", bg=BG, fg=MUTED, anchor="e",
-                                     font=tkfont.Font(family="Segoe UI", size=9))
+                                     font=tkfont.Font(family=UI_FONT, size=9))
         self.target_label.pack(side="right")
 
-        entry_font = tkfont.Font(family="Segoe UI", size=13)
+        entry_font = tkfont.Font(family=UI_FONT, size=13)
         self.entry = tk.Entry(body, bg=BG, fg=FG, insertbackground=FG,
                               relief="flat", font=entry_font, highlightthickness=0, bd=0)
         self.entry.pack(fill="x", padx=14, pady=(4, 2))
 
         self.hint = tk.Label(body, text="Enter to start  ·  Esc to cancel",
                              bg=BG, fg=MUTED, anchor="w",
-                             font=tkfont.Font(family="Segoe UI", size=8))
+                             font=tkfont.Font(family=UI_FONT, size=8))
         self.hint.pack(fill="x", padx=14, pady=(0, 10))
 
         self.entry.bind("<Return>", self._submit)
@@ -77,6 +84,9 @@ class CommandBar:
         y = max(0, int(screen_h * TOP_FRACTION))
         self.win.geometry(f"{WIDTH}x{HEIGHT}+{x}+{y}")
 
+        # macOS hands the keyboard to the active *application*; an inactive one
+        # gets its window drawn and every keystroke still goes to the DAW.
+        osutil.activate_self()
         self.win.deiconify()
         self.win.lift()
         self.visible = True
@@ -89,6 +99,7 @@ class CommandBar:
 
     def _grab_focus(self) -> None:
         try:
+            osutil.activate_self()
             self.win.focus_force()
             self.entry.focus_force()
         except tk.TclError:

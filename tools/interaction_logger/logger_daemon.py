@@ -19,7 +19,7 @@ from pathlib import Path
 
 from pynput import keyboard
 
-import winutil
+import osutil
 from overlay import CommandBar
 from recorder import RecorderConfig, SessionRecorder
 
@@ -41,9 +41,66 @@ DEFAULTS = {
     "mask_text_keys": False,
     "start_delay": 0.35,
     "status_interval": 15.0,
+    "skip_permission_check": False,
 }
 
+# Only where a platform cannot live with the default. The Windows hotkey is
+# unusable on a Mac twice over: F9..F12 are media keys unless the user has
+# turned that off, and a letter would be matched by the character it produces,
+# which on a machine with a Hebrew layout installed is not the letter you typed.
+# Arrows carry no character and no media meaning, and three modifiers keep them
+# out of the way of the DAW that is being recorded.
+PLATFORM_DEFAULTS = {
+    "darwin": {
+        "hotkey": "<ctrl>+<alt>+<cmd>+<up>",
+        "quit_hotkey": "<ctrl>+<alt>+<cmd>+<down>",
+    },
+}
+PLATFORM_KEYS = ("darwin", "win32")
+
 log = logging.getLogger("daemon")
+
+# macOS aborts the entire process the moment a tkinter app holds two pynput
+# keyboard listeners at once -- HIToolbox: "Text Input Sources or Text Services
+# Manager API is being called in two threads concurrently" -- and a hotkey
+# listener plus a running recorder is exactly two. So there the one tap feeds
+# both. Windows has no such rule and keeps the two independent listeners it was
+# shipped and reviewed with.
+SHARE_KEYBOARD_TAP = osutil.PLATFORM == "darwin"
+
+
+class HotkeyListener(keyboard.GlobalHotKeys):
+    """GlobalHotKeys that can also hand every key to a running recorder.
+
+    Implements the key-source protocol SessionRecorder expects: attach() while
+    recording, detach() when it stops. Hotkey matching is untouched -- the
+    forwarding happens after it, and unlike the hotkeys it deliberately passes
+    on injected events too, because the recorder's own listener would have seen
+    those as well.
+    """
+
+    def __init__(self, hotkeys: dict):
+        super().__init__(hotkeys)
+        self._forward_press = None
+        self._forward_release = None
+
+    def attach(self, on_press, on_release) -> None:
+        self._forward_press, self._forward_release = on_press, on_release
+
+    def detach(self) -> None:
+        self._forward_press = self._forward_release = None
+
+    def _on_press(self, key, injected):
+        super()._on_press(key, injected)
+        forward = self._forward_press
+        if forward is not None:
+            forward(key)
+
+    def _on_release(self, key, injected):
+        super()._on_release(key, injected)
+        forward = self._forward_release
+        if forward is not None:
+            forward(key)
 
 
 class LoggerApp:
@@ -76,14 +133,23 @@ class LoggerApp:
         self.root = tk.Tk()
         self.root.withdraw()
         self.bar = CommandBar(self.root, on_submit=self._on_submit, on_cancel=self._on_cancel)
-        self.hotkeys: keyboard.GlobalHotKeys | None = None
+        self.hotkeys: HotkeyListener | None = None
 
     # -------------------------------------------------------------------- setup
 
     def run(self) -> int:
-        awareness = winutil.enable_dpi_awareness()
+        if not self.settings.get("skip_permission_check"):
+            # These grants fail silently: listeners never fire, frames come back
+            # as wallpaper. Refuse rather than record an empty session.
+            problems = osutil.check_permissions()
+            if problems:
+                for line in problems:
+                    print(line, file=sys.stderr)
+                return 3
+
+        awareness = osutil.enable_dpi_awareness()
         try:
-            self.hotkeys = keyboard.GlobalHotKeys({
+            self.hotkeys = HotkeyListener({
                 self.settings["hotkey"]: lambda: self.signals.put("toggle"),
                 self.settings["quit_hotkey"]: lambda: self.signals.put("quit"),
             })
@@ -146,7 +212,7 @@ class LoggerApp:
 
     def _open_bar(self) -> None:
         # Latch the window the user is actually in, before our bar takes focus.
-        self.pending_hwnd, self.pending_window = winutil.window_info()
+        self.pending_hwnd, self.pending_window = osutil.window_info()
         title = (self.pending_window or {}).get("title", "")
         process = (self.pending_window or {}).get("process_name", "")
         self.bar.show(target_title=f"{title}  ({process})" if title else process)
@@ -158,7 +224,7 @@ class LoggerApp:
     def _on_submit(self, description: str) -> None:
         # Give focus back so the first recorded frame shows the real target
         # window, not our bar's leftovers, then start after a short settle.
-        winutil.focus_window(self.pending_hwnd)
+        osutil.focus_window(self.pending_hwnd)
         delay_ms = int(float(self.settings["start_delay"]) * 1000)
         self.root.after(delay_ms, lambda: self._start_recording(description))
 
@@ -168,10 +234,15 @@ class LoggerApp:
         hwnd, window = self.pending_hwnd, self.pending_window
         self.pending_hwnd = self.pending_window = None
         recorder = SessionRecorder(self.recorder_config, description,
-                                   target_hwnd=hwnd, target_window=window)
+                                   target_hwnd=hwnd, target_window=window,
+                                   key_source=self.hotkeys if SHARE_KEYBOARD_TAP else None)
         try:
             session_dir = recorder.start()
         except Exception as exc:
+            if recorder.key_source is not None:
+                # start() attaches near the end; unhook so a half-started
+                # recorder does not keep collecting keys nobody will write.
+                recorder.key_source.detach()
             log.error("could not start recording: %s", exc)
             print(f"failed to start: {exc}")
             return
@@ -235,6 +306,7 @@ class LoggerApp:
 
 def load_settings(argv: list[str] | None = None) -> dict:
     settings = dict(DEFAULTS)
+    settings.update(PLATFORM_DEFAULTS.get(sys.platform, {}))
 
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -254,14 +326,26 @@ def load_settings(argv: list[str] | None = None) -> dict:
                         help="write every frame even when the screen did not change")
     parser.add_argument("--mask-text", action="store_true",
                         help="replace typed characters with * in the log")
+    parser.add_argument("--skip-permission-check", action="store_true",
+                        help="start even if a macOS privacy grant looks missing")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
 
     if args.config and args.config.exists():
         try:
-            settings.update(json.loads(args.config.read_text(encoding="utf-8")))
+            from_file = json.loads(args.config.read_text(encoding="utf-8"))
         except Exception as exc:
             print(f"ignoring {args.config}: {exc}", file=sys.stderr)
+        else:
+            # One config file, two machines: a section named after sys.platform
+            # wins over the shared settings, and the other machine's section is
+            # dropped rather than carried around as a stray setting.
+            per_platform = from_file.pop(sys.platform, None)
+            for key in PLATFORM_KEYS:
+                from_file.pop(key, None)
+            settings.update(from_file)
+            if isinstance(per_platform, dict):
+                settings.update(per_platform)
 
     if args.base_dir:
         settings["base_output_dir"] = args.base_dir
@@ -281,6 +365,8 @@ def load_settings(argv: list[str] | None = None) -> dict:
         settings["dedupe_screenshots"] = False
     if args.mask_text:
         settings["mask_text_keys"] = True
+    if args.skip_permission_check:
+        settings["skip_permission_check"] = True
 
     settings["_verbose"] = args.verbose
     return settings

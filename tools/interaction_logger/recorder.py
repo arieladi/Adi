@@ -14,6 +14,12 @@ Coordinates: events are stored in *frame* pixels, i.e. translated by the virtual
 desktop origin and multiplied by the capture scale, so a recorded (x, y) indexes
 straight into the saved screenshot. session.json carries the exact transform to
 get back to raw screen coordinates.
+
+The scale folds in whatever the capture backend does to the resolution. Windows
+hands back exactly the pixels monitors[] describes; a Retina Mac may hand back
+two backing-store pixels per logical point that pynput reports. That ratio is
+measured at start(), not assumed, because it depends on the mss build as much as
+on the display -- see _capture_scale().
 """
 from __future__ import annotations
 
@@ -33,13 +39,15 @@ import mss
 from PIL import Image, ImageChops
 from pynput import keyboard, mouse
 
-import winutil
+import osutil
 
 log = logging.getLogger("recorder")
 
 _UNSAFE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _WS = re.compile(r"\s+")
 _SENTINEL = object()
+
+_SCALE_PROBE = 64  # side of the throwaway grab that measures the capture scale
 
 _THUMB = (160, 90)  # motion comparison size
 _THUMB_PIXELS = _THUMB[0] * _THUMB[1]
@@ -55,6 +63,33 @@ _FORMATS = {
 def _open_mss():
     """mss 10 renamed the factory; keep working on either."""
     return getattr(mss, "MSS", mss.mss)()
+
+
+def _capture_scale(sct, virtual: dict) -> float:
+    """Captured pixels per logical point, measured with a throwaway grab.
+
+    Windows always answers 1.0. macOS depends on the display *and* on mss: it
+    asks CoreGraphics for kCGWindowImageNominalResolution, so a 2x Retina screen
+    still comes back at 1x, but one line of config (mss.darwin.IMAGE_OPTIONS)
+    flips that, and older builds never set it at all. Asking NSScreen for its
+    backingScaleFactor would answer a question nobody asked -- what matters is
+    what the frames actually are -- so grab a small corner and compare.
+    """
+    width = min(_SCALE_PROBE, virtual["width"])
+    height = min(_SCALE_PROBE, virtual["height"])
+    if width < 1 or height < 1:
+        return 1.0
+    try:
+        probe = sct.grab({"left": virtual["left"], "top": virtual["top"],
+                          "width": width, "height": height})
+        scale = probe.width / width
+    except Exception as exc:  # a failed probe must not sink the recording
+        log.warning("could not measure the capture scale (%s); assuming 1:1", exc)
+        return 1.0
+    if not 0.1 <= scale <= 8.0:
+        log.warning("implausible capture scale %.3f; assuming 1:1", scale)
+        return 1.0
+    return scale
 
 
 def slugify(description: str, max_len: int = 60) -> str:
@@ -106,11 +141,17 @@ class SessionRecorder:
         description: str,
         target_hwnd: int | None = None,
         target_window: dict | None = None,
+        key_source=None,
     ):
         self.config = config
         self.description = description
         self.target_hwnd = target_hwnd
         self.target_window = target_window
+        # Somewhere to get key events from instead of opening our own listener:
+        # anything with attach(on_press, on_release) and detach(). macOS needs
+        # one, because a tkinter process may only hold a single pynput keyboard
+        # listener; see logger_daemon.HotkeyListener.
+        self.key_source = key_source
 
         self.session_dir: Path | None = None
         self.started_at = 0.0
@@ -130,7 +171,8 @@ class SessionRecorder:
 
         # geometry, resolved in start()
         self._origin = (0, 0)
-        self._source_size = (0, 0)
+        self._logical_size = (0, 0)  # the space pynput reports events in
+        self._source_size = (0, 0)   # the pixels the capture backend hands over
         self._frame_size = (0, 0)
         self._scale = (1.0, 1.0)
         self._reduce_factor = 1
@@ -147,8 +189,12 @@ class SessionRecorder:
     def _resolve_geometry(self) -> None:
         with _open_mss() as sct:
             virtual = sct.monitors[0]
+            capture_scale = _capture_scale(sct, virtual)
+        # origin and _logical_size are pynput's space; everything else is pixels.
         self._origin = (virtual["left"], virtual["top"])
-        in_w, in_h = virtual["width"], virtual["height"]
+        self._logical_size = (virtual["width"], virtual["height"])
+        in_w = max(1, round(virtual["width"] * capture_scale))
+        in_h = max(1, round(virtual["height"] * capture_scale))
         self._source_size = (in_w, in_h)
 
         out_w, out_h, factor = in_w, in_h, 1
@@ -166,7 +212,9 @@ class SessionRecorder:
 
         self._reduce_factor = factor
         self._frame_size = (out_w, out_h)
-        self._scale = (out_w / in_w, out_h / in_h)
+        # frame pixels per logical point: what _to_frame() needs, and what
+        # session.json's coordinates.scale inverts to get back to the screen.
+        self._scale = (out_w / self._logical_size[0], out_h / self._logical_size[1])
 
     def _to_frame(self, x: float, y: float) -> tuple[int, int]:
         return (
@@ -205,10 +253,14 @@ class SessionRecorder:
 
         self._mouse_listener = mouse.Listener(
             on_move=self._on_move, on_click=self._on_click, on_scroll=self._on_scroll)
-        self._key_listener = keyboard.Listener(
-            on_press=self._on_press, on_release=self._on_release)
         self._mouse_listener.start()
-        self._key_listener.start()
+
+        if self.key_source is not None:
+            self.key_source.attach(self._on_press, self._on_release)
+        else:
+            self._key_listener = keyboard.Listener(
+                on_press=self._on_press, on_release=self._on_release)
+            self._key_listener.start()
 
         log.info("recording %dx%d -> %s", *self._frame_size, self.session_dir)
         return self.session_dir
@@ -219,6 +271,8 @@ class SessionRecorder:
         self.ended_at = time.time()
         self._running.clear()
 
+        if self.key_source is not None:
+            self.key_source.detach()
         for listener in (self._mouse_listener, self._key_listener):
             if listener:
                 listener.stop()
@@ -391,7 +445,7 @@ class SessionRecorder:
     def _window_loop(self) -> None:
         while self._running.is_set():
             try:
-                _, info = winutil.window_info()
+                _, info = osutil.window_info()
                 if info and info != self._last_window_info:
                     self._last_window_info = info
                     self._event_q.put((time.time(), "window_change",

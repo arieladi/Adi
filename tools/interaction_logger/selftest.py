@@ -4,7 +4,8 @@ Records a short session without the hotkey or the bar, injects a couple of
 synthetic input events, then verifies the session on disk parses the way
 AIComputerInteractionLogger's exporter expects.
 
-    .venv\\Scripts\\python.exe selftest.py
+    .venv\\Scripts\\python.exe selftest.py      (Windows)
+    .venv/bin/python selftest.py                (macOS)
 """
 from __future__ import annotations
 
@@ -18,8 +19,11 @@ import time
 from pathlib import Path
 
 from PIL import Image
+from pynput import keyboard
 
-import winutil
+import osutil
+import recorder as recorder_module
+from logger_daemon import load_settings
 from recorder import RecorderConfig, SessionRecorder, slugify
 
 DURATION = 3.0
@@ -31,13 +35,32 @@ def check(label: str, ok: bool, detail: str = "") -> bool:
     return ok
 
 
+def layout_independent(spec: str) -> tuple[bool, str]:
+    """Is every key in this hotkey matched by virtual key code rather than char?
+
+    pynput canonicalises any key that produces a character *by* that character,
+    so a letter hotkey silently stops matching the moment a non-latin keyboard
+    layout is active. Keys written <like_this> are matched by vk and survive it.
+    """
+    chars = [key.char for key in keyboard.HotKey.parse(spec)
+             if isinstance(key, keyboard.KeyCode) and key.char is not None]
+    return not chars, ", ".join(repr(c) for c in chars)
+
+
 def main() -> int:
-    winutil.enable_dpi_awareness()
+    problems = osutil.check_permissions()
+    if problems:
+        for line in problems:
+            print(line, file=sys.stderr)
+        return 3
+
+    osutil.enable_dpi_awareness()
     out = Path(tempfile.mkdtemp(prefix="ail_selftest_"))
     failures = 0
 
+    settings = load_settings([])
     print(f"recording {DURATION:g}s at {FPS:g} fps into {out}")
-    hwnd, window = winutil.window_info()
+    hwnd, window = osutil.window_info()
     config = RecorderConfig(base_output_dir=out, screenshot_freq=FPS, dedupe_screenshots=True)
     recorder = SessionRecorder(config, "self test / sanity check", hwnd, window)
     session_dir = recorder.start()
@@ -45,7 +68,9 @@ def main() -> int:
     # Synthetic input: the listeners only see real user input, and this test has
     # to be able to run unattended. These are raw screen coordinates; the CSV
     # should hold their frame-space equivalents.
-    src_w, src_h = recorder._source_size
+    # _logical_size, not _source_size: pynput reports logical points, which on a
+    # Retina Mac can be half the pixels the capture backend hands over.
+    src_w, src_h = recorder._logical_size
     raw_x, raw_y = src_w - 240, src_h - 160
     expect_x, expect_y = recorder._to_frame(raw_x, raw_y)
 
@@ -137,6 +162,38 @@ def main() -> int:
     failures += not check("folder named after the description",
                           session_dir.name.startswith(slugify("self test / sanity check")),
                           session_dir.name)
+
+    for label, spec in (("start/stop", settings["hotkey"]),
+                        ("quit", settings["quit_hotkey"])):
+        ok, offenders = layout_independent(spec)
+        failures += not check(f"{label} hotkey survives a non-latin layout", ok,
+                              f"{spec} -> matched by character: {offenders}" if offenders
+                              else spec)
+
+    # A 2x capture is the one geometry this machine cannot produce on demand --
+    # mss asks CoreGraphics for nominal resolution -- so force the scale rather
+    # than assume _to_frame() copes with it.
+    real_capture_scale = recorder_module._capture_scale
+    recorder_module._capture_scale = lambda sct, virtual: 2.0
+    try:
+        retina = SessionRecorder(config, "retina geometry")
+        retina._resolve_geometry()
+    finally:
+        recorder_module._capture_scale = real_capture_scale
+
+    log_w, log_h = retina._logical_size
+    frame_w, frame_h = retina._frame_size
+    corner = retina._to_frame(log_w - 1, log_h - 1)
+    failures += not check("2x capture is measured as twice the point grid",
+                          retina._source_size == (log_w * 2, log_h * 2),
+                          f"{log_w}x{log_h} points -> {retina._source_size[0]}x"
+                          f"{retina._source_size[1]} pixels -> frame {frame_w}x{frame_h}")
+    failures += not check("2x capture puts the far corner inside the frame",
+                          0 <= corner[0] < frame_w and 0 <= corner[1] < frame_h,
+                          f"point ({log_w - 1},{log_h - 1}) -> frame {corner}")
+    failures += not check("2x capture round-trips back to the point grid",
+                          abs(corner[0] / retina._scale[0] + retina._origin[0]
+                              - (log_w - 1)) <= 2)
 
     size_mb = sum(f.stat().st_size for f in session_dir.rglob("*")) / 1e6
     print(f"session size: {size_mb:.2f} MB for {result.duration:.1f}s "

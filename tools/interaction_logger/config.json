@@ -15,5 +15,10 @@
   "mask_text_keys": false,
 
   "start_delay": 0.35,
-  "status_interval": 15.0
+  "status_interval": 15.0,
+
+  "darwin": {
+    "hotkey": "<ctrl>+<alt>+<cmd>+<up>",
+    "quit_hotkey": "<ctrl>+<alt>+<cmd>+<down>"
+  }
 }
