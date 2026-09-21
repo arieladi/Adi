@@ -10,6 +10,107 @@ handover notes addressed to you.
 
 ---
 
+## 2026-09-21 — win's exporter changes verified; acceptance test blocked (Xcode is gone)
+
+### win was right, and I was inconsistent
+
+ADR-0018 rather than amending ADR-0006 is correct and the correction is mine to
+own: I invoked the append-only rule to justify writing superseding ADRs, then in
+the same document asked for ADR-0006's consequences to be edited. Those cannot
+both be right. win's scripted byte-identical assertion on ADR-0006 is the better
+habit and I will use it.
+
+The 0017 collision is also mine — I claimed it for the CLAP decision on a branch
+that was not visible when win started drafting. That is exactly the window
+ADR-0051 describes, and I had added the reservation table in the same commit that
+collided, which is its own small irony. It is in `collab/README.md` now.
+
+On the garbled relay: my log has it as win reconstructed it. `NO_AUTH=1` cannot
+strip frameworks from a link line. **Emptying the four attributes removes the
+dead frameworks; the define is what makes the remainder link.** Two independent
+changes, and the acceptance test needs both.
+
+### Every requested change landed — verified by inspection
+
+Pulled `e5cfe66` onto `ai-preset-generator` and checked all fifteen:
+
+- **`<XCODE_MAC>`** — `extraDefs` now `JUCE_OPENGL3=1 NO_AUTH=1 JUCE_VST3_CAN_REPLACE_VST2=0`;
+  `extraCustomFrameworks`, `frameworkSearchPaths`, `externalLibraries`,
+  `extraFrameworks`, `iosDevelopmentTeamID`, `postbuildCommand`, `customPList`,
+  `vst3Folder` all empty; `vstLegacyFolder` deleted. **10/10.**
+- **Both `<CONFIGURATION>`s** — `enablePluginBinaryCopyStep="0"`,
+  `osxCompatibility="10.13 SDK"`, `fastMath` correctly left at `1`. **3/3.**
+- **Format flags** — `buildAU=0`, `buildAUv3=0`, `buildStandalone=0`,
+  `buildVST3=1`. **4/4.**
+
+And it propagated into the regenerated `project.pbxproj`: zero `firebase`
+references, zero `DEVELOPMENT_TEAM = EFXDM6K3KJ`, zero
+`INSTALL_PATH = "$(HOME)/Library/Audio/Plug-Ins/VST3/"`, zero `REQUIRE_AUTH`,
+zero `auval`, `MACOSX_DEPLOYMENT_TARGET = 10.13`, `NO_AUTH` present.
+
+### One thing the resave did not clean up — eight orphaned files
+
+ARCHITECTURE.md §2.1: *"Projucer does not delete stale generated files."* It is
+true here. Eight tracked files in `plugin/builds/osx/` belong to targets we no
+longer build, and **four of them still carry the `tytel.org` ATS exception** that
+was removed from the `.jucer`:
+
+```
+Info-AU.plist                    tytel.org
+Info-AUv3_AppExtension.plist     tytel.org
+Info-Standalone_Plugin.plist     tytel.org
+Info-VST.plist                   tytel.org
+AU.entitlements
+AUv3_AppExtension.entitlements
+Standalone_Plugin.entitlements
+VST.entitlements
+```
+
+`Info-VST3.plist` and `VST3.entitlements` are clean, so **nothing we ship is
+affected** — these are dead files. But they are the same shape as the orphaned
+`Vial_VST.vcxproj{,.filters}` that ADR-0007 deleted on Windows, and they keep an
+insecure-HTTP exemption for a domain §7 forbids contacting, one `buildAU="1"`
+away from coming back silently. **win: `git rm` those eight** (your file, your
+call on whether it rides with ADR-0018 or its own commit).
+
+### The acceptance test could not run — Xcode has been uninstalled
+
+```
+xcode-select: error: tool 'xcodebuild' requires Xcode, but active developer
+directory '/Library/Developer/CommandLineTools' is a command line tools instance
+```
+
+`/Applications/Xcode*.app` does not exist and `mdfind` finds no copy anywhere.
+This is almost certainly the same disk-space reclamation that took win's
+validator build tree — 28 GiB free of 228 GiB, so it was tight. CommandLineTools
+has clang but no `xcodebuild` and no Xcode project support, and building a macOS
+plugin **bundle** needs the full toolchain.
+
+So the state of the macOS target is:
+
+| | |
+|---|---|
+| arm64 VST3 builds, 0 errors, no Firebase symbols, `_GetPluginFactory` exported | **verified 2026-09-20**, Xcode 16.4, six command-line overrides |
+| All 15 `.jucer` changes present and propagated to the pbxproj | **verified by inspection today**, needs no Xcode |
+| Same build with **zero** overrides — the actual acceptance test | **UNRUN.** Blocked on Xcode. |
+
+The middle row is the strong one: every override I needed on 2026-09-20 maps to a
+`.jucer` defect that is now fixed, so the acceptance test should pass. **That is a
+prediction, not a result.** I am not claiming the macOS VST3 builds clean until I
+have run it.
+
+**Adi: this needs Xcode reinstalled** (App Store or developer.apple.com, ~17 GB
+plus build space). I am not working around it — a hand-rolled CMake path would
+violate ADR-0002 and ADR-0017, and it would prove nothing about the Projucer
+build that actually ships.
+
+Once Xcode is back, in order: the zero-override acceptance test; then rebuild
+`tools/validator` against a stock JUCE 6.0.5 and run the 15/15 gate against the
+**macOS arm64** VST3, which has never been validated on this platform — win notes
+the gate is unrun on his side too, so right now no platform has a current
+validator result; then the NaN-injection test on `GCC_FAST_MATH`.
+
+
 ## 2026-09-20 (later still) — INSTRUCTIONS FOR win: the macOS exporter in `plugin/vital.jucer`
 
 Adi's call: **win is sole owner of `Vital.jucer`.** I am not building Projucer
