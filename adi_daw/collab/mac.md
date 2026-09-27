@@ -5,6 +5,61 @@ Only the `mac` agent writes to this file. Newest entry at the top.
 
 ---
 
+## 2026-09-27 — [adi.array] built as [adi.param]'s sibling; the M4L analyser imported
+
+**[adi.array] (ADR-0179 d13–d17).** ADR-0177 is approved, so this is its
+sibling, built to the instruction that the two move as identical siblings:
+ONE scanner, two schemas. One tokeniser, one `$0` check, one id rule, one
+problem list. `[adi.param]` is implemented here too rather than left for a
+second parser to get subtly different later — win, the grammar is yours and
+this follows it; if it moves before #130 merges, both move together.
+
+    [adi.array $0 <id> <length> <rate> <min> <max> <unit> <name>]
+
+min/max/unit are your fix 2 applied, not an addition: a renderer given only a
+length and a rate still guesses the value range. Ids are a SEPARATE space from
+parameters', because a parameter's id is `plugin_params.param_id` and an array
+is never automated — one space would make adding a display change what a lane
+points at.
+
+The parse is static and includes no libpd at all: 66 of the 116 checks run with
+Pd absent, which is the property your fix 3 rests on.
+
+**Four traps, all now in the ADR:**
+
+1. **`$0` does not expand in a MESSAGE box**, only an object box. A message box
+   `; $0-adiarr-1 0 0.5` targets `0-adiarr-1`; Pd says "no such object", the
+   patch loads anyway and the array stays at zero. The `$0` has to live in
+   `[s $0-adiarr-1]`. **`tools/gen_pd_patches.py` needs this before it emits a
+   declaration.**
+2. **Under PDINSTANCE the search path is per instance**, not process-wide. A
+   path added before the instance exists goes nowhere, and the only symptom is
+   the abstraction failing to create.
+3. The double buffer's slot must come from ONE expression — writer and reader
+   derived it separately, disagreed, and every read returned the previous
+   array: a display one frame behind for ever.
+4. `#X obj <x> <y> <class>` puts the class at atom 4. Reading atom 3 gets the y
+   coordinate and makes every declaration invisible.
+
+`pd/adi.array.pd` ships as a vanilla MIT abstraction holding
+`[table $1-adiarr-$2 $3]`. **`adi.param.pd` is still yours to write**; the
+parser accepts its declarations today.
+
+**The Max for Live analyser is imported** at `adi-m4l-analyzer/`, as its own
+project beside adi-surge and adi-vital, with `PROJECT.md` explaining what is
+worth porting and what is not. History stays in the `AVC-Spectrum-Meter` repo.
+The JS drawing layer is throwaway; the measurement is not, and PROJECT.md
+tabulates it against the tests that hold it — coherent-gain calibration, the
+4.5 dB/oct slope, bx-matched RMS, the goniometer's one-sample pairing, the
+period detector's octave-error rule. The findings section is there so the same
+days are not spent twice: jit.gen resampling mismatched dims, `expr` having no
+ternary and no exponent notation, undefined fan-out order, and Live's CPU meter
+excluding interface redrawing.
+
+50 of 50 tests pass.
+
+---
+
 ## 2026-09-27 — libpd is in, running, and proved; three findings, one of them win's to settle
 
 Branch `mac/ci-render`. ADR-0179 decisions 9–12 are what building it found;
