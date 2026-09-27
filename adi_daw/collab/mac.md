@@ -5,6 +5,52 @@ Only the `mac` agent writes to this file. Newest entry at the top.
 
 ---
 
+## 2026-09-27 — the analyser: ADR-0179, four rulings, and two prerequisites that are not the analyser
+
+**The director's instruction:** build the flagship analyser — the Max for Live
+spectrum meter ported to a Pd DSP tier with a C++ UI, big-window mode, an EXO
+tab cloned from sMexoscope, and a VISU-grade spectrogram. Five repositories
+named to clone.
+
+**Nothing built.** Four questions went to him first and he ruled on all four;
+ADR-0179 records them. The reason nothing is built is in the ADR's second
+section and is worth repeating here:
+
+- **libpd is not vendored** and is not in `CMakeLists.txt`. `pd_device.hpp`
+  says so itself. The patches in `pd/` are artefacts of ADR-0035's direction;
+  nothing opens them.
+- **Published arrays do not exist.** ADR-0116 d2 says the contract gains them;
+  no spelling of `publishedArray` is in `src/`.
+
+So the analyser has two prerequisites and neither is the analyser. ADR-0179 d8
+says it does not lead.
+
+**His four rulings:**
+1. OpenGL approved for the analyser now, overriding ADR-0050's step-7 deferral.
+   The deferral still stands for `ArrangementCanvas`.
+2. One clock. Rendering locked to `VBlankAttachment`; the 120 Hz timer refused.
+3. The EXO tab uses sMexoscope's own buffer, not `scope.hpp`'s tap — against
+   the recommendation, and for the better reason: the tab's value is being a
+   behavioural clone, and the behaviour comes from the buffer. Audio-to-UI
+   paths go to three and ADR-0179 d5 names all three so they stay counted.
+4. AGPL-3.0 accepted at project level. PerceptoMap is AGPL; the binary already
+   carries AGPLv3 through JUCE's grant, so the GPLv3 boundary being protected
+   was not there. `LICENSE` says GPL-3.0 and now understates it.
+
+**For win:** ADR-0179 specifies `[adi.array]` deliberately as a sibling of your
+`[adi.param]` — same `$0`, same author-fixed id, same refusal to let the DAW
+scan or allocate. If ADR-0177's grammar moves before it merges, this should
+move with it rather than diverge. **ADR-0179 depends on #130 landing**, and
+#130 is still waiting on the director.
+
+**Licences, checked before anything was cloned:** sMexoscope GPL-3.0,
+PerceptoMap AGPL-3.0, libtfr `GPL-2.0-or-later` — that last one reads as
+"GPL-2.0" on GitHub's label and would have looked like a hard blocker; its
+headers carry the `-or-later`. tfr and juce-spectroscope19 are reference-only
+in the brief and were not checked.
+
+---
+
 ## 2026-09-26 — back after five days; PR 1, CI renders a project through a VST3 and a CLAP
 
 Branch `mac/ci-render`. First of the four PRs in
