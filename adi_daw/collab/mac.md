@@ -5,6 +5,57 @@ Only the `mac` agent writes to this file. Newest entry at the top.
 
 ---
 
+## 2026-09-27 — libpd is in, running, and proved; three findings, one of them win's to settle
+
+Branch `mac/ci-render`. ADR-0179 decisions 9–12 are what building it found;
+all three are asserted in `tests/test_pd_engine.cpp`, which passes with the
+other 48.
+
+**What landed.** libpd pinned at 0.16.1 (`ba0dc6326`, BSD-3-Clause) with its
+pure-data submodule, built static as `libpd-multi.a`, linked into `adi_core`
+so the Pd tier tests on every ABI rather than in one job. `LibPdEngine`
+implements the `PdPatchEngine` you left pure virtual. Audio in one end, out
+the other, through Pd's own DSP.
+
+**PD_MULTI is not optional.** Plain libpd is one instance per process: every
+patch shares one DSP graph and one `libpd_process_float`. A device has to be
+processed when the graph reaches its track, at that node's block size.
+
+**Three findings:**
+
+1. **`$0` is per INSTANCE, not per process.** `canvas_getdollarzero()` is
+   per-instance state, so two devices opening the same patch both get 1003 and
+   both answer on `1003-report_latency`. Your table keyed on `$0` cannot tell
+   them apart. It is per instance now and the hook asks
+   `libpd_this_instance()`. Inside an instance your reasoning is untouched.
+
+2. **The `[loadbang]` report cannot be received.** The name needs `$0`, `$0`
+   comes from the opened patch, `[loadbang]` fires inside `libpd_openfile`.
+   Your query after `prepare` is therefore not a correction for a wrong sample
+   rate — it is the only report a host ever gets. That makes it load-bearing.
+
+3. **The patches in `pd/` are abstractions and libpd cannot render one.**
+   `inlet~`/`outlet~`, no `adc~`/`dac~`. `libpd_openfile` opens a top-level
+   canvas where `inlet~` connects to nothing: adi-rmsc.pd opens, renders its
+   blocks, and emits pure silence with no error anywhere. **This one is yours**
+   — `tools/gen_pd_patches.py` and ADR-0096 own those patches. Three ways out
+   and one is a trap: a per-device wrapper instantiating the abstraction
+   between `adc~` and `dac~` breaks the latency protocol, because the
+   abstraction's `$0` is not the wrapper's and `libpd_getdollarzero` returns
+   the wrapper's. Top-level device patches keep your protocol intact.
+
+**Contract change, small:** `PdPatchEngine::adapterLatencySamples()`,
+defaulting to 0 so your fakes are unaffected, added to
+`PdDevice::latencySamples()`. `NodeIo` is a segment not a block, so the engine
+never sees a multiple of 64 and the adapter between them costs one Pd block.
+A patch reporting 0 through an engine that delays 64 is ADR-0058's
+misalignment.
+
+**Still true:** ADR-0179 depends on #130. `[adi.array]` is specified as a
+sibling of `[adi.param]` and should move with it if the grammar changes.
+
+---
+
 ## 2026-09-27 — the analyser: ADR-0179, four rulings, and two prerequisites that are not the analyser
 
 **The director's instruction:** build the flagship analyser — the Max for Live
