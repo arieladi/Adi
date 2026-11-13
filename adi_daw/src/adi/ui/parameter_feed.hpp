@@ -41,6 +41,8 @@ struct DevicePanelData {
     std::map<std::string, double> defaults;
     // Keyed by stable parameter id, copied from the live descriptor, not inferred from names.
     std::map<std::string, ParameterGroupMetadata> parameterGroups{};
+    // Copied nonfatal runtime status; availability and editing remain independent.
+    std::string processingIssue{};
 };
 using ParameterPublication = std::vector<DevicePanelData>;
 // One document-owned message-thread publication, shared by every window/surface.
