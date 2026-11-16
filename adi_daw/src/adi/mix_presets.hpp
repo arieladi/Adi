@@ -4,6 +4,7 @@
 #include "adi/ops.hpp"
 #include <cstdint>
 #include <map>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,12 @@ struct MixSetPreset {
     std::vector<FunctionPreset> functions;
     bool operator==(const MixSetPreset &) const = default;
 };
+// Owner-captured live authored state used only for first-touch Undo openers.
+// Never serialized into the preset carrier as a destination identity.
+struct PresetBaseline {
+    std::int64_t device = 0;
+    FunctionPreset image;
+};
 // All validation and preparation belongs to the store's owner, off audio.
 // Duplicate functions, invalid normalized values and excessive resources refuse.
 [[nodiscard]] bool validatePreset(const FunctionPreset &, std::string &error);
@@ -35,13 +42,15 @@ struct PreparedPresetLoad {
 // ordinary devices are not touched. Host/state capability preflight is the
 // caller's responsibility before invoking these engine-owned edit preparers.
 [[nodiscard]] PreparedPresetLoad prepareFunctionPreset(Store &, std::int64_t device,
-                                                       const FunctionPreset &);
+                                                       const FunctionPreset &,
+                                                       const FunctionPreset *baseline = nullptr);
 // Replaces the whole native set in one batch. Matching kinds retain their
 // identity/position, omitted functions are removed, missing functions use the
 // root function tail. No ordinary device is deleted or has its state changed.
 // This placement policy is an implementation proposal pending the storage ADR.
 [[nodiscard]] PreparedPresetLoad prepareMixSetPreset(Store &, std::int64_t track,
-                                                     const MixSetPreset &);
+                                                     const MixSetPreset &,
+                                                     std::span<const PresetBaseline> = {});
 [[nodiscard]] CommitResult commitPresetLoad(Store &, const PreparedPresetLoad &,
                                             Actor = Actor::User);
 } // namespace adi::mix
