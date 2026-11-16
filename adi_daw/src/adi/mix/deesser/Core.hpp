@@ -41,7 +41,7 @@ class Core final {
     Core &operator=(Core &&) = delete;
 
     // Fresh stream; failure preserves the entire previous stream. Stereo Wide,
-    // base rate, 44.1..96 kHz only. Settings are fixed until fresh preparation.
+    // base rate, 44.1..768 kHz only. Settings are fixed until fresh preparation.
     // Threshold accepts finite [-180,0] dB and Range [0,24] dB. SingleVocal link
     // >100% is unsupported. Accepted rates form a range; tested rates are
     // 44.1/48/96 kHz. Fractional-rate reference equality is not established.

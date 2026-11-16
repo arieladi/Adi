@@ -577,7 +577,7 @@ Status digital(double sampleRate, float log2Hz, int shape, float inverseQ,
 }
 } // namespace
 Status build(double sampleRate, const Band &band, Cascade &output) noexcept {
-    if (!std::isfinite(sampleRate) || sampleRate < 8000 || sampleRate > 384000 || !validBand(band))
+    if (!std::isfinite(sampleRate) || sampleRate < 8000 || sampleRate > 768000 || !validBand(band))
         return Status::InvalidArgument;
     AnalogCascade analog{};
     int shape = 0;
@@ -612,7 +612,7 @@ bool mapTarget(MovingLane lane, float normalized, float &output) noexcept {
 }
 Status detail::MappedDesigner::build(double rate, const Band &band, float log2Hz,
                                      Cascade &output) noexcept {
-    if (!std::isfinite(rate) || rate < 8000 || rate > 384000 || !validBand(band) ||
+    if (!std::isfinite(rate) || rate < 8000 || rate > 768000 || !validBand(band) ||
         !detail::validTarget(MovingLane::FrequencyLog2, log2Hz))
         return Status::InvalidArgument;
     constexpr std::array<int, 10> shapes{7, 2, 3, 5, 0, 10, 8, 6, 12, 11};

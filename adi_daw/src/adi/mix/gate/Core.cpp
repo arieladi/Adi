@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "Core.hpp"
 #include "ControlMapping.hpp"
+#include "adi/mix/filters/FiniteInput.hpp"
 #include "detail/InclusivePeak.hpp"
 #include <algorithm>
 #include <array>
@@ -74,7 +75,7 @@ Status validate(const Settings &s) noexcept {
 Status validate(const PrepareSpec &s) noexcept {
     if (std::fegetround() != FE_TONEAREST)
         return Status::UnsupportedEnvironment;
-    if (!std::isfinite(s.sampleRate) || s.sampleRate < 44100 || s.sampleRate > 96000 ||
+    if (!std::isfinite(s.sampleRate) || s.sampleRate < 44100 || s.sampleRate > 768000 ||
         s.maximumFrames <= 0 || s.maximumFrames > (1 << 24) ||
         (s.contract != ProcessingContract::Incremental && s.contract != ProcessingContract::CompleteRequests))
         return Status::InvalidSpec;
@@ -370,7 +371,7 @@ struct Core::Impl {
             const std::array<float, 2> audio{f(main[0][i]), f(main[1][i])};
             const std::array<float, 2> input = settings.keySource == KeySource::Internal ? audio
                                                : keyChannels
-                                                   ? std::array<float, 2>{f(key[0][i]), f(key[1][i])}
+                                                   ? std::array<float, 2>{filters::finiteInput(key[0][i]), filters::finiteInput(key[1][i])}
                                                    : std::array<float, 2>{0, 0};
             const std::array<float, 2> held{
                 hold[0].push(pre[0].step(std::abs(input[0]), prePlan, *table, i)),
@@ -404,6 +405,7 @@ struct Core::Impl {
             return Status::UnsupportedLayout;
         if (!buffers(main, key, keyChannels, blockFrames))
             return Status::InvalidBuffers;
+        filters::sanitizeProgramme(main, offset, frames);
         if (commonGain)
             render<T, true>(offset, frames, main, key, keyChannels);
         else
@@ -421,7 +423,7 @@ struct Core::Impl {
             keys[channel] = {plane, frames, plane, sequence, false};
             for (std::int32_t i = 0; i < frames; ++i) {
                 const float sample = settings.keySource == KeySource::Internal ? f(main[channel][i])
-                                     : keyChannels                             ? f(key[channel][i])
+                                     : keyChannels                             ? filters::finiteInput(key[channel][i])
                                                                                : 0.0f;
                 plane[i] = std::abs(sample);
             }
@@ -485,6 +487,7 @@ struct Core::Impl {
             return Status::UnsupportedLayout;
         if (!buffers(main, key, keyChannels, frames))
             return Status::InvalidBuffers;
+        filters::sanitizeProgramme(main, 0, frames);
         if (++sequence == 0)
             ++sequence;
         if (commonGain)
