@@ -412,6 +412,9 @@ public:
 
     /// The stream roles this device produces: 'component', 'controller', ...
     /// Empty for a device with no opaque state.
+    // Compound owner commands refuse before journal commit while an earlier
+    // structural configuration is still being admitted. Never a callback poll.
+    [[nodiscard]] virtual bool stateRecallReady() const noexcept { return true; }
     [[nodiscard]] virtual std::vector<std::string> stateRoles() const { return {}; }
     [[nodiscard]] virtual std::vector<std::uint8_t> saveState(const std::string&) const {
         return {};

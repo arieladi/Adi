@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/audio/io_audit.hpp"
 #include "adi/history.hpp"
-#include "adi/media/publish_file.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/media/publish_file.hpp"
 #include "adi/mix_function_edit.hpp"
 #include "adi/mix_preset_file.hpp"
 #include "adi/mix_presets.hpp"
@@ -69,6 +69,8 @@ FunctionPreset image(Function kind, double value) {
 void replacement() {
     Fixture f;
     const auto eq = f.add(Function::Eq), limiter = f.add(Function::Limiter);
+    f.store->db().exec("INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(" +
+                       std::to_string(eq) + ",'0',.3)");
     auto old = prepareFunctionPreset(*f.store, eq, image(Function::Eq, .3));
     check(old.ok && commitPresetLoad(*f.store, old).ok,
           "fixture state and normalized overlay commit together");
@@ -116,6 +118,8 @@ void replacement() {
 void singleAndRefusal() {
     Fixture f;
     const auto eq = f.add(Function::Eq), limiter = f.add(Function::Limiter);
+    f.store->db().exec("INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(" +
+                       std::to_string(eq) + ",'0',.1)");
     const auto other = detail::captureRow(f.store->db(), "devices", "id", limiter);
     const auto order = f.order();
     auto p = prepareFunctionPreset(*f.store, eq, image(Function::Eq, .6));

@@ -77,6 +77,7 @@ std::unique_ptr<ProjectDocument> ProjectDocument::open(const std::filesystem::pa
         document->ops_.protectRoot(kNewProjectLabel);
         engine::SessionSpec spec;
         spec.sampleRate = document->view_.current()->sampleRate;
+        document->presetLoader_ = loader;
         if (!document->session_.load(*document->store_, std::move(loader), spec)) {
             error = document->session_.error();
             return {};

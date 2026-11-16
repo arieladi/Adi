@@ -114,7 +114,37 @@ struct Builder {
         }
         return found;
     }
-    void settings(std::int64_t id, const FunctionPreset &preset, bool existing, const char *label) {
+    std::string blob(const std::vector<std::uint8_t> &bytes) {
+        const auto view = std::as_bytes(std::span(bytes));
+        const auto hash = media::blake3Bytes(view);
+        require(static_cast<bool>(hash), "preset state could not be hashed");
+        if (std::none_of(inputs.stateBlobs.begin(), inputs.stateBlobs.end(),
+                         [&](const auto &b) { return b.hash == hash.hex; }))
+            inputs.stateBlobs.push_back({hash.hex, {view.begin(), view.end()}});
+        return hash.hex;
+    }
+    void openers(std::int64_t id, const FunctionPreset *baseline, const char *label) {
+        if (!baseline)
+            return;
+        std::string error;
+        if (!validatePreset(*baseline, error))
+            throw std::runtime_error(error);
+        row("devices", id);
+        rows("plugin_state", {{"device_id", id}});
+        for (const auto &[role, bytes] : baseline->states) {
+            SQLite::Statement q(store.db(),
+                                "SELECT 1 FROM plugin_state WHERE device_id=? AND stream_role=?");
+            q.bind(1, id);
+            q.bind(2, role);
+            if (!q.executeStep())
+                op("device.loadState", {{"dev", id}, {"role", role}, {"hash", blob(bytes)}}, id,
+                   label);
+        }
+    }
+    void settings(std::int64_t id, const FunctionPreset &preset, bool existing, const char *label,
+                  const FunctionPreset *baseline = nullptr) {
+        openers(id, baseline, label);
+        std::set<std::string> mirrored;
         if (existing) {
             row("devices", id);
             rows("plugin_params", {{"device_id", id}});
@@ -125,6 +155,7 @@ struct Builder {
             params.bind(1, id);
             while (params.executeStep()) {
                 const auto key = params.getColumn(0).getString();
+                mirrored.insert(key);
                 if (!preset.parameters.contains(key))
                     op("device.setParam", {{"dev", id}, {"param", key}, {"norm", nullptr}}, id,
                        label);
@@ -141,18 +172,23 @@ struct Builder {
             }
         }
         for (const auto &[role, bytes] : preset.states) {
-            const auto view = std::as_bytes(std::span(bytes));
-            const auto hash = media::blake3Bytes(view);
-            require(static_cast<bool>(hash), "preset state could not be hashed");
-            const auto duplicate =
-                std::find_if(inputs.stateBlobs.begin(), inputs.stateBlobs.end(),
-                             [&](const auto &blob) { return blob.hash == hash.hex; });
-            if (duplicate == inputs.stateBlobs.end())
-                inputs.stateBlobs.push_back({hash.hex, {view.begin(), view.end()}});
-            op("device.loadState", {{"dev", id}, {"role", role}, {"hash", hash.hex}}, id, label);
+            op("device.loadState", {{"dev", id}, {"role", role}, {"hash", blob(bytes)}}, id, label);
         }
         for (const auto &[key, normalized] : preset.parameters)
-            op("device.setParam", {{"dev", id}, {"param", key}, {"norm", normalized}}, id, label);
+            // Full native chunks carry their exact physical values. Reconcile
+            // existing row mirrors only, avoiding a lossy normalized round trip
+            // and redundant asynchronous configuration setters on fresh loads.
+            if (preset.states.empty() || mirrored.contains(key)) {
+                if (preset.states.empty() && baseline && !mirrored.contains(key)) {
+                    const auto old = baseline->parameters.find(key);
+                    require(old != baseline->parameters.end(),
+                            "preset baseline omitted a parameter");
+                    op("device.setParam", {{"dev", id}, {"param", key}, {"norm", old->second}}, id,
+                       label);
+                }
+                op("device.setParam", {{"dev", id}, {"param", key}, {"norm", normalized}}, id,
+                   label);
+            }
     }
     PreparedPresetLoad finish() {
         if (!result.requests.empty()) {
@@ -224,7 +260,8 @@ bool validatePreset(const MixSetPreset &preset, std::string &error) {
     return true;
 }
 PreparedPresetLoad prepareFunctionPreset(Store &store, std::int64_t device,
-                                         const FunctionPreset &preset) {
+                                         const FunctionPreset &preset,
+                                         const FunctionPreset *baseline) {
     PreparedPresetLoad failed;
     if (audio::onAudioThread) {
         failed.error = "preset preparation belongs off audio";
@@ -245,15 +282,16 @@ PreparedPresetLoad prepareFunctionPreset(Store &store, std::int64_t device,
         require(info && info->kind == preset.kind, "preset is for a different native function");
         require(target.getColumn(3).getInt() == 0, "a rack cannot be a native preset function");
         builder.row("plugin_refs", target.getColumn(2).getInt64());
-        builder.settings(device, preset, true, "Load Function Preset");
+        require(!baseline || baseline->kind == preset.kind, "preset baseline has a different kind");
+        builder.settings(device, preset, true, "Load Function Preset", baseline);
         return builder.finish();
     } catch (const std::exception &e) {
         failed.error = e.what();
     }
     return failed;
 }
-PreparedPresetLoad prepareMixSetPreset(Store &store, std::int64_t track,
-                                       const MixSetPreset &preset) {
+PreparedPresetLoad prepareMixSetPreset(Store &store, std::int64_t track, const MixSetPreset &preset,
+                                       std::span<const PresetBaseline> baselines) {
     PreparedPresetLoad failed;
     if (audio::onAudioThread) {
         failed.error = "preset preparation belongs off audio";
@@ -265,12 +303,22 @@ PreparedPresetLoad prepareMixSetPreset(Store &store, std::int64_t track,
         Read read(store.db());
         Builder builder(store);
         const auto existing = builder.natives(track);
+        const auto baselineFor = [&](const Native &n) -> const FunctionPreset * {
+            const auto b = std::find_if(baselines.begin(), baselines.end(),
+                                        [&](const auto &p) { return p.device == n.id; });
+            if (b == baselines.end())
+                return nullptr;
+            require(b->image.kind == n.kind, "preset baseline has a different kind");
+            return &b->image;
+        };
         std::set<Function> wanted;
         for (const auto &entry : preset.functions)
             wanted.insert(entry.kind);
         for (const auto &old : existing)
-            if (!wanted.contains(old.kind))
+            if (!wanted.contains(old.kind)) {
+                builder.openers(old.id, baselineFor(old), "Load Mix Set");
                 builder.op("device.remove", {{"id", old.id}}, old.id, "Load Mix Set");
+            }
         // Matching functions keep exact identity/position. Missing insertion is
         // staged by the existing authority; combine its virtual tail below.
         std::int64_t nextDevice = std::max<std::int64_t>(
@@ -292,7 +340,7 @@ PreparedPresetLoad prepareMixSetPreset(Store &store, std::int64_t track,
             const auto old = std::find_if(existing.begin(), existing.end(),
                                           [&](const auto &n) { return n.kind == info.kind; });
             if (old != existing.end()) {
-                builder.settings(old->id, *entry, true, "Load Mix Set");
+                builder.settings(old->id, *entry, true, "Load Mix Set", baselineFor(*old));
                 continue;
             }
             auto insertion = prepareFunctionInsert(store, info.kind, track, true);

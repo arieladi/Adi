@@ -323,6 +323,7 @@ public:
         state["continuation"]=Payload::binary(backend_->saveContinuation());
         return Payload::to_cbor(state);
     }
+    bool stateRecallReady() const noexcept override { return !backend_->configurationBusy(); }
     bool loadState(const std::string& role,const std::vector<std::uint8_t>& bytes) override {
         if(role!="state"||bytes.size()>1024*1024)return false;
         try {
