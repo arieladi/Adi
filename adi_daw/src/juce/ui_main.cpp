@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/appdata.hpp"
+#include "adi/mix_preset_file.hpp"
 #include "adi/ui/project_document.hpp"
 #include "juce/device_bridge.hpp"
 #include "juce/editor_host_component.hpp"
@@ -217,6 +218,59 @@ class AdiApplication final : public juce::JUCEApplication,
     }
 
   private:
+    void chooseMixPreset(std::optional<DevicePanelData> function, std::int64_t track, bool save) {
+        if (chooser_ || !document_ || !root_ || track <= 0) return;
+        const auto *original = document_.get();
+        const auto lifetime = document_->session().lifetimeToken();
+        const auto root = juce::Component::SafePointer<AdiRootComponent>(root_);
+        root->devices.cancelFunctionInteractions();
+        if (!root || lifetime.expired() || document_.get() != original) return;
+        const auto head = OpJournal(document_->store()).headSeq();
+        std::optional<mix::Function> kind;
+        if (function) {
+            const auto *info = mix::functionForUid(function->uid);
+            if (!info || !document_->deviceTargetCurrent(function->id, function->runtime, function->instance))
+                return;
+            kind = info->kind;
+        }
+        const char *extension = function ? "adifunction" : "adimixset";
+        const auto directory = mix::presetDirectory(kind);
+        const auto initial = juce::File(juce::String::fromUTF8(media::pathUtf8(directory).c_str()));
+        chooser_ = std::make_unique<juce::FileChooser>(
+            save ? (function ? "Save Function Preset" : "Save Channel Mix Set")
+                 : (function ? "Load Function Preset" : "Load Channel Mix Set"),
+            save ? initial.getChildFile(juce::String("Untitled.") + extension) : initial,
+            juce::String("*.") + extension);
+        const auto flags = juce::FileBrowserComponent::canSelectFiles |
+            (save ? juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting
+                  : juce::FileBrowserComponent::openMode);
+        chooser_->launchAsync(flags, [this, function, track, save, original, lifetime, head, root, extension]
+                              (const juce::FileChooser &chooser) {
+            auto file = chooser.getResult();
+            if (file != juce::File{} && root && !lifetime.expired() && document_.get() == original) {
+                if (OpJournal(document_->store()).headSeq() != head) {
+                    root->say("The project changed while choosing the preset. Choose it again.");
+                } else {
+                    // If the platform did not append the extension, its overwrite
+                    // warning did not cover that different target. Never silently
+                    // replace it; a retry with the full name obtains that warning.
+                    const bool replace = !save || file == withExtension(file, extension);
+                    if (save) file = withExtension(file, extension);
+                    const auto path = pathFromUtf8(file.getFullPathName().toStdString());
+                    const bool ok = function
+                        ? (save ? document_->saveFunctionPreset(*function, path, replace)
+                                : document_->loadFunctionPreset(*function, path))
+                        : (save ? document_->saveMixSetPreset(track, path, replace)
+                                : document_->loadMixSetPreset(track, path));
+                    if (!ok) root->say(document_->error());
+                    else root->say(save ? "Preset saved." : "Preset loaded.");
+                }
+            }
+            juce::MessageManager::callAsync([this] {
+                if (juce::JUCEApplicationBase::getInstance() == this) chooser_.reset();
+            });
+        });
+    }
     void report(const std::string &text) {
         if (smokeOutput_ != juce::File{}) {
             std::fprintf(stderr, "ADI: %s\n", text.c_str());
@@ -282,6 +336,10 @@ class AdiApplication final : public juce::JUCEApplication,
         root->infoSpectrum.setMainMeterSource(mainMeterSource_);
         root->mixViewPanel.analysis.view.setMainMeterSource(mainMeterSource_);
         root->mixViewPanel.analyzerDock.meters.setMainMeterSource(mainMeterSource_);
+        root->devices.presetFile = [this](std::optional<DevicePanelData> function,
+                                         std::int64_t track, bool save) {
+            chooseMixPreset(std::move(function), track, save);
+        };
         root->devices.functionAvailability = device::mixFunctionAvailability;
         root->devices.addFunction = [this](mix::Function kind, std::int64_t track) {
             const bool ok = document_->addMixFunction(kind, track);
