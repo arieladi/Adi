@@ -273,6 +273,9 @@ class DeviceChainStrip final : public juce::Component, public juce::DragAndDropT
     std::function<bool(mix::Function, std::int64_t track)> addFunction;
     std::function<bool(const DevicePanelData &, std::int64_t track,
                        std::optional<std::int64_t> before)> moveFunction;
+    // File selection is app-owned. An optional exact function means a function
+    // preset; null means the whole channel Mix Set. Merely opening it edits no DSP.
+    std::function<void(std::optional<DevicePanelData>, std::int64_t track, bool save)> presetFile;
     // The app's clipboard: `copy` keeps a device's copy (and removes it, for Cut); `paste` puts the
     // kept copy on `track`, in front of `before` or at the chain's end; `duplicate` copies and
     // pastes at once, the clipboard untouched; `holdsCopy` says whether there is one to paste.

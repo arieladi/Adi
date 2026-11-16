@@ -942,6 +942,18 @@ juce::PopupMenu DevicePanelView::commands() {
                 safe->configure();
         });
     }
+    if (nativeFunction() && data && strip.presetFile) {
+        m.addSeparator();
+        const auto expected = *data;
+        const auto preset = [safe, epoch, expected](bool save) {
+            if (!safe || safe->menuEpoch_ != epoch) return;
+            safe->endInteraction(Interaction::Menu);
+            if (safe && safe->validTarget() && safe->strip.presetFile)
+                safe->strip.presetFile(expected, expected.track, save);
+        };
+        m.addItem("Save Function Preset...", [preset] { preset(true); });
+        m.addItem("Load Function Preset...", [preset] { preset(false); });
+    }
     return m;
 }
 void DevicePanelView::contextMenu(juce::Point<int> where) {
@@ -1152,6 +1164,15 @@ juce::PopupMenu DeviceChainStrip::functionMenuFor(std::int64_t track,
             safe->addFunction(kind, track);
         };
         menu.addItem(std::move(item));
+    }
+    if (presetFile && track > 0) {
+        menu.addSeparator();
+        const auto preset = [safe, track, ownerCurrent](bool save) {
+            if (safe && ownerCurrent && ownerCurrent() && safe && safe->presetFile)
+                safe->presetFile({}, track, save);
+        };
+        menu.addItem("Save Channel Mix Set...", [preset] { preset(true); });
+        menu.addItem("Load Channel Mix Set...", [preset] { preset(false); });
     }
     return menu;
 }

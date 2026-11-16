@@ -528,6 +528,36 @@ void cleanCompressor(AppCommands &commands, const std::filesystem::path &directo
     peer.removeChildComponent(&root);
     peer.removeFromDesktop();
 }
+void presetMenus(AppCommands& commands,const std::filesystem::path& directory) {
+    AdiRootComponent root(commands,directory);root.setSize(960,620);
+    const auto native=makePanel(44,false,"EQ");
+    auto publication=std::make_shared<ParameterPublication>();publication->push_back(native);
+    auto& strip=root.devices;strip.setVisible(true);strip.publication=[&]{return publication;};
+    strip.targetCurrent=[&](std::int64_t id,const engine::DeviceRuntimeToken&,std::uint64_t stamp){
+        return publication->front().id==id && publication->front().instance==stamp;};
+    strip.frame(2);
+    int actions=0;bool saved=false;std::int64_t target=0;std::optional<DevicePanelData> function;
+    strip.presetFile=[&](std::optional<DevicePanelData> f,std::int64_t track,bool save){
+        ++actions;function=std::move(f);target=track;saved=save;};
+    const auto invoke=[](const juce::PopupMenu& menu,const char* name){
+        for(const auto& item:menuItems(menu))if(item.name==name && item.enabled && item.action) {
+            item.action();return true;
+        }
+        return false;
+    };
+    check(invoke(strip.panels.front()->commands(),"Save Function Preset...") && actions==1 &&
+          function && function->id==44 && target==2 && saved,"function preset menu retains exact presented target");
+    check(invoke(strip.panels.front()->commands(),"Load Function Preset...") && actions==2 && !saved,
+          "function load uses app-owned file action without opening a native chooser in tests");
+    bool current=true;
+    auto channel=strip.functionMenuFor(3,[&]{return current;});
+    check(invoke(channel,"Load Channel Mix Set...") && actions==3 && !function && target==3 && !saved,
+          "channel set targets the menu channel independently of Device View selection");
+    current=false;invoke(channel,"Save Channel Mix Set...");
+    check(actions==3,"stale channel preset action refuses");
+    auto stale=strip.panels.front()->commands();publication->front().instance++;
+    invoke(stale,"Load Function Preset...");check(actions==3,"stale runtime cannot receive a function preset action");
+}
 } // namespace
 int main() {
     juce::ScopedJuceInitialiser_GUI init;
@@ -537,6 +567,7 @@ int main() {
     functions(commands, temporary.path());
     parameterPages(commands, temporary.path());
     cleanCompressor(commands, temporary.path());
+    presetMenus(commands, temporary.path());
     std::printf("%d checks, %d failures (software-peer components)\n", checks, failures);
     return failures ? 1 : 0;
 }
