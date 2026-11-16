@@ -93,6 +93,15 @@ void run() {
           "invalid state preflight causes no partial mutation or history");
     check(!doc->loadFunctionPreset(eq, set) && !doc->loadMixSetPreset(2, one),
           "scope mismatch refuses");
+    auto off = changed; off.enabled = false;
+    const auto disabled = temp.path()/"disabled.adifunction";
+    check(mix::writePreset(disabled,{mix::PresetScope::Function,{{off}}}).ok &&
+              doc->loadFunctionPreset(l,disabled),"saved compatibility bypass is part of authored state");
+    doc->tick(6);
+    check(!shown(*doc,mix::Function::Limiter).enabled,"preset bypass reaches the actual device row");
+    check(doc->ops().undo().ok && doc->synchronise(),"one Undo restores bypass and settings together");
+    doc->tick(7); l=shown(*doc,mix::Function::Limiter);
+    check(l.enabled,"Undo restores active membership");
     using K = engine::ParamEventKind;
     check(doc->parameterGestureExpected(l.id, "0", K::Begin, .2, l.runtime, l.instance),
           "hold common owner");

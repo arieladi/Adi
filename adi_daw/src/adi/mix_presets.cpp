@@ -147,6 +147,10 @@ struct Builder {
         std::set<std::string> mirrored;
         if (existing) {
             row("devices", id);
+            const auto device = detail::captureRow(store.db(), "devices", "id", id);
+            require(device.has_value(), "preset target disappeared");
+            if (device->at("enabled").get<int>() != (preset.enabled ? 1 : 0))
+                op("device.setEnabled", {{"id", id}, {"enabled", preset.enabled}}, id, label);
             rows("plugin_params", {{"device_id", id}});
             rows("plugin_state", {{"device_id", id}});
             SQLite::Statement params(
@@ -415,7 +419,7 @@ PreparedPresetLoad prepareMixSetPreset(Store &store, std::int64_t track, const M
                         {"ord", 0},
                         {"ref", reference},
                         {"name", info.name},
-                        {"enabled", true},
+                        {"enabled", entry->enabled},
                         {"rack", false}},
                        id, "Load Mix Set");
             builder.settings(id, *entry, false, "Load Mix Set");

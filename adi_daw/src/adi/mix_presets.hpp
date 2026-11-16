@@ -16,6 +16,7 @@ struct FunctionPreset {
     Function kind = Function::Eq;
     std::map<std::string, double> parameters;
     std::map<std::string, std::vector<std::uint8_t>> states;
+    bool enabled = true; // retained compatibility bypass, distinct from page enables in state
     bool operator==(const FunctionPreset &) const = default;
 };
 struct MixSetPreset {

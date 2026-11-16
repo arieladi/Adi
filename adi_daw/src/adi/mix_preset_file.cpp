@@ -82,6 +82,7 @@ std::optional<std::string> encodePreset(const PresetDocument &document, std::str
             for (const auto &[role, bytes] : function.states)
                 states[role] = hex(bytes);
             functions.push_back({{"uid", functionInfo(function.kind)->uid},
+                                 {"enabled", function.enabled},
                                  {"parameters", function.parameters},
                                  {"states", std::move(states)}});
         }
@@ -136,7 +137,8 @@ std::optional<PresetDocument> decodePreset(std::string_view input, std::string &
             throw std::runtime_error("unknown preset scope");
         std::size_t bytes = 0;
         for (const auto &entry : root["functions"]) {
-            require(entry.is_object() && entry.size() == 3 && entry.contains("uid") &&
+            require(entry.is_object() && entry.size() == 4 && entry.contains("enabled") &&
+                        entry["enabled"].is_boolean() && entry.contains("uid") &&
                         entry["uid"].is_string() && entry.contains("parameters") &&
                         entry["parameters"].is_object() && entry.contains("states") &&
                         entry["states"].is_object(),
@@ -145,6 +147,7 @@ std::optional<PresetDocument> decodePreset(std::string_view input, std::string &
             require(info != nullptr, "unknown native preset function");
             FunctionPreset function;
             function.kind = info->kind;
+            function.enabled = entry["enabled"].get<bool>();
             for (const auto &[key, value] : entry["parameters"].items()) {
                 require(value.is_number(), "preset parameter is not numeric");
                 function.parameters.emplace(key, value.get<double>());
