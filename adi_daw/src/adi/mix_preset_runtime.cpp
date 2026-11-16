@@ -98,7 +98,9 @@ std::optional<FunctionPreset> preflightFunctionPreset(const FunctionPreset &want
         }
         instance->willBeHanded(spec.precision);
         instance->prepare(spec.sampleRate, spec.maxFrames);
-        return captureFunctionPreset(*instance, wanted.kind, error);
+        auto canonical = captureFunctionPreset(*instance, wanted.kind, error);
+        if (canonical) canonical->enabled = wanted.enabled;
+        return canonical;
     } catch (const std::exception &e) {
         if (error.empty())
             error = e.what();

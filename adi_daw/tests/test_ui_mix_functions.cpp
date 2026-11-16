@@ -529,7 +529,11 @@ void cleanCompressor(AppCommands &commands, const std::filesystem::path &directo
     peer.removeFromDesktop();
 }
 void presetMenus(AppCommands& commands,const std::filesystem::path& directory) {
-    AdiRootComponent root(commands,directory);root.setSize(960,620);
+    std::string error;
+    auto document=ProjectDocument::open(directory/"preset-menu.adi",true,{},error);
+    check(document!=nullptr,"preset component document opens without a host");if(!document)return;
+    AdiRootComponent root(document->view(),document->ops(),document->mailbox(),commands,
+                          document->views(),document->sessionState(),"preset-menu");root.setSize(960,620);
     const auto native=makePanel(44,false,"EQ");
     auto publication=std::make_shared<ParameterPublication>();publication->push_back(native);
     auto& strip=root.devices;strip.setVisible(true);strip.publication=[&]{return publication;};

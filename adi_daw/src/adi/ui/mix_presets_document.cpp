@@ -47,6 +47,10 @@ bool ProjectDocument::captureNativePresets(std::int64_t track, std::optional<std
         auto image = mix::captureFunctionPreset(*instance, info->kind, error_);
         if (!image)
             return false;
+        SQLite::Statement enabled(store_->db(), "SELECT enabled FROM devices WHERE id=?");
+        enabled.bind(1, entry.deviceId);
+        if (!enabled.executeStep()) {error_="That function disappeared.";return false;}
+        image->enabled = enabled.getColumn(0).getInt()!=0;
         output.push_back({entry.deviceId, std::move(*image)});
     }
     if (only && output.size() != 1) {
