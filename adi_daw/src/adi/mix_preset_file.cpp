@@ -170,6 +170,9 @@ std::optional<PresetDocument> decodePreset(std::string_view input, std::string &
         }
         valid(document, error);
         return document;
+    } catch (const Payload::exception &) {
+        error = "That file is not a valid Mix View preset.";
+        return {};
     } catch (const std::exception &e) {
         error = e.what();
         return {};
