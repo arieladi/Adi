@@ -403,7 +403,9 @@ class AdiRootComponent final : public juce::Component, public juce::DragAndDropC
     MixerPanel mixerView{*this, true};
     // The Mix View (ADR-0209): docked in place of the arrangement and its track controls.
     MixViewPanel mixViewPanel{*this};
-    SharedSpectrumView infoSpectrum;
+    MixInfoAnalyser infoAnalyser;
+    SharedSpectrumView &infoSpectrum = infoAnalyser.preview;
+    juce::ComboBox &infoAnalyserMode = infoAnalyser.modeBox;
     std::shared_ptr<SharedAnalysis> sharedAnalysis;
     std::int64_t analysisTrack(bool selected = false) const noexcept;
     std::int64_t analysisTrack(const SnapshotReader &, bool selected = false) const noexcept;

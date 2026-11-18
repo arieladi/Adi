@@ -46,7 +46,8 @@ class SharedSpectrumView final : public juce::Component,
     SharedSpectrumView();
     ~SharedSpectrumView() override;
     void present(std::shared_ptr<SharedAnalysis>, std::int64_t track);
-    enum class Mode { Spectrum, Scope, Meters, Phase, Spectrogram, ClassicScope, SpectrumAverage, Compare, StereoEnvelope };
+    enum class Mode { Spectrum, Scope, Meters, Phase, Spectrogram, ClassicScope, SpectrumAverage, Compare, StereoEnvelope,
+                      ChannelReadout };
     void setMode(Mode);
     void enableFullControls() noexcept { fullControls_ = true; }
     void presentComparison(std::shared_ptr<SharedAnalysis>, std::int64_t main, std::int64_t selected,
@@ -54,6 +55,8 @@ class SharedSpectrumView final : public juce::Component,
     bool holdOrResumeReference() noexcept;
     AnalysisComparison::View comparisonView() const noexcept;
     void mouseMove(const juce::MouseEvent &) override;
+    void setOpenAction(std::function<void()>);
+    void mouseUp(const juce::MouseEvent &) override;
     void mouseExit(const juce::MouseEvent &) override;
     void setClassicControls(const ClassicScopeControls &);
     const ClassicScopeControls &classicControls() const noexcept { return classicControls_; }
@@ -101,6 +104,7 @@ class SharedSpectrumView final : public juce::Component,
     void updateDemand() noexcept;
     void armFreshBoundary() noexcept;
     bool usesContinuousCapture() const noexcept { return mode_ == Mode::ClassicScope || mode_ == Mode::StereoEnvelope; }
+    std::function<void()> openAction_;
     void updateCaptureDemand() noexcept;
     void frameCapture() noexcept;
     void paintStereoEnvelope(juce::Graphics &);
@@ -175,6 +179,7 @@ class AnalysisPane final : public juce::Component {
     void setMode(SharedSpectrumView::Mode);
     SharedSpectrumView::Mode mode() const noexcept { return view.mode(); }
     void setSource(Source);
+    void usePageSource(bool external) { pageSource_ = external; setMode(view.mode()); }
     Source source() const noexcept { return source_; }
     void setPoint(engine::ScopePoint);
     engine::ScopePoint point() const noexcept { return view.point(); }
@@ -194,6 +199,7 @@ class AnalysisPane final : public juce::Component {
     juce::TextButton freezeButton{"Freeze"}, resetButton{"Reset"}, expandButton{"Window"}, holdButton{"Hold B"};
   private:
     Source source_ = Source::Main;
+    bool pageSource_ = false;
 };
 
 // Optional compact projection of the same broker: identical source/configuration

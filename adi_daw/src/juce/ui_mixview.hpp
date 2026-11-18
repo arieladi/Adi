@@ -3,6 +3,7 @@
 #include "adi/ui/mix_view_provider.hpp"
 #include "ui_stack.hpp"
 #include "ui_analysis.hpp"
+#include "ui_mix_analysers.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <array>
 #include <memory>
@@ -72,7 +73,8 @@ class MixViewPanel final : public juce::Component {
     // STACK follows each channel's actual authored devices and optional native functions.
     StackTab stack;
     SharedSpectrumView spectrum;
-    AnalysisPane analysis;
+    MixAnalysers analysers;
+    AnalysisPane &analysis = analysers.detail;
     AnalysisDock analyzerDock;
     juce::ToggleButton analyzerToggle{"Analyzer dock"};
     bool setAnalyzerDock(bool);
@@ -82,7 +84,7 @@ class MixViewPanel final : public juce::Component {
     bool analyzerDockShown() const noexcept { return analyzerDock.isVisible(); }
     static constexpr int kStackMinimumWidth = 320, kDockMinimumWidth = 240, kDockGap = 6;
     static constexpr int kDockMinimumHeight = 420, kHeaderSingleRowWidth = 632;
-    void suspendAnalysis(bool value) { spectrum.suspend(value); analysis.suspend(value); analyzerDock.suspend(value); }
+    void suspendAnalysis(bool value) { spectrum.suspend(value); analysers.suspend(value); analyzerDock.suspend(value); }
 
   private:
     AdiRootComponent &root_;

@@ -81,7 +81,7 @@ MixViewPanel::MixViewPanel(AdiRootComponent &root) : ref(root), stack(root), roo
     addAndMakeVisible(eye);
     addChildComponent(stack);
     addChildComponent(spectrum);
-    addChildComponent(analysis);
+    addChildComponent(analysers);
     addChildComponent(analyzerDock);
     addAndMakeVisible(analyzerToggle);
     analyzerToggle.setMouseClickGrabsKeyboardFocus(false);
@@ -123,7 +123,7 @@ void MixViewPanel::adoptViewState() {
 bool MixViewPanel::hasAnalyzerControlFocus() const {
     return AnalysisPane::anyControlsFocused() || analyzerToggle.hasKeyboardFocus(true) ||
         (analyzerDock.isVisible() && analyzerDock.hasKeyboardFocus(true)) ||
-        (analysis.isVisible() && analysis.hasKeyboardFocus(true));
+        (analysers.isVisible() && analysers.hasKeyboardFocus(true));
 }
 MixViewPanel::Tab MixViewPanel::tab() const noexcept {
     return static_cast<Tab>(std::clamp(root_.state().mixViewTab, 0, kTabCount - 1));
@@ -163,10 +163,10 @@ void MixViewPanel::frame(const SnapshotReader &reader) {
         if (!alive) return;
         spectrum.setVisible(tab() == Tab::Overview);
         if (!alive) return;
-        analysis.setVisible(tab() == Tab::Analysis || tab() == Tab::ScopePhase || tab() == Tab::Spectrogram);
+        analysers.setVisible(tab() == Tab::Analysis || tab() == Tab::ScopePhase || tab() == Tab::Spectrogram);
         if (!alive) return;
-        if (tab() == Tab::ScopePhase) analysis.setMode(SharedSpectrumView::Mode::Phase);
-        if (tab() == Tab::Spectrogram) analysis.setMode(SharedSpectrumView::Mode::Spectrogram);
+        if (tab() == Tab::ScopePhase) analysers.setPage(MixAnalysers::Page::Phase);
+        if (tab() == Tab::Spectrogram) analysers.setPage(MixAnalysers::Page::Spectrogram);
         layoutPending_ = true;
         repaint();
     }
@@ -182,8 +182,7 @@ void MixViewPanel::frame(const SnapshotReader &reader) {
     spectrum.frame();
     if (!alive) return;
     const auto selected = root_.analysisTrack(reader, true);
-    const auto *named = analysis.mode() == SharedSpectrumView::Mode::Compare ? reader.findTrack(selected) : nullptr;
-    analysis.frame(root_.sharedAnalysis, root_.analysisTrack(reader), selected, named ? std::string_view(named->name) : std::string_view{});
+    if (analysers.isVisible()) analysers.frame(root_.sharedAnalysis, reader, root_.analysisTrack(reader), selected);
     if (!alive) return;
     analyzerDock.frame(root_.sharedAnalysis, root_.analysisTrack(reader), root_.analysisTrack(reader, true));
 }
@@ -269,7 +268,7 @@ void MixViewPanel::resized() {
     if (!alive) return;
     spectrum.setBounds(content);
     if (!alive) return;
-    analysis.setBounds(body());
+    analysers.setBounds(body());
 }
 void MixViewPanel::paint(juce::Graphics &g) {
     // Live's panel: the dark band with its rounded 4 pt edge, the tabs on it, the body inside.

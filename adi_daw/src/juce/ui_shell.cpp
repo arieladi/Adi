@@ -908,7 +908,11 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     addAndMakeVisible(aiTab);
     addAndMakeVisible(arrangement);
     addAndMakeVisible(devices);
-    addChildComponent(infoSpectrum);
+    addChildComponent(infoAnalyser);
+    infoAnalyser.onOpen = [this] {
+        if (!state_.mixView && !setMixView(true, false)) return;
+        chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Analysis));
+    };
     addAndMakeVisible(dockResizer);
     addChildComponent(clipView);
     addChildComponent(clipResizer);
@@ -1102,20 +1106,12 @@ void AdiRootComponent::frame() noexcept {
     }
     if (infoShown_)
         hover(juce::Desktop::getInstance().getMainMouseSource().getComponentUnderMouse());
-    infoSpectrum.setBounds(infoArea_.reduced(look::border));
-    infoSpectrum.setVisible(infoShown_ && !infoArea_.isEmpty() && infoText_.isEmpty());
-    infoSpectrum.setClassicControls(mixViewPanel.analysis.view.classicControls());
-    infoSpectrum.setMode(mixViewPanel.analysis.mode());
-    infoSpectrum.setSource(mixViewPanel.analysis.point());
-    infoSpectrum.setChannel(mixViewPanel.analysis.view.channel());
-    infoSpectrum.setPalette(mixViewPanel.analysis.view.palette(), mixViewPanel.analysis.view.paletteReversed());
-    infoSpectrum.setSpectrumSlope(mixViewPanel.analysis.view.spectrumSlope());
-    if (infoSpectrum.mode() == SharedSpectrumView::Mode::Compare) {
-        const auto selected = analysisTrack(true);
-        const auto *named = reader().findTrack(selected);
-        infoSpectrum.presentComparison(sharedAnalysis, analysisTrack(), selected, named ? std::string_view(named->name) : std::string_view{});
-    } else infoSpectrum.present(sharedAnalysis, analysisTrack(mixViewPanel.analysis.source() == AnalysisPane::Source::Selected));
-    infoSpectrum.frame();
+    auto infoBounds = infoArea_.reduced(look::border);
+    const bool showAnalyser = infoShown_ && !infoBounds.isEmpty() && infoText_.isEmpty();
+    infoAnalyser.setBounds(infoBounds);
+    infoAnalyser.setVisible(showAnalyser);
+    const auto infoTrack = showAnalyser ? mixViewPanel.analysers.target(analysisTrack(), analysisTrack(true)) : 0;
+    infoAnalyser.frame(sharedAnalysis, infoTrack, mixViewPanel.analysis.view);
     // Live's Follow (§6.2): the arrangement keeps the playhead on screen while it plays,
     // unless an edit, a sideways scroll or a click on the ruler paused it.
     if (state_.follow && playing_ && !arrangement.followPaused &&
@@ -1150,7 +1146,7 @@ void AdiRootComponent::frame() noexcept {
 }
 void AdiRootComponent::hover(juce::Component *c) {
     // A boxed analyzer never replaces itself with its own Info tooltip.
-    if (c == &infoSpectrum || (c && infoSpectrum.isParentOf(c))) c = nullptr;
+    if (c == &infoAnalyser || (c && infoAnalyser.isParentOf(c))) c = nullptr;
     if (c != nullptr && c != this && !isParentOf(c))
         c = nullptr;
     // The nearest element that can describe itself, as Live's Info View does.

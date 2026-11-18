@@ -120,7 +120,7 @@ void SharedSpectrumView::setMode(Mode mode) {
         setInterceptsMouseClicks(false, fullControls_);
         addAndMakeVisible(*classic_);
         presentClassic();
-    } else setInterceptsMouseClicks(mode_ == Mode::Compare && fullControls_, false);
+    } else setInterceptsMouseClicks(openAction_ || (mode_ == Mode::Compare && fullControls_), false);
     updateDemand(); repaint();
 }
 void SharedSpectrumView::setClassicControls(const ClassicScopeControls &controls) {
@@ -357,6 +357,7 @@ void SharedSpectrumView::updateDemand() noexcept {
             case Mode::Scope: request.outputs = SharedAnalysis::Scope; break;
             case Mode::Meters: request.outputs = SharedAnalysis::Meters; break;
             case Mode::Phase: request.outputs = SharedAnalysis::Phase; break;
+            case Mode::ChannelReadout: request.outputs = SharedAnalysis::Meters | SharedAnalysis::Phase; break;
             case Mode::Spectrogram: request.outputs = SharedAnalysis::Spectrogram; break;
             case Mode::ClassicScope: case Mode::Compare: case Mode::StereoEnvelope: return;
             case Mode::SpectrumAverage: request.outputs = SharedAnalysis::Average1s; break;
@@ -539,7 +540,7 @@ void SharedSpectrumView::updateRaster() {
 }
 void SharedSpectrumView::updateMainMeter() noexcept {
     std::optional<MainMeterSnapshot> next;
-    if (mode_ == Mode::Meters && point_ == engine::ScopePoint::PostFader && device_ == 0 && shown_ &&
+    if ((mode_ == Mode::Meters || mode_ == Mode::ChannelReadout) && point_ == engine::ScopePoint::PostFader && device_ == 0 && shown_ &&
         !frozen_ && eligible()) {
         if (const auto source = mainMeterSource_.lock(); source && source->track == track_ && source->read) {
             try {
@@ -592,6 +593,13 @@ void SharedSpectrumView::mouseMove(const juce::MouseEvent &e) {
 }
 void SharedSpectrumView::mouseExit(const juce::MouseEvent &) {
     if (comparePointerX_ >= 0) { comparePointerX_ = -1; repaint(); }
+}
+void SharedSpectrumView::setOpenAction(std::function<void()> action) {
+    openAction_ = std::move(action);
+    setInterceptsMouseClicks(openAction_ || (mode_ == Mode::Compare && fullControls_), classic_ && fullControls_);
+}
+void SharedSpectrumView::mouseUp(const juce::MouseEvent &e) {
+    if (openAction_ && e.mouseWasClicked() && e.mods.isLeftButtonDown()) openAction_();
 }
 void SharedSpectrumView::paintStereoEnvelope(juce::Graphics &g) {
     auto area = getLocalBounds().toFloat().reduced(6.f);
@@ -702,6 +710,28 @@ void SharedSpectrumView::paint(juce::Graphics &g) {
     if (mode_ == Mode::Compare) { paintComparison(g); return; }
     if (mode_ == Mode::StereoEnvelope) { paintStereoEnvelope(g); return; }
     if (mode_ == Mode::ClassicScope) return; // Original skin and trace are rendered by the child.
+    if (mode_ == Mode::ChannelReadout) {
+        auto row = getLocalBounds();
+        g.setColour(look::textOnBand); g.setFont(look::font(10.f));
+        if (!shown_) { g.drawText(status_ == Status::Unavailable ? "Unavailable" : "Waiting for audio", row, juce::Justification::centredLeft); return; }
+        const auto peak = std::max(shown_->peak[0], shown_->peak[1]);
+        const double left = shown_->rms[0], right = shown_->rms[1];
+        const double sum = left * left + right * right;
+        const double sideFraction = sum > 0 ? .5 - left * right * shown_->correlation / sum : 0;
+        const auto clips = std::ranges::count_if(shown_->scopeLeft, [](float x) { return std::abs(x) >= 1.f; }) +
+                           std::ranges::count_if(shown_->scopeRight, [](float x) { return std::abs(x) >= 1.f; });
+        const int width = row.getWidth();
+        const std::array<juce::String, 6> numbers{
+            peak > 0 ? juce::String(20. * std::log10(peak), 1) : juce::String("-inf"),
+            sum > 0 ? juce::String(20. * std::log10(peak / std::sqrt(.5 * sum)), 1) : juce::String("-"),
+            juce::String(100. * std::clamp(sideFraction, 0., 1.), 0),
+            juce::String(shown_->correlation, 2), juce::String(static_cast<juce::int64>(clips)),
+            mainMeter_ ? meterNumber(mainMeter_->momentaryLufs) : juce::String("-")};
+        for (int i = 0; i < 6; ++i)
+            g.drawText(numbers[static_cast<std::size_t>(i)], row.withX(i * width / 6).withWidth((i+1) * width / 6 - i * width / 6),
+                       juce::Justification::centredLeft, true);
+        return;
+    }
     const auto area = getLocalBounds().toFloat().reduced(5.f);
     if (area.isEmpty()) return;
     g.setColour(look::textOnBand);
@@ -914,7 +944,7 @@ void AnalysisPane::setMode(SharedSpectrumView::Mode mode) {
     view.setMode(mode); modeBox.setSelectedId(static_cast<int>(mode) + 1, juce::dontSendNotification);
     const bool spectrum = mode == SharedSpectrumView::Mode::Spectrum || mode == SharedSpectrumView::Mode::SpectrumAverage;
     const bool compare = mode == SharedSpectrumView::Mode::Compare;
-    sourceBox.setVisible(!compare); holdButton.setVisible(compare);
+    sourceBox.setVisible(!compare && !pageSource_); holdButton.setVisible(compare);
     channelBox.setEnabled(spectrum || mode == SharedSpectrumView::Mode::Spectrogram || compare);
     paletteBox.setEnabled(mode == SharedSpectrumView::Mode::Spectrogram);
     reverseButton.setEnabled(mode == SharedSpectrumView::Mode::Spectrogram);
