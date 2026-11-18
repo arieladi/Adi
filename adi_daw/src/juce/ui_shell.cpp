@@ -30,10 +30,8 @@ bool keyIsDown(int code) {
             (juce::KeyPress::isKeyCurrentlyDown(std::toupper(code)) ||
              juce::KeyPress::isKeyCurrentlyDown(std::tolower(code))));
 }
-// Live's measures, in points at 100 % (ui_look.hpp): the control bar, the Status Bar,
-// the AI tab, the Info View's width and the browser's preview strip.
-constexpr int kTransportHeight = look::controlBarHeight, kStatusHeight = look::statusBarHeight,
-              kTabHeight = 20;
+// Live's measures, in points at 100 %: the AI tab, the Info View's width and the browser's preview strip.
+constexpr int kTabHeight = 20;
 constexpr int kInfoWidth = 200, kPreviewHeight = 27;
 // Interface zoom steps per window. PROVISIONAL: Live's own list is to be
 // measured (ADR-0203 d26); 100 % is the start and the steps are symmetric.
@@ -80,6 +78,17 @@ void AppCommands::reload() {
     recordingDefaults_.keepMonitoringLatency = flag(settings_, "audio.keepMonitoringLatency", true);
     linkLoop_ = flag(settings_, "editing.linkLoopToSelection", false);
     splitAll_ = flag(settings_, "editing.splitAllWithNoSelection", true);
+    // The theme and the density (DF-W24): `lookfeel.theme` ("os" and anything unknown read as Dark,
+    // the default) and `lookfeel.density` (Compact until the registry has the key). A change
+    // repaints every window at once.
+    const auto word = [this](const char *key) {
+        const auto v = settings_.get(key);
+        return v.is_string() ? v.get<std::string>() : std::string{};
+    };
+    if (look::apply(themeFromSetting(word("lookfeel.theme")), densityFromSetting(word("lookfeel.density"))))
+        for (int i = 0; i < juce::Desktop::getInstance().getNumComponents(); ++i)
+            if (auto *c = juce::Desktop::getInstance().getComponent(i))
+                c->repaint();
     // A preset changes default keys, so the old registrations go first.
     manager.clearCommands();
     manager.registerAllCommandsForTarget(this);
@@ -885,13 +894,13 @@ void StatusBar::paint(juce::Graphics &g) {
     }
     const bool error = !root_.error().empty();
     g.setColour(look::text);
-    g.setFont(look::font(12.5f));
+    g.setFont(look::font(look::fontHeading));
     g.drawText(error ? juce::String(root_.error()) : root_.selectionText(), message.reduced(8, 0),
                juce::Justification::centredLeft);
     // The selected track's name, as Live shows it at the right.
     const auto rows = root_.arrangement.geometry.rows(root_.reader());
     if (const auto i = rows.find(root_.arrangement.geometry.selection.track); i < rows.size()) {
-        g.setFont(look::font(11.5f));
+        g.setFont(look::font(look::fontBody));
         g.drawText(juce::String::fromUTF8(displayName(rows[i].track->name, i + 1).c_str()),
                    track.reduced(6, 0).withWidth(44), juce::Justification::centredLeft);
     }
@@ -1226,9 +1235,9 @@ double AdiRootComponent::bpm() const noexcept {
 }
 void AdiRootComponent::resized() {
     const int w = getWidth(), h = getHeight(), gap = look::gap;
-    transport.setBounds(0, 0, w, kTransportHeight);
-    status.setBounds(0, h - kStatusHeight, w, kStatusHeight);
-    const int top = kTransportHeight, bottom = h - kStatusHeight;
+    transport.setBounds(0, 0, w, look::controlBarHeight);
+    status.setBounds(0, h - look::statusBarHeight, w, look::statusBarHeight);
+    const int top = look::controlBarHeight, bottom = h - look::statusBarHeight;
     const int body = std::max(0, bottom - top);
     // Switching workspaces is presentation only. Leave the Arrangement geometry and its
     // saved panel, zoom and selection settings alone until it becomes visible again.
@@ -1408,7 +1417,7 @@ void AdiRootComponent::paint(juce::Graphics &g) {
     // Live's panels have a dark 4 pt edge with rounded corners.
     auto panel = [&g](juce::Rectangle<int> r) {
         g.setColour(look::band);
-        g.fillRoundedRectangle(r.toFloat(), 5.f);
+        g.fillRoundedRectangle(r.toFloat(), look::radiusControl);
     };
     if (!deviceArea_.isEmpty())
         panel(deviceArea_);
@@ -1427,11 +1436,11 @@ void AdiRootComponent::paint(juce::Graphics &g) {
         const auto title = split < 0 ? infoText_ : infoText_.substring(0, split);
         const auto body = split < 0 ? juce::String() : infoText_.substring(split + 1);
         g.setColour(look::text);
-        g.setFont(look::font(12.f, true));
+        g.setFont(look::font(look::fontField, true));
         g.drawText(title, titleBar.reduced(5, 0), juce::Justification::centredLeft);
         // Live's body text: small, on a 15 pt line.
         juce::AttributedString words(body);
-        words.setFont(look::font(11.f));
+        words.setFont(look::font(look::fontLabel));
         words.setColour(look::text);
         words.setLineSpacing(2.5f);
         juce::TextLayout layout;
@@ -1467,7 +1476,7 @@ bool AdiRootComponent::keyPressed(const juce::KeyPress &key) {
     return commands_.key(key, *this);
 }
 void AdiRootComponent::resizeMixerView(int height) {
-    const int body = getHeight() - kTransportHeight - kStatusHeight - deviceArea_.getHeight();
+    const int body = getHeight() - look::controlBarHeight - look::statusBarHeight - deviceArea_.getHeight();
     state_.mixerViewHeight =
         std::clamp(height, 120,
                    std::max(120, body - arrangement.topHeight() - state_.laneHeight));
@@ -1490,7 +1499,7 @@ void AdiRootComponent::toggleClipViewFull() {
     resizeClipView(4000);
 }
 void AdiRootComponent::resizeDevices(int height) {
-    const int ceiling = getHeight() - kTransportHeight - kStatusHeight - look::gap -
+    const int ceiling = getHeight() - look::controlBarHeight - look::statusBarHeight - look::gap -
                         arrangement.topHeight() - state_.laneHeight;
     state_.setDeviceHeight(std::min(height, ceiling));
     resized();
@@ -2412,11 +2421,173 @@ bool AdiRootComponent::dropAudio(const std::string &utf8Path, std::int64_t track
 }
 bool AdiRootComponent::dropAudioFiles(const std::vector<std::pair<std::string, std::string>> &files,
                                       std::int64_t track, std::int64_t pos, bool separate) {
-    // Where it lands is checked before the files are read; the batch is built from the CURRENT cell.
+    // Where it lands is checked before anything is asked or read.
     if (!view_.current())
         return fail("Dropping audio needs an open project.");
     if (auto refusal = audioDropRefusal(*view_.current(), track); !refusal.empty())
         return fail(std::move(refusal));
+    if (importing_)
+        return fail("The last drop is still being imported.");
+    if (importPrompt_)
+        return fail("Answer the import prompt first.");
+    // ADI's prompt (E5) while `editing.importOptions` asks and the import with choices is wired;
+    // else the last choices.
+    const auto last = importChoicesFrom(commands_.settings());
+    if (importMaterial && importAsks(commands_.settings())) {
+        importPrompt_ = std::make_unique<ImportPrompt>(
+            files.size(), last,
+            [this, files, track, pos, separate](std::optional<ImportChoices> answer) {
+                // The prompt goes once it is answered (deleted after its own click returns); the drop
+                // goes on with its choices.
+                if (importPrompt_) {
+                    removeChildComponent(importPrompt_.get());
+                    juce::MessageManager::callAsync([prompt = std::shared_ptr<ImportPrompt>(importPrompt_.release())] {});
+                }
+                if (!answer) {
+                    say("Nothing imported.");
+                    return;
+                }
+                // The track may have gone while the prompt was open: the drop's own refusal.
+                if (!view_.current()) {
+                    fail("Dropping audio needs an open project.");
+                    return;
+                }
+                if (auto refusal = audioDropRefusal(*view_.current(), track); !refusal.empty()) {
+                    fail(std::move(refusal));
+                    return;
+                }
+                std::string why;
+                const bool kept = keepImportChoices(commands_.writableSettings(), *answer, why,
+                                                    juce::Time::currentTimeMillis() * 1000);
+                dropWithChoices(files, track, pos, separate, *answer);
+                if (!kept) {
+                    const auto warning = "The import's choices were used but not saved: " + why;
+                    if (importing_)
+                        importing_->warning = warning;
+                    else
+                        say(warning);
+                }
+            });
+        addAndMakeVisible(*importPrompt_);
+        importPrompt_->setBounds(getLocalBounds().withSizeKeepingCentre(380, 214));
+        importPrompt_->toFront(true);
+        return true;
+    }
+    return dropWithChoices(files, track, pos, separate, last);
+}
+bool AdiRootComponent::dropWithChoices(const std::vector<std::pair<std::string, std::string>> &files,
+                                       std::int64_t track, std::int64_t pos, bool separate,
+                                       const ImportChoices &choices) {
+    if (!choices.any() || !importMaterial)
+        return dropPlain(files, track, pos, separate);
+    if (files.empty())
+        return fail("Drop an audio file.");
+    // One file at a time, each one undo step: the engine imports one file into one clip.
+    importing_ = PendingImport{files, track, std::max<std::int64_t>(0, pos), separate, choices, 0, 0, 0, 0, 0, 0, {}};
+    importNext();
+    return true;
+}
+void AdiRootComponent::finishImport(const std::string &why) {
+    if (!importing_)
+        return;
+    // A refused file leaves nothing: the track this queue made for it goes, while its step is still
+    // the latest.
+    std::string message = why;
+    if (!why.empty() && importing_->madeStep != 0)
+        if (const auto step = submitter_.nextUndo(); step && step->txnId == importing_->madeStep) {
+            if (submitter_.undo().ok && afterEdit)
+                afterEdit();
+        }
+    // Stopped part-way through several files: what landed, and what was not tried.
+    if (!why.empty() && importing_->files.size() > 1) {
+        const auto &pending = *importing_;
+        const auto untried = pending.files.size() - pending.next - 1;
+        if (pending.landed > 0 || untried > 0)
+            message += " (" + std::to_string(pending.landed) + (pending.landed == 1 ? " file" : " files") +
+                       " imported; " + std::to_string(untried) + " not tried.)";
+    }
+    if (!importing_->warning.empty())
+        message += (message.empty() ? "" : " ") + importing_->warning;
+    const auto first = importing_->firstClip, onTrack = importing_->firstTrack;
+    importing_.reset();
+    if (first != 0) {
+        // The first clip selected, as a click on it selects it.
+        auto &sel = arrangement.geometry.selection;
+        sel.track = onTrack;
+        sel.toTrack = 0;
+        sel.picked.clear();
+        sel.clip = first;
+        sel.pickedClips.clear();
+        if (const auto now = view_.current())
+            if (const auto *t = now->findTrack(onTrack))
+                for (const auto &c : t->clips)
+                    if (c->id == first) {
+                        sel.start = c->posTicks;
+                        sel.end = c->posTicks + c->lengthTicks;
+                    }
+        publishSelection();
+    }
+    if (!message.empty())
+        say(message);
+    else
+        error_.clear();
+    dirty_.mark(DirtySet::Status);
+}
+void AdiRootComponent::importNext() {
+    if (!importing_)
+        return;
+    auto &job = *importing_;
+    if (job.next >= job.files.size())
+        return finishImport({});
+    const auto current = view_.current();
+    if (!current)
+        return finishImport("The project closed during the import.");
+    // A new audio track first when the drop asks for one: below the tracks, or each file after the
+    // first with Ctrl/Cmd held. Its own undo step.
+    std::int64_t on = job.track;
+    job.madeTrack = job.madeStep = 0;
+    if (on == 0 || (job.separate && job.next > 0)) {
+        auto made = newAudioTrack(*current, &commands_.recordingDefaults());
+        if (!submitEdits(std::move(made.ops)))
+            return finishImport(error_);
+        on = made.select;
+        job.madeTrack = on;
+        if (const auto step = submitter_.nextUndo())
+            job.madeStep = step->txnId;
+        if (job.track == 0)
+            job.track = on;
+    }
+    const auto at = job.pos;
+    const auto &[path, name] = job.files[job.next];
+    say("Importing " + name + "...");
+    const bool started = importMaterial(path, on, at, job.choices, [this, on](std::int64_t clip, const std::string &why) {
+        if (!importing_)
+            return;
+        if (clip == 0)
+            return finishImport(why.empty() ? std::string("The file was not imported.") : why);
+        auto &pending = *importing_;
+        ++pending.landed;
+        pending.madeTrack = pending.madeStep = 0;
+        if (pending.firstClip == 0) {
+            pending.firstClip = clip;
+            pending.firstTrack = on;
+        }
+        // The next file after this one on the same track; on its own track it starts where the drop did.
+        if (!pending.separate)
+            if (const auto now = view_.current())
+                if (const auto *t = now->findTrack(on))
+                    for (const auto &c : t->clips)
+                        if (c->id == clip)
+                            pending.pos = c->posTicks + c->lengthTicks;
+        ++pending.next;
+        importNext();
+    });
+    if (!started && importing_)
+        finishImport("The last import is still being prepared: drop " + name + " again when it ends.");
+}
+bool AdiRootComponent::dropPlain(const std::vector<std::pair<std::string, std::string>> &files,
+                                 std::int64_t track, std::int64_t pos, bool separate) {
+    // The batch is built from the CURRENT cell.
     if (!importAudio)
         return fail("Dropping audio needs an open project.");
     // Each file captured before the batch lands: a new pool row takes an id past the ones the files
@@ -3600,7 +3771,7 @@ void ZoomHost::resized() {
 }
 AdiWindow::AdiWindow(std::unique_ptr<AdiRootComponent> root, AppCommands &commands,
                      bool onDesktop)
-    : DocumentWindow("ADI", juce::Colour(0xff171a20), DocumentWindow::allButtons, onDesktop),
+    : DocumentWindow("ADI", look::windowBack, DocumentWindow::allButtons, onDesktop),
       root_(root.get()), commands_(commands), clock_(this, [this](double) {
           followSettings();
           root_->frame();
@@ -3679,5 +3850,107 @@ bool AdiWindow::keyPressed(const juce::KeyPress &key, juce::Component *) {
 bool AdiWindow::keyStateChanged(bool isKeyDown, juce::Component *) {
     // A held key comes up wherever the focus is: the root lets it go.
     return root_->keyStateChanged(isKeyDown);
+}
+AdiRootComponent::ImportPrompt::ImportPrompt(std::size_t files, const ImportChoices &choices,
+                                             std::function<void(std::optional<ImportChoices>)> reply)
+    : title_(files == 1 ? juce::String("Import Audio") : "Import " + juce::String(static_cast<int>(files)) + " Audio Files"),
+      answer_(std::move(reply)) {
+    for (auto *b : {&warp, &fades, &copy})
+        addAndMakeVisible(*b);
+    warp.setToggleState(choices.warp, juce::dontSendNotification);
+    fades.setToggleState(choices.edgeFades, juce::dontSendNotification);
+    copy.setToggleState(choices.copyIn, juce::dontSendNotification);
+    // Live's Warp modes, in Live's order (manual 9.2.1); ADI's stretch is its own (ADR-0061).
+    int item = 1;
+    for (const auto m : {audio::WarpMode::Beats, audio::WarpMode::Tones, audio::WarpMode::Texture, audio::WarpMode::RePitch,
+                         audio::WarpMode::Complex, audio::WarpMode::ComplexPro}) {
+        static const char *names[] = {"Beats", "Tones", "Texture", "Re-Pitch", "Complex", "Complex Pro"};
+        mode.addItem(names[item - 1], item);
+        if (m == choices.mode)
+            mode.setSelectedId(item, juce::dontSendNotification);
+        ++item;
+    }
+    mode.setEnabled(choices.warp);
+    warp.onClick = [this] { mode.setEnabled(warp.getToggleState()); };
+    addAndMakeVisible(mode);
+    addAndMakeVisible(import);
+    addAndMakeVisible(cancel);
+    import.onClick = [this] { this->answer(true); };
+    cancel.onClick = [this] { this->answer(false); };
+    setWantsKeyboardFocus(true);
+}
+ImportChoices AdiRootComponent::ImportPrompt::choices() const {
+    ImportChoices out;
+    out.warp = warp.getToggleState();
+    out.edgeFades = fades.getToggleState();
+    out.copyIn = copy.getToggleState();
+    static constexpr audio::WarpMode modes[] = {audio::WarpMode::Beats, audio::WarpMode::Tones, audio::WarpMode::Texture,
+                                                audio::WarpMode::RePitch, audio::WarpMode::Complex, audio::WarpMode::ComplexPro};
+    if (const auto id = mode.getSelectedId(); id >= 1 && id <= 6)
+        out.mode = modes[id - 1];
+    return out;
+}
+void AdiRootComponent::ImportPrompt::answer(bool importing) {
+    if (!answer_)
+        return;
+    auto reply = std::move(answer_);
+    answer_ = nullptr;
+    reply(importing ? std::optional<ImportChoices>(choices()) : std::nullopt);
+}
+bool AdiRootComponent::ImportPrompt::keyPressed(const juce::KeyPress &key) {
+    if (key == juce::KeyPress::returnKey) {
+        answer(true);
+        return true;
+    }
+    if (key == juce::KeyPress::escapeKey) {
+        answer(false);
+        return true;
+    }
+    if (key.getKeyCode() == juce::KeyPress::tabKey) {
+        // Round its own controls, whatever the window's Tab setting.
+        std::array<juce::Component *, 6> order{&warp, &mode, &fades, &copy, &import, &cancel};
+        const auto at = std::find(order.begin(), order.end(), getCurrentlyFocusedComponent());
+        const auto step = key.getModifiers().isShiftDown() ? order.size() - 1 : 1;
+        const auto from = at == order.end() ? (step == 1 ? order.size() - 1 : 0)
+                                            : static_cast<std::size_t>(at - order.begin());
+        for (std::size_t n = 1; n <= order.size(); ++n) {
+            auto *next = order[(from + n * step) % order.size()];
+            if (next->isEnabled()) {
+                next->grabKeyboardFocus();
+                break;
+            }
+        }
+        return true;
+    }
+    return true;
+}
+void AdiRootComponent::ImportPrompt::paint(juce::Graphics &g) {
+    // A panel in Live's look: its title bar, then the choices, then a line on where they live.
+    g.setColour(look::panel);
+    g.fillRoundedRectangle(getLocalBounds().toFloat(), look::radiusControl);
+    g.setColour(look::field);
+    g.fillRect(getLocalBounds().withHeight(24).reduced(1, 1));
+    g.setColour(look::text);
+    g.setFont(look::font(look::fontHeading, true));
+    g.drawText(title_, getLocalBounds().withHeight(24).reduced(8, 0), juce::Justification::centredLeft);
+    g.setFont(look::font(look::fontLabel));
+    g.drawFittedText("All off by default. The last choices are kept; Settings > Editing > Audio import options "
+                     "turns this prompt off.",
+                     getLocalBounds().withTrimmedTop(122).withHeight(44).reduced(10, 0), juce::Justification::topLeft, 3,
+                     1.0f);
+    g.setColour(look::separator);
+    g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(0.5f), look::radiusControl, look::hairline);
+}
+void AdiRootComponent::ImportPrompt::resized() {
+    auto r = getLocalBounds().withTrimmedTop(32).reduced(10, 0);
+    auto row = r.removeFromTop(26);
+    warp.setBounds(row.removeFromLeft(90));
+    mode.setBounds(row.removeFromLeft(150).reduced(0, 2));
+    fades.setBounds(r.removeFromTop(26));
+    copy.setBounds(r.removeFromTop(26));
+    auto foot = getLocalBounds().removeFromBottom(40).reduced(10, 8);
+    cancel.setBounds(foot.removeFromRight(80));
+    foot.removeFromRight(8);
+    import.setBounds(foot.removeFromRight(80));
 }
 } // namespace adi::ui
