@@ -90,6 +90,7 @@ struct Constants {
     int gapPct = 31;       // a gap, % of the smaller of its two rows; measured from the director's video (ADR-0209)
     int gapMin = 6;        // the smallest gap; win's placement, provisional until experiment X1
     double widthExponent = 0.68; // widths grow as height^0.68; measured from the director's video (ADR-0209)
+    int chainEndSpace = 0;        // optional per-lane trailing action gutter
     int widthRefHeight = 100;    // the height at which a class has its w100 width; win's placement, provisional until experiment X1
     int enlargedCapBaseRows = 2; // the enlarged row leaves at least this many base rows of the list; win's placement, provisional until experiment X2
     // --- Max ---

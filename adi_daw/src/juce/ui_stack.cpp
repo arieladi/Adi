@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_stack.hpp"
+#include "ui_stack_picker.hpp"
+#include "adi/builtin_catalog.hpp"
+#include <tuple>
 #include "ui_devices.hpp"
 #include "ui_look.hpp"
 #include "ui_shell.hpp"
@@ -50,7 +53,11 @@ bool sameStructure(const ParameterPublication *a, const ParameterPublication *b)
 }
 } // namespace
 struct StackTab::State : juce::ScrollBar::Listener {
-    explicit State(StackTab &s) : owner(s) { scrollbar.addListener(this); }
+    explicit State(StackTab &s) : owner(s), model([] {
+        stack::Constants settings;
+        settings.chainEndSpace = 30;
+        return settings;
+    }()) { scrollbar.addListener(this); }
     ~State() override { scrollbar.removeListener(this); }
     void scrollBarMoved(juce::ScrollBar *, double start) override {
         if (!syncing) owner.effects(model.scrollTo(start, clockNow()), false);
@@ -90,6 +97,7 @@ struct StackRow::State {
     std::uint64_t presentation = 0;
     bool destroying = false;
     juce::Component lane;
+    juce::TextButton add{"+"};
     struct Tile {
         stack::ItemRef target;
         std::unique_ptr<DevicePanelView> view;
@@ -102,6 +110,10 @@ StackRow::StackRow(StackTab &s, std::int64_t track)
     setInterceptsMouseClicks(false, true);
     state_->lane.setInterceptsMouseClicks(false, true);
     addAndMakeVisible(state_->lane);
+    state_->add.setTitle("Add device to channel");
+    state_->add.setTooltip("Add a Mix View function, device or plug-in to this channel.");
+    state_->add.onClick = [this] { stack_.showRowAddMenu(state_->presentedRow.ref, state_->add); };
+    addAndMakeVisible(state_->add);
     setTitle("Channel");
     setTooltip("The channel's actual devices. Hover to enlarge; pin to retain a channel.");
 }
@@ -226,6 +238,16 @@ void StackRow::present(const stack::RowGeo &input) {
     state_->presentedChip = chip;
     state_->presentedLane = lane;
     state_->presentedItems.swap(state_->pendingItems);
+    const int end = static_cast<int>(std::ceil(lane.x + lane.width));
+    int x = end;
+    if (!lane.right) {
+        const auto last = state_->presentedItems.empty() ? lane.x + 75.0
+                            : state_->presentedItems.back().x + state_->presentedItems.back().width;
+        x = std::min(end, static_cast<int>(std::ceil(last)));
+    }
+    const int side = std::clamp(getHeight() - 4, 0, 24);
+    state_->add.setBounds(x + 3, (getHeight() - side) / 2, side, side);
+    state_->add.setVisible(lane.mode != stack::LaneMode::None && state_->add.getRight() <= getWidth());
 }
 void StackRow::paint(juce::Graphics &g) {
     const auto &row = state_->presentedRow;
@@ -437,7 +459,7 @@ void StackTab::refreshRows(const SnapshotReader &reader, stack::TimeMs time) {
             for (const auto &d : *state_->publication)
                 state_->chain.push_back({d.track, d.id, d.instance,
                     d.plugin ? stack::ItemClass::Plugin : stack::ItemClass::View, d.name, d.available, d.enabled,
-                    !d.plugin && mix::functionForUid(d.uid) != nullptr, root.devices.folded(d.id)});
+                    !d.plugin && mix::functionForUid(d.uid) != nullptr, d.plugin || root.devices.folded(d.id)});
         stack::tracksFromSnapshot(reader, root.arrangement.geometry, provider(), state_->chain, state_->input);
         effects(model().setRows(state_->input.input(generation, state_->revision), time), false);
         if (!alive || state_->frame != frame || state_->layout != layout) return;
@@ -657,6 +679,61 @@ juce::PopupMenu StackTab::functionMenu() {
                safe->root.current()->findTrack(track);
     });
 }
+juce::PopupMenu StackTab::rowAddMenu(stack::RowRef row) {
+    const auto safe = juce::Component::SafePointer<StackTab>(this);
+    const auto epoch = ++state_->addMenuEpoch;
+    const auto snapshot = root.current();
+    const auto current = [safe, row, epoch, snapshot] {
+        return safe && safe->isShowing() && safe->root.state().mixView && safe->root.state().mixViewTab == 1 &&
+               safe->state_->addMenuEpoch == epoch && safe->root.current() == snapshot && snapshot &&
+               snapshot->findTrack(row.track) && safe->model().rowRef(row.track) == row;
+    };
+    juce::PopupMenu menu;
+    if (!row.valid() || !current()) return menu;
+    menu.addSectionHeader("Mix View tools");
+    const auto functions = root.devices.functionMenuFor(row.track, current, false);
+    for (juce::PopupMenu::MenuItemIterator it(functions); it.next();) menu.addItem(it.getItem());
+    menu.addSectionHeader("Devices");
+    for (const auto &info : builtinCatalog()) {
+        if (mix::functionForUid(info.uid)) continue;
+        juce::PopupMenu::Item item(juce::String(std::string(info.name)));
+        item.isEnabled = info.available && static_cast<bool>(root.loadBuiltin);
+        item.action = [safe, row, current, uid = std::string(info.uid)] {
+            if (current()) safe->root.insertDevice(uid, row.track, {});
+        };
+        menu.addItem(std::move(item));
+    }
+    menu.addSectionHeader("Plug-ins");
+    auto plugins = root.catalogPlugins ? root.catalogPlugins() : std::vector<rows::PluginRef>{};
+    std::set<std::tuple<std::string,std::string,std::optional<std::int64_t>>> seen;
+    std::stable_sort(plugins.begin(), plugins.end(), [](const auto& a, const auto& b) {
+        return std::tie(a.name,a.format) < std::tie(b.name,b.format);
+    });
+    for (const auto& plugin : plugins) {
+        if ((plugin.format != "vst3" && plugin.format != "clap") || plugin.uid.empty() ||
+            !seen.emplace(plugin.format,plugin.uid,plugin.shellId).second) continue;
+        juce::PopupMenu::Item item(juce::String(plugin.name) + " (" + juce::String(plugin.format).toUpperCase() + ")");
+        item.isEnabled = static_cast<bool>(root.loadPlugin);
+        item.action = [safe, row, current, plugin] { if (current() && safe->root.loadPlugin) safe->root.loadPlugin(plugin,row.track); };
+        menu.addItem(std::move(item));
+    }
+    if (root.scanPlugins)
+        menu.addItem("Scan installed plug-ins...", [safe, current] { if (current() && safe->root.scanPlugins) safe->root.scanPlugins(); });
+    return menu;
+}
+void StackTab::showRowAddMenu(stack::RowRef row, juce::Component& anchor) {
+    const juce::Component::SafePointer<StackTab> alive(this);
+    const juce::Component::SafePointer<juce::Component> button(&anchor);
+    cancelInteractions();
+    if (!alive || !button) return;
+    auto menu = rowAddMenu(row);
+    if (!menu.getNumItems()) return;
+    auto picker = std::make_unique<StackAddPicker>(menu);
+    const juce::Component::SafePointer<StackAddPicker> search(picker.get());
+    auto& popup = juce::CallOutBox::launchAsynchronously(std::move(picker), button->getScreenBounds(), nullptr);
+    popup.setDismissalMouseClicksAreAlwaysConsumed(true);
+    if (search) search->focusSearch();
+}
 juce::String StackTab::emptyMessage() const {
     if (!search.getText().isEmpty())
         return "No matching channels or devices.";
@@ -773,6 +850,9 @@ void StackTab::mouseDown(const juce::MouseEvent &e) {
     const juce::Component::SafePointer<StackTab> alive(this);
     if (!fromList(e))
         return;
+    if (dynamic_cast<juce::TextButton*>(e.eventComponent) &&
+        e.eventComponent->getParentComponent() && dynamic_cast<StackRow*>(e.eventComponent->getParentComponent()))
+        return;
     const auto p = modelPoint(e);
     // Hit the geometry that supplied the visible components. Reflowing a newer document
     // here would hit an unseen row at this screen point. Validate the seen identity against
@@ -786,8 +866,12 @@ void StackTab::mouseDown(const juce::MouseEvent &e) {
     const auto button = e.mods.isPopupMenu()          ? stack::Button::Right
                         : e.mods.isMiddleButtonDown() ? stack::Button::Middle
                                                       : stack::Button::Left;
-    const auto fx = model().pointerDownPresented(p.x, p.y, button, mods(e.mods),
+    auto fx = model().pointerDownPresented(p.x, p.y, button, mods(e.mods),
                                                  e.getNumberOfClicks(), presented, clockNow());
+    const auto* clicked = device(fx.hit.item.device);
+    const bool pluginChip = button == stack::Button::Left && fx.hit.part == stack::HitPart::ChainPill &&
+                            clicked && clicked->plugin;
+    if (pluginChip) fx.showDevices = {};
     effects(fx, e.eventComponent == &state_->canvas);
     if (!alive)
         return;
@@ -806,6 +890,10 @@ void StackTab::mouseDown(const juce::MouseEvent &e) {
         }
         if (!alive) return;
         layoutRows();
+        return;
+    }
+    if (pluginChip) {
+        if (validTarget(fx.hit.item)) root.openPluginWindow(fx.hit.item.device);
         return;
     }
     if ((fx.hit.part == stack::HitPart::ChainPill || fx.hit.part == stack::HitPart::ChainItem) &&
@@ -877,6 +965,11 @@ bool StackTab::keyPressed(const juce::KeyPress &key) {
     const auto target = model().focus().item;
     if (target.place == stack::ItemPlace::Chain) {
         const auto code = key.getKeyCode();
+        if (code == juce::KeyPress::returnKey && validTarget(target))
+            if (const auto* data = device(target.device); data && data->plugin) {
+                root.openPluginWindow(target.device);
+                return true;
+            }
         if (key.getModifiers().isCommandDown()) {
             std::optional<DeviceChainStrip::Clip> clip;
             if (code == 'x' || code == 'X') clip = DeviceChainStrip::Clip::Cut;

@@ -229,7 +229,7 @@ class DeviceChainStrip final : public juce::Component, public juce::DragAndDropT
     bool setEnabledExpected(const DevicePanelData &, bool);
     juce::PopupMenu functionMenu();
     // Explicit target and lifetime for another visible surface, without selecting its channel.
-    juce::PopupMenu functionMenuFor(std::int64_t, std::function<bool()> ownerCurrent);
+    juce::PopupMenu functionMenuFor(std::int64_t, std::function<bool()> ownerCurrent, bool includePresets = true);
     bool hasFunction(mix::Function) const;
     bool dropFunction(DevicePanelView &, std::optional<std::int64_t> before);
     void cancelFunctionInteractions();

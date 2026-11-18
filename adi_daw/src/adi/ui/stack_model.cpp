@@ -134,6 +134,7 @@ Constants Constants::scaled(double k) const {
     px(s.trayPillGap);
     px(s.cardGap);
     px(s.laneMinForItems);
+    px(s.chainEndSpace);
     px(s.proposedBase);
     px(s.chevronW);
     px(s.chevronH);
@@ -253,7 +254,7 @@ ProcessorPlan planProcessor(double listWidth, int base, std::span<const KindScop
     const double navFull = view.navigator ? (view.navigatorCollapsed ? c.navigatorCollapsed : c.navigatorWidth) : 0;
     const auto fixedFor = [&](double procW, double navW) {
         const std::size_t parts = 1 + (view.showChain ? 1u : 0u) + (procW > 0 ? 1u : 0u);
-        return static_cast<double>(c.chipColumn) + static_cast<double>(parts - 1) * gap + procW + navW;
+        return static_cast<double>(c.chipColumn) + static_cast<double>(parts - 1) * gap + procW + navW + (view.showChain ? c.chainEndSpace : 0);
     };
     const auto fits = [&](double fixed) {
         const double lane = listWidth - fixed;
@@ -298,7 +299,7 @@ ProcessorPlan planProcessor(double listWidth, int base, std::span<const KindScop
     if (view.layout == RowLayout::ChainFirst) {
         if (view.showChain) {
             p.laneX = x;
-            x += p.laneW + gap;
+            x += p.laneW + c.chainEndSpace + gap;
         }
         p.processorX = x;
     } else {
