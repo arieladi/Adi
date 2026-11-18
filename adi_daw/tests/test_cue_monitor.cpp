@@ -145,6 +145,11 @@ void offline() {
     f.op("cue.setReference",{{"on",true},{"id",2}});
     check(f.load(Precision::Float64,false),"offline session loads saved Cue/reference choices");Block b;f.process(b);
     check(near(b.wide[0][511],0.0025) && b.wide[2][511]==0,"offline rendering excludes reference and ignores Cue audition/mode solo gates");
+    f.main.rightFactor=-.5;
+    check(f.load(Precision::Float64,false,true),"explicit export loads with Cue and reference armed");
+    f.session.setMainAudition(MainAudition::Side); f.process(b);
+    check(near(b.wide[0][511],.0025) && near(b.wide[1][511],-.00125) && b.wide[2][511]==0 && b.wide[3][511]==0,
+          "export retains the original stereo programme while all three monitor choices are armed");
 }
 void selectionAndRole() {
     Fixture f;f.op("cue.setReference",{{"on",false},{"id",2}});check(f.load(),"generic audition fixture loads");Block b;f.process(b);
@@ -225,6 +230,27 @@ void mainListening(Precision precision, bool exporting) {
         check(match && !allocations.load(), "Main audition matrix is exact, physical pair only, export independent and allocation free");
     }
 }
+void listeningWithCueAndReference(Precision precision, int cuePair) {
+    Fixture f;
+    f.main.rightFactor=-.5; f.reference.rightFactor=.25;
+    f.store->db().exec("UPDATE tracks SET muted=1 WHERE id=2");
+    check(f.op("cue.setMode",{{"on",true}}) && f.op("cue.setOutput",{{"first",cuePair}}) &&
+          f.op("cue.setTrack",{{"id",1},{"on",true}}) && f.op("cue.setReference",{{"on",false},{"id",2}}) &&
+          f.load(precision), "asymmetric Main, separate reference and selected cue load");
+    f.session.setMainAudition(MainAudition::Side);
+    Block block;f.process(block);
+    const auto sample = [&](int c) {
+        return precision==Precision::Float32 ? static_cast<double>(block.narrow[c][511]) : block.wide[c][511];
+    };
+    const double side=(.025+.0125)*.5;
+    check(near(sample(0),side+(cuePair==0?.25:0)) && near(sample(1),side+(cuePair==0?-.125:0)) &&
+          near(sample(2),cuePair==0?0:.25) && near(sample(3),cuePair==0?0:-.125),
+          "active stereo cue keeps its original width on shared and separate hardware pairs during Side listen");
+    check(f.op("cue.setReference",{{"on",true}}),"exclusive stereo reference activates");
+    f.process(block);
+    check(near(sample(0),.5) && near(sample(1),.125) && near(sample(2),cuePair==0?0:.5) &&
+          near(sample(3),cuePair==0?0:.125), "exclusive reference keeps its original width and is summed only once");
+}
 void inactiveBits() {
     CueMonitor monitor;CueSettings settings;monitor.publish(settings,48000,64,2,true);GraphHost graph;Block b(64);
     for(auto& channel:b.narrow)for(auto& sample:channel)sample=std::bit_cast<float>(std::uint32_t{0x80000000u});
@@ -248,5 +274,5 @@ void allocation() {
 }
 
 }
-int main(){try{settings();referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();offline();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); }automationLifetime();automationPlays();inactiveBits();coldReference();allocation();}
+int main(){try{settings();referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();offline();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); listeningWithCueAndReference(precision,0); listeningWithCueAndReference(precision,2); }automationLifetime();automationPlays();inactiveBits();coldReference();allocation();}
     catch(const std::exception& e){check(false,e.what());}std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}
