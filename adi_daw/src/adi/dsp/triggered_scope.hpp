@@ -46,6 +46,7 @@ class TriggeredScope final {
     // in output. Invalid input preserves output. Not an ADI factory preset.
     static bool mapNormalized(const Normalized &, Settings &output) noexcept;
     // Owner-stopped replacement; failure preserves the complete previous stream.
+    static bool validSettings(const Settings &) noexcept;
     bool prepare(const Settings &) noexcept;
     bool prepared() const noexcept;
     const Settings *settings() const noexcept;
