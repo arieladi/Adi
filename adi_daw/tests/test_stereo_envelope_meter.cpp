@@ -109,6 +109,65 @@ void holdsBalanceAndDynamics() {
     const double smoothed=.5+-std::expm1(-1./400.)*(std::min(.5,power/.25)-.5);
     check(close(dynamics.reading().dynamicDb[0],-10.*std::log10(2.*smoothed)), "dynamics integrates the linear ratio before logarithmic display");
 }
+void weightingCurves() {
+    using Weighting = Meter::Weighting;
+    constexpr std::array rates{44100., 48000., 96000.};
+    constexpr std::array frequency{50., 125., 500., 1000., 4000., 12000., 20000.};
+    constexpr std::array weights{Weighting::A, Weighting::C, Weighting::K};
+    struct GainRange { double minimum, maximum; };
+    constexpr GainRange expected[3][7] = {
+        {{-33., -27.}, {-19., -14.}, {-4., -2.}, {-.035, .035}, {0., 2.}, {-6., -2.}, {-13., -7.}},
+        {{-3., -.5}, {-.5, .2}, {-.3, .3}, {-.035, .035}, {-2., 0.}, {-8., -4.}, {-14., -9.}},
+        {{-7., -3.}, {-3., -.5}, {-1.5, -.2}, {-.035, .035}, {2.5, 4.}, {2.5, 4.}, {2.5, 4.}}
+    };
+    for (std::size_t rate = 0; rate < rates.size(); ++rate) {
+        auto settings = testSettings;
+        settings.sampleRate = rates[rate];
+        settings.meanSquareSeconds = .05;
+        const auto period = static_cast<std::size_t>(settings.sampleRate);
+        std::vector<float> left(period), right(period);
+        for (std::size_t f = 0; f < frequency.size(); ++f) {
+            for (std::size_t i = 0; i < period; ++i) {
+                left[i] = static_cast<float>(.1 * std::sin(6.283185307179586 * frequency[f] *
+                                                           static_cast<double>(i) / settings.sampleRate));
+                right[i] = -.5f * left[i];
+            }
+            settings.weighting = Weighting::Standard;
+            Meter reference;
+            check(reference.prepare(settings) && reference.process(left,right), "raw meter tone warms");
+            const auto raw = reference.reading();
+            for (std::size_t mode = 0; mode < weights.size(); ++mode) {
+                settings.weighting = weights[mode];
+                Meter meter;
+                check(meter.prepare(settings) && meter.process(left,right), "weighted meter tone warms");
+                const auto first = meter.reading();
+                check(first.peak == raw.peak && first.peakHold == raw.peakHold &&
+                          first.maximumPeak == raw.maximumPeak && first.floatingPeak == raw.floatingPeak &&
+                          first.signCoincidence == raw.signCoincidence && first.balance == raw.balance,
+                      "weighting is passive and preserves unweighted spatial and peak values");
+                double power = 0.;
+                constexpr std::size_t count = 157;
+                bool accepted = true;
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto firstFrame = i * period / count;
+                    const auto frames = (i + 1) * period / count - firstFrame;
+                    accepted &= meter.process(std::span(left).subspan(firstFrame,frames),
+                                              std::span(right).subspan(firstFrame,frames));
+                    const auto value = meter.reading().sineReferencedRms[0];
+                    power += value * value;
+                }
+                const double gain = 10. * std::log10(power / (count * .01));
+                const auto range = expected[mode][f];
+                if (!accepted || !std::isfinite(gain) || gain < range.minimum || gain > range.maximum) {
+                    std::fprintf(stderr, "FAIL %.0f Hz at %.0f mode %zu expected [%g, %g] measured %.6f\n",
+                                 frequency[f], rates[rate], mode, range.minimum, range.maximum, gain);
+                    ++failures;
+                }
+            }
+        }
+    }
+}
+
 void partitionAndSine() {
     constexpr std::size_t n = 64000;
     constexpr std::array<float, 4> cycle{0, .125f, 0, -.125f};
@@ -138,5 +197,6 @@ int main() {
     floorAndRecall();
     partitionAndSine();
     holdsBalanceAndDynamics();
+    weightingCurves();
     return failures == 0 ? 0 : 1;
 }
