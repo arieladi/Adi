@@ -9478,30 +9478,44 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
         panel.setBounds(before); panel.frame(root.reader());
     }
     {
+        UiPeerRoot peer;
+        peer.setSize(root.getWidth(), root.getHeight());
+        peer.addAndMakeVisible(root);
+        peer.setVisible(true);
+        peer.addToDesktop(0);
         const auto operations = value(*store, "SELECT count(*) FROM ops");
-        panel.analysis.setMode(SharedSpectrumView::Mode::Spectrogram);
+        panel.tabs[static_cast<std::size_t>(MixViewPanel::Tab::Analysis)]->onClick();
+        panel.analysers.pageBox.setSelectedId(static_cast<int>(MixAnalysers::Page::Spectrogram) + 1, juce::sendNotificationSync);
+        root.frame();
+        auto &mixInfo = panel.info;
+        check(panel.analysis.isShowing() && mixInfo.preview.isShowing() && !root.infoSpectrum.isShowing(),
+              "full analyser controls and Mix View's channel Info are on screen together");
         panel.analysis.paletteBox.setSelectedId(static_cast<int>(palettes::find("viridis")) + 1, juce::sendNotificationSync);
         panel.analysis.reverseButton.setToggleState(true, juce::dontSendNotification); panel.analysis.reverseButton.onClick();
         root.frame();
         check(root.state().analysisPalette == "viridis" && root.state().analysisPaletteReverse &&
                   persistence.load("mix").analysisPalette == "viridis" && persistence.load("mix").analysisPaletteReverse,
               "palette controls save the parent's per-window visual choice");
-        check(root.infoSpectrum.palette() == "viridis" && root.infoSpectrum.paletteReversed() &&
-                  root.infoSpectrum.mode() == SharedSpectrumView::Mode::Spectrogram && root.infoSpectrum.point() == panel.analysis.point(),
-              "compact Info defaults to spectrogram and shares the source point and palette");
-        root.infoAnalyserMode.setSelectedId(2, juce::sendNotificationSync); root.frame();
-        check(root.infoSpectrum.mode() == SharedSpectrumView::Mode::Spectrum && panel.analysis.mode() == SharedSpectrumView::Mode::Spectrogram,
-              "compact Info can switch to Spectrum independently of the full page");
-        root.infoAnalyserMode.setSelectedId(1, juce::sendNotificationSync);
+        check(mixInfo.preview.palette() == "viridis" && mixInfo.preview.paletteReversed() &&
+                  mixInfo.preview.mode() == SharedSpectrumView::Mode::Spectrogram && mixInfo.preview.point() == panel.analysis.point(),
+              "Mix View Info defaults to spectrogram and shares the source point and palette");
+        mixInfo.modeBox.setSelectedId(2, juce::sendNotificationSync); root.frame();
+        check(mixInfo.preview.mode() == SharedSpectrumView::Mode::Spectrum && panel.analysis.mode() == SharedSpectrumView::Mode::Spectrogram,
+              "Mix View Info can switch to Spectrum independently of the analyser page");
         check(value(*store, "SELECT count(*) FROM ops") == operations, "palette choices never create audio edits or undo operations");
+        panel.analysers.pageBox.setSelectedId(static_cast<int>(MixAnalysers::Page::Spectrum) + 1, juce::sendNotificationSync);
         panel.analysis.slopeBox.setSelectedId(2, juce::sendNotificationSync); root.frame();
         check(root.state().analysisSpectrumSlope == "tilt45" && persistence.load("mix").analysisSpectrumSlope == "tilt45" &&
-                  root.infoSpectrum.spectrumSlope() == SpectrumSlope::Tilt45 && value(*store, "SELECT count(*) FROM ops") == operations,
-              "Spectrum slope persists as view state and compact Info follows without audio edits");
+                  mixInfo.preview.spectrumSlope() == SpectrumSlope::Tilt45 && value(*store, "SELECT count(*) FROM ops") == operations,
+              "Spectrum slope persists as view state and visible channel Info follows without audio edits");
         panel.analysis.slopeBox.setSelectedId(1, juce::sendNotificationSync);
+        mixInfo.modeBox.setSelectedId(1, juce::sendNotificationSync);
+        panel.analysers.pageBox.setSelectedId(static_cast<int>(MixAnalysers::Page::Spectrogram) + 1, juce::sendNotificationSync);
         panel.analysis.paletteBox.setSelectedId(1, juce::sendNotificationSync);
         panel.analysis.reverseButton.setToggleState(false, juce::dontSendNotification); panel.analysis.reverseButton.onClick();
-        panel.analysis.setMode(SharedSpectrumView::Mode::Spectrum); root.frame();
+        panel.analysers.pageBox.setSelectedId(static_cast<int>(MixAnalysers::Page::All) + 1, juce::sendNotificationSync);
+        root.frame();
+        peer.removeChildComponent(&root);
     }
     check(root.chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Focus)), "open Focus");
     root.frame();
@@ -10461,25 +10475,34 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                 auto &mix = actual.mixViewPanel;
                 const auto savedBroker = actual.sharedAnalysis;
                 auto tap = std::make_shared<engine::ScopeTap>(48000, SharedAnalysis::kTapSeconds);
+                auto selectedTap = std::make_shared<engine::ScopeTap>(48000, SharedAnalysis::kTapSeconds);
                 int acquired = 0, released = 0;
+                const auto mainTrack = actual.analysisTrack(actual.reader());
                 auto broker = std::make_shared<SharedAnalysis>(
-                    [&](std::int64_t, engine::ScopePoint) { ++acquired; return tap; },
+                    [&](std::int64_t track, engine::ScopePoint) { ++acquired; return track == mainTrack ? tap : selectedTap; },
                     [&](std::int64_t, engine::ScopePoint) { ++released; }, SharedAnalysis::Mode::Manual);
                 actual.sharedAnalysis = broker;
-                mix.setSize(900, 650); mix.setAnalyzerDock(true); mix.frame(actual.reader());
+                mix.setSize(1400, 650); mix.setAnalyzerDock(true); mix.frame(actual.reader());
+                mix.channels.onChoose(2);
                 const int chromeHeight = mix.getHeight() - mix.body().getHeight();
-                mix.setSize(900, chromeHeight + MixViewPanel::kDockMinimumHeight - 1); mix.frame(actual.reader());
+                mix.setSize(1400, chromeHeight + MixViewPanel::kDockMinimumHeight - 1); mix.frame(actual.reader());
+                const auto baseline = broker->stats();
                 check(mix.body().getHeight() == 419 && actual.state().mixAnalyzerDock && !mix.analyzerDockShown() &&
-                          broker->stats().consumers == 0,
-                      "requested dock below 420 px body height releases all its demand and preserves the preference");
-                mix.setSize(900, chromeHeight + MixViewPanel::kDockMinimumHeight); mix.frame(actual.reader());
-                check(mix.body().getHeight() == 420 && mix.analyzerDockShown() && broker->stats().consumers == 3 &&
+                          mix.mainMeter.display.subscribed() && mix.info.preview.subscribed() && mix.info.preview.track() == 2 &&
+                          !mix.analyzerDock.spectrum.subscribed() && !mix.analyzerDock.phase.subscribed() &&
+                          !mix.analyzerDock.meters.subscribed() && baseline.consumers == 2 && baseline.taps == 2,
+                      "below the dock height threshold only the permanent Main meter and selected channel Info retain leases");
+                mix.setSize(1400, chromeHeight + MixViewPanel::kDockMinimumHeight); mix.frame(actual.reader());
+                check(mix.body().getHeight() == 420 && mix.analyzerDockShown() &&
+                          broker->stats().consumers == baseline.consumers + 3 && broker->stats().taps == baseline.taps &&
+                          mix.mainMeter.display.subscribed() && mix.info.preview.subscribed() &&
                           surface.getWidth() >= MixViewPanel::kStackMinimumWidth,
-                      "420 px admission restores all three shared views without taking channel editing width");
+                      "at 420 px the three dock readers join the existing sources alongside channel Info and the permanent meter");
                 std::array<float, 1024> signal{};
                 for (std::size_t i = 0; i < signal.size(); ++i)
                     signal[i] = .5f * std::sin(static_cast<float>(i) * .1f);
                 tap->write(signal.data(), signal.data(), static_cast<std::int32_t>(signal.size()), 0, true);
+                selectedTap->write(signal.data(), signal.data(), static_cast<std::int32_t>(signal.size()), 0, true);
                 broker->pump(); mix.frame(actual.reader());
                 auto &dock = mix.analyzerDock;
                 const auto picture = dock.spectrum.snapshot();
@@ -10520,8 +10543,9 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                           value(document->store(), "SELECT count(*) FROM tracks") == oldTracks &&
                           value(document->store(), "SELECT count(*) FROM devices") == oldDevices && actual.undoTitle(false) == oldUndo,
                       "analyzer controls protect menu and direct track/device actions without changing audio edits or Undo");
-                actual.chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Analysis));
-                mix.analysis.setMode(SharedSpectrumView::Mode::Spectrogram);
+                mix.tabs[static_cast<std::size_t>(MixViewPanel::Tab::Analysis)]->onClick();
+                mix.analysers.pageBox.setSelectedId(static_cast<int>(MixAnalysers::Page::Spectrogram) + 1, juce::sendNotificationSync);
+                mix.frame(actual.reader());
                 mix.analysis.paletteBox.setSelectedId(static_cast<int>(palettes::find("viridis")) + 1, juce::sendNotificationSync);
                 mix.analysis.reverseButton.setToggleState(true, juce::dontSendNotification); mix.analysis.reverseButton.onClick();
                 mix.frame(actual.reader());
@@ -10530,11 +10554,14 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                 mix.analysis.freezeButton.setToggleState(true, juce::dontSendNotification); mix.analysis.freezeButton.onClick();
                 const auto spectralPicture = mix.analysis.view.snapshot(); const auto spectralBefore = broker->stats();
                 const auto image = [&] {
-                    juce::Image picture(juce::Image::RGB, mix.analysis.view.getWidth(), mix.analysis.view.getHeight(), true);
-                    juce::Graphics graphics(picture); mix.analysis.view.paint(graphics); return picture;
+                    juce::Image raster(juce::Image::RGB, mix.analysis.view.getWidth(), mix.analysis.view.getHeight(),
+                                       true, juce::SoftwareImageType());
+                    { juce::Graphics graphics(raster); mix.analysis.view.paint(graphics); }
+                    return raster;
                 };
                 const auto beforeImage = image();
-                check(spectralPicture && mix.analysis.view.frozen(), "palette rollback fixture retains a frozen spectrogram");
+                check(mix.analysis.view.isShowing() && spectralPicture && mix.analysis.view.frozen() &&
+                      (spectralPicture->outputs & SharedAnalysis::Spectrogram) != 0, "palette rollback starts with a true frozen spectrogram");
                 actual.state().zoom = 0;
                 mix.analysis.paletteBox.setSelectedId(static_cast<int>(palettes::find("plasma")) + 1, juce::sendNotificationSync);
                 mix.analysis.reverseButton.setToggleState(false, juce::dontSendNotification); mix.analysis.reverseButton.onClick();
@@ -10547,17 +10574,20 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                           broker->stats().transforms == spectralBefore.transforms && broker->stats().consumers == spectralBefore.consumers,
                       "failed palette/reverse saves preserve frozen measurement, pixels and analysis demand");
                 actual.state().zoom = oldZoom;
-                mix.analysis.view.freeze(false); mix.analysis.setMode(SharedSpectrumView::Mode::Spectrum);
+                mix.analysis.freezeButton.setToggleState(false, juce::dontSendNotification); mix.analysis.freezeButton.onClick();
+                mix.analysers.pageBox.setSelectedId(static_cast<int>(MixAnalysers::Page::Spectrum) + 1, juce::sendNotificationSync);
                 mix.analysis.slopeBox.setSelectedId(2, juce::sendNotificationSync);
                 mix.frame(actual.reader()); tap->write(signal.data(), signal.data(), static_cast<std::int32_t>(signal.size()), 2048, true);
-                broker->pump(); mix.frame(actual.reader()); mix.analysis.view.freeze(true);
+                broker->pump(); mix.frame(actual.reader());
+                mix.analysis.freezeButton.setToggleState(true, juce::dontSendNotification); mix.analysis.freezeButton.onClick();
                 const auto slopePicture = mix.analysis.view.snapshot();
-                const auto slopeImage = mix.analysis.view.createComponentSnapshot(mix.analysis.view.getLocalBounds(), false);
-                check(slopePicture && mix.analysis.view.spectrumSlope() == SpectrumSlope::Tilt45,
+                const auto slopeImage = image();
+                check(mix.analysis.view.isShowing() && mix.analysis.view.frozen() && !mix.analysis.view.displayedSpectrum().empty() &&
+                      slopePicture && mix.analysis.view.spectrumSlope() == SpectrumSlope::Tilt45,
                       "slope rollback fixture contains a retained real Frozen Spectrum");
                 const auto slopeBefore = broker->stats(); actual.state().zoom = 0;
                 mix.analysis.slopeBox.setSelectedId(1, juce::sendNotificationSync);
-                const auto slopeAfter = mix.analysis.view.createComponentSnapshot(mix.analysis.view.getLocalBounds(), false);
+                const auto slopeAfter = image();
                 bool slopePixelsEqual = slopeImage.getBounds() == slopeAfter.getBounds();
                 for (int y = 0; y < slopeImage.getHeight() && slopePixelsEqual; ++y)
                     for (int x = 0; x < slopeImage.getWidth(); ++x)
