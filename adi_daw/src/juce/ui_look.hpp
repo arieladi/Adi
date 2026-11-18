@@ -30,6 +30,12 @@ ADI_DENSITY_ROLES(ADI_LOOK_INT, ADI_LOOK_FLOAT)
 ThemeId themeId() noexcept;
 DensityId densityId() noexcept;
 bool apply(ThemeId, DensityId);
+struct Appearance {
+    ThemeId theme = ThemeId::Dark;
+    DensityId density = DensityId::Compact;
+    bool operator==(const Appearance &) const = default;
+};
+inline Appearance appearance() noexcept { return {themeId(), densityId()}; }
 // The text on a switch: the theme's text when it is off, the ink on its lit colour when it is on.
 inline juce::Colour textOn(bool lit) { return lit ? ink : text; }
 // Live's colours for new tracks, in the order its default set shows them, then its

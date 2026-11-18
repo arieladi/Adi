@@ -51,14 +51,24 @@ AppCommands::~AppCommands() {
         desktop->removeDarkModeSettingListener(this);
 }
 void AppCommands::darkModeSettingChanged() {
-    if (followSystemTheme_)
-        appearance_.theme = juce::Desktop::getInstance().isDarkModeActive() ? design::Theme::Dark : design::Theme::Light;
+    if (settings_.get("lookfeel.theme") == "os")
+        applyLook();
+}
+void AppCommands::applyLook() {
+    const auto word = [this](const char *key) {
+        const auto v = settings_.get(key);
+        return v.is_string() ? v.get<std::string>() : std::string{};
+    };
+    const auto name = word("lookfeel.theme");
+    const auto theme = name == "os" ? (juce::Desktop::getInstance().isDarkModeActive() ? ThemeId::Dark : ThemeId::Light)
+                                    : themeFromSetting(name);
+    if (look::apply(theme, densityFromSetting(word("lookfeel.density"))))
+        for (int i = 0; i < juce::Desktop::getInstance().getNumComponents(); ++i)
+            if (auto *c = juce::Desktop::getInstance().getComponent(i))
+                c->repaint();
 }
 void AppCommands::reload() {
-    const auto theme = settings_.get("lookfeel.theme");
-    followSystemTheme_ = theme == "os";
-    appearance_.theme = theme == "light" ? design::Theme::Light : design::Theme::Dark;
-    darkModeSettingChanged();
+    applyLook();
     live_ = settings_.get("shortcuts.preset") == "live";
     infoView_ = flag(settings_, "lookfeel.showInfoView", true);
     tooltips_ = flag(settings_, "lookfeel.showTooltips", true);
@@ -78,17 +88,6 @@ void AppCommands::reload() {
     recordingDefaults_.keepMonitoringLatency = flag(settings_, "audio.keepMonitoringLatency", true);
     linkLoop_ = flag(settings_, "editing.linkLoopToSelection", false);
     splitAll_ = flag(settings_, "editing.splitAllWithNoSelection", true);
-    // The theme and the density (DF-W24): `lookfeel.theme` ("os" and anything unknown read as Dark,
-    // the default) and `lookfeel.density` (Compact until the registry has the key). A change
-    // repaints every window at once.
-    const auto word = [this](const char *key) {
-        const auto v = settings_.get(key);
-        return v.is_string() ? v.get<std::string>() : std::string{};
-    };
-    if (look::apply(themeFromSetting(word("lookfeel.theme")), densityFromSetting(word("lookfeel.density"))))
-        for (int i = 0; i < juce::Desktop::getInstance().getNumComponents(); ++i)
-            if (auto *c = juce::Desktop::getInstance().getComponent(i))
-                c->repaint();
     // A preset changes default keys, so the old registrations go first.
     manager.clearCommands();
     manager.registerAllCommandsForTarget(this);
@@ -1138,6 +1137,7 @@ void AdiRootComponent::frame() noexcept {
         hover(juce::Desktop::getInstance().getMainMouseSource().getComponentUnderMouse());
     auto infoBounds = infoArea_.reduced(look::border);
     const bool showAnalyser = infoShown_ && !infoBounds.isEmpty() && infoText_.isEmpty();
+    infoAnalyser.setAppearance(look::appearance());
     infoAnalyser.setBounds(infoBounds);
     infoAnalyser.setVisible(showAnalyser);
     const auto infoTrack = showAnalyser ? mixViewPanel.analysers.target(analysisTrack(), analysisTrack(true)) : 0;

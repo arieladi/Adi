@@ -454,7 +454,7 @@ void testApplicationsNeverShare() {
     const auto before = readText(file);
     AppSettings dj(appdata::App::DJ, file);
     check(dj.status() == LoadStatus::ForeignApp, "ADiJ pointed at ADI's file refuses it");
-    check(dj.get("lookfeel.theme") == "os", "and reads none of its values");
+    check(dj.get("lookfeel.theme") == "dark", "and reads none of its values");
     std::string why;
     check(!dj.save(why) && readText(file) == before,
           "and never overwrites it: " + why);

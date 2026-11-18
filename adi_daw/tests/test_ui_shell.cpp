@@ -9613,20 +9613,25 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
             panel.song.paint(g);
             return image.getPixelAt(x, y).getARGB();
         };
+        const auto saved = look::appearance();
         const auto end = panel.song.tickAt(static_cast<float>(panel.song.getWidth()));
-        for (const auto theme : {design::Theme::Dark, design::Theme::MixDark, design::Theme::MidGrey, design::Theme::Light}) {
-            const auto colours = design::palette(theme);
-            panel.song.frame(root.reader(), end, {theme, design::Density::Compact});
-            check(pixel(0, 0) == colours.win, "cached song background changes when the theme changes on the same snapshot");
-            const int firstBarX = 8;
-            const auto y = panel.song.getHeight() - design::metrics(design::Density::Open).pillHeight - 2;
+        const auto &open = densityFor(DensityId::Open);
+        for (const auto theme : kThemes) {
+            look::apply(theme, DensityId::Compact);
+            panel.song.frame(root.reader(), end, look::appearance());
+            check(pixel(0, 0) == look::frame.getARGB(),
+                  "cached song background changes when the theme changes on the same snapshot");
+            const int firstBarX = open.gap;
+            const auto y = panel.song.getHeight() - open.fieldHeight - open.border / 2;
             const auto compact = pixel(firstBarX, y);
-            panel.song.frame(root.reader(), end, {theme, design::Density::Open});
-            check(pixel(firstBarX, y) == colours.ctl && compact != colours.ctl,
-                  "open density gives the bar ruler more space without moving its seek hit targets");
+            look::apply(theme, DensityId::Open);
+            panel.song.frame(root.reader(), end, look::appearance());
+            check(pixel(firstBarX, y) == look::gridLine.getARGB() && compact != look::gridLine.getARGB(),
+                  "open density gives the bar ruler more room");
         }
+        look::apply(saved.theme, saved.density);
         panel.frame(root.reader());
-        check(pixel(0, 0) == design::palette(commands.designAppearance().theme).win,
+        check(pixel(0, 0) == look::frame.getARGB(),
               "the Mix View frame restores the existing shared theme preference");
     }
     check(root.transport.mix.getToggleState(), "the control bar's Mix button is lit");
@@ -9641,8 +9646,24 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
     check(panel.tab() == MixViewPanel::Tab::Stack && panel.tabs[1]->getToggleState() && panel.stack.isVisible() &&
               panel.stack.model().shownCount() == 4,
           "STACK shows, lit, with a row for each channel");
-    check(panel.body().contains(panel.stack.getBounds()) && panel.body().getY() >= MixViewPanel::kHeaderHeight,
+    check(panel.body().contains(panel.stack.getBounds()) && panel.body().getY() >= look::mixHeaderHeight,
           "under the tabs");
+    {
+        const auto saved = look::appearance();
+        const auto bounds = panel.getBounds();
+        panel.setSize(1400, 800);
+        look::apply(ThemeId::Dark, DensityId::Compact);
+        panel.frame(root.reader());
+        const auto compact = panel.song.getHeight();
+        look::apply(ThemeId::MixView, DensityId::Open);
+        panel.frame(root.reader());
+        check(panel.song.getHeight() == densityFor(DensityId::Open).mixSongHeight &&
+                  panel.song.getHeight() > compact && panel.body().contains(panel.stack.getBounds()),
+              "an open Mix View redraws and relays out when the shared theme and density change");
+        look::apply(saved.theme, saved.density);
+        panel.setBounds(bounds);
+        panel.frame(root.reader());
+    }
     {
         const auto before = panel.getBounds();
         check(!root.state().mixAnalyzerDock && !panel.analyzerDockShown(), "right analyzer dock is opt-in by default");
@@ -11134,16 +11155,25 @@ int main(int argc, char **argv) {
                 }
             }
         check(!look::apply(ThemeId::MixView, DensityId::Open), "setting the same pair again changes nothing");
-        // The settings choose them: the registry's word for the theme, the density's key once it is there.
+        // The settings select the same theme and density tables as the drawings.
         std::string why;
         settings.set("lookfeel.theme", std::string("light"), {}, why);
         commands.reload();
         check(look::themeId() == ThemeId::Light && look::densityId() == DensityId::Compact,
-              "lookfeel.theme \"light\" chooses Light; no density key reads as Compact");
+              "Light uses Compact density by default");
+        check(settings.set("lookfeel.density", std::string("open"), {}, why) &&
+                  settings.set("lookfeel.theme", std::string("mixview"), {}, why),
+              "the settings accept Mix View and Open explicitly");
+        commands.reload();
+        check(look::appearance() == look::Appearance{ThemeId::MixView, DensityId::Open},
+              "the shared settings select Mix View and Open");
         settings.set("lookfeel.theme", std::string("os"), {}, why);
         commands.reload();
-        check(look::themeId() == ThemeId::Dark, "and \"os\", the registry's default, reads as Dark");
-        look::apply(ThemeId::Dark, DensityId::Compact);
+        const auto systemTheme = juce::Desktop::getInstance().isDarkModeActive() ? ThemeId::Dark : ThemeId::Light;
+        check(look::themeId() == systemTheme, "the existing OS preference follows the system appearance");
+        settings.set("lookfeel.theme", std::string("dark"), {}, why);
+        settings.set("lookfeel.density", std::string("compact"), {}, why);
+        commands.reload();
     }
     check(submitter.submit(track(1)).ok, "commit between window frames");
     const auto before = b.generation();
