@@ -23,6 +23,8 @@
 namespace f=adi::mix::focus;
 namespace {
 thread_local bool inAudio=false;
+thread_local bool countOwner=false;
+thread_local std::size_t ownerBytes=0;
 std::uint64_t allocations=0,deallocations=0;
 int checks=0,failures=0;
 std::uint64_t comparedSamples=0;
@@ -40,6 +42,29 @@ template<class T> bool render(f::Core &core,std::vector<T> &left,std::vector<T> 
         okay=core.process(main.data(),key.data(),keyChannels,static_cast<std::int32_t>(length),s,context)&&okay;
     }
     return okay;
+}
+void lazyOwnerStorage() {
+    f::Settings s; s.nodes[0].enabled=true;
+    f::Core core;
+    ownerBytes=0; countOwner=true;core.prepare({48000,256,2},s);countOwner=false;
+    const auto first=ownerBytes;
+    s.nodes[0].q=2.;
+    core.requestConfiguration(s);
+    countOwner=true; const bool built=core.serviceConfiguration();countOwner=false;
+    check(built && first==0 && ownerBytes==0,
+          "fresh IIR-only preparation and IIR coefficient edits allocate no transform or other heap storage");
+    const auto offer=core.pendingLatencyChange();
+    check(core.beginBlock(1,offer.samples,s).epoch!=0,"IIR plan is admitted");
+    s.phaseMode=f::PhaseMode::Match;s.matchAmount=1;
+    core.requestConfiguration(s);
+    ownerBytes=0;countOwner=true;const bool phase=core.serviceConfiguration();countOwner=false;
+    check(phase && ownerBytes>0 && core.pendingLatencyChange().samples==1024,
+          "first phase plan prepares on the configuration owner before it is advertised");
+    check(core.beginBlock(2,1024,s).epoch!=0,"phase plan is admitted");
+    s.engine=f::Engine::Fir;core.requestConfiguration(s);
+    ownerBytes=0;countOwner=true;const bool fir=core.serviceConfiguration();countOwner=false;
+    check(fir && ownerBytes>0 && core.pendingLatencyChange().samples==13312,
+          "first FIR plan prepares on the configuration owner before it is advertised");
 }
 void fftChecks() {
     for(const std::size_t n:{8U,1024U,16384U}) {
@@ -1062,13 +1087,14 @@ void latencyAndSafety() {
     check(error<1.e-12,"missing Difference key cannot demand unlimited cut");
 }
 }
-void* operator new(std::size_t n){if(inAudio)++allocations;if(void*p=std::malloc(n?n:1))return p;throw std::bad_alloc();}
+void* operator new(std::size_t n){if(countOwner)ownerBytes+=n;if(inAudio)++allocations;if(void*p=std::malloc(n?n:1))return p;throw std::bad_alloc();}
 void operator delete(void*p)noexcept{if(inAudio&&p)++deallocations;std::free(p);}
 void operator delete(void*p,std::size_t)noexcept{::operator delete(p);}
 void* operator new[](std::size_t n){return ::operator new(n);}
 void operator delete[](void*p)noexcept{::operator delete(p);}
 void operator delete[](void*p,std::size_t)noexcept{::operator delete(p);}
 int main(){
+    lazyOwnerStorage();
     std::setvbuf(stdout,nullptr,_IONBF,0);
 #if defined(_MSC_VER) && defined(_DEBUG)
     _CrtSetReportMode(_CRT_ASSERT,_CRTDBG_MODE_FILE);_CrtSetReportFile(_CRT_ASSERT,_CRTDBG_FILE_STDERR);
