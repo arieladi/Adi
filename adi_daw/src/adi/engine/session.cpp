@@ -237,9 +237,11 @@ bool Session::startRecording(const AudioRecordingSpec& options,std::string& erro
 
 const rows::PluginRef* Session::refFor(const rows::Device& row) const noexcept {
     if (!row.pluginRefId) return nullptr;
-    for (const rows::PluginRef& r : model_.pluginRefs)
-        if (r.id == *row.pluginRefId) return &r;
-    return nullptr;
+    // The store reads plugin_refs ordered by id. Refresh verifies the reference
+    // for every active device, including several instances sharing one plug-in.
+    const auto at = std::lower_bound(model_.pluginRefs.begin(), model_.pluginRefs.end(), *row.pluginRefId,
+                                     [](const auto& ref, auto id) { return ref.id < id; });
+    return at != model_.pluginRefs.end() && at->id == *row.pluginRefId ? &*at : nullptr;
 }
 
 const rows::DeviceChain* Session::chainOf(std::int64_t chainId) const noexcept {
@@ -477,9 +479,31 @@ void Session::resolveNewRows(const Store& store) {
             resolveOne(store, row);
             continue;
         }
-        // A row that came BACK -- an undone removal -- finds its instance
-        // waiting, state and all. That is the payoff of retiring rather than
-        // destroying: the undo restores the sound, not a fresh default.
+        // The store can reuse the highest deleted device id (and plug-in ref id).
+        // Undo may later return to either instance, with its original DSP state.
+        const auto* ref = refFor(row);
+        const auto matches = [&](const Entry& candidate) {
+            return candidate.deviceId == row.id && candidate.resolvedPluginRef == row.pluginRefId &&
+                   (ref ? candidate.resolvedFormat == ref->format && candidate.resolvedUid == ref->uid
+                        : candidate.resolvedFormat.empty() && candidate.resolvedUid.empty());
+        };
+        auto& previous = entries_[it->second];
+        if (!matches(previous) || row.isRack) {
+            if (!previous.retired) {
+                previous.retired = true;
+                previous.trackId = 0;
+                ++stats_.retired;
+            }
+            if (row.isRack) continue;
+            const auto retained = std::find_if(entries_.rbegin(), entries_.rend(), [&](const Entry& entry) {
+                return entry.retired && matches(entry);
+            });
+            if (retained == entries_.rend()) {
+                resolveOne(store, row);
+                continue;
+            }
+            it->second = static_cast<std::size_t>(retained.base() - entries_.begin() - 1);
+        }
         Entry& e = entries_[it->second];
         if (e.retired && e.parked) {
             // Never resume voices/delay history left in an instance before its
