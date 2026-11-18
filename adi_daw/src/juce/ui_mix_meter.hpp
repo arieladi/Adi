@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
-#include "adi/ui/design_tokens.hpp"
 #include "ui_analysis.hpp"
+#include "ui_look.hpp"
 #include "adi/engine/main_audition.hpp"
 
 namespace adi::ui {
@@ -18,7 +18,7 @@ class MixOutputMeter final : public juce::Component {
     void stopAudition();
     void setAuditionSink(std::function<void(engine::MainAudition)> sink);
     juce::ComboBox listenBox;
-    void setAppearance(design::Appearance);
+    void setAppearance(look::Appearance);
     void resized() override;
     void paint(juce::Graphics &) override;
     SharedSpectrumView display;
@@ -27,7 +27,7 @@ class MixOutputMeter final : public juce::Component {
     juce::TextButton resetButton{"Reset"};
 
   private:
-    design::Appearance appearance_;
+    look::Appearance appearance_ = look::appearance();
     std::function<void(engine::MainAudition)> audition_;
     void paintReadings(juce::Graphics &);
     double offsetDb() const noexcept;

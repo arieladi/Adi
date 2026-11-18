@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "ui_analysis.hpp"
+#include "ui_look.hpp"
 #include <array>
 
 namespace adi::ui {
@@ -11,10 +12,13 @@ class MixInfoAnalyser final : public juce::Component {
   public:
     MixInfoAnalyser();
     void frame(const std::shared_ptr<SharedAnalysis> &, std::int64_t track, const SharedSpectrumView &settings);
+    void setAppearance(look::Appearance);
     void resized() override;
     std::function<void()> onOpen;
     SharedSpectrumView preview;
     juce::ComboBox modeBox;
+  private:
+    look::Appearance appearance_ = look::appearance();
 };
 
 // Window-owned projections. The broker owns measurements, shared across all visible views.
@@ -27,6 +31,7 @@ class MixAnalysers final : public juce::Component {
     Page page() const noexcept { return page_; }
     void frame(const std::shared_ptr<SharedAnalysis> &, const SnapshotReader &, std::int64_t main, std::int64_t selected);
     void suspend(bool);
+    void setAppearance(look::Appearance);
     void resized() override;
     void setMainMeterSource(const std::shared_ptr<const MainMeterSource> &);
     std::int64_t target(std::int64_t main, std::int64_t selected) const noexcept;
@@ -45,6 +50,7 @@ class MixAnalysers final : public juce::Component {
     int nextMenuId_ = 3;
     bool follow_ = false, suspended_ = false;
     Page page_ = Page::All;
+    look::Appearance appearance_ = look::appearance();
     friend class ChannelAnalysisTable;
 };
 }

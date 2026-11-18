@@ -333,7 +333,7 @@ void MixFocus::rebuildPlot() {
         masked_.emplace_back(xAt(left), xAt(right));
     }
 }
-void MixFocus::setAppearance(design::Appearance next) {
+void MixFocus::setAppearance(look::Appearance next) {
     if (appearance_ == next) return;
     const bool layoutChanged = next.density != appearance_.density;
     appearance_ = next;
@@ -342,46 +342,46 @@ void MixFocus::setAppearance(design::Appearance next) {
 }
 void MixFocus::resized() {
     auto r = getLocalBounds().reduced(look::gap);
-    const auto metrics = design::metrics(appearance_.density);
-    const int chipHeight = metrics.pillHeight + 8;
-    const int buttonRow = chipHeight + 2;
-    const int chipWidth = metrics.keyWidth + 20;
+    const int hairline = juce::roundToInt(look::hairline);
+    const int chipHeight = look::mixFocusChipHeight;
+    const int buttonRow = chipHeight + 2 * hairline;
+    const int chipWidth = look::mixFocusChipWidth;
     auto toolbar = r.removeFromTop(buttonRow);
-    available.setBounds(toolbar.removeFromLeft(std::min(170, toolbar.getWidth() / 2)));
-    add.setBounds(toolbar.removeFromLeft(30));
+    available.setBounds(toolbar.removeFromLeft(std::min(look::mixFocusSourceWidth, toolbar.getWidth() / 2)));
+    add.setBounds(toolbar.removeFromLeft(look::mixFocusAddWidth));
     scroll_.setBounds(toolbar);
-    strip_.setSize(std::max(1, static_cast<int>(members_.size()) * chipWidth), chipHeight);
+    strip_.setSize(std::max(hairline, static_cast<int>(members_.size()) * chipWidth), chipHeight);
     int x = 0;
     for (auto &m : members_) {
-        m.chip->setBounds(x, 0, chipWidth - 2, chipHeight);
+        m.chip->setBounds(x, 0, chipWidth - 2 * hairline, chipHeight);
         x += chipWidth;
     }
-    r.removeFromTop(5);
+    const int plotInset = look::border + hairline;
+    r.removeFromTop(plotInset);
     auto actions = r.removeFromBottom(buttonRow);
     const auto w = std::min(chipWidth, actions.getWidth() / 6);
     for (auto *button : {&star, &mute, &solo, &hearOne, &hearAll, &edit})
-        button->setBounds(actions.removeFromLeft(w).reduced(1));
-    plot_ = r.reduced(5).toFloat();
+        button->setBounds(actions.removeFromLeft(w).reduced(hairline));
+    plot_ = r.reduced(plotInset).toFloat();
     for (auto &m : members_)
         m.spectrumChanged = true;
     redraw_ = true;
 }
 void MixFocus::paint(juce::Graphics &g) {
-    const auto colours = design::palette(appearance_.theme);
-    g.fillAll(juce::Colour(colours.panel));
-    g.setColour(juce::Colour(colours.win));
+    g.fillAll(look::panel);
+    g.setColour(look::frame);
     g.fillRect(plot_);
     if (members_.empty()) {
-        g.setColour(juce::Colour(colours.text));
+        g.setColour(look::text);
         g.setFont(look::font());
         g.drawText("Choose channels to compare", plot_, juce::Justification::centred);
         return;
     }
-    g.setColour(juce::Colour(colours.text).withAlpha(.16f));
+    g.setColour(look::outline);
     for (int i = 1; i < 6; ++i)
         g.drawHorizontalLine(juce::roundToInt(plot_.getY() + plot_.getHeight() * i / 6.f), plot_.getX(),
                              plot_.getRight());
-    g.setColour(juce::Colour(colours.acc).withAlpha(.35f));
+    g.setColour(look::selection);
     if (!masked_.empty()) {
         juce::RectangleList<int> hatch;
         for (const auto range : masked_)
@@ -390,12 +390,12 @@ void MixFocus::paint(juce::Graphics &g) {
                     .toNearestInt());
         juce::Graphics::ScopedSaveState save(g);
         g.reduceClipRegion(hatch);
-        for (float x = plot_.getX() - plot_.getHeight(); x < plot_.getRight(); x += 8.f)
-            g.drawLine(x, plot_.getBottom(), x + plot_.getHeight(), plot_.getY());
+        for (float x = plot_.getX() - plot_.getHeight(); x < plot_.getRight(); x += static_cast<float>(look::gap))
+            g.drawLine(x, plot_.getBottom(), x + plot_.getHeight(), plot_.getY(), look::hairline);
     }
     for (const auto &m : members_) {
         g.setColour(m.colour);
-        g.strokePath(m.path, juce::PathStrokeType(m.id == main_ ? 1.8f : 1.2f));
+        g.strokePath(m.path, juce::PathStrokeType(m.id == main_ ? look::heavyLine : look::line));
     }
 }
 } // namespace adi::ui

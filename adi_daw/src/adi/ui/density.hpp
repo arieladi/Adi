@@ -26,6 +26,25 @@ enum class DensityId { Compact, Open };
     ADI_DENSITY_INT(border) /* a panel's dark edge */ \
     ADI_DENSITY_INT(fieldHeight) /* a Control Bar field, a chooser's row */ \
     ADI_DENSITY_INT(detailHeight) /* the Info View and the Device View, with their edges */ \
+    /* Mix View chrome and workspace */ \
+    ADI_DENSITY_INT(mixSongHeight) \
+    ADI_DENSITY_INT(mixSongLabelSpacing) \
+    ADI_DENSITY_INT(mixHeaderHeight) \
+    ADI_DENSITY_INT(mixReferenceHeight) \
+    ADI_DENSITY_INT(mixReferenceLabelWidth) \
+    ADI_DENSITY_INT(mixReferenceNameWidth) \
+    ADI_DENSITY_INT(mixReferenceButtonWidth) \
+    ADI_DENSITY_INT(mixReferenceVisibilityWidth) \
+    ADI_DENSITY_INT(mixNavigationMinWidth) \
+    ADI_DENSITY_INT(mixNavigationMaxWidth) \
+    ADI_DENSITY_INT(mixNavigationWorkspaceWidth) \
+    ADI_DENSITY_INT(mixInfoHeight) \
+    ADI_DENSITY_INT(mixMeterMinWidth) \
+    ADI_DENSITY_INT(mixMeterMaxWidth) \
+    ADI_DENSITY_INT(mixTabWidth) \
+    ADI_DENSITY_INT(mixDockButtonWidth) \
+    ADI_DENSITY_INT(mixFloatButtonWidth) \
+    ADI_DENSITY_INT(mixHeaderSingleRowWidth) \
     /* corners */ \
     ADI_DENSITY_FLOAT(radiusSmall) /* a small mark, a pill's ends at the smallest */ \
     ADI_DENSITY_FLOAT(radiusThumb) /* a scroll bar's thumb */ \
@@ -51,7 +70,32 @@ enum class DensityId { Compact, Open };
     /* the ring knob, its radius in points (language.png part C) */ \
     ADI_DENSITY_FLOAT(knobSmall) \
     ADI_DENSITY_FLOAT(knobMedium) \
-    ADI_DENSITY_FLOAT(knobLarge)
+    ADI_DENSITY_FLOAT(knobLarge) \
+    /* the Mix View's permanent Main meter */ \
+    ADI_DENSITY_INT(mixMeterControlHeight) \
+    ADI_DENSITY_INT(mixMeterTitleHeight) \
+    ADI_DENSITY_INT(mixMeterRailHeight) /* balance and correlation rows */ \
+    ADI_DENSITY_INT(mixMeterRailLabelHeight) \
+    ADI_DENSITY_INT(mixMeterReadingHeight) \
+    ADI_DENSITY_INT(mixMeterChannelLabelHeight) \
+    ADI_DENSITY_INT(mixMeterMinimumBarHeight) \
+    ADI_DENSITY_INT(mixMeterLoudnessMinimumHeight) \
+    ADI_DENSITY_INT(mixMeterDenseScaleHeight) \
+    ADI_DENSITY_INT(mixMeterMaxBarWidth) \
+    ADI_DENSITY_INT(mixMeterSegmentHeight) \
+    /* the Focus members and channel source */ \
+    ADI_DENSITY_INT(mixFocusChipWidth) \
+    ADI_DENSITY_INT(mixFocusChipHeight) \
+    ADI_DENSITY_INT(mixFocusSourceWidth) \
+    ADI_DENSITY_INT(mixFocusAddWidth) \
+    /* the Analysers page and its channel table */ \
+    ADI_DENSITY_INT(mixAnalyserInfoControlHeight) \
+    ADI_DENSITY_INT(mixAnalyserControlHeight) \
+    ADI_DENSITY_INT(mixAnalyserPageWidth) \
+    ADI_DENSITY_INT(mixAnalyserSourceWidth) \
+    ADI_DENSITY_INT(mixAnalyserWideGridWidth) \
+    ADI_DENSITY_INT(mixAnalyserChannelNameWidth) \
+    ADI_DENSITY_INT(mixAnalyserMeasurementHeight)
 struct Density {
 #define ADI_DENSITY_INT_MEMBER(name) int name;
 #define ADI_DENSITY_FLOAT_MEMBER(name) float name;
