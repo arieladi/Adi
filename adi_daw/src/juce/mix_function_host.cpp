@@ -2,6 +2,7 @@
 #include "mix_function_host.hpp"
 #include "mix_eq_host.hpp"
 #include "mix_compressor_host.hpp"
+#include "mix_gate_host.hpp"
 #include "adi/mix/eq/Backend.hpp"
 #include "adi/mix/limiter/DspEngine.h"
 #include "adi/mix/limiter/ControlMapping.h"
@@ -417,7 +418,7 @@ private:
 };
 } // namespace
 mix::Availability mixFunctionAvailability(mix::Function kind) {
-    if(kind==mix::Function::Limiter || kind==mix::Function::Eq || kind==mix::Function::Compressor)return {true,{}};
+    if(kind==mix::Function::Limiter || kind==mix::Function::Eq || kind==mix::Function::Compressor || kind==mix::Function::Gate)return {true,{}};
     return {false,"This processing core is not integrated in this build yet"};
 }
 std::unique_ptr<DeviceInstance> makeMixFunction(const engine::DeviceRequest& request,std::string& error) {
@@ -430,6 +431,7 @@ std::unique_ptr<DeviceInstance> makeMixFunction(const engine::DeviceRequest& req
         if(!info){error="Unknown native mix function";return {};}
         if(info->kind==mix::Function::Eq)return makeMixEqFunction(request,error,mix::eq::makeBackend());
         if(info->kind==mix::Function::Compressor)return makeMixCompressorFunction(request,error);
+        if(info->kind==mix::Function::Gate)return makeMixGateFunction(request,error);
         const auto available=mixFunctionAvailability(info->kind);
         if(!available.ready){error=available.reason;return {};}
         if(request.channels!=1&&request.channels!=2) {error="Native Limiter currently supports explicit mono or stereo layouts";return {};}

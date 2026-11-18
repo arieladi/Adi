@@ -94,6 +94,14 @@ class Core final {
                                         std::int32_t keyChannels, const Settings &) noexcept;
     [[nodiscard]] Status processRequest(std::int32_t frames, double *const *main, const double *const *key,
                                         std::int32_t keyChannels, const Settings &) noexcept;
+    // Same complete-request contract with a variable Threshold target. A change
+    // during processing ramps from the current value and preserves the envelopes.
+    [[nodiscard]] Status processThresholdRequest(std::int32_t frames, float *const *main,
+                                                 const float *const *key, std::int32_t keyChannels,
+                                                 float thresholdDb) noexcept;
+    [[nodiscard]] Status processThresholdRequest(std::int32_t frames, double *const *main,
+                                                 const double *const *key, std::int32_t keyChannels,
+                                                 float thresholdDb) noexcept;
 
   private:
     struct Impl;

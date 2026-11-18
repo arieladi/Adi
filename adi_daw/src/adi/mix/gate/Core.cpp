@@ -3,6 +3,7 @@
 #include "ControlMapping.hpp"
 #include "adi/mix/filters/FiniteInput.hpp"
 #include "detail/InclusivePeak.hpp"
+#include "detail/ThresholdRamp.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -288,8 +289,10 @@ struct Core::Impl {
     PrepareSpec spec{};
     Settings settings{};
     float rate = 0, ratio = 0, knee = 0, limit = 0, initial = 0;
+    float baselineThreshold = -30;
     std::array<std::array<float, 2>, 2> weights{};
     bool commonGain = false;
+    detail::ThresholdRamp threshold;
     const ExpTable *table = nullptr;
     EnvelopePlan prePlan, reductionPlan, gainPlan;
     std::array<Envelope, 2> pre, reduction, gain;
@@ -337,13 +340,19 @@ struct Core::Impl {
             requestScratch = std::make_unique<float[]>(static_cast<std::size_t>(p.maximumFrames) * 4);
             scratchCapacity = p.maximumFrames;
         }
-        Detector silence;
-        initial = p.contract == ProcessingContract::CompleteRequests && std::abs(ratio - 1.0f) <= epsilon
-                      ? 8.0f
-                      : 8.0f - silence.step(-180, s.thresholdDb, ratio, knee, limit);
+        threshold.settle(s.thresholdDb);
         reset();
     }
+    float baseline(float thresholdDb) const noexcept {
+        Detector silence;
+        return spec.contract == ProcessingContract::CompleteRequests && std::abs(ratio - 1.f) <= epsilon
+                   ? 8.f
+                   : 8.f - silence.step(-180, thresholdDb, ratio, knee, limit);
+    }
     void reset() noexcept {
+        threshold.settle(threshold.target);
+        baselineThreshold = threshold.target;
+        initial = baseline(baselineThreshold);
         for (std::size_t i = 0; i < 2; ++i) {
             pre[i].requestReset(0);
             hold[i].reset();
@@ -438,6 +447,7 @@ struct Core::Impl {
         }
         std::array<RequestView, 2> gains{};
         constexpr std::size_t channels = Common ? 1 : 2;
+        const auto moving = std::min(frames, threshold.length - threshold.index);
         for (std::size_t channel = 0; channel < channels; ++channel) {
             auto *plane = requestScratch.get() + (channel + 2) * static_cast<std::size_t>(scratchCapacity);
             // Fixed ordinary ratio one produces zero reduction without demanding
@@ -446,12 +456,19 @@ struct Core::Impl {
             if (std::abs(ratio - 1.0f) <= epsilon)
                 std::fill_n(plane, frames, 8.0f);
             else {
-                for (std::int32_t i = 0; i < frames; ++i) {
+                const auto detect = [&](std::int32_t i, float thresholdDb) {
                     const float joined = std::max(weights[channel][0] * keys[0].samples[i],
                                                   weights[channel][1] * keys[1].samples[i]);
                     const float level = std::max(-180.0f, log32(joined) * 8.68588924407959f);
-                    plane[i] = 8.0f - detector[channel].step(level, settings.thresholdDb, ratio, knee, limit);
+                    plane[i] = 8.0f - detector[channel].step(level, thresholdDb, ratio, knee, limit);
+                };
+                double value = threshold.current();
+                for (std::int32_t i = 0; i < moving; ++i) {
+                    detect(i, f(value));
+                    value += threshold.slope;
                 }
+                for (std::int32_t i = moving; i < frames; ++i)
+                    detect(i, threshold.target);
             }
             auto shaped = reduction[channel].request({plane, frames, &detector[channel], sequence, false},
                                                      reductionPlan, *table);
@@ -461,6 +478,10 @@ struct Core::Impl {
         }
         if constexpr (Common)
             gains[1] = gains[0];
+        if (std::abs(ratio - 1.f) > epsilon) {
+            threshold.index += moving;
+            threshold.demanded = true;
+        }
         for (std::int32_t i = 0; i < frames; ++i) {
             const float left = f(main[0][i]), right = f(main[1][i]);
             const float multiplier = exp32(gains[0].samples[i] * .1151292546497023f);
@@ -473,11 +494,13 @@ struct Core::Impl {
     }
     template <class T>
     Status processRequest(std::int32_t frames, T *const *main, const T *const *key, std::int32_t keyChannels,
-                          const Settings &s) noexcept {
+                          const Settings &s, float thresholdDb) noexcept {
         if (spec.contract != ProcessingContract::CompleteRequests)
             return Status::UnsupportedConfiguration;
         if (const auto status = validate(s); status != Status::Ok)
             return status;
+        if (!between(thresholdDb, -60, 0))
+            return Status::InvalidSettings;
         if (s != settings)
             return Status::UnsupportedConfiguration;
         if (frames <= 0 || frames > spec.maximumFrames ||
@@ -487,6 +510,16 @@ struct Core::Impl {
             return Status::UnsupportedLayout;
         if (!buffers(main, key, keyChannels, frames))
             return Status::InvalidBuffers;
+        threshold.admit(thresholdDb, rate);
+        const float first = threshold.current();
+        if (baselineThreshold != first) {
+            baselineThreshold = first;
+            initial = baseline(first);
+            for (std::size_t i = 0; i < 2; ++i) {
+                reduction[i].resetInitial = initial;
+                gain[i].resetInitial = std::min(initial, 0.f);
+            }
+        }
         filters::sanitizeProgramme(main, 0, frames);
         if (++sequence == 0)
             ++sequence;
@@ -568,10 +601,20 @@ Status Core::process(const BlockContext &c, std::int32_t offset, std::int32_t fr
 }
 Status Core::processRequest(std::int32_t frames, float *const *main, const float *const *key,
                             std::int32_t keyChannels, const Settings &s) noexcept {
-    return impl_ ? impl_->processRequest(frames, main, key, keyChannels, s) : Status::NotPrepared;
+    return impl_ ? impl_->processRequest(frames, main, key, keyChannels, s, s.thresholdDb) : Status::NotPrepared;
 }
 Status Core::processRequest(std::int32_t frames, double *const *main, const double *const *key,
                             std::int32_t keyChannels, const Settings &s) noexcept {
-    return impl_ ? impl_->processRequest(frames, main, key, keyChannels, s) : Status::NotPrepared;
+    return impl_ ? impl_->processRequest(frames, main, key, keyChannels, s, s.thresholdDb) : Status::NotPrepared;
+}
+Status Core::processThresholdRequest(std::int32_t frames, float *const *main, const float *const *key,
+                                     std::int32_t keyChannels, float thresholdDb) noexcept {
+    return impl_ ? impl_->processRequest(frames, main, key, keyChannels, impl_->settings, thresholdDb)
+                 : Status::NotPrepared;
+}
+Status Core::processThresholdRequest(std::int32_t frames, double *const *main, const double *const *key,
+                                     std::int32_t keyChannels, float thresholdDb) noexcept {
+    return impl_ ? impl_->processRequest(frames, main, key, keyChannels, impl_->settings, thresholdDb)
+                 : Status::NotPrepared;
 }
 } // namespace adi::mix::gate

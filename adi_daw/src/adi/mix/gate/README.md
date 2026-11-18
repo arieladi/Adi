@@ -1,7 +1,8 @@
-# Fixed Classic gate component
+# Classic gate
 
 `adi_mix_gate` is a framework-free, stereo, base-rate Classic downward gate. It
-has zero latency and no native device registration. Clean, Vocal, Guitar, Upward
+has zero latency. The native Gate function uses it for mono or stereo audio,
+with an internal detector or a routed device sidechain. Clean, Vocal, Guitar, Upward
 and Ducking return `UnsupportedConfiguration`; their names do not select an
 approximation using the Classic engine.
 
@@ -25,11 +26,13 @@ programme channel. Hold affects both peak retention and release smoothing;
 Knee also changes the effective expansion ratio. These controls are not generic
 substitutes for another dynamics component's controls.
 
-All settings are fixed for a prepared stream. Any change supplied to `process`
-or `restore` is refused before output, history or segment position changes.
-There is no moving-control or normalized controller admission API. The physical
-Attack/Release conversion helpers are stateless; Settings defaults are useful
-component defaults, not a device factory preset.
+The fixed-settings interfaces reject changes before writing output or advancing
+state. The complete-request interface also offers `processThresholdRequest`.
+The native function uses it to apply threshold edits, automation and preset
+recalls to the running detector. A new target during a transition starts at the
+current interpolated threshold. A repeated target continues the running ramp.
+The native panel exposes Threshold. Its other settings are 4:1, 60 dB range,
+10 ms attack, 100 ms release, zero hold and a hard knee.
 
 `prepare` creates a fresh stream and offers a strong failure guarantee.
 `reprepare` models a stopped processing restart at the same float-rounded rate
@@ -85,9 +88,9 @@ per-sample silence shortcut substitutes for this full-request decision.
 
 Neither contract implements outer graph completion or whole-device sleep.
 These are demanded-span processing contracts, not a whole-plugin equivalence
-or quiet-CPU claim. Controls remain fixed in both contracts.
+or quiet-CPU claim.
 
-The accepted rate range is 44.1–96 kHz, with float-rounded internal rate.
+The accepted rate range is 44.1–768 kHz, with float-rounded internal rate.
 Validation covers generated signals at 44.1, 48 and 96 kHz; it does not establish
 all intermediate rates or all control combinations. Tests cover hold expiry,
 hysteresis, stereo key choices, physical-block segmentation, state reset and
@@ -102,5 +105,5 @@ silent tails remains unmeasured in the eventual adapter environment.
 
 The component has fixed unity levels, center pan, normal wet output and neutral
 key filters. It does not expose oversampling, lookahead, audition, M/S, key EQ,
-dry mixing, bypass, mono or dynamic configuration. A future adapter must reject
-those unsupported capabilities instead of silently ignoring them.
+dry mixing or live changes to those controls. For a mono programme the adapter
+supplies identical detector lanes and returns the first output.
