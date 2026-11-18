@@ -84,6 +84,8 @@ class StackTab final : public juce::Component {
     juce::ComboBox channelScope;
     juce::String emptyMessage() const;
     juce::PopupMenu functionMenu();
+    juce::PopupMenu rowAddMenu(stack::RowRef);
+    void showRowAddMenu(stack::RowRef, juce::Component& anchor);
     juce::TextButton addFunction{"+ Function"};
     juce::Slider rowSize;
     juce::ToggleButton autoZoom{"Auto Zoom"}, pinsOnly{"Pinned"}, navigator{"Navigator"};

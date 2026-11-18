@@ -2,6 +2,7 @@
 // Retained function controls and prepared drag targets, with a software peer only.
 // No native host, OS window, desktop input, capture or audio device is involved.
 #include "../src/juce/ui_shell.hpp"
+#include "../src/juce/ui_stack_picker.hpp"
 #include "adi/ui/project_document.hpp"
 #include "temp_directory.hpp"
 #include "juce/builtin_host.hpp"
@@ -629,6 +630,41 @@ void cleanCompressor(AppCommands &commands, const std::filesystem::path &directo
     stack.setBounds(bounds);
     check(fits, "Mix View add and search controls stay distinct and inside narrow/wide headers");
     strip.frame(3);
+    {
+        rows::PluginRef external;
+        external.format = "vst3"; external.uid = "fixture.vendor.unique"; external.name = "Fixture VST";
+        root.catalogPlugins = [external] { return std::vector<rows::PluginRef>{external, external}; };
+        int pluginCalls = 0;
+        root.loadPlugin = [&](const auto& ref,std::int64_t track) {
+            if (ref.uid == external.uid && track == 2) ++pluginCalls;
+            return true;
+        };
+        auto menu = stack.rowAddMenu(stack.model().rowRef(2));
+        const auto choices = menuItems(menu);
+        const auto at = [&](const char* label) {
+            return std::find_if(choices.begin(),choices.end(),[&](const auto& item){ return item.name == label; });
+        };
+        const auto devices = at("Devices"), plugins = at("Plug-ins"), plugin = at("Fixture VST (VST3)");
+        check(!choices.empty() && choices.front().name == "Mix View tools" && devices < plugins && plugins < plugin &&
+              plugin != choices.end() && std::count_if(choices.begin(),choices.end(),[&](const auto& c){return c.name==plugin->name;}) == 1 &&
+              choices[2].ticked && !choices[2].enabled, "row picker orders functions, devices and unique plugins and greys the channel's compressor");
+        StackAddPicker picker(menu);
+        auto* search = dynamic_cast<juce::TextEditor*>(picker.getChildComponent(0));
+        auto* list = dynamic_cast<juce::ListBox*>(picker.getChildComponent(1));
+        if (search && list) {
+            search->setText("fixture vst", false);
+            search->onTextChange();
+            check(list->getModel()->getNumRows() == 2 && list->getSelectedRow() == 1,
+                  "case-insensitive picker search shows the matching group and first enabled entry");
+            search->onReturnKey();
+        }
+        check(pluginCalls == 1, "Enter in the filtered picker applies to the exact row while another track owns the device strip");
+        stack.cancelInteractions();
+        if (plugin != choices.end()) plugin->action();
+        check(pluginCalls == 1, "a delayed row-menu edit is refused after cancellation");
+        root.catalogPlugins = {};
+        root.loadPlugin = {};
+    }
     auto add = menuItems(stack.functionMenu());
     check(stack.addFunction.isVisible() && stack.addFunction.isEnabled() && add.size() == 5 &&
               add[1].ticked && !add[1].enabled && add[0].enabled,

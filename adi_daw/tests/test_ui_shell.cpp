@@ -8876,6 +8876,7 @@ void pluginWindows(AppCommands &commands, const std::filesystem::path &dir) {
     {
         auto &stack = root.mixViewPanel.stack;
         root.setMixView(true, false);
+        root.chooseMixViewTab(1);
         stack.channelScope.setSelectedId(2, juce::sendNotificationSync);
         refresh();
         const auto at = stack.model().shownIndex(2);

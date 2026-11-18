@@ -1161,7 +1161,7 @@ juce::PopupMenu DeviceChainStrip::functionMenu() {
     });
 }
 juce::PopupMenu DeviceChainStrip::functionMenuFor(std::int64_t track,
-                                                  std::function<bool()> ownerCurrent) {
+                                                  std::function<bool()> ownerCurrent, bool includePresets) {
     juce::PopupMenu menu;
     const auto safe = SafePointer<DeviceChainStrip>(this);
     const auto shown = publication ? publication() : presented;
@@ -1200,7 +1200,7 @@ juce::PopupMenu DeviceChainStrip::functionMenuFor(std::int64_t track,
         };
         menu.addItem(std::move(item));
     }
-    if (presetFile && track > 0) {
+    if (includePresets && presetFile && track > 0) {
         menu.addSeparator();
         const auto preset = [safe, track, ownerCurrent](bool save) {
             if (safe && ownerCurrent && ownerCurrent() && safe && safe->presetFile)
