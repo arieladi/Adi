@@ -133,16 +133,21 @@ void sparseVisibility() {
     feed.setDemand(&feed, {77});
     plugin->values = plugin->texts = 0;
     feed.publish(doc->session(), doc->view().generation());
-    const auto &data = feed.current()->front();
+    const auto first = feed.current();
+    const auto &data = first->front();
     check(data.declarations().size() == 4096 && data.parameters().size() == 3 && plugin->values == 3 &&
               plugin->texts == 3,
           "three visible controls query three values/texts despite 4093 unshown "
           "controller endpoints");
+    for (int i = 0; i < 8; ++i) feed.publish(doc->session(), doc->view().generation());
+    check(feed.current() == first,
+          "repeated idle ordinary-device ticks keep the same published panel");
     check(doc->deviceAction("device.setPanel", {{"dev", 77}, {"params", Payload::array({"2079"})}}),
           "explicit read-only controller panel is retained");
     plugin->values = plugin->texts = 0;
     feed.publish(doc->session(), doc->view().generation());
-    check(feed.current()->front().parameters().size() == 1 && plugin->values == 1 && plugin->texts == 1,
+    check(feed.current() != first && feed.current()->front().parameters().size() == 1 &&
+              plugin->values == 1 && plugin->texts == 1,
           "explicit configured controls remain inspectable without polling every "
           "unshown value");
 }
@@ -214,6 +219,7 @@ int main() {
             "identity, actual latency and mixer metadata remain available without parameter materialization");
         int strip = 0, stack = 0;
         document->setParameterDemand(&strip, {10});
+        const auto firstPublication = document->parameterFeed().current();
         const auto first = requiredPanel(730, 730, "first demand");
         check(first.metadata && first.cachedRecords && first.parameters().size() == 730 && first.declarations().size() == 730 &&
             first.declared.empty() && first.records.empty() && first.parameterGroups.empty(),
@@ -224,10 +230,14 @@ int main() {
             "read-only fields and named menus survive without an unused aggregate Configure list");
         clearCounts();
         for (int tick = 20; tick < 25; ++tick) document->tick(tick);
+        check(document->parameterFeed().current() == firstPublication,
+              "idle native EQ and hidden sibling devices keep the same publication");
         check(requiredPanel(0, 0, "published identity").metadata == first.metadata && requiredPanel(0, 0, "published identity").cachedRecords == first.cachedRecords &&
             probes[10]->descriptors == 0 && probes[10]->texts == 0 && probes[10]->values == 5 * 730,
             "steady visible values reuse static metadata, immutable records and all unchanged text");
         probes[10]->normalized[2] = .6; document->tick(25);
+        check(document->parameterFeed().current() != firstPublication,
+              "a new audible parameter value publishes immediately");
         check(requiredPanel(0, 0, "published identity").metadata == first.metadata && requiredPanel(0, 0, "published identity").cachedRecords != first.cachedRecords &&
             probes[10]->texts == 1 && requiredPanel(0, 0, "published identity").parameters().at(2).playing == .6 && first.parameters().at(2).playing == .25,
             "one changed value formats once while retained publications remain immutable");
