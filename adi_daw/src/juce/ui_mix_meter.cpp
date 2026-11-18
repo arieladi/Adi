@@ -42,6 +42,15 @@ MixOutputMeter::MixOutputMeter() {
     setOpaque(true);
     display.setMode(SharedSpectrumView::Mode::StereoEnvelope);
     display.stereoDisplay = [this](juce::Graphics &g) { paintReadings(g); };
+    listenBox.setTitle("Audition Main output");
+    listenBox.addItemList({"Listen: Stereo", "Solo Left", "Solo Right", "Solo Mid", "Solo Side"}, 1);
+    listenBox.setSelectedId(1, juce::dontSendNotification);
+    listenBox.setEnabled(false);
+    listenBox.onChange = [this] {
+        if (audition_ && listenBox.getSelectedId() > 0)
+            audition_(static_cast<engine::MainAudition>(listenBox.getSelectedId() - 1));
+    };
+    addAndMakeVisible(listenBox);
     scaleBox.setTitle("Meter scale");
     scaleBox.addItemList({"dBFS", "K-12", "K-14", "K-20"}, 1);
     scaleBox.setSelectedId(1, juce::dontSendNotification);
@@ -58,6 +67,23 @@ MixOutputMeter::MixOutputMeter() {
     for (juce::Component *child :
          std::array<juce::Component *, 5>{&display, &scaleBox, &channelBox, &floatButton, &resetButton})
         addAndMakeVisible(child);
+}
+void MixOutputMeter::stopAudition() {
+    if (listenBox.getSelectedId() == 1) return;
+    listenBox.setSelectedId(1, juce::dontSendNotification);
+    if (audition_) audition_(engine::MainAudition::Stereo);
+}
+void MixOutputMeter::setAuditionSink(std::function<void(engine::MainAudition)> sink) {
+    stopAudition();
+    audition_ = std::move(sink);
+    listenBox.setEnabled(static_cast<bool>(audition_));
+}
+void MixOutputMeter::visibilityChanged() {
+    if (!isShowing()) stopAudition();
+}
+void MixOutputMeter::suspend(bool value) {
+    if (value) stopAudition();
+    display.suspend(value);
 }
 double MixOutputMeter::offsetDb() const noexcept {
     switch (scaleBox.getSelectedId()) {
@@ -101,6 +127,7 @@ void MixOutputMeter::frame(const std::shared_ptr<SharedAnalysis> &broker, std::i
 }
 void MixOutputMeter::resized() {
     auto area = getLocalBounds().reduced(4);
+    listenBox.setBounds(area.removeFromBottom(std::min(19, area.getHeight() / 5)).reduced(1, 0));
     auto choices = area.removeFromBottom(std::min(19, area.getHeight() / 4));
     scaleBox.setBounds(choices.removeFromLeft(choices.getWidth() / 2).reduced(1, 0));
     channelBox.setBounds(choices.reduced(1, 0));

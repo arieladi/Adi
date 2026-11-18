@@ -382,6 +382,7 @@ public:
     [[nodiscard]] const MixerStrips& strips() const noexcept { return strips_; }
     /// Main's post-output live LUFS/true peak. Independent relaxed scalar reads;
     /// requestReset is an off-thread command consumed at the next callback.
+    void setMainAudition(MainAudition mode) noexcept { cueMonitor_.setMainAudition(mode); }
     [[nodiscard]] const MainLoudness& mainLoudness() const noexcept { return mainLoudness_; }
 
     /// ADR-0175/0195: a track/point tap holding `seconds` of audio. The default

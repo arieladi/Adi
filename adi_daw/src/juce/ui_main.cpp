@@ -370,6 +370,10 @@ class AdiApplication final : public juce::JUCEApplication,
             }});
         root->infoSpectrum.setMainMeterSource(mainMeterSource_);
         root->mixViewPanel.mainMeterSource = mainMeterSource_;
+        root->mixViewPanel.mainMeter.setAuditionSink([this, meterOwner](engine::MainAudition mode) {
+            if (document_ && meterOwner && root_ == meterOwner.getComponent())
+                document_->session().setMainAudition(mode);
+        });
         root->mixViewPanel.analysers.setMainMeterSource(mainMeterSource_);
         root->mixViewPanel.analyzerDock.meters.setMainMeterSource(mainMeterSource_);
         root->devices.presetFile = [this](std::optional<DevicePanelData> function,

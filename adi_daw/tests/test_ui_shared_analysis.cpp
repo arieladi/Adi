@@ -1068,6 +1068,19 @@ void permanentMeter() {
           "M/S and L/R use separate histories on the same physical tap");
     f.write(4096); f.broker->pump(); meter.frame(f.broker,1,loudness);
     check(meter.display.captureSnapshot()!=nullptr,"channel layout change starts a new real capture");
+    using Audition = adi::engine::MainAudition;
+    Audition listening = Audition::Stereo;
+    meter.setAuditionSink([&](Audition value) { listening = value; });
+    const auto work = f.broker->stats();
+    meter.listenBox.setSelectedId(5, juce::sendNotificationSync);
+    check(listening == Audition::Side && f.broker->stats().transforms == work.transforms &&
+          f.broker->stats().cursorReads == work.cursorReads, "audition uses the monitor output and adds no analysis work");
+    meter.suspend(true);
+    check(listening == Audition::Stereo && meter.listenBox.getSelectedId() == 1, "leaving Mix returns Main monitoring to stereo");
+    meter.suspend(false);
+    meter.listenBox.setSelectedId(2, juce::sendNotificationSync);
+    meter.setAuditionSink({});
+    check(listening == Audition::Stereo && !meter.listenBox.isEnabled(), "detaching the monitor restores its old output");
     root.setVisible(false); const auto before=reads;
     meter.frame(f.broker,1,loudness);
     check(f.broker->stats().consumers==0 && f.released==1 && reads==before,"hidden meter windows retire all analysis and service reads");

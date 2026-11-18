@@ -1616,6 +1616,8 @@ bool AdiRootComponent::setMixView(bool open, bool detached) {
         return fail(error_);
     }
     if (open && !wasOpen && !focusMembers.empty()) mixViewPanel.focusPage.setMembers(focusMembers);
+    if (!open && wasOpen) mixViewPanel.mainMeter.suspend(true);
+    if (open && !wasOpen) mixViewPanel.mainMeter.suspend(false);
     if (wasOpen != open || wasDetached != detached) {
         mixViewPanel.stack.cancelInteractions(); devices.cancelFunctionInteractions();
     }
