@@ -19,6 +19,9 @@ juce::Rectangle<float> rect(stack::Rect r) {
     return {static_cast<float>(r.x), static_cast<float>(r.y),
             static_cast<float>(r.w), static_cast<float>(r.h)};
 }
+juce::Rectangle<float> pillActivator(stack::Rect item) {
+    return {static_cast<float>(item.x + item.w * .5) - 4.f, static_cast<float>(item.y) + 6.f, 8.f, 8.f};
+}
 stack::Mods mods(const juce::ModifierKeys &m) {
     return {m.isShiftDown(), m.isCommandDown() || m.isCtrlDown(), m.isAltDown()};
 }
@@ -307,7 +310,7 @@ void StackRow::paint(juce::Graphics &g) {
                                               static_cast<float>(std::max(0.0, item.height - 6)));
             look::box(g, box, item.focused ? look::field : look::button);
             g.setColour(current && item.enabled && item.available ? look::accent : look::textDim);
-            g.fillEllipse(box.getCentreX() - 4, box.getY() + 3, 8.f, 8.f);
+            g.fillEllipse(pillActivator({item.x, item.top - row.top, item.width, item.height}));
             g.setColour(current && item.available ? look::text : look::textDim);
             g.setFont(look::font(11.5f));
             const juce::String label = current ? juce::String(data->name) : "Device changed";
@@ -898,8 +901,9 @@ void StackTab::mouseDown(const juce::MouseEvent &e) {
     effects(fx, e.eventComponent == &state_->canvas);
     if (!alive)
         return;
+    const auto activator = pillActivator(fx.hit.rect);
     if (fx.hit.part == stack::HitPart::ChainPill && button == stack::Button::Left &&
-        p.y >= fx.hit.rect.y && p.y < fx.hit.rect.y + 16 && validTarget(fx.hit.item)) {
+        p.getDistanceFrom(activator.getCentre()) <= activator.getWidth() * .5f && validTarget(fx.hit.item)) {
         const auto target = fx.hit.item;
         if (const auto *data = device(target.device); data && data->available) {
             const bool native = !data->plugin && mix::functionForUid(data->uid);

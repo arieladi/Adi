@@ -791,9 +791,14 @@ void cleanCompressor(AppCommands &commands, const std::filesystem::path &directo
     stack.model().setAutoZoom(false, 10);
     const auto refresh = [&] {
         doc->tick(10); root.mark(DirtySet::All); root.frame();
-        stack.setSize(320, 650); stack.frameAt(root.reader(), 10000);
+        stack.setSize(320, 650);
+        // Focusing grows this row around the press, which can scroll its top offscreen.
+        // This fixture exercises the first row's activator at a visible screen position.
+        const auto now = static_cast<stack::TimeMs>(juce::Time::getMillisecondCounterHiRes());
+        stack.model().scrollTo(0, now);
+        stack.frameAt(root.reader(), now);
     };
-    const auto clickDot = [&](std::int64_t id) {
+    const auto clickPill = [&](std::int64_t id, float offsetX) {
         std::optional<stack::ItemGeo> target;
         stack.model().forEachVisibleRow([&](const auto &row) {
             stack.model().forEachChainItem(row.shown, [&](const auto &item) {
@@ -802,8 +807,9 @@ void cleanCompressor(AppCommands &commands, const std::filesystem::path &directo
         });
         if (!target) return false;
         const auto at = stack.listArea().getPosition().toFloat() +
-            juce::Point<float>{static_cast<float>(target->x + target->width / 2),
-                               static_cast<float>(target->top + 8)};
+            juce::Point<float>{static_cast<float>(target->x + target->width / 2) + offsetX,
+                               static_cast<float>(target->top + 10)};
+        if (!stack.listArea().toFloat().contains(at)) return false;
         const auto now = juce::Time::getCurrentTime();
         const juce::MouseEvent event{juce::Desktop::getInstance().getMainMouseSource(), at,
             juce::ModifierKeys::leftButtonModifier, 1.f, 0.f, 0.f, 0.f, 0.f,
@@ -819,10 +825,13 @@ void cleanCompressor(AppCommands &commands, const std::filesystem::path &directo
     };
     const bool disabled = doc->deviceAction("device.setEnabled", {{"id", found->id}, {"enabled", false}});
     refresh();
-    check(disabled && clickDot(found->id) && enabledInStore(found->id) == true,
+    check(disabled && clickPill(found->id, 7.f) && enabledInStore(found->id) == false,
+          "folded chip body beside the dot leaves the bypassed function intact");
+    refresh();
+    check(clickPill(found->id, 0.f) && enabledInStore(found->id) == true,
           "actual folded native dot recovers a bypassed function without removing it");
     refresh();
-    const bool removed = clickDot(found->id);
+    const bool removed = clickPill(found->id, 0.f);
     check(removed && !enabledInStore(found->id), "actual active native dot removes its authored device row");
     const bool restored = doc->ops().undo().ok && doc->synchronise(); refresh();
     const auto restoredParams = doc->parameterFeed().current();

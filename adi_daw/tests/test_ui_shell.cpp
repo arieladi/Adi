@@ -8885,8 +8885,9 @@ void pluginWindows(AppCommands &commands, const std::filesystem::path &dir) {
             if (item.ref.device == 3) chip = item;
         });
         check(chip.pill && chip.ref.device == 3, "an external device has a compact chip at the normal row height");
+        // The adjacent chip face opens its editor even on the activator's horizontal line.
         const auto point = stack.listArea().getPosition().toFloat() + juce::Point<float>(
-            static_cast<float>(chip.x + chip.width / 2), static_cast<float>(chip.top + chip.height / 2));
+            static_cast<float>(chip.x + chip.width / 2 + 7), static_cast<float>(chip.top + 10));
         const auto before = root.undoTitle(false);
         stack.mouseDown(pressAt(stack, point));
         stack.mouseUp(pressAt(stack, point));
