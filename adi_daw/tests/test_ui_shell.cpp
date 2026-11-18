@@ -9398,12 +9398,21 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
     check(panel.tab() == MixViewPanel::Tab::Stack && panel.tabs[1]->getToggleState() && panel.stack.isVisible() &&
               panel.stack.model().shownCount() == 4,
           "STACK shows, lit, with a row for each channel");
-    check(panel.stack.getBounds() == panel.body() && panel.body().getY() >= MixViewPanel::kHeaderHeight,
+    check(panel.body().contains(panel.stack.getBounds()) && panel.body().getY() >= MixViewPanel::kHeaderHeight,
           "under the tabs");
     {
         const auto before = panel.getBounds();
         check(!root.state().mixAnalyzerDock && !panel.analyzerDockShown(), "right analyzer dock is opt-in by default");
         panel.setSize(1000, 650);
+        panel.frame(root.reader());
+        check(panel.channels.isVisible() && panel.channels.trackAt(0) != 0 &&
+              !panel.channels.getBounds().intersects(panel.stack.getBounds()), "channel navigator follows the real song");
+        panel.channels.show.setSelectedId(2, juce::sendNotificationSync);
+        check(panel.channels.refresh.isVisible() && panel.stack.model().shownCount() == 0,
+              "choosing Sounding now snapshots silent channels as an empty list");
+        panel.channels.show.setSelectedId(1, juce::sendNotificationSync);
+        check(!panel.channels.refresh.isVisible() && panel.stack.model().shownCount() == 4,
+              "clearing the activity snapshot restores the original channel scope");
         check(panel.setAnalyzerDock(true) && panel.setAnalyzerWidth(360), "show and size the optional analyzer dock");
         panel.frame(root.reader());
         check(panel.analyzerDockShown() && panel.stack.getWidth() >= MixViewPanel::kStackMinimumWidth &&
@@ -10590,17 +10599,17 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                     return at != demands.end() && !at->second.empty();
                 };
                 check(stackSurface.model().windowView().channelScope == stack::ChannelScope::WithTools &&
-                          !stackSurface.model().shownIndex(2) && has(&observed.devices) && !has(&stackSurface),
+                          !stackSurface.model().shownIndex(2) && !has(&observed.devices) && !has(&stackSurface),
                       "With tools omits generic plug-in rows and requests no Stack parameters");
                 stackSurface.channelScope.setSelectedId(2, juce::sendNotificationSync);
                 observed.frame();stackSurface.frameAt(observed.reader(), time + 200);
                 check(stackSurface.model().windowView().channelScope == stack::ChannelScope::AllChannels &&
-                          stackSurface.model().shownIndex(2) && has(&observed.devices) && has(&stackSurface),
-                      "device strip and realised Stack controls own independent parameter demand");
+                          stackSurface.model().shownIndex(2) && !has(&observed.devices) && has(&stackSurface),
+                      "only the realised Stack controls request parameters in the full-window view");
                 window.minimisationStateChanged(true);observed.frame();
                 check(demands.empty(), "minimizing the main window releases both attached parameter consumers");
                 window.minimisationStateChanged(false);observed.frame();stackSurface.frameAt(observed.reader(), time + 220);
-                check(has(&observed.devices) && has(&stackSurface), "restoring the main window refreshes both visible consumers");
+                check(!has(&observed.devices) && has(&stackSurface), "restoring the main window refreshes only visible Stack controls");
                 FloatingHost host(observed, commands, document->views(), document->view(),
                     [](std::int64_t) { return true; }, false);
                 check(detachMixView(host, observed, true), "parameter demand detaches Stack to its own software window");
@@ -10627,11 +10636,12 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                     observed.frame();
                     check(demands.empty(), "docking into minimized main does not revive hidden parameter work");
                     window.minimisationStateChanged(false);observed.frame();
-                    check(has(&observed.devices) && has(&stackSurface), "main restore after redocking refreshes current controls");
+                    check(!has(&observed.devices) && has(&stackSurface), "main restore after redocking refreshes the visible Stack controls");
                     floatingPeer.removeFromDesktop();
                 } else check(false, "detached parameter window exists");
                 check(observed.setMixView(false, false), "close the parameter-demand Stack");
-                check(!has(&stackSurface) && has(&observed.devices), "closing Stack keeps the visible device strip's demand");
+                observed.frame();
+                check(!has(&stackSurface) && has(&observed.devices), "returning to Arrangement restores the visible device strip's demand");
                 mainPeer.removeChildComponent(&window);mainPeer.removeFromDesktop();
             }
             check(demands.empty(), "surface destruction releases all parameter demand owners");

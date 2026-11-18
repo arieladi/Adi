@@ -2,6 +2,7 @@
 #pragma once
 #include "adi/ui/mix_view_provider.hpp"
 #include "ui_stack.hpp"
+#include "ui_mix_channels.hpp"
 #include "ui_analysis.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <array>
@@ -49,7 +50,8 @@ class MixSongStrip final : public juce::Component {
     void moveHead(int);
     AdiRootComponent& root_;
     juce::Image map_;
-    std::uint64_t sequence_{};
+    std::uint64_t generation_{};
+    const void* snapshot_{};
     std::int64_t span_{1};
     int head_{-1};
     bool dragging_{};
@@ -92,6 +94,7 @@ class MixViewPanel final : public juce::Component {
     juce::Rectangle<int> timeline() const noexcept;
     // STACK follows each channel's actual authored devices and optional native functions.
     StackTab stack;
+    MixChannelList channels;
     SharedSpectrumView spectrum;
     AnalysisPane analysis;
     AnalysisDock analyzerDock;

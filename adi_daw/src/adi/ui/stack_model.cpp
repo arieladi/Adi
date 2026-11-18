@@ -994,6 +994,8 @@ bool StackModel::memberPlain(std::uint32_t rec) const noexcept {
     const Rec &r = rows_[rec];
     if (!inScope(r))
         return false;
+    if (channelSubset_ && !std::binary_search(channelSubset_->begin(), channelSubset_->end(), r.id))
+        return false;
     if (view_.channelScope == ChannelScope::WithTools && !r.hasMixFunction)
         return false;
     const bool searching = view_.searchMode == SearchMode::Filter && !queryFold_.empty();
@@ -3175,6 +3177,25 @@ void StackModel::membershipChanged(TimeMs now, bool toTop) {
     rehit(now);
     updateNavScroll();
     bump();
+}
+
+Effects StackModel::setChannelSubset(std::optional<std::vector<TrackId>> ids, TimeMs now) {
+    Effects fx;
+    const auto before = beginEvent();
+    now = advanceTo(now);
+    if (ids) {
+        std::sort(ids->begin(), ids->end());
+        ids->erase(std::unique(ids->begin(), ids->end()), ids->end());
+    }
+    if (ids != channelSubset_) {
+        const auto cursor = jumpTarget().track;
+        channelSubset_ = std::move(ids);
+        membershipChanged(now, false);
+        if (view_.searchMode == SearchMode::Jump && !queryFold_.empty())
+            rebuildMatches(cursor);
+    }
+    endEvent(fx, before);
+    return fx;
 }
 
 Effects StackModel::setFilterPinned(bool on, TimeMs now) {

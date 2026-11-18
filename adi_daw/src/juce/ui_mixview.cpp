@@ -114,12 +114,13 @@ void MixSongStrip::drawSong(juce::Graphics& g, const SnapshotReader& reader) {
 }
 void MixSongStrip::frame(const SnapshotReader& reader, std::int64_t tick) {
     if (getWidth() <= 0 || getHeight() <= 0) return;
-    if (sequence_ != reader.seq() || map_.getWidth() != getWidth() || map_.getHeight() != getHeight()) {
+    if (generation_ != root_.generation() || snapshot_ != reader.get() || map_.getWidth() != getWidth() || map_.getHeight() != getHeight()) {
         span_ = std::max(root_.arrangement.geometry.end(reader), reader.transport().loopEndTicks);
         map_ = juce::Image(juce::Image::RGB, getWidth(), getHeight(), false, juce::SoftwareImageType{});
         juce::Graphics g(map_);
         drawSong(g, reader);
-        sequence_ = reader.seq();
+        generation_ = root_.generation();
+        snapshot_ = reader.get();
         repaint();
     }
     if (!dragging_) moveHead(headX(tick));
@@ -155,9 +156,17 @@ void MixSongStrip::mouseUp(const juce::MouseEvent& e) {
     dragging_ = false;
     root_.playFrom(tickAt(e.position.x));
 }
-MixViewPanel::MixViewPanel(AdiRootComponent &root) : song(root), ref(root), stack(root), root_(root) {
+MixViewPanel::MixViewPanel(AdiRootComponent &root) : song(root), ref(root), stack(root), channels(root), root_(root) {
     setTitle("Mix View");
     addAndMakeVisible(song);
+    addAndMakeVisible(channels);
+    channels.onChoose = [this](std::int64_t id) {
+        if (!root_.reader().findTrack(id)) return;
+        root_.arrangement.geometry.selection.track = id;
+        root_.publishSelection();
+        if (stack.isVisible()) stack.revealFiltered(id);
+    };
+    channels.onFilter = [this](auto ids) { stack.filterChannels(std::move(ids)); };
     setLookAndFeel(&look::liveLook());
     for (int i = 0; i < kTabCount; ++i) {
         auto button = std::make_unique<juce::TextButton>(kTabNames[static_cast<std::size_t>(i)]);
@@ -254,6 +263,8 @@ juce::String MixViewPanel::referenceText() const {
 void MixViewPanel::frame(const SnapshotReader &reader) {
     const juce::Component::SafePointer<MixViewPanel> alive(this);
     song.frame(reader, root_.timelineTick());
+    channels.frame(reader);
+    if (!alive) return;
     floating.setToggleState(root_.state().mixViewDetached, juce::dontSendNotification);
     if (ref.getToggleState() != root_.reference().on() || eye.getToggleState() != root_.state().showReference ||
         root_.playing()) {
@@ -374,11 +385,17 @@ void MixViewPanel::resized() {
     analyzerToggle.setTooltip(appliedDock_ && beside && !fits ?
         "Analyzer dock requested. Enlarge this view to retain 320 px for channel tools and 240 by 420 px for analyzers." :
         "Show or hide Meters, Phase and Spectrum beside STACK or OVERVIEW. Analysis remains a separate tab.");
+    const int navWidth = std::clamp(getWidth() / 6, 144, 218);
+    channels.setVisible(content.getWidth() >= 540 + navWidth);
+    if (channels.isVisible()) {
+        channels.setBounds(content.removeFromLeft(navWidth));
+        content.removeFromLeft(kDockGap);
+    }
     stack.setBounds(content);
     if (!alive) return;
     spectrum.setBounds(content);
     if (!alive) return;
-    analysis.setBounds(body());
+    analysis.setBounds(content);
 }
 void MixViewPanel::paint(juce::Graphics &g) {
     // Live's panel: the dark band with its rounded 4 pt edge, the tabs on it, the body inside.
@@ -407,7 +424,7 @@ void MixViewPanel::paint(juce::Graphics &g) {
     if (track == nullptr) {
         g.setColour(look::textDim);
         g.setFont(look::font(11.5f));
-        g.drawText("A track's Reference role arrives with the format (N38); its route with the cue path (N23).",
+        g.drawText("Choose a reference track to see its clips here.",
                    line.reduced(6, 0), juce::Justification::centredLeft, true);
     } else if (line.getWidth() > 0) {
         const auto end = static_cast<double>(root_.arrangement.geometry.end(root_.reader()));

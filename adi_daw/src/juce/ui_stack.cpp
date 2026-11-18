@@ -948,6 +948,11 @@ void StackTab::suspendParameters(bool suspended) {
         if (safe) updateParameterDemand({});
     }
 }
+void StackTab::filterChannels(std::optional<std::vector<std::int64_t>> ids) {
+    effects(model().setChannelSubset(std::move(ids), clockNow()), false);
+    layoutRows();
+}
+
 void StackTab::focus(std::int64_t track) {
     const juce::Component::SafePointer<StackTab> alive(this);
     const auto time = clockNow();

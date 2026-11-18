@@ -62,6 +62,7 @@ class StackTab final : public juce::Component {
     void focusGained(FocusChangeType) override;
     void focusLost(FocusChangeType) override;
     void focusOfChildComponentChanged(FocusChangeType) override;
+    void filterChannels(std::optional<std::vector<std::int64_t>> ids);
     void focus(std::int64_t track);
     void revealFiltered(std::int64_t track);
     std::int64_t focused() const noexcept;

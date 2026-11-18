@@ -4214,6 +4214,20 @@ int main() {
     viewStateRoundTrip();
     adapter();
     actualChainAdapter();
+    {
+        Fixture f;
+        f.add(1, "Lead");
+        f.add(2, "Bass");
+        f.add(3, "Bus");
+        auto m = model(f, 900, 600);
+        m.setChannelScope(ChannelScope::AllChannels, 1);
+        m.setChannelSubset(std::vector<TrackId>{3, 1, 1}, 2);
+        check(shownIds(m) == std::vector<TrackId>{1, 3}, "snapshot IDs preserve project order");
+        m.setChannelSubset(std::vector<TrackId>{}, 3);
+        check(m.shownCount() == 0 && m.live(m.rowRef(2)), "empty snapshot keeps a live but filtered channel");
+        m.setChannelSubset(std::nullopt, 4);
+        check(shownIds(m) == std::vector<TrackId>{1, 2, 3}, "leaving a snapshot restores channel membership");
+    }
     channelMembership();
     channelShortcutScope();
     channelScopeJumpPins();
