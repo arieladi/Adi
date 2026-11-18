@@ -93,7 +93,7 @@ struct StackRow::State {
     std::uint64_t presentation = 0;
     bool destroying = false;
     juce::Component lane;
-    juce::TextButton add{"+"};
+    juce::TextButton add{"+"}, mute{"M"}, solo{"S"};
     struct Tile {
         stack::ItemRef target;
         std::unique_ptr<DevicePanelView> view;
@@ -110,6 +110,17 @@ StackRow::StackRow(StackTab &s, std::int64_t track)
     state_->add.setTooltip("Add a Mix View function, device or plug-in to this channel.");
     state_->add.onClick = [this] { stack_.showRowAddMenu(state_->presentedRow.ref, state_->add); };
     addAndMakeVisible(state_->add);
+    state_->mute.setTitle("Mute channel");
+    state_->solo.setTitle("Solo channel");
+    state_->mute.setTooltip("Mute or unmute this channel.");
+    state_->solo.setTooltip("Solo this channel. Ctrl/Cmd keeps other solos.");
+    for (auto *button : {&state_->mute, &state_->solo}) {
+        button->setColour(juce::TextButton::buttonOnColourId, look::accent);
+        button->setClickingTogglesState(false);
+        addChildComponent(*button);
+    }
+    state_->mute.onClick = [this] { stack_.root.activateTrack(track_, false); };
+    state_->solo.onClick = [this] { stack_.root.soloTrack(track_, juce::ModifierKeys::currentModifiers.isCommandDown()); };
     setTitle("Channel");
     setTooltip("The channel's actual devices. Hover to enlarge; pin to retain a channel.");
 }
@@ -150,7 +161,8 @@ void StackRow::present(const stack::RowGeo &input) {
         if (found == state_->tiles.end()) {
             State::Tile tile;
             tile.target = item.ref;
-            tile.view = std::make_unique<DevicePanelView>(stack_.root.devices, *data);
+            tile.view = std::make_unique<DevicePanelView>(stack_.root.devices, *data,
+                !data->plugin && mix::functionForUid(data->uid) != nullptr);
             const auto target = item.ref;
             const juce::Component::SafePointer<StackRow> owner(this);
             tile.view->targetValid = [owner, target] { return owner && !owner->state_->destroying && owner->stack_.validTarget(target); };
@@ -232,6 +244,18 @@ void StackRow::present(const stack::RowGeo &input) {
     if (!alive || state_->presentation != presentation) return;
     state_->presentedRow = geo;
     state_->presentedChip = chip;
+    const int buttonY = juce::roundToInt(chip.chip.y - geo.top + chip.chip.h) + 1;
+    const auto *track = stack_.root.reader().findTrack(track_);
+    const bool switches = track && track->kind != "master" && track->kind != "main" && buttonY + 15 <= getHeight();
+    state_->mute.setVisible(switches);
+    state_->solo.setVisible(switches);
+    if (switches) {
+        const auto x = juce::roundToInt(chip.chip.x);
+        state_->mute.setBounds(x, buttonY, 22, 15);
+        state_->solo.setBounds(x + 24, buttonY, 22, 15);
+        state_->mute.setToggleState(track->muted, juce::dontSendNotification);
+        state_->solo.setToggleState(track->soloed, juce::dontSendNotification);
+    }
     state_->presentedLane = lane;
     state_->presentedItems.swap(state_->pendingItems);
     const int end = static_cast<int>(std::ceil(lane.x + lane.width));

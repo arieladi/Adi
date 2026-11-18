@@ -603,6 +603,25 @@ void cleanCompressor(AppCommands &commands, const std::filesystem::path &directo
                   "visible Clean drag has one common undo");
         }
     }
+    {
+        const auto live = doc->parameterFeed().current();
+        const auto native = std::find_if(live->begin(), live->end(), [](const auto &d) {
+            return d.uid == "org.adidaw.mix.compressor";
+        });
+        if (native != live->end()) {
+            DevicePanelView card(strip, *native, true);
+            card.setSize(240, 52);
+            card.present(*native);
+            check(!card.configureButton.isVisible() && !card.parameterPages.front().selector->isVisible() &&
+                  card.controls.front()->isVisible() && card.controls.front()->getBottom() <= card.getHeight(),
+                  "collapsed Clean card uses real threshold control within a single row");
+            auto *const threshold = card.controls.front().get();
+            card.setSize(480, 246);
+            check(card.controls.front().get() == threshold && threshold->isVisible() &&
+                  card.parameterPages.front().selector->isVisible() && !card.configureButton.isVisible(),
+                  "expanding the native card retains controls and reveals its full pages");
+        }
+    }
     root.arrangement.geometry.selection.track = 2;
     root.command(AppCommands::ToggleMixView);
     root.chooseMixViewTab(1);
@@ -616,9 +635,9 @@ void cleanCompressor(AppCommands &commands, const std::filesystem::path &directo
           root.mixViewPanel.isVisible(), stack.isVisible(), stack.rows().size(),
           static_cast<int>(stack.model().windowView().channelScope), item.row.valid(),static_cast<int>(item.place),
           stack.getWidth(),stack.getHeight(),root.error().c_str());
-    check(stack.model().windowView().channelScope == stack::ChannelScope::WithTools &&
+    check(stack.model().windowView().channelScope == stack::ChannelScope::AllChannels &&
               item.row.valid() && item.place == stack::ItemPlace::Chain && !stack.rows().empty(),
-          "actual Clean device appears in the default With Tools STACK row");
+          "actual Clean device appears in the fresh All channels STACK");
     const auto bounds = stack.getBounds();
     bool fits = true;
     for (int width : {320, 480, 816, 1200}) {
