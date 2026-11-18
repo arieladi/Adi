@@ -333,21 +333,32 @@ void MixFocus::rebuildPlot() {
         masked_.emplace_back(xAt(left), xAt(right));
     }
 }
+void MixFocus::setAppearance(design::Appearance next) {
+    if (appearance_ == next) return;
+    const bool layoutChanged = next.density != appearance_.density;
+    appearance_ = next;
+    if (layoutChanged) resized();
+    repaint();
+}
 void MixFocus::resized() {
     auto r = getLocalBounds().reduced(look::gap);
-    auto toolbar = r.removeFromTop(26);
+    const auto metrics = design::metrics(appearance_.density);
+    const int chipHeight = metrics.pillHeight + 8;
+    const int buttonRow = chipHeight + 2;
+    const int chipWidth = metrics.keyWidth + 20;
+    auto toolbar = r.removeFromTop(buttonRow);
     available.setBounds(toolbar.removeFromLeft(std::min(170, toolbar.getWidth() / 2)));
     add.setBounds(toolbar.removeFromLeft(30));
     scroll_.setBounds(toolbar);
-    strip_.setSize(std::max(1, static_cast<int>(members_.size()) * 100), 24);
+    strip_.setSize(std::max(1, static_cast<int>(members_.size()) * chipWidth), chipHeight);
     int x = 0;
     for (auto &m : members_) {
-        m.chip->setBounds(x, 0, 98, 24);
-        x += 100;
+        m.chip->setBounds(x, 0, chipWidth - 2, chipHeight);
+        x += chipWidth;
     }
     r.removeFromTop(5);
-    auto actions = r.removeFromBottom(26);
-    const auto w = std::min(100, actions.getWidth() / 6);
+    auto actions = r.removeFromBottom(buttonRow);
+    const auto w = std::min(chipWidth, actions.getWidth() / 6);
     for (auto *button : {&star, &mute, &solo, &hearOne, &hearAll, &edit})
         button->setBounds(actions.removeFromLeft(w).reduced(1));
     plot_ = r.reduced(5).toFloat();
@@ -356,19 +367,21 @@ void MixFocus::resized() {
     redraw_ = true;
 }
 void MixFocus::paint(juce::Graphics &g) {
-    g.setColour(look::display);
+    const auto colours = design::palette(appearance_.theme);
+    g.fillAll(juce::Colour(colours.panel));
+    g.setColour(juce::Colour(colours.win));
     g.fillRect(plot_);
     if (members_.empty()) {
-        g.setColour(look::textDim);
+        g.setColour(juce::Colour(colours.text));
         g.setFont(look::font());
         g.drawText("Choose channels to compare", plot_, juce::Justification::centred);
         return;
     }
-    g.setColour(look::textDim.withAlpha(.16f));
+    g.setColour(juce::Colour(colours.text).withAlpha(.16f));
     for (int i = 1; i < 6; ++i)
         g.drawHorizontalLine(juce::roundToInt(plot_.getY() + plot_.getHeight() * i / 6.f), plot_.getX(),
                              plot_.getRight());
-    g.setColour(look::accent.withAlpha(.35f));
+    g.setColour(juce::Colour(colours.acc).withAlpha(.35f));
     if (!masked_.empty()) {
         juce::RectangleList<int> hatch;
         for (const auto range : masked_)

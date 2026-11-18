@@ -622,7 +622,6 @@ bool SharedSpectrumView::restartMeterInterval() noexcept {
     return true;
 }
 void SharedSpectrumView::paintStereoEnvelope(juce::Graphics &g) {
-    if (stereoDisplay) { stereoDisplay(g); return; }
     auto area = getLocalBounds().toFloat().reduced(6.f);
     if (area.isEmpty()) return;
     const bool compact = area.getHeight() < 118.f || area.getWidth() < 220.f;
@@ -711,6 +710,7 @@ void SharedSpectrumView::paintComparison(juce::Graphics &g) {
     g.drawText(text, plot.withY(plot.getBottom() + 2.f).withHeight(18.f), juce::Justification::centredLeft, true);
 }
 void SharedSpectrumView::paint(juce::Graphics &g) {
+    if (mode_ == Mode::StereoEnvelope && stereoDisplay) { stereoDisplay(g); return; }
     g.fillAll(look::display);
     if (mode_ == Mode::Compare) { paintComparison(g); return; }
     if (mode_ == Mode::StereoEnvelope) { paintStereoEnvelope(g); return; }
