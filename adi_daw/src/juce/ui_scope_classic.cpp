@@ -48,7 +48,7 @@ struct ClassicScopePanel::Face final : juce::Component {
         addAndMakeVisible(wave);
         addChildComponent(waiting);
         waiting.setJustificationType(juce::Justification::centred);
-        waiting.setColour(juce::Label::textColourId, juce::Colours::dimgray);
+        waiting.setColour(juce::Label::textColourId, juce::Colours::dimgrey);
         waiting.setInterceptsMouseClicks(false, false);
         waiting.setText("Waiting for audio", juce::dontSendNotification);
         waiting.setBounds(38, 16, OSC_WIDTH, OSC_HEIGHT);
