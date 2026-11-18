@@ -269,7 +269,10 @@ void SharedSpectrumView::updateCaptureDemand() noexcept {
         if (!captureLease_) {
             SharedAnalysis::CaptureRequest request;
             request.source = {track_, point_, device_};
-            if (mode_ == Mode::StereoEnvelope) request.mode = SharedAnalysis::CaptureMode::StereoEnvelope;
+            if (mode_ == Mode::StereoEnvelope) {
+                request.mode = SharedAnalysis::CaptureMode::StereoEnvelope;
+                request.midSideMeter = midSideMeter_;
+            }
             else {
                 request.channel = classicControls_.right ? SharedAnalysis::Channel::Right : SharedAnalysis::Channel::Left;
                 request.settings = classicSettings_;
@@ -601,7 +604,20 @@ void SharedSpectrumView::setOpenAction(std::function<void()> action) {
 void SharedSpectrumView::mouseUp(const juce::MouseEvent &e) {
     if (openAction_ && e.mouseWasClicked() && e.mods.isLeftButtonDown()) openAction_();
 }
+void SharedSpectrumView::setMidSideMeter(bool value) {
+    if (value == midSideMeter_) return;
+    midSideMeter_ = value;
+    if (mode_ != Mode::StereoEnvelope) return;
+    captureLease_.reset(); captureShown_.reset(); sourcePosition_ = {}; freshRequired_ = true;
+    updateDemand(); repaint();
+}
+bool SharedSpectrumView::restartMeterInterval() noexcept {
+    if (!captureLease_.restartMeterInterval()) return false;
+    captureShown_.reset(); armFreshBoundary(); status_ = Status::Waiting; repaint();
+    return true;
+}
 void SharedSpectrumView::paintStereoEnvelope(juce::Graphics &g) {
+    if (stereoDisplay) { stereoDisplay(g); return; }
     auto area = getLocalBounds().toFloat().reduced(6.f);
     if (area.isEmpty()) return;
     const bool compact = area.getHeight() < 118.f || area.getWidth() < 220.f;

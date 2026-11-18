@@ -128,6 +128,7 @@ class SharedAnalysis final {
         Channel channel = Channel::Left;
         dsp::TriggeredScope::Settings settings;
         CaptureMode mode = CaptureMode::TriggeredScope;
+        bool midSideMeter = false;
         bool operator==(const CaptureRequest &) const = default;
     };
     struct CaptureResult {
@@ -151,6 +152,7 @@ class SharedAnalysis final {
         explicit operator bool() const noexcept;
         bool available() const noexcept;
         std::shared_ptr<const CaptureResult> read() const noexcept;
+        bool restartMeterInterval() noexcept;
         Lease::SourcePosition sourcePosition() const noexcept;
       private:
         CaptureLease(std::weak_ptr<State>, std::shared_ptr<CaptureDomain>);
