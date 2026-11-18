@@ -453,7 +453,7 @@ struct SharedAnalysis::CaptureDomain {
     std::shared_ptr<const engine::ScopeTap> tap;
     engine::ScopeTap::Cursor cursor;
     std::atomic<std::int64_t> consumed{0};
-    std::atomic<bool> active{true}, available{false};
+    std::atomic<bool> active{true}, available{false}, neutralMeter{false};
     std::atomic<std::shared_ptr<const CaptureResult>> result;
     std::mutex mutex;
     std::size_t consumers = 0;
@@ -464,11 +464,12 @@ struct SharedAnalysis::CaptureDomain {
         cursor = tap ? tap->cursorAtEnd() : engine::ScopeTap::Cursor{};
         if (tap) cursor.next = std::clamp(first, tap->oldest(), tap->written());
         consumed.store(cursor.next);
+        neutralMeter.store(false);
         result.store({});
         ++epoch;
         bool ready = false;
         if (tap && request.mode == CaptureMode::StereoEnvelope) {
-            ready = meter.prepare({tap->sampleRate(), .6, .5, .5, 1.e-6, request.midSideMeter});
+            ready = meter.prepare({tap->sampleRate(), .6, .5, .5, 1.e-6, request.midSideMeter, request.meterWeighting});
         } else if (tap) {
             auto settings = request.settings;
             settings.sampleRate = tap->sampleRate();
@@ -482,12 +483,18 @@ struct SharedAnalysis::CaptureDomain {
         available.store(ready);
     }
     bool needsWork() const noexcept {
-        return active.load() && available.load() && tap && tap->written() != consumed.load();
+        if (!active.load() || !available.load() || !tap) return false;
+        const auto end = tap->written(), next = consumed.load();
+        if (end <= next) return false;
+        if (!neutralMeter.load()) return true;
+        const auto silence = tap->lastParkedSilence();
+        return silence.begin > next || silence.end < end;
     }
     bool feedMeter(std::span<const float> left, std::span<const float> right) {
         if (meter.process(left, right)) return true;
         // A bad sample ends the stream. Restart after the last bad pair,
         // independent of the host's block boundaries or the worker read size.
+        neutralMeter.store(false);
         meter.reset(); ++gaps; ++epoch; result.store({});
         auto start = left.size();
         while (start && std::isfinite(left[start - 1]) && std::isfinite(right[start - 1])) --start;
@@ -498,6 +505,13 @@ struct SharedAnalysis::CaptureDomain {
         if (!needsWork()) return false;
         const auto end = tap->written();
         const bool stereo = request.mode == CaptureMode::StereoEnvelope;
+        if (neutralMeter.load()) {
+            const auto silence = tap->lastParkedSilence();
+            // An empty reading has never accumulated any nonzero sample
+            // since reset. Certified silence leaves its meter state unchanged.
+            if (silence.begin <= cursor.next && cursor.next < silence.end)
+                cursor.next = std::min(end, silence.end);
+        }
         bool meterAdvanced = false;
         while (cursor.next < end && reads < kMaxReadsPerFrame && samples < kMaxSamplesPerFrame) {
             const auto length = std::min({left.size(), kMaxSamplesPerFrame - samples,
@@ -509,7 +523,10 @@ struct SharedAnalysis::CaptureDomain {
                 read.status == Status::Discontinuity) {
                 ++gaps;
                 if (read.status == Status::Overrun) ++overruns;
-                if (stereo) { meter.reset(); meterAdvanced = false; } else scope.reset();
+                if (stereo) {
+                    neutralMeter.store(false);
+                    meter.reset(); meterAdvanced = false;
+                } else scope.reset();
                 ++epoch;
                 result.store({});
                 if (read.status != Status::Discontinuity) continue;
@@ -558,7 +575,9 @@ struct SharedAnalysis::CaptureDomain {
             next->overrunCount = overruns;
             next->pendingFrames = pending;
             next->revision = ++revision;
+            const bool neutral = stereo && next->stereoEnvelope == dsp::StereoEnvelopeMeter::Reading{};
             result.store(std::move(next));
+            neutralMeter.store(neutral);
             return true;
         } catch (const std::bad_alloc &) {
             return false; // keep the last good picture until later input
@@ -895,12 +914,12 @@ bool SharedAnalysis::CaptureLease::restartMeterInterval() noexcept {
     const auto state = state_.lock();
     if (!state || !available() || domain_->request.mode != CaptureMode::StereoEnvelope) return false;
     state->ownerOnly();
-    // This command deliberately resets the shared measurement for this source and
-    // channel layout. It leaves waveform/spectrum captures and Main loudness alone.
+    // Reset the shared measurement for this source, channel layout and weighting.
     std::lock_guard lock(domain_->mutex);
     domain_->cursor = domain_->tap->cursorAtEnd();
     domain_->consumed.store(domain_->cursor.next);
     domain_->meter.reset();
+    domain_->neutralMeter.store(false);
     ++domain_->epoch;
     domain_->result.store({});
     return true;
@@ -986,11 +1005,13 @@ SharedAnalysis::Lease SharedAnalysis::acquire(const Request &request) {
 SharedAnalysis::CaptureLease SharedAnalysis::acquireCapture(const CaptureRequest &request) {
     state_->ownerOnly();
     CaptureRequest key = request;
+    using Weighting = dsp::StereoEnvelopeMeter::Weighting;
     if (key.mode == CaptureMode::StereoEnvelope) {
-        // This reading always uses both physical lanes and has one profile per tap.
+        if (key.meterWeighting < Weighting::Standard || key.meterWeighting > Weighting::K) return {};
+        // Each profile uses both lanes and shares the physical tap.
         key.channel = Channel::Mid;
         key.settings = {};
-    } else if (key.mode != CaptureMode::TriggeredScope || key.midSideMeter) return {};
+    } else if (key.mode != CaptureMode::TriggeredScope || key.midSideMeter || key.meterWeighting != Weighting::Standard) return {};
     key.settings.sampleRate = 48000.; // identity is independent of tap discovery
     const auto point = key.source.point;
     const bool device = point == engine::ScopePoint::DeviceInput || point == engine::ScopePoint::DeviceOutput;

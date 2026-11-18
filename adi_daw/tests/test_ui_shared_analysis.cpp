@@ -1083,6 +1083,32 @@ void permanentMeter() {
           "M/S and L/R use separate histories on the same physical tap");
     f.write(4096); f.broker->pump(); meter.frame(f.broker,1,loudness);
     check(meter.display.captureSnapshot()!=nullptr,"channel layout change starts a new real capture");
+    meter.channelBox.setSelectedId(1,juce::sendNotificationSync);
+    using Envelope = adi::dsp::StereoEnvelopeMeter;
+    const std::array weightChoices{Envelope::Weighting::A, Envelope::Weighting::C, Envelope::Weighting::K};
+    std::array<float, 480> samples{};
+    for (std::size_t i = 0; i < samples.size(); ++i)
+        samples[i] = .5f * static_cast<float>(std::sin(2. * std::numbers::pi * static_cast<double>(i) / 480.));
+    std::int64_t stamp = 5120;
+    for (std::size_t i = 0; i < weightChoices.size(); ++i) {
+        meter.scaleBox.setSelectedId(5 + static_cast<int>(i),juce::sendNotificationSync);
+        check(!meter.display.captureSnapshot() && f.broker->stats().domains == 2 && f.acquired == 1,
+              "choosing weighting starts a new profile without replacing the physical tap or the sibling stream");
+        f.tap->write(samples.data(), samples.data(), static_cast<int>(samples.size()), stamp, true);
+        stamp += static_cast<std::int64_t>(samples.size());
+        f.broker->pump(); meter.frame(f.broker,1,loudness); sibling.frame();
+        Envelope direct;
+        const auto prepared = direct.prepare({48000., .6, .5, .5, 1.e-6, false, weightChoices[i]});
+        const auto valid = direct.process(samples, samples);
+        const auto weighted = meter.display.captureSnapshot();
+        check(prepared && valid && weighted && weighted->stereoEnvelope == direct.reading() &&
+                  weighted != sibling.captureSnapshot(), "scale menu selects the intended passive weighting profile");
+    }
+    meter.setVisible(false);
+    meter.scaleBox.setSelectedId(5,juce::sendNotificationSync);
+    check(!meter.display.subscribed() && f.broker->stats().domains == 1,
+          "changing weighting while hidden starts no analysis work");
+    meter.setVisible(true);
     using Audition = adi::engine::MainAudition;
     Audition listening = Audition::Stereo;
     meter.setAuditionSink([&](Audition value) { listening = value; });
