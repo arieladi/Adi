@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/mix/gate/Core.hpp"
 #include "adi/mix/gate/detail/ThresholdRamp.hpp"
+#include "adi/mix/deesser/Core.hpp"
+#include "adi/mix/deesser/ControlMapping.hpp"
 #include "juce/builtin_host.hpp"
 #include "juce/mix_function_host.hpp"
 #include "adi/ui/project_document.hpp"
@@ -43,11 +45,11 @@ void check(bool value, const char *name) {
         std::printf("FAIL %s\n", name);
     }
 }
-std::unique_ptr<device::DeviceInstance> make(int channels) {
+std::unique_ptr<device::DeviceInstance> make(int channels, const char *uid = "org.adidaw.mix.gate") {
     rows::PluginRef ref;
     ref.format = "internal";
-    ref.uid = "org.adidaw.mix.gate";
-    ref.name = "Gate";
+    ref.uid = uid;
+    ref.name = uid;
     engine::DeviceRequest r;
     r.ref = &ref;
     r.channels = channels;
@@ -137,41 +139,92 @@ void exercise(int channels, bool external, int rate) {
           && !device->loadState("state", {0xff}) && device->getParam("0").real == -30,
           "invalid state/value preserve readback");
 }
-} // namespace
-int main() {
-    check(device::mixFunctionAvailability(mix::Function::Gate).ready && !make(6), "catalog and unsupported layout");
-    g::detail::ThresholdRamp ramp;
-    ramp.settle(-30);
-    ramp.demanded = true;
-    ramp.admit(-6, 48000);
-    check(ramp.length == 1653 && ramp.current() == -30, "24 dB running threshold ramp");
-    ramp.index = 257;
-    const auto position = ramp.current();
-    ramp.admit(-6, 48000);
-    check(ramp.index == 257 && ramp.current() == position, "unchanged target preserves ramp");
-    ramp.admit(-12, 48000);
-    check(ramp.index == 0 && ramp.current() == position, "reversal rebases at current interpolant");
-    for (const int rate : {44100, 48000, 192000})
-        for (int channels : {1, 2})
-            for (bool external : {false, true}) {
-                exercise<float>(channels, external, rate);
-                exercise<double>(channels, external, rate);
-            }
-    check(!allocations && !frees, "callback allocation/free counts zero");
+template <class T>
+void deesser(int channels, bool external, int rate) {
+    namespace ds = mix::deesser;
+    auto device = make(channels, "org.adidaw.mix.deesser");
+    check(device && device->loaded() && device->paramAt(0)->minReal == -180, "de-esser factory and descriptor");
+    if (!device)
+        return;
+    check(device->configureSidechain(external), "de-esser accepts key configuration");
+    device->prepare(rate, 64);
+    const auto saved = device->saveState("state");
+    ds::Settings s;
+    s.keySource = external ? ds::KeySource::External : ds::KeySource::Internal;
+    s.highPassHz = *ds::frequencyFromNormalized(.176091372966766f);
+    s.lowPassHz = *ds::frequencyFromNormalized(.845098376274109f);
+    ds::Core core;
+    check(core.prepare({static_cast<double>(rate), 64, 2}, s) == ds::Status::Ok, "reference de-esser prepares");
+    bool exact = true, reducing = false;
+    float target = .5f;
+    constexpr double tau = 6.283185307179586;
+    for (int b = 0; b < 256; ++b) {
+        std::array<T, 64> left{}, right{}, outL{}, outR{}, refL{}, refR{}, key{};
+        for (std::size_t i = 0; i < left.size(); ++i) {
+            const auto t = (64. * b + static_cast<double>(i)) / rate;
+            left[i] = static_cast<T>(.8 * std::cos(tau * 6400 * t));
+            right[i] = static_cast<T>(.1 * std::cos(tau * 6800 * t));
+            key[i] = static_cast<T>(.9 * std::sin(tau * 6100 * t));
+        }
+        refL = left;
+        refR = channels == 1 ? left : right;
+        const T *input[]{left.data(), right.data()}, *keys[]{key.data(), key.data()};
+        T *output[]{outL.data(), outR.data()};
+        const bool present = external && b >= 16;
+        engine::Event e{};
+        e.type = engine::EventType::ParamValue;
+        e.frame = 17;
+        e.paramId = 0;
+        e.value = .1;
+        engine::NodeIo io;
+        io.frames = 64; io.channels = channels;
+        if (b == 53) io.events = {&e, 1};
+        if (b == 55) {
+            check(device->loadState("state", saved), "restore de-esser threshold during a running ramp");
+            target = .5f;
+        }
+        if constexpr (std::is_same_v<T, float>) {
+            io.in = input; io.out = output; io.sidechain = present ? keys : nullptr;
+        } else {
+            io.in64 = input; io.out64 = output; io.sidechain64 = present ? keys : nullptr;
+        }
+        inAudio = true;
+        device->process(io);
+        inAudio = false;
+        const auto render = [&](int offset, int n) {
+            T *audio[]{refL.data() + offset, refR.data() + offset};
+            const T *sc[]{key.data() + offset, key.data() + offset};
+            const auto block = core.beginBlock(n);
+            return core.processThreshold(block, 0, n, audio, present ? sc : nullptr,
+                                         present ? 2 : 0, *ds::thresholdFromNormalized(target)) == ds::Status::Ok;
+        };
+        if (b == 53) {
+            exact &= render(0, 17);
+            target = .1f;
+            exact &= render(17, 47);
+        } else {
+            exact &= render(0, 64);
+        }
+        exact &= refL == outL && (channels == 1 || refR == outR);
+        reducing |= b > 180 && std::abs(outL[0]) < .8 * std::abs(left[0]);
+    }
+    check(exact && reducing, "de-esser matches the running core and attenuates high-frequency programme");
+}
+void documentPipeline(mix::Function kind, const char *uid) {
     test::TempDirectory temp("mix_gate_host", "project");
     std::string error;
     const auto path = temp.path() / "gate.adi";
     auto doc = ui::ProjectDocument::open(path, true, device::withBuiltinDevices(), error);
-    if (!doc || !doc->addMixFunction(mix::Function::Gate, 2)) {
+    if (!doc || !doc->addMixFunction(kind, 2)) {
         std::printf("Gate project insertion failed: %s\n", error.c_str());
-        return 1;
+        check(false, "project insertion"); return;
     }
     doc->tick(0);
     const auto pub = doc->parameterFeed().current();
-    const auto row = std::find_if(pub->begin(), pub->end(), [](const auto &d) {
-        return d.available && d.uid == "org.adidaw.mix.gate";
+    const auto row = std::find_if(pub->begin(), pub->end(), [&](const auto &d) {
+        return d.available && d.uid == uid;
     });
-    if (row == pub->end()) return 1;
+    if (row == pub->end()) { check(false, "published device"); return; }
     const auto id = row->id;
     doc->setParameterDemand(doc.get(), {id});
     doc->tick(1);
@@ -199,6 +252,35 @@ int main() {
     doc.reset();
     doc = ui::ProjectDocument::open(path, false, device::withBuiltinDevices(), error);
     check(doc && doc->session().instanceFor(id) && read() == .25, "Gate project reopens at saved threshold");
+}
+} // namespace
+int main() {
+    check(device::mixFunctionAvailability(mix::Function::Gate).ready && !make(6), "catalog and unsupported layout");
+    g::detail::ThresholdRamp ramp;
+    ramp.settle(-30);
+    ramp.demanded = true;
+    ramp.admit(-6, 48000);
+    check(ramp.length == 1653 && ramp.current() == -30, "24 dB running threshold ramp");
+    ramp.index = 257;
+    const auto position = ramp.current();
+    ramp.admit(-6, 48000);
+    check(ramp.index == 257 && ramp.current() == position, "unchanged target preserves ramp");
+    ramp.admit(-12, 48000);
+    check(ramp.index == 0 && ramp.current() == position, "reversal rebases at current interpolant");
+    for (const int rate : {44100, 48000, 192000})
+        for (int channels : {1, 2})
+            for (bool external : {false, true}) {
+                exercise<float>(channels, external, rate);
+                exercise<double>(channels, external, rate);
+            }
+    check(!allocations && !frees, "callback allocation/free counts zero");
+    documentPipeline(mix::Function::Gate, "org.adidaw.mix.gate");
+    documentPipeline(mix::Function::Deesser, "org.adidaw.mix.deesser");
+    for (int rate : {44100, 48000, 96000}) for (int channels : {1, 2}) for (bool key : {false, true}) {
+        deesser<float>(channels, key, rate);
+        deesser<double>(channels, key, rate);
+    }
+    check(!allocations && !frees, "both native dynamics callbacks allocate and free nothing");
     std::printf("%d checks, %d failures. Callback allocations %u frees %u.\n", checks, failures, allocations, frees);
     return failures != 0;
 }
