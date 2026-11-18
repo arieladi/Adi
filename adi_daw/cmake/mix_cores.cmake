@@ -18,8 +18,9 @@ target_link_libraries(adi_core PRIVATE adi_mix_eq)
 target_sources(adi_core PRIVATE src/adi/mix_functions.cpp src/adi/mix_function_edit.cpp
     src/adi/mix_presets.cpp src/adi/mix_preset_file.cpp src/adi/mix_preset_runtime.cpp
     src/adi/ui/mix_presets_document.cpp
-    src/juce/mix_function_host.cpp src/juce/mix_eq_host.cpp src/juce/mix_compressor_host.cpp src/juce/mix_gate_host.cpp)
-target_link_libraries(adi_core PRIVATE adi_mix_compressor adi_mix_gate)
+    src/juce/mix_function_host.cpp src/juce/mix_eq_host.cpp src/juce/mix_compressor_host.cpp
+    src/juce/mix_gate_host.cpp src/juce/mix_deesser_host.cpp)
+target_link_libraries(adi_core PRIVATE adi_mix_compressor adi_mix_gate adi_mix_deesser)
 foreach(_adi_mix_suite functions presets preset_document limiter document render_intent pdc_pin eq eq_host eq_pipeline parameter_feed compressor_host gate_host)
     add_executable(adi_mix_${_adi_mix_suite}_tests tests/test_mix_${_adi_mix_suite}.cpp)
     target_link_libraries(adi_mix_${_adi_mix_suite}_tests PRIVATE adi_core adi_warnings)

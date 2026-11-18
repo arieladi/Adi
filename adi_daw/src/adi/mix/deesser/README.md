@@ -1,7 +1,10 @@
-# Fixed Wide de-esser component
+# Wide de-esser
 
 `adi_mix_deesser` is a framework-free, stereo, zero-latency processing component.
-It is not registered as a native device and does not enable a Mix View function.
+Mix View registers an Allround Wide instance as the native De-esser function.
+It exposes Threshold (−180 to 0 dB). Its fixed Range is 12 dB, its detector is
+3–14 kHz and the channels are fully linked. The device accepts a routed
+external key and mirrors mono input into its two detector lanes.
 It uses the common precise matched-section solver and Direct Form I runtime.
 
 The prepared graph includes fourth-order high-pass and low-pass key filters,
@@ -12,7 +15,7 @@ Schmitt states per channel. Filter and envelope history is double; each signal
 section publishes float. Double input/output deliberately uses this same float
 engine. Ordinary finite double samples within float's range round on entry.
 
-Settings are fixed until fresh preparation. Both Allround and Single Vocal
+The original fixed-settings interface remains available. Both Allround and Single Vocal
 support internal/external stereo key, normal output, filtered-key audition and
 removed-signal audition. Input gain/pan precedes programme and internal key;
 external key bypasses it. Output gain/pan applies to normal output only. The
@@ -44,8 +47,13 @@ previous helper's algebraically simplified upper branch.
 Accepted sample rates are 44.1..768 kHz; coefficients use the float-rounded rate.
 Generated checks cover 44.1, 48, 96, 176.4, 192, 384 and 768 kHz, plus
 equal-rounded fractional rates. Reference audio above 96 kHz remains unverified. This does not establish reference equality at every accepted rate or
-cutoff. Split Band, oversampling, lookahead, bypass transitions, moving controls,
+cutoff. Split Band, oversampling, lookahead, bypass transitions, moving filter controls,
 mono layout and changed-state restore are not implemented or silently ignored.
+
+`processThreshold` accepts threshold automation on Allround Wide with normal output.
+Changes preserve the active filters and envelope. The two detector bounds ramp
+independently, including when another edit arrives before either has settled.
+The gain scale follows the requested range and threshold at the segment boundary.
 
 `prepare` starts a completely fresh stream, including cleared classifier states.
 `reset` and same-rate `reprepare` clear filters, holds and envelopes but retain

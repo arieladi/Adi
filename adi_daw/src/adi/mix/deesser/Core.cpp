@@ -16,6 +16,37 @@ namespace adi::mix::deesser {
 namespace {
 float f(double x) noexcept { return static_cast<float>(x); }
 constexpr double pi = std::numbers::pi;
+struct ThresholdRamp {
+    float target{}, base{}, slope{};
+    int index{}, length{};
+
+    void settle(float db) noexcept {
+        target = base = db;
+        slope = 0;
+        index = length = 0;
+    }
+    float current() const noexcept {
+        return index < length ? static_cast<float>(index) * slope + base : target;
+    }
+    void start(float db, float span, float rate) noexcept {
+        base = current();
+        target = db;
+        const float delta = target - base;
+        const float u = std::max(.3f - std::abs(delta) / span, 0.f);
+        const float ms = ((130.f * u) * u) * 11.11111068725586f + 20.f;
+        length = static_cast<int>((ms * rate) * .001f);
+        index = 0;
+        slope = length > 0 ? delta / static_cast<float>(length) : 0;
+    }
+    float step(double &accumulator) noexcept {
+        if (index >= length)
+            return target;
+        const float value = static_cast<float>(accumulator);
+        ++index;
+        accumulator += slope;
+        return value;
+    }
+};
 std::uint64_t nextEpoch() noexcept {
     static std::atomic<std::uint64_t> serial{1};
     auto value = serial.fetch_add(1, std::memory_order_relaxed);
@@ -246,10 +277,13 @@ struct Core::Impl {
     std::uint64_t epoch = 0, sequence = 0;
     std::int32_t blockFrames = 0, nextOffset = 0;
     int precision = 0;
+    ThresholdRamp threshold, limit;
 
     Status prepare(const PrepareSpec &p, const Settings &s) {
         spec = p;
         settings = s;
+        threshold.settle(s.thresholdDb);
+        limit.settle(-s.thresholdDb);
         rate = f(p.sampleRate);
         inputGain = gainPan(s.inputGain, s.inputPan);
         outputGain = gainPan(s.outputGain, s.outputPan);
@@ -324,6 +358,8 @@ struct Core::Impl {
         return Status::Ok;
     }
     void reset() noexcept {
+        threshold.settle(settings.thresholdDb);
+        limit.settle(-settings.thresholdDb);
         for (auto &channel : channels)
             channel.reset();
         epoch = nextEpoch();
@@ -331,7 +367,8 @@ struct Core::Impl {
         blockFrames = nextOffset = 0;
         precision = 0;
     }
-    template <bool Vocal> float gain(Channel &c, float key, float filtered) noexcept {
+    template <bool Vocal> float gain(Channel &c, float key, float filtered,
+                                     float detectorThreshold, float maximum) noexcept {
         float level =
             std::max(-180.0f, log32(std::max(c.peak.push(std::abs(filtered)), 1e-10f)) * 8.68588924407959f);
         if constexpr (Vocal) {
@@ -343,14 +380,17 @@ struct Core::Impl {
                 level = -180;
         }
         const float target = std::abs(
-            c.smoothing.process(std::clamp(level - settings.thresholdDb, 0.0f, -settings.thresholdDb)));
+            c.smoothing.process(std::clamp(level - detectorThreshold, 0.0f, maximum)));
         c.envelope += (static_cast<double>(target) - c.envelope) * (target > c.envelope ? attack : release);
         return exp32((f(c.envelope) * scale) * .1151292546497023f);
     }
-    template <class T, bool Vocal, Monitor Monitoring>
+    template <class T, bool Vocal, Monitor Monitoring, bool Moving = false>
     void render(std::int32_t offset, std::int32_t frames, T *const *main, const T *const *key,
                 std::int32_t keyChannels) noexcept {
+        double thresholdCursor = threshold.current(), limitCursor = limit.current();
         for (std::int32_t i = offset; i < offset + frames; ++i) {
+            const float detectorThreshold = Moving ? threshold.step(thresholdCursor) : settings.thresholdDb;
+            const float maximum = Moving ? limit.step(limitCursor) : -settings.thresholdDb;
             const std::array<float, 2> programme{f(main[0][i]) * inputGain[0], f(main[1][i]) * inputGain[1]};
             // Read both key planes before either programme plane can be written.
             const std::array<float, 2> detector =
@@ -370,7 +410,7 @@ struct Core::Impl {
                 if constexpr (Monitoring == Monitor::Sidechain)
                     main[ch][i] = static_cast<T>(filtered);
                 else {
-                    const float g = gain<Vocal>(channel, selected, filtered);
+                    const float g = gain<Vocal>(channel, selected, filtered, detectorThreshold, maximum);
                     const float gm = blend(g, 1, settings.linkMode == LinkMode::Side ? wetFade : -1.0f);
                     const float gs = blend(g, 1, settings.linkMode == LinkMode::Mid ? wetFade : -1.0f);
                     const float m = mid * gm, s = side * gs;
@@ -385,11 +425,16 @@ struct Core::Impl {
     }
     template <class T>
     Status process(const BlockContext &context, std::int32_t offset, std::int32_t frames, T *const *main,
-                   const T *const *key, std::int32_t keyChannels, const Settings &s) noexcept {
+                   const T *const *key, std::int32_t keyChannels, const Settings &s,
+                   const float *requested = nullptr) noexcept {
         const auto validation = validate(s);
         if (validation != Status::Ok)
             return validation;
         if (s != settings)
+            return Status::UnsupportedConfiguration;
+        if (requested && (!std::isfinite(*requested) || *requested < -180 || *requested > 0))
+            return Status::InvalidSettings;
+        if (requested && (s.mode != Mode::Allround || s.monitor != Monitor::Normal))
             return Status::UnsupportedConfiguration;
         if (context.epoch != epoch || context.sequence != sequence || context.frames != blockFrames ||
             !context.valid() || offset != nextOffset || frames <= 0 || offset < 0 ||
@@ -399,8 +444,21 @@ struct Core::Impl {
             return Status::UnsupportedLayout;
         if (!buffers(main, key, keyChannels, blockFrames))
             return Status::InvalidBuffers;
+        if (requested && std::abs(*requested - settings.thresholdDb) > std::numeric_limits<float>::epsilon()) {
+            settings.thresholdDb = *requested;
+            scale = std::abs(*requested) <= std::numeric_limits<float>::epsilon() ? 0 : s.rangeDb / *requested;
+            if (precision == 0) {
+                threshold.settle(*requested);
+                limit.settle(-*requested);
+            } else {
+                threshold.start(*requested, 360.f, rate);
+                limit.start(-*requested, 180.f, rate);
+            }
+        }
         filters::sanitizeProgramme(main, offset, frames);
-        if (settings.monitor == Monitor::Sidechain)
+        if (threshold.index < threshold.length || limit.index < limit.length)
+            render<T, false, Monitor::Normal, true>(offset, frames, main, key, keyChannels);
+        else if (settings.monitor == Monitor::Sidechain)
             render<T, false, Monitor::Sidechain>(offset, frames, main, key, keyChannels);
         else if (settings.mode == Mode::SingleVocal) {
             if (settings.monitor == Monitor::Removed)
@@ -486,5 +544,17 @@ Status Core::process(const BlockContext &c, std::int32_t offset, std::int32_t fr
 Status Core::process(const BlockContext &c, std::int32_t offset, std::int32_t frames, double *const *main,
                      const double *const *key, std::int32_t keyChannels, const Settings &s) noexcept {
     return impl_ ? impl_->process(c, offset, frames, main, key, keyChannels, s) : Status::NotPrepared;
+}
+Status Core::processThreshold(const BlockContext &c, std::int32_t offset, std::int32_t frames,
+                              float *const *main, const float *const *key, std::int32_t keyChannels,
+                              float db) noexcept {
+    return impl_ ? impl_->process(c, offset, frames, main, key, keyChannels, impl_->settings, &db)
+                 : Status::NotPrepared;
+}
+Status Core::processThreshold(const BlockContext &c, std::int32_t offset, std::int32_t frames,
+                              double *const *main, const double *const *key, std::int32_t keyChannels,
+                              float db) noexcept {
+    return impl_ ? impl_->process(c, offset, frames, main, key, keyChannels, impl_->settings, &db)
+                 : Status::NotPrepared;
 }
 } // namespace adi::mix::deesser

@@ -76,6 +76,15 @@ class Core final {
                                  double *const *main, const double *const *key, std::int32_t keyChannels,
                                  const Settings &) noexcept;
 
+    // Running Allround/Wide, normal output. Both detector bounds start their
+    // own ramps at this segment. All histories remain active during edits.
+    [[nodiscard]] Status processThreshold(const BlockContext &, std::int32_t offset, std::int32_t frames,
+                                          float *const *main, const float *const *key,
+                                          std::int32_t keyChannels, float thresholdDb) noexcept;
+    [[nodiscard]] Status processThreshold(const BlockContext &, std::int32_t offset, std::int32_t frames,
+                                          double *const *main, const double *const *key,
+                                          std::int32_t keyChannels, float thresholdDb) noexcept;
+
   private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
