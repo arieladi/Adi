@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui_floating.hpp"
+#include <algorithm>
 #include <chrono>
 namespace adi::ui {
 juce::Rectangle<int> restoreFloating(const FloatingState &s,
@@ -126,7 +127,7 @@ struct FloatingHost::Entry {
                 h.root_.mixViewPanel.stack.suspendParameters(minimised || e.hidden || e.closing);
                 if (minimised) h.root_.mixViewPanel.stack.cancelInteractions();
             }
-            if (auto *analysis = dynamic_cast<AnalysisPane *>(e.component.getComponent())) analysis->suspend(minimised);
+            if (auto *analysis = dynamic_cast<AnalyzerWorkspace *>(e.component.getComponent())) analysis->suspend(minimised || e.hidden || e.closing);
         }
         FloatingHost &h;
         Entry &e;
@@ -215,6 +216,8 @@ void FloatingHost::show(const std::string &key, bool on) {
     e.hidden = !on;
     if (e.component.getComponent() == &root_.mixViewPanel)
         root_.mixViewPanel.stack.suspendParameters(!on || e.closing || (e.window && e.window->isMinimised()));
+    if (auto *analysis = dynamic_cast<AnalyzerWorkspace *>(e.component.getComponent()))
+        analysis->suspend(!on || e.closing || (e.window && e.window->isMinimised()));
     if (native_ && e.window && !e.closing)
         e.window->setVisible(on);
 }
@@ -323,6 +326,8 @@ void FloatingHost::requestClose(const std::string &key) {
     it->second->closing = true;
     if (it->second->component.getComponent() == &root_.mixViewPanel)
         root_.mixViewPanel.stack.suspendParameters(true);
+    if (auto *analysis = dynamic_cast<AnalyzerWorkspace *>(it->second->component.getComponent()))
+        analysis->suspend(true);
     if (it->second->window)
         it->second->window->setVisible(false);
 }
@@ -393,6 +398,100 @@ void syncMixView(FloatingHost &host, AdiRootComponent &root, bool restore) {
     else
         root.setMixView(false, true); // its window was closed by its own button
 }
+namespace {
+// Default the next view to a complementary measurement. Users can choose
+// any mode, including the same one at two different points in a chain.
+constexpr std::array analyzerModes{
+    SharedSpectrumView::Mode::Spectrum, SharedSpectrumView::Mode::ClassicScope,
+    SharedSpectrumView::Mode::Spectrogram, SharedSpectrumView::Mode::Meters,
+    SharedSpectrumView::Mode::Phase, SharedSpectrumView::Mode::Compare,
+    SharedSpectrumView::Mode::SpectrumAverage, SharedSpectrumView::Mode::Scope
+};
+}
+AnalyzerWorkspace::AnalyzerWorkspace() {
+    addAndMakeVisible(add_);
+    addAndMakeVisible(remove_);
+    addAndMakeVisible(viewport_);
+    viewport_.setScrollBarsShown(true, false);
+    viewport_.setViewedComponent(&grid_, false);
+    add_.onClick = [this] { addView(); };
+    remove_.onClick = [this] { removeLastView(); };
+    addView();
+}
+AnalyzerWorkspace::~AnalyzerWorkspace() {
+    viewport_.setViewedComponent(nullptr, false);
+}
+void AnalyzerWorkspace::addView() {
+    if (size() >= analyzerModes.size()) return;
+    auto pane = std::make_unique<AnalysisPane>();
+    if (!panels_.empty()) {
+        const auto &base = primary();
+        const auto next = std::find_if(analyzerModes.begin(), analyzerModes.end(), [&](auto mode) {
+            return std::none_of(panels_.begin(), panels_.end(), [mode](const auto &p) { return p->mode() == mode; });
+        });
+        pane->setSource(base.source());
+        pane->setPoint(base.point());
+        pane->view.setChannel(base.view.channel());
+        pane->channelBox.setSelectedId(static_cast<int>(base.view.channel()) + 1, juce::dontSendNotification);
+        pane->setPalette(base.view.palette(), base.view.paletteReversed());
+        pane->setSpectrumSlope(base.view.spectrumSlope());
+        pane->view.setClassicControls(base.view.classicControls());
+        pane->setMode(*next);
+    }
+    pane->view.setMainMeterSource(meter_.lock());
+    pane->suspend(suspended_);
+    pane->expandButton.setButtonText("Mix View");
+    auto *added = pane.get();
+    pane->onExpand = [this](std::int64_t track) { if (onMixView) onMixView(track); };
+    panels_.push_back(std::move(pane));
+    grid_.addAndMakeVisible(*added);
+    resized();
+    viewport_.setViewPosition(0, std::max(0, added->getBottom() - viewport_.getHeight()));
+}
+void AnalyzerWorkspace::removeLastView() {
+    if (size() <= 1) return;
+    panels_.pop_back();
+    resized();
+}
+void AnalyzerWorkspace::setSource(AnalysisPane::Source source) {
+    for (const auto &p : panels_) p->setSource(source);
+}
+void AnalyzerWorkspace::setMainMeterSource(const std::shared_ptr<const MainMeterSource> &meter) {
+    meter_ = meter;
+    for (const auto &p : panels_) p->view.setMainMeterSource(meter);
+}
+void AnalyzerWorkspace::suspend(bool value) {
+    suspended_ = value;
+    for (const auto &p : panels_) p->suspend(value);
+}
+void AnalyzerWorkspace::frame(const std::shared_ptr<SharedAnalysis> &broker, std::int64_t main,
+                              std::int64_t selected, std::string_view name) {
+    if (suspended_) return;
+    const auto visible = viewport_.getViewArea();
+    for (const auto &p : panels_) {
+        if (visible.intersects(p->getBounds())) p->frame(broker, main, selected, name);
+    }
+}
+void AnalyzerWorkspace::resized() {
+    auto bounds = getLocalBounds();
+    auto tools = bounds.removeFromTop(std::min(26, bounds.getHeight()));
+    add_.setBounds(tools.removeFromLeft(92).reduced(1));
+    remove_.setBounds(tools.removeFromLeft(138).reduced(1));
+    add_.setEnabled(size() < analyzerModes.size());
+    remove_.setEnabled(size() > 1);
+    viewport_.setBounds(bounds);
+    if (panels_.empty() || bounds.isEmpty()) return;
+    const int columns = size() > 1 && bounds.getWidth() >= 720 ? 2 : 1;
+    const int rows = (static_cast<int>(size()) + columns - 1) / columns;
+    const int height = rows == 1 ? bounds.getHeight() : std::max(bounds.getHeight(), rows * 250);
+    const int width = std::max(1, bounds.getWidth() - (height > bounds.getHeight() ? viewport_.getScrollBarThickness() : 0));
+    grid_.setSize(width, height);
+    for (std::size_t i = 0; i < size(); ++i) {
+        const int col = static_cast<int>(i) % columns, row = static_cast<int>(i) / columns;
+        const int x = col * width / columns, y = row * height / rows;
+        panels_[i]->setBounds(x, y, (col + 1) * width / columns - x, (row + 1) * height / rows - y);
+    }
+}
 bool showAnalyzerWindow(FloatingHost &host, AdiRootComponent &root, std::int64_t track) {
     constexpr const char *key = "Analysis";
     if (track <= 0) track = root.analysisTrack();
@@ -402,29 +501,37 @@ bool showAnalyzerWindow(FloatingHost &host, AdiRootComponent &root, std::int64_t
         root.arrangement.geometry.selection.track = track;
         root.publishSelection();
     }
-    if (auto *existing = dynamic_cast<AnalysisPane *>(host.content(key))) {
+    if (auto *existing = dynamic_cast<AnalyzerWorkspace *>(host.content(key))) {
         existing->setSource(track == root.analysisTrack() ? AnalysisPane::Source::Main : AnalysisPane::Source::Selected);
-        host.show(key, true); existing->suspend(false); return true;
+        host.show(key, true); return true;
     }
-    auto pane = std::make_unique<AnalysisPane>();
-    pane->setSize(800, 420);
-    pane->setMode(root.mixViewPanel.analysis.mode());
-    pane->setPoint(root.mixViewPanel.analysis.point());
-    pane->view.setChannel(root.mixViewPanel.analysis.view.channel());
-    pane->channelBox.setSelectedId(static_cast<int>(pane->view.channel()) + 1, juce::dontSendNotification);
-    pane->setPalette(root.mixViewPanel.analysis.view.palette(), root.mixViewPanel.analysis.view.paletteReversed());
-    pane->setSpectrumSlope(root.mixViewPanel.analysis.view.spectrumSlope());
-    pane->setSource(track == root.analysisTrack() ? AnalysisPane::Source::Main : AnalysisPane::Source::Selected);
-    pane->expandButton.setButtonText("Mix View");
-    pane->onExpand = [&root](std::int64_t channel) {
-        if (root.reader().findTrack(channel)) { root.arrangement.geometry.selection.track = channel; root.publishSelection(); }
-        root.mixViewPanel.analysis.setSource(channel == root.analysisTrack() ? AnalysisPane::Source::Main : AnalysisPane::Source::Selected);
-        root.chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Analysis));
-        root.setMixView(true, root.state().mixViewDetached);
+    auto workspace = std::make_unique<AnalyzerWorkspace>();
+    auto &pane = workspace->primary();
+    workspace->setSize(800, 420);
+    pane.view.setClassicControls(root.mixViewPanel.analysis.view.classicControls());
+    pane.setMode(root.mixViewPanel.analysis.mode());
+    pane.setPoint(root.mixViewPanel.analysis.point());
+    pane.view.setChannel(root.mixViewPanel.analysis.view.channel());
+    pane.channelBox.setSelectedId(static_cast<int>(pane.view.channel()) + 1, juce::dontSendNotification);
+    pane.setPalette(root.mixViewPanel.analysis.view.palette(), root.mixViewPanel.analysis.view.paletteReversed());
+    pane.setSpectrumSlope(root.mixViewPanel.analysis.view.spectrumSlope());
+    pane.setSource(track == root.analysisTrack() ? AnalysisPane::Source::Main : AnalysisPane::Source::Selected);
+    workspace->onMixView = [&root, &host](std::int64_t channel) {
+        if (!root.reader().findTrack(channel)) return;
+        root.arrangement.geometry.selection.track = channel;
+        root.publishSelection();
+        if (!root.command(AppCommands::ShowChannelEq)) return;
+        if (root.mixViewPanel.stack.focused() != channel || !root.mixViewPanel.stack.model().shownIndex(channel))
+            root.mixViewPanel.stack.revealFiltered(channel);
+        if (root.state().mixViewDetached) host.show(kMixViewKey, true);
+        if (auto *window = root.mixViewPanel.getTopLevelComponent(); window && window->isOnDesktop())
+            window->toFront(true);
     };
-    auto *view = pane.get();
-    return host.openView(key, 0, std::move(pane), [&root, view](const SnapshotReader &reader) {
-        view->frame(root.sharedAnalysis, root.analysisTrack(reader), root.analysisTrack(reader, true));
+    auto *view = workspace.get();
+    return host.openView(key, 0, std::move(workspace), [&root, view](const SnapshotReader &reader) {
+        const auto selected = root.analysisTrack(reader, true);
+        const auto *named = reader.findTrack(selected);
+        view->frame(root.sharedAnalysis, root.analysisTrack(reader), selected, named ? std::string_view(named->name) : std::string_view{});
     }, true, "Analysis");
 }
 juce::Component *FloatingHost::content(const std::string &key) const {

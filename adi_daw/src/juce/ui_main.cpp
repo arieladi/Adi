@@ -433,8 +433,8 @@ class AdiApplication final : public juce::JUCEApplication,
         root_->openAnalyzer = [this](std::int64_t track) {
             const bool opened = showAnalyzerWindow(*floating_, *root_, track);
             if (opened)
-                if (auto *pane = dynamic_cast<AnalysisPane *>(floating_->content("Analysis")))
-                    pane->view.setMainMeterSource(mainMeterSource_);
+                if (auto *workspace = dynamic_cast<AnalyzerWorkspace *>(floating_->content("Analysis")))
+                    workspace->setMainMeterSource(mainMeterSource_);
             return opened;
         };
         root_->pluginEditor = [this](std::int64_t id, std::string &why) {

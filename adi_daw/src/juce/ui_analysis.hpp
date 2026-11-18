@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/ui/shared_analysis.hpp"
+#include "adi/ui/analysis_comparison.hpp"
 #include "adi/ui/analysis_palettes.hpp"
 #include "adi/ui/spectrum_slope.hpp"
+#include "ui_scope_classic.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <memory>
 #include <limits>
@@ -44,8 +46,19 @@ class SharedSpectrumView final : public juce::Component,
     SharedSpectrumView();
     ~SharedSpectrumView() override;
     void present(std::shared_ptr<SharedAnalysis>, std::int64_t track);
-    enum class Mode { Spectrum, Scope, Meters, Phase, Spectrogram };
+    enum class Mode { Spectrum, Scope, Meters, Phase, Spectrogram, ClassicScope, SpectrumAverage, Compare };
     void setMode(Mode);
+    void enableFullControls() noexcept { fullControls_ = true; }
+    void presentComparison(std::shared_ptr<SharedAnalysis>, std::int64_t main, std::int64_t selected,
+                           std::string_view selectedName);
+    bool holdOrResumeReference() noexcept;
+    AnalysisComparison::View comparisonView() const noexcept;
+    void mouseMove(const juce::MouseEvent &) override;
+    void mouseExit(const juce::MouseEvent &) override;
+    void setClassicControls(const ClassicScopeControls &);
+    const ClassicScopeControls &classicControls() const noexcept { return classicControls_; }
+    std::shared_ptr<const SharedAnalysis::CaptureResult> captureSnapshot() const noexcept { return captureShown_; }
+    std::function<void(bool)> onClassicFreeze;
     Mode mode() const noexcept { return mode_; }
     void setSource(engine::ScopePoint, std::int64_t device = 0);
     engine::ScopePoint point() const noexcept { return point_; }
@@ -75,7 +88,11 @@ class SharedSpectrumView final : public juce::Component,
     void moved() override;
     enum class Status { Detached, Unavailable, Waiting, Ready };
     Status status() const noexcept { return status_; }
-    bool subscribed() const noexcept { return static_cast<bool>(lease_); }
+    std::span<const float> displayedSpectrum() const noexcept;
+    bool subscribed() const noexcept {
+        if (mode_ == Mode::Compare) { const auto state = comparisonView(); return state.visible && !state.frozen; }
+        return static_cast<bool>(lease_) || static_cast<bool>(captureLease_);
+    }
     std::shared_ptr<const SharedAnalysis::Result> snapshot() const noexcept { return shown_; }
     std::int64_t track() const noexcept { return track_; }
   private:
@@ -83,6 +100,12 @@ class SharedSpectrumView final : public juce::Component,
     bool eligible() const noexcept;
     void updateDemand() noexcept;
     void armFreshBoundary() noexcept;
+    void updateClassicDemand() noexcept;
+    void frameClassic() noexcept;
+    void presentClassic();
+    void updateComparisonDemand() noexcept;
+    void paintComparison(juce::Graphics &);
+    juce::Rectangle<float> comparisonPlot() const noexcept;
     void updateMainMeter() noexcept;
     void watchAncestors();
     void unwatchAncestors() noexcept;
@@ -93,10 +116,25 @@ class SharedSpectrumView final : public juce::Component,
     struct Raster;
     void updateRaster();
     void updateSpectrumProjection();
+    void resetWindow() noexcept;
+    bool showingSpectrum() const noexcept { return mode_ == Mode::Spectrum || mode_ == Mode::SpectrumAverage; }
     std::shared_ptr<SharedAnalysis> broker_;
     std::int64_t track_ = 0;
     SharedAnalysis::Lease lease_;
     std::shared_ptr<const SharedAnalysis::Result> shown_;
+    std::shared_ptr<const std::vector<float>> averageBins_;
+    SharedAnalysis::AverageStatus averageStatus_ = SharedAnalysis::AverageStatus::Waiting;
+    SharedAnalysis::CaptureLease captureLease_;
+    std::shared_ptr<const SharedAnalysis::CaptureResult> captureShown_;
+    ClassicScopeControls classicControls_;
+    dsp::TriggeredScope::Settings classicSettings_ = classicControls_.settings();
+    std::unique_ptr<ClassicScopePanel> classic_;
+    bool fullControls_ = false;
+    std::unique_ptr<AnalysisComparison> comparison_;
+    std::int64_t referenceTrack_ = 0;
+    std::string referenceName_;
+    int comparePointerX_ = -1;
+    std::uint64_t aRevision_ = 0, bRevision_ = 0;
     std::weak_ptr<const MainMeterSource> mainMeterSource_;
     std::optional<MainMeterSnapshot> mainMeter_;
     std::vector<juce::Component::SafePointer<juce::Component>> ancestors_;
@@ -129,7 +167,8 @@ class AnalysisPane final : public juce::Component {
     // A detached pane forwards app commands through its owning main window.
     // Guard the focused pane's ancestry, independently of that window's tree.
     static bool anyControlsFocused() noexcept;
-    void frame(std::shared_ptr<SharedAnalysis>, std::int64_t main, std::int64_t selected);
+    void frame(std::shared_ptr<SharedAnalysis>, std::int64_t main, std::int64_t selected,
+               std::string_view selectedName = {});
     void resized() override;
     void setMode(SharedSpectrumView::Mode);
     SharedSpectrumView::Mode mode() const noexcept { return view.mode(); }
@@ -150,7 +189,7 @@ class AnalysisPane final : public juce::Component {
     SharedSpectrumView view;
     juce::ComboBox modeBox, sourceBox, pointBox, channelBox, paletteBox, slopeBox;
     juce::ToggleButton reverseButton{"Reverse"};
-    juce::TextButton freezeButton{"Freeze"}, resetButton{"Reset"}, expandButton{"Window"};
+    juce::TextButton freezeButton{"Freeze"}, resetButton{"Reset"}, expandButton{"Window"}, holdButton{"Hold B"};
   private:
     Source source_ = Source::Main;
 };

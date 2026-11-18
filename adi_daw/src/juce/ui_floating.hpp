@@ -107,6 +107,32 @@ bool toggleMixViewWindow(FloatingHost &, AdiRootComponent &);
 // After the host collects the windows closed by their own button: a Mix View window closed so
 // closes the Mix View. With `restore`, at startup: one kept open in a window opens there again.
 void syncMixView(FloatingHost &, AdiRootComponent &, bool restore = false);
+// A detached analyser can show several views of a channel on one window
+// clock. Each panel owns only its view state and shares the document broker.
+class AnalyzerWorkspace final : public juce::Component {
+  public:
+    AnalyzerWorkspace();
+    ~AnalyzerWorkspace() override;
+    void resized() override;
+    AnalysisPane &primary() noexcept { return *panels_.front(); }
+    std::size_t size() const noexcept { return panels_.size(); }
+    AnalysisPane *panel(std::size_t i) noexcept { return i < size() ? panels_[i].get() : nullptr; }
+    void addView();
+    void removeLastView();
+    void setSource(AnalysisPane::Source);
+    void setMainMeterSource(const std::shared_ptr<const MainMeterSource> &);
+    void suspend(bool);
+    void frame(const std::shared_ptr<SharedAnalysis> &, std::int64_t main,
+               std::int64_t selected, std::string_view name);
+    std::function<void(std::int64_t)> onMixView;
+  private:
+    juce::Component grid_;
+    juce::Viewport viewport_;
+    juce::TextButton add_{"Add view"}, remove_{"Remove last view"};
+    std::vector<std::unique_ptr<AnalysisPane>> panels_;
+    std::weak_ptr<const MainMeterSource> meter_;
+    bool suspended_ = false;
+};
 // One project-owned analyzer window, following selection when opened for a channel. Main
 // remains the default for the Mix/Info analyzer. Its Mix View button returns to that channel.
 bool showAnalyzerWindow(FloatingHost &, AdiRootComponent &, std::int64_t track);

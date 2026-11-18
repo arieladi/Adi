@@ -877,6 +877,17 @@ void StackTab::focus(std::int64_t track) {
     if (!alive) return;
     layoutRows();
 }
+void StackTab::revealFiltered(std::int64_t track) {
+    if (!model().rowRef(track).gen) return;
+    const auto time = clockNow();
+    // Direct navigation from a channel's analyser may land outside the
+    // current search or pinned subset. Only relax filters that hide this row.
+    if (!model().shownIndex(track) && model().windowView().filterPinned && !model().pinned(track))
+        effects(model().setFilterPinned(false, time), false);
+    if (!model().shownIndex(track) && !model().hiddenOnlyByToolScope(track) && !model().windowView().search.empty())
+        effects(model().setSearch({}, time), false);
+    focus(track);
+}
 std::int64_t StackTab::focused() const noexcept { return model().focus().row.track; }
 void StackTab::hover(std::int64_t track) {
     const auto time = clockNow();

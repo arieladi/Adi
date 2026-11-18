@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "../src/juce/ui_analysis.hpp"
+#include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_look.hpp"
 #include "ui_fake_peer.hpp"
 #include "adi/engine/main_loudness.hpp"
@@ -759,6 +760,226 @@ void backlogAndLifecycleFreshness() {
           "broker shutdown revokes even a lease-free Frozen publication without creating demand");
 }
 
+void detachedAnalysisWorkspace() {
+    Fixture f;
+    Root root; root.setBounds(0, 0, 800, 480); root.setVisible(true); root.addToDesktop(0);
+    adi::ui::AnalyzerWorkspace workspace; workspace.setBounds(root.getLocalBounds()); root.addAndMakeVisible(workspace);
+    workspace.addView();
+    auto &raw = workspace.primary();
+    auto *averaged = workspace.panel(1);
+    check(averaged && workspace.size() == 2, "detached workspace added a second analyzer");
+    if (!averaged) return;
+    averaged->setMode(SharedSpectrumView::Mode::SpectrumAverage);
+    auto frame = [&] { workspace.frame(f.broker, 1, 2, "Selected"); };
+    frame(); f.write(); f.broker->pump(); frame();
+    check(raw.view.snapshot() && raw.view.snapshot() == averaged->view.snapshot() &&
+          f.broker->stats().transforms == 1 && f.broker->stats().consumers == 2 && f.acquired == 1,
+          "two visible detached analyzers share one physical tap and FFT");
+
+    auto *viewport = raw.findParentComponentOfClass<juce::Viewport>();
+    check(viewport != nullptr, "detached panes share a scrollable view");
+    if (!viewport) return;
+    workspace.setSize(440, 240); viewport->setViewPosition(0, 0); frame();
+    check(raw.view.subscribed() && !averaged->view.subscribed() && !averaged->view.snapshot(),
+          "scrolling a panel entirely offscreen releases its reader");
+    viewport->setViewPosition(0, averaged->getY()); frame();
+    check(!raw.view.subscribed() && averaged->view.subscribed() && !averaged->view.snapshot(),
+          "scrolling to an analyzer fences the previous spectrum");
+    f.write(1024); f.broker->pump(); frame();
+    check(averaged->view.snapshot() != nullptr, "the revealed panel receives fresh audio");
+    workspace.suspend(true);
+    check(f.broker->stats().consumers == 0 && !averaged->view.snapshot(), "minimizing the detached workspace releases all demand");
+    workspace.suspend(false); frame();
+    check(!averaged->view.snapshot(), "restoring a minimized workspace waits for new source samples");
+    f.write(2048); f.broker->pump(); frame();
+    check(averaged->view.snapshot() != nullptr, "restored panel recovers on new audio");
+    workspace.setBounds(root.getLocalBounds()); frame();
+    workspace.removeLastView(); frame();
+    check(workspace.size() == 1 && raw.view.subscribed() && f.broker->stats().consumers == 1,
+          "removing a detached panel leaves the remaining analyzer subscribed");
+    root.setVisible(false); check(f.broker->stats().consumers == 0, "hiding the workspace releases the last reader");
+}
+
+void compareModeProjection() {
+    using adi::ui::AnalysisComparison;
+    using adi::ui::AnalysisPane;
+    std::array<std::shared_ptr<ScopeTap>, 3> taps{std::make_shared<ScopeTap>(48000, 2.),
+        std::make_shared<ScopeTap>(48000, 2.), std::make_shared<ScopeTap>(48000, 2.)};
+    auto broker = std::make_shared<SharedAnalysis>([&](adi::engine::ScopeSource s, double) {
+        return taps.at(static_cast<std::size_t>(s.track - 1));
+    }, [](adi::engine::ScopeSource) {}, SharedAnalysis::Mode::Manual);
+    Root root; root.setBounds(0, 0, 800, 480); root.setVisible(true); root.addToDesktop(0);
+    AnalysisPane pane; pane.setBounds(root.getLocalBounds()); root.addAndMakeVisible(pane);
+    pane.setMode(SharedSpectrumView::Mode::Compare);
+    pane.frame(broker, 1, 0); check(broker->stats().consumers == 0 && !pane.holdButton.isEnabled(),
+          "compare waits for an explicit selected channel without substituting Main");
+    pane.frame(broker, 1, 2, "Bass");
+    const auto write = [](ScopeTap &tap, float amplitude) {
+        std::array<float, 1024> data{};
+        for (std::size_t i = 0; i < data.size(); ++i)
+            data[i] = amplitude * static_cast<float>(std::sin(2 * std::numbers::pi * 16 * static_cast<double>(i)
+                                                            / static_cast<double>(data.size())));
+        tap.write(data.data(), data.data(), static_cast<std::int32_t>(data.size()), tap.written(), true);
+    };
+    write(*taps[0], .5f); write(*taps[1], .25f); broker->pump(); pane.frame(broker, 1, 2, "Bass");
+    auto pair = pane.view.comparisonView();
+    const auto delta = AnalysisComparison::difference(pair, 16);
+    check(pair.status == AnalysisComparison::Status::Independent && pair.a.metadata && pair.b.metadata &&
+          pair.a.metadata->endpoint.request.track == 1 && pair.b.metadata->endpoint.request.track == 2 &&
+          delta.db && std::abs(*delta.db - 6.0206f) < .001f && pane.holdButton.isEnabled(),
+          "compare projects identified, independently calibrated Main and selected spectra");
+    pane.holdButton.onClick(); pane.frame(broker, 1, 2, "Bass");
+    check(pane.view.comparisonView().referenceHeld && pane.holdButton.getButtonText() == "Resume B" &&
+          broker->stats().consumers == 1, "Hold B releases one analysis consumer while Main stays live");
+    pane.holdButton.onClick(); pane.frame(broker, 1, 2, "Bass");
+    check(!pane.view.comparisonView().referenceHeld && !pane.view.comparisonView().b.metadata &&
+          broker->stats().consumers == 2, "Resume B cannot reuse the held window as fresh data");
+    write(*taps[0], .5f); write(*taps[1], .25f); broker->pump(); pane.frame(broker, 1, 2, "Bass");
+    pane.holdButton.onClick();
+    pane.frame(broker, 1, 3, "Vocals");
+    check(!pane.view.comparisonView().referenceHeld && !pane.view.comparisonView().b.metadata,
+          "selection replacement drops held B before its new name can be drawn");
+    write(*taps[0], .5f); write(*taps[2], .5f); broker->pump(); pane.frame(broker, 1, 3, "Vocals");
+    pane.view.freeze(true); pane.frame(broker, 1, 3, "Vocals");
+    check(pane.view.comparisonView().frozen && broker->stats().consumers == 0,
+          "whole comparison freeze releases both local consumers");
+    pane.resetButton.onClick();
+    check(!pane.view.comparisonView().frozen && !pane.view.comparisonView().a.metadata &&
+          !pane.view.comparisonView().b.metadata, "compare Reset clears local holds and awaits fresh windows");
+    Fixture replacement; pane.frame(replacement.broker, 1, 3, "Other project");
+    check(!pane.view.comparisonView().a.metadata && !pane.view.comparisonView().b.metadata &&
+          broker->stats().consumers == 0, "replacement document with repeated numeric IDs never inherits an old picture");
+    root.setVisible(false);
+    check(replacement.broker->stats().consumers == 0, "hidden comparison immediately releases both readers");
+}
+
+void averageModeProjection() {
+    using adi::ui::AnalysisPane;
+    Fixture f;
+    Root root; root.setBounds(0, 0, 960, 480); root.setVisible(true); root.addToDesktop(0);
+    AnalysisPane pane;
+    SharedSpectrumView info, raw;
+    pane.setBounds(0, 0, 480, 320); info.setBounds(480, 0, 240, 160); raw.setBounds(720, 0, 240, 160);
+    root.addAndMakeVisible(pane); root.addAndMakeVisible(info); root.addAndMakeVisible(raw);
+    pane.setMode(SharedSpectrumView::Mode::SpectrumAverage); info.setMode(SharedSpectrumView::Mode::SpectrumAverage);
+    pane.frame(f.broker, 1, 2); info.present(f.broker, 1); raw.present(f.broker, 1);
+    f.write(); f.broker->pump(); pane.view.frame(); raw.frame(); info.frame();
+    const auto full = pane.view.displayedSpectrum(), boxed = info.displayedSpectrum(), plain = raw.displayedSpectrum();
+    check(pane.modeBox.getSelectedId() == 7 && pane.slopeBox.isEnabled() && pane.channelBox.isEnabled() &&
+          full.size() == 513 && full.data() == boxed.data() && pane.view.snapshot() == raw.snapshot() &&
+          plain.data() != full.data() && f.broker->stats().transforms == 1,
+          "one-second mode selects calibrated average bins and full/Info/Raw share one FFT");
+    info.freeze(true); const auto held = info.snapshot();
+    std::array<float, 1024> silence{};
+    f.tap->write(silence.data(), silence.data(), 1024, 1024, true); f.broker->pump();
+    pane.view.frame(); info.frame(); raw.frame();
+    check(pane.view.displayedSpectrum().size() == 513 && raw.displayedSpectrum().size() == 513 &&
+          pane.view.displayedSpectrum()[16] > raw.displayedSpectrum()[16] + 20.f &&
+          info.snapshot() == held && info.displayedSpectrum().data() == boxed.data(),
+          "silence decays the average while raw reaches the floor and frozen Info retains its own snapshot");
+    info.freeze(false); info.frame();
+    check(!info.snapshot() && info.displayedSpectrum().empty(), "average resume requires fresh source samples");
+    f.write(2048); f.broker->pump(); pane.view.frame(); info.frame();
+    check(info.snapshot() && pane.view.displayedSpectrum().data() == info.displayedSpectrum().data(),
+          "resumed average reuses compatible history only after the sample fence");
+    pane.view.clear(); pane.view.frame();
+    check(pane.view.displayedSpectrum().empty() && !info.displayedSpectrum().empty(),
+          "local reset clears both raw metadata and average projection without affecting another view");
+    root.setVisible(false);
+    check(!pane.view.subscribed() && !raw.subscribed() && !info.subscribed() && f.released == 1,
+          "hidden average and raw panels release their single tap");
+}
+
+void classicScopeSurface() {
+    using adi::ui::ClassicScopeControls;
+    using adi::ui::ClassicScopePanel;
+    using adi::dsp::TriggeredScope;
+    ClassicScopeControls controls;
+    const auto defaults = controls.settings();
+    check(defaults.columns == 627 && defaults.trigger == TriggeredScope::Trigger::Free &&
+          defaults.threshold == 0 && defaults.gain == 1 && defaults.holdoffSamples == 100 &&
+          std::abs(defaults.columnsPerSample - std::pow(10., -2.25)) < 1.e-12 &&
+          !controls.right && !controls.sync && !defaults.removeDc, "classic factory face and acquisition settings");
+    ClassicScopePanel face(true);
+    face.setBounds(0, 0, 825, 300);
+    face.setVisible(true);
+    auto picture = std::make_shared<SharedAnalysis::CaptureResult>();
+    picture->sampleRate = 48000;
+    picture->previous = {{.25f, .25f, 1, 1}, {.25f, .25f, 2, 2}};
+    picture->current = {{.5f, .5f, 7, 7}};
+    const auto pixel = [&](int x, int y) {
+        juce::Image image(juce::Image::RGB, 825, 300, true);
+        juce::Graphics g(image); face.paintEntireComponent(g, true);
+        return image.getPixelAt(38 + x, 16 + y);
+    };
+    const auto ink = juce::Colour(118, 118, 118);
+    face.present(controls, false, picture, 0);
+    check(pixel(0, 67) == ink && pixel(1, 100) == ink, "progressive picture keeps the previous valid suffix");
+    controls.sync = true; face.present(controls, false, picture, 0);
+    check(pixel(0, 100) == ink && pixel(0, 67) != ink, "sync redraw reads the previous sweep only");
+    controls.sync = false; face.present(controls, false, picture, 7);
+    check(pixel(0, 67) == ink && pixel(1, 100) != ink, "resume fence omits pre-resume columns from both sweeps");
+
+    ClassicScopeControls edited = controls;
+    bool heldFace = false;
+    face.onChange = [&](const ClassicScopeControls &next) { edited = next; face.present(edited, heldFace, picture, 7); };
+    face.onFreeze = [&](bool held) { heldFace = held; face.present(edited, held, picture, 7); };
+    const auto clickFilm = [&](int x, int y, const char *title) {
+        auto *control = face.getComponentAt(x, y);
+        if (!control || control->getTitle() != title) return false;
+        const auto point = control->getLocalBounds().toFloat().getCentre();
+        const auto now = juce::Time::getCurrentTime();
+        const juce::MouseEvent e{juce::Desktop::getInstance().getMainMouseSource(), point,
+            juce::ModifierKeys::leftButtonModifier, 1.f, 0.f, 0.f, 0.f, 0.f, control, control, now, point, now, 1, false};
+        control->mouseDown(e); control->mouseUp(e);
+        return true;
+    };
+    for (auto trigger : {TriggeredScope::Trigger::Rising, TriggeredScope::Trigger::Falling,
+                         TriggeredScope::Trigger::Internal, TriggeredScope::Trigger::Free}) {
+        check(clickFilm(730, 100, "Trigger mode") && edited.trigger == trigger, "original trigger button cycles through four capture modes");
+    }
+    check(clickFilm(760, 262, "Left or right channel") && edited.right, "original channel button selects the right capture lane");
+    check(clickFilm(705, 262, "DC removal") && edited.removeDc, "original DC button edits detector preprocessing");
+    check(clickFilm(705, 225, "Sync redraw") && edited.sync, "original Sync Redraw button selects the completed sweep");
+    check(clickFilm(767, 225, "Freeze") && heldFace && clickFilm(767, 225, "Freeze") && !heldFace, "original Freeze button toggles local demand");
+    auto *timeKnob = dynamic_cast<juce::Slider *>(face.getComponentAt(713, 48));
+    if (timeKnob) timeKnob->setValue(.6, juce::sendNotificationSync);
+    check(timeKnob && std::abs(edited.time - .6f) < 1.e-6f, "original Time knob updates the acquisition request");
+
+    Fixture f;
+    Root root; root.setBounds(0, 0, 1000, 600); root.setVisible(true); root.addToDesktop(0);
+    adi::ui::AnalysisPane pane;
+    SharedSpectrumView info;
+    pane.setBounds(0, 0, 850, 400); info.setBounds(0, 400, 220, 160);
+    root.addAndMakeVisible(pane); root.addAndMakeVisible(info);
+    pane.setMode(SharedSpectrumView::Mode::ClassicScope); info.setMode(SharedSpectrumView::Mode::ClassicScope);
+    pane.frame(f.broker, 1, 2); info.present(f.broker, 1); info.frame();
+    check(pane.modeBox.getSelectedId() == 6 && !pane.channelBox.isVisible() && !pane.freezeButton.isVisible() &&
+          pane.expandButton.isVisible(), "classic exposes its native channel and freeze controls");
+    f.write(); f.broker->pump(); pane.view.frame(); info.frame();
+    const auto first = pane.view.captureSnapshot();
+    check(first && first == info.captureSnapshot() && !first->current.empty() &&
+          f.broker->stats().transforms == 0 && f.acquired == 1, "classic full and Info share one capture and do no FFT");
+    controls.sync = true; pane.view.setClassicControls(controls);
+    check(pane.view.captureSnapshot() == first && f.acquired == 1, "sync redraw does not restart a scope cursor");
+    info.freeze(true); f.write(1024); f.broker->pump(); pane.view.frame(); info.frame();
+    check(first && info.captureSnapshot() == first && pane.view.captureSnapshot() != first &&
+          !info.subscribed(), "local freeze retains its trace while another view progresses");
+    info.freeze(false); info.frame();
+    check(!info.captureSnapshot(), "resume on a shared source waits for columns after its sample fence");
+    f.write(2048); f.broker->pump(); info.frame();
+    check(info.captureSnapshot() && info.captureSnapshot()->current.back().firstSequence >= 2048,
+          "resume accepts a complete new acquisition column");
+    controls.trigger = TriggeredScope::Trigger::Rising; controls.right = true; controls.removeDc = true;
+    pane.view.setClassicControls(controls); pane.view.frame();
+    check(!pane.view.captureSnapshot() && info.captureSnapshot(), "changed lane and trigger start a new scope profile only");
+    pane.setMode(SharedSpectrumView::Mode::Scope);
+    check(pane.modeBox.getSelectedId() == 2 && pane.freezeButton.isVisible() &&
+          !pane.view.captureSnapshot() && info.subscribed(), "legacy Scope remains available independently");
+    root.setVisible(false);
+    check(!info.subscribed() && !pane.view.subscribed() && f.released == 1, "hide releases all analysis demand");
+}
+
 void spectrumSlopeProjection() {
     using namespace adi::ui;
     constexpr std::array<std::array<double, 2>, 5> points{{{250., -9.}, {500., -4.5}, {1000., 0.}, {2000., 4.5}, {4000., 9.}}};
@@ -850,7 +1071,8 @@ int main() {
     juce::ScopedJuceInitialiser_GUI initialiser;
     try { sharingAndVisibility(); sourceAndOwnerLifetime(); parentDestruction(); modesSourcesAndFreeze(); pendingSourceLease(); cappedFrozenHistoryAndIdleReset();
           mainReadoutFormatProjection(); mainMetersSharedPresentation(); compactAnalyzerDock(); palettesAndFrozenRaster(); restartedRasterDomain();
-          freshActionsWithSharedConsumer(); backlogAndLifecycleFreshness(); spectrumSlopeProjection(); }
+          freshActionsWithSharedConsumer(); backlogAndLifecycleFreshness(); spectrumSlopeProjection(); classicScopeSurface(); averageModeProjection();
+          compareModeProjection(); detachedAnalysisWorkspace(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

@@ -181,7 +181,9 @@ void MixViewPanel::frame(const SnapshotReader &reader) {
     spectrum.present(root_.sharedAnalysis, root_.analysisTrack(reader));
     spectrum.frame();
     if (!alive) return;
-    analysis.frame(root_.sharedAnalysis, root_.analysisTrack(reader), root_.analysisTrack(reader, true));
+    const auto selected = root_.analysisTrack(reader, true);
+    const auto *named = analysis.mode() == SharedSpectrumView::Mode::Compare ? reader.findTrack(selected) : nullptr;
+    analysis.frame(root_.sharedAnalysis, root_.analysisTrack(reader), selected, named ? std::string_view(named->name) : std::string_view{});
     if (!alive) return;
     analyzerDock.frame(root_.sharedAnalysis, root_.analysisTrack(reader), root_.analysisTrack(reader, true));
 }

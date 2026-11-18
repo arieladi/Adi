@@ -106,20 +106,55 @@ SharedSpectrumView::SharedSpectrumView() {
 }
 void SharedSpectrumView::setMode(Mode mode) {
     if (mode_ == mode) return;
-    lease_.reset(); shown_.reset(); mainMeter_.reset(); raster_.reset(); clearedRevision_ = clearedEpoch_ = clearedColumn_ = 0;
+    if (mode_ == Mode::Compare || mode == Mode::Compare) frozen_ = false;
+    comparison_.reset(); aRevision_ = bRevision_ = 0; comparePointerX_ = -1; referenceTrack_ = 0;
+    captureLease_.reset(); captureShown_.reset(); classic_.reset();
+    lease_.reset(); resetWindow(); mainMeter_.reset(); raster_.reset(); clearedRevision_ = clearedEpoch_ = clearedColumn_ = 0;
     sourcePosition_ = {}; freshRequired_ = false;
-    mode_ = mode; updateDemand(); repaint();
+    mode_ = mode;
+    if (mode_ == Mode::ClassicScope) {
+        classic_ = std::make_unique<ClassicScopePanel>(fullControls_);
+        classic_->onChange = [this](const ClassicScopeControls &controls) { setClassicControls(controls); };
+        classic_->onFreeze = [this](bool value) { freeze(value); if (onClassicFreeze) onClassicFreeze(value); };
+        classic_->setBounds(getLocalBounds());
+        setInterceptsMouseClicks(false, fullControls_);
+        addAndMakeVisible(*classic_);
+        presentClassic();
+    } else setInterceptsMouseClicks(mode_ == Mode::Compare && fullControls_, false);
+    updateDemand(); repaint();
+}
+void SharedSpectrumView::setClassicControls(const ClassicScopeControls &controls) {
+    if (controls == classicControls_) return;
+    auto prior = classicControls_;
+    prior.sync = controls.sync; // Sync chooses a trace; it does not restart the capture.
+    classicControls_ = controls;
+    if (prior != controls) {
+        classicSettings_ = controls.settings();
+        captureLease_.reset(); captureShown_.reset();
+        if (mode_ == Mode::ClassicScope) {
+            freshRequired_ = true; sourcePosition_ = {}; updateDemand();
+        }
+    }
+    presentClassic();
+}
+void SharedSpectrumView::presentClassic() {
+    if (classic_) classic_->present(classicControls_, frozen_, captureShown_,
+                                    freshRequired_ ? sourcePosition_.written : 0);
 }
 void SharedSpectrumView::setSource(engine::ScopePoint point, std::int64_t device) {
     if (point_ == point && device_ == device) return;
-    lease_.reset(); shown_.reset(); mainMeter_.reset(); raster_.reset(); clearedRevision_ = clearedEpoch_ = clearedColumn_ = 0;
+    captureLease_.reset(); captureShown_.reset(); presentClassic();
+    lease_.reset(); resetWindow(); mainMeter_.reset(); raster_.reset(); clearedRevision_ = clearedEpoch_ = clearedColumn_ = 0;
     sourcePosition_ = {}; freshRequired_ = false;
+    if (mode_ == Mode::Compare) { comparison_.reset(); frozen_ = false; }
     point_ = point; device_ = device; updateDemand(); repaint();
 }
 void SharedSpectrumView::setChannel(SharedAnalysis::Channel channel) {
     if (channel_ == channel) return;
-    lease_.reset(); shown_.reset(); mainMeter_.reset(); raster_.reset(); clearedRevision_ = clearedEpoch_ = clearedColumn_ = 0;
+    if (mode_ == Mode::ClassicScope) { channel_ = channel; return; } // Classic has an independent L/R selector.
+    lease_.reset(); resetWindow(); mainMeter_.reset(); raster_.reset(); clearedRevision_ = clearedEpoch_ = clearedColumn_ = 0;
     sourcePosition_ = {}; freshRequired_ = false;
+    if (mode_ == Mode::Compare) { comparison_.reset(); frozen_ = false; }
     channel_ = channel; updateDemand(); repaint();
 }
 void SharedSpectrumView::setPalette(std::string_view id, bool reverse) {
@@ -141,9 +176,18 @@ void SharedSpectrumView::setSpectrumSlope(SpectrumSlope slope) {
     try { updateSpectrumProjection(); } catch (...) { spectrumProjection_.reset(); }
     repaint();
 }
+void SharedSpectrumView::resetWindow() noexcept {
+    shown_.reset();
+    averageBins_.reset(); averageStatus_ = SharedAnalysis::AverageStatus::Waiting;
+}
+std::span<const float> SharedSpectrumView::displayedSpectrum() const noexcept {
+    if (mode_ == Mode::SpectrumAverage && averageBins_) return *averageBins_;
+    if (mode_ == Mode::Spectrum && shown_) return shown_->binsDbfs;
+    return {};
+}
 void SharedSpectrumView::updateSpectrumProjection() {
-    if (mode_ != Mode::Spectrum || !shown_) return;
-    spectrumProjection_.prepare(spectrumSlope_, shown_->sampleRate, shown_->request.fftSize, shown_->binsDbfs.size());
+    if (!showingSpectrum() || !shown_) return;
+    spectrumProjection_.prepare(spectrumSlope_, shown_->sampleRate, shown_->request.fftSize, displayedSpectrum().size());
 }
 void SharedSpectrumView::setMainMeterSource(const std::shared_ptr<const MainMeterSource> &source) {
     if (!mainMeterSource_.owner_before(source) && !source.owner_before(mainMeterSource_)) return;
@@ -159,16 +203,21 @@ juce::String SharedSpectrumView::mainMeterText() const {
 }
 void SharedSpectrumView::freeze(bool value) {
     if (frozen_ == value) return;
+    if (mode_ == Mode::Compare && (!comparison_ || !comparison_->setFrozen(value))) return;
     frozen_ = value;
-    if (value) lease_.reset();
+    if (value) { lease_.reset(); captureLease_.reset(); }
     else {
         freshRequired_ = true; sourcePosition_ = {};
         clearedRevision_ = clearedEpoch_ = clearedColumn_ = 0;
-        shown_.reset(); mainMeter_.reset(); raster_.reset(); updateDemand();
+        resetWindow(); captureShown_.reset(); mainMeter_.reset(); raster_.reset(); updateDemand();
     }
-    repaint();
+    presentClassic(); repaint();
 }
 void SharedSpectrumView::clear() {
+    if (mode_ == Mode::Compare) {
+        if (comparison_ && comparison_->clear()) { frozen_ = false; status_ = Status::Waiting; repaint(); }
+        return;
+    }
     // Local interval only: clearing one view never seeks the tap, discards another view's
     // publication or resets audio/loudness state. Wait for a subsequent worker window.
     if (shown_) {
@@ -176,17 +225,19 @@ void SharedSpectrumView::clear() {
         clearedColumn_ = shown_->historySerial;
     }
     armFreshBoundary();
-    shown_.reset(); mainMeter_.reset(); raster_.reset();
-    status_ = lease_.available() ? Status::Waiting : Status::Detached; repaint();
+    resetWindow(); mainMeter_.reset(); raster_.reset();
+    captureShown_.reset(); presentClassic();
+    status_ = lease_.available() || captureLease_.available() ? Status::Waiting : Status::Detached; repaint();
 }
 SharedSpectrumView::~SharedSpectrumView() {
     unwatchAncestors();
-    lease_.reset();
+    captureLease_.reset(); lease_.reset();
 }
 void SharedSpectrumView::present(std::shared_ptr<SharedAnalysis> broker, std::int64_t track) {
     if (broker_ != broker || track_ != track) {
+        captureLease_.reset(); captureShown_.reset(); presentClassic();
         lease_.reset();
-        shown_.reset();
+        resetWindow();
         mainMeter_.reset();
         raster_.reset();
         broker_ = std::move(broker);
@@ -208,19 +259,87 @@ bool SharedSpectrumView::eligible() const noexcept {
     }
     return true;
 }
+void SharedSpectrumView::updateClassicDemand() noexcept {
+    const auto before = status_;
+    if (!eligible() || !broker_->active()) {
+        if (captureLease_ || captureShown_) freshRequired_ = true;
+        captureLease_.reset(); captureShown_.reset(); sourcePosition_ = {};
+        status_ = !eligible() ? Status::Detached : Status::Unavailable;
+    } else if (!frozen_) {
+        if (!captureLease_) {
+            SharedAnalysis::CaptureRequest request;
+            request.source = {track_, point_, device_};
+            request.channel = classicControls_.right ? SharedAnalysis::Channel::Right : SharedAnalysis::Channel::Left;
+            request.settings = classicSettings_;
+            try { captureLease_ = broker_->acquireCapture(request); }
+            catch (...) { captureLease_.reset(); }
+            sourcePosition_ = captureLease_.sourcePosition();
+        }
+        if (!captureLease_.available()) {
+            if (captureShown_ || sourcePosition_.generation) freshRequired_ = true;
+            sourcePosition_ = {}; captureShown_.reset();
+            status_ = Status::Unavailable;
+        } else {
+            if (!sourcePosition_.generation) sourcePosition_ = captureLease_.sourcePosition();
+            status_ = captureShown_ ? Status::Ready : Status::Waiting;
+        }
+    }
+    if (before != status_) { presentClassic(); repaint(); }
+}
+AnalysisComparison::View SharedSpectrumView::comparisonView() const noexcept {
+    return comparison_ ? comparison_->view() : AnalysisComparison::View{};
+}
+void SharedSpectrumView::presentComparison(std::shared_ptr<SharedAnalysis> broker, std::int64_t main,
+                                           std::int64_t selected, std::string_view name) {
+    if (mode_ != Mode::Compare) return;
+    if (broker_ != broker || track_ != main || referenceTrack_ != selected) {
+        comparison_.reset(); broker_ = std::move(broker); track_ = main; referenceTrack_ = selected;
+        aRevision_ = bRevision_ = 0; frozen_ = false; status_ = Status::Detached; repaint();
+    }
+    if (name != referenceName_) { referenceName_ = name; repaint(); }
+    updateDemand();
+}
+void SharedSpectrumView::updateComparisonDemand() noexcept {
+    if (!eligible() || !broker_->active() || referenceTrack_ <= 0) {
+        if (comparison_) comparison_->setVisible(false);
+        const auto next = !eligible() ? Status::Detached : Status::Unavailable;
+        if (status_ != next) { status_ = next; repaint(); }
+        return;
+    }
+    if (!comparison_) {
+        try { comparison_ = std::make_unique<AnalysisComparison>(broker_); }
+        catch (...) { status_ = Status::Unavailable; return; }
+        const SharedAnalysis::Request a{track_, point_, 1024, channel_, dsp::Window::Hann, device_};
+        auto b = a; b.track = referenceTrack_;
+        if (!comparison_->configure({a, static_cast<std::uint64_t>(track_)}, {b, static_cast<std::uint64_t>(referenceTrack_)})) {
+            comparison_.reset(); status_ = Status::Unavailable; return;
+        }
+    }
+    if (!comparison_->view().visible && !comparison_->setVisible(true)) { status_ = Status::Unavailable; return; }
+}
+bool SharedSpectrumView::holdOrResumeReference() noexcept {
+    if (!comparison_ || !eligible()) return false;
+    const bool held = comparison_->view().referenceHeld;
+    const bool changed = held ? comparison_->resumeReference()
+        : comparison_->holdReference(static_cast<std::uint64_t>(referenceTrack_));
+    if (changed) { frozen_ = comparison_->view().frozen; repaint(); }
+    return changed;
+}
 void SharedSpectrumView::updateDemand() noexcept {
+    if (mode_ == Mode::Compare) { updateComparisonDemand(); return; }
+    if (mode_ == Mode::ClassicScope) { updateClassicDemand(); return; }
     const auto previous = status_;
     const bool hadMainMeter = mainMeter_.has_value();
     if (!eligible()) {
         if (shown_ || lease_) freshRequired_ = true;
         lease_.reset();
         sourcePosition_ = {};
-        shown_.reset();
+        resetWindow();
         raster_.reset();
         mainMeter_.reset();
         status_ = Status::Detached;
     } else if (!broker_->active()) {
-        lease_.reset(); shown_.reset(); raster_.reset(); mainMeter_.reset();
+        lease_.reset(); resetWindow(); raster_.reset(); mainMeter_.reset();
         sourcePosition_ = {}; freshRequired_ = true;
         status_ = Status::Unavailable;
     } else if (frozen_) {
@@ -236,6 +355,8 @@ void SharedSpectrumView::updateDemand() noexcept {
             case Mode::Meters: request.outputs = SharedAnalysis::Meters; break;
             case Mode::Phase: request.outputs = SharedAnalysis::Phase; break;
             case Mode::Spectrogram: request.outputs = SharedAnalysis::Spectrogram; break;
+            case Mode::ClassicScope: case Mode::Compare: return;
+            case Mode::SpectrumAverage: request.outputs = SharedAnalysis::Average1s; break;
             }
             try {
                 lease_ = broker_->acquire(request);
@@ -247,28 +368,73 @@ void SharedSpectrumView::updateDemand() noexcept {
         if (!lease_ || !lease_.available()) {
             if (shown_ || sourcePosition_.generation) freshRequired_ = true;
             sourcePosition_ = {};
-            shown_.reset();
+            resetWindow();
             raster_.reset();
             mainMeter_.reset();
             status_ = Status::Unavailable;
         } else {
             if (!sourcePosition_.generation) sourcePosition_ = lease_.sourcePosition();
-            status_ = shown_ ? Status::Ready : Status::Waiting;
+            const bool invalidAverage = mode_ == Mode::SpectrumAverage &&
+                (averageStatus_ == SharedAnalysis::AverageStatus::InvalidInput || averageStatus_ == SharedAnalysis::AverageStatus::Unavailable);
+            status_ = invalidAverage ? Status::Unavailable : shown_ ? Status::Ready : Status::Waiting;
         }
     }
     if (previous != status_ || (hadMainMeter && !mainMeter_)) repaint();
 }
 void SharedSpectrumView::armFreshBoundary() noexcept {
     freshRequired_ = true;
-    sourcePosition_ = lease_.sourcePosition();
+    sourcePosition_ = mode_ == Mode::ClassicScope ? captureLease_.sourcePosition() : lease_.sourcePosition();
+}
+void SharedSpectrumView::frameClassic() noexcept {
+    if (!captureLease_) return;
+    broker_->requestFrame();
+    updateClassicDemand();
+    if (!captureLease_.available()) return;
+    auto next = captureLease_.read();
+    if ((!next && captureShown_) || (next && next->generation != sourcePosition_.generation)) {
+        armFreshBoundary();
+        next.reset();
+    }
+    if (next && freshRequired_) {
+        // Never stitch buffered pre-resume data into the current picture. Keep
+        // the column fence until every retained sweep starts after that fence.
+        const auto old = [this](const auto &v) { return !v.empty() && v.front().firstSequence < sourcePosition_.written; };
+        const auto fresh = [this](const auto &v) { return !v.empty() && v.back().firstSequence >= sourcePosition_.written; };
+        if (!sourcePosition_.generation || (!fresh(next->current) && !fresh(next->previous))) next.reset();
+        else if (!old(next->current) && !old(next->previous)) freshRequired_ = false;
+    }
+    if (next != captureShown_) {
+        captureShown_ = std::move(next); status_ = captureShown_ ? Status::Ready : Status::Waiting;
+        presentClassic();
+    }
 }
 void SharedSpectrumView::frame() noexcept {
     updateDemand();
+    if (mode_ == Mode::ClassicScope) { frameClassic(); return; }
+    if (mode_ == Mode::Compare) {
+        if (!comparison_) return;
+        comparison_->frame();
+        const auto current = comparison_->view();
+        if (!current.visible) return;
+        const auto a = current.a.metadata ? current.a.metadata->revision : 0;
+        const auto b = current.b.metadata ? current.b.metadata->revision : 0;
+        const auto next = current.status == AnalysisComparison::Status::Incompatible ? Status::Unavailable :
+            current.a.metadata && current.b.metadata ? Status::Ready : Status::Waiting;
+        if (next != status_ || a != aRevision_ || b != bRevision_) {
+            status_ = next; aRevision_ = a; bRevision_ = b; repaint();
+        }
+        return;
+    }
     if (!lease_) return;
     broker_->requestFrame();
     updateDemand(); // owner resolution may have changed pending availability/generation
     if (!lease_.available()) return;
-    auto next = lease_.read();
+    const bool averaging = mode_ == Mode::SpectrumAverage;
+    const auto average = averaging ? lease_.readAverage() : nullptr;
+    const auto validity = average ? average->status : SharedAnalysis::AverageStatus::Waiting;
+    auto next = averaging
+        ? (average && validity == SharedAnalysis::AverageStatus::Ready && average->binsDbfs ? average->window : nullptr)
+        : lease_.read();
     // Invalidation can replace a live source before its next publication. Fence
     // at that activation, rather than accepting buffered replacement-source data.
     if (!next && shown_) armFreshBoundary();
@@ -288,10 +454,12 @@ void SharedSpectrumView::frame() noexcept {
     // cannot leave a raster that later aliases the new domain's first result.
     if (!next) raster_.reset();
     // An explicit source/transport epoch may invalidate a result without dropping the lease.
-    if (next != shown_) {
-        shown_ = std::move(next);
+    const auto bins = next && average ? average->binsDbfs : nullptr;
+    if (next != shown_ || bins != averageBins_ || validity != averageStatus_) {
+        shown_ = std::move(next); averageBins_ = bins; averageStatus_ = validity;
         mainMeter_.reset();
-        status_ = shown_ ? Status::Ready : Status::Waiting;
+        const bool invalid = validity == SharedAnalysis::AverageStatus::InvalidInput || validity == SharedAnalysis::AverageStatus::Unavailable;
+        status_ = invalid ? Status::Unavailable : shown_ ? Status::Ready : Status::Waiting;
         repaint();
     }
     updateMainMeter();
@@ -380,7 +548,7 @@ void SharedSpectrumView::suspend(bool value) noexcept {
 }
 void SharedSpectrumView::visibilityChanged() { updateDemand(); }
 void SharedSpectrumView::parentHierarchyChanged() { watchAncestors(); updateDemand(); }
-void SharedSpectrumView::resized() { updateDemand(); }
+void SharedSpectrumView::resized() { if (classic_) classic_->setBounds(getLocalBounds()); updateDemand(); }
 void SharedSpectrumView::moved() { updateDemand(); }
 void SharedSpectrumView::unwatchAncestors() noexcept {
     for (auto &parent : ancestors_)
@@ -398,18 +566,86 @@ void SharedSpectrumView::componentVisibilityChanged(juce::Component &) { updateD
 void SharedSpectrumView::componentParentHierarchyChanged(juce::Component &) { watchAncestors(); updateDemand(); }
 void SharedSpectrumView::componentMovedOrResized(juce::Component &, bool, bool) { updateDemand(); }
 void SharedSpectrumView::componentBeingDeleted(juce::Component &) {
-    if (shown_ || lease_) freshRequired_ = true;
+    if (comparison_) comparison_->setVisible(false);
+    if (shown_ || lease_ || captureShown_ || captureLease_) freshRequired_ = true;
     sourcePosition_ = {};
-    lease_.reset(); shown_.reset(); mainMeter_.reset(); raster_.reset(); status_ = Status::Detached;
+    captureLease_.reset(); captureShown_.reset(); presentClassic();
+    lease_.reset(); resetWindow(); mainMeter_.reset(); raster_.reset(); status_ = Status::Detached;
     unwatchAncestors();
+}
+juce::Rectangle<float> SharedSpectrumView::comparisonPlot() const noexcept {
+    return getLocalBounds().toFloat().reduced(5.f).withTrimmedTop(30.f).withTrimmedBottom(22.f);
+}
+void SharedSpectrumView::mouseMove(const juce::MouseEvent &e) {
+    if (mode_ == Mode::Compare && comparePointerX_ != e.x) { comparePointerX_ = e.x; repaint(); }
+}
+void SharedSpectrumView::mouseExit(const juce::MouseEvent &) {
+    if (comparePointerX_ >= 0) { comparePointerX_ = -1; repaint(); }
+}
+void SharedSpectrumView::paintComparison(juce::Graphics &g) {
+    const auto pair = comparisonView();
+    auto area = getLocalBounds().toFloat().reduced(5.f);
+    const auto plot = comparisonPlot();
+    if (plot.getWidth() <= 2.f || plot.getHeight() <= 2.f) return;
+    const auto aColour = look::value, bColour = look::accent;
+    g.setFont(look::font(11.f, true)); g.setColour(aColour);
+    g.drawText("A  Main", area.removeFromTop(14.f), juce::Justification::centredLeft);
+    const auto label = referenceName_.empty() ? "Track " + juce::String(static_cast<juce::int64>(referenceTrack_))
+                                               : juce::String::fromUTF8(referenceName_.c_str());
+    g.setColour(bColour);
+    g.drawText("B  " + (referenceTrack_ ? label : juce::String("Select a channel")) +
+               (pair.referenceHeld ? " (held)" : ""), area.removeFromTop(14.f), juce::Justification::centredLeft, true);
+    if (!pair.a.metadata || !pair.b.metadata || pair.status == AnalysisComparison::Status::Incompatible) {
+        g.setColour(look::textOnBand);
+        g.drawFittedText(pair.status == AnalysisComparison::Status::Incompatible ? "Incompatible spectrum calibration" :
+            referenceTrack_ == 0 ? "Select a track to compare with Main" : "Waiting for both channels",
+            plot.toNearestInt(), juce::Justification::centred, 2);
+        return;
+    }
+    const auto sampleRate = pair.a.metadata->sampleRate;
+    const auto size = pair.a.metadata->endpoint.request.fftSize;
+    const double top = std::min(20000., .5 * sampleRate), span = std::log(top / 20.);
+    for (int n = 0; n <= 4; ++n) {
+        const float tick = -24.f * static_cast<float>(n), y = heightFor(tick, plot);
+        g.setColour(look::outline); g.drawHorizontalLine(juce::roundToInt(y), plot.getX(), plot.getRight());
+        if (plot.getWidth() > 240) {
+            g.setColour(look::textOnBand.withAlpha(.7f)); g.setFont(look::font(9.f));
+            g.drawText(juce::String(static_cast<int>(tick)), plot.withY(y + 1.f).withHeight(11.f), juce::Justification::centredLeft);
+        }
+    }
+    const auto trace = [&](std::span<const float> bins, juce::Colour colour) {
+        juce::Path curve; bool started = false;
+        for (std::size_t i = 1; i < bins.size(); ++i) {
+            const auto hz = sampleRate * static_cast<double>(i) / size;
+            if (hz < 20. || hz > top) continue;
+            const float x = plot.getX() + plot.getWidth() * static_cast<float>(std::log(hz / 20.) / span);
+            const float y = heightFor(bins[i], plot);
+            if (!started) { curve.startNewSubPath(x, y); started = true; } else curve.lineTo(x, y);
+        }
+        g.setColour(colour); g.strokePath(curve, juce::PathStrokeType(1.35f));
+    };
+    trace(pair.b.binsDbfs, bColour); trace(pair.a.binsDbfs, aColour);
+    juce::String text = pair.frozen ? "Frozen" : "Independent windows";
+    const auto pointer = static_cast<float>(comparePointerX_);
+    if (pointer >= plot.getX() && pointer < plot.getRight()) {
+        const auto hz = 20. * std::exp(span * (pointer - plot.getX()) / plot.getWidth());
+        const auto bin = static_cast<std::size_t>(std::llround(hz * size / sampleRate));
+        const auto delta = AnalysisComparison::difference(pair, bin);
+        text += "  /  " + juce::String(sampleRate * static_cast<double>(bin) / size, 1) + " Hz  /  A - B ";
+        text += delta.db ? juce::String(*delta.db, 2) + " dB" : juce::String("below range");
+    }
+    g.setColour(look::textOnBand); g.setFont(look::font(10.f));
+    g.drawText(text, plot.withY(plot.getBottom() + 2.f).withHeight(18.f), juce::Justification::centredLeft, true);
 }
 void SharedSpectrumView::paint(juce::Graphics &g) {
     g.fillAll(look::display);
+    if (mode_ == Mode::Compare) { paintComparison(g); return; }
+    if (mode_ == Mode::ClassicScope) return; // Original skin and trace are rendered by the child.
     const auto area = getLocalBounds().toFloat().reduced(5.f);
     if (area.isEmpty()) return;
     g.setColour(look::textOnBand);
     g.setFont(look::font(10.f, true));
-    const char *names[]{"Spectrum", "Scope", "Sample peak / RMS", "Phase / L-R correlation", "Spectrogram"};
+    const char *names[]{"Spectrum", "Scope", "Sample peak / RMS", "Phase / L-R correlation", "Spectrogram", "s(M)exoscope", "Spectrum / 1 s average"};
     const char *points[]{"Post Mixer", "Post FX", "Pre FX", "Device In", "Device Out"};
     g.drawText(juce::String(names[static_cast<int>(mode_)]) + " / " + points[static_cast<int>(point_)] +
                    (frozen_ ? " / Frozen" : ""), area.withHeight(14.f), juce::Justification::centredLeft, true);
@@ -418,7 +654,7 @@ void SharedSpectrumView::paint(juce::Graphics &g) {
     auto plot = area.withTrimmedTop(16.f).withTrimmedBottom(29.f + meterHeight).withTrimmedRight(18.f);
     if (plot.getHeight() <= 4 || plot.getWidth() <= 4) return;
     g.setFont(look::font(9.f));
-    if (mode_ == Mode::Spectrum || mode_ == Mode::Meters) for (int step = 0; step <= 4; ++step) {
+    if (showingSpectrum() || mode_ == Mode::Meters) for (int step = 0; step <= 4; ++step) {
         const float value = static_cast<float>(step) * -24.f;
         const float y = heightFor(value, plot);
         g.setColour(look::outline);
@@ -486,7 +722,7 @@ void SharedSpectrumView::paint(juce::Graphics &g) {
     const auto xFor = [&](double hz) {
         return plot.getX() + plot.getWidth() * static_cast<float>(std::log(hz / 20.0) / std::log(topHz / 20.0));
     };
-    if (mode_ == Mode::Spectrum) for (const double hz : {100., 1000., 10000.}) {
+    if (showingSpectrum()) for (const double hz : {100., 1000., 10000.}) {
         if (hz > topHz) continue;
         const auto x = xFor(hz);
         g.setColour(look::outline);
@@ -496,11 +732,12 @@ void SharedSpectrumView::paint(juce::Graphics &g) {
     bool started = false;
     const auto offsets = spectrumProjection_.offsets();
     const bool tilted = spectrumSlope_ == SpectrumSlope::Tilt45;
-    const bool projectionReady = !tilted || offsets.size() == shown_->binsDbfs.size();
-    if (mode_ == Mode::Spectrum && projectionReady) for (std::size_t i = 1; i < shown_->binsDbfs.size(); ++i) {
+    const auto bins = displayedSpectrum();
+    const bool projectionReady = !tilted || offsets.size() == bins.size();
+    if (showingSpectrum() && projectionReady) for (std::size_t i = 1; i < bins.size(); ++i) {
         const double hz = static_cast<double>(i) * shown_->sampleRate / shown_->request.fftSize;
         if (hz < 20 || hz > topHz) continue;
-        auto value = std::isfinite(shown_->binsDbfs[i]) ? shown_->binsDbfs[i] : floorDb;
+        auto value = std::isfinite(bins[i]) ? bins[i] : floorDb;
         if (tilted) value += offsets[i];
         const auto x = xFor(hz), y = heightFor(value, plot);
         if (!started) { curve.startNewSubPath(x, y); started = true; }
@@ -508,7 +745,7 @@ void SharedSpectrumView::paint(juce::Graphics &g) {
     }
     g.setColour(look::value);
     g.strokePath(curve, juce::PathStrokeType(1.4f));
-    if (mode_ == Mode::Spectrum && tilted) {
+    if (showingSpectrum() && tilted) {
         g.setFont(look::font(9.f));
         g.drawText(projectionReady ? "Display +4.5 dB/oct @ 1 kHz" : "Spectrum display unavailable",
                    plot.withHeight(12.f), juce::Justification::topRight, true);
@@ -549,7 +786,9 @@ void SharedSpectrumView::paint(juce::Graphics &g) {
 
 AnalysisPane::AnalysisPane() {
     setTitle("Analysis");
-    modeBox.addItemList({"Spectrum", "Scope", "Meters", "Phase", "Spectrogram"}, 1);
+    view.enableFullControls();
+    view.onClassicFreeze = [this](bool held) { freezeButton.setToggleState(held, juce::dontSendNotification); };
+    modeBox.addItemList({"Spectrum", "Scope", "Meters", "Phase", "Spectrogram", "s(M)exoscope", "Spectrum Average (1 s)", "Compare Main / Selected"}, 1);
     sourceBox.addItemList({"Main", "Selected"}, 1);
     pointBox.addItemList({"Post Mixer", "Post FX", "Pre FX"}, 1);
     channelBox.addItemList({"Mid", "Side", "Left", "Right", "Stereo Power"}, 1);
@@ -599,6 +838,8 @@ AnalysisPane::AnalysisPane() {
     freezeButton.setTooltip("Freeze this picture and release its live analysis demand. Resume waits for fresh audio.");
     resetButton.onClick = [this] { view.clear(); };
     resetButton.setTooltip("Clear this view's display interval; other analyzer views and audio are unchanged.");
+    addChildComponent(holdButton);
+    holdButton.onClick = [this] { view.holdOrResumeReference(); };
     expandButton.onClick = [this] { if (onExpand) onExpand(view.track()); };
     addAndMakeVisible(freezeButton); addAndMakeVisible(resetButton); addAndMakeVisible(expandButton); addAndMakeVisible(view);
     setMode(view.mode());
@@ -610,10 +851,18 @@ bool AnalysisPane::anyControlsFocused() noexcept {
 }
 void AnalysisPane::setMode(SharedSpectrumView::Mode mode) {
     view.setMode(mode); modeBox.setSelectedId(static_cast<int>(mode) + 1, juce::dontSendNotification);
-    channelBox.setEnabled(mode == SharedSpectrumView::Mode::Spectrum || mode == SharedSpectrumView::Mode::Spectrogram);
+    const bool spectrum = mode == SharedSpectrumView::Mode::Spectrum || mode == SharedSpectrumView::Mode::SpectrumAverage;
+    const bool compare = mode == SharedSpectrumView::Mode::Compare;
+    sourceBox.setVisible(!compare); holdButton.setVisible(compare);
+    channelBox.setEnabled(spectrum || mode == SharedSpectrumView::Mode::Spectrogram || compare);
     paletteBox.setEnabled(mode == SharedSpectrumView::Mode::Spectrogram);
     reverseButton.setEnabled(mode == SharedSpectrumView::Mode::Spectrogram);
-    slopeBox.setEnabled(mode == SharedSpectrumView::Mode::Spectrum);
+    slopeBox.setEnabled(spectrum);
+    freezeButton.setToggleState(view.frozen(), juce::dontSendNotification);
+    const bool classic = mode == SharedSpectrumView::Mode::ClassicScope;
+    for (juce::Component *c : std::array<juce::Component *, 5>{&channelBox, &slopeBox, &paletteBox, &reverseButton, &freezeButton})
+        c->setVisible(!classic);
+    resized();
 }
 void AnalysisPane::setSource(Source source) {
     source_ = source; sourceBox.setSelectedId(source == Source::Selected ? 2 : 1, juce::dontSendNotification);
@@ -641,19 +890,31 @@ void AnalysisPane::restoreSlopeControls(SpectrumSlope slope) {
 void AnalysisPane::setSpectrumSlope(SpectrumSlope slope) {
     view.setSpectrumSlope(slope); restoreSlopeControls(view.spectrumSlope());
 }
-void AnalysisPane::frame(std::shared_ptr<SharedAnalysis> broker, std::int64_t main, std::int64_t selected) {
-    view.present(std::move(broker), source_ == Source::Selected ? selected : main); view.frame();
+void AnalysisPane::frame(std::shared_ptr<SharedAnalysis> broker, std::int64_t main, std::int64_t selected, std::string_view name) {
+    if (mode() == SharedSpectrumView::Mode::Compare) {
+        view.presentComparison(std::move(broker), main, selected, name); view.frame();
+        const auto pair = view.comparisonView();
+        if (holdButton.getToggleState() != pair.referenceHeld) {
+            holdButton.setToggleState(pair.referenceHeld, juce::dontSendNotification);
+            holdButton.setButtonText(pair.referenceHeld ? "Resume B" : "Hold B");
+        }
+        holdButton.setEnabled(pair.visible && pair.b.metadata);
+        freezeButton.setToggleState(view.frozen(), juce::dontSendNotification);
+    } else { view.present(std::move(broker), source_ == Source::Selected ? selected : main); view.frame(); }
 }
 void AnalysisPane::resized() {
-    const std::array<juce::Component *, 10> controls{&modeBox, &sourceBox, &pointBox, &channelBox, &paletteBox, &slopeBox,
+    const std::array<juce::Component *, 11> controls{&modeBox, &sourceBox, &holdButton, &pointBox, &channelBox, &paletteBox, &slopeBox,
         &reverseButton, &freezeButton, &resetButton, &expandButton};
     const int columns = std::clamp(getWidth() / 96, 1, 4);
-    const int rows = (static_cast<int>(controls.size()) + columns - 1) / columns;
+    const int visible = static_cast<int>(std::count_if(controls.begin(), controls.end(), [](const auto *c) { return c->isVisible(); }));
+    const int rows = std::max(1, (visible + columns - 1) / columns);
     const int height = std::min(25, std::max(0, getHeight() / rows));
-    for (std::size_t i = 0; i < controls.size(); ++i) {
-        const int column = static_cast<int>(i) % columns, row = static_cast<int>(i) / columns;
+    int i = 0;
+    for (auto *control : controls) {
+        if (!control->isVisible()) continue;
+        const int column = i % columns, row = i / columns; ++i;
         const int left = column * getWidth() / columns, right = (column + 1) * getWidth() / columns;
-        controls[i]->setBounds(juce::Rectangle<int>(left, row * height, right - left, height).reduced(1));
+        control->setBounds(juce::Rectangle<int>(left, row * height, right - left, height).reduced(1));
     }
     view.setBounds(getLocalBounds().withTrimmedTop(rows * height));
 }

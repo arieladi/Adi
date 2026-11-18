@@ -9777,6 +9777,33 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                   panel.getBounds() == lanes.getUnion(controls),
               "the button again docks it back in the centre");
         check(root.command(AppCommands::ToggleMixView) && !panel.isVisible() && root.arrangement.isVisible(), "and F4 closes it");
+        check(showAnalyzerWindow(host, root, 12), "a software-host analyzer opens on the named channel");
+        auto *workspace = dynamic_cast<AnalyzerWorkspace *>(host.content("Analysis"));
+        check(workspace && workspace->size() == 1, "detached analyzer starts with one view");
+        if (workspace) {
+            auto *analyzerPane = &workspace->primary();
+            workspace->addView();
+            auto *second = workspace->panel(1);
+            check(second && second->mode() == SharedSpectrumView::Mode::ClassicScope &&
+                  second->source() == analyzerPane->source() &&
+                  !second->getBounds().intersects(analyzerPane->getBounds()),
+                  "add view creates a second measurement on the same selected channel without covering the first");
+            if (second) second->setMode(SharedSpectrumView::Mode::Meters);
+            check(analyzerPane->mode() == SharedSpectrumView::Mode::Spectrum, "choosing a second view preserves the first");
+            workspace->removeLastView();
+            workspace->removeLastView();
+            check(workspace->size() == 1 && workspace->panel(0) == analyzerPane, "closing additional views retains the original pane");
+            panel.stack.search.setText("no match for channel");
+            if (panel.stack.search.onTextChange) panel.stack.search.onTextChange();
+            analyzerPane->onExpand(12);
+            check(root.state().mixView && root.state().mixViewTab == static_cast<int>(MixViewPanel::Tab::Stack) &&
+                  panel.stack.focused() == 12 && panel.stack.model().shownIndex(12).has_value(),
+                  "the analyzer opens the depicted channel row even from a filtered, closed Mix View");
+            analyzerPane->onExpand(999999);
+            check(panel.stack.focused() == 12, "an unavailable analyzer channel cannot redirect to a different row");
+            root.command(AppCommands::ToggleMixView);
+        }
+        host.close("Analysis");
         root.applicationCommand = nullptr;
     }
     // A real document and its shared feed, using only the headless Knobs fixture.
@@ -12730,7 +12757,8 @@ int main(int argc, char **argv) {
             check(showAnalyzerWindow(floating, integrated, integrated.analysisTrack()) &&
                       integrated.arrangement.geometry.selection.track == selectedBeforeAnalysis,
                   "opening the default Main analyzer preserves the selected editing channel");
-            auto *followingAnalysis = dynamic_cast<AnalysisPane *>(floating.content("Analysis"));
+            auto *analyzerWorkspace = dynamic_cast<AnalyzerWorkspace *>(floating.content("Analysis"));
+            auto *followingAnalysis = analyzerWorkspace ? &analyzerWorkspace->primary() : nullptr;
             check(followingAnalysis && followingAnalysis->source() == AnalysisPane::Source::Main,
                   "the project-owned analyzer window starts with explicit Main source");
             const auto oldSessionSelection = integrated.session().selection();

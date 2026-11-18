@@ -12,7 +12,18 @@ That file's SHA256 is
 
 The pinned source grants GPL version3; it does not supply a separate project
 grant of later versions. This derived component is labeled GPL-3.0-only.
-The full GNU GPL version3
-is in the adjacent LICENSE.txt. ADI uses source-valued bounded buffers and owner
-lifetimes; no artwork, original GUI, plug-in wrapper or raw concurrent editor
-arrays are included. See docs/TRIGGERED-SCOPE.md for the authored differences.
+The full GNU GPL version 3 is in the adjacent LICENSE.txt.
+
+Classic scope uses the same pinned checkout's eight PNGs unchanged in
+`src/juce/smexoscope/images`. Original GUI design and readout artwork by
+Sean of Deadskinboy. The original CustomKnob, CustomSlider, MultiStateButton,
+TextElement, WaveDisplay and dimension definitions are under
+`src/juce/smexoscope/widgets`. Header includes target JUCE modules directly.
+WaveDisplay also rejects unavailable columns and repaints after crosshair
+gestures. The adjacent Smexoscope.h is an ADI message-thread projection of
+immutable capture data, rather than the upstream processor.
+
+`src/juce/ui_scope_classic.cpp` adapts the pinned PluginEditor layout and
+parameter/readout mapping to Mix View and the Info area. The DAW shares
+acquisition through its existing worker; GUI instances neither process audio
+nor poll controls on a separate timer.

@@ -1,9 +1,8 @@
 # Continuous triggered-scope component
 
-`dsp::TriggeredScope` captures one selected, contiguous finite float lane. It is
-a numerical component, not the existing latest-window Scope mode, a source
-subscription or a shipped analyzer UI. Nothing is linked into the audio graph.
-Its two prepared arrays hold ordered extrema and inclusive source-sample ranges;
+`dsp::TriggeredScope` captures one selected, contiguous finite float lane. The shared analyzer offers it as the separate s(M)exoscope mode alongside
+the existing latest-window Scope. Acquisition runs on the shared analysis worker.
+Its two prepared arrays hold ordered extrema and inclusive source-sample ranges.
 columns are acquisition units independent of viewport width.
 
 Four trigger laws are available: Free restarts on the sample after all columns
@@ -11,24 +10,24 @@ fill; Rising/Falling use inclusive current and strict previous threshold tests;
 Internal advances a sample-based phase. Edge holdoff increments before its test
 and saturates safely. Free/Internal ignore it. Triggering retains the preceding
 capture before ingesting the trigger sample. Strict extrema preserve the order
-of their last update. The acquisition counter starts at1, emits at most one
-column per sample and subtracts1 once, including at zoom-in speeds.
+of their last update. The acquisition counter starts at 1, emits at most one
+column per sample and subtracts 1 once, including at zoom-in speeds.
 
 The optional normalized helper supplies the original public source equations:
 gain `10^(6*A-3)`, level `2*L-1`, columns/sample `10^(1.5-5*T)`, edge holdoff
 `int(10^(4*H))`, internal cycles/sample `10^(2.5*S-5)`. Settings defaults are ADI
 component conveniences, not an imported factory preset. Internal speed is per
 sample, so its Hz depends on the sample rate. The DC detector always advances;
-its display use is optional. The source's1e-10 DC-state floor is retained. Gain
+its display use is optional. The source's 1e-10 DC-state floor is retained. Gain
 and [-1,1] clipping precede triggering/extrema; original input is never changed.
 
 `current()` and `previous()` are borrowed views of only valid columns, expiring
 on the next mutation. Previous may be partial. A progressive renderer can draw
 the previous trace first and overwrite its prefix with current, reproducing
 the original live-array presentation without an O(columns) trigger clear/copy.
-A synchronized renderer uses previous alone. Invalid remaining tails mean zero
-only in that projection, not actual captured silence. No pixels/artwork or
-cross-thread mutable arrays are copied from the original editor.
+A synchronized renderer uses the preceding sweep alone. The renderer marks
+unavailable columns separately from captured silence. The acquisition core
+stores samples and sequence numbers. The editor owns the artwork and pixel coordinates.
 
 Preparation accepts Fs8..384kHz,1..8192 columns, finite threshold[-1,1],
 gain[.001,1000], columns/sample[.0001,32], internal cycles/sample[0,1] and
@@ -54,6 +53,10 @@ Jong, modernized by Matthijs Hollemans, pinned at
 See `third_party_notices/smexoscope/NOTICE.md` and `LICENSE.txt` for attribution
 and license. No proprietary reference observation belongs in these sources.
 
-Generated tests and original-source numerical comparison do not establish live
-interaction, complete analyzer equivalence or a CPU percentage. Continuous shared
-tap acquisition and immutable full/Info publication require a later integration.
+Mix View and its detached analyzer use the original panel and filmstrip controls.
+Info displays its waveform at the available size. Both request the same fixed
+627-column capture for identical channel, tap, lane and control values.
+In progressive mode a current prefix covers the previous sweep's remaining valid
+tail. Sync Redraw shows the preceding sweep only. Clear and Resume exclude
+columns that predate the reader's source boundary. The host's existing frame
+clock drives both views.
