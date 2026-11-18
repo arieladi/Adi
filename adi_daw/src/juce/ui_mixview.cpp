@@ -314,6 +314,7 @@ void MixViewPanel::frame(const SnapshotReader &reader) {
     info.frame(root_.sharedAnalysis, selected, analysis.view);
     if (analysers.isVisible()) analysers.frame(root_.sharedAnalysis, reader, root_.analysisTrack(reader), selected);
     if (!alive) return;
+    analyzerDock.spectrum.setSpectrumLook(analysis.view.spectrumLook());
     analyzerDock.frame(root_.sharedAnalysis, root_.analysisTrack(reader), root_.analysisTrack(reader, true));
 }
 bool MixViewPanel::setAnalyzerDock(bool visible) {

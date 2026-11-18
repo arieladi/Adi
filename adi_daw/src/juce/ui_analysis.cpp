@@ -168,6 +168,11 @@ void SharedSpectrumView::setPalette(std::string_view id, bool reverse) {
     }
     repaint();
 }
+void SharedSpectrumView::setSpectrumLook(SpectrumLook next) {
+    if (spectrumPlot_.look() == next) return;
+    spectrumPlot_.setLook(next);
+    if (showingSpectrum() || mode_ == Mode::Compare) repaint();
+}
 void SharedSpectrumView::setSpectrumSlope(SpectrumSlope slope) {
     slope = spectrumSlopeFromId(spectrumSlopeId(slope));
     if (slope == SpectrumSlope::Flat) spectrumProjection_.reset();
@@ -671,7 +676,8 @@ void SharedSpectrumView::paintComparison(juce::Graphics &g) {
     auto area = getLocalBounds().toFloat().reduced(5.f);
     const auto plot = comparisonPlot();
     if (plot.getWidth() <= 2.f || plot.getHeight() <= 2.f) return;
-    const auto aColour = look::value, bColour = look::accent;
+    const auto aColour = spectrumPlot_.primaryColour(), bColour = look::accent;
+    const auto graph = spectrumPlot_.grid(g, plot.toNearestInt());
     g.setFont(look::font(11.f, true)); g.setColour(aColour);
     g.drawText("A  Main", area.removeFromTop(14.f), juce::Justification::centredLeft);
     const auto label = referenceName_.empty() ? "Track " + juce::String(static_cast<juce::int64>(referenceTrack_))
@@ -688,35 +694,18 @@ void SharedSpectrumView::paintComparison(juce::Graphics &g) {
     }
     const auto sampleRate = pair.a.metadata->sampleRate;
     const auto size = pair.a.metadata->endpoint.request.fftSize;
-    const double top = std::min(20000., .5 * sampleRate), span = std::log(top / 20.);
-    for (int n = 0; n <= 4; ++n) {
-        const float tick = -24.f * static_cast<float>(n), y = heightFor(tick, plot);
-        g.setColour(look::outline); g.drawHorizontalLine(juce::roundToInt(y), plot.getX(), plot.getRight());
-        if (plot.getWidth() > 240) {
-            g.setColour(look::textOnBand.withAlpha(.7f)); g.setFont(look::font(9.f));
-            g.drawText(juce::String(static_cast<int>(tick)), plot.withY(y + 1.f).withHeight(11.f), juce::Justification::centredLeft);
-        }
-    }
-    const auto trace = [&](std::span<const float> bins, juce::Colour colour) {
-        juce::Path curve; bool started = false;
-        for (std::size_t i = 1; i < bins.size(); ++i) {
-            const auto hz = sampleRate * static_cast<double>(i) / size;
-            if (hz < 20. || hz > top) continue;
-            const float x = plot.getX() + plot.getWidth() * static_cast<float>(std::log(hz / 20.) / span);
-            const float y = heightFor(bins[i], plot);
-            if (!started) { curve.startNewSubPath(x, y); started = true; } else curve.lineTo(x, y);
-        }
-        g.setColour(colour); g.strokePath(curve, juce::PathStrokeType(1.35f));
-    };
-    trace(pair.b.binsDbfs, bColour); trace(pair.a.binsDbfs, aColour);
+    spectrumPlot_.trace(g, graph, sampleRate, size, pair.a.binsDbfs, {}, aColour, true);
+    spectrumPlot_.trace(g, graph, sampleRate, size, pair.b.binsDbfs, {}, bColour, false);
     juce::String text = pair.frozen ? "Frozen" : "Independent windows";
-    const auto pointer = static_cast<float>(comparePointerX_);
-    if (pointer >= plot.getX() && pointer < plot.getRight()) {
-        const auto hz = 20. * std::exp(span * (pointer - plot.getX()) / plot.getWidth());
-        const auto bin = static_cast<std::size_t>(std::llround(hz * size / sampleRate));
-        const auto delta = AnalysisComparison::difference(pair, bin);
-        text += "  /  " + juce::String(sampleRate * static_cast<double>(bin) / size, 1) + " Hz  /  A - B ";
-        text += delta.db ? juce::String(*delta.db, 2) + " dB" : juce::String("below range");
+    if (comparePointerX_ >= graph.getX() && comparePointerX_ < graph.getRight() && graph.getWidth() > 1) {
+        const double fraction = static_cast<double>(comparePointerX_ - graph.getX()) / (graph.getWidth()-1);
+        const double hz = spectrumAxis(spectrumPlot_.look()).hzAt(fraction);
+        if (hz <= sampleRate / 2.) {
+            const auto bin = static_cast<std::size_t>(std::llround(hz * size / sampleRate));
+            const auto delta = AnalysisComparison::difference(pair, bin);
+            text += "  /  " + juce::String(sampleRate * static_cast<double>(bin) / size, 1) + " Hz  /  A - B ";
+            text += delta.db ? juce::String(*delta.db, 2) + " dB" : juce::String("below range");
+        }
     }
     g.setColour(look::textOnBand); g.setFont(look::font(10.f));
     g.drawText(text, plot.withY(plot.getBottom() + 2.f).withHeight(18.f), juce::Justification::centredLeft, true);
@@ -761,7 +750,8 @@ void SharedSpectrumView::paint(juce::Graphics &g) {
     auto plot = area.withTrimmedTop(16.f).withTrimmedBottom(29.f + meterHeight).withTrimmedRight(18.f);
     if (plot.getHeight() <= 4 || plot.getWidth() <= 4) return;
     g.setFont(look::font(9.f));
-    if (showingSpectrum() || mode_ == Mode::Meters) for (int step = 0; step <= 4; ++step) {
+    const auto spectrumGraph = showingSpectrum() ? spectrumPlot_.grid(g, plot.toNearestInt()) : juce::Rectangle<int>{};
+    if (mode_ == Mode::Meters) for (int step = 0; step <= 4; ++step) {
         const float value = static_cast<float>(step) * -24.f;
         const float y = heightFor(value, plot);
         g.setColour(look::outline);
@@ -824,38 +814,18 @@ void SharedSpectrumView::paint(juce::Graphics &g) {
         g.setImageResamplingQuality(juce::Graphics::lowResamplingQuality);
         g.drawImage(raster_->image, plot);
     }
-    const double topHz = std::min(20000.0, shown_->sampleRate * .5);
-    if (topHz <= 20) return;
-    const auto xFor = [&](double hz) {
-        return plot.getX() + plot.getWidth() * static_cast<float>(std::log(hz / 20.0) / std::log(topHz / 20.0));
-    };
-    if (showingSpectrum()) for (const double hz : {100., 1000., 10000.}) {
-        if (hz > topHz) continue;
-        const auto x = xFor(hz);
-        g.setColour(look::outline);
-        g.drawVerticalLine(juce::roundToInt(x), plot.getY(), plot.getBottom());
-    }
-    juce::Path curve;
-    bool started = false;
-    const auto offsets = spectrumProjection_.offsets();
-    const bool tilted = spectrumSlope_ == SpectrumSlope::Tilt45;
-    const auto bins = displayedSpectrum();
-    const bool projectionReady = !tilted || offsets.size() == bins.size();
-    if (showingSpectrum() && projectionReady) for (std::size_t i = 1; i < bins.size(); ++i) {
-        const double hz = static_cast<double>(i) * shown_->sampleRate / shown_->request.fftSize;
-        if (hz < 20 || hz > topHz) continue;
-        auto value = std::isfinite(bins[i]) ? bins[i] : floorDb;
-        if (tilted) value += offsets[i];
-        const auto x = xFor(hz), y = heightFor(value, plot);
-        if (!started) { curve.startNewSubPath(x, y); started = true; }
-        else curve.lineTo(x, y);
-    }
-    g.setColour(look::value);
-    g.strokePath(curve, juce::PathStrokeType(1.4f));
-    if (showingSpectrum() && tilted) {
-        g.setFont(look::font(9.f));
-        g.drawText(projectionReady ? "Display +4.5 dB/oct @ 1 kHz" : "Spectrum display unavailable",
-                   plot.withHeight(12.f), juce::Justification::topRight, true);
+    if (showingSpectrum()) {
+        const auto bins = displayedSpectrum();
+        const bool tilted = spectrumSlope_ == SpectrumSlope::Tilt45;
+        const auto offsets = spectrumProjection_.offsets();
+        const bool ready = !tilted || offsets.size() == bins.size();
+        if (ready) spectrumPlot_.trace(g, spectrumGraph, shown_->sampleRate, shown_->request.fftSize, bins,
+                                       offsets, spectrumPlot_.primaryColour(), true);
+        if (tilted) {
+            g.setColour(look::textOnBand); g.setFont(look::font(9.f));
+            g.drawText(ready ? "Display +4.5 dB/oct @ 1 kHz" : "Spectrum display unavailable",
+                       spectrumGraph.withHeight(12), juce::Justification::topRight, true);
+        }
     }
     for (std::size_t channel = 0; channel < 2; ++channel) {
         const float x = plot.getRight() + 5.f + static_cast<float>(channel) * 6.f;
@@ -904,6 +874,11 @@ AnalysisPane::AnalysisPane() {
     }
     modeBox.setTitle("Analysis mode"); sourceBox.setTitle("Analysis channel source");
     pointBox.setTitle("Analysis tap point"); channelBox.setTitle("Spectrum channel");
+    lookBox.addItemList({"SPAN", "BluPrint", "Live Spectrum"}, 1);
+    lookBox.setTitle("Spectrum presentation");
+    lookBox.setTooltip("Change the plot scale and trace style for the current spectrum.");
+    lookBox.onChange = [this] { setSpectrumLook(static_cast<SpectrumLook>(lookBox.getSelectedId() - 1)); };
+    setSpectrumLook(SpectrumLook::Span); addChildComponent(lookBox);
     paletteBox.setTitle("Spectrogram palette"); reverseButton.setTitle("Reverse spectrogram palette");
     slopeBox.addItemList({"Slope: Flat", "+4.5 dB/oct @ 1k"}, 1);
     slopeBox.setTitle("Spectrum display slope");
@@ -964,6 +939,7 @@ void AnalysisPane::setMode(SharedSpectrumView::Mode mode) {
     channelBox.setEnabled(spectrum || mode == SharedSpectrumView::Mode::Spectrogram || compare);
     paletteBox.setEnabled(mode == SharedSpectrumView::Mode::Spectrogram);
     reverseButton.setEnabled(mode == SharedSpectrumView::Mode::Spectrogram);
+    lookBox.setVisible(spectrum || compare);
     slopeBox.setEnabled(spectrum);
     freezeButton.setToggleState(view.frozen(), juce::dontSendNotification);
     const bool classic = mode == SharedSpectrumView::Mode::ClassicScope;
@@ -994,6 +970,9 @@ SpectrumSlope AnalysisPane::requestedSpectrumSlope() const noexcept {
 void AnalysisPane::restoreSlopeControls(SpectrumSlope slope) {
     slopeBox.setSelectedId(slope == SpectrumSlope::Tilt45 ? 2 : 1, juce::dontSendNotification);
 }
+void AnalysisPane::setSpectrumLook(SpectrumLook next) {
+    view.setSpectrumLook(next); lookBox.setSelectedId(static_cast<int>(next) + 1, juce::dontSendNotification);
+}
 void AnalysisPane::setSpectrumSlope(SpectrumSlope slope) {
     view.setSpectrumSlope(slope); restoreSlopeControls(view.spectrumSlope());
 }
@@ -1010,7 +989,7 @@ void AnalysisPane::frame(std::shared_ptr<SharedAnalysis> broker, std::int64_t ma
     } else { view.present(std::move(broker), source_ == Source::Selected ? selected : main); view.frame(); }
 }
 void AnalysisPane::resized() {
-    const std::array<juce::Component *, 11> controls{&modeBox, &sourceBox, &holdButton, &pointBox, &channelBox, &paletteBox, &slopeBox,
+    const std::array<juce::Component *, 12> controls{&modeBox, &lookBox, &sourceBox, &holdButton, &pointBox, &channelBox, &paletteBox, &slopeBox,
         &reverseButton, &freezeButton, &resetButton, &expandButton};
     const int columns = std::clamp(getWidth() / 96, 1, 4);
     const int visible = static_cast<int>(std::count_if(controls.begin(), controls.end(), [](const auto *c) { return c->isVisible(); }));
