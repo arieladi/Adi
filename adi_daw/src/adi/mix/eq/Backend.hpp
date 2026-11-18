@@ -4,9 +4,7 @@
 #include <memory>
 
 namespace adi::mix::eq {
-// EQ-only native facade over the serial processing adapter. EQ remains on;
-// Carve/Focus stay unavailable and allocate no downstream resources. Existing
-// parameter/state identity and programme fallback without a key bus are retained.
+// The serial adapter processes EQ and an optional externally keyed Carve stage.
 // Stopped release/reprepare retains the same authored EQ learning object.
 [[nodiscard]] std::unique_ptr<EqProcessingBackend> makeBackend(bool offline = false);
 } // namespace adi::mix::eq

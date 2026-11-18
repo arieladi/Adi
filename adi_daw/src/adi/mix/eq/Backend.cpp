@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "Backend.hpp"
 #include "../eq_chain/Backend.hpp"
-#include <array>
+#include <atomic>
 
 namespace adi::mix::eq {
 namespace {
@@ -12,11 +12,22 @@ public:
     void prepare(double rate, std::int32_t maximum, std::int32_t channels,
                  const Settings& settings) override {
         prepared_ = false;
+        rate_ = rate;
+        applyCarve();
         audioSettings_.eq = settings;
         serial_.prepare({rate, maximum, channels}, audioSettings_);
         channels_ = channels;
         maximum_ = maximum;
         prepared_ = true;
+    }
+    void setCarve(const carve::Settings& value) noexcept override {
+        requestedCarve_=value;
+        applyCarve();
+    }
+    void sourceChanged(bool connected) noexcept override {
+        connected_=connected;
+        applyCarve();
+        serial_.restartCarveKey();
     }
     void release() noexcept override {
         prepared_ = false;
@@ -34,7 +45,7 @@ public:
                  std::int32_t configuredLatency) noexcept override {
         run(main, key, keyChannels, frames, settings, physicalBlock, configuredLatency);
     }
-    void pumpMainThread(const Settings&) override {
+    void pumpMainThread() override {
         // Main relays atomics and schedules owner work. It never becomes a
         // concurrent Core pending-plan reader or performs heavy preparation.
         serial_.pumpMainThread();
@@ -43,6 +54,8 @@ public:
         return serial_.advertisedLatency();
     }
     std::string_view processingIssue() const noexcept override {
+        if (unsupported_.load(std::memory_order_relaxed))
+            return "Carve requires a sample rate between 44.1 and 384 kHz. EQ remains active.";
         switch (serial_.status().failure) {
         case eq_chain::BackendFailure::WorkerStart:
             return "EQ configuration could not start; the last applied processing remains active.";
@@ -53,6 +66,13 @@ public:
         return {};
     }
 private:
+    void applyCarve() noexcept {
+        const bool supported=rate_>=44100. && rate_<=384000.;
+        unsupported_.store(requestedCarve_.enabled&&!supported,std::memory_order_relaxed);
+        audioSettings_.carveEnabled=requestedCarve_.enabled&&supported;
+        audioSettings_.carve=requestedCarve_;
+        audioSettings_.carve.enabled=audioSettings_.carveEnabled&&connected_;
+    }
     template<class Sample>
     void run(Sample* const* main, const Sample* const* key, std::int32_t keyChannels,
              std::int32_t frames, const Settings& settings, std::uint64_t physicalBlock,
@@ -67,6 +87,10 @@ private:
                               configuredLatency);
     }
     eq_chain::Backend serial_;
+    carve::Settings requestedCarve_ = [] { carve::Settings s; s.enabled=false; return s; }();
+    double rate_=48000.;
+    bool connected_=false;
+    std::atomic<bool> unsupported_{false};
     // Audio-only DTO while running. Stopped preparation may initialize it;
     // the unused downstream defaults are constructed once, not per segment.
     eq_chain::Settings audioSettings_;

@@ -381,14 +381,14 @@ struct Delay final : Node {
     }
 };
 struct Probe final : Node {
-    bool gotKey = false;
+    bool gotKey = false; DeviceKeySource identity;
     double peakMain = 0, peakKey = 0, error = 0;
     int calls = 0;
     std::int64_t tailSamples() const noexcept override { return 0; }
     bool processesDouble() const noexcept override { return true; }
     void process(const NodeIo &io) noexcept override {
         ++calls;
-        gotKey |= !io.sidechainSilent;
+        gotKey |= !io.sidechainSilent; identity=io.keySource;
         for (int c = 0; c < io.channels; ++c)
             for (int i = 0; i < io.frames; ++i) {
                 const auto at = io.blockOffset + i;
@@ -453,6 +453,9 @@ void graph(Precision precision, int channels, const char *tap) {
     }
     realtime = false;
     check(allocations == 0 && deallocations == 0, "key callback allocates and frees nothing");
+    const auto typed=std::find_if(plan.edges.begin(),plan.edges.end(),[](const auto& e){return e.keyDevice==30;});
+    check(typed!=plan.edges.end() && target.identity==DeviceKeySource{2,9,static_cast<std::uint8_t>(typed->tap)},
+          "rendered key carries exact persisted source track, route and tap across graph segments");
     check(target.gotKey && target.peakKey == .25 && target.peakMain == .125,
           "device receives key without summing it into main");
     check(target.error == 0, "programme and key impulses align at the device before downstream FX");

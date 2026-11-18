@@ -145,6 +145,7 @@ void Backend::prepare(PrepareSpec spec, const Settings &settings) {
     i.advertised.store(latency, std::memory_order_release);
     i.prepared.store(true, std::memory_order_release);
 }
+void Backend::restartCarveKey() noexcept { impl_->core.restartCarveKey(); }
 void Backend::release() noexcept {
     auto &i = *impl_;
     i.prepared.store(false, std::memory_order_release);

@@ -127,10 +127,10 @@ void documentAuthority() {
     doc->setParameterDemand(doc.get(), {at->id});
     const auto requested = doc->parameterFeed().current();
     const auto shown = *std::find_if(requested->begin(), requested->end(), [&](const auto& data) { return data.id == at->id; });
-    check(shown.metadata && shown.parameters().size() == 730 && shown.resolved.entries.empty(),
+    check(shown.metadata && shown.parameters().size() == 740 && shown.resolved.entries.empty(),
           "actual native EQ demand shares all controls without an aggregate Configure list");
     auto* instance = doc->session().instanceFor(shown.id);
-    check(instance && instance->paramCount() == 730, "complete authored processing parameter set is available");
+    check(instance && instance->paramCount() == 740, "complete authored processing parameter set is available");
     if (!instance) return;
     using K = engine::ParamEventKind;
     const auto original = instance->getParam("14").normalized;
@@ -157,6 +157,20 @@ void documentAuthority() {
     check(placementUndo.ok && placementSync && doc->session().instanceFor(shown.id)->getParam("587").real == 0 &&
           std::abs(doc->session().instanceFor(shown.id)->getParam("14").real - 6) < 1e-5,
           "placement undo is one transaction and preserves the previous band gain edit");
+    const auto group=shown.groups().find("800");
+    check(group!=shown.groups().end() && group->second.groupId=="carve" && group->second.groupEnableControl &&
+          shown.groups().at("801").groupId=="carve","native Carve controls and its independent enable are published to the page");
+    check(doc->parameterGestureExpected(shown.id,"801",K::Begin,.15,shown.runtime,shown.instance) &&
+          doc->parameterGestureExpected(shown.id,"801",K::Value,.4,shown.runtime,shown.instance) &&
+          doc->parameterGestureExpected(shown.id,"801",K::Value,.75,shown.runtime,shown.instance) &&
+          doc->parameterGestureExpected(shown.id,"801",K::End,.75,shown.runtime,shown.instance),
+          "Carve amount accepts a complete multi-value document gesture");
+    check(doc->ops().undo().ok && doc->synchronise() &&
+          std::abs(doc->session().instanceFor(shown.id)->getParam("801").real-15)<1e-4,
+          "one undo restores Carve amount without reverting EQ");
+    check(doc->ops().redo().ok && doc->synchronise() &&
+          doc->session().instanceFor(shown.id)->getParam("801").real==75,
+          "one redo restores the complete Carve amount gesture");
     check(!doc->addMixFunction(mix::Function::Eq, 2), "second native EQ is refused in same channel");
     check(doc->addMixFunction(mix::Function::Deesser, 2), "a de-esser can follow EQ on the same channel");
 }
