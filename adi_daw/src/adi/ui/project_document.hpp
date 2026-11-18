@@ -187,6 +187,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     // so a frame that changes nothing builds nothing; the rows did not move, so the session has
     // nothing to re-read after it.
     void followOverrides();
+    void persistReportedLatencies();
+    void refreshReportedLatenciesForSave();
     bool captureNativePresets(std::int64_t track, std::optional<std::int64_t> device,
                               std::vector<mix::PresetBaseline>&, bool recall);
     bool applyNativePreset(mix::PreparedPresetLoad);
@@ -214,5 +216,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::string error_, warning_;
     // Last, so its worker stops before anything else goes; it touches nothing of the above.
     WaveformCache waveforms_;
+    // Owner-only. Swapped to the latest publication even on a cache hit, so a hidden panel
+    // never retains an older full set of visible controls.
+    std::shared_ptr<const ParameterPublication> reportedLatencyFeed_;
+    std::uint64_t reportedLatencySequence_ = 0;
+    double reportedLatencyRate_ = 0;
 };
 } // namespace adi::ui

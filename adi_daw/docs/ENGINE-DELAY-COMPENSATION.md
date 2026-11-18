@@ -37,3 +37,18 @@ it was off may need new delay history, as any newly introduced delay does; the
 existing graph policy owns that transition. No hardware or Live parity timing
 is claimed by the synthetic signal/event tests. The window/registry integration
 remains their lane's part of N24.
+
+## Inspecting reported device latency in a saved project
+
+The document records the prepared devices' reported latency under
+`devices.reported_latency` in `session_state`. Its JSON contains the sample
+rate, the journal history head at measurement, and one sample count per loaded
+device with its device ID, plug-in reference ID, format and UID. A loaded
+zero-latency device reports zero. An unavailable device has no measurement.
+The owner updates the report after committed settings reach the engine and
+refreshes it on save. It can be inspected with the project closed.
+
+`devices.latency_samples` carries the explicit `device.setLatency` operation
+and follows Undo. The report is derived data. On reopening or changing the
+audio format, the engine prepares the devices and asks them for the current
+latency for delay compensation (ADR-0066 d6).
