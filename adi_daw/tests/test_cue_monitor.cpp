@@ -140,16 +140,16 @@ void compensatedAndClick() {
     check(click.load(),"Cue metronome fixture loads");click.session.transport().play();click.process(b);
     check(std::all_of(b.wide[0].begin(),b.wide[0].end(),[](double v){return v==0;}) && std::any_of(b.wide[2].begin(),b.wide[2].end(),[](double v){return std::abs(v)>0.01;}),"metronome follows Cue Out and leaves Main untouched");
 }
-void offline() {
-    Fixture f;f.effects();f.store->db().exec("UPDATE tracks SET muted=1 WHERE id=2");f.op("cue.setOutput",{{"first",2}});f.op("cue.setMode",{{"on",true}});f.op("cue.setTrack",{{"id",1},{"on",true}});
+void offline(bool exporting) {
+    Fixture f; f.effects(); f.main.rightFactor=-.5;
+    f.store->db().exec("UPDATE tracks SET muted=1 WHERE id=2");
+    f.op("cue.setOutput",{{"first",2}});f.op("cue.setMode",{{"on",true}});f.op("cue.setTrack",{{"id",1},{"on",true}});
     f.op("cue.setReference",{{"on",true},{"id",2}});
-    check(f.load(Precision::Float64,false),"offline session loads saved Cue/reference choices");Block b;f.process(b);
-    check(near(b.wide[0][511],0.0025) && b.wide[2][511]==0,"offline rendering excludes reference and ignores Cue audition/mode solo gates");
-    f.main.rightFactor=-.5;
-    check(f.load(Precision::Float64,false,true),"explicit export loads with Cue and reference armed");
-    f.session.setMainAudition(MainAudition::Side); f.process(b);
+    check(f.load(Precision::Float64,false,exporting),"offline session loads saved Cue/reference choices");
+    if (exporting) f.session.setMainAudition(MainAudition::Side);
+    Block b; f.process(b);
     check(near(b.wide[0][511],.0025) && near(b.wide[1][511],-.00125) && b.wide[2][511]==0 && b.wide[3][511]==0,
-          "export retains the original stereo programme while all three monitor choices are armed");
+          "offline render retains the original stereo programme with Cue and reference stored, including export with Side armed");
 }
 void selectionAndRole() {
     Fixture f;f.op("cue.setReference",{{"on",false},{"id",2}});check(f.load(),"generic audition fixture loads");Block b;f.process(b);
@@ -274,5 +274,5 @@ void allocation() {
 }
 
 }
-int main(){try{settings();referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();offline();selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); listeningWithCueAndReference(precision,0); listeningWithCueAndReference(precision,2); }automationLifetime();automationPlays();inactiveBits();coldReference();allocation();}
+int main(){try{settings();referenceSwap(Precision::Float32);referenceSwap(Precision::Float64);soloAndCue();compensatedAndClick();offline(false);offline(true);selectionAndRole();defaultRole();for(auto precision:{Precision::Float32,Precision::Float64}) { mainListening(precision,false); mainListening(precision,true); listeningWithCueAndReference(precision,0); listeningWithCueAndReference(precision,2); }automationLifetime();automationPlays();inactiveBits();coldReference();allocation();}
     catch(const std::exception& e){check(false,e.what());}std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}
