@@ -1018,6 +1018,60 @@ void continuousCapture() {
         check(f.broker.stats().consumers == 0 && f.releaseCalls == 1, "last capture detaches exactly once");
     }
 }
+void stereoEnvelopeStream() {
+    Fixture f;
+    SharedAnalysis::CaptureRequest req;
+    req.source = {1, ScopePoint::PostFader};
+    req.mode = SharedAnalysis::CaptureMode::StereoEnvelope;
+    auto meter = f.broker.acquireCapture(req);
+    req.channel = SharedAnalysis::Channel::Right;
+    req.settings.gain = .25f;
+    auto compact = f.broker.acquireCapture(req);
+    check(meter.available() && compact.available() && f.broker.stats().domains == 1 &&
+          f.broker.stats().taps == 1, "stereo ballistics shares the physical source and ignores scope or spectral settings");
+    adi::dsp::StereoEnvelopeMeter direct;
+    check(direct.prepare({48000., .6, .5, .5, 1.e-6}), "direct stereo ballistics prepared");
+    std::int64_t seq = 0;
+    for (const auto count : {1, 71, 255, 3, 1024, 4099, 2}) {
+        std::vector<float> l(static_cast<std::size_t>(count)), r(l.size());
+        for (int j = 0; j < count; ++j) {
+            const auto i = static_cast<std::size_t>(j);
+            l[i] = static_cast<float>((seq + j) % 35 - 17) / 19.f;
+            r[i] = (seq + j) % 500 < 250 ? -l[i] * .25f : .8f;
+        }
+        f.tap->write(l.data(), r.data(), count, seq, true);
+        seq += count;
+        const bool valid = direct.process(l, r);
+        const auto transforms = f.broker.pump();
+        const auto seen = meter.read();
+        check(valid && transforms == 0 && seen && seen == compact.read() &&
+              seen->current.empty() && seen->previous.empty() && seen->endSequence == seq &&
+              seen->stereoEnvelope == direct.reading(), "ordered stereo reading equals independent continuous processing at each boundary");
+    }
+    const auto before = meter.read();
+    const auto idle = f.broker.stats(); f.broker.pump();
+    check(meter.read() == before && f.broker.stats().cursorReads == idle.cursorReads && idle.spectralPlans == 0,
+          "idle stereo meter has no cursor read or transform plan");
+    const std::array<float, 5> bad{.9f, .6f, std::numeric_limits<float>::quiet_NaN(), .2f, .7f};
+    const std::array<float, 5> valid{-.4f, .1f, .3f, -.8f, .6f};
+    f.tap->write(bad.data(), valid.data(), 5, seq, true); f.broker.pump();
+    direct.reset(); const bool recovered = direct.process(std::span{bad}.last(2), std::span{valid}.last(2));
+    const auto after = meter.read();
+    check(recovered && after && before && after->sourceEpoch != before->sourceEpoch &&
+          after->gapCount == before->gapCount + 1 && after->stereoEnvelope == direct.reading(),
+          "bad pair clears both channels and the clean suffix survives in a new epoch");
+    f.tap = std::make_shared<ScopeTap>(96000., .5); f.broker.refreshSources();
+    check(!meter.read() && meter.available(), "replacement tap clears accumulated ballistics");
+    const auto prepared = direct.prepare({96000., .6, .5, .5, 1.e-6});
+    f.tap->write(valid.data(), valid.data(), 5, 0, true); f.broker.pump();
+    const bool matched = direct.process(valid, valid);
+    const auto replacement = meter.read();
+    check(prepared && matched && replacement && replacement->sampleRate == 96000. &&
+          replacement->stereoEnvelope == direct.reading(), "replacement stream uses its actual sample rate");
+    compact.reset(); meter.reset();
+    check(f.broker.stats().consumers == 0 && f.broker.stats().domains == 0 && f.broker.stats().taps == 0,
+          "last stereo consumer releases all analysis work");
+}
 void captureBoundaries() {
     using Channel = SharedAnalysis::Channel;
     std::shared_ptr<ScopeTap> tap;
@@ -1107,7 +1161,7 @@ void operator delete[](void *p) noexcept {::operator delete(p);}
 void operator delete(void *p,std::size_t) noexcept {::operator delete(p);}
 void operator delete[](void *p,std::size_t) noexcept {::operator delete(p);}
 int main() {
-    try { continuousCapture(); captureBoundaries(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
+    try { continuousCapture(); captureBoundaries(); stereoEnvelopeStream(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
           sharedModesAndCursors(); exactZeroSpectrum(); exactSilentStereoLanes(); sharedAverage(); averageActivationAndOverflow(); averageChronologyAndEpochs(); averagePreparationFailure(); averagePendingBoundaries(); averageHistoryAndSanitation(); averagePublicationFailure(); boundsAndDeviceSources(); historyRenegotiation(); fairFrameBudget(); lazyPlansAndIdleDemand(); boundedImmutableHistory(); actualRateHistory(); lateRateAndFailedNegotiation(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);

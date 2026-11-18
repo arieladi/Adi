@@ -46,7 +46,7 @@ class SharedSpectrumView final : public juce::Component,
     SharedSpectrumView();
     ~SharedSpectrumView() override;
     void present(std::shared_ptr<SharedAnalysis>, std::int64_t track);
-    enum class Mode { Spectrum, Scope, Meters, Phase, Spectrogram, ClassicScope, SpectrumAverage, Compare };
+    enum class Mode { Spectrum, Scope, Meters, Phase, Spectrogram, ClassicScope, SpectrumAverage, Compare, StereoEnvelope };
     void setMode(Mode);
     void enableFullControls() noexcept { fullControls_ = true; }
     void presentComparison(std::shared_ptr<SharedAnalysis>, std::int64_t main, std::int64_t selected,
@@ -100,8 +100,10 @@ class SharedSpectrumView final : public juce::Component,
     bool eligible() const noexcept;
     void updateDemand() noexcept;
     void armFreshBoundary() noexcept;
-    void updateClassicDemand() noexcept;
-    void frameClassic() noexcept;
+    bool usesContinuousCapture() const noexcept { return mode_ == Mode::ClassicScope || mode_ == Mode::StereoEnvelope; }
+    void updateCaptureDemand() noexcept;
+    void frameCapture() noexcept;
+    void paintStereoEnvelope(juce::Graphics &);
     void presentClassic();
     void updateComparisonDemand() noexcept;
     void paintComparison(juce::Graphics &);
