@@ -176,6 +176,7 @@ struct Core::Impl {
     eq::BlockContext eqPrimeContext{};
     focus::BlockContext focusContext{};
     carve::Core *audioCarve = nullptr;
+    bool restartAlignedKey=false, restartCarve=false;
     focus::Core *audioFocus = nullptr;
     KeyStorage *audioKeys = nullptr;
     Statistics stats{};
@@ -553,6 +554,11 @@ struct Core::Impl {
             audioKeys && (downstream(active) || (candidateVersion && primeVersion == candidateVersion));
         typename AlignedKey<Sample>::View aligned{};
         if (capture) {
+            if (restartAlignedKey) {
+                audioKeys->single.restartSource();
+                audioKeys->dual.restartSource();
+                restartAlignedKey=false;
+            }
             if constexpr (std::is_same_v<Sample, float>)
                 aligned = audioKeys->single.capture(key, keyChannels, frames, activePlan.eqLatency,
                                                     downstream(active));
@@ -601,6 +607,10 @@ struct Core::Impl {
         const int alignedChannels = aligned.channels ? keyLayout : 0;
         if (active.carveEnabled) {
             const auto &c = control.carve;
+            if (restartCarve) {
+                audioCarve->reset(c);
+                restartCarve=false;
+            }
             if (!audioCarve->process(main, aligned.samples, alignedChannels, frames, c))
                 return false;
             stats.carveFrames += static_cast<std::uint64_t>(frames);
@@ -617,6 +627,11 @@ struct Core::Impl {
 
 Core::Core() : impl_(std::make_unique<Impl>()) {}
 Core::~Core() = default;
+void Core::restartCarveKey() noexcept {
+    impl_->restartAlignedKey=true;
+    impl_->restartCarve=true;
+    impl_->keyLayout=0;
+}
 void Core::prepare(PrepareSpec spec, const Settings &s) {
     auto next = std::make_unique<Impl>();
     next->prepare(spec, s);

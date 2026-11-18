@@ -93,6 +93,13 @@ struct TransportInfo {
     std::uint64_t transportRevision = 0;
 };
 
+/// Persisted source identity for a device's sidechain. Buffer addresses may change every segment.
+struct DeviceKeySource {
+    std::int64_t track = 0, route = 0;
+    std::uint8_t tap = 0;
+    bool operator==(const DeviceKeySource&) const = default;
+};
+
 /// What a node is handed for one SEGMENT of one block.
 struct NodeIo {
     /// Summed inputs. Null when the node has none — an instrument or a clip
@@ -144,6 +151,8 @@ struct NodeIo {
     std::uint64_t renderBlock = 0;
     std::int32_t configuredLatency = 0; ///< this graph publication's cached slot latency
     bool exporting = false; ///< explicit quality intent, not inferred from transport state
+
+    DeviceKeySource keySource;
 
     /// This call is at full width: `out64` is the buffer to write.
     [[nodiscard]] bool wide() const noexcept { return out64 != nullptr; }
@@ -884,6 +893,7 @@ public:
     /// Construction only. An explicit null binding suppresses a node's legacy
     /// source. Owners are retired with the graph, never on the callback.
     bool setEventSource(NodeId, EventSourceBinding);
+    void setDeviceKeySource(NodeId, DeviceKeySource);
     void setNodePreparePolicy(NodePreparePolicy policy) noexcept {
         nodePreparePolicy_ = policy;
         prepared_ = false;
@@ -1196,6 +1206,7 @@ private:
     void* workerInitializationContext_=nullptr;
     struct Slot {
         Node* node = nullptr;
+        DeviceKeySource keySource;
         EventSourceBinding eventSource;
         bool explicitEventSource = false;
         std::uint64_t preparationRevision = 0;

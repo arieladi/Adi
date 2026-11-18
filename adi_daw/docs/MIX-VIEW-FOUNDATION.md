@@ -147,11 +147,17 @@ device-specific key routes. These are separate from visual demand.
 
 ## Processing integration
 
-Actual devices continue through the established Session/Graph chain and shared parameter
-authority. Native EQ and independently enabled Clip-to-Limiter processing are wired through
-that same chain; device-area pages and Mix View rows address the same nodes. Unmasking,
-compressor, de-esser and gate native admission remain later slices, not substitute processing.
-ADI Still remains an ordinary plug-in. Analyzers stay outside the processing chain.
+Native EQ, dynamics and Clip → Limiter run in the Session device chain. A device-area page and
+the corresponding Mix View tile edit the same instance through the common parameter gesture.
+ADI Still remains an ordinary plug-in. Analyzer subscriptions observe the chain.
+
+The EQ device offers an independently enabled Carve page after its equalizer. Select a source
+and tap through the device sidechain control, then enable Carve and adjust Amount. Its page
+also exposes detector attack and release, frequency limits, pan, stereo or mid/side, freeze and
+key audition. Removing the route immediately restores the equalized programme. Retargeting
+starts the new detector and aligned key history from silence while the EQ continues. Carve
+adds zero samples to EQ latency at supported sample rates (44.1–384 kHz). Version-one native
+EQ presets restore the original EQ values with Carve off. Carve parameter IDs start at 800.
 
 ## Main meter readouts
 
@@ -194,6 +200,11 @@ fully linked stream evaluates its identical detector envelope once. These are st
 properties, not a measured CPU or whole-product parity claim. The bounded internal-key Clean device is now registered through the common
 function/controller/state path (see MIX-CLEAN-NATIVE.md). External keys and the
 remaining style/quality combinations remain later capabilities.
+
+A parked configuration failure retains the last applied audio plan. Its nonfatal issue is copied
+through the common device publication and shown in the header with recovery guidance. This does
+not mark the device unloaded, disable controls or end a gesture. Ordinary pending work has no
+failure indication; the empty-status presentation is unchanged.
 
 ## Build and verification
 

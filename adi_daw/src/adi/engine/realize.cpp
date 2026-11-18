@@ -268,6 +268,7 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
             if(!r->graph_.connect(source,gainId) || !r->graph_.connect(gainId,targetId,Bus::Sidechain)) {
                 r->problems_.push_back(ref+": graph refused device key");continue;
             }
+            r->graph_.setDeviceKeySource(targetId, {srcId,e.routingId,static_cast<std::uint8_t>(e.tap)});
             // Distinct logical identities survive unrelated rebuilds, while a
             // changed source, target or tap cannot inherit another key's rings.
             RealizedGraph::EdgeKey before{srcId,dstId,static_cast<std::uint8_t>(Bus::Main),0,

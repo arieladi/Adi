@@ -53,6 +53,8 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
                              entry->resolvedPluginRef == row.pluginRefId && entry->resolvedUid == data.uid;
             data.latency = data.available ? instance->latencySamples() : 0;
             data.sidechainChannels = data.available ? instance->sidechainInputChannels() : 0;
+            if (data.available)
+                data.processingIssue = instance->processingIssue();
             auto &identity = identities_[row.id];
             const bool runtimeSame = identity.runtime.sameInstance(data.runtime) &&
                                      session.resolveDevice(identity.runtime) == instance;

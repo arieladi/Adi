@@ -1,46 +1,102 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "Backend.hpp"
-#include "Core.hpp"
+#include "../eq_chain/Backend.hpp"
 #include <atomic>
 
 namespace adi::mix::eq {
 namespace {
 class Backend final : public EqProcessingBackend {
 public:
+    explicit Backend(bool offline) : serial_(offline ? eq_chain::OwnerMode::Offline : eq_chain::OwnerMode::Threaded) {}
     bool supportsDouble() const noexcept override { return true; }
     void prepare(double rate, std::int32_t maximum, std::int32_t channels,
                  const Settings& settings) override {
-        core_.prepare({rate, maximum, channels}, settings);
-        latency_.store(core_.latencySamples(), std::memory_order_release);
+        prepared_ = false;
+        rate_ = rate;
+        applyCarve();
+        audioSettings_.eq = settings;
+        serial_.prepare({rate, maximum, channels}, audioSettings_);
+        channels_ = channels;
+        maximum_ = maximum;
+        prepared_ = true;
+    }
+    void setCarve(const carve::Settings& value) noexcept override {
+        requestedCarve_=value;
+        applyCarve();
+    }
+    void sourceChanged(bool connected) noexcept override {
+        connected_=connected;
+        applyCarve();
+        serial_.restartCarveKey();
     }
     void release() noexcept override {
-        // Retain same-instance detector learning across owner-side release /
-        // reprepare, matching the authored engine. No display collection or
-        // background analysis is enabled by this processing-only provider.
+        prepared_ = false;
+        // The serial adapter joins its owner, then retains the same EQ object
+        // for its authored learning/prepare law on stopped reactivation.
+        serial_.release();
     }
     void process(float* const* main, const float* const* key, std::int32_t keyChannels,
                  std::int32_t frames, const Settings& settings, std::uint64_t physicalBlock,
                  std::int32_t configuredLatency) noexcept override {
-        const auto block = core_.beginBlock(physicalBlock, configuredLatency, settings);
-        (void)core_.process(main, key, keyChannels, frames, settings, block);
+        run(main, key, keyChannels, frames, settings, physicalBlock, configuredLatency);
     }
     void process(double* const* main, const double* const* key, std::int32_t keyChannels,
                  std::int32_t frames, const Settings& settings, std::uint64_t physicalBlock,
                  std::int32_t configuredLatency) noexcept override {
-        const auto block = core_.beginBlock(physicalBlock, configuredLatency, settings);
-        (void)core_.process(main, key, keyChannels, frames, settings, block);
+        run(main, key, keyChannels, frames, settings, physicalBlock, configuredLatency);
     }
-    void pumpMainThread(const Settings&) override {
-        const auto pending = core_.pendingLatencyChange();
-        latency_.store(pending.token ? pending.samples : core_.latencySamples(), std::memory_order_release);
+    void pumpMainThread() override {
+        // Main relays atomics and schedules owner work. It never becomes a
+        // concurrent Core pending-plan reader or performs heavy preparation.
+        serial_.pumpMainThread();
     }
     std::int32_t advertisedLatency() const noexcept override {
-        return latency_.load(std::memory_order_acquire);
+        return serial_.advertisedLatency();
+    }
+    std::string_view processingIssue() const noexcept override {
+        if (unsupported_.load(std::memory_order_relaxed))
+            return "Carve requires a sample rate between 44.1 and 384 kHz. EQ remains active.";
+        switch (serial_.status().failure) {
+        case eq_chain::BackendFailure::WorkerStart:
+            return "EQ configuration could not start; the last applied processing remains active.";
+        case eq_chain::BackendFailure::OwnerService:
+            return "EQ configuration failed; the last applied processing remains active.";
+        case eq_chain::BackendFailure::None: return {};
+        }
+        return {};
     }
 private:
-    Core core_;
-    std::atomic<std::int32_t> latency_{0};
+    void applyCarve() noexcept {
+        const bool supported=rate_>=44100. && rate_<=384000.;
+        unsupported_.store(requestedCarve_.enabled&&!supported,std::memory_order_relaxed);
+        audioSettings_.carveEnabled=requestedCarve_.enabled&&supported;
+        audioSettings_.carve=requestedCarve_;
+        audioSettings_.carve.enabled=audioSettings_.carveEnabled&&connected_;
+    }
+    template<class Sample>
+    void run(Sample* const* main, const Sample* const* key, std::int32_t keyChannels,
+             std::int32_t frames, const Settings& settings, std::uint64_t physicalBlock,
+             std::int32_t configuredLatency) noexcept {
+        if (!prepared_ || frames <= 0 || frames > maximum_ || !main || !main[0] ||
+            (channels_ == 2 && !main[1]) || keyChannels < 0 || keyChannels > 2 || (keyChannels && !key)) return;
+        // The existing EQ facade refused malformed positive-width key planes.
+        // Keep that policy even though the general serial core can zero a plane.
+        for (std::int32_t ch = 0; ch < keyChannels; ++ch) if (!key[ch]) return;
+        audioSettings_.eq = settings;
+        (void)serial_.process(main, key, keyChannels, frames, audioSettings_, physicalBlock,
+                              configuredLatency);
+    }
+    eq_chain::Backend serial_;
+    carve::Settings requestedCarve_ = [] { carve::Settings s; s.enabled=false; return s; }();
+    double rate_=48000.;
+    bool connected_=false;
+    std::atomic<bool> unsupported_{false};
+    // Audio-only DTO while running. Stopped preparation may initialize it;
+    // the unused downstream defaults are constructed once, not per segment.
+    eq_chain::Settings audioSettings_;
+    std::int32_t channels_ = 0, maximum_ = 0;
+    bool prepared_ = false;
 };
 } // namespace
-std::unique_ptr<EqProcessingBackend> makeBackend() { return std::make_unique<Backend>(); }
+std::unique_ptr<EqProcessingBackend> makeBackend(bool offline) { return std::make_unique<Backend>(offline); }
 } // namespace adi::mix::eq
