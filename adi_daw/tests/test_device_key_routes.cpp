@@ -5,6 +5,7 @@
 #include "adi/device_key_routes.hpp"
 #include "adi/device_copy.hpp"
 #include "adi/ui/project_document.hpp"
+#include "juce/mix_function_host.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
@@ -81,15 +82,17 @@ struct KeyInstance final:device::DeviceInstance {
     unsigned prepares=0;
     bool warming=true;
     bool keysAvailable=true;
+    std::int32_t reportedLatency=0;
     KeyInstance(){identity_.format="internal";identity_.uid="owned-key-fixture";identity_.name="Key fixture";}
     const device::DeviceIdentity& identity()const noexcept override{return identity_;}
     bool loaded()const noexcept override{return true;}
     std::int32_t sidechainInputChannels()const noexcept override{return keysAvailable?2:0;}
+    std::int32_t latencySamples()const noexcept override{return reportedLatency;}
     void prepare(double,std::int32_t)override{++prepares;warming=true;}
     void process(const NodeIo& io)noexcept override{
         for(int c=0;c<io.channels;++c)
             for(int i=io.blockOffset;i<io.blockOffset+io.frames;++i)
-                io.out[c][i]=warming ? 0.f : io.in[c][i];
+                io.out[c][i]=warming || !io.in ? 0.f : io.in[c][i];
         warming=false;
     }
 };
@@ -99,6 +102,99 @@ struct ContinuousTone final : Node {
             std::fill_n(io.out[c]+io.blockOffset,io.frames,.25f);
     }
 };
+Payload readReport(Store& store) {
+    SQLite::Statement query(store.db(), "SELECT value FROM session_state WHERE key='devices.reported_latency'");
+    return query.executeStep() ? Payload::parse(query.getColumn(0).getString()) : Payload(nullptr);
+}
+void reportedLatency() {
+    Fixture f;
+    f.store->db().exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','owned-key-fixture','Key fixture')");
+    f.store->db().exec("UPDATE devices SET plugin_ref_id=77 WHERE id=30");
+    const auto file = f.store->path();
+    f.store.reset();
+    std::string error;
+    auto doc = ui::ProjectDocument::open(file, false, [](const DeviceRequest&, std::string&) {
+        return std::make_unique<KeyInstance>();
+    }, error);
+    check(bool(doc), "open document for reported device latency");
+    if (!doc) return;
+    auto& store = doc->store();
+    auto* device = static_cast<KeyInstance*>(doc->session().instanceFor(30));
+    auto report = readReport(store);
+    check(report.is_object() && report["devices"].size() == 1 &&
+          report["devices"][0]["latency_samples"] == 0, "actual zero latency is reported explicitly");
+    const auto head = History(store).head();
+    device->reportedLatency = 237;
+    doc->tick(10);
+    report = readReport(store);
+    check(report.is_object() && report["devices"][0] == Payload{{"device_id",30},{"plugin_ref_id",77},
+          {"format","internal"},{"uid","owned-key-fixture"},{"latency_samples",237}},
+          "asynchronous report is saved with the exact resolved device identity");
+    check(report.is_object() && report["history_head"] == nullptr && History(store).head() == head &&
+          store.db().execAndGet("SELECT latency_samples FROM devices WHERE id=30").getInt() == 0,
+          "observed latency neither authors a device edit nor advances history");
+    const auto writes = store.db().execAndGet("SELECT total_changes()").getInt64();
+    doc->tick(20);
+    check(store.db().execAndGet("SELECT total_changes()").getInt64() == writes,
+          "identical latency on an idle tick causes zero SQL writes");
+    check(doc->deviceAction("device.setLatency", {{"id",30},{"latency",19}}),
+          "an explicit latency operation keeps its own authored contract");
+    doc->prepare(96000, 256);
+    device->reportedLatency = 475;
+    const auto copy = f.temp.path() / "latency-copy.adi";
+    check(doc->saveCopy(copy), "save copies the current report before the next tick");
+    StoreError err{};
+    auto saved = Store::open(copy, err, true);
+    check(bool(saved), "copied project opens for read-only inspection");
+    if (!saved) return;
+    const auto savedReport = readReport(*saved);
+    const auto savedHead = History(*saved).head();
+    check(savedHead && savedReport.is_object() && savedReport["history_head"] == *savedHead &&
+          savedReport["sample_rate"] == 96000.0 && savedReport["devices"][0]["latency_samples"] == 475 &&
+          saved->db().execAndGet("SELECT latency_samples FROM devices WHERE id=30").getInt() == 19,
+          "saved report distinguishes actual loaded-device latency, sample rate and revision from authored value");
+    check(doc->ops().undo().ok && doc->synchronise() &&
+          store.db().execAndGet("SELECT latency_samples FROM devices WHERE id=30").getInt() == 0,
+          "Undo reverses only the explicit latency operation");
+    check(doc->deviceAction("device.remove", {{"id",30}}), "remove the previously measured device");
+    doc->tick(30);
+    report = readReport(store);
+    check(report.is_object() && report["devices"].empty(),
+          "a removed instance cannot leave a report attached to its old ID");
+}
+void limiterReport() {
+    Fixture f;
+    auto& db = f.store->db();
+    db.exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','org.adidaw.mix.limiter','Limiter')");
+    db.exec("UPDATE devices SET plugin_ref_id=77 WHERE id=30");
+    db.exec("INSERT INTO devices(id,chain_id,ord,name,plugin_ref_id) VALUES(31,3,1,'Long lookahead',77)");
+    db.exec("INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(31,'2',0.9)");
+    db.exec("INSERT INTO devices(id,chain_id,ord,name,plugin_ref_id) VALUES(32,3,2,'Modern',77)");
+    db.exec("INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(32,'1',5.0/7)");
+    const auto file = f.store->path();
+    f.store.reset();
+    std::string error;
+    auto doc = ui::ProjectDocument::open(file, false, [](const DeviceRequest& r, std::string& e) {
+        return device::makeMixFunction(r,e);
+    }, error);
+    check(bool(doc), "prepare native limiter engines with short and long lookahead and a different style");
+    if (!doc) return;
+    for (const double rate : {44100., 48000., 96000.}) {
+        doc->prepare(rate, 256);
+        doc->tick(10);
+        const auto report = readReport(doc->store());
+        const auto a = doc->session().instanceFor(30)->latencySamples();
+        auto* longer = doc->session().instanceFor(31);
+        const auto b = longer->latencySamples();
+        const auto c = doc->session().instanceFor(32)->latencySamples();
+        std::printf("Native limiter at %.0f Hz: Transparent 0.18 ms %d, 4.5 ms %d, Modern %d samples\n",rate,a,b,c);
+        check(std::abs(longer->getParam("2").normalized - .9) < 1.e-6 && a > 0 && b == a && c > a &&
+              report.is_object() && report["sample_rate"] == rate && report["devices"].size() == 3 &&
+              report["devices"][0]["latency_samples"] == a && report["devices"][1]["latency_samples"] == b &&
+              report["devices"][2]["latency_samples"] == c,
+              "saved native limiter reports the style delay and the shared Transparent lookahead reserve at the prepared rate");
+    }
+}
 void preparedAndDocument(){
     Fixture f;auto& store=*f.store;
     auto prepared=prepareDeviceKey(store,30,2,"post_fx");
@@ -391,6 +487,8 @@ void graph(Precision precision, int channels, const char *tap) {
 } // namespace
 int main() {
     try {
+        reportedLatency();
+        limiterReport();
         persistence();
         preparedAndDocument();
         for (const auto p : {Precision::Float32, Precision::Float64})
