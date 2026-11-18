@@ -6,6 +6,7 @@
 namespace adi::ui {
 namespace {
 using Reading = dsp::StereoEnvelopeMeter::Reading;
+using Weighting = dsp::StereoEnvelopeMeter::Weighting;
 double db(double amplitude) {
     return amplitude > 0. ? 20. * std::log10(amplitude) : -std::numeric_limits<double>::infinity();
 }
@@ -53,10 +54,17 @@ MixOutputMeter::MixOutputMeter() {
             audition_(static_cast<engine::MainAudition>(listenBox.getSelectedId() - 1));
     };
     addAndMakeVisible(listenBox);
-    scaleBox.setTitle("Meter scale");
+    scaleBox.setTitle("Meter scale and weighting");
     scaleBox.addItemList({"dBFS", "K-12", "K-14", "K-20"}, 1);
+    scaleBox.addSeparator();
+    scaleBox.addItemList({"Filter A", "Filter C", "Filter K"}, 5);
     scaleBox.setSelectedId(1, juce::dontSendNotification);
-    scaleBox.onChange = [this] { display.repaint(); };
+    scaleBox.onChange = [this] {
+        static constexpr std::array weights{Weighting::A, Weighting::C, Weighting::K};
+        const auto index = static_cast<unsigned>(scaleBox.getSelectedId() - 5);
+        display.setMeterWeighting(index < weights.size() ? weights[index] : Weighting::Standard);
+        display.repaint();
+    };
     channelBox.setTitle("Meter channels");
     channelBox.addItemList({"Stereo", "M/S"}, 1);
     channelBox.setSelectedId(1, juce::dontSendNotification);

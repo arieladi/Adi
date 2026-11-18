@@ -277,6 +277,7 @@ void SharedSpectrumView::updateCaptureDemand() noexcept {
             if (mode_ == Mode::StereoEnvelope) {
                 request.mode = SharedAnalysis::CaptureMode::StereoEnvelope;
                 request.midSideMeter = midSideMeter_;
+                request.meterWeighting = meterWeighting_;
             }
             else {
                 request.channel = classicControls_.right ? SharedAnalysis::Channel::Right : SharedAnalysis::Channel::Left;
@@ -408,7 +409,8 @@ void SharedSpectrumView::frameCapture() noexcept {
         next.reset();
     }
     if (next && freshRequired_ && mode_ == Mode::StereoEnvelope) {
-        if (next->endSequence <= sourcePosition_.written) next.reset();
+        const bool empty = next->stereoEnvelope == dsp::StereoEnvelopeMeter::Reading{};
+        if (next->endSequence <= sourcePosition_.written && !empty) next.reset();
         else freshRequired_ = false;
     } else if (next && freshRequired_) {
         // Never stitch buffered pre-resume data into the current picture. Keep
@@ -614,10 +616,18 @@ void SharedSpectrumView::mouseUp(const juce::MouseEvent &e) {
     if (openAction_ && e.mouseWasClicked() && e.mods.isLeftButtonDown()) openAction_();
 }
 void SharedSpectrumView::setMidSideMeter(bool value) {
-    if (value == midSideMeter_) return;
-    midSideMeter_ = value;
+    setMeterProfile(value, meterWeighting_);
+}
+void SharedSpectrumView::setMeterWeighting(dsp::StereoEnvelopeMeter::Weighting value) {
+    setMeterProfile(midSideMeter_, value);
+}
+void SharedSpectrumView::setMeterProfile(bool midSide, dsp::StereoEnvelopeMeter::Weighting weighting) {
+    if (midSide == midSideMeter_ && weighting == meterWeighting_) return;
+    midSideMeter_ = midSide;
+    meterWeighting_ = weighting;
     if (mode_ != Mode::StereoEnvelope) return;
-    captureLease_.reset(); captureShown_.reset(); sourcePosition_ = {}; freshRequired_ = true;
+    auto previous = std::move(captureLease_);
+    captureShown_.reset(); sourcePosition_ = {}; freshRequired_ = true;
     updateDemand(); repaint();
 }
 bool SharedSpectrumView::restartMeterInterval() noexcept {

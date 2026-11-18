@@ -1185,6 +1185,66 @@ void stereoEnvelopeStream() {
     check(f.broker.stats().consumers == 0 && f.broker.stats().domains == 0 && f.broker.stats().taps == 0,
           "last stereo consumer releases all analysis work");
 }
+void weightedEnvelopeDemand() {
+    using Meter = adi::dsp::StereoEnvelopeMeter;
+    Fixture f;
+    SharedAnalysis::CaptureRequest request;
+    request.source = {1, ScopePoint::PostFader};
+    request.mode = SharedAnalysis::CaptureMode::StereoEnvelope;
+    auto standard = f.broker.acquireCapture(request);
+    request.meterWeighting = Meter::Weighting::A;
+    auto weighted = f.broker.acquireCapture(request);
+    auto anotherView = f.broker.acquireCapture(request);
+    request.meterWeighting = Meter::Weighting::C;
+    auto otherWeight = f.broker.acquireCapture(request);
+    check(standard.available() && weighted.available() && anotherView.available() && otherWeight.available() &&
+              f.broker.stats().domains == 3 && f.broker.stats().taps == 1 && f.acquireCalls == 1,
+          "each demanded meter weighting is calculated once from the same physical audio tap");
+
+    const auto quiet = [&] {
+        f.tap->write(static_cast<const float *>(nullptr), nullptr, 480, 0, false, 1);
+        f.broker.pump();
+    };
+    quiet();
+    const auto settled = weighted.read();
+    const auto before = f.broker.stats();
+    for (int i = 0; i < 1100; ++i) quiet();
+    const auto after = f.broker.stats();
+    check(settled && settled->stereoEnvelope == Meter::Reading{} && weighted.read() == settled &&
+              before.workerPasses == after.workerPasses && before.cursorReads == after.cursorReads &&
+              before.publications == after.publications,
+          "certified parked silence leaves empty weighted readings and the worker idle past a ring wrap");
+
+    std::array<float, 480> left{}, right{};
+    for (std::size_t i = 0; i < left.size(); ++i) {
+        left[i] = .4f * static_cast<float>(std::sin(2. * std::numbers::pi * static_cast<double>(i) / 480.));
+        right[i] = -.7f * left[i];
+    }
+    f.tap->write(left.data(), right.data(), static_cast<int>(left.size()), 0, false, 1);
+    f.broker.pump();
+    Meter direct;
+    const auto directOk = direct.prepare({48000., .6, .5, .5, 1.e-6, false, Meter::Weighting::A}) &&
+                          direct.process(left, right);
+    const auto raw = standard.read();
+    const auto a = weighted.read();
+    const auto c = otherWeight.read();
+    check(directOk && raw && a && c && settled && a == anotherView.read() &&
+          a->endSequence == f.tap->written() && a->overrunCount == settled->overrunCount &&
+          a->sourceEpoch == settled->sourceEpoch && a->stereoEnvelope == direct.reading() &&
+          a->stereoEnvelope->sineReferencedRms[0] < c->stereoEnvelope->sineReferencedRms[0] &&
+          a->stereoEnvelope->maximumPeak == raw->stereoEnvelope->maximumPeak &&
+          a->stereoEnvelope->signCoincidence == raw->stereoEnvelope->signCoincidence,
+          "parked input immediately wakes the weighted meter, with no lost samples or spatial changes");
+    weighted.reset();
+    check(anotherView.read() == a && f.broker.stats().domains == 3,
+          "a single view closing retains the shared meter while another still needs it");
+    anotherView.reset(); standard.reset(); otherWeight.reset();
+    const auto detached = f.broker.stats();
+    quiet();
+    check(f.releaseCalls == 1 && detached.domains == 0 && detached.taps == 0 &&
+              f.broker.stats().workerPasses == detached.workerPasses && f.broker.stats().cursorReads == detached.cursorReads,
+          "closing the last view stops all meter derivation and detaches the source once");
+}
 void captureBoundaries() {
     using Channel = SharedAnalysis::Channel;
     std::shared_ptr<ScopeTap> tap;
@@ -1274,7 +1334,7 @@ void operator delete[](void *p) noexcept {::operator delete(p);}
 void operator delete(void *p,std::size_t) noexcept {::operator delete(p);}
 void operator delete[](void *p,std::size_t) noexcept {::operator delete(p);}
 int main() {
-    try { parkedSilence(); continuousCapture(); captureBoundaries(); stereoEnvelopeStream(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
+    try { parkedSilence(); continuousCapture(); captureBoundaries(); stereoEnvelopeStream(); weightedEnvelopeDemand(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
           sharedModesAndCursors(); exactZeroSpectrum(); exactSilentStereoLanes(); sharedAverage(); averageActivationAndOverflow(); averageChronologyAndEpochs(); averagePreparationFailure(); averagePendingBoundaries(); averageHistoryAndSanitation(); averagePublicationFailure(); boundsAndDeviceSources(); historyRenegotiation(); fairFrameBudget(); lazyPlansAndIdleDemand(); boundedImmutableHistory(); fullHistoryBursts(); finiteExtremeSpectrum(); actualRateHistory(); lateRateAndFailedNegotiation(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);

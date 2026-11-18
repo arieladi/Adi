@@ -129,6 +129,7 @@ class SharedAnalysis final {
         dsp::TriggeredScope::Settings settings;
         CaptureMode mode = CaptureMode::TriggeredScope;
         bool midSideMeter = false;
+        dsp::StereoEnvelopeMeter::Weighting meterWeighting = dsp::StereoEnvelopeMeter::Weighting::Standard;
         bool operator==(const CaptureRequest &) const = default;
     };
     struct CaptureResult {
