@@ -35,7 +35,7 @@ MixFocus::MixFocus(AdiRootComponent &root) : root_(root) {
             root_.activateTrack(active_, false);
     };
     solo.onClick = [this] {
-        const auto *t = root_.reader().findTrack(active_);
+        const auto *t = active_ ? root_.reader().findTrack(active_) : nullptr;
         if (!t)
             return;
         const bool removing = t->soloed;
@@ -74,9 +74,11 @@ void MixFocus::setMembers(const std::vector<std::int64_t> &ids) {
     std::vector<Member> next;
     for (auto id : ids) {
         const auto *t = root_.reader().findTrack(id);
-        if (!t || !focusable(*t) || std::any_of(next.begin(), next.end(), [id](auto &m) { return m.id == id; }))
+        if (!t || !focusable(*t) ||
+            std::any_of(next.begin(), next.end(), [id](auto &m) { return m.id == id; }))
             continue;
-        const auto found = std::find_if(members_.begin(), members_.end(), [id](auto &m) { return m.id == id; });
+        const auto found =
+            std::find_if(members_.begin(), members_.end(), [id](auto &m) { return m.id == id; });
         if (found != members_.end()) {
             next.push_back(std::move(*found));
             continue;
@@ -115,7 +117,7 @@ void MixFocus::refreshControls() {
             m.chip->setColour(juce::TextButton::textColourOffId, m.colour.brighter());
             m.chip->setToggleState(m.id == active_, juce::dontSendNotification);
         }
-    const auto *t = root_.reader().findTrack(active_);
+    const auto *t = active_ ? root_.reader().findTrack(active_) : nullptr;
     for (auto *button : {&star, &mute, &solo, &hearOne, &hearAll, &edit})
         button->setEnabled(t != nullptr);
     if (t) {
@@ -150,6 +152,8 @@ void MixFocus::drop() {
     for (auto &m : members_) {
         m.lease.reset();
         m.data.reset();
+        m.energy.clear();
+        m.spectrumChanged = true;
         m.path.clear();
     }
     masked_.clear();
@@ -174,8 +178,9 @@ void MixFocus::frame(const SnapshotReader &reader) {
         return;
     if (generation_ != root_.generation() || snapshot_ != reader.get()) {
         const auto last = available.getSelectedId() - 1;
-        const auto oldChoice =
-            last >= 0 && static_cast<size_t>(last) < choices_.size() ? choices_[static_cast<size_t>(last)] : 0;
+        const auto oldChoice = last >= 0 && static_cast<size_t>(last) < choices_.size()
+                                   ? choices_[static_cast<size_t>(last)]
+                                   : 0;
         choices_.clear();
         available.clear(juce::dontSendNotification);
         for (const auto &t : reader.tracks())
@@ -205,17 +210,23 @@ void MixFocus::frame(const SnapshotReader &reader) {
         drop();
         broker_ = broker;
     }
+    if ((!broker || !broker->active()) && std::any_of(members_.begin(), members_.end(), [](const auto &m) {
+            return m.data || static_cast<bool>(m.lease);
+        }))
+        drop();
     if (broker && broker->active()) {
         for (auto &m : members_) {
             if (!m.lease) {
                 SharedAnalysis::Request req;
                 req.track = m.id;
+                req.channel = SharedAnalysis::Channel::StereoPower;
                 m.lease = broker->acquire(req);
             }
             const auto next = m.lease.read();
             if (next != m.data) {
                 redraw_ = true;
                 m.data = next;
+                m.spectrumChanged = true;
             }
         }
         if (!members_.empty())
@@ -234,22 +245,54 @@ void MixFocus::rebuildPlot() {
                static_cast<float>(std::clamp(std::log(std::max(20., hz) / 20.) / std::log(1000.), 0., 1.)) *
                    plot_.getWidth();
     };
+    const SharedAnalysis::Result *calibration = nullptr;
+    for (const auto &member : members_)
+        if (member.data && member.data->sampleRate > 0. && member.data->binsDbfs.size() >= 2) {
+            calibration = member.data.get();
+            if (member.id == main_)
+                break;
+        }
+    if (!calibration) {
+        for (auto &m : members_)
+            m.path.clear();
+        return;
+    }
+    const bool formatChanged =
+        !bands_ || rate_ != calibration->sampleRate || bins_ != calibration->binsDbfs.size();
+    if (formatChanged) {
+        rate_ = calibration->sampleRate;
+        bins_ = calibration->binsDbfs.size();
+        bands_ = std::make_unique<dsp::MaskingBands>(static_cast<int>(bins_), rate_);
+        magnitudes_.resize(bins_);
+        maskers_.resize(static_cast<size_t>(bands_->count()));
+        normalizedBinX_.clear();
+        const double binHz = rate_ / (2. * static_cast<double>(bins_ - 1));
+        for (size_t i = 0; i < bins_ && i * binHz <= 20000.; ++i)
+            normalizedBinX_.push_back(
+                static_cast<float>(std::max(0., std::log(std::max(20., i * binHz) / 20.) / std::log(1000.))));
+    }
     const Member *primary = nullptr;
     for (auto &m : members_) {
-        m.path.clear();
-        if (!m.data || m.data->sampleRate <= 0 || m.data->binsDbfs.size() < 2)
+        if (!m.data || m.data->sampleRate != rate_ || m.data->binsDbfs.size() != bins_) {
+            m.path.clear();
+            m.energy.clear();
             continue;
-        const auto &data = *m.data;
-        for (size_t i = 1; i < data.binsDbfs.size(); ++i) {
-            const auto hz = i * data.sampleRate / (2. * (data.binsDbfs.size() - 1));
-            if (hz > 20000.)
-                break;
-            const auto y =
-                plot_.getBottom() - plot_.getHeight() * std::clamp((data.binsDbfs[i] + 90.f) / 90.f, 0.f, 1.f);
-            if (i == 1)
-                m.path.startNewSubPath(xAt(hz), y);
-            else
-                m.path.lineTo(xAt(hz), y);
+        }
+        if (m.spectrumChanged || formatChanged) {
+            m.path.clear();
+            for (size_t i = 1; i < normalizedBinX_.size(); ++i) {
+                const auto x = plot_.getX() + normalizedBinX_[i] * plot_.getWidth();
+                const auto y = plot_.getBottom() -
+                               plot_.getHeight() * std::clamp((m.data->binsDbfs[i] + 90.f) / 90.f, 0.f, 1.f);
+                if (i == 1)
+                    m.path.startNewSubPath(x, y);
+                else
+                    m.path.lineTo(x, y);
+            }
+            std::transform(m.data->binsDbfs.begin(), m.data->binsDbfs.end(), magnitudes_.begin(),
+                           [](float db) { return std::pow(10.f, db * 0.05f); });
+            bands_->accumulate(magnitudes_, m.energy);
+            m.spectrumChanged = false;
         }
         if (m.id == main_)
             primary = &m;
@@ -257,22 +300,12 @@ void MixFocus::rebuildPlot() {
     if (!primary || members_.size() < 2)
         return;
     const auto &p = *primary->data;
-    if (!bands_ || rate_ != p.sampleRate || bins_ != p.binsDbfs.size()) {
-        rate_ = p.sampleRate;
-        bins_ = p.binsDbfs.size();
-        bands_ = std::make_unique<dsp::MaskingBands>(static_cast<int>(bins_), rate_);
-        magnitudes_.resize(bins_);
-        maskers_.resize(static_cast<size_t>(bands_->count()));
-    }
     std::fill(maskers_.begin(), maskers_.end(), 0.);
     size_t others = 0;
     for (auto &m : members_) {
         if (!m.data || m.data->sampleRate != rate_ || m.data->binsDbfs.size() != bins_ ||
             m.data->firstStamp != p.firstStamp)
             continue;
-        std::transform(m.data->binsDbfs.begin(), m.data->binsDbfs.end(), magnitudes_.begin(),
-                       [](float db) { return std::pow(10.f, db * 0.05f); });
-        bands_->accumulate(magnitudes_, m.energy);
         if (m.id == main_)
             continue;
         ++others;
@@ -288,7 +321,8 @@ void MixFocus::rebuildPlot() {
             continue;
         const auto freq = bands_->centreHz(band);
         const auto left = band ? (freq + bands_->centreHz(band - 1)) * 0.5 : 20.;
-        const auto right = band + 1 < bands_->count() ? (freq + bands_->centreHz(band + 1)) * 0.5 : rate_ * 0.5;
+        const auto right =
+            band + 1 < bands_->count() ? (freq + bands_->centreHz(band + 1)) * 0.5 : rate_ * 0.5;
         masked_.emplace_back(xAt(left), xAt(right));
     }
 }
@@ -310,6 +344,8 @@ void MixFocus::resized() {
     for (auto *button : {&star, &mute, &solo, &hearOne, &hearAll, &edit})
         button->setBounds(actions.removeFromLeft(w).reduced(1));
     plot_ = r.reduced(5).toFloat();
+    for (auto &m : members_)
+        m.spectrumChanged = true;
     redraw_ = true;
 }
 void MixFocus::paint(juce::Graphics &g) {

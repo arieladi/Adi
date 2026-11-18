@@ -162,6 +162,7 @@ MixViewPanel::MixViewPanel(AdiRootComponent &root) : song(root), ref(root), stac
     addAndMakeVisible(channels);
     addChildComponent(focusPage);
     addChildComponent(info);
+    addAndMakeVisible(mainMeter);
     focusPage.onEdit = [this](std::int64_t id) {
         if (!root_.chooseMixViewTab(static_cast<int>(Tab::Stack))) return;
         frame(root_.reader());
@@ -307,6 +308,8 @@ void MixViewPanel::frame(const SnapshotReader &reader) {
     }
     if (focusPage.isVisible()) focusPage.frame(reader);
     if (!alive) return;
+    mainMeter.frame(root_.sharedAnalysis, root_.analysisTrack(reader), mainMeterSource.lock());
+    if (!alive) return;
     const auto selected = root_.analysisTrack(reader, true);
     info.frame(root_.sharedAnalysis, selected, analysis.view);
     if (analysers.isVisible()) analysers.frame(root_.sharedAnalysis, reader, root_.analysisTrack(reader), selected);
@@ -357,6 +360,10 @@ void MixViewPanel::resized() {
     const auto songHeight = std::min(MixSongStrip::height, std::max(0, getHeight() / 5));
     song.setBounds(0, 0, getWidth(), songHeight);
     appliedBody_ = getLocalBounds().withTrimmedTop(songHeight + headerHeight_ + kStripHeight).reduced(look::border);
+    const int railWidth = std::min(std::clamp(getWidth() / 8, 64, 152), std::max(0, appliedBody_.getWidth() - kStackMinimumWidth));
+    mainMeter.setBounds(appliedBody_.removeFromRight(railWidth));
+    mainMeter.setVisible(railWidth > 0);
+    if (railWidth > 0) appliedBody_.removeFromRight(std::min(look::gap, std::max(0, appliedBody_.getWidth() - kStackMinimumWidth)));
     appliedStrip_ = {look::border, songHeight + headerHeight_, std::max(0, getWidth() - 2 * look::border), kStripHeight - 2};
     analyzerToggle.setToggleState(appliedDock_, juce::dontSendNotification);
     // The tabs along the top, from the left, as Live's view choosers sit on its band.

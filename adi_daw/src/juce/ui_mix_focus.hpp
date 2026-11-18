@@ -34,6 +34,7 @@ class MixFocus final : public juce::Component {
         std::shared_ptr<const SharedAnalysis::Result> data;
         juce::Path path;
         std::vector<double> energy;
+        bool spectrumChanged{true};
     };
     void select(std::int64_t);
     void hear(bool group);
@@ -48,7 +49,7 @@ class MixFocus final : public juce::Component {
     std::vector<std::int64_t> choices_;
     std::weak_ptr<SharedAnalysis> broker_;
     std::unique_ptr<dsp::MaskingBands> bands_;
-    std::vector<float> magnitudes_;
+    std::vector<float> magnitudes_, normalizedBinX_;
     std::vector<double> maskers_;
     std::vector<juce::Range<float>> masked_;
     std::int64_t main_{}, active_{};

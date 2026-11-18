@@ -4,6 +4,7 @@
 #include "ui_stack.hpp"
 #include "ui_mix_channels.hpp"
 #include "ui_mix_focus.hpp"
+#include "ui_mix_meter.hpp"
 #include "ui_analysis.hpp"
 #include "ui_mix_analysers.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -100,6 +101,8 @@ class MixViewPanel final : public juce::Component {
     MixChannelList channels;
     MixFocus focusPage;
     MixInfoAnalyser info;
+    MixOutputMeter mainMeter;
+    std::weak_ptr<const MainMeterSource> mainMeterSource;
     SharedSpectrumView spectrum;
     MixAnalysers analysers;
     AnalysisPane &analysis = analysers.detail;
@@ -112,7 +115,7 @@ class MixViewPanel final : public juce::Component {
     bool analyzerDockShown() const noexcept { return analyzerDock.isVisible(); }
     static constexpr int kStackMinimumWidth = 320, kDockMinimumWidth = 240, kDockGap = 6;
     static constexpr int kDockMinimumHeight = 420, kHeaderSingleRowWidth = 632;
-    void suspendAnalysis(bool value) { spectrum.suspend(value); focusPage.suspend(value); info.preview.suspend(value); analysers.suspend(value); analyzerDock.suspend(value); }
+    void suspendAnalysis(bool value) { mainMeter.suspend(value); spectrum.suspend(value); focusPage.suspend(value); info.preview.suspend(value); analysers.suspend(value); analyzerDock.suspend(value); }
 
   private:
     AdiRootComponent &root_;
