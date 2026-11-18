@@ -20,7 +20,9 @@ juce::Rectangle<float> rect(stack::Rect r) {
             static_cast<float>(r.w), static_cast<float>(r.h)};
 }
 juce::Rectangle<float> pillActivator(stack::Rect item) {
-    return {static_cast<float>(item.x + item.w * .5) - 4.f, static_cast<float>(item.y) + 6.f, 8.f, 8.f};
+    const auto radius = static_cast<float>(look::border);
+    return {static_cast<float>(item.x + item.w * .5) - radius,
+            static_cast<float>(item.y) + radius + look::heavyLine, 2.f * radius, 2.f * radius};
 }
 stack::Mods mods(const juce::ModifierKeys &m) {
     return {m.isShiftDown(), m.isCommandDown() || m.isCtrlDown(), m.isAltDown()};
@@ -282,15 +284,15 @@ void StackRow::paint(juce::Graphics &g) {
     const auto chip = state_->presentedChip;
     const auto name = local(chip.chip);
     g.setColour(row.focused ? look::field : look::panel);
-    g.fillRoundedRectangle(name, 2.f);
+    g.fillRoundedRectangle(name, look::radiusSmall);
     g.setColour(look::text);
-    g.setFont(look::font(12.f, true));
+    g.setFont(look::font(look::fontField, true));
     const auto text = m.trackName(track_);
     g.drawFittedText(juce::String::fromUTF8(text.data(), static_cast<int>(text.size())),
                     name.reduced(5, 1).toNearestInt(), juce::Justification::centredLeft, 2);
     if (row.group)
         look::triangle(g, local(chip.fold), row.folded ? 0.f : juce::MathConstants<float>::halfPi, look::text);
-    g.setFont(look::font(11.f, true));
+    g.setFont(look::font(look::fontLabel, true));
     g.setColour(row.pinned ? look::accent : look::textDim);
     g.drawText("P", local(chip.pin), juce::Justification::centred);
     g.setColour(row.pairA || row.pairB ? look::accent : look::textDim);
@@ -312,7 +314,7 @@ void StackRow::paint(juce::Graphics &g) {
             g.setColour(current && item.enabled && item.available ? look::accent : look::textDim);
             g.fillEllipse(pillActivator({item.x, item.top - row.top, item.width, item.height}));
             g.setColour(current && item.available ? look::text : look::textDim);
-            g.setFont(look::font(11.5f));
+            g.setFont(look::font());
             const juce::String label = current ? juce::String(data->name) : "Device changed";
             if (box.getHeight() > box.getWidth() * 2) {
                 juce::Graphics::ScopedSaveState rotated(g);
@@ -327,7 +329,7 @@ void StackRow::paint(juce::Graphics &g) {
         }
         if (lane.count == 0) {
             g.setColour(look::textDim);
-            g.setFont(look::font(11.5f));
+            g.setFont(look::font());
             g.drawText("No devices", juce::Rectangle<float>(static_cast<float>(lane.x + 8), 0,
                             static_cast<float>(std::max(0.0, lane.width - 16)), static_cast<float>(getHeight())),
                        juce::Justification::centredLeft);
@@ -336,7 +338,7 @@ void StackRow::paint(juce::Graphics &g) {
     if (lane.left) look::triangle(g, local(lane.leftChevron).reduced(5.f), juce::MathConstants<float>::pi, look::text);
     if (lane.right) look::triangle(g, local(lane.rightChevron).reduced(5.f), 0.f, look::text);
     g.setColour(row.captured ? look::accent : look::separator);
-    g.drawRect(getLocalBounds(), row.captured ? 2 : 1);
+    g.drawRect(getLocalBounds().toFloat(), row.captured ? look::heavyLine : look::hairline);
 }
 void StackRow::mouseEnter(const juce::MouseEvent &) { stack_.hover(track_); }
 void StackRow::mouseExit(const juce::MouseEvent &) { stack_.hover(0); }

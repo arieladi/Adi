@@ -475,7 +475,7 @@ void testChangeLog() {
     };
     auto l = lines();
     check(l.size() == 1 && l[0].at("actor") == "user" && l[0].at("key") == "lookfeel.theme" &&
-              l[0].at("before") == "os" && l[0].at("after") == "light" && l[0].at("time") == kT0,
+              l[0].at("before") == "dark" && l[0].at("after") == "light" && l[0].at("time") == kT0,
           "a person's change: time, key, before, after");
     s.setLogUserChanges(false);
     s.set("lookfeel.theme", "dark", kUser, why);

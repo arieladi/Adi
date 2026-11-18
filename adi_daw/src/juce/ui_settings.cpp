@@ -33,6 +33,15 @@ juce::String text(const Value &v) {
     }
     return {};
 }
+juce::String choiceLabel(const settings::Setting &setting, const Value &choice) {
+    const auto name = text(choice);
+    if (setting.key != "lookfeel.theme" && setting.key != "lookfeel.density")
+        return name;
+    if (name == "mixview") return "Mix View";
+    if (name == "midgrey") return "Mid Grey";
+    if (name == "os") return "System";
+    return name.substring(0, 1).toUpperCase() + name.substring(1);
+}
 // A list typed in the box: one entry per ";", blanks dropped.
 Value list(const juce::String &typed) {
     Value out = Value::array();
@@ -75,7 +84,7 @@ SettingRow::SettingRow(SettingsPanel &panel, const settings::Setting &s)
         auto chooser = std::make_unique<juce::ComboBox>();
         int id = 1;
         for (const auto &choice : s.choices)
-            chooser->addItem(text(choice), id++);
+            chooser->addItem(choiceLabel(s, choice), id++);
         auto *raw = chooser.get();
         chooser->onChange = [this, raw] {
             const int i = raw->getSelectedItemIndex();
