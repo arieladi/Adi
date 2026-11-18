@@ -143,7 +143,7 @@ bool valid(const Settings &s) noexcept {
 }
 struct Core::Impl {
     PrepareSpec spec;
-    bool prepared=false;
+    bool prepared=false, restartKey=false;
     bool firStorageReady=false, phaseStorageReady=false;
     Settings lastRequested;
     detail::ConfigurationMailbox mailbox;
@@ -248,7 +248,7 @@ struct Core::Impl {
         firStorageReady=false;phaseStorageReady=false;
         if(s.engine==Engine::Fir) prepareFirStorage();
         if(phaseActive(s)) preparePhaseStorage();
-        clearIirSignal();
+        restartKey=false;clearIirSignal();
         for(auto &guard:keyGuard)guard={0,std::max(1,static_cast<int>(spec.sampleRate*.01))};
         for(auto &slot:slots)slot.readers.store(0,std::memory_order_relaxed);
         lastRequested=s;mailbox.reset();
@@ -540,6 +540,11 @@ struct Core::Impl {
         // Tag diagnostics are audio-published mirrors. Owner dormant clearing
         // may reset the actual tags concurrently while this bank is IIR.
         if(!fir) {
+            if (restartKey) {
+                clearIirSignal();
+                for(auto &guard:keyGuard) guard.quiet=guard.limit;
+                restartKey=false;
+            }
             stats.firCaptureVersion=stats.firJobVersion=stats.firPreviousVersion=0;
             stats.firCaptureMask=stats.firJobMask=stats.firPreviousMask=0;
         }
@@ -643,6 +648,7 @@ struct Core::Impl {
 Core::Core():impl_(std::make_unique<Impl>()){}
 Core::~Core()=default;
 void Core::prepare(PrepareSpec spec,const Settings &s){impl_->prepare(spec,s);}
+void Core::restartIirKey() noexcept { impl_->restartKey=true; }
 void Core::reset(const Settings &s){impl_->prepare(impl_->spec,s);}
 bool Core::requestConfiguration(const Settings &s) noexcept{return impl_->request(s);}
 bool Core::serviceConfiguration(){return impl_->service();}
