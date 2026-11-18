@@ -654,7 +654,7 @@ void cleanCompressor(AppCommands &commands, const std::filesystem::path &directo
         if (search && list) {
             search->setText("fixture vst", false);
             search->onTextChange();
-            check(list->getModel()->getNumRows() == 2 && list->getSelectedRow() == 1,
+            check(list->getListBoxModel()->getNumRows() == 2 && list->getSelectedRow() == 1,
                   "case-insensitive picker search shows the matching group and first enabled entry");
             search->onReturnKey();
         }
