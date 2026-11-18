@@ -1050,6 +1050,18 @@ void permanentMeter() {
     meter.frame(f.broker,1,loudness);
     check(reads==1, "idle meter repaints and service queries stop until the publication or service changes");
     if (const auto captured=meter.display.captureSnapshot(); captured && captured->stereoEnvelope) {
+        const auto beforeStyle = f.broker->stats();
+        const auto oldBounds = meter.scaleBox.getBounds();
+        meter.setAppearance({design::Theme::Light, design::Density::Open});
+        const auto light = softwarePicture(meter.display);
+        meter.frame(f.broker,1,loudness);
+        check(light.getPixelAt(0,0).getARGB() == design::palette(design::Theme::Light).win &&
+              meter.scaleBox.getHeight() > oldBounds.getHeight() && meter.display.captureSnapshot() == captured &&
+              sibling.captureSnapshot() == captured && f.acquired == 1 && reads == 1 &&
+              beforeStyle.consumers == f.broker->stats().consumers && beforeStyle.cursorReads == f.broker->stats().cursorReads &&
+              beforeStyle.transforms == f.broker->stats().transforms,
+              "meter appearance changes drawing and geometry while retaining its subscription, readings and analysis work");
+        meter.setAppearance({});
         const auto image=softwarePicture(meter.display);
         meter.floatButton.setToggleState(false,juce::sendNotificationSync);
         check(!samePixels(image,softwarePicture(meter.display)) && meter.display.captureSnapshot()==captured,

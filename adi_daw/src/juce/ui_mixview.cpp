@@ -276,7 +276,10 @@ juce::String MixViewPanel::referenceText() const {
 }
 void MixViewPanel::frame(const SnapshotReader &reader) {
     const juce::Component::SafePointer<MixViewPanel> alive(this);
-    song.frame(reader, root_.timelineTick(), root_.designAppearance());
+    const auto appearance = root_.designAppearance();
+    song.frame(reader, root_.timelineTick(), appearance);
+    focusPage.setAppearance(appearance);
+    mainMeter.setAppearance(appearance);
     channels.frame(reader);
     if (!alive) return;
     floating.setToggleState(root_.state().mixViewDetached, juce::dontSendNotification);
