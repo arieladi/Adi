@@ -176,7 +176,7 @@ struct Core::Impl {
     eq::BlockContext eqPrimeContext{};
     focus::BlockContext focusContext{};
     carve::Core *audioCarve = nullptr;
-    bool restartAlignedKey=false, restartCarve=false;
+    bool restartAlignedKey=false, restartCarve=false, restartFocusKey=false;
     focus::Core *audioFocus = nullptr;
     KeyStorage *audioKeys = nullptr;
     Statistics stats{};
@@ -617,6 +617,10 @@ struct Core::Impl {
         }
         if (active.focusEnabled) {
             const auto &f = control.focus;
+            if (restartFocusKey) {
+                audioFocus->restartIirKey();
+                restartFocusKey=false;
+            }
             if (!audioFocus->process(main, aligned.samples, alignedChannels, frames, f, focusContext))
                 return false;
             stats.focusFrames += static_cast<std::uint64_t>(frames);
@@ -627,7 +631,9 @@ struct Core::Impl {
 
 Core::Core() : impl_(std::make_unique<Impl>()) {}
 Core::~Core() = default;
-void Core::restartCarveKey() noexcept {
+void Core::changeKeySource(bool connected) noexcept {
+    // Disconnection releases the active Focus envelope. A new source starts clean.
+    impl_->restartFocusKey=connected;
     impl_->restartAlignedKey=true;
     impl_->restartCarve=true;
     impl_->keyLayout=0;

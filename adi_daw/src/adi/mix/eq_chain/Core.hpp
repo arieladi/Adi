@@ -37,7 +37,7 @@ class Core final {
     void reset(const Settings &);
     // Single audio owner. Invalidate prior downstream key history at the next
     // consumption. EQ, current latency and in-flight owner preparation continue.
-    void restartCarveKey() noexcept;
+    void changeKeySource(bool connected) noexcept;
     // Stopped owner only, including stopped service and metadata readers. Uses
     // the same EQ object and its authored prepare law, retaining learned
     // histograms unless that law resets them for a learn/relative transition.

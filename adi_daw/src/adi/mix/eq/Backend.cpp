@@ -13,10 +13,11 @@ public:
                  const Settings& settings) override {
         prepared_ = false;
         rate_ = rate;
+        channels_ = channels;
         applyCarve();
+        applyFocus();
         audioSettings_.eq = settings;
         serial_.prepare({rate, maximum, channels}, audioSettings_);
-        channels_ = channels;
         maximum_ = maximum;
         prepared_ = true;
     }
@@ -24,10 +25,15 @@ public:
         requestedCarve_=value;
         applyCarve();
     }
+    void setFocus(bool enabled, const focus::Settings& settings) noexcept override {
+        requestedFocus_=enabled;
+        audioSettings_.focus=settings;
+        applyFocus();
+    }
     void sourceChanged(bool connected) noexcept override {
         connected_=connected;
         applyCarve();
-        serial_.restartCarveKey();
+        serial_.changeKeySource(connected);
     }
     void release() noexcept override {
         prepared_ = false;
@@ -56,6 +62,8 @@ public:
     std::string_view processingIssue() const noexcept override {
         if (unsupported_.load(std::memory_order_relaxed))
             return "Carve requires a sample rate between 44.1 and 384 kHz. EQ remains active.";
+        if (unsupportedFocus_.load(std::memory_order_relaxed))
+            return "Focus requires a stereo channel at 44.1 to 192 kHz. Other EQ stages remain available.";
         switch (serial_.status().failure) {
         case eq_chain::BackendFailure::WorkerStart:
             return "EQ configuration could not start; the last applied processing remains active.";
@@ -66,6 +74,11 @@ public:
         return {};
     }
 private:
+    void applyFocus() noexcept {
+        const bool supported=channels_==2 && rate_>=44100. && rate_<=192000.;
+        unsupportedFocus_.store(requestedFocus_&&!supported,std::memory_order_relaxed);
+        audioSettings_.focusEnabled=requestedFocus_&&supported;
+    }
     void applyCarve() noexcept {
         const bool supported=rate_>=44100. && rate_<=384000.;
         unsupported_.store(requestedCarve_.enabled&&!supported,std::memory_order_relaxed);
@@ -89,7 +102,8 @@ private:
     eq_chain::Backend serial_;
     carve::Settings requestedCarve_ = [] { carve::Settings s; s.enabled=false; return s; }();
     double rate_=48000.;
-    bool connected_=false;
+    bool connected_=false, requestedFocus_=false;
+    std::atomic<bool> unsupportedFocus_{false};
     std::atomic<bool> unsupported_{false};
     // Audio-only DTO while running. Stopped preparation may initialize it;
     // the unused downstream defaults are constructed once, not per segment.

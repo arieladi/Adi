@@ -43,6 +43,8 @@ class Core final {
     // Explicit stream reset. Ordinary edits and preset publication use the
     // request/service/admission path, retaining filters and overlap histories.
     void reset(const Settings &);
+    // Ordered audio-owner notification for an externally keyed IIR source switch.
+    void restartIirKey() noexcept;
     // Bounded publication only: no planning, allocation, wait or lock.
     bool requestConfiguration(const Settings &) noexcept;
     // Owner builds the newest requested complete coefficient generation.

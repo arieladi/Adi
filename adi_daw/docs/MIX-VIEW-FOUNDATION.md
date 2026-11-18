@@ -159,6 +159,15 @@ starts the new detector and aligned key history from silence while the EQ contin
 adds zero samples to EQ latency at supported sample rates (44.1â€“384 kHz). Version-one native
 EQ presets restore the original EQ values with Carve off. Carve parameter IDs start at 800.
 
+Focus follows Carve and can be enabled independently. Its IIR detector uses the device's
+sidechain route. Enable a node, choose Side Chain or Difference under Global, and set its
+frequency, Q and detector levels. Ten nodes offer separate attack, release, mid/side
+position, bypass and solo controls. Removing a key releases existing reduction toward dry.
+Switching to another source starts its detectors clean. Focus adds zero samples of latency
+on stereo channels at 44.1–192 kHz. Mono and unsupported sample rates keep the other EQ
+stages available. Version-one EQ and version-two EQ/Carve states load with Focus off.
+Focus controls use IDs 1000–1102. The native page currently exposes the IIR engine.
+
 ## Main meter readouts
 
 Meters mode can show the existing Main programme measurement: momentary, short-term and
