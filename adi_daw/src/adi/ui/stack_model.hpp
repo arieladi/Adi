@@ -84,6 +84,7 @@ struct Constants {
     std::array<int, 6> detents{28, 44, 68, 100, 136, 184}; // the slider's detents; win's placement, provisional until experiment X1
     int detentSnap = 3; // a slider value this close to a detent lands on it; win's placement, provisional until experiment X1
     // --- the fisheye ---
+    bool continuousLens = false;
     int enlargedPct = 190; // the enlarged row, % of base; measured from the director's video (ADR-0209)
     int near1Pct = 129;    // a row next to it, % of base; measured from the director's video (ADR-0209)
     int near2Pct = 110;    // two rows away, % of base; measured from the director's video (ADR-0209)
@@ -542,6 +543,7 @@ struct Focus {
 
 // --- the laws, as pure functions ------------------------------------------------------------------
 
+Constants mixChannelGeometry() noexcept;
 int fisheyeHeight(int base, std::size_t distance, double listHeight, const Constants &) noexcept;
 int gapBetween(int above, int below, const Constants &) noexcept;
 int chainItemWidth(ItemClass, double height, const Constants &) noexcept;
@@ -969,6 +971,7 @@ class StackModel {
     void onJumpArrive(stack::TimeMs);
     void onLeave(stack::TimeMs);
     void promote(stack::TimeMs);
+    void updatePointerLens(stack::TimeMs);
     void setEnlarged(stack::TrackId, stack::TimeMs now);
 
     // interaction
@@ -1088,6 +1091,7 @@ class StackModel {
     bool pointerKnown_ = false, inside_ = false, buttonDown_ = false;
     stack::TrackId candidate_ = 0;           // the row under the pointer, waiting for its dwell
     stack::TimeMs enteredAt_ = 0, lastScrollAt_ = 0, captureEndAt_ = 0, leaveAt_ = stack::kNever;
+    double lensOffset_ = 0;
     stack::TrackId enlarged_ = 0, maximised_ = 0;
     stack::TimeMs enlargedSince_ = 0;
     bool focusOwns_ = false; // a focus change owns the enlarged row until the pointer moves
