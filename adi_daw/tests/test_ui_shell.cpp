@@ -9417,6 +9417,29 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
               panel.song.tickAt(static_cast<float>(panel.song.getWidth()) + 100.f) ==
                   std::max(root.arrangement.geometry.end(root.reader()), root.reader().transport().loopEndTicks),
           "the full-width song map precedes the page bar and clamps seek positions to the arrangement span");
+    {
+        const auto pixel = [&](int x, int y) {
+            juce::Image image(juce::Image::RGB, panel.song.getWidth(), panel.song.getHeight(), true, juce::SoftwareImageType{});
+            juce::Graphics g(image);
+            panel.song.paint(g);
+            return image.getPixelAt(x, y).getARGB();
+        };
+        const auto end = panel.song.tickAt(static_cast<float>(panel.song.getWidth()));
+        for (const auto theme : {design::Theme::Dark, design::Theme::MixDark, design::Theme::MidGrey, design::Theme::Light}) {
+            const auto colours = design::palette(theme);
+            panel.song.frame(root.reader(), end, {theme, design::Density::Compact});
+            check(pixel(0, 0) == colours.win, "cached song background changes when the theme changes on the same snapshot");
+            const int firstBarX = 8;
+            const auto y = panel.song.getHeight() - design::metrics(design::Density::Open).pillHeight - 2;
+            const auto compact = pixel(firstBarX, y);
+            panel.song.frame(root.reader(), end, {theme, design::Density::Open});
+            check(pixel(firstBarX, y) == colours.ctl && compact != colours.ctl,
+                  "open density gives the bar ruler more space without moving its seek hit targets");
+        }
+        panel.frame(root.reader());
+        check(pixel(0, 0) == design::palette(commands.designAppearance().theme).win,
+              "the Mix View frame restores the existing shared theme preference");
+    }
     check(root.transport.mix.getToggleState(), "the control bar's Mix button is lit");
     commands.getCommandInfo(AppCommands::ToggleMixView, info);
     check((info.flags & juce::ApplicationCommandInfo::isTicked) != 0, "and the menu's item ticked");
