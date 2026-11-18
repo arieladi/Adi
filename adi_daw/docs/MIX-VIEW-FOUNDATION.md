@@ -195,6 +195,11 @@ properties, not a measured CPU or whole-product parity claim. The bounded intern
 function/controller/state path (see MIX-CLEAN-NATIVE.md). External keys and the
 remaining style/quality combinations remain later capabilities.
 
+A parked configuration failure retains the last applied audio plan. Its nonfatal issue is copied
+through the common device publication and shown in the header with recovery guidance. This does
+not mark the device unloaded, disable controls or end a gesture. Ordinary pending work has no
+failure indication; the empty-status presentation is unchanged.
+
 ## Build and verification
 
 JUCE is pinned to 9.0.5 / d60b7a78030661574a615b586d9325ba7a7fa7dd. CMake accepts an

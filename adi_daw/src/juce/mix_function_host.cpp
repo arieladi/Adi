@@ -431,7 +431,7 @@ std::unique_ptr<DeviceInstance> makeMixFunction(const engine::DeviceRequest& req
     try {
         const auto* info=request.ref?mix::functionForReference(request.ref->format,request.ref->uid):nullptr;
         if(!info){error="Unknown native mix function";return {};}
-        if(info->kind==mix::Function::Eq)return makeMixEqFunction(request,error,mix::eq::makeBackend());
+        if(info->kind==mix::Function::Eq)return makeMixEqFunction(request,error,mix::eq::makeBackend(request.exporting));
         if(info->kind==mix::Function::Compressor)return makeMixCompressorFunction(request,error);
         if(info->kind==mix::Function::Gate)return makeMixGateFunction(request,error);
         if(info->kind==mix::Function::Deesser)return makeMixDeesserFunction(request,error);
