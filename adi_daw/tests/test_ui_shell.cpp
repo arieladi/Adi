@@ -9293,17 +9293,20 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
           "the View menu's Mix View, on F4 (ADR-0209 d9)");
     check(root.keyPressed(juce::KeyPress(juce::KeyPress::F4Key)), "F4 opens it");
     root.frame();
-    check(panel.stack.model().windowView().channelScope == stack::ChannelScope::WithTools &&
-              panel.stack.channelScope.getSelectedId() == 1 && panel.stack.model().shownCount() == 0 &&
+    check(panel.stack.model().windowView().channelScope == stack::ChannelScope::AllChannels &&
+              panel.stack.channelScope.getSelectedId() == 2 && panel.stack.model().shownIndex(10),
+          "a fresh Stack shows all channels so empty chains can receive tools");
+    panel.stack.channelScope.setSelectedId(1, juce::sendNotificationSync);
+    check(panel.stack.model().shownCount() == 0 &&
               panel.stack.emptyMessage().contains("All channels") && panel.stack.emptyMessage().contains("+ Function"),
-          "STACK starts with tool channels and explains how to add the first tool");
+          "With tools explains how to add the first tool");
     {
         const auto selectionBefore = root.arrangement.geometry.selection;
         const auto opsBefore = store->db().execAndGet("SELECT count(*) FROM ops").getInt();
         panel.stack.focus(999);
         check(panel.stack.model().windowView().channelScope == stack::ChannelScope::WithTools &&
                   panel.stack.channelScope.getSelectedId() == 1,
-              "an invalid channel shortcut leaves the default tool scope unchanged");
+              "an invalid channel shortcut preserves the chosen tool scope");
         root.arrangement.geometry.selection.track = 10;
         check(root.command(AppCommands::ShowChannelEq) && panel.stack.focused() == 10 &&
                   panel.stack.model().shownIndex(10) &&
@@ -10613,6 +10616,7 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                 observed.frame();
                 check(observed.setMixView(true, false), "parameter demand opens the docked Stack");
                 auto &stackSurface = observed.mixViewPanel.stack;
+                stackSurface.channelScope.setSelectedId(1, juce::sendNotificationSync);
                 const auto time = static_cast<stack::TimeMs>(juce::Time::getMillisecondCounterHiRes());
                 stackSurface.model().setAutoZoom(false, time);stackSurface.model().setBaseHeight(140, time);
                 observed.frame();stackSurface.frameAt(observed.reader(), time + 200);

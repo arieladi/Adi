@@ -53,11 +53,7 @@ bool sameStructure(const ParameterPublication *a, const ParameterPublication *b)
 }
 } // namespace
 struct StackTab::State : juce::ScrollBar::Listener {
-    explicit State(StackTab &s) : owner(s), model([] {
-        stack::Constants settings;
-        settings.chainEndSpace = 30;
-        return settings;
-    }()) { scrollbar.addListener(this); }
+    explicit State(StackTab &s) : owner(s), model(stack::mixChannelGeometry()) { scrollbar.addListener(this); }
     ~State() override { scrollbar.removeListener(this); }
     void scrollBarMoved(juce::ScrollBar *, double start) override {
         if (!syncing) owner.effects(model.scrollTo(start, clockNow()), false);
@@ -338,7 +334,7 @@ StackTab::StackTab(AdiRootComponent &r) : root(r), state_(std::make_unique<State
     channelScope.setTooltip("Choose channels containing native Mix View tools, or show every channel. This only changes the list.");
     channelScope.addItem("With tools", 1);
     channelScope.addItem("All channels", 2);
-    channelScope.setSelectedId(1, juce::dontSendNotification);
+    channelScope.setSelectedId(model().windowView().channelScope == stack::ChannelScope::AllChannels ? 2 : 1, juce::dontSendNotification);
     channelScope.onChange = [this] {
         const auto scope = channelScope.getSelectedId() == 2 ? stack::ChannelScope::AllChannels
                                                            : stack::ChannelScope::WithTools;
