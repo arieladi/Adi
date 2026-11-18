@@ -9,7 +9,7 @@ namespace adi::ui {
 namespace {
 constexpr int all = 1, sounding = 2, firstGroup = 3;
 constexpr float soundingFloor = 0.001f; // -60 dBFS post-fader peak
-constexpr int levelPixels = 24;
+int levelPixels() noexcept { return look::fieldHeight + look::gap; }
 } // namespace
 MixChannelList::MixChannelList(AdiRootComponent &root) : root_(root) {
     setTitle("Mix View channels");
@@ -25,7 +25,7 @@ MixChannelList::MixChannelList(AdiRootComponent &root) : root_(root) {
     refresh.onClick = [this] { chooseFilter(); };
     list.setTitle("Channel list");
     list.setModel(this);
-    list.setRowHeight(20);
+    list.setRowHeight(look::fieldHeight + look::border / 2);
     list.setColour(juce::ListBox::backgroundColourId, look::panel);
     for (juce::Component *c : std::array<juce::Component *, 4>{&search, &list, &show, &refresh})
         addAndMakeVisible(*c);
@@ -106,7 +106,7 @@ int MixChannelList::level(const Entry &e) const {
         return 0;
     const float amplitude = meter->peak.load(std::memory_order_relaxed);
     const auto db = 20.f * std::log10(std::max(amplitude, soundingFloor));
-    return juce::roundToInt(std::clamp((db + 60.f) / 60.f, 0.f, 1.f) * levelPixels);
+    return juce::roundToInt(std::clamp((db + 60.f) / 60.f, 0.f, 1.f) * static_cast<float>(levelPixels()));
 }
 void MixChannelList::frame(const SnapshotReader &reader) {
     if (!isVisible())
@@ -167,23 +167,29 @@ void MixChannelList::paintListBoxItem(int row, juce::Graphics &g, int w, int h, 
     const auto &e = entries_[rows_[static_cast<size_t>(row)]];
     if (selected)
         g.fillAll(look::chooser);
-    const int left = std::min(w / 4, look::gap + 5 * e.depth);
+    const int left = std::min(w / 4, look::gap + look::border * e.depth);
+    const auto stripe = static_cast<int>(look::radiusThumb);
     g.setColour(e.colour);
-    g.fillRoundedRectangle(static_cast<float>(left), 4.f, 3.f, static_cast<float>(h - 8), 1.f);
+    g.fillRoundedRectangle(static_cast<float>(left), static_cast<float>(look::border), static_cast<float>(stripe),
+                           static_cast<float>(std::max(0, h - 2 * look::border)), look::hairline);
     g.setColour(look::text);
-    g.setFont(look::font(11.5f, e.group));
-    g.drawFittedText(e.name, left + 7, 0, std::max(0, w - left - levelPixels - 16), h,
+    g.setFont(look::font(look::fontBody, e.group));
+    g.drawFittedText(e.name, left + stripe + look::border, 0,
+                     std::max(0, w - left - levelPixels() - 2 * look::gap), h,
                      juce::Justification::centredLeft, 1);
     g.setColour(look::accent);
-    g.fillRect(w - levelPixels - 4, h / 2, e.level, 2);
+    g.fillRect(w - levelPixels() - look::border, h / 2, e.level, static_cast<int>(look::heavyLine));
 }
 void MixChannelList::resized() {
     auto r = getLocalBounds().reduced(look::gap);
-    search.setBounds(r.removeFromTop(25));
-    r.removeFromTop(3);
+    list.setColour(juce::ListBox::backgroundColourId, look::panel);
+    list.setRowHeight(look::fieldHeight + look::border / 2);
+    search.setTextToShowWhenEmpty("Find channel", look::textDim);
+    search.setBounds(r.removeFromTop(look::fieldHeight + look::gap));
+    r.removeFromTop(look::border / 2);
     if (refresh.isVisible())
-        refresh.setBounds(r.removeFromBottom(22));
-    show.setBounds(r.removeFromBottom(25));
+        refresh.setBounds(r.removeFromBottom(look::fieldHeight + look::border));
+    show.setBounds(r.removeFromBottom(look::fieldHeight + look::gap));
     list.setBounds(r);
 }
 } // namespace adi::ui

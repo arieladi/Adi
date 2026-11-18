@@ -1052,16 +1052,19 @@ void permanentMeter() {
     if (const auto captured=meter.display.captureSnapshot(); captured && captured->stereoEnvelope) {
         const auto beforeStyle = f.broker->stats();
         const auto oldBounds = meter.scaleBox.getBounds();
-        meter.setAppearance({design::Theme::Light, design::Density::Open});
+        const auto previous = look::appearance();
+        look::apply(ThemeId::Light, DensityId::Open);
+        meter.setAppearance(look::appearance());
         const auto light = softwarePicture(meter.display);
         meter.frame(f.broker,1,loudness);
-        check(light.getPixelAt(0,0).getARGB() == design::palette(design::Theme::Light).win &&
+        check(light.getPixelAt(0,0).getARGB() == themeFor(ThemeId::Light).frame &&
               meter.scaleBox.getHeight() > oldBounds.getHeight() && meter.display.captureSnapshot() == captured &&
               sibling.captureSnapshot() == captured && f.acquired == 1 && reads == 1 &&
               beforeStyle.consumers == f.broker->stats().consumers && beforeStyle.cursorReads == f.broker->stats().cursorReads &&
               beforeStyle.transforms == f.broker->stats().transforms,
               "meter appearance changes drawing and geometry while retaining its subscription, readings and analysis work");
-        meter.setAppearance({});
+        look::apply(previous.theme, previous.density);
+        meter.setAppearance(previous);
         const auto image=softwarePicture(meter.display);
         meter.floatButton.setToggleState(false,juce::sendNotificationSync);
         check(!samePixels(image,softwarePicture(meter.display)) && meter.display.captureSnapshot()==captured,
@@ -1117,6 +1120,18 @@ void mixAnalyserPages() {
     pages.setPage(Pages::Page::Spectrum); pages.frame(f.broker, reader, 1, 2);
     check(f.broker->stats().consumers == 1 && pages.detail.view.track() == 1 &&
           pages.detail.modeBox.isItemEnabled(7), "single Spectrum retains the one-second option and releases other tiles");
+    const auto previous = adi::ui::look::appearance();
+    const auto compactControl = pages.pageBox.getHeight();
+    const auto beforeLayout = f.broker->stats();
+    adi::ui::look::apply(adi::ui::ThemeId::Light, adi::ui::DensityId::Open);
+    pages.setAppearance(adi::ui::look::appearance());
+    pages.frame(f.broker, reader, 1, 2);
+    check(pages.pageBox.getHeight() > compactControl && pages.detail.view.track() == 1 &&
+              f.broker->stats().consumers == beforeLayout.consumers &&
+              f.broker->stats().transforms == beforeLayout.transforms,
+          "open-density analyser controls relayout without replacing their measurements");
+    adi::ui::look::apply(previous.theme, previous.density);
+    pages.setAppearance(previous);
     pages.sourceBox.setSelectedId(2, juce::sendNotificationSync); pages.frame(f.broker, reader, 1, 3);
     check(pages.detail.view.track() == 3, "Follow selection follows the current stable track ID");
     pages.sourceBox.setSelectedId(4, juce::sendNotificationSync); pages.frame(f.broker, reader, 1, 3);

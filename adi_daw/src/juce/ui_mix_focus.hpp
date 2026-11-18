@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
-#include "adi/ui/design_tokens.hpp"
 #include "adi/dsp/masking.hpp"
 #include "adi/ui/shared_analysis.hpp"
+#include "ui_look.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
 namespace adi::ui {
 class AdiRootComponent;
@@ -20,7 +20,7 @@ class MixFocus final : public juce::Component {
     void suspend(bool);
     void visibilityChanged() override;
     void parentHierarchyChanged() override;
-    void setAppearance(design::Appearance);
+    void setAppearance(look::Appearance);
     void resized() override;
     void paint(juce::Graphics &) override;
     juce::ComboBox available;
@@ -30,7 +30,7 @@ class MixFocus final : public juce::Component {
     std::function<void()> onMembersChanged;
 
   private:
-    design::Appearance appearance_;
+    look::Appearance appearance_ = look::appearance();
     struct Member {
         std::int64_t id{};
         juce::Colour colour;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
-#include "adi/ui/design_tokens.hpp"
+#include "ui_look.hpp"
 #include "adi/ui/mix_view_provider.hpp"
 #include "ui_stack.hpp"
 #include "ui_mix_channels.hpp"
@@ -41,19 +41,18 @@ class EyeButton final : public juce::Button {
 class MixSongStrip final : public juce::Component {
   public:
     explicit MixSongStrip(AdiRootComponent&);
-    void frame(const SnapshotReader&, std::int64_t tick, design::Appearance);
+    void frame(const SnapshotReader&, std::int64_t tick, look::Appearance);
     void paint(juce::Graphics&) override;
     void mouseDown(const juce::MouseEvent&) override;
     void mouseDrag(const juce::MouseEvent&) override;
     void mouseUp(const juce::MouseEvent&) override;
     std::int64_t tickAt(float x) const noexcept;
-    static constexpr int height = 62;
   private:
     void drawSong(juce::Graphics&, const SnapshotReader&);
     int headX(std::int64_t tick) const noexcept;
     void moveHead(int);
     AdiRootComponent& root_;
-    design::Appearance appearance_;
+    look::Appearance appearance_;
     juce::Image map_;
     std::uint64_t generation_{};
     const void* snapshot_{};
@@ -71,13 +70,9 @@ class MixViewPanel final : public juce::Component {
     static constexpr int kTabCount = 7;
     static constexpr std::array<const char *, kTabCount> kTabNames{"OVERVIEW", "STACK", "SCOPE & PHASE",
                                                                    "SPECTROGRAM", "CTZ CASCADE", "ANALYSERS", "FOCUS"};
-    // The tabs' widths, Live's 17 pt fields on its dark band.
-    static constexpr std::array<int, kTabCount> kTabWidths{72, 52, 100, 100, 92, 72, 66};
     static constexpr std::array<Tab, 3> pages{Tab::Stack, Tab::Focus, Tab::Analysis};
-    static constexpr int kHeaderHeight = 25;
     // The ★ Reference strip under the tabs (ADR-0209 d11): the track against the arrangement's
     // length, [REF] and [Reference Track].
-    static constexpr int kStripHeight = 30;
     explicit MixViewPanel(AdiRootComponent &);
     ~MixViewPanel() override;
     // The window's frame: the shown tab follows the view state, and STACK its rows.
@@ -115,14 +110,15 @@ class MixViewPanel final : public juce::Component {
     void adoptViewState(); // owner constructor body, after WindowState exists
     bool hasAnalyzerControlFocus() const;
     bool analyzerDockShown() const noexcept { return analyzerDock.isVisible(); }
-    static constexpr int kStackMinimumWidth = 320, kDockMinimumWidth = 240, kDockGap = 6;
-    static constexpr int kDockMinimumHeight = 420, kHeaderSingleRowWidth = 632;
+    static constexpr int kStackMinimumWidth = 320, kDockMinimumWidth = 240;
+    static constexpr int kDockMinimumHeight = 420;
     void suspendAnalysis(bool value) { mainMeter.suspend(value); spectrum.suspend(value); focusPage.suspend(value); info.preview.suspend(value); analysers.suspend(value); analyzerDock.suspend(value); }
 
   private:
     AdiRootComponent &root_;
     int shownTab_ = -1;
-    int headerHeight_ = kHeaderHeight;
+    int headerHeight_ = 0;
+    look::Appearance appliedAppearance_;
     bool layoutPending_ = false, appliedDock_ = false, ownerReady_ = false;
     int appliedWidth_ = 300;
     juce::Rectangle<int> appliedBody_, appliedStrip_;

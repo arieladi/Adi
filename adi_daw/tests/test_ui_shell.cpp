@@ -1054,14 +1054,14 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
             headers.mouseDrag(dragAt(headers, from, to, mods));
             const auto shown = headers.drop();
             if (shown) {
-                // The line, white, where the drop would land; or the group outlined.
+                // The line, bright, where the drop would land; or the group outlined.
                 juce::Image image(juce::Image::ARGB, headers.getWidth(), headers.getHeight(), true, juce::SoftwareImageType{});
                 {
                     juce::Graphics g(image);
                     headers.paintEntireComponent(g, true);
                 }
                 const int y = shown->into != 0 ? topOf(shown->into) + 1 : shown->y;
-                lineShown = image.getPixelAt(headers.nameLeft(shown->depth) + 30, y) == juce::Colours::white;
+                lineShown = image.getPixelAt(headers.nameLeft(shown->depth) + 30, y) == look::textBright;
             }
             if (shots != nullptr)
                 picture((std::string(shots) + "-dragging.png").c_str());
@@ -3236,6 +3236,172 @@ void clipClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     commands.detach(root);
     document->release();
 }
+// E5: ADI's import prompt (Live 12 manual 9.2; ADR-0132 d6): a drop asks while
+// `editing.importOptions` is "ask", its choices all off by default and kept as the last ones.
+void importPrompt(AppCommands &commands, settings::AppSettings &settings, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "import-prompt.adi", true, {}, error);
+    check(document != nullptr, "a project for the import prompt");
+    if (!document)
+        return;
+    const auto wav = dir / "Prompted.wav";
+    {
+        std::vector<float> samples(24000, .2f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Pcm16);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+    }
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "import-prompt");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.importAudio = [&](const std::string &path, AudioImport &out, std::string &why) {
+        if (document->prepareImport(path, 1'700'000'000'000'000, out))
+            return true;
+        why = document->error();
+        return false;
+    };
+    // As the app's worker does, here on the spot.
+    std::vector<ImportChoices> asked;
+    root.importMaterial = [&](const std::string &path, std::int64_t track, std::int64_t pos, const ImportChoices &choices,
+                              AdiRootComponent::MaterialDone done) {
+        asked.push_back(choices);
+        auto job = document->materialJob(path, track, pos, choices, 1'700'000'000'000'000);
+        auto prepared = ProjectDocument::prepareMaterial(job);
+        const auto clip = document->commitMaterial(prepared, job);
+        document->synchronise();
+        done(clip, clip != 0 ? std::string{} : document->error());
+        return true;
+    };
+    root.setSize(1440, 900);
+    root.frame();
+    commands.activate(root);
+    std::string why;
+    // A fresh settings file: every choice off, and the prompt asks.
+    {
+        settings::AppSettings fresh(appdata::App::Daw, dir / "import-settings.json");
+        check(importChoicesFrom(fresh) == ImportChoices{} && importAsks(fresh), "the prompt's defaults are all off, and it asks");
+    }
+    settings.set("editing.importOptions", std::string("ask"), {}, why);
+    check(keepImportChoices(settings, ImportChoices{}, why), "the choices start off");
+    const auto audioTrack = [&] {
+        for (const auto &t : root.reader().tracks())
+            if (t->kind == "audio")
+                return t->id;
+        return std::int64_t{0};
+    }();
+    const auto clipsOn = [&] {
+        const auto *t = root.reader().findTrack(audioTrack);
+        return t != nullptr ? t->clips.size() : std::size_t{0};
+    };
+    // A drop asks first, every choice off.
+    check(root.dropAudio(wav.string(), audioTrack, 0, "Prompted") && root.importPrompt() != nullptr &&
+              root.importPrompt()->isVisible() && clipsOn() == 0,
+          "a drop opens the prompt and imports nothing yet");
+    if (auto *prompt = root.importPrompt()) {
+        check(prompt->choices() == ImportChoices{} && !prompt->mode.isEnabled(), "every choice off; the Warp mode waits for Warp");
+        prompt->copy.setToggleState(true, juce::dontSendNotification);
+        prompt->warp.setToggleState(true, juce::sendNotificationSync);
+        check(prompt->mode.isEnabled(), "Warp on offers its mode");
+        prompt->warp.setToggleState(false, juce::sendNotificationSync);
+        if (const auto folder = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {}); folder.isNotEmpty()) {
+            juce::Image picture(juce::Image::ARGB, 2 * root.getWidth(), 2 * root.getHeight(), true, juce::SoftwareImageType{});
+            {
+                juce::Graphics g(picture);
+                g.addTransform(juce::AffineTransform::scale(2.f));
+                root.paintEntireComponent(g, true);
+            }
+            const auto file = juce::File(folder).getChildFile("adi-import-prompt.png");
+            file.deleteFile();
+            juce::FileOutputStream out(file);
+            juce::PNGImageFormat().writeImageToStream(picture, out);
+        }
+        prompt->answer(true); // as the Import button does (a button click is asynchronous)
+    }
+    root.frame();
+    check(root.importPrompt() == nullptr && asked.size() == 1 && asked[0].copyIn && !asked[0].warp && clipsOn() == 1,
+          "Import: the file is imported with Copy on, as one clip");
+    check(settings.get("files.copyImportedMedia") == "always", "the choice is kept as the last one");
+    // The next drop asks again, with the last choices; Cancel imports nothing.
+    check(root.dropAudio(wav.string(), audioTrack, 4 * textproj::kWhole, "Prompted") && root.importPrompt() != nullptr &&
+              root.importPrompt()->choices().copyIn,
+          "the prompt opens again with the last choices");
+    if (auto *prompt = root.importPrompt())
+        prompt->answer(false); // as Cancel does
+    root.frame();
+    check(root.importPrompt() == nullptr && asked.size() == 1 && clipsOn() == 1, "Cancel imports nothing");
+    // Not asking: the last choices are used straight away.
+    settings.set("editing.importOptions", std::string("never"), {}, why);
+    const bool silent = root.dropAudio(wav.string(), audioTrack, 4 * textproj::kWhole, "Prompted");
+    root.frame();
+    check(silent && root.importPrompt() == nullptr && asked.size() == 2 && asked[1].copyIn && clipsOn() == 2,
+          "with the prompt off, the last choices import at once");
+    // All off and not asking: the plain import, as before E5.
+    keepImportChoices(settings, ImportChoices{}, why);
+    const bool plain = root.dropAudio(wav.string(), audioTrack, 8 * textproj::kWhole, "Prompted");
+    root.frame();
+    check(plain && asked.size() == 2 && clipsOn() == 3, "every choice off: the plain import, no material import");
+    // The prompt's keys, and a second drop while it is open.
+    settings.set("editing.importOptions", std::string("ask"), {}, why);
+    check(root.dropAudio(wav.string(), audioTrack, 12 * textproj::kWhole, "Prompted") && root.importPrompt() != nullptr,
+          "the prompt again");
+    check(!root.dropAudio(wav.string(), audioTrack, 16 * textproj::kWhole, "Prompted") &&
+              root.error() == "Answer the import prompt first.",
+          "a second drop waits for the open prompt, and says so");
+    if (auto *prompt = root.importPrompt()) {
+        check(prompt->keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) && root.importPrompt() != nullptr && clipsOn() == 3,
+              "another key stays with the prompt: Delete deletes nothing behind it");
+        prompt->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+    }
+    root.frame();
+    check(root.importPrompt() == nullptr && clipsOn() == 3, "Escape cancels");
+    check(root.dropAudio(wav.string(), audioTrack, 12 * textproj::kWhole, "Prompted") && root.importPrompt() != nullptr,
+          "and again");
+    if (auto *prompt = root.importPrompt())
+        prompt->keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
+    root.frame();
+    check(root.importPrompt() == nullptr && clipsOn() == 4, "Return imports");
+    // A refused file leaves nothing: Warp on a file with no beat, dropped below the tracks.
+    settings.set("editing.importOptions", std::string("never"), {}, why);
+    ImportChoices warped;
+    warped.warp = true;
+    keepImportChoices(settings, warped, why);
+    const auto trackCount = root.reader().tracks().size();
+    const auto headBefore = document->ops().nextUndo();
+    root.dropAudio(wav.string(), 0, 0, "Prompted");
+    root.frame();
+    const auto headAfter = document->ops().nextUndo();
+    check(root.reader().tracks().size() == trackCount && headBefore && headAfter && headAfter->txnId == headBefore->txnId &&
+              root.error().find("no steady beat") != std::string::npos && !root.importing(),
+          "a refused file below the tracks leaves no track and no undo step, and says why");
+    // Several files: the first refused stops the rest, and the Status Bar says so.
+    root.dropAudioFiles({{wav.string(), "Prompted"}, {wav.string(), "Prompted"}}, audioTrack, 20 * textproj::kWhole, false);
+    root.frame();
+    check(clipsOn() == 4 && root.error().find("(0 files imported; 1 not tried.)") != std::string::npos,
+          "a refusal part-way through says what landed and what was not tried");
+    // The worker busy: the drop says so.
+    auto material = root.importMaterial;
+    root.importMaterial = [](const std::string &, std::int64_t, std::int64_t, const ImportChoices &,
+                             AdiRootComponent::MaterialDone) { return false; };
+    root.dropAudio(wav.string(), audioTrack, 20 * textproj::kWhole, "Prompted");
+    check(!root.importing() && root.error().find("still being prepared") != std::string::npos && clipsOn() == 4,
+          "a worker still busy: the drop says to drop it again");
+    root.importMaterial = material;
+    // Copy set to "ask": the prompt asks even with the import options off, and "ask" stays.
+    keepImportChoices(settings, ImportChoices{}, why);
+    settings.set("files.copyImportedMedia", std::string("ask"), {}, why);
+    check(importAsks(settings) && root.dropAudio(wav.string(), audioTrack, 20 * textproj::kWhole, "Prompted") &&
+              root.importPrompt() != nullptr,
+          "Copy on \"ask\" asks on every drop");
+    if (auto *prompt = root.importPrompt())
+        prompt->answer(true);
+    root.frame();
+    check(settings.get("files.copyImportedMedia") == "ask" && clipsOn() == 5, "and the answer leaves \"ask\" as it was");
+    keepImportChoices(settings, ImportChoices{}, why);
+    settings.set("files.copyImportedMedia", std::string("never"), {}, why);
+    settings.set("editing.importOptions", std::string("ask"), {}, why);
+    settings.save(why);
+    commands.detach(root);
+    document->release();
+}
 // E3: the …Time commands and Insert Silence (Live 12 manual 6.11, 41.5; N17): across every track,
 // locators and the loop moving with the time.
 void timeCommands(AppCommands &commands, const std::filesystem::path &dir) {
@@ -3784,6 +3950,28 @@ void clipView(AppCommands &commands, const std::filesystem::path &dir, bool writ
     auto &panel = root.clipView;
     const auto x = [&geo](std::int64_t tick) { return static_cast<float>(geo.x(tick)); };
     const auto lane = [&root](std::int64_t id) { return static_cast<float>(laneTop(root, id) + 30); };
+
+    // A MIDI clip shows its notes in the Arrangement (DF-W21): where a note sounds, the clip's body
+    // holds its bar; where none does, and in an empty clip, the body is plain.
+    {
+        juce::Image image(juce::Image::ARGB, canvas.getWidth(), canvas.getHeight(), true, juce::SoftwareImageType{});
+        {
+            juce::Graphics g(image);
+            canvas.paintEntireComponent(g, true);
+        }
+        const int top = laneTop(root, 1) + 14, bottom = laneTop(root, 1) + 44;
+        const auto marks = [&](std::int64_t tick) {
+            const int column = static_cast<int>(geo.x(tick));
+            int count = 0;
+            for (int y = top + 1; y < bottom; ++y)
+                count += image.getPixelAt(column, y) != image.getPixelAt(column, top) ? 1 : 0;
+            return count;
+        };
+        check(marks(bar + beat / 2) > 0 && marks(bar + beat + beat / 2) > 0 && marks(2 * bar + beat / 2) > 0,
+              "a MIDI clip draws a bar where each of its three notes sounds");
+        check(marks(bar + 3 * beat + beat / 2) == 0, "and nothing where no note sounds");
+        check(marks(4 * bar + beat / 2) == 0, "an empty MIDI clip's body is plain");
+    }
 
     // Hidden until asked for; the Device View is where it was.
     const auto deviceAlone = root.deviceArea();
@@ -5686,7 +5874,7 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
     {
         using Colours = NoteEditor::NoteColours;
         const auto paler = [&](int velocity) {
-            return panel.colour().interpolatedWith(juce::Colours::white, 0.55f * static_cast<float>(127 - velocity) / 126.f);
+            return panel.colour().interpolatedWith(look::textBright, 0.55f * static_cast<float>(127 - velocity) / 126.f);
         };
         check(ed.noteColours == Colours::Clip && !panel.coloursBox().isEmpty() && panel.headerArea().contains(panel.coloursBox()) &&
                   !panel.coloursBox().intersects(panel.findBox()) && panel.coloursMenu().getNumItems() == 5,
@@ -5702,12 +5890,12 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
               "by pitch: every C has one colour in any octave; E and G have their own");
         check(panel.chooseColours(4) && ed.noteFill(note(1)) == ed.noteFill(note(2)) && ed.noteFill(note(1)) == ed.noteFill(note(70)),
               "by channel: these notes are all on one channel, and one colour");
-        check(panel.chooseColours(5) && ed.noteFill(note(70)) == juce::Colour(0xff6e6e6e) && ed.noteFill(note(1)) == ed.noteFill(note(80)) &&
+        check(panel.chooseColours(5) && ed.noteFill(note(70)) == look::noteOutOfScale && ed.noteFill(note(1)) == ed.noteFill(note(80)) &&
                   ed.noteFill(note(1)) != ed.noteFill(note(2)) && ed.noteFill(note(2)) != ed.noteFill(note(4)),
               "by scale degree: the root, the third and the fifth each have a colour; the C# outside C Major is dark grey");
         ed.select({2});
-        check(ed.keyPressed(key('0')) && !note(2).active && ed.noteFill(note(2)) == juce::Colour(0xff9a9a9a) && panel.chooseColours(2) &&
-                  ed.noteFill(note(2)) == juce::Colour(0xff9a9a9a),
+        check(ed.keyPressed(key('0')) && !note(2).active && ed.noteFill(note(2)) == look::mutedClip && panel.chooseColours(2) &&
+                  ed.noteFill(note(2)) == look::mutedClip,
               "a deactivated note is grey whatever the notes are coloured by");
         check(ed.keyPressed(key('0')) && note(2).active && panel.chooseColours(1) && ed.noteColours == Colours::Clip && !panel.chooseColours(9),
               "activated again; the clip's colours again");
@@ -9425,20 +9613,25 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
             panel.song.paint(g);
             return image.getPixelAt(x, y).getARGB();
         };
+        const auto saved = look::appearance();
         const auto end = panel.song.tickAt(static_cast<float>(panel.song.getWidth()));
-        for (const auto theme : {design::Theme::Dark, design::Theme::MixDark, design::Theme::MidGrey, design::Theme::Light}) {
-            const auto colours = design::palette(theme);
-            panel.song.frame(root.reader(), end, {theme, design::Density::Compact});
-            check(pixel(0, 0) == colours.win, "cached song background changes when the theme changes on the same snapshot");
-            const int firstBarX = 8;
-            const auto y = panel.song.getHeight() - design::metrics(design::Density::Open).pillHeight - 2;
+        const auto &open = densityFor(DensityId::Open);
+        for (const auto theme : kThemes) {
+            look::apply(theme, DensityId::Compact);
+            panel.song.frame(root.reader(), end, look::appearance());
+            check(pixel(0, 0) == look::frame.getARGB(),
+                  "cached song background changes when the theme changes on the same snapshot");
+            const int firstBarX = open.gap;
+            const auto y = panel.song.getHeight() - open.fieldHeight - open.border / 2;
             const auto compact = pixel(firstBarX, y);
-            panel.song.frame(root.reader(), end, {theme, design::Density::Open});
-            check(pixel(firstBarX, y) == colours.ctl && compact != colours.ctl,
-                  "open density gives the bar ruler more space without moving its seek hit targets");
+            look::apply(theme, DensityId::Open);
+            panel.song.frame(root.reader(), end, look::appearance());
+            check(pixel(firstBarX, y) == look::gridLine.getARGB() && compact != look::gridLine.getARGB(),
+                  "open density gives the bar ruler more room");
         }
+        look::apply(saved.theme, saved.density);
         panel.frame(root.reader());
-        check(pixel(0, 0) == design::palette(commands.designAppearance().theme).win,
+        check(pixel(0, 0) == look::frame.getARGB(),
               "the Mix View frame restores the existing shared theme preference");
     }
     check(root.transport.mix.getToggleState(), "the control bar's Mix button is lit");
@@ -9453,8 +9646,24 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
     check(panel.tab() == MixViewPanel::Tab::Stack && panel.tabs[1]->getToggleState() && panel.stack.isVisible() &&
               panel.stack.model().shownCount() == 4,
           "STACK shows, lit, with a row for each channel");
-    check(panel.body().contains(panel.stack.getBounds()) && panel.body().getY() >= MixViewPanel::kHeaderHeight,
+    check(panel.body().contains(panel.stack.getBounds()) && panel.body().getY() >= look::mixHeaderHeight,
           "under the tabs");
+    {
+        const auto saved = look::appearance();
+        const auto bounds = panel.getBounds();
+        panel.setSize(1400, 800);
+        look::apply(ThemeId::Dark, DensityId::Compact);
+        panel.frame(root.reader());
+        const auto compact = panel.song.getHeight();
+        look::apply(ThemeId::MixView, DensityId::Open);
+        panel.frame(root.reader());
+        check(panel.song.getHeight() == densityFor(DensityId::Open).mixSongHeight &&
+                  panel.song.getHeight() > compact && panel.body().contains(panel.stack.getBounds()),
+              "an open Mix View redraws and relays out when the shared theme and density change");
+        look::apply(saved.theme, saved.density);
+        panel.setBounds(bounds);
+        panel.frame(root.reader());
+    }
     {
         const auto before = panel.getBounds();
         check(!root.state().mixAnalyzerDock && !panel.analyzerDockShown(), "right analyzer dock is opt-in by default");
@@ -10898,6 +11107,74 @@ int main(int argc, char **argv) {
               a.transport.play.glyph == BarItem::Glyph::Play,
           "the transport's buttons are Live's glyphs, named for the Info View");
     reference(a, "root-default", write);
+    // The theme and density tables (DF-W24). Dark is the default; Mid grey is the window as built
+    // before the sheets, value for value: a window made in it draws the golden drawn before them,
+    // pixel for pixel (root-default-midgrey.png is that golden, kept). Each other theme and Open
+    // draw a window too.
+    {
+        check(look::themeId() == ThemeId::Dark && look::densityId() == DensityId::Compact &&
+                  look::panel == juce::Colour(themeFor(ThemeId::Dark).panel) && look::controlBarHeight == 35,
+              "the window starts in Dark and Compact");
+        check(look::apply(ThemeId::MidGrey, DensityId::Compact) && look::panel == juce::Colour(0xff8f8f8f) &&
+                  look::liveLook().findColour(juce::ComboBox::backgroundColourId) == look::chooser,
+              "a theme set reaches the look:: colours and the JUCE controls' own");
+        AdiRootComponent grey(view, submitter, mailbox, commands, persistence, session, "grey");
+        grey.setSize(960, 540);
+        grey.frame();
+        reference(grey, "root-default-midgrey", write);
+        for (const auto id : kThemes)
+            for (const auto density : kDensities) {
+                look::apply(id, density);
+                AdiRootComponent other(view, submitter, mailbox, commands, persistence, session, "other");
+                other.setSize(960, 540);
+                other.frame();
+                juce::Image image(juce::Image::ARGB, 960, 540, true, juce::SoftwareImageType{});
+                {
+                    juce::Graphics g(image);
+                    other.paintEntireComponent(g, true);
+                }
+                check(image.getPixelAt(2, 300) == look::frame || image.getPixelAt(2, 300) == look::panel ||
+                          image.getPixelAt(2, 300) == look::band,
+                      "another theme and density draw the window in their own colours");
+                check(other.transport.getHeight() == look::controlBarHeight,
+                      "the Control Bar takes the density's height");
+                // The PR's picture (ADI_UI_PARITY): each theme and density, at twice the size.
+                if (const auto folder = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {}); folder.isNotEmpty()) {
+                    juce::Image twice(juce::Image::ARGB, 1920, 1080, true, juce::SoftwareImageType{});
+                    {
+                        juce::Graphics g(twice);
+                        g.addTransform(juce::AffineTransform::scale(2.f));
+                        other.paintEntireComponent(g, true);
+                    }
+                    const auto file = juce::File(folder).getChildFile(
+                        juce::String("adi-theme-") + juce::String(std::string(themeName(id))) + "-" +
+                        juce::String(std::string(densityName(density))) + ".png");
+                    file.deleteFile();
+                    juce::FileOutputStream out(file);
+                    juce::PNGImageFormat().writeImageToStream(twice, out);
+                }
+            }
+        check(!look::apply(ThemeId::MixView, DensityId::Open), "setting the same pair again changes nothing");
+        // The settings select the same theme and density tables as the drawings.
+        std::string why;
+        settings.set("lookfeel.theme", std::string("light"), {}, why);
+        commands.reload();
+        check(look::themeId() == ThemeId::Light && look::densityId() == DensityId::Compact,
+              "Light uses Compact density by default");
+        check(settings.set("lookfeel.density", std::string("open"), {}, why) &&
+                  settings.set("lookfeel.theme", std::string("mixview"), {}, why),
+              "the settings accept Mix View and Open explicitly");
+        commands.reload();
+        check(look::appearance() == look::Appearance{ThemeId::MixView, DensityId::Open},
+              "the shared settings select Mix View and Open");
+        settings.set("lookfeel.theme", std::string("os"), {}, why);
+        commands.reload();
+        const auto systemTheme = juce::Desktop::getInstance().isDarkModeActive() ? ThemeId::Dark : ThemeId::Light;
+        check(look::themeId() == systemTheme, "the existing OS preference follows the system appearance");
+        settings.set("lookfeel.theme", std::string("dark"), {}, why);
+        settings.set("lookfeel.density", std::string("compact"), {}, why);
+        commands.reload();
+    }
     check(submitter.submit(track(1)).ok, "commit between window frames");
     const auto before = b.generation();
     a.frame();
@@ -13743,6 +14020,7 @@ int main(int argc, char **argv) {
     automationArm(commands, temp.path());
     sendKnobs(commands, temp.path());
     audioDrop(commands, temp.path());
+    importPrompt(commands, settings, temp.path());
     browserDevices(commands, temp.path());
     splitAndRangeEdits(commands, settings, temp.path());
     clipClipboard(commands, temp.path());

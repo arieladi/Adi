@@ -12,10 +12,10 @@ class MeasurementRow final : public juce::Component {
   public:
     MeasurementRow() {
         name.setJustificationType(juce::Justification::centredLeft);
-        name.setFont(look::font(10.f)); addAndMakeVisible(name);
+        name.setFont(look::font(look::fontSmall)); addAndMakeVisible(name);
         view.setMode(Mode::ChannelReadout); addAndMakeVisible(view);
     }
-    static int nameWidth(int width) { return std::min(125, width / 4); }
+    static int nameWidth(int width) { return std::min(look::mixAnalyserChannelNameWidth, width / 4); }
     void resized() override {
         auto area = getLocalBounds();
         name.setBounds(area.removeFromLeft(nameWidth(area.getWidth())));
@@ -38,7 +38,15 @@ MixInfoAnalyser::MixInfoAnalyser() {
 }
 void MixInfoAnalyser::resized() {
     auto r = getLocalBounds();
-    modeBox.setBounds(r.removeFromBottom(std::min(20, r.getHeight() / 3))); preview.setBounds(r);
+    modeBox.setBounds(r.removeFromBottom(std::min(look::mixAnalyserInfoControlHeight, r.getHeight() / 3)));
+    preview.setBounds(r);
+}
+void MixInfoAnalyser::setAppearance(look::Appearance next) {
+    if (appearance_ == next) return;
+    const bool layoutChanged = next.density != appearance_.density;
+    appearance_ = next;
+    if (layoutChanged) resized();
+    repaint();
 }
 void MixInfoAnalyser::frame(const std::shared_ptr<SharedAnalysis> &broker, std::int64_t track,
                             const SharedSpectrumView &settings) {
@@ -54,19 +62,32 @@ void MixInfoAnalyser::frame(const std::shared_ptr<SharedAnalysis> &broker, std::
 class ChannelAnalysisTable final : public juce::Component, private juce::ListBoxModel {
   public:
     explicit ChannelAnalysisTable(MixAnalysers &owner) : owner_(owner), list_("Channel measurements", this) {
-        list_.setRowHeight(24);
+        list_.setRowHeight(look::mixAnalyserMeasurementHeight);
         list_.setColour(juce::ListBox::backgroundColourId, look::display);
         addAndMakeVisible(list_);
     }
     ~ChannelAnalysisTable() override { list_.setModel(nullptr); }
     void refresh() { list_.updateContent(); repaint(); }
-    void resized() override { list_.setBounds(getLocalBounds().withTrimmedTop(33)); }
+    void appearanceChanged(bool layoutChanged) {
+        list_.setColour(juce::ListBox::backgroundColourId, look::display);
+        if (layoutChanged) {
+            list_.setRowHeight(look::mixAnalyserMeasurementHeight);
+            forVisible([](MeasurementRow &row, std::int64_t) { row.name.setFont(look::font(look::fontSmall)); });
+            resized();
+        }
+        repaint();
+    }
+    void resized() override {
+        const int headerHeight = titleHeight() + look::fieldHeight + juce::roundToInt(look::hairline);
+        list_.setBounds(getLocalBounds().withTrimmedTop(headerHeight));
+    }
     void paint(juce::Graphics &g) override {
-        g.fillAll(look::display); g.setColour(look::textOnBand); g.setFont(look::font(11.f, true));
-        g.drawText("Channel analysis / latest window", 3, 0, getWidth()-6, 15, juce::Justification::centredLeft, true);
+        g.fillAll(look::display); g.setColour(look::textOnBand); g.setFont(look::font(look::fontLabel, true));
+        const auto title = getLocalBounds().withHeight(titleHeight()).reduced(juce::roundToInt(look::radiusThumb), 0);
+        g.drawText("Channel analysis / latest window", title, juce::Justification::centredLeft, true);
         const int width = list_.getVisibleRowWidth();
-        auto labels = juce::Rectangle<int>(0, 15, width, 17);
-        g.setFont(look::font(9.f)); g.setColour(look::textDim);
+        auto labels = juce::Rectangle<int>(0, titleHeight(), width, look::fieldHeight);
+        g.setFont(look::font(look::fontMicro)); g.setColour(look::textDim);
         g.drawText("Channel", labels.removeFromLeft(MeasurementRow::nameWidth(width)), juce::Justification::centredLeft);
         constexpr std::array titles{"Peak dBFS", "Crest dB", "Side %", "Corr.", "Clips", "M LUFS"};
         for (int i = 0; i < static_cast<int>(titles.size()); ++i) {
@@ -87,6 +108,7 @@ class ChannelAnalysisTable final : public juce::Component, private juce::ListBox
     }
     std::weak_ptr<const MainMeterSource> mainMeter;
   private:
+    static int titleHeight() noexcept { return juce::roundToInt(look::fontTitle); }
     template<class Fn> void forVisible(Fn visitor) {
         const int first = std::max(0, list_.getViewport()->getViewPositionY() / list_.getRowHeight());
         const int last = std::min(getNumRows(), first + list_.getNumRowsOnScreen() + 2);
@@ -102,6 +124,7 @@ class ChannelAnalysisTable final : public juce::Component, private juce::ListBox
         if (!row) row = std::make_unique<MeasurementRow>();
         const auto &channel = owner_.channels_[static_cast<std::size_t>(i)];
         if (row->view.track() != channel.id) row->view.present({}, 0);
+        row->name.setFont(look::font(look::fontSmall));
         row->name.setText(juce::String::fromUTF8(channel.name.c_str()), juce::dontSendNotification);
         row->view.suspend(owner_.suspended_);
         return row.release();
@@ -218,20 +241,29 @@ void MixAnalysers::setMainMeterSource(const std::shared_ptr<const MainMeterSourc
     detail.view.setMainMeterSource(source); table_->mainMeter = source;
     for (auto &tile : tiles_) tile.setMainMeterSource(source);
 }
+void MixAnalysers::setAppearance(look::Appearance next) {
+    if (appearance_ == next) return;
+    const bool layoutChanged = next.density != appearance_.density;
+    appearance_ = next;
+    table_->appearanceChanged(layoutChanged);
+    if (layoutChanged) resized();
+    repaint();
+}
 void MixAnalysers::resized() {
     auto area = getLocalBounds();
-    auto top = area.removeFromTop(std::min(26, area.getHeight()));
-    pageBox.setBounds(top.removeFromLeft(std::min(190, getWidth()/2)).reduced(1));
-    sourceBox.setBounds(top.removeFromLeft(std::min(220, top.getWidth())).reduced(1));
+    const int hairline = juce::roundToInt(look::hairline);
+    auto top = area.removeFromTop(std::min(look::mixAnalyserControlHeight, area.getHeight()));
+    pageBox.setBounds(top.removeFromLeft(std::min(look::mixAnalyserPageWidth, getWidth()/2)).reduced(hairline));
+    sourceBox.setBounds(top.removeFromLeft(std::min(look::mixAnalyserSourceWidth, top.getWidth())).reduced(hairline));
     if (page_ != Page::All) {
         if (page_ == Page::Analysis) table_->setBounds(area); else detail.setBounds(area);
         return;
     }
-    const int cols = area.getWidth() >= 840 ? 3 : 2, rows = 6 / cols;
+    const int cols = area.getWidth() >= look::mixAnalyserWideGridWidth ? 3 : 2, rows = 6 / cols;
     for (int i = 0; i < 6; ++i) {
         const int col = i % cols, row = i / cols;
         const int x = area.getWidth()*col/cols, y = area.getHeight()*row/rows;
-        auto cell = juce::Rectangle<int>(x, area.getY()+y, area.getWidth()*(col+1)/cols-x, area.getHeight()*(row+1)/rows-y).reduced(1);
+        auto cell = juce::Rectangle<int>(x, area.getY()+y, area.getWidth()*(col+1)/cols-x, area.getHeight()*(row+1)/rows-y).reduced(hairline);
         if (i == 5) table_->setBounds(cell); else tiles_[static_cast<std::size_t>(i)].setBounds(cell);
     }
 }
