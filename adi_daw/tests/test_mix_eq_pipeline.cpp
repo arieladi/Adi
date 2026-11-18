@@ -67,9 +67,10 @@ template<class Sample> void splitAudio(double rate, int channels) {
 }
 void externalDynamics() {
     constexpr int frames = 256;
+    enum class Route { Tone, Silent, Absent, Removed };
     for (bool external : {false, true})
         for (bool active : {false, true})
-            for (bool silent : {false, true}) {
+            for (auto route : {Route::Tone, Route::Silent, Route::Absent, Route::Removed}) {
                 auto device = make();
                 for (const auto &[id, value] : std::array<std::pair<const char *, double>, 4>{
                          {{"9", 1}, {"17", active ? 1. : 0.}, {"15", .3}, {"1", external ? 1. : 0.}}})
@@ -83,17 +84,18 @@ void externalDynamics() {
                 engine::NodeIo io;
                 io.in = input.data();
                 io.out = output.data();
-                io.sidechain = key.data();
                 io.channels = 2;
                 io.frames = frames;
                 io.sampleRate = 48000;
                 io.configuredLatency = device->latencySamples();
                 for (int block = 0; block < 650; ++block) {
+                    io.sidechain = route == Route::Absent || (route == Route::Removed && block >= 200)
+                                       ? nullptr : key.data();
                     for (int i = 0; i < frames; ++i) {
                         const auto tone =
                             std::sin((block * frames + i) * 2 * 3.141592653589793 * 1000 / 48000);
                         l[i] = r[i] = static_cast<float>(std::pow(10., -.9) * tone);
-                        k[i] = silent ? 0.f : static_cast<float>(.5 * tone);
+                        k[i] = route == Route::Silent ? 0.f : static_cast<float>(.5 * tone);
                         if (block > 550)
                             inEnergy += double(l[i]) * l[i];
                     }
@@ -104,7 +106,7 @@ void externalDynamics() {
                             outEnergy += double(x) * x;
                 }
                 const auto gain = 10 * std::log10(outEnergy / inEnergy);
-                const bool reducing = active && (!external || !silent);
+                const bool reducing = active && (!external || route == Route::Tone);
                 check(reducing ? gain < -10 : std::abs(gain) < .01,
                       "native EQ external/internal/silent-key controls produce the "
                       "intended audible dynamics");
