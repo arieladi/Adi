@@ -8873,6 +8873,32 @@ void pluginWindows(AppCommands &commands, const std::filesystem::path &dir) {
         view.gone = [&] { return editorGone; };
         return view;
     };
+    {
+        auto &stack = root.mixViewPanel.stack;
+        root.setMixView(true, false);
+        stack.channelScope.setSelectedId(2, juce::sendNotificationSync);
+        refresh();
+        const auto at = stack.model().shownIndex(2);
+        stack::ItemGeo chip;
+        if (at) stack.model().forEachChainItem(*at, [&](const auto &item) {
+            if (item.ref.device == 3) chip = item;
+        });
+        check(chip.pill && chip.ref.device == 3, "an external device has a compact chip at the normal row height");
+        const auto point = stack.listArea().getPosition().toFloat() + juce::Point<float>(
+            static_cast<float>(chip.x + chip.width / 2), static_cast<float>(chip.top + chip.height / 2));
+        const auto before = root.undoTitle(false);
+        stack.mouseDown(pressAt(stack, point));
+        stack.mouseUp(pressAt(stack, point));
+        check(opened == 1 && root.pluginWindowOpen(3) && root.state().mixView && root.state().mixViewTab == 1 &&
+              root.undoTitle(false) == before, "one chip click opens its editor over STACK without a document edit");
+        stack.keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
+        check(opened == 1 && root.pluginWindowOpen(3) && root.state().mixView,
+              "Enter on the focused chip reuses the same floating editor");
+        host.close(AdiRootComponent::pluginWindowKey(3));
+        root.setMixView(false, false);
+        opened = 0;
+        refresh();
+    }
     auto &panels = root.devices.panels;
     check(panels.size() == 3 && panels[0]->wrench.isVisible() && !panels[1]->wrench.isVisible() &&
               panels[2]->wrench.isVisible(),
@@ -9827,7 +9853,7 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
         auto document = ProjectDocument::open(dir / "mixview-devices.adi", true, test::knobsLoader(), error);
         check(document != nullptr, "a document for actual-chain Mix View controls");
         if (document) {
-            document->store().db().exec(std::string("INSERT INTO plugin_refs(id,format,uid,name) VALUES(30,'clap','") +
+            document->store().db().exec(std::string("INSERT INTO plugin_refs(id,format,uid,name) VALUES(30,'internal','") +
                                         test::kKnobsUid + "','UI knobs')");
             std::vector<OpRequest> make(3);
             make[0].opType = "chain.create";
@@ -9959,12 +9985,14 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                 const auto compactTime = std::max(dragTime + 20,
                     static_cast<stack::TimeMs>(juce::Time::getMillisecondCounterHiRes()));
                 surface.model().setAutoZoom(false, compactTime);
+                actual.devices.fold(30);
+                actual.devices.fold(31);
                 surface.model().setBaseHeight(44, compactTime);
                 surface.frameAt(actual.reader(), compactTime + 200);
                 stack::ItemGeo folded;
                 if (const auto i = surface.model().shownIndex(2))
                     surface.model().forEachChainItem(*i, [&](const auto &item) { if (item.ref.device == 30) folded = item; });
-                check(folded.pill && !findPanel(30), "compact tiers fold a plug-in without leaving hidden controls active");
+                check(folded.pill && !findPanel(30), "folding a built-in collapses its tile without leaving hidden controls active");
                 if (folded.pill) {
                     const auto geo = surface.model().row(*surface.model().shownIndex(2));
                     const auto p = surface.listArea().getPosition().toFloat() +
@@ -9997,6 +10025,8 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                 }
                 const auto restoreTime = std::max(compactTime + 210,
                     static_cast<stack::TimeMs>(juce::Time::getMillisecondCounterHiRes()));
+                actual.devices.fold(30);
+                actual.devices.fold(31);
                 surface.model().setBaseHeight(100, restoreTime);
                 surface.model().setAutoZoom(true, restoreTime);
                 surface.model().focusItem(stable, restoreTime);

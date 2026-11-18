@@ -437,7 +437,7 @@ void StackTab::refreshRows(const SnapshotReader &reader, stack::TimeMs time) {
             for (const auto &d : *state_->publication)
                 state_->chain.push_back({d.track, d.id, d.instance,
                     d.plugin ? stack::ItemClass::Plugin : stack::ItemClass::View, d.name, d.available, d.enabled,
-                    !d.plugin && mix::functionForUid(d.uid) != nullptr, root.devices.folded(d.id)});
+                    !d.plugin && mix::functionForUid(d.uid) != nullptr, d.plugin || root.devices.folded(d.id)});
         stack::tracksFromSnapshot(reader, root.arrangement.geometry, provider(), state_->chain, state_->input);
         effects(model().setRows(state_->input.input(generation, state_->revision), time), false);
         if (!alive || state_->frame != frame || state_->layout != layout) return;
@@ -786,8 +786,12 @@ void StackTab::mouseDown(const juce::MouseEvent &e) {
     const auto button = e.mods.isPopupMenu()          ? stack::Button::Right
                         : e.mods.isMiddleButtonDown() ? stack::Button::Middle
                                                       : stack::Button::Left;
-    const auto fx = model().pointerDownPresented(p.x, p.y, button, mods(e.mods),
+    auto fx = model().pointerDownPresented(p.x, p.y, button, mods(e.mods),
                                                  e.getNumberOfClicks(), presented, clockNow());
+    const auto* clicked = device(fx.hit.item.device);
+    const bool pluginChip = button == stack::Button::Left && fx.hit.part == stack::HitPart::ChainPill &&
+                            clicked && clicked->plugin;
+    if (pluginChip) fx.showDevices = {};
     effects(fx, e.eventComponent == &state_->canvas);
     if (!alive)
         return;
@@ -806,6 +810,10 @@ void StackTab::mouseDown(const juce::MouseEvent &e) {
         }
         if (!alive) return;
         layoutRows();
+        return;
+    }
+    if (pluginChip) {
+        if (validTarget(fx.hit.item)) root.openPluginWindow(fx.hit.item.device);
         return;
     }
     if ((fx.hit.part == stack::HitPart::ChainPill || fx.hit.part == stack::HitPart::ChainItem) &&
@@ -877,6 +885,11 @@ bool StackTab::keyPressed(const juce::KeyPress &key) {
     const auto target = model().focus().item;
     if (target.place == stack::ItemPlace::Chain) {
         const auto code = key.getKeyCode();
+        if (code == juce::KeyPress::returnKey && validTarget(target))
+            if (const auto* data = device(target.device); data && data->plugin) {
+                root.openPluginWindow(target.device);
+                return true;
+            }
         if (key.getModifiers().isCommandDown()) {
             std::optional<DeviceChainStrip::Clip> clip;
             if (code == 'x' || code == 'X') clip = DeviceChainStrip::Clip::Cut;
