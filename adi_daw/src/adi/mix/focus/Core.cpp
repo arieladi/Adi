@@ -80,6 +80,7 @@ struct Coefficients {
     std::uint64_t version=0;
     bool kernelsValid=false;
     std::array<IirCoefficients,kNodes> iir;
+    std::array<double,kNodes> sidechainCalibration{};
     // One coherent extraction kernel per node serves both independent streams.
     std::array<std::vector<Complex>,kNodes> first,second;
 };
@@ -186,6 +187,12 @@ struct Core::Impl {
     void build(Coefficients &destination,const Settings &s,std::uint64_t version,const Coefficients *previous) {
         destination.settings=s;destination.version=version;
         destination.kernelsValid=false;
+        for(std::size_t b=0;b<kNodes;++b) {
+            const double f=s.nodes[b].frequencyHz;
+            destination.sidechainCalibration[b]=s.engine==Engine::Fir?
+                17.56*std::exp(3.112e-5*f)-16.77*std::exp(-.01135*f):
+                15.33*std::exp(-6.118e-5*f)-9.135*std::exp(-.003684*f);
+        }
         if(s.engine!=Engine::Fir) {
             for(std::size_t b=0;b<kNodes;++b) {
                 auto &c=destination.iir[b];const auto &node=s.nodes[b];
@@ -564,16 +571,17 @@ struct Core::Impl {
         }
         std::array<double,kNodes> thresholds{},attacks{},releases{},midWeight{},sideWeight{};
         bool anySolo=false;
+        std::array<std::size_t,kNodes> activeNodes{};
+        std::size_t activeCount=0;
         for(std::size_t b=0;b<kNodes;++b) {
             const auto &node=s.nodes[b];
-            const double f=plan.settings.nodes[b].frequencyHz;
-            const double calibration=difference?0.:(fir?
-                17.56*std::exp(3.112e-5*f)-16.77*std::exp(-.01135*f):
-                15.33*std::exp(-6.118e-5*f)-9.135*std::exp(-.003684*f));
+            if(!node.enabled) continue;
+            activeNodes[activeCount++]=b;
+            const double calibration=difference?0.:plan.sidechainCalibration[b];
             thresholds[b]=std::min(0.,(difference?node.differenceDb:node.thresholdDb)+calibration);
             attacks[b]=std::exp(-1./(rate*.001*node.attackMs));releases[b]=std::exp(-1./(rate*.001*node.releaseMs));
             midWeight[b]=std::min(1.,2.*(1.-node.position));sideWeight[b]=std::min(1.,2.*node.position);
-            anySolo=anySolo||(node.enabled&&node.solo&&!node.bypass);
+            anySolo=anySolo||(node.solo&&!node.bypass);
             if(!fir) for(std::size_t c=0;c<2;++c)
                 iir[c][b].configure(plan.iir[b],plan.settings.nodes[b].frequencyHz,plan.settings.nodes[b].q);
         }
@@ -622,8 +630,9 @@ struct Core::Impl {
                 stats.firJobVersion=jobTag.version;stats.firJobMask=jobTag.mask;
                 stats.firPreviousVersion=previousTag.version;stats.firPreviousMask=previousTag.mask;
             } else {
-                for(std::size_t c=0;c<2;++c) for(std::size_t b=0;b<kNodes;++b) {
-                    const auto &node=s.nodes[b];if(!node.enabled) continue;
+                for(std::size_t c=0;c<2;++c) for(std::size_t index=0;index<activeCount;++index) {
+                    const auto b=activeNodes[index];
+                    const auto &node=s.nodes[b];
                     auto &state=iir[c][b];
                     const double filteredKey=state.key[1].tick(state.key[0].tick(k[c]));
                     const double filteredMain=difference?state.main[1].tick(state.main[0].tick(x[c])):0.;
