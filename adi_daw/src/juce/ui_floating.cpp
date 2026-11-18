@@ -115,12 +115,7 @@ struct FloatingHost::Entry {
         }
         // A key held from here comes up here: the main window lets it go.
         bool keyStateChanged(bool isKeyDown, juce::Component *) override { return h.root_.keyStateChanged(isKeyDown); }
-        void closeButtonPressed() override {
-            e.closing = true;
-            if (e.component.getComponent() == &h.root_.mixViewPanel)
-                h.root_.mixViewPanel.stack.suspendParameters(true);
-            setVisible(false);
-        }
+        void closeButtonPressed() override { h.requestClose(e.key); }
         void minimisationStateChanged(bool minimised) override {
             if (e.component.getComponent() == &h.root_.mixViewPanel) {
                 h.root_.mixViewPanel.suspendAnalysis(minimised);
@@ -208,14 +203,18 @@ bool FloatingHost::openView(const std::string &key, std::int64_t id,
     e->scaled = scaled;
     return install(std::move(e));
 }
+void FloatingHost::setMixPanelSuspended(Entry &entry, bool suspended) {
+    if (entry.component.getComponent() != &root_.mixViewPanel) return;
+    if (suspended) root_.mixViewPanel.mainMeter.stopAudition();
+    root_.mixViewPanel.stack.suspendParameters(suspended);
+}
 void FloatingHost::show(const std::string &key, bool on) {
     const auto it = entries_.find(key);
     if (it == entries_.end())
         return;
     auto &e = *it->second;
     e.hidden = !on;
-    if (e.component.getComponent() == &root_.mixViewPanel)
-        root_.mixViewPanel.stack.suspendParameters(!on || e.closing || (e.window && e.window->isMinimised()));
+    setMixPanelSuspended(e, !on || e.closing || (e.window && e.window->isMinimised()));
     if (auto *analysis = dynamic_cast<AnalyzerWorkspace *>(e.component.getComponent()))
         analysis->suspend(!on || e.closing || (e.window && e.window->isMinimised()));
     if (native_ && e.window && !e.closing)
@@ -250,10 +249,7 @@ void FloatingHost::frame(const std::string &key) {
         return;
     auto &e = *it->second;
     if (!alive_(e.device)) {
-        e.closing = true;
-        if (e.component.getComponent() == &root_.mixViewPanel)
-            root_.mixViewPanel.stack.suspendParameters(true);
-        e.window->setVisible(false);
+        requestClose(key);
         return;
     }
     SnapshotReader reader(project_.current());
@@ -304,8 +300,7 @@ void FloatingHost::close(const std::string &key) {
         return;
     auto &e = *it->second;
     save(e, false);
-    if (e.component.getComponent() == &root_.mixViewPanel)
-        root_.mixViewPanel.stack.suspendParameters(true);
+    setMixPanelSuspended(e, true);
     // Gone before its content leaves it: an empty window never shows (the director's R3).
     e.window->setVisible(false);
     e.window->clearContentComponent();
@@ -324,8 +319,7 @@ void FloatingHost::requestClose(const std::string &key) {
     if (it == entries_.end())
         return;
     it->second->closing = true;
-    if (it->second->component.getComponent() == &root_.mixViewPanel)
-        root_.mixViewPanel.stack.suspendParameters(true);
+    setMixPanelSuspended(*it->second, true);
     if (auto *analysis = dynamic_cast<AnalyzerWorkspace *>(it->second->component.getComponent()))
         analysis->suspend(true);
     if (it->second->window)
@@ -344,8 +338,7 @@ void FloatingHost::closeAll(bool remember) {
     while (!entries_.empty()) {
         auto &e = *entries_.begin()->second;
         save(e, remember);
-        if (e.component.getComponent() == &root_.mixViewPanel)
-            root_.mixViewPanel.stack.suspendParameters(true);
+        setMixPanelSuspended(e, true);
         e.window->setVisible(false);
         e.window->clearContentComponent();
         if (e.dock && e.component) {

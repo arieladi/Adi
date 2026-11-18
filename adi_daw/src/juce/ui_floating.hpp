@@ -89,6 +89,7 @@ class FloatingHost {
     struct Entry;
     bool install(std::unique_ptr<Entry>);
     void save(Entry &, bool open);
+    void setMixPanelSuspended(Entry &, bool suspended);
     AdiRootComponent &root_;
     AppCommands &commands_;
     ViewStateStore &states_;

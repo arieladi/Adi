@@ -14,6 +14,8 @@ class MixOutputMeter final : public juce::Component {
                const std::shared_ptr<const MainMeterSource> &loudness = {});
     void suspend(bool value);
     void visibilityChanged() override;
+    // Ends an active listen synchronously when the containing window is hidden.
+    void stopAudition();
     void setAuditionSink(std::function<void(engine::MainAudition)> sink);
     juce::ComboBox listenBox;
     void setAppearance(design::Appearance);
@@ -26,7 +28,6 @@ class MixOutputMeter final : public juce::Component {
 
   private:
     design::Appearance appearance_;
-    void stopAudition();
     std::function<void(engine::MainAudition)> audition_;
     void paintReadings(juce::Graphics &);
     double offsetDb() const noexcept;

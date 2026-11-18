@@ -9851,8 +9851,25 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                   root.keyPressed(juce::KeyPress(juce::KeyPress::F4Key)) && root.state().mixView &&
                   host.content("Mix View") == &panel,
               "F4 toggles it both ways in its window");
-        // Its own close button: the host collects the window, and the Mix View is closed.
-        host.close("Mix View");
+        // No frame, timer, or collect between the action and the monitor assertion.
+        using Audition = engine::MainAudition;
+        Audition listening = Audition::Stereo;
+        panel.mainMeter.setAuditionSink([&](Audition mode) { listening = mode; });
+        const auto listen = [&] {
+            panel.mainMeter.listenBox.setSelectedId(5, juce::sendNotificationSync);
+            return listening == Audition::Side;
+        };
+        const auto stereo = [&] { return listening == Audition::Stereo && panel.mainMeter.listenBox.getSelectedId() == 1; };
+        check(listen(), "detached Main can audition the side signal");
+        host.show("Mix View", false);
+        check(stereo() && host.contains("Mix View"), "hiding the window immediately restores Stereo without collecting it");
+        host.show("Mix View", true);
+        check(stereo() && listen(), "reshowing the window keeps Stereo until a new listen");
+        auto* detached = dynamic_cast<juce::DocumentWindow*>(host.window("Mix View"));
+        if (detached) detached->closeButtonPressed();
+        check(detached && stereo() && host.contains("Mix View"), "native title-bar close restores Stereo before the entry is collected");
+        panel.mainMeter.setAuditionSink({});
+        host.collect();
         syncMixView(host, root);
         check(!root.state().mixView && root.state().mixViewDetached && !panel.isVisible(),
               "a window closed by its own button closes the Mix View");
