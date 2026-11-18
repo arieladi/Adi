@@ -405,7 +405,7 @@ constexpr std::array analyzerModes{
     SharedSpectrumView::Mode::Spectrum, SharedSpectrumView::Mode::ClassicScope,
     SharedSpectrumView::Mode::Spectrogram, SharedSpectrumView::Mode::Meters,
     SharedSpectrumView::Mode::Phase, SharedSpectrumView::Mode::Compare,
-    SharedSpectrumView::Mode::SpectrumAverage, SharedSpectrumView::Mode::Scope
+    SharedSpectrumView::Mode::SpectrumAverage, SharedSpectrumView::Mode::Scope, SharedSpectrumView::Mode::StereoEnvelope
 };
 }
 AnalyzerWorkspace::AnalyzerWorkspace() {

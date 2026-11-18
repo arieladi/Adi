@@ -3,6 +3,7 @@ add_library(adi_stereo_envelope_meter STATIC src/adi/dsp/stereo_envelope_meter.c
 target_include_directories(adi_stereo_envelope_meter PUBLIC src)
 target_compile_features(adi_stereo_envelope_meter PUBLIC cxx_std_20)
 target_link_libraries(adi_stereo_envelope_meter PRIVATE adi_warnings)
+target_link_libraries(adi_core PRIVATE adi_stereo_envelope_meter)
 set_target_properties(adi_stereo_envelope_meter PROPERTIES POSITION_INDEPENDENT_CODE ON INTERPROCEDURAL_OPTIMIZATION FALSE)
 if(MSVC)
     target_compile_options(adi_stereo_envelope_meter PRIVATE /fp:precise)

@@ -382,6 +382,7 @@ struct SharedAnalysis::CaptureDomain {
     explicit CaptureDomain(CaptureRequest r) : request(r) {}
     CaptureRequest request;
     dsp::TriggeredScope scope;
+    dsp::StereoEnvelopeMeter meter;
     std::shared_ptr<const engine::ScopeTap> tap;
     engine::ScopeTap::Cursor cursor;
     std::atomic<std::int64_t> consumed{0};
@@ -399,7 +400,9 @@ struct SharedAnalysis::CaptureDomain {
         result.store({});
         ++epoch;
         bool ready = false;
-        if (tap) {
+        if (tap && request.mode == CaptureMode::StereoEnvelope) {
+            ready = meter.prepare({tap->sampleRate(), .6, .5, .5, 1.e-6});
+        } else if (tap) {
             auto settings = request.settings;
             settings.sampleRate = tap->sampleRate();
             if (scope.settings() && *scope.settings() == settings) {
@@ -414,10 +417,21 @@ struct SharedAnalysis::CaptureDomain {
     bool needsWork() const noexcept {
         return active.load() && available.load() && tap && tap->written() != consumed.load();
     }
+    bool feedMeter(std::span<const float> left, std::span<const float> right) {
+        if (meter.process(left, right)) return true;
+        // A bad sample ends the stream. Restart after the last bad pair,
+        // independent of the host's block boundaries or the worker read size.
+        meter.reset(); ++gaps; ++epoch; result.store({});
+        auto start = left.size();
+        while (start && std::isfinite(left[start - 1]) && std::isfinite(right[start - 1])) --start;
+        return start < left.size() && meter.process(left.subspan(start), right.subspan(start));
+    }
     bool process(std::span<float> left, std::span<float> right, std::size_t &reads, std::size_t &samples) {
         std::lock_guard lock(mutex);
         if (!needsWork()) return false;
         const auto end = tap->written();
+        const bool stereo = request.mode == CaptureMode::StereoEnvelope;
+        bool meterAdvanced = false;
         while (cursor.next < end && reads < kMaxReadsPerFrame && samples < kMaxSamplesPerFrame) {
             const auto length = std::min({left.size(), kMaxSamplesPerFrame - samples,
                                           static_cast<std::size_t>(end - cursor.next)});
@@ -428,15 +442,20 @@ struct SharedAnalysis::CaptureDomain {
                 read.status == Status::Discontinuity) {
                 ++gaps;
                 if (read.status == Status::Overrun) ++overruns;
-                scope.reset();
+                if (stereo) { meter.reset(); meterAdvanced = false; } else scope.reset();
                 ++epoch;
                 result.store({});
                 if (read.status != Status::Discontinuity) continue;
             }
             if (!read.frames) break;
-            auto lane = (request.channel == Channel::Left ? left : right).first(static_cast<std::size_t>(read.frames));
+            const auto count = static_cast<std::size_t>(read.frames);
+            samples += count;
+            if (stereo) {
+                meterAdvanced = feedMeter(left.first(count), right.first(count));
+                continue;
+            }
+            auto lane = (request.channel == Channel::Left ? left : right).first(count);
             for (float &sample : lane) if (!std::isfinite(sample)) sample = 0;
-            samples += lane.size();
             if (!scope.processTrustedFinite(lane, read.firstSequence)) {
                 available.store(false);
                 result.store({});
@@ -444,21 +463,27 @@ struct SharedAnalysis::CaptureDomain {
             }
         }
         consumed.store(cursor.next);
-        const auto current = scope.current();
-        const auto previous = scope.previous();
-        const auto old = result.load();
         const auto pending = std::max<std::int64_t>(0, tap->written() - cursor.next);
-        if (old && old->currentSerial == current.serial && old->current.size() == current.columns.size() &&
-            old->pendingFrames == pending) return false;
-        if (current.columns.empty() && previous.columns.empty()) return false;
-        // Only the last two valid sweeps at the common consumed-sample boundary
-        // are visible. Never publish storage still owned by the trigger machine.
+        if (stereo && !meterAdvanced) return false;
         try {
-            auto next = std::make_shared<CaptureResult>();
-            next->current.assign(current.columns.begin(), current.columns.end());
-            next->previous.assign(previous.columns.begin(), previous.columns.end());
-            next->currentSerial = current.serial;
-            next->previousSerial = previous.serial;
+            std::shared_ptr<CaptureResult> next;
+            if (stereo) {
+                next = std::make_shared<CaptureResult>();
+                next->stereoEnvelope = meter.reading();
+            } else {
+                const auto current = scope.current();
+                const auto previous = scope.previous();
+                const auto old = result.load();
+                if (old && old->currentSerial == current.serial && old->current.size() == current.columns.size() &&
+                    old->pendingFrames == pending) return false;
+                if (current.columns.empty() && previous.columns.empty()) return false;
+                next = std::make_shared<CaptureResult>();
+                next->current.assign(current.columns.begin(), current.columns.end());
+                next->previous.assign(previous.columns.begin(), previous.columns.end());
+                next->currentSerial = current.serial;
+                next->previousSerial = previous.serial;
+            }
+            next->endSequence = cursor.next;
             next->generation = tap->generation();
             next->sourceEpoch = epoch;
             next->sampleRate = tap->sampleRate();
@@ -865,13 +890,18 @@ SharedAnalysis::Lease SharedAnalysis::acquire(const Request &request) {
 SharedAnalysis::CaptureLease SharedAnalysis::acquireCapture(const CaptureRequest &request) {
     state_->ownerOnly();
     CaptureRequest key = request;
+    if (key.mode == CaptureMode::StereoEnvelope) {
+        // This reading always uses both physical lanes and has one profile per tap.
+        key.channel = Channel::Mid;
+        key.settings = {};
+    } else if (key.mode != CaptureMode::TriggeredScope) return {};
     key.settings.sampleRate = 48000.; // identity is independent of tap discovery
     const auto point = key.source.point;
     const bool device = point == engine::ScopePoint::DeviceInput || point == engine::ScopePoint::DeviceOutput;
     if (key.source.track <= 0 || point < engine::ScopePoint::PostFader || point > engine::ScopePoint::DeviceOutput ||
-        (device ? key.source.device <= 0 : key.source.device != 0) ||
-        (key.channel != Channel::Left && key.channel != Channel::Right) ||
-        !dsp::TriggeredScope::validSettings(key.settings)) return {};
+        (device ? key.source.device <= 0 : key.source.device != 0)) return {};
+    if (key.mode == CaptureMode::TriggeredScope && ((key.channel != Channel::Left && key.channel != Channel::Right) ||
+        !dsp::TriggeredScope::validSettings(key.settings))) return {};
     std::unique_lock lock(state_->mutex);
     if (state_->closed) return {};
     for (const auto &domain : state_->captures) if (domain->request == key) {

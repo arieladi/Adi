@@ -130,8 +130,8 @@ void SharedSpectrumView::setClassicControls(const ClassicScopeControls &controls
     classicControls_ = controls;
     if (prior != controls) {
         classicSettings_ = controls.settings();
-        captureLease_.reset(); captureShown_.reset();
         if (mode_ == Mode::ClassicScope) {
+            captureLease_.reset(); captureShown_.reset();
             freshRequired_ = true; sourcePosition_ = {}; updateDemand();
         }
     }
@@ -151,7 +151,7 @@ void SharedSpectrumView::setSource(engine::ScopePoint point, std::int64_t device
 }
 void SharedSpectrumView::setChannel(SharedAnalysis::Channel channel) {
     if (channel_ == channel) return;
-    if (mode_ == Mode::ClassicScope) { channel_ = channel; return; } // Classic has an independent L/R selector.
+    if (usesContinuousCapture()) { channel_ = channel; return; } // Neither time-domain profile uses the spectrum lane.
     lease_.reset(); resetWindow(); mainMeter_.reset(); raster_.reset(); clearedRevision_ = clearedEpoch_ = clearedColumn_ = 0;
     sourcePosition_ = {}; freshRequired_ = false;
     if (mode_ == Mode::Compare) { comparison_.reset(); frozen_ = false; }
@@ -259,7 +259,7 @@ bool SharedSpectrumView::eligible() const noexcept {
     }
     return true;
 }
-void SharedSpectrumView::updateClassicDemand() noexcept {
+void SharedSpectrumView::updateCaptureDemand() noexcept {
     const auto before = status_;
     if (!eligible() || !broker_->active()) {
         if (captureLease_ || captureShown_) freshRequired_ = true;
@@ -269,8 +269,11 @@ void SharedSpectrumView::updateClassicDemand() noexcept {
         if (!captureLease_) {
             SharedAnalysis::CaptureRequest request;
             request.source = {track_, point_, device_};
-            request.channel = classicControls_.right ? SharedAnalysis::Channel::Right : SharedAnalysis::Channel::Left;
-            request.settings = classicSettings_;
+            if (mode_ == Mode::StereoEnvelope) request.mode = SharedAnalysis::CaptureMode::StereoEnvelope;
+            else {
+                request.channel = classicControls_.right ? SharedAnalysis::Channel::Right : SharedAnalysis::Channel::Left;
+                request.settings = classicSettings_;
+            }
             try { captureLease_ = broker_->acquireCapture(request); }
             catch (...) { captureLease_.reset(); }
             sourcePosition_ = captureLease_.sourcePosition();
@@ -327,7 +330,7 @@ bool SharedSpectrumView::holdOrResumeReference() noexcept {
 }
 void SharedSpectrumView::updateDemand() noexcept {
     if (mode_ == Mode::Compare) { updateComparisonDemand(); return; }
-    if (mode_ == Mode::ClassicScope) { updateClassicDemand(); return; }
+    if (usesContinuousCapture()) { updateCaptureDemand(); return; }
     const auto previous = status_;
     const bool hadMainMeter = mainMeter_.has_value();
     if (!eligible()) {
@@ -355,7 +358,7 @@ void SharedSpectrumView::updateDemand() noexcept {
             case Mode::Meters: request.outputs = SharedAnalysis::Meters; break;
             case Mode::Phase: request.outputs = SharedAnalysis::Phase; break;
             case Mode::Spectrogram: request.outputs = SharedAnalysis::Spectrogram; break;
-            case Mode::ClassicScope: case Mode::Compare: return;
+            case Mode::ClassicScope: case Mode::Compare: case Mode::StereoEnvelope: return;
             case Mode::SpectrumAverage: request.outputs = SharedAnalysis::Average1s; break;
             }
             try {
@@ -383,19 +386,22 @@ void SharedSpectrumView::updateDemand() noexcept {
 }
 void SharedSpectrumView::armFreshBoundary() noexcept {
     freshRequired_ = true;
-    sourcePosition_ = mode_ == Mode::ClassicScope ? captureLease_.sourcePosition() : lease_.sourcePosition();
+    sourcePosition_ = usesContinuousCapture() ? captureLease_.sourcePosition() : lease_.sourcePosition();
 }
-void SharedSpectrumView::frameClassic() noexcept {
+void SharedSpectrumView::frameCapture() noexcept {
     if (!captureLease_) return;
     broker_->requestFrame();
-    updateClassicDemand();
+    updateCaptureDemand();
     if (!captureLease_.available()) return;
     auto next = captureLease_.read();
     if ((!next && captureShown_) || (next && next->generation != sourcePosition_.generation)) {
         armFreshBoundary();
         next.reset();
     }
-    if (next && freshRequired_) {
+    if (next && freshRequired_ && mode_ == Mode::StereoEnvelope) {
+        if (next->endSequence <= sourcePosition_.written) next.reset();
+        else freshRequired_ = false;
+    } else if (next && freshRequired_) {
         // Never stitch buffered pre-resume data into the current picture. Keep
         // the column fence until every retained sweep starts after that fence.
         const auto old = [this](const auto &v) { return !v.empty() && v.front().firstSequence < sourcePosition_.written; };
@@ -404,13 +410,18 @@ void SharedSpectrumView::frameClassic() noexcept {
         else if (!old(next->current) && !old(next->previous)) freshRequired_ = false;
     }
     if (next != captureShown_) {
+        const bool sameReading = mode_ == Mode::StereoEnvelope && next && captureShown_ &&
+            next->sourceEpoch == captureShown_->sourceEpoch && next->generation == captureShown_->generation &&
+            next->stereoEnvelope == captureShown_->stereoEnvelope;
         captureShown_ = std::move(next); status_ = captureShown_ ? Status::Ready : Status::Waiting;
-        presentClassic();
+        if (mode_ == Mode::StereoEnvelope) {
+            if (!sameReading) repaint();
+        } else presentClassic();
     }
 }
 void SharedSpectrumView::frame() noexcept {
     updateDemand();
-    if (mode_ == Mode::ClassicScope) { frameClassic(); return; }
+    if (usesContinuousCapture()) { frameCapture(); return; }
     if (mode_ == Mode::Compare) {
         if (!comparison_) return;
         comparison_->frame();
@@ -582,6 +593,55 @@ void SharedSpectrumView::mouseMove(const juce::MouseEvent &e) {
 void SharedSpectrumView::mouseExit(const juce::MouseEvent &) {
     if (comparePointerX_ >= 0) { comparePointerX_ = -1; repaint(); }
 }
+void SharedSpectrumView::paintStereoEnvelope(juce::Graphics &g) {
+    auto area = getLocalBounds().toFloat().reduced(6.f);
+    if (area.isEmpty()) return;
+    const bool compact = area.getHeight() < 118.f || area.getWidth() < 220.f;
+    g.setColour(look::textOnBand); g.setFont(look::font(11.f, true));
+    g.drawText(frozen_ ? "Stereo Ballistics / Frozen" : "Stereo Ballistics", area.removeFromTop(15.f),
+               juce::Justification::centredLeft, true);
+    if (!captureShown_ || !captureShown_->stereoEnvelope) {
+        g.setColour(look::textDim);
+        g.drawFittedText(status_ == Status::Unavailable ? "Tap unavailable" : "Waiting for stereo audio",
+                         area.toNearestInt(), juce::Justification::centred, 2);
+        return;
+    }
+    const auto &reading = *captureShown_->stereoEnvelope;
+    const auto rail = area.removeFromBottom(std::min(26.f, area.getHeight() * .34f));
+    if (!compact) {
+        g.setFont(look::font(10.f)); g.setColour(look::textDim);
+        g.drawText("Sine RMS (fill)   /   Decaying peak (line)   /   dBFS", area.removeFromTop(16.f),
+                   juce::Justification::centredLeft, true);
+    }
+    const auto position = [](double amplitude) {
+        return amplitude > 0 ? static_cast<float>(std::clamp((20. * std::log10(amplitude) + 60.) / 63., 0., 1.)) : 0.f;
+    };
+    const auto half = area.getHeight() * .5f;
+    for (std::size_t channel = 0; channel < 2; ++channel) {
+        auto row = area.removeFromTop(half);
+        g.setFont(look::font(10.f, true)); g.setColour(look::textOnBand);
+        g.drawText(channel ? "R" : "L", row.removeFromLeft(15.f), juce::Justification::centredLeft);
+        if (!compact) {
+            const auto value = [](double amplitude) { return amplitude > 0 ? juce::String(20. * std::log10(amplitude), 1) : juce::String("-inf"); };
+            g.drawText(value(reading.sineReferencedRms[channel]) + " / " + value(reading.peak[channel]),
+                       row.removeFromRight(82.f), juce::Justification::centredRight);
+        }
+        const auto bar = row.withSizeKeepingCentre(row.getWidth(), std::min(16.f, row.getHeight() * .63f));
+        g.setColour(look::outline); g.fillRect(bar);
+        g.setColour(look::value.withAlpha(.8f)); g.fillRect(bar.withWidth(bar.getWidth() * position(reading.sineReferencedRms[channel])));
+        g.setColour(look::accent); g.fillRect(bar.withWidth(2.f).withX(bar.getX() + std::max(0.f, bar.getWidth() - 2.f) * position(reading.peak[channel])));
+    }
+    g.setFont(look::font(10.f)); g.setColour(look::textOnBand);
+    g.drawText("Sign agreement  " + juce::String(reading.signCoincidence, 2), rail.withHeight(13.f),
+               juce::Justification::centredLeft, true);
+    if (rail.getHeight() < 16.f) return;
+    const auto signBar = rail.withTrimmedTop(15.f).withHeight(3.f);
+    const float centre = signBar.getCentreX();
+    const float end = centre + static_cast<float>(std::clamp(reading.signCoincidence, -1., 1.)) * signBar.getWidth() * .5f;
+    g.setColour(look::outline); g.fillRect(signBar);
+    g.setColour(end < centre ? look::accent : look::value);
+    g.fillRect(std::min(centre, end), signBar.getY(), std::abs(centre - end), signBar.getHeight());
+}
 void SharedSpectrumView::paintComparison(juce::Graphics &g) {
     const auto pair = comparisonView();
     auto area = getLocalBounds().toFloat().reduced(5.f);
@@ -640,6 +700,7 @@ void SharedSpectrumView::paintComparison(juce::Graphics &g) {
 void SharedSpectrumView::paint(juce::Graphics &g) {
     g.fillAll(look::display);
     if (mode_ == Mode::Compare) { paintComparison(g); return; }
+    if (mode_ == Mode::StereoEnvelope) { paintStereoEnvelope(g); return; }
     if (mode_ == Mode::ClassicScope) return; // Original skin and trace are rendered by the child.
     const auto area = getLocalBounds().toFloat().reduced(5.f);
     if (area.isEmpty()) return;
@@ -788,7 +849,7 @@ AnalysisPane::AnalysisPane() {
     setTitle("Analysis");
     view.enableFullControls();
     view.onClassicFreeze = [this](bool held) { freezeButton.setToggleState(held, juce::dontSendNotification); };
-    modeBox.addItemList({"Spectrum", "Scope", "Meters", "Phase", "Spectrogram", "s(M)exoscope", "Spectrum Average (1 s)", "Compare Main / Selected"}, 1);
+    modeBox.addItemList({"Spectrum", "Scope", "Meters", "Phase", "Spectrogram", "s(M)exoscope", "Spectrum Average (1 s)", "Compare Main / Selected", "Stereo Ballistics"}, 1);
     sourceBox.addItemList({"Main", "Selected"}, 1);
     pointBox.addItemList({"Post Mixer", "Post FX", "Pre FX"}, 1);
     channelBox.addItemList({"Mid", "Side", "Left", "Right", "Stereo Power"}, 1);

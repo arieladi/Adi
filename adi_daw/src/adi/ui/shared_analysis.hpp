@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/dsp/spectrum.hpp"
+#include "adi/dsp/stereo_envelope_meter.hpp"
 #include "adi/dsp/triggered_scope.hpp"
 #include "adi/engine/scope.hpp"
 #include <array>
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace adi::ui {
@@ -120,14 +122,18 @@ class SharedAnalysis final {
     };
     // A continuous acquisition has its own sequence cursor. The physical tap
     // supplies sampleRate. Equal profiles on one lane share both sweeps.
+    enum class CaptureMode { TriggeredScope, StereoEnvelope };
     struct CaptureRequest {
         engine::ScopeSource source;
         Channel channel = Channel::Left;
         dsp::TriggeredScope::Settings settings;
+        CaptureMode mode = CaptureMode::TriggeredScope;
         bool operator==(const CaptureRequest &) const = default;
     };
     struct CaptureResult {
         std::vector<dsp::TriggeredScope::Column> current, previous;
+        std::optional<dsp::StereoEnvelopeMeter::Reading> stereoEnvelope;
+        std::int64_t endSequence = 0;
         double sampleRate = 0;
         std::uint64_t revision = 0, sourceEpoch = 0, generation = 0;
         std::uint64_t currentSerial = 0, previousSerial = 0, gapCount = 0, overrunCount = 0;

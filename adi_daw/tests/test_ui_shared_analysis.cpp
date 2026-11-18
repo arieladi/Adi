@@ -980,6 +980,43 @@ void classicScopeSurface() {
     check(!info.subscribed() && !pane.view.subscribed() && f.released == 1, "hide releases all analysis demand");
 }
 
+void stereoBallisticsSurface() {
+    using Mode = SharedSpectrumView::Mode;
+    Fixture f;
+    Root root; root.setBounds(0, 0, 900, 600); root.setVisible(true); root.addToDesktop(0);
+    adi::ui::AnalysisPane pane;
+    SharedSpectrumView info;
+    pane.setBounds(0, 0, 800, 395); info.setBounds(0, 420, 190, 115);
+    root.addAndMakeVisible(pane); root.addAndMakeVisible(info);
+    pane.setMode(Mode::StereoEnvelope); info.setMode(Mode::StereoEnvelope);
+    pane.frame(f.broker, 1, 2); info.present(f.broker, 1); info.frame();
+    check(pane.modeBox.getSelectedId() == 9 && !pane.channelBox.isEnabled() && pane.freezeButton.isVisible() &&
+          info.status() == SharedSpectrumView::Status::Waiting, "stereo ballistics is a visible optional two-channel meter");
+    const auto emptyPicture = softwarePicture(info);
+    f.write(); f.broker->pump(); pane.view.frame(); info.frame();
+    const auto initial = info.captureSnapshot();
+    check(initial && initial->stereoEnvelope && initial == pane.view.captureSnapshot() &&
+          initial->stereoEnvelope->peak[0] > .45 && initial->stereoEnvelope->signCoincidence > 0 &&
+          f.broker->stats().domains == 1 && f.broker->stats().transforms == 0 && f.acquired == 1 &&
+          !samePixels(emptyPicture, softwarePicture(info)), "visible compact meter draws real stereo data from one shared non-FFT source");
+    adi::ui::ClassicScopeControls controls; controls.removeDc = true;
+    info.setChannel(SharedAnalysis::Channel::Side); info.setClassicControls(controls);
+    check(info.captureSnapshot() == initial, "changing spectral lane or dormant scope settings preserves stereo metering state");
+    info.freeze(true);
+    f.write(1024); f.broker->pump(); pane.view.frame(); info.frame();
+    check(info.captureSnapshot() == initial && !info.subscribed() && pane.view.captureSnapshot() != initial,
+          "freezing the compact meter releases its reader while the full meter advances");
+    info.freeze(false); info.frame();
+    check(!info.captureSnapshot(), "resumed meter waits for a publication past its own sample boundary");
+    writeFrames(f, 7); f.broker->pump(); info.frame();
+    check(info.captureSnapshot() && info.captureSnapshot()->endSequence == 2055, "new stereo samples wake a resumed compact view");
+    pane.view.clear(); pane.view.frame();
+    check(!pane.view.captureSnapshot() && info.captureSnapshot(), "clearing one meter does not clear a sibling meter");
+    root.setVisible(false);
+    check(!info.subscribed() && !pane.view.subscribed() && f.broker->stats().domains == 0 && f.released == 1,
+          "last invisible stereo meter releases all analysis work");
+}
+
 void spectrumSlopeProjection() {
     using namespace adi::ui;
     constexpr std::array<std::array<double, 2>, 5> points{{{250., -9.}, {500., -4.5}, {1000., 0.}, {2000., 4.5}, {4000., 9.}}};
@@ -1072,7 +1109,7 @@ int main() {
     try { sharingAndVisibility(); sourceAndOwnerLifetime(); parentDestruction(); modesSourcesAndFreeze(); pendingSourceLease(); cappedFrozenHistoryAndIdleReset();
           mainReadoutFormatProjection(); mainMetersSharedPresentation(); compactAnalyzerDock(); palettesAndFrozenRaster(); restartedRasterDomain();
           freshActionsWithSharedConsumer(); backlogAndLifecycleFreshness(); spectrumSlopeProjection(); classicScopeSurface(); averageModeProjection();
-          compareModeProjection(); detachedAnalysisWorkspace(); }
+          compareModeProjection(); detachedAnalysisWorkspace(); stereoBallisticsSurface(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

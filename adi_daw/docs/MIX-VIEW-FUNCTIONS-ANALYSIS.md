@@ -58,6 +58,8 @@ The current views use 1024-sample Hann windows and an `N/4` hop. Scope displays 
 
 ## MX-30 capture boundary
 
+**Stereo Ballistics** shows left and right sine-referenced RMS as filled bars and decaying sample peaks as marks. Its signed stereo agreement gauge approaches +1 for matching polarities, −1 for opposing polarities and zero in silence. This meter uses a 600 ms amplitude decay, 500 ms integration for power and sign, and a −120 dBFS floor on each channel for sign detection. A full-scale steady sine reads approximately 0 dBFS RMS. Visible views on the same tap share one ordered sample stream and one meter calculation. Clear and Freeze affect the individual display. A seek, source change or invalid stereo pair starts a new measurement.
+
 `ScopeSource` names a channel tap or a particular authored device's input/output. `ScopeLease` negotiates history and follows source, rate and history generations. Each reader has an independent sequence cursor; it receives explicit not-ready, generation-change, overrun or discontinuity status. Logical one-sample automation segments coalesce into contiguous timestamp spans rather than exhausting the timestamp ring.
 
 Capture observes the graph's effective active/bypass/suspended signal at float32 or float64 without modifying it. Heard timestamps use the cached graph compensation and device latency. Each span also carries the audio-applied transport revision: even a same-position Locate breaks analysis continuity. UI intent does not relabel a callback already in flight; a fresh epoch requires a complete window from the newly applied revision. Multiple logical sources at the same physical port share one writer.
