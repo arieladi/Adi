@@ -10083,9 +10083,8 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                     surface.model().forEachChainItem(*i, [&](const auto &item) { if (item.ref.device == 30) folded = item; });
                 check(folded.pill && !findPanel(30), "folding a built-in collapses its tile without leaving hidden controls active");
                 if (folded.pill) {
-                    const auto geo = surface.model().row(*surface.model().shownIndex(2));
                     const auto p = surface.listArea().getPosition().toFloat() +
-                        juce::Point<float>(static_cast<float>(folded.x + folded.width / 2), static_cast<float>(geo.top + 6));
+                        juce::Point<float>(static_cast<float>(folded.x + folded.width / 2), static_cast<float>(folded.top + 10));
                     surface.mouseDown(pressAt(surface, p));
                     surface.mouseUp(pressAt(surface, p));
                     document->tick(35); actual.frame();
@@ -10103,7 +10102,7 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                     surface.model().scrollLane(surface.model().rowRef(2), 1, compactTime + 201);
                     surface.model().advance(compactTime + 208); // no new component presentation
                     const auto click = surface.listArea().getPosition().toFloat() + juce::Point<float>(
-                        static_cast<float>(secondPill.x + secondPill.width - 2), static_cast<float>(secondPill.top + 6));
+                        static_cast<float>(secondPill.x + secondPill.width / 2), static_cast<float>(secondPill.top + 10));
                     surface.mouseDown(pressAt(surface, click)); surface.mouseUp(pressAt(surface, click));
                     document->tick(37); actual.frame();
                     check(secondPill.pill && value(document->store(), "SELECT enabled FROM devices WHERE id=31") == "0" &&
