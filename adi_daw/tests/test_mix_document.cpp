@@ -11,8 +11,58 @@ using namespace adi;
 namespace {
 int checks=0,failures=0;
 void check(bool ok,const char* label){++checks;if(!ok){++failures;std::printf("FAIL %s\n",label);}}
+void replaceRemovedFunction() {
+    test::TempDirectory temp("mix_document", "reused-row");
+    std::string error;
+    auto doc = ui::ProjectDocument::open(temp.path() / "project.adi", true, device::withBuiltinDevices(), error);
+    if (!doc || !doc->addMixFunction(mix::Function::Compressor, 2)) {
+        check(false, "add original compressor through the function menu authority");
+        return;
+    }
+    auto find = [&](std::string_view uid) -> std::optional<ui::DevicePanelData> {
+        const auto publication = doc->parameterFeed().current();
+        for (const auto& row : *publication) if (row.uid == uid) return row;
+        return {};
+    };
+    const auto old = find("org.adidaw.mix.compressor");
+    check(old && old->available, "original compressor is published");
+    if (!old) return;
+    auto* compressor = doc->session().instanceFor(old->id);
+    doc->setParameterDemand(doc.get(), {old->id});
+    check(doc->deviceAction("device.remove", {{"id", old->id}}) &&
+          doc->addMixFunction(mix::Function::Limiter, 3), "remove highest device and add limiter on a different track");
+    const auto row = find("org.adidaw.mix.limiter");
+    check(row && row->available && row->track == 3 && row->id == old->id && row->instance != old->instance,
+          "same numeric id publishes the limiter with a new exact-runtime identity");
+    if (!row) return;
+    auto* limiter = doc->session().instanceFor(row->id);
+    const auto group = row->groups().find("0");
+    check(limiter && limiter != compressor && limiter->identity().uid == row->uid &&
+          group != row->groups().end() && group->second.groupId == "limiter" && !row->parameters().empty() &&
+          std::none_of(row->parameters().begin(), row->parameters().end(), [](const auto& p) { return p.missing; }),
+          "Device View and STACK feed exposes the actual limiter's available controls");
+    check(!doc->deviceTargetCurrent(old->id, old->runtime, old->instance),
+          "retained compressor editor cannot edit replacement");
+    const auto available = [&](std::string_view uid) {
+        const auto value = find(uid);
+        return value && value->available;
+    };
+    const bool undoAdd = doc->ops().undo().ok && doc->synchronise();
+    const bool undoRemove = doc->ops().undo().ok && doc->synchronise();
+    doc->tick(1);
+    check(undoAdd && undoRemove && doc->session().instanceFor(old->id) == compressor &&
+          available("org.adidaw.mix.compressor"),
+          "undo add and removal restores the compressor's original runtime");
+    const bool redoRemove = doc->ops().redo().ok && doc->synchronise();
+    const bool redoAdd = doc->ops().redo().ok && doc->synchronise();
+    doc->tick(2);
+    check(redoRemove && redoAdd && doc->session().instanceFor(old->id) == limiter &&
+          available("org.adidaw.mix.limiter"),
+          "redo restores the retained limiter");
+}
 }
 int main() {
+    replaceRemovedFunction();
     test::TempDirectory temp("mix_document","native-functions");std::string error;
     auto doc=ui::ProjectDocument::open(temp.path()/"project.adi",true,device::withBuiltinDevices(),error);
     check(doc!=nullptr,"native function document opens");if(!doc)return 2;
