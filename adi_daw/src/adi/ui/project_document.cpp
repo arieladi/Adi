@@ -3,6 +3,7 @@
 #include "adi/audio/decode.hpp"
 #include "adi/media/collect_export.hpp"
 #include "adi/mix_function_edit.hpp"
+#include "adi/device_key_routes.hpp"
 #include "juce/mix_function_host.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -77,6 +78,7 @@ std::unique_ptr<ProjectDocument> ProjectDocument::open(const std::filesystem::pa
         document->ops_.protectRoot(kNewProjectLabel);
         engine::SessionSpec spec;
         spec.sampleRate = document->view_.current()->sampleRate;
+        document->presetLoader_ = loader;
         if (!document->session_.load(*document->store_, std::move(loader), spec)) {
             error = document->session_.error();
             return {};
@@ -295,6 +297,13 @@ bool ProjectDocument::deviceAction(const std::string &op, Payload payload) {
     OpRequest r;
     r.opType = op;
     r.payload = std::move(payload);
+    if(op=="device.remove" || op=="device.setEnabled") {
+        const auto id=r.payload.value("id",std::int64_t{});
+        const auto row=std::find_if(session_.model().devices.begin(),session_.model().devices.end(),
+            [id](const auto& device){return device.id==id;});
+        const auto name=row==session_.model().devices.end()?std::string("device"):row->name;
+        r.label=(op=="device.remove"?"Remove ":r.payload.value("enabled",false)?"Enable ":"Disable ")+name;
+    }
     const auto result = ops_.submit(r);
     error_ = result.error;
     if (!result.ok || !synchronise())
@@ -333,6 +342,53 @@ bool ProjectDocument::insertBuiltin(const std::string &uid, std::int64_t track, 
     feed_.publish(session_, realisedGeneration_);
     return true;
 }
+std::vector<DeviceKeyChoice> ProjectDocument::deviceKeyChoices(const DevicePanelData& target) {
+    std::vector<DeviceKeyChoice> choices;
+    if(!deviceTargetCurrent(target.id,target.runtime,target.instance))return choices;
+    auto* instance=session_.instanceFor(target.id);
+    const bool keyAvailable=instance && instance->sidechainInputChannels()>0;
+    const auto& model=session_.model();
+    const rows::Routing* current=nullptr;std::size_t count=0;
+    for(const auto& route:model.routing)if(route.kind=="sidechain" && route.dstKind=="device" && route.dstId==target.id){current=&route;++count;}
+    if(!keyAvailable && count==0)return choices;
+    choices.push_back({{},"post_mixer","None",count==0,view_.generation()});
+    if(!keyAvailable)return choices; // recovery only; never fabricate an input
+    for(const auto& track:model.tracks){
+        if(track.kind=="vca")continue;
+        for(const auto& tap:{"pre_fx","post_fx","post_mixer"})
+            choices.push_back({track.id,tap,track.name,count==1 && current->enabled && current->srcKind=="track" && current->srcId==track.id && current->keyTap==tap});
+    }
+    for(auto& choice:choices)choice.generation=view_.generation();
+    return choices;
+}
+bool ProjectDocument::setDeviceKeyChoice(const DevicePanelData& target,const DeviceKeyChoice& choice) {
+    if(!synchronise())return false;
+    if(!choice.generation || choice.generation!=view_.generation()) {
+        error_="The project changed while choosing a sidechain. Open the menu again.";return false;
+    }
+    return setDeviceKey(target,choice.source,choice.tap);
+}
+bool ProjectDocument::setDeviceKey(const DevicePanelData& target,std::optional<std::int64_t> source,const std::string& tap) {
+    if(!deviceTargetCurrent(target.id,target.runtime,target.instance)) {error_="That device changed while choosing its sidechain.";return false;}
+    if(!synchronise())return false;
+    auto* instance=session_.instanceFor(target.id);
+    if(source && (!instance || instance->sidechainInputChannels()<=0)) {error_="That device has no declared auxiliary input.";return false;}
+    for(const auto& held:parameterOps_.pendingGestures())if(held.deviceId==target.id){error_="Finish the device edit before changing its sidechain.";return false;}
+    auto prepared=prepareDeviceKey(*store_,target.id,source,tap);
+    if(!prepared.ok){error_=prepared.error;return false;}
+    // Removing edges cannot introduce feedback or an unavailable tap. Keep
+    // recovery possible when another stored key is already unavailable.
+    if(source && !prepared.requests.empty() && !session_.validateDeviceKey(prepared.candidate,error_)) {
+        error_=error_.find("cycle")!=std::string::npos
+            ? "That sidechain would feed back into its own source. Choose an earlier tap or another channel."
+            : "That sidechain source or input is unavailable. Choose another source or remove the unavailable key.";
+        return false;
+    }
+    const auto result=ops_.commitPrepared(std::move(prepared),[](Store& store,PreparedDeviceKey& p,Actor actor){return commitDeviceKey(store,p,actor);});
+    error_=result.error;if(!result.ok || !synchronise())return false;
+    feed_.publish(session_,realisedGeneration_);return true;
+}
+
 bool ProjectDocument::addMixFunction(mix::Function kind, std::int64_t track) {
     const auto available = device::mixFunctionAvailability(kind);
     if (!available.ready) { error_ = available.reason; return false; }

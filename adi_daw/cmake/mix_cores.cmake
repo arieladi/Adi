@@ -10,11 +10,16 @@ add_subdirectory(src/adi/mix/carve)
 add_subdirectory(src/adi/mix/focus)
 add_subdirectory(src/adi/mix/eq_chain)
 add_subdirectory(src/adi/mix/compressor)
+add_subdirectory(src/adi/mix/filters)
+add_subdirectory(src/adi/mix/gate)
 target_sources(adi_mix_eq PRIVATE src/adi/mix/eq/Backend.cpp)
 target_link_libraries(adi_core PRIVATE adi_mix_eq)
 target_sources(adi_core PRIVATE src/adi/mix_functions.cpp src/adi/mix_function_edit.cpp
-    src/juce/mix_function_host.cpp src/juce/mix_eq_host.cpp)
-foreach(_adi_mix_suite functions limiter document render_intent pdc_pin eq eq_host eq_pipeline parameter_feed)
+    src/adi/mix_presets.cpp src/adi/mix_preset_file.cpp src/adi/mix_preset_runtime.cpp
+    src/adi/ui/mix_presets_document.cpp
+    src/juce/mix_function_host.cpp src/juce/mix_eq_host.cpp src/juce/mix_compressor_host.cpp src/juce/mix_gate_host.cpp)
+target_link_libraries(adi_core PRIVATE adi_mix_compressor adi_mix_gate)
+foreach(_adi_mix_suite functions presets preset_document limiter document render_intent pdc_pin eq eq_host eq_pipeline parameter_feed compressor_host gate_host)
     add_executable(adi_mix_${_adi_mix_suite}_tests tests/test_mix_${_adi_mix_suite}.cpp)
     target_link_libraries(adi_mix_${_adi_mix_suite}_tests PRIVATE adi_core adi_warnings)
     add_test(NAME adi_mix_${_adi_mix_suite}_tests COMMAND adi_mix_${_adi_mix_suite}_tests)
@@ -38,3 +43,11 @@ add_test(NAME adi_mix_eq_chain_backend_tests COMMAND adi_mix_eq_chain_backend_te
 add_executable(adi_mix_compressor_tests tests/test_mix_compressor.cpp)
 target_link_libraries(adi_mix_compressor_tests PRIVATE adi_mix_compressor adi_warnings)
 add_test(NAME adi_mix_compressor_tests COMMAND adi_mix_compressor_tests)
+
+add_executable(adi_mix_filters_tests tests/test_mix_filters.cpp)
+target_link_libraries(adi_mix_filters_tests PRIVATE adi_mix_filters adi_warnings)
+add_test(NAME adi_mix_filters_tests COMMAND adi_mix_filters_tests)
+
+add_executable(adi_mix_gate_tests tests/test_mix_gate.cpp)
+target_link_libraries(adi_mix_gate_tests PRIVATE adi_mix_gate adi_warnings)
+add_test(NAME adi_mix_gate_tests COMMAND adi_mix_gate_tests)

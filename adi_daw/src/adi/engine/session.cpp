@@ -516,6 +516,9 @@ void Session::retireDepartedRows() {
 }
 
 void Session::syncFlags() {
+    std::set<std::int64_t> keyed;
+    for(const auto& route:model_.routing)
+        if(route.enabled && route.kind=="sidechain" && route.dstKind=="device")keyed.insert(route.dstId);
     for (Entry& e : entries_) {
         if (e.retired) continue;
         for (const rows::Device& d : model_.devices) {
@@ -528,7 +531,14 @@ void Session::syncFlags() {
             if (node.alwaysProcess() != d.alwaysProcess) node.setAlwaysProcess(d.alwaysProcess);
             if (const rows::DeviceChain* c = chainOf(d.chainId))
                 e.trackId = c->trackId.value_or(0);
-            if (!e.placeholder) syncRoute(e, node.instance());
+            if (!e.placeholder) {
+                syncRoute(e, node.instance());
+                if(!node.instance().configureSidechain(keyed.contains(e.deviceId))) {
+                    const auto problem="devices#"+std::to_string(e.deviceId)+": key input is unavailable";
+                    if(std::find(sessionProblems_.begin(),sessionProblems_.end(),problem)==sessionProblems_.end())
+                        sessionProblems_.push_back(problem);
+                }
+            }
             break;
         }
     }
@@ -582,6 +592,16 @@ void Session::attach(std::shared_ptr<const GraphTransportState> timing) {
     rs.sampleRate = spec_.sampleRate;
     rs.maxFrames = spec_.maxFrames;
     rs.devicesFor = [this](std::int64_t trackId) { return trackChain(trackId); };
+    rs.keyTapFor = [this](std::int64_t track,Tap tap)->std::optional<Node*> {
+        if(tap==Tap::PreFx && frozenSources_.contains(track))return std::nullopt;
+        return tapFor(track,tap);
+    };
+    rs.keyDeviceFor = [this](std::int64_t device)->Node* {
+        const auto* entry=entryFor(device);auto* instance=instanceFor(device);
+        if(!entry || entry->retired || entry->parked || entry->placeholder || !instance ||
+           !instance->loaded() || instance->sidechainInputChannels()<=0)return nullptr;
+        return nodeFor(device);
+    };
     // ADR-0203 d3: a send leaves its track at its tap and plays through the
     // node the strips keep for its row, then, into a summing group, through
     // the channel half the summing keeps for it (ADR-0174). A Post send's
@@ -616,6 +636,34 @@ void Session::attach(std::shared_ptr<const GraphTransportState> timing) {
     };
     rs.monitors=cueMonitor_.points([this](std::int64_t id,Tap tap){return tapFor(id,tap);});
     devices_.attachHost(graph_, std::move(rs));
+}
+
+bool Session::validateDeviceKey(const rows::Model& candidate,std::string& error) {
+    RealizeOptions options;options.channels=spec_.channels;
+    options.devicesFor=[this](std::int64_t track){return trackChain(track);};
+    options.keyTapFor=[this](std::int64_t track,Tap tap)->std::optional<Node*> {
+        if(tap==Tap::PreFx && frozenSources_.contains(track))return std::nullopt;
+        return tapFor(track,tap);
+    };
+    options.keyDeviceFor=[this](std::int64_t device)->Node* {
+        const auto* e=entryFor(device);auto* i=instanceFor(device);
+        return e && !e->retired && !e->parked && !e->placeholder && i && i->loaded() && i->sidechainInputChannels()>0?nodeFor(device):nullptr;
+    };
+    options.tapFor=[this](std::int64_t track,Tap tap){return tapFor(track,tap==Tap::PostFader?Tap::PostFx:tap);};
+    options.sendFor=[this](std::int64_t id)->Node*{return strips_.sendFor(id);};
+    options.sendTailFor=[this](std::int64_t id){return summing_.sendTailFor(id);};
+    options.feedbackFor=[this](std::int64_t id){auto* loop=strips_.loopFor(id);return loop?FeedbackNodes{&loop->writer(),&loop->reader()}:FeedbackNodes{};};
+    auto draft=realize(planGraph(candidate),options);
+    if(!draft->ok()){error=draft->error();return false;}
+    if(!draft->problems().empty()) {
+        const auto baseline=realize(planGraph(model_),options);
+        for(const auto& problem:draft->problems())
+            if(std::find(baseline->problems().begin(),baseline->problems().end(),problem)==baseline->problems().end()) {
+                error=problem;return false;
+            }
+    }
+    if(!draft->graph().validateTopology()){error=draft->graph().error();return false;}
+    return true;
 }
 
 std::vector<Node*> Session::trackChain(std::int64_t trackId) {

@@ -7,6 +7,7 @@
 #include "adi/engine/session.hpp"
 #include "adi/history.hpp"
 #include "adi/mix_functions.hpp"
+#include "adi/mix_presets.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
 #include "adi/ui/audio_drop.hpp"
@@ -138,8 +139,15 @@ class ProjectDocument final : public engine::BlockProcessor {
     // The catalogue's refusals (an unavailable device, a missing track) come back in `error()`.
     bool insertBuiltin(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before);
     bool addMixFunction(mix::Function, std::int64_t track);
+    std::vector<DeviceKeyChoice> deviceKeyChoices(const DevicePanelData&);
+    bool setDeviceKeyChoice(const DevicePanelData&,const DeviceKeyChoice&);
+    bool setDeviceKey(const DevicePanelData&,std::optional<std::int64_t> source,const std::string& tap);
     bool moveMixFunction(const DevicePanelData &expected, std::int64_t track,
                          std::optional<std::int64_t> before);
+    bool saveFunctionPreset(const DevicePanelData&, const std::filesystem::path&, bool replace=false);
+    bool loadFunctionPreset(const DevicePanelData&, const std::filesystem::path&);
+    bool saveMixSetPreset(std::int64_t track, const std::filesystem::path&, bool replace=false);
+    bool loadMixSetPreset(std::int64_t track, const std::filesystem::path&);
     // A built-in device's sample slot (D5; N28, #414; ENGINE-SAMPLE-SLOTS.md): `file` imported by its
     // content and prepared for the engine's rate, then the slot replaced, in one undo step; Clear
     // empties it. The live device takes the new state at once (`ParamOps::appliedState`). The
@@ -179,6 +187,9 @@ class ProjectDocument final : public engine::BlockProcessor {
     // so a frame that changes nothing builds nothing; the rows did not move, so the session has
     // nothing to re-read after it.
     void followOverrides();
+    bool captureNativePresets(std::int64_t track, std::optional<std::int64_t> device,
+                              std::vector<mix::PresetBaseline>&, bool recall);
+    bool applyNativePreset(mix::PreparedPresetLoad);
     std::unique_ptr<Store> store_;
     std::string name_;
     engine::ProjectView view_;
@@ -186,6 +197,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     ViewStateStore views_;
     SessionState sessionState_;
     engine::Session session_;
+    engine::DeviceLoader presetLoader_; // owner actions; same injected capability as Session
     engine::ParamOps parameterOps_; // destroyed before Session and its instances
     struct SurfaceGesture {
         std::uint64_t instance = 0;

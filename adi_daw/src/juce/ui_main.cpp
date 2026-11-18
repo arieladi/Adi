@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/appdata.hpp"
+#include "adi/mix_preset_file.hpp"
 #include "adi/ui/project_document.hpp"
 #include "juce/device_bridge.hpp"
 #include "juce/editor_host_component.hpp"
@@ -217,6 +218,62 @@ class AdiApplication final : public juce::JUCEApplication,
     }
 
   private:
+    void chooseMixPreset(std::optional<DevicePanelData> function, std::int64_t track, bool save) {
+        if (chooser_ || !document_ || !root_ || track <= 0) return;
+        const auto *original = document_.get();
+        const auto lifetime = document_->session().lifetimeToken();
+        const auto root = juce::Component::SafePointer<AdiRootComponent>(root_);
+        root->devices.cancelFunctionInteractions();
+        if (!root || lifetime.expired() || document_.get() != original) return;
+        const auto head = OpJournal(document_->store()).headSeq();
+        std::optional<mix::Function> kind;
+        if (function) {
+            const auto *info = mix::functionForUid(function->uid);
+            if (!info || !document_->deviceTargetCurrent(function->id, function->runtime, function->instance))
+                return;
+            kind = info->kind;
+        }
+        const char *extension = function ? "adifunction" : "adimixset";
+        const auto directory = mix::presetDirectory(kind);
+        std::error_code directoryError;
+        std::filesystem::create_directories(directory, directoryError);
+        if(directoryError) { root->say("Cannot open the preset folder: " + directoryError.message()); return; }
+        const auto initial = juce::File(juce::String::fromUTF8(media::pathUtf8(directory).c_str()));
+        chooser_ = std::make_unique<juce::FileChooser>(
+            save ? (function ? "Save Function Preset" : "Save Channel Mix Set")
+                 : (function ? "Load Function Preset" : "Load Channel Mix Set"),
+            save ? initial.getChildFile(juce::String("Untitled.") + extension) : initial,
+            juce::String("*.") + extension);
+        const auto flags = juce::FileBrowserComponent::canSelectFiles |
+            (save ? juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting
+                  : juce::FileBrowserComponent::openMode);
+        chooser_->launchAsync(flags, [this, function, track, save, original, lifetime, head, root, extension]
+                              (const juce::FileChooser &chooser) {
+            auto file = chooser.getResult();
+            if (file != juce::File{} && root && !lifetime.expired() && document_.get() == original) {
+                if (OpJournal(document_->store()).headSeq() != head) {
+                    root->say("The project changed while choosing the preset. Choose it again.");
+                } else {
+                    // If the platform did not append the extension, its overwrite
+                    // warning did not cover that different target. Never silently
+                    // replace it; a retry with the full name obtains that warning.
+                    const bool replace = !save || file == withExtension(file, extension);
+                    if (save) file = withExtension(file, extension);
+                    const auto path = pathFromUtf8(file.getFullPathName().toStdString());
+                    const bool ok = function
+                        ? (save ? document_->saveFunctionPreset(*function, path, replace)
+                                : document_->loadFunctionPreset(*function, path))
+                        : (save ? document_->saveMixSetPreset(track, path, replace)
+                                : document_->loadMixSetPreset(track, path));
+                    if (!ok) root->say(document_->error());
+                    else root->say(save ? "Preset saved." : "Preset loaded.");
+                }
+            }
+            juce::MessageManager::callAsync([this] {
+                if (juce::JUCEApplicationBase::getInstance() == this) chooser_.reset();
+            });
+        });
+    }
     void report(const std::string &text) {
         if (smokeOutput_ != juce::File{}) {
             std::fprintf(stderr, "ADI: %s\n", text.c_str());
@@ -250,6 +307,7 @@ class AdiApplication final : public juce::JUCEApplication,
             report(error);
             return false;
         }
+        juce::PopupMenu::dismissAllActiveMenus();
         // Detach callbacks BEFORE their processor, window services or plug-ins die.
         detachAudio();
         mainMeterSource_.reset();
@@ -282,30 +340,34 @@ class AdiApplication final : public juce::JUCEApplication,
         root->infoSpectrum.setMainMeterSource(mainMeterSource_);
         root->mixViewPanel.analysis.view.setMainMeterSource(mainMeterSource_);
         root->mixViewPanel.analyzerDock.meters.setMainMeterSource(mainMeterSource_);
+        root->devices.presetFile = [this](std::optional<DevicePanelData> function,
+                                         std::int64_t track, bool save) {
+            chooseMixPreset(std::move(function), track, save);
+        };
         root->devices.functionAvailability = device::mixFunctionAvailability;
         root->devices.addFunction = [this](mix::Function kind, std::int64_t track) {
             const bool ok = document_->addMixFunction(kind, track);
-            if (!ok && root_) root_->say(document_->error());
+            if (root_) root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
         root->devices.moveFunction = [this](const DevicePanelData &expected, std::int64_t track,
                                            std::optional<std::int64_t> before) {
             const bool ok = document_->moveMixFunction(expected, track, before);
-            if (!ok && root_) root_->say(document_->error());
+            if (root_) root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
         root->devices.gesture = [this](std::int64_t id, const std::string &param,
                                        engine::ParamEventKind kind, double value) {
             const bool ok = document_->parameterGesture(id, param, kind, value);
-            if (!ok && root_)
-                root_->say(document_->error());
+            if (root_ && (!ok || kind == engine::ParamEventKind::Begin))
+                root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
         root->devices.guardedGesture = [this](std::int64_t id, const std::string &param,
                                              engine::ParamEventKind kind, double value,
                                              const engine::DeviceRuntimeToken &expected, std::uint64_t instance) {
             const bool ok = document_->parameterGestureExpected(id, param, kind, value, expected, instance);
-            if (!ok && root_) root_->say(document_->error());
+            if (root_ && (!ok || kind == engine::ParamEventKind::Begin)) root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
         root->devices.targetCurrent = [this](std::int64_t id, const engine::DeviceRuntimeToken &expected,
@@ -314,8 +376,8 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root->devices.submit = [this](const std::string &op, Payload p) {
             const bool ok = document_->deviceAction(op, std::move(p));
-            if (!ok && root_)
-                root_->say(document_->error());
+            if (root_)
+                root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
         root->devices.copy = [this](std::int64_t id, bool cut) {
@@ -325,8 +387,8 @@ class AdiApplication final : public juce::JUCEApplication,
             bool ok = document_->copyDevice(id, copy) && (!cut || document_->deviceAction("device.remove", {{"id", id}}));
             if (ok)
                 deviceClipboard_ = std::move(copy);
-            if (!ok && root_)
-                root_->say(document_->error());
+            if (root_)
+                root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
         root->devices.paste = [this](std::int64_t track, std::optional<std::int64_t> before) {
@@ -338,11 +400,16 @@ class AdiApplication final : public juce::JUCEApplication,
         root->devices.duplicate = [this](std::int64_t id, std::int64_t track, std::optional<std::int64_t> before) {
             adi::DeviceCopy copy;
             const bool ok = document_->copyDevice(id, copy) && document_->pasteDevice(copy, track, before);
-            if (!ok && root_)
-                root_->say(document_->error());
+            if (root_)
+                root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
         root->devices.holdsCopy = [this] { return deviceClipboard_.has_value(); };
+        root->devices.keyChoices=[this](const DevicePanelData& target){return document_->deviceKeyChoices(target);};
+        root->devices.setKey=[this](const DevicePanelData& target,const DeviceKeyChoice& choice){
+            const bool ok=document_->setDeviceKeyChoice(target,choice);
+            if(root_)root_->say(ok ? std::string{} : document_->error());return ok;
+        };
         // A device's sample slot (D5): a file assigned, or the slot cleared; one undo step each.
         root->devices.assignSample = [this](std::int64_t device, std::int32_t slot, const std::string &path) {
             const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
