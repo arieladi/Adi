@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_mixview.hpp"
 #include "ui_look.hpp"
+#include "adi/ui/meters.hpp"
+#include <cmath>
 #include "ui_shell.hpp"
 #include <algorithm>
 namespace adi::ui {
@@ -50,8 +52,112 @@ void EyeButton::paintButton(juce::Graphics &g, bool over, bool) {
     g.setFont(look::font(11.5f));
     g.drawText("Reference Track", r.withTrimmedLeft(24), juce::Justification::centredLeft);
 }
-MixViewPanel::MixViewPanel(AdiRootComponent &root) : ref(root), stack(root), root_(root) {
+namespace {
+struct SongStripStyle {
+    juce::Colour background{0xff17171b}, rules{0xff3a3a45}, labels{0xff8b8b96},
+                 loop{0xffffb13b}, playhead{0xfff3f3f5};
+    int margin{8}, rulerHeight{19}, labelSpacing{68}, braceHeight{4}, headRadius{4};
+};
+const SongStripStyle songStyle;
+}
+
+MixSongStrip::MixSongStrip(AdiRootComponent& root) : root_(root) {
+    setTitle("Song overview and ruler");
+    setMouseCursor(juce::MouseCursor::PointingHandCursor);
+}
+int MixSongStrip::headX(std::int64_t tick) const noexcept {
+    return songStyle.margin + juce::roundToInt(static_cast<double>(std::clamp(tick, std::int64_t{}, span_))
+          / static_cast<double>(span_) * std::max(0, getWidth() - 2 * songStyle.margin - 1));
+}
+std::int64_t MixSongStrip::tickAt(float x) const noexcept {
+    const auto width = std::max(1, getWidth() - 2 * songStyle.margin - 1);
+    return std::llround(std::clamp((static_cast<double>(x) - songStyle.margin) / width, 0., 1.)
+                        * static_cast<double>(span_));
+}
+void MixSongStrip::drawSong(juce::Graphics& g, const SnapshotReader& reader) {
+    g.fillAll(songStyle.background);
+    const int rulerY = std::max(0, getHeight() - songStyle.rulerHeight);
+    const auto rows = root_.arrangement.geometry.rows(reader);
+    const float lane = static_cast<float>(std::max(0, rulerY - 4))
+                     / static_cast<float>(std::max<std::size_t>(1, rows.size()));
+    for (const auto row : rows) {
+        g.setColour(row.track->color ? look::paletteColour(*row.track->color) : look::trackColour(row.position));
+        for (const auto& clip : row.track->clips) {
+            const auto x = headX(clip->posTicks);
+            const auto right = headX(clip->posTicks + clip->lengthTicks);
+            g.fillRect(static_cast<float>(x), 2.f + lane * static_cast<float>(row.position),
+                       static_cast<float>(std::max(1, right - x)), std::max(1.f, lane - 1.f));
+        }
+    }
+    const auto& transport = reader.transport();
+    if (transport.loopEndTicks > transport.loopStartTicks) {
+        const auto left = headX(transport.loopStartTicks), right = headX(transport.loopEndTicks);
+        g.setColour(transport.loopEnabled ? songStyle.loop : songStyle.rules);
+        g.fillRect(left, rulerY, right - left, songStyle.braceHeight);
+    }
+    const auto lastBar = barPosition(span_, reader.meters()).bar;
+    const auto slots = std::max(1, getWidth() / songStyle.labelSpacing);
+    std::int64_t stride = 1;
+    while (lastBar / stride > slots) stride *= 2;
+    g.setFont(look::font());
+    for (std::int64_t bar = 1; bar <= lastBar; bar += stride) {
+        const auto tick = tickOf({bar, 1, 1}, reader.meters());
+        if (!tick) continue;
+        const auto x = headX(*tick);
+        g.setColour(songStyle.rules);
+        g.drawVerticalLine(x, static_cast<float>(rulerY), static_cast<float>(getHeight()));
+        g.setColour(songStyle.labels);
+        g.drawText(juce::String(static_cast<juce::int64>(bar)), x + 3, rulerY + songStyle.braceHeight,
+                   songStyle.labelSpacing - 3, songStyle.rulerHeight - songStyle.braceHeight,
+                   juce::Justification::centredLeft);
+    }
+}
+void MixSongStrip::frame(const SnapshotReader& reader, std::int64_t tick) {
+    if (getWidth() <= 0 || getHeight() <= 0) return;
+    if (sequence_ != reader.seq() || map_.getWidth() != getWidth() || map_.getHeight() != getHeight()) {
+        span_ = std::max(root_.arrangement.geometry.end(reader), reader.transport().loopEndTicks);
+        map_ = juce::Image(juce::Image::RGB, getWidth(), getHeight(), false, juce::SoftwareImageType{});
+        juce::Graphics g(map_);
+        drawSong(g, reader);
+        sequence_ = reader.seq();
+        repaint();
+    }
+    if (!dragging_) moveHead(headX(tick));
+}
+void MixSongStrip::moveHead(int x) {
+    if (x == head_) return;
+    const int radius = songStyle.headRadius + 1;
+    if (head_ >= 0) repaint(head_ - radius, 0, 2 * radius + 1, getHeight());
+    head_ = x;
+    repaint(head_ - radius, 0, 2 * radius + 1, getHeight());
+}
+void MixSongStrip::paint(juce::Graphics& g) {
+    if (map_.isValid()) g.drawImageAt(map_, 0, 0);
+    else g.fillAll(songStyle.background);
+    if (head_ < 0) return;
+    const auto x = static_cast<float>(head_);
+    const auto r = static_cast<float>(songStyle.headRadius);
+    g.setColour(songStyle.playhead);
+    g.drawVerticalLine(head_, 0.f, static_cast<float>(getHeight()));
+    juce::Path marker;
+    marker.addTriangle(x - r, 0.f, x + r, 0.f, x, 2.f * r);
+    g.fillPath(marker);
+}
+void MixSongStrip::mouseDown(const juce::MouseEvent& e) {
+    dragging_ = e.mods.isLeftButtonDown();
+    if (dragging_) moveHead(headX(tickAt(e.position.x)));
+}
+void MixSongStrip::mouseDrag(const juce::MouseEvent& e) {
+    if (dragging_) moveHead(headX(tickAt(e.position.x)));
+}
+void MixSongStrip::mouseUp(const juce::MouseEvent& e) {
+    if (!dragging_) return;
+    dragging_ = false;
+    root_.playFrom(tickAt(e.position.x));
+}
+MixViewPanel::MixViewPanel(AdiRootComponent &root) : song(root), ref(root), stack(root), root_(root) {
     setTitle("Mix View");
+    addAndMakeVisible(song);
     setLookAndFeel(&look::liveLook());
     for (int i = 0; i < kTabCount; ++i) {
         auto button = std::make_unique<juce::TextButton>(kTabNames[static_cast<std::size_t>(i)]);
@@ -147,6 +253,7 @@ juce::String MixViewPanel::referenceText() const {
 }
 void MixViewPanel::frame(const SnapshotReader &reader) {
     const juce::Component::SafePointer<MixViewPanel> alive(this);
+    song.frame(reader, root_.timelineTick());
     floating.setToggleState(root_.state().mixViewDetached, juce::dontSendNotification);
     if (ref.getToggleState() != root_.reference().on() || eye.getToggleState() != root_.state().showReference ||
         root_.playing()) {
@@ -228,12 +335,14 @@ void MixViewPanel::resized() {
     const auto &state = root_.state();
     appliedDock_ = state.mixAnalyzerDock; appliedWidth_ = state.mixAnalyzerWidth;
     headerHeight_ = getWidth() >= kHeaderSingleRowWidth ? kHeaderHeight : kHeaderHeight * 2;
-    appliedBody_ = getLocalBounds().withTrimmedTop(headerHeight_ + kStripHeight).reduced(look::border);
-    appliedStrip_ = {look::border, headerHeight_, std::max(0, getWidth() - 2 * look::border), kStripHeight - 2};
+    const auto songHeight = std::min(MixSongStrip::height, std::max(0, getHeight() / 5));
+    song.setBounds(0, 0, getWidth(), songHeight);
+    appliedBody_ = getLocalBounds().withTrimmedTop(songHeight + headerHeight_ + kStripHeight).reduced(look::border);
+    appliedStrip_ = {look::border, songHeight + headerHeight_, std::max(0, getWidth() - 2 * look::border), kStripHeight - 2};
     analyzerToggle.setToggleState(appliedDock_, juce::dontSendNotification);
     // The tabs along the top, from the left, as Live's view choosers sit on its band.
     int x = look::gap;
-    const int y = (kHeaderHeight - look::fieldHeight) / 2;
+    const int y = songHeight + (kHeaderHeight - look::fieldHeight) / 2;
     const int tabsWidth = std::max(0, getWidth() - look::gap * 2 -
         (headerHeight_ == kHeaderHeight ? 120 : 26));
     int remaining = std::min(500, tabsWidth);

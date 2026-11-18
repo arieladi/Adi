@@ -32,10 +32,30 @@ class EyeButton final : public juce::Button {
     EyeButton() : juce::Button("Reference Track") {}
     void paintButton(juce::Graphics &, bool over, bool down) override;
 };
-// The Mix View presents actual channel chains and optional native functions (ADR-0236/0237).
-// F4 or the control bar's Mix button opens it, docked in the centre
-// in place of the arrangement and its track controls; the browser, the strip down the edge and the
-// Detail View stay. STACK and the shared analyzer views use the same document/runtime sources.
+// The song strip uses the same Arrangement snapshot, signatures and transport operations.
+class MixSongStrip final : public juce::Component {
+  public:
+    explicit MixSongStrip(AdiRootComponent&);
+    void frame(const SnapshotReader&, std::int64_t tick);
+    void paint(juce::Graphics&) override;
+    void mouseDown(const juce::MouseEvent&) override;
+    void mouseDrag(const juce::MouseEvent&) override;
+    void mouseUp(const juce::MouseEvent&) override;
+    std::int64_t tickAt(float x) const noexcept;
+    static constexpr int height = 62;
+  private:
+    void drawSong(juce::Graphics&, const SnapshotReader&);
+    int headX(std::int64_t tick) const noexcept;
+    void moveHead(int);
+    AdiRootComponent& root_;
+    juce::Image map_;
+    std::uint64_t sequence_{};
+    std::int64_t span_{1};
+    int head_{-1};
+    bool dragging_{};
+};
+
+// Docked Mix View occupies the workspace between the Control Bar and Status Bar.
 // Which tab is shown is this window's view state (`WindowState::mixViewTab`, kept in `ui_view`),
 // never the panel's own.
 class MixViewPanel final : public juce::Component {
@@ -61,6 +81,7 @@ class MixViewPanel final : public juce::Component {
     juce::Rectangle<int> body() const noexcept;
     std::array<std::unique_ptr<juce::TextButton>, kTabCount> tabs;
     // At the band's right end: into a window of its own, onto any display, and back.
+    MixSongStrip song;
     FloatButton floating;
     ReferenceButton ref;
     EyeButton eye;

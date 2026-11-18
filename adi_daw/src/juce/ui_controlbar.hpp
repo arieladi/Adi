@@ -94,7 +94,7 @@ class TransportBar final : public juce::Component {
         draw{{}, BarItem::Glyph::Draw}, keyboard{{}, BarItem::Glyph::Keyboard}, key{"Key"},
         midi{"MIDI"}, cpu{"0 %", BarItem::Glyph::None, true, true}, indicators{{}},
         // ADI's: the Mix View's button (ADR-0209 d9), beside Live's switches; F4 too.
-        mix{"Mix"};
+        arrangementPage{"Arrangement"}, mix{"Mix View"};
 
   private:
     std::vector<BarItem *> items();

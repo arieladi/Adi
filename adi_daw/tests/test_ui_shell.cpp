@@ -9251,7 +9251,10 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
     root.frame();
     auto &panel = root.mixViewPanel;
     const auto lanes = root.arrangement.getBounds();
-    const auto controls = root.mixerArea();
+    const auto browserBeforeMix = root.browser.getBounds();
+    const auto devicesBeforeMix = root.devices.getBounds();
+    const auto workspaceBody = root.getLocalBounds().withTrimmedTop(root.transport.getHeight())
+                                                    .withTrimmedBottom(root.status.getHeight());
     check(!panel.isVisible() && root.arrangement.isVisible() && !root.state().mixView,
           "closed by default: the arrangement as Live's");
     commands.activate(root);
@@ -9372,10 +9375,17 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
     }
     panel.stack.channelScope.setSelectedId(2, juce::sendNotificationSync);
     check(root.state().mixView && panel.isVisible() && !root.arrangement.isVisible() && !root.mixer.isVisible() &&
-              panel.getBounds() == lanes.getUnion(controls),
-          "in place of the arrangement and its track controls");
-    check(root.browser.isVisible() && root.strip.isVisible() && root.devices.isVisible(),
-          "the browser, the strip down the edge and the Detail View stay");
+              panel.getBounds() == workspaceBody,
+          "Mix View occupies the whole body between the control and status bars");
+    check(!root.browser.isVisible() && !root.strip.isVisible() && !root.devices.isVisible() &&
+              !root.arrangement.overview.isVisible() && !root.clipView.isVisible() && !root.dockResizer.isVisible() &&
+              !root.infoSpectrum.isVisible() && root.transport.isVisible() && root.status.isVisible(),
+          "Arrangement panels and their hit targets leave the workspace");
+    check(panel.song.getY() == 0 && panel.song.getBottom() <= panel.tabs[1]->getY() &&
+              panel.song.getWidth() == panel.getWidth() && panel.song.tickAt(-100.f) == 0 &&
+              panel.song.tickAt(static_cast<float>(panel.song.getWidth()) + 100.f) ==
+                  std::max(root.arrangement.geometry.end(root.reader()), root.reader().transport().loopEndTicks),
+          "the full-width song map precedes the page bar and clamps seek positions to the arrangement span");
     check(root.transport.mix.getToggleState(), "the control bar's Mix button is lit");
     commands.getCommandInfo(AppCommands::ToggleMixView, info);
     check((info.flags & juce::ApplicationCommandInfo::isTicked) != 0, "and the menu's item ticked");
@@ -9654,9 +9664,14 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
     other.frame();
     check(!other.mixViewPanel.isVisible() && other.arrangement.isVisible(), "a second window keeps its own view");
     root.transport.mix.onClick();
+    check(root.state().mixView && !root.transport.arrangementPage.getToggleState(),
+          "choosing the active Mix View segment leaves the workspace open");
+    root.transport.arrangementPage.onClick();
     root.frame();
     check(!root.state().mixView && !panel.isVisible() && root.arrangement.isVisible() && root.mixer.isVisible() &&
-              root.arrangement.getBounds() == lanes && !root.transport.mix.getToggleState(),
+              root.arrangement.getBounds() == lanes && root.browser.isVisible() && root.devices.isVisible() &&
+              root.browser.getBounds() == browserBeforeMix && root.devices.getBounds() == devicesBeforeMix &&
+              !root.transport.mix.getToggleState(),
           "the Mix button closes it: the arrangement and its track controls where they were");
     // While it is closed the project changes; opened, it shows the change on its first picture, before
     // any frame (the director's R3: no flash of what it held before).
@@ -9673,7 +9688,7 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
         check(stale && panel.isVisible() && panel.stack.model().shownCount() == before + 1,
               "opened, it is drawn from the project as it is now, before the next frame");
         check(root.command(AppCommands::Undo), "the track undone");
-        root.transport.mix.onClick();
+        root.transport.arrangementPage.onClick();
         root.frame();
     }
     // In a window of its own, onto any display (ADR-0209 d11, ADR-0180 d3): the same panel moves
@@ -9774,7 +9789,7 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
         root.frame();
         check(host.count() == 0 && panel.getParentComponent() == &root && panel.isVisible() &&
                   !root.arrangement.isVisible() && root.state().mixView && !root.state().mixViewDetached &&
-                  panel.getBounds() == lanes.getUnion(controls),
+                  panel.getBounds() == workspaceBody,
               "the button again docks it back in the centre");
         check(root.command(AppCommands::ToggleMixView) && !panel.isVisible() && root.arrangement.isVisible(), "and F4 closes it");
         check(showAnalyzerWindow(host, root, 12), "a software-host analyzer opens on the named channel");
