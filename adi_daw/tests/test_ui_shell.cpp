@@ -9427,11 +9427,12 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                         panel.getLocalBounds().contains(panel.floating.getBounds()) &&
                         !panel.analyzerToggle.getBounds().intersects(panel.floating.getBounds());
             for (std::size_t i = 0; i < panel.tabs.size(); ++i) {
+                if (!panel.tabs[i]->isVisible()) continue;
                 fits = fits && panel.getLocalBounds().contains(panel.tabs[i]->getBounds()) &&
                     !panel.tabs[i]->getBounds().intersects(panel.analyzerToggle.getBounds()) &&
                     !panel.tabs[i]->getBounds().intersects(panel.floating.getBounds());
                 for (std::size_t j = i + 1; j < panel.tabs.size(); ++j)
-                    fits = fits && !panel.tabs[i]->getBounds().intersects(panel.tabs[j]->getBounds());
+                    if (panel.tabs[j]->isVisible()) fits = fits && !panel.tabs[i]->getBounds().intersects(panel.tabs[j]->getBounds());
             }
             check(fits && (!panel.analyzerDockShown() || panel.stack.getWidth() >= MixViewPanel::kStackMinimumWidth),
                   "tabs, dock toggle and float wrap without overlap while channel editing keeps its minimum");
@@ -9472,12 +9473,23 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
         panel.analysis.reverseButton.setToggleState(false, juce::dontSendNotification); panel.analysis.reverseButton.onClick();
         panel.analysis.setMode(SharedSpectrumView::Mode::Spectrum); root.frame();
     }
-    panel.tabs[0]->onClick();
+    check(root.chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Focus)), "open Focus");
     root.frame();
-    check(root.state().mixViewTab == 0 && panel.tab() == MixViewPanel::Tab::Overview && !panel.stack.isVisible() &&
-              panel.tabs[0]->getToggleState() && !panel.tabs[1]->getToggleState(),
-          "a click on OVERVIEW shows its shared-analysis view");
-    check(persistence.load("mix", {}).mixViewTab == 0 && persistence.load("mix", {}).mixView,
+    panel.focusPage.setMembers({10, 11, 10, 0});
+    check(panel.focusPage.count() == 2 && panel.focusPage.mainTrack() == 10,
+          "Focus gives each real channel one identity and designates the first as main");
+    check(panel.focusPage.isVisible() && !panel.stack.isVisible() &&
+          panel.tabs[static_cast<size_t>(MixViewPanel::Tab::Focus)]->isVisible(), "Focus is a primary workspace");
+    panel.focusPage.setMembers({11});
+    check(panel.focusPage.mainTrack() == 11 && panel.focusPage.count() == 1,
+          "removing the main Focus channel promotes the remaining channel");
+    panel.focusPage.setMembers({});
+    panel.tabs[static_cast<size_t>(MixViewPanel::Tab::Analysis)]->onClick();
+    root.frame();
+    check(panel.tab() == MixViewPanel::Tab::Analysis && !panel.stack.isVisible() &&
+              panel.tabs[static_cast<size_t>(MixViewPanel::Tab::Analysis)]->getToggleState() && !panel.tabs[1]->getToggleState(),
+          "Analysers opens its shared-analysis workspace");
+    check(persistence.load("mix", {}).mixViewTab == static_cast<int>(MixViewPanel::Tab::Analysis) && persistence.load("mix", {}).mixView,
           "the tab and the view are kept with the window's view (ui_view)");
     check(root.chooseMixViewTab(1), "back to STACK");
     root.frame();

@@ -156,10 +156,18 @@ void MixSongStrip::mouseUp(const juce::MouseEvent& e) {
     dragging_ = false;
     root_.playFrom(tickAt(e.position.x));
 }
-MixViewPanel::MixViewPanel(AdiRootComponent &root) : song(root), ref(root), stack(root), channels(root), root_(root) {
+MixViewPanel::MixViewPanel(AdiRootComponent &root) : song(root), ref(root), stack(root), channels(root), focusPage(root), root_(root) {
     setTitle("Mix View");
     addAndMakeVisible(song);
     addAndMakeVisible(channels);
+    addChildComponent(focusPage);
+    addChildComponent(info);
+    focusPage.onEdit = [this](std::int64_t id) {
+        if (!root_.chooseMixViewTab(static_cast<int>(Tab::Stack))) return;
+        frame(root_.reader());
+        stack.revealFiltered(id);
+    };
+    info.onOpen = [this] { root_.chooseMixViewTab(static_cast<int>(Tab::Analysis)); };
     channels.onChoose = [this](std::int64_t id) {
         if (!root_.reader().findTrack(id)) return;
         root_.arrangement.geometry.selection.track = id;
@@ -178,7 +186,8 @@ MixViewPanel::MixViewPanel(AdiRootComponent &root) : song(root), ref(root), stac
         button->setColour(juce::TextButton::textColourOnId, look::text);
         button->setMouseClickGrabsKeyboardFocus(false);
         button->onClick = [this, i] { root_.chooseMixViewTab(i); };
-        addAndMakeVisible(*button);
+        addChildComponent(*button);
+        button->setVisible(std::find(pages.begin(), pages.end(), static_cast<Tab>(i)) != pages.end());
         tabs[static_cast<std::size_t>(i)] = std::move(button);
     }
     floating.setTooltip("Mix View in a Window. Moves the Mix View to a window of its own, onto any display; "
@@ -241,7 +250,8 @@ bool MixViewPanel::hasAnalyzerControlFocus() const {
         (analysers.isVisible() && analysers.hasKeyboardFocus(true));
 }
 MixViewPanel::Tab MixViewPanel::tab() const noexcept {
-    return static_cast<Tab>(std::clamp(root_.state().mixViewTab, 0, kTabCount - 1));
+    const auto saved = static_cast<Tab>(std::clamp(root_.state().mixViewTab, 0, kTabCount - 1));
+    return saved == Tab::Stack || saved == Tab::Focus ? saved : Tab::Analysis;
 }
 juce::Rectangle<int> MixViewPanel::body() const noexcept {
     return appliedBody_;
@@ -279,12 +289,11 @@ void MixViewPanel::frame(const SnapshotReader &reader) {
             tabs[static_cast<std::size_t>(i)]->setToggleState(i == shown, juce::dontSendNotification);
         stack.setVisible(tab() == Tab::Stack);
         if (!alive) return;
-        spectrum.setVisible(tab() == Tab::Overview);
+        focusPage.setVisible(tab() == Tab::Focus);
+        spectrum.setVisible(false);
         if (!alive) return;
-        analysers.setVisible(tab() == Tab::Analysis || tab() == Tab::ScopePhase || tab() == Tab::Spectrogram);
+        analysers.setVisible(tab() == Tab::Analysis);
         if (!alive) return;
-        if (tab() == Tab::ScopePhase) analysers.setPage(MixAnalysers::Page::Phase);
-        if (tab() == Tab::Spectrogram) analysers.setPage(MixAnalysers::Page::Spectrogram);
         layoutPending_ = true;
         repaint();
     }
@@ -296,10 +305,10 @@ void MixViewPanel::frame(const SnapshotReader &reader) {
         stack.frame(reader);
         if (!alive) return;
     }
-    spectrum.present(root_.sharedAnalysis, root_.analysisTrack(reader));
-    spectrum.frame();
+    if (focusPage.isVisible()) focusPage.frame(reader);
     if (!alive) return;
     const auto selected = root_.analysisTrack(reader, true);
+    info.frame(root_.sharedAnalysis, selected, analysis.view);
     if (analysers.isVisible()) analysers.frame(root_.sharedAnalysis, reader, root_.analysisTrack(reader), selected);
     if (!alive) return;
     analyzerDock.frame(root_.sharedAnalysis, root_.analysisTrack(reader), root_.analysisTrack(reader, true));
@@ -355,10 +364,11 @@ void MixViewPanel::resized() {
     const int y = songHeight + (kHeaderHeight - look::fieldHeight) / 2;
     const int tabsWidth = std::max(0, getWidth() - look::gap * 2 -
         (headerHeight_ == kHeaderHeight ? 120 : 26));
-    int remaining = std::min(500, tabsWidth);
-    for (int i = 0; i < kTabCount; ++i) {
+    int remaining = tabsWidth;
+    for (const auto page : pages) {
+        const auto i = static_cast<int>(page);
         const int nominal = kTabWidths[static_cast<std::size_t>(i)];
-        const int w = std::min(remaining, std::max(0, nominal * std::min(500, tabsWidth) / 500));
+        const int w = std::min(remaining, std::max(0, std::min(nominal, tabsWidth / 3 - 2)));
         tabs[static_cast<std::size_t>(i)]->setBounds(x, y, w, look::fieldHeight);
         x += w + 2; remaining = std::max(0, remaining - w - 2);
     }
@@ -387,9 +397,13 @@ void MixViewPanel::resized() {
     const int navWidth = std::clamp(getWidth() / 6, 144, 218);
     channels.setVisible(content.getWidth() >= 540 + navWidth);
     if (channels.isVisible()) {
-        channels.setBounds(content.removeFromLeft(navWidth));
+        auto nav = content.removeFromLeft(navWidth);
+        info.setBounds(nav.removeFromBottom(std::min(150, nav.getHeight()/3)));
+        channels.setBounds(nav);
         content.removeFromLeft(kDockGap);
     }
+    info.setVisible(channels.isVisible());
+    focusPage.setBounds(content);
     stack.setBounds(content);
     if (!alive) return;
     spectrum.setBounds(content);
@@ -438,13 +452,6 @@ void MixViewPanel::paint(juce::Graphics &g) {
         g.setColour(look::text);
         g.fillRect(px, static_cast<float>(line.getY()), 1.f, static_cast<float>(line.getHeight()));
     }
-    if (tab() != Tab::Cascade)
-        return;
-    // A tab of P2 (ADR-0209 d11): drawn empty, saying when it comes.
-    g.setColour(look::textDim);
-    g.setFont(look::font(12.f));
-    g.drawText(juce::String(kTabNames[static_cast<std::size_t>(tab())]) +
-                   " is not built yet: it comes after the first window (ADR-0209 d11).",
-               inner, juce::Justification::centred);
+
 }
 } // namespace adi::ui

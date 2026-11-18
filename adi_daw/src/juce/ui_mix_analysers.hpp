@@ -38,6 +38,7 @@ class MixAnalysers final : public juce::Component {
     std::unique_ptr<ChannelAnalysisTable> table_;
     std::array<SharedSpectrumView, 5> tiles_;
     std::vector<Channel> channels_;
+    const void* snapshot_{};
     std::uint64_t lastSeq_ = std::numeric_limits<std::uint64_t>::max();
     std::weak_ptr<SharedAnalysis> owner_;
     std::int64_t fixedId_ = 0;

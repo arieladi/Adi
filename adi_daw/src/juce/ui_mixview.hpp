@@ -3,6 +3,7 @@
 #include "adi/ui/mix_view_provider.hpp"
 #include "ui_stack.hpp"
 #include "ui_mix_channels.hpp"
+#include "ui_mix_focus.hpp"
 #include "ui_analysis.hpp"
 #include "ui_mix_analysers.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -63,12 +64,13 @@ class MixSongStrip final : public juce::Component {
 // never the panel's own.
 class MixViewPanel final : public juce::Component {
   public:
-    enum class Tab { Overview, Stack, ScopePhase, Spectrogram, Cascade, Analysis };
-    static constexpr int kTabCount = 6;
+    enum class Tab { Overview, Stack, ScopePhase, Spectrogram, Cascade, Analysis, Focus };
+    static constexpr int kTabCount = 7;
     static constexpr std::array<const char *, kTabCount> kTabNames{"OVERVIEW", "STACK", "SCOPE & PHASE",
-                                                                   "SPECTROGRAM", "CTZ CASCADE", "ANALYSIS"};
+                                                                   "SPECTROGRAM", "CTZ CASCADE", "ANALYSERS", "FOCUS"};
     // The tabs' widths, Live's 17 pt fields on its dark band.
-    static constexpr std::array<int, kTabCount> kTabWidths{72, 52, 100, 100, 92, 72};
+    static constexpr std::array<int, kTabCount> kTabWidths{72, 52, 100, 100, 92, 72, 66};
+    static constexpr std::array<Tab, 3> pages{Tab::Stack, Tab::Focus, Tab::Analysis};
     static constexpr int kHeaderHeight = 25;
     // The ★ Reference strip under the tabs (ADR-0209 d11): the track against the arrangement's
     // length, [REF] and [Reference Track].
@@ -96,6 +98,8 @@ class MixViewPanel final : public juce::Component {
     // STACK follows each channel's actual authored devices and optional native functions.
     StackTab stack;
     MixChannelList channels;
+    MixFocus focusPage;
+    MixInfoAnalyser info;
     SharedSpectrumView spectrum;
     MixAnalysers analysers;
     AnalysisPane &analysis = analysers.detail;
@@ -108,7 +112,7 @@ class MixViewPanel final : public juce::Component {
     bool analyzerDockShown() const noexcept { return analyzerDock.isVisible(); }
     static constexpr int kStackMinimumWidth = 320, kDockMinimumWidth = 240, kDockGap = 6;
     static constexpr int kDockMinimumHeight = 420, kHeaderSingleRowWidth = 632;
-    void suspendAnalysis(bool value) { spectrum.suspend(value); analysers.suspend(value); analyzerDock.suspend(value); }
+    void suspendAnalysis(bool value) { spectrum.suspend(value); focusPage.suspend(value); info.preview.suspend(value); analysers.suspend(value); analyzerDock.suspend(value); }
 
   private:
     AdiRootComponent &root_;

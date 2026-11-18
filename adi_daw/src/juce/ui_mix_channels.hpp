@@ -9,9 +9,9 @@ class AdiRootComponent;
 
 class MixChannelList final : public juce::Component, private juce::ListBoxModel {
   public:
-    explicit MixChannelList(AdiRootComponent&);
+    explicit MixChannelList(AdiRootComponent &);
     ~MixChannelList() override;
-    void frame(const SnapshotReader&);
+    void frame(const SnapshotReader &);
     void resized() override;
     juce::TextEditor search;
     juce::ComboBox show;
@@ -20,6 +20,7 @@ class MixChannelList final : public juce::Component, private juce::ListBoxModel 
     std::function<void(std::int64_t)> onChoose;
     std::function<void(std::optional<std::vector<std::int64_t>>)> onFilter;
     std::int64_t trackAt(int row) const;
+
   private:
     struct Entry {
         std::int64_t id{}, parent{};
@@ -29,13 +30,13 @@ class MixChannelList final : public juce::Component, private juce::ListBoxModel 
         bool group{};
     };
     int getNumRows() override;
-    void paintListBoxItem(int, juce::Graphics&, int, int, bool) override;
+    void paintListBoxItem(int, juce::Graphics &, int, int, bool) override;
     void selectedRowsChanged(int) override;
     void chooseFilter();
     void rebuildList();
     void syncSelection();
-    int level(const Entry&) const;
-    AdiRootComponent& root_;
+    int level(const Entry &) const;
+    AdiRootComponent &root_;
     TrackOrder order_;
     std::vector<TrackRow> tree_;
     std::vector<Entry> entries_;
@@ -44,7 +45,7 @@ class MixChannelList final : public juce::Component, private juce::ListBoxModel 
     std::optional<std::vector<std::int64_t>> membership_;
     std::int64_t group_{}, selected_{};
     std::uint64_t generation_{};
-    const void* snapshot_{};
+    const void *snapshot_{};
     bool syncing_{};
 };
 } // namespace adi::ui

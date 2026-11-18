@@ -1593,13 +1593,21 @@ std::int64_t AdiRootComponent::analysisTrack(const SnapshotReader &snapshot, boo
 }
 bool AdiRootComponent::setMixView(bool open, bool detached) {
     const bool wasOpen = state_.mixView, wasDetached = state_.mixViewDetached;
+    const int oldTab = state_.mixViewTab;
+    std::vector<std::int64_t> focusMembers;
+    if (open && !wasOpen) {
+        focusMembers = MixFocus::soloedChannels(reader());
+        state_.mixViewTab = static_cast<int>(focusMembers.empty() ? MixViewPanel::Tab::Stack : MixViewPanel::Tab::Focus);
+    }
     state_.mixView = open;
     state_.mixViewDetached = detached;
     if (!persist()) {
         state_.mixView = wasOpen;
+        state_.mixViewTab = oldTab;
         state_.mixViewDetached = wasDetached;
         return fail(error_);
     }
+    if (open && !wasOpen && !focusMembers.empty()) mixViewPanel.focusPage.setMembers(focusMembers);
     if (wasOpen != open || wasDetached != detached) {
         mixViewPanel.stack.cancelInteractions(); devices.cancelFunctionInteractions();
     }
@@ -1609,11 +1617,17 @@ bool AdiRootComponent::setMixView(bool open, bool detached) {
 }
 bool AdiRootComponent::chooseMixViewTab(int tab) {
     const int was = state_.mixViewTab;
-    state_.mixViewTab = std::clamp(tab, 0, MixViewPanel::kTabCount - 1);
+    const auto requested = static_cast<MixViewPanel::Tab>(std::clamp(tab, 0, MixViewPanel::kTabCount - 1));
+    using T = MixViewPanel::Tab;
+    state_.mixViewTab = static_cast<int>(requested == T::Stack || requested == T::Focus ? requested : T::Analysis);
     if (!persist()) {
         state_.mixViewTab = was;
         return fail(error_);
     }
+    if (requested == T::Overview) mixViewPanel.analysers.setPage(MixAnalysers::Page::Spectrum);
+    if (requested == T::ScopePhase) mixViewPanel.analysers.setPage(MixAnalysers::Page::Phase);
+    if (requested == T::Spectrogram) mixViewPanel.analysers.setPage(MixAnalysers::Page::Spectrogram);
+    if (requested == T::Cascade) mixViewPanel.analysers.setPage(MixAnalysers::Page::All);
     if (was == static_cast<int>(MixViewPanel::Tab::Stack) && state_.mixViewTab != was) {
         mixViewPanel.stack.cancelInteractions();
         devices.cancelFunctionInteractions();
@@ -3115,13 +3129,13 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::ShowChannelEq:
         // ADR-0204 d1's one window is the Mix View's STACK (ADR-0209 d11): opened there, wherever
         // it opens, on the selected track's row.
-        if (!chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Stack)))
-            return false;
         if (!state_.mixView) {
             if (state_.mixViewDetached ? !(applicationCommand && applicationCommand(AppCommands::ToggleMixView))
                                        : !setMixView(true, false))
                 return false;
         }
+        if (!chooseMixViewTab(static_cast<int>(MixViewPanel::Tab::Stack)))
+            return false;
         mixViewPanel.frame(reader());
         mixViewPanel.stack.focus(arrangement.geometry.selection.track);
         break;

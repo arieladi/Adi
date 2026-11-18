@@ -156,7 +156,8 @@ std::int64_t MixAnalysers::target(std::int64_t main, std::int64_t selected) cons
     return fixedId_ ? fixedId_ : follow_ ? selected : main;
 }
 void MixAnalysers::refreshChannels(const SnapshotReader &reader) {
-    if (lastSeq_ == reader.seq()) return;
+    if (lastSeq_ == reader.seq() && snapshot_ == reader.get()) return;
+    snapshot_ = reader.get();
     lastSeq_ = reader.seq();
     const auto &tracks = reader.tracks();
     if (tracks.size() == channels_.size() && std::equal(tracks.begin(), tracks.end(), channels_.begin(),
