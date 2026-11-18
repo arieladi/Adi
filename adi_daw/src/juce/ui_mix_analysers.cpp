@@ -47,6 +47,7 @@ void MixInfoAnalyser::frame(const std::shared_ptr<SharedAnalysis> &broker, std::
     preview.setChannel(settings.channel());
     preview.setPalette(settings.palette(), settings.paletteReversed());
     preview.setSpectrumSlope(settings.spectrumSlope());
+    preview.setSpectrumLook(settings.spectrumLook());
     preview.present(broker, track); preview.frame();
 }
 
@@ -197,6 +198,7 @@ void MixAnalysers::frame(const std::shared_ptr<SharedAnalysis> &broker, const Sn
         tile.setSource(detail.point()); tile.setChannel(detail.view.channel());
         tile.setPalette(detail.view.palette(), detail.view.paletteReversed());
         tile.setSpectrumSlope(detail.view.spectrumSlope());
+        tile.setSpectrumLook(detail.view.spectrumLook());
         if (tile.mode() == Mode::ClassicScope) tile.setClassicControls(detail.view.classicControls());
         tile.present(broker, valid); tile.frame();
     }

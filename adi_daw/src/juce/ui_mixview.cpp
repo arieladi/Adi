@@ -184,6 +184,7 @@ void MixViewPanel::frame(const SnapshotReader &reader) {
     const auto selected = root_.analysisTrack(reader, true);
     if (analysers.isVisible()) analysers.frame(root_.sharedAnalysis, reader, root_.analysisTrack(reader), selected);
     if (!alive) return;
+    analyzerDock.spectrum.setSpectrumLook(analysis.view.spectrumLook());
     analyzerDock.frame(root_.sharedAnalysis, root_.analysisTrack(reader), root_.analysisTrack(reader, true));
 }
 bool MixViewPanel::setAnalyzerDock(bool visible) {

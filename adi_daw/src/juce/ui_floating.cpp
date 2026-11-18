@@ -434,6 +434,7 @@ void AnalyzerWorkspace::addView() {
         pane->view.setChannel(base.view.channel());
         pane->channelBox.setSelectedId(static_cast<int>(base.view.channel()) + 1, juce::dontSendNotification);
         pane->setPalette(base.view.palette(), base.view.paletteReversed());
+        pane->setSpectrumLook(base.view.spectrumLook());
         pane->setSpectrumSlope(base.view.spectrumSlope());
         pane->view.setClassicControls(base.view.classicControls());
         pane->setMode(*next);
@@ -514,6 +515,7 @@ bool showAnalyzerWindow(FloatingHost &host, AdiRootComponent &root, std::int64_t
     pane.view.setChannel(root.mixViewPanel.analysis.view.channel());
     pane.channelBox.setSelectedId(static_cast<int>(pane.view.channel()) + 1, juce::dontSendNotification);
     pane.setPalette(root.mixViewPanel.analysis.view.palette(), root.mixViewPanel.analysis.view.paletteReversed());
+    pane.setSpectrumLook(root.mixViewPanel.analysis.view.spectrumLook());
     pane.setSpectrumSlope(root.mixViewPanel.analysis.view.spectrumSlope());
     pane.setSource(track == root.analysisTrack() ? AnalysisPane::Source::Main : AnalysisPane::Source::Selected);
     workspace->onMixView = [&root, &host](std::int64_t channel) {

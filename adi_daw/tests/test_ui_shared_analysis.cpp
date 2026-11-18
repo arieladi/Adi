@@ -767,7 +767,10 @@ void detachedAnalysisWorkspace() {
     Fixture f;
     Root root; root.setBounds(0, 0, 800, 480); root.setVisible(true); root.addToDesktop(0);
     adi::ui::AnalyzerWorkspace workspace; workspace.setBounds(root.getLocalBounds()); root.addAndMakeVisible(workspace);
+    workspace.primary().setSpectrumLook(adi::ui::SpectrumLook::BluPrint);
     workspace.addView();
+    check(workspace.panel(1) && workspace.panel(1)->view.spectrumLook() == adi::ui::SpectrumLook::BluPrint,
+          "new detached spectrum pane inherits the chosen presentation");
     auto &raw = workspace.primary();
     auto *averaged = workspace.panel(1);
     check(averaged && workspace.size() == 2, "detached workspace added a second analyzer");
@@ -834,6 +837,14 @@ void compareModeProjection() {
     pane.holdButton.onClick(); pane.frame(broker, 1, 2, "Bass");
     check(pane.view.comparisonView().referenceHeld && pane.holdButton.getButtonText() == "Resume B" &&
           broker->stats().consumers == 1, "Hold B releases one analysis consumer while Main stays live");
+    const auto heldB = pane.view.comparisonView().b.binsDbfs;
+    const auto beforeLook = broker->stats(); const auto firstLook = softwarePicture(pane.view);
+    pane.lookBox.setSelectedId(3, juce::sendNotificationSync);
+    const auto afterLook = pane.view.comparisonView();
+    check(pane.lookBox.isVisible() && afterLook.referenceHeld && afterLook.b.binsDbfs.data() == heldB.data() &&
+          !samePixels(firstLook, softwarePicture(pane.view)) && beforeLook.transforms == broker->stats().transforms &&
+          beforeLook.consumers == broker->stats().consumers && AnalysisComparison::difference(afterLook, 16).db == delta.db,
+          "changing Compare presentation preserves held B, calibrated difference and acquisition");
     pane.holdButton.onClick(); pane.frame(broker, 1, 2, "Bass");
     check(!pane.view.comparisonView().referenceHeld && !pane.view.comparisonView().b.metadata &&
           broker->stats().consumers == 2, "Resume B cannot reuse the held window as fresh data");
@@ -872,6 +883,10 @@ void averageModeProjection() {
           full.size() == 513 && full.data() == boxed.data() && pane.view.snapshot() == raw.snapshot() &&
           plain.data() != full.data() && f.broker->stats().transforms == 1,
           "one-second mode selects calibrated average bins and full/Info/Raw share one FFT");
+    pane.lookBox.setSelectedId(2, juce::sendNotificationSync);
+    check(pane.view.displayedSpectrum().data() == full.data() && pane.view.spectrumLook() == adi::ui::SpectrumLook::BluPrint &&
+          pane.mode() == SharedSpectrumView::Mode::SpectrumAverage && f.broker->stats().transforms == 1,
+          "average look change preserves the one-second data and shared transform");
     info.freeze(true); const auto held = info.snapshot();
     std::array<float, 1024> silence{};
     f.tap->write(silence.data(), silence.data(), 1024, 1024, true); f.broker->pump();
@@ -1093,6 +1108,53 @@ void mixAnalyserPages() {
     check(f.broker->stats().consumers == 0, "hiding or suspending the workspace releases every analyser");
 }
 
+void spectrumLooks() {
+    using namespace adi::ui;
+    const auto green = spectrumAxis(SpectrumLook::Span), blue = spectrumAxis(SpectrumLook::BluPrint),
+               live = spectrumAxis(SpectrumLook::Live);
+    check(green.lowHz == 20 && green.highHz == 20000 && green.positionForDb(-18) == 0 &&
+          green.positionForDb(-48) == .5f && green.divisionDb == 6, "green spectrum uses the 60 dB working range");
+    check(blue.lowHz == 10 && blue.highHz == 30000 && blue.positionForDb(-50) == .5f && blue.divisionDb == 10,
+          "blue spectrum uses 10 dB divisions and extends to 30 kHz");
+    check(live.lowHz == 10 && live.highHz == 24000 && live.positionForDb(-60) == .5f && live.divisionDb == 12,
+          "compact line spectrum uses a 120 dB range");
+    for (auto axis : {green, blue, live}) {
+        check(std::abs(axis.hzAt(axis.positionForHz(1000))-1000.) < 1e-9 &&
+              std::abs(axis.positionForHz(1000)-axis.positionForHz(100) -
+                       (axis.positionForHz(100)-axis.positionForHz(10))) < 1e-12,
+              "spectrum cursor and decade marks use one logarithmic coordinate");
+    }
+    SpectrumPlot chart; chart.setLook(SpectrumLook::BluPrint);
+    juce::Image pixels(juce::Image::RGB, 800, 200, true, juce::SoftwareImageType());
+    juce::Rectangle<int> graph;
+    { juce::Graphics g(pixels); graph = chart.grid(g, pixels.getBounds()); }
+    const auto empty = pixels.createCopy();
+    const std::array<float, 17> steady{-30,-30,-30,-30,-30,-30,-30,-30,-30,-30,-30,-30,-30,-30,-30,-30,-30};
+    { juce::Graphics g(pixels); chart.trace(g, graph, 16000, 32, steady, {}, chart.primaryColour(), true); }
+    const auto x = [&](double hz) { return graph.getX() + juce::roundToInt(blue.positionForHz(hz) * (graph.getWidth()-1)); };
+    check(pixels.getPixelAt(x(6000), graph.getCentreY()) != empty.getPixelAt(x(6000), graph.getCentreY()) &&
+          pixels.getPixelAt(x(10000), graph.getCentreY()) == empty.getPixelAt(x(10000), graph.getCentreY()),
+          "blue fill reaches real bins and leaves space above source Nyquist empty");
+    Fixture f;
+    Root root; root.setBounds(0, 0, 450, 300); root.setVisible(true); root.addToDesktop(0);
+    AnalysisPane pane; pane.setBounds(root.getLocalBounds()); root.addAndMakeVisible(pane);
+    pane.frame(f.broker, 1, 0); f.write(); f.broker->pump(); pane.frame(f.broker, 1, 0);
+    pane.view.freeze(true); const auto raw = pane.view.snapshot();
+    const auto stats = f.broker->stats();
+    const auto original = softwarePicture(pane.view);
+    pane.lookBox.setSelectedId(2, juce::sendNotificationSync); const auto blueImage = softwarePicture(pane.view);
+    pane.lookBox.setSelectedId(3, juce::sendNotificationSync); const auto liveImage = softwarePicture(pane.view);
+    pane.lookBox.setSelectedId(1, juce::sendNotificationSync);
+    const auto after = f.broker->stats();
+    check(raw && pane.view.snapshot() == raw && pane.view.frozen() && raw->binsDbfs.data() == pane.view.displayedSpectrum().data() &&
+          !samePixels(original, blueImage) && !samePixels(blueImage, liveImage) && !samePixels(liveImage, original) &&
+          samePixels(original, softwarePicture(pane.view)), "all three distinct spectrum projections redraw the same frozen bins");
+    check(stats.cursorReads == after.cursorReads && stats.transforms == after.transforms && stats.publications == after.publications &&
+          stats.consumers == after.consumers, "changing looks only redraws the existing publication");
+    pane.setMode(SharedSpectrumView::Mode::Phase);
+    check(!pane.lookBox.isVisible(), "spectrum looks are only offered for frequency plots");
+}
+
 void spectrumSlopeProjection() {
     using namespace adi::ui;
     constexpr std::array<std::array<double, 2>, 5> points{{{250., -9.}, {500., -4.5}, {1000., 0.}, {2000., 4.5}, {4000., 9.}}};
@@ -1184,7 +1246,7 @@ int main() {
     juce::ScopedJuceInitialiser_GUI initialiser;
     try { sharingAndVisibility(); sourceAndOwnerLifetime(); parentDestruction(); modesSourcesAndFreeze(); pendingSourceLease(); cappedFrozenHistoryAndIdleReset();
           mainReadoutFormatProjection(); mainMetersSharedPresentation(); compactAnalyzerDock(); palettesAndFrozenRaster(); restartedRasterDomain();
-          freshActionsWithSharedConsumer(); backlogAndLifecycleFreshness(); spectrumSlopeProjection(); classicScopeSurface(); averageModeProjection();
+          freshActionsWithSharedConsumer(); backlogAndLifecycleFreshness(); spectrumSlopeProjection(); spectrumLooks(); classicScopeSurface(); averageModeProjection();
           compareModeProjection(); detachedAnalysisWorkspace(); stereoBallisticsSurface(); mixAnalyserPages(); permanentMeter(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);
