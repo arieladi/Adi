@@ -33,7 +33,7 @@ class AdiRootComponent;
 class FloatingHost;
 // The app-scoped command layer (ADR-0180 d6): one manager, installed on every window.
 // The keys are Live 12's (manual §41, ADR-0203 d6) unless a preset says otherwise.
-class AppCommands final : public juce::ApplicationCommandTarget {
+class AppCommands final : public juce::ApplicationCommandTarget, private juce::DarkModeSettingListener {
   public:
     enum Id {
         PlayStop = 0x7100,
@@ -155,6 +155,8 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         LastId = FitToTimeRange
     };
     explicit AppCommands(settings::AppSettings &);
+    ~AppCommands() override;
+    design::Appearance designAppearance() const noexcept { return appearance_; }
     void reload();
     bool key(const juce::KeyPress &, AdiRootComponent &);
     void activate(AdiRootComponent &);
@@ -234,6 +236,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     AdiRootComponent *active_ = nullptr;
     bool live_ = true;
     bool infoView_ = true;
+    void darkModeSettingChanged() override;
+    design::Appearance appearance_;
+    bool followSystemTheme_{};
     bool tooltips_ = true;
     int tooltipDelayMs_ = 600;
     bool zoomOnSelection_ = true;
@@ -504,6 +509,7 @@ class AdiRootComponent final : public juce::Component, public juce::DragAndDropC
     // The store an engine edit is prepared against, and the settings its policy is captured from.
     Store &editStore() noexcept { return submitter_.store(); }
     const settings::AppSettings &commandSettings() const noexcept { return commands_.settings(); }
+    design::Appearance designAppearance() const noexcept { return commands_.designAppearance(); }
     // Live's Solo on track `id` (a switch, or S on the selection), with Exclusive Solo, Ctrl/Cmd for
     // several (`add`), and the selected tracks together; one undo step.
     bool soloTrack(std::int64_t id, bool add);

@@ -45,9 +45,22 @@ bool flag(const settings::AppSettings &s, const char *key, bool fallback) {
 } // namespace
 AppCommands::AppCommands(settings::AppSettings &settings) : settings_(settings) {
     manager.setFirstCommandTarget(this);
+    juce::Desktop::getInstance().addDarkModeSettingListener(this);
     reload();
 }
+AppCommands::~AppCommands() {
+    if (auto* desktop = juce::Desktop::getInstanceWithoutCreating())
+        desktop->removeDarkModeSettingListener(this);
+}
+void AppCommands::darkModeSettingChanged() {
+    if (followSystemTheme_)
+        appearance_.theme = juce::Desktop::getInstance().isDarkModeActive() ? design::Theme::Dark : design::Theme::Light;
+}
 void AppCommands::reload() {
+    const auto theme = settings_.get("lookfeel.theme");
+    followSystemTheme_ = theme == "os";
+    appearance_.theme = theme == "light" ? design::Theme::Light : design::Theme::Dark;
+    darkModeSettingChanged();
     live_ = settings_.get("shortcuts.preset") == "live";
     infoView_ = flag(settings_, "lookfeel.showInfoView", true);
     tooltips_ = flag(settings_, "lookfeel.showTooltips", true);

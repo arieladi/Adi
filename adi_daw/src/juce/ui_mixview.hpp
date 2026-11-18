@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
+#include "adi/ui/design_tokens.hpp"
 #include "adi/ui/mix_view_provider.hpp"
 #include "ui_stack.hpp"
 #include "ui_mix_channels.hpp"
@@ -40,7 +41,7 @@ class EyeButton final : public juce::Button {
 class MixSongStrip final : public juce::Component {
   public:
     explicit MixSongStrip(AdiRootComponent&);
-    void frame(const SnapshotReader&, std::int64_t tick);
+    void frame(const SnapshotReader&, std::int64_t tick, design::Appearance);
     void paint(juce::Graphics&) override;
     void mouseDown(const juce::MouseEvent&) override;
     void mouseDrag(const juce::MouseEvent&) override;
@@ -52,6 +53,7 @@ class MixSongStrip final : public juce::Component {
     int headX(std::int64_t tick) const noexcept;
     void moveHead(int);
     AdiRootComponent& root_;
+    design::Appearance appearance_;
     juce::Image map_;
     std::uint64_t generation_{};
     const void* snapshot_{};

@@ -53,12 +53,7 @@ void EyeButton::paintButton(juce::Graphics &g, bool over, bool) {
     g.drawText("Reference Track", r.withTrimmedLeft(24), juce::Justification::centredLeft);
 }
 namespace {
-struct SongStripStyle {
-    juce::Colour background{0xff17171b}, rules{0xff3a3a45}, labels{0xff8b8b96},
-                 loop{0xffffb13b}, playhead{0xfff3f3f5};
-    int margin{8}, rulerHeight{19}, labelSpacing{68}, braceHeight{4}, headRadius{4};
-};
-const SongStripStyle songStyle;
+constexpr int songMargin = 8, songLabelSpacing = 68, songBraceHeight = 4, songHeadRadius = 4;
 }
 
 MixSongStrip::MixSongStrip(AdiRootComponent& root) : root_(root) {
@@ -66,17 +61,20 @@ MixSongStrip::MixSongStrip(AdiRootComponent& root) : root_(root) {
     setMouseCursor(juce::MouseCursor::PointingHandCursor);
 }
 int MixSongStrip::headX(std::int64_t tick) const noexcept {
-    return songStyle.margin + juce::roundToInt(static_cast<double>(std::clamp(tick, std::int64_t{}, span_))
-          / static_cast<double>(span_) * std::max(0, getWidth() - 2 * songStyle.margin - 1));
+    return songMargin + juce::roundToInt(static_cast<double>(std::clamp(tick, std::int64_t{}, span_))
+          / static_cast<double>(span_) * std::max(0, getWidth() - 2 * songMargin - 1));
 }
 std::int64_t MixSongStrip::tickAt(float x) const noexcept {
-    const auto width = std::max(1, getWidth() - 2 * songStyle.margin - 1);
-    return std::llround(std::clamp((static_cast<double>(x) - songStyle.margin) / width, 0., 1.)
+    const auto width = std::max(1, getWidth() - 2 * songMargin - 1);
+    return std::llround(std::clamp((static_cast<double>(x) - songMargin) / width, 0., 1.)
                         * static_cast<double>(span_));
 }
 void MixSongStrip::drawSong(juce::Graphics& g, const SnapshotReader& reader) {
-    g.fillAll(songStyle.background);
-    const int rulerY = std::max(0, getHeight() - songStyle.rulerHeight);
+    const auto colours = design::palette(appearance_.theme);
+    const auto metrics = design::metrics(appearance_.density);
+    g.fillAll(juce::Colour(colours.win));
+    const auto rulerHeight = metrics.pillHeight + 3;
+    const int rulerY = std::max(0, getHeight() - rulerHeight);
     const auto rows = root_.arrangement.geometry.rows(reader);
     const float lane = static_cast<float>(std::max(0, rulerY - 4))
                      / static_cast<float>(std::max<std::size_t>(1, rows.size()));
@@ -92,29 +90,31 @@ void MixSongStrip::drawSong(juce::Graphics& g, const SnapshotReader& reader) {
     const auto& transport = reader.transport();
     if (transport.loopEndTicks > transport.loopStartTicks) {
         const auto left = headX(transport.loopStartTicks), right = headX(transport.loopEndTicks);
-        g.setColour(transport.loopEnabled ? songStyle.loop : songStyle.rules);
-        g.fillRect(left, rulerY, right - left, songStyle.braceHeight);
+        g.setColour(transport.loopEnabled ? juce::Colour(colours.acc) : juce::Colour(colours.ctl));
+        g.fillRect(left, rulerY, right - left, songBraceHeight);
     }
     const auto lastBar = barPosition(span_, reader.meters()).bar;
-    const auto slots = std::max(1, getWidth() / songStyle.labelSpacing);
+    const auto slots = std::max(1, getWidth() / songLabelSpacing);
     std::int64_t stride = 1;
     while (lastBar / stride > slots) stride *= 2;
-    g.setFont(look::font());
+    g.setFont(look::font(metrics.labelSize));
     for (std::int64_t bar = 1; bar <= lastBar; bar += stride) {
         const auto tick = tickOf({bar, 1, 1}, reader.meters());
         if (!tick) continue;
         const auto x = headX(*tick);
-        g.setColour(songStyle.rules);
+        g.setColour(juce::Colour(colours.ctl));
         g.drawVerticalLine(x, static_cast<float>(rulerY), static_cast<float>(getHeight()));
-        g.setColour(songStyle.labels);
-        g.drawText(juce::String(static_cast<juce::int64>(bar)), x + 3, rulerY + songStyle.braceHeight,
-                   songStyle.labelSpacing - 3, songStyle.rulerHeight - songStyle.braceHeight,
+        g.setColour(juce::Colour(colours.text));
+        g.drawText(juce::String(static_cast<juce::int64>(bar)), x + 3, rulerY + songBraceHeight,
+                   songLabelSpacing - 3, rulerHeight - songBraceHeight,
                    juce::Justification::centredLeft);
     }
 }
-void MixSongStrip::frame(const SnapshotReader& reader, std::int64_t tick) {
+void MixSongStrip::frame(const SnapshotReader& reader, std::int64_t tick, design::Appearance appearance) {
     if (getWidth() <= 0 || getHeight() <= 0) return;
-    if (generation_ != root_.generation() || snapshot_ != reader.get() || map_.getWidth() != getWidth() || map_.getHeight() != getHeight()) {
+    if (appearance_ != appearance || generation_ != root_.generation() || snapshot_ != reader.get()
+        || map_.getWidth() != getWidth() || map_.getHeight() != getHeight()) {
+        appearance_ = appearance;
         span_ = std::max(root_.arrangement.geometry.end(reader), reader.transport().loopEndTicks);
         map_ = juce::Image(juce::Image::RGB, getWidth(), getHeight(), false, juce::SoftwareImageType{});
         juce::Graphics g(map_);
@@ -127,18 +127,19 @@ void MixSongStrip::frame(const SnapshotReader& reader, std::int64_t tick) {
 }
 void MixSongStrip::moveHead(int x) {
     if (x == head_) return;
-    const int radius = songStyle.headRadius + 1;
+    const int radius = songHeadRadius + 1;
     if (head_ >= 0) repaint(head_ - radius, 0, 2 * radius + 1, getHeight());
     head_ = x;
     repaint(head_ - radius, 0, 2 * radius + 1, getHeight());
 }
 void MixSongStrip::paint(juce::Graphics& g) {
+    const auto colours = design::palette(appearance_.theme);
     if (map_.isValid()) g.drawImageAt(map_, 0, 0);
-    else g.fillAll(songStyle.background);
+    else g.fillAll(juce::Colour(colours.win));
     if (head_ < 0) return;
     const auto x = static_cast<float>(head_);
-    const auto r = static_cast<float>(songStyle.headRadius);
-    g.setColour(songStyle.playhead);
+    const auto r = static_cast<float>(songHeadRadius);
+    g.setColour(juce::Colour(colours.text));
     g.drawVerticalLine(head_, 0.f, static_cast<float>(getHeight()));
     juce::Path marker;
     marker.addTriangle(x - r, 0.f, x + r, 0.f, x, 2.f * r);
@@ -275,7 +276,7 @@ juce::String MixViewPanel::referenceText() const {
 }
 void MixViewPanel::frame(const SnapshotReader &reader) {
     const juce::Component::SafePointer<MixViewPanel> alive(this);
-    song.frame(reader, root_.timelineTick());
+    song.frame(reader, root_.timelineTick(), root_.designAppearance());
     channels.frame(reader);
     if (!alive) return;
     floating.setToggleState(root_.state().mixViewDetached, juce::dontSendNotification);
