@@ -165,13 +165,15 @@ void documentAuthority() {
           doc->parameterGestureExpected(shown.id,"801",K::Value,.75,shown.runtime,shown.instance) &&
           doc->parameterGestureExpected(shown.id,"801",K::End,.75,shown.runtime,shown.instance),
           "Carve amount accepts a complete multi-value document gesture");
-    check(doc->ops().undo().ok && doc->synchronise() &&
+    const auto carveUndo = doc->ops().undo(); const bool carveUndoSync = doc->synchronise(); doc->tick(4);
+    check(carveUndo.ok && carveUndoSync &&
+          std::abs(doc->session().instanceFor(shown.id)->getParam("14").real - 6) < 1e-5 &&
           std::abs(doc->session().instanceFor(shown.id)->getParam("801").real-15)<1e-4,
           "one undo restores Carve amount without reverting EQ");
-    check(doc->ops().redo().ok && doc->synchronise() &&
+    const auto carveRedo = doc->ops().redo(); const bool carveRedoSync = doc->synchronise(); doc->tick(5);
+    check(carveRedo.ok && carveRedoSync &&
           doc->session().instanceFor(shown.id)->getParam("801").real==75,
           "one redo restores the complete Carve amount gesture");
-    doc->tick(4);
     const auto threshold = doc->session().instanceFor(shown.id)->getParam("1006");
     check(shown.groups().at("1000").groupEnableControl && shown.groups().at("1006").groupId=="focus" &&
           doc->parameterGestureExpected(shown.id,"1006",K::Begin,threshold.normalized,shown.runtime,shown.instance) &&
@@ -179,8 +181,9 @@ void documentAuthority() {
           doc->parameterGestureExpected(shown.id,"1006",K::Value,.4,shown.runtime,shown.instance) &&
           doc->parameterGestureExpected(shown.id,"1006",K::End,.4,shown.runtime,shown.instance),
           "Focus threshold is on its own page and edits in a common document gesture");
-    check(doc->session().instanceFor(shown.id)->getParam("1006").real==-54 &&
-          doc->ops().undo().ok && doc->synchronise() &&
+    const auto editedThreshold = doc->session().instanceFor(shown.id)->getParam("1006").real;
+    const auto focusUndo = doc->ops().undo(); const bool focusUndoSync = doc->synchronise(); doc->tick(6);
+    check(std::abs(editedThreshold + 54) < 1e-5 && focusUndo.ok && focusUndoSync &&
           doc->session().instanceFor(shown.id)->getParam("1006").real==threshold.real &&
           doc->session().instanceFor(shown.id)->getParam("801").real==75,
           "Focus gesture undoes in one step and preserves the Carve edit");
