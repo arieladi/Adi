@@ -9456,8 +9456,12 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                   persistence.load("mix").analysisPalette == "viridis" && persistence.load("mix").analysisPaletteReverse,
               "palette controls save the parent's per-window visual choice");
         check(root.infoSpectrum.palette() == "viridis" && root.infoSpectrum.paletteReversed() &&
-                  root.infoSpectrum.mode() == panel.analysis.mode() && root.infoSpectrum.point() == panel.analysis.point(),
-              "compact Info follows the parent's analyzer mode, source point and palette");
+                  root.infoSpectrum.mode() == SharedSpectrumView::Mode::Spectrogram && root.infoSpectrum.point() == panel.analysis.point(),
+              "compact Info defaults to spectrogram and shares the source point and palette");
+        root.infoAnalyserMode.setSelectedId(2, juce::sendNotificationSync); root.frame();
+        check(root.infoSpectrum.mode() == SharedSpectrumView::Mode::Spectrum && panel.analysis.mode() == SharedSpectrumView::Mode::Spectrogram,
+              "compact Info can switch to Spectrum independently of the full page");
+        root.infoAnalyserMode.setSelectedId(1, juce::sendNotificationSync);
         check(value(*store, "SELECT count(*) FROM ops") == operations, "palette choices never create audio edits or undo operations");
         panel.analysis.slopeBox.setSelectedId(2, juce::sendNotificationSync); root.frame();
         check(root.state().analysisSpectrumSlope == "tilt45" && persistence.load("mix").analysisSpectrumSlope == "tilt45" &&

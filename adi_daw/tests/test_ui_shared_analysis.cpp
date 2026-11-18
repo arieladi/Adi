@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "../src/juce/ui_analysis.hpp"
 #include "../src/juce/ui_floating.hpp"
+#include "../src/juce/ui_mix_analysers.hpp"
+#include "adi/ui/snapshot_reader.hpp"
 #include "../src/juce/ui_look.hpp"
 #include "ui_fake_peer.hpp"
 #include "adi/engine/main_loudness.hpp"
@@ -908,8 +910,8 @@ void classicScopeSurface() {
     picture->previous = {{.25f, .25f, 1, 1}, {.25f, .25f, 2, 2}};
     picture->current = {{.5f, .5f, 7, 7}};
     const auto pixel = [&](int x, int y) {
-        juce::Image image(juce::Image::RGB, 825, 300, true);
-        juce::Graphics g(image); face.paintEntireComponent(g, true);
+        juce::Image image(juce::Image::RGB, 825, 300, true, juce::SoftwareImageType{});
+        { juce::Graphics graphics(image); face.paintEntireComponent(graphics, true); }
         return image.getPixelAt(38 + x, 16 + y);
     };
     const auto ink = juce::Colour(118, 118, 118);
@@ -1017,6 +1019,41 @@ void stereoBallisticsSurface() {
           "last invisible stereo meter releases all analysis work");
 }
 
+void mixAnalyserPages() {
+    using Pages = adi::ui::MixAnalysers;
+    auto snapshot = std::make_shared<adi::engine::Snapshot>(); snapshot->seq = 1;
+    for (const auto &n : {std::pair{1, "Main"}, std::pair{2, "Vocal"}, std::pair{3, "Bass"}}) {
+        auto track = std::make_shared<adi::engine::TrackNode>(); track->id = n.first; track->name = n.second; track->kind = n.first == 1 ? "master" : "audio";
+        snapshot->tracks.push_back(track);
+    }
+    adi::ui::SnapshotReader reader(snapshot);
+    Root root; root.setBounds(0, 0, 1100, 650); root.setVisible(true); root.addToDesktop(0);
+    Fixture f;
+    Pages pages; pages.setBounds(root.getLocalBounds()); root.addAndMakeVisible(pages);
+    pages.frame(f.broker, reader, 1, 2);
+    check(pages.page() == Pages::Page::All && pages.sourceBox.getNumItems() == 4 && pages.target(1,2) == 1 &&
+          f.broker->stats().consumers >= 5, "All shows complementary measurements on Main and the real track list");
+    f.write(); f.broker->pump(); pages.frame(f.broker, reader, 1, 2);
+    check(f.broker->stats().transforms == 1, "All shares the spectrum transform with its spectrogram");
+    pages.setPage(Pages::Page::Spectrum); pages.frame(f.broker, reader, 1, 2);
+    check(f.broker->stats().consumers == 1 && pages.detail.view.track() == 1 &&
+          pages.detail.modeBox.isItemEnabled(7), "single Spectrum retains the one-second option and releases other tiles");
+    pages.sourceBox.setSelectedId(2, juce::sendNotificationSync); pages.frame(f.broker, reader, 1, 3);
+    check(pages.detail.view.track() == 3, "Follow selection follows the current stable track ID");
+    pages.sourceBox.setSelectedId(4, juce::sendNotificationSync); pages.frame(f.broker, reader, 1, 3);
+    check(pages.detail.view.track() == 2, "named Vocal source stays independent of selection");
+    auto removed = std::make_shared<adi::engine::Snapshot>(); removed->seq = 2; removed->tracks = {snapshot->tracks.front(), snapshot->tracks.back()};
+    adi::ui::SnapshotReader changed(removed);
+    pages.frame(f.broker, changed, 1, 3);
+    check(pages.sourceBox.getText() == "Channel unavailable" && pages.detail.view.track() == 0 &&
+          !pages.detail.view.subscribed(), "removing a named source does not redirect its display to another channel");
+    pages.setPage(Pages::Page::Analysis); pages.frame(f.broker, changed, 1, 3);
+    check(!pages.sourceBox.isVisible() && f.broker->stats().spectralPlans == 0,
+          "channel table uses time-domain measurements from its own visible rows");
+    pages.suspend(true); root.setVisible(false);
+    check(f.broker->stats().consumers == 0, "hiding or suspending the workspace releases every analyser");
+}
+
 void spectrumSlopeProjection() {
     using namespace adi::ui;
     constexpr std::array<std::array<double, 2>, 5> points{{{250., -9.}, {500., -4.5}, {1000., 0.}, {2000., 4.5}, {4000., 9.}}};
@@ -1109,7 +1146,7 @@ int main() {
     try { sharingAndVisibility(); sourceAndOwnerLifetime(); parentDestruction(); modesSourcesAndFreeze(); pendingSourceLease(); cappedFrozenHistoryAndIdleReset();
           mainReadoutFormatProjection(); mainMetersSharedPresentation(); compactAnalyzerDock(); palettesAndFrozenRaster(); restartedRasterDomain();
           freshActionsWithSharedConsumer(); backlogAndLifecycleFreshness(); spectrumSlopeProjection(); classicScopeSurface(); averageModeProjection();
-          compareModeProjection(); detachedAnalysisWorkspace(); stereoBallisticsSurface(); }
+          compareModeProjection(); detachedAnalysisWorkspace(); stereoBallisticsSurface(); mixAnalyserPages(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

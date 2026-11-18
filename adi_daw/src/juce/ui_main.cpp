@@ -338,7 +338,7 @@ class AdiApplication final : public juce::JUCEApplication,
                                              document_->session().spec().sampleRate);
             }});
         root->infoSpectrum.setMainMeterSource(mainMeterSource_);
-        root->mixViewPanel.analysis.view.setMainMeterSource(mainMeterSource_);
+        root->mixViewPanel.analysers.setMainMeterSource(mainMeterSource_);
         root->mixViewPanel.analyzerDock.meters.setMainMeterSource(mainMeterSource_);
         root->devices.presetFile = [this](std::optional<DevicePanelData> function,
                                          std::int64_t track, bool save) {
