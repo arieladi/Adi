@@ -14,6 +14,7 @@ class MixFocus final : public juce::Component {
     void setMembers(const std::vector<std::int64_t> &);
     std::int64_t mainTrack() const noexcept { return main_; }
     size_t count() const noexcept { return members_.size(); }
+    std::vector<std::int64_t> channelIds() const;
     void frame(const SnapshotReader &);
     void suspend(bool);
     void visibilityChanged() override;
@@ -24,6 +25,7 @@ class MixFocus final : public juce::Component {
     juce::TextButton add{"+"}, star{"Set main"}, mute{"Mute"}, solo{"Solo"}, hearOne{"Hear track"},
         hearAll{"Hear all"}, edit{"Edit chain"};
     std::function<void(std::int64_t)> onEdit;
+    std::function<void()> onMembersChanged;
 
   private:
     struct Member {

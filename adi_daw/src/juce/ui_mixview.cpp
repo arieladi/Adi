@@ -164,18 +164,20 @@ MixViewPanel::MixViewPanel(AdiRootComponent &root) : song(root), ref(root), stac
     addChildComponent(info);
     addAndMakeVisible(mainMeter);
     focusPage.onEdit = [this](std::int64_t id) {
-        if (!root_.chooseMixViewTab(static_cast<int>(Tab::Stack))) return;
-        frame(root_.reader());
+        if (tab() != Tab::Focus) return;
         stack.revealFiltered(id);
+    };
+    focusPage.onMembersChanged = [this] {
+        if (ownerReady_ && tab() == Tab::Focus) stack.filterChannels(focusPage.channelIds(), true);
     };
     info.onOpen = [this] { root_.chooseMixViewTab(static_cast<int>(Tab::Analysis)); };
     channels.onChoose = [this](std::int64_t id) {
         if (!root_.reader().findTrack(id)) return;
         root_.arrangement.geometry.selection.track = id;
         root_.publishSelection();
-        if (stack.isVisible()) stack.revealFiltered(id);
+        if (tab() == Tab::Stack) stack.revealFiltered(id);
     };
-    channels.onFilter = [this](auto ids) { stack.filterChannels(std::move(ids)); };
+    channels.onFilter = [this](auto ids) { if (tab() == Tab::Stack) stack.filterChannels(std::move(ids)); };
     setLookAndFeel(&look::liveLook());
     for (int i = 0; i < kTabCount; ++i) {
         auto button = std::make_unique<juce::TextButton>(kTabNames[static_cast<std::size_t>(i)]);
@@ -288,7 +290,10 @@ void MixViewPanel::frame(const SnapshotReader &reader) {
         shownTab_ = shown;
         for (int i = 0; i < kTabCount; ++i)
             tabs[static_cast<std::size_t>(i)]->setToggleState(i == shown, juce::dontSendNotification);
-        stack.setVisible(tab() == Tab::Stack);
+        const bool focus = tab() == Tab::Focus;
+        stack.setVisible(tab() == Tab::Stack || focus);
+        if (focus) stack.filterChannels(focusPage.channelIds(), true);
+        else if (tab() == Tab::Stack) stack.filterChannels(channels.filterMembership());
         if (!alive) return;
         focusPage.setVisible(tab() == Tab::Focus);
         spectrum.setVisible(false);
@@ -401,7 +406,7 @@ void MixViewPanel::resized() {
     }
     analyzerToggle.setTooltip(appliedDock_ && beside && !fits ?
         "Analyzer dock requested. Enlarge this view to retain 320 px for channel tools and 240 by 420 px for analyzers." :
-        "Show or hide Meters, Phase and Spectrum beside STACK or OVERVIEW. Analysis remains a separate tab.");
+        "Show or hide meters, phase and spectrum beside the Stack.");
     const int navWidth = std::clamp(getWidth() / 6, 144, 218);
     channels.setVisible(content.getWidth() >= 540 + navWidth);
     if (channels.isVisible()) {
@@ -411,8 +416,14 @@ void MixViewPanel::resized() {
         content.removeFromLeft(kDockGap);
     }
     info.setVisible(channels.isVisible());
-    focusPage.setBounds(content);
-    stack.setBounds(content);
+    if (tab() == Tab::Focus) {
+        auto chains = content;
+        auto graph = chains.removeFromTop(chains.getHeight() * 3 / 5);
+        focusPage.setBounds(graph);
+        stack.setBounds(chains.withTrimmedTop(kDockGap));
+    } else {
+        stack.setBounds(content);
+    }
     if (!alive) return;
     spectrum.setBounds(content);
     if (!alive) return;

@@ -1636,7 +1636,7 @@ bool AdiRootComponent::chooseMixViewTab(int tab) {
     if (requested == T::ScopePhase) mixViewPanel.analysers.setPage(MixAnalysers::Page::Phase);
     if (requested == T::Spectrogram) mixViewPanel.analysers.setPage(MixAnalysers::Page::Spectrogram);
     if (requested == T::Cascade) mixViewPanel.analysers.setPage(MixAnalysers::Page::All);
-    if (was == static_cast<int>(MixViewPanel::Tab::Stack) && state_.mixViewTab != was) {
+    if ((was == static_cast<int>(T::Stack) || was == static_cast<int>(T::Focus)) && state_.mixViewTab != was) {
         mixViewPanel.stack.cancelInteractions();
         devices.cancelFunctionInteractions();
     }

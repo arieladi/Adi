@@ -20,6 +20,7 @@ class MixChannelList final : public juce::Component, private juce::ListBoxModel 
     std::function<void(std::int64_t)> onChoose;
     std::function<void(std::optional<std::vector<std::int64_t>>)> onFilter;
     std::int64_t trackAt(int row) const;
+    const auto& filterMembership() const noexcept { return membership_; }
 
   private:
     struct Entry {

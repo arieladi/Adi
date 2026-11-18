@@ -9272,7 +9272,8 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
         madeAll = submitter.submit(std::move(r)).ok && madeAll;
     }
     check(madeAll, "Kick, Bass, Lead and Main");
-    AdiRootComponent root(view, submitter, mailbox, commands, persistence, session, "mix");
+    auto rootOwner = std::make_unique<AdiRootComponent>(view, submitter, mailbox, commands, persistence, session, "mix");
+    auto& root = *rootOwner;
     root.setSize(1440, 900);
     root.mark(DirtySet::All);
     root.frame();
@@ -9508,7 +9509,9 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
     panel.focusPage.setMembers({10, 11, 10, 0});
     check(panel.focusPage.count() == 2 && panel.focusPage.mainTrack() == 10,
           "Focus gives each real channel one identity and designates the first as main");
-    check(panel.focusPage.isVisible() && !panel.stack.isVisible() &&
+    check(panel.focusPage.isVisible() && panel.stack.isVisible() &&
+          panel.stack.model().shownIndex(10) && panel.stack.model().shownIndex(11) && !panel.stack.model().shownIndex(12) &&
+          panel.stack.getY() >= panel.focusPage.getBottom() &&
           panel.tabs[static_cast<size_t>(MixViewPanel::Tab::Focus)]->isVisible(), "Focus is a primary workspace");
     panel.focusPage.setMembers({11});
     check(panel.focusPage.mainTrack() == 11 && panel.focusPage.count() == 1,
@@ -9714,7 +9717,8 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
         check(root.referenceTrack() == 0 && root.arrangement.geometry.inView(12), "back to the stub: Lead shows");
     }
     // A second window keeps its own.
-    AdiRootComponent other(view, submitter, mailbox, commands, persistence, session, "mix-other");
+    auto otherOwner = std::make_unique<AdiRootComponent>(view, submitter, mailbox, commands, persistence, session, "mix-other");
+    auto& other = *otherOwner;
     other.setSize(1200, 720);
     other.frame();
     check(!other.mixViewPanel.isVisible() && other.arrangement.isVisible(), "a second window keeps its own view");
@@ -9895,8 +9899,9 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
             }
             check(document->ops().submit(std::move(make)).ok && document->synchronise(),
                   "two actual ordered devices on one track");
-            AdiRootComponent actual(document->view(), document->ops(), document->mailbox(), commands,
+            auto actualOwner = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
                                     document->views(), document->sessionState(), "mix-devices");
+            auto& actual = *actualOwner;
             // This test peer overrides createNewPeer with UiFakePeer: no OS window, input or display.
             UiPeerRoot fake;
             fake.setSize(1440, 900);

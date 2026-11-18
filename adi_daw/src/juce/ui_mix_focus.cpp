@@ -102,6 +102,13 @@ void MixFocus::setMembers(const std::vector<std::int64_t> &ids) {
     resized();
     redraw_ = true;
     repaint();
+    if (onMembersChanged) onMembersChanged();
+}
+std::vector<std::int64_t> MixFocus::channelIds() const {
+    std::vector<std::int64_t> ids;
+    ids.reserve(members_.size());
+    for (const auto& channel : members_) ids.push_back(channel.id);
+    return ids;
 }
 void MixFocus::select(std::int64_t id) {
     active_ = id;

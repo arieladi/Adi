@@ -407,13 +407,14 @@ StackModel &StackTab::model() noexcept { return state_->model; }
 const StackModel &StackTab::model() const noexcept { return state_->model; }
 const MixViewProvider &StackTab::provider() const noexcept { return root.mixProvider(); }
 int StackTab::toolbarHeight() const noexcept {
+    if (focusGroup_) return 0;
     return kHeaderHeight * (getWidth() >= 816 ? 1 : getWidth() >= 370 ? 2 : 3);
 }
 juce::Rectangle<int> StackTab::display() const noexcept {
     return {look::gap, toolbarHeight(), std::max(0, getWidth() - 2 * look::gap), kDisplayHeight};
 }
 juce::Rectangle<int> StackTab::listArea() const noexcept {
-    const int top = toolbarHeight() + kDisplayHeight + look::gap;
+    const int top = focusGroup_ ? look::gap : toolbarHeight() + kDisplayHeight + look::gap;
     return {look::gap, top, std::max(0, getWidth() - 2 * look::gap - 8),
              std::max(0, getHeight() - top - look::gap)};
 }
@@ -669,7 +670,7 @@ juce::PopupMenu StackTab::functionMenu() {
     const auto snapshot = root.current();
     return root.devices.functionMenuFor(track, [safe, track, epoch, snapshot] {
         return safe && safe->isShowing() && safe->root.state().mixView &&
-               safe->root.state().mixViewTab == 1 && safe->state_->addMenuEpoch == epoch &&
+               safe->editingPage() && safe->state_->addMenuEpoch == epoch &&
                safe->root.current() == snapshot &&
                safe->root.arrangement.geometry.selection.track == track && safe->root.current() &&
                safe->root.current()->findTrack(track);
@@ -680,9 +681,10 @@ juce::PopupMenu StackTab::rowAddMenu(stack::RowRef row) {
     const auto epoch = ++state_->addMenuEpoch;
     const auto snapshot = root.current();
     const auto current = [safe, row, epoch, snapshot] {
-        return safe && safe->isShowing() && safe->root.state().mixView && safe->root.state().mixViewTab == 1 &&
+        return safe && safe->isShowing() && safe->root.state().mixView && safe->editingPage() &&
                safe->state_->addMenuEpoch == epoch && safe->root.current() == snapshot && snapshot &&
-               snapshot->findTrack(row.track) && safe->model().rowRef(row.track) == row;
+               snapshot->findTrack(row.track) && safe->model().rowRef(row.track) == row &&
+               (!safe->focusGroup_ || safe->model().shownIndex(row.track).has_value());
     };
     juce::PopupMenu menu;
     if (!row.valid() || !current()) return menu;
@@ -742,6 +744,7 @@ juce::String StackTab::emptyMessage() const {
 }
 void StackTab::paint(juce::Graphics &g) {
     g.fillAll(look::frame);
+    if (focusGroup_) return;
     const auto area = display();
     g.setColour(look::display);
     g.fillRect(area);
@@ -1037,8 +1040,20 @@ void StackTab::suspendParameters(bool suspended) {
         if (safe) updateParameterDemand({});
     }
 }
-void StackTab::filterChannels(std::optional<std::vector<std::int64_t>> ids) {
-    effects(model().setChannelSubset(std::move(ids), clockNow()), false);
+bool StackTab::editingPage() const {
+    const auto tab = static_cast<MixViewPanel::Tab>(root.state().mixViewTab);
+    return tab == MixViewPanel::Tab::Stack || (tab == MixViewPanel::Tab::Focus && focusGroup_);
+}
+void StackTab::filterChannels(std::optional<std::vector<std::int64_t>> ids, bool focusGroup) {
+    const bool changedPage = focusGroup_ != focusGroup;
+    focusGroup_ = focusGroup;
+    effects(model().setChannelSubset(std::move(ids), clockNow(), focusGroup_), false);
+    if (changedPage) {
+        for (auto* control : std::array<juce::Component*, 7>{&channelScope, &addFunction, &search, &rowSize,
+                                                            &autoZoom, &pinsOnly, &navigator})
+            control->setVisible(!focusGroup_);
+        resized();
+    }
     layoutRows();
 }
 
@@ -1077,7 +1092,7 @@ void StackTab::hover(std::int64_t track) {
 }
 std::int64_t StackTab::hovered() const noexcept { return model().enlarged().track; }
 bool StackTab::validTarget(const stack::ItemRef &target) const {
-    if (!isShowing() || !root.state().mixView || root.state().mixViewTab != 1)
+    if (!isShowing() || !root.state().mixView || !editingPage())
         return false; // a late menu/key must not edit through a closed surface
     const auto resolved = model().resolve(target);
     const auto *data = device(target.device);

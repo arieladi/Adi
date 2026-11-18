@@ -62,7 +62,7 @@ class StackTab final : public juce::Component {
     void focusGained(FocusChangeType) override;
     void focusLost(FocusChangeType) override;
     void focusOfChildComponentChanged(FocusChangeType) override;
-    void filterChannels(std::optional<std::vector<std::int64_t>> ids);
+    void filterChannels(std::optional<std::vector<std::int64_t>> ids, bool focusGroup = false);
     void focus(std::int64_t track);
     void revealFiltered(std::int64_t track);
     std::int64_t focused() const noexcept;
@@ -96,6 +96,8 @@ class StackTab final : public juce::Component {
     friend class StackRow;
     struct State;
     std::unique_ptr<State> state_;
+    bool focusGroup_ = false;
+    bool editingPage() const;
     std::vector<std::unique_ptr<StackRow>> rows_;
     void effects(const stack::Effects &, bool takeFocus = true);
     void layoutRows();
