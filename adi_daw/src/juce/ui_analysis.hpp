@@ -59,6 +59,9 @@ class SharedSpectrumView final : public juce::Component,
     void mouseUp(const juce::MouseEvent &) override;
     void mouseExit(const juce::MouseEvent &) override;
     void setClassicControls(const ClassicScopeControls &);
+    void setMidSideMeter(bool);
+    bool restartMeterInterval() noexcept;
+    std::function<void(juce::Graphics &)> stereoDisplay;
     const ClassicScopeControls &classicControls() const noexcept { return classicControls_; }
     std::shared_ptr<const SharedAnalysis::CaptureResult> captureSnapshot() const noexcept { return captureShown_; }
     std::function<void(bool)> onClassicFreeze;
@@ -108,6 +111,7 @@ class SharedSpectrumView final : public juce::Component,
     void updateCaptureDemand() noexcept;
     void frameCapture() noexcept;
     void paintStereoEnvelope(juce::Graphics &);
+    bool midSideMeter_ = false;
     void presentClassic();
     void updateComparisonDemand() noexcept;
     void paintComparison(juce::Graphics &);

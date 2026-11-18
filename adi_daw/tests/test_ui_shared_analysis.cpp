@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "../src/juce/ui_mix_meter.hpp"
 #include "../src/juce/ui_analysis.hpp"
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_mix_analysers.hpp"
@@ -1019,6 +1020,44 @@ void stereoBallisticsSurface() {
           "last invisible stereo meter releases all analysis work");
 }
 
+void permanentMeter() {
+    using namespace adi::ui;
+    Fixture f; Root root; root.setBounds(0,0,256,550); root.setVisible(true); root.addToDesktop(0);
+    MixOutputMeter meter; meter.setBounds(root.getLocalBounds()); root.addAndMakeVisible(meter);
+    SharedSpectrumView sibling; sibling.setBounds(0,0,80,168); root.addAndMakeVisible(sibling); sibling.setMode(SharedSpectrumView::Mode::StereoEnvelope);
+    auto loudness=std::make_shared<MainMeterSource>(); loudness->track=1; int reads=0;
+    loudness->read=[&]() -> std::optional<MainMeterSnapshot> { ++reads; return MainMeterSnapshot{1,48000,3,-12,-13,-14,-1}; };
+    sibling.present(f.broker,1); meter.frame(f.broker,1,loudness);
+    check(f.acquired==1 && f.broker->stats().domains==1 && reads==0,"rail and passive stereo view share one ordered capture");
+    f.write(4096); f.broker->pump(); meter.frame(f.broker,1,loudness); sibling.frame();
+    check(meter.display.captureSnapshot() && meter.display.captureSnapshot()==sibling.captureSnapshot() && reads==1 &&
+          f.broker->stats().transforms==0,"permanent meter reads real stereo values and matched Main metering without an FFT");
+    meter.frame(f.broker,1,loudness);
+    check(reads==1, "idle meter repaints and service queries stop until the publication or service changes");
+    if (const auto captured=meter.display.captureSnapshot(); captured && captured->stereoEnvelope) {
+        const auto image=softwarePicture(meter.display);
+        meter.floatButton.setToggleState(false,juce::sendNotificationSync);
+        check(!samePixels(image,softwarePicture(meter.display)) && meter.display.captureSnapshot()==captured,
+              "Float changes the dynamic bar anchor without touching audio or refreshing capture");
+        meter.scaleBox.setSelectedId(3,juce::sendNotificationSync);
+        check(!samePixels(image,softwarePicture(meter.display)) && meter.display.captureSnapshot()==captured,
+              "reference scale is a display projection");
+    }
+    f.write(256); // buffered before reset: these samples must not enter the next interval
+    meter.resetButton.onClick(); sibling.frame(); f.broker->pump(); meter.frame(f.broker,1,loudness);
+    check(!meter.display.captureSnapshot() && !sibling.captureSnapshot(),"reset discards pre-click backlog and clears all readers of this meter interval");
+    f.write(256); f.broker->pump(); meter.frame(f.broker,1,loudness);
+    check(meter.display.captureSnapshot()!=nullptr,"new samples restart the meter interval");
+    meter.channelBox.setSelectedId(2,juce::sendNotificationSync);
+    check(f.broker->stats().domains==2 && f.acquired==1 && !meter.display.captureSnapshot(),
+          "M/S and L/R use separate histories on the same physical tap");
+    f.write(4096); f.broker->pump(); meter.frame(f.broker,1,loudness);
+    check(meter.display.captureSnapshot()!=nullptr,"channel layout change starts a new real capture");
+    root.setVisible(false); const auto before=reads;
+    meter.frame(f.broker,1,loudness);
+    check(f.broker->stats().consumers==0 && f.released==1 && reads==before,"hidden meter windows retire all analysis and service reads");
+}
+
 void mixAnalyserPages() {
     using Pages = adi::ui::MixAnalysers;
     auto snapshot = std::make_shared<adi::engine::Snapshot>(); snapshot->seq = 1;
@@ -1146,7 +1185,7 @@ int main() {
     try { sharingAndVisibility(); sourceAndOwnerLifetime(); parentDestruction(); modesSourcesAndFreeze(); pendingSourceLease(); cappedFrozenHistoryAndIdleReset();
           mainReadoutFormatProjection(); mainMetersSharedPresentation(); compactAnalyzerDock(); palettesAndFrozenRaster(); restartedRasterDomain();
           freshActionsWithSharedConsumer(); backlogAndLifecycleFreshness(); spectrumSlopeProjection(); classicScopeSurface(); averageModeProjection();
-          compareModeProjection(); detachedAnalysisWorkspace(); stereoBallisticsSurface(); mixAnalyserPages(); }
+          compareModeProjection(); detachedAnalysisWorkspace(); stereoBallisticsSurface(); mixAnalyserPages(); permanentMeter(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

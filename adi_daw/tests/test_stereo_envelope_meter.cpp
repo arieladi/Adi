@@ -69,6 +69,46 @@ void floorAndRecall() {
           "one silent channel drives coincidence toward neutral");
 }
 
+void holdsBalanceAndDynamics() {
+    for (const double rate : {1000., 32000., 96000.}) {
+        Meter meter; auto settings = testSettings; settings.sampleRate = rate;
+        meter.prepare(settings);
+        const std::array<float,1> l{1.f}, r{.5f};
+        meter.process(l,r);
+        const auto impulse = meter.reading();
+        std::vector<float> zeros(static_cast<std::size_t>(2.*rate));
+        meter.process(zeros,zeros);
+        const auto held = meter.reading();
+        check(held.maximumPeak==std::array{1.,.5} && held.peakHold==impulse.peakHold &&
+              held.rmsHold==impulse.rmsHold, "sample and RMS maxima hold for two seconds at the source rate");
+        const std::array<float,1> silence{};
+        meter.process(silence,silence);
+        const auto after = meter.reading();
+        check(close(after.peakHold[0],held.peakHold[0]*std::exp(-1./(settings.peakDecaySeconds*rate))) &&
+              close(after.rmsHold[0],held.rmsHold[0]*std::exp(-.5/(settings.meanSquareSeconds*rate))) &&
+              after.maximumPeak==held.maximumPeak, "timed holds start decaying on the next sample while numeric peak persists");
+        meter.reset();
+        check(meter.reading()==Meter::Reading{}, "reset clears numeric maxima, holds, balance and dynamics");
+        std::vector<float> left(6000,.5f), right(6000,.125f);
+        meter.process(left,right);
+        const auto known=meter.reading();
+        check(close(known.balance, std::expm1(-6000./(settings.coincidenceSeconds*rate))), "left-to-right magnitude balance uses the source timebase");
+        check(close(known.floatingPeak[0], -.5*std::expm1(-6000./(.7*rate))), "floating dynamics anchor follows each lane's peak envelope");
+    }
+    Meter midSide; auto settings=testSettings; settings.midSide=true; midSide.prepare(settings);
+    const std::array<float,1> both{.5f}, inverted{-.5f};
+    midSide.process(both,both);
+    check(midSide.reading().peak==std::array{.5,0.} && midSide.reading().signCoincidence>0 && midSide.reading().balance==0,
+          "M/S matrix preserves the original L/R spatial readouts");
+    midSide.reset(); midSide.process(both,inverted);
+    check(midSide.reading().peak==std::array{0.,.5} && midSide.reading().signCoincidence<0,
+          "opposed equal channels produce only Side");
+    Meter dynamics; settings.sampleRate=1000; settings.midSide=false; dynamics.prepare(settings);
+    const std::array<float,1> tone{.5f}; dynamics.process(tone,tone);
+    const double power=.25*-std::expm1(-1./(1000.*settings.meanSquareSeconds));
+    const double smoothed=.5+-std::expm1(-1./400.)*(std::min(.5,power/.25)-.5);
+    check(close(dynamics.reading().dynamicDb[0],-10.*std::log10(2.*smoothed)), "dynamics integrates the linear ratio before logarithmic display");
+}
 void partitionAndSine() {
     constexpr std::size_t n = 64000;
     constexpr std::array<float, 4> cycle{0, .125f, 0, -.125f};
@@ -97,5 +137,6 @@ int main() {
     stepAndDecay(96000);
     floorAndRecall();
     partitionAndSine();
+    holdsBalanceAndDynamics();
     return failures == 0 ? 0 : 1;
 }

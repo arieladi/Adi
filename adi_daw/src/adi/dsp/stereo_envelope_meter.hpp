@@ -3,6 +3,7 @@
 
 #include <array>
 #include <span>
+#include <cstdint>
 
 namespace adi::dsp {
 
@@ -16,12 +17,15 @@ class StereoEnvelopeMeter {
         double meanSquareSeconds;      // power integration time constant
         double coincidenceSeconds;     // time constant of signed coincidence
         double coincidenceFloor;       // linear magnitude, applied to both channels
+        bool midSide = false;
     };
 
     struct Reading {
         std::array<double, 2> peak{};
         std::array<double, 2> sineReferencedRms{};
-        double signCoincidence = 0;
+        double signCoincidence = 0, balance = 0;
+        std::array<double, 2> maximumPeak{}, peakHold{}, rmsHold{}, floatingPeak{};
+        std::array<double, 2> dynamicDb{};
         bool operator==(const Reading &) const = default;
     };
 
@@ -34,10 +38,15 @@ class StereoEnvelopeMeter {
     Reading reading() const noexcept;
 
   private:
-    bool prepared_ = false;
-    double peakDecay_ = 0, powerStep_ = 0, coincidenceStep_ = 0, floor_ = 0;
-    std::array<double, 2> peak_{}, power_{};
-    double coincidence_ = 0;
+    struct Lane {
+        double peak = 0, power = 0, maximum = 0, heldPeak = 0, heldPower = 0, floatingPeak = 0, ratio = .5;
+        std::int64_t peakWait = 0, rmsWait = 0;
+    };
+    bool prepared_ = false, midSide_ = false;
+    double peakDecay_ = 0, powerStep_ = 0, coincidenceStep_ = 0, floor_ = 0, drStep_ = 0, floatStep_ = 0;
+    std::int64_t holdSamples_ = 0;
+    std::array<Lane, 2> lanes_{};
+    double coincidence_ = 0, balance_ = 0;
 };
 
 } // namespace adi::dsp

@@ -401,7 +401,7 @@ struct SharedAnalysis::CaptureDomain {
         ++epoch;
         bool ready = false;
         if (tap && request.mode == CaptureMode::StereoEnvelope) {
-            ready = meter.prepare({tap->sampleRate(), .6, .5, .5, 1.e-6});
+            ready = meter.prepare({tap->sampleRate(), .6, .5, .5, 1.e-6, request.midSideMeter});
         } else if (tap) {
             auto settings = request.settings;
             settings.sampleRate = tap->sampleRate();
@@ -809,6 +809,20 @@ bool SharedAnalysis::CaptureLease::available() const noexcept {
 std::shared_ptr<const SharedAnalysis::CaptureResult> SharedAnalysis::CaptureLease::read() const noexcept {
     return available() ? domain_->result.load() : nullptr;
 }
+bool SharedAnalysis::CaptureLease::restartMeterInterval() noexcept {
+    const auto state = state_.lock();
+    if (!state || !available() || domain_->request.mode != CaptureMode::StereoEnvelope) return false;
+    state->ownerOnly();
+    // This command deliberately resets the shared measurement for this source and
+    // channel layout. It leaves waveform/spectrum captures and Main loudness alone.
+    std::lock_guard lock(domain_->mutex);
+    domain_->cursor = domain_->tap->cursorAtEnd();
+    domain_->consumed.store(domain_->cursor.next);
+    domain_->meter.reset();
+    ++domain_->epoch;
+    domain_->result.store({});
+    return true;
+}
 SharedAnalysis::Lease::SourcePosition SharedAnalysis::CaptureLease::sourcePosition() const noexcept {
     const auto state = state_.lock();
     if (!state || !available()) return {};
@@ -894,7 +908,7 @@ SharedAnalysis::CaptureLease SharedAnalysis::acquireCapture(const CaptureRequest
         // This reading always uses both physical lanes and has one profile per tap.
         key.channel = Channel::Mid;
         key.settings = {};
-    } else if (key.mode != CaptureMode::TriggeredScope) return {};
+    } else if (key.mode != CaptureMode::TriggeredScope || key.midSideMeter) return {};
     key.settings.sampleRate = 48000.; // identity is independent of tap discovery
     const auto point = key.source.point;
     const bool device = point == engine::ScopePoint::DeviceInput || point == engine::ScopePoint::DeviceOutput;
