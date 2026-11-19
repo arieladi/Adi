@@ -23,8 +23,8 @@ struct FocusLagRequest {
 
 struct FocusLagPreview {
     std::int32_t lagSamples = 0; // positive when B is late
-    double correlation = 0.;   // signed, independently of lag
-    double unalignedCorrelation = 0.;
+    double correlation = 0.;           // signed correlation at the proposed lag
+    double unalignedCorrelation = 0.;  // signed correlation at the current time alignment
 };
 
 namespace focus_lag_detail {
@@ -121,7 +121,7 @@ inline std::optional<FocusLagPreview> measure(const FocusLagRequest &request, Mi
         if ((i == 0 || magnitude >= std::abs(scores[i - 1])) &&
             (i + 1 == candidates || magnitude >= std::abs(scores[i + 1]))) return {};
     }
-    return FocusLagPreview{static_cast<std::int32_t>(winner) - request.maxLagSamples, scores[winner]};
+    return FocusLagPreview{static_cast<std::int32_t>(winner) - request.maxLagSamples, scores[winner], scores[radius]};
 }
 } // namespace focus_lag_detail
 
