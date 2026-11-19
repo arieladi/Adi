@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/ui/shared_analysis.hpp"
+#include "adi/ui/focus_lag.hpp"
 #include "adi/ui/focus_scope.hpp"
 #include "adi/dsp/spectrum_average.hpp"
 #include "adi/engine/transport.hpp"
@@ -531,6 +532,135 @@ void focusScopeFlatPath() {
     const auto quiet = capture(sloped);
     check(quiet.second == 1 && quiet.first == scalar(sloped) && quiet.first.size() == sloped.size(),
           "subpixel nonflat motion still emits every original vertex");
+}
+void focusLagPreviewCases() {
+    using namespace adi::ui;
+    constexpr auto size = FocusLagRequest::kFrames;
+    constexpr std::int64_t start = 12345;
+    FocusLagRequest request;
+    request.sources = {FocusScopeBarSource{{1}, 10}, FocusScopeBarSource{{2}, 11}};
+    request.transportRevision = 9;
+    request.firstStamp = start;
+    request.heardEnd = start + static_cast<std::int64_t>(size);
+    request.maxLagSamples = 960;
+    const auto publication = [&](std::size_t side) {
+        const auto &identity = request.sources[side];
+        SharedAnalysis::Result result;
+        result.request.track = identity.source.track;
+        result.request.fftSize = static_cast<std::int32_t>(size);
+        result.request.outputs = SharedAnalysis::Scope;
+        result.outputs = SharedAnalysis::Scope;
+        result.generation = identity.generation;
+        result.windowSerial = 1;
+        result.firstStamp = start;
+        result.transportRevision = request.transportRevision;
+        result.sampleRate = 48000.;
+        result.advancing = true;
+        result.scopeLeft.resize(size);
+        result.scopeRight.resize(size);
+        return result;
+    };
+    auto a = publication(0), b = publication(1);
+    std::array<float, size> noise{};
+    const auto broadband = [](auto &samples, std::uint32_t seed) {
+        for (auto &sample : samples) {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            sample = static_cast<float>(seed & 0xffffu) / 32768.f - 1.f;
+        }
+    };
+    broadband(noise, 0x12345678u);
+    const auto delay = [&](std::int32_t lag, float polarity) {
+        for (std::size_t i = 0; i < size; ++i) {
+            const auto n = static_cast<std::int32_t>(i) - lag;
+            const float aValue = noise[i] * .4f;
+            const float bValue = n >= 0 && static_cast<std::size_t>(n) < size
+                ? polarity * noise[static_cast<std::size_t>(n)] * .4f : 0.f;
+            a.scopeLeft[i] = a.scopeRight[i] = aValue;
+            b.scopeLeft[i] = b.scopeRight[i] = bValue;
+        }
+    };
+    delay(137, 1.f);
+    allocationSizeCount = 0;
+    observeAllocationSizes = true;
+    const auto late = focusFindLag(request, a, b);
+    observeAllocationSizes = false;
+    check(late && late->lagSamples == 137 && near(late->correlation, 1., 1e-12) &&
+              near(1000. * late->lagSamples / a.sampleRate, 2.85416666666667, 1e-12) && allocationSizeCount == 0,
+          "a stamped broadband copy 137 samples late suggests an advance of 2.8541667 ms without allocations");
+    delay(137, -1.f);
+    const auto inverted = focusFindLag(request, a, b);
+    check(inverted && inverted->lagSamples == 137 && near(inverted->correlation, -1., 1e-12),
+          "inverting the target retains its timing and reports a separately signed correlation");
+    delay(-137, 1.f);
+    const auto early = focusFindLag(request, a, b);
+    check(early && early->lagSamples == -137 && near(early->correlation, 1., 1e-12),
+          "a negative lag correctly identifies an early target");
+
+    delay(960, 1.f);
+    check(!focusFindLag(request, a, b), "a true peak at the positive search boundary remains ineligible");
+    delay(-960, 1.f);
+    check(!focusFindLag(request, a, b), "a true peak at the negative search boundary remains ineligible");
+    for (std::size_t i = 0; i < size; ++i) {
+        const auto phase = 2. * std::numbers::pi * static_cast<double>(i % 800) / 800.;
+        const auto value = .4f * static_cast<float>(std::sin(phase));
+        a.scopeLeft[i] = a.scopeRight[i] = b.scopeLeft[i] = b.scopeRight[i] = value;
+    }
+    check(!focusFindLag(request, a, b), "periodic aliases at -800, 0 and +800 cannot produce a timing suggestion");
+    delay(137, 1.f);
+    for (std::size_t i = 0; i + 271 < size; ++i) {
+        b.scopeLeft[i] += .384f * noise[i + 271];
+        b.scopeRight[i] = b.scopeLeft[i];
+    }
+    request.maxLagSamples = 200;
+    const auto onlyLatePeak = focusFindLag(request, a, b);
+    check(onlyLatePeak && onlyLatePeak->lagSamples == 137 && onlyLatePeak->correlation > .70,
+          "the two-echo fixture has a strong first timing peak inside the narrower search");
+    request.maxLagSamples = 960;
+    check(!focusFindLag(request, a, b), "a second distinct nearby-strength peak makes the wider search ambiguous");
+    delay(137, 1.f);
+    broadband(b.scopeLeft, 0x31a59e7bu);
+    b.scopeRight = b.scopeLeft;
+    check(!focusFindLag(request, a, b), "unrelated broadband windows have no sufficiently correlated candidate");
+    delay(137, 1.f);
+    std::fill(b.scopeLeft.begin(), b.scopeLeft.end(), 0.f);
+    b.scopeRight = b.scopeLeft;
+    check(!focusFindLag(request, a, b), "silence has no timing peak");
+    std::fill(b.scopeLeft.begin(), b.scopeLeft.end(), .625f);
+    b.scopeRight = b.scopeLeft;
+    check(!focusFindLag(request, a, b), "DC has no timing peak after centering");
+    delay(137, 1.f);
+    for (auto &sample : b.scopeLeft) sample *= 1e-8f;
+    b.scopeRight = b.scopeLeft;
+    check(!focusFindLag(request, a, b), "a perfectly correlated signal below the AC level floor is declined");
+    delay(137, 1.f);
+    for (std::size_t i = 0; i < size; ++i) b.scopeRight[i] = -b.scopeLeft[i];
+    check(!focusFindLag(request, a, b), "opposed channels give an undefined mid timing suggestion");
+
+    delay(137, 1.f);
+    --b.transportRevision;
+    check(!focusFindLag(request, a, b), "different transport revisions cannot be compared despite equal timestamps");
+    a.transportRevision = b.transportRevision;
+    check(!focusFindLag(request, a, b), "matching old revisions are refused against the current transport witness");
+    a.transportRevision = b.transportRevision = request.transportRevision;
+    --b.generation;
+    check(!focusFindLag(request, a, b), "a reused channel ID cannot disguise an obsolete tap generation");
+    b.generation = request.sources[1].generation;
+    --a.firstStamp; --b.firstStamp;
+    check(!focusFindLag(request, a, b), "a prior same-revision window does not cover the exact requested stamp range");
+    a.firstStamp = b.firstStamp = request.firstStamp;
+    --request.heardEnd;
+    check(!focusFindLag(request, a, b), "the requested range cannot contain a future or unplayed sample");
+    ++request.heardEnd;
+    b.sampleRate = 44100.;
+    check(!focusFindLag(request, a, b), "a mixed sample-rate pair cannot produce a sample offset");
+    b.sampleRate = a.sampleRate;
+    request.maxLagSamples = 961;
+    check(!focusFindLag(request, a, b), "the explicit search radius may not exceed 20 ms at 48 kHz");
+    request.maxLagSamples = 960;
+    b.scopeRight.back() = std::numeric_limits<float>::quiet_NaN();
+    check(!focusFindLag(request, a, b), "non-finite raw input invalidates the whole requested interval");
 }
 void parkedSilence() {
     Fixture f;
@@ -1950,7 +2080,7 @@ void operator delete[](void *p) noexcept {::operator delete(p);}
 void operator delete(void *p,std::size_t) noexcept {::operator delete(p);}
 void operator delete[](void *p,std::size_t) noexcept {::operator delete(p);}
 int main() {
-    try { continuousCapture(); captureBoundaries(); captureSharesLiveTap(); focusScopeBarTiming(); focusScopeBarProjection(); focusScopeWindows(); focusBarScopeBroker(); focusBarScopeBrokerBoundaries(); focusScopeSumProjection(); focusScopeFlatPath(); parkedSilence(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
+    try { continuousCapture(); captureBoundaries(); captureSharesLiveTap(); focusScopeBarTiming(); focusScopeBarProjection(); focusScopeWindows(); focusBarScopeBroker(); focusBarScopeBrokerBoundaries(); focusScopeSumProjection(); focusScopeFlatPath(); focusLagPreviewCases(); parkedSilence(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
           sharedModesAndCursors(); clippedSampleWindows(); exactZeroSpectrum(); exactSilentStereoLanes(); sharedAverage(); averageActivationAndOverflow(); averageChronologyAndEpochs(); averagePreparationFailure(); averagePendingBoundaries(); averageHistoryAndSanitation(); averagePublicationFailure(); boundsAndDeviceSources(); historyRenegotiation(); fairFrameBudget(); lazyPlansAndIdleDemand(); boundedImmutableHistory(); fullHistoryBursts(); finiteExtremeSpectrum(); actualRateHistory(); lateRateAndFailedNegotiation(); stereoMeterSharingAndIntervals(); stereoMeterTransportContinuity(); parkedStereoMeter(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);
