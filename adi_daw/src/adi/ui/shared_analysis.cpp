@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "shared_analysis.hpp"
+#include "spectrogram_column.hpp"
 #include "adi/dsp/spectrum_average.hpp"
 #include "adi/ui/focus_scope.hpp"
 #include <algorithm>
@@ -25,6 +26,8 @@ constexpr float spectralSampleLimit = 1.e12f;
 bool valid(const SharedAnalysis::Request &r) {
     if (r.track <= 0 || r.fftSize < 32 || r.fftSize > SharedAnalysis::kMaxFftSize || r.fftSize % 32 ||
         r.hopSize < 0 || r.hopSize > r.fftSize || !r.outputs || (r.outputs & ~allOutputs)) return false;
+    if (r.spectrogramWindowsPerColumn == 0 || r.spectrogramWindowsPerColumn > SharedAnalysis::kMaxFftSize ||
+        (r.spectrogramWindowsPerColumn != 1 && r.outputs != SharedAnalysis::Spectrogram)) return false;
     using Weighting = dsp::StereoEnvelopeMeter::Weighting;
     if (r.stereoMeter && (r.outputs != SharedAnalysis::Meters || r.stereoMeter->weighting < Weighting::Standard ||
                           r.stereoMeter->weighting > Weighting::K)) return false;
@@ -39,6 +42,7 @@ bool valid(const SharedAnalysis::Request &r) {
 SharedAnalysis::Request keyFor(SharedAnalysis::Request r) {
     r.hopSize = r.hopSize ? r.hopSize : r.fftSize / 4;
     r.outputs = 0;
+    r.spectrogramWindowsPerColumn = 1;
     return r;
 }
 bool usable(const std::shared_ptr<const engine::ScopeTap> &tap, std::int32_t n) {
@@ -90,6 +94,7 @@ struct HistoryStorage {
     HistoryCharge charge;
     std::vector<float> bins;
     HistoryStorage(HistoryCharge c, std::vector<float> values) : charge(std::move(c)), bins(std::move(values)) {}
+    HistoryStorage(HistoryCharge c, std::span<const float> values) : charge(std::move(c)), bins(values.begin(), values.end()) {}
 };
 template <typename Bins>
 std::shared_ptr<const std::vector<float>> historyBuffer(const std::shared_ptr<HistoryBudget> &budget,
@@ -100,7 +105,103 @@ std::shared_ptr<const std::vector<float>> historyBuffer(const std::shared_ptr<Hi
     auto storage = std::make_shared<HistoryStorage>(std::move(charge), std::forward<Bins>(values));
     return {storage, &storage->bins};
 }
+struct HistorySeries {
+    struct PendingColumn {
+        std::uint64_t serial;
+        std::int64_t stamp, sequence;
+        std::vector<float> bins;
+    };
+    std::deque<PendingColumn> pendingHistory;
+    std::size_t retiredForPending = 0;
+    std::uint64_t columnSerial = 0;
+    std::atomic<std::uint64_t> droppedHistory{0};
+    std::vector<SharedAnalysis::Column> columns;
+
+    void clear() noexcept {
+        columns.clear();
+        pendingHistory.clear();
+        retiredForPending = 0;
+    }
+    void appendHistory(SharedAnalysis::Column column) {
+        if (columns.size() == maxHistoryColumns) columns.erase(columns.begin());
+        columns.push_back(std::move(column));
+    }
+    void recordHistory(const std::shared_ptr<HistoryBudget> &budget, std::span<const float> bins,
+                       std::int64_t firstStamp, std::int64_t firstSequence) {
+        ++columnSerial;
+        const auto bytes = bins.size_bytes();
+        if (pendingHistory.empty())
+            if (auto storage = historyBuffer(budget, bins)) {
+                appendHistory({columnSerial, firstStamp, std::move(storage), firstSequence});
+                return;
+            }
+        // Stage up to a worker pass where practical, with a bounded scratch
+        // budget. Immutable backing remains charged until its last reader.
+        const auto capacity = std::min({SharedAnalysis::kMaxWindowsPerFrame, pendingHistoryBytesPerDomain / bytes,
+                                       std::max<std::size_t>(1, budget->limit / bytes)});
+        if (pendingHistory.size() == capacity) {
+            auto &oldest = pendingHistory.front();
+            oldest.serial = columnSerial;
+            oldest.stamp = firstStamp;
+            oldest.sequence = firstSequence;
+            std::copy(bins.begin(), bins.end(), oldest.bins.begin());
+            std::rotate(pendingHistory.begin(), pendingHistory.begin() + 1, pendingHistory.end());
+            droppedHistory.fetch_add(1, std::memory_order_relaxed);
+        } else pendingHistory.push_back({columnSerial, firstStamp, firstSequence, {bins.begin(), bins.end()}});
+    }
+    bool flushPendingHistory(const std::shared_ptr<HistoryBudget> &budget) {
+        if (pendingHistory.empty()) return false;
+        bool changed = false;
+        while (!pendingHistory.empty() && budget->canClaim(pendingHistory.front().bins.size() * sizeof(float))) {
+            auto &column = pendingHistory.front();
+            auto storage = historyBuffer(budget, std::move(column.bins));
+            if (!storage) break;
+            appendHistory({column.serial, column.stamp, std::move(storage), column.sequence});
+            pendingHistory.pop_front();
+            if (retiredForPending) --retiredForPending;
+            changed = true;
+        }
+        if (pendingHistory.empty()) retiredForPending = 0;
+        return changed;
+    }
+    bool retireForPending(const HistoryBudget &budget) {
+        if (pendingHistory.size() <= retiredForPending || budget.canClaim(pendingHistory.front().bins.size() * sizeof(float))) return false;
+        // Retire only the slots requested by this pending batch. Older
+        // publications may hold those bins until the next paint or an unfreeze.
+        const auto count = std::min(columns.size(), pendingHistory.size() - retiredForPending);
+        if (!count) return false;
+        columns.erase(columns.begin(), columns.begin() + static_cast<std::ptrdiff_t>(count));
+        retiredForPending += count;
+        droppedHistory.fetch_add(count, std::memory_order_relaxed);
+        return true;
+    }
+    void setHistory(SharedAnalysis::Result &publication) const {
+        publication.historySerial = columnSerial;
+        publication.historyLimited = !pendingHistory.empty();
+        publication.droppedHistoryColumns = droppedHistory.load(std::memory_order_relaxed);
+        publication.columns = columns; // immutable bin buffers are shared, never deep-copied
+    }
+};
 } // namespace
+struct SharedAnalysis::GroupedHistory {
+    explicit GroupedHistory(std::size_t count) : windowsPerColumn(count) {}
+    const std::size_t windowsPerColumn;
+    std::size_t consumers = 0;
+    std::int64_t activateAfter = 0;
+    std::uint64_t inputWindow = 0;
+    bool changed = false;
+    SpectrogramColumnAccumulator accumulator;
+    HistorySeries series;
+    std::atomic<std::shared_ptr<const Result>> publication;
+
+    void clear() noexcept {
+        accumulator.reset();
+        series.clear();
+        inputWindow = 0;
+        changed = false;
+        publication.store({});
+    }
+};
 struct SharedAnalysis::Domain {
     explicit Domain(Request r) : request(r),
         ringLeft(static_cast<std::size_t>(r.fftSize)), ringRight(ringLeft.size()),
@@ -131,16 +232,11 @@ struct SharedAnalysis::Domain {
     const double gain;
     std::size_t position = 0, filled = 0, sinceWindow = 0;
     std::uint64_t windowSerial = 0, spectralWindow = 0, historyWindow = 0, transportRevision = 0;
-    std::atomic<std::uint64_t> droppedHistory{0};
     std::int64_t firstStamp = 0, firstSequence = 0;
     bool advancing = false, hasWindow = false, discontinuous = false;
-    struct PendingColumn {
-        std::uint64_t serial;
-        std::int64_t stamp;
-        std::vector<float> bins;
-    };
-    std::deque<PendingColumn> pendingHistory;
-    std::size_t retiredForPending = 0;
+    HistorySeries rawHistory;
+    std::size_t rawHistoryUsers = 0;
+    std::shared_ptr<GroupedHistory> groupedHistory;
     std::atomic<std::int64_t> consumedSequence{0}, completedWindowEnd{-1};
     std::atomic<bool> dirty{true}, historyBlocked{false};
     engine::ScopeTap::Cursor cursor;
@@ -197,9 +293,12 @@ struct SharedAnalysis::Domain {
         position = filled = sinceWindow = 0;
         completedWindowEnd.store(-1, std::memory_order_release);
         hasWindow = false; spectralWindow = historyWindow = 0;
-        pendingHistory.clear(); retiredForPending = 0;
+        rawHistory.clear();
+        if (groupedHistory) {
+            groupedHistory->clear();
+            if (!epoch) groupedHistory->activateAfter = tap ? cursor.next : 0;
+        }
         historyBlocked.store(false, std::memory_order_release);
-        columns.clear();
         if (epoch) { ++sourceEpoch; resetAverageForGap(); }
         publishResult({});
     }
@@ -238,8 +337,44 @@ struct SharedAnalysis::Domain {
             std::vector<float> stereo(request.channel == Channel::StereoPower ? bins.size() : 0);
             spectrum = std::move(plan); scratch = std::move(time); linear = std::move(bins); second = std::move(stereo);
         }
-        if ((bits & Spectrogram) && columns.capacity() < maxHistoryColumns) columns.reserve(maxHistoryColumns);
         return true;
+    }
+    bool addHistory(const Request &r) {
+        if (!(r.outputs & Spectrogram)) return true;
+        if (r.spectrogramWindowsPerColumn == 1) {
+            if (rawHistoryUsers == 0) rawHistory.columns.reserve(maxHistoryColumns);
+            ++rawHistoryUsers;
+            return true;
+        }
+        if (!groupedHistory) {
+            auto group = std::make_shared<GroupedHistory>(r.spectrogramWindowsPerColumn);
+            if (!group->accumulator.prepare(static_cast<std::size_t>(r.fftSize / 2 + 1),
+                                            r.spectrogramWindowsPerColumn, request.hopSize)) return false;
+            group->series.columns.reserve(maxHistoryColumns);
+            group->activateAfter = tap ? tap->written() : 0;
+            groupedHistory = std::move(group);
+        } else if (groupedHistory->windowsPerColumn != r.spectrogramWindowsPerColumn) return false;
+        ++groupedHistory->consumers;
+        return true;
+    }
+    void dropHistory(std::uint32_t bits, const std::shared_ptr<GroupedHistory> &group) noexcept {
+        if (!(bits & Spectrogram)) return;
+        if (group) {
+            if (--group->consumers == 0) {
+                group->clear();
+                groupedHistory.reset();
+            }
+        } else if (--rawHistoryUsers == 0) {
+            rawHistory.clear();
+            historyWindow = 0;
+        }
+        publishHistoryDemand();
+    }
+    void publishHistoryDemand() noexcept {
+        const bool blocked = !rawHistory.pendingHistory.empty() ||
+                             (groupedHistory && !groupedHistory->series.pendingHistory.empty());
+        if (historyBlocked.load(std::memory_order_relaxed) != blocked)
+            historyBlocked.store(blocked, std::memory_order_release);
     }
     void releaseUnused(std::uint32_t bits) {
         if (!(bits & Average1s)) {
@@ -249,8 +384,10 @@ struct SharedAnalysis::Domain {
             { std::lock_guard lock(resultMutex); averageResult.swap(retired); }
         }
         if (!(bits & Output::Spectrogram)) {
-            columns.clear(); pendingHistory.clear(); retiredForPending = 0;
-            historyWindow = 0; historyBlocked.store(false, std::memory_order_release);
+            rawHistory.clear();
+            if (groupedHistory) { groupedHistory->clear(); groupedHistory.reset(); }
+            historyWindow = 0;
+            historyBlocked.store(false, std::memory_order_release);
         }
         if (!spectralOutput(bits)) {
             spectrum.reset(); spectralWindow = 0;
@@ -283,8 +420,7 @@ struct SharedAnalysis::Domain {
     std::atomic<std::uint32_t> outputs{0};
     std::array<std::size_t, 6> outputUsers{}; // State mutex
     std::size_t consumers = 0;
-    std::uint64_t sourceEpoch = 1, revision = 0, columnSerial = 0, gaps = 0, overruns = 0;
-    std::vector<Column> columns;
+    std::uint64_t sourceEpoch = 1, revision = 0, gaps = 0, overruns = 0;
     void changeOutputs(std::uint32_t bits, bool add) {
         const auto previous = outputs.load(std::memory_order_relaxed);
         std::uint32_t unionBits = 0;
@@ -294,68 +430,6 @@ struct SharedAnalysis::Domain {
         }
         outputs.store(unionBits, std::memory_order_release);
         if (previous != unionBits) dirty.store(true, std::memory_order_release);
-    }
-    void appendHistory(Column column) {
-        if (columns.size() == maxHistoryColumns) columns.erase(columns.begin());
-        columns.push_back(std::move(column));
-    }
-    void recordHistory(const std::shared_ptr<HistoryBudget> &budget, const std::vector<float> &bins) {
-        historyWindow = windowSerial;
-        ++columnSerial;
-        if (pendingHistory.empty())
-            if (auto storage = historyBuffer(budget, bins)) {
-                appendHistory({columnSerial, firstStamp, std::move(storage)});
-                return;
-            }
-        // Stage up to a worker pass where practical, with a bounded scratch
-        // budget. Immutable backing remains charged until its last reader.
-        const auto bytes = historyColumnBytes();
-        const auto capacity = std::min({kMaxWindowsPerFrame, pendingHistoryBytesPerDomain / bytes,
-                                       std::max<std::size_t>(1, budget->limit / bytes)});
-        if (pendingHistory.size() == capacity) {
-            auto &oldest = pendingHistory.front();
-            oldest.serial = columnSerial;
-            oldest.stamp = firstStamp;
-            std::copy(bins.begin(), bins.end(), oldest.bins.begin());
-            std::rotate(pendingHistory.begin(), pendingHistory.begin() + 1, pendingHistory.end());
-            droppedHistory.fetch_add(1, std::memory_order_relaxed);
-        } else pendingHistory.push_back({columnSerial, firstStamp, bins});
-        historyBlocked.store(true, std::memory_order_release);
-    }
-    bool flushPendingHistory(const std::shared_ptr<HistoryBudget> &budget) {
-        if (pendingHistory.empty()) return false;
-        bool changed = false;
-        while (!pendingHistory.empty() && budget->canClaim(historyColumnBytes())) {
-            auto &column = pendingHistory.front();
-            auto storage = historyBuffer(budget, std::move(column.bins));
-            if (!storage) break;
-            appendHistory({column.serial, column.stamp, std::move(storage)});
-            pendingHistory.pop_front();
-            if (retiredForPending) --retiredForPending;
-            changed = true;
-        }
-        if (pendingHistory.empty()) {
-            retiredForPending = 0;
-            historyBlocked.store(false, std::memory_order_release);
-        }
-        return changed;
-    }
-    bool retireForPending(const HistoryBudget &budget) {
-        if (pendingHistory.size() <= retiredForPending || budget.canClaim(historyColumnBytes())) return false;
-        // Retire only the slots requested by this pending batch. Older
-        // publications may hold those bins until the next paint or an unfreeze.
-        const auto count = std::min(columns.size(), pendingHistory.size() - retiredForPending);
-        if (!count) return false;
-        columns.erase(columns.begin(), columns.begin() + static_cast<std::ptrdiff_t>(count));
-        retiredForPending += count;
-        droppedHistory.fetch_add(count, std::memory_order_relaxed);
-        return true;
-    }
-    void setHistory(Result &publication) const {
-        publication.historySerial = columnSerial;
-        publication.historyLimited = historyBlocked.load(std::memory_order_acquire);
-        publication.droppedHistoryColumns = droppedHistory.load(std::memory_order_relaxed);
-        publication.columns = columns; // immutable bin buffers are shared, never deep-copied
     }
     std::shared_ptr<Result> analyse(const std::shared_ptr<HistoryBudget> &budget, std::size_t &transforms, bool newWindow = true) {
         if (!hasWindow) return {};
@@ -442,10 +516,47 @@ struct SharedAnalysis::Domain {
                 latest->binsDbfs.resize(linear.size());
                 std::transform(linear.begin(), linear.end(), latest->binsDbfs.begin(), dsp::toDbfs);
             }
-            if ((bits & Output::Spectrogram) && historyWindow != windowSerial)
-                recordHistory(budget, latest->binsDbfs);
+            if (rawHistoryUsers && historyWindow != windowSerial) {
+                historyWindow = windowSerial;
+                rawHistory.recordHistory(budget, latest->binsDbfs, firstStamp, firstSequence);
+            }
+            if (auto &group = groupedHistory; group && newWindow && group->inputWindow != windowSerial &&
+                cursor.next > group->activateAfter) {
+                group->inputWindow = windowSerial;
+                if (const auto column = group->accumulator.append(firstSequence, latest->binsDbfs, firstStamp)) {
+                    group->series.recordHistory(budget, column->binsDbfs, column->firstWindowStamp, column->firstWindowStart);
+                    group->changed = true;
+                }
+            }
         }
         return latest;
+    }
+    void publishGroupedHistory(const std::shared_ptr<Result> &window) {
+        auto &group = groupedHistory;
+        if (!group || !group->changed || !window) return;
+        auto next = std::make_shared<Result>();
+        next->request = request;
+        next->request.outputs = next->outputs = Spectrogram;
+        next->request.spectrogramWindowsPerColumn = group->windowsPerColumn;
+        next->revision = window->revision;
+        next->sourceEpoch = sourceEpoch;
+        next->generation = tap->generation();
+        next->windowSerial = windowSerial;
+        next->transportRevision = transportRevision;
+        next->firstSequence = firstSequence;
+        next->firstStamp = firstStamp;
+        next->sampleRate = tap->sampleRate();
+        next->coherentGain = gain;
+        next->hopSize = request.hopSize;
+        next->gapCount = gaps;
+        next->overrunCount = overruns;
+        next->advancing = advancing;
+        next->discontinuity = discontinuous;
+        next->pendingFrames = window->pendingFrames;
+        next->budgetLimited = window->budgetLimited;
+        group->series.setHistory(*next);
+        group->publication.store(std::move(next));
+        group->changed = false;
     }
     std::shared_ptr<const AverageResult> makeAverageResult(std::shared_ptr<const Result> window) noexcept {
         if (!(window->outputs & Average1s)) return {};
@@ -870,22 +981,24 @@ struct SharedAnalysis::State {
         lock.unlock();
         if (detach && release) { try { release(key); } catch (...) {} }
     }
-    void drop(const std::shared_ptr<Domain> &domain, std::uint32_t outputs) noexcept {
+    void drop(const std::shared_ptr<Domain> &domain, std::uint32_t outputs,
+              const std::shared_ptr<GroupedHistory> &group) noexcept {
         ownerOnly();
         bool detach = false;
         const auto key = domain->request.source();
         {
             std::lock_guard lock(mutex);
             if (closed || !domain->consumers) return;
-            domain->changeOutputs(outputs, false);
-            --domain->consumers; --consumers;
-            if (domain->consumers) {
+            {
                 std::lock_guard domainLock(domain->mutex);
+                domain->dropHistory(outputs, group);
+                domain->changeOutputs(outputs, false);
+                --domain->consumers; --consumers;
                 domain->releaseUnused(domain->outputs.load(std::memory_order_acquire));
-                return;
+                if (domain->consumers) return;
+                domain->active.store(false, std::memory_order_release);
+                domain->publishResult({});
             }
-            domain->active.store(false, std::memory_order_release);
-            { std::lock_guard domainLock(domain->mutex); domain->releaseUnused(0); domain->publishResult({}); }
             domains.erase(domain->request);
             const auto at = taps.find(key);
             if (at != taps.end() && --at->second.domains == 0) { detach = at->second.attached; taps.erase(at); }
@@ -991,7 +1104,9 @@ struct SharedAnalysis::State {
             std::shared_ptr<Result> latest;
             // Make space released since the preceding publication available to
             // its staged columns before this pass can offer new ones.
-            const bool historyFlushed = d.flushPendingHistory(historyBudget);
+            const bool historyFlushed = d.rawHistory.flushPendingHistory(historyBudget);
+            if (auto &group = d.groupedHistory; group && group->series.flushPendingHistory(historyBudget))
+                group->changed = true;
             bool discontinuity = false;
             const auto n = d.left.size(), hop = static_cast<std::size_t>(d.request.hopSize);
             const auto end = d.tap->written();
@@ -1042,8 +1157,12 @@ struct SharedAnalysis::State {
             // New output demand can reuse the retained completed window even at idle.
             // A partial hop never replaces that completed window's raw sample pair.
             if (!latest && changed && d.hasWindow) latest = d.analyse(historyBudget, done, false);
-            const bool historyRetired = d.retireForPending(*historyBudget);
-            if (!latest && (historyFlushed || historyRetired)) latest = d.refreshHistoryPublication();
+            const bool historyRetired = d.rawHistory.retireForPending(*historyBudget);
+            if (auto &group = d.groupedHistory; group && group->series.retireForPending(*historyBudget))
+                group->changed = true;
+            d.publishHistoryDemand();
+            if (!latest && (historyFlushed || historyRetired || (d.groupedHistory && d.groupedHistory->changed)))
+                latest = d.refreshHistoryPublication();
             if (latest) {
                 // Intermediate hops advance the retained audio window without
                 // copying a stereo raw pair that this pass will never publish.
@@ -1053,12 +1172,13 @@ struct SharedAnalysis::State {
                 }
                 // Only the final publication needs the shallow history snapshot;
                 // intermediate hops update the domain, not duplicate metadata.
-                d.setHistory(*latest);
+                d.rawHistory.setHistory(*latest);
                 latest->pendingFrames = quiet.end >= end && d.settledParkedSilence(quiet)
                     ? 0 : std::max<std::int64_t>(0, d.tap->written() - d.cursor.next);
                 latest->budgetLimited = latest->pendingFrames > 0 &&
                     (windows == kMaxWindowsPerFrame || samples == kMaxSamplesPerFrame || reads == kMaxReadsPerFrame);
                 if (d.active.load(std::memory_order_acquire)) {
+                    d.publishGroupedHistory(latest);
                     auto averagePublication = d.makeAverageResult(latest);
                     d.publishResult(std::move(latest), std::move(averagePublication)); publications.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -1119,23 +1239,32 @@ struct SharedAnalysis::Scheduler {
         changed.notify_one();
     }
 };
-SharedAnalysis::Lease::Lease(std::weak_ptr<State> state, std::shared_ptr<Domain> domain, std::uint32_t outputs)
-    : state_(std::move(state)), domain_(std::move(domain)), outputs_(outputs) {}
+SharedAnalysis::Lease::Lease(std::weak_ptr<State> state, std::shared_ptr<Domain> domain, std::uint32_t outputs,
+                             std::shared_ptr<GroupedHistory> group)
+    : state_(std::move(state)), domain_(std::move(domain)), outputs_(outputs), groupedHistory_(std::move(group)) {}
 SharedAnalysis::Lease::~Lease() { reset(); }
 SharedAnalysis::Lease::Lease(Lease &&other) noexcept
-    : state_(std::move(other.state_)), domain_(std::move(other.domain_)), outputs_(std::exchange(other.outputs_, 0)) {}
+    : state_(std::move(other.state_)), domain_(std::move(other.domain_)), outputs_(std::exchange(other.outputs_, 0)),
+      groupedHistory_(std::move(other.groupedHistory_)) {}
 SharedAnalysis::Lease &SharedAnalysis::Lease::operator=(Lease &&other) noexcept {
-    if (this != &other) { reset(); state_ = std::move(other.state_); domain_ = std::move(other.domain_); outputs_ = std::exchange(other.outputs_, 0); }
+    if (this != &other) {
+        reset(); state_ = std::move(other.state_); domain_ = std::move(other.domain_);
+        outputs_ = std::exchange(other.outputs_, 0);
+        groupedHistory_ = std::move(other.groupedHistory_);
+    }
     return *this;
 }
 void SharedAnalysis::Lease::reset() noexcept {
-    if (domain_) if (auto state = state_.lock()) state->drop(domain_, outputs_);
+    if (domain_) if (auto state = state_.lock()) state->drop(domain_, outputs_, groupedHistory_);
+    groupedHistory_.reset();
     domain_.reset(); state_.reset(); outputs_ = 0;
 }
 SharedAnalysis::Lease::operator bool() const noexcept { return domain_ && !state_.expired() && domain_->active.load(std::memory_order_acquire); }
 bool SharedAnalysis::Lease::available() const noexcept { return static_cast<bool>(*this) && domain_->available.load(std::memory_order_acquire); }
 std::shared_ptr<const SharedAnalysis::Result> SharedAnalysis::Lease::read() const noexcept {
-    auto result = available() ? domain_->readResult() : nullptr;
+    if (!available()) return {};
+    if (groupedHistory_) return groupedHistory_->publication.load();
+    auto result = domain_->readResult();
     return result && (result->outputs & outputs_) == outputs_ ? result : nullptr;
 }
 std::shared_ptr<const SharedAnalysis::AverageResult> SharedAnalysis::Lease::readAverage() const noexcept {
@@ -1273,17 +1402,18 @@ SharedAnalysis::Lease SharedAnalysis::acquire(const Request &request) {
     if (state_->closed) return {};
     if (const auto found = state_->domains.find(key); found != state_->domains.end()) {
         std::lock_guard domainLock(found->second->mutex);
-        if (!found->second->ensureSpectrum(request.outputs)) return {};
+        if (!found->second->ensureSpectrum(request.outputs) || !found->second->addHistory(request)) return {};
         const bool firstAverage = (request.outputs & Average1s) && !(found->second->outputs.load(std::memory_order_acquire) & Average1s);
         found->second->changeOutputs(request.outputs, true);
         if (firstAverage) found->second->activateAverage(found->second->tap ? found->second->tap->written() : 0);
         found->second->updateAvailability();
         ++found->second->consumers; ++state_->consumers;
-        return Lease(state_, found->second, request.outputs);
+        return Lease(state_, found->second, request.outputs,
+                     request.spectrogramWindowsPerColumn > 1 ? found->second->groupedHistory : nullptr);
     }
     if (state_->jobCount() >= kMaxDomains) return {};
     auto domain = std::make_shared<Domain>(key);
-    if (!domain->ensureSpectrum(request.outputs)) return {};
+    if (!domain->ensureSpectrum(request.outputs) || !domain->addHistory(request)) return {};
     auto [tap, inserted] = state_->taps.try_emplace(key.source());
     auto &t = tap->second;
     const auto previousTap = t.value;
@@ -1301,7 +1431,8 @@ SharedAnalysis::Lease SharedAnalysis::acquire(const Request &request) {
     if (request.outputs & Average1s)
         domain->activateAverage(inserted || t.value != previousTap ? t.freshSequence : (t.value ? t.value->written() : 0));
     state_->domains.emplace(key, domain); ++state_->consumers;
-    return Lease(state_, std::move(domain), request.outputs);
+    auto group = domain->groupedHistory;
+    return Lease(state_, std::move(domain), request.outputs, std::move(group));
 }
 SharedAnalysis::Lease SharedAnalysis::acquireStereoMeter(std::int64_t track, StereoMeterProfile profile) {
     Request request{track, engine::ScopePoint::PostFader, 32};
@@ -1436,7 +1567,9 @@ SharedAnalysis::Stats SharedAnalysis::stats() const {
     for (const auto &[key, domain] : state_->domains) {
         (void)key;
         result.spectralPlans += static_cast<std::size_t>(domain->spectrum != nullptr);
-        result.droppedHistoryColumns += domain->droppedHistory.load(std::memory_order_relaxed);
+        result.droppedHistoryColumns += domain->rawHistory.droppedHistory.load(std::memory_order_relaxed);
+        if (domain->groupedHistory)
+            result.droppedHistoryColumns += domain->groupedHistory->series.droppedHistory.load(std::memory_order_relaxed);
     }
     result.historyBytes = state_->historyBudget->bytes.load(std::memory_order_acquire);
     result.historyPeakBytes = state_->historyBudget->peak.load(std::memory_order_relaxed);

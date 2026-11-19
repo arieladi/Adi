@@ -23,6 +23,7 @@ class FocusScopeBarProjection;
 class SharedAnalysis final {
     struct State;
     struct Domain;
+    struct GroupedHistory;
     struct CaptureDomain;
     struct BarScopeDomain;
     struct Scheduler;
@@ -57,6 +58,9 @@ class SharedAnalysis final {
         // A separate contiguous measurement incompatible with a windowed analysis domain.
         // Meter profiles on the same source still share the physical tap and worker.
         std::optional<StereoMeterProfile> stereoMeter = std::nullopt;
+        // One grouped history can share this raw spectrum domain, with its own
+        // column lifetime. Ordinary spectra and one-window history use 1.
+        std::size_t spectrogramWindowsPerColumn = 1;
         auto operator<=>(const Request &) const = default;
         engine::ScopeSource source() const noexcept { return {track, point, device}; }
     };
@@ -64,6 +68,7 @@ class SharedAnalysis final {
         std::uint64_t serial = 0;
         std::int64_t firstStamp = 0;
         std::shared_ptr<const std::vector<float>> binsDbfs;
+        std::int64_t firstSequence = 0;
     };
     struct Result {
         Request request;
@@ -137,10 +142,12 @@ class SharedAnalysis final {
         // sample count, independent of analysis backlog or publication revisions.
         SourcePosition sourcePosition() const noexcept;
       private:
-        Lease(std::weak_ptr<State>, std::shared_ptr<Domain>, std::uint32_t);
+        Lease(std::weak_ptr<State>, std::shared_ptr<Domain>, std::uint32_t,
+              std::shared_ptr<GroupedHistory> = {});
         std::weak_ptr<State> state_;
         std::shared_ptr<Domain> domain_;
         std::uint32_t outputs_ = 0;
+        std::shared_ptr<GroupedHistory> groupedHistory_;
         friend class SharedAnalysis;
     };
     // A continuous acquisition has its own sequence cursor. The physical tap
