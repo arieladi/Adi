@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/ui/shared_analysis.hpp"
 #include "adi/ui/focus_scope.hpp"
+#include "adi/ui/spectrogram_column.hpp"
 #include "adi/dsp/spectrum_average.hpp"
 #include "adi/engine/transport.hpp"
 #include <algorithm>
@@ -55,6 +56,92 @@ struct Fixture {
         [this](std::int64_t, ScopePoint) { ++acquireCalls; return tap; },
         [this](std::int64_t, ScopePoint) { ++releaseCalls; }, SharedAnalysis::Mode::Manual};
 };
+void spectrogramColumnGrouping() {
+    using adi::ui::SpectrogramColumnAccumulator;
+    constexpr std::array first{-120.f, -8.f, -90.f, -70.f};
+    constexpr std::array second{-100.f, -80.f, -4.f, -90.f};
+    constexpr std::array silence{-140.f, -140.f, -140.f, -140.f};
+    constexpr std::array expected{-100.f, -8.f, -4.f, -70.f};
+    SpectrogramColumnAccumulator grouped;
+    check(grouped.prepare(first.size(), 3, 128), "prepare a three-window spectrogram group");
+
+    allocationSizeCount = 0;
+    observeAllocationSizes = true;
+    const bool firstInGroup = !grouped.append(-128, first);
+    const bool secondInGroup = !grouped.append(0, second);
+    const auto column = grouped.append(128, silence);
+    observeAllocationSizes = false;
+    check(firstInGroup && secondInGroup && column && column->firstWindowStart == -128 &&
+              column->lastWindowStart == 128 && exactBins(column->binsDbfs, expected),
+          "one complete group preserves every bin peak and publishes both raw starts");
+    check(allocationSizeCount == 0, "appending a complete group allocates no storage");
+    check(!grouped.append(256, silence) && !grouped.append(384, silence),
+          "completed peaks never carry into the next incomplete group");
+    const auto quiet = grouped.append(512, silence);
+    check(quiet && quiet->firstWindowStart == 256 && quiet->lastWindowStart == 512 &&
+              exactBins(quiet->binsDbfs, silence),
+          "the next group is independent of the previous peaks");
+
+    SpectrogramColumnAccumulator one;
+    constexpr std::array original{-0.f, 0.f, -120.f, -28.75f};
+    check(one.prepare(original.size(), 1, 128), "prepare the one-window presentation");
+    const auto single = one.append(57, original);
+    check(single && single->firstWindowStart == 57 && single->lastWindowStart == 57 &&
+              exactBins(single->binsDbfs, original),
+          "a one-window group preserves even signed zero exactly");
+    const auto skipped = one.append(999, first);
+    check(skipped && skipped->firstWindowStart == 999 && skipped->lastWindowStart == 999 &&
+              exactBins(skipped->binsDbfs, first),
+          "the one-window presentation accepts each independent stamped window");
+}
+
+void spectrogramColumnBoundaries() {
+    using adi::ui::SpectrogramColumnAccumulator;
+    constexpr std::array peak{-5.f, -17.f}, quiet{-91.f, -100.f};
+    constexpr std::array invalid{-7.f, std::numeric_limits<float>::infinity()};
+    constexpr std::array tooShort{-52.f};
+    constexpr auto low = std::numeric_limits<std::int64_t>::min();
+    constexpr auto high = std::numeric_limits<std::int64_t>::max();
+    SpectrogramColumnAccumulator grouped;
+    check(!grouped.append(0, peak), "unprepared history emits no columns");
+    check(grouped.prepare(peak.size(), 2, 16), "prepare column boundary tests");
+
+    const auto restartsAt = [&](std::int64_t previous, std::int64_t next) {
+        const bool unfinished = !grouped.append(previous, peak) && !grouped.append(next, quiet);
+        const auto column = grouped.append(next + 16, quiet);
+        return unfinished && column && column->firstWindowStart == next &&
+            column->lastWindowStart == next + 16 && exactBins(column->binsDbfs, quiet);
+    };
+    check(restartsAt(16, 64), "a gap discards unfinished peaks");
+    check(restartsAt(16, 24) && restartsAt(16, 16) && restartsAt(16, 0),
+          "an overlapping, repeated or backward stamp starts a fresh group");
+    check(restartsAt(high, low), "signed stamp limits cannot wrap into false continuity");
+    check(restartsAt(-64, high - 16), "a consecutive group can end at the largest timestamp");
+
+    check(!grouped.append(16, peak), "start a group before resetting");
+    grouped.reset();
+    check(!grouped.append(32, quiet), "reset discards a pending group even at its expected next stamp");
+    const auto afterReset = grouped.append(48, quiet);
+    check(afterReset && afterReset->firstWindowStart == 32 && exactBins(afterReset->binsDbfs, quiet),
+          "reset eliminates previously accumulated peaks");
+
+    const auto skipsInvalid = [&](std::span<const float> bins) {
+        const bool unfinished = !grouped.append(16, peak) && !grouped.append(32, bins) && !grouped.append(48, quiet);
+        const auto column = grouped.append(64, quiet);
+        return unfinished && column && column->firstWindowStart == 48 && exactBins(column->binsDbfs, quiet);
+    };
+    check(skipsInvalid(invalid) && skipsInvalid(tooShort), "invalid bins break the group without substituting a frame");
+
+    check(!grouped.append(16, peak), "start a group before invalid preparation requests");
+    check(!grouped.prepare(0, 2, 16) && !grouped.prepare(peak.size(), 0, 16) &&
+              !grouped.prepare(peak.size(), 2, 0) && !grouped.prepare(peak.size(), 2, -1) &&
+              !grouped.prepare(peak.size(), 3, high),
+          "empty or out-of-range configuration is rejected");
+    const auto afterRefusal = grouped.append(32, quiet);
+    check(afterRefusal && afterRefusal->firstWindowStart == 16 && exactBins(afterRefusal->binsDbfs, peak),
+          "invalid preparation leaves the previous group intact");
+}
+
 void focusScopeBarTiming() {
     constexpr auto quarter = adi::textproj::kPPQ;
     const adi::engine::TempoMap constant{{{0, 120., 0}}};
@@ -1950,7 +2037,7 @@ void operator delete[](void *p) noexcept {::operator delete(p);}
 void operator delete(void *p,std::size_t) noexcept {::operator delete(p);}
 void operator delete[](void *p,std::size_t) noexcept {::operator delete(p);}
 int main() {
-    try { continuousCapture(); captureBoundaries(); captureSharesLiveTap(); focusScopeBarTiming(); focusScopeBarProjection(); focusScopeWindows(); focusBarScopeBroker(); focusBarScopeBrokerBoundaries(); focusScopeSumProjection(); focusScopeFlatPath(); parkedSilence(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
+    try { spectrogramColumnGrouping(); spectrogramColumnBoundaries(); continuousCapture(); captureBoundaries(); captureSharesLiveTap(); focusScopeBarTiming(); focusScopeBarProjection(); focusScopeWindows(); focusBarScopeBroker(); focusBarScopeBrokerBoundaries(); focusScopeSumProjection(); focusScopeFlatPath(); parkedSilence(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
           sharedModesAndCursors(); clippedSampleWindows(); exactZeroSpectrum(); exactSilentStereoLanes(); sharedAverage(); averageActivationAndOverflow(); averageChronologyAndEpochs(); averagePreparationFailure(); averagePendingBoundaries(); averageHistoryAndSanitation(); averagePublicationFailure(); boundsAndDeviceSources(); historyRenegotiation(); fairFrameBudget(); lazyPlansAndIdleDemand(); boundedImmutableHistory(); fullHistoryBursts(); finiteExtremeSpectrum(); actualRateHistory(); lateRateAndFailedNegotiation(); stereoMeterSharingAndIntervals(); stereoMeterTransportContinuity(); parkedStereoMeter(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);
