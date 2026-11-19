@@ -75,6 +75,85 @@ void exactAdapter() {
         adapter->release();
     }
 }
+
+void neutralLimiterPcmHistory() {
+    constexpr int frames = 256;
+    constexpr std::uint64_t initialQuietBlocks = 64;
+    using Audio = std::array<std::vector<float>, 2>;
+    auto continuous = make();
+    auto parked = make();
+    check(continuous && parked, "the PCM history fixture constructs two native limiters");
+    if (!continuous || !parked) return;
+    for (auto *d : {continuous.get(), parked.get()})
+        d->prepare(48000., frames);
+    const int latency = continuous->latencySamples();
+    const bool comparable = latency > 0 && parked->latencySamples() == latency &&
+                            continuous->getParam("1").real == 0 && parked->getParam("1").real == 0 &&
+                            continuous->getParam("15").real == 0 && parked->getParam("15").real == 0;
+    check(comparable, "the defaults are Transparent with dither off and matching positive latency");
+    if (!comparable) return;
+
+    const Audio silence{std::vector<float>(frames), std::vector<float>(frames)};
+    auto programme = silence;
+    // Leave usable programme in the final samples, even when latency is shorter than one block.
+    for (std::size_t i = programme[0].size() - 17; i < programme[0].size(); ++i) {
+        programme[0][i] = i % 2 == 0 ? .5f : -.375f;
+        programme[1][i] = i % 3 == 0 ? -.625f : .25f;
+    }
+    const auto render = [](device::DeviceInstance &d, Audio input, std::uint64_t block) {
+        process(d, input, 0, 117, block);
+        process(d, input, 117, frames - 117, block);
+        return input;
+    };
+    const auto exact = [](const Audio &a, const Audio &b) {
+        for (std::size_t channel = 0; channel < a.size(); ++channel)
+            if (std::memcmp(a[channel].data(), b[channel].data(), a[channel].size() * sizeof(float)) != 0)
+                return false;
+        return true;
+    };
+
+    std::uint64_t block = 1;
+    bool quiet = true;
+    for (; block <= initialQuietBlocks; ++block)
+        quiet &= render(*continuous, silence, block) == silence;
+    check(quiet, "continuous processing emits no programme through the 64 initial silent blocks");
+    const auto first = render(*continuous, programme, block);
+    check(exact(first, render(*parked, programme, block)),
+          "omitting initial silence preserves the first programme block byte for byte");
+
+    const auto drainBlocks = static_cast<std::size_t>(1 + latency / frames);
+    bool delayedMatch = true, delayedProgramme = false;
+    for (std::size_t i = 0; i < drainBlocks; ++i) {
+        ++block;
+        const auto expected = render(*continuous, silence, block);
+        delayedMatch &= exact(expected, render(*parked, silence, block));
+        delayedProgramme |= expected != silence;
+    }
+    check(delayedMatch && delayedProgramme,
+          "the initially parked limiter preserves the actual delayed programme byte for byte");
+
+    ++block;
+    const auto second = render(*continuous, programme, block);
+    check(exact(second, render(*parked, programme, block)),
+          "both limiters admit the same second programme block before the causal comparison");
+    std::vector<Audio> due;
+    due.reserve(drainBlocks);
+    bool programmeDue = false;
+    for (std::size_t i = 0; i < drainBlocks; ++i) {
+        due.push_back(render(*continuous, silence, ++block));
+        programmeDue |= due.back() != silence;
+    }
+    check(programmeDue, "real nonzero output is due while the second limiter omits quiet input");
+    bool continuousQuiet = true, shiftedExactly = true;
+    for (const auto &expected : due) {
+        ++block;
+        continuousQuiet &= render(*continuous, silence, block) == silence;
+        shiftedExactly &= exact(expected, render(*parked, silence, block));
+    }
+    check(continuousQuiet && shiftedExactly && programmeDue,
+          "omitting quiet after programme shifts pending PCM into later callbacks");
+}
+
 void loudnessMaximaFollowPublishedReadings() {
     l::LoudnessMeter meter;
     meter.prepare(48000, 2);
@@ -484,6 +563,6 @@ void disableAtLatencyOffer() {
 }
 }
 int main() {
-    exactAdapter();loudnessDemand();loudnessMaximaFollowPublishedReadings();parametersAndState();capabilitiesAndPolicy();layouts();exportConfigurationAutomation();latencyHandoff();disableAtLatencyOffer();
+    exactAdapter();neutralLimiterPcmHistory();loudnessDemand();loudnessMaximaFollowPublishedReadings();parametersAndState();capabilitiesAndPolicy();layouts();exportConfigurationAutomation();latencyHandoff();disableAtLatencyOffer();
     std::printf("mix limiter: %d checks, %d failures\n",checks,failures);return failures?1:0;
 }
