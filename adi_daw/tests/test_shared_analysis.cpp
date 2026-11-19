@@ -680,8 +680,10 @@ void focusLagWorkerJob(adi::ui::FocusLagRequest request, const std::shared_ptr<S
     auto referenceScope = reference.acquire(scopeRequest);
     check(fft.available() && referenceFft.available() && scope.available() && referenceScope.available(),
           "both brokers have matching ordinary visual subscriptions");
-    constexpr std::int32_t extra = 1024;
-    a->write(static_cast<const float *>(nullptr), nullptr, extra, request.heardEnd, true, request.transportRevision);
+    std::array<float, 1024> extraAudio;
+    extraAudio.fill(.125f);
+    a->write(extraAudio.data(), nullptr, static_cast<std::int32_t>(extraAudio.size()), request.heardEnd, true,
+             request.transportRevision);
 
     auto lease = broker.requestFocusLag(request);
     check(lease && lease.status() == Status::Pending && !lease.read() && !broker.requestFocusLag(request),
@@ -689,9 +691,11 @@ void focusLagWorkerJob(adi::ui::FocusLagRequest request, const std::shared_ptr<S
     const auto referenceTransforms = reference.pump();
     const auto companionTransforms = broker.pump();
     const auto result = lease.read();
-    check(lease.status() == Status::Ready && result && result->lagSamples == 137 && near(result->correlation, 1., 1e-12) &&
-              companionTransforms == referenceTransforms && companionTransforms > 0 && acquired == 2 && released == 0,
-          "one explicit Align task publishes after ordinary spectral work without changing the existing FFT count");
+    check(lease.status() == Status::Ready && result && result->lagSamples == 137 && near(result->correlation, 1., 1e-12),
+          "one explicit Align task publishes the result after ordinary spectral work");
+    check(referenceTransforms == 1 && companionTransforms == referenceTransforms,
+          "the Align task leaves the ordinary spectrum FFT count unchanged");
+    check(acquired == 2 && released == 0, "the Align task borrows both ordinary sources without adding subscriptions");
     reference.pump();
     broker.pump();
     const auto idle = broker.stats();
