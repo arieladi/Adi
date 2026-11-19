@@ -29,6 +29,7 @@ struct FocusLagPreview {
 namespace focus_lag_detail {
 inline constexpr auto frames = FocusLagRequest::kFrames;
 inline constexpr std::size_t minimumSupport = 64, maxRadius = (frames - minimumSupport) / 2;
+inline constexpr double minimumCorrelation = .70;
 using MidWindows = std::array<std::array<double, frames>, 2>;
 
 inline std::optional<std::int64_t> requestedEnd(const FocusLagRequest &request) noexcept {
@@ -73,7 +74,7 @@ inline bool mixToMid(std::span<const float> left, std::span<const float> right,
 }
 
 inline std::optional<FocusLagPreview> measure(const FocusLagRequest &request, MidWindows &mid) noexcept {
-    constexpr double rmsFloor = 1e-6, minimumCorrelation = .70, peakSeparation = .05;
+    constexpr double rmsFloor = 1e-6, peakSeparation = .05;
     const auto radius = static_cast<std::size_t>(request.maxLagSamples);
     const auto support = frames - 2 * radius;
     const auto scale = static_cast<double>(support);
