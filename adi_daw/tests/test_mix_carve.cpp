@@ -93,6 +93,112 @@ bool noKey(carve::Core &core, Audio<float> &main, const carve::Settings &setting
     return process(core, main, static_cast<const Audio<float> *>(nullptr), 0, settings);
 }
 
+void reductionSnapshot() {
+    constexpr double rate = 48000.;
+    constexpr double frequency = rate / 32.;
+    carve::Settings settings;
+    settings.lowHz = 100.;
+    settings.highHz = 10000.;
+    settings.amount = .24f;
+    settings.pan = 0;
+    carve::Core shown, hidden;
+    for (auto *core : {&shown, &hidden})
+        core->prepare({rate, static_cast<int>(frames), 2}, settings);
+
+    auto snapshot = shown.reductionSnapshot();
+    check(!snapshot.active() && snapshot.lanes() == 2 &&
+              snapshot.bandGain(0, 0) == 1.f && snapshot.magnitude(frequency, 0) == 1.,
+          "a freshly prepared Carve stage has a neutral reduction snapshot");
+
+    Audio<float> main, twin, key;
+    bool unchanged = true;
+    for (std::size_t block = 0; block < 48; ++block) {
+        const auto offset = block * frames;
+        key.tone(offset, frequency, .4, rate);
+        main.tone(offset, frequency, .16, rate);
+        twin.samples = main.samples;
+        const bool accepted = process(shown, main, &key, 2, settings) &
+                              process(hidden, twin, &key, 2, settings);
+        unchanged &= accepted && same(main, twin);
+        const AudioCall call;
+        snapshot = shown.reductionSnapshot();
+    }
+    check(unchanged, "requesting visible Carve snapshots leaves every output sample unchanged");
+    check(snapshot.active() && snapshot.wet() == 1.f && snapshot.mode() == carve::Mode::Stereo &&
+              snapshot.magnitude(frequency, 0) < .9 && snapshot.magnitude(frequency, 1) > .999,
+          "the left Pan endpoint cuts only the reported left response");
+    check(snapshot.bandGain(carve::ReductionSnapshot::bandCount, 0) == 1.f &&
+              snapshot.bandGain(0, 2) == 1.f && snapshot.magnitude(25000., 0) == 1. &&
+              snapshot.magnitude(std::numeric_limits<double>::quiet_NaN(), 0) == 1.,
+          "out-of-domain display queries return neutral gain");
+
+    settings.freeze = true;
+    settings.mode = carve::Mode::MidSide;
+    settings.pan = 1;
+    bool accepted = true;
+    double expectedEnergy = 0;
+    for (std::size_t block = 0; block < 48; ++block) {
+        main.tone(block * frames, frequency, .16, rate);
+        for (std::size_t i = 0; i < frames; ++i)
+            main.samples[1][i] = -main.samples[0][i];
+        expectedEnergy = main.energy(0);
+        accepted &= noKey(shown, main, settings);
+    }
+    const auto frozen = shown.reductionSnapshot();
+    check(accepted && frozen.active() && frozen.mode() == carve::Mode::MidSide &&
+              frozen.magnitude(frequency, 0) > .999 && frozen.magnitude(frequency, 1) < .9,
+          "a frozen curve retains its cut through key loss and follows Mid/Side placement");
+    check(std::abs(frozen.magnitude(frequency, 1) - std::sqrt(main.energy(0) / expectedEnergy)) < .002,
+          "the projected frozen side response matches steady measured programme reduction");
+    check(snapshot.mode() == carve::Mode::Stereo && snapshot.magnitude(frequency, 0) < .9,
+          "a retained display snapshot owns its data through later processing");
+
+    settings.audition = true;
+    key.tone(0, frequency, .4, rate);
+    check(process(shown, main, &key, 2, settings) && shown.activity() == carve::Activity::Active &&
+              !shown.reductionSnapshot().active(),
+          "key audition can produce audio while the programme reduction snapshot stays neutral");
+    settings.audition = false;
+    settings.freeze = false;
+    settings.enabled = false;
+    check(noKey(shown, main, settings) && !shown.reductionSnapshot().active(),
+          "an admitted disable clears the reported curve");
+    settings.enabled = true;
+    shown.reset(settings);
+    check(!shown.reductionSnapshot().active(), "reset clears all reported reduction");
+}
+
+void monoReductionSnapshotRelease() {
+    constexpr double rate = 96000.;
+    constexpr double frequency = rate / 32.;
+    carve::Settings settings;
+    settings.mode = carve::Mode::MidSide;
+    settings.pan = 1.f;
+    settings.amount = .2f;
+    carve::Core core;
+    core.prepare({rate, static_cast<int>(frames), 1}, settings);
+    Audio<float> main, key;
+    bool accepted = true;
+    for (std::size_t block = 0; block < 48; ++block) {
+        key.tone(block * frames, frequency, .4, rate);
+        main.tone(block * frames, frequency, .16, rate);
+        accepted &= process(core, main, &key, 1, settings);
+    }
+    const auto active = core.reductionSnapshot();
+    check(accepted && active.active() && active.lanes() == 1 && active.mode() == carve::Mode::Stereo &&
+              active.magnitude(frequency, 0) < .9 && active.magnitude(frequency, 1) == 1.,
+          "mono reduction uses the real-rate programme filter with no second lane or Pan scaling");
+
+    for (std::size_t block = 0; block < 640; ++block) {
+        main.tone(block * frames, frequency, .16, rate);
+        accepted &= noKey(core, main, settings);
+    }
+    const auto settled = core.reductionSnapshot();
+    check(accepted && core.activity() == carve::Activity::Sleeping && !settled.active() &&
+              settled.magnitude(frequency, 0) == 1.,
+          "normal release ends at the same neutral state as the audio engine");
+}
+
 void settingsAndAdmission() {
     carve::Settings settings;
     check(carve::valid(settings) && settings.enabled && settings.amount == .15f &&
@@ -910,6 +1016,8 @@ void nonFiniteInput() {
 int main() {
     try {
         settingsAndAdmission();
+        reductionSnapshot();
+        monoReductionSnapshotRelease();
         inactiveAndDisabled();
         keyLayoutsAndRouting();
         releaseFreezeAndAmount();

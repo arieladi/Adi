@@ -5,6 +5,7 @@
 #include "adi/mix/filters/FlushDenormals.hpp"
 #include <algorithm>
 #include <cmath>
+#include <complex>
 #include <stdexcept>
 
 namespace adi::mix::carve {
@@ -26,6 +27,57 @@ bool valid(const Settings &s) noexcept {
            within(s.attackMs, .01f, 100.f) && within(s.releaseMs, 1.f, 700.f) &&
            within(s.lowHz, 20., 20000.) && within(s.highHz, 20., 20000.) &&
            (s.mode == Mode::Stereo || s.mode == Mode::MidSide);
+}
+
+float ReductionSnapshot::bandGain(std::size_t band, std::size_t lane) const noexcept {
+    if (!active() || band >= bandCount || lane >= lanes_)
+        return 1.f;
+    return bands_[band].gain[lane];
+}
+
+double ReductionSnapshot::magnitude(double frequencyHz, std::size_t lane) const noexcept {
+    if (!active() || lane >= lanes_ || !within(frequencyHz, 0., sampleRate_ * .5))
+        return 1.;
+    const auto z = std::polar(1., -2. * pi * frequencyHz / sampleRate_);
+    const auto zSquared = z * z;
+    const auto response = [&](const Coefficients &coefficients) {
+        return (double(coefficients.b0) + double(coefficients.b1) * z + double(coefficients.b2) * zSquared) /
+               (1. + double(coefficients.a1) * z + double(coefficients.a2) * zSquared);
+    };
+    std::complex<double> shaped{1., 0.};
+    for (const auto &band : bands_)
+        shaped *= response(band.notch) + double(band.gain[lane]) * response(band.bandpass);
+    const double value = std::abs(1. + double(wet_) * (shaped - 1.));
+    return std::isfinite(value) ? value : 1.;
+}
+
+ReductionSnapshot Core::reductionSnapshot() const noexcept {
+    ReductionSnapshot snapshot;
+    if (!prepared_)
+        return snapshot;
+    snapshot.sampleRate_ = spec_.sampleRate;
+    snapshot.lanes_ = static_cast<std::size_t>(spec_.channels);
+    snapshot.mode_ = spec_.channels == 2 ? settings_.mode : Mode::Stereo;
+    if (activity_ == Activity::Sleeping || settings_.audition)
+        return snapshot;
+
+    snapshot.wet_ = blend_;
+    const float stereoAmount = amount_ + amount_;
+    const float firstWeight = spec_.channels == 1 ? amount_ : stereoAmount * (1.f - settings_.pan);
+    const float secondWeight = stereoAmount * settings_.pan;
+    for (std::size_t i = 0; i < bands; ++i) {
+        const auto &band = bank_[i];
+        auto &out = snapshot.bands_[i];
+        out.bandpass = band.bandpass;
+        out.notch = band.notch;
+        // finish() retains the exact last per-sample smoothed value. With
+        // Freeze engaged, programme() itself consumes this held value.
+        if (std::isfinite(band.held)) {
+            out.gain[0] = 1.f - std::min(band.held * firstWeight, 1.f);
+            out.gain[1] = 1.f - std::min(band.held * secondWeight, 1.f);
+        }
+    }
+    return snapshot;
 }
 
 float Core::Memory::tick(float input, const Coefficients &c) noexcept {

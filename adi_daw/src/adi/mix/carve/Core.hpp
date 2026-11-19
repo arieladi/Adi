@@ -2,6 +2,7 @@
 #pragma once
 #include "Settings.hpp"
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace adi::mix::carve {
@@ -11,6 +12,37 @@ struct PrepareSpec {
     std::int32_t maximumFrames = 512, channels = 2;
 };
 enum class Activity : std::uint8_t { Sleeping, Releasing, Active };
+
+// A value snapshot of the most recent admitted cut and wet blend. Each lane
+// is L/R or M/S according to mode(), or the single programme channel for mono.
+class ReductionSnapshot {
+  public:
+    static constexpr std::size_t bandCount = 32;
+
+    [[nodiscard]] bool active() const noexcept { return wet_ > 0; }
+    [[nodiscard]] std::size_t lanes() const noexcept { return lanes_; }
+    [[nodiscard]] Mode mode() const noexcept { return mode_; }
+    [[nodiscard]] float wet() const noexcept { return wet_; }
+    [[nodiscard]] float bandGain(std::size_t band, std::size_t lane) const noexcept;
+    // Frozen small-signal transfer with the captured stage gains and blend.
+    // Evaluate this on the display side using the detached snapshot.
+    [[nodiscard]] double magnitude(double frequencyHz, std::size_t lane) const noexcept;
+
+  private:
+    friend class Core;
+    struct Coefficients {
+        float b0 = 0, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
+    };
+    struct Band {
+        Coefficients bandpass, notch;
+        std::array<float, 2> gain{1, 1};
+    };
+    std::array<Band, bandCount> bands_{};
+    double sampleRate_ = 0;
+    std::size_t lanes_ = 0;
+    Mode mode_ = Mode::Stereo;
+    float wet_ = 0;
+};
 
 // Single audio owner. prepare/reset require stopped processing. No allocation,
 // synchronization, host services or background work occurs in this component.
@@ -34,12 +66,13 @@ class Core {
                  std::int32_t frames, const Settings &) noexcept;
     [[nodiscard]] std::int32_t latencySamples() const noexcept { return 0; }
     [[nodiscard]] Activity activity() const noexcept { return activity_; }
+    // Audio owner only, after a successful segment. Call only when a display
+    // requests the admitted stage's data. The returned value owns its copies.
+    [[nodiscard]] ReductionSnapshot reductionSnapshot() const noexcept;
 
   private:
-    static constexpr std::size_t bands = 32;
-    struct Coefficients {
-        float b0 = 0, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
-    };
+    static constexpr std::size_t bands = ReductionSnapshot::bandCount;
+    using Coefficients = ReductionSnapshot::Coefficients;
     struct Memory {
         float first = 0, second = 0;
         float tick(float, const Coefficients &) noexcept;
