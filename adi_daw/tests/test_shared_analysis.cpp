@@ -1626,6 +1626,191 @@ void groupedHistoryPublication() {
               broker.stats().analysisWindows - initial.analysisWindows == 10,
           "Clear and seek leave transforms tied to the ten admitted source windows");
 }
+struct GroupedHistoryFixture {
+    static constexpr int fft = 1024, hop = fft / 4, group = 3;
+    static constexpr std::size_t columnBytes = (fft / 2 + 1) * sizeof(float);
+    std::shared_ptr<ScopeTap> tap = std::make_shared<ScopeTap>(48000, 1.);
+    int acquires = 0, releases = 0;
+    SharedAnalysis broker;
+
+    explicit GroupedHistoryFixture(std::size_t columns)
+        : broker([this](std::int64_t, ScopePoint) { ++acquires; return tap; },
+                 [this](std::int64_t, ScopePoint) { ++releases; },
+                 SharedAnalysis::Mode::Manual, columns * columnBytes) {}
+
+    static SharedAnalysis::Request request() {
+        SharedAnalysis::Request wanted{1};
+        wanted.outputs = SharedAnalysis::Spectrogram;
+        selectTestSpectrogramGrouping(wanted, group);
+        return wanted;
+    }
+
+    void write(int count, float gain = .2f, int bin = 17, std::uint64_t revision = 1) const {
+        std::vector<float> samples(static_cast<std::size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            const double phase = 2. * std::numbers::pi * static_cast<double>(i * bin) / fft;
+            samples[static_cast<std::size_t>(i)] = gain * static_cast<float>(std::cos(phase));
+        }
+        // Preserve both sequence and timeline continuity, including across a
+        // revision change. The tap must fence an applied Locate on revision alone.
+        tap->write(samples.data(), samples.data(), count, tap->written(), true, revision);
+    }
+};
+
+void groupedHistoryFrozenBudget() {
+    using Test = GroupedHistoryFixture;
+    constexpr auto capacity = 3 * Test::columnBytes;
+    Test f(3);
+    const auto raw = f.broker.acquire({1});
+    auto frozenView = f.broker.acquire(Test::request());
+    auto live = f.broker.acquire(Test::request());
+    f.write(Test::fft + 8 * Test::hop);
+    f.broker.pump();
+    auto frozen = frozenView.read();
+    std::array<std::vector<float>, 3> frozenBins;
+    bool threeValidColumns = frozen && frozen->columns.size() == frozenBins.size();
+    if (threeValidColumns) {
+        for (std::size_t i = 0; i < frozenBins.size(); ++i) {
+            const auto &column = frozen->columns[i];
+            if (column.binsDbfs) frozenBins[i] = *column.binsDbfs;
+            threeValidColumns = threeValidColumns && column.serial == i + 1 && !frozenBins[i].empty();
+        }
+    }
+    check(threeValidColumns && frozen->historySerial == 3 && f.broker.stats().historyBytes == capacity &&
+              f.acquires == 1 && f.broker.stats().spectralPlans == 1,
+          "three complete groups share one plan and use exactly three immutable payload slots");
+
+    // A Freeze detaches only its consumer. The retained frame and its bin storage
+    // remain valid while another grouped consumer and ordinary Spectrum continue.
+    frozenView.reset();
+    const auto before = f.broker.stats();
+    f.write(3 * Test::hop, .65f, 23);
+    f.write(3 * Test::hop, .85f, 93);
+    f.broker.pump();
+    {
+        const auto staged = live.read();
+        const auto after = f.broker.stats();
+        check(staged && staged->historyLimited && staged->historySerial == 5 &&
+                  staged->columns.size() == 1 && staged->columns.front().serial == 3 &&
+                  staged->droppedHistoryColumns == 2 && staged->gapCount == 0 && staged->overrunCount == 0 &&
+                  after.historyBytes == capacity && after.historyPeakBytes == capacity,
+              "six admitted hops stage two complete groups and retire only two old payload slots");
+        check(after.transforms - before.transforms == 6 && after.analysisWindows - before.analysisWindows == 6,
+              "frozen pressure and continued Raw demand share exactly six real transforms");
+    }
+
+    f.write(2 * Test::hop, .18f, 17);
+    f.broker.pump();
+    const auto held = f.broker.stats();
+    {
+        const auto partial = live.read();
+        bool unchanged = threeValidColumns;
+        if (unchanged)
+            for (std::size_t i = 0; i < frozenBins.size(); ++i)
+                unchanged = unchanged && frozen->columns[i].binsDbfs &&
+                            exactBins(*frozen->columns[i].binsDbfs, frozenBins[i]);
+        check(partial && partial->historyLimited && partial->historySerial == 5 &&
+                  partial->droppedHistoryColumns == 2 && held.historyBytes == capacity && unchanged,
+              "an unfinished group claims no published storage or serial and frozen bins remain immutable");
+    }
+    for (int i = 0; i < 100; ++i) f.broker.pump();
+    const auto idle = f.broker.stats();
+    check(idle.workerPasses == held.workerPasses && idle.publications == held.publications &&
+              idle.cursorReads == held.cursorReads && idle.transforms == held.transforms,
+          "a frozen full budget with a partial group and no input remains idle");
+    frozen.reset();
+    f.broker.pump();
+    {
+        const auto recovered = live.read();
+        const auto after = f.broker.stats();
+        bool ordered = recovered && !recovered->historyLimited && recovered->historySerial == 5 &&
+                       recovered->columns.size() == 3;
+        if (ordered) {
+            for (std::size_t i = 0; i < recovered->columns.size(); ++i) {
+                const auto &column = recovered->columns[i];
+                ordered = ordered && column.serial == 3 + i && column.binsDbfs &&
+                          firstGroupSequence(column) == static_cast<std::int64_t>(6 + 3 * i) * Test::hop;
+            }
+        }
+        check(ordered && recovered->droppedHistoryColumns == 2 &&
+                  !exactBins(*recovered->columns[1].binsDbfs, *recovered->columns[2].binsDbfs) &&
+                  after.historyBytes == capacity && after.historyPeakBytes == capacity &&
+                  after.analysisWindows == idle.analysisWindows && after.transforms == idle.transforms &&
+                  after.cursorReads == idle.cursorReads && after.publications == idle.publications + 1,
+              "releasing the frozen result drains both distinct staged groups once in chronological order");
+    }
+
+    live.reset();
+    f.broker.pump();
+    f.write(Test::hop);
+    f.broker.pump();
+    const auto rawOnly = f.broker.stats();
+    check(raw.read() && rawOnly.historyBytes == 0 && rawOnly.spectralPlans == 1 &&
+              rawOnly.transforms == idle.transforms + 1 && f.acquires == 1 && f.releases == 0,
+          "dropping the last group keeps the Raw plan and releases complete and unfinished group storage");
+    live = f.broker.acquire(Test::request());
+    f.broker.pump();
+    f.write(Test::hop);
+    f.broker.pump();
+    {
+        const auto newGroup = live.read();
+        check((!newGroup || newGroup->columns.empty()) && f.broker.stats().transforms == rawOnly.transforms + 1,
+              "reopening groups cannot complete a group from the old partial or spend an extra transform");
+    }
+}
+
+void groupedHistoryRevisionResetWithPressure() {
+    using Test = GroupedHistoryFixture;
+    constexpr auto capacity = 2 * Test::columnBytes;
+    Test f(2);
+    const auto raw = f.broker.acquire({1});
+    const auto group = f.broker.acquire(Test::request());
+    f.write(Test::fft + 5 * Test::hop);
+    f.broker.pump();
+    auto frozen = group.read();
+    f.write(5 * Test::hop, .95f);
+    f.broker.pump();
+    {
+        const auto old = group.read();
+        check(old && old->historyLimited && old->historySerial == 3 &&
+                  f.broker.stats().historyBytes == capacity,
+              "a complete old group is staged while the next old group has two inputs");
+    }
+
+    const auto firstFresh = f.tap->written();
+    f.write(Test::fft + Test::hop, .06f, 17, 2);
+    f.broker.pump();
+    {
+        const auto partial = group.read();
+        const auto rawNow = raw.read();
+        check(rawNow && rawNow->transportRevision == 2 && frozen &&
+                  rawNow->sourceEpoch != frozen->sourceEpoch &&
+                  (!partial || (partial->columns.empty() && !partial->historyLimited)) &&
+                  f.broker.stats().historyBytes == capacity,
+              "a timeline-contiguous revision breaks both staged and incomplete history while frozen bins remain charged");
+    }
+    frozen.reset();
+    const auto beforeRelease = f.broker.stats();
+    f.broker.pump();
+    {
+        const auto afterRelease = group.read();
+        const auto after = f.broker.stats();
+        check((!afterRelease || afterRelease->columns.empty()) && after.historyBytes == 0 &&
+                  after.workerPasses == beforeRelease.workerPasses && after.transforms == beforeRelease.transforms,
+              "old pending columns cannot resurrect or schedule work when their frozen predecessor releases");
+    }
+
+    f.write(Test::hop, .03f, 17, 2);
+    f.broker.pump();
+    const auto fresh = group.read();
+    check(fresh && fresh->transportRevision == 2 && fresh->columns.size() == 1 &&
+              fresh->columns.front().firstStamp == firstFresh &&
+              firstGroupSequence(fresh->columns.front()) == firstFresh &&
+              fresh->columns.front().binsDbfs && fresh->columns.front().binsDbfs->size() > 17 &&
+              (*fresh->columns.front().binsDbfs)[17] < -20.f && f.broker.stats().historyBytes == Test::columnBytes &&
+              f.broker.stats().transforms == beforeRelease.transforms + 1,
+          "the third post-Locate hop publishes a fresh quiet group from the exact revision boundary");
+}
 void finiteExtremeSpectrum() {
     using Channel = SharedAnalysis::Channel;
     for (const auto channel : {Channel::Mid, Channel::Side, Channel::Left, Channel::StereoPower}) {
@@ -2073,7 +2258,7 @@ void operator delete(void *p,std::size_t) noexcept {::operator delete(p);}
 void operator delete[](void *p,std::size_t) noexcept {::operator delete(p);}
 int main() {
     try { continuousCapture(); captureBoundaries(); captureSharesLiveTap(); focusScopeBarTiming(); focusScopeBarProjection(); focusScopeWindows(); focusBarScopeBroker(); focusBarScopeBrokerBoundaries(); focusScopeSumProjection(); focusScopeFlatPath(); parkedSilence(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
-          sharedModesAndCursors(); clippedSampleWindows(); exactZeroSpectrum(); exactSilentStereoLanes(); sharedAverage(); averageActivationAndOverflow(); averageChronologyAndEpochs(); averagePreparationFailure(); averagePendingBoundaries(); averageHistoryAndSanitation(); averagePublicationFailure(); boundsAndDeviceSources(); historyRenegotiation(); fairFrameBudget(); lazyPlansAndIdleDemand(); boundedImmutableHistory(); fullHistoryBursts(); groupedHistoryPublication(); finiteExtremeSpectrum(); actualRateHistory(); lateRateAndFailedNegotiation(); stereoMeterSharingAndIntervals(); stereoMeterTransportContinuity(); parkedStereoMeter(); }
+          sharedModesAndCursors(); clippedSampleWindows(); exactZeroSpectrum(); exactSilentStereoLanes(); sharedAverage(); averageActivationAndOverflow(); averageChronologyAndEpochs(); averagePreparationFailure(); averagePendingBoundaries(); averageHistoryAndSanitation(); averagePublicationFailure(); boundsAndDeviceSources(); historyRenegotiation(); fairFrameBudget(); lazyPlansAndIdleDemand(); boundedImmutableHistory(); fullHistoryBursts(); groupedHistoryPublication(); groupedHistoryFrozenBudget(); groupedHistoryRevisionResetWithPressure(); finiteExtremeSpectrum(); actualRateHistory(); lateRateAndFailedNegotiation(); stereoMeterSharingAndIntervals(); stereoMeterTransportContinuity(); parkedStereoMeter(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
