@@ -15,6 +15,7 @@ add_subdirectory(src/adi/mix/deesser)
 add_subdirectory(src/adi/mix/key_eq)
 add_subdirectory(src/adi/mix/gate)
 add_subdirectory(src/adi/mix/clean_key)
+add_subdirectory(src/adi/mix/opto)
 target_sources(adi_mix_eq PRIVATE src/adi/mix/eq/Backend.cpp)
 target_link_libraries(adi_core PRIVATE adi_mix_eq)
 target_sources(adi_core PRIVATE src/adi/mix_functions.cpp src/adi/mix_function_edit.cpp
@@ -63,3 +64,5 @@ add_test(NAME adi_mix_gate_tests COMMAND adi_mix_gate_tests)
 add_executable(adi_mix_clean_key_tests tests/test_mix_clean_key.cpp)
 target_link_libraries(adi_mix_clean_key_tests PRIVATE adi_mix_clean_key adi_warnings)
 add_test(NAME adi_mix_clean_key_tests COMMAND adi_mix_clean_key_tests)
+
+adi_add_opto_gain_tests()
