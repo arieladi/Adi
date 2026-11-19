@@ -19,14 +19,14 @@ namespace adi::ui {
 namespace {
 constexpr std::uint32_t allOutputs = 63;
 constexpr std::size_t maxHistoryColumns = 128;
-constexpr std::size_t pendingHistoryBytesPerDomain = 256 * 1024;
+constexpr std::size_t pendingHistoryBytesPerSeries = 256 * 1024;
 // PFFFT squares its unnormalised float bins. Leave headroom for that sum
 // at the largest supported FFT as well as for the stereo and M/S projection.
 constexpr float spectralSampleLimit = 1.e12f;
 bool valid(const SharedAnalysis::Request &r) {
     if (r.track <= 0 || r.fftSize < 32 || r.fftSize > SharedAnalysis::kMaxFftSize || r.fftSize % 32 ||
         r.hopSize < 0 || r.hopSize > r.fftSize || !r.outputs || (r.outputs & ~allOutputs)) return false;
-    if (r.spectrogramWindowsPerColumn == 0 || r.spectrogramWindowsPerColumn > SharedAnalysis::kMaxFftSize ||
+    if (r.spectrogramWindowsPerColumn == 0 ||
         (r.spectrogramWindowsPerColumn != 1 && r.outputs != SharedAnalysis::Spectrogram)) return false;
     using Weighting = dsp::StereoEnvelopeMeter::Weighting;
     if (r.stereoMeter && (r.outputs != SharedAnalysis::Meters || r.stereoMeter->weighting < Weighting::Standard ||
@@ -137,7 +137,7 @@ struct HistorySeries {
             }
         // Stage up to a worker pass where practical, with a bounded scratch
         // budget. Immutable backing remains charged until its last reader.
-        const auto capacity = std::min({SharedAnalysis::kMaxWindowsPerFrame, pendingHistoryBytesPerDomain / bytes,
+        const auto capacity = std::min({SharedAnalysis::kMaxWindowsPerFrame, pendingHistoryBytesPerSeries / bytes,
                                        std::max<std::size_t>(1, budget->limit / bytes)});
         if (pendingHistory.size() == capacity) {
             auto &oldest = pendingHistory.front();
@@ -170,10 +170,23 @@ struct HistorySeries {
         // publications may hold those bins until the next paint or an unfreeze.
         const auto count = std::min(columns.size(), pendingHistory.size() - retiredForPending);
         if (!count) return false;
-        columns.erase(columns.begin(), columns.begin() + static_cast<std::ptrdiff_t>(count));
+        retireOldest(count);
         retiredForPending += count;
-        droppedHistory.fetch_add(count, std::memory_order_relaxed);
         return true;
+    }
+    bool makeRoomForFirstColumn(const HistoryBudget &budget, HistorySeries &other) {
+        if (pendingHistory.empty() || !columns.empty() || retiredForPending || other.columns.size() < 2 ||
+            budget.canClaim(pendingHistory.front().bins.size() * sizeof(float))) return false;
+        // Both views use the same global byte cap. Reserve one slot for an
+        // empty view when its sibling owns the available history. Frozen
+        // Result objects retain the retired bytes until their reader releases.
+        other.retireOldest(1);
+        ++retiredForPending;
+        return true;
+    }
+    void retireOldest(std::size_t count) {
+        columns.erase(columns.begin(), columns.begin() + static_cast<std::ptrdiff_t>(count));
+        droppedHistory.fetch_add(count, std::memory_order_relaxed);
     }
     void setHistory(SharedAnalysis::Result &publication) const {
         publication.historySerial = columnSerial;
@@ -342,7 +355,10 @@ struct SharedAnalysis::Domain {
     bool addHistory(const Request &r) {
         if (!(r.outputs & Spectrogram)) return true;
         if (r.spectrogramWindowsPerColumn == 1) {
-            if (rawHistoryUsers == 0) rawHistory.columns.reserve(maxHistoryColumns);
+            if (rawHistoryUsers == 0) {
+                rawHistory.columns.reserve(maxHistoryColumns);
+                dirty.store(true, std::memory_order_release);
+            }
             ++rawHistoryUsers;
             return true;
         }
@@ -1104,9 +1120,11 @@ struct SharedAnalysis::State {
             std::shared_ptr<Result> latest;
             // Make space released since the preceding publication available to
             // its staged columns before this pass can offer new ones.
-            const bool historyFlushed = d.rawHistory.flushPendingHistory(historyBudget);
+            // The grouped publication is lower-rate. Flush it before the
+            // one-hop queue so that it can use the bytes just retired for it.
             if (auto &group = d.groupedHistory; group && group->series.flushPendingHistory(historyBudget))
                 group->changed = true;
+            const bool historyFlushed = d.rawHistory.flushPendingHistory(historyBudget);
             bool discontinuity = false;
             const auto n = d.left.size(), hop = static_cast<std::size_t>(d.request.hopSize);
             const auto end = d.tap->written();
@@ -1157,9 +1175,14 @@ struct SharedAnalysis::State {
             // New output demand can reuse the retained completed window even at idle.
             // A partial hop never replaces that completed window's raw sample pair.
             if (!latest && changed && d.hasWindow) latest = d.analyse(historyBudget, done, false);
-            const bool historyRetired = d.rawHistory.retireForPending(*historyBudget);
-            if (auto &group = d.groupedHistory; group && group->series.retireForPending(*historyBudget))
-                group->changed = true;
+            bool historyRetired = d.rawHistory.retireForPending(*historyBudget);
+            if (auto &group = d.groupedHistory) {
+                auto &series = group->series;
+                if (series.retireForPending(*historyBudget) || d.rawHistory.makeRoomForFirstColumn(*historyBudget, series))
+                    group->changed = true;
+                if (!historyRetired && series.makeRoomForFirstColumn(*historyBudget, d.rawHistory))
+                    historyRetired = true;
+            }
             d.publishHistoryDemand();
             if (!latest && (historyFlushed || historyRetired || (d.groupedHistory && d.groupedHistory->changed)))
                 latest = d.refreshHistoryPublication();
