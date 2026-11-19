@@ -192,29 +192,35 @@ An unavailable/unwarmed field is shown as `--`, without claiming that every nega
 reading is an unwarmed window. Freeze and Reset affect the local picture only; they never
 pause or reset the shared Main measurement. Closing the last view adds no meter DSP work.
 
-## Unregistered compressor component
+## Native Clean compressor and core Hold
 
-`mix::compressor::Core` supplies Clean compression at the input rate with zero latency. It is
-a framework-free component, not an available native Compressor function. The factory, channel
-catalog and existing processing paths are unchanged. Other styles, quality conversion,
-lookahead, hold, key EQ, audition and wet/dry mixing are not accepted component settings.
+The native Compressor uses `mix::compressor::Core` for internal-key Clean compression at
+the input rate with zero latency. Its existing eight controls use the common function,
+controller and state path. [Native Clean compressor](MIX-CLEAN-NATIVE.md)
+Hold is currently available only in the framework-free core. External key routing for the
+native device and the remaining style and quality combinations are future work. Lookahead,
+key EQ, audition and wet/dry mixing are outside the current core settings.
+Fixed active Hold (above float epsilon in milliseconds) is admitted for internal-key fully
+linked stereo with Auto Release and Auto Gain off. It retains an inclusive peak window and a
+separate post-envelope. Other active-Hold routes/combinations are refused; zero/near-zero Hold
+preserves the existing admissions.
 
 Validated settings and complete pointer/context/layout checks precede each contiguous segment.
 Threshold, ratio, knee, range, attack/release and automatic controls retain running envelope
-history. Prepare/reset start a new stream; settings-only restore does not rewind it. Key
-source, link amount and M/S mode are fixed for that prepared stream; unsupported combinations
-are rejected explicitly. A temporarily absent external key means silence on the same route
-(`keyChannels=0`); partial/null planes are rejected. This is not a fabricated key source or
-arbitrary live route migration.
+history. Prepare/reset start a new stream. Settings-only restore retains running history.
+Key source, link amount, M/S mode and Hold are fixed for that prepared stream.
+`reset(Settings)` applies compatible controls at their settled make-up gain and refuses an
+incompatible fixed Hold setting while leaving the stream intact. A temporarily absent
+external key means silence on the same route (`keyChannels=0`). Partial or null planes are
+rejected.
 
-The processing rate is rounded to float. Double I/O uses the same float engine and widens its
-output; it is not a double-precision engine. Finite audio within float range is a caller
-precondition, avoiding a redundant whole-buffer scan. Curve storage is prepared off audio,
-coefficients use a bounded per-instance cache, invariant control work is retained, and a fixed
-fully linked stream evaluates its identical detector envelope once. These are structural work
-properties, not a measured CPU or whole-product parity claim. The bounded internal-key Clean device is now registered through the common
-function/controller/state path (see MIX-CLEAN-NATIVE.md). External keys and the
-remaining style/quality combinations remain later capabilities.
+The processing rate is rounded to float. Double I/O uses the float engine and widens its
+output. The sample loop substitutes zero for non-finite input and bounds the working range
+before updating detector state. The denormal scope ends with each process segment. Curve
+storage is prepared off audio, coefficients use a bounded per-instance cache, and a fixed
+fully linked stream evaluates its identical detector envelope once. Hold allocates its
+maximum queue during prepare, retains it across blocks and caches the held-peak release
+coefficient. The zero-Hold sample loop keeps its original gain expression.
 
 ## Build and verification
 

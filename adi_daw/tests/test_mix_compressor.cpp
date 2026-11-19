@@ -2,6 +2,7 @@
 // Generated signals and authored component contracts; no external assets.
 #include "adi/mix/compressor/ControlMapping.hpp"
 #include "adi/mix/compressor/Core.hpp"
+#include "adi/mix/compressor/detail/HoldPeak.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -14,13 +15,23 @@
 
 namespace {
 bool inAudio = false, failAllocation = false;
+bool countPrepareAllocations = false;
+int allocationsUntilFailure = -1;
 std::size_t allocations = 0, deallocations = 0;
+std::size_t prepareAllocations = 0;
 } // namespace
 void *operator new(std::size_t bytes) {
     if (inAudio)
         ++allocations;
+    if (countPrepareAllocations)
+        ++prepareAllocations;
     if (failAllocation)
         throw std::bad_alloc();
+    if (allocationsUntilFailure >= 0) {
+        if (allocationsUntilFailure == 0)
+            throw std::bad_alloc();
+        --allocationsUntilFailure;
+    }
     if (void *p = std::malloc(bytes ? bytes : 1))
         return p;
     throw std::bad_alloc();
@@ -547,8 +558,20 @@ void measuredGainEnvelope() {
 
 template <class Sample>
 void nonFiniteInput() {
-    for (const bool external : {false, true}) {
+    struct Case {
+        bool external;
+        float holdMs;
+        const char *label;
+    };
+    constexpr Case cases[]{
+        {false, 0, "internal compressor key and programme replace each NaN or infinity with zero"},
+        {true, 0, "external compressor key and programme replace each NaN or infinity with zero"},
+        {false, 10, "active Hold replaces invalid internal key and programme samples with zero"},
+    };
+    for (const auto &fixture : cases) {
+        const bool external = fixture.external;
         auto s = compress();
+        s.holdMs = fixture.holdMs;
         if (external)
             s.keySource = c::KeySource::External;
         c::Core subject, zeros;
@@ -562,6 +585,9 @@ void nonFiniteInput() {
         a[0][255] = std::numeric_limits<Sample>::quiet_NaN();
         a[1][256] = -std::numeric_limits<Sample>::infinity();
         b[0][255] = b[1][256] = Sample{};
+        a[0].back() = std::numeric_limits<Sample>::quiet_NaN();
+        a[1].back() = std::numeric_limits<Sample>::infinity();
+        b[0].back() = b[1].back() = Sample{};
         if (external) {
             key[1][510] = std::numeric_limits<Sample>::quiet_NaN();
             key[0][511] = std::numeric_limits<Sample>::infinity();
@@ -571,15 +597,218 @@ void nonFiniteInput() {
             return external ? render(core, audio, &keySignal, 2, s) : render(core, audio, s);
         };
         const bool accepted = run(subject, a, key) & run(zeros, b, cleanKey);
-        check(accepted && equal(a, b), external ?
-              "external compressor key and programme replace each NaN or infinity with zero" :
-              "internal compressor key and programme replace each NaN or infinity with zero");
+        check(accepted && equal(a, b), fixture.label);
         a = b = signal<Sample>(true, count);
         key = cleanKey = signal<Sample>(true, count + 100);
         const bool resumed = run(subject, a, key) & run(zeros, b, cleanKey);
-        check(resumed && equal(a, b),
-              "later compressor blocks keep the same detector and gain history without resetting");
+        check(resumed && equal(a, b), fixture.holdMs > 0
+              ? "later active Hold blocks keep the same peak and gain history without resetting"
+              : "later compressor blocks keep the same detector and gain history without resetting");
     }
+}
+
+void holdWindow() {
+    c::detail::HoldPeak peak;
+    peak.prepare(2);
+    check(peak.push(5) == 5 && peak.push(0) == 5 && peak.push(0) == 5 && peak.push(0) == 0,
+          "Hold maximum retains the inclusive endpoint and expires on the following sample");
+    peak.reset();
+    check(peak.push(5) == 5 && peak.push(1) == 5 && peak.push(5) == 5 && peak.push(0) == 5 &&
+              peak.push(0) == 5 && peak.push(0) == 0,
+          "an equal new peak renews its own inclusive endpoint");
+    peak.push(100);
+    peak.reset();
+    check(peak.push(0) == 0, "Hold reset clears every retained maximum");
+    for (const std::uint32_t window : {0U, 1U, 2U, 31U, 257U}) {
+        peak.prepare(window);
+        std::vector<float> input(count);
+        std::uint32_t seed = 12345;
+        for (std::size_t j = 0; j < count; ++j) {
+            seed = seed * 1664525U + 1013904223U;
+            input[j] = j < 500    ? static_cast<float>(500 - j)
+                       : j < 1000 ? static_cast<float>(j - 500)
+                       : j < 1500 ? 12.0f
+                                  : static_cast<float>(seed & 255U);
+        }
+        bool ok = true;
+        for (std::size_t j = 0; j < count; ++j) {
+            const auto start = j > window ? j - window : 0;
+            const float expected = *std::max_element(input.begin() + static_cast<std::ptrdiff_t>(start),
+                                                     input.begin() + static_cast<std::ptrdiff_t>(j + 1));
+            AudioCall guard;
+            ok = (peak.push(input[j]) == expected) && ok;
+        }
+        comparedSamples += count;
+        check(ok, "prepared Hold queue matches an independent inclusive interval maximum through wraps");
+    }
+    check(c::holdMsFromNormalized(0).value() == 0 && c::holdMsFromNormalized(1).value() == 500 &&
+              c::holdMsFromNormalized(.5f).value() == 40 && c::holdMsFromNormalized(.8f).value() == 200,
+          "Hold normalized mapping endpoints and physical landmarks");
+    check(!c::holdMsFromNormalized(-1) && !c::holdMsFromNormalized(1.1f) &&
+              !c::holdMsFromNormalized(std::numeric_limits<float>::quiet_NaN()),
+          "Hold normalized mapping refuses invalid controls");
+}
+
+void fixedHold() {
+    auto s = compress();
+    c::Core bypassed, active;
+    prepareAllocations = 0;
+    countPrepareAllocations = true;
+    const auto bypassedStatus = bypassed.prepare({48000, 256, 2}, s);
+    countPrepareAllocations = false;
+    check(bypassedStatus == c::Status::Ok && prepareAllocations == 1,
+          "zero Hold prepares only Impl without hidden queue or metadata allocation");
+    s.holdMs = 10;
+    prepareAllocations = 0;
+    countPrepareAllocations = true;
+    const auto activeStatus = active.prepare({48000, 256, 2}, s);
+    countPrepareAllocations = false;
+    check(activeStatus == c::Status::Ok && prepareAllocations == 2,
+          "active Hold prepares exactly Impl and bounded queue storage");
+    for (const float invalid :
+         {-1.0f, 501.0f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+        s.holdMs = invalid;
+        check(!c::validSettings(s), "invalid physical Hold refused");
+    }
+    s.holdMs = 10;
+    for (int kind = 0; kind < 5; ++kind) {
+        auto unsupported = s;
+        if (kind == 0)
+            unsupported.keySource = c::KeySource::External;
+        if (kind == 1)
+            unsupported.stereoLink = .5f;
+        if (kind == 2)
+            unsupported.autoRelease = true;
+        if (kind == 3)
+            unsupported.autoGain = true;
+        c::Core core;
+        check(core.prepare({48000, 256, kind == 4 ? 1 : 2}, unsupported) ==
+                      c::Status::UnsupportedConfiguration &&
+                  !core.isPrepared(),
+              "positive Hold refuses unadmitted route and Auto combinations");
+    }
+    for (const float hold : {1.0f, 10.0f, 100.00001525878906f, 500.0f}) {
+        s.holdMs = hold;
+        c::Core a, b;
+        auto x = signal<float>(false), y = x;
+        check(a.prepare({48000, 256, 2}, s) == c::Status::Ok &&
+                  b.prepare({48000, 256, 2}, s) == c::Status::Ok && render(a, x, s, 256) &&
+                  render(b, y, s, 17) && equal(x, y),
+              "fixed Hold retains identical output across physical callback partitions");
+        const auto fresh = x;
+        x = signal<float>(false);
+        a.reset();
+        check(render(a, x, s) && equal(x, fresh), "reset clears Hold maximum and post-envelope histories");
+        x = signal<float>(false);
+        check(a.prepare({48000, 256, 2}, s) == c::Status::Ok && render(a, x, s) && equal(x, fresh),
+              "stopped reprepare reproduces a fresh fixed Hold stream");
+    }
+    s.holdMs = 10;
+    c::Core a, b;
+    check(a.prepare({48000, 256, 2}, s) == c::Status::Ok && b.prepare({48000, 256, 2}, s) == c::Status::Ok,
+          "fixed Hold refusal references prepared");
+    auto x = signal<float>(false), y = x;
+    float *xp[]{x[0].data(), x[1].data()}, *yp[]{y[0].data(), y[1].data()};
+    const auto ca = a.beginBlock(256), cb = b.beginBlock(256);
+    auto changed = s;
+    changed.holdMs = 20;
+    {
+        AudioCall guard;
+        check(a.process(ca, 0, 256, xp, nullptr, 0, changed) == c::Status::UnsupportedConfiguration &&
+                  equal(x, y),
+              "running Hold change refuses the complete segment without audio mutation");
+        check(a.process(ca, 0, 97, xp, nullptr, 0, s) == c::Status::Ok &&
+                  a.process(ca, 97, 159, xp, nullptr, 0, s) == c::Status::Ok &&
+                  b.process(cb, 0, 256, yp, nullptr, 0, s) == c::Status::Ok && equal(x, y),
+              "refused Hold update advances no history or cursor and segmented continuation is exact");
+    }
+    allocationsUntilFailure = 1; // Impl succeeds, the prepared Hold queue then fails.
+    const auto failed = a.prepare({96000, 256, 2}, s);
+    allocationsUntilFailure = -1;
+    check(failed == c::Status::AllocationFailed && a.isPrepared(),
+          "failed prepared Hold queue allocation leaves the running stream admitted");
+    x = signal<float>(false, count);
+    y = x;
+    check(render(a, x, s) && render(b, y, s) && equal(x, y),
+          "failed Hold prepare preserves queue and post-envelope continuation");
+    auto newEpoch = s;
+    newEpoch.holdMs = 37;
+    x = signal<float>(false);
+    y = x;
+    check(a.prepare({96000, 256, 2}, newEpoch) == c::Status::Ok &&
+              b.prepare({96000, 256, 2}, newEpoch) == c::Status::Ok && render(a, x, newEpoch) &&
+              render(b, y, newEpoch) && equal(x, y),
+          "changed rate and Hold clear old maximum post-envelope and coefficient-cache epochs");
+    auto zero = compress(), tiny = zero;
+    zero.keySource = tiny.keySource = c::KeySource::External;
+    zero.stereoLink = tiny.stereoLink = .5f;
+    zero.autoRelease = tiny.autoRelease = true;
+    tiny.holdMs = std::numeric_limits<float>::epsilon() * .5f;
+    c::Core dry, nearZero;
+    x = signal<float>();
+    y = x;
+    const auto key = signal<float>();
+    check(dry.prepare({48000, 256, 2}, zero) == c::Status::Ok &&
+              nearZero.prepare({48000, 256, 2}, tiny) == c::Status::Ok && render(dry, x, &key, 2, zero) &&
+              render(nearZero, y, &key, 2, tiny) && equal(x, y),
+          "constant near-zero Hold uses the exact old path and retains old route admissions");
+    s.holdMs = 500;
+    c::Core maximum;
+    x = signal<float>(false);
+    check(maximum.prepare({768000, 256, 2}, s) == c::Status::Ok && render(maximum, x, s),
+          "maximum rate and Hold prepare bounded storage and render without callback allocation");
+}
+
+void resetActiveHoldAtSettings() {
+    auto settings = compress();
+    settings.holdMs = 100;
+    c::Core subject, continuing, fresh;
+    const c::PrepareSpec spec{48000, 256, 2};
+    const bool prepared = subject.prepare(spec, settings) == c::Status::Ok &&
+                          continuing.prepare(spec, settings) == c::Status::Ok;
+    check(prepared, "active Hold reset references prepare");
+    if (!prepared)
+        return;
+
+    auto a = signal<float>(false), b = a;
+    check(render(subject, a, settings) && render(continuing, b, settings) && equal(a, b),
+          "active Hold reset references start with equal running histories");
+
+    a = b = signal<float>(false, count);
+    float *subjectPlanes[]{a[0].data(), a[1].data()};
+    float *continuingPlanes[]{b[0].data(), b[1].data()};
+    auto invalid = settings, withAutoGain = settings, withAutoRelease = settings, changedHold = settings;
+    invalid.holdMs = -1;
+    withAutoGain.autoGain = true;
+    withAutoRelease.autoRelease = true;
+    changedHold.holdMs = 20;
+    {
+        AudioCall guard;
+        const auto block = subject.beginBlock(256), referenceBlock = continuing.beginBlock(256);
+        check(subject.process(block, 0, 97, subjectPlanes, nullptr, 0, settings) == c::Status::Ok,
+              "active Hold enters a physical block before a rejected reset");
+        check(subject.reset(invalid) == c::Status::InvalidSettings,
+              "reset rejects an invalid Hold duration");
+        check(subject.reset(withAutoGain) == c::Status::UnsupportedConfiguration &&
+                  subject.reset(withAutoRelease) == c::Status::UnsupportedConfiguration &&
+                  subject.reset(changedHold) == c::Status::UnsupportedConfiguration,
+              "reset rejects incompatible Auto modes and changes to prepared Hold");
+        check(subject.process(block, 97, 159, subjectPlanes, nullptr, 0, settings) == c::Status::Ok &&
+                  continuing.process(referenceBlock, 0, 256, continuingPlanes, nullptr, 0, settings) == c::Status::Ok &&
+                  equal(a, b),
+              "rejected active Hold resets preserve the physical block cursor and exact running history");
+    }
+
+    auto authored = settings;
+    authored.thresholdDb = -36;
+    a = b = signal<float>(false, count * 2);
+    check(fresh.prepare(spec, authored) == c::Status::Ok, "fresh active Hold admits the newly authored controls");
+    {
+        AudioCall guard;
+        check(subject.reset(authored) == c::Status::Ok, "valid reset updates controls on the prepared Hold route");
+    }
+    check(render(subject, a, authored) && render(fresh, b, authored) && equal(a, b),
+          "active Hold restarts at current settings with fresh detector and peak histories");
 }
 } // namespace
 
@@ -594,6 +823,9 @@ int main() {
     measuredGainEnvelope();
     nonFiniteInput<float>();
     nonFiniteInput<double>();
+    holdWindow();
+    fixedHold();
+    resetActiveHoldAtSettings();
     check(allocations == 0 && deallocations == 0, "audio callbacks allocate and deallocate nothing");
     std::printf("Mix compressor: %d checks, %d failures; %llu compared samples; audio allocations %zu/%zu\n",
                 checks, failures, static_cast<unsigned long long>(comparedSamples), allocations,

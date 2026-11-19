@@ -50,17 +50,20 @@ class Core final {
     // A successful prepare starts a fresh stream. Failure preserves the prior
     // prepared stream. Mono supports fully linked processing only; a stereo key
     // still contributes both planes to that linked detector. Key source, link
-    // amount and link mode are fixed until prepare; changes return
+    // amount, link mode and Hold are fixed until prepare; changes return
     // UnsupportedConfiguration. Auto Gain with link above 1 is unsupported.
+    // Hold above float epsilon requires internal-key fully linked stereo and Auto controls
+    // off. Its prepared maximum and post-envelope retain running history.
     [[nodiscard]] Status prepare(const PrepareSpec &, const Settings & = {}) noexcept;
-    // Longest Clean release is two cascaded detector stages at at most 2.2 s
-    // per decade. Two 24 s intervals bound the remaining reduction below
+    // In the native zero-Hold configuration, the longest Clean release uses
+    // two cascaded detector stages at up to 2.2 s per decade. Two 24 s intervals bound the remaining reduction below
     // 1e-9 dB, including parameter changes while silence drains.
     static constexpr double quietTailSeconds = 48.;
     void reset() noexcept;
     // Reset at newly authored controls on the same prepared route. The first
-    // processed sample starts at their settled make-up gain. Failure leaves
-    // the stream unchanged. This overload is safe on the audio owner.
+    // processed sample starts at their settled make-up gain. A different fixed
+    // Hold or unsupported active-Hold combination returns UnsupportedConfiguration.
+    // Failure leaves the stream unchanged. This overload is safe on the audio owner.
     [[nodiscard]] Status reset(const Settings &) noexcept;
     [[nodiscard]] bool isPrepared() const noexcept;
     [[nodiscard]] std::int32_t latencySamples() const noexcept { return 0; }
@@ -72,7 +75,8 @@ class Core final {
 
     // Pointers address the physical block's start; offset is block-relative.
     // Settings apply at this segment's first sample. Settings-only restore is
-    // therefore another settings update, retaining the two envelope histories.
+    // therefore another settings update, retaining detector envelope and active
+    // Hold maximum and post-envelope histories.
     // Ordinary edits to make-up gain keep their continuous transition.
     // Main planes are mandatory and distinct. Key has 0, 1 or 2 complete planes:
     // an absent external key is zero; a mono key feeds both stereo detectors.
