@@ -368,6 +368,116 @@ void referenceComparisons() {
         "positive Focus phase latency composes with upstream EQ delay and unchanged original key");
 }
 
+// A test-side adapter for the optional stage output. Keep exercising the real
+// programme path on an older core so a missing residual fails the assertions.
+template <class Processor>
+bool observeCarveSegment(Processor &core, Audio<double> &programme, const Audio<double> &key,
+                         std::size_t offset, int frames, const chain::Settings &settings,
+                         chain::BlockContext context, double *const *residual, bool &published) {
+    const std::array main{programme.data[0].data() + offset, programme.data[1].data() + offset};
+    const std::array side{key.data[0].data() + offset, key.data[1].data() + offset};
+    AudioScope scope;
+    if constexpr (requires {
+                      core.processWithCarveResidual(main.data(), side.data(), 2, frames, settings, context,
+                                                    residual, published);
+                  }) {
+        return core.processWithCarveResidual(main.data(), side.data(), 2, frames, settings, context,
+                                             residual, published);
+    }
+    published = false;
+    return core.process(main.data(), side.data(), 2, frames, settings, context);
+}
+
+void carveStageResidual() {
+    constexpr std::size_t size = 4096, captureAt = size / 2, step = static_cast<std::size_t>(blockFrames);
+    constexpr int firstCount = 17;
+    constexpr double sentinel = 42.;
+    auto settings = activeSettings();
+    settings.eq.lookaheadMs = 2.;
+    settings.carve.amount = .55f;
+    settings.focus = {};
+    settings.focus.outputGainDb = -4.;
+    auto beforeCarve = settings;
+    beforeCarve.carveEnabled = beforeCarve.focusEnabled = false;
+    auto afterCarve = settings;
+    afterCarve.focusEnabled = false;
+    auto disabledCarve = settings;
+    disabledCarve.carveEnabled = false;
+
+    Audio<double> input(size), key(size);
+    input.signal();
+    key.signal(31, true);
+    auto dry = input, wet = input, final = input, tapped = input;
+    chain::Core dryChain, wetChain, finalChain, tappedChain;
+    dryChain.prepare({48000., blockFrames, 2}, beforeCarve);
+    wetChain.prepare({48000., blockFrames, 2}, afterCarve);
+    finalChain.prepare({48000., blockFrames, 2}, settings);
+    tappedChain.prepare({48000., blockFrames, 2}, settings);
+    const bool referenceReady = render(dryChain, dry, &key, 2, beforeCarve, true) &&
+                                render(wetChain, wet, &key, 2, afterCarve, true) &&
+                                render(finalChain, final, &key, 2, settings, true);
+    check(referenceReady && dryChain.latencySamples() > 0 && dryChain.latencySamples() == wetChain.latencySamples() &&
+              wetChain.latencySamples() == finalChain.latencySamples() && error(input, dry) > .02 &&
+              error(dry, wet) > .02 && error(wet, final) > .02,
+          "the residual oracle exercises delayed EQ, real Carve reduction and a separate downstream Focus change");
+
+    Audio<double> removed(step + 2);
+    for (auto &lane : removed.data)
+        std::ranges::fill(lane, sentinel);
+    std::array destinations{removed.data[0].data() + 1, removed.data[1].data() + 1};
+    std::array second{destinations[0] + firstCount, destinations[1] + firstCount};
+    bool rendered = true, firstPublished = false, secondPublished = false, undemanded = true, firstWithin = true;
+    for (std::size_t offset = 0; offset < size; offset += step) {
+        const auto physical = static_cast<std::uint64_t>(offset / step + 1);
+        const auto block = begin(tappedChain, physical, tappedChain.latencySamples(), settings);
+        const bool hear = offset == captureAt;
+        bool reported = true;
+        rendered &= observeCarveSegment(tappedChain, tapped, key, offset, firstCount, settings, block,
+                                         hear ? destinations.data() : nullptr, reported);
+        if (hear) {
+            firstPublished = reported;
+            for (const auto &lane : removed.data)
+                firstWithin &= std::ranges::all_of(lane.begin() + firstCount + 1, lane.end(),
+                                                   [=](double sample) { return sample == sentinel; });
+        } else {
+            undemanded &= !reported;
+        }
+        reported = true;
+        const auto continued = begin(tappedChain, physical, tappedChain.latencySamples(), settings);
+        rendered &= observeCarveSegment(tappedChain, tapped, key,
+                                         offset + static_cast<std::size_t>(firstCount), blockFrames - firstCount,
+                                         settings, continued, hear ? second.data() : nullptr, reported);
+        if (hear) secondPublished = reported;
+        else undemanded &= !reported;
+    }
+    check(rendered && identical(tapped, final), "observing Carve leaves the full serial programme bit-identical");
+    check(undemanded, "without a request, no residual is published before or after the selected block");
+    check(firstPublished && secondPublished, "the active Carve residual is published for both physical-block segments");
+    bool exact = true;
+    double peak = 0.;
+    for (std::size_t channel = 0; channel < 2; ++channel)
+        for (int i = 0; i < blockFrames; ++i) {
+            const auto index = static_cast<std::size_t>(i);
+            const auto frame = captureAt + index;
+            const auto expected = dry.data[channel][frame] - wet.data[channel][frame];
+            peak = std::max(peak, std::abs(expected));
+            exact &= destinations[channel][index] == expected;
+        }
+    check(exact && peak > .02, "the Carve residual is exact stage input minus stage output, separate from key and Focus");
+    check(firstWithin && std::ranges::all_of(removed.data, [=](const auto &lane) {
+              return lane.front() == sentinel && lane.back() == sentinel;
+          }), "split Carve observation writes only the requested frames");
+
+    const auto previous = removed;
+    chain::Core disabledChain;
+    disabledChain.prepare({48000., blockFrames, 2}, disabledCarve);
+    const auto disabled = begin(disabledChain, 1, disabledChain.latencySamples(), disabledCarve);
+    bool stale = true;
+    check(observeCarveSegment(disabledChain, tapped, key, 0, blockFrames, disabledCarve, disabled,
+                              destinations.data(), stale) && !stale && identical(removed, previous),
+          "a disabled Carve stage leaves the previous residual buffer unavailable and untouched");
+}
+
 void splitAndAliasedKeys() {
     auto settings = activeSettings();
     settings.eq.lookaheadMs = 2;
@@ -1395,6 +1505,7 @@ int main() {
     try {
         disabledAndAdmission();
         referenceComparisons();
+        carveStageResidual();
         splitAndAliasedKeys();
         lazyOwnerAndPhysicalPlan();
         delayedEnableAndMonoDisconnect();
