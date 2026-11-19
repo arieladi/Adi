@@ -127,6 +127,8 @@ std::atomic<int> g_inProcess{0};
 // Owned headless auxiliary-bus observations; never contribute to the output.
 std::atomic<double> g_keyFirst{0}, g_keyLast{0};
 std::atomic<int> g_keyChannels{0},g_mainInPlace{0};
+// The headless key test scopes this setting to constructing new stereo fixtures.
+std::atomic<bool> g_defaultKeyActive{false};
 std::array<std::atomic<double>, 12> g_transport{};
 constexpr double kPresetDrive7 = 0.45, kPresetDrive3 = 0.6;
 constexpr int32 kStateBytes = 16;   // 'ADS1', the patch, Drive
@@ -168,7 +170,8 @@ class Synth final : public IComponent,
                     public INoteExpressionController,
                     public INoteExpressionPhysicalUIMapping {
 public:
-    explicit Synth(Variant v) : variant_(v) {
+    explicit Synth(Variant v) : variant_(v),
+        defaultKeyActive_(v == Variant::NoteExpr && g_defaultKeyActive.load()) {
         for (auto& b : bend_) b = 0.5;
         g_liveSynths.fetch_add(1);
     }
@@ -229,7 +232,7 @@ public:
         bus.channelCount = type == kAudio ? (index == 1 && variant_ == Variant::Plain ? 1 : 2) : 16;
         copy128(bus.name, type == kAudio ? (dir == kInput ? "In" : "Out") : "Notes");
         bus.busType = index == 1 ? kAux : kMain;
-        bus.flags = index == 1 ? 0 : BusInfo::kDefaultActive;
+        bus.flags = index == 1 && !defaultKeyActive_ ? 0 : BusInfo::kDefaultActive;
         return kResultOk;
     }
     tresult PLUGIN_API getRoutingInfo(RoutingInfo&, RoutingInfo&) override { return kNotImplemented; }
@@ -659,6 +662,7 @@ private:
     }
 
     Variant variant_;
+    const bool defaultKeyActive_;
     std::atomic<uint32> refs_{1};
     IComponentHandler* handler_ = nullptr;   ///< the host's, held with a reference
     double drive_ = kDriveDefault;
@@ -792,5 +796,6 @@ extern "C" SMTG_EXPORT_SYMBOL bool ModuleExit() { return true; }
 extern "C" SMTG_EXPORT_SYMBOL double adiFixtureKeyFirst() { return g_keyFirst.load(); }
 extern "C" SMTG_EXPORT_SYMBOL double adiFixtureKeyLast() { return g_keyLast.load(); }
 extern "C" SMTG_EXPORT_SYMBOL int adiFixtureKeyChannels() { return g_keyChannels.load(); }
+extern "C" SMTG_EXPORT_SYMBOL void adiFixtureDefaultKeyActive(int enabled) { g_defaultKeyActive.store(enabled != 0); }
 
 extern "C" SMTG_EXPORT_SYMBOL int adiFixtureMainInPlace() { return g_mainInPlace.load(); }

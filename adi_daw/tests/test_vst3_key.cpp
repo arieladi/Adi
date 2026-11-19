@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Owned SDK fixture only. No editor, desktop input or audio device.
+#include "adi/gesture_presentation.hpp"
+#include "adi/history.hpp"
 #include "adi/ui/project_document.hpp"
 #include "juce/vst3_host.hpp"
 #include "temp_directory.hpp"
@@ -7,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <optional>
 #include <stdexcept>
 using namespace adi;
 namespace {
@@ -49,6 +52,8 @@ class KeyHalfGain final : public device::DeviceInstance {
     static constexpr auto uid = "test.adidaw.key-half-gain";
     const device::DeviceIdentity &identity() const noexcept override { return identity_; }
     bool loaded() const noexcept override { return true; }
+    void prepare(double, std::int32_t) override { ++prepares; }
+    int prepares = 0;
     void process(const engine::NodeIo &io) noexcept override {
         for (std::int32_t channel = 0; channel < io.channels; ++channel) {
             auto *output = io.out[channel] + io.blockOffset;
@@ -64,11 +69,11 @@ class KeyHalfGain final : public device::DeviceInstance {
 };
 
 void documentContract(device::Vst3Host &host, const juce::PluginDescription &description,
-                      const KeyProbe &keyProbe) {
+                      const KeyProbe &keyProbe, bool defaultKeyActive = false) {
     constexpr std::int64_t keyTrack = 2, programmeTrack = 3, recipientId = 30;
     constexpr std::int32_t frames = 256;
     const auto identity = device::identityOf(description);
-    test::TempDirectory temp("vst3_key", "document_dormant_aux");
+    test::TempDirectory temp("vst3_key", defaultKeyActive ? "document_default_aux" : "document_dormant_aux");
     const auto file = temp.path() / "dormant-aux.adi";
     {
         StoreError status{};
@@ -146,8 +151,70 @@ void documentContract(device::Vst3Host &host, const juce::PluginDescription &des
     auto *device = dynamic_cast<device::Vst3Device *>(document->session().instanceFor(recipientId));
     if (!device) throw std::runtime_error("The document did not load the owned VST3 adapter");
     check(device->usingRawProcessor() && device->sidechainInputChannels() == 2,
-          "the real graph has a declared but initially dormant stereo auxiliary bus");
+          "the real graph advertises the declared stereo auxiliary bus");
     const auto baseline = render(*document);
+    if (defaultKeyActive) {
+        auto &session = document->session();
+        const auto *keyDevice = dynamic_cast<const KeyHalfGain *>(session.instanceFor(20));
+        if (!keyDevice) throw std::runtime_error("The document did not load the test key effect");
+        check(keyProbe.stereoKey(0., 0.) && keyProbe.inPlace() == 1 &&
+                  std::all_of(baseline[0].begin(), baseline[0].end(), [](float sample) { return sample > 0.f; }),
+              "the SDK runs the default-active two-channel auxiliary with exactly silent input before any route");
+        gesture::EnginePresentation presentation(document->view(), session);
+        const auto adopt = [&] {
+            const auto source = appliedSource(document->store());
+            return presentation.adoptCommitted(document->store(), {source, History(document->store()).head(),
+                source.sequence()}, nullptr).state != gesture::PresentationState::Refused;
+        };
+        check(adopt() && render(*document) == baseline, "the coordinator adopts the default-active prepared programme");
+        const auto activations = device->activations();
+        const auto prepares = keyDevice->prepares;
+        const auto *reader = session.clips();
+        const auto route = [&](std::optional<std::int64_t> source, const char *tap, double left, double right,
+                               const char *label) {
+            const bool changed = document->setDeviceKey(presented(*document), source, tap);
+            const bool stored = source ? routed(*document, tap) : session.model().routing.empty();
+            const auto actual = render(*document);
+            check(changed && stored && actual == baseline && keyProbe.stereoKey(left, right) &&
+                      session.clips() == reader && device->activations() == activations && keyDevice->prepares == prepares,
+                  label);
+            const auto *graph = session.graph().currentGraph();
+            check(graph && adopt() && session.graph().currentGraph() == graph && graph->preparationCurrent() &&
+                      session.clips() == reader && device->activations() == activations && keyDevice->prepares == prepares &&
+                      render(*document) == baseline && keyProbe.stereoKey(left, right),
+                  "the second presentation of the route receipt keeps the graph, reader and prepared devices");
+        };
+        route(keyTrack, "post_fx", .25, .375, "default-active key add reaches Post FX without re-preparation or a seam");
+        route(keyTrack, "pre_fx", .5, .75, "default-active key retap reaches Pre FX without re-preparation or a seam");
+        route({}, "pre_fx", 0., 0., "default-active key removal retains the open but silent SDK bus and programme");
+
+        const auto checkIntent = [&](bool requested, const char *label) {
+            const auto *graph = session.graph().currentGraph();
+            const auto shape = device->preparationShapeEpoch();
+            const bool ready = graph && graph->preparationCurrent();
+            const bool accepted = device->configureSidechain(requested);
+            const bool stable = ready && accepted && session.graph().currentGraph() == graph &&
+                                graph->preparationCurrent() && device->preparationShapeEpoch() == shape;
+            const auto actual = render(*document);
+            check(actual == baseline && keyProbe.stereoKey(0., 0.),
+                  "changing only the key intent keeps the actual SDK auxiliary open at two silent channels");
+            check(stable, label);
+        };
+        checkIntent(true, "raw key intent on preserves the already active two-channel graph preparation");
+        // Pin the prepared graph with raw intent on so the off assertion can
+        // distinguish a stable shape from simply reverting to its first stamp.
+        const auto beforeRebuild = device->activations();
+        check(session.rebuild(), "prepare the control fixture with key intent already on");
+        check(device->activations() == beforeRebuild,
+              "same-format prepare with a default-active key does not reactivate after an intent change");
+        checkIntent(false, "raw key intent off preserves the already active two-channel graph preparation");
+        const auto beforePrepare = device->activations();
+        device->prepare(48000., frames);
+        check(device->activations() == beforePrepare,
+              "same-format prepare after clearing a default-active key intent is also a no-op");
+        document->release();
+        return;
+    }
     check(keyProbe.silent() && keyProbe.inPlace() == 1 &&
               std::all_of(baseline[0].begin(), baseline[0].end(), [](float sample) { return sample > 0.f; }) &&
               std::all_of(baseline[1].begin(), baseline[1].end(), [](float sample) { return sample > 0.f; }),
@@ -219,7 +286,9 @@ void contract() {
     auto last = reinterpret_cast<double (*)()>(module.getFunction("adiFixtureKeyLast"));
     auto channels = reinterpret_cast<int (*)()>(module.getFunction("adiFixtureKeyChannels"));
     auto inPlace=reinterpret_cast<int(*)()>(module.getFunction("adiFixtureMainInPlace"));
-    if (!first || !last || !channels || !inPlace)
+    const auto setDefaultKeyActive =
+        reinterpret_cast<void (*)(int)>(module.getFunction("adiFixtureDefaultKeyActive"));
+    if (!first || !last || !channels || !inPlace || !setDefaultKeyActive)
         throw std::runtime_error("owned fixture observations unavailable");
     for (const auto &desc : list.getTypes())
         for (bool wide : {false, true}) {
@@ -324,6 +393,12 @@ void contract() {
     });
     if (stereo == descriptions.end()) throw std::runtime_error("Owned stereo auxiliary fixture unavailable");
     documentContract(host, *stereo, {first, last, channels, inPlace});
+    struct ScopedDefaultKey {
+        void (*set)(int);
+        explicit ScopedDefaultKey(void (*setting)(int)) : set(setting) { set(1); }
+        ~ScopedDefaultKey() { set(0); }
+    } defaultKey(setDefaultKeyActive);
+    documentContract(host, *stereo, {first, last, channels, inPlace}, true);
 }
 } // namespace
 int main() {
