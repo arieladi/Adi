@@ -141,12 +141,13 @@ void MixAnalysers::setPage(Page page) {
     sourceBox.setVisible(page != Page::Analysis);
     for (auto &tile : tiles_) tile.setVisible(all);
     table_->setVisible(showTable);
-    if (!showTable) detail.setMode(modes[index - 1]);
+    if (!showTable) detail.setMode(page == Page::Scope ? Mode::ClassicScope : modes[index - 1]);
     detail.setVisible(!showTable);
     resized();
 }
 
 void MixAnalysers::setMode(Mode mode) {
+    if (mode == Mode::ClassicScope) mode = Mode::Scope;
     if (const auto found = std::ranges::find(modes, mode); found != modes.end())
         setPage(static_cast<Page>(found - modes.begin() + 1));
 }
