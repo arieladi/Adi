@@ -1811,6 +1811,55 @@ void groupedHistoryRevisionResetWithPressure() {
               f.broker.stats().transforms == beforeRelease.transforms + 1,
           "the third post-Locate hop publishes a fresh quiet group from the exact revision boundary");
 }
+void groupedHistorySharesFullRawBudget() {
+    using Test = GroupedHistoryFixture;
+    constexpr auto limit = 3 * Test::columnBytes;
+    Test f(3);
+    auto rawWanted = Test::request();
+    selectTestSpectrogramGrouping(rawWanted, 1);
+    rawWanted.outputs |= SharedAnalysis::Spectrum;
+    const auto raw = f.broker.acquire(rawWanted);
+
+    // Existing one-hop history can already own every slot when a grouped viewer
+    // attaches. Each reader needs at least one column to make progress.
+    f.write(Test::fft + 2 * Test::hop, .45f, 17);
+    f.broker.pump();
+    const auto before = f.broker.stats();
+    const auto grouped = f.broker.acquire(Test::request());
+    f.write(3 * Test::hop, .65f, 29);
+    f.broker.pump();
+    for (int i = 0; i < 4; ++i) f.broker.pump();
+    const auto rawNow = raw.read();
+    const auto groupedNow = grouped.read();
+    const auto after = f.broker.stats();
+    check(rawNow && !rawNow->columns.empty() && rawNow->columns.back().binsDbfs &&
+              groupedNow && groupedNow->columns.size() == 1 && groupedNow->columns.front().binsDbfs &&
+              !groupedNow->historyLimited && groupedNow->historySerial == 1 &&
+              firstGroupSequence(groupedNow->columns.front()) == 3 * Test::hop,
+          "ordinary history and a newly completed group can both progress under one full shared budget");
+    check(before.historyBytes == limit && after.historyBytes <= limit && after.historyPeakBytes == limit &&
+              after.transforms - before.transforms == 3 && after.analysisWindows - before.analysisWindows == 3 &&
+              after.spectralPlans == 1 && f.acquires == 1,
+          "budget arbitration reuses the same three windows, one transform plan and one physical tap");
+}
+
+void groupedHistoryUsesPhysicalClockWhileStopped() {
+    using Test = GroupedHistoryFixture;
+    Test f(3);
+    const auto grouped = f.broker.acquire(Test::request());
+    std::array<float, Test::fft + 2 * Test::hop> samples{};
+    samples.fill(.3f);
+    constexpr std::int64_t heldStamp = 67000;
+    f.tap->write(samples.data(), samples.data(), static_cast<std::int32_t>(samples.size()), heldStamp, false, 1);
+    f.broker.pump();
+    const auto result = grouped.read();
+    check(result && !result->advancing && result->columns.size() == 1 &&
+              result->columns.front().firstStamp == heldStamp &&
+              firstGroupSequence(result->columns.front()) == 0 &&
+              f.broker.stats().transforms == 3,
+          "audible parked input groups by physical sequence even when every heard stamp is identical");
+}
+
 void finiteExtremeSpectrum() {
     using Channel = SharedAnalysis::Channel;
     for (const auto channel : {Channel::Mid, Channel::Side, Channel::Left, Channel::StereoPower}) {
@@ -2258,7 +2307,7 @@ void operator delete(void *p,std::size_t) noexcept {::operator delete(p);}
 void operator delete[](void *p,std::size_t) noexcept {::operator delete(p);}
 int main() {
     try { continuousCapture(); captureBoundaries(); captureSharesLiveTap(); focusScopeBarTiming(); focusScopeBarProjection(); focusScopeWindows(); focusBarScopeBroker(); focusBarScopeBrokerBoundaries(); focusScopeSumProjection(); focusScopeFlatPath(); parkedSilence(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
-          sharedModesAndCursors(); clippedSampleWindows(); exactZeroSpectrum(); exactSilentStereoLanes(); sharedAverage(); averageActivationAndOverflow(); averageChronologyAndEpochs(); averagePreparationFailure(); averagePendingBoundaries(); averageHistoryAndSanitation(); averagePublicationFailure(); boundsAndDeviceSources(); historyRenegotiation(); fairFrameBudget(); lazyPlansAndIdleDemand(); boundedImmutableHistory(); fullHistoryBursts(); groupedHistoryPublication(); groupedHistoryFrozenBudget(); groupedHistoryRevisionResetWithPressure(); finiteExtremeSpectrum(); actualRateHistory(); lateRateAndFailedNegotiation(); stereoMeterSharingAndIntervals(); stereoMeterTransportContinuity(); parkedStereoMeter(); }
+          sharedModesAndCursors(); clippedSampleWindows(); exactZeroSpectrum(); exactSilentStereoLanes(); sharedAverage(); averageActivationAndOverflow(); averageChronologyAndEpochs(); averagePreparationFailure(); averagePendingBoundaries(); averageHistoryAndSanitation(); averagePublicationFailure(); boundsAndDeviceSources(); historyRenegotiation(); fairFrameBudget(); lazyPlansAndIdleDemand(); boundedImmutableHistory(); fullHistoryBursts(); groupedHistoryPublication(); groupedHistoryFrozenBudget(); groupedHistoryRevisionResetWithPressure(); groupedHistorySharesFullRawBudget(); groupedHistoryUsesPhysicalClockWhileStopped(); finiteExtremeSpectrum(); actualRateHistory(); lateRateAndFailedNegotiation(); stereoMeterSharingAndIntervals(); stereoMeterTransportContinuity(); parkedStereoMeter(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
