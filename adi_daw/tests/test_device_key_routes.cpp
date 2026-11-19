@@ -137,7 +137,7 @@ struct RefusingKeyInstance final : device::DeviceInstance {
     }
 };
 
-void resumeRefusedKeyPreparation() {
+void resumeRefusedKeyPreparation(bool fullRefresh = false) {
     Fixture fixture;
     fixture.store->db().exec("INSERT INTO plugin_refs(id,format,uid,name) "
                              "VALUES(77,'internal','owned-refusing-key','Refusing key');"
@@ -184,14 +184,25 @@ void resumeRefusedKeyPreparation() {
     check(instance->processes > 0 && baseline[0].front() > 0.f && !instance->preparedKey && instance->lastKey == 0.f,
           "the running unkeyed baseline invokes the recipient DSP");
 
-    const bool accepted = document->setDeviceKey(publication->front(), 2, "post_fx");
+    bool accepted;
+    if (fullRefresh) {
+        auto route = prepareDeviceKey(document->store(), 30, 2, "post_fx");
+        const bool committed = route.ok && commitDeviceKey(document->store(), route).ok;
+        check(committed, "full-refresh diagnostic authors one Post FX key");
+        if (!committed) return;
+        accepted = session.refresh(document->store());
+        std::printf("Full refresh: accepted=%d, key prepares=%u, error=%s\n",
+                    static_cast<int>(accepted), instance->keyPrepares, session.error().c_str());
+    } else {
+        accepted = document->setDeviceKey(publication->front(), 2, "post_fx");
+    }
     const auto authored = OpJournal(document->store()).headSeq();
     const auto authoredSequence = appliedSource(document->store()).sequence();
     const auto step = History(document->store()).nextUndo();
     const auto storedRoutes = rows::readModel(document->store()).routing;
     check(session.instanceFor(30) == instance, "the refused key keeps the same recipient instance");
     if (session.instanceFor(30) != instance) return;
-    check(!accepted && !document->error().empty() && instance->keyPrepares == 1,
+    check(!accepted && !(fullRefresh ? session.error() : document->error()).empty() && instance->keyPrepares == 1,
           "one real key preparation refusal is reported by the document");
     check(authored != before && authoredSequence > oldSequence && step && step->opCount == 1 &&
               storedRoutes.size() == 1 && storedRoutes.front().srcId == 2 && storedRoutes.front().dstId == 30 &&
@@ -204,7 +215,13 @@ void resumeRefusedKeyPreparation() {
     check(afterRefusal == baseline && instance->processes > processed && !instance->preparedKey && instance->lastKey == 0.f,
           "the first callback after refusal still runs the old unkeyed DSP");
 
-    const bool resumed = document->synchronise();
+    if (fullRefresh) {
+        std::printf("Full refresh post-refusal: old graph=%d, old sequence=%d, realised routes=%zu, DSP calls=%u, first out %.8f vs %.8f\n",
+                    session.graph().currentGraph() == oldGraph, session.realisedAppliedSequence() == oldSequence,
+                    session.model().routing.size(), instance->processes - processed,
+                    static_cast<double>(afterRefusal[0].front()), static_cast<double>(baseline[0].front()));
+    }
+    const bool resumed = fullRefresh ? session.refresh(document->store()) : document->synchronise();
     check(session.instanceFor(30) == instance, "the retried key keeps the same recipient instance");
     if (session.instanceFor(30) != instance) return;
     processed = instance->processes;
@@ -608,7 +625,7 @@ int main() {
     try {
         persistence();
         preparedAndDocument();
-        resumeRefusedKeyPreparation();
+        resumeRefusedKeyPreparation(true);
         nativeSerialEqThroughDeviceCallback();
         for (const auto p : {Precision::Float32, Precision::Float64})
             for (int c : {1, 2})
