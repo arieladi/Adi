@@ -149,15 +149,17 @@ struct HistorySeries {
             droppedHistory.fetch_add(1, std::memory_order_relaxed);
         } else pendingHistory.push_back({columnSerial, firstStamp, firstSequence, {bins.begin(), bins.end()}});
     }
-    bool flushPendingHistory(const std::shared_ptr<HistoryBudget> &budget) {
+    bool awaitingFirstColumn() const noexcept { return columns.empty() && !pendingHistory.empty(); }
+    bool flushPendingHistory(const std::shared_ptr<HistoryBudget> &budget, std::size_t limit = maxHistoryColumns) {
         if (pendingHistory.empty()) return false;
         bool changed = false;
-        while (!pendingHistory.empty() && budget->canClaim(pendingHistory.front().bins.size() * sizeof(float))) {
+        while (limit != 0 && !pendingHistory.empty() && budget->canClaim(pendingHistory.front().bins.size() * sizeof(float))) {
             auto &column = pendingHistory.front();
             auto storage = historyBuffer(budget, std::move(column.bins));
             if (!storage) break;
             appendHistory({column.serial, column.stamp, std::move(storage), column.sequence});
             pendingHistory.pop_front();
+            --limit;
             if (retiredForPending) --retiredForPending;
             changed = true;
         }
@@ -201,7 +203,7 @@ struct SharedAnalysis::GroupedHistory {
     const std::size_t windowsPerColumn;
     std::size_t consumers = 0;
     std::int64_t activateAfter = 0;
-    std::uint64_t inputWindow = 0;
+    std::uint64_t inputWindow = 0, revision = 0;
     bool changed = false;
     SpectrogramColumnAccumulator accumulator;
     HistorySeries series;
@@ -540,39 +542,46 @@ struct SharedAnalysis::Domain {
                 cursor.next > group->activateAfter) {
                 group->inputWindow = windowSerial;
                 if (const auto column = group->accumulator.append(firstSequence, latest->binsDbfs, firstStamp)) {
-                    group->series.recordHistory(budget, column->binsDbfs, column->firstWindowStamp, column->firstWindowStart);
+                    try {
+                        group->series.recordHistory(budget, column->binsDbfs, column->firstWindowStamp, column->firstWindowStart);
+                    } catch (const std::bad_alloc &) {
+                        group->series.droppedHistory.fetch_add(1, std::memory_order_relaxed);
+                    }
                     group->changed = true;
                 }
             }
         }
         return latest;
     }
-    void publishGroupedHistory(const std::shared_ptr<Result> &window) {
+    bool publishGroupedHistory(const Result &window) noexcept {
         auto &group = groupedHistory;
-        if (!group || !group->changed || !window) return;
-        auto next = std::make_shared<Result>();
-        next->request = request;
-        next->request.outputs = next->outputs = Spectrogram;
-        next->request.spectrogramWindowsPerColumn = group->windowsPerColumn;
-        next->revision = window->revision;
-        next->sourceEpoch = sourceEpoch;
-        next->generation = tap->generation();
-        next->windowSerial = windowSerial;
-        next->transportRevision = transportRevision;
-        next->firstSequence = firstSequence;
-        next->firstStamp = firstStamp;
-        next->sampleRate = tap->sampleRate();
-        next->coherentGain = gain;
-        next->hopSize = request.hopSize;
-        next->gapCount = gaps;
-        next->overrunCount = overruns;
-        next->advancing = advancing;
-        next->discontinuity = discontinuous;
-        next->pendingFrames = window->pendingFrames;
-        next->budgetLimited = window->budgetLimited;
-        group->series.setHistory(*next);
-        group->publication.store(std::move(next));
+        if (!group || !group->changed) return false;
         group->changed = false;
+        try {
+            auto next = std::make_shared<Result>();
+            next->request = request;
+            next->request.outputs = next->outputs = Spectrogram;
+            next->request.spectrogramWindowsPerColumn = group->windowsPerColumn;
+            next->sourceEpoch = sourceEpoch;
+            next->generation = tap->generation();
+            next->windowSerial = windowSerial;
+            next->transportRevision = transportRevision;
+            next->firstSequence = firstSequence;
+            next->firstStamp = firstStamp;
+            next->sampleRate = tap->sampleRate();
+            next->coherentGain = gain;
+            next->hopSize = request.hopSize;
+            next->gapCount = gaps;
+            next->overrunCount = overruns;
+            next->advancing = advancing;
+            next->discontinuity = discontinuous;
+            next->pendingFrames = window.pendingFrames;
+            next->budgetLimited = window.budgetLimited;
+            group->series.setHistory(*next);
+            next->revision = ++group->revision;
+            group->publication.store(std::move(next));
+            return true;
+        } catch (const std::bad_alloc &) { return false; } // Keep the preceding frozen-safe picture.
     }
     std::shared_ptr<const AverageResult> makeAverageResult(std::shared_ptr<const Result> window) noexcept {
         if (!(window->outputs & Average1s)) return {};
@@ -1120,11 +1129,16 @@ struct SharedAnalysis::State {
             std::shared_ptr<Result> latest;
             // Make space released since the preceding publication available to
             // its staged columns before this pass can offer new ones.
-            // The grouped publication is lower-rate. Flush it before the
-            // one-hop queue so that it can use the bytes just retired for it.
-            if (auto &group = d.groupedHistory; group && group->series.flushPendingHistory(historyBudget))
-                group->changed = true;
-            const bool historyFlushed = d.rawHistory.flushPendingHistory(historyBudget);
+            bool historyFlushed = false;
+            if (auto &group = d.groupedHistory) {
+                // Give an empty Raw view one slot before allowing the
+                // lower-rate queue to drain. When both views were fully
+                // retired, a grouped burst must leave Raw its first column.
+                if (d.rawHistory.awaitingFirstColumn())
+                    historyFlushed = d.rawHistory.flushPendingHistory(historyBudget, 1);
+                if (group->series.flushPendingHistory(historyBudget)) group->changed = true;
+            }
+            historyFlushed = d.rawHistory.flushPendingHistory(historyBudget) || historyFlushed;
             bool discontinuity = false;
             const auto n = d.left.size(), hop = static_cast<std::size_t>(d.request.hopSize);
             const auto end = d.tap->written();
@@ -1184,8 +1198,7 @@ struct SharedAnalysis::State {
                     historyRetired = true;
             }
             d.publishHistoryDemand();
-            if (!latest && (historyFlushed || historyRetired || (d.groupedHistory && d.groupedHistory->changed)))
-                latest = d.refreshHistoryPublication();
+            if (!latest && (historyFlushed || historyRetired)) latest = d.refreshHistoryPublication();
             if (latest) {
                 // Intermediate hops advance the retained audio window without
                 // copying a stereo raw pair that this pass will never publish.
@@ -1201,10 +1214,14 @@ struct SharedAnalysis::State {
                 latest->budgetLimited = latest->pendingFrames > 0 &&
                     (windows == kMaxWindowsPerFrame || samples == kMaxSamplesPerFrame || reads == kMaxReadsPerFrame);
                 if (d.active.load(std::memory_order_acquire)) {
-                    d.publishGroupedHistory(latest);
+                    d.publishGroupedHistory(*latest);
                     auto averagePublication = d.makeAverageResult(latest);
                     d.publishResult(std::move(latest), std::move(averagePublication)); publications.fetch_add(1, std::memory_order_relaxed);
                 }
+            } else if (d.groupedHistory && d.groupedHistory->changed) {
+                const auto current = d.readResult();
+                if (current && d.publishGroupedHistory(*current))
+                    publications.fetch_add(1, std::memory_order_relaxed);
             }
         }
         transforms.fetch_add(done, std::memory_order_relaxed);
