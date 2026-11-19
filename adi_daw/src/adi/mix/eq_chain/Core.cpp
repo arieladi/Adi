@@ -191,6 +191,7 @@ struct Core::Impl {
     focus::BlockContext focusContext{};
     carve::Core *audioCarve = nullptr;
     bool restartAlignedKey=false, restartCarve=false, restartFocusKey=false;
+    bool interruptedFocusIir = false;
     bool routedDownstreamKey = true; // raw key inputs remain valid for framework-free callers
     focus::Core *audioFocus = nullptr;
     KeyStorage *audioKeys = nullptr;
@@ -568,6 +569,8 @@ struct Core::Impl {
             ++generation;
             audioCarve = publishedCarve.load(std::memory_order_acquire);
             audioFocus = selectedFocus;
+            if (!active.focusEnabled)
+                interruptedFocusIir = false;
             committedLatency.store(p.totalLatency, std::memory_order_release);
             if (!downstream(active)) {
                 warmFrames.store(0, std::memory_order_release);
@@ -678,12 +681,17 @@ struct Core::Impl {
         // and phase output stay pinned to the existing plan through admission.
         const bool plainIir = active.focus.engine == focus::Engine::Iir &&
                               active.focus.phaseMode == focus::PhaseMode::Off;
-        if (active.focusEnabled && (control.focusEnabled || !plainIir)) {
+        if (active.focusEnabled && plainIir && !control.focusEnabled) {
+            interruptedFocusIir = true;
+        } else if (active.focusEnabled) {
             const auto &f = control.focus;
-            if (restartFocusKey) {
+            // Off can be retracted before admission. The retained IIR bank
+            // did not process that interval, so its old envelope must restart.
+            if (restartFocusKey || (plainIir && interruptedFocusIir)) {
                 audioFocus->restartIirKey();
                 restartFocusKey=false;
             }
+            interruptedFocusIir = false;
             if (!audioFocus->process(main, aligned.samples, alignedChannels, frames, f, focusContext))
                 return false;
             stats.focusFrames += static_cast<std::uint64_t>(frames);
