@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "focus_scope.hpp"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <numeric>
+#include <optional>
+#include <span>
 
 namespace adi::ui {
 struct FocusLagRequest {
     static constexpr std::size_t kFrames = 4096;
     // Identities witnessed when the owner selected the exact heard interval.
-    std::array<FocusScopeBarSource, 2> sources;
+    std::array<FocusScopeBarSource, 2> sources{};
     std::uint64_t transportRevision = 0;
     std::int64_t firstStamp = 0, heardEnd = 0;
     std::int32_t maxLagSamples = 0;
@@ -17,8 +25,88 @@ struct FocusLagPreview {
     double correlation = 0.;   // signed, independently of lag
 };
 
+// One explicit analysis job over immutable raw samples. The caller owns the
+// current transport/source witnesses and must exclude ambiguous loop passes.
 [[nodiscard]] inline std::optional<FocusLagPreview>
-focusFindLag(const FocusLagRequest &, const SharedAnalysis::Result &, const SharedAnalysis::Result &) noexcept {
-    return {};
+focusFindLag(const FocusLagRequest &request, const SharedAnalysis::Result &main,
+             const SharedAnalysis::Result &target) noexcept {
+    constexpr auto frames = FocusLagRequest::kFrames;
+    constexpr std::size_t minimumSupport = 64, maxRadius = (frames - minimumSupport) / 2;
+    constexpr double rmsFloor = 1e-6, minimumCorrelation = .70, peakSeparation = .05;
+    if (!request.transportRevision || request.firstStamp < 0 || request.maxLagSamples <= 0 ||
+        static_cast<std::size_t>(request.maxLagSamples) > maxRadius ||
+        request.sources[0].source.track == request.sources[1].source.track || main.sampleRate != target.sampleRate)
+        return {};
+    const auto end = focusWindowEnd(request.firstStamp, static_cast<std::int64_t>(frames));
+    if (!end || *end > request.heardEnd) return {};
+
+    const std::array inputs{&main, &target};
+    std::array<std::array<double, frames>, 2> mid;
+    for (std::size_t side = 0; side < inputs.size(); ++side) {
+        const auto &source = *inputs[side];
+        const auto &expected = request.sources[side];
+        const auto sourceRange = focusScopeMember(source);
+        if (!sourceRange || expected.source.track <= 0 || expected.source.point != engine::ScopePoint::PostFader ||
+            expected.source.device || source.request.source() != expected.source || !source.windowSerial ||
+            !expected.generation || source.generation != expected.generation ||
+            source.transportRevision != request.transportRevision || sourceRange->first > request.firstStamp)
+            return {};
+        const auto sourceEnd = focusWindowEnd(sourceRange->first, static_cast<std::int64_t>(sourceRange->frames));
+        if (!sourceEnd || *sourceEnd < *end || *sourceEnd > request.heardEnd ||
+            static_cast<double>(request.maxLagSamples) > std::round(.020 * sourceRange->sampleRate)) return {};
+        const auto offset = static_cast<std::size_t>(request.firstStamp - sourceRange->first);
+        for (std::size_t i = 0; i < frames; ++i) {
+            const double mono = .5 * (static_cast<double>(source.scopeLeft[offset + i]) + source.scopeRight[offset + i]);
+            if (!std::isfinite(mono)) return {};
+            mid[side][i] = mono;
+        }
+    }
+
+    const auto radius = static_cast<std::size_t>(request.maxLagSamples);
+    const auto support = frames - 2 * radius;
+    const auto scale = static_cast<double>(support);
+    const double minimumEnergy = rmsFloor * rmsFloor * scale;
+    const auto a = std::span(mid[0]).subspan(radius, support);
+    const double aMean = std::accumulate(a.begin(), a.end(), 0.) / scale;
+    double aEnergy = 0.;
+    for (double &sample : a) {
+        sample -= aMean;
+        aEnergy += sample * sample;
+    }
+    if (aEnergy < minimumEnergy) return {};
+
+    // Use the same interior A frames at every lag. B index i + lag means
+    // a positive result should advance B by that many samples.
+    std::array<double, 2 * maxRadius + 1> scores;
+    const auto candidates = 2 * radius + 1;
+    std::size_t winner = 0;
+    double best = 0.;
+    for (std::size_t offset = 0; offset < candidates; ++offset) {
+        const auto b = std::span(mid[1]).subspan(offset, support);
+        const double bMean = std::accumulate(b.begin(), b.end(), 0.) / scale;
+        double bEnergy = 0., cross = 0.;
+        for (std::size_t i = 0; i < support; ++i) {
+            const double centred = b[i] - bMean;
+            bEnergy += centred * centred;
+            cross += a[i] * centred;
+        }
+        const auto score = bEnergy >= minimumEnergy ? std::clamp(cross / std::sqrt(aEnergy * bEnergy), -1., 1.) : 0.;
+        scores[offset] = score;
+        if (std::abs(score) > best) {
+            best = std::abs(score);
+            winner = offset;
+        }
+    }
+    if (best < minimumCorrelation || !winner || winner + 1 == candidates) return {};
+
+    // The shoulders of the best lobe are not separate hypotheses. A competing
+    // local maximum, including a tie or flat peak, makes the shift uncertain.
+    for (std::size_t i = 0; i < candidates; ++i) {
+        const auto magnitude = std::abs(scores[i]);
+        if (i == winner || best - magnitude >= peakSeparation) continue;
+        if ((i == 0 || magnitude >= std::abs(scores[i - 1])) &&
+            (i + 1 == candidates || magnitude >= std::abs(scores[i + 1]))) return {};
+    }
+    return FocusLagPreview{static_cast<std::int32_t>(winner) - request.maxLagSamples, scores[winner]};
 }
 } // namespace adi::ui
