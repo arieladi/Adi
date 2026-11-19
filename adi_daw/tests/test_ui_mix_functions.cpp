@@ -1325,7 +1325,30 @@ void focusWorkspace(AppCommands &commands, const std::filesystem::path &director
     focus.clearMatch.onClick();
     check(!MixFocusTestAccess::match(focus) && !MixFocusTestAccess::hasMatchPath(focus),
           "Clear Match only removes the held preview");
+
+    check(doc->mailbox().post(TransportMailbox::Command::Locate, 0), "queue a backward seek with old spectra visible");
     focus.learnMatch.onClick();
+    check(!MixFocusTestAccess::match(focus),
+          "a queued seek rejects Match even before an intervening UI frame");
+    doc->mailbox().drain(driver);
+    root.frame();
+    focus.learnMatch.onClick();
+    check(!focus.learnMatch.isEnabled() && !MixFocusTestAccess::match(focus),
+          "the acknowledged seek still rejects the old pair until both sources publish its new epoch");
+
+    const auto soughtRevision = driver.revision();
+    matchedSignal(2.f);
+    driver.advance(1024);
+    doc->mailbox().publish(driver);
+    tap->write(reference.data(), reference.data(), 1024, 0, true, soughtRevision);
+    secondTap->write(target.data(), target.data(), 1024, 0, true, soughtRevision);
+    broker->pump();
+    root.frame();
+    focus.learnMatch.onClick();
+    const auto afterSeek = MixFocusTestAccess::match(focus);
+    check(afterSeek && afterSeek->deltaDb[16] && std::abs(*afterSeek->deltaDb[16] + 6.0206f) < .02f,
+          "new aligned audio after the acknowledged seek supplies the new signed Match");
+
     focus.select(first);
     check(!MixFocusTestAccess::match(focus) && !focus.learnMatch.isEnabled(),
           "choosing Main as the target drops the old proposal");
