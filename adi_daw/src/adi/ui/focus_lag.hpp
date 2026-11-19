@@ -124,11 +124,42 @@ inline std::optional<FocusLagPreview> measure(const FocusLagRequest &request, Mi
 }
 } // namespace focus_lag_detail
 
+// Plan from the two current published windows and their existing tap heads.
+// The windows locate a common heard end; the worker verifies the older raw
+// interval, its continuity and the broker's physical tap bindings.
 [[nodiscard]] inline std::optional<FocusLagRequest>
-focusLagPreviewRequest(const std::array<const SharedAnalysis::Result *, 2> &,
-                       const std::array<SharedAnalysis::Lease::SourcePosition, 2> &,
-                       std::uint64_t, std::int64_t) noexcept {
-    return {};
+focusLagPreviewRequest(const std::array<const SharedAnalysis::Result *, 2> &windows,
+                       const std::array<SharedAnalysis::Lease::SourcePosition, 2> &heads,
+                       std::uint64_t settledRevision, std::int64_t heardEnd) noexcept {
+    using namespace focus_lag_detail;
+    constexpr auto frameCount = static_cast<std::int64_t>(FocusLagRequest::kFrames);
+    if (!settledRevision || heardEnd < frameCount || !windows[0] || !windows[1]) return {};
+    const auto sampleRate = windows[0]->sampleRate;
+    if (!std::isfinite(sampleRate) || sampleRate <= 0. || windows[1]->sampleRate != sampleRate) return {};
+
+    FocusLagRequest request;
+    request.transportRevision = settledRevision;
+    request.heardEnd = heardEnd;
+    auto end = heardEnd;
+    for (std::size_t side = 0; side < windows.size(); ++side) {
+        const auto &window = *windows[side];
+        const auto &head = heads[side];
+        auto &source = request.sources[side];
+        source = {window.request.source(), window.generation};
+        if (!validSource(source, head.generation) || !window.windowSerial || !window.advancing ||
+            window.discontinuity || window.transportRevision != settledRevision ||
+            window.firstStamp < 0 || window.firstStamp >= heardEnd || window.firstSequence < 0 ||
+            head.written < frameCount) return {};
+        const auto windowEnd = focusWindowEnd(window.firstStamp, window.request.fftSize);
+        const auto sequenceEnd = focusWindowEnd(window.firstSequence, window.request.fftSize);
+        if (!windowEnd || !sequenceEnd || *sequenceEnd > head.written) return {};
+        end = std::min(end, *windowEnd);
+    }
+    if (end < frameCount) return {};
+    request.firstStamp = end - frameCount;
+    request.maxLagSamples = static_cast<std::int32_t>(
+        std::min(std::round(.020 * sampleRate), static_cast<double>(maxRadius)));
+    return requestedEnd(request) ? std::optional{request} : std::nullopt;
 }
 
 // One explicit analysis job over immutable raw samples. The caller holds the
