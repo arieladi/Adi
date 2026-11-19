@@ -26,49 +26,42 @@ struct FocusLagPreview {
     double correlation = 0.;   // signed, independently of lag
 };
 
-[[nodiscard]] inline std::optional<FocusLagPreview>
-focusFindLagOnTaps(const FocusLagRequest &,
-                  const std::array<std::shared_ptr<const engine::ScopeTap>, 2> &) noexcept {
-    return {};
-}
+namespace focus_lag_detail {
+inline constexpr auto frames = FocusLagRequest::kFrames;
+inline constexpr std::size_t minimumSupport = 64, maxRadius = (frames - minimumSupport) / 2;
+using MidWindows = std::array<std::array<double, frames>, 2>;
 
-// One explicit analysis job over immutable raw samples. The caller owns the
-// current transport/source witnesses and must exclude ambiguous loop passes.
-[[nodiscard]] inline std::optional<FocusLagPreview>
-focusFindLag(const FocusLagRequest &request, const SharedAnalysis::Result &main,
-             const SharedAnalysis::Result &target) noexcept {
-    constexpr auto frames = FocusLagRequest::kFrames;
-    constexpr std::size_t minimumSupport = 64, maxRadius = (frames - minimumSupport) / 2;
-    constexpr double rmsFloor = 1e-6, minimumCorrelation = .70, peakSeparation = .05;
+inline std::optional<std::int64_t> requestedEnd(const FocusLagRequest &request) noexcept {
     if (!request.transportRevision || request.firstStamp < 0 || request.maxLagSamples <= 0 ||
         static_cast<std::size_t>(request.maxLagSamples) > maxRadius ||
-        request.sources[0].source.track == request.sources[1].source.track || main.sampleRate != target.sampleRate)
+        request.sources[0].source.track == request.sources[1].source.track)
         return {};
     const auto end = focusWindowEnd(request.firstStamp, static_cast<std::int64_t>(frames));
-    if (!end || *end > request.heardEnd) return {};
+    return end && *end <= request.heardEnd ? end : std::nullopt;
+}
 
-    const std::array inputs{&main, &target};
-    std::array<std::array<double, frames>, 2> mid;
-    for (std::size_t side = 0; side < inputs.size(); ++side) {
-        const auto &source = *inputs[side];
-        const auto &expected = request.sources[side];
-        const auto sourceRange = focusScopeMember(source);
-        if (!sourceRange || expected.source.track <= 0 || expected.source.point != engine::ScopePoint::PostFader ||
-            expected.source.device || source.request.source() != expected.source || !source.windowSerial ||
-            !expected.generation || source.generation != expected.generation ||
-            source.transportRevision != request.transportRevision || sourceRange->first > request.firstStamp)
-            return {};
-        const auto sourceEnd = focusWindowEnd(sourceRange->first, static_cast<std::int64_t>(sourceRange->frames));
-        if (!sourceEnd || *sourceEnd < *end || *sourceEnd > request.heardEnd ||
-            static_cast<double>(request.maxLagSamples) > std::round(.020 * sourceRange->sampleRate)) return {};
-        const auto offset = static_cast<std::size_t>(request.firstStamp - sourceRange->first);
-        for (std::size_t i = 0; i < frames; ++i) {
-            const double mono = .5 * (static_cast<double>(source.scopeLeft[offset + i]) + source.scopeRight[offset + i]);
-            if (!std::isfinite(mono)) return {};
-            mid[side][i] = mono;
-        }
+inline bool validSource(const FocusScopeBarSource &identity, std::uint64_t generation) noexcept {
+    return identity.source.track > 0 && identity.source.point == engine::ScopePoint::PostFader &&
+           !identity.source.device && identity.generation && identity.generation == generation;
+}
+
+inline bool validRate(const FocusLagRequest &request, double sampleRate) noexcept {
+    return std::isfinite(sampleRate) && sampleRate > 0. &&
+           static_cast<double>(request.maxLagSamples) <= std::round(.020 * sampleRate);
+}
+
+inline bool mixToMid(std::span<const float> left, std::span<const float> right,
+                     std::array<double, frames> &mid) noexcept {
+    for (std::size_t i = 0; i < frames; ++i) {
+        const double mono = .5 * (static_cast<double>(left[i]) + right[i]);
+        if (!std::isfinite(mono)) return false;
+        mid[i] = mono;
     }
+    return true;
+}
 
+inline std::optional<FocusLagPreview> measure(const FocusLagRequest &request, MidWindows &mid) noexcept {
+    constexpr double rmsFloor = 1e-6, minimumCorrelation = .70, peakSeparation = .05;
     const auto radius = static_cast<std::size_t>(request.maxLagSamples);
     const auto support = frames - 2 * radius;
     const auto scale = static_cast<double>(support);
@@ -115,5 +108,69 @@ focusFindLag(const FocusLagRequest &request, const SharedAnalysis::Result &main,
             (i + 1 == candidates || magnitude >= std::abs(scores[i + 1]))) return {};
     }
     return FocusLagPreview{static_cast<std::int32_t>(winner) - request.maxLagSamples, scores[winner]};
+}
+} // namespace focus_lag_detail
+
+// One explicit analysis job over immutable raw samples. The caller holds the
+// current transport/source witnesses and excludes ambiguous loop passes.
+[[nodiscard]] inline std::optional<FocusLagPreview>
+focusFindLag(const FocusLagRequest &request, const SharedAnalysis::Result &main,
+             const SharedAnalysis::Result &target) noexcept {
+    using namespace focus_lag_detail;
+    const auto end = requestedEnd(request);
+    if (!end || main.sampleRate != target.sampleRate || !validRate(request, main.sampleRate)) return {};
+
+    const std::array inputs{&main, &target};
+    MidWindows mid;
+    for (std::size_t side = 0; side < inputs.size(); ++side) {
+        const auto &source = *inputs[side];
+        const auto &expected = request.sources[side];
+        const auto range = focusScopeMember(source);
+        if (!range || !validSource(expected, source.generation) || source.request.source() != expected.source ||
+            !source.windowSerial || source.transportRevision != request.transportRevision || range->first > request.firstStamp)
+            return {};
+        const auto sourceEnd = focusWindowEnd(range->first, static_cast<std::int64_t>(range->frames));
+        if (!sourceEnd || *sourceEnd < *end || *sourceEnd > request.heardEnd) return {};
+        const auto offset = static_cast<std::size_t>(request.firstStamp - range->first);
+        if (!mixToMid(std::span(source.scopeLeft).subspan(offset, frames),
+                      std::span(source.scopeRight).subspan(offset, frames), mid[side])) return {};
+    }
+    return measure(request, mid);
+}
+
+[[nodiscard]] inline std::optional<FocusLagPreview>
+focusFindLagOnTaps(const FocusLagRequest &request,
+                  const std::array<std::shared_ptr<const engine::ScopeTap>, 2> &taps) noexcept {
+    using namespace focus_lag_detail;
+    const auto wantedEnd = requestedEnd(request);
+    if (!wantedEnd || !taps[0] || !taps[1] || taps[0]->sampleRate() != taps[1]->sampleRate() ||
+        !validRate(request, taps[0]->sampleRate())) return {};
+
+    MidWindows mid;
+    std::array<float, frames> left, right;
+    using Status = engine::ScopeTap::ReadStatus;
+    for (std::size_t side = 0; side < taps.size(); ++side) {
+        const auto &tap = *taps[side];
+        auto lastCursor = tap.cursorAtEnd();
+        if (!validSource(request.sources[side], lastCursor.generation) || lastCursor.next <= 0) return {};
+        const auto lastSequence = --lastCursor.next;
+        const auto last = tap.read(lastCursor, std::span(left).first<1>(), std::span(right).first<1>());
+        const auto heardEnd = focusWindowEnd(last.firstStamp, 1);
+        if (last.status != Status::Ready || last.frames != 1 || last.firstSequence != lastSequence || !last.advancing ||
+            last.transportRevision != request.transportRevision || !heardEnd || *heardEnd < *wantedEnd ||
+            *heardEnd > request.heardEnd) return {};
+
+        // Invert advancing stamp-to-sequence at the witnessed head. The exact
+        // read verifies the inverse and that no epoch boundary splits the window.
+        const auto back = last.firstStamp - request.firstStamp;
+        if (back > lastSequence) return {};
+        const auto beginning = lastSequence - back;
+        engine::ScopeTap::Cursor cursor{lastCursor.generation, beginning};
+        const auto read = tap.read(cursor, left, right);
+        if (read.status != Status::Ready || read.frames != static_cast<std::int32_t>(frames) ||
+            read.firstSequence != beginning || read.firstStamp != request.firstStamp || !read.advancing ||
+            read.transportRevision != request.transportRevision || !mixToMid(left, right, mid[side])) return {};
+    }
+    return measure(request, mid);
 }
 } // namespace adi::ui
