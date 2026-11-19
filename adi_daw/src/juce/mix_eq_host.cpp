@@ -58,6 +58,21 @@ constexpr std::array<Spec, extensionBandFields> extensionSpecs{{
     {"Spectral Density","%",0,100,50,.1f}, {"Spectral Tilt","",0,1,1,0,2},
     {"Spectral Auto Threshold","",0,1,1,0,2}
 }};
+constexpr std::size_t firstCarve = resolution + 1, carveWire = 800;
+enum CarveField : std::size_t { CarveOn, Amount, Pan, CarveAttack, CarveRelease, LowHz, HighHz, Mode, Freeze, Audition };
+constexpr std::array<Spec, 10> carveSpecs{{
+    {"Enabled","",0,1,0,0,2}, {"Amount","%",0,100,15}, {"Pan","%",0,100,50},
+    {"Attack","ms",.01f,100,5,0,0,5}, {"Release","ms",1,700,30,0,0,30},
+    {"Low Frequency","Hz",20,20000,20,0,0,1000}, {"High Frequency","Hz",20,20000,20000,0,0,1000},
+    {"Channels","",0,1,0,0,2}, {"Freeze","",0,1,0,0,2}, {"Audition Key","",0,1,0,0,2}
+}};
+static_assert(firstCarve + carveSpecs.size() == count);
+constexpr std::size_t wire(std::size_t i) { return i < firstCarve ? i : carveWire + (i - firstCarve); }
+constexpr std::size_t slot(std::size_t id) {
+    if (id < firstCarve) return id;
+    if (id >= carveWire && id < carveWire + carveSpecs.size()) return firstCarve + (id - carveWire);
+    return count;
+}
 constexpr Spec resolutionSpec{"Spectral Resolution","",0,2,1,0,3};
 constexpr std::array<std::uint8_t,7> orders{1,2,4,6,8,12,16};
 constexpr std::array<const char*,6> structures{"Minimum Phase","State Variable","Parallel","Matched Phase","Mixed Phase","Zero Phase"};
@@ -69,7 +84,7 @@ const Spec& spec(std::size_t i) noexcept {
     if(i<globals)return globalSpecs[i];
     if(i<extensionFirst)return bandSpecs[(i-globals)%legacyBandFields];
     if(i<resolution)return extensionSpecs[(i-extensionFirst)%extensionBandFields];
-    return resolutionSpec;
+    return i == resolution ? resolutionSpec : carveSpecs[i - firstCarve];
 }
 std::size_t indexFor(const std::string& id) noexcept {
     if(id.empty()||id.size()>3||(id.size()>1&&id.front()=='0'))return count;
@@ -78,7 +93,7 @@ std::size_t indexFor(const std::string& id) noexcept {
         if(ch<'0'||ch>'9')return count;
         i=i*10+static_cast<std::size_t>(ch-'0');
     }
-    return i<count?i:count;
+    return slot(i);
 }
 float normalized(const Spec& s,float v) noexcept {
     if(s.logMid>0) {
@@ -138,10 +153,25 @@ q::Settings settings(const Values& v) noexcept {
     }
     return s;
 }
+mix::carve::Settings carveSettings(const Values& v) noexcept {
+    mix::carve::Settings c;
+    const auto* data=v.data()+firstCarve;
+    c.enabled=data[CarveOn]!=0; c.amount=data[Amount]*.01f; c.pan=data[Pan]*.01f;
+    c.attackMs=data[CarveAttack]; c.releaseMs=data[CarveRelease];
+    c.lowHz=data[LowHz]; c.highHz=data[HighHz];
+    c.mode=data[Mode]!=0?mix::carve::Mode::MidSide:mix::carve::Mode::Stereo;
+    c.freeze=data[Freeze]!=0; c.audition=data[Audition]!=0;
+    return c;
+}
 bool readOnly(std::size_t i) noexcept {
     return i>=globals&&i<extensionFirst&&(i-globals)%legacyBandFields==Link;
 }
 void section(ParamDescriptor& d,std::size_t i) {
+    if (i >= firstCarve) {
+        d.groupId="carve"; d.groupName="Carve"; d.groupEnableControl=i==firstCarve+CarveOn;
+        if (i==firstCarve+Mode) d.shape=ParamShape::Menu;
+        return;
+    }
     d.groupId="eq";d.groupName="EQ";d.bandIndex=-1;d.sectionId="global";d.sectionName="Global";
     if(i<globals||i==resolution)return;
     if(i>=extensionFirst) {
@@ -164,7 +194,7 @@ public:
         cached_=defaults();
         for(std::size_t i=0;i<count;++i) {
             values_[i].store(cached_[i],std::memory_order_relaxed);
-            const auto& s=spec(i);auto& d=descriptors_[i];d.id=std::to_string(i);d.name=s.name;d.unit=s.unit;
+            const auto& s=spec(i);auto& d=descriptors_[i];d.id=std::to_string(wire(i));d.name=s.name;d.unit=s.unit;
             d.minReal=s.low;d.maxReal=s.high;d.hasRealRange=true;d.stepCount=s.choices;
             d.defaultValue=ParamValue::withReal(normalized(s,cached_[i]),cached_[i]);
             d.domain=s.choices?ParamDomain::Enum:ParamDomain::Real;
@@ -191,7 +221,7 @@ public:
         }
         const ReactivationGate::Hold hold(gate_);
         prepared_=false;
-        refresh();backend_->prepare(rate,maximum,channels_,settings(cached_));
+        refresh(); updateSettings(); backend_->prepare(rate,maximum,channels_,currentEq_);
         sampleRate_=rate;maximum_=maximum;preparedWidth_=handedWidth_;prepared_=true;publishLatency(backend_->advertisedLatency());
     }
     void release() override {const ReactivationGate::Hold hold(gate_);prepared_=false;backend_->release();}
@@ -199,7 +229,7 @@ public:
     std::uint64_t latencyEpoch() const noexcept override {return latencyEpoch_.load(std::memory_order_acquire);}
     void pumpMainThread() override {
         if(!prepared_)return;
-        backend_->pumpMainThread(settings(readValues()));publishLatency(backend_->advertisedLatency());
+        backend_->pumpMainThread();publishLatency(backend_->advertisedLatency());
     }
     std::int32_t sidechainInputChannels() const noexcept override {return channels_;}
     void process(const engine::NodeIo& io) noexcept override {
@@ -211,14 +241,21 @@ public:
         if(!pass||!prepared_||io.channels!=channels_||
            (io.events.count>0&&!io.events.first)||
            (io.wide()?!processesDouble():io.out==nullptr)){passThrough(io);return;}
-        refresh();
+        bool changed=refresh();
         for(std::int32_t e=0;e<io.events.count;++e) {
-            const auto& event=io.events.first[e];const auto i=static_cast<std::size_t>(event.paramId);
+            const auto& event=io.events.first[e];const auto i=slot(static_cast<std::size_t>(event.paramId));
             if(event.type!=engine::EventType::ParamValue||i>=count||readOnly(i)||!std::isfinite(event.value)||
                event.value<0||event.value>1)continue;
-            cached_[i]=physical(i,event.value);values_[i].store(cached_[i],std::memory_order_release);
+            changed=true; cached_[i]=physical(i,event.value);values_[i].store(cached_[i],std::memory_order_release);
         }
-        const auto desired=settings(cached_);
+        const bool connected = io.keySource.route != 0;
+        if (connected!=connectedKey_ || io.keySource!=keySource_) {
+            backend_->sourceChanged(connected);
+            connectedKey_=connected;
+            keySource_=io.keySource;
+        }
+        if (changed) updateSettings();
+        const auto& desired=currentEq_;
         if(io.wide())run(io,io.in64,io.out64,io.sidechain64,desired);
         else run(io,io.in,io.out,io.sidechain,desired);
     }
@@ -259,6 +296,7 @@ public:
         const auto v=physical(i,n);
         const auto f=i>=globals&&i<extensionFirst?(i-globals)%legacyBandFields:legacyBandFields;
         const auto choice=static_cast<std::size_t>(std::max(0.0f,v));
+        if(i==firstCarve+Mode)return choice==0?"Stereo":"Mid/Side";
         if(i==0)return structures[choice];
         if(i==resolution){constexpr std::array<const char*,3> names{"Low","Medium","High"};return names[choice];}
         if(f==Status){constexpr std::array<const char*,3> names{"Off","Bypass","On"};return names[choice];}
@@ -275,23 +313,26 @@ public:
     std::vector<std::string> stateRoles() const override {return {"state"};}
     std::vector<std::uint8_t> saveState(const std::string& role) const override {
         if(role!="state")return {};
-        auto state=extra_;state["version"]=1;state["uid"]=identity_.uid;state["encoding"]="physical-float";
+        auto state=extra_;state["version"]=2;state["uid"]=identity_.uid;state["encoding"]="physical-float";
         state["params"]=Payload::object();
         // Physical float values avoid a second exp/log normalized round trip on
         // state recall. This payload contains no transient DSP/history buffers.
-        for(std::size_t i=0;i<count;++i)state["params"][std::to_string(i)]=values_[i].load(std::memory_order_acquire);
+        for(std::size_t i=0;i<count;++i)state["params"][std::to_string(wire(i))]=values_[i].load(std::memory_order_acquire);
         return Payload::to_cbor(state);
     }
     bool loadState(const std::string& role,const std::vector<std::uint8_t>& bytes) override {
         if(role!="state"||bytes.size()>1024*1024)return false;
         try {
             auto state=Payload::from_cbor(bytes);
-            if(!state.at("version").is_number_integer()||state.at("version")!=1||
+            if (!state.at("version").is_number_integer()) return false;
+            const bool legacy=state.at("version")==1;
+            const auto limit=legacy?firstCarve:count;
+            if((!legacy && state.at("version")!=2)||
                state.at("uid")!=identity_.uid||state.at("encoding")!="physical-float"||
-               !state.at("params").is_object()||state.at("params").size()!=count)return false;
-            Values pending{};
+               !state.at("params").is_object()||state.at("params").size()!=limit)return false;
+            Values pending=defaults();
             for(auto p=state.at("params").begin();p!=state.at("params").end();++p) {
-                const auto i=indexFor(p.key());if(i==count||!p->is_number())return false;
+                const auto i=indexFor(p.key());if(i>=limit||!p->is_number())return false;
                 const auto v=p->get<double>();
                 if(!validValue(i,v))return false;
                 pending[i]=static_cast<float>(v);
@@ -331,11 +372,16 @@ private:
     Values readValues() const noexcept {
         Values result{};for(std::size_t i=0;i<count;++i)result[i]=values_[i].load(std::memory_order_acquire);return result;
     }
-    void refresh() noexcept {
-        const auto revision=revision_.load(std::memory_order_acquire);if(revision==cachedRevision_)return;
-        const auto before=stateVersion_.load(std::memory_order_acquire);if(before&1)return;
+    void updateSettings() noexcept {
+        currentEq_=settings(cached_);
+        backend_->setCarve(carveSettings(cached_));
+    }
+    bool refresh() noexcept {
+        const auto revision=revision_.load(std::memory_order_acquire);if(revision==cachedRevision_)return false;
+        const auto before=stateVersion_.load(std::memory_order_acquire);if(before&1)return false;
         const auto pending=readValues();std::atomic_thread_fence(std::memory_order_acquire);
-        if(stateVersion_.load(std::memory_order_relaxed)==before){cached_=pending;cachedRevision_=revision;}
+        if(stateVersion_.load(std::memory_order_relaxed)!=before) return false;
+        cached_=pending; cachedRevision_=revision; return true;
     }
     void publishLatency(std::int32_t value) noexcept {
         if(latency_.exchange(value,std::memory_order_acq_rel)!=value)latencyEpoch_.fetch_add(1,std::memory_order_release);
@@ -344,6 +390,9 @@ private:
     DeviceIdentity identity_;ReactivationGate gate_;bool prepared_=false;
     engine::Precision handedWidth_=engine::Precision::Float32,preparedWidth_=engine::Precision::Float32;
     std::array<ParamDescriptor,count> descriptors_;std::array<std::atomic<float>,count> values_{};
+    engine::DeviceKeySource keySource_;
+    bool connectedKey_=false;
+    q::Settings currentEq_;
     Values cached_{};std::uint64_t cachedRevision_=0;
     std::atomic<std::uint64_t> stateVersion_{0},revision_{0},latencyEpoch_{0};
     std::atomic<std::int32_t> latency_{0};Payload extra_=Payload::object();
@@ -359,12 +408,12 @@ std::unique_ptr<DeviceInstance> makeMixEqFunction(const engine::DeviceRequest& r
     catch(const std::exception& e){error=e.what();return {};}
 }
 std::optional<mix::eq::Settings> publishedMixEqSettings(std::span<const panel::Record> records) {
-    if (records.size() < count) return std::nullopt;
+    if (records.size() < firstCarve) return std::nullopt;
     Values values{};
-    std::bitset<count> received;
+    std::bitset<firstCarve> received;
     for (const auto &r : records) {
         const auto i = indexFor(r.id);
-        if (i == count) continue; // other pages in the serial device
+        if (i >= firstCarve) continue;
         if (r.missing || !std::isfinite(r.playing)) return std::nullopt;
         values[i] = physical(i, r.playing);
         received.set(i);
@@ -385,10 +434,10 @@ std::vector<MixEqCompanionEdit> mixEqCompanionEdits(const DeviceInstance& device
                                                  const ParamValue& desired) {
     const auto* info=mix::functionForReference(device.identity().format,device.identity().uid);
     const auto index=indexFor(id);
-    if(!info||info->kind!=mix::Function::Eq||index==count||!std::isfinite(desired.normalized)||
+    if(!info||info->kind!=mix::Function::Eq||index>=firstCarve||!std::isfinite(desired.normalized)||
        desired.normalized<0||desired.normalized>1)return {};
     Values current{};
-    for(std::size_t i=0;i<count;++i){
+    for(std::size_t i=0;i<firstCarve;++i){
         const auto v=device.getParam(std::to_string(i));
         if(!v.hasReal||!validValue(i,v.real))return {};
         current[i]=static_cast<float>(v.real);

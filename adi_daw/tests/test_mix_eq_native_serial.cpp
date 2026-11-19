@@ -2,6 +2,7 @@
 // Own-core/provider contracts only. No native host, GUI, audio device or reference plug-in.
 #include "adi/mix/eq/Backend.hpp"
 #include "adi/mix/eq/Core.hpp"
+#include "adi/mix/carve/Core.hpp"
 #include "juce/mix_function_host.hpp"
 #include <algorithm>
 #include <array>
@@ -121,7 +122,7 @@ template<class Sample> void exactMatrix(double rate, int channels, int mode) {
             exact = reference(direct, expected, bus, width, settings, context, 17, 47) && exact;
             exact = (actual == expected) && exact;
             samplePairs += static_cast<std::uint64_t>(frames * channels);
-            backend->pumpMainThread(settings);
+            backend->pumpMainThread();
         }
     check(exact && backend->processingIssue().empty() && settings == stored,
           "serial EQ provider preserves exact float/double mono/stereo static/dynamic/spectral audio for absent, silent and active keys");
@@ -228,7 +229,7 @@ template<class Sample> void asynchronousPdc() {
         const auto target = direct.pendingLatencyChange().samples;
         int admittedBlocks = 0; bool arrived = false;
         for (int attempt = 0; attempt < 2000 && admittedBlocks < 8; ++attempt) {
-            backend->pumpMainThread(settings);
+            backend->pumpMainThread();
             const auto advertised = backend->advertisedLatency();
             complete = complete && (advertised == configured || advertised == target);
             if (advertised == target) { configured = target; arrived = true; }
@@ -236,7 +237,7 @@ template<class Sample> void asynchronousPdc() {
             const auto context = direct.beginBlock(physical, configured, settings);
             run(*backend, actual, static_cast<const Audio<Sample> *>(nullptr), 0, settings, physical, configured, 0, 17);
             exact = reference(direct, expected, static_cast<const Audio<Sample> *>(nullptr), 0, settings, context, 0, 17) && exact;
-            backend->pumpMainThread(settings); // owner readiness may land between segments
+            backend->pumpMainThread(); // owner readiness may land between segments
             run(*backend, actual, static_cast<const Audio<Sample> *>(nullptr), 0, settings, physical, configured, 17, 47);
             exact = reference(direct, expected, static_cast<const Audio<Sample> *>(nullptr), 0, settings, context, 17, 47) && exact;
             exact = (actual == expected) && exact;
@@ -254,7 +255,7 @@ void parkedFailure() {
     Audio<float> audio; audio.signal(1, 48000);
     run(*backend, audio, static_cast<const Audio<float> *>(nullptr), 0, desired, 1, 0);
     check(backend->processingIssue().empty(), "ordinary pending configuration is not reported as a failure");
-    refuseAllocation = true; backend->pumpMainThread(desired); refuseAllocation = false;
+    refuseAllocation = true; backend->pumpMainThread(); refuseAllocation = false;
     check(!backend->processingIssue().empty() && backend->advertisedLatency() == 0,
           "worker start failure is a nonfatal processing issue without fabricated PDC admission");
     eq::Core direct; direct.prepare({48000, frames, 2}, initial);
@@ -271,8 +272,8 @@ void nativeIdentityAndDuplicatePrepare() {
     adi::rows::PluginRef ref; ref.format = "internal"; ref.uid = "org.adidaw.mix.eq"; ref.name = "EQ";
     adi::engine::DeviceRequest request; request.ref = &ref; request.channels = 2; std::string error;
     auto a = adi::device::makeMixFunction(request, error), b = adi::device::makeMixFunction(request, error);
-    check(a && b && a->paramCount() == 730 && a->processesDouble() && a->identity().uid == ref.uid,
-          "existing native factory keeps the same identity, 730 parameters and double capability");
+    check(a && b && a->paramCount() == 740 && a->processesDouble() && a->identity().uid == ref.uid,
+          "existing native factory keeps the same identity, legacy EQ and additional Carve parameters and double capability");
     if (!a || !b) return;
     a->setParam("9", adi::device::ParamValue::fromNormalized(1));
     a->setParam("14", adi::device::ParamValue::fromNormalized(.7));
@@ -318,6 +319,94 @@ void precisionHandoff() {
     device->willBeHanded(adi::engine::Precision::Float32);device->prepare(48000,frames);
     check(process.template operator()<float>(3),"same-format double to float rebuild keeps EQ active");
 }
+template<class Sample> void nativeCarveKey() {
+    adi::rows::PluginRef ref; ref.format="internal"; ref.uid="org.adidaw.mix.eq"; ref.name="EQ";
+    adi::engine::DeviceRequest req; req.ref=&ref; req.channels=2; std::string error;
+    auto device=adi::device::makeMixFunction(req,error);
+    const auto set=[&](const char* id,double v){return device->setParam(id,adi::device::ParamValue::fromNormalized(v));};
+    check(device && set("800",1) && set("801",1), "native Carve stage and amount are authorable");
+    if (!device) return;
+    if constexpr(std::is_same_v<Sample,double>) device->willBeHanded(adi::engine::Precision::Float64);
+    device->prepare(48000,frames);
+    adi::mix::carve::Core direct;
+    adi::mix::carve::Settings settings; settings.amount=1;
+    // Match the native physical state (including its float log-mapping round trip).
+    settings.attackMs=static_cast<float>(device->getParam("803").real);
+    settings.releaseMs=static_cast<float>(device->getParam("804").real);
+    settings.lowHz=device->getParam("805").real;settings.highHz=device->getParam("806").real;
+    direct.prepare({48000,frames,2},settings);
+    bool exact=true, dry=true; double inEnergy=0,outEnergy=0;
+    for (int block=0;block<500;++block) {
+        const bool connected=block>=32 && block<448;
+        const bool changedSource=block==32 || block==310;
+        if(changedSource) direct.reset(settings);
+        Audio<Sample> actual,key;
+        for(int i=0;i<frames;++i) {
+            const auto sine=std::sin(2*std::numbers::pi*1000*(block*frames+i)/48000.);
+            for (std::size_t ch=0;ch<2;++ch) {
+                actual.samples[ch][i]=static_cast<Sample>(.18*sine);
+                key.samples[ch][i]=static_cast<Sample>(block<310 ? .8*sine : 0.);
+            }
+        }
+        const auto original=actual;
+        auto expected=actual; auto ep=expected.pointers(); const auto kp=key.keyPointers();
+        if(connected) exact=direct.process(ep.data(),kp.data(),2,frames,settings)&&exact;
+        auto out=actual.pointers(); const auto in=actual.keyPointers();
+        adi::engine::NodeIo io;io.channels=2;io.frames=frames;io.renderBlock=static_cast<std::uint64_t>(block+1);
+        if(connected) io.keySource={block<310?2:3,9,1};
+        if constexpr(std::is_same_v<Sample,double>){io.in64=in.data();io.out64=out.data();io.sidechain64=connected?kp.data():nullptr;}
+        else {io.in=in.data();io.out=out.data();io.sidechain=connected?kp.data():nullptr;}
+        {AudioScope scope;device->process(io);}
+        exact=exact && actual==expected;
+        if (!connected || block>=310) dry=dry && actual==original;
+        if(block>250 && block<300)
+            for(std::size_t i=0;i<frames;++i) { inEnergy+=std::pow(double(original.samples[0][i]),2); outEnergy+=std::pow(double(actual.samples[0][i]),2); }
+    }
+    check(exact,"native EQ then Carve matches the prepared direct Carve on every sample");
+    check(dry,"absent, retargeted silent, and disconnected keys pass the original samples");
+    check(outEnergy>0 && outEnergy<inEnergy*.8,"active 1 kHz external key measurably reduces programme");
+    set("809",1); Audio<Sample> a; a.signal(501,48000);auto original=a;auto out=a.pointers();const auto in=a.keyPointers();
+    adi::engine::NodeIo io;io.channels=2;io.frames=frames;io.renderBlock=502;
+    if constexpr(std::is_same_v<Sample,double>){io.in64=in.data();io.out64=out.data();}
+    else {io.in=in.data();io.out=out.data();}
+    {AudioScope scope;device->process(io);}
+    check(a==original && device->latencySamples()==0,"arming key audition without a route leaves programme exact and adds zero latency");
+}
+void enableCarveDuringPlayback() {
+    adi::rows::PluginRef ref; ref.format="internal"; ref.uid="org.adidaw.mix.eq"; ref.name="EQ";
+    adi::engine::DeviceRequest req; req.ref=&ref;req.channels=2;std::string error;
+    auto device=adi::device::makeMixFunction(req,error);
+    device->prepare(48000,frames);
+    device->setParam("801",adi::device::ParamValue::fromNormalized(1));
+    const auto render=[&](int n){
+        Audio<float> a,k;
+        for(int i=0;i<frames;++i) {
+            const float sine=static_cast<float>(std::sin(2*std::numbers::pi*1000*(n*frames+i)/48000.));
+            a.samples[0][i]=a.samples[1][i]=.18f*sine;
+            k.samples[0][i]=k.samples[1][i]=.8f*sine;
+        }
+        const auto dry=a; auto out=a.pointers(); const auto in=a.keyPointers(), key=k.keyPointers();
+        adi::engine::NodeIo io;io.channels=2;io.frames=frames;io.renderBlock=static_cast<std::uint64_t>(n+1);
+        io.in=in.data();io.out=out.data();io.sidechain=key.data();io.keySource={2,9,1};
+        {AudioScope guard;device->process(io);}
+        float change=0;
+        for(int i=0;i<frames;++i)change=std::max(change,std::abs(a.samples[0][i]-dry.samples[0][i]));
+        return change;
+    };
+    check(render(0)==0,"with a routed key Carve starts disabled and bit-exact dry");
+    device->setParam("800",adi::device::ParamValue::fromNormalized(1));
+    bool reducing=false;
+    for(int block=1;block<300 && !reducing;++block) {
+        const auto diff=render(block);
+        device->pumpMainThread();
+        reducing=diff>.02f;
+        if (!reducing) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(reducing && device->latencySamples()==0 && device->processingIssue().empty(),
+          "enabling Carve on a running native EQ arms its event-driven owner and audibly reduces");
+    device->setParam("800",adi::device::ParamValue::fromNormalized(0));
+    check(render(301)==0,"turning Carve off passes the same key and input dry immediately");
+}
 template<class Sample> void offlinePlanEdits() {
     const auto initial=settingsFor(0);auto wanted=initial;
     auto backend=eq::makeBackend(true), replay=eq::makeBackend(true);eq::Core direct;
@@ -333,7 +422,7 @@ template<class Sample> void offlinePlanEdits() {
         // Explicit offline service may allocate; never label it a live callback.
         backend->process(main.data(),nullptr,0,frames,wanted,block,0);
         auto second=dry;
-        if(block%2) replay->pumpMainThread(wanted);
+        if(block%2) replay->pumpMainThread();
         auto firstPart=second.pointers(),lastPart=second.pointers(17);
         replay->process(firstPart.data(),nullptr,0,17,wanted,block,0);
         replay->process(lastPart.data(),nullptr,0,47,wanted,block,0);
@@ -352,6 +441,7 @@ template<class Sample> void offlinePlanEdits() {
 }
 } // namespace
 int main() {
+    nativeCarveKey<float>();nativeCarveKey<double>();enableCarveDuringPlayback();
     for (double rate : {44100., 48000., 96000.}) for (int channels : {1, 2}) for (int mode = 0; mode < 3; ++mode) {
         exactMatrix<float>(rate, channels, mode); exactMatrix<double>(rate, channels, mode);
     }

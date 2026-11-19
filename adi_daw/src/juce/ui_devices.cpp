@@ -1077,14 +1077,21 @@ std::string_view DevicePanelView::parameterPageUnavailableReason() const {
     const auto page = std::find_if(parameterPages.begin(), parameterPages.end(), [&](const auto &p) { return p.id == selectedPage_; });
     return page == parameterPages.end() ? std::string_view() : std::string_view(page->unavailableReason);
 }
-const panel::Record *DevicePanelView::pageEnableRecord(const ParameterPageControl &page) const {
-    if (!data || page.enableParameter.empty()) return nullptr;
-    const auto declared = std::find_if(data->declarations().begin(), data->declarations().end(), [&](const auto &p) {
-        return p.id == page.enableParameter && p.modifiable;
+namespace {
+const panel::Record *enableRecord(const DevicePanelData &data, const std::string_view parameter) {
+    if (parameter.empty()) return nullptr;
+    const auto &declarations = data.declarations();
+    const auto declared = std::find_if(declarations.rbegin(), declarations.rend(), [&](const auto &p) {
+        return p.id == parameter && p.modifiable;
     });
-    if (declared == data->declarations().end()) return nullptr;
-    const auto at = std::find_if(data->parameters().begin(), data->parameters().end(), [&](const auto &r) { return r.id == page.enableParameter; });
-    return at != data->parameters().end() && !at->missing ? &*at : nullptr;
+    if (declared == declarations.rend()) return nullptr;
+    const auto &records = data.parameters();
+    const auto at = std::find_if(records.rbegin(), records.rend(), [&](const auto &r) { return r.id == parameter; });
+    return at != records.rend() && !at->missing ? &*at : nullptr;
+}
+}
+const panel::Record *DevicePanelView::pageEnableRecord(const ParameterPageControl &page) const {
+    return data ? enableRecord(*data, page.enableParameter) : nullptr;
 }
 bool DevicePanelView::parameterShown(const std::string &parameter) const {
     return !data || parameterShown(*data, parameter);
@@ -1135,11 +1142,17 @@ bool DevicePanelView::chooseParameterPage(const std::string &page) {
 }
 bool DevicePanelView::setParameterPageEnabled(const std::string &page, bool on) {
     const auto found = std::find_if(parameterPages.begin(), parameterPages.end(), [&](const auto &p) { return p.id == page; });
-    if (found == parameterPages.end()) return false;
-    const auto *record = pageEnableRecord(*found);
+    std::string parameter;
+    if (data && eqPresentation(*data) && page == "carve") {
+        if (on && !data->deviceKeyConnected) return false;
+        parameter = device::mixEqCarveEnableParameter;
+    } else if (found != parameterPages.end()) {
+        parameter = found->enableParameter;
+    }
+    const auto *record = data ? enableRecord(*data, parameter) : nullptr;
     if (!record || !validTarget()) { endFunctionParameter(); return false; }
-    const auto parameter = found->enableParameter;
     const double before = record->playing, desired = on ? 1. : 0.;
+    if (page == "carve" && (before >= .5) == on) return true;
     const auto safe = SafePointer<DevicePanelView>(this);
     if (!editFunctionParameter(parameter, engine::ParamEventKind::Begin, before) || !safe) return false;
     const bool accepted = editFunctionParameter(parameter, engine::ParamEventKind::Value, desired);
@@ -1153,7 +1166,11 @@ bool DevicePanelView::setParameterPageEnabled(const std::string &page, bool on) 
 bool DevicePanelView::presentParameterPages(const DevicePanelData &next) {
     // No demand means an identity-only row, not removal of a configured page.
     if (next.groups().empty() && data && eqPresentation(*data) && eqPresentation(next)) return true;
-    if (data && eqPresentation(*data) == eqPresentation(next) &&
+    const auto *carveEnable = eqPresentation(next) && next.deviceKeyConnected
+                                  ? enableRecord(next, device::mixEqCarveEnableParameter) : nullptr;
+    const bool showCarve = carveEnable && carveEnable->playing >= .5;
+    const bool showingCarve = std::ranges::any_of(parameterPages, [](const auto &page) { return page.id == "carve"; });
+    if (data && eqPresentation(*data) == eqPresentation(next) && showCarve == showingCarve &&
         (&data->groups() == &next.groups() || data->groups() == next.groups())) return true;
     struct Page { std::string id, name, enable; std::string unavailable{}; };
     std::vector<Page> pages;
@@ -1161,6 +1178,7 @@ bool DevicePanelView::presentParameterPages(const DevicePanelData &next) {
         const auto metadata = next.groups().find(r.id);
         if (metadata == next.groups().end() || metadata->second.groupId.empty()) continue;
         const auto &m = metadata->second;
+        if (m.groupId == "carve" && !showCarve) continue;
         auto at = std::find_if(pages.begin(), pages.end(), [&](const auto &p) { return p.id == m.groupId; });
         if (at == pages.end()) {
             pages.push_back({m.groupId, m.groupName.empty() ? m.groupId : m.groupName, {}}); at = std::prev(pages.end());
@@ -1655,6 +1673,19 @@ juce::PopupMenu DevicePanelView::commands() {
         }
         for(auto& [sourceId,entry]:sources){(void)sourceId;keys.addSubMenu(entry.first,entry.second);}
         if(!choices.empty()){m.addSeparator();m.addSubMenu("Sidechain Input",keys);}
+    }
+    if (data && eqPresentation(*data)) {
+        if (const auto *record = enableRecord(*data, device::mixEqCarveEnableParameter)) {
+            const bool enabled = record->playing >= .5;
+            juce::PopupMenu::Item carve(enabled ? "Disable Carve" : "Enable Carve");
+            carve.isEnabled = enabled || data->deviceKeyConnected;
+            carve.action = [safe, epoch, enabled] {
+                if (!safe || safe->menuEpoch_ != epoch) return;
+                safe->endInteraction(Interaction::Menu);
+                if (safe && safe->validTarget()) safe->setParameterPageEnabled("carve", !enabled);
+            };
+            m.addItem(std::move(carve));
+        }
     }
     if (!eqPresentation()) {
         m.addSeparator();

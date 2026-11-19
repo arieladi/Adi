@@ -9,7 +9,8 @@
 namespace adi::device {
 // Stable decimal IDs follow the authored processing parameter order. The
 // standalone analyzer-only control is deliberately outside this DSP controller.
-inline constexpr std::size_t mixEqParameterCount = 730;
+inline constexpr std::size_t mixEqParameterCount = 740;
+inline constexpr char mixEqCarveEnableParameter[] = "800";
 [[nodiscard]] std::unique_ptr<DeviceInstance> makeMixEqFunction(
     const engine::DeviceRequest&, std::string& error,
     std::unique_ptr<mix::EqProcessingBackend>);

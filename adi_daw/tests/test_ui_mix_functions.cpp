@@ -8,6 +8,7 @@
 #include "temp_directory.hpp"
 #include "juce/builtin_host.hpp"
 #include "juce/mix_function_host.hpp"
+#include "juce/mix_eq_host.hpp"
 #include "juce/device_bridge.hpp"
 #include "adi/gesture_presentation.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -849,6 +850,89 @@ void parameterPages(AppCommands &commands, const std::filesystem::path &director
     check(events.empty(), "page enable rejects a replaced runtime before mutation");
     peer.removeChildComponent(&root); peer.removeFromDesktop();
 }
+void routedCarvePage(AppCommands &commands, const std::filesystem::path &directory) {
+    std::string error;
+    auto document = ProjectDocument::open(directory / "carve-page.adi", true, {}, error);
+    check(document != nullptr, "routed Carve page fixture opens headlessly");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands,
+                          document->views(), document->sessionState(), "carve-page");
+    root.setSize(1200, 800);
+    UiPeerRoot peer;
+    peer.setSize(1200, 800); peer.setVisible(true); peer.addToDesktop(0); peer.addAndMakeVisible(root);
+    const auto *enable = device::mixEqCarveEnableParameter;
+    auto data = makePanel(50, false, "EQ");
+    data.uid = "org.adidaw.mix.eq";
+    data.parameterGroups["gain"] = {"eq", "EQ", false};
+    data.parameterGroups[enable] = {"carve", "Carve", true};
+    data.declared.push_back({enable, "Enabled", true});
+    data.resolved.entries.push_back({enable, false});
+    auto stage = panel::Record{};
+    stage.id = enable;
+    stage.name = "Enabled";
+    stage.shape = panel::Shape::Switch;
+    stage.stepCount = 2;
+    data.records.push_back(stage);
+    auto publication = std::make_shared<ParameterPublication>();
+    publication->push_back(std::move(data));
+
+    auto &strip = root.devices;
+    strip.setVisible(true);
+    strip.publication = [&] { return publication; };
+    strip.targetCurrent = [&](std::int64_t id, const engine::DeviceRuntimeToken &, std::uint64_t stamp) {
+        return publication->front().id == id && publication->front().instance == stamp;
+    };
+    std::vector<engine::ParamEventKind> events;
+    strip.guardedGesture = [&](std::int64_t, const std::string &parameter, engine::ParamEventKind kind,
+                                double value, const engine::DeviceRuntimeToken &, std::uint64_t) {
+        if (parameter != enable) return false;
+        events.push_back(kind);
+        if (kind == engine::ParamEventKind::Value) {
+            publication = std::make_shared<ParameterPublication>(*publication);
+            publication->front().records.back().playing = value;
+        }
+        return true;
+    };
+    strip.frame(2);
+    check(strip.panels.size() == 1, "Carve fixture has a real EQ parameter panel");
+    if (strip.panels.size() != 1) return;
+    auto *panel = strip.panels.front().get();
+    const auto stageMenu = [&](const char *text) {
+        auto items = menuItems(panel->commands());
+        auto item = std::find_if(items.begin(), items.end(), [&](const auto &candidate) { return candidate.name == text; });
+        return item == items.end() ? MenuItem{} : *item;
+    };
+    check(!panel->chooseParameterPage("carve") && !stageMenu("Enable Carve").enabled &&
+              !panel->setParameterPageEnabled("carve", true) && events.empty(),
+          "an absent key hides the default Carve page and blocks its enable action");
+    const auto route = [&](bool connected) {
+        publication = std::make_shared<ParameterPublication>(*publication);
+        publication->front().deviceKeyConnected = connected;
+        strip.frame(2);
+    };
+    route(true);
+    auto enableItem = stageMenu("Enable Carve");
+    check(enableItem.enabled && enableItem.action && !panel->chooseParameterPage("carve"),
+          "a realised key enables the menu action while the disabled page stays hidden");
+    if (enableItem.action) enableItem.action();
+    strip.frame(2);
+    const std::vector<engine::ParamEventKind> edit{engine::ParamEventKind::Begin,
+                                                   engine::ParamEventKind::Value, engine::ParamEventKind::End};
+    check(events == edit && panel->chooseParameterPage("carve") && events == edit,
+          "the menu uses one exact gesture and selecting the resulting Carve page only changes presentation");
+    route(false);
+    check(panel->selectedParameterPage() == "eq" && !panel->chooseParameterPage("carve") && events == edit,
+          "losing the route falls back to EQ and does not author a disable");
+    route(true);
+    check(panel->chooseParameterPage("carve"), "reconnecting a still-armed stage restores its Carve page");
+    events.clear();
+    auto disableItem = stageMenu("Disable Carve");
+    if (disableItem.action) disableItem.action();
+    strip.frame(2);
+    check(disableItem.enabled && events == edit && !panel->chooseParameterPage("carve") &&
+              stageMenu("Enable Carve").enabled, "one disable gesture hides Carve while the key remains routed");
+    peer.removeChildComponent(&root); peer.removeFromDesktop();
+}
 void stackEqSpectrum(AppCommands &commands, const std::filesystem::path &directory) {
     std::string error;
     auto document = ProjectDocument::open(directory / "stack-eq-spectrum.adi", true, device::withBuiltinDevices(), error);
@@ -1599,6 +1683,7 @@ int main() {
     functions(commands, temporary.path());
     processingIssuePresentation(commands, temporary.path());
     parameterPages(commands, temporary.path());
+    routedCarvePage(commands, temporary.path());
     stackEqSpectrum(commands, temporary.path());
     stackLimiterReduction(commands, temporary.path());
     focusWorkspace(commands, temporary.path());

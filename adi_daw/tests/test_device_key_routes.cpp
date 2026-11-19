@@ -9,6 +9,7 @@
 #include "adi/store.hpp"
 #include "juce/builtin_host.hpp"
 #include "juce/device_core.hpp"
+#include "juce/mix_eq_host.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
@@ -261,7 +262,7 @@ struct RoutingTone final : Node {
         }
     }
 };
-void nativeSerialEqThroughDeviceCallback() {
+void nativeSerialEqThroughDeviceCallback(bool carve = false) {
     Fixture fixture;
     fixture.store->db().exec("INSERT INTO plugin_refs(id,format,uid,name) "
                              "VALUES(77,'internal','org.adidaw.mix.eq','EQ')");
@@ -269,7 +270,7 @@ void nativeSerialEqThroughDeviceCallback() {
     const auto file = fixture.store->path();
     fixture.store.reset();
     std::string error;
-    RoutingTone key(.5, false), programme(std::pow(10., -.9), true);
+    RoutingTone key(carve ? .8 : .5, false), programme(std::pow(10., -.9), true);
     auto document = ui::ProjectDocument::open(file, false, device::withBuiltinDevices(), error);
     check(document != nullptr, "device callback fixture opens native EQ");
     if (!document) return;
@@ -279,8 +280,9 @@ void nativeSerialEqThroughDeviceCallback() {
     const auto set = [&](const char *id, double value) {
         return eq && eq->setParam(id, device::ParamValue::fromNormalized(value));
     };
-    const bool ready = set("9", 1.) && set("17", 1.) && set("15", .3) && set("1", 1.);
-    check(ready, "native EQ callback fixture selects external dynamic reduction");
+    const bool ready = carve ? set("801", 1.) :
+        (set("9", 1.) && set("17", 1.) && set("15", .3) && set("1", 1.));
+    check(ready, "native EQ callback fixture configures the selected reduction stage");
     if (!ready) return;
     session.setSourcesFor([&](std::int64_t track) {
         if (track == 2) return std::vector<Node *>{&key};
@@ -298,6 +300,7 @@ void nativeSerialEqThroughDeviceCallback() {
     const auto source = appliedSource(document->store());
     const auto installed = presentation.adoptCommitted(
         document->store(), {source, History(document->store()).head(), source.sequence()}, nullptr);
+    if (carve) document->setParameterDemand(&stream, {30});
     document->tick(1);
     const auto publication = document->parameterFeed().current();
     if (installed.state == gesture::PresentationState::Refused || !publication || publication->empty()) {
@@ -322,7 +325,57 @@ void nativeSerialEqThroughDeviceCallback() {
     };
     const double absent = energy();
     check(absent > 0. && target.sidechainChannels == 2, "absent external key leaves the real programme audible");
-    if (absent > 0.) {
+    if (carve && absent > 0.) {
+        std::int64_t milliseconds = 1;
+        const auto head = [&] { return OpJournal(document->store()).headSeq(); };
+        const auto keyVisible = [&] {
+            document->tick(++milliseconds);
+            return document->parameterFeed().current()->front().deviceKeyConnected;
+        };
+        const auto unity = [&] { return std::abs(energy() / absent - 1.) < .003; };
+        const auto reducing = [&] {
+            for (int attempt = 0; attempt < 6; ++attempt) {
+                document->tick(++milliseconds);
+                if (energy() / absent < .8) return true;
+            }
+            return false;
+        };
+        const auto enable = [&](bool on) {
+            const auto edit = [&](ParamEventKind kind, double value) {
+                return document->parameterGestureExpected(30, device::mixEqCarveEnableParameter, kind,
+                                                          value, target.runtime, target.instance);
+            };
+            if (!edit(ParamEventKind::Begin, on ? 0. : 1.)) return false;
+            const bool accepted = edit(ParamEventKind::Value, on ? 1. : 0.);
+            const bool closed = edit(ParamEventKind::End, on ? 1. : 0.);
+            return accepted && closed;
+        };
+        const bool routed = document->setDeviceKey(target, 2, "post_fx");
+        check(routed && keyVisible() && unity(), "a realised key is visible while disabled Carve passes programme");
+        const auto priorEnable = head();
+        const bool armed = routed && enable(true);
+        check(armed && head() != priorEnable && reducing() && eq->latencySamples() == 0,
+              "one authored Carve enable uses the real routed detector at zero added latency");
+        const bool undone = armed && document->ops().undo().ok && document->synchronise();
+        check(undone && head() == priorEnable && keyVisible() && unity(),
+              "one stage Undo switches Carve transparently off and preserves the key");
+        const bool redone = undone && document->ops().redo().ok && document->synchronise();
+        check(redone && reducing(), "one stage Redo restores reduction");
+        key.amplitude = 0.;
+        check(redone && keyVisible() && unity(), "routed silence keeps the key identity and passes programme");
+        key.amplitude = .8;
+        check(redone && reducing(), "a key wakes after routed silence");
+        const auto priorRemoval = head();
+        const bool removed = redone && document->setDeviceKey(target, {}, "post_mixer");
+        check(removed && !keyVisible() && unity() && eq->latencySamples() == 0,
+              "removing the route leaves armed Carve transparent");
+        const bool restored = removed && document->ops().undo().ok && document->synchronise();
+        check(restored && head() == priorRemoval && keyVisible() && reducing() &&
+                  document->session().instanceFor(30) == eq,
+              "one removal Undo reconnects the real key to the same Carve instance");
+        check(restored && enable(false) && unity() && keyVisible(),
+              "explicit disable leaves the route connected and programme unchanged");
+    } else if (absent > 0.) {
         const auto beforeRoute = OpJournal(document->store()).headSeq();
         const bool routed = document->setDeviceKey(target, 2, "post_fx");
         check(routed && energy() / absent < .1, "real device key reaches the serial EQ and reduces programme by over 10 dB");
@@ -385,14 +438,14 @@ struct Delay final : Node {
     }
 };
 struct Probe final : Node {
-    bool gotKey = false;
+    bool gotKey = false; DeviceKeySource identity;
     double peakMain = 0, peakKey = 0, error = 0;
     int calls = 0;
     std::int64_t tailSamples() const noexcept override { return 0; }
     bool processesDouble() const noexcept override { return true; }
     void process(const NodeIo &io) noexcept override {
         ++calls;
-        gotKey |= !io.sidechainSilent;
+        gotKey |= !io.sidechainSilent; identity=io.keySource;
         for (int c = 0; c < io.channels; ++c)
             for (int i = 0; i < io.frames; ++i) {
                 const auto at = io.blockOffset + i;
@@ -457,6 +510,9 @@ void graph(Precision precision, int channels, const char *tap) {
     }
     realtime = false;
     check(allocations == 0 && deallocations == 0, "key callback allocates and frees nothing");
+    const auto typed=std::find_if(plan.edges.begin(),plan.edges.end(),[](const auto& e){return e.keyDevice==30;});
+    check(typed!=plan.edges.end() && target.identity==DeviceKeySource{2,9,static_cast<std::uint8_t>(typed->tap)},
+          "rendered key carries exact persisted source track, route and tap across graph segments");
     check(target.gotKey && target.peakKey == .25 && target.peakMain == .125,
           "device receives key without summing it into main");
     check(target.error == 0, "programme and key impulses align at the device before downstream FX");
@@ -494,6 +550,7 @@ int main() {
         persistence();
         preparedAndDocument();
         nativeSerialEqThroughDeviceCallback();
+        nativeSerialEqThroughDeviceCallback(true);
         for (const auto p : {Precision::Float32, Precision::Float64})
             for (int c : {1, 2})
                 for (const auto *tap : {"pre_fx", "post_fx", "post_mixer"})

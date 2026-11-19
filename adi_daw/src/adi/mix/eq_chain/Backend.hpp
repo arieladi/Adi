@@ -36,6 +36,7 @@ class Backend final {
     // prepare leaves the adapter explicitly unprepared and may be retried.
     void prepare(PrepareSpec, const Settings &);
     void release() noexcept;
+    void restartCarveKey() noexcept;
     bool process(float *const *main, const float *const *key, std::int32_t keyChannels,
                  std::int32_t frames, const Settings &, std::uint64_t physicalBlock,
                  std::int32_t configuredTotalLatency) noexcept;

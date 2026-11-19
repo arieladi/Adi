@@ -147,17 +147,17 @@ device-specific key routes. These are separate from visual demand.
 
 ## Processing integration
 
-Actual devices continue through the established Session/Graph chain and shared parameter
-authority. Native EQ and independently enabled Clip-to-Limiter processing are wired through
-that same chain, along with the native Clean compressor. Device-area pages and Mix View rows
-address the same nodes. Unmasking, de-esser and gate native admission remain later slices.
-ADI Still remains an ordinary plug-in. Analyzers stay outside the processing chain.
+Actual devices run through the Session/Graph chain and the shared parameter authority.
+Native EQ with Carve, Clean and independently enabled Clip-to-Limiter use the same chain.
+De-esser and gate native admission remain later slices. Analyzers observe the chain.
+ADI Still remains an ordinary plug-in.
 
 ### Native EQ serial provider
 
-The existing EQ function uses the shared serial processing adapter with EQ enabled and the
-downstream stages disabled. All 730 parameter IDs, saved-state values and common edit/undo paths
-remain the same. The adapter retains the authored EQ learning object across stopped reprepare.
+The EQ function uses the shared serial processing adapter. Carve follows EQ and adds no latency.
+The original 730 EQ IDs and their edit/undo paths remain the same. Version-one state recalls
+with Carve off. New Carve settings use IDs 800 to 809. The adapter retains the authored EQ
+learning object across stopped reprepare.
 The native provider forces a stopped prepare when the engine switches between float and double,
 even at the same rate and buffer size. Same-format rebuilds retain the running state.
 When External Sidechain is on, the detector treats an absent bus as silence. Turning External
@@ -165,8 +165,11 @@ Sidechain off selects the programme. A device sidechain route is still set separ
 
 Scalar edits run without configuration-owner jobs. Prepared-plan changes use one demand-driven
 owner, a complete aggregate latency offer and physical-callback admission. Main relays published
-metadata; audio never starts or notifies the worker. Carve and Focus pages remain unavailable
-until their real controller and device-key routes are connected.
+metadata; audio never starts or notifies the worker. Carve takes the device key from the chosen
+source and tap. Removing the route restores the equalized programme. Retargeting discards the
+retired detector and key history. Choose a Sidechain Input in the device menu, then use
+Enable Carve. The Carve page appears while the stage is enabled and a device key is realised.
+Disabling it keeps its settings and route. Focus remains unavailable.
 Offline instances use a serialized owner that services the request before admitting the new
 physical block. Latency-neutral structure edits produce repeatable exports across render schedules.
 

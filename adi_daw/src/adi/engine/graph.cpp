@@ -42,6 +42,14 @@ bool Graph::setEventSource(NodeId id, EventSourceBinding binding) {
     return true;
 }
 
+void Graph::setDeviceKeySource(NodeId id, DeviceKeySource source) {
+    if (prepared_ || id < 0 || id >= static_cast<NodeId>(slots_.size())) return;
+    auto& slot = slots_[static_cast<std::size_t>(id)];
+    if (source.route != 0) keyedDevices_.insert(slot.node);
+    else keyedDevices_.erase(slot.node);
+    slot.keySource = source;
+}
+
 bool Graph::preparationCurrent() const noexcept {
     if (!ok_ || !prepared_) return false;
     for (const auto& slot : slots_) {
@@ -1917,6 +1925,7 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
         nio.blockOffset = begin;
         nio.inputSilent = mainSilent;
         nio.sidechainSilent = sideSilent;
+        nio.keySource = s.keySource;
         nio.sampleRate = sampleRate_;
         nio.renderBlock = renderBlock_;
         nio.configuredLatency = configuredLatency;

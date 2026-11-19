@@ -10,7 +10,8 @@ bool samePanel(const DevicePanelData &a, const DevicePanelData &b) {
     const auto card = [](const DevicePanelData &d) {
         // The instance stamp includes the preparation shape and token epoch.
         return std::tie(d.id, d.track, d.chain, d.instance, d.available, d.latency,
-                        d.name, d.enabled, d.instrument, d.plugin, d.uid, d.sidechainChannels, d.processingIssue,
+                        d.name, d.enabled, d.instrument, d.plugin, d.uid, d.sidechainChannels,
+                        d.deviceKeyConnected, d.processingIssue,
                         d.metadata, d.cachedRecords, d.defaults, d.parameterGroups,
                         d.resolved.configured, d.resolved.showsConfigureHint, d.resolved.modifiableCount);
     };
@@ -101,6 +102,11 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
             data.instance = identity.stamp; identity.seen = publication;
             // Mixer and selection identity stays available without touching parameters.
             if (!demanded_.contains(row.id)) { next->push_back(std::move(data)); continue; }
+            if (data.sidechainChannels > 0 && !data.plugin && data.uid == "org.adidaw.mix.eq") {
+                const auto* graph = session.graph().currentGraph();
+                const auto* node = session.nodeFor(row.id);
+                data.deviceKeyConnected = graph && node && graph->hasDeviceKey(*node);
+            }
             const auto readValues = [&](const device::ParamDescriptor &descriptor,
                                         const std::optional<std::string> &ref, panel::Record &record) {
                 record.missing = descriptor.missing || !data.available;

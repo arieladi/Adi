@@ -64,6 +64,19 @@ template <class Sample> void exercise() {
     right.fill(0);
     check(view.samples[0][0] == 1 && view.samples[1][63] == -64, "in-place main cannot overwrite captured key");
 
+    {
+        Audio call;
+        key.restartSource();
+        left.fill(7); right.fill(11);
+        const auto absent=key.capture(nullptr,0,3,17);
+        check(absent.valid && !absent.samples, "retarget drops the old disconnected tail immediately");
+        auto restart=key.capture(input.data(),2,5,17);
+        bool clean=restart.valid && restart.samples[0][4]==0 && restart.samples[1][0]==0;
+        restart=key.capture(input.data(),2,15,17);
+        clean=clean && restart.samples[0][11]==0 && restart.samples[1][11]==0 &&
+              restart.samples[0][12]==7 && restart.samples[1][12]==11;
+        check(clean, "new delayed key has silent prehistory and starts at the correct sample across splits");
+    }
     key.clear();
     std::array<Sample, 257> timeline{};
     for (std::size_t i = 0; i < timeline.size(); ++i)

@@ -45,6 +45,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -116,6 +117,13 @@ struct TransportInfo {
     DeviceTransport (*devicePosition)(const void*, std::int64_t) noexcept = nullptr;
 };
 
+/// Persisted source identity for a device's sidechain. Buffer addresses may change every segment.
+struct DeviceKeySource {
+    std::int64_t track = 0, route = 0;
+    std::uint8_t tap = 0;
+    bool operator==(const DeviceKeySource&) const = default;
+};
+
 /// What a node is handed for one SEGMENT of one block.
 struct NodeIo {
     /// Summed inputs. Null when the node has none — an instrument or a clip
@@ -168,6 +176,8 @@ struct NodeIo {
     std::int32_t configuredLatency = 0; ///< this graph publication's cached slot latency
     bool exporting = false; ///< explicit quality intent, not inferred from transport state
     const DeviceTransport* deviceTransport = nullptr; ///< valid only during this call
+
+    DeviceKeySource keySource{};
 
     /// This call is at full width: `out64` is the buffer to write.
     [[nodiscard]] bool wide() const noexcept { return out64 != nullptr; }
@@ -921,6 +931,11 @@ public:
     /// Construction only. An explicit null binding suppresses a node's legacy
     /// source. Owners are retired with the graph, never on the callback.
     bool setEventSource(NodeId, EventSourceBinding);
+    void setDeviceKeySource(NodeId, DeviceKeySource);
+    /// Owner-only query on the realised graph. A silent source still has a key.
+    [[nodiscard]] bool hasDeviceKey(const Node& node) const noexcept {
+        return keyedDevices_.contains(&node);
+    }
     void setNodePreparePolicy(NodePreparePolicy policy) noexcept {
         nodePreparePolicy_ = policy;
         prepared_ = false;
@@ -1233,6 +1248,7 @@ private:
     void* workerInitializationContext_=nullptr;
     struct Slot {
         Node* node = nullptr;
+        DeviceKeySource keySource{};
         EventSourceBinding eventSource;
         bool explicitEventSource = false;
         std::uint64_t preparationRevision = 0;
@@ -1367,6 +1383,7 @@ private:
     std::int32_t computeSplits(std::int32_t frames) noexcept;
 
     std::vector<Slot> slots_;
+    std::unordered_set<const Node*> keyedDevices_; // owner/graph construction only
     std::vector<std::pair<Node*,NodeId>> eventNodes_;
     std::vector<std::pair<std::uint32_t, Node *>> controllerSources_;
     void acknowledgeController(const Event &, bool delivered) noexcept;

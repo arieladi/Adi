@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/mix/eq/Settings.hpp"
+#include "adi/mix/carve/Settings.hpp"
 #include <cstdint>
 #include <string_view>
 
@@ -14,6 +15,9 @@ public:
     [[nodiscard]] virtual bool supportsDouble() const noexcept { return false; }
     virtual void prepare(double rate, std::int32_t maximumFrames, std::int32_t channels,
                          const eq::Settings&) = 0;
+    // Written by the stopped preparation owner or the single audio owner.
+    virtual void setCarve(const carve::Settings&) noexcept = 0;
+    virtual void sourceChanged(bool connected) noexcept = 0;
     virtual void release() noexcept = 0;
     // physicalBlock and configuredLatency pin one plan across every segment of
     // a physical callback. A provider must not prepare or admit a pending plan
@@ -26,7 +30,7 @@ public:
                          std::int32_t configuredLatency) noexcept = 0;
     // Relay pending latency and optionally schedule owner configuration work.
     // Never prepare/reconfigure processing synchronously on this Main callback.
-    virtual void pumpMainThread(const eq::Settings&) = 0;
+    virtual void pumpMainThread() = 0;
     [[nodiscard]] virtual std::int32_t advertisedLatency() const noexcept = 0;
     // Nonfatal owner failure only. Pending/warming configurations are normal
     // operation; the last admitted plan remains active on a reported failure.

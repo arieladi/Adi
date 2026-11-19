@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -49,6 +50,7 @@ template <class Sample> class AlignedKey final {
         prepared_ = true;
         position_ = 0;
         remaining_ = 0;
+        sourceFrames_ = 0;
         statistics_ = {};
         for (std::int32_t ch = 0; ch < 2; ++ch)
             pointers_[static_cast<std::size_t>(ch)] = scratch_[static_cast<std::size_t>(ch)].data();
@@ -60,7 +62,15 @@ template <class Sample> class AlignedKey final {
                 sample = 0;
         position_ = 0;
         remaining_ = 0;
+        sourceFrames_ = 0;
         statistics_ = {};
+    }
+
+    // Audio owner. Previous contents become unreachable without sweeping the delay line.
+    void restartSource() noexcept {
+        sourceFrames_ = 0;
+        remaining_ = 0;
+        position_ = 0;
     }
 
     // The returned view lasts until the next capture. Mono keys broadcast to
@@ -86,6 +96,7 @@ template <class Sample> class AlignedKey final {
             return {nullptr, 0, true};
         const auto capacity = static_cast<std::size_t>(maximumDelay_) + 1;
         const auto admittedDelay = static_cast<std::size_t>(delay);
+        const auto missing = std::max(0, delay - sourceFrames_);
         for (std::int32_t frame = 0; frame < frames; ++frame) {
             const auto read = position_ >= admittedDelay ? position_ - admittedDelay
                                                         : position_ + capacity - admittedDelay;
@@ -97,7 +108,7 @@ template <class Sample> class AlignedKey final {
                                        : Sample{0};
                 history_[plane][position_] = input;
                 if (materialize)
-                    scratch_[plane][static_cast<std::size_t>(frame)] = history_[plane][read];
+                    scratch_[plane][static_cast<std::size_t>(frame)] = frame < missing ? Sample{} : history_[plane][read];
             }
             if (++position_ == capacity)
                 position_ = 0;
@@ -106,6 +117,7 @@ template <class Sample> class AlignedKey final {
             else if (remaining_)
                 --remaining_;
         }
+        sourceFrames_ += std::min(frames, maximumDelay_ - sourceFrames_);
         statistics_.historyFrames += static_cast<std::uint64_t>(frames);
         if (!materialize)
             return {nullptr, 0, true};
@@ -118,6 +130,7 @@ template <class Sample> class AlignedKey final {
   private:
     std::array<std::vector<Sample>, 2> history_, scratch_;
     std::array<const Sample *, 2> pointers_{};
+    std::int32_t sourceFrames_ = 0;
     std::size_t position_ = 0;
     std::int32_t maximumDelay_ = 0, maximumFrames_ = 0, remaining_ = 0;
     bool prepared_ = false;

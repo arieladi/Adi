@@ -36,6 +36,7 @@ struct DevicePanelData {
     bool available = false;
     std::int32_t latency = 0;
     std::int32_t sidechainChannels = 0;
+    bool deviceKeyConnected = false;
     std::string name;
     bool enabled = true;
     // Whether it plays notes as sound: a plug-in of the instrument subtype (`plugin_refs.subtype`).

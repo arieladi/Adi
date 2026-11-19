@@ -55,7 +55,9 @@ struct Observe final:mix::EqProcessingBackend {
                  std::uint64_t b,int p) noexcept override {run(a,k,kc,n,s,b,p);}
     void process(double* const* a,const double* const* k,int kc,int n,const q::Settings& s,
                  std::uint64_t b,int p) noexcept override {run(a,k,kc,n,s,b,p);}
-    void pumpMainThread(const q::Settings& s) override {seen=s;}
+    void sourceChanged(bool) noexcept override {}
+    void setCarve(const mix::carve::Settings&) noexcept override {}
+    void pumpMainThread() override {}
     std::function<void()> onLatencyRead;
     int advertisedLatency() const noexcept override {
         if (onLatencyRead) onLatencyRead();
@@ -153,7 +155,7 @@ void publishedDesignPreview() {
 }
 void metadataAndMapping() {
     auto probe=std::make_unique<Observe>();auto* seen=probe.get();auto d=make(std::move(probe));
-    check(d&&d->loaded()&&d->paramCount()==730,"complete real EQ descriptor count");if(!d)return;
+    check(d&&d->loaded()&&d->paramCount()==740,"complete real EQ descriptor count");if(!d)return;
     check(d->processesDouble(),"backend double capability published");
     bool identity=true,metadata=true;
     for(int i=0;i<730;++i) {
@@ -166,7 +168,7 @@ void metadataAndMapping() {
     check(identity&&metadata,"stable ordered IDs and explicit band/section identity");
     check(d->paramAt(10)->name=="Band 1 Shape"&&d->paramAt(724)->name=="Band 24 Fractional Slope"&&
           d->paramAt(729)->name=="Spectral Resolution","flat selectors retain unambiguous authored band names");
-    check(!d->paramAt(-1)&&!d->paramAt(730)&&!d->getParam("730").hasReal,"analyzer control excluded");
+    check(!d->paramAt(-1)&&!d->paramAt(740)&&!d->getParam("730").hasReal,"analyzer control excluded");
     check(!d->paramAt(22)->automatable&&!d->paramAt(22)->configurable&&!set(*d,22,1),"Side Link current value retained read-only");
     check(d->paramText("10",.2)=="High Cut"&&d->paramText("12",1)=="Side", "shape and placement labels");
     check(d->paramAt(10)->choiceLabels[2]=="High Cut"&&d->paramAt(12)->choiceLabels[4]=="Side",
@@ -211,7 +213,7 @@ void strictState() {
     auto d=make(std::make_unique<Observe>());if(!d)return;
     check(set(*d,13,.1571234)&&set(*d,16,.8465123)&&set(*d,612,0),"unsnapped frequency/Q and spectral values");
     const auto state=d->saveState("state");auto payload=Payload::from_cbor(state);
-    check(payload["params"].size()==730&&payload["encoding"]=="physical-float","state carries all physical values only");
+    check(payload["params"].size()==740&&payload["encoding"]=="physical-float","state carries all physical values only");
     check(!d->loadState("other",state)&&d->saveState("other").empty(),"state roles strict");
     check(!d->setParam("013",device::ParamValue::fromNormalized(.5))&&
           !set(*d,13,std::numeric_limits<double>::quiet_NaN())&&!set(*d,13,1.01),"invalid IDs and normalized values rejected");
@@ -225,12 +227,18 @@ void strictState() {
         else if(f=="range")bad["params"]["13"]=160001;
         else if(f=="enum")bad["params"]["12"]=.5;
         else if(f=="uid")bad["uid"]="org.adidaw.mix.limiter";
-        else if(f=="version")bad["version"]=2;
+        else if(f=="version")bad["version"]=3;
         else bad["encoding"]="normalized";
         check(!d->loadState("state",Payload::to_cbor(bad))&&d->saveState("state")==state,"bad complete state cannot partially apply");
     }
     auto restored=make(std::make_unique<Observe>());
     check(restored->loadState("state",state)&&restored->saveState("state")==state,"physical state roundtrip is bit-exact");
+    auto legacy=payload; legacy["version"]=1;
+    for(int id=800;id<=809;++id) legacy["params"].erase(std::to_string(id));
+    check(set(*restored,800,1) && restored->loadState("state",Payload::to_cbor(legacy))
+          && restored->getParam("800").real==0 && std::abs(restored->getParam("801").real-15)<1e-4
+          && restored->getParam("13").real==d->getParam("13").real,
+          "version-one EQ restores its exact settings and starts Carve disabled");
     auto extra=payload;extra["future"]={{"key",42}};
     check(d->loadState("state",Payload::to_cbor(extra)),"supported state with future top-level data accepted");
     check(Payload::from_cbor(d->saveState("state"))["future"]==extra["future"],"unknown top-level fields preserved");
