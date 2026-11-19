@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/ui/shared_analysis.hpp"
+#include "adi/ui/focus_align.hpp"
 #include "adi/ui/focus_match.hpp"
 #include "adi/dsp/spectrum_average.hpp"
 #include <algorithm>
@@ -126,6 +127,103 @@ void focusScopeWindows() {
                   !adi::ui::focusScopeRange(std::array<const SharedAnalysis::Result *, 2>{ra.get(), &badStamp}),
               "overflowing stamps cannot form an independent trace or participate in a combined range");
     }
+}
+void focusAlignWindows() {
+    using adi::ui::focusReadAlign;
+    const auto stereo = [](std::int64_t track, std::int64_t stamp) {
+        SharedAnalysis::Result result;
+        result.request.track = track;
+        result.outputs = SharedAnalysis::Scope;
+        result.firstStamp = stamp;
+        result.advancing = true;
+        result.transportRevision = 12;
+        result.generation = static_cast<std::uint64_t>(track);
+        result.sourceEpoch = result.generation + 1;
+        result.windowSerial = 1;
+        result.sampleRate = 48000.;
+        result.scopeLeft.resize(64);
+        result.scopeRight.resize(64);
+        for (std::size_t i = 0; i < result.scopeLeft.size(); ++i) {
+            const auto frame = stamp + static_cast<std::int64_t>(i);
+            result.scopeLeft[i] = (frame & 1) ? .25f : -.25f;
+            result.scopeRight[i] = (frame & 2) ? -.5f : .5f;
+        }
+        return result;
+    };
+    auto a = stereo(1, 100), b = stereo(2, 108);
+    a.scopeLeft.front() = 20.f;
+    b.scopeRight.back() = -30.f;
+    allocationSizeCount = 0;
+    observeAllocationSizes = true;
+    const auto same = focusReadAlign(a, b);
+    observeAllocationSizes = false;
+    check(same && same->range.first == 108 && same->range.frames == 56 && same->range.sampleRate == 48000. &&
+              near(same->correlation, 1., 1.e-12) && allocationSizeCount == 0,
+          "Focus Align reads identical stereo only over the exact heard overlap without allocations");
+    for (auto &x : b.scopeLeft) x = 4.f + 2.f * x;
+    for (auto &y : b.scopeRight) y = -6.f + 2.f * y;
+    const auto scaled = focusReadAlign(a, b);
+    check(scaled && near(scaled->correlation, 1., 1.e-12),
+          "positive gain and independent channel DC offsets do not change Align correlation");
+    for (auto &x : b.scopeLeft) x = 9.f - x;
+    for (auto &y : b.scopeRight) y = 5.f - y;
+    const auto inverted = focusReadAlign(a, b);
+    check(inverted && near(inverted->correlation, -1., 1.e-12), "Align retains polarity for antiphase stereo");
+
+    const auto sideOnly = [](auto &result) {
+        for (std::size_t i = 0; i < result.scopeLeft.size(); ++i)
+            result.scopeRight[i] = -result.scopeLeft[i];
+    };
+    auto sideA = stereo(1, 100), sideB = stereo(2, 108);
+    sideOnly(sideA); sideOnly(sideB);
+    const auto side = focusReadAlign(sideA, sideB);
+    check(side && near(side->correlation, 1., 1.e-12),
+          "L/R that cancel in mono still produce a valid corresponding-channel reading");
+    sideB.scopeLeft.swap(sideB.scopeRight);
+    const auto swappedSide = focusReadAlign(sideA, sideB);
+    check(swappedSide && near(swappedSide->correlation, -1., 1.e-12),
+          "swapped pure Side channels invert the corresponding-channel reading");
+
+    auto dc = stereo(2, 108);
+    std::fill(dc.scopeLeft.begin(), dc.scopeLeft.end(), 0.f);
+    std::fill(dc.scopeRight.begin(), dc.scopeRight.end(), 0.f);
+    check(!focusReadAlign(a, dc), "an entirely silent input has no Align measurement");
+    std::fill(dc.scopeLeft.begin(), dc.scopeLeft.end(), .125f);
+    std::fill(dc.scopeRight.begin(), dc.scopeRight.end(), -.75f);
+    check(!focusReadAlign(a, dc), "different steady left and right DC values have no centered energy");
+    auto orthogonal = stereo(2, 108);
+    orthogonal.scopeLeft = orthogonal.scopeRight;
+    std::fill(orthogonal.scopeRight.begin(), orthogonal.scopeRight.end(), 0.f);
+    std::fill(a.scopeRight.begin(), a.scopeRight.end(), 0.f);
+    const auto unrelated = focusReadAlign(a, orthogonal);
+    check(unrelated && near(unrelated->correlation, 0., 1.e-12), "measured zero correlation is an available result");
+
+    auto invalid = stereo(2, 108);
+    ++invalid.transportRevision;
+    check(!focusReadAlign(a, invalid), "overlapping stamps from different transport revisions cannot be aligned");
+    --invalid.transportRevision;
+    invalid.advancing = false;
+    check(!focusReadAlign(a, invalid), "a parked stamp cannot establish corresponding samples");
+    invalid.advancing = true;
+    invalid.firstStamp = 149;
+    check(!focusReadAlign(a, invalid), "an overlap shorter than sixteen samples has no Align measurement");
+    invalid.firstStamp = 164;
+    check(!focusReadAlign(a, invalid), "adjacent but disjoint windows cannot be aligned");
+    invalid.firstStamp = 108;
+    invalid.sampleRate = 44100.;
+    check(!focusReadAlign(a, invalid), "different sample rates cannot share a sample interval");
+    invalid.sampleRate = a.sampleRate;
+    invalid.request.point = ScopePoint::ChainInput;
+    check(!focusReadAlign(a, invalid), "different tap placements cannot be compared as corresponding channels");
+    invalid.request.point = a.request.point;
+    invalid.request.track = a.request.track;
+    check(!focusReadAlign(a, invalid), "Align requires two different channel identities");
+    invalid.request.track = 2;
+    invalid.scopeLeft[16] = std::numeric_limits<float>::infinity();
+    check(!focusReadAlign(a, invalid), "a nonfinite raw sample invalidates the aligned measurement");
+    invalid.scopeLeft[16] = .125f;
+    invalid.nonFiniteSamples = 1;
+    check(!focusReadAlign(a, invalid), "Align respects the broker's explicit invalid-input marker");
 }
 void focusMatchWindows() {
     using namespace adi::ui;
@@ -1573,7 +1671,8 @@ void operator delete[](void *p) noexcept {::operator delete(p);}
 void operator delete(void *p,std::size_t) noexcept {::operator delete(p);}
 void operator delete[](void *p,std::size_t) noexcept {::operator delete(p);}
 int main() {
-    try { continuousCapture(); captureBoundaries(); captureSharesLiveTap(); focusScopeWindows(); focusMatchWindows(); parkedSilence(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
+    try { continuousCapture(); captureBoundaries(); captureSharesLiveTap(); focusScopeWindows(); focusAlignWindows();
+          focusMatchWindows(); parkedSilence(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
           sharedModesAndCursors(); clippedSampleWindows(); exactZeroSpectrum(); exactSilentStereoLanes(); sharedAverage(); averageActivationAndOverflow(); averageChronologyAndEpochs(); averagePreparationFailure(); averagePendingBoundaries(); averageHistoryAndSanitation(); averagePublicationFailure(); boundsAndDeviceSources(); historyRenegotiation(); fairFrameBudget(); lazyPlansAndIdleDemand(); boundedImmutableHistory(); fullHistoryBursts(); finiteExtremeSpectrum(); actualRateHistory(); lateRateAndFailedNegotiation(); stereoMeterSharingAndIntervals(); parkedStereoMeter(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);
