@@ -75,6 +75,86 @@ void exactAdapter() {
         adapter->release();
     }
 }
+
+void coldLimiterPcmMatrix() {
+    constexpr int frames = 256;
+    constexpr std::uint64_t quietCallbacks = 64;
+    constexpr std::array styles{"Transparent", "Impact", "Adaptive", "Versatile", "Drive", "Modern", "Glue", "Safety"};
+    using Audio = std::array<std::vector<float>, 2>;
+    const Audio silence{std::vector<float>(frames), std::vector<float>(frames)};
+    auto programme = silence;
+    for (int i = 0; i < frames; ++i) {
+        const auto sample = static_cast<std::size_t>(i);
+        programme[0][sample] = static_cast<float>(i % 29 - 14) * (1.f / 16.f);
+        programme[1][sample] = static_cast<float>((2 * i + 7) % 37 - 18) * (1.f / 32.f);
+    }
+    const auto render = [](device::DeviceInstance &d, Audio input, std::uint64_t block) {
+        process(d, input, 0, 117, block);
+        process(d, input, 117, frames - 117, block);
+        return input;
+    };
+    const auto exact = [](const Audio &a, const Audio &b) {
+        for (std::size_t channel = 0; channel < a.size(); ++channel)
+            if (std::memcmp(a[channel].data(), b[channel].data(), a[channel].size() * sizeof(float)) != 0)
+                return false;
+        return true;
+    };
+
+    for (const double rate : {44100., 48000.}) {
+        for (std::size_t style = 0; style < styles.size(); ++style) {
+            for (const int oversampling : {0, 1}) {
+                for (const bool truePeak : {false, true}) {
+                    const auto report = [&](bool success, const char *message) {
+                        if (!success) std::printf("  cold limiter %s %.0f Hz %dx TP %s\n", styles[style], rate,
+                                                  1 << oversampling, truePeak ? "on" : "off");
+                        check(success, message);
+                    };
+                    auto continuous = make();
+                    auto parked = make();
+                    const auto prepare = [&](device::DeviceInstance *d) {
+                        if (!d || !d->setParam("0", device::ParamValue::fromNormalized(.4)) ||
+                            !d->setParam("1", device::ParamValue::fromNormalized(static_cast<double>(style) / 7.)) ||
+                            !d->setParam("7", device::ParamValue::fromNormalized(oversampling / 5.)) ||
+                            !d->setParam("8", device::ParamValue::fromNormalized(truePeak ? 1. : 0.)) ||
+                            !d->setParam("15", device::ParamValue::fromNormalized(0.))) return false;
+                        d->prepare(rate, frames);
+                        return d->loaded() && d->getParam("0").real == 12 &&
+                            d->getParam("1").real == static_cast<double>(style) &&
+                            d->getParam("7").real == oversampling && d->getParam("8").real == truePeak &&
+                            d->getParam("15").real == 0;
+                    };
+                    const bool prepared = prepare(continuous.get()) && prepare(parked.get()) &&
+                        continuous->latencySamples() > 0 && continuous->latencySamples() == parked->latencySamples();
+                    report(prepared, "configure the real limiter style and quality with matching latency and dither off");
+                    if (!prepared) continue;
+
+                    bool initiallyQuiet = true;
+                    std::uint64_t block = 1;
+                    for (; block <= quietCallbacks; ++block)
+                        initiallyQuiet &= render(*continuous, silence, block) == silence;
+                    report(initiallyQuiet, "all 64 continuously processed cold callbacks emit silence");
+                    const auto first = render(*continuous, programme, block);
+                    report(exact(first, render(*parked, programme, block)),
+                           "omitting cold silence preserves the first programme callback exactly");
+
+                    const int drainCallbacks = 2 + (continuous->latencySamples() + frames - 1) / frames;
+                    bool delayedMatch = true, delayedProgramme = false;
+                    for (int i = 0; i < drainCallbacks; ++i) {
+                        ++block;
+                        const auto expected = render(*continuous, silence, block);
+                        delayedMatch &= exact(expected, render(*parked, silence, block));
+                        delayedProgramme |= expected != silence;
+                    }
+                    report(delayedProgramme, "the drain interval contains real delayed programme");
+                    report(delayedMatch, "omitting cold silence preserves every sample over the delayed drain interval");
+                    continuous->release();
+                    parked->release();
+                }
+            }
+        }
+    }
+}
+
 void loudnessMaximaFollowPublishedReadings() {
     l::LoudnessMeter meter;
     meter.prepare(48000, 2);
@@ -484,6 +564,6 @@ void disableAtLatencyOffer() {
 }
 }
 int main() {
-    exactAdapter();loudnessDemand();loudnessMaximaFollowPublishedReadings();parametersAndState();capabilitiesAndPolicy();layouts();exportConfigurationAutomation();latencyHandoff();disableAtLatencyOffer();
+    exactAdapter();coldLimiterPcmMatrix();loudnessDemand();loudnessMaximaFollowPublishedReadings();parametersAndState();capabilitiesAndPolicy();layouts();exportConfigurationAutomation();latencyHandoff();disableAtLatencyOffer();
     std::printf("mix limiter: %d checks, %d failures\n",checks,failures);return failures?1:0;
 }
