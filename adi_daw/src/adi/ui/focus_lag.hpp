@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -24,6 +25,12 @@ struct FocusLagPreview {
     std::int32_t lagSamples = 0; // positive when B is late
     double correlation = 0.;   // signed, independently of lag
 };
+
+[[nodiscard]] inline std::optional<FocusLagPreview>
+focusFindLagOnTaps(const FocusLagRequest &,
+                  const std::array<std::shared_ptr<const engine::ScopeTap>, 2> &) noexcept {
+    return {};
+}
 
 // One explicit analysis job over immutable raw samples. The caller owns the
 // current transport/source witnesses and must exclude ambiguous loop passes.

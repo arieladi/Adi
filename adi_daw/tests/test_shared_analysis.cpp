@@ -662,6 +662,67 @@ void focusLagPreviewCases() {
     b.scopeRight.back() = std::numeric_limits<float>::quiet_NaN();
     check(!focusFindLag(request, a, b), "non-finite raw input invalidates the whole requested interval");
 }
+void focusLagTapReads() {
+    using namespace adi::ui;
+    constexpr auto frames = FocusLagRequest::kFrames;
+    constexpr auto frameCount = static_cast<std::int32_t>(frames);
+    constexpr std::int64_t first = 25000, end = first + frameCount;
+    constexpr std::int32_t delay = 137;
+    constexpr std::uint64_t revision = 9;
+    std::array<float, frames> main, target{};
+    std::uint32_t bits = 0xdeadbeefu;
+    for (std::size_t i = 0; i < frames; ++i) {
+        bits = bits * 1664525u + 1013904223u;
+        main[i] = static_cast<float>(bits >> 16) / 65536.f - .5f;
+        if (i >= static_cast<std::size_t>(delay)) target[i] = main[i - static_cast<std::size_t>(delay)];
+    }
+    auto a = std::make_shared<ScopeTap>(48000., .25);
+    auto b = std::make_shared<ScopeTap>(48000., .25);
+    a->write(main.data(), nullptr, frameCount, first, true, revision);
+    a->write(static_cast<const float *>(nullptr), nullptr, 64, end, true, revision);
+    constexpr std::int32_t split = 1536;
+    b->write(target.data(), nullptr, split, first, true, revision);
+    b->write(target.data() + split, nullptr, frameCount - split, first + split, true, revision);
+    FocusLagRequest request{{FocusScopeBarSource{{1}, a->generation()}, FocusScopeBarSource{{2}, b->generation()}},
+                            revision, first, end + 64, 960};
+    allocationSizeCount = 0;
+    observeAllocationSizes = true;
+    const auto measured = focusFindLagOnTaps(request, {a, b});
+    observeAllocationSizes = false;
+    check(measured && measured->lagSamples == delay && near(measured->correlation, 1., 1e-12) &&
+              allocationSizeCount == 0 && a->written() == frameCount + 64 && b->written() == frameCount,
+          "unequal physical heads resolve the same exact heard interval without allocation or tap mutation");
+    request.heardEnd = end - 1;
+    check(!focusFindLagOnTaps(request, {a, b}), "Align declines a requested interval beyond the heard position");
+    request.heardEnd = end;
+    check(!focusFindLagOnTaps(request, {a, b}), "Align declines a future last-stamp witness");
+    request.heardEnd = end + 768;
+
+    const auto alternate = [&](double rate = 48000., double seconds = .25) {
+        auto tap = std::make_shared<ScopeTap>(rate, seconds);
+        request.sources[1].generation = tap->generation();
+        return tap;
+    };
+    auto other = alternate();
+    other->write(target.data(), nullptr, frameCount - 1, first, true, revision);
+    check(!focusFindLagOnTaps(request, {a, other}), "one absent sample makes the requested history incomplete");
+    check(!focusFindLagOnTaps(request, {a, b}), "the old tap cannot stand in for its new generation");
+    other = alternate();
+    other->write(target.data(), nullptr, split, first, true, revision - 1);
+    other->write(target.data() + split, nullptr, frameCount - split, first + split, true, revision);
+    check(!focusFindLagOnTaps(request, {a, other}), "a matching final stamp cannot hide a prior transport boundary");
+    other = alternate();
+    other->write(target.data(), nullptr, frameCount, first, false, revision);
+    check(!focusFindLagOnTaps(request, {a, other}), "parked audio does not identify a heard interval");
+    other = alternate(44100.);
+    other->write(target.data(), nullptr, frameCount, first, true, revision);
+    check(!focusFindLagOnTaps(request, {a, other}), "mixed sample rates cannot share a lag sample grid");
+    other = alternate(48000., .1);
+    other->write(target.data(), nullptr, frameCount, first, true, revision);
+    other->write(static_cast<const float *>(nullptr), nullptr, 768, end, true, revision);
+    check(other->oldest() > 0 && !focusFindLagOnTaps(request, {a, other}),
+          "a ring that has overwritten the first sample refuses the exact wanted interval");
+}
 void parkedSilence() {
     Fixture f;
     auto request = SharedAnalysis::Request{1};
@@ -2080,7 +2141,7 @@ void operator delete[](void *p) noexcept {::operator delete(p);}
 void operator delete(void *p,std::size_t) noexcept {::operator delete(p);}
 void operator delete[](void *p,std::size_t) noexcept {::operator delete(p);}
 int main() {
-    try { continuousCapture(); captureBoundaries(); captureSharesLiveTap(); focusScopeBarTiming(); focusScopeBarProjection(); focusScopeWindows(); focusBarScopeBroker(); focusBarScopeBrokerBoundaries(); focusScopeSumProjection(); focusScopeFlatPath(); focusLagPreviewCases(); parkedSilence(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
+    try { continuousCapture(); captureBoundaries(); captureSharesLiveTap(); focusScopeBarTiming(); focusScopeBarProjection(); focusScopeWindows(); focusBarScopeBroker(); focusBarScopeBrokerBoundaries(); focusScopeSumProjection(); focusScopeFlatPath(); focusLagPreviewCases(); focusLagTapReads(); parkedSilence(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
           sharedModesAndCursors(); clippedSampleWindows(); exactZeroSpectrum(); exactSilentStereoLanes(); sharedAverage(); averageActivationAndOverflow(); averageChronologyAndEpochs(); averagePreparationFailure(); averagePendingBoundaries(); averageHistoryAndSanitation(); averagePublicationFailure(); boundsAndDeviceSources(); historyRenegotiation(); fairFrameBudget(); lazyPlansAndIdleDemand(); boundedImmutableHistory(); fullHistoryBursts(); finiteExtremeSpectrum(); actualRateHistory(); lateRateAndFailedNegotiation(); stereoMeterSharingAndIntervals(); stereoMeterTransportContinuity(); parkedStereoMeter(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);
