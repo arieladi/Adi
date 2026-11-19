@@ -717,9 +717,22 @@ void focusLagWorkerJob(adi::ui::FocusLagRequest request, const std::shared_ptr<S
     auto wrongGeneration = request;
     ++wrongGeneration.sources[1].generation;
     check(!broker.requestFocusLag(wrongGeneration), "a request for an obsolete tap generation is refused before scheduling");
+    auto shortHistory = request;
+    shortHistory.firstStamp += 20000;
+    shortHistory.heardEnd += 20000;
+    auto refused = broker.requestFocusLag(shortHistory);
+    broker.pump();
+    check(refused && refused.status() == Status::Refused && !refused.read(),
+          "an accepted task with insufficient stamped history returns a clean refusal");
+
+    auto rebound = broker.requestFocusLag(request);
     scope.reset();
     check(!broker.requestFocusLag(request) && acquired >= 2 && released == 1,
           "Align needs both existing source demands and never revives a released tap");
+    scope = broker.acquire(scopeRequest);
+    broker.pump();
+    check(scope.available() && rebound && rebound.status() == Status::Refused && !rebound.read(),
+          "reattachment of the same physical tap cannot revive a request from the former binding");
 }
 void focusLagTapReads() {
     using namespace adi::ui;
