@@ -120,7 +120,7 @@ void coldLimiterPcmMatrix() {
                         d->prepare(rate, frames);
                         return d->loaded() && d->getParam("0").real == 12 &&
                             d->getParam("1").real == static_cast<double>(style) &&
-                            d->getParam("7").real == oversampling && d->getParam("8").real == truePeak &&
+                            d->getParam("7").real == oversampling && d->getParam("8").real == static_cast<double>(truePeak) &&
                             d->getParam("15").real == 0;
                     };
                     const bool prepared = prepare(continuous.get()) && prepare(parked.get()) &&
@@ -139,12 +139,25 @@ void coldLimiterPcmMatrix() {
 
                     const int drainCallbacks = 2 + (continuous->latencySamples() + frames - 1) / frames;
                     bool delayedMatch = true, delayedProgramme = false;
+                    std::size_t numericalDifferences = 0;
+                    double peakError = 0., differenceEnergy = 0.;
                     for (int i = 0; i < drainCallbacks; ++i) {
                         ++block;
                         const auto expected = render(*continuous, silence, block);
-                        delayedMatch &= exact(expected, render(*parked, silence, block));
+                        const auto actual = render(*parked, silence, block);
+                        delayedMatch &= exact(expected, actual);
                         delayedProgramme |= expected != silence;
+                        for (std::size_t channel = 0; channel < expected.size(); ++channel)
+                            for (std::size_t sample = 0; sample < expected[channel].size(); ++sample) {
+                                const double error = static_cast<double>(expected[channel][sample]) - actual[channel][sample];
+                                numericalDifferences += error != 0.;
+                                peakError = std::max(peakError, std::abs(error));
+                                differenceEnergy += error * error;
+                            }
                     }
+                    if (!delayedMatch)
+                        std::printf("  numericalDifferences=%zu peak=%.12g rms=%.12g\\n", numericalDifferences,
+                                    peakError, std::sqrt(differenceEnergy / (2. * frames * drainCallbacks)));
                     report(delayedProgramme, "the drain interval contains real delayed programme");
                     report(delayedMatch, "omitting cold silence preserves every sample over the delayed drain interval");
                     continuous->release();
