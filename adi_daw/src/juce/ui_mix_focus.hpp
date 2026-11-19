@@ -75,6 +75,7 @@ class MixFocus final : public juce::Component, private juce::ComponentListener {
     std::optional<FocusScopeRange> scopeRange_;
     std::optional<FocusSumReading> sum_;
     std::optional<FocusMatchReading> match_;
+    std::uint64_t matchTransportRevision_ = 0;
     std::weak_ptr<SharedAnalysis> matchBroker_;
     juce::Path matchPath_;
     juce::String matchCaption_;

@@ -183,6 +183,18 @@ class TransportMailbox {
     void publish(const engine::Transport &t) noexcept {
         playing_.store(t.playing(), std::memory_order_relaxed);
         position_.store(t.position(), std::memory_order_relaxed);
+        const auto revision = t.revision();
+        if (revision != lastPublishedRevision_) {
+            lastPublishedRevision_ = revision;
+            revision_.store(revision, std::memory_order_release);
+        }
+    }
+    // UI producer. A queued transport command makes captured audio ineligible
+    // until the driver has published the command's resulting transport epoch.
+    [[nodiscard]] std::uint64_t settledRevision() const noexcept {
+        if (write_.load(std::memory_order_relaxed) != read_.load(std::memory_order_acquire))
+            return 0;
+        return revision_.load(std::memory_order_acquire);
     }
     // UI producer sees the last queued intent until the driver acknowledges it.
     bool desiredPlaying() const noexcept {
@@ -210,5 +222,7 @@ class TransportMailbox {
     std::atomic<bool> playing_{false};
     std::atomic<double> sampleRate_{0};
     std::atomic<std::int64_t> position_{0};
+    std::atomic<std::uint64_t> revision_{0};
+    std::uint64_t lastPublishedRevision_ = 0; // driver only
 };
 } // namespace adi::ui

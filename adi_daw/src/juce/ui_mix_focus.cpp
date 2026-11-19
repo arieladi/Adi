@@ -190,6 +190,7 @@ std::array<const MixFocus::Member *, 2> MixFocus::matchMembers() const noexcept 
 bool MixFocus::canLearnMatch(const std::array<const Member *, 2> &pair) const noexcept {
     return isShowing() && !suspended_ && !scope.getToggleState() && scopePlaying_ &&
            alignment_ == Alignment::Ready && pair[0] && pair[1] && pair[0]->data && pair[1]->data &&
+           pair[0]->data->transportRevision == root_.settledTransportRevision() &&
            focusMatchCompatible(*pair[0]->data, *pair[1]->data);
 }
 void MixFocus::clearMatchPreview() {
@@ -231,9 +232,11 @@ void MixFocus::learnMatchPreview() {
     const auto *main = reader.findTrack(learned->main);
     const auto *target = reader.findTrack(learned->target);
     if (!main || !target) return;
-    matchCaption_ = " / Match " + juce::String::fromUTF8(target->name.c_str()) + " toward " +
-                    juce::String::fromUTF8(main->name.c_str()) + " (+/-" +
-                    juce::String(static_cast<int>(matchDisplayDb)) + " dB)";
+    auto caption = " / Match " + juce::String::fromUTF8(target->name.c_str()) + " toward " +
+                   juce::String::fromUTF8(main->name.c_str()) + " (+/-" +
+                   juce::String(static_cast<int>(matchDisplayDb)) + " dB)";
+    if (root_.settledTransportRevision() != pair[0]->data->transportRevision) return;
+    matchCaption_ = std::move(caption);
     match_ = std::move(learned);
     matchBroker_ = owner;
     updateMatchControls();
@@ -405,6 +408,11 @@ void MixFocus::frame(const SnapshotReader &reader) {
     if (scopePlaying_ != playing) {
         scopePlaying_ = playing;
         redraw_ = true;
+    }
+    const auto revision = root_.settledTransportRevision();
+    if (matchTransportRevision_ != revision) {
+        matchTransportRevision_ = revision;
+        updateMatchControls();
     }
     const bool scopeShown = scope.getToggleState();
     if (scopeShown && !playing) {
