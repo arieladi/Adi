@@ -14,6 +14,7 @@
 #include <memory>
 #include <limits>
 #include <numbers>
+#include <optional>
 #include <new>
 #include <stdexcept>
 #include <thread>
@@ -1504,6 +1505,127 @@ void fullHistoryBursts() {
     check(lease.read() && !lease.read()->columns.empty() && lease.read()->columns.front().firstStamp >= 48000,
           "staged history cannot cross a real discontinuity");
 }
+template <class Request>
+void selectTestSpectrogramGrouping(Request &request, std::size_t windows) {
+    // The old broker still compiles and presents its real one-hop history,
+    // which fails the grouped assertions. An owner can adapt this small seam.
+    if constexpr (requires { request.spectrogramWindowsPerColumn = windows; })
+        request.spectrogramWindowsPerColumn = windows;
+}
+
+template <class Column>
+std::optional<std::int64_t> firstGroupSequence(const Column &column) {
+    if constexpr (requires { column.firstSequence; })
+        return column.firstSequence;
+    return std::nullopt;
+}
+
+void groupedHistoryPublication() {
+    Fixture fixture;
+    auto &broker = fixture.broker;
+    constexpr int fft = 1024, hop = fft / 4;
+    constexpr std::size_t windowsPerColumn = 3; // Synthetic contract case, independent of reference presets.
+    SharedAnalysis::Request ordinary{1};
+    ordinary.outputs = SharedAnalysis::Spectrum | SharedAnalysis::Spectrogram;
+    const auto raw = broker.acquire(ordinary);
+    auto group = ordinary;
+    group.outputs = SharedAnalysis::Spectrogram;
+    selectTestSpectrogramGrouping(group, windowsPerColumn);
+    const auto clearedView = broker.acquire(group), keepingView = broker.acquire(group);
+    check(raw && clearedView && keepingView && fixture.acquireCalls == 1 && broker.stats().spectralPlans == 1,
+          "one-hop and grouped histories on the same input share the physical tap and transform plan");
+
+    const auto feed = [&](int count, std::int64_t stamp, std::uint64_t revision, int bin, float level) {
+        std::array<float, fft> samples{};
+        for (int i = 0; i < count; ++i) {
+            const double angle = 2. * std::numbers::pi * static_cast<double>(i * bin) / fft;
+            samples[static_cast<std::size_t>(i)] = level * static_cast<float>(std::cos(angle));
+        }
+        fixture.tap->write(samples.data(), samples.data(), count, stamp, true, revision);
+        broker.pump();
+    };
+    const auto initial = broker.stats();
+    constexpr std::array bins{17, 201, 91};
+    constexpr std::array levels{.25f, .9f, .6f};
+    std::array<std::vector<float>, windowsPerColumn> rawBins;
+    SharedAnalysis::Lease::SourcePosition clearAt{};
+    for (std::size_t index = 0; index < windowsPerColumn; ++index) {
+        const auto at = index * static_cast<std::size_t>(hop);
+        feed(index == 0 ? fft : hop, index == 0 ? 0 : fft - hop + static_cast<std::int64_t>(at), 1,
+             bins[index], levels[index]);
+        const auto rawHop = raw.read();
+        check(rawHop && rawHop->columns.size() == index + 1 && rawHop->columns.back().binsDbfs &&
+                  rawHop->columns.back().firstStamp == static_cast<std::int64_t>(at) &&
+                  exactBins(*rawHop->columns.back().binsDbfs, rawHop->binsDbfs),
+              "the default history retains each raw hop without changing its bins");
+        if (rawHop)
+            rawBins[index] = rawHop->binsDbfs;
+        if (index == 0)
+            clearAt = clearedView.sourcePosition();
+        if (index + 1 < windowsPerColumn) {
+            const auto partial = keepingView.read();
+            check(!partial || (partial->columns.empty() && partial->historySerial == 0),
+                  "a partial group never publishes a spectrogram column or advances its serial");
+        }
+    }
+    auto maximum = rawBins[0];
+    if (maximum.size() == rawBins[1].size() && maximum.size() == rawBins[2].size()) {
+        for (std::size_t j = 0; j < maximum.size(); ++j)
+            maximum[j] = std::max({maximum[j], rawBins[1][j], rawBins[2][j]});
+    }
+    check(!maximum.empty() && std::none_of(rawBins.begin(), rawBins.end(),
+              [&](const auto &rawHopBins) { return exactBins(rawHopBins, maximum); }),
+          "stimulus has distinct peaks from separate hops and a peak column cannot equal any single raw hop");
+    const auto first = keepingView.read();
+    check(first && first == clearedView.read() && first->columns.size() == 1 &&
+              first->columns.front().serial == 1 && first->columns.front().firstStamp == 0 &&
+              firstGroupSequence(first->columns.front()) == 0 && first->columns.front().binsDbfs &&
+              exactBins(*first->columns.front().binsDbfs, maximum),
+          "one completed group shares an immutable column with an exact bin maximum and original start");
+    check(broker.stats().transforms - initial.transforms == windowsPerColumn &&
+              broker.stats().analysisWindows - initial.analysisWindows == windowsPerColumn,
+          "two grouped consumers and the raw spectrum require exactly one transform per real hop");
+
+    // Clear is a local view interval. Its source fence is a physical written
+    // sequence, not a transport stamp, column serial or last contributing window.
+    // Preserve the ordinary overlapping-window rule: the *first* contributing
+    // window must have finished after Clear, even if it began before it.
+    const auto eligibleAfterClear = [&](const auto &publication, const auto &column) {
+        const auto sequence = firstGroupSequence(column);
+        return clearAt.generation && publication.generation == clearAt.generation && sequence &&
+               *sequence >= 0 && *sequence <= std::numeric_limits<std::int64_t>::max() - fft &&
+               *sequence + fft > clearAt.written;
+    };
+    for (int index = 3; index < 6; ++index)
+        feed(hop, fft + static_cast<std::int64_t>(index - 1) * hop, 1, 17, .08f);
+    const auto next = clearedView.read();
+    check(clearAt.written == fft && next && next == keepingView.read() && next->columns.size() == 2 &&
+              next->columns[0].serial == 1 && next->columns[1].serial == 2 &&
+              !eligibleAfterClear(*next, next->columns[0]) && eligibleAfterClear(*next, next->columns[1]) &&
+              firstGroupSequence(next->columns[1]) == 3 * hop,
+          "local Clear can exclude a late-completing pre-fence group without taking it from the other view");
+
+    feed(hop, fft + 5 * hop, 1, 17, .95f);
+    constexpr std::int64_t locatedStamp = 48000;
+    const auto locatedSequence = fixture.tap->written();
+    feed(fft, locatedStamp, 2, 17, .06f);
+    feed(hop, locatedStamp + fft, 2, 17, .04f);
+    const auto partialAfterSeek = keepingView.read();
+    check(!partialAfterSeek || (next && partialAfterSeek->sourceEpoch != next->sourceEpoch &&
+                               partialAfterSeek->columns.empty()),
+          "a new transport epoch drops complete and partial history and cannot borrow old group peaks");
+    feed(hop, locatedStamp + fft + hop, 2, 17, .03f);
+    const auto located = keepingView.read(), currentRaw = raw.read();
+    check(located && currentRaw && located->transportRevision == 2 && located->columns.size() == 1 &&
+              located->columns.front().firstStamp == locatedStamp &&
+              firstGroupSequence(located->columns.front()) == locatedSequence &&
+              located->columns.front().binsDbfs && located->columns.front().binsDbfs->size() > 17 &&
+              (*located->columns.front().binsDbfs)[17] < -20.f,
+          "the first post-seek group keeps new physical sequence and cannot retain the old loudest bin");
+    check(broker.stats().transforms - initial.transforms == 10 &&
+              broker.stats().analysisWindows - initial.analysisWindows == 10,
+          "Clear and seek leave transforms tied to the ten admitted source windows");
+}
 void finiteExtremeSpectrum() {
     using Channel = SharedAnalysis::Channel;
     for (const auto channel : {Channel::Mid, Channel::Side, Channel::Left, Channel::StereoPower}) {
@@ -1951,7 +2073,7 @@ void operator delete(void *p,std::size_t) noexcept {::operator delete(p);}
 void operator delete[](void *p,std::size_t) noexcept {::operator delete(p);}
 int main() {
     try { continuousCapture(); captureBoundaries(); captureSharesLiveTap(); focusScopeBarTiming(); focusScopeBarProjection(); focusScopeWindows(); focusBarScopeBroker(); focusBarScopeBrokerBoundaries(); focusScopeSumProjection(); focusScopeFlatPath(); parkedSilence(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
-          sharedModesAndCursors(); clippedSampleWindows(); exactZeroSpectrum(); exactSilentStereoLanes(); sharedAverage(); averageActivationAndOverflow(); averageChronologyAndEpochs(); averagePreparationFailure(); averagePendingBoundaries(); averageHistoryAndSanitation(); averagePublicationFailure(); boundsAndDeviceSources(); historyRenegotiation(); fairFrameBudget(); lazyPlansAndIdleDemand(); boundedImmutableHistory(); fullHistoryBursts(); finiteExtremeSpectrum(); actualRateHistory(); lateRateAndFailedNegotiation(); stereoMeterSharingAndIntervals(); stereoMeterTransportContinuity(); parkedStereoMeter(); }
+          sharedModesAndCursors(); clippedSampleWindows(); exactZeroSpectrum(); exactSilentStereoLanes(); sharedAverage(); averageActivationAndOverflow(); averageChronologyAndEpochs(); averagePreparationFailure(); averagePendingBoundaries(); averageHistoryAndSanitation(); averagePublicationFailure(); boundsAndDeviceSources(); historyRenegotiation(); fairFrameBudget(); lazyPlansAndIdleDemand(); boundedImmutableHistory(); fullHistoryBursts(); groupedHistoryPublication(); finiteExtremeSpectrum(); actualRateHistory(); lateRateAndFailedNegotiation(); stereoMeterSharingAndIntervals(); stereoMeterTransportContinuity(); parkedStereoMeter(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
