@@ -5,6 +5,7 @@
 #include "adi/media/collect_export.hpp"
 #include "adi/mix_function_edit.hpp"
 #include "adi/device_key_routes.hpp"
+#include "juce/mix_eq_host.hpp"
 #include "juce/mix_function_host.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
@@ -75,6 +76,8 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
 }
 ProjectDocument::~ProjectDocument() {
     for (const auto& item : limiterReductionSources_)
+        if (const auto mailbox = item.second.mailbox.lock()) mailbox->revokeObservers();
+    for (const auto& item : carveReductionSources_)
         if (const auto mailbox = item.second.mailbox.lock()) mailbox->revokeObservers();
     analysis_->shutdown();
 }
@@ -239,6 +242,7 @@ bool ProjectDocument::synchronise() {
         const auto keyed = session_.refreshDeviceKeys(*store_, view_.committedImage());
         const bool refreshed = keyed ? *keyed : session_.refresh(*store_);
         refreshLimiterReductionSources();
+        if (!carveReductionSources_.empty()) refreshCarveReductionSources();
         if (!refreshed) {
             error_ = session_.error();
             return false;
@@ -314,6 +318,9 @@ void ProjectDocument::tick(std::int64_t milliseconds) {
     if (!limiterReductionSources_.empty() &&
         limiterReductionPublication_ != session_.graph().stats().published)
         refreshLimiterReductionSources();
+    if (!carveReductionSources_.empty() &&
+        carveReductionPublication_ != session_.graph().stats().published)
+        refreshCarveReductionSources();
     std::vector<OpRequest> requests;
     parameterOps_.drain(captureNowMs(), requests);
     commitCaptured(requests);
@@ -403,6 +410,42 @@ mix::limiter::ReductionMailbox::Lease ProjectDocument::observeLimiterReduction(
     auto mailbox = device::limiterReductionSource(*target);
     auto lease = mix::limiter::ReductionMailbox::observe(mailbox);
     if (lease) limiterReductionSources_.insert_or_assign(id, ReductionSource{expected, mailbox});
+    return lease;
+}
+device::DeviceInstance* ProjectDocument::carveReductionTarget(
+    std::int64_t id, const engine::DeviceRuntimeToken& expected) {
+    const auto* entry = session_.entryFor(id);
+    if (!entry || entry->retired || entry->parked || entry->placeholder ||
+        entry->resolvedUid != "org.adidaw.mix.eq") return nullptr;
+    auto* instance = session_.resolveDevice(expected);
+    auto* node = session_.nodeFor(id);
+    const auto* graph = session_.graph().currentGraph();
+    const auto rate = session_.spec().sampleRate;
+    if (!instance || instance != session_.instanceFor(id) || !instance->loaded() ||
+        !node || node->bypassed() || !graph || !graph->hasDeviceKey(*node) ||
+        rate < 44100. || rate > 384000. ||
+        instance->getParam(device::mixEqCarveEnableParameter).normalized < .5) return nullptr;
+    return instance;
+}
+void ProjectDocument::refreshCarveReductionSources() {
+    carveReductionPublication_ = session_.graph().stats().published;
+    std::erase_if(carveReductionSources_, [this](const auto& item) {
+        const auto& [id, source] = item;
+        const auto mailbox = source.mailbox.lock();
+        if (!mailbox || !mailbox->observationEpoch()) return true;
+        if (carveReductionTarget(id, source.expected)) return false;
+        mailbox->revokeObservers();
+        return true;
+    });
+}
+mix::carve::ReductionMailbox::Lease ProjectDocument::observeCarveReduction(
+    std::int64_t id, const engine::DeviceRuntimeToken& expected) {
+    refreshCarveReductionSources();
+    auto* target = carveReductionTarget(id, expected);
+    if (!target) return {};
+    auto mailbox = device::carveReductionSource(*target);
+    auto lease = mix::carve::ReductionMailbox::observe(mailbox);
+    if (lease) carveReductionSources_.insert_or_assign(id, CarveReductionSource{expected, mailbox});
     return lease;
 }
 bool ProjectDocument::autoGainStage(bool lufs) {
@@ -945,6 +988,7 @@ void ProjectDocument::prepare(double rate, std::int32_t frames) {
     session_.prepare(rate, frames);
     mailbox_.setSampleRate(rate);
     refreshLimiterReductionSources();
+    if (!carveReductionSources_.empty()) refreshCarveReductionSources();
     analysis_->refreshSources(true);
 }
 void ProjectDocument::release() { session_.release(); }

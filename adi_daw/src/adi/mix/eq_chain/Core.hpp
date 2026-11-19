@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "Settings.hpp"
+#include "../carve/Core.hpp"
+#include <optional>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -78,11 +80,14 @@ class Core final {
     // Changing 1 <-> 2 without reset is rejected before changing any samples.
     // The caller also resets/reprepares on a key-source identity change; raw
     // pointers can vary between ordinary segments and do not identify a route.
-    // Float/double calls may not alternate within a prepared stream.
+    // Float/double calls may not alternate within a prepared stream. A
+    // non-null observation receives only this segment's admitted Carve state.
     bool process(float *const *main, const float *const *key, std::int32_t keyChannels, std::int32_t frames,
-                 const Settings &, BlockContext) noexcept;
+                 const Settings &, BlockContext,
+                 std::optional<carve::ReductionSnapshot> *observation = nullptr) noexcept;
     bool process(double *const *main, const double *const *key, std::int32_t keyChannels, std::int32_t frames,
-                 const Settings &, BlockContext) noexcept;
+                 const Settings &, BlockContext,
+                 std::optional<carve::ReductionSnapshot> *observation = nullptr) noexcept;
     // Audio-owner diagnostics, or after stopping. Not a concurrent UI snapshot.
     [[nodiscard]] Statistics statistics() const noexcept;
     [[nodiscard]] double learnedThreshold(std::size_t band) const noexcept;

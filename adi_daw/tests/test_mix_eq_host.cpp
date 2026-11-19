@@ -43,6 +43,7 @@ void check(bool ok,const char* message){++checks;if(!ok){++failures;std::printf(
 struct Observe final:mix::EqProcessingBackend {
     q::Settings prepared{},seen{};std::uint64_t serial=0;int configured=0,keyChannels=0,frames=0,calls=0;
     int latency=0,releases=0,prepares=0;bool doubles=true;
+    int observedCarveSegments = 0;
     bool supportsDouble() const noexcept override {return doubles;}
     void prepare(double,std::int32_t,std::int32_t,const q::Settings& s) override {++prepares;prepared=seen=s;}
     void release() noexcept override {++releases;}
@@ -52,9 +53,15 @@ struct Observe final:mix::EqProcessingBackend {
         for(int i=0;i<n;++i)audio[0][i]+=static_cast<Sample>(key&&key[0]?key[0][i]:0);
     }
     void process(float* const* a,const float* const* k,int kc,int n,const q::Settings& s,
-                 std::uint64_t b,int p) noexcept override {run(a,k,kc,n,s,b,p);}
+                 std::uint64_t b,int p,std::optional<mix::carve::ReductionSnapshot>* observation) noexcept override {
+        if (observation) { observation->reset(); ++observedCarveSegments; }
+        run(a,k,kc,n,s,b,p);
+    }
     void process(double* const* a,const double* const* k,int kc,int n,const q::Settings& s,
-                 std::uint64_t b,int p) noexcept override {run(a,k,kc,n,s,b,p);}
+                 std::uint64_t b,int p,std::optional<mix::carve::ReductionSnapshot>* observation) noexcept override {
+        if (observation) { observation->reset(); ++observedCarveSegments; }
+        run(a,k,kc,n,s,b,p);
+    }
     void sourceChanged(bool) noexcept override {}
     void setFocus(bool,const mix::focus::Settings&) noexcept override {}
     void setCarve(const mix::carve::Settings&) noexcept override {}
@@ -121,6 +128,55 @@ void pairPublication() {
     writer.join();
     check(completePairs && !refused.load(std::memory_order_relaxed),
           "callback refresh sees complete native EQ coordinate pairs during publication");
+}
+void carveObservationDemand() {
+    namespace carve = mix::carve;
+    auto probe = std::make_unique<Observe>();
+    auto* backend = probe.get();
+    auto device = make(std::move(probe));
+    if (!device) { check(false, "Carve observer fixture loads EQ"); return; }
+    device->prepare(48000, 64);
+    const auto source = device::carveReductionSource(*device);
+    if (!source) { check(false, "prepared EQ exports a Carve source"); return; }
+    std::array<float, 64> left{}, right{};
+    std::array<float*, 2> output{left.data(), right.data()};
+    engine::NodeIo io;
+    io.out = output.data();
+    io.channels = 2;
+    io.frames = 64;
+    io.keySource = {2, 7, 1};
+    const auto process = [&] {
+        ++io.renderBlock;
+        inAudio = true;
+        device->process(io);
+        inAudio = false;
+    };
+    process();
+    auto first = carve::ReductionMailbox::observe(source);
+    auto second = carve::ReductionMailbox::observe(source);
+    check(first && second && !first.read() && !second.read() && backend->observedCarveSegments == 0,
+          "ordinary processing before demand calculates and publishes no Carve observation");
+    process();
+    const auto a = first.read(), b = second.read();
+    check(a && b && a->renderBlock == 2 && b->renderBlock == a->renderBlock &&
+              backend->observedCarveSegments == 1,
+          "two views share one observed callback");
+    first.reset();
+    io.exporting = true;
+    process();
+    io.exporting = false;
+    check(second.read() && second.read()->renderBlock == 2 && backend->observedCarveSegments == 1,
+          "export advances audio without publishing visible frames");
+    second.reset();
+    process();
+    auto next = carve::ReductionMailbox::observe(source);
+    check(next && !next.read() && backend->observedCarveSegments == 1,
+          "last unsubscribe stops telemetry and a renewed lease sees no hidden audio");
+    process();
+    check(next.read() && next.read()->renderBlock == 5 && backend->observedCarveSegments == 2,
+          "new demand starts at a freshly observed callback");
+    device->release();
+    check(!next && !next.read(), "release withdraws the old frame and lease");
 }
 bool set(device::DeviceInstance& d,std::size_t id,double value) {
     return d.setParam(std::to_string(id),device::ParamValue::fromNormalized(value));
@@ -400,7 +456,8 @@ int main() {
     check(!make(std::make_unique<Observe>(),2,"vst3"),"ordinary plugin never relabelled native EQ");
     auto narrow=std::make_unique<Observe>();narrow->doubles=false;auto d=make(std::move(narrow));
     check(d&&!d->processesDouble(),"narrow-only provider does not claim native double");
-    publishedDesignPreview();metadataAndMapping();strictState();pairPublication();offsetsAndEvents<float>();offsetsAndEvents<double>();
+    publishedDesignPreview();metadataAndMapping();strictState();pairPublication();carveObservationDemand();
+    offsetsAndEvents<float>();offsetsAndEvents<double>();
     prepareLifecycle();duplicatePrepareKeepsProcessing();continuousPrepare<float>();continuousPrepare<double>();
     for(const auto rate:{44100.,48000.,96000.})for(const int channels:{1,2}){exactCore<float>(channels,rate);exactCore<double>(channels,rate);}
     check(allocations==0&&deallocations==0,"native controller and direct core allocate/free nothing during callbacks");

@@ -384,10 +384,22 @@ void nativeSerialEqThroughDeviceCallback(KeyedTool tool) {
         check(redone && keyVisible() && unity(), "routed silence keeps the key identity and passes programme");
         key.amplitude = .8;
         check(redone && reducing(), "a key wakes after routed silence");
+        auto carveView = carve ? document->observeCarveReduction(30, target.runtime)
+                              : mix::carve::ReductionMailbox::Lease{};
+        if (carve) {
+            check(carveView && !carveView.read(), "the routed document acquires a fresh Carve view");
+            const bool audible = reducing();
+            const auto frame = carveView.read();
+            check(audible && frame && frame->keyRoute != 0 && frame->reduction && frame->reduction->active(),
+                  "the document shares the actual Carve reduction without changing routed audio");
+        }
         const auto priorRemoval = head();
         const bool removed = redone && document->setDeviceKey(target, {}, "post_mixer");
         check(removed && !keyVisible() && unity() && eq->latencySamples() == 0,
               "an armed stage settles to programme after removing the route");
+        if (carve)
+            check(!carveView && !carveView.read() && !document->observeCarveReduction(30, target.runtime),
+                  "a missing realised key revokes the old Carve frame and refuses observation");
         const bool restored = removed && document->ops().undo().ok && document->synchronise();
         check(restored && head() == priorRemoval && keyVisible() && reducing() &&
                   document->session().instanceFor(30) == eq,

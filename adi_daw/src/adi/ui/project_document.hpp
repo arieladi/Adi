@@ -7,6 +7,7 @@
 #include "adi/engine/session.hpp"
 #include "adi/history.hpp"
 #include "adi/mix_functions.hpp"
+#include "adi/mix/carve/ReductionMailbox.hpp"
 #include "adi/mix/limiter/ReductionMailbox.h"
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
@@ -95,6 +96,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     // Visible surfaces hold one owner-thread lease per presented runtime.
     // Reads are nonconsuming and expose the same current frame to every reader.
     [[nodiscard]] mix::limiter::ReductionMailbox::Lease observeLimiterReduction(
+        std::int64_t id, const engine::DeviceRuntimeToken& expected);
+    [[nodiscard]] mix::carve::ReductionMailbox::Lease observeCarveReduction(
         std::int64_t id, const engine::DeviceRuntimeToken& expected);
     // A control in the device strip: Begin, Values and End on one parameter, in the plug-in's
     // normalised unit (N7; ADR-0124 d4, ADR-0181 d5; MR 9.1). Every value reaches the plug-in at
@@ -217,6 +220,9 @@ class ProjectDocument final : public engine::BlockProcessor {
     [[nodiscard]] device::DeviceInstance* limiterReductionTarget(
         std::int64_t id, const engine::DeviceRuntimeToken& expected);
     void refreshLimiterReductionSources();
+    [[nodiscard]] device::DeviceInstance* carveReductionTarget(
+        std::int64_t id, const engine::DeviceRuntimeToken& expected);
+    void refreshCarveReductionSources();
     void persistReportedLatencies();
     void refreshReportedLatenciesForSave();
     std::unique_ptr<Store> store_;
@@ -255,5 +261,11 @@ class ProjectDocument final : public engine::BlockProcessor {
     };
     std::map<std::int64_t, ReductionSource> limiterReductionSources_;
     std::int64_t limiterReductionPublication_ = 0;
+    struct CarveReductionSource {
+        engine::DeviceRuntimeToken expected;
+        std::weak_ptr<mix::carve::ReductionMailbox> mailbox;
+    };
+    std::map<std::int64_t, CarveReductionSource> carveReductionSources_;
+    std::int64_t carveReductionPublication_ = 0;
 };
 } // namespace adi::ui

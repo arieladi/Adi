@@ -39,10 +39,12 @@ class Backend final {
     void changeKeySource(bool connected) noexcept;
     bool process(float *const *main, const float *const *key, std::int32_t keyChannels,
                  std::int32_t frames, const Settings &, std::uint64_t physicalBlock,
-                 std::int32_t configuredTotalLatency) noexcept;
+                 std::int32_t configuredTotalLatency,
+                 std::optional<carve::ReductionSnapshot> *observation = nullptr) noexcept;
     bool process(double *const *main, const double *const *key, std::int32_t keyChannels,
                  std::int32_t frames, const Settings &, std::uint64_t physicalBlock,
-                 std::int32_t configuredTotalLatency) noexcept;
+                 std::int32_t configuredTotalLatency,
+                 std::optional<carve::ReductionSnapshot> *observation = nullptr) noexcept;
 
     // Main relay with no synchronous configuration completion. It reads atomic
     // metadata, then may create a thread or briefly lock its wake mutex to

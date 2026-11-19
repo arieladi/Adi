@@ -43,13 +43,15 @@ public:
     }
     void process(float* const* main, const float* const* key, std::int32_t keyChannels,
                  std::int32_t frames, const Settings& settings, std::uint64_t physicalBlock,
-                 std::int32_t configuredLatency) noexcept override {
-        run(main, key, keyChannels, frames, settings, physicalBlock, configuredLatency);
+                 std::int32_t configuredLatency,
+                 std::optional<carve::ReductionSnapshot>* observation) noexcept override {
+        run(main, key, keyChannels, frames, settings, physicalBlock, configuredLatency, observation);
     }
     void process(double* const* main, const double* const* key, std::int32_t keyChannels,
                  std::int32_t frames, const Settings& settings, std::uint64_t physicalBlock,
-                 std::int32_t configuredLatency) noexcept override {
-        run(main, key, keyChannels, frames, settings, physicalBlock, configuredLatency);
+                 std::int32_t configuredLatency,
+                 std::optional<carve::ReductionSnapshot>* observation) noexcept override {
+        run(main, key, keyChannels, frames, settings, physicalBlock, configuredLatency, observation);
     }
     void pumpMainThread() override {
         // Main relays atomics and schedules owner work. It never becomes a
@@ -89,7 +91,8 @@ private:
     template<class Sample>
     void run(Sample* const* main, const Sample* const* key, std::int32_t keyChannels,
              std::int32_t frames, const Settings& settings, std::uint64_t physicalBlock,
-             std::int32_t configuredLatency) noexcept {
+             std::int32_t configuredLatency, std::optional<carve::ReductionSnapshot>* observation) noexcept {
+        if (observation) observation->reset();
         if (!prepared_ || frames <= 0 || frames > maximum_ || !main || !main[0] ||
             (channels_ == 2 && !main[1]) || keyChannels < 0 || keyChannels > 2 || (keyChannels && !key)) return;
         // The existing EQ facade refused malformed positive-width key planes.
@@ -97,7 +100,7 @@ private:
         for (std::int32_t ch = 0; ch < keyChannels; ++ch) if (!key[ch]) return;
         audioSettings_.eq = settings;
         (void)serial_.process(main, key, keyChannels, frames, audioSettings_, physicalBlock,
-                              configuredLatency);
+                              configuredLatency, observation);
     }
     eq_chain::Backend serial_;
     carve::Settings requestedCarve_ = [] { carve::Settings s; s.enabled=false; return s; }();

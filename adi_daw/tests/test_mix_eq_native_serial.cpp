@@ -4,6 +4,7 @@
 #include "adi/mix/eq/Core.hpp"
 #include "adi/mix/carve/Core.hpp"
 #include "adi/mix/focus/Core.hpp"
+#include "juce/mix_eq_host.hpp"
 #include "juce/mix_function_host.hpp"
 #include <algorithm>
 #include <array>
@@ -330,13 +331,16 @@ template<class Sample> void nativeCarveKey() {
     if constexpr(std::is_same_v<Sample,double>) device->willBeHanded(adi::engine::Precision::Float64);
     device->prepare(48000,frames);
     adi::mix::carve::Core direct;
+    const auto source=adi::device::carveReductionSource(*device);
+    auto meter=adi::mix::carve::ReductionMailbox::observe(source);
+    check(meter && !meter.read(),"fresh Carve lease has no reduction from earlier audio");
     adi::mix::carve::Settings settings; settings.amount=1;
     // Match the native physical state (including its float log-mapping round trip).
     settings.attackMs=static_cast<float>(device->getParam("803").real);
     settings.releaseMs=static_cast<float>(device->getParam("804").real);
     settings.lowHz=device->getParam("805").real;settings.highHz=device->getParam("806").real;
     direct.prepare({48000,frames,2},settings);
-    bool exact=true, dry=true; double inEnergy=0,outEnergy=0;
+    bool exact=true, dry=true, measured=false, cleared=false; double inEnergy=0,outEnergy=0;
     for (int block=0;block<500;++block) {
         const bool connected=block>=32 && block<448;
         const bool changedSource=block==32 || block==310;
@@ -359,11 +363,24 @@ template<class Sample> void nativeCarveKey() {
         else {io.in=in.data();io.out=out.data();io.sidechain=connected?kp.data():nullptr;}
         {AudioScope scope;device->process(io);}
         exact=exact && actual==expected;
+        if (block==250) {
+            const auto snapshot=meter.read();
+            const auto reference=direct.reductionSnapshot();
+            measured=snapshot && snapshot->renderBlock==251 && snapshot->keyRoute==9 &&
+                     snapshot->reduction && snapshot->reduction->active() &&
+                     snapshot->reduction->magnitude(1000,0)<1. &&
+                     snapshot->reduction->magnitude(1000,0)==reference.magnitude(1000,0);
+        }
+        if (block==448) {
+            const auto snapshot=meter.read();
+            cleared=snapshot && snapshot->renderBlock==449 && snapshot->keyRoute==0 && !snapshot->reduction;
+        }
         if (!connected || block>=310) dry=dry && actual==original;
         if(block>250 && block<300)
             for(std::size_t i=0;i<frames;++i) { inEnergy+=std::pow(double(original.samples[0][i]),2); outEnergy+=std::pow(double(actual.samples[0][i]),2); }
     }
     check(exact,"native EQ then Carve matches the prepared direct Carve on every sample");
+    check(measured && cleared,"Carve observes the running stage and withdraws its response on route loss");
     check(dry,"absent, retargeted silent, and disconnected keys pass the original samples");
     check(outEnergy>0 && outEnergy<inEnergy*.8,"active 1 kHz external key measurably reduces programme");
     set("809",1); Audio<Sample> a; a.signal(501,48000);auto original=a;auto out=a.pointers();const auto in=a.keyPointers();

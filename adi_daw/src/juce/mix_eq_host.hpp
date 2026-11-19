@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/engine/session.hpp"
+#include "adi/mix/carve/ReductionMailbox.hpp"
 #include "adi/mix/eq_processing.hpp"
 #include <vector>
 #include "adi/panel.hpp"
@@ -15,6 +16,8 @@ inline constexpr char mixEqFocusEnableParameter[] = "1000";
 [[nodiscard]] std::unique_ptr<DeviceInstance> makeMixEqFunction(
     const engine::DeviceRequest&, std::string& error,
     std::unique_ptr<mix::EqProcessingBackend>);
+// Owner side, for a visible panel bound to the realised device and key.
+[[nodiscard]] std::shared_ptr<mix::carve::ReductionMailbox> carveReductionSource(DeviceInstance &);
 
 // Decode one published panel through the same mapping as parameter playback.
 std::optional<mix::eq::Settings> publishedMixEqSettings(std::span<const panel::Record>);

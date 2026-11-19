@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/mix/eq/Settings.hpp"
-#include "adi/mix/carve/Settings.hpp"
+#include "adi/mix/carve/Core.hpp"
+#include <optional>
 #include "adi/mix/focus/Settings.hpp"
 #include <cstdint>
 #include <string_view>
@@ -26,10 +27,12 @@ public:
     // merely because the message thread has advertised its future latency.
     virtual void process(float* const* main, const float* const* key, std::int32_t keyChannels,
                          std::int32_t frames, const eq::Settings&, std::uint64_t physicalBlock,
-                         std::int32_t configuredLatency) noexcept = 0;
+                         std::int32_t configuredLatency,
+                         std::optional<carve::ReductionSnapshot>* observation = nullptr) noexcept = 0;
     virtual void process(double* const* main, const double* const* key, std::int32_t keyChannels,
                          std::int32_t frames, const eq::Settings&, std::uint64_t physicalBlock,
-                         std::int32_t configuredLatency) noexcept = 0;
+                         std::int32_t configuredLatency,
+                         std::optional<carve::ReductionSnapshot>* observation = nullptr) noexcept = 0;
     // Relay pending latency and optionally schedule owner configuration work.
     // Never prepare/reconfigure processing synchronously on this Main callback.
     virtual void pumpMainThread() = 0;

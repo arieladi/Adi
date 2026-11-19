@@ -234,8 +234,8 @@ void section(ParamDescriptor& d,std::size_t i) {
 }
 class EqDevice final : public DeviceInstance {
 public:
-    EqDevice(const rows::PluginRef& ref,int channels,std::unique_ptr<mix::EqProcessingBackend> backend)
-        : channels_(channels),backend_(std::move(backend)) {
+    EqDevice(const rows::PluginRef& ref,int channels,bool offline,std::unique_ptr<mix::EqProcessingBackend> backend)
+        : channels_(channels),offline_(offline),backend_(std::move(backend)) {
         identity_={ref.format,ref.uid,ref.name,ref.vendor,ref.version};
         cached_=defaults();
         for(std::size_t i=0;i<count;++i) {
@@ -250,6 +250,18 @@ public:
             for(int choice=0;choice<s.choices;++choice)
                 d.choiceLabels.push_back(paramText(d.id,static_cast<double>(choice)/(s.choices-1)));
         }
+    }
+    ~EqDevice() override {
+        if (reductionOwner_) reductionOwner_->setPrepared(false);
+    }
+    [[nodiscard]] std::shared_ptr<mix::carve::ReductionMailbox> carveReductionSource() {
+        if (offline_ || !prepared_) return {};
+        if (!reductionOwner_) {
+            reductionOwner_ = std::make_shared<mix::carve::ReductionMailbox>();
+            reductionOwner_->setPrepared(true);
+            reductionAudio_.store(reductionOwner_.get(), std::memory_order_release);
+        }
+        return reductionOwner_;
     }
     const DeviceIdentity& identity() const noexcept override {return identity_;}
     bool loaded() const noexcept override {return true;}
@@ -266,12 +278,18 @@ public:
             publishLatency(backend_->advertisedLatency());return;
         }
         const ReactivationGate::Hold hold(gate_);
+        if (reductionOwner_) reductionOwner_->setPrepared(false);
         prepared_=false;
         keySourceSeen_=false;
         refresh(); updateSettings(); backend_->prepare(rate,maximum,channels_,currentEq_);
         sampleRate_=rate;maximum_=maximum;preparedWidth_=handedWidth_;prepared_=true;publishLatency(backend_->advertisedLatency());
+        if (reductionOwner_) reductionOwner_->setPrepared(true);
     }
-    void release() override {const ReactivationGate::Hold hold(gate_);prepared_=false;backend_->release();}
+    void release() override {
+        const ReactivationGate::Hold hold(gate_);
+        if (reductionOwner_) reductionOwner_->setPrepared(false);
+        prepared_=false;backend_->release();
+    }
     std::int32_t latencySamples() const noexcept override {return latency_.load(std::memory_order_acquire);}
     std::uint64_t latencyEpoch() const noexcept override {return latencyEpoch_.load(std::memory_order_acquire);}
     void pumpMainThread() override {
@@ -414,8 +432,22 @@ private:
             if(source!=main[c]){if(source)std::copy_n(source,io.frames,main[c]);else std::fill_n(main[c],io.frames,Sample{});}
             key[c]=side&&side[ch]?side[ch]+io.blockOffset:nullptr;
         }
-        backend_->process(main.data(),side?key.data():nullptr,side?channels_:0,io.frames,desired,
-                          io.renderBlock,io.configuredLatency);
+        const auto process = [&](std::optional<mix::carve::ReductionSnapshot>* observation) {
+            backend_->process(main.data(),side?key.data():nullptr,side?channels_:0,io.frames,desired,
+                              io.renderBlock,io.configuredLatency,observation);
+        };
+        auto* source = io.exporting ? nullptr : reductionAudio_.load(std::memory_order_acquire);
+        const auto epoch = source ? source->observationEpoch() : 0;
+        if (!epoch) {
+            process(nullptr);
+            return;
+        }
+        mix::carve::ReductionFrame frame;
+        frame.renderBlock = io.renderBlock;
+        if (io.transport) frame.transportRevision = io.transport->transportRevision;
+        frame.keyRoute = io.keySource.route;
+        process(frame.keyRoute ? &frame.reduction : nullptr);
+        source->publish(epoch, frame);
     }
     Values readValues() const noexcept {
         Values result{};for(std::size_t i=0;i<count;++i)result[i]=values_[i].load(std::memory_order_acquire);return result;
@@ -435,7 +467,8 @@ private:
     void publishLatency(std::int32_t value) noexcept {
         if(latency_.exchange(value,std::memory_order_acq_rel)!=value)latencyEpoch_.fetch_add(1,std::memory_order_release);
     }
-    int channels_;double sampleRate_=0;std::int32_t maximum_=0;std::unique_ptr<mix::EqProcessingBackend> backend_;
+    int channels_;bool offline_;double sampleRate_=0;std::int32_t maximum_=0;
+    std::unique_ptr<mix::EqProcessingBackend> backend_;
     DeviceIdentity identity_;ReactivationGate gate_;bool prepared_=false;
     engine::Precision handedWidth_=engine::Precision::Float32,preparedWidth_=engine::Precision::Float32;
     std::array<ParamDescriptor,count> descriptors_;std::array<std::atomic<float>,count> values_{};
@@ -445,6 +478,10 @@ private:
     Values cached_{};std::uint64_t cachedRevision_=0;
     std::atomic<std::uint64_t> stateVersion_{0},revision_{0},latencyEpoch_{0};
     std::atomic<std::int32_t> latency_{0};Payload extra_=Payload::object();
+    // Ownership stays on the main thread. The audio pointer, once set, is
+    // stable for this device's lifetime and never takes a reference count.
+    std::shared_ptr<mix::carve::ReductionMailbox> reductionOwner_;
+    std::atomic<mix::carve::ReductionMailbox*> reductionAudio_{nullptr};
 };
 } // namespace
 std::unique_ptr<DeviceInstance> makeMixEqFunction(const engine::DeviceRequest& request,std::string& error,
@@ -453,8 +490,12 @@ std::unique_ptr<DeviceInstance> makeMixEqFunction(const engine::DeviceRequest& r
     if(!info||info->kind!=mix::Function::Eq){error="Unknown native EQ function";return {};}
     if(!backend){error="EQ processing core is not integrated in this build";return {};}
     if(request.channels!=1&&request.channels!=2){error="Native EQ currently supports mono or stereo layouts";return {};}
-    try {error.clear();return std::make_unique<EqDevice>(*request.ref,request.channels,std::move(backend));}
+    try {error.clear();return std::make_unique<EqDevice>(*request.ref,request.channels,request.exporting,std::move(backend));}
     catch(const std::exception& e){error=e.what();return {};}
+}
+std::shared_ptr<mix::carve::ReductionMailbox> carveReductionSource(DeviceInstance &device) {
+    if (auto* eq = dynamic_cast<EqDevice*>(&device)) return eq->carveReductionSource();
+    return {};
 }
 std::optional<mix::eq::Settings> publishedMixEqSettings(std::span<const panel::Record> records) {
     if (records.size() < firstCarve) return std::nullopt;

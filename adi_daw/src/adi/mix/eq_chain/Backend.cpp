@@ -104,7 +104,8 @@ struct Backend::Impl {
     template <class Sample>
     bool process(Sample *const *main, const Sample *const *key, std::int32_t keyChannels,
                  std::int32_t frames, const Settings &settings, std::uint64_t physicalBlock,
-                 std::int32_t configured) noexcept {
+                 std::int32_t configured, std::optional<carve::ReductionSnapshot> *observation) noexcept {
+        if (observation) observation->reset();
         if (!prepared.load(std::memory_order_acquire))
             return false;
         if (mode == OwnerMode::Offline) {
@@ -115,7 +116,7 @@ struct Backend::Impl {
             static_cast<void>(service());
         }
         const auto block = core.beginBlock(physicalBlock, configured, settings);
-        const bool result = core.process(main, key, keyChannels, frames, settings, block);
+        const bool result = core.process(main, key, keyChannels, frames, settings, block, observation);
         const auto plan = core.pendingPlan();
         audioLatency.store(plan.token ? plan.totalLatency : core.latencySamples(),
                            std::memory_order_release);
@@ -153,13 +154,13 @@ void Backend::release() noexcept {
 }
 bool Backend::process(float *const *main, const float *const *key, std::int32_t keyChannels,
                       std::int32_t frames, const Settings &settings, std::uint64_t physicalBlock,
-                      std::int32_t configured) noexcept {
-    return impl_->process(main, key, keyChannels, frames, settings, physicalBlock, configured);
+                      std::int32_t configured, std::optional<carve::ReductionSnapshot> *observation) noexcept {
+    return impl_->process(main, key, keyChannels, frames, settings, physicalBlock, configured, observation);
 }
 bool Backend::process(double *const *main, const double *const *key, std::int32_t keyChannels,
                       std::int32_t frames, const Settings &settings, std::uint64_t physicalBlock,
-                      std::int32_t configured) noexcept {
-    return impl_->process(main, key, keyChannels, frames, settings, physicalBlock, configured);
+                      std::int32_t configured, std::optional<carve::ReductionSnapshot> *observation) noexcept {
+    return impl_->process(main, key, keyChannels, frames, settings, physicalBlock, configured, observation);
 }
 void Backend::pumpMainThread() noexcept { impl_->pump(); }
 std::int32_t Backend::advertisedLatency() const noexcept {

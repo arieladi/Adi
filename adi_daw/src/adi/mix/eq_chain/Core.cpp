@@ -586,7 +586,9 @@ struct Core::Impl {
     }
     template <class Sample>
     bool process(Sample *const *main, const Sample *const *key, int keyChannels, int frames,
-                 const Settings &s, BlockContext context) noexcept {
+                 const Settings &s, BlockContext context,
+                 std::optional<carve::ReductionSnapshot> *observation) noexcept {
+        if (observation) observation->reset();
         constexpr int samplePrecision = std::is_same_v<Sample, float> ? 1 : 2;
         if (!prepared || !blockValid || context.epoch != epoch || context.generation != generation ||
             context.block != serial || frames < 0 || frames > spec.maximumFrames || !main || !main[0] ||
@@ -667,7 +669,8 @@ struct Core::Impl {
             stats.eqFrames += static_cast<std::uint64_t>(frames);
         }
         const int alignedChannels = aligned.channels ? keyLayout : 0;
-        if (active.carveEnabled && control.carve.enabled) {
+        const bool carved = active.carveEnabled && control.carve.enabled;
+        if (carved) {
             const auto &c = control.carve;
             if (restartCarve) {
                 audioCarve->reset(c);
@@ -696,6 +699,8 @@ struct Core::Impl {
                 return false;
             stats.focusFrames += static_cast<std::uint64_t>(frames);
         }
+        if (observation && carved)
+            observation->emplace(audioCarve->reductionSnapshot());
         return true;
     }
 };
@@ -761,12 +766,12 @@ BlockContext Core::beginBlock(std::uint64_t b, std::int32_t l, const Settings &s
     return impl_->begin(b, l, s);
 }
 bool Core::process(float *const *m, const float *const *k, std::int32_t kc, std::int32_t n, const Settings &s,
-                   BlockContext b) noexcept {
-    return impl_->process(m, k, kc, n, s, b);
+                   BlockContext b, std::optional<carve::ReductionSnapshot> *observation) noexcept {
+    return impl_->process(m, k, kc, n, s, b, observation);
 }
 bool Core::process(double *const *m, const double *const *k, std::int32_t kc, std::int32_t n,
-                   const Settings &s, BlockContext b) noexcept {
-    return impl_->process(m, k, kc, n, s, b);
+                   const Settings &s, BlockContext b, std::optional<carve::ReductionSnapshot> *observation) noexcept {
+    return impl_->process(m, k, kc, n, s, b, observation);
 }
 Statistics Core::statistics() const noexcept {
     auto s = impl_->stats;
