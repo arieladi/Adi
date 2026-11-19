@@ -37,6 +37,40 @@ void process(device::DeviceInstance& d,std::array<std::vector<float>,2>& audio,i
     io.exporting=exporting;
     d.process(io);
 }
+void quietTailDeclaration() {
+    auto limiter = make();
+    check(limiter != nullptr, "quiet-tail fixture creates the native Limiter chain");
+    if (!limiter) return;
+
+    constexpr int frames = 256;
+    limiter->prepare(48000, frames);
+    check(limiter->tailSamples() < engine::kInfiniteTail &&
+              limiter->tailSamples() >= limiter->latencySamples(),
+          "the quiet default limiter reports a finite tail covering its planned latency");
+
+    std::array<std::vector<float>, 2> audio{std::vector<float>(frames), std::vector<float>(frames)};
+    bool silent = true;
+    for (std::uint64_t block = 1; block <= 8; ++block) {
+        for (auto &plane : audio) std::fill(plane.begin(), plane.end(), 0.f);
+        process(*limiter, audio, 0, frames, block);
+        for (const auto &plane : audio)
+            silent &= std::all_of(plane.begin(), plane.end(), [](float sample) { return sample == 0.f; });
+    }
+    check(silent, "the default Limiter produces exact zero on prepared silence");
+
+    check(limiter->setParam("15", device::ParamValue::fromNormalized(1.0 / 5.0)),
+          "the native Limiter accepts 16-bit dither");
+    bool ditheredSilence = false;
+    for (std::uint64_t block = 9; block <= 16; ++block) {
+        for (auto &plane : audio) std::fill(plane.begin(), plane.end(), 0.f);
+        process(*limiter, audio, 0, frames, block);
+        for (const auto &plane : audio)
+            ditheredSilence |= std::any_of(plane.begin(), plane.end(), [](float sample) { return sample != 0.f; });
+    }
+    check(ditheredSilence && limiter->tailSamples() == engine::kInfiniteTail,
+          "16-bit dither generates output during silence and retains uninterrupted processing");
+    limiter->release();
+}
 void exactAdapter() {
     for(const double rate:{44100.0,48000.0,96000.0})for(int style=0;style<8;++style) {
         auto adapter=make();check(adapter!=nullptr,"native factory produces real limiter");if(!adapter)continue;
@@ -484,6 +518,7 @@ void disableAtLatencyOffer() {
 }
 }
 int main() {
+    quietTailDeclaration();
     exactAdapter();loudnessDemand();loudnessMaximaFollowPublishedReadings();parametersAndState();capabilitiesAndPolicy();layouts();exportConfigurationAutomation();latencyHandoff();disableAtLatencyOffer();
     std::printf("mix limiter: %d checks, %d failures\n",checks,failures);return failures?1:0;
 }

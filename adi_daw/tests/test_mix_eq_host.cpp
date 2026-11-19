@@ -340,6 +340,41 @@ void duplicatePrepareKeepsProcessing() {
           "same-format EQ prepare leaves processing admitted and updates the read-only latency");
 }
 
+void neutralPreparedTail() {
+    auto eq = make(q::makeBackend());
+    check(eq != nullptr, "neutral native EQ tail fixture loads the real backend");
+    if (!eq) return;
+
+    constexpr int frames = 64;
+    eq->prepare(48000., frames);
+    std::array<std::array<float, frames>, 2> input{}, output{};
+    input[0][0] = .5f;
+    input[1][31] = -.25f;
+    for (auto& channel : output) channel.fill(-3.f);
+    const std::array<const float*, 2> in{input[0].data(), input[1].data()};
+    const std::array<float*, 2> out{output[0].data(), output[1].data()};
+    engine::NodeIo io;
+    io.in = in.data();
+    io.out = out.data();
+    io.channels = 2;
+    io.frames = frames;
+    io.renderBlock = 1;
+    io.configuredLatency = eq->latencySamples();
+
+    const auto beforeAllocations = allocations;
+    const auto beforeDeallocations = deallocations;
+    inAudio = true;
+    const auto tail = eq->tailSamples();
+    eq->process(io);
+    inAudio = false;
+
+    check(output == input, "default prepared EQ passes every stereo impulse sample exactly");
+    check(allocations == beforeAllocations && deallocations == beforeDeallocations,
+          "neutral EQ processing and its tail query allocate and free nothing in the callback");
+    check(tail >= 0 && tail < engine::kInfiniteTail,
+          "default prepared EQ reports a finite idle tail");
+}
+
 template<class Sample>void continuousPrepare() {
     auto uninterrupted=make(q::makeBackend()),duplicate=make(q::makeBackend());
     for(auto* d:{uninterrupted.get(),duplicate.get()}) {
@@ -382,7 +417,7 @@ int main() {
     auto narrow=std::make_unique<Observe>();narrow->doubles=false;auto d=make(std::move(narrow));
     check(d&&!d->processesDouble(),"narrow-only provider does not claim native double");
     publishedDesignPreview();metadataAndMapping();strictState();pairPublication();offsetsAndEvents<float>();offsetsAndEvents<double>();
-    prepareLifecycle();duplicatePrepareKeepsProcessing();continuousPrepare<float>();continuousPrepare<double>();
+    prepareLifecycle();duplicatePrepareKeepsProcessing();neutralPreparedTail();continuousPrepare<float>();continuousPrepare<double>();
     for(const auto rate:{44100.,48000.,96000.})for(const int channels:{1,2}){exactCore<float>(channels,rate);exactCore<double>(channels,rate);}
     check(allocations==0&&deallocations==0,"native controller and direct core allocate/free nothing during callbacks");
     std::printf("Mix EQ host: %d checks, %d failures\n",checks,failures);return failures?1:0;
