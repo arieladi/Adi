@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <numbers>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -1324,6 +1325,65 @@ void disabledIirStopsBeforeOwnerAdmission() {
           "manual IIR disable skips every Focus frame before owner admission while preserving programme and PDC");
 }
 
+void retractedIirDisableStartsFromCurrentKey() {
+    chain::Settings settings;
+    settings.eqEnabled = false;
+    settings.focusEnabled = true;
+    settings.focus.nodes[0].enabled = true;
+    settings.focus.nodes[0].thresholdDb = -54.;
+    for (const bool removeKey : {false, true}) {
+        chain::Core core;
+        core.prepare({48000., blockFrames, 2}, settings);
+        Audio<double> audio, key;
+        std::uint64_t physical = 0;
+        std::size_t cursor = 0;
+        const auto fill = [&](bool soundingKey) {
+            for (std::size_t frame = 0; frame < audio.size(); ++frame) {
+                const auto tone = std::sin(static_cast<double>(cursor++) * 2. * std::numbers::pi / 48.);
+                audio.data[0][frame] = audio.data[1][frame] = .18 * tone;
+                key.data[0][frame] = key.data[1][frame] = soundingKey ? .8 * tone : 0.;
+            }
+        };
+        chain::BlockContext last{};
+        Audio<double> dry;
+        bool rendered = true;
+        for (int block = 0; block < 180; ++block) {
+            fill(true);
+            dry = audio;
+            last = begin(core, ++physical, 0, settings);
+            rendered &= segment(core, audio, &key, 2, 0, blockFrames, settings, last);
+        }
+        check(rendered && error(audio, dry) > .03, "IIR has audible detector state before the skipped interval");
+        const auto previouslyProcessed = core.statistics().focusFrames;
+        auto off = settings;
+        off.focusEnabled = false;
+        bool bypassed = true;
+        for (int block = 0; block < 8; ++block) {
+            fill(false);
+            dry = audio;
+            const auto paused = begin(core, ++physical, 0, off);
+            bypassed &= paused.generation == last.generation &&
+                        segment(core, audio, &key, 2, 0, blockFrames, off, paused) &&
+                        identical(audio, dry);
+        }
+        check(bypassed && core.statistics().focusFrames == previouslyProcessed,
+              "manual disable bypasses audio before the owner acknowledges a replacement");
+        if (removeKey) {
+            AudioScope scope;
+            core.changeKeySource(false);
+        }
+        fill(false);
+        dry = audio;
+        const auto resumed = begin(core, ++physical, 0, settings);
+        const auto *source = removeKey ? nullptr : &key;
+        check(resumed.generation == last.generation &&
+                  segment(core, audio, source, removeKey ? 0 : 2, 0, blockFrames, settings, resumed) &&
+                  core.statistics().focusFrames == previouslyProcessed + blockFrames &&
+                  error(audio, dry) < 1.e-12 && core.latencySamples() == 0,
+              "resuming the same plan on a silent or removed key cannot revive a frozen pre-disable envelope");
+    }
+}
+
 void ownerAudioConcurrency() {
     chain::Settings initial;
     initial.eqEnabled = false;
@@ -1433,6 +1493,7 @@ int main() {
         publicOwnerWorkVersions();
         ownerAudioConcurrency();
         disabledIirStopsBeforeOwnerAdmission();
+        retractedIirDisableStartsFromCurrentKey();
         check(audioAllocations == 0, "composition audio calls allocate zero C++ objects");
         check(audioDeallocations == 0, "composition audio calls deallocate zero C++ objects");
     } catch (const std::exception &exception) {
