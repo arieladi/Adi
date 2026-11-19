@@ -24,6 +24,7 @@ struct FocusLagRequest {
 struct FocusLagPreview {
     std::int32_t lagSamples = 0; // positive when B is late
     double correlation = 0.;   // signed, independently of lag
+    double unalignedCorrelation = 0.;
 };
 
 namespace focus_lag_detail {

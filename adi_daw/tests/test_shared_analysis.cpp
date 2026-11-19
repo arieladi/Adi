@@ -701,10 +701,34 @@ void focusLagPreviewCases() {
     check(late && late->lagSamples == 137 && near(late->correlation, 1., 1e-12) &&
               near(1000. * late->lagSamples / a.sampleRate, 2.85416666666667, 1e-12) && allocationSizeCount == 0,
           "a stamped broadband copy 137 samples late suggests an advance of 2.8541667 ms without allocations");
+    // Use raw moments as an independent check of the zero-lag Pearson correlation.
+    const auto currentCorrelation = [&] {
+        double sx = 0., sy = 0., sxx = 0., syy = 0., sxy = 0.;
+        const auto margin = static_cast<std::size_t>(request.maxLagSamples);
+        for (auto i = margin; i < size - margin; ++i) {
+            const double x = a.scopeLeft[i], y = b.scopeLeft[i];
+            sx += x;
+            sy += y;
+            sxx += x * x;
+            syy += y * y;
+            sxy += x * y;
+        }
+        const auto count = static_cast<double>(size - 2 * margin);
+        return (sxy - sx * sy / count) / std::sqrt((sxx - sx * sx / count) * (syy - sy * sy / count));
+    };
+    check(late && std::abs(late->unalignedCorrelation) < .2 &&
+              near(late->unalignedCorrelation, currentCorrelation(), 1e-12),
+          "the Align rail describes current correlation separately from the suggested correction");
     delay(137, -1.f);
     const auto inverted = focusFindLag(request, a, b);
     check(inverted && inverted->lagSamples == 137 && near(inverted->correlation, -1., 1e-12),
           "inverting the target retains its timing and reports a separately signed correlation");
+    check(inverted && late && near(inverted->unalignedCorrelation, -late->unalignedCorrelation, 1e-12),
+          "the current correlation rail also retains the measured polarity");
+    delay(0, 1.f);
+    const auto alreadyAligned = focusFindLag(request, a, b);
+    check(alreadyAligned && alreadyAligned->lagSamples == 0 && near(alreadyAligned->unalignedCorrelation, 1., 1e-12),
+          "an already aligned pair measures full current correlation and zero timing offset");
     delay(-137, 1.f);
     const auto early = focusFindLag(request, a, b);
     check(early && early->lagSamples == -137 && near(early->correlation, 1., 1e-12),
