@@ -6,6 +6,7 @@
 #include "ui_stack.hpp"
 #include "ui_analysis.hpp"
 #include "ui_mix_channels.hpp"
+#include "ui_mix_focus.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <array>
 #include <memory>
@@ -66,10 +67,11 @@ class MixSongStrip final : public juce::Component {
 // never the panel's own.
 class MixViewPanel final : public juce::Component {
   public:
-    enum class Tab { Overview, Stack, ScopePhase, Spectrogram, Cascade, Analysis };
-    static constexpr int kTabCount = 6;
+    enum class Tab { Overview, Stack, ScopePhase, Spectrogram, Cascade, Analysis, Focus };
+    static constexpr int kTabCount = 7;
     static constexpr std::array<const char *, kTabCount> kTabNames{"Overview", "Stack", "Scope & Phase",
-                                                                   "Spectrogram", "", "Analysers"};
+                                                                   "Spectrogram", "", "Analysers", "Focus"};
+    static constexpr std::array<Tab, 3> pages{Tab::Stack, Tab::Focus, Tab::Analysis};
     static constexpr int kHeaderHeight = 25;
     // The ★ Reference strip under the tabs (ADR-0209 d11): the track against the arrangement's
     // length, [REF] and [Reference Track].
@@ -97,6 +99,10 @@ class MixViewPanel final : public juce::Component {
     // STACK follows each channel's actual authored devices and optional native functions.
     StackTab stack;
     MixChannelBrowser channels;
+  private:
+    std::unique_ptr<MixFocus> focusOwner_;
+  public:
+    MixFocus &focusPage;
     SharedSpectrumView spectrum;
     AnalysisPane analysis;
     AnalysisDock analyzerDock;
@@ -115,6 +121,7 @@ class MixViewPanel final : public juce::Component {
         analysis.suspend(value);
         analyzerDock.suspend(value);
         channels.preview.suspend(value);
+        focusPage.suspend(value);
     }
 
   private:
