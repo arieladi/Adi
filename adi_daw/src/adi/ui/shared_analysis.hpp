@@ -244,6 +244,8 @@ class SharedAnalysis final {
     Lease acquireStereoMeter(std::int64_t track, StereoMeterProfile);
     CaptureLease acquireCapture(const CaptureRequest &);
     BarScopeLease acquireBarScope(std::span<const engine::ScopeSource>, std::size_t columns);
+    // One owner-requested calculation on existing source demand. An empty
+    // lease means the broker is busy or the requested bindings are unavailable.
     FocusLagLease requestFocusLag(const FocusLagRequest &);
     void shutdown() noexcept;
     // Owner-only lifecycle query, including consumers which released all leases

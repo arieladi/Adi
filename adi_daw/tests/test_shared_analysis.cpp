@@ -682,7 +682,6 @@ void focusLagWorkerJob(adi::ui::FocusLagRequest request, const std::shared_ptr<S
           "both brokers have matching ordinary visual subscriptions");
     constexpr std::int32_t extra = 1024;
     a->write(static_cast<const float *>(nullptr), nullptr, extra, request.heardEnd, true, request.transportRevision);
-    request.heardEnd += extra;
 
     auto lease = broker.requestFocusLag(request);
     check(lease && lease.status() == Status::Pending && !lease.read() && !broker.requestFocusLag(request),
@@ -733,6 +732,13 @@ void focusLagWorkerJob(adi::ui::FocusLagRequest request, const std::shared_ptr<S
     broker.pump();
     check(scope.available() && rebound && rebound.status() == Status::Refused && !rebound.read(),
           "reattachment of the same physical tap cannot revive a request from the former binding");
+    auto beforeSeek = broker.requestFocusLag(request);
+    b->write(static_cast<const float *>(nullptr), nullptr, 1,
+             request.firstStamp + static_cast<std::int64_t>(adi::ui::FocusLagRequest::kFrames), true,
+             request.transportRevision + 1);
+    broker.pump();
+    check(beforeSeek && beforeSeek.status() == Status::Refused && !beforeSeek.read(),
+          "an actual seek in the same bound tap invalidates the queued preview");
 }
 void focusLagTapReads() {
     using namespace adi::ui;
@@ -767,7 +773,9 @@ void focusLagTapReads() {
     request.heardEnd = end - 1;
     check(!focusFindLagOnTaps(request, {a, b}), "Align declines a requested interval beyond the heard position");
     request.heardEnd = end;
-    check(!focusFindLagOnTaps(request, {a, b}), "Align declines a future last-stamp witness");
+    const auto ahead = focusFindLagOnTaps(request, {a, b});
+    check(ahead && ahead->lagSamples == delay,
+          "a later same-revision head can locate the exact already-heard interval");
     request.heardEnd = end + 768;
 
     const auto alternate = [&](double rate = 48000., double seconds = .25) {

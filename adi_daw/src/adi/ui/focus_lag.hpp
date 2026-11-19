@@ -50,6 +50,18 @@ inline bool validRate(const FocusLagRequest &request, double sampleRate) noexcep
            static_cast<double>(request.maxLagSamples) <= std::round(.020 * sampleRate);
 }
 
+inline std::optional<engine::ScopeTap::ReadResult> advancingHead(const engine::ScopeTap &tap,
+                                                                std::uint64_t revision) noexcept {
+    auto cursor = tap.cursorAtEnd();
+    if (cursor.next <= 0) return {};
+    const auto sequence = --cursor.next;
+    std::array<float, 1> left, right;
+    const auto read = tap.read(cursor, left, right);
+    if (read.status != engine::ScopeTap::ReadStatus::Ready || read.frames != 1 || read.firstSequence != sequence ||
+        !read.advancing || read.transportRevision != revision) return {};
+    return read;
+}
+
 inline bool mixToMid(std::span<const float> left, std::span<const float> right,
                      std::array<double, frames> &mid) noexcept {
     for (std::size_t i = 0; i < frames; ++i) {
@@ -148,29 +160,38 @@ focusFindLagOnTaps(const FocusLagRequest &request,
 
     MidWindows mid;
     std::array<float, frames> left, right;
+    std::array<engine::ScopeTap::ReadResult, 2> heads;
     using Status = engine::ScopeTap::ReadStatus;
     for (std::size_t side = 0; side < taps.size(); ++side) {
         const auto &tap = *taps[side];
-        auto lastCursor = tap.cursorAtEnd();
-        if (!validSource(request.sources[side], lastCursor.generation) || lastCursor.next <= 0) return {};
-        const auto lastSequence = --lastCursor.next;
-        const auto last = tap.read(lastCursor, std::span(left).first<1>(), std::span(right).first<1>());
-        const auto heardEnd = focusWindowEnd(last.firstStamp, 1);
-        if (last.status != Status::Ready || last.frames != 1 || last.firstSequence != lastSequence || !last.advancing ||
-            last.transportRevision != request.transportRevision || !heardEnd || *heardEnd < *wantedEnd ||
-            *heardEnd > request.heardEnd) return {};
+        if (!validSource(request.sources[side], tap.generation())) return {};
+        const auto last = advancingHead(tap, request.transportRevision);
+        const auto observedEnd = last ? focusWindowEnd(last->firstStamp, 1) : std::nullopt;
+        if (!observedEnd || *observedEnd < *wantedEnd) return {};
+        heads[side] = *last;
 
-        // Invert advancing stamp-to-sequence at the witnessed head. The exact
-        // read verifies the inverse and that no epoch boundary splits the window.
-        const auto back = last.firstStamp - request.firstStamp;
-        if (back > lastSequence) return {};
-        const auto beginning = lastSequence - back;
-        engine::ScopeTap::Cursor cursor{lastCursor.generation, beginning};
+        // A newer same-epoch head can locate the already-heard requested samples.
+        // The exact read verifies the inverse and refuses a split span.
+        const auto back = last->firstStamp - request.firstStamp;
+        if (back > last->firstSequence) return {};
+        const auto beginning = last->firstSequence - back;
+        engine::ScopeTap::Cursor cursor{tap.generation(), beginning};
         const auto read = tap.read(cursor, left, right);
         if (read.status != Status::Ready || read.frames != static_cast<std::int32_t>(frames) ||
             read.firstSequence != beginning || read.firstStamp != request.firstStamp || !read.advancing ||
             read.transportRevision != request.transportRevision || !mixToMid(left, right, mid[side])) return {};
     }
-    return measure(request, mid);
+    const auto preview = measure(request, mid);
+    if (!preview) return {};
+    // A seek or Stop can occur while the worker correlates the immutable input.
+    for (std::size_t side = 0; side < taps.size(); ++side) {
+        const auto latest = advancingHead(*taps[side], request.transportRevision);
+        if (!latest || latest->firstSequence < heads[side].firstSequence) return {};
+        const auto delta = latest->firstSequence - heads[side].firstSequence;
+        const auto expected = delta ? focusWindowEnd(heads[side].firstStamp, delta)
+                                    : std::optional{heads[side].firstStamp};
+        if (!expected || *expected != latest->firstStamp) return {};
+    }
+    return preview;
 }
 } // namespace adi::ui
