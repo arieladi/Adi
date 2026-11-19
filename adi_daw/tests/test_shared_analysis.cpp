@@ -176,6 +176,44 @@ void focusMatchWindows() {
           reject([](auto &r) { r.nonFiniteSamples = 1; }) &&
           reject([](auto &r) { r.outputs = SharedAnalysis::Scope; }),
           "same-source, unequal calibrated data, or sanitised input cannot be captured as a Match");
+    if (match) {
+        std::vector<float> correction(513, std::numeric_limits<float>::quiet_NaN());
+        correction[20] = 3.f;
+        correction[22] = -1.f;
+        const auto measured = focusMatchResidual(*match, {48000., 1024, correction});
+        check(measured && measured->measuredBins == 2 && measured->beforePeakDb == 6. &&
+                  measured->afterPeakDb == 3. && std::abs(measured->beforeRmsDb - std::sqrt(22.5)) < 1.e-12 &&
+                  std::abs(measured->afterRmsDb - std::sqrt(6.5)) < 1.e-12,
+              "sampled response diagnostics compare only the two measured bins and preserve correction direction");
+        correction[20] = -6.f;
+        correction[22] = 3.f;
+        const auto inverse = focusMatchResidual(*match, {48000., 1024, correction});
+        check(inverse && inverse->afterPeakDb == 12. &&
+                  std::abs(inverse->afterRmsDb - 2. * inverse->beforeRmsDb) < 1.e-12,
+              "a correction in the wrong direction increases measured error");
+        correction[20] = 6.f;
+        correction[22] = -3.f;
+        const auto exact = focusMatchResidual(*match, {48000., 1024, correction});
+        check(exact && exact->afterRmsDb == 0. && exact->afterPeakDb == 0.,
+              "a response matching every measured bin removes the measured residual");
+        check(!focusMatchResidual(*match, {96000., 1024, correction}) &&
+                  !focusMatchResidual(*match, {48000., 2048, correction}) &&
+                  !focusMatchResidual(*match, {48000., 1024, std::span<const float>(correction).first(512)}),
+              "Match cannot score a response on a different physical frequency grid");
+        auto malformed = *match;
+        malformed.deltaDb[512] = 1.f;
+        correction[512] = 1.f;
+        const bool outside = !focusMatchResidual(malformed, {48000., 1024, correction});
+        malformed.deltaDb[512].reset();
+        malformed.deltaDb[22] = std::numeric_limits<float>::infinity();
+        const bool nonFinite = !focusMatchResidual(malformed, {48000., 1024, correction});
+        correction[22] = std::numeric_limits<float>::quiet_NaN();
+        check(outside && nonFinite && !focusMatchResidual(*match, {48000., 1024, correction}),
+              "out-of-band measurements and nonfinite data at any scored bin are refused");
+        std::fill(malformed.deltaDb.begin(), malformed.deltaDb.end(), std::nullopt);
+        check(!focusMatchResidual(malformed, {48000., 1024, correction}),
+              "a response cannot be scored without measured coverage");
+    }
     std::fill(b.binsDbfs.begin(), b.binsDbfs.end(), adi::dsp::kDbFloor);
     check(!focusReadMatch(a, b), "no measurable overlap leaves Match empty");
 }

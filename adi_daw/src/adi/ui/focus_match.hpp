@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "focus_scope.hpp"
+#include <algorithm>
 #include <cmath>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -60,5 +62,53 @@ inline std::optional<FocusMatchReading> focusReadMatch(const SharedAnalysis::Res
     }
     if (!hasData) return {};
     return std::make_optional(std::move(reading));
+}
+struct FocusMatchResponse {
+    double sampleRate = 0.;
+    std::int32_t fftSize = 0;
+    // Predicted change in recipient magnitude, sampled at the captured FFT bins.
+    std::span<const float> correctionDb;
+};
+
+struct FocusMatchResidual {
+    std::size_t measuredBins = 0;
+    double beforeRmsDb = 0., afterRmsDb = 0., beforePeakDb = 0., afterPeakDb = 0.;
+};
+
+// Compare a proposed response only against measured bins. No inference is
+// made about gaps or about the best correction. These are diagnostics,
+// independent of any fitter, existing device settings or edit authority.
+[[nodiscard]] inline std::optional<FocusMatchResidual> focusMatchResidual(
+    const FocusMatchReading &reading, FocusMatchResponse proposed) noexcept {
+    if (reading.main <= 0 || reading.target <= 0 || reading.main == reading.target ||
+        !reading.mainGeneration || !reading.targetGeneration ||
+        !std::isfinite(reading.sampleRate) || reading.sampleRate <= 0. ||
+        reading.fftSize < 32 || reading.fftSize > SharedAnalysis::kMaxFftSize ||
+        proposed.sampleRate != reading.sampleRate || proposed.fftSize != reading.fftSize ||
+        reading.deltaDb.size() != static_cast<std::size_t>(reading.fftSize / 2 + 1) ||
+        proposed.correctionDb.size() != reading.deltaDb.size())
+        return {};
+
+    FocusMatchResidual result;
+    double beforeSquares = 0., afterSquares = 0.;
+    for (std::size_t bin = 0; bin < reading.deltaDb.size(); ++bin) {
+        if (!reading.deltaDb[bin]) continue;
+        const auto hz = static_cast<double>(bin) * reading.sampleRate / reading.fftSize;
+        const auto before = static_cast<double>(*reading.deltaDb[bin]);
+        const auto correction = static_cast<double>(proposed.correctionDb[bin]);
+        if (!bin || hz < 20. || hz > 20000. || !std::isfinite(before) || !std::isfinite(correction))
+            return {};
+        const auto after = before - correction;
+        beforeSquares += before * before;
+        afterSquares += after * after;
+        result.beforePeakDb = std::max(result.beforePeakDb, std::abs(before));
+        result.afterPeakDb = std::max(result.afterPeakDb, std::abs(after));
+        ++result.measuredBins;
+    }
+    if (result.measuredBins == 0) return {};
+    const auto bins = static_cast<double>(result.measuredBins);
+    result.beforeRmsDb = std::sqrt(beforeSquares / bins);
+    result.afterRmsDb = std::sqrt(afterSquares / bins);
+    return result;
 }
 } // namespace adi::ui
