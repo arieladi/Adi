@@ -262,7 +262,10 @@ struct RoutingTone final : Node {
         }
     }
 };
-void nativeSerialEqThroughDeviceCallback(bool carve = false) {
+enum class KeyedTool { Eq, Carve, Focus };
+void nativeSerialEqThroughDeviceCallback(KeyedTool tool) {
+    const bool carve = tool == KeyedTool::Carve, focus = tool == KeyedTool::Focus;
+    const bool unmask = carve || focus;
     Fixture fixture;
     fixture.store->db().exec("INSERT INTO plugin_refs(id,format,uid,name) "
                              "VALUES(77,'internal','org.adidaw.mix.eq','EQ')");
@@ -270,7 +273,7 @@ void nativeSerialEqThroughDeviceCallback(bool carve = false) {
     const auto file = fixture.store->path();
     fixture.store.reset();
     std::string error;
-    RoutingTone key(carve ? .8 : .5, false), programme(std::pow(10., -.9), true);
+    RoutingTone key(unmask ? .8 : .5, false), programme(std::pow(10., -.9), true);
     auto document = ui::ProjectDocument::open(file, false, device::withBuiltinDevices(), error);
     check(document != nullptr, "device callback fixture opens native EQ");
     if (!document) return;
@@ -281,7 +284,8 @@ void nativeSerialEqThroughDeviceCallback(bool carve = false) {
         return eq && eq->setParam(id, device::ParamValue::fromNormalized(value));
     };
     const bool ready = carve ? set("801", 1.) :
-        (set("9", 1.) && set("17", 1.) && set("15", .3) && set("1", 1.));
+        focus ? (set("1093", 1.) && set("1096", .4)) :
+                (set("9", 1.) && set("17", 1.) && set("15", .3) && set("1", 1.));
     check(ready, "native EQ callback fixture configures the selected reduction stage");
     if (!ready) return;
     session.setSourcesFor([&](std::int64_t track) {
@@ -300,7 +304,7 @@ void nativeSerialEqThroughDeviceCallback(bool carve = false) {
     const auto source = appliedSource(document->store());
     const auto installed = presentation.adoptCommitted(
         document->store(), {source, History(document->store()).head(), source.sequence()}, nullptr);
-    if (carve) document->setParameterDemand(&stream, {30});
+    if (unmask) document->setParameterDemand(&stream, {30});
     document->tick(1);
     const auto publication = document->parameterFeed().current();
     if (installed.state == gesture::PresentationState::Refused || !publication || publication->empty()) {
@@ -325,7 +329,22 @@ void nativeSerialEqThroughDeviceCallback(bool carve = false) {
     };
     const double absent = energy();
     check(absent > 0. && target.sidechainChannels == 2, "absent external key leaves the real programme audible");
-    if (carve && absent > 0.) {
+    if (unmask && absent > 0.) {
+        if (focus) {
+            bool distinct = target.focusIirSupported;
+            for (std::size_t node = 0; node < mix::focus::kNodes; ++node) {
+                const auto base = 1003 + 10 * node;
+                for (std::size_t field = 0; field < 10; ++field) {
+                    const auto descriptor = target.groups().find(std::to_string(base + field));
+                    distinct &= descriptor != target.groups().end() &&
+                                descriptor->second.groupId == "focus" &&
+                                descriptor->second.bandIndex == static_cast<std::int32_t>(node);
+                }
+                distinct &= (eq->getParam(std::to_string(base)).real == 1.) == (node == 9);
+            }
+            check(distinct, "ten Focus slots keep their own wire identity, and only Node 10 is enabled");
+        }
+        const auto *enableParameter = carve ? device::mixEqCarveEnableParameter : device::mixEqFocusEnableParameter;
         std::int64_t milliseconds = 1;
         const auto head = [&] { return OpJournal(document->store()).headSeq(); };
         const auto keyVisible = [&] {
@@ -342,7 +361,7 @@ void nativeSerialEqThroughDeviceCallback(bool carve = false) {
         };
         const auto enable = [&](bool on) {
             const auto edit = [&](ParamEventKind kind, double value) {
-                return document->parameterGestureExpected(30, device::mixEqCarveEnableParameter, kind,
+                return document->parameterGestureExpected(30, enableParameter, kind,
                                                           value, target.runtime, target.instance);
             };
             if (!edit(ParamEventKind::Begin, on ? 0. : 1.)) return false;
@@ -351,14 +370,14 @@ void nativeSerialEqThroughDeviceCallback(bool carve = false) {
             return accepted && closed;
         };
         const bool routed = document->setDeviceKey(target, 2, "post_fx");
-        check(routed && keyVisible() && unity(), "a realised key is visible while disabled Carve passes programme");
+        check(routed && keyVisible() && unity(), "a realised key is visible while a disabled unmasking stage passes programme");
         const auto priorEnable = head();
         const bool armed = routed && enable(true);
         check(armed && head() != priorEnable && reducing() && eq->latencySamples() == 0,
-              "one authored Carve enable uses the real routed detector at zero added latency");
+              "one authored stage enable uses the real routed detector at zero added latency");
         const bool undone = armed && document->ops().undo().ok && document->synchronise();
         check(undone && head() == priorEnable && keyVisible() && unity(),
-              "one stage Undo switches Carve transparently off and preserves the key");
+              "one stage Undo switches processing off and preserves the key");
         const bool redone = undone && document->ops().redo().ok && document->synchronise();
         check(redone && reducing(), "one stage Redo restores reduction");
         key.amplitude = 0.;
@@ -368,11 +387,11 @@ void nativeSerialEqThroughDeviceCallback(bool carve = false) {
         const auto priorRemoval = head();
         const bool removed = redone && document->setDeviceKey(target, {}, "post_mixer");
         check(removed && !keyVisible() && unity() && eq->latencySamples() == 0,
-              "removing the route leaves armed Carve transparent");
+              "an armed stage settles to programme after removing the route");
         const bool restored = removed && document->ops().undo().ok && document->synchronise();
         check(restored && head() == priorRemoval && keyVisible() && reducing() &&
                   document->session().instanceFor(30) == eq,
-              "one removal Undo reconnects the real key to the same Carve instance");
+              "one removal Undo reconnects the key to the same device instance");
         check(restored && enable(false) && unity() && keyVisible(),
               "explicit disable leaves the route connected and programme unchanged");
     } else if (absent > 0.) {
@@ -549,8 +568,8 @@ int main() {
     try {
         persistence();
         preparedAndDocument();
-        nativeSerialEqThroughDeviceCallback();
-        nativeSerialEqThroughDeviceCallback(true);
+        for (const auto tool : {KeyedTool::Eq, KeyedTool::Carve, KeyedTool::Focus})
+            nativeSerialEqThroughDeviceCallback(tool);
         for (const auto p : {Precision::Float32, Precision::Float64})
             for (int c : {1, 2})
                 for (const auto *tap : {"pre_fx", "post_fx", "post_mixer"})

@@ -1300,6 +1300,30 @@ void publicOwnerWorkVersions() {
           "work metadata remains stable after B admission without consuming a pending plan view");
 }
 
+void disabledIirStopsBeforeOwnerAdmission() {
+    auto settings = activeSettings();
+    settings.eqEnabled = false;
+    settings.carveEnabled = false;
+    chain::Core core;
+    core.prepare({48000., blockFrames, 2}, settings);
+    Audio<double> audio, key;
+    audio.signal();
+    key.signal(0, true);
+    const auto running = begin(core, 1, 0, settings);
+    check(segment(core, audio, &key, 2, 0, blockFrames, settings, running) &&
+              core.statistics().focusFrames == static_cast<std::uint64_t>(blockFrames),
+          "enabled native-compatible IIR processes one block");
+
+    settings.focusEnabled = false;
+    audio.signal(blockFrames);
+    const auto dry = audio;
+    const auto stopping = begin(core, 2, 0, settings);
+    check(segment(core, audio, &key, 2, 0, blockFrames, settings, stopping) && identical(audio, dry) &&
+              core.statistics().focusFrames == static_cast<std::uint64_t>(blockFrames) &&
+              core.latencySamples() == 0,
+          "manual IIR disable skips every Focus frame before owner admission while preserving programme and PDC");
+}
+
 void ownerAudioConcurrency() {
     chain::Settings initial;
     initial.eqEnabled = false;
@@ -1408,6 +1432,7 @@ int main() {
         scalarAutomationAvoidsOwnerWork();
         publicOwnerWorkVersions();
         ownerAudioConcurrency();
+        disabledIirStopsBeforeOwnerAdmission();
         check(audioAllocations == 0, "composition audio calls allocate zero C++ objects");
         check(audioDeallocations == 0, "composition audio calls deallocate zero C++ objects");
     } catch (const std::exception &exception) {

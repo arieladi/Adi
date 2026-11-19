@@ -1143,16 +1143,17 @@ bool DevicePanelView::chooseParameterPage(const std::string &page) {
 bool DevicePanelView::setParameterPageEnabled(const std::string &page, bool on) {
     const auto found = std::find_if(parameterPages.begin(), parameterPages.end(), [&](const auto &p) { return p.id == page; });
     std::string parameter;
-    if (data && eqPresentation(*data) && page == "carve") {
-        if (on && !data->deviceKeyConnected) return false;
-        parameter = device::mixEqCarveEnableParameter;
+    const bool carve = page == "carve", focus = page == "focus";
+    if (data && eqPresentation(*data) && (carve || focus)) {
+        if (on && !(data->deviceKeyConnected && (carve || data->focusIirSupported))) return false;
+        parameter = carve ? device::mixEqCarveEnableParameter : device::mixEqFocusEnableParameter;
     } else if (found != parameterPages.end()) {
         parameter = found->enableParameter;
     }
     const auto *record = data ? enableRecord(*data, parameter) : nullptr;
     if (!record || !validTarget()) { endFunctionParameter(); return false; }
     const double before = record->playing, desired = on ? 1. : 0.;
-    if (page == "carve" && (before >= .5) == on) return true;
+    if ((carve || focus) && (before >= .5) == on) return true;
     const auto safe = SafePointer<DevicePanelView>(this);
     if (!editFunctionParameter(parameter, engine::ParamEventKind::Begin, before) || !safe) return false;
     const bool accepted = editFunctionParameter(parameter, engine::ParamEventKind::Value, desired);
@@ -1166,11 +1167,17 @@ bool DevicePanelView::setParameterPageEnabled(const std::string &page, bool on) 
 bool DevicePanelView::presentParameterPages(const DevicePanelData &next) {
     // No demand means an identity-only row, not removal of a configured page.
     if (next.groups().empty() && data && eqPresentation(*data) && eqPresentation(next)) return true;
-    const auto *carveEnable = eqPresentation(next) && next.deviceKeyConnected
-                                  ? enableRecord(next, device::mixEqCarveEnableParameter) : nullptr;
+    const bool eqKey = eqPresentation(next) && next.deviceKeyConnected;
+    const auto *carveEnable = eqKey ? enableRecord(next, device::mixEqCarveEnableParameter) : nullptr;
+    const auto *focusEnable = eqKey && next.focusIirSupported
+                                  ? enableRecord(next, device::mixEqFocusEnableParameter) : nullptr;
     const bool showCarve = carveEnable && carveEnable->playing >= .5;
-    const bool showingCarve = std::ranges::any_of(parameterPages, [](const auto &page) { return page.id == "carve"; });
-    if (data && eqPresentation(*data) == eqPresentation(next) && showCarve == showingCarve &&
+    const bool showFocus = focusEnable && focusEnable->playing >= .5;
+    const auto showing = [&](const char *stage) {
+        return std::ranges::any_of(parameterPages, [&](const auto &page) { return page.id == stage; });
+    };
+    if (data && eqPresentation(*data) == eqPresentation(next) &&
+        showCarve == showing("carve") && showFocus == showing("focus") &&
         (&data->groups() == &next.groups() || data->groups() == next.groups())) return true;
     struct Page { std::string id, name, enable; std::string unavailable{}; };
     std::vector<Page> pages;
@@ -1178,7 +1185,7 @@ bool DevicePanelView::presentParameterPages(const DevicePanelData &next) {
         const auto metadata = next.groups().find(r.id);
         if (metadata == next.groups().end() || metadata->second.groupId.empty()) continue;
         const auto &m = metadata->second;
-        if (m.groupId == "carve" && !showCarve) continue;
+        if ((m.groupId == "carve" && !showCarve) || (m.groupId == "focus" && !showFocus)) continue;
         auto at = std::find_if(pages.begin(), pages.end(), [&](const auto &p) { return p.id == m.groupId; });
         if (at == pages.end()) {
             pages.push_back({m.groupId, m.groupName.empty() ? m.groupId : m.groupName, {}}); at = std::prev(pages.end());
@@ -1675,17 +1682,21 @@ juce::PopupMenu DevicePanelView::commands() {
         if(!choices.empty()){m.addSeparator();m.addSubMenu("Sidechain Input",keys);}
     }
     if (data && eqPresentation(*data)) {
-        if (const auto *record = enableRecord(*data, device::mixEqCarveEnableParameter)) {
+        const auto addStage = [&](const char *page, const char *name, const char *parameter, bool supported) {
+            const auto *record = enableRecord(*data, parameter);
+            if (!record) return;
             const bool enabled = record->playing >= .5;
-            juce::PopupMenu::Item carve(enabled ? "Disable Carve" : "Enable Carve");
-            carve.isEnabled = enabled || data->deviceKeyConnected;
-            carve.action = [safe, epoch, enabled] {
+            juce::PopupMenu::Item stage(juce::String(enabled ? "Disable " : "Enable ") + name);
+            stage.isEnabled = enabled || (supported && data->deviceKeyConnected);
+            stage.action = [safe, epoch, page, enabled] {
                 if (!safe || safe->menuEpoch_ != epoch) return;
                 safe->endInteraction(Interaction::Menu);
-                if (safe && safe->validTarget()) safe->setParameterPageEnabled("carve", !enabled);
+                if (safe && safe->validTarget()) safe->setParameterPageEnabled(page, !enabled);
             };
-            m.addItem(std::move(carve));
-        }
+            m.addItem(std::move(stage));
+        };
+        addStage("carve", "Carve", device::mixEqCarveEnableParameter, true);
+        addStage("focus", "Focus", device::mixEqFocusEnableParameter, data->focusIirSupported);
     }
     if (!eqPresentation()) {
         m.addSeparator();

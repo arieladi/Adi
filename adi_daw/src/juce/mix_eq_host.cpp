@@ -66,11 +66,26 @@ constexpr std::array<Spec, 10> carveSpecs{{
     {"Low Frequency","Hz",20,20000,20,0,0,1000}, {"High Frequency","Hz",20,20000,20000,0,0,1000},
     {"Channels","",0,1,0,0,2}, {"Freeze","",0,1,0,0,2}, {"Audition Key","",0,1,0,0,2}
 }};
-static_assert(firstCarve + carveSpecs.size() == count);
-constexpr std::size_t wire(std::size_t i) { return i < firstCarve ? i : carveWire + (i - firstCarve); }
+constexpr std::size_t firstFocus=firstCarve+carveSpecs.size(), focusWire=1000;
+enum FocusGlobal : std::size_t { FocusOn, Detector, Wet };
+enum FocusNodeField : std::size_t { NodeOn, NodeFrequency, NodeQ, NodeThreshold, Difference,
+                                    NodeAttack, NodeRelease, Position, NodeBypass, NodeSolo };
+constexpr std::array<Spec,3> focusGlobalSpecs{{
+    {"Enabled","",0,1,0,0,2}, {"Detector","",0,1,0,0,2}, {"Wet","%",0,100,100}
+}};
+constexpr std::array<Spec,10> focusNodeSpecs{{
+    {"Enabled","",0,1,0,0,2},{"Frequency","Hz",10,20000,1000,0,0,1000},
+    {"Q","",.1f,5,3,0,0,1},{"Threshold","dB",-90,0,-30},{"Difference","dB",-10,0,-4.5f},
+    {"Attack","ms",1,50,10,0,0,10},{"Release","ms",25,250,50,0,0,50},
+    {"Mid/Side Position","%",0,100,50},{"Bypass","",0,1,0,0,2},{"Solo","",0,1,0,0,2}
+}};
+constexpr std::size_t firstNode=firstFocus+focusGlobalSpecs.size();
+static_assert(firstNode + mix::focus::kNodes*focusNodeSpecs.size()==count);
+constexpr std::size_t wire(std::size_t i) { return i < firstCarve ? i : i < firstFocus ? carveWire + (i - firstCarve) : focusWire+(i-firstFocus); }
 constexpr std::size_t slot(std::size_t id) {
     if (id < firstCarve) return id;
     if (id >= carveWire && id < carveWire + carveSpecs.size()) return firstCarve + (id - carveWire);
+    if (id>=focusWire && id<focusWire+count-firstFocus) return firstFocus+(id-focusWire);
     return count;
 }
 constexpr Spec resolutionSpec{"Spectral Resolution","",0,2,1,0,3};
@@ -84,10 +99,13 @@ const Spec& spec(std::size_t i) noexcept {
     if(i<globals)return globalSpecs[i];
     if(i<extensionFirst)return bandSpecs[(i-globals)%legacyBandFields];
     if(i<resolution)return extensionSpecs[(i-extensionFirst)%extensionBandFields];
-    return i == resolution ? resolutionSpec : carveSpecs[i - firstCarve];
+    if(i==resolution) return resolutionSpec;
+    if(i<firstFocus) return carveSpecs[i-firstCarve];
+    if(i<firstNode) return focusGlobalSpecs[i-firstFocus];
+    return focusNodeSpecs[(i-firstNode)%focusNodeSpecs.size()];
 }
 std::size_t indexFor(const std::string& id) noexcept {
-    if(id.empty()||id.size()>3||(id.size()>1&&id.front()=='0'))return count;
+    if(id.empty()||id.size()>4||(id.size()>1&&id.front()=='0'))return count;
     std::size_t i=0;
     for(const char ch:id){
         if(ch<'0'||ch>'9')return count;
@@ -126,7 +144,8 @@ Values defaults() noexcept {
     Values v{};
     // APVTS's raw construction values perform the normalized float round trip
     // without interval snapping. Preserve that startup law, including its bits.
-    for(std::size_t i=0;i<count;++i)v[i]=physical(spec(i),normalized(spec(i),spec(i).def),false);
+    for(std::size_t i=0;i<firstFocus;++i) v[i]=physical(spec(i),normalized(spec(i),spec(i).def),false);
+    for(std::size_t i=firstFocus;i<count;++i) v[i]=spec(i).def;
     return v;
 }
 q::Settings settings(const Values& v) noexcept {
@@ -163,10 +182,37 @@ mix::carve::Settings carveSettings(const Values& v) noexcept {
     c.freeze=data[Freeze]!=0; c.audition=data[Audition]!=0;
     return c;
 }
+mix::focus::Settings focusSettings(const Values& values) noexcept {
+    mix::focus::Settings s;
+    s.detector=values[firstFocus+Detector]!=0?mix::focus::Detector::Difference:mix::focus::Detector::SideChain;
+    s.wet=values[firstFocus+Wet]/100.;
+    for (std::size_t i=0;i<s.nodes.size();++i) {
+        const auto* data=values.data()+firstNode+i*focusNodeSpecs.size();
+        auto &node=s.nodes[i];
+        node.enabled=data[NodeOn]!=0; node.frequencyHz=data[NodeFrequency]; node.q=data[NodeQ];
+        node.thresholdDb=data[NodeThreshold]; node.differenceDb=data[Difference];
+        node.attackMs=data[NodeAttack]; node.releaseMs=data[NodeRelease]; node.position=data[Position]/100.;
+        node.bypass=data[NodeBypass]!=0;node.solo=data[NodeSolo]!=0;
+    }
+    return s;
+}
 bool readOnly(std::size_t i) noexcept {
     return i>=globals&&i<extensionFirst&&(i-globals)%legacyBandFields==Link;
 }
 void section(ParamDescriptor& d,std::size_t i) {
+    if (i>=firstFocus) {
+        d.groupId="focus";d.groupName="Focus";d.groupEnableControl=i==firstFocus+FocusOn;
+        if(i<firstNode) {
+            d.sectionId="global";d.sectionName="Global";
+            if(i==firstFocus+Detector) d.shape=ParamShape::Menu;
+        } else {
+            const auto field=(i-firstNode)%focusNodeSpecs.size();
+            const bool detector=field>=NodeThreshold && field<=NodeRelease;
+            d.bandIndex=static_cast<std::int32_t>((i-firstNode)/focusNodeSpecs.size());
+            d.sectionId=detector?"detector":"basic";d.sectionName=detector?"Detector":"Node";
+        }
+        return;
+    }
     if (i >= firstCarve) {
         d.groupId="carve"; d.groupName="Carve"; d.groupEnableControl=i==firstCarve+CarveOn;
         if (i==firstCarve+Mode) d.shape=ParamShape::Menu;
@@ -200,7 +246,7 @@ public:
             d.domain=s.choices?ParamDomain::Enum:ParamDomain::Real;
             d.shape=s.choices==2?ParamShape::Switch:s.choices?ParamShape::Menu:ParamShape::Continuous;
             d.automatable=!readOnly(i);section(d,i);
-            if(d.bandIndex>=0)d.name="Band "+std::to_string(d.bandIndex+1)+" "+s.name;
+            if(d.bandIndex>=0)d.name=(i>=firstNode?"Node ":"Band ")+std::to_string(d.bandIndex+1)+" "+s.name;
             for(int choice=0;choice<s.choices;++choice)
                 d.choiceLabels.push_back(paramText(d.id,static_cast<double>(choice)/(s.choices-1)));
         }
@@ -221,6 +267,7 @@ public:
         }
         const ReactivationGate::Hold hold(gate_);
         prepared_=false;
+        keySourceSeen_=false;
         refresh(); updateSettings(); backend_->prepare(rate,maximum,channels_,currentEq_);
         sampleRate_=rate;maximum_=maximum;preparedWidth_=handedWidth_;prepared_=true;publishLatency(backend_->advertisedLatency());
     }
@@ -249,10 +296,10 @@ public:
             changed=true; cached_[i]=physical(i,event.value);values_[i].store(cached_[i],std::memory_order_release);
         }
         const bool connected = io.keySource.route != 0;
-        if (connected!=connectedKey_ || io.keySource!=keySource_) {
+        if (!keySourceSeen_ || io.keySource != keySource_) {
             backend_->sourceChanged(connected);
-            connectedKey_=connected;
-            keySource_=io.keySource;
+            keySourceSeen_ = true;
+            keySource_ = io.keySource;
         }
         if (changed) updateSettings();
         const auto& desired=currentEq_;
@@ -296,6 +343,7 @@ public:
         const auto v=physical(i,n);
         const auto f=i>=globals&&i<extensionFirst?(i-globals)%legacyBandFields:legacyBandFields;
         const auto choice=static_cast<std::size_t>(std::max(0.0f,v));
+        if(i==firstFocus+Detector)return choice==0?"Side Chain":"Difference";
         if(i==firstCarve+Mode)return choice==0?"Stereo":"Mid/Side";
         if(i==0)return structures[choice];
         if(i==resolution){constexpr std::array<const char*,3> names{"Low","Medium","High"};return names[choice];}
@@ -313,7 +361,7 @@ public:
     std::vector<std::string> stateRoles() const override {return {"state"};}
     std::vector<std::uint8_t> saveState(const std::string& role) const override {
         if(role!="state")return {};
-        auto state=extra_;state["version"]=2;state["uid"]=identity_.uid;state["encoding"]="physical-float";
+        auto state=extra_;state["version"]=3;state["uid"]=identity_.uid;state["encoding"]="physical-float";
         state["params"]=Payload::object();
         // Physical float values avoid a second exp/log normalized round trip on
         // state recall. This payload contains no transient DSP/history buffers.
@@ -325,9 +373,9 @@ public:
         try {
             auto state=Payload::from_cbor(bytes);
             if (!state.at("version").is_number_integer()) return false;
-            const bool legacy=state.at("version")==1;
-            const auto limit=legacy?firstCarve:count;
-            if((!legacy && state.at("version")!=2)||
+            const auto& version=state.at("version");
+            const auto limit=version==1?firstCarve:version==2?firstFocus:count;
+            if((version!=1 && version!=2 && version!=3)||
                state.at("uid")!=identity_.uid||state.at("encoding")!="physical-float"||
                !state.at("params").is_object()||state.at("params").size()!=limit)return false;
             Values pending=defaults();
@@ -375,6 +423,7 @@ private:
     void updateSettings() noexcept {
         currentEq_=settings(cached_);
         backend_->setCarve(carveSettings(cached_));
+        backend_->setFocus(cached_[firstFocus+FocusOn]!=0,focusSettings(cached_));
     }
     bool refresh() noexcept {
         const auto revision=revision_.load(std::memory_order_acquire);if(revision==cachedRevision_)return false;
@@ -391,7 +440,7 @@ private:
     engine::Precision handedWidth_=engine::Precision::Float32,preparedWidth_=engine::Precision::Float32;
     std::array<ParamDescriptor,count> descriptors_;std::array<std::atomic<float>,count> values_{};
     engine::DeviceKeySource keySource_;
-    bool connectedKey_=false;
+    bool keySourceSeen_ = false;
     q::Settings currentEq_;
     Values cached_{};std::uint64_t cachedRevision_=0;
     std::atomic<std::uint64_t> stateVersion_{0},revision_{0},latencyEpoch_{0};

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "parameter_feed.hpp"
+#include "adi/mix/focus/Settings.hpp"
 #include <algorithm>
 #include <cmath>
 #include <tuple>
@@ -11,7 +12,7 @@ bool samePanel(const DevicePanelData &a, const DevicePanelData &b) {
         // The instance stamp includes the preparation shape and token epoch.
         return std::tie(d.id, d.track, d.chain, d.instance, d.available, d.latency,
                         d.name, d.enabled, d.instrument, d.plugin, d.uid, d.sidechainChannels,
-                        d.deviceKeyConnected, d.processingIssue,
+                        d.deviceKeyConnected, d.focusIirSupported, d.processingIssue,
                         d.metadata, d.cachedRecords, d.defaults, d.parameterGroups,
                         d.resolved.configured, d.resolved.showsConfigureHint, d.resolved.modifiableCount);
     };
@@ -106,6 +107,8 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
                 const auto* graph = session.graph().currentGraph();
                 const auto* node = session.nodeFor(row.id);
                 data.deviceKeyConnected = graph && node && graph->hasDeviceKey(*node);
+                data.focusIirSupported = mix::focus::supportsFormat(session.spec().sampleRate,
+                                                                   session.spec().channels);
             }
             const auto readValues = [&](const device::ParamDescriptor &descriptor,
                                         const std::optional<std::string> &ref, panel::Record &record) {

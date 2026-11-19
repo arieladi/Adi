@@ -169,13 +169,24 @@ metadata; audio never starts or notifies the worker. Carve takes the device key 
 source and tap. Removing the route restores the equalized programme. Retargeting discards the
 retired detector and key history. Choose a Sidechain Input in the device menu, then use
 Enable Carve. The Carve page appears while the stage is enabled and a device key is realised.
-Disabling it keeps its settings and route. Focus remains unavailable.
+Disabling it keeps its settings and route.
 Offline instances use a serialized owner that services the request before admitting the new
 physical block. Latency-neutral structure edits produce repeatable exports across render schedules.
 
 A parked configuration failure retains the last applied audio plan. The device header reports the
 issue and points to reopening the saved project through File > Open Project. The device remains
 available and its controls and active gestures stay usable. Ordinary pending work has no warning.
+
+Focus follows Carve and has its own Enable Focus action in the EQ device menu. The page
+appears while Focus is enabled, a key is realised, and the channel format supports IIR.
+Enable a node, choose Side Chain or Difference under Global, and set its frequency, Q and
+detector levels. Ten nodes offer separate attack, release, mid/side
+position, bypass and solo controls. Removing a key releases existing reduction toward dry.
+Switching to another source starts its detectors clean. Focus adds zero samples of latency
+on stereo channels at 44.1–192 kHz. Mono and unsupported sample rates keep the other EQ
+stages available. Version-one EQ and version-two EQ/Carve states load with Focus off.
+Focus controls use IDs 1000–1102. The native device page exposes IIR. FIR and Phase Match use separate processing paths.
+Suggestions in the Mix View Focus workspace still require an explicit Apply.
 
 ## Main meter readouts
 

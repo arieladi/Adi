@@ -190,7 +190,8 @@ struct Core::Impl {
     eq::BlockContext eqPrimeContext{};
     focus::BlockContext focusContext{};
     carve::Core *audioCarve = nullptr;
-    bool restartAlignedKey=false, restartCarve=false;
+    bool restartAlignedKey=false, restartCarve=false, restartFocusKey=false;
+    bool routedDownstreamKey = true; // raw key inputs remain valid for framework-free callers
     focus::Core *audioFocus = nullptr;
     KeyStorage *audioKeys = nullptr;
     Statistics stats{};
@@ -615,11 +616,13 @@ struct Core::Impl {
                 audioKeys->dual.restartSource();
                 restartAlignedKey=false;
             }
+            const auto *routedKey = routedDownstreamKey ? key : nullptr;
+            const int routedChannels = routedDownstreamKey ? keyChannels : 0;
             if constexpr (std::is_same_v<Sample, float>)
-                aligned = audioKeys->single.capture(key, keyChannels, frames, activePlan.eqLatency,
+                aligned = audioKeys->single.capture(routedKey, routedChannels, frames, activePlan.eqLatency,
                                                     downstream(active));
             else
-                aligned = audioKeys->dual.capture(key, keyChannels, frames, activePlan.eqLatency,
+                aligned = audioKeys->dual.capture(routedKey, routedChannels, frames, activePlan.eqLatency,
                                                   downstream(active));
             if (!aligned.valid)
                 return false;
@@ -671,8 +674,16 @@ struct Core::Impl {
                 return false;
             stats.carveFrames += static_cast<std::uint64_t>(frames);
         }
-        if (active.focusEnabled) {
+        // Plain IIR can stop immediately on manual disable. Prepared FIR
+        // and phase output stay pinned to the existing plan through admission.
+        const bool plainIir = active.focus.engine == focus::Engine::Iir &&
+                              active.focus.phaseMode == focus::PhaseMode::Off;
+        if (active.focusEnabled && (control.focusEnabled || !plainIir)) {
             const auto &f = control.focus;
+            if (restartFocusKey) {
+                audioFocus->restartIirKey();
+                restartFocusKey=false;
+            }
             if (!audioFocus->process(main, aligned.samples, alignedChannels, frames, f, focusContext))
                 return false;
             stats.focusFrames += static_cast<std::uint64_t>(frames);
@@ -683,7 +694,10 @@ struct Core::Impl {
 
 Core::Core() : impl_(std::make_unique<Impl>()) {}
 Core::~Core() = default;
-void Core::restartCarveKey() noexcept {
+void Core::changeKeySource(bool connected) noexcept {
+    // Disconnection releases the active Focus envelope. A new source starts clean.
+    impl_->restartFocusKey=connected;
+    impl_->routedDownstreamKey=connected;
     impl_->restartAlignedKey=true;
     impl_->restartCarve=true;
     impl_->keyLayout=0;

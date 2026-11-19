@@ -850,21 +850,26 @@ void parameterPages(AppCommands &commands, const std::filesystem::path &director
     check(events.empty(), "page enable rejects a replaced runtime before mutation");
     peer.removeChildComponent(&root); peer.removeFromDesktop();
 }
-void routedCarvePage(AppCommands &commands, const std::filesystem::path &directory) {
+void routedUnmaskingPage(AppCommands &commands, const std::filesystem::path &directory, bool focus) {
+    const auto *group = focus ? "focus" : "carve";
+    const auto *name = focus ? "Focus" : "Carve";
+    const auto *enableLabel = focus ? "Enable Focus" : "Enable Carve";
+    const auto *disableLabel = focus ? "Disable Focus" : "Disable Carve";
+    const auto *enable = focus ? device::mixEqFocusEnableParameter : device::mixEqCarveEnableParameter;
     std::string error;
-    auto document = ProjectDocument::open(directory / "carve-page.adi", true, {}, error);
-    check(document != nullptr, "routed Carve page fixture opens headlessly");
+    auto document = ProjectDocument::open(directory / (focus ? "focus-page.adi" : "carve-page.adi"),
+                                          true, {}, error);
+    check(document != nullptr, "routed unmasking page fixture opens headlessly");
     if (!document) return;
     AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands,
-                          document->views(), document->sessionState(), "carve-page");
+                          document->views(), document->sessionState(), group);
     root.setSize(1200, 800);
     UiPeerRoot peer;
     peer.setSize(1200, 800); peer.setVisible(true); peer.addToDesktop(0); peer.addAndMakeVisible(root);
-    const auto *enable = device::mixEqCarveEnableParameter;
     auto data = makePanel(50, false, "EQ");
     data.uid = "org.adidaw.mix.eq";
     data.parameterGroups["gain"] = {"eq", "EQ", false};
-    data.parameterGroups[enable] = {"carve", "Carve", true};
+    data.parameterGroups[enable] = {group, name, true};
     data.declared.push_back({enable, "Enabled", true});
     data.resolved.entries.push_back({enable, false});
     auto stage = panel::Record{};
@@ -894,7 +899,7 @@ void routedCarvePage(AppCommands &commands, const std::filesystem::path &directo
         return true;
     };
     strip.frame(2);
-    check(strip.panels.size() == 1, "Carve fixture has a real EQ parameter panel");
+    check(strip.panels.size() == 1, "unmasking fixture has a real EQ parameter panel");
     if (strip.panels.size() != 1) return;
     auto *panel = strip.panels.front().get();
     const auto stageMenu = [&](const char *text) {
@@ -902,35 +907,42 @@ void routedCarvePage(AppCommands &commands, const std::filesystem::path &directo
         auto item = std::find_if(items.begin(), items.end(), [&](const auto &candidate) { return candidate.name == text; });
         return item == items.end() ? MenuItem{} : *item;
     };
-    check(!panel->chooseParameterPage("carve") && !stageMenu("Enable Carve").enabled &&
-              !panel->setParameterPageEnabled("carve", true) && events.empty(),
-          "an absent key hides the default Carve page and blocks its enable action");
+    check(!panel->chooseParameterPage(group) && !stageMenu(enableLabel).enabled &&
+              !panel->setParameterPageEnabled(group, true) && events.empty(),
+          "an absent key hides the default stage page and blocks its enable action");
     const auto route = [&](bool connected) {
         publication = std::make_shared<ParameterPublication>(*publication);
         publication->front().deviceKeyConnected = connected;
         strip.frame(2);
     };
     route(true);
-    auto enableItem = stageMenu("Enable Carve");
-    check(enableItem.enabled && enableItem.action && !panel->chooseParameterPage("carve"),
+    if (focus) {
+        check(!stageMenu(enableLabel).enabled && !panel->setParameterPageEnabled(group, true) && events.empty(),
+              "a realised key alone cannot enable Focus on an unsupported format");
+        publication = std::make_shared<ParameterPublication>(*publication);
+        publication->front().focusIirSupported = true;
+        strip.frame(2);
+    }
+    auto enableItem = stageMenu(enableLabel);
+    check(enableItem.enabled && enableItem.action && !panel->chooseParameterPage(group),
           "a realised key enables the menu action while the disabled page stays hidden");
     if (enableItem.action) enableItem.action();
     strip.frame(2);
     const std::vector<engine::ParamEventKind> edit{engine::ParamEventKind::Begin,
                                                    engine::ParamEventKind::Value, engine::ParamEventKind::End};
-    check(events == edit && panel->chooseParameterPage("carve") && events == edit,
-          "the menu uses one exact gesture and selecting the resulting Carve page only changes presentation");
+    check(events == edit && panel->chooseParameterPage(group) && events == edit,
+          "the menu uses one exact gesture and selecting the resulting page only changes presentation");
     route(false);
-    check(panel->selectedParameterPage() == "eq" && !panel->chooseParameterPage("carve") && events == edit,
+    check(panel->selectedParameterPage() == "eq" && !panel->chooseParameterPage(group) && events == edit,
           "losing the route falls back to EQ and does not author a disable");
     route(true);
-    check(panel->chooseParameterPage("carve"), "reconnecting a still-armed stage restores its Carve page");
+    check(panel->chooseParameterPage(group), "reconnecting a still-armed stage restores its page");
     events.clear();
-    auto disableItem = stageMenu("Disable Carve");
+    auto disableItem = stageMenu(disableLabel);
     if (disableItem.action) disableItem.action();
     strip.frame(2);
-    check(disableItem.enabled && events == edit && !panel->chooseParameterPage("carve") &&
-              stageMenu("Enable Carve").enabled, "one disable gesture hides Carve while the key remains routed");
+    check(disableItem.enabled && events == edit && !panel->chooseParameterPage(group) &&
+              stageMenu(enableLabel).enabled, "one disable gesture hides the stage while the key remains routed");
     peer.removeChildComponent(&root); peer.removeFromDesktop();
 }
 void stackEqSpectrum(AppCommands &commands, const std::filesystem::path &directory) {
@@ -1683,7 +1695,8 @@ int main() {
     functions(commands, temporary.path());
     processingIssuePresentation(commands, temporary.path());
     parameterPages(commands, temporary.path());
-    routedCarvePage(commands, temporary.path());
+    routedUnmaskingPage(commands, temporary.path(), false);
+    routedUnmaskingPage(commands, temporary.path(), true);
     stackEqSpectrum(commands, temporary.path());
     stackLimiterReduction(commands, temporary.path());
     focusWorkspace(commands, temporary.path());

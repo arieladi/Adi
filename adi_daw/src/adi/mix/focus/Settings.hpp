@@ -6,6 +6,9 @@
 
 namespace adi::mix::focus {
 inline constexpr std::size_t kNodes = 10;
+[[nodiscard]] constexpr bool supportsFormat(double sampleRate, std::int32_t channels) noexcept {
+    return channels == 2 && sampleRate >= 44100. && sampleRate <= 192000.;
+}
 enum class Engine : std::uint8_t { Iir, Fir };
 enum class Detector : std::uint8_t { SideChain, Difference };
 enum class PhaseMode : std::uint8_t { Off, Match, Rotation };

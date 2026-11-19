@@ -3,6 +3,7 @@
 #include "adi/mix/eq/Backend.hpp"
 #include "adi/mix/eq/Core.hpp"
 #include "adi/mix/carve/Core.hpp"
+#include "adi/mix/focus/Core.hpp"
 #include "juce/mix_function_host.hpp"
 #include <algorithm>
 #include <array>
@@ -272,7 +273,7 @@ void nativeIdentityAndDuplicatePrepare() {
     adi::rows::PluginRef ref; ref.format = "internal"; ref.uid = "org.adidaw.mix.eq"; ref.name = "EQ";
     adi::engine::DeviceRequest request; request.ref = &ref; request.channels = 2; std::string error;
     auto a = adi::device::makeMixFunction(request, error), b = adi::device::makeMixFunction(request, error);
-    check(a && b && a->paramCount() == 740 && a->processesDouble() && a->identity().uid == ref.uid,
+    check(a && b && a->paramCount() == 843 && a->processesDouble() && a->identity().uid == ref.uid,
           "existing native factory keeps the same identity, legacy EQ and additional Carve parameters and double capability");
     if (!a || !b) return;
     a->setParam("9", adi::device::ParamValue::fromNormalized(1));
@@ -372,6 +373,64 @@ template<class Sample> void nativeCarveKey() {
     {AudioScope scope;device->process(io);}
     check(a==original && device->latencySamples()==0,"arming key audition without a route leaves programme exact and adds zero latency");
 }
+template<class Sample> void nativeFocusKey(bool difference) {
+    namespace focus=adi::mix::focus;
+    adi::rows::PluginRef ref;ref.format="internal";ref.uid="org.adidaw.mix.eq";ref.name="EQ";
+    adi::engine::DeviceRequest request;request.ref=&ref;request.channels=2;
+    std::string error;auto device=adi::device::makeMixFunction(request,error);
+    if(!device){check(false,"native Focus factory available");return;}
+    auto set=[&](const char* id,double n){return device->setParam(id,adi::device::ParamValue::fromNormalized(n));};
+    check(set("1000",1)&&set("1003",1)&&set("1001",difference?1:0)&&set("1006",.4),
+          "Focus stage and detector node are authorable");
+    if constexpr(std::is_same_v<Sample,double>) device->willBeHanded(adi::engine::Precision::Float64);
+    device->prepare(48000,frames);
+    focus::Settings settings;settings.detector=difference?focus::Detector::Difference:focus::Detector::SideChain;
+    settings.nodes[0].enabled=true;settings.nodes[0].thresholdDb=device->getParam("1006").real;
+    focus::Core direct;direct.prepare({48000,frames,2},settings);
+    double activeDryEnergy=0,activeWetEnergy=0,firstReleasedDifference=0,lastReleasedDifference=0;
+    bool exact=true;double dryPeakError=0;
+    for(int block=0;block<1700;++block) {
+        const bool connected=block>=32 && block<550;
+        const bool replacement=block>=240 && block<300;
+        if(block==32 || block==240 || block==300) direct.restartIirKey();
+        Audio<Sample> actual,key;
+        for(int i=0;i<frames;++i) {
+            const double tone=std::sin(2*std::numbers::pi*1000*(block*frames+i)/48000.);
+            actual.samples[0][i]=actual.samples[1][i]=static_cast<Sample>(.18*tone);
+            key.samples[0][i]=key.samples[1][i]=static_cast<Sample>(replacement?0.:(difference?.012:.8)*tone);
+        }
+        const auto dry=actual;auto expected=dry;
+        const auto kp=key.keyPointers(); auto ep=expected.pointers();
+        const auto serial=static_cast<std::uint64_t>(block+1);
+        const auto context=direct.beginBlock(serial,0,settings);
+        exact=direct.process(ep.data(),connected?kp.data():nullptr,connected?2:0,frames,settings,context)&&exact;
+        auto out=actual.pointers();const auto in=actual.keyPointers();
+        adi::engine::NodeIo io;io.channels=2;io.frames=frames;io.renderBlock=serial;
+        if(connected) io.keySource={replacement?3:2,9,1};
+        // A raw buffer alone is not a realised native key.
+        const bool hasPlane = connected || block < 32;
+        if constexpr(std::is_same_v<Sample,double>) {io.in64=in.data();io.out64=out.data();io.sidechain64=hasPlane?kp.data():nullptr;}
+        else {io.in=in.data();io.out=out.data();io.sidechain=hasPlane?kp.data():nullptr;}
+        {AudioScope guard;device->process(io);}
+        exact=exact && actual==expected; samplePairs+=2*frames;
+        for(int i=0;i<frames;++i) {
+            const auto before=static_cast<double>(dry.samples[0][i]),after=static_cast<double>(actual.samples[0][i]);
+            if(block<32 || replacement) dryPeakError=std::max(dryPeakError,std::abs(after-before));
+            if(block>=500 && block<550) {activeDryEnergy+=before*before;activeWetEnergy+=after*after;}
+            if(block==550) firstReleasedDifference=std::max(firstReleasedDifference,std::abs(after-before));
+            if(block>=1650) lastReleasedDifference=std::max(lastReleasedDifference,std::abs(after-before));
+        }
+    }
+    const double attenuation=10*std::log10(activeWetEnergy/activeDryEnergy);
+    std::printf("Native Focus %s/%s: gain %.5f dB, first release %.8g, settled %.8g, fresh/retarget error %.8g\n",
+        difference?"Difference":"Side Chain",std::is_same_v<Sample,double>?"f64":"f32",
+        attenuation,firstReleasedDifference,lastReleasedDifference,dryPeakError);
+    check(exact,"native Focus equals the direct IIR on every sample over key changes in both detectors");
+    check(dryPeakError<1e-12,"unrouted key planes and replacement silent routes preserve input within double-filter rounding");
+    check(attenuation < -1 && firstReleasedDifference > .005 && lastReleasedDifference<1e-7,
+          "external key audibly reduces, removal releases over time and settles to programme");
+    check(device->latencySamples()==0 && device->processingIssue().empty(),"IIR-only stage adds zero samples of PDC");
+}
 void enableCarveDuringPlayback() {
     adi::rows::PluginRef ref; ref.format="internal"; ref.uid="org.adidaw.mix.eq"; ref.name="EQ";
     adi::engine::DeviceRequest req; req.ref=&ref;req.channels=2;std::string error;
@@ -441,6 +500,7 @@ template<class Sample> void offlinePlanEdits() {
 }
 } // namespace
 int main() {
+    for (bool difference : {false,true}) { nativeFocusKey<float>(difference);nativeFocusKey<double>(difference); }
     nativeCarveKey<float>();nativeCarveKey<double>();enableCarveDuringPlayback();
     for (double rate : {44100., 48000., 96000.}) for (int channels : {1, 2}) for (int mode = 0; mode < 3; ++mode) {
         exactMatrix<float>(rate, channels, mode); exactMatrix<double>(rate, channels, mode);

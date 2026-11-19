@@ -149,10 +149,10 @@ void documentAuthority() {
     doc->setParameterDemand(doc.get(), {at->id});
     const auto requested = doc->parameterFeed().current();
     const auto shown = *std::find_if(requested->begin(), requested->end(), [&](const auto& data) { return data.id == at->id; });
-    check(shown.metadata && shown.parameters().size() == 740 && shown.resolved.entries.empty(),
+    check(shown.metadata && shown.parameters().size() == 843 && shown.resolved.entries.empty(),
           "actual native EQ demand shares all controls without an aggregate Configure list");
     auto* instance = doc->session().instanceFor(shown.id);
-    check(instance && instance->paramCount() == 740, "complete authored processing parameter set is available");
+    check(instance && instance->paramCount() == 843, "complete authored processing parameter set is available");
     if (!instance) return;
     using K = engine::ParamEventKind;
     const auto original = instance->getParam("14").normalized;
@@ -193,6 +193,19 @@ void documentAuthority() {
     check(doc->ops().redo().ok && doc->synchronise() &&
           doc->session().instanceFor(shown.id)->getParam("801").real==75,
           "one redo restores the complete Carve amount gesture");
+    doc->tick(4);
+    const auto threshold = doc->session().instanceFor(shown.id)->getParam("1006");
+    check(shown.groups().at("1000").groupEnableControl && shown.groups().at("1006").groupId=="focus" &&
+          doc->parameterGestureExpected(shown.id,"1006",K::Begin,threshold.normalized,shown.runtime,shown.instance) &&
+          doc->parameterGestureExpected(shown.id,"1006",K::Value,.6,shown.runtime,shown.instance) &&
+          doc->parameterGestureExpected(shown.id,"1006",K::Value,.4,shown.runtime,shown.instance) &&
+          doc->parameterGestureExpected(shown.id,"1006",K::End,.4,shown.runtime,shown.instance),
+          "Focus threshold is on its own page and edits in a common document gesture");
+    check(doc->session().instanceFor(shown.id)->getParam("1006").real==-54 &&
+          doc->ops().undo().ok && doc->synchronise() &&
+          doc->session().instanceFor(shown.id)->getParam("1006").real==threshold.real &&
+          doc->session().instanceFor(shown.id)->getParam("801").real==75,
+          "Focus gesture undoes in one step and preserves the Carve edit");
     check(!doc->addMixFunction(mix::Function::Eq, 2), "second native EQ is refused in same channel");
     check(!doc->addMixFunction(mix::Function::Deesser, 2), "unlinked functions remain honestly unavailable");
 }

@@ -2,6 +2,7 @@
 #pragma once
 #include "adi/mix/eq/Settings.hpp"
 #include "adi/mix/carve/Settings.hpp"
+#include "adi/mix/focus/Settings.hpp"
 #include <cstdint>
 #include <string_view>
 
@@ -17,6 +18,7 @@ public:
                          const eq::Settings&) = 0;
     // Written by the stopped preparation owner or the single audio owner.
     virtual void setCarve(const carve::Settings&) noexcept = 0;
+    virtual void setFocus(bool enabled, const focus::Settings&) noexcept = 0;
     virtual void sourceChanged(bool connected) noexcept = 0;
     virtual void release() noexcept = 0;
     // physicalBlock and configuredLatency pin one plan across every segment of
