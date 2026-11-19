@@ -10,10 +10,12 @@
 #include "adi/ops.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <thread>
 #include <chrono>
 #include <vector>
@@ -76,18 +78,25 @@ void exactAdapter() {
     }
 }
 
-void coldLimiterPcmMatrix() {
-    constexpr int frames = 256;
-    constexpr std::uint64_t quietCallbacks = 64;
-    constexpr std::array styles{"Transparent", "Impact", "Adaptive", "Versatile", "Drive", "Modern", "Glue", "Safety"};
-    using Audio = std::array<std::vector<float>, 2>;
-    const Audio silence{std::vector<float>(frames), std::vector<float>(frames)};
-    auto programme = silence;
-    for (int i = 0; i < frames; ++i) {
+using ColdLimiterAudio = std::array<std::vector<float>, 2>;
+constexpr int coldLimiterFrames = 256;
+ColdLimiterAudio coldLimiterProgramme() {
+    ColdLimiterAudio programme{std::vector<float>(coldLimiterFrames), std::vector<float>(coldLimiterFrames)};
+    for (int i = 0; i < coldLimiterFrames; ++i) {
         const auto sample = static_cast<std::size_t>(i);
         programme[0][sample] = static_cast<float>(i % 29 - 14) * (1.f / 16.f);
         programme[1][sample] = static_cast<float>((2 * i + 7) % 37 - 18) * (1.f / 32.f);
     }
+    return programme;
+}
+
+void coldLimiterPcmMatrix() {
+    constexpr int frames = coldLimiterFrames;
+    constexpr std::uint64_t quietCallbacks = 64;
+    constexpr std::array styles{"Transparent", "Impact", "Adaptive", "Versatile", "Drive", "Modern", "Glue", "Safety"};
+    using Audio = ColdLimiterAudio;
+    const Audio silence{std::vector<float>(frames), std::vector<float>(frames)};
+    const auto programme = coldLimiterProgramme();
     const auto render = [](device::DeviceInstance &d, Audio input, std::uint64_t block) {
         process(d, input, 0, 117, block);
         process(d, input, 117, frames - 117, block);
@@ -164,6 +173,126 @@ void coldLimiterPcmMatrix() {
                     parked->release();
                 }
             }
+        }
+    }
+}
+
+void adaptiveColdPhase() {
+    constexpr int frames = coldLimiterFrames;
+    constexpr int aligned = 64 * frames;
+    constexpr std::uint64_t wakeSerial = 257;
+    using Audio = ColdLimiterAudio;
+    const Audio silence{std::vector<float>(frames), std::vector<float>(frames)};
+    const auto programme = coldLimiterProgramme();
+    struct Trial {
+        const char *label;
+        int leading, callback;
+        bool splitPrimer, splitProgramme;
+    };
+    constexpr std::array trials{
+        Trial{"cold split", 0, frames, false, true},
+        Trial{"cold whole programme", 0, frames, false, false},
+        Trial{"aligned split primer", aligned, frames, true, true},
+        Trial{"aligned whole primer", aligned, frames, false, true},
+        Trial{"aligned 128 primer", aligned, 128, false, true},
+        Trial{"aligned whole programme", aligned, frames, true, false},
+        Trial{"aligned -1", aligned - 1, frames, false, true},
+        Trial{"aligned +1", aligned + 1, frames, false, true},
+        Trial{"aligned +127", aligned + 127, frames, false, true},
+        Trial{"aligned +128", aligned + 128, frames, false, true}
+    };
+    const auto render = [](device::DeviceInstance &d, Audio &input, int count, std::uint64_t serial, bool split) {
+        if (split && count > 117) {
+            process(d, input, 0, 117, serial);
+            process(d, input, 117, count - 117, serial);
+        } else {
+            process(d, input, 0, count, serial);
+        }
+    };
+    const auto capture = [&](double rate, bool truePeak, const Trial &trial) -> std::optional<std::vector<Audio>> {
+        auto d = make();
+        if (!d || !d->setParam("0", device::ParamValue::fromNormalized(.4)) ||
+            !d->setParam("1", device::ParamValue::fromNormalized(2. / 7.)) ||
+            !d->setParam("7", device::ParamValue::fromNormalized(0.)) ||
+            !d->setParam("8", device::ParamValue::fromNormalized(truePeak ? 1. : 0.)) ||
+            !d->setParam("15", device::ParamValue::fromNormalized(0.))) return {};
+        d->prepare(rate, frames);
+        const auto latency = d->latencySamples();
+        if (!d->loaded() || latency <= 0 || d->getParam("0").real != 12. || d->getParam("1").real != 2. ||
+            d->getParam("7").real != 0. || d->getParam("8").real != static_cast<double>(truePeak) ||
+            d->getParam("15").real != 0.) return {};
+
+        int remaining = trial.leading;
+        for (std::uint64_t serial = 1; remaining > 0; ++serial) {
+            const auto count = std::min(remaining, trial.callback);
+            auto audio = silence;
+            render(*d, audio, count, serial, trial.splitPrimer);
+            if (audio != silence) return {};
+            remaining -= count;
+        }
+        const auto blocks = 3 + (latency + frames - 1) / frames;
+        std::vector<Audio> captured(static_cast<std::size_t>(blocks), silence);
+        captured.front() = programme;
+        for (std::size_t i = 0; i < captured.size(); ++i)
+            render(*d, captured[i], frames, wakeSerial + i, i == 0 ? trial.splitProgramme : true);
+        d->release();
+        bool audibleDrain = false;
+        for (std::size_t i = 0; i < captured.size(); ++i) {
+            for (const auto &lane : captured[i]) {
+                for (const auto value : lane) {
+                    if (!std::isfinite(value)) return {};
+                    audibleDrain |= i != 0 && value != 0.f;
+                }
+            }
+        }
+        if (!audibleDrain) return {};
+        return captured;
+    };
+
+    // The first changed index is relative to the fixed programme callback, not the primer.
+    const auto compare = [&](std::size_t a, std::size_t b, const auto &captures) {
+        if (!captures[a] || !captures[b]) return;
+        const auto &expected = *captures[a], &actual = *captures[b];
+        check(expected.size() == actual.size(), "cold-phase A/B pair keeps the same drain length");
+        if (expected.size() != actual.size()) return;
+        std::size_t changed = 0, changedNumerically = 0, firstAt = 0, firstChannel = 0;
+        std::uint32_t firstExpected = 0, firstActual = 0;
+        double peak = 0.;
+        for (std::size_t block = 0; block < expected.size(); ++block) {
+            for (std::size_t sample = 0; sample < frames; ++sample) {
+                for (std::size_t channel = 0; channel < expected[block].size(); ++channel) {
+                    const float e = expected[block][channel][sample], v = actual[block][channel][sample];
+                    const auto eBits = std::bit_cast<std::uint32_t>(e), vBits = std::bit_cast<std::uint32_t>(v);
+                    if (eBits == vBits) continue;
+                    if (changed++ == 0) {
+                        firstAt = block * frames + sample;
+                        firstChannel = channel;
+                        firstExpected = eBits;
+                        firstActual = vBits;
+                    }
+                    changedNumerically += e != v;
+                    peak = std::max(peak, std::abs(static_cast<double>(e) - v));
+                }
+            }
+        }
+        std::printf("  %s -> %s: bits=%zu numeric=%zu peak=%.12g", trials[a].label, trials[b].label,
+                    changed, changedNumerically, peak);
+        if (changed) std::printf(" first=%zu channel=%zu values=%08x/%08x", firstAt, firstChannel + 1,
+                                 static_cast<unsigned>(firstExpected), static_cast<unsigned>(firstActual));
+        std::printf("\n");
+    };
+
+    for (const double rate : {44100., 48000.}) {
+        for (const bool truePeak : {false, true}) {
+            std::printf("Adaptive %.0f Hz 1x TP %s\n", rate, truePeak ? "on" : "off");
+            std::array<std::optional<std::vector<Audio>>, trials.size()> captures;
+            for (std::size_t i = 0; i < trials.size(); ++i) {
+                captures[i] = capture(rate, truePeak, trials[i]);
+                if (!captures[i]) std::printf("  no valid capture: %s\n", trials[i].label);
+                check(captures[i].has_value(), "cold-phase capture is silent before the programme and finite with real delayed output");
+            }
+            for (std::size_t i = 1; i < trials.size(); ++i) compare(0, i, captures);
+            for (std::size_t i = 3; i < trials.size(); ++i) compare(2, i, captures);
         }
     }
 }
@@ -576,7 +705,12 @@ void disableAtLatencyOffer() {
     d->release();
 }
 }
-int main() {
+int main(int argc, const char *argv[]) {
+    if (argc == 2 && std::strcmp(argv[1], "--adaptive-cold-phase") == 0) {
+        adaptiveColdPhase();
+        std::printf("adaptive cold phase: %d checks, %d failures\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     exactAdapter();coldLimiterPcmMatrix();loudnessDemand();loudnessMaximaFollowPublishedReadings();parametersAndState();capabilitiesAndPolicy();layouts();exportConfigurationAutomation();latencyHandoff();disableAtLatencyOffer();
     std::printf("mix limiter: %d checks, %d failures\n",checks,failures);return failures?1:0;
 }
