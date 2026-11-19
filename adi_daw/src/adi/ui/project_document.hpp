@@ -8,6 +8,7 @@
 #include "adi/history.hpp"
 #include "adi/mix_functions.hpp"
 #include "adi/mix_presets.hpp"
+#include "adi/mix/limiter/ReductionMailbox.h"
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
 #include "adi/material_commands.hpp"
@@ -92,6 +93,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     ParameterFeed &parameterFeed() noexcept { return feed_; }
     void setParameterDemand(const void *consumer, const std::vector<std::int64_t> &devices);
     const std::shared_ptr<SharedAnalysis> &analysis() const noexcept { return analysis_; }
+    // Visible surfaces hold one owner-thread lease per presented runtime.
+    // Reads are nonconsuming and expose the same current frame to every reader.
+    [[nodiscard]] mix::limiter::ReductionMailbox::Lease observeLimiterReduction(
+        std::int64_t id, const engine::DeviceRuntimeToken& expected);
     // A control in the device strip: Begin, Values and End on one parameter, in the plug-in's
     // normalised unit (N7; ADR-0124 d4, ADR-0181 d5; MR 9.1). Every value reaches the plug-in at
     // once; End commits the gesture as ONE undo step, its first-touch opener in front, through
@@ -215,6 +220,9 @@ class ProjectDocument final : public engine::BlockProcessor {
     void followOverrides();
     void persistReportedLatencies();
     void refreshReportedLatenciesForSave();
+    [[nodiscard]] device::DeviceInstance* limiterReductionTarget(
+        std::int64_t id, const engine::DeviceRuntimeToken& expected);
+    void refreshLimiterReductionSources();
     bool captureNativePresets(std::int64_t track, std::optional<std::int64_t> device,
                               std::vector<mix::PresetBaseline>&, bool recall);
     bool applyNativePreset(mix::PreparedPresetLoad);
@@ -249,5 +257,11 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::shared_ptr<const ParameterPublication> reportedLatencyFeed_;
     std::uint64_t reportedLatencySequence_ = 0;
     double reportedLatencyRate_ = 0;
+    struct ReductionSource {
+        engine::DeviceRuntimeToken expected;
+        std::weak_ptr<mix::limiter::ReductionMailbox> mailbox;
+    };
+    std::map<std::int64_t, ReductionSource> limiterReductionSources_;
+    std::int64_t limiterReductionPublication_ = 0;
 };
 } // namespace adi::ui
