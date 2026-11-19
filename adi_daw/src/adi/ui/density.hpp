@@ -33,6 +33,15 @@ enum class DensityId { Compact, Open };
     ADI_DENSITY_INT(mixSongLabelSpacing) /* minimum space between printed bar numbers */ \
     ADI_DENSITY_INT(mixSongLoopBraceHeight) \
     ADI_DENSITY_INT(mixPageWidth) /* a Mix View page tab */ \
+    ADI_DENSITY_INT(mixHeaderHeight) /* one row of workspace controls */ \
+    ADI_DENSITY_INT(mixHeaderSingleRowWidth) /* space to keep those controls on one row */ \
+    ADI_DENSITY_INT(mixFloatButtonWidth) \
+    ADI_DENSITY_INT(mixDockButtonWidth) \
+    ADI_DENSITY_INT(mixReferenceHeight) /* the reference timeline and its controls */ \
+    ADI_DENSITY_INT(mixReferenceLabelWidth) \
+    ADI_DENSITY_INT(mixReferenceNameWidth) \
+    ADI_DENSITY_INT(mixReferenceButtonWidth) \
+    ADI_DENSITY_INT(mixReferenceVisibilityWidth) \
     ADI_DENSITY_INT(mixChannelMinWidth) /* left channel column */ \
     ADI_DENSITY_INT(mixChannelMaxWidth) \
     ADI_DENSITY_INT(mixChannelRowHeight) \
