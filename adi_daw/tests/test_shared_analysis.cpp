@@ -662,6 +662,65 @@ void focusLagPreviewCases() {
     b.scopeRight.back() = std::numeric_limits<float>::quiet_NaN();
     check(!focusFindLag(request, a, b), "non-finite raw input invalidates the whole requested interval");
 }
+void focusLagWorkerJob(adi::ui::FocusLagRequest request, const std::shared_ptr<ScopeTap> &a,
+                       const std::shared_ptr<ScopeTap> &b) {
+    using Source = adi::engine::ScopeSource;
+    using Status = SharedAnalysis::FocusLagStatus;
+    const auto provider = [&](Source source, double) -> std::shared_ptr<const ScopeTap> { return source.track == 1 ? a : b; };
+    unsigned acquired = 0, released = 0;
+    SharedAnalysis broker([&](Source source, double seconds) { ++acquired; return provider(source, seconds); },
+                          [&](Source) { ++released; }, SharedAnalysis::Mode::Manual);
+    check(!broker.requestFocusLag(request) && !acquired, "Align does not attach a tap to make an explicit request eligible");
+    SharedAnalysis reference(provider, [](Source) {}, SharedAnalysis::Mode::Manual);
+    auto fft = broker.acquire({1});
+    auto referenceFft = reference.acquire({1});
+    auto scopeRequest = SharedAnalysis::Request{2};
+    scopeRequest.outputs = SharedAnalysis::Scope;
+    auto scope = broker.acquire(scopeRequest);
+    auto referenceScope = reference.acquire(scopeRequest);
+    check(fft.available() && referenceFft.available() && scope.available() && referenceScope.available(),
+          "both brokers have matching ordinary visual subscriptions");
+    constexpr std::int32_t extra = 1024;
+    a->write(static_cast<const float *>(nullptr), nullptr, extra, request.heardEnd, true, request.transportRevision);
+    request.heardEnd += extra;
+
+    auto lease = broker.requestFocusLag(request);
+    check(lease && lease.status() == Status::Pending && !lease.read() && !broker.requestFocusLag(request),
+          "one explicit Align task is queued and a duplicate does not schedule a second job");
+    const auto referenceTransforms = reference.pump();
+    const auto companionTransforms = broker.pump();
+    const auto result = lease.read();
+    check(lease.status() == Status::Ready && result && result->lagSamples == 137 && near(result->correlation, 1., 1e-12) &&
+              companionTransforms == referenceTransforms && companionTransforms > 0 && acquired == 2 && released == 0,
+          "one explicit Align task publishes after ordinary spectral work without changing the existing FFT count");
+    reference.pump();
+    broker.pump();
+    const auto idle = broker.stats();
+    broker.pump();
+    check(lease.read() == result && idle.workerPasses == broker.stats().workerPasses &&
+              reference.stats().transforms == idle.transforms,
+          "a completed Align task stays immutable and performs no work on idle frames");
+
+    auto cancelled = broker.requestFocusLag(request);
+    check(cancelled && cancelled.status() == Status::Pending, "a fresh explicit request can be cancelled before the worker runs");
+    cancelled.reset();
+    broker.pump();
+    check(!cancelled && broker.stats().workerPasses == idle.workerPasses && released == 0,
+          "closing Align cancels the pending task while other visual demand remains attached");
+
+    auto stale = broker.requestFocusLag(request);
+    broker.refreshSources(true);
+    broker.pump();
+    check(stale && stale.status() == Status::Refused && !stale.read() && lease.status() == Status::Refused && !lease.read() &&
+              result && result->lagSamples == 137,
+          "a source binding epoch invalidates queued and completed leases without mutating an already held result");
+    auto wrongGeneration = request;
+    ++wrongGeneration.sources[1].generation;
+    check(!broker.requestFocusLag(wrongGeneration), "a request for an obsolete tap generation is refused before scheduling");
+    scope.reset();
+    check(!broker.requestFocusLag(request) && acquired >= 2 && released == 1,
+          "Align needs both existing source demands and never revives a released tap");
+}
 void focusLagTapReads() {
     using namespace adi::ui;
     constexpr auto frames = FocusLagRequest::kFrames;
@@ -722,6 +781,9 @@ void focusLagTapReads() {
     other->write(static_cast<const float *>(nullptr), nullptr, 768, end, true, revision);
     check(other->oldest() > 0 && !focusFindLagOnTaps(request, {a, other}),
           "a ring that has overwritten the first sample refuses the exact wanted interval");
+    request.sources[1].generation = b->generation();
+    request.heardEnd = end + 64;
+    focusLagWorkerJob(request, a, b);
 }
 void parkedSilence() {
     Fixture f;

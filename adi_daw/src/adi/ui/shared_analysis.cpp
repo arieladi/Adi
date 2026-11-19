@@ -1225,6 +1225,15 @@ void SharedAnalysis::BarScopeLease::reset() noexcept {
     state_.reset();
 }
 
+SharedAnalysis::FocusLagLease::~FocusLagLease() = default;
+SharedAnalysis::FocusLagLease::FocusLagLease(FocusLagLease &&) noexcept = default;
+SharedAnalysis::FocusLagLease &SharedAnalysis::FocusLagLease::operator=(FocusLagLease &&) noexcept = default;
+SharedAnalysis::FocusLagLease::operator bool() const noexcept { return false; }
+SharedAnalysis::FocusLagStatus SharedAnalysis::FocusLagLease::status() const noexcept { return FocusLagStatus::Idle; }
+std::shared_ptr<const FocusLagPreview> SharedAnalysis::FocusLagLease::read() const noexcept { return {}; }
+void SharedAnalysis::FocusLagLease::reset() noexcept {}
+SharedAnalysis::FocusLagLease SharedAnalysis::requestFocusLag(const FocusLagRequest &) { return {}; }
+
 SharedAnalysis::SharedAnalysis(AcquireSourceTap a, ReleaseSourceTap r, Mode mode, std::size_t historyByteLimit)
     : state_(std::make_shared<State>(std::move(a), std::move(r), historyByteLimit)), mode_(mode) {}
 SharedAnalysis::SharedAnalysis(AcquireTap a, ReleaseTap r, Mode mode, std::size_t historyByteLimit)
