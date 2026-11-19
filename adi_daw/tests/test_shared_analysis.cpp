@@ -534,6 +534,117 @@ void focusScopeFlatPath() {
     check(quiet.second == 1 && quiet.first == scalar(sloped) && quiet.first.size() == sloped.size(),
           "subpixel nonflat motion still emits every original vertex");
 }
+void focusLagPreviewRequests() {
+    using namespace adi::ui;
+    static constexpr std::uint64_t revision = 19;
+    SharedAnalysis::Result main, target;
+    main.request.track = 81;
+    main.generation = 42;
+    main.firstStamp = 14000;
+    main.firstSequence = 9000;
+    main.sampleRate = 48000.;
+    main.windowSerial = 5;
+    main.transportRevision = revision;
+    main.advancing = true;
+    target = main;
+    target.request.track = 82;
+    target.generation = 43;
+    target.firstStamp = 14256;
+    target.firstSequence = 6256;
+    const std::array heads{SharedAnalysis::Lease::SourcePosition{42, 11200},
+                           SharedAnalysis::Lease::SourcePosition{43, 9120}};
+    const auto plan = [&](const SharedAnalysis::Result *a, const SharedAnalysis::Result *b,
+                          std::int64_t heard = 15400, std::uint64_t settled = revision) {
+        return focusLagPreviewRequest({a, b}, heads, settled, heard);
+    };
+
+    allocationSizeCount = 0;
+    observeAllocationSizes = true;
+    const auto request = plan(&main, &target);
+    observeAllocationSizes = false;
+    check(request && request->sources[0] == FocusScopeBarSource{main.request.source(), 42} &&
+              request->sources[1] == FocusScopeBarSource{target.request.source(), 43} &&
+              request->transportRevision == revision && request->firstStamp == 15024 - 4096 &&
+              request->heardEnd == 15400 && request->maxLagSamples == 960 && allocationSizeCount == 0,
+          "Align plans from the earlier published end and existing source identities without allocating");
+    check(request && request->firstStamp < main.firstStamp && request->firstStamp < target.firstStamp,
+          "the two preview publications may be shorter than the worker's independently verified raw interval");
+    const auto heldBack = plan(&main, &target, 14800);
+    check(heldBack && heldBack->firstStamp == 14800 - 4096 && heldBack->heardEnd == 14800,
+          "the heard frontier clamps the request before either publication end");
+    check(!plan(&main, &target, target.firstStamp) && !plan(&main, &target, 4095) &&
+              !plan(&main, &target, -1),
+          "entirely future publications, an incomplete interval, and a negative frontier are refused");
+    auto recentMain = main, recentTarget = target;
+    recentMain.firstStamp = 3600;
+    recentTarget.firstStamp = 3072;
+    const auto boundary = plan(&recentMain, &recentTarget, 4200);
+    check(boundary && boundary->firstStamp == 0,
+          "the earlier target end can select the first complete timeline window");
+
+    check(!plan(nullptr, &target) && !plan(&main, nullptr) &&
+              !plan(&main, &target, 15400, 0) && !plan(&main, &target, 15400, revision + 1),
+          "both live publications and the settled matching transport revision are required");
+    auto invalid = target;
+    invalid.transportRevision -= 1;
+    check(!plan(&main, &invalid), "a retained target from another transport revision cannot launch a preview");
+    invalid = target;
+    invalid.advancing = false;
+    check(!plan(&main, &invalid), "parked audio cannot launch a timing preview");
+    invalid = target;
+    invalid.discontinuity = true;
+    check(!plan(&main, &invalid), "a publication marked discontinuous cannot witness the new raw interval");
+    invalid = target;
+    invalid.windowSerial = 0;
+    check(!plan(&main, &invalid), "the source needs a completed analysis window");
+    invalid = target;
+    invalid.generation += 1;
+    auto retiredHeads = heads;
+    retiredHeads[0].generation = 0;
+    check(!plan(&main, &invalid) && !focusLagPreviewRequest({&main, &target}, retiredHeads, revision, 15400),
+          "a replaced or detached tap cannot keep the old source identity eligible");
+    invalid = target;
+    invalid.request.track = main.request.track;
+    check(!plan(&main, &invalid), "a track never compares to itself");
+    invalid = target;
+    invalid.request.point = ScopePoint::PreFader;
+    check(!plan(&main, &invalid), "only the channel post-fader signal is eligible");
+    invalid = target;
+    invalid.request.device = 703;
+    check(!plan(&main, &invalid), "a bound device is not a channel post-fader source");
+    invalid = target;
+    invalid.firstSequence = heads[1].written - target.request.fftSize + 1;
+    check(!plan(&main, &invalid), "a completed analysis window cannot be ahead of its current tap head");
+    auto insufficientHeads = heads;
+    insufficientHeads[1].written = 4095;
+    invalid.firstSequence = 1000;
+    check(!focusLagPreviewRequest({&main, &invalid}, insufficientHeads, revision, 15400),
+          "the live tap must have produced enough samples for a full worker window");
+    invalid = target;
+    invalid.firstStamp = std::numeric_limits<std::int64_t>::max() - 4;
+    check(!plan(&main, &invalid, std::numeric_limits<std::int64_t>::max()),
+          "the publication end cannot overflow the sample timeline");
+    invalid = target;
+    invalid.request.fftSize = 0;
+    check(!plan(&main, &invalid), "a zero-length publication cannot witness a raw interval");
+    invalid = target;
+    invalid.sampleRate = 44100.;
+    check(!plan(&main, &invalid), "different device rates are refused");
+
+    for (const auto pair : {std::pair{44100., 882}, std::pair{96000., 1920}, std::pair{192000., 2016}}) {
+        auto fastMain = main, fastTarget = target;
+        fastMain.sampleRate = fastTarget.sampleRate = pair.first;
+        const auto faster = plan(&fastMain, &fastTarget);
+        check(faster && faster->maxLagSamples == pair.second,
+              "the 20 ms search is rounded in device samples and capped by the worker's fixed support");
+    }
+    for (const auto rate : {0., 1., std::numeric_limits<double>::infinity(),
+                            std::numeric_limits<double>::quiet_NaN()}) {
+        auto invalidMain = main, invalidTarget = target;
+        invalidMain.sampleRate = invalidTarget.sampleRate = rate;
+        check(!plan(&invalidMain, &invalidTarget), "a non-finite or unusable search radius is refused");
+    }
+}
 void focusLagPreviewCases() {
     using namespace adi::ui;
     constexpr auto size = FocusLagRequest::kFrames;
@@ -2330,7 +2441,7 @@ void operator delete[](void *p) noexcept {::operator delete(p);}
 void operator delete(void *p,std::size_t) noexcept {::operator delete(p);}
 void operator delete[](void *p,std::size_t) noexcept {::operator delete(p);}
 int main() {
-    try { continuousCapture(); captureBoundaries(); captureSharesLiveTap(); focusScopeBarTiming(); focusScopeBarProjection(); focusScopeWindows(); focusBarScopeBroker(); focusBarScopeBrokerBoundaries(); focusScopeSumProjection(); focusScopeFlatPath(); focusLagPreviewCases(); focusLagTapReads(); focusAlignDelayPlan(); parkedSilence(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
+    try { continuousCapture(); captureBoundaries(); captureSharesLiveTap(); focusScopeBarTiming(); focusScopeBarProjection(); focusScopeWindows(); focusBarScopeBroker(); focusBarScopeBrokerBoundaries(); focusScopeSumProjection(); focusScopeFlatPath(); focusLagPreviewRequests(); focusLagPreviewCases(); focusLagTapReads(); focusAlignDelayPlan(); parkedSilence(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
           sharedModesAndCursors(); clippedSampleWindows(); exactZeroSpectrum(); exactSilentStereoLanes(); sharedAverage(); averageActivationAndOverflow(); averageChronologyAndEpochs(); averagePreparationFailure(); averagePendingBoundaries(); averageHistoryAndSanitation(); averagePublicationFailure(); boundsAndDeviceSources(); historyRenegotiation(); fairFrameBudget(); lazyPlansAndIdleDemand(); boundedImmutableHistory(); fullHistoryBursts(); finiteExtremeSpectrum(); actualRateHistory(); lateRateAndFailedNegotiation(); stereoMeterSharingAndIntervals(); stereoMeterTransportContinuity(); parkedStereoMeter(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);

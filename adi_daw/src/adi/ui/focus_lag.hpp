@@ -124,6 +124,13 @@ inline std::optional<FocusLagPreview> measure(const FocusLagRequest &request, Mi
 }
 } // namespace focus_lag_detail
 
+[[nodiscard]] inline std::optional<FocusLagRequest>
+focusLagPreviewRequest(const std::array<const SharedAnalysis::Result *, 2> &,
+                       const std::array<SharedAnalysis::Lease::SourcePosition, 2> &,
+                       std::uint64_t, std::int64_t) noexcept {
+    return {};
+}
+
 // One explicit analysis job over immutable raw samples. The caller holds the
 // current transport/source witnesses and excludes ambiguous loop passes.
 [[nodiscard]] inline std::optional<FocusLagPreview>
