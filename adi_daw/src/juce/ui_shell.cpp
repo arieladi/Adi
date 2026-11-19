@@ -1626,8 +1626,8 @@ bool AdiRootComponent::setMixView(bool open, bool detached) {
     const int oldTab = state_.mixViewTab;
     std::vector<std::int64_t> focusMembers;
     if (open && !wasOpen) {
-        focusMembers = MixFocus::soloedChannels(reader());
-        state_.mixViewTab = static_cast<int>(focusMembers.empty() ? MixViewPanel::Tab::Stack : MixViewPanel::Tab::Focus);
+        focusMembers = MixFocus::soloedChannels(SnapshotReader(current()));
+        state_.mixViewTab = static_cast<int>(focusMembers.size() >= 2 ? MixViewPanel::Tab::Focus : MixViewPanel::Tab::Stack);
     }
     state_.mixView = open;
     state_.mixViewDetached = detached;
@@ -1637,7 +1637,7 @@ bool AdiRootComponent::setMixView(bool open, bool detached) {
         state_.mixViewDetached = wasDetached;
         return fail(error_);
     }
-    if (open && !wasOpen && !focusMembers.empty()) mixViewPanel.focusPage.setMembers(focusMembers);
+    if (focusMembers.size() >= 2) mixViewPanel.focusPage.setMembers(focusMembers);
     if (!open && wasOpen) mixViewPanel.mainMeter.suspend(true);
     if (open && !wasOpen) mixViewPanel.mainMeter.suspend(false);
     if (wasOpen != open || wasDetached != detached) {

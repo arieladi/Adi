@@ -9764,6 +9764,42 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
     check(panel.focusPage.mainTrack() == 11 && panel.focusPage.count() == 1,
           "removing the main Focus channel promotes the remaining channel");
     panel.focusPage.setMembers({});
+    {
+        const auto toggleMix = [&] { return root.command(AppCommands::ToggleMixView); };
+        const auto setSolo = [&](std::int64_t id, bool solo) {
+            return root.submitEdit("track.setSolo", {{"id", id}, {"soloed", solo}}, "Solo fixture");
+        };
+        const auto isSoloed = [&](std::int64_t id) {
+            const SnapshotReader snapshot(root.current());
+            const auto *track = snapshot.findTrack(id);
+            return track && track->soloed;
+        };
+        auto &focus = panel.focusPage;
+        check(toggleMix() && setSolo(12, true), "solo one channel while in Arrangement");
+        root.frame();
+        check(toggleMix() && panel.tab() == MixViewPanel::Tab::Stack && focus.channelIds().empty() && isSoloed(12),
+              "one solo opens Stack without changing the solo or Focus members");
+        check(toggleMix() && setSolo(10, true), "add a second solo while in Arrangement");
+        check(toggleMix() && panel.tab() == MixViewPanel::Tab::Focus &&
+                  focus.channelIds() == std::vector<std::int64_t>{10, 12} && focus.mainTrack() == 10,
+              "two solos immediately open Focus from the latest project state in channel order");
+        check(toggleMix() && isSoloed(10) && isSoloed(12) && !isSoloed(11),
+              "leaving Focus preserves both solos");
+        check(toggleMix() && focus.channelIds() == std::vector<std::int64_t>{10, 12},
+              "returning from Arrangement restores the current solo group");
+        focus.setMembers({10, 11, 12});
+        focus.solo.onClick();
+        check(focus.channelIds() == std::vector<std::int64_t>{11, 12} && focus.mainTrack() == 12 &&
+                  !isSoloed(10) && !isSoloed(11) && isSoloed(12),
+              "unsoloing Main removes its row and promotes the first remaining solo, skipping unsoloed members");
+        focus.solo.onClick();
+        check(focus.channelIds() == std::vector<std::int64_t>{11} && focus.mainTrack() == 0 &&
+                  !isSoloed(12) && focus.star.isEnabled(),
+              "with no remaining solo, Main clears while the manually added member stays editable");
+        focus.star.onClick();
+        check(focus.mainTrack() == 11, "the user can choose Main after the last solo is removed");
+        focus.setMembers({});
+    }
     panel.tabs[static_cast<size_t>(MixViewPanel::Tab::Analysis)]->onClick();
     root.frame();
     check(panel.tab() == MixViewPanel::Tab::Analysis && !panel.stack.isVisible() &&

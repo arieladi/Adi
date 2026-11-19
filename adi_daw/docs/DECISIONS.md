@@ -18918,9 +18918,10 @@ sheets in `collab/window/design/`; that file is the detail and this entry is the
 17. **Focus.** Two or more channels (A, B, C and on), one of them the main, worked on together with
     Unmask (the Trackspacer and FUSER class), Match, Align and Scope to begin with: "i want all the
     tools but need to build around it slowly lets start with this and add as needed". Leaving Focus
-    keeps the solos. Two readings are win's and wait for his word: that the Mix View button opens
-    Focus while tracks are soloed ("when tracks are followed"), and that un-soloing a channel in
-    Focus takes it out and makes the first one still soloed the main.
+    keeps the solos. On 19 November Adi confirmed that two or more soloed channels open Focus on
+    those channels when switching from Arrangement into Mix View. Zero or one opens Stack.
+    Unsoloing a channel with the Focus Solo control removes it. If Main leaves, the first
+    remaining soloed member becomes Main.
 18. **The Analysers** are a page of the Mix View: every analyser at once, and a page for each
     (Spectrogram, Spectrum, Scope, Phase, Loudness, Analysis), on Main, a chosen channel or the
     selected one followed. The layout is agreed; each analyser's look is its source's (d4).

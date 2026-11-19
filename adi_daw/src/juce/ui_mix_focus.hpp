@@ -41,6 +41,7 @@ class MixFocus final : public juce::Component {
         std::vector<double> energy;
         bool spectrumChanged{true};
     };
+    void setMembers(const std::vector<std::int64_t> &, bool promoteSoloed);
     void select(std::int64_t);
     void hear(bool group);
     void drop();

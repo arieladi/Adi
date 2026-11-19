@@ -35,18 +35,21 @@ MixFocus::MixFocus(AdiRootComponent &root) : root_(root) {
             root_.activateTrack(active_, false);
     };
     solo.onClick = [this] {
-        const auto *t = active_ ? root_.reader().findTrack(active_) : nullptr;
-        if (!t)
+        const auto id = active_;
+        const SnapshotReader snapshot(root_.current());
+        const auto *track = snapshot.findTrack(id);
+        if (!track)
             return;
-        const bool removing = t->soloed;
-        if (!root_.submitEdit("track.setSolo", {{"id", active_}, {"soloed", !removing}}, "Focus solo"))
+        const bool removing = track->soloed;
+        const SafePointer<MixFocus> alive(this);
+        if (!root_.submitEdit("track.setSolo", {{"id", id}, {"soloed", !removing}}, "Focus solo") || !alive)
             return;
         if (removing) {
-            std::vector<std::int64_t> kept;
-            for (const auto &m : members_)
-                if (m.id != active_)
-                    kept.push_back(m.id);
-            setMembers(kept);
+            auto kept = channelIds();
+            std::erase(kept, id);
+            setMembers(kept, true);
+        } else {
+            refreshControls();
         }
     };
     hearOne.onClick = [this] { hear(false); };
@@ -71,9 +74,13 @@ std::vector<std::int64_t> MixFocus::soloedChannels(const SnapshotReader &reader)
     return ids;
 }
 void MixFocus::setMembers(const std::vector<std::int64_t> &ids) {
+    setMembers(ids, false);
+}
+void MixFocus::setMembers(const std::vector<std::int64_t> &ids, bool promoteSoloed) {
+    const SnapshotReader snapshot(root_.current());
     std::vector<Member> next;
     for (auto id : ids) {
-        const auto *t = root_.reader().findTrack(id);
+        const auto *t = snapshot.findTrack(id);
         if (!t || !focusable(*t) ||
             std::any_of(next.begin(), next.end(), [id](auto &m) { return m.id == id; }))
             continue;
@@ -94,10 +101,17 @@ void MixFocus::setMembers(const std::vector<std::int64_t> &ids) {
     const auto exists = [this](auto id) {
         return std::any_of(members_.begin(), members_.end(), [id](auto &m) { return m.id == id; });
     };
-    if (!exists(main_))
-        main_ = members_.empty() ? 0 : members_.front().id;
-    if (!exists(active_))
+    if (!exists(main_)) {
+        const auto first = std::find_if(members_.begin(), members_.end(), [&](const auto &member) {
+            return !promoteSoloed || snapshot.findTrack(member.id)->soloed;
+        });
+        main_ = first == members_.end() ? 0 : first->id;
+    }
+    if (!exists(active_)) {
         active_ = main_;
+        if (active_ == 0 && !members_.empty())
+            active_ = members_.front().id;
+    }
     refreshControls();
     resized();
     redraw_ = true;
@@ -115,8 +129,10 @@ void MixFocus::select(std::int64_t id) {
     refreshControls();
 }
 void MixFocus::refreshControls() {
+    // The initial refresh runs while AdiRootComponent is still constructing its panel.
+    const SnapshotReader snapshot(members_.empty() ? SnapshotPtr{} : root_.current());
     for (auto &m : members_)
-        if (const auto *t = root_.reader().findTrack(m.id)) {
+        if (const auto *t = snapshot.findTrack(m.id)) {
             m.colour =
                 t->color ? look::paletteColour(*t->color) : look::trackColour(static_cast<int>(m.id % 70));
             m.chip->setButtonText((main_ == m.id ? juce::String::fromUTF8("\xe2\x98\x85 ") : juce::String()) +
@@ -124,13 +140,11 @@ void MixFocus::refreshControls() {
             m.chip->setColour(juce::TextButton::textColourOffId, m.colour.brighter());
             m.chip->setToggleState(m.id == active_, juce::dontSendNotification);
         }
-    const auto *t = active_ ? root_.reader().findTrack(active_) : nullptr;
+    const auto *t = snapshot.findTrack(active_);
     for (auto *button : {&star, &mute, &solo, &hearOne, &hearAll, &edit})
         button->setEnabled(t != nullptr);
-    if (t) {
-        mute.setToggleState(t->muted, juce::dontSendNotification);
-        solo.setToggleState(t->soloed, juce::dontSendNotification);
-    }
+    mute.setToggleState(t && t->muted, juce::dontSendNotification);
+    solo.setToggleState(t && t->soloed, juce::dontSendNotification);
 }
 void MixFocus::hear(bool group) {
     if (!active_)

@@ -149,14 +149,15 @@ His wish: "solo say just two channels in the arrangement view and then hit the m
 to go straight to the focus page and work on these two channels making sure they work good together
 with tools like our fuser clone or trackspacer clone or eq match abilities".
 
-- **The way in.** While tracks are soloed, the Mix View button opens Focus on them; otherwise it
-  opens the Stack. (Win's reading of "when tracks are followed"; his to correct.)
+- **The way in.** With two or more soloed channels, switching from Arrangement to Mix View opens
+  Focus on those channels. With zero or one, it opens the Stack. Confirmed 19 November.
 - **Channels.** Two or more: A, B, C and on, with a "+" to add one.
 - **The main.** One channel is the main, the one the others make room for; a star on a channel
   makes it the main.
-- **Solo.** Leaving Focus keeps the solos. Un-soloing a channel in Focus takes it out, and the
-  first one still soloed becomes the main. (Win's reading of "if i unsolo them in focus one of them
-  becomes the main focus"; his to correct.)
+- **Solo.** Leaving Focus keeps the solos. Using Solo to unsolo a channel removes it from the
+  group. If Main leaves, the first remaining soloed member becomes Main. If no remaining
+  member is soloed, Main clears and any manually added members stay available. The Hear controls
+  keep the group while auditioning it. Confirmed 19 November.
 - **Hear.** A, B, C, all, or what is being removed.
 - **Together.** One large display of all the spectra, hatched where the main is covered, with what
   Unmask takes out of the others hanging from the top and handles for the range.
