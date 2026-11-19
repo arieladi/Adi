@@ -1661,7 +1661,9 @@ void groupedHistoryFrozenBudget() {
     using Test = GroupedHistoryFixture;
     constexpr auto capacity = 3 * Test::columnBytes;
     Test f(3);
-    const auto raw = f.broker.acquire({1});
+    SharedAnalysis::Request rawRequest{1};
+    rawRequest.outputs = SharedAnalysis::Scope | SharedAnalysis::Spectrum;
+    const auto raw = f.broker.acquire(rawRequest);
     auto frozenView = f.broker.acquire(Test::request());
     auto live = f.broker.acquire(Test::request());
     f.write(Test::fft + 8 * Test::hop);
@@ -1718,8 +1720,15 @@ void groupedHistoryFrozenBudget() {
     check(idle.workerPasses == held.workerPasses && idle.publications == held.publications &&
               idle.cursorReads == held.cursorReads && idle.transforms == held.transforms,
           "a frozen full budget with a partial group and no input remains idle");
-    frozen.reset();
-    f.broker.pump();
+    {
+        const auto rawBefore = raw.read();
+        frozen.reset();
+        f.broker.pump();
+        const auto rawAfter = raw.read();
+        check(rawBefore && rawBefore == rawAfter && rawBefore->scopeLeft.size() == Test::fft &&
+                  !rawBefore->binsDbfs.empty() && rawAfter->revision == rawBefore->revision,
+              "a grouped-only budget drain leaves the immutable Scope and Spectrum publication unchanged");
+    }
     {
         const auto recovered = live.read();
         const auto after = f.broker.stats();
@@ -1843,6 +1852,58 @@ void groupedHistorySharesFullRawBudget() {
           "budget arbitration reuses the same three windows, one transform plan and one physical tap");
 }
 
+void groupedAndRawFrozenRecovery() {
+    using Test = GroupedHistoryFixture;
+    constexpr auto limit = 2 * Test::columnBytes;
+    Test f(2);
+    auto rawRequest = Test::request();
+    selectTestSpectrogramGrouping(rawRequest, 1);
+    rawRequest.outputs |= SharedAnalysis::Spectrum;
+    const auto raw = f.broker.acquire(rawRequest);
+    const auto grouped = f.broker.acquire(Test::request());
+
+    f.write(Test::fft + 2 * Test::hop);
+    f.broker.pump();
+    f.broker.pump();
+    auto rawFrozen = raw.read();
+    auto groupFrozen = grouped.read();
+    check(rawFrozen && groupFrozen && rawFrozen->columns.size() == 1 && groupFrozen->columns.size() == 1 &&
+              rawFrozen->columns.front().binsDbfs && groupFrozen->columns.front().binsDbfs &&
+              f.broker.stats().historyBytes == limit,
+          "the two-slot fixture starts with an immutable column for each history");
+
+    constexpr int incoming = 6;
+    const auto before = f.broker.stats();
+    f.write(incoming * Test::hop, .85f);
+    f.broker.pump();
+    const auto blocked = f.broker.stats();
+    {
+        const auto rawPending = raw.read(), groupedPending = grouped.read();
+        check(rawPending && groupedPending && rawPending->columns.empty() && groupedPending->columns.empty() &&
+                  rawPending->historyLimited && groupedPending->historyLimited &&
+                  rawPending->historySerial == 9 && groupedPending->historySerial == 3 &&
+                  blocked.historyBytes == limit && blocked.transforms - before.transforms == incoming,
+              "six real hops stage both histories while both frozen snapshots still own their slots");
+    }
+
+    // Release both client owners before testing arbitration. There are no
+    // retained copies of their Column values or shared bin pointers.
+    rawFrozen.reset();
+    groupFrozen.reset();
+    check(f.broker.stats().historyBytes == 0, "both frozen snapshots release their slots before recovery");
+    for (int i = 0; i < 4; ++i) f.broker.pump();
+    const auto rawRecovered = raw.read(), groupedRecovered = grouped.read();
+    const auto recovered = f.broker.stats();
+    check(rawRecovered && groupedRecovered &&
+              rawRecovered->columns.size() == 1 && groupedRecovered->columns.size() == 1 &&
+              rawRecovered->columns.front().binsDbfs && groupedRecovered->columns.front().binsDbfs &&
+              rawRecovered->columns.front().serial >= 8 && groupedRecovered->columns.front().serial >= 2 &&
+              recovered.historyBytes == limit && recovered.historyPeakBytes == limit,
+          "freeing two slots allows each active history to publish one fresh column");
+    check(recovered.transforms == blocked.transforms && recovered.analysisWindows == blocked.analysisWindows &&
+              recovered.cursorReads == blocked.cursorReads && recovered.spectralPlans == 1 && f.acquires == 1,
+          "dual-history recovery reuses pending bins without processing the input again");
+}
 void groupedHistoryUsesPhysicalClockWhileStopped() {
     using Test = GroupedHistoryFixture;
     Test f(3);
@@ -2307,7 +2368,7 @@ void operator delete(void *p,std::size_t) noexcept {::operator delete(p);}
 void operator delete[](void *p,std::size_t) noexcept {::operator delete(p);}
 int main() {
     try { continuousCapture(); captureBoundaries(); captureSharesLiveTap(); focusScopeBarTiming(); focusScopeBarProjection(); focusScopeWindows(); focusBarScopeBroker(); focusBarScopeBrokerBoundaries(); focusScopeSumProjection(); focusScopeFlatPath(); parkedSilence(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
-          sharedModesAndCursors(); clippedSampleWindows(); exactZeroSpectrum(); exactSilentStereoLanes(); sharedAverage(); averageActivationAndOverflow(); averageChronologyAndEpochs(); averagePreparationFailure(); averagePendingBoundaries(); averageHistoryAndSanitation(); averagePublicationFailure(); boundsAndDeviceSources(); historyRenegotiation(); fairFrameBudget(); lazyPlansAndIdleDemand(); boundedImmutableHistory(); fullHistoryBursts(); groupedHistoryPublication(); groupedHistoryFrozenBudget(); groupedHistoryRevisionResetWithPressure(); groupedHistorySharesFullRawBudget(); groupedHistoryUsesPhysicalClockWhileStopped(); finiteExtremeSpectrum(); actualRateHistory(); lateRateAndFailedNegotiation(); stereoMeterSharingAndIntervals(); stereoMeterTransportContinuity(); parkedStereoMeter(); }
+          sharedModesAndCursors(); clippedSampleWindows(); exactZeroSpectrum(); exactSilentStereoLanes(); sharedAverage(); averageActivationAndOverflow(); averageChronologyAndEpochs(); averagePreparationFailure(); averagePendingBoundaries(); averageHistoryAndSanitation(); averagePublicationFailure(); boundsAndDeviceSources(); historyRenegotiation(); fairFrameBudget(); lazyPlansAndIdleDemand(); boundedImmutableHistory(); fullHistoryBursts(); groupedHistoryPublication(); groupedHistoryFrozenBudget(); groupedHistoryRevisionResetWithPressure(); groupedHistorySharesFullRawBudget(); groupedAndRawFrozenRecovery(); groupedHistoryUsesPhysicalClockWhileStopped(); finiteExtremeSpectrum(); actualRateHistory(); lateRateAndFailedNegotiation(); stereoMeterSharingAndIntervals(); stereoMeterTransportContinuity(); parkedStereoMeter(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
