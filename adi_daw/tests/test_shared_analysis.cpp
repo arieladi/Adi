@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/ui/shared_analysis.hpp"
+#include "adi/ui/focus_align_delay.hpp"
 #include "adi/ui/focus_lag.hpp"
 #include "adi/ui/focus_scope.hpp"
 #include "adi/dsp/spectrum_average.hpp"
@@ -661,6 +662,107 @@ void focusLagPreviewCases() {
     request.maxLagSamples = 960;
     b.scopeRight.back() = std::numeric_limits<float>::quiet_NaN();
     check(!focusFindLag(request, a, b), "non-finite raw input invalidates the whole requested interval");
+}
+void focusAlignDelayPlan() {
+    using namespace adi::ui;
+    constexpr std::int64_t mainId = 12, recipientId = 18;
+    constexpr auto frames = static_cast<std::int64_t>(FocusLagRequest::kFrames);
+    constexpr std::int64_t firstStamp = 400, secondStamp = firstStamp + frames;
+    adi::engine::Snapshot project;
+    project.sampleRate = 44100;
+    auto main = std::make_shared<adi::engine::TrackNode>();
+    main->id = mainId;
+    main->kind = "audio";
+    auto recipient = std::make_shared<adi::engine::TrackNode>();
+    recipient->id = recipientId;
+    recipient->kind = "audio";
+    project.tracks = {main, recipient};
+    FocusAlignCurrent current;
+    current.basis = {101, 48000., 44100, {0, 0}};
+    current.sources = {FocusScopeBarSource{{mainId}, 201}, FocusScopeBarSource{{recipientId}, 202}};
+    current.transportRevision = 301;
+    current.freshFrom = firstStamp;
+    current.heardEnd = secondStamp + frames;
+    const auto observed = [&](std::int64_t stamp, std::int32_t lag, double score) {
+        return FocusAlignMeasurement{{current.sources, current.transportRevision, stamp, stamp + frames, 960},
+                                     current.basis, FocusLagPreview{lag, score}};
+    };
+    const auto expect = [&](const TrackEdit &plan, std::int64_t expected) {
+        return plan.refusal.empty() && plan.ops.size() == 1 && plan.ops[0].opType == "mixer.setDelay" &&
+               plan.ops[0].payload == adi::Payload{{"id", recipientId}, {"samples", expected}} &&
+               !plan.ops[0].label.empty() && plan.select == 0 && plan.clip == 0;
+    };
+    const auto pair = [&](std::int32_t lag, double firstScore = .93, double secondScore = .90) {
+        return planFocusAlignDelay(project, current, observed(firstStamp, lag, firstScore),
+                                   observed(secondStamp, lag, secondScore));
+    };
+    check(expect(pair(137), -126), "two adjacent +137 estimates advance only B by 126 samples at the project rate");
+    check(expect(planFocusAlignDelay(project, current, observed(secondStamp, 137, .90),
+                                      observed(firstStamp, 137, .93)), -126),
+          "non-overlapping evidence can arrive in either order");
+    recipient->delaySamples = 200;
+    current.basis.authoredDelays[1] = 200;
+    check(expect(pair(137), 74), "the measured correction subtracts from the recipient's current 200-sample delay");
+    check(expect(pair(-137), 326), "a negative observed lag delays only B relative to its current delay");
+    check(expect(pair(137, -.95, -.88), 74), "consistent inverted polarity still prepares only a timing edit");
+    check(pair(137, -.95, .88).ops.empty(), "measurements that disagree on polarity cannot produce a plan");
+    check(pair(137, .95, .69).ops.empty(), "a weak measurement cannot support the timing change");
+    check(pair(960).ops.empty(), "an estimate at its original search boundary remains ineligible");
+    check(planFocusAlignDelay(project, current, observed(firstStamp, 137, .92),
+                              observed(secondStamp, 138, .94)).ops.empty(),
+          "estimates must agree on the exact integer lag");
+    check(planFocusAlignDelay(project, current, observed(firstStamp, 137, .92),
+                              observed(firstStamp, 137, .94)).ops.empty(),
+          "two results from the same frame are not independent timing evidence");
+    check(planFocusAlignDelay(project, current, observed(firstStamp, 137, .92),
+                              observed(secondStamp - 1, 137, .94)).ops.empty(),
+          "a one-sample overlap still makes the two timing windows ineligible");
+    auto a = observed(firstStamp, 137, .92), b = observed(secondStamp, 137, .94);
+    b.preview.reset();
+    check(planFocusAlignDelay(project, current, a, b).ops.empty(), "a declined measurement contributes no timing evidence");
+    b = observed(secondStamp, 137, .94);
+    b.basis.deviceRate = 44100.;
+    check(planFocusAlignDelay(project, current, a, b).ops.empty(), "the two measurements must share the current device timebase");
+    b.basis = current.basis;
+    auto changed = current;
+    ++changed.transportRevision;
+    check(planFocusAlignDelay(project, changed, a, b).ops.empty(), "a seek invalidates the previously agreed result");
+    changed = current;
+    ++changed.sources[1].generation;
+    check(planFocusAlignDelay(project, changed, a, b).ops.empty(), "a replaced tap invalidates its old measurements");
+    changed = current;
+    std::swap(changed.sources[0], changed.sources[1]);
+    check(planFocusAlignDelay(project, changed, a, b).ops.empty(), "reversing the main and recipient invalidates the pair");
+    changed = current;
+    ++changed.basis.selectionEpoch;
+    check(planFocusAlignDelay(project, changed, a, b).ops.empty(), "a selection change invalidates the result even if the same pair returns");
+    changed = current;
+    ++changed.freshFrom;
+    check(planFocusAlignDelay(project, changed, a, b).ops.empty(), "both measured windows must start inside the current freshness fence");
+    changed = current;
+    --changed.heardEnd;
+    check(planFocusAlignDelay(project, changed, a, b).ops.empty(), "the currently heard frontier must contain both measurements");
+    ++recipient->delaySamples;
+    check(planFocusAlignDelay(project, current, a, b).ops.empty(), "an authored recipient delay edit invalidates the old baseline");
+    --recipient->delaySamples;
+    ++main->delaySamples;
+    check(planFocusAlignDelay(project, current, a, b).ops.empty(), "an authored main delay edit invalidates the same measured pair");
+    --main->delaySamples;
+    project.sampleRate = 48000;
+    check(planFocusAlignDelay(project, current, a, b).ops.empty(), "a changed project sample grid requires fresh evidence");
+    project.sampleRate = 44100;
+    check(pair(0).ops.empty(), "an exact zero lag produces no authored operation");
+    project.sampleRate = current.basis.projectRate = 8000;
+    check(pair(1).ops.empty(), "a correction that rounds to zero project samples leaves no operation");
+    project.sampleRate = current.basis.projectRate = 44100;
+
+    recipient->delaySamples = current.basis.authoredDelays[1] = -43974;
+    check(expect(pair(137), -44100), "a correction landing at the exact negative delay limit remains valid");
+    --recipient->delaySamples;
+    current.basis.authoredDelays[1] = recipient->delaySamples;
+    check(pair(137).ops.empty(), "a correction that would need negative clamping produces no operation");
+    recipient->delaySamples = current.basis.authoredDelays[1] = 44090;
+    check(pair(-137).ops.empty(), "a correction that would need positive clamping produces no operation");
 }
 void focusLagWorkerJob(adi::ui::FocusLagRequest request, const std::shared_ptr<ScopeTap> &a,
                        const std::shared_ptr<ScopeTap> &b) {
@@ -2228,7 +2330,7 @@ void operator delete[](void *p) noexcept {::operator delete(p);}
 void operator delete(void *p,std::size_t) noexcept {::operator delete(p);}
 void operator delete[](void *p,std::size_t) noexcept {::operator delete(p);}
 int main() {
-    try { continuousCapture(); captureBoundaries(); captureSharesLiveTap(); focusScopeBarTiming(); focusScopeBarProjection(); focusScopeWindows(); focusBarScopeBroker(); focusBarScopeBrokerBoundaries(); focusScopeSumProjection(); focusScopeFlatPath(); focusLagPreviewCases(); focusLagTapReads(); parkedSilence(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
+    try { continuousCapture(); captureBoundaries(); captureSharesLiveTap(); focusScopeBarTiming(); focusScopeBarProjection(); focusScopeWindows(); focusBarScopeBroker(); focusBarScopeBrokerBoundaries(); focusScopeSumProjection(); focusScopeFlatPath(); focusLagPreviewCases(); focusLagTapReads(); focusAlignDelayPlan(); parkedSilence(); sharing(); configurationsAndMoves(); refreshAndLifetime(); refusalsAndBounds(); shutdown(); workerLifecycle();
           sharedModesAndCursors(); clippedSampleWindows(); exactZeroSpectrum(); exactSilentStereoLanes(); sharedAverage(); averageActivationAndOverflow(); averageChronologyAndEpochs(); averagePreparationFailure(); averagePendingBoundaries(); averageHistoryAndSanitation(); averagePublicationFailure(); boundsAndDeviceSources(); historyRenegotiation(); fairFrameBudget(); lazyPlansAndIdleDemand(); boundedImmutableHistory(); fullHistoryBursts(); finiteExtremeSpectrum(); actualRateHistory(); lateRateAndFailedNegotiation(); stereoMeterSharingAndIntervals(); stereoMeterTransportContinuity(); parkedStereoMeter(); }
     catch (const std::exception &e) { ++failures; std::printf("FAIL exception: %s\n", e.what()); }
     std::printf("%d checks, %d failures\n", checks, failures);
