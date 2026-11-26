@@ -187,6 +187,9 @@ struct Control {
     // The callback checks cancellation between blocks using the supplied poll.
     std::function<void(const std::filesystem::path&, const std::filesystem::path&, PcmContainer,
                        const std::function<void()>&)> transcode{};
+    // WAV work fraction, including preroll and normalization. 1.0 means the
+    // delivery has been published. The written-frame callback above is separate.
+    std::function<void(JobId, double)> wavProgress{};
 };
 [[nodiscard]] Result renderMasterWav(Job, engine::DeviceLoader,
                                     Control = {}, JobId = 0,
