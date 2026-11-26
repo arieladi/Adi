@@ -4,6 +4,7 @@
 #include "adi/render/host_dispatch.hpp"
 #include "adi/settings/device_grant.hpp"
 #include "adi/ui/export_preferences.hpp"
+#include "adi/ui/export_interruption.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include "adi/ui/plugin_scan.hpp"
 #include "adi/ui/project_document.hpp"
@@ -414,6 +415,8 @@ class AdiApplication final : public juce::JUCEApplication,
         auto alive = renderAlive_;
         if (exportPage_)
             exportPage_->showProgress(0);
+        if (root_)
+            root_->status.setExportProgress(0);
         auto host = std::make_shared<render::HostDispatch>();
         renderHost_ = host;
         auto completed = std::make_shared<std::promise<void>>();
@@ -430,8 +433,12 @@ class AdiApplication final : public juce::JUCEApplication,
             const double current = total > 0 ? static_cast<double>(written) / static_cast<double>(total) : 0.0;
             const double fraction = (static_cast<double>(id - 1) + current) / static_cast<double>(count);
             juce::MessageManager::callAsync([this, alive, fraction] {
-                if (alive->load() && exportPage_)
+                if (!alive->load())
+                    return;
+                if (exportPage_)
                     exportPage_->showProgress(fraction);
+                if (root_)
+                    root_->status.setExportProgress(static_cast<int>(std::clamp(fraction, 0.0, 1.0) * 100));
             });
         };
         render_ = std::thread([this, alive, completed, jobs = std::move(jobs),
@@ -471,8 +478,10 @@ class AdiApplication final : public juce::JUCEApplication,
                 renderHost_.reset();
                 if (exportPage_)
                     exportPage_->showDone(message);
-                if (root_)
+                if (root_) {
+                    root_->status.setExportProgress(std::nullopt);
                     root_->say(message);
+                }
             });
         });
     }
@@ -485,6 +494,28 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         renderHost_.reset();
         renderAlive_ = std::make_shared<std::atomic<bool>>(true);
+        if (root_)
+            root_->status.setExportProgress(std::nullopt);
+    }
+    void confirmExportInterruption(const juce::String &action, std::function<void()> proceed) {
+        const bool exporting = render_.joinable() &&
+                               renderDone_.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+        if (!exportInterruption_.request(exporting, std::move(proceed)))
+            return;
+        const auto options = juce::MessageBoxOptions()
+                                 .withIconType(juce::MessageBoxIconType::WarningIcon)
+                                 .withTitle("Export in progress")
+                                 .withMessage(action + " will cancel the audio export.")
+                                 .withButton(juce::MessageBoxButtonOptions("Keep Exporting", 0)
+                                                 .withRole(juce::MessageBoxButtonRole::cancel)
+                                                 .withPreferredAction())
+                                 .withButton(juce::MessageBoxButtonOptions("Cancel Export and Continue", 1)
+                                                 .withRole(juce::MessageBoxButtonRole::destroy))
+                                 .withAssociatedComponent(window_.get());
+        exportInterruptionPrompt_ = juce::AlertWindow::showScopedAsync(options, [this](int answer) {
+            if (juce::JUCEApplicationBase::getInstance() == this)
+                exportInterruption_.answer(answer == 1);
+        });
     }
     // The plug-in catalogue's service (DF-W34): engine-win's discovery jobs (N58), started, read and
     // adopted on the message thread; the loader runs each on its own worker. Never in a smoke run.
@@ -582,17 +613,20 @@ class AdiApplication final : public juce::JUCEApplication,
     // A project opened while a discovery runs waits for its adoption, so the plug-ins it finds load
     // (`PluginCatalogueService::settleThen`); the Status Bar says why the open waits.
     void openSettled(const juce::File &file, bool create) {
-        if (!catalogue_ || !catalogue_->running()) {
-            install(file, create);
+        const bool waiting = catalogue_ && catalogue_->running();
+        const auto open = [this, file, create, waiting] {
+            if (waiting && root_)
+                root_->say({});
+            confirmExportInterruption(create ? "Creating a new project" : "Opening another project",
+                                      [this, file, create] { (void)install(file, create); });
+        };
+        if (!waiting) {
+            open();
             return;
         }
         if (root_)
             root_->say("Opening " + file.getFileName().toStdString() + " once the plug-in scan has finished…");
-        catalogue_->settleThen([this, file, create] {
-            // A refused open leaves the project as it was; its alert says why, and the waiting line goes.
-            if (!install(file, create) && root_)
-                root_->say({});
-        });
+        catalogue_->settleThen(open);
     }
     void stopPluginCatalogue() {
         if (catalogue_)
@@ -621,6 +655,8 @@ class AdiApplication final : public juce::JUCEApplication,
         importStop_.request_stop();
         if (import_.joinable())
             import_.join();
+        exportInterruption_.answer(false);
+        exportInterruptionPrompt_.close();
         stopRender();
         stopLibrary();
         stopPluginCatalogue();
@@ -645,8 +681,10 @@ class AdiApplication final : public juce::JUCEApplication,
         commands_.reset();
         settings_.reset();
     }
-    // Every edit is already in the file (ADR-0203 d13): quitting asks nothing.
-    void systemRequestedQuit() override { quit(); }
+    // The project is already saved. Only a running export can be lost here.
+    void systemRequestedQuit() override {
+        confirmExportInterruption("Quitting ADI", [this] { quit(); });
+    }
     void anotherInstanceStarted(const juce::String &commandLine) override {
         // A test launch runs on its own (WTS-01); should one reach here, it opens nothing.
         if (isTestLaunch(commandLine))
@@ -1576,6 +1614,8 @@ class AdiApplication final : public juce::JUCEApplication,
     std::unique_ptr<juce::DialogWindow> exportWindow_;
     ExportPage *exportPage_ = nullptr;
     ExportPreferences exportPreferences_;
+    ExportInterruption exportInterruption_;
+    juce::ScopedMessageBox exportInterruptionPrompt_;
     std::thread render_;
     std::stop_source renderStop_;
     std::shared_ptr<render::HostDispatch> renderHost_;

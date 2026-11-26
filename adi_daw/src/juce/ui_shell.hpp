@@ -331,6 +331,8 @@ class StatusBar final : public juce::Component {
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     void clipClicked();
+    void setExportProgress(std::optional<int> percent);
+    const juce::String &exportProgressText() const noexcept { return exportProgressText_; }
     juce::Rectangle<float> clipViewFrame() const;
     juce::Rectangle<int> secondField() const noexcept { return {getWidth() - 376, 8, 206, 22}; }
     // Live 12's arrow beside the Mixer View Control: its options menu (manual 18.1).
@@ -340,6 +342,8 @@ class StatusBar final : public juce::Component {
     AdiRootComponent &root_;
     juce::Point<int> selectorLast_;
     bool selectorDragged_ = false;
+    std::optional<int> exportPercent_;
+    juce::String exportProgressText_;
 };
 // The window is JUCE's drag container, so a browser row can be dragged onto the lanes (D1).
 class AdiRootComponent final : public juce::Component, public juce::DragAndDropContainer {
