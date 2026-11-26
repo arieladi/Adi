@@ -439,6 +439,9 @@ class AdiRootComponent final : public juce::Component, public juce::DragAndDropC
     // Live's Export Audio/Video (EX-11): the application shows the Export page with these choices, the
     // render range the selection, else the loop, else the whole song. Unset outside the application.
     std::function<void(const ExportChoices &)> exportAudio;
+    // Ask for bars, beats and sixteenths when Insert Silence starts at a point.
+    using InsertSilenceReply = std::function<void(std::optional<std::string>)>;
+    std::function<void(InsertSilenceReply)> promptInsertSilence;
     // Opens a Help target (WIN-09): the manual's address, or the keyboard reference's file. Empty, the
     // system's browser opens it; a test puts its own here.
     std::function<bool(const juce::URL &)> openHelp;
@@ -532,7 +535,7 @@ class AdiRootComponent final : public juce::Component, public juce::DragAndDropC
     // The playhead in ticks, from the driver's feedback at the device's rate.
     std::int64_t timelineTick() const noexcept;
     // Asks the driver to move the playhead; reads the current cell on arrival.
-    bool locate(std::int64_t tick);
+    bool locate(std::int64_t tick, bool fromInsertMarker = false);
     // Plays from a point: starts the transport there, or jumps there while it plays.
     bool playFrom(std::int64_t tick);
     TransportBar transport;
@@ -692,6 +695,7 @@ class AdiRootComponent final : public juce::Component, public juce::DragAndDropC
     // says whether there is something to act on.
     bool timeCommand(int commandId);
     bool canTimeCommand(int commandId) const;
+    bool insertSilence(std::int64_t at, std::int64_t length);
     // The rate an edit's seconds and ticks convert at: the device's, else the project's.
     double editRate() const noexcept;
     // The store an engine edit is prepared against, and the settings its policy is captured from.
