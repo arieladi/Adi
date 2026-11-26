@@ -11675,6 +11675,20 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
     check(result.state == render::JobState::Completed && result.output == dir / "Song {mix}.wav" &&
               std::filesystem::exists(result.output) && result.framesWritten == static_cast<std::uint64_t>(expected),
           "the renderer writes the chosen file, the whole range [P:export#3]");
+    render::Control codec;
+    codec.transcode = encodeExportPcm;
+    for (const auto *type : {"AIFF", "FLAC"}) {
+        one.fileType = type;
+        check(exportRefusals(one).empty(), "AIFF and FLAC at 16 bits can be exported");
+        const auto extension = std::string(render::pcmSuffix(exportContainer(one)));
+        const auto output = dir / ("Song {mix}" + extension);
+        const auto encoded = render::renderWav(exportJob(one, dir / "export-empty.adi", output, *tempo), {}, codec);
+        if (encoded.state != render::JobState::Completed)
+            std::printf("encode: %s\n", encoded.error.c_str());
+        check(encoded.state == render::JobState::Completed && encoded.output == output &&
+                  std::filesystem::exists(output) && encoded.framesWritten == static_cast<std::uint64_t>(expected),
+              "the encoder publishes a verified audio file with the selected extension");
+    }
     document->release();
 }
 void exportPreferences(const std::filesystem::path &dir) {

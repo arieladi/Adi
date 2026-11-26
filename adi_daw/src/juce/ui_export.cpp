@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_export.hpp"
 #include "ui_look.hpp"
+#include "adi/media/media_ops.hpp"
 #include <algorithm>
+#include <juce_audio_formats/juce_audio_formats.h>
+#include <stdexcept>
 namespace adi::ui {
 namespace {
 // A choice the renderer cannot take yet is shown, and says why under the page.
@@ -13,6 +16,47 @@ void fill(juce::ComboBox &box, const std::vector<juce::String> &items, const juc
     box.setSelectedId(at == items.end() ? 1 : static_cast<int>(at - items.begin()) + 1, juce::dontSendNotification);
 }
 } // namespace
+void encodeExportPcm(const std::filesystem::path &input, const std::filesystem::path &output,
+                     render::PcmContainer container, const std::function<void()> &poll) {
+    const auto file = [](const std::filesystem::path &path) {
+        return juce::File(juce::String::fromUTF8(media::pathUtf8(path).c_str()));
+    };
+    juce::WavAudioFormat wav;
+    auto stream = file(input).createInputStream();
+    if (!stream)
+        throw std::runtime_error("Could not open the rendered audio.");
+    std::unique_ptr<juce::AudioFormatReader> reader(wav.createReaderFor(stream.release(), true));
+    if (!reader)
+        throw std::runtime_error("Could not read the rendered audio.");
+    juce::FlacAudioFormat flac;
+    juce::AiffAudioFormat aiff;
+    auto &format = container == render::PcmContainer::Flac ? static_cast<juce::AudioFormat &>(flac)
+                                                           : static_cast<juce::AudioFormat &>(aiff);
+    const auto options = juce::AudioFormatWriter::Options{}
+                             .withSampleRate(reader->sampleRate)
+                             .withNumChannels(static_cast<int>(reader->numChannels))
+                             .withBitsPerSample(static_cast<int>(reader->bitsPerSample));
+    std::unique_ptr<juce::OutputStream> target = file(output).createOutputStream();
+    auto writer = format.createWriterFor(target, options);
+    if (!writer)
+        throw std::runtime_error("Could not create the chosen audio file.");
+    constexpr int block = 8192;
+    for (juce::int64 offset = 0; offset < reader->lengthInSamples;) {
+        poll();
+        const auto count = std::min<juce::int64>(block, reader->lengthInSamples - offset);
+        if (!writer->writeFromAudioReader(*reader, offset, count))
+            throw std::runtime_error("Could not finish writing the chosen audio file.");
+        offset += count;
+    }
+    writer.reset();
+    auto verification = file(output).createInputStream();
+    std::unique_ptr<juce::AudioFormatReader> result(verification ? format.createReaderFor(verification.release(), true)
+                                                                 : nullptr);
+    if (!result || result->lengthInSamples != reader->lengthInSamples || result->sampleRate != reader->sampleRate ||
+        result->numChannels != reader->numChannels || result->bitsPerSample != reader->bitsPerSample)
+        throw std::runtime_error("The encoded file could not be verified.");
+}
+
 ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks,
                        std::vector<textproj::Meter> meters)
     : choices_(std::move(initial)), tracks_(std::move(tracks)), meters_(std::move(meters)) {

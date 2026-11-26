@@ -354,12 +354,13 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto folder = exportPreferences_.folder(*settings_, document_->store().path().parent_path());
         const auto destination = juce::File(juce::String::fromUTF8(media::pathUtf8(folder).c_str()));
         const bool batch = c.tracks != ExportTracks::One;
+        const char *suffix = render::pcmSuffix(exportContainer(c));
         chooser_ = std::make_unique<juce::FileChooser>(batch ? "Name the Exported Tracks" : "Export Audio",
-                                                       destination.getChildFile(project.getFileNameWithoutExtension() + ".wav"),
-                                                       "*.wav");
+                                                       destination.getChildFile(project.getFileNameWithoutExtension() + suffix),
+                                                       juce::String("*") + suffix);
         const int flags = juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles |
                           (batch ? 0 : juce::FileBrowserComponent::warnAboutOverwriting);
-        chooser_->launchAsync(flags, [this, c, batch](const juce::FileChooser &chosen) {
+        chooser_->launchAsync(flags, [this, c, batch, suffix](const juce::FileChooser &chosen) {
             auto file = chosen.getResult();
             juce::MessageManager::callAsync([this] {
                 if (juce::JUCEApplicationBase::getInstance() == this)
@@ -367,17 +368,23 @@ class AdiApplication final : public juce::JUCEApplication,
             });
             if (file == juce::File{} || !document_)
                 return;
-            // ".wav" is added to a name without it, never swapped for another extension the name holds; a
+            // The chosen extension is added to a name without it; a
             // file the chooser did not ask about is never replaced.
             const auto chosenFile = file;
-            file = withExtension(file, "wav");
+            file = withExtension(file, suffix + 1);
             if (!batch && file != chosenFile && file.exists()) {
                 if (exportPage_)
                     exportPage_->showDone(file.getFileName().toStdString() + " already exists; choose it to replace it.");
                 return;
             }
             // The renderer writes the name as given or not at all.
-            const auto stem = file.getFileNameWithoutExtension().toStdString();
+            const auto filename = file.getFileNameWithoutExtension();
+            if (!batch && file.getFileName() != filename + suffix) {
+                if (exportPage_)
+                    exportPage_->showDone("Choose a filename ending in " + std::string(suffix) + ".");
+                return;
+            }
+            const auto stem = filename.toStdString();
             std::string resolved;
             try {
                 resolved = render::resolveName(literalTemplate(stem), {});
@@ -385,7 +392,7 @@ class AdiApplication final : public juce::JUCEApplication,
             }
             if (resolved != stem) {
                 if (exportPage_)
-                    exportPage_->showDone("A WAV cannot be named \"" + stem + "\"; choose another name.");
+                    exportPage_->showDone("The file cannot be named \"" + stem + "\". Choose another name.");
                 return;
             }
             // The user chose to replace it: the old file goes to the trash, so a failed render loses nothing.
@@ -413,6 +420,7 @@ class AdiApplication final : public juce::JUCEApplication,
         renderDone_ = completed->get_future();
         render::Control control;
         control.stop = renderStop_.get_token();
+        control.transcode = encodeExportPcm;
         control.onHost = [host](std::function<void()> action) {
             host->invoke(std::move(action), [host] {
                 juce::MessageManager::callAsync([host] { (void)host->service(); });

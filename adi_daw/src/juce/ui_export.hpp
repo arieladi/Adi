@@ -13,6 +13,9 @@
 #include <utility>
 #include <vector>
 namespace adi::ui {
+void encodeExportPcm(const std::filesystem::path &input, const std::filesystem::path &output,
+                     render::PcmContainer, const std::function<void()> &poll);
+
 class ExportPage final : public juce::Component {
   public:
     // `tracks`: the project's track choices, including Main with ID zero.

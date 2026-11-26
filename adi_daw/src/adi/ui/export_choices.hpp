@@ -50,6 +50,13 @@ struct ExportChoices {
 };
 inline constexpr std::array<int, 6> kExportSampleRates{22050, 32000, 44100, 48000, 88200, 96000};
 inline constexpr std::array<const char *, 4> kExportFileTypes{"WAV", "AIFF", "FLAC", "AAC"};
+inline render::PcmContainer exportContainer(const ExportChoices &c) {
+    if (c.fileType == "AIFF")
+        return render::PcmContainer::Aiff;
+    if (c.fileType == "FLAC")
+        return render::PcmContainer::Flac;
+    return render::PcmContainer::Wav;
+}
 inline constexpr std::array<int, 3> kExportBitDepths{16, 24, 32};
 inline constexpr std::array<const char *, 6> kExportDithers{"No Dither", "Rectangular", "Triangular",
                                                             "POW-r 1", "POW-r 2", "POW-r 3"};
@@ -68,8 +75,10 @@ inline std::string unsupported(const ExportChoices &c, const char *choice) {
         return "Convert to Mono waits for the engine's export (EX-07).";
     if (what == "createAnalysisFile" && c.createAnalysisFile)
         return "Analysis files wait for the engine's export (EX-07).";
-    if (what == "fileType" && c.fileType != "WAV")
-        return c.fileType + " waits for the engine's encoders (EX-08); WAV renders now.";
+    if (what == "fileType" && c.fileType != "WAV" && c.fileType != "AIFF" && c.fileType != "FLAC")
+        return c.fileType + " export is unavailable. Choose WAV, AIFF or FLAC.";
+    if (what == "bitDepth" && exportContainer(c) != render::PcmContainer::Wav && c.bitDepth == 32)
+        return "Choose 16 or 24 bits for " + c.fileType + ", or choose WAV for 32-bit float.";
     if (what == "dither" && c.dither.rfind("POW-r", 0) == 0)
         return "The shaped dithers wait for the engine's noise shaping (EX-06).";
     if (what == "encodeMp3" && c.encodeMp3)
@@ -84,7 +93,7 @@ inline std::string unsupported(const ExportChoices &c, const char *choice) {
 inline std::vector<std::string> exportRefusals(const ExportChoices &c) {
     std::vector<std::string> out;
     for (const char *choice : {"includeReturnAndMain", "renderAsLoop", "convertToMono", "createAnalysisFile",
-                               "encodePcm", "fileType", "dither", "encodeMp3", "video"})
+                               "encodePcm", "fileType", "bitDepth", "dither", "encodeMp3", "video"})
         if (auto why = unsupported(c, choice); !why.empty())
             out.push_back(std::move(why));
     if (c.lengthTicks <= 0)
@@ -154,6 +163,7 @@ inline render::Job exportJob(const ExportChoices &c, const std::filesystem::path
     auto stem = file.stem().u8string();
     job.nameTemplate = literalTemplate(std::string(stem.begin(), stem.end()));
     job.session.sampleRate = static_cast<double>(c.sampleRate);
+    job.container = exportContainer(c);
     job.session.exporting = true;
     job.session.offline = true;
     job.session.performanceState = false;

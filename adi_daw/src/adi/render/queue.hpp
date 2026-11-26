@@ -18,6 +18,8 @@ enum class JobState { Pending, Running, Completed, Failed, Cancelled };
 // Single-delivery policies. Replace binds the requested ordinary file at
 // preflight; an absent endpoint uses atomic no-clobber publication instead.
 enum class Collision { Fail, Increment, Replace };
+enum class PcmContainer { Wav, Aiff, Flac };
+[[nodiscard]] const char* pcmSuffix(PcmContainer);
 
 // ADR-0071/0205: application job state, never project operations. This first
 // runner exports direct wet sources as WAV, or NI Stems through niStems. Noise
@@ -61,6 +63,7 @@ struct Job {
     // The complete literal WAV filename chosen by the single-export save
     // dialog. It includes .wav, bypasses templates, and uses Fail or Replace.
     std::optional<std::string> exactWavFilename;
+    PcmContainer container = PcmContainer::Wav;
 };
 struct PublicationReport {
     bool durabilityConfirmed = false;
@@ -180,6 +183,10 @@ struct Control {
     // cancelled job. Without it the caller is the owner. Rendering always
     // processes on the caller's thread and never overlaps an owner action.
     std::function<void(std::function<void()>)> onHost{};
+    // Encode the already quantized WAV to the requested staged container.
+    // The callback checks cancellation between blocks using the supplied poll.
+    std::function<void(const std::filesystem::path&, const std::filesystem::path&, PcmContainer,
+                       const std::function<void()>&)> transcode{};
 };
 [[nodiscard]] Result renderMasterWav(Job, engine::DeviceLoader,
                                     Control = {}, JobId = 0,

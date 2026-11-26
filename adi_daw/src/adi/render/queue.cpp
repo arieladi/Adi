@@ -127,6 +127,11 @@ void validate(const Job& j) {
         throw std::invalid_argument("unsupported export dither");
     validateNiStems(j);
     validateNormalization(j.normalization,static_cast<std::uint32_t>(j.session.sampleRate),j.session.channels);
+    (void)pcmSuffix(j.container);
+    if (j.container != PcmContainer::Wav &&
+        (j.exactWavFilename || j.niStems || j.encoding.format == audio::WavFormat::Float32 ||
+         j.session.channels > 2))
+        throw std::invalid_argument("AIFF and FLAC require mono or stereo 16-bit or 24-bit PCM");
     if (j.exactWavFilename) {
         if (j.niStems || j.collision == Collision::Increment)
             throw std::invalid_argument("a literal WAV filename requires a single WAV with Fail or Replace");
@@ -269,6 +274,15 @@ void verifyMedia(MediaVerification& report,const Control& control) {
     report.publicationVerified=true;
 }
 } // namespace
+
+const char* pcmSuffix(PcmContainer container) {
+    switch (container) {
+        case PcmContainer::Wav: return ".wav";
+        case PcmContainer::Aiff: return ".aiff";
+        case PcmContainer::Flac: return ".flac";
+    }
+    throw std::invalid_argument("unsupported export container");
+}
 
 std::string resolveName(const std::string& pattern, const NameContext& context) {
     std::string name;
@@ -515,10 +529,13 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
                 job.session.sampleRate, job.regionId, names};
             snapshot.commit();
         }
+        const char* suffix = pcmSuffix(job.container);
+        if (job.container != PcmContainer::Wav && !control.transcode)
+            throw std::runtime_error("the selected export encoder is unavailable");
         const auto filename = job.exactWavFilename ? *job.exactWavFilename :
-            resolveName(job.nameTemplate, names) + ".wav";
+            resolveName(job.nameTemplate, names) + suffix;
         result.output = job.directory / media::pathFromUtf8(filename);
-        detail::prepareOutput(result,job.collision,".wav","export destination already exists");
+        detail::prepareOutput(result,job.collision,suffix,"export destination already exists");
         if(prepared)prepared(result);
         const auto* graph = session.graph().currentGraph();
         if (!graph) throw std::runtime_error("export has no master graph");
@@ -633,7 +650,12 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
         });
         else writer->close();
         cancellation(control);
-        detail::publishVerifiedOutput(staged, result, control, "export destination already exists");
+        auto delivery = staged;
+        if (job.container != PcmContainer::Wav) {
+            delivery = stage.path / (std::string("delivery") + suffix);
+            control.transcode(staged, delivery, job.container, [&] { cancellation(control); });
+        }
+        detail::publishVerifiedOutput(delivery, result, control, "export destination already exists");
     } catch (const Cancelled&) {
         result.state = JobState::Cancelled;
     } catch (const std::exception& e) {
@@ -758,6 +780,7 @@ std::string serializeRunManifest(const RunReport& run) {
                     {"region_id", job.regionId ? Json(*job.regionId) : Json(nullptr)}}},
                 {"requested_profile", std::move(profile)}};
             if (job.exactWavFilename) item["job"]["exact_wav_filename"] = *job.exactWavFilename;
+            if (job.container != PcmContainer::Wav) item["job"]["delivery_suffix"] = pcmSuffix(job.container);
         }
         if (member.result) {
             const auto& result = *member.result;
