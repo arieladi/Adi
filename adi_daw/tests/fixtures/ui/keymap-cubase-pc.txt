@@ -126,3 +126,7 @@
 29053 Live 12 Manual: 
 29054 Keyboard Shortcuts: 
 29055 Automation Mode: A
+29056 Previous Locator: Alt+PageUp
+29057 Next Locator: Alt+PageDown
+29058 Clip Panels: Alt+8, Alt+Shift+P
+29059 Play Selection: Cmd+Space

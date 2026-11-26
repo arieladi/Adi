@@ -394,6 +394,9 @@ class ClipViewPanel final : public juce::Component {
     void frame(const SnapshotReader &);
     void paint(juce::Graphics &) override;
     void resized() override;
+    bool keyPressed(const juce::KeyPress &) override;
+    void focusGained(FocusChangeType) override { repaint(); }
+    void focusLost(FocusChangeType) override { repaint(); }
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
@@ -695,6 +698,7 @@ class ClipViewPanel final : public juce::Component {
     std::int64_t draggedTicks() const noexcept;
     std::pair<std::int64_t, std::int64_t> draggedSignature() const noexcept;
     void openEditor(Field);
+    void showTitleMenu(const juce::PopupMenu::Options &);
     void closeEditor();
     void showScaleMenu(bool roots);
     // A field of the Functions tab: the number it holds and its range; null for any other field.

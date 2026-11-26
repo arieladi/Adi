@@ -2875,6 +2875,8 @@ void SampleEditor::paint(juce::Graphics &g) {
 // ---------------------------------------------------------------------------------------------
 ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sample(*this) {
     setTitle("Clip View");
+    setWantsKeyboardFocus(true);
+    setMouseClickGrabsKeyboardFocus(false);
     setOpaque(true);
     addChildComponent(notes);
     addChildComponent(sample);
@@ -4325,16 +4327,28 @@ void ClipViewPanel::closeEditor() {
     editing_ = Field::None;
     editor_.setVisible(false);
 }
+void ClipViewPanel::showTitleMenu(const juce::PopupMenu::Options &options) {
+    juce::Component::SafePointer<ClipViewPanel> safe(this);
+    titleMenu().showMenuAsync(options.withTargetComponent(this), [safe](int item) {
+        if (safe != nullptr && item > 0)
+            safe->chooseTitleItem(item);
+    });
+}
+bool ClipViewPanel::keyPressed(const juce::KeyPress &key) {
+    if (!details_ || !hasKeyboardFocus(false))
+        return false;
+    if (key == juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0)) {
+        showTitleMenu(juce::PopupMenu::Options{}.withTargetScreenArea(localAreaToGlobal(titleArea())));
+        return true;
+    }
+    return false;
+}
 void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
     pressed_ = Field::None;
     dragged_ = false;
     dragSteps_ = 0;
     if (details_ && e.mods.isPopupMenu() && titleArea().contains(e.getPosition())) {
-        juce::Component::SafePointer<ClipViewPanel> safe(this);
-        titleMenu().showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this).withMousePosition(), [safe](int item) {
-            if (safe != nullptr && item > 0)
-                safe->chooseTitleItem(item);
-        });
+        showTitleMenu(juce::PopupMenu::Options{}.withMousePosition());
         return;
     }
     if (!details_ || e.mods.isPopupMenu())
@@ -4666,6 +4680,10 @@ void ClipViewPanel::paint(juce::Graphics &g) {
     }
     if (!panelsFolded_)
         text(r.title, title.withTrimmedLeft(20).withTrimmedRight(4), juce::Justification::centredLeft, look::ink, look::fontField, true);
+    if (hasKeyboardFocus(false)) {
+        g.setColour(look::focus);
+        g.drawRect(title, 2);
+    }
     // A scrolled column is cut at the title, which stays over it.
     const bool scrolled = columnScroll() > 0;
     if (scrolled) {

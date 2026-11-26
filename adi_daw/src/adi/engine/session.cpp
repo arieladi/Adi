@@ -2252,6 +2252,7 @@ void Session::publishDriverClock() noexcept {
     driverSample_.store(transport_.position());
     driverRevision_.store(transport_.revision());
     driverPlaying_.store(transport_.playing());
+    driverSelectionPlayback_.store(transport_.playbackRemaining() > 0);
     driverClockSequence_.fetch_add(1);
 }
 bool Session::readDriverClock(DriverClock& result) const noexcept {
@@ -2262,6 +2263,7 @@ bool Session::readDriverClock(DriverClock& result) const noexcept {
         candidate.sample = driverSample_.load();
         candidate.revision = driverRevision_.load();
         candidate.playing = driverPlaying_.load();
+        candidate.selectionPlayback = driverSelectionPlayback_.load();
         if (driverClockSequence_.load() == before) { result = candidate; return true; }
     }
     return false;
@@ -2279,10 +2281,11 @@ void Session::primeWhilePlaying(ClipPlayback& clips, const TimingView& timing) {
     if (driverClockSequence_.load() == 0 || !readDriverClock(clock)) return;
     Transport requested;
     requested.locate(clock.sample);
-    if (timing.settings.hasLoop) requested.loop(timing.loopBegin, timing.loopEnd, timing.settings.loopEnabled);
+    if (timing.settings.hasLoop && !clock.selectionPlayback)
+        requested.loop(timing.loopBegin, timing.loopEnd, timing.settings.loopEnabled);
     requested.play();
     constexpr auto timeout = std::chrono::milliseconds(100);
-    if (!timing.settings.hasLoop || !timing.settings.loopEnabled) {
+    if (!requested.looping()) {
         (void)clips.primeAt(requested, timeout);
         return;
     }
@@ -2344,7 +2347,12 @@ bool Session::RenderBlock::sourcesReadyAt(std::int64_t sample, std::int32_t fram
                                          bool allowFailedSources) const noexcept {
     if (sample < 0) return false;
     Transport requested = session_.transport_; // this is the single driver, not the owner
+    const auto selectionLength = sample == requested.position() ? requested.playbackRemaining() : 0;
     requested.locate(sample);
+    if (selectionLength > 0) {
+        requested.setPlaybackEnd(sample + selectionLength);
+        frames = static_cast<std::int32_t>(std::min<std::int64_t>(frames, selectionLength));
+    }
     requested.play();
     return sourcesReady(requested, frames, allowFailedSources);
 }
@@ -2418,7 +2426,9 @@ bool Session::RenderBlock::process(const AudioIo& io) noexcept {
         return false;
     }
     const auto remaining = session_.transport_.countInRemaining();
-    if (remaining > 0 && timing &&
+    const auto selectionRemaining = session_.transport_.playing() ? session_.transport_.playbackRemaining() : 0;
+    const auto boundary = remaining > 0 ? remaining : selectionRemaining;
+    if (boundary > 0 && timing &&
         (static_cast<std::size_t>(io.numIn) > timing->inputSlice.size() ||
          static_cast<std::size_t>(io.numOut) > timing->outputSlice.size() ||
          io.streamTimeSamples < 0 ||
@@ -2427,10 +2437,10 @@ bool Session::RenderBlock::process(const AudioIo& io) noexcept {
         silence.process(io);
         return false;
     }
-    if (remaining > 0 && remaining < io.frames && timing) {
+    if (boundary > 0 && boundary < io.frames && timing) {
         // Bounds and the whole physical stream interval were validated before
         // rendering either half. No heap work or new graph acquisition.
-        const auto prefix = static_cast<std::int32_t>(remaining);
+        const auto prefix = static_cast<std::int32_t>(boundary);
         AudioIo lead = io;
         lead.frames = prefix;
         if (!process(lead))
