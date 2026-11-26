@@ -9707,13 +9707,13 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
         bool chose = false;
         for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
             const auto &item = it.getItem();
-            if (item.text != "Colour" || !item.isEnabled || item.customComponent == nullptr)
+            auto *chooser = item.customComponent.get();
+            if (item.text != "Colour" || !item.isEnabled || chooser == nullptr)
                 continue;
-            auto &chooser = *item.customComponent;
             int width = 0, height = 0;
-            chooser.getIdealSize(width, height);
-            chooser.setSize(width, height);
-            chooser.mouseUp(pressAt(chooser, {4.f + 17.f * colour + 7.f, 11.f}));
+            chooser->getIdealSize(width, height);
+            chooser->setSize(width, height);
+            chooser->mouseUp(pressAt(*chooser, {4.f + 17.f * colour + 7.f, 11.f}));
             chose = true;
             break;
         }
