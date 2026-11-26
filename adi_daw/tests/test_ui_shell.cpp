@@ -19769,6 +19769,31 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
     click(ArrangementView::TopButton::Set);
     check(located().size() == count + 1 && arrangement.selectedLocator != 0, "Set adds again after the Undo");
     {
+        const auto chooseSongStart = [&](const juce::PopupMenu &menu) {
+            for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+                const auto &item = it.getItem();
+                if (item.text == "Set Song Start Time Here" && item.isEnabled && item.action) {
+                    item.action();
+                    root.frame();
+                    return true;
+                }
+            }
+            return false;
+        };
+        arrangement.selectedLocator = first.id;
+        check(chooseSongStart(scrub.menu(first.pos + q / 16)) &&
+                  root.reader().transport().songStartTicks == first.pos,
+              "SC-363: the locator menu saves the selected locator's tick");
+        check(chooseSongStart(scrub.menu(first.pos + q / 16)) &&
+                  !root.reader().transport().songStartTicks,
+              "SC-363: choosing the same locator again clears the song start");
+        const auto loopStart = loopOf(root.reader().transport()).start;
+        check(chooseSongStart(scrub.menu(-1, true)) && root.reader().transport().songStartTicks == loopStart,
+              "SC-363: the loop brace menu saves the loop start");
+        check(chooseSongStart(scrub.menu(-1, true)) && !root.reader().transport().songStartTicks,
+              "SC-363: the loop brace menu clears its saved start");
+    }
+    {
         using C = AppCommands;
         auto *mappings = commands.manager.getKeyMappings();
         check(C::commandFor("arrangement.previous-locator") == C::PreviousLocator &&

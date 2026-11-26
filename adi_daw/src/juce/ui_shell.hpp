@@ -1135,6 +1135,7 @@ class AdiRootComponent final : public juce::Component,
     // insert marker. Add, delete, move, rename and Edit Info Text (the marker's note) act on one
     // locator; Loop to Next Locator loops from a locator to the next, or to the arrangement's end.
     bool setLocator();
+    bool toggleSongStart(std::int64_t tick);
     bool setLocatorDeletes() const noexcept;
     bool jumpLocator(bool forward, bool selectTarget = false);
     bool jumpTo(std::int64_t tick);

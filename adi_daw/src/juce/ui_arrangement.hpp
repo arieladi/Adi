@@ -106,7 +106,7 @@ class ScrubArea final : public juce::Component, public juce::SettableTooltipClie
     bool beginMeterEdit(std::int64_t pos, bool inserting);
     std::int64_t meterEditing() const noexcept { return editing_; }
     // The scrub area's menu at `at` (a tick): Live's two commands on a fragmentary bar join it there.
-    juce::PopupMenu menu(std::int64_t at = -1);
+    juce::PopupMenu menu(std::int64_t at = -1, bool loopBrace = false);
     RenameEditor editor;
 
   private:

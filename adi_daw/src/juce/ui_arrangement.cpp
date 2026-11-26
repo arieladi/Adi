@@ -547,7 +547,11 @@ void ScrubArea::mouseDown(const juce::MouseEvent &e) {
     // on the loop brace is a shortcut for executing the Edit menu's Select Loop command"); it plays
     // nothing, and a drag moves an edge or the whole brace.
     brace_ = BracePart::None;
-    if (const auto part = bracePart(e.position); part != BracePart::None && !e.mods.isPopupMenu()) {
+    if (const auto part = bracePart(e.position); part != BracePart::None) {
+        if (e.mods.isPopupMenu()) {
+            menu(-1, true).showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(this).withMousePosition());
+            return;
+        }
         brace_ = part;
         braceGrab_ = view.geometry.tick(e.position.x);
         braceFrom_ = braceTo_ = loopOf(view.reader().transport());
@@ -724,13 +728,26 @@ void ScrubArea::mouseDoubleClick(const juce::MouseEvent &e) {
         repaint();
     }
 }
-juce::PopupMenu ScrubArea::menu(std::int64_t at) {
+juce::PopupMenu ScrubArea::menu(std::int64_t at, bool loopBrace) {
     // Live's scrub area menu (manual 6.5): Insert Time Signature Change at the insert marker; on a
     // marker, Edit Time Signature and Delete (the Edit menu's Rename and Delete, which act on the
     // selected marker).
     auto &commands = view.root.commands();
     commands.activate(view.root);
     juce::PopupMenu out;
+    const auto current = view.root.current();
+    const auto addSongStart = [&](std::int64_t tick) {
+        const juce::Component::SafePointer<ScrubArea> safe(this);
+        out.addItem("Set Song Start Time Here", true, current->transport.songStartTicks == tick, [safe, tick] {
+            if (safe != nullptr)
+                safe->view.root.toggleSongStart(tick);
+        });
+    };
+    if (loopBrace) {
+        if (current)
+            addSongStart(loopOf(current->transport).start);
+        return out;
+    }
     // Add Locator (manual 6.4: "the Add Locator option in the scrub area's context menu"); on a
     // locator, Rename, Edit Info Text, Delete Locator and Loop to Next Locator.
     out.addCommandItem(&commands.manager, AppCommands::AddLocator);
@@ -739,6 +756,11 @@ juce::PopupMenu ScrubArea::menu(std::int64_t at) {
         out.addCommandItem(&commands.manager, AppCommands::EditInfoText);
         out.addCommandItem(&commands.manager, AppCommands::DeleteLocator);
         out.addItem("Loop to Next Locator", [this, id = view.selectedLocator] { view.root.loopToNextLocator(id); });
+        if (current) {
+            const auto locators = locatorsOf(*current);
+            if (const auto *locator = locatorById(locators, view.selectedLocator))
+                addSongStart(locator->pos);
+        }
     }
     out.addSeparator();
     out.addCommandItem(&commands.manager, AppCommands::InsertTimeSignatureChange);
