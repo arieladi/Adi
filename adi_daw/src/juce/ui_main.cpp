@@ -755,16 +755,19 @@ class AdiApplication final : public juce::JUCEApplication,
             // clipboard as it was.
             adi::DeviceCopy copy;
             bool ok = document_->copyDevice(id, copy) && (!cut || document_->deviceAction("device.remove", {{"id", id}}));
-            if (ok)
+            if (ok) {
                 deviceClipboard_ = std::move(copy);
+                deviceClipboardGeneration_ = commands_->claimClipboard();
+            }
             if (root_)
                 root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
         root->devices.paste = [this](std::int64_t track, std::optional<std::int64_t> before) {
-            const bool ok = deviceClipboard_ && document_->pasteDevice(*deviceClipboard_, track, before);
+            const bool held = deviceClipboard_ && deviceClipboardGeneration_ == commands_->clipboardGeneration();
+            const bool ok = held && document_->pasteDevice(*deviceClipboard_, track, before);
             if (!ok && root_)
-                root_->say(deviceClipboard_ ? document_->error() : std::string("Copy a device first."));
+                root_->say(held ? document_->error() : std::string("Copy a device first."));
             return ok;
         };
         root->devices.duplicate = [this](std::int64_t id, std::int64_t track, std::optional<std::int64_t> before) {
@@ -774,7 +777,9 @@ class AdiApplication final : public juce::JUCEApplication,
                 root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
-        root->devices.holdsCopy = [this] { return deviceClipboard_.has_value(); };
+        root->devices.holdsCopy = [this] {
+            return deviceClipboard_ && deviceClipboardGeneration_ == commands_->clipboardGeneration();
+        };
         root->devices.keyChoices=[this](const DevicePanelData& target){return document_->deviceKeyChoices(target);};
         root->devices.setKey=[this](const DevicePanelData& target,const DeviceKeyChoice& choice){
             const bool ok=document_->setDeviceKeyChoice(target,choice);
@@ -1516,6 +1521,7 @@ class AdiApplication final : public juce::JUCEApplication,
     // Live's device clipboard (manual 23.2.1): the app's, so a copy outlives the document it came
     // from; the engine refuses a paste into another project and says so.
     std::optional<adi::DeviceCopy> deviceClipboard_;
+    std::uint64_t deviceClipboardGeneration_ = 0;
     std::shared_ptr<std::atomic<bool>> exportRunning_ = std::make_shared<std::atomic<bool>>(false);
     juce::Component::SafePointer<juce::AlertWindow> snapshotPrompt_;
     std::unique_ptr<SettingsWindow> settingsWindow_;

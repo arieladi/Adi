@@ -2222,6 +2222,17 @@ std::string imageKind(const Payload &image) {
 }
 std::string kindWord(const std::string &kind) { return kind == "midi" ? "a MIDI" : "an audio"; }
 } // namespace
+std::uint64_t AppCommands::claimClipboard() {
+    ++clipboardGeneration_;
+    clipClipboard_.held = std::monostate{};
+    manager.commandStatusChanged();
+    return clipboardGeneration_;
+}
+void AppCommands::putClipCopy(decltype(ClipClipboard::held) copy) {
+    clipClipboard_.held = std::move(copy);
+    ++clipboardGeneration_;
+    manager.commandStatusChanged();
+}
 bool AdiRootComponent::deviceClipboardFirst(DeviceChainStrip::Clip clip) const {
     // The device chain's when a device has the keyboard focus (Live's focus is where the command
     // goes); Paste also at the chain's chosen end while the Arrangement holds no copy.
@@ -2379,13 +2390,13 @@ bool AdiRootComponent::clipClipboard(ClipCommand command) {
                     return fail(cut.copy.error);
                 if (!commitEdit(std::move(cut.edit)))
                     return false;
-                board.held = std::move(cut.copy);
+                commands_.putClipCopy(std::move(cut.copy));
                 timeSelection(group.tracks.front(), group.tracks.front(), begin, begin);
             } else {
                 auto copy = clip_edit::copySelectedClips(store, group, ids, rate);
                 if (!copy.ok)
                     return fail(copy.error);
-                board.held = std::move(copy);
+                commands_.putClipCopy(std::move(copy));
             }
             commands_.manager.commandStatusChanged();
         }
@@ -2398,12 +2409,12 @@ bool AdiRootComponent::clipClipboard(ClipCommand command) {
             auto copy = clip_edit::copyClip(store, chosen.clip->id, rate);
             if (!copy.ok)
                 return fail(copy.error);
-            board.held = std::move(copy);
+            commands_.putClipCopy(std::move(copy));
         } else {
             auto copy = clip_edit::copyRange(store, selection, rate);
             if (!copy.ok)
                 return fail(copy.error);
-            board.held = std::move(copy);
+            commands_.putClipCopy(std::move(copy));
         }
         // Copy writes nothing, so nothing else clears an earlier refusal from the Status Bar.
         error_.clear();
@@ -2419,7 +2430,7 @@ bool AdiRootComponent::clipClipboard(ClipCommand command) {
                 return fail(cut.copy.error);
             if (!commitEdit(std::move(cut.edit)))
                 return false;
-            board.held = std::move(cut.copy);
+            commands_.putClipCopy(std::move(cut.copy));
             timeSelection(chosen.track->id, chosen.track->id, from, from);
         } else {
             auto cut = clip_edit::prepareCutRange(store, selection, options);
@@ -2427,7 +2438,7 @@ bool AdiRootComponent::clipClipboard(ClipCommand command) {
                 return fail(cut.copy.error);
             if (!commitEdit(std::move(cut.edit)))
                 return false;
-            board.held = std::move(cut.copy);
+            commands_.putClipCopy(std::move(cut.copy));
         }
         commands_.manager.commandStatusChanged();
         succeeded();
@@ -2633,7 +2644,7 @@ bool AdiRootComponent::timeCommand(int id) {
         auto copy = clip_edit::copyTime(store, from, to, rate);
         if (!copy.ok)
             return fail(copy.error);
-        board.held = std::move(copy);
+        commands_.putClipCopy(std::move(copy));
         return done();
     }
     case AppCommands::CutTime: {
@@ -2643,7 +2654,7 @@ bool AdiRootComponent::timeCommand(int id) {
             return fail(cut.copy.error);
         if (!commitEdit(std::move(cut.edit)))
             return false;
-        board.held = std::move(cut.copy);
+        commands_.putClipCopy(std::move(cut.copy));
         select(from, from);
         return done();
     }
