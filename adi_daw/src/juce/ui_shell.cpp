@@ -307,6 +307,8 @@ const StableEntry *stableEntry(int id) noexcept {
         {"help.manual", "Help"}, // HelpManual
         {"help.keyboard-shortcuts", "Help"}, // KeyboardReference
         {"view.automation-mode", "View"}, // AutomationMode
+        {"navigate.previous-locator", "Navigate"}, // PreviousLocator
+        {"navigate.next-locator", "Navigate"}, // NextLocator
     }};
     const auto at = id - AppCommands::PlayStop;
     return at >= 0 && at < static_cast<int>(table.size()) ? &table[static_cast<std::size_t>(at)] : nullptr;
@@ -531,7 +533,8 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Draw Mode", "Arrange Clip View Panels Automatically", "Arrange Clip View Panels Horizontally",
                                   "Arrange Clip View Panels Vertically", "Clip View", "Fit to Time Range",
                                   "Arrangement Record", "Export Audio/Video...", "Delay Compensation", "Solo Switches", "Cue Switches",
-                                  "Live 12 Manual", "Keyboard Shortcuts", "Automation Mode"};
+                                  "Live 12 Manual", "Keyboard Shortcuts", "Automation Mode",
+                                  "Previous Locator", "Next Locator"};
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id == Undo || id == Redo) {
         const bool redo = id == Redo;
@@ -807,6 +810,11 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.setActive(active_ != nullptr);
         break;
     case AddLocator: // manual 6.4: the Create menu's and the scrub area's
+        info.setActive(active_ != nullptr);
+        break;
+    case PreviousLocator:
+    case NextLocator:
+        info.addDefaultKeypress(id == NextLocator ? juce::KeyPress::pageDownKey : juce::KeyPress::pageUpKey, alt);
         info.setActive(active_ != nullptr);
         break;
     case DeleteLocator: // manual 6.4: the Create menu's, on a selected locator
@@ -3697,15 +3705,26 @@ bool AdiRootComponent::toggleSongStart(std::int64_t tick) {
     edit.ops.push_back(std::move(request));
     return submitTransport(std::move(edit));
 }
-bool AdiRootComponent::jumpLocator(bool forward) {
+bool AdiRootComponent::jumpLocator(bool forward, bool select) {
     const auto current = view_.current();
     if (!current)
         return fail("Locators need an open project.");
     const auto &sel = arrangement.geometry.selection;
     const auto from = playing_ ? timelineTick() : sel.insert;
-    const auto to = nextLocator(locatorsOf(*current), from, forward);
+    const auto locators = locatorsOf(*current);
+    const auto to = nextLocator(locators, from, forward);
     // Past the first or the last locator, the arrangement's start or end (manual 6.4).
-    return jumpTo(to ? *to : forward ? arrangementEnd() : 0);
+    if (!jumpTo(to ? *to : forward ? arrangementEnd() : 0))
+        return false;
+    if (select) {
+        const auto *locator = to ? locatorAt(locators, *to) : nullptr;
+        arrangement.selectedLocator = locator == nullptr ? 0 : locator->id;
+        arrangement.selectedMeter = -1;
+        arrangement.loopSelected = false;
+        arrangement.scrub.repaint();
+        arrangement.repaint();
+    }
+    return true;
 }
 bool AdiRootComponent::deleteLocator(std::int64_t id) {
     const auto current = view_.current();
@@ -4469,6 +4488,9 @@ bool AdiRootComponent::command(int id) {
         return arrangement.selectLoop();
     case AppCommands::AddLocator:
         return addLocatorHere();
+    case AppCommands::PreviousLocator:
+    case AppCommands::NextLocator:
+        return jumpLocator(id == AppCommands::NextLocator, true);
     case AppCommands::DeleteLocator:
         return deleteLocator(arrangement.selectedLocator);
     case AppCommands::EditInfoText:

@@ -9646,6 +9646,42 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
     click(ArrangementView::TopButton::Previous);
     check(sel.insert == 0, "Previous past the first: the arrangement's start");
 
+    {
+        const auto both = located();
+        const auto originalSelection = sel;
+        const auto originalLocator = arrangement.selectedLocator;
+        const auto originalLeft = lanes.left;
+        const auto originalStep = step();
+        arrangement.selectedLocator = 0;
+        auto &canvas = arrangement.canvas;
+        const juce::KeyPress next(juce::KeyPress::pageDownKey, juce::ModifierKeys::altModifier, 0);
+        const juce::KeyPress previous(juce::KeyPress::pageUpKey, juce::ModifierKeys::altModifier, 0);
+        const auto reaches = [&](const juce::KeyPress &key, const Locator &locator) {
+            const bool handled = canvas.keyPressed(key);
+            root.frame();
+            return handled && arrangement.selectedLocator == locator.id && sel.insert == locator.pos;
+        };
+        check(both.size() == 2 && reaches(next, both[0]), "SC-371: Alt+PageDown reaches and selects the first locator");
+        check(both.size() == 2 && reaches(next, both[1]), "SC-371: Alt+PageDown reaches and selects the next locator");
+        check(both.size() == 2 && reaches(previous, both[0]), "SC-371: Alt+PageUp reaches and selects the previous locator");
+        check(step() == originalStep, "SC-371: navigation creates no undo step");
+        const bool deleted = both.size() == 2 && arrangement.selectedLocator == both[0].id &&
+                             canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey));
+        root.frame();
+        check(deleted && located().size() == 1 && !hasLocator(both[0].id) && hasLocator(both[1].id) &&
+                  arrangement.selectedLocator == 0 && step() != originalStep,
+              "SC-371: Delete removes only the locator reached by keyboard");
+        if (step() != originalStep)
+            check(root.command(AppCommands::Undo), "SC-371: undo the keyboard deletion");
+        root.frame();
+        check(both.size() == 2 && step() == originalStep && hasLocator(both[0].id) && hasLocator(both[1].id),
+              "SC-371: one Undo restores both locators");
+        sel = originalSelection;
+        arrangement.selectedLocator = originalLocator;
+        lanes.left = originalLeft;
+        root.publishSelection();
+    }
+
     // A click on a locator selects it and jumps there; a drag moves it.
     auto &scrub = arrangement.scrub;
     const auto first = located()[0];

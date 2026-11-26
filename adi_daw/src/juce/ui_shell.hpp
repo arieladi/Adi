@@ -168,7 +168,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         HelpManual,        // the Help menu's manual (WIN-09)
         KeyboardReference, // the Help menu's keyboard reference, written from the keys in force (WIN-09)
         AutomationMode,    // the View menu's Automation Mode, A (Live 12 manual 25.2, 41.7)
-        LastId = AutomationMode
+        PreviousLocator,
+        NextLocator,
+        LastId = NextLocator
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -817,7 +819,7 @@ class AdiRootComponent final : public juce::Component, public juce::DragAndDropC
     bool setLocator();
     bool addLocatorHere();
     bool toggleSongStart(std::int64_t tick);
-    bool jumpLocator(bool forward);
+    bool jumpLocator(bool forward, bool select = false);
     bool jumpTo(std::int64_t tick);
     bool addLocatorAt(std::int64_t pos);
     bool deleteLocator(std::int64_t id);
