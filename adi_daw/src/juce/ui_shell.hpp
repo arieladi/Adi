@@ -170,6 +170,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         AutomationMode,    // the View menu's Automation Mode, A (Live 12 manual 25.2, 41.7)
         PreviousLocator,
         NextLocator,
+        FocusClipPanels,
         PlaySelection,
         LastId = PlaySelection
     };
