@@ -3677,11 +3677,11 @@ bool AdiRootComponent::addLocatorAt(std::int64_t pos) {
     return true;
 }
 bool AdiRootComponent::setLocator() {
-    // Set Locator (manual 6.4): "the Set Locator button becomes the Delete Locator button for any
-    // selected locators". Live quantizes it to the global launch quantization, which arrives with
-    // the Session View's launch settings (ADR-0203 d10): unquantized here.
-    if (arrangement.selectedLocator != 0)
+    if (!playing_ && arrangement.selectedLocator != 0)
         return deleteLocator(arrangement.selectedLocator);
+    return addLocatorHere();
+}
+bool AdiRootComponent::addLocatorHere() {
     const auto &sel = arrangement.geometry.selection;
     const auto at = playing_ ? timelineTick() : sel.start != sel.end ? std::min(sel.start, sel.end) : sel.insert;
     return addLocatorAt(at);
@@ -4454,7 +4454,7 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::SelectLoop:
         return arrangement.selectLoop();
     case AppCommands::AddLocator:
-        return setLocator(); // the Create menu's Add Locator, at the play position as Set
+        return addLocatorHere();
     case AppCommands::DeleteLocator:
         return deleteLocator(arrangement.selectedLocator);
     case AppCommands::EditInfoText:

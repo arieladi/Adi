@@ -9546,6 +9546,40 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.command(AppCommands::Undo), "undo");
     root.frame();
     check(located().size() == 1 && located()[0].pos == 2 * bar, "undo brings it back");
+
+    const auto hasLocatorAt = [&](std::int64_t at) { return locatorAt(located(), at) != nullptr; };
+    const auto hasLocator = [&](std::int64_t id) { return locatorById(located(), id) != nullptr; };
+    const auto undoLocatorChecks = [&](std::int64_t savedStep) {
+        for (int i = 0; i < 2 && step() != savedStep; ++i) {
+            check(root.command(AppCommands::Undo), "SC-354: restore the locator fixture");
+            root.frame();
+        }
+        check(step() == savedStep, "SC-354: restored the locator fixture's Undo head");
+    };
+    {
+        const auto all = located();
+        const auto id = all.empty() ? 0 : all.front().id;
+        const auto start = sel;
+        const auto savedStep = step();
+        arrangement.selectedLocator = id;
+        sel.insert = sel.start = sel.end = 2 * bar;
+        const bool duplicate = root.command(AppCommands::AddLocator);
+        root.frame();
+        check(!duplicate && hasLocator(id) && located().size() == 1 && step() == savedStep,
+              "SC-354: Add at the selected locator's position refuses without removing it");
+        undoLocatorChecks(savedStep);
+
+        arrangement.selectedLocator = id;
+        sel.insert = sel.start = sel.end = 3 * bar;
+        check(root.command(AppCommands::AddLocator), "SC-354: Add again with a locator selected");
+        root.frame();
+        check(located().size() == 2 && hasLocator(id) && hasLocatorAt(3 * bar),
+              "SC-354: Add at a new position keeps the selected locator and adds another");
+        undoLocatorChecks(savedStep);
+        sel = start;
+        root.publishSelection();
+    }
+
     // A time selection's start, while stopped.
     arrangement.selectedLocator = 0;
     sel.start = 5 * bar;
@@ -9555,6 +9589,48 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     check(located().size() == 2 && located()[1].pos == 5 * bar && located()[1].name == "2",
           "Add Locator over a time selection: at its start, named 2");
+
+    {
+        const auto savedStep = step();
+        const auto start = sel;
+        const auto selected = arrangement.selectedLocator;
+        auto &mailbox = document->mailbox();
+        const auto stoppedPosition = mailbox.position();
+        const auto stoppedRate = mailbox.sampleRate();
+        engine::Transport driver;
+        mailbox.setSampleRate(48000.);
+        mailbox.drain(driver);
+        driver.locate(static_cast<std::int64_t>(root.current()->tempo->ticksToSeconds(6 * bar) * mailbox.sampleRate()));
+        driver.play();
+        mailbox.publish(driver);
+        root.frame();
+        const auto addAt = root.timelineTick();
+        check(root.playing() && arrangement.selectedLocator == selected && selected != 0 &&
+                  root.command(AppCommands::AddLocator),
+              "SC-354: Add Locator while playing with a locator selected");
+        root.frame();
+        check(located().size() == 3 && hasLocatorAt(addAt) && hasLocator(selected),
+              "SC-354: Add uses the play position and keeps the earlier locators");
+
+        driver.advance(48000);
+        mailbox.publish(driver);
+        root.frame();
+        const auto setAt = root.timelineTick();
+        click(ArrangementView::TopButton::Set);
+        check(setAt > addAt && located().size() == 4 && hasLocatorAt(setAt) && hasLocatorAt(addAt) &&
+                  hasLocator(selected) && hasLocatorAt(2 * bar),
+              "SC-354: Set while playing adds at the later play position and keeps the earlier locators");
+        driver.play(false);
+        driver.locate(stoppedPosition);
+        mailbox.setSampleRate(stoppedRate);
+        mailbox.publish(driver);
+        root.frame();
+        undoLocatorChecks(savedStep);
+        sel = start;
+        root.publishSelection();
+        check(located().size() == 2 && hasLocatorAt(2 * bar) && hasLocatorAt(5 * bar),
+              "SC-354: restored both original locators for the navigation checks");
+    }
 
     // Previous and Next.
     arrangement.selectedLocator = 0;
