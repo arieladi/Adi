@@ -126,3 +126,5 @@
 29053 Live 12 Manual: 
 29054 Keyboard Shortcuts: 
 29055 Automation Mode: A
+29056 Previous Locator: Alt+PageUp
+29057 Next Locator: Alt+PageDown
