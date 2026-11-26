@@ -2846,7 +2846,8 @@ bool AdiRootComponent::keyStateChanged(bool isKeyDown) {
     return handled || juce::Component::keyStateChanged(isKeyDown);
 }
 bool AdiRootComponent::latches(int command) noexcept {
-    return command == AppCommands::SoloSelected || command == AppCommands::ZoomToSelection || command == AppCommands::DrawMode ||
+    return command == AppCommands::SoloSelected || command == AppCommands::ZoomToSelection ||
+           command == AppCommands::AutomationMode || command == AppCommands::DrawMode ||
            (command >= AppCommands::ActivateTrack1 && command <= AppCommands::ActivateTrack8);
 }
 bool AdiRootComponent::latchKey(int id, int keyCode, bool down, std::int64_t nowMs) {
@@ -2854,6 +2855,10 @@ bool AdiRootComponent::latchKey(int id, int keyCode, bool down, std::int64_t now
         // The first press acts; a repeat while the key is held does nothing.
         if (!latch_.press(keyCode, id, nowMs))
             return true;
+        if (id == AppCommands::AutomationMode) {
+            automationBeforeLatch_ = automationMode_;
+            return command(id);
+        }
         if (id == AppCommands::DrawMode) {
             drawBeforeLatch_ = drawMode();
             trimBeforeDrawLatch_ = clipView.notes.trimMode();
@@ -2870,6 +2875,10 @@ bool AdiRootComponent::latchKey(int id, int keyCode, bool down, std::int64_t now
         return false;
     if (back->command == AppCommands::ZoomToSelection)
         return command(AppCommands::ZoomBack);
+    if (back->command == AppCommands::AutomationMode) {
+        setAutomationMode(automationBeforeLatch_);
+        return true;
+    }
     if (back->command == AppCommands::DrawMode) {
         clipView.notes.setDrawMode(drawBeforeLatch_);
         if (trimBeforeDrawLatch_)
