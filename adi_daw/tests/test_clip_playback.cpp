@@ -13,6 +13,7 @@
 #include "adi/audio/io_audit.hpp"
 #include "adi/store.hpp"
 #include "adi/ops.hpp"
+#include "adi/ui/fade_edits.hpp"
 #include "adi/textproj.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -283,6 +284,51 @@ void editedFades() {
         check(sample(50)==0 && sample(75)==0.25 && sample(724)==0.25 && sample(750)==0,
               "undo restores both offset fade envelopes sample exactly");
     }
+}
+void arrangementCrossfade() {
+    Fixture f(48000, 2, 2000, -1);
+    // Two touching 500-sample clips. The left source has room beyond the cut
+    // and the right source starts inside its file, so both handles can play.
+    f.add(1, 0, 500, 0, 2000);
+    f.add(2, 500, 500, 0, 2000);
+    auto& db = f.store->db();
+    db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120);"
+            "UPDATE media_files SET sample_rate=48000,channels=2,frames=2000 WHERE id=1");
+    SQLite::Statement pin(db, "INSERT INTO clip_playback_details(clip_id,content_offset_ns) VALUES(2,?)");
+    pin.bind(1, ns(250));
+    pin.exec();
+
+    const auto snapshot = SnapshotBuilder::fromStore(*f.store);
+    constexpr std::int64_t fadeTicks = 24024; // 100 samples at 120 BPM
+    const auto selected = ui::createFades(snapshot->tracks, {1}, 4 * fadeTicks, 6 * fadeTicks);
+    if (!selected.crossfade || !selected.refusal.empty() || !OpJournal(*f.store).commit(selected.ops).ok)
+        throw std::runtime_error("could not create an Arrangement crossfade");
+    f.load(1024);
+    const auto crossed = f.render(1024);
+    bool continuous = true;
+    for (std::size_t channel = 0; channel < 2; ++channel) {
+        for (std::size_t frame = 350; frame < 650; ++frame)
+            continuous = continuous && std::abs(crossed[channel * 1024 + frame] - 0.5f) < 1e-6f;
+    }
+    check(continuous, "a linear crossfade with both source handles keeps correlated audio level through the join");
+    if (!History(*f.store).undo().ok || !f.session.refresh(*f.store))
+        throw std::runtime_error("could not undo the Arrangement crossfade");
+    f.session.transport().locate(0);
+    const auto plain = f.render(1024);
+    check(plain[499] == 0.5f && plain[500] == 0.5f,
+          "one Undo restores the original touching clips and gain");
+
+    std::array<OpRequest, 2> fades;
+    fades[0].opType = "clip.setFades";
+    fades[0].payload = {{"id", 1}, {"out", {{"ticks", fadeTicks}}}};
+    fades[1].opType = "clip.setFades";
+    fades[1].payload = {{"id", 2}, {"in", {{"ticks", fadeTicks}}}};
+    if (!OpJournal(*f.store).commit(fades).ok || !f.session.refresh(*f.store))
+        throw std::runtime_error("could not author independent fades on the touching clips");
+    f.session.transport().locate(0);
+    const auto independent = f.render(1024);
+    check(independent[499] == 0.0f && independent[500] == 0.0f,
+          "independent adjacent fades still reach silence at their own clip edges");
 }
 void shortenedFade() {
     for (const int start : {0, 400}) {
@@ -1393,6 +1439,7 @@ int main(int argc,char** argv) {
         if(only=="all" || only=="take-lanes")takeLanePlayback();
         if(only=="all" || only=="properties")properties();
         if(only=="all" || only=="fades"){editedFades();shortenedFade();resizeClampsFades();}
+        if(only=="all" || only=="crossfade")arrangementCrossfade();
         if(only=="all" || only=="split"){splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
         if(only=="all" || only=="seeks")seeksAndStalls();
         if(only=="all" || only=="conversion")conversion();
