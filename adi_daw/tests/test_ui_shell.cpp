@@ -5988,7 +5988,30 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
 
     // Draw Mode (B, or the header's switch): a stroke across empty space draws a note at each grid step on
     // the key it began on, one undo step; steps a note already fills are skipped; a click on a note deletes it.
-    check(!ed.drawMode() && ed.keyPressed(juce::KeyPress('b')) && ed.drawMode() && !panel.drawBox().isEmpty(), "B turns Draw Mode on");
+    {
+        const auto originalInput = root.input;
+        std::int64_t now = 1000;
+        bool held = false;
+        root.input.now = [&] { return now; };
+        root.input.keyDown = [&](int code) { return held && code == 'b'; };
+        const auto press = [&] {
+            held = true;
+            return ed.keyPressed(juce::KeyPress('b'));
+        };
+        const auto release = [&](std::int64_t duration) {
+            now += duration;
+            held = false;
+            root.keyStateChanged(false);
+        };
+        check(!ed.drawMode() && press() && ed.drawMode() && !panel.drawBox().isEmpty(), "B turns Draw Mode on");
+        release(100);
+        check(ed.drawMode(), "SC-374: tapping B leaves Draw Mode on");
+        check(press() && !ed.drawMode(), "SC-374: holding B temporarily switches Draw Mode off");
+        release(600);
+        check(ed.drawMode(), "SC-374: releasing a held B restores Draw Mode");
+        ed.setDrawMode(true);
+        root.input = originalInput;
+    }
     const auto area = ed.notesArea();
     const auto xAt = [&](std::int64_t tick) { return static_cast<float>(area.getX() + static_cast<int>(ed.time.x(tick))); };
     const auto yOf = [&](int key) { return static_cast<float>(area.getY() + *ed.keys.y(key) + kh / 2); };
@@ -13097,12 +13120,36 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
     check(modeInfo.shortName == "Automation Mode" && modeInfo.defaultKeypresses.contains(juce::KeyPress('a', 0, 0)) &&
               (modeInfo.flags & juce::ApplicationCommandInfo::isTicked) == 0,
           "Automation Mode is a command on A, unticked while off");
-    check(root.keyPressed(juce::KeyPress('a', 0, 'a')) && root.automationMode() && root.namesBar.automation.getToggleState(),
-          "A turns Automation Mode on, the bar's switch lit");
-    commands.getCommandInfo(AppCommands::AutomationMode, modeInfo);
-    check((modeInfo.flags & juce::ApplicationCommandInfo::isTicked) != 0, "and the menu's entry is ticked");
-    check(root.keyPressed(juce::KeyPress('a', 0, 'a')) && !root.automationMode() && !root.namesBar.automation.getToggleState(),
-          "A again turns it off");
+    {
+        const auto originalInput = root.input;
+        std::int64_t now = 1000;
+        bool held = false;
+        root.input.now = [&] { return now; };
+        root.input.keyDown = [&](int code) { return held && code == 'a'; };
+        const auto press = [&] {
+            held = true;
+            return root.keyPressed(juce::KeyPress('a', 0, 'a'));
+        };
+        const auto release = [&](std::int64_t duration) {
+            now += duration;
+            held = false;
+            root.keyStateChanged(false);
+        };
+        check(press() && root.automationMode() && root.namesBar.automation.getToggleState(),
+              "A turns Automation Mode on, the bar's switch lit");
+        release(100);
+        commands.getCommandInfo(AppCommands::AutomationMode, modeInfo);
+        check(root.automationMode() && (modeInfo.flags & juce::ApplicationCommandInfo::isTicked) != 0,
+              "SC-374: tapping A leaves Automation Mode on and the menu entry ticked");
+        check(press() && !root.automationMode() && !root.namesBar.automation.getToggleState(), "A again turns it off");
+        release(100);
+        check(!root.automationMode(), "SC-374: a second tap leaves Automation Mode off");
+        check(press() && root.automationMode(), "SC-374: holding A temporarily switches Automation Mode on");
+        release(600);
+        check(!root.automationMode(), "SC-374: releasing a held A restores the previous Automation Mode");
+        root.setAutomationMode(false);
+        root.input = originalInput;
+    }
     // The Note Editor with the keyboard keeps A; so does a text field.
     root.clipView.notes.contextOverride = true;
     check(!root.keyPressed(juce::KeyPress('a', 0, 'a')) && !root.automationMode(), "A in the Note Editor is not Automation Mode's");

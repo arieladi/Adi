@@ -2304,8 +2304,10 @@ bool NoteEditor::keyPressed(const juce::KeyPress &k) {
         return true;
     }
     if (!mods.isAnyModifierKeyDown() && (code == 'b' || code == 'B')) {
-        setDrawMode(!drawMode_);
-        return true;
+        auto &root = panel.root;
+        if (root.latch().held() && !root.input.down(root.latch().key()))
+            root.letGoUnseen();
+        return root.latchKey(AppCommands::DrawMode, 'b', true, root.input.ms());
     }
     if (!mods.isAnyModifierKeyDown() && (code == 'f' || code == 'F')) {
         setFold(!folded_);

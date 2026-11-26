@@ -1994,6 +1994,7 @@ bool AdiRootComponent::keyStateChanged(bool isKeyDown) {
 }
 bool AdiRootComponent::latches(int command) noexcept {
     return command == AppCommands::SoloSelected || command == AppCommands::ZoomToSelection ||
+           command == AppCommands::AutomationMode || command == AppCommands::DrawMode ||
            (command >= AppCommands::ActivateTrack1 && command <= AppCommands::ActivateTrack8);
 }
 bool AdiRootComponent::latchKey(int id, int keyCode, bool down, std::int64_t nowMs) {
@@ -2001,6 +2002,16 @@ bool AdiRootComponent::latchKey(int id, int keyCode, bool down, std::int64_t now
         // The first press acts; a repeat while the key is held does nothing.
         if (!latch_.press(keyCode, id, nowMs))
             return true;
+        if (id == AppCommands::AutomationMode) {
+            modeBeforeLatch_ = automationMode_;
+            setAutomationMode(!modeBeforeLatch_);
+            return true;
+        }
+        if (id == AppCommands::DrawMode) {
+            modeBeforeLatch_ = clipView.notes.drawMode();
+            clipView.notes.setDrawMode(!modeBeforeLatch_);
+            return true;
+        }
         const auto before = submitter_.nextUndo();
         const bool done = command(id);
         if (const auto after = submitter_.nextUndo(); after && (!before || after->txnId != before->txnId))
@@ -2012,6 +2023,14 @@ bool AdiRootComponent::latchKey(int id, int keyCode, bool down, std::int64_t now
         return false;
     if (back->command == AppCommands::ZoomToSelection)
         return command(AppCommands::ZoomBack);
+    if (back->command == AppCommands::AutomationMode) {
+        setAutomationMode(modeBeforeLatch_);
+        return true;
+    }
+    if (back->command == AppCommands::DrawMode) {
+        clipView.notes.setDrawMode(modeBeforeLatch_);
+        return true;
+    }
     // Only the step the press made, while it is still the latest: an edit since then stays, and so
     // does what the press made under it. Going back pauses no Follow, as an undo from the menu does.
     // A knob edit still held commits first (DF-W29), so the check sees the step that is latest.

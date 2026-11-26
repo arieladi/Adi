@@ -945,6 +945,7 @@ class AdiRootComponent final : public juce::Component, public juce::DragAndDropC
     const MixViewProvider *mixProvider_ = &defaultMixProvider_;
     ReferenceAudition reference_;
     MomentaryLatch latch_;
+    bool modeBeforeLatch_ = false;
     TapTempo tap_;
     std::int64_t tapStep_ = 0; // the undo step the tap run made
     double tapBpm_ = 0;
