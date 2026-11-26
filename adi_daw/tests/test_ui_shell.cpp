@@ -7076,6 +7076,97 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
 }
 
 // Time inside the clip (manual 10.7): Crop Clip, Duplicate, Delete and Insert Time, Duplicate Loop.
+void arrangementKeyboardNavigation(AppCommands &commands, const std::filesystem::path &dir) {
+    StoreError error{};
+    auto store = Store::createEmpty(dir / "arrangement-keyboard-navigation.adi", error);
+    check(store != nullptr, "the Arrangement navigation project opens");
+    if (!store)
+        return;
+    store->db().exec("INSERT INTO project(id,name) VALUES(1,'Arrangement Keyboard Navigation')");
+    engine::ProjectView view;
+    view.refresh(*store);
+    OpSubmitter submitter(*store, view);
+    const auto add = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        request.label = "Set up Arrangement navigation";
+        return submitter.submit(std::move(request)).ok;
+    };
+    const auto beat = textproj::kPPQ;
+    check(add("track.create", {{"id", 1}, {"kind", "group"}, {"name", "Band"}, {"index", 0}}) &&
+              add("track.create", {{"id", 2}, {"kind", "midi"}, {"name", "Keys"}, {"parent", 1}, {"index", 0}}) &&
+              add("clip.create", {{"id", 11}, {"kind", "midi"}, {"track", 2}, {"pos", beat}, {"length", 4 * beat}}),
+          "the navigation fixture has one group and one clip on its child track");
+    TransportMailbox mailbox;
+    ViewStateStore persistence(*store);
+    SessionState session(*store);
+    AdiRootComponent root(view, submitter, mailbox, commands, persistence, session, "arrangement-keyboard-navigation");
+    UiPeerRoot host;
+    host.setSize(1200, 800);
+    host.addAndMakeVisible(root);
+    root.setBounds(host.getLocalBounds());
+    host.setVisible(true);
+    host.addToDesktop(0);
+    root.frame();
+    auto *peer = host.getPeer();
+    check(peer != nullptr && peer->getNativeHandle() == nullptr, "Arrangement navigation uses only a software peer");
+    if (peer == nullptr)
+        return;
+
+    auto &arrangement = root.arrangement;
+    auto &selection = arrangement.geometry.selection;
+    std::vector<bool> headerMenus;
+    arrangement.onContextMenu = [&](bool header) { headerMenus.push_back(header); };
+    arrangement.selectClip(2, 11);
+    arrangement.canvas.grabKeyboardFocus();
+    const auto menu = juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0);
+    check(peer->handleKeyPress(menu) && headerMenus == std::vector<bool>{false} && selection.clip == 11,
+          "Shift+F10 opens the selected clip's lane menu without retargeting it");
+#if JUCE_WINDOWS || JUCE_LINUX || JUCE_BSD
+    bool menuKeyDown = true;
+    root.input.keyDown = [&](int key) { return menuKeyDown && key == ArrangementView::kMenuKey; };
+    const bool physicalMenu = peer->handleKeyUpOrDown(true);
+    peer->handleKeyUpOrDown(true);
+    menuKeyDown = false;
+    peer->handleKeyUpOrDown(false);
+    root.input.keyDown = {};
+    check(physicalMenu && headerMenus == std::vector<bool>{false, false},
+          "one press of the physical Menu key opens the same lane menu once");
+#endif
+    headerMenus.clear();
+
+    const auto alt = juce::ModifierKeys::altModifier;
+    check(peer->handleKeyPress(juce::KeyPress('8', alt, 0)) && root.clipView.hasKeyboardFocus(false) && root.state().clipView,
+          "Alt+8 brings up Clip View and focuses its properties");
+    root.frame();
+    check(peer->handleKeyPress(juce::KeyPress('3', alt, 0)) && root.clipView.notes.hasKeyboardFocus(false),
+          "Alt+3 still focuses the clip's Note Editor");
+    root.clipView.foldPanels(true);
+    check(peer->handleKeyPress(juce::KeyPress('p', alt | juce::ModifierKeys::shiftModifier, 0)) &&
+              root.clipView.hasKeyboardFocus(false) && !root.clipView.panelsFolded(),
+          "Alt+Shift+P unfolds the Clip View panels and moves focus from the editor");
+
+    arrangement.canvas.grabKeyboardFocus();
+    const auto insert = selection.insert;
+    const juce::KeyPress esc(juce::KeyPress::escapeKey);
+    check(peer->handleKeyPress(esc) && arrangement.headers.hasKeyboardFocus(false) && selection.track == 2 &&
+              selection.clip == 0 && !selection.marked && selection.start == insert && selection.end == insert,
+          "Escape focuses the highlighted title and selects its track at the existing insert marker");
+    check(peer->handleKeyPress(menu) && headerMenus == std::vector<bool>{true},
+          "Shift+F10 on the title opens the track menu");
+    check(peer->handleKeyPress(juce::KeyPress('2', alt, 0)) && peer->handleKeyPress(juce::KeyPress(juce::KeyPress::upKey)) &&
+              selection.track == 1 && peer->handleKeyPress(esc),
+          "the keyboard can reach the group title from the Arrangement lanes");
+    const juce::KeyPress left(juce::KeyPress::leftKey), right(juce::KeyPress::rightKey);
+    check(peer->handleKeyPress(left) && peer->handleKeyPress(left) && root.state().foldedGroups.count(1) == 1 &&
+              !arrangement.geometry.shown(2) && selection.insert == insert,
+          "left on a group title folds it without moving the insert marker or toggling it back");
+    check(peer->handleKeyPress(right) && peer->handleKeyPress(right) && root.state().foldedGroups.count(1) == 0 &&
+              arrangement.geometry.shown(2) && selection.insert == insert,
+          "right on a group title unfolds it without moving the insert marker or toggling it back");
+}
+
 void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
     auto store = Store::createEmpty(dir / "clip-view-clip-time.adi", err);
@@ -16114,6 +16205,7 @@ int main(int argc, char **argv) {
         // These fixtures render components in software and do not create a native peer.
         trace("liveParity", [&] { liveParity(commands, temp.path(), false); });
         trace("groupTracks", [&] { groupTracks(commands, temp.path()); });
+        trace("arrangementKeyboardNavigation", [&] { arrangementKeyboardNavigation(commands, temp.path()); });
         trace("sendKnobs", [&] { sendKnobs(commands, temp.path()); });
         std::printf("%d checks, %d failures (Arrangement components)\n", checks, failures);
         return failures ? 1 : 0;
@@ -17001,7 +17093,8 @@ int main(int argc, char **argv) {
                       C::DelayCompensation == C::ExportAudio + 1 && C::SoloSwitches == C::DelayCompensation + 1 &&
                       C::CueSwitches == C::SoloSwitches + 1 && C::HelpManual == C::CueSwitches + 1 &&
                       C::KeyboardReference == C::HelpManual + 1 && C::AutomationMode == C::KeyboardReference + 1 &&
-                      C::LastId == C::AutomationMode,
+                      C::PreviousLocator == C::AutomationMode + 1 && C::NextLocator == C::PreviousLocator + 1 &&
+                      C::FocusClipPanels == C::NextLocator + 1 && C::LastId == C::FocusClipPanels,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -17107,7 +17200,7 @@ int main(int argc, char **argv) {
               "change (§6.5), then Add and Delete Locator (§6.4), then Create Fade In/Out and Delete "
               "Fades/Crossfades (§6.8)");
         check(items("Navigate") == std::vector<int>{C::FocusControlBar, C::FocusArrangement, C::FocusClipView,
-                                                    C::FocusDeviceView, C::FocusBrowser, 0,
+                                                    C::FocusDeviceView, C::FocusBrowser, C::FocusClipPanels, 0,
                                                     C::NextNeighbor, C::PreviousNeighbor, 0,
                                                     C::TabMovesFocus, C::WrapTabNavigation},
               "the Navigate menu: the views ADI has, the neighbours, then Tab's two switches (§41.1.1)");
@@ -19436,6 +19529,7 @@ int main(int argc, char **argv) {
     trace("firstRunAudioInput", [&] { firstRunAudioInput(temp.path()); });
     trace("liveParity", [&] { liveParity(commands, temp.path(), write); });
     trace("groupTracks", [&] { groupTracks(commands, temp.path()); });
+    trace("arrangementKeyboardNavigation", [&] { arrangementKeyboardNavigation(commands, temp.path()); });
     trace("footRows", [&] { footRows(commands, temp.path()); });
     trace("newProject", [&] { newProject(commands, temp.path()); });
     trace("trackColoursStay", [&] { trackColoursStay(commands, temp.path()); });
