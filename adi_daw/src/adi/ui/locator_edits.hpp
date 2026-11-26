@@ -17,6 +17,7 @@ namespace adi::ui {
 struct Locator {
     std::int64_t id = 0, pos = 0;
     std::string name, note;
+    std::optional<std::int64_t> colour = std::nullopt;
 };
 // The snapshot's locators, in time order (by id where two share a place). Cycle markers, chapter and
 // sync markers, and markers in seconds are not locators and are left out.
@@ -24,7 +25,7 @@ inline std::vector<Locator> locatorsOf(const engine::Snapshot &snapshot) {
     std::vector<Locator> out;
     for (const auto &m : snapshot.markers)
         if (m && m->kind == "position" && m->timeBase == 0 && m->posTicks)
-            out.push_back({m->id, *m->posTicks, m->name, m->note});
+            out.push_back({m->id, *m->posTicks, m->name, m->note, m->color});
     std::sort(out.begin(), out.end(), [](const Locator &a, const Locator &b) { return a.pos != b.pos ? a.pos < b.pos : a.id < b.id; });
     return out;
 }

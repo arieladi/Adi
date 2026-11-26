@@ -16,6 +16,54 @@
 #include "ui_shell.hpp"
 #include <limits>
 namespace adi::ui {
+namespace {
+class ColourChooser final : public juce::PopupMenu::CustomComponent {
+  public:
+    static constexpr int kSwatch = 14, kPitch = 17, kColumns = 14;
+    ColourChooser(std::function<void(int)> pick, std::int64_t current)
+        : juce::PopupMenu::CustomComponent(false), pick_(std::move(pick)), current_(current) {}
+    void getIdealSize(int &width, int &height) override {
+        width = 8 + kColumns * kPitch;
+        height = kSwatch + 8;
+    }
+    void paint(juce::Graphics &g) override {
+        for (int i = 0; i < kColumns; ++i) {
+            const juce::Rectangle<float> r(static_cast<float>(4 + i * kPitch), 4.f, kSwatch, kSwatch);
+            g.setColour(look::paletteColour(i));
+            g.fillRect(r);
+            if (i == current_ || i == hover_) {
+                g.setColour(i == current_ ? look::textBright : look::textBright.withAlpha(.6f));
+                g.drawRect(r.expanded(1.5f), 1.5f);
+            }
+        }
+    }
+    void mouseMove(const juce::MouseEvent &e) override {
+        if (const int at = swatchAt(e.x); at != hover_) {
+            hover_ = at;
+            repaint();
+        }
+    }
+    void mouseExit(const juce::MouseEvent &) override {
+        hover_ = -1;
+        repaint();
+    }
+    void mouseUp(const juce::MouseEvent &e) override {
+        if (const int at = swatchAt(e.x); at >= 0) {
+            pick_(at);
+            triggerMenuItem();
+        }
+    }
+
+  private:
+    static int swatchAt(int x) noexcept {
+        const int i = (x - 4) / kPitch;
+        return x >= 4 && i < kColumns && (x - 4) % kPitch < kSwatch ? i : -1;
+    }
+    std::function<void(int)> pick_;
+    std::int64_t current_;
+    int hover_ = -1;
+};
+} // namespace
 ArrangementOverview::ArrangementOverview(ArrangementView &v) : view(v) {
     setTitle("Overview");
     setTooltip("The whole arrangement. Drag sideways to scroll, up or down to zoom; "
@@ -295,7 +343,12 @@ void ScrubArea::paint(juce::Graphics &g) {
             if (box.getRight() < 0 || box.getX() > static_cast<float>(getWidth()))
                 continue;
             const bool lit = l.id == view.selectedLocator;
-            g.setColour(lit ? look::selection : look::marker);
+            if (l.colour) {
+                const auto colour = look::paletteColour(*l.colour);
+                g.setColour(lit ? colour.brighter(.25f) : colour);
+            } else {
+                g.setColour(lit ? look::selection : look::marker);
+            }
             g.fillRect(box);
             g.setColour(look::separator);
             g.drawRect(box, 1.5f);
@@ -519,8 +572,14 @@ juce::PopupMenu ScrubArea::menu(std::int64_t at, bool loopBrace) {
         out.addItem("Loop to Next Locator", [this, id = view.selectedLocator] { view.root.loopToNextLocator(id); });
         if (current) {
             const auto locators = locatorsOf(*current);
-            if (const auto *locator = locatorById(locators, view.selectedLocator))
+            if (const auto *locator = locatorById(locators, view.selectedLocator)) {
                 addSongStart(locator->pos);
+                const juce::Component::SafePointer<ScrubArea> safe(this);
+                out.addCustomItem(1, std::make_unique<ColourChooser>([safe, id = locator->id](int colour) {
+                    if (safe != nullptr)
+                        safe->recolourLocator(id, colour);
+                }, locator->colour.value_or(-1)), nullptr, "Colour");
+            }
         }
     }
     out.addSeparator();
@@ -543,6 +602,14 @@ juce::PopupMenu ScrubArea::menu(std::int64_t at, bool loopBrace) {
         });
     }
     return out;
+}
+void ScrubArea::recolourLocator(std::int64_t id, std::int64_t colour) {
+    if (const auto current = view.root.current()) {
+        const auto locators = locatorsOf(*current);
+        if (const auto *locator = locatorById(locators, id); locator != nullptr && locator->colour != colour)
+            if (view.root.submitEdit("marker.setColor", {{"id", id}, {"color", colour}}, "Change Locator Color"))
+                repaint();
+    }
 }
 void ScrubArea::repairFragmentaryBar(std::int64_t at, bool complete) {
     const auto current = view.root.current();
@@ -812,52 +879,6 @@ class ProjectViewMenuLook final : public juce::LookAndFeel_V4 {
 // Live's colour chooser in a track's menu (Live 12 manual 2.3.2): a row of swatches of Live's palette,
 // the track's own outlined. Only the palette's first row is measured (ADR-0211 d3), so only it is
 // offered; a click colours the selected tracks and closes the menu.
-class ColourChooser final : public juce::PopupMenu::CustomComponent {
-  public:
-    static constexpr int kSwatch = 14, kPitch = 17, kColumns = 14;
-    ColourChooser(ArrangementView &view, std::int64_t current)
-        : juce::PopupMenu::CustomComponent(false), view_(view), current_(current) {}
-    void getIdealSize(int &width, int &height) override {
-        width = 8 + kColumns * kPitch;
-        height = kSwatch + 8;
-    }
-    void paint(juce::Graphics &g) override {
-        for (int i = 0; i < kColumns; ++i) {
-            const juce::Rectangle<float> r(static_cast<float>(4 + i * kPitch), 4.f, kSwatch, kSwatch);
-            g.setColour(look::paletteColour(i));
-            g.fillRect(r);
-            if (i == current_ || i == hover_) {
-                g.setColour(i == current_ ? look::textBright : look::textBright.withAlpha(.6f));
-                g.drawRect(r.expanded(1.5f), 1.5f);
-            }
-        }
-    }
-    void mouseMove(const juce::MouseEvent &e) override {
-        if (const int at = swatchAt(e.x); at != hover_) {
-            hover_ = at;
-            repaint();
-        }
-    }
-    void mouseExit(const juce::MouseEvent &) override {
-        hover_ = -1;
-        repaint();
-    }
-    void mouseUp(const juce::MouseEvent &e) override {
-        if (const int at = swatchAt(e.x); at >= 0) {
-            view_.recolour(at);
-            triggerMenuItem();
-        }
-    }
-
-  private:
-    static int swatchAt(int x) noexcept {
-        const int i = (x - 4) / kPitch;
-        return x >= 4 && i < kColumns && (x - 4) % kPitch < kSwatch ? i : -1;
-    }
-    ArrangementView &view_;
-    std::int64_t current_;
-    int hover_ = -1;
-};
 // One entry: indented by how deep it sits, a folder in its group's colour, its name.
 class ViewMenuItem final : public juce::PopupMenu::CustomComponent {
   public:
@@ -1686,8 +1707,11 @@ juce::PopupMenu ArrangementView::headerMenu() {
         // holds, lettered with the group's initial ("DA"). The Create menu's keeps Live's foot.
         menu.addItem("Insert Return Track in Group", [this, group = t->id] { root.insertReturnTrack(group); });
     }
-    menu.addCustomItem(1, std::make_unique<ColourChooser>(*this, colourIndex(geometry.selection.track)), nullptr,
-                       "Colour");
+    const juce::Component::SafePointer<ArrangementView> safe(this);
+    menu.addCustomItem(1, std::make_unique<ColourChooser>([safe](int colour) {
+        if (safe != nullptr)
+            safe->recolour(colour);
+    }, colourIndex(geometry.selection.track)), nullptr, "Colour");
     return menu;
 }
 void ArrangementView::contextMenu(juce::Point<int> where, bool header, const engine::AutomationLaneNode *lane) {
