@@ -1204,9 +1204,10 @@ void ProjectDocument::process(const engine::AudioIo &io) noexcept {
         // Keep the first audible block at the held playhead. A source that
         // has already failed is silent and cannot hold otherwise valid clips.
         return block.sourcesReadyAt(sample, io.frames, true);
-    });
+    }, [&block](std::int64_t tick) noexcept { return block.sampleAtTick(tick); });
+    const bool playingSelection = session_.transport().playing() && session_.transport().playbackRemaining() > 0;
     (void)block.process(io);
-    mailbox_.publish(session_.transport());
+    mailbox_.publish(session_.transport(), playingSelection && !session_.transport().playing());
 }
 RecordStates ProjectDocument::recordStates() const {
     RecordStates out;

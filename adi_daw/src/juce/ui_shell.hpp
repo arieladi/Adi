@@ -170,7 +170,8 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         AutomationMode,    // the View menu's Automation Mode, A (Live 12 manual 25.2, 41.7)
         PreviousLocator,
         NextLocator,
-        LastId = NextLocator
+        PlaySelection,
+        LastId = PlaySelection
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -694,6 +695,7 @@ class AdiRootComponent final : public juce::Component, public juce::DragAndDropC
     // says whether there is something to act on.
     bool timeCommand(int commandId);
     bool canTimeCommand(int commandId) const;
+    std::optional<std::pair<std::int64_t, std::int64_t>> playbackSelection() const;
     bool insertSilence(std::int64_t at, std::int64_t length);
     // The rate an edit's seconds and ticks convert at: the device's, else the project's.
     double editRate() const noexcept;

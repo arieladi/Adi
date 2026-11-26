@@ -9005,6 +9005,52 @@ void rangeSelection(AppCommands &commands, const std::filesystem::path &dir) {
     mailbox.drain(driver);
     check(driver.playing() && driver.position() == sampleAt(3 * bar), "SC-182: point playback uses the marker");
 }
+void playBoundedSelection(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "play-selection.adi", true, {}, error);
+    check(document != nullptr, "a project for bounded playback");
+    if (!document)
+        return;
+    document->prepare(48000, 64);
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "play-selection");
+    root.setSize(1200, 720);
+    root.frame();
+    auto &selection = root.arrangement.geometry.selection;
+    const auto from = textproj::kPPQ / 8;
+    const auto to = from + textproj::kPPQ / 100 + 1;
+    selection.track = 2;
+    selection.start = selection.insert = to;
+    selection.end = from;
+    selection.marked = true;
+    const auto samples = [&] {
+        const auto block = document->session().beginRender();
+        return std::pair{block.sampleAtTick(from), block.sampleAtTick(to)};
+    }();
+#if JUCE_MAC
+    constexpr auto modifier = juce::ModifierKeys::altModifier;
+#else
+    constexpr auto modifier = juce::ModifierKeys::ctrlModifier;
+#endif
+    check(root.keyPressed(juce::KeyPress(juce::KeyPress::spaceKey, modifier, 0)),
+          "SC-373: the transport accepts the bounded playback shortcut");
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+    document->process(io);
+    check(document->mailbox().playing() && document->mailbox().position() == samples.first + io.frames,
+          "SC-373: the driver starts a backwards selection at its earlier edge");
+    for (auto frame = static_cast<std::int64_t>(io.frames); frame < samples.second - samples.first; frame += io.frames) {
+        io.streamTimeSamples = frame;
+        document->process(io);
+    }
+    check(!document->mailbox().desiredPlaying() && document->mailbox().position() == samples.second &&
+              selection.insert == to,
+          "SC-373: the driver stops at the exact end of the selection and keeps the insert marker");
+}
 void dragTimeSelection(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
     auto store = Store::createEmpty(dir / "drag-time-selection.adi", err);
@@ -19677,6 +19723,7 @@ int main(int argc, char **argv) {
     trace("colorCabTile", [&] { colorCabTile(commands, temp.path()); });
     trace("oneShotTile", [&] { oneShotTile(commands, temp.path()); });
     trace("rangeSelection", [&] { rangeSelection(commands, temp.path()); });
+    trace("playBoundedSelection", [&] { playBoundedSelection(commands, temp.path()); });
     trace("dragTimeSelection", [&] { dragTimeSelection(commands, temp.path()); });
     trace("clipToTrack", [&] { clipToTrack(commands, temp.path()); });
     trace("clipCopyDrag", [&] { clipCopyDrag(commands, temp.path()); });

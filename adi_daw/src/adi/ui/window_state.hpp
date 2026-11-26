@@ -157,17 +157,17 @@ class TransportMailbox {
   public:
     // Record (MX-09) starts playback as a recording start: the saved song start or the insert marker
     // (`sample` holds the insert marker's tick), after the saved Count-In.
-    enum class Command { Play, Continue, Stop, Locate, LocateMarker, Record };
+    enum class Command { Play, Continue, Stop, Locate, LocateMarker, Record, PlaySelection };
     bool hasRoom(std::size_t count = 1) const noexcept {
         return count <= queue_.size() &&
                write_.load(std::memory_order_relaxed) - read_.load(std::memory_order_acquire) <=
                    queue_.size() - count;
     }
-    bool post(Command c, std::int64_t sample = 0) noexcept {
+    bool post(Command c, std::int64_t sample = 0, std::int64_t endTick = 0) noexcept {
         auto w = write_.load(std::memory_order_relaxed);
         if (w - read_.load(std::memory_order_acquire) >= queue_.size())
             return false;
-        queue_[w % queue_.size()] = {c, sample};
+        queue_[w % queue_.size()] = {c, sample, endTick};
         write_.store(w + 1, std::memory_order_release);
         return true;
     }
@@ -180,6 +180,10 @@ class TransportMailbox {
     }
     template <class Record, class Ready>
     void drain(engine::Transport &transport, Record &&record, Ready &&ready) noexcept {
+        drain(transport, record, ready, [](std::int64_t tick) noexcept { return tick; });
+    }
+    template <class Record, class Ready, class SampleAtTick>
+    void drain(engine::Transport &transport, Record &&record, Ready &&ready, SampleAtTick &&sampleAtTick) noexcept {
         auto r = read_.load(std::memory_order_relaxed);
         const auto w = write_.load(std::memory_order_acquire);
         bool pending = playPending_.load(std::memory_order_relaxed);
@@ -196,7 +200,18 @@ class TransportMailbox {
                     locate(item.sample);
             } else if (item.command == Command::Record) {
                 pending = false;
+                transport.setPlaybackEnd(-1);
                 record(item.sample);
+            } else if (item.command == Command::PlaySelection) {
+                // Both ticks are projected by the driver's current tempo map.
+                const auto from = sampleAtTick(item.sample);
+                const auto to = sampleAtTick(item.endTick);
+                if (from >= 0 && to > from) {
+                    transport.play(false);
+                    locate(from);
+                    transport.setPlaybackEnd(to);
+                    pending = true;
+                }
             } else if (item.command == Command::Stop) {
                 pending = false;
                 if (transport.playing())
@@ -219,7 +234,9 @@ class TransportMailbox {
         playPending_.store(pending, std::memory_order_release);
         read_.store(r, std::memory_order_release);
     }
-    void publish(const engine::Transport &t) noexcept {
+    void publish(const engine::Transport &t, bool selectionEnded = false) noexcept {
+        if (selectionEnded)
+            stoppedAt_ = t.position();
         // A Count-In before a recording is playing for the window: Space or Stop then stops it.
         playing_.store(t.playing() || t.countInRemaining() > 0, std::memory_order_relaxed);
         position_.store(t.position(), std::memory_order_relaxed);
@@ -238,7 +255,8 @@ class TransportMailbox {
         for (auto i = w; i != r;) {
             const auto c = queue_[--i % queue_.size()].command;
             if (c != Command::Locate && c != Command::LocateMarker)
-                return c == Command::Play || c == Command::Continue || c == Command::Record;
+                return c == Command::Play || c == Command::Continue || c == Command::Record ||
+                       c == Command::PlaySelection;
         }
         return playPending_.load(std::memory_order_acquire) || playing();
     }
@@ -254,6 +272,7 @@ class TransportMailbox {
     struct Item {
         Command command = Command::Stop;
         std::int64_t sample = 0;
+        std::int64_t endTick = 0;
     };
     std::array<Item, 16> queue_{};
     std::atomic<std::size_t> write_{0}, read_{0};
