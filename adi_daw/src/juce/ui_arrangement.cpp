@@ -1415,7 +1415,7 @@ bool ArrangementView::command(int id) {
     case AppCommands::GoStart:
         geometry.selection.insert = 0;
         geometry.selection.marked = true;
-        locate();
+        root.locate(geometry.selection.insert);
         break;
     case AppCommands::InsertMarkerToPlayhead: {
         // Ctrl/Cmd+Shift+Space (§42.16): the insert marker, a point, where the playhead is;
@@ -1470,7 +1470,7 @@ bool ArrangementView::command(int id) {
     changed();
     return true;
 }
-void ArrangementView::locate() { root.locate(geometry.selection.insert); }
+void ArrangementView::locate() { root.locate(geometry.selection.insert, true); }
 void ArrangementView::select(int x, int y, bool snapToGrid, SelectionPurpose purpose) {
     if (const auto *t = geometry.trackAt(reader(), y)) {
         const auto at = geometry.tick(x);
@@ -1645,7 +1645,7 @@ juce::PopupMenu ArrangementView::headerMenu() {
 }
 void ArrangementView::contextMenu(juce::Point<int> where, bool header, const engine::AutomationLaneNode *lane) {
     if (onContextMenu) {
-        onContextMenu(header);
+        onContextMenu(where, header, lane);
         return;
     }
     contextMenuItems(header, lane).showMenuAsync(juce::PopupMenu::Options{}.withTargetScreenArea(
@@ -2513,6 +2513,16 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
                     for (const auto &c : other->clips)
                         if (movingTargetOf(c->id) == t->id)
                             drawClip(*c);
+        if (selected && rangeDrag_) {
+            const auto [start, end] = std::minmax(rangeDrag_->from.start, rangeDrag_->from.end);
+            const auto length = end - start;
+            if (const auto to = rangeDrag_->to; to != start && to <= std::numeric_limits<std::int64_t>::max() - length) {
+                const auto left = static_cast<float>(geo.x(to));
+                const auto right = static_cast<float>(geo.x(to + length));
+                g.setColour(look::selection);
+                g.drawRect(left, static_cast<float>(y + 1), right - left, static_cast<float>(h - 4), 1.f);
+            }
+        }
         // The take being recorded on this track (Live 12 manual 21.1; walk-B B4): a clip in the record
         // colour from where it began to the playhead, named as the take will be, over what it covers.
         if (const auto &live = view.liveTake();
@@ -3137,8 +3147,8 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     }
     last = e.position;
     moving_ = resizing_ = 0;
+    rangeDrag_.reset();
     copying_ = false;
-    bodySelectionOnDrag_ = false;
     keyResize_ = false; // a click ends a resize begun from the keyboard, as Esc does
     selectedFade_.reset(); // a click chooses a fade handle again, or nothing
     focusLost(focusChangedDirectly);
@@ -3248,16 +3258,26 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
             return;
         }
         const auto *bar = barAt(e.x, e.y, track, edge);
+        const auto &sel = view.geometry.selection;
+        const auto [start, end] = std::minmax(sel.start, sel.end);
+        const auto at = view.geometry.tick(e.x);
+        // A clip title inside a time selection moves the selected material on its existing tracks.
+        // A click without a drag still selects the single clip, and modified presses work as before.
+        if (bar != nullptr && !e.mods.isAnyModifierKeyDown() && sel.clip == 0 && sel.pickedClips.empty() &&
+            at >= start && at < end && view.geometry.inSelection(view.reader(), track)) {
+            rangeDrag_ = RangeDrag{sel, start};
+            grabTicks_ = at - start;
+            pressedAt_ = e.getPosition();
+            return;
+        }
         using Purpose = ArrangementView::SelectionPurpose;
-        const auto purpose = bar != nullptr || kSelectClipFromBodyClick ? Purpose::Edit : Purpose::InsertMarker;
+        const auto purpose = bar != nullptr ? Purpose::Edit : Purpose::InsertMarker;
         view.select(e.x, e.y, view.snaps(e.mods), purpose);
         if (bar != nullptr && bar->id == view.geometry.selection.clip) {
             moving_ = bar->id;
             movingFrom_ = movingTo_ = bar->posTicks;
             movingSource_ = movingTrack_ = track;
             grabTicks_ = view.geometry.tick(e.x) - bar->posTicks;
-        } else {
-            bodySelectionOnDrag_ = view.geometry.selection.clip != 0;
         }
     }
 }
@@ -3369,6 +3389,18 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         repaint();
         return;
     }
+    if (rangeDrag_) {
+        if (e.mouseWasDraggedSinceMouseDown()) {
+            const bool scrolled = view.edgeScroll(e.x, e.y, true, false);
+            const auto raw = std::max<std::int64_t>(0, view.geometry.tick(e.x) - grabTicks_);
+            const auto down = view.geometry.snap(raw, false), up = view.geometry.snap(raw, true);
+            rangeDrag_->to = !view.snaps(e.mods) ? raw : (raw - down <= up - raw ? down : up);
+            if (scrolled)
+                view.frame(true);
+            repaint();
+        }
+        return;
+    }
     if (moving_ != 0) {
         // The clip's start follows the mouse, to the nearest grid line while snapping, and its
         // track follows the lane under it when that track can take it (Live 12 manual 6.7);
@@ -3435,14 +3467,6 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         last = e.position;
     } else {
         auto &sel = view.geometry.selection;
-        if (bodySelectionOnDrag_) {
-            if (!e.mouseWasDraggedSinceMouseDown())
-                return;
-            // The body drag selects time from the press, leaving the clip itself unselected.
-            bodySelectionOnDrag_ = false;
-            sel.clip = 0;
-            sel.start = sel.insert;
-        }
         // Dragged across lanes, the selection reaches every track between (Live 12 manual 6.9); at
         // the lanes' edge they scroll, and it reaches on.
         if (e.mouseWasDraggedSinceMouseDown())
@@ -3503,6 +3527,22 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
             clipEdit("clip.resize", {{"id", clip}, {"pos", resizeStart_}, {"length", length}}, "Resize Clip"))
             sel.end = resizeStart_ + length;
         repaint();
+    }
+    if (const auto drag = std::exchange(rangeDrag_, std::nullopt)) {
+        bool landed = false;
+        if (view.geometry.selection == drag->from) {
+            if (!e.mouseWasDraggedSinceMouseDown()) {
+                view.select(pressedAt_.x, pressedAt_.y, view.snaps(e.mods));
+                return;
+            }
+            landed = drag->to != std::min(drag->from.start, drag->from.end) && moveTimeSelection(drag->to);
+            if (landed)
+                view.locate();
+        }
+        view.changed(); // Clear the destination outline even if the range stayed where it was.
+        if (landed)
+            view.root.linkLoopToSelection();
+        return;
     }
     if (moving_ != 0 && !view.geometry.selection.pickedClips.empty()) {
         // Several selected clips: one drag moves them all by the same offset, one undo step; a
@@ -4090,34 +4130,11 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         return true;
     }
     if (sel.start != sel.end) {
-        const auto lo = std::min(sel.start, sel.end), hi = std::max(sel.start, sel.end);
-        const auto target = geo.nextGridLine(lo, forward);
-        const auto delta = target - lo;
-        if (delta > 0 && hi > std::numeric_limits<std::int64_t>::max() - delta) {
-            view.root.say("The selection would move past the end of the timeline.");
-            return true;
+        if (moveTimeSelection(geo.nextGridLine(std::min(sel.start, sel.end), forward))) {
+            view.locate();
+            view.changed();
+            announce(view.root.selectionText());
         }
-        if (delta != 0)
-            if (const auto current = view.root.current()) {
-                auto selected = geo.selectedTracks(view.reader());
-                std::erase_if(selected, [&](const auto id) {
-                    const auto *row = view.reader().findTrack(id);
-                    return row == nullptr || !geo.shown(id) || (row->kind != "audio" && row->kind != "midi");
-                });
-                const auto content = rangeContent(current->tracks, selected, lo, hi);
-                if (!content.inside.empty() || content.crossing != 0) {
-                    const clip_edit::RangeSelection range{std::move(selected), {0, lo}, {0, hi}};
-                    const edit_plan::Options options{view.root.editRate(), edit_plan::capturePolicy(view.root.commandSettings())};
-                    if (!view.root.commitEdit(clip_edit::prepareMoveRange(view.root.editStore(), range, {0, target}, options)))
-                        return true;
-                }
-            }
-        sel.start += delta;
-        sel.end += delta;
-        sel.insert = lo + delta;
-        view.locate();
-        view.changed();
-        announce(view.root.selectionText());
         return true;
     }
     // The insert marker moves by the grid.
@@ -4126,6 +4143,35 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
     view.locate();
     view.changed();
     announce(view.root.selectionText());
+    return true;
+}
+bool ArrangementCanvas::moveTimeSelection(std::int64_t target) {
+    auto &geo = view.geometry;
+    auto &sel = geo.selection;
+    const auto lo = std::min(sel.start, sel.end), hi = std::max(sel.start, sel.end);
+    const auto delta = target - lo;
+    if (delta > 0 && hi > std::numeric_limits<std::int64_t>::max() - delta) {
+        view.root.say("The selection would move past the end of the timeline.");
+        return false;
+    }
+    if (delta != 0)
+        if (const auto current = view.root.current()) {
+            auto selected = geo.selectedTracks(view.reader());
+            std::erase_if(selected, [&](const auto id) {
+                const auto *row = view.reader().findTrack(id);
+                return row == nullptr || !geo.shown(id) || (row->kind != "audio" && row->kind != "midi");
+            });
+            const auto content = rangeContent(current->tracks, selected, lo, hi);
+            if (!content.inside.empty() || content.crossing != 0) {
+                const clip_edit::RangeSelection range{std::move(selected), {0, lo}, {0, hi}};
+                const edit_plan::Options options{view.root.editRate(), edit_plan::capturePolicy(view.root.commandSettings())};
+                if (!view.root.commitEdit(clip_edit::prepareMoveRange(view.root.editStore(), range, {0, target}, options)))
+                    return false;
+            }
+        }
+    sel.start += delta;
+    sel.end += delta;
+    sel.insert = target;
     return true;
 }
 std::int64_t ArrangementCanvas::clipEdge(std::int64_t tick, bool forward) const {
