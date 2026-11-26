@@ -3597,6 +3597,16 @@ void splitAndRangeEdits(AppCommands &commands, settings::AppSettings &settings, 
     geo.grid.fixed = true;
     geo.grid.fixedQuarters = 1.;
     geo.grid.snap = true;
+    const juce::Point<float> body(static_cast<float>(geo.x(bar / 2)) + 1.f,
+                                 static_cast<float>(laneTop(root, 2) + 20));
+    canvas.mouseDown(pressAt(canvas, body));
+    canvas.mouseUp(pressAt(canvas, body));
+    check(sel.track == 2 && sel.marked && sel.insert == bar / 2 && sel.start == sel.end && sel.clip == 0,
+          "SC-175: a plain clip body click places only the insert marker");
+    const auto clipsBeforeDelete = clipsOf(2);
+    canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey));
+    root.frame();
+    check(clipsOf(2) == clipsBeforeDelete, "SC-175: Delete after a body click does not remove the clip");
     const auto dragInsideClip = [&](std::int64_t track, std::int64_t from, std::int64_t to) {
         const auto y = static_cast<float>(laneTop(root, track) + 20);
         const juce::Point<float> press(static_cast<float>(geo.x(from)) + 1.f, y);
@@ -4469,6 +4479,40 @@ void timeCommands(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.command(AppCommands::Undo), "undo Insert Silence");
     root.frame();
     check(clipsOf(2) == Clips{{2 * bar, bar}} && locator() == 4 * bar, "as before");
+
+    AdiRootComponent::InsertSilenceReply answer;
+    root.promptInsertSilence = [&](AdiRootComponent::InsertSilenceReply reply) { answer = std::move(reply); };
+    select(bar, bar);
+    juce::ApplicationCommandInfo insertInfo(AppCommands::InsertSilence);
+    commands.getCommandInfo(AppCommands::InsertSilence, insertInfo);
+    check((insertInfo.flags & juce::ApplicationCommandInfo::isDisabled) == 0 && root.keyPressed(insertKey) && answer,
+          "SC-187: Ctrl/Cmd+I at the insert marker asks for a duration");
+    if (answer) {
+        answer(std::nullopt);
+        answer = {};
+    }
+    check(clipsOf(2) == Clips{{2 * bar, bar}} && locator() == 4 * bar && sel.start == sel.end,
+          "SC-187: Cancel leaves the Arrangement and marker in place");
+    check(root.keyPressed(insertKey) && answer, "SC-187: the point can ask again after cancellation");
+    if (answer) {
+        answer("0.0.0");
+        answer = {};
+    }
+    check(!root.error().empty() && clipsOf(2) == Clips{{2 * bar, bar}} && locator() == 4 * bar,
+          "SC-187: a zero duration is refused without an edit");
+    check(root.keyPressed(insertKey) && answer, "SC-187: ask for a positive duration");
+    if (answer)
+        answer("1.0.0");
+    answer = {};
+    root.promptInsertSilence = {};
+    root.frame();
+    check(clipsOf(2) == Clips{{3 * bar, bar}} && clipsOf(3) == Clips{{5 * bar, bar}} && locator() == 5 * bar &&
+              loopStart() == 5 * bar && sel.start == bar && sel.end == 2 * bar,
+          "SC-187: confirming one bar inserts it across tracks and selects the new time");
+    check(root.command(AppCommands::Undo), "SC-187: undo the insertion in one step");
+    root.frame();
+    check(clipsOf(2) == Clips{{2 * bar, bar}} && locator() == 4 * bar, "SC-187: Undo restores the material");
+
     // The window as drawn, for the PR's picture (ADI_UI_PARITY).
     const auto picture = [&](const char *name) {
         const auto folder = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {});
@@ -8567,7 +8611,7 @@ void rangeSelection(AppCommands &commands, const std::filesystem::path &dir) {
     {
         const auto pick = juce::ModifierKeys::commandModifier;
         auto clickClip = [&](std::int64_t track, juce::ModifierKeys mods = {}) {
-            const juce::Point<float> at(x(bar) + 10, lane(track));
+            const juce::Point<float> at(x(bar) + 10, static_cast<float>(laneTop(root, track) + 5));
             canvas.mouseDown(pressAt(canvas, at, mods));
             canvas.mouseUp(pressAt(canvas, at, mods));
         };
@@ -8808,7 +8852,7 @@ void rangeSelection(AppCommands &commands, const std::filesystem::path &dir) {
 
     // SC-174: opening a menu on selected material keeps the target of its commands.
     int laneMenus = 0, headerMenus = 0;
-    root.arrangement.onContextMenu = [&](bool header) {
+    root.arrangement.onContextMenu = [&](juce::Point<int>, bool header, const engine::AutomationLaneNode *) {
         if (header)
             ++headerMenus;
         else
@@ -8960,6 +9004,114 @@ void rangeSelection(AppCommands &commands, const std::filesystem::path &dir) {
     check(canvas.keyPressed(space), "SC-182: Space starts playback from an insert marker alone");
     mailbox.drain(driver);
     check(driver.playing() && driver.position() == sampleAt(3 * bar), "SC-182: point playback uses the marker");
+}
+void dragTimeSelection(AppCommands &commands, const std::filesystem::path &dir) {
+    StoreError err{};
+    auto store = Store::createEmpty(dir / "drag-time-selection.adi", err);
+    check(store != nullptr, "the time-selection drag project opens");
+    if (!store)
+        return;
+    store->db().exec("INSERT INTO project(id,name) VALUES(1,'Drag Time Selection')");
+    engine::ProjectView view;
+    view.refresh(*store);
+    OpSubmitter submitter(*store, view);
+    TransportMailbox mailbox;
+    ViewStateStore persistence(*store);
+    SessionState session(*store);
+    const auto bar = textproj::kWhole;
+    for (std::int64_t id = 1; id <= 4; ++id) {
+        OpRequest track;
+        track.opType = "track.create";
+        track.payload = {{"id", id}, {"kind", "midi"}, {"name", "MIDI"}, {"index", id - 1}};
+        check(submitter.submit(std::move(track)).ok, "create a track for the time-selection drag");
+    }
+    auto makeClip = [&](std::int64_t id, std::int64_t track, std::int64_t position, std::int64_t length) {
+        OpRequest clip;
+        clip.opType = "clip.create";
+        clip.payload = {{"id", id}, {"track", track}, {"kind", "midi"}, {"pos", position}, {"length", length}};
+        check(submitter.submit(std::move(clip)).ok, "create a clip for the time-selection drag");
+    };
+    makeClip(11, 1, 0, 4 * bar);
+    makeClip(12, 2, bar, bar);
+    makeClip(13, 3, 2 * bar, bar);
+    makeClip(14, 3, 4 * bar, bar);
+    makeClip(15, 4, 2 * bar, bar);
+    const auto before = submitter.nextUndo()->txnId;
+    AdiRootComponent root(view, submitter, mailbox, commands, persistence, session, "drag-time-selection");
+    root.setSize(1200, 720);
+    auto &geo = root.arrangement.geometry;
+    auto &canvas = root.arrangement.canvas;
+    geo.scale = 24.;
+    geo.grid.snap = geo.grid.fixed = true;
+    geo.grid.fixedQuarters = 4.;
+    for (std::int64_t id = 1; id <= 4; ++id)
+        geo.resizeTrack(id, 48);
+    root.mark(DirtySet::All);
+    root.frame();
+
+    const auto x = [&](std::int64_t tick) { return static_cast<float>(geo.x(tick)); };
+    const juce::Point<float> from{x(bar) + 1.f, static_cast<float>(laneTop(root, 1) + 30)};
+    const juce::Point<float> to{x(3 * bar) - 1.f, static_cast<float>(laneTop(root, 3) + 30)};
+    const juce::Point<float> title{x(bar) + 6.f, static_cast<float>(laneTop(root, 2) + 5)};
+    const juce::Point<float> drop{x(5 * bar) + 6.f, title.y};
+    const auto selectRange = [&] {
+        canvas.mouseDown(pressAt(canvas, from));
+        canvas.mouseDrag(dragAt(canvas, from, to));
+        canvas.mouseUp(dragAt(canvas, from, to));
+        check(geo.selection.clip == 0 && geo.selection.start == bar && geo.selection.end == 3 * bar &&
+                  geo.selectedTracks(root.reader()) == std::vector<std::int64_t>{1, 2, 3},
+              "drag across three lanes to select two bars with partial and whole clips");
+    };
+    selectRange();
+    const auto selection = geo.selection;
+    canvas.mouseDown(pressAt(canvas, title));
+    canvas.mouseDrag(dragAt(canvas, title, drop));
+    canvas.mouseDrag(dragAt(canvas, title, title));
+    canvas.mouseUp(dragAt(canvas, title, title));
+    check(geo.selection == selection && submitter.nextUndo()->txnId == before,
+          "dragging back to the original position leaves the time range selected without an edit");
+
+    canvas.mouseDown(pressAt(canvas, title));
+    canvas.mouseUp(pressAt(canvas, title));
+    check(geo.selection.clip == 12 && geo.selection.toTrack == 0 && submitter.nextUndo()->txnId == before,
+          "a title click without a drag selects only the clicked clip");
+
+    selectRange();
+    canvas.mouseDown(pressAt(canvas, title));
+    canvas.mouseDrag(dragAt(canvas, title, drop));
+    check(submitter.nextUndo()->txnId == before && geo.selection.clip == 0 && geo.selection.toTrack == 3,
+          "dragging a title inside the range keeps the three-track selection and previews without an edit");
+    canvas.mouseUp(dragAt(canvas, title, drop));
+    root.frame();
+
+    using Span = std::pair<std::int64_t, std::int64_t>;
+    const auto spans = [&](std::int64_t track) {
+        std::vector<Span> result;
+        for (const auto &clip : root.reader().findTrack(track)->clips)
+            result.emplace_back(clip->posTicks, clip->lengthTicks);
+        std::sort(result.begin(), result.end());
+        return result;
+    };
+    check(spans(1) == std::vector<Span>{{0, bar}, {3 * bar, bar}, {5 * bar, 2 * bar}} &&
+              spans(2) == std::vector<Span>{{5 * bar, bar}} &&
+              spans(3) == std::vector<Span>{{4 * bar, bar}, {6 * bar, bar}} &&
+              spans(4) == std::vector<Span>{{2 * bar, bar}},
+          "the three-track move preserves gaps and both unselected fragments of the longer clip");
+    const auto &firstTrack = root.reader().findTrack(1)->clips;
+    const auto moved = std::find_if(firstTrack.begin(), firstTrack.end(), [&](const auto &clip) {
+        return clip->posTicks == 5 * bar;
+    });
+    const auto details = moved == firstTrack.end() ? engine::ClipDetailsRead{} : engine::readClipDetails(*store, (*moved)->id);
+    check(details.clip && details.clip->contentOffsetTicks == bar, "the moved fragment retains its source offset");
+    check(geo.selection.clip == 0 && geo.selection.start == 5 * bar && geo.selection.end == 7 * bar &&
+              geo.selection.insert == 5 * bar && geo.selectedTracks(root.reader()) == std::vector<std::int64_t>{1, 2, 3} &&
+              root.undoTitle(false) == "Undo Move Material",
+          "the selection follows the material as a single move");
+    check(root.command(AppCommands::Undo), "undo the time-selection drag");
+    root.frame();
+    check(spans(1) == std::vector<Span>{{0, 4 * bar}} && spans(2) == std::vector<Span>{{bar, bar}} &&
+              spans(3) == std::vector<Span>{{2 * bar, bar}, {4 * bar, bar}} && submitter.nextUndo()->txnId == before,
+          "one undo restores all three tracks");
 }
 // Live's foot (Live 12 manual 6.1, its demo arrangement): the returns and Main pinned at the
 // bottom of the lanes, below the drop area, whatever the scroll.
@@ -11914,6 +12066,31 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
             root.arrangement.geometry.scale = scale;
         }
     }
+    auto &lanes = root.arrangement;
+    auto &transport = document->session().transport();
+    const auto lanePress = [&](int x, int button) {
+        auto &canvas = lanes.canvas;
+        const juce::Point<int> at{x, laneTop(root, 4) + 12};
+        canvas.mouseDown(pressAt(canvas, at.toFloat(), juce::ModifierKeys(button)));
+        canvas.mouseUp(pressAt(canvas, at.toFloat()));
+    };
+    // The right press asks for the lanes' menu. It is counted here and not shown: a menu placed on the
+    // screen makes a window of its own, which a run with no display cannot have.
+    int laneMenus = 0;
+    lanes.onContextMenu = [&laneMenus](juce::Point<int>, bool, const engine::AutomationLaneNode *) { ++laneMenus; };
+    for (const int button : {juce::ModifierKeys::leftButtonModifier, juce::ModifierKeys::rightButtonModifier}) {
+        const auto insert = lanes.geometry.selection.insert;
+        const auto sample = transport.position();
+        const auto revision = transport.revision();
+        lanePress(button == juce::ModifierKeys::leftButtonModifier ? 140 : 210, button);
+        block();
+        frame();
+        check(lanes.geometry.selection.insert != insert && transport.position() == sample + io.frames &&
+                  transport.revision() == revision && document->recording(),
+              "SC-02: a lane press moves the insert marker without seeking or interrupting the take");
+    }
+    check(laneMenus == 1, "SC-02: the right press asks for the lanes' menu once");
+    lanes.onContextMenu = nullptr;
     check(root.command(AppCommands::ArrangementRecord), "F9's command again");
     frame();
     check(!root.arrangement.liveTake(), "stopped, the growing take goes");
@@ -11951,6 +12128,24 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
     landed = document->takeLanded();
     check(landed && landed->ok && landed->clips.size() == 2, "the punched-in takes land");
     frame();
+    const auto stopped = transport.position();
+    lanePress(270, juce::ModifierKeys::leftButtonModifier);
+    block();
+    const auto marker = transport.position();
+    check(marker != stopped && !transport.playing(), "a stopped lane press still positions the playhead");
+    const juce::KeyPress resume(juce::KeyPress::spaceKey, juce::ModifierKeys::shiftModifier, 0);
+    check(root.keyPressed(resume), "Shift+Space invokes Continue");
+    block();
+    check(transport.playing() && transport.position() == stopped + io.frames,
+          "SC-03: Continue resumes at the driver's last stop position after a lane press");
+    check(root.command(AppCommands::Stop), "stop continued playback");
+    block();
+    check(root.keyPressed(juce::KeyPress(juce::KeyPress::spaceKey)), "Space invokes Play");
+    block();
+    check(transport.playing() && transport.position() == marker + io.frames,
+          "Space starts from the current insert marker");
+    check(root.command(AppCommands::Stop), "stop playback from the marker");
+    block();
     // A Count-In is playing for the window: Space during it stops, it does not start again.
     {
         OpRequest countIn;
@@ -11963,6 +12158,12 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
         block();
         check(document->mailbox().playing() && document->session().transport().countInRemaining() > 0,
               "during the Count-In the window reads the transport as playing");
+        const auto leadIn = transport.countInRemaining();
+        const auto sample = transport.position();
+        lanePress(340, juce::ModifierKeys::leftButtonModifier);
+        block();
+        check(transport.countInRemaining() == leadIn - io.frames && transport.position() == sample,
+              "SC-02: a lane press neither cancels nor relocates the Count-In");
         check(root.command(AppCommands::PlayStop) && !document->recording() && !document->mailbox().desiredPlaying(),
               "Space during the Count-In stops it and the recording [P:recording#29]");
         block();
@@ -12024,14 +12225,26 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
           "outside the application it says where it runs");
     std::optional<ExportChoices> asked;
     root.exportAudio = [&](const ExportChoices &c) { asked = c; };
-    // With nothing selected: the loop brace, whether the loop is on or not (New's brace: four bars), Main,
-    // at the project's rate.
-    const auto &transport = root.reader().transport();
+    // R36: leave the loop off and place the insert marker beyond a song longer than its brace.
+    const auto songLength = 11 * textproj::kWhole;
+    OpRequest clip;
+    clip.opType = "clip.create";
+    clip.payload = {{"id", 20}, {"track", 2}, {"kind", "midi"}, {"pos", 0}, {"length", songLength}};
+    check(document->ops().submit(std::move(clip)).ok && document->synchronise(), "SC-394 fixture creates an eleven-bar song");
+    root.frame();
+    auto &selection = root.arrangement.geometry.selection;
+    selection.insert = selection.start = selection.end = 19 * textproj::kWhole;
+    selection.marked = true;
+    const auto transport = root.reader().transport();
     check(root.command(AppCommands::ExportAudio) && asked && !transport.loopEnabled &&
-              asked->startTicks == transport.loopStartTicks &&
-              asked->lengthTicks == transport.loopEndTicks - transport.loopStartTicks && asked->lengthTicks == 4 * textproj::kWhole &&
+              asked->startTicks == 0 && asked->lengthTicks == songLength &&
               asked->track == 0 && asked->sampleRate == root.reader().sampleRate(),
-          "the loop brace with the loop off, Main, at the project's rate");
+          "SC-394: with no range and looping off, export defaults to the whole song");
+    check(root.toggleLoop() && root.command(AppCommands::ExportAudio) &&
+              asked->startTicks == transport.loopStartTicks &&
+              asked->lengthTicks == transport.loopEndTicks - transport.loopStartTicks,
+          "SC-394: with looping on, export still defaults to the brace");
+    check(root.toggleLoop(), "SC-394 fixture turns looping off again");
     auto &sel = root.arrangement.geometry.selection;
     sel.start = 3840;
     sel.end = 3840 * 5;
@@ -17411,15 +17624,18 @@ int main(int argc, char **argv) {
             const auto origin =
                 peerRoot.getLocalPoint(&arrangement.canvas, juce::Point<int>{10, laneTop(integrated, 2) + 35})
                     .toFloat();
+            const auto title =
+                peerRoot.getLocalPoint(&arrangement.canvas, juce::Point<int>{10, laneTop(integrated, 2) + 5})
+                    .toFloat();
             juce::int64 when = 100000;
             auto mouse = [&](juce::Point<float> point, int mods) {
                 peer->handleMouseEvent(juce::MouseInputSource::InputSourceType::mouse, point,
                                        juce::ModifierKeys(mods), 1.f, 0.f, when += 100);
             };
             arrangement.geometry.selection.clip = 0;
-            mouse(origin, 0);
-            mouse(origin, juce::ModifierKeys::leftButtonModifier);
-            mouse(origin, 0);
+            mouse(title, 0);
+            mouse(title, juce::ModifierKeys::leftButtonModifier);
+            mouse(title, 0);
             check(arrangement.geometry.selection.clip == 1 && arrangement.geometry.selection.marked,
                   "peer dispatch hit-tests, selects the painted clip and places the marker");
             mouse(origin, juce::ModifierKeys::leftButtonModifier);
@@ -19243,6 +19459,7 @@ int main(int argc, char **argv) {
     trace("colorCabTile", [&] { colorCabTile(commands, temp.path()); });
     trace("oneShotTile", [&] { oneShotTile(commands, temp.path()); });
     trace("rangeSelection", [&] { rangeSelection(commands, temp.path()); });
+    trace("dragTimeSelection", [&] { dragTimeSelection(commands, temp.path()); });
     trace("clipToTrack", [&] { clipToTrack(commands, temp.path()); });
     trace("clipCopyDrag", [&] { clipCopyDrag(commands, temp.path()); });
     trace("clipView", [&] { clipView(commands, temp.path(), write); });
