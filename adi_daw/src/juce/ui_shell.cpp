@@ -3686,6 +3686,17 @@ bool AdiRootComponent::addLocatorHere() {
     const auto at = playing_ ? timelineTick() : sel.start != sel.end ? std::min(sel.start, sel.end) : sel.insert;
     return addLocatorAt(at);
 }
+bool AdiRootComponent::toggleSongStart(std::int64_t tick) {
+    const auto current = view_.current();
+    if (!current)
+        return fail("Song start needs an open project.");
+    OpRequest request;
+    request.opType = "transport.setSongStart";
+    request.payload = {{"on", current->transport.songStartTicks != tick}, {"start", tick}};
+    LoopEdit edit;
+    edit.ops.push_back(std::move(request));
+    return submitTransport(std::move(edit));
+}
 bool AdiRootComponent::jumpLocator(bool forward) {
     const auto current = view_.current();
     if (!current)
@@ -4149,7 +4160,10 @@ bool AdiRootComponent::command(int id) {
         if (fromMarker) {
             const auto &sel = arrangement.geometry.selection;
             const bool timeSelection = sel.clip == 0 && sel.pickedClips.empty() && sel.start != sel.end;
-            locate(timeSelection ? std::min(sel.start, sel.end) : sel.insert);
+            auto tick = timeSelection ? std::min(sel.start, sel.end) : sel.insert;
+            if (const auto current = view_.current())
+                tick = current->transport.songStartTicks.value_or(tick);
+            locate(tick);
         }
         mailbox_.post(play ? TransportMailbox::Command::Play : TransportMailbox::Command::Stop);
         break;

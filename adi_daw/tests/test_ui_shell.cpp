@@ -9796,6 +9796,77 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
     check(located().size() == count && arrangement.selectedLocator == 0, "Undo: the locator and its selection are gone");
     click(ArrangementView::TopButton::Set);
     check(located().size() == count + 1 && arrangement.selectedLocator != 0, "Set adds again after the Undo");
+
+    arrangement.selectedLocator = first.id;
+    const auto useSongStartMenu = [&] {
+        const auto menu = scrub.menu(first.pos + q / 16);
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+            if (const auto &item = it.getItem(); item.text == "Set Song Start Time Here" && item.isEnabled && item.action) {
+                item.action();
+                root.frame();
+                return true;
+            }
+        return false;
+    };
+    check(useSongStartMenu() && readTransportSettings(document->store()).songStartTicks == first.pos,
+          "SC-363: the locator menu saves the selected locator's tick");
+    check(useSongStartMenu() && !readTransportSettings(document->store()).songStartTicks,
+          "SC-363: choosing song start at the same locator again clears it");
+
+    const auto writeSongStart = [&](bool on) {
+        OpRequest op;
+        op.opType = "transport.setSongStart";
+        op.payload = {{"on", on}};
+        if (on)
+            op.payload["start"] = first.pos;
+        const bool saved = document->ops().submit(std::move(op)).ok && document->synchronise();
+        root.frame();
+        return saved;
+    };
+    check(writeSongStart(true) && root.reader().transport().songStartTicks == first.pos,
+          "SC-363 fixture saves the song start through the existing transport op");
+    auto &mailbox = document->mailbox();
+    engine::Transport driver;
+    mailbox.setSampleRate(48000.);
+    mailbox.drain(driver);
+    const auto sampleAt = [&](std::int64_t tick) {
+        return static_cast<std::int64_t>(root.current()->tempo->ticksToSeconds(tick) * mailbox.sampleRate());
+    };
+    const auto stop = [&] {
+        check(root.command(AppCommands::Stop), "SC-363 fixture stops playback");
+        mailbox.drain(driver);
+        root.frame();
+    };
+    arrangement.selectedLocator = 0;
+    sel.clip = 0;
+    sel.pickedClips.clear();
+    sel.start = sel.insert = 4 * bar;
+    sel.end = 3 * bar;
+    sel.marked = true;
+    root.publishSelection();
+    check(root.keyPressed(juce::KeyPress(juce::KeyPress::spaceKey)), "SC-363: Space starts playback");
+    mailbox.drain(driver);
+    check(driver.playing() && driver.position() == sampleAt(first.pos),
+          "SC-363: Space starts at the saved song start ahead of the time selection");
+    driver.advance(48000);
+    stop();
+    const auto stoppedAt = driver.position();
+    check(root.keyPressed(juce::KeyPress(juce::KeyPress::spaceKey, juce::ModifierKeys::shiftModifier, 0)),
+          "SC-363: Shift+Space continues playback");
+    mailbox.drain(driver);
+    check(driver.playing() && driver.position() == stoppedAt,
+          "SC-363: Continue uses the stop position instead of the song start");
+    stop();
+
+    lanes.left = 0;
+    const juce::Point<float> scrubAt{static_cast<float>(lanes.x(bar)), 14.f};
+    scrub.mouseDown(pressAt(scrub, scrubAt));
+    scrub.mouseUp(pressAt(scrub, scrubAt));
+    mailbox.drain(driver);
+    check(driver.playing() && driver.position() == sampleAt(lanes.tick(scrubAt.x)),
+          "SC-363: an explicit scrub starts at the clicked position");
+    stop();
+    check(writeSongStart(false), "SC-363 fixture clears the saved start");
     root.afterEdit = nullptr;
     document->release();
 }
