@@ -1593,14 +1593,14 @@ std::int64_t AdiRootComponent::timelineTick() const noexcept {
     const double rate = sampleRate_ > 0 ? sampleRate_ : reader_->sampleRate();
     return tempo && rate > 0 ? tempo->secondsToTicks(static_cast<double>(position_) / rate) : 0;
 }
-bool AdiRootComponent::locate(std::int64_t tick) {
+bool AdiRootComponent::locate(std::int64_t tick, bool fromInsertMarker) {
     // Landing reads the current cell, not this window's presented frame.
     const auto current = view_.current();
     const double rate = mailbox_.sampleRate() > 0 ? mailbox_.sampleRate() : current->sampleRate;
     if (!current->tempo || !mailbox_.hasRoom())
         return false;
-    const bool posted = mailbox_.post(TransportMailbox::Command::Locate,
-                                      static_cast<std::int64_t>(current->tempo->ticksToSeconds(tick) * rate));
+    const auto command = fromInsertMarker ? TransportMailbox::Command::LocateMarker : TransportMailbox::Command::Locate;
+    const bool posted = mailbox_.post(command, static_cast<std::int64_t>(current->tempo->ticksToSeconds(tick) * rate));
     return posted;
 }
 bool AdiRootComponent::playFrom(std::int64_t tick) {
@@ -2610,7 +2610,26 @@ bool AdiRootComponent::canTimeCommand(int id) const {
         return (std::holds_alternative<clip_edit::TimeCopy>(held) || std::holds_alternative<clip_edit::RangeCopy>(held)) &&
                (sel.marked || sel.start != sel.end);
     }
+    if (id == AppCommands::InsertSilence && sel.marked && promptInsertSilence)
+        return true;
     return sel.start != sel.end;
+}
+bool AdiRootComponent::insertSilence(std::int64_t at, std::int64_t length) {
+    if (at < 0 || length <= 0 || at > std::numeric_limits<std::int64_t>::max() - length)
+        return fail("Enter a positive time in bars, beats and sixteenths.");
+    if (!commitEdit(clip_edit::prepareInsertSilence(submitter_.store(), at, length, editRate())))
+        return false;
+    auto &sel = arrangement.geometry.selection;
+    sel.clip = 0;
+    sel.pickedClips.clear();
+    sel.insert = sel.start = at;
+    sel.end = at + length;
+    sel.marked = true;
+    error_.clear();
+    dirty_.mark(DirtySet::Status);
+    commands_.manager.commandStatusChanged();
+    arrangement.changed();
+    return true;
 }
 bool AdiRootComponent::timeCommand(int id) {
     const auto current = view_.current();
@@ -2622,6 +2641,22 @@ bool AdiRootComponent::timeCommand(int id) {
     const auto rate = editRate();
     const auto from = std::max<std::int64_t>(0, std::min(sel.start, sel.end)), to = std::max(sel.start, sel.end);
     const auto length = to - from;
+    if (id == AppCommands::InsertSilence && length == 0 && sel.marked && promptInsertSilence) {
+        promptInsertSilence([self = SafePointer<AdiRootComponent>(this), at = sel.insert](auto answer) {
+            if (self == nullptr || !answer)
+                return;
+            const auto current = self->current();
+            if (!current)
+                return;
+            const auto duration = parseLength(*answer);
+            if (!duration) {
+                self->fail("Enter a positive time in bars, beats and sixteenths, such as 1.0.0.");
+                return;
+            }
+            self->insertSilence(at, lengthTicks(at, *duration, current->meters));
+        });
+        return true;
+    }
     if (id != AppCommands::PasteTime && length <= 0)
         return fail("Select the time to act on first: drag across the lanes.");
     // The selection after an edit: a span of time on the tracks it was on, or the marker.
@@ -2696,13 +2731,9 @@ bool AdiRootComponent::timeCommand(int id) {
         select(from, from);
         return done();
     }
-    case AppCommands::InsertSilence: {
+    case AppCommands::InsertSilence:
         // The selection's length at its start (manual 6.11); the silence stays selected.
-        if (!commitEdit(clip_edit::prepareInsertSilence(store, from, length, rate)))
-            return false;
-        select(from, to);
-        return done();
-    }
+        return insertSilence(from, length);
     default:
         return false;
     }
@@ -3328,8 +3359,7 @@ bool AdiRootComponent::toggleRecord() {
     return true;
 }
 ExportChoices AdiRootComponent::exportDefaults() const {
-    // Live renders the time selection, else the loop brace (manual 5.2.1); a project has a brace from New,
-    // so the whole song (its start to the end of its last clip or locator) is for a project without one.
+    // R36: without a time selection or an active loop, export covers the Arrangement.
     ExportChoices c;
     const auto &sel = arrangement.geometry.selection;
     const auto current = view_.current();
@@ -3337,8 +3367,8 @@ ExportChoices AdiRootComponent::exportDefaults() const {
         // A selection made right to left is the same range.
         c.startTicks = std::min(sel.start, sel.end);
         c.lengthTicks = std::max(sel.start, sel.end) - c.startTicks;
-    } else if (current && current->transport.loopEndTicks > current->transport.loopStartTicks) {
-        // The loop brace, whether the loop is switched on or not, as Live's.
+    } else if (current && current->transport.loopEnabled &&
+               current->transport.loopEndTicks > current->transport.loopStartTicks) {
         c.startTicks = current->transport.loopStartTicks;
         c.lengthTicks = current->transport.loopEndTicks - current->transport.loopStartTicks;
     } else {
@@ -3880,7 +3910,7 @@ void placeInsertMarker(ArrangementView &arrangement, std::int64_t tick) {
     sel.clip = 0;
     sel.pickedClips.clear();
     sel.marked = true;
-    arrangement.locate();
+    arrangement.root.locate(tick);
 }
 } // namespace
 bool AdiRootComponent::setPositionAt(const std::string &text) {
@@ -4151,7 +4181,8 @@ bool AdiRootComponent::command(int id) {
             const bool timeSelection = sel.clip == 0 && sel.pickedClips.empty() && sel.start != sel.end;
             locate(timeSelection ? std::min(sel.start, sel.end) : sel.insert);
         }
-        mailbox_.post(play ? TransportMailbox::Command::Play : TransportMailbox::Command::Stop);
+        using Command = TransportMailbox::Command;
+        mailbox_.post(!play ? Command::Stop : fromMarker ? Command::Play : Command::Continue);
         break;
     }
     case AppCommands::ArrangementRecord:
