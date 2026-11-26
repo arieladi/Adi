@@ -4121,7 +4121,7 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::PlayStop:
     case AppCommands::Stop:
     case AppCommands::ContinuePlay: {
-        // Space plays from the insert marker, Shift+Space from where it stopped.
+        // Space starts a time selection at its left edge. Shift+Space continues from where it stopped.
         const bool play = id != AppCommands::Stop && !mailbox_.desiredPlaying();
         const bool fromMarker = play && id == AppCommands::PlayStop;
         // Stopping the transport ends a recording (manual 21.1); its take lands on the next frames.
@@ -4135,8 +4135,11 @@ bool AdiRootComponent::command(int id) {
         const auto result = submitter_.submit(std::move(request));
         if (!result)
             return fail(result.error);
-        if (fromMarker)
-            locate(arrangement.geometry.selection.insert);
+        if (fromMarker) {
+            const auto &sel = arrangement.geometry.selection;
+            const bool timeSelection = sel.clip == 0 && sel.pickedClips.empty() && sel.start != sel.end;
+            locate(timeSelection ? std::min(sel.start, sel.end) : sel.insert);
+        }
         mailbox_.post(play ? TransportMailbox::Command::Play : TransportMailbox::Command::Stop);
         break;
     }
