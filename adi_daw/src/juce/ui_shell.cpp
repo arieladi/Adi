@@ -178,7 +178,7 @@ struct StableEntry {
     const char *category;
 };
 const StableEntry *stableEntry(int id) noexcept {
-    static const std::array<StableEntry, 128> table{{
+    static constexpr auto table = std::to_array<StableEntry>({
         {"transport.play-stop", "Transport"}, // PlayStop
         {"transport.stop", "Transport"}, // Stop
         {"edit.undo", "Edit"}, // Undo
@@ -309,7 +309,8 @@ const StableEntry *stableEntry(int id) noexcept {
         {"view.automation-mode", "View"}, // AutomationMode
         {"navigate.previous-locator", "Navigate"}, // PreviousLocator
         {"navigate.next-locator", "Navigate"}, // NextLocator
-    }};
+    });
+    static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
     return at >= 0 && at < static_cast<int>(table.size()) ? &table[static_cast<std::size_t>(at)] : nullptr;
 }
