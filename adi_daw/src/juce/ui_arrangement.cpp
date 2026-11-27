@@ -3583,6 +3583,8 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     last = e.position;
     moving_ = resizing_ = 0;
     copying_ = false;
+    if (std::exchange(movingToNewTrack_, false))
+        clearDropPreview();
     keyResize_ = false; // a click ends a resize begun from the keyboard, as Esc does
     selectedFade_.reset(); // a click chooses a fade handle again, or nothing
     focusLost(focusChangedDirectly);
@@ -3702,7 +3704,7 @@ std::int64_t ArrangementCanvas::movingTargetOf(std::int64_t clip) const noexcept
     if (moving_ == 0)
         return 0;
     if (view.geometry.selection.pickedClips.empty())
-        return clip == moving_ ? movingTrack_ : 0;
+        return clip == moving_ ? (movingToNewTrack_ ? -1 : movingTrack_) : 0;
     for (const auto &[id, target] : movingAcross_)
         if (id == clip)
             return target;
@@ -3834,6 +3836,8 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         // when every one lands on a track that can take it; else they stay on the last rows that
         // could.
         const bool several = !view.geometry.selection.pickedClips.empty();
+        const bool wasNewTrack = movingToNewTrack_;
+        movingToNewTrack_ = !several && e.mouseWasDraggedSinceMouseDown() && inTrackDropArea(e.getPosition());
         if (const auto *over = view.geometry.trackAt(view.reader(), e.y); over != nullptr && !several) {
             if (const auto *source = view.reader().findTrack(movingSource_);
                 source != nullptr && over->id != movingTrack_ && canTakeClip(*over, *source))
@@ -3867,6 +3871,19 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
                     if (view.geometry.clipSelected(c->id))
                         earliest = std::min(earliest, c->posTicks);
             movingTo_ = std::max(movingTo_, movingFrom_ - earliest);
+        }
+        if (movingToNewTrack_) {
+            const auto lane = dropLane(e.y).second;
+            const auto &geo = view.geometry;
+            const auto x = geo.x(movingTo_);
+            const auto span = geo.x(geo.selection.end) - geo.x(geo.selection.start);
+            const auto visible = [&](double at) {
+                return static_cast<int>(std::clamp(at, -2., static_cast<double>(getWidth())));
+            };
+            const int left = visible(x), right = visible(x + span);
+            setDropPreview({lane.withX(left).withWidth(std::max(2, right - left)).getIntersection(getLocalBounds()), true});
+        } else if (wasNewTrack) {
+            clearDropPreview();
         }
         if (scrolled)
             view.frame(true);
@@ -4016,10 +4033,18 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         const auto clip = moving_, to = movingTo_, from = movingFrom_, track = movingTrack_;
         const bool across = movingTrack_ != movingSource_;
         const bool copy = std::exchange(copying_, false);
+        const bool newTrack = std::exchange(movingToNewTrack_, false);
         moving_ = 0;
+        if (newTrack)
+            clearDropPreview();
         // One drag, one undo step (§6.7), in time and to another track at once; the selection
         // follows the clip, or its copy when Ctrl copied it (the original staying).
-        if (to != from || across) {
+        if (newTrack && inTrackDropArea(e.getPosition())) {
+            if (!view.root.dropClipOnNewTrack(movingSource_, clip, to, copy)) {
+                repaint();
+                return;
+            }
+        } else if (to != from || across) {
             auto &sel = view.geometry.selection;
             const auto length = sel.end - sel.start;
             bool landed = false;
@@ -4575,6 +4600,11 @@ void ArrangementCanvas::setDropPreview(DropPreview next) {
     repaint(dropPreview_.bounds);
     dropPreview_ = next;
     repaint(dropPreview_.bounds);
+}
+bool ArrangementCanvas::inTrackDropArea(juce::Point<int> at) const {
+    const auto &geo = view.geometry;
+    return getLocalBounds().contains(at) && at.y >= geo.tracksHeight(view.reader()) - geo.scrollY &&
+           at.y < geo.footTop(view.reader());
 }
 std::pair<const engine::TrackNode *, juce::Rectangle<int>> ArrangementCanvas::dropLane(int y) const {
     const auto &geo = view.geometry;
