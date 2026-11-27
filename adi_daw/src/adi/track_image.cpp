@@ -390,6 +390,10 @@ class TrackCopyImage {
                 if (!copyRoute ||
                     !endpointExists(source, values.at("src_id")) || !endpointExists(destination, values.at("dst_id")))
                     omitted.insert(identity);
+            } else if (row.table == "track_inputs") {
+                // The receiver owns Audio From. Deletion also collects other tracks that listen to us.
+                if (!owned("tracks", values.at("track_id")) || !endpointExists("tracks", values.at("source_track_id")))
+                    omitted.insert(identity);
             } else if (row.table == "frozen_renders" || row.table == "frozen_groups") {
                 // Cache fingerprints describe the original track identities.
                 omitted.insert(identity);

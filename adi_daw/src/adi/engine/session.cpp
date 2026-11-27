@@ -373,6 +373,7 @@ bool Session::startRecording(const AudioRecordingSpec& options,std::string& erro
     if(options.sampleRate!=spec_.sampleRate || options.maxFrames!=static_cast<std::uint32_t>(spec_.maxFrames)) {
         error="Recording format must match the active audio device";return false;
     }
+    std::uint64_t firstGraphGeneration=0;
     for(const auto& target:options.targets) {
         const auto track=std::find_if(model_.tracks.begin(),model_.tracks.end(),[&](const auto& row){return row.id==target.trackId;});
         if(track==model_.tracks.end() || !recordArmed(*track) || (track->kind!="audio" && track->kind!="midi")) {
@@ -384,8 +385,26 @@ bool Session::startRecording(const AudioRecordingSpec& options,std::string& erro
             error = "Resampling needs an armed, unfrozen audio track in a live session";
             return false;
         }
+        if (target.source == RecordingSource::TrackTap) {
+            if (!target.trackTap || track->kind != "audio" || track->frozen || frozenGroupChildren_.contains(track->id) ||
+                !spec_.performanceState || spec_.offline || spec_.exporting) {
+                error = "Recording a track tap needs an armed, unfrozen audio track in a live session";
+                return false;
+            }
+            const auto tap = *target.trackTap;
+            const auto route = std::lower_bound(trackInputRoutes_.begin(), trackInputRoutes_.end(), target.trackId,
+                [](const TrackInputRoute& input, std::int64_t id) { return input.destinationTrack < id; });
+            const auto* graph = graph_.current();
+            if (route == trackInputRoutes_.end() || *route != TrackInputRoute{target.trackId, tap.sourceTrack, tap.tap} ||
+                !graph || graph->trackInputTapSource(tap.sourceTrack, tap.tap) == kInvalidNode) {
+                error = "A selected track recording tap is unavailable";
+                return false;
+            }
+            firstGraphGeneration=graph_.currentGeneration();
+        }
     }
     auto captured=options;captured.sourceProject=recordingProject_;
+    captured.firstGraphGeneration=firstGraphGeneration;
     return recording_->start(captured,error);
 }
 
@@ -952,11 +971,16 @@ Node* Session::TimingView::inputMonitorSource(std::int64_t track) const noexcept
 
 std::vector<TrackInputPoint> Session::trackInputPoints(const TimingView& timing) const {
     std::vector<TrackInputPoint> points;
-    if (!timing.inputMonitors) return points;
+    if (!timing.spec.performanceState || timing.spec.offline || timing.spec.exporting) return points;
+    points.reserve(trackInputRoutes_.size());
     for (const auto& route : trackInputRoutes_) {
-        const auto monitor = timing.inputMonitors->tracks.find(route.destinationTrack);
-        if (monitor != timing.inputMonitors->tracks.end() && !monitor->second->hardware())
-            points.push_back({route.destinationTrack, route.sourceTrack, route.tap, monitor->second.get()});
+        Node* gate = nullptr;
+        if (timing.inputMonitors) {
+            const auto monitor = timing.inputMonitors->tracks.find(route.destinationTrack);
+            if (monitor != timing.inputMonitors->tracks.end() && !monitor->second->hardware())
+                gate = monitor->second.get();
+        }
+        points.push_back({route.destinationTrack, route.sourceTrack, route.tap, gate});
     }
     return points;
 }
@@ -2215,22 +2239,18 @@ bool Session::setAudioMonitorInputs(std::span<const RecordingTarget> targets) {
     return false;
 }
 
-bool Session::setTrackInputRoutes(std::span<const TrackInputRoute> routes, std::string& error) {
+bool Session::validateTrackInputRoutes(std::span<const TrackInputRoute> routes, std::string& error) {
     if (!loaded_ || !spec_.performanceState || spec_.exporting || spec_.offline) {
         error = "Track input monitoring needs a live project";
         return false;
     }
-    std::vector<TrackInputRoute> requested(routes.begin(), routes.end());
-    std::sort(requested.begin(), requested.end(), [](const auto& a, const auto& b) {
-        return a.destinationTrack < b.destinationTrack;
-    });
     const auto findTrack = [&](std::int64_t id) {
         return std::find_if(model_.tracks.begin(), model_.tracks.end(), [id](const auto& track) { return track.id == id; });
     };
-    std::int64_t preceding = 0;
-    for (const auto& route : requested) {
+    std::set<std::int64_t> destinations;
+    for (const auto& route : routes) {
         const auto to = findTrack(route.destinationTrack), from = findTrack(route.sourceTrack);
-        if (route.destinationTrack <= 0 || route.sourceTrack <= 0 || route.destinationTrack == preceding ||
+        if (route.destinationTrack <= 0 || route.sourceTrack <= 0 || !destinations.insert(route.destinationTrack).second ||
             route.destinationTrack == route.sourceTrack || to == model_.tracks.end() || from == model_.tracks.end() ||
             to->kind != "audio" || to->frozen || frozenGroupChildren_.contains(to->id) ||
             from->kind == "master" || from->kind == "vca" || frozenGroupChildren_.contains(from->id) ||
@@ -2239,13 +2259,19 @@ bool Session::setTrackInputRoutes(std::span<const TrackInputRoute> routes, std::
             error = "Each audio track input needs one available tap on a different source track";
             return false;
         }
-        preceding = route.destinationTrack;
     }
-    if (requested == trackInputRoutes_) {
-        error.clear();
-        return true;
-    }
-    if (!validateGraphRoutes(model_, requested, error, true)) return false;
+    if (!std::ranges::equal(routes, trackInputRoutes_) && !validateGraphRoutes(model_, routes, error, true)) return false;
+    error.clear();
+    return true;
+}
+
+bool Session::setTrackInputRoutes(std::span<const TrackInputRoute> routes, std::string& error) {
+    std::vector<TrackInputRoute> requested(routes.begin(), routes.end());
+    std::sort(requested.begin(), requested.end(), [](const auto& a, const auto& b) {
+        return a.destinationTrack < b.destinationTrack;
+    });
+    if (!validateTrackInputRoutes(requested, error)) return false;
+    if (requested == trackInputRoutes_) return true;
     trackInputRoutes_.swap(requested);
     if (rebuild()) {
         error.clear();
@@ -3019,9 +3045,11 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
                                             timing ? &timing->tempo : nullptr, graph_.generation())
         : AudioInputRecorder::Slice{};
     session_.resamplingAudioTracks_ = audioCapture.resamplingTracks();
+    auto trackTaps = audioCapture.trackTaps();
     const bool resampling = !session_.resamplingAudioTracks_.empty();
-    bool capturedAudio = !resampling && audioCapture.write();
-    session_.recordingAudioTracks_ = resampling || capturedAudio
+    const bool renderedCapture = resampling || !trackTaps.empty();
+    bool capturedAudio = !renderedCapture && audioCapture.write();
+    session_.recordingAudioTracks_ = renderedCapture || capturedAudio
         ? audioCapture.tracks() : std::span<const std::int64_t>{};
     session_.playbackRunning_.store(session_.transport_.playing(), std::memory_order_release);
     AudioIo block = io;
@@ -3040,10 +3068,10 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         inputMonitors->channels = io.numIn;
     }
     const bool rendered = graph_.process(block);
-    if (resampling) {
+    if (renderedCapture) {
         std::span<const float* const> main;
         std::array<const float*, 2> readable{};
-        if (rendered && timing && !timing->resamplingMain.empty()) {
+        if (rendered && resampling && timing && !timing->resamplingMain.empty()) {
             auto* channels = timing->resamplingMain.data();
             float* planes[]{channels, channels + timing->spec.maxFrames};
             AudioIo tap;
@@ -3053,6 +3081,15 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
             if (graph_.copyMainOutput(tap)) {
                 readable = {planes[0], planes[1]};
                 main = readable;
+            }
+        }
+        if (rendered) {
+            for (auto& tap : trackTaps) {
+                AudioIo input;
+                input.out = tap.planes.data();
+                input.numOut = static_cast<std::int32_t>(tap.planes.size());
+                input.frames = io.frames;
+                tap.rendered = graph_.copyTrackInputTap(tap.source.sourceTrack, tap.source.tap, input);
             }
         }
         capturedAudio = audioCapture.write(main);

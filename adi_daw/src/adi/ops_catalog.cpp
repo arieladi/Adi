@@ -39,6 +39,7 @@
 #include "adi/transport_settings.hpp"
 #include "adi/marker_ops.hpp"
 #include "adi/track_recording.hpp"
+#include "adi/track_audio_input.hpp"
 #include "adi/return_send_tap.hpp"
 #include "adi/clip_property_ops.hpp"
 #include "adi/summing_flavors.hpp"
@@ -2533,6 +2534,8 @@ std::span<const OpDescriptor> builtinOps() {
         const auto builtins=builtinReferenceOps();v.insert(v.end(),builtins.begin(),builtins.end());
         const auto recording=trackRecordingOps();
         v.insert(v.end(),recording.begin(),recording.end());
+        const auto trackInputs = trackAudioInputOps();
+        v.insert(v.end(), trackInputs.begin(), trackInputs.end());
         const auto taps=returnSendTapOps();v.insert(v.end(),taps.begin(),taps.end());
         const auto keys=deviceKeyRouteOps();v.insert(v.end(),keys.begin(),keys.end());
         const auto automation = automation::descriptors();

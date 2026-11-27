@@ -984,17 +984,18 @@ void loopDiscontinuities() {
         result.discard();
     }
 }
+class StereoSource final : public Node {
+public:
+    StereoSource(float left, float right) : values{left, right} {}
+    void process(const NodeIo& io) noexcept override {
+        for (std::int32_t ch = 0; ch < io.channels; ++ch)
+            std::fill_n(io.out[ch] + io.blockOffset, io.frames, values[static_cast<std::size_t>(ch)]);
+    }
+private:
+    std::array<float, 2> values;
+};
+
 void sessionResamplingTapsMainAndExcludesDestinationRoutes() {
-    class StereoSource final : public Node {
-    public:
-        StereoSource(float left, float right) : values{left, right} {}
-        void process(const NodeIo& io) noexcept override {
-            for (std::int32_t ch = 0; ch < io.channels; ++ch)
-                std::fill_n(io.out[ch] + io.blockOffset, io.frames, values[static_cast<std::size_t>(ch)]);
-        }
-    private:
-        std::array<float, 2> values;
-    };
     for (const auto width : {Precision::Float32, Precision::Float64}) {
         test::TempDirectory directory{"audio_recording", "resampling"};
         StoreError error{};
@@ -1077,6 +1078,111 @@ void sessionResamplingTapsMainAndExcludesDestinationRoutes() {
         take.discard();
     }
 }
+
+void sessionTrackTapsRecordWithMonitorOff() {
+    for (const auto precision : {Precision::Float32, Precision::Float64}) {
+        test::TempDirectory directory{"audio_recording", "track_tap"};
+        StoreError error{};
+        auto store = Store::createEmpty(directory.path() / "song.adi", error);
+        if (!store) throw std::runtime_error(toString(error));
+        store->db().exec(
+            "INSERT INTO tracks(id,kind,name,record_armed,monitor_mode) VALUES"
+            "(1,'audio','Program',0,0),(2,'audio','Tap destination',1,0),"
+            "(3,'audio','Resampling destination',1,0),(4,'audio','Mic',1,0),"
+            "(5,'audio','Parallel monitor',0,1),(9,'master','Main',0,0);"
+            "INSERT INTO mixer_strip(track_id,volume_db) VALUES(1,-6.020599913279624)");
+        StereoSource program(.125f, .25f), resamplingDestination(.25f, .25f);
+        Session session;
+        session.setSourcesFor([&](std::int64_t track) {
+            if (track == 1) return std::vector<Node*>{&program};
+            if (track == 3) return std::vector<Node*>{&resamplingDestination};
+            return std::vector<Node*>{};
+        });
+        if (!session.load(*store, {}, SessionSpec{2, 48000, 8, precision})) throw std::runtime_error(session.error());
+        std::string reason;
+        const std::array monitorRoute{TrackInputRoute{5, 3, Tap::PostFx}};
+        const std::array bothRoutes{TrackInputRoute{2, 1, Tap::PostFx}, monitorRoute[0]};
+        if (!session.setTrackInputRoutes(monitorRoute, reason)) throw std::runtime_error(reason);
+        session.transport().play();
+
+        std::array<float, 8> mic{};
+        mic.fill(.75f);
+        const float* in[]{mic.data()};
+        std::array<float, 8> left{}, right{};
+        float* out[]{left.data(), right.data()};
+        AudioIo io;
+        io.in = in;
+        io.numIn = 1;
+        io.out = out;
+        io.numOut = 2;
+        io.frames = 5;
+        const auto render = [&] {
+            const audio::CallbackScope callback;
+            session.process(io);
+            io.streamTimeSamples += io.frames;
+        };
+        render();
+        check(left[0] == .5625f && right[0] == .625f,
+              "the pending resampler's signal reaches Main directly and through the parallel monitor");
+
+        auto request = spec(directory.path());
+        request.sampleRate = 48000;
+        request.maxFrames = 8;
+        request.targets = {{2, {0, 1}, 0, RecordingSource::TrackTap, TrackRecordingTap{1, Tap::PostFx}},
+                           {3, {0, 1}, 0, RecordingSource::Main}, {4, {0}}};
+        check(session.validateTrackInputRoutes(bothRoutes, reason) && !session.startRecording(request, reason),
+              "validating a choice publishes no route and cannot make it available for capture");
+        {
+            std::atomic<bool> pinned{false}, published{false};
+            std::jthread driver([&](std::stop_token stop) {
+                auto previousGraph = session.beginRender();
+                pinned.store(true, std::memory_order_release);
+                while (!published.load(std::memory_order_acquire) && !stop.stop_requested())
+                    std::this_thread::yield();
+                if (!stop.stop_requested()) (void)previousGraph.process(io);
+            });
+            while (!pinned.load(std::memory_order_acquire)) std::this_thread::yield();
+            if (!session.setTrackInputRoutes(bothRoutes, reason) || !session.startRecording(request, reason))
+                throw std::runtime_error(reason);
+            published.store(true, std::memory_order_release);
+            driver.join();
+        }
+        io.streamTimeSamples += io.frames;
+        check(session.recording().acceptedFrames() == 0,
+              "a callback that pinned the older graph waits for the graph with the selected tap");
+        render();
+        check(left[0] == .0625f && right[0] == .125f,
+              "while recording, Main excludes both routes from its resampling destination and Monitor Off stays silent");
+        io.frames = 3;
+        io.numOut = 0;
+        io.out = nullptr;
+        render();
+        check(session.recording().acceptedFrames() == 8,
+              "the three input types share the slice even without physical outputs");
+
+        if (!session.setTrackInputRoutes(monitorRoute, reason)) throw std::runtime_error(reason);
+        render();
+        auto take = finish(session.recording(), true);
+        const bool kept = take.failure == RecordingFailure::MissingInput && take.hasAttachableAudio() &&
+                          take.startSample == 10 && take.frames == 8 && take.tracks.size() == 3;
+        check(kept, "a tap removed on graph publication fails the next slice and keeps the common prefix");
+        if (!kept) continue;
+        {
+            audio::WavReader tap(take.tracks[0].file), main(take.tracks[1].file), hardware(take.tracks[2].file);
+            std::array<float, 16> tapSamples{}, mainSamples{};
+            std::array<float, 8> micSamples{};
+            bool exact = tap.channels() == 2 && main.channels() == 2 && hardware.channels() == 1 &&
+                         tap.read(tapSamples.data(), 8) == 8 && main.read(mainSamples.data(), 8) == 8 &&
+                         hardware.read(micSamples.data(), 8) == 8;
+            for (std::size_t frame = 0; frame < micSamples.size(); ++frame)
+                exact = exact && tapSamples[2 * frame] == .125f && tapSamples[2 * frame + 1] == .25f &&
+                        mainSamples[2 * frame] == .0625f && mainSamples[2 * frame + 1] == .125f &&
+                        micSamples[frame] == .75f;
+            check(exact, "Monitor Off recorded the selected Post FX stereo signal before the source fader");
+        }
+        take.discard();
+    }
+}
 }
 int main() {
     try {
@@ -1090,6 +1196,7 @@ int main() {
 #endif
         stoppedDriverReleasesRetiredCapture();actualSessionBothWidths();punchCapturesOnlyTheBrace();
         sessionResamplingTapsMainAndExcludesDestinationRoutes();
+        sessionTrackTapsRecordWithMonitorOff();
         sessionLoopPasses();loopPunchKeepsEveryPass();loopClockChangeKeepsTheCapturedPrefix();
         loopBoundsAndCapacity();loopDiscontinuities();
     } catch(const std::exception& error) {

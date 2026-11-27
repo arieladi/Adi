@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/engine/project_view.hpp"
+#include "adi/track_audio_input.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/settings/store.hpp"
 #include "adi/ui/arm_edits.hpp"
@@ -558,6 +559,10 @@ class AdiRootComponent final : public juce::Component,
     // How many outputs the audio device has open (the highest open channel's number), for Cue Out's
     // stereo pairs (MX-08). Unset or 0: none known, and Cue Out offers only 1/2.
     std::function<int()> outputChannels;
+    std::function<std::vector<engine::TrackInputRoute>(std::int64_t)> trackAudioInputChoices;
+    std::function<std::optional<engine::TrackInputRoute>(std::int64_t)> trackAudioInput;
+    std::function<bool(engine::TrackInputRoute)> setTrackAudioInput;
+    std::function<bool(std::int64_t, std::string_view)> replaceTrackAudioInput;
     std::function<std::vector<std::int64_t>(std::int64_t)> trackAudioOutputChoices;
     std::function<bool(std::int64_t, std::int64_t)> setTrackAudioDestination;
     std::function<std::span<const ExternalAudioInput>()> externalAudioInputs;

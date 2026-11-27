@@ -104,6 +104,11 @@ NodeId RealizedGraph::outputFor(std::int64_t trackId) const noexcept {
     return (it == chains_.end()) ? kInvalidNode : it->second.tail;
 }
 
+NodeId RealizedGraph::trackInputTapSource(std::int64_t source, Tap tap) const noexcept {
+    const auto it = trackInputTapSources_.find({source, tap});
+    return it == trackInputTapSources_.end() ? kInvalidNode : it->second;
+}
+
 bool RealizedGraph::has(std::int64_t trackId) const noexcept {
     return chains_.find(trackId) != chains_.end();
 }
@@ -402,7 +407,7 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
         const auto from = !tapNode ? kInvalidNode : *tapNode ? r->graph_.find(**tapNode) : r->inputFor(input.source);
         const auto to = r->inputFor(input.destination);
         const auto name = trackRef(input.destination) + " input from " + trackRef(input.source);
-        if (!input.gate || from == kInvalidNode || to == kInvalidNode ||
+        if (from == kInvalidNode || to == kInvalidNode ||
             (input.tap != Tap::PreFx && input.tap != Tap::PostFx && input.tap != Tap::PostMixer)) {
             r->problems_.push_back(name + ": the tap or receiver is unavailable");
             continue;
@@ -411,6 +416,8 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
             r->problems_.push_back(name + ": would close a feedback loop");
             continue;
         }
+        r->trackInputTapSources_.emplace(std::pair{input.source, input.tap}, from);
+        if (!input.gate) continue; // Monitor Off still has a recording source.
         if (!placeOnce(input.gate, name, "a track input gate")) continue;
         const auto gate = add(*input.gate, 0);
         r->graph_.connect(from, gate, Bus::Sidechain);

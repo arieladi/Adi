@@ -21,6 +21,11 @@ struct ExternalAudioInput {
 };
 
 inline constexpr std::string_view kResamplingInput = "resampling";
+inline constexpr std::string_view kNoAudioInput = "none";
+
+inline bool isNoAudioInput(const std::optional<std::string> &ref) noexcept {
+    return ref && *ref == kNoAudioInput;
+}
 
 inline bool isResamplingInput(const std::optional<std::string> &ref) noexcept {
     return ref && *ref == kResamplingInput;

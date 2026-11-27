@@ -16,6 +16,7 @@
 #include "adi/row_ids.hpp"
 #include "adi/device_key_routes.hpp"
 #include "adi/track_audio_output.hpp"
+#include "adi/track_audio_input.hpp"
 #include "adi/recording_commands.hpp"
 #include "adi/render/host_dispatch.hpp"
 #include "adi/automation_splice_store.hpp"
@@ -367,6 +368,7 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
     : store_(std::move(s)), name_(std::move(name)), ops_(*store_, view_), views_(*store_),
       sessionState_(*store_), waveformSource_(std::make_shared<WaveformSource>(store_->path())),
       waveforms_(peaksFrom(waveformSource_)) {
+    trackInputStorage_ = hasTrackInputStorage(*store_);
     // Every refresh the submitter makes carries the session's overridden lanes (N26); the set is
     // the session's own member, alive as long as this document.
     ops_.followOverrides(session_.overriddenLanes());
@@ -587,6 +589,7 @@ void ProjectDocument::OpenJob::advance() {
             return;
         }
         doc.realisedGeneration_ = doc.view_.generation();
+        doc.syncStoredTrackAudioInputs();
         doc.parameterOps_.attachSession(doc.session_);
         doc.feed_.publish(doc.session_, doc.realisedGeneration_);
         doc.persistReportedLatencies();
@@ -950,6 +953,7 @@ bool ProjectDocument::synchronise() {
             return false;
         }
         refreshSessionSources();
+        syncStoredTrackAudioInputs();
         error_.clear();
     }
     // The session re-read the rows after the submitter's refresh, so an override it found there,
@@ -984,7 +988,7 @@ void ProjectDocument::setInputChannels(std::int32_t inputs) {
 }
 std::span<const std::uint32_t> ProjectDocument::channelsForInput(const std::optional<std::string> &ref,
                                                                 std::int32_t legacyCount) const noexcept {
-    if (isResamplingInput(ref))
+    if (isResamplingInput(ref) || isNoAudioInput(ref))
         return {};
     if (externalAudioInputs_) {
         if (const auto *input = resolveExternalAudioInput(*externalAudioInputs_, ref))
@@ -996,10 +1000,33 @@ std::span<const std::uint32_t> ProjectDocument::channelsForInput(const std::opti
     static constexpr std::array<std::uint32_t, 2> contiguous{0, 1};
     return std::span{contiguous}.first(legacyCount >= 2 ? 2u : 1u);
 }
+void ProjectDocument::syncStoredTrackAudioInputs() {
+    if (!trackInputStorage_)
+        return;
+    trackAudioInputs_ = readTrackAudioInputs(*store_);
+    if (trackAudioInputs_ == activeTrackAudioInputs_)
+        return;
+    std::string error;
+    if (session_.setTrackInputRoutes(trackAudioInputs_, error)) {
+        activeTrackAudioInputs_ = trackAudioInputs_;
+        return;
+    }
+    // Keep unavailable choices visible and retry them after later graph edits.
+    // Apply the available routes without substituting an external input.
+    std::vector<engine::TrackInputRoute> available;
+    for (const auto &route : trackAudioInputs_) {
+        available.push_back(route);
+        if (!session_.validateTrackInputRoutes(available, error))
+            available.pop_back();
+    }
+    if (session_.setTrackInputRoutes(available, error))
+        activeTrackAudioInputs_ = std::move(available);
+}
+
 void ProjectDocument::syncMonitorInputs() {
     std::vector<std::pair<std::int64_t, std::vector<std::uint32_t>>> wanted;
     for (const auto &t : session_.model().tracks) {
-        if (t.kind != "audio")
+        if (t.kind != "audio" || trackAudioInput(t.id))
             continue;
         const auto channels = channelsForInput(t.inputRef, inputChannels_);
         if (!channels.empty())
@@ -2152,6 +2179,80 @@ bool ProjectDocument::setDeviceKey(const DevicePanelData& target,std::optional<s
     feed_.publish(session_,realisedGeneration_);return true;
 }
 
+std::optional<engine::TrackInputRoute> ProjectDocument::trackAudioInput(std::int64_t destination) const {
+    const auto route = std::lower_bound(trackAudioInputs_.begin(), trackAudioInputs_.end(), destination,
+        [](const auto &entry, std::int64_t id) { return entry.destinationTrack < id; });
+    return route == trackAudioInputs_.end() || route->destinationTrack != destination
+        ? std::nullopt : std::optional{*route};
+}
+
+std::vector<engine::TrackInputRoute> ProjectDocument::trackAudioInputChoices(std::int64_t destination) {
+    if (!trackInputStorage_ || store_->readOnly() || recording_ || !synchronise())
+        return {};
+    auto proposed = activeTrackAudioInputs_;
+    std::erase_if(proposed, [destination](const auto &route) { return route.destinationTrack == destination; });
+    proposed.emplace_back();
+    std::vector<engine::TrackInputRoute> choices;
+    std::string error;
+    for (const auto &track : session_.model().tracks) {
+        if (track.id == destination || track.kind == "master" || track.kind == "vca")
+            continue;
+        for (const auto tap : {engine::Tap::PreFx, engine::Tap::PostFx, engine::Tap::PostMixer}) {
+            proposed.back() = {destination, track.id, tap};
+            if (session_.validateTrackInputRoutes(proposed, error))
+                choices.push_back(proposed.back());
+        }
+    }
+    return choices;
+}
+
+bool ProjectDocument::setTrackAudioInput(engine::TrackInputRoute route) {
+    if (!trackInputStorage_ || recording_) {
+        error_ = recording_ ? "Stop recording before changing a track's input." : "Track input storage is unavailable.";
+        return false;
+    }
+    if (!synchronise())
+        return false;
+    if (trackAudioInput(route.destinationTrack) == route)
+        return true;
+    auto proposed = activeTrackAudioInputs_;
+    std::erase_if(proposed, [&](const auto &entry) { return entry.destinationTrack == route.destinationTrack; });
+    proposed.push_back(route);
+    if (!session_.validateTrackInputRoutes(proposed, error_))
+        return false;
+    OpRequest noHardware;
+    noHardware.opType = "track.setInput";
+    noHardware.label = "Change Audio From";
+    noHardware.payload = {{"id", route.destinationTrack}, {"input", std::string(kNoAudioInput)}};
+    std::vector<OpRequest> edit{adi::setTrackAudioInput(route.destinationTrack, route), std::move(noHardware)};
+    const auto result = ops_.submit(std::move(edit));
+    error_ = result.error;
+    if (!result.ok || !synchronise())
+        return false;
+    feed_.publish(session_, realisedGeneration_);
+    return true;
+}
+
+bool ProjectDocument::replaceTrackAudioInput(std::int64_t destination, std::string_view external) {
+    if (recording_) {
+        error_ = "Stop recording before changing a track's input.";
+        return false;
+    }
+    if (!synchronise() || !trackAudioInput(destination))
+        return false;
+    OpRequest source;
+    source.opType = "track.setInput";
+    source.label = "Change Audio From";
+    source.payload = {{"id", destination}, {"input", std::string(external)}};
+    std::vector<OpRequest> edit{adi::setTrackAudioInput(destination, std::nullopt), std::move(source)};
+    const auto result = ops_.submit(std::move(edit));
+    error_ = result.error;
+    if (!result.ok || !synchronise())
+        return false;
+    feed_.publish(session_, realisedGeneration_);
+    return true;
+}
+
 std::vector<std::int64_t> ProjectDocument::trackAudioOutputChoices(std::int64_t source) {
     if (!synchronise())
         return {};
@@ -3268,6 +3369,11 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     spec.ringFrames = std::max<std::uint32_t>(spec.sampleRate * 2, spec.maxFrames * 8);
     for (const auto id : armed.audio) {
         const auto *track = current->findTrack(id);
+        if (const auto route = trackAudioInput(id)) {
+            spec.targets.push_back({id, {0, 1}, 0, engine::RecordingSource::TrackTap,
+                                    engine::TrackRecordingTap{route->sourceTrack, route->tap}});
+            continue;
+        }
         if (track && isResamplingInput(track->inputRef)) {
             spec.targets.push_back({id, {0, 1}, 0, engine::RecordingSource::Main});
             continue;

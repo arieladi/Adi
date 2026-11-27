@@ -340,6 +340,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     // SC-325 (ADR-0134 d7): the expression route remembered for a plug-in (format, uid), the default of a
     // new instance `loadPlugin` makes; the project then keeps it on the device row. Unset: Auto.
     std::function<std::optional<engine::RouteChoice>(const std::string &, const std::string &)> pluginRouteDefault;
+    std::vector<engine::TrackInputRoute> trackAudioInputChoices(std::int64_t destination);
+    [[nodiscard]] std::optional<engine::TrackInputRoute> trackAudioInput(std::int64_t destination) const;
+    bool setTrackAudioInput(engine::TrackInputRoute);
+    bool replaceTrackAudioInput(std::int64_t destination, std::string_view external);
     std::vector<std::int64_t> trackAudioOutputChoices(std::int64_t source);
     bool setTrackAudioOutput(std::span<const std::int64_t> sources, std::int64_t destination);
     bool addMixFunction(mix::Function, std::int64_t track);
@@ -462,6 +466,7 @@ class ProjectDocument final : public engine::BlockProcessor {
         std::int64_t id, const engine::DeviceRuntimeToken& expected);
     void refreshLimiterReductionSources();
     // The session's monitoring inputs for the tracks as they stand, given when they changed.
+    void syncStoredTrackAudioInputs();
     void syncMonitorInputs();
     std::span<const std::uint32_t> channelsForInput(const std::optional<std::string> &ref,
                                                    std::int32_t legacyCount) const noexcept;
@@ -469,6 +474,9 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::shared_ptr<ExternalInputMeter> externalInputMeter_ = std::make_shared<ExternalInputMeter>();
     std::int32_t inputChannels_ = 0;
     std::vector<std::pair<std::int64_t, std::vector<std::uint32_t>>> monitorInputs_;
+    bool trackInputStorage_ = false;
+    std::vector<engine::TrackInputRoute> trackAudioInputs_;
+    std::vector<engine::TrackInputRoute> activeTrackAudioInputs_;
     void persistReportedLatencies();
     void refreshReportedLatenciesForSave();
     bool followSaveAs(const StoreFileResult &, bool keptTake);

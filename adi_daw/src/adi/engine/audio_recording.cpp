@@ -2,6 +2,7 @@
 #include "adi/engine/audio_recording.hpp"
 #include "adi/engine/audio_memory.hpp"
 #include "adi/engine/publisher.hpp"
+#include "adi/engine/plan.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/engine/transport.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <exception>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -123,7 +125,13 @@ fs::path reserve(const fs::path& parent) {
     throw std::runtime_error("cannot reserve recording directory");
 }
 constexpr std::uint32_t hardwareChannels = 64, mainChannels = 2;
-using CaptureChannel = std::pair<RecordingSource, std::uint32_t>;
+constexpr std::size_t maxTargets = 256;
+struct CaptureChannel {
+    RecordingSource source;
+    std::size_t tapIndex;
+    std::uint32_t channel;
+    auto operator<=>(const CaptureChannel&) const = default;
+};
 }
 struct AudioInputRecorder::Job {
     static constexpr std::size_t maxPreviewBins = 4096;
@@ -136,7 +144,10 @@ struct AudioInputRecorder::Job {
     std::vector<RecordedTrack> tracks;
     std::vector<std::int64_t> trackIds;
     std::vector<std::int64_t> mainTrackIds;
+    std::vector<Slice::TrackTapBuffer> trackTapBuffers;
+    std::vector<float> trackTapAudio;
     std::vector<CaptureChannel> inputChannels;
+    std::vector<const float*> capturePlanes; // callback scratch sized with inputChannels
     std::vector<std::vector<std::size_t>> mappings;
     std::vector<std::unique_ptr<AudioRecordingSink>> writers;
     std::vector<std::vector<float>> output;
@@ -320,6 +331,7 @@ struct AudioInputRecorder::Job {
     bool preflight(const AudioIo& io,const Transport& transport,RecordingPunch punch,
                    const RecordingPunchWindow& window,const TempoMap* clock,std::uint64_t clockGeneration)noexcept {
         if(failure.load(std::memory_order_relaxed)!=RecordingFailure::None || transportEnded.load(std::memory_order_relaxed))return false;
+        if(clockGeneration<spec.firstGraphGeneration)return false;
         if(begun && !spec.loop && window!=punchWindow){fail(RecordingFailure::Discontinuity);return false;}
         if(!transport.playing() || punch==RecordingPunch::After) {
             if(begun)transportEnded.store(true,std::memory_order_release);
@@ -332,8 +344,8 @@ struct AudioInputRecorder::Job {
         if(io.frames==0)return false;
         if(io.frames<0 || static_cast<std::uint32_t>(io.frames)>spec.maxFrames){fail(RecordingFailure::BlockSize);return false;}
         const auto frames=static_cast<std::uint32_t>(io.frames);
-        for(const auto& [source,channel]:inputChannels)
-            if(source==RecordingSource::Hardware && (!io.in || io.numIn<=0 ||
+        for(const auto& input:inputChannels)
+            if(const auto channel=input.channel; input.source==RecordingSource::Hardware && (!io.in || io.numIn<=0 ||
                channel>=static_cast<std::uint32_t>(io.numIn) || !io.in[channel])) {
                 fail(RecordingFailure::MissingInput);return false;
             }
@@ -375,15 +387,22 @@ struct AudioInputRecorder::Job {
     }
     bool write(const AudioIo& io,const Transport& transport,const RecordingPunchWindow& window,
                std::span<const float* const> main)noexcept {
-        // Cancellation or a writer failure may have arrived while Main was rendering.
+        // Cancellation or a writer failure may have arrived while the graph was rendering.
         if(failure.load(std::memory_order_acquire)!=RecordingFailure::None)return false;
-        std::array<const float*,hardwareChannels+mainChannels> planes;
         std::size_t plane=0;
-        for(const auto& [source,channel]:inputChannels) {
-            if(source==RecordingSource::Main && (channel>=main.size() || !main[channel])) {
-                fail(RecordingFailure::MissingInput);return false;
+        for(const auto& [source,tapIndex,channel]:inputChannels) {
+            const float* samples=nullptr;
+            switch(source) {
+                case RecordingSource::Hardware: samples=io.in[channel]; break;
+                case RecordingSource::Main: samples=channel<main.size()?main[channel]:nullptr; break;
+                case RecordingSource::TrackTap: {
+                    const auto& tap=trackTapBuffers[tapIndex];
+                    if(tap.rendered)samples=tap.planes[channel];
+                    break;
+                }
             }
-            planes[plane++]=source==RecordingSource::Hardware?io.in[channel]:main[channel];
+            if(!samples){fail(RecordingFailure::MissingInput);return false;}
+            capturePlanes[plane++]=samples;
         }
         const auto frames=static_cast<std::uint32_t>(io.frames);
         const auto head=written.load(std::memory_order_relaxed);
@@ -395,7 +414,7 @@ struct AudioInputRecorder::Job {
             auto& pass=passes[passCount-1];pass.frames+=static_cast<std::uint64_t>(count);pass.timelineEndSample=at+count;offset+=count;
         }
         for(std::uint32_t frame=0;frame<frames;++frame)for(std::size_t channel=0;channel<inputChannels.size();++channel)
-            ring[static_cast<std::size_t>((head+frame)%spec.ringFrames)*inputChannels.size()+channel]=planes[channel][frame];
+            ring[static_cast<std::size_t>((head+frame)%spec.ringFrames)*inputChannels.size()+channel]=capturePlanes[channel][frame];
         if(!begun){
             if(!spec.loop)punchWindow=window;
             firstSample.store(position,std::memory_order_relaxed);transportRevision=transport.revision();begun=true;
@@ -453,38 +472,60 @@ bool AudioInputRecorder::start(const AudioRecordingSpec& spec,std::string& error
         if(audio::onAudioThread)throw std::runtime_error("start recording off callback");
         if(impl_->job)throw std::runtime_error("a recording is still pending");
         if(spec.workFolder.empty() || spec.sampleRate<8000 || spec.sampleRate>768000 || spec.maxFrames==0 || spec.maxFrames>16384 ||
-           spec.ringFrames<spec.maxFrames || spec.targets.empty() || spec.targets.size()>256)throw std::runtime_error("invalid recording format or buffer bounds");
+           spec.ringFrames<spec.maxFrames || spec.targets.empty() || spec.targets.size()>maxTargets)throw std::runtime_error("invalid recording format or buffer bounds");
         if(spec.format!=audio::WavFormat::Float32 && spec.format!=audio::WavFormat::Pcm16 && spec.format!=audio::WavFormat::Pcm24)throw std::runtime_error("invalid recording encoding");
         if(spec.loop && (spec.loop->beginSample<0 || spec.loop->endSample<=spec.loop->beginSample || spec.loop->maxPasses==0 || spec.loop->maxPasses>65536))
             throw std::runtime_error("invalid recording loop bounds or pass capacity");
         auto job=std::make_shared<Job>();job->spec=spec;std::set<std::int64_t> targetIds;std::set<CaptureChannel> channels;
+        std::map<TrackRecordingTap,std::size_t> tapIndices;
         if(spec.loop)job->passes.resize(spec.loop->maxPasses);
         for(const auto& target:spec.targets) {
             if(target.trackId<=0 || !targetIds.insert(target.trackId).second || target.channels.empty() ||
                target.channels.size()>hardwareChannels)throw std::runtime_error("invalid or duplicate recording track");
-            if(target.source!=RecordingSource::Hardware && target.source!=RecordingSource::Main)
+            const bool trackTap=target.source==RecordingSource::TrackTap;
+            if(target.source!=RecordingSource::Hardware && target.source!=RecordingSource::Main && !trackTap)
                 throw std::runtime_error("invalid recording source");
-            const auto limit=target.source==RecordingSource::Main?mainChannels:hardwareChannels;
+            if(trackTap!=target.trackTap.has_value())throw std::runtime_error("invalid track tap recording source");
+            std::size_t tapIndex=0;
+            if(trackTap) {
+                const auto& tap=*target.trackTap;
+                if(tap.sourceTrack<=0 || tap.sourceTrack==target.trackId ||
+                   (tap.tap!=Tap::PreFx && tap.tap!=Tap::PostFx && tap.tap!=Tap::PostMixer))
+                    throw std::runtime_error("invalid track recording tap");
+                const auto [entry,added]=tapIndices.try_emplace(tap,job->trackTapBuffers.size());
+                tapIndex=entry->second;
+                if(added)job->trackTapBuffers.push_back({tap});
+            }
+            const auto limit=target.source==RecordingSource::Hardware?hardwareChannels:mainChannels;
             std::set<std::uint32_t> unique;
             for(const auto channel:target.channels) {
                 if(channel>=limit || !unique.insert(channel).second)throw std::runtime_error("invalid or duplicate input channel");
-                channels.emplace(target.source,channel);
+                channels.insert({target.source,tapIndex,channel});
             }
             if(target.source==RecordingSource::Main)job->mainTrackIds.push_back(target.trackId);
         }
         std::sort(job->mainTrackIds.begin(),job->mainTrackIds.end());
-        if(static_cast<std::uint64_t>(spec.ringFrames)*channels.size()*sizeof(float)>256ULL*1024*1024)throw std::runtime_error("recording ring exceeds memory bound");
+        const auto tapSamples=job->trackTapBuffers.size()*2*spec.maxFrames;
+        const auto ringSamples=static_cast<std::uint64_t>(spec.ringFrames)*channels.size();
+        if((ringSamples+tapSamples)*sizeof(float)>256ULL*1024*1024)throw std::runtime_error("recording buffers exceed memory bound");
+        job->trackTapAudio.resize(tapSamples);
+        for(std::size_t i=0;i<job->trackTapBuffers.size();++i) {
+            auto* left=job->trackTapAudio.data()+i*2*spec.maxFrames;
+            job->trackTapBuffers[i].planes={left,left+spec.maxFrames};
+        }
         job->trackIds.assign(targetIds.begin(),targetIds.end());
         job->inputChannels.assign(channels.begin(),channels.end());job->ring.resize(static_cast<std::size_t>(spec.ringFrames)*channels.size());job->readBuffer.resize(4096*channels.size());
+        job->capturePlanes.resize(channels.size());
         owned=reserve(spec.workFolder);job->directory=owned;
         for(std::size_t index=0;index<spec.targets.size();++index) {
             const auto& target=spec.targets[index];const auto file=owned/("take-"+std::to_string(index)+".wav");
             const auto width=static_cast<std::uint16_t>(target.channels.size());
             job->tracks.push_back({target.trackId,width,file,spec.loop ? std::nullopt : target.placementOffsetSamples});
             std::vector<std::size_t> mapping;
+            const auto tapIndex=target.trackTap?tapIndices.at(*target.trackTap):0;
             for(const auto channel:target.channels)
                 mapping.push_back(static_cast<std::size_t>(std::lower_bound(job->inputChannels.begin(),job->inputChannels.end(),
-                    CaptureChannel{target.source,channel})-job->inputChannels.begin()));
+                    CaptureChannel{target.source,tapIndex,channel})-job->inputChannels.begin()));
             job->mappings.push_back(std::move(mapping));job->output.emplace_back(4096*target.channels.size());
             auto writer=factory?factory(file,spec.sampleRate,width,spec.format):std::make_unique<WaveSink>(file,spec.sampleRate,width,spec.format);
             if(!writer)throw std::runtime_error("recording writer was not created");
@@ -562,6 +603,9 @@ std::span<const std::int64_t> AudioInputRecorder::Slice::tracks() const noexcept
 std::span<const std::int64_t> AudioInputRecorder::Slice::resamplingTracks() const noexcept {
     return valid()?std::span<const std::int64_t>{job_->mainTrackIds}:std::span<const std::int64_t>{};
 }
+std::span<AudioInputRecorder::Slice::TrackTapBuffer> AudioInputRecorder::Slice::trackTaps() noexcept {
+    return valid() && !finished_ ? std::span<TrackTapBuffer>{job_->trackTapBuffers} : std::span<TrackTapBuffer>{};
+}
 bool AudioInputRecorder::Slice::write(std::span<const float* const> main) noexcept {
     if(!valid() || std::exchange(finished_,true))return false;
     return job_->write(io_,*transport_,window_,main);
@@ -570,8 +614,10 @@ AudioInputRecorder::Slice AudioInputRecorder::beginCapture(const AudioIo& io,con
     RecordingPunch punch,const RecordingPunchWindow& window,const TempoMap* clock,std::uint64_t clockGeneration) noexcept {
     ++impl_->driverSlice;
     SnapshotPublisher<Impl::State>::AudioRead state(*impl_->published);
-    if(state.valid() && state->job && state->job->preflight(io,transport,punch,window,clock,clockGeneration))
+    if(state.valid() && state->job && state->job->preflight(io,transport,punch,window,clock,clockGeneration)) {
+        for(auto& tap:state->job->trackTapBuffers)tap.rendered=false;
         return Slice(*state->job,io,transport,window,impl_->driverSlice);
+    }
     return {};
 }
 std::span<const std::int64_t> AudioInputRecorder::capture(const AudioIo& io,const Transport& transport,

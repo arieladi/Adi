@@ -37,6 +37,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -131,7 +132,7 @@ struct TrackInputPoint {
     std::int64_t destination = 0;
     std::int64_t source = 0;
     Tap tap = Tap::PostMixer;
-    Node* gate = nullptr; // borrows the tapped audio from its sidechain input
+    Node* gate = nullptr; // nullptr for record only, otherwise receives the tap at its sidechain input
 };
 
 struct RealizeOptions {
@@ -196,6 +197,7 @@ public:
     /// Where signal LEAVES this track: the last device, or the junction when
     /// there are none. Downstream edges are made FROM this.
     [[nodiscard]] NodeId outputFor(std::int64_t trackId) const noexcept;
+    [[nodiscard]] NodeId trackInputTapSource(std::int64_t source, Tap tap) const noexcept;
 
     /// `kInvalidNode` for a VCA and for a track that is not in the plan.
     [[nodiscard]] bool has(std::int64_t trackId) const noexcept;
@@ -335,6 +337,7 @@ private:
     /// Only the nodes realisation itself created. Devices are owned elsewhere.
     std::vector<std::unique_ptr<Node>> owned_;
     std::unordered_map<std::int64_t, Chain> chains_;
+    std::map<std::pair<std::int64_t, Tap>, NodeId> trackInputTapSources_;
     std::vector<EdgeRecord> planEdges_;
     std::vector<ChainRecord> chainEdges_;
     std::vector<Node*> loopReaders_;

@@ -4162,11 +4162,13 @@ bool AdiRootComponent::setAudioInput(std::int64_t id, std::string_view ref) {
     const auto *track = current ? current->findTrack(id) : nullptr;
     if (!track || track->kind != "audio")
         return fail("Choose an audio track to change its input.");
-    if (ref != kResamplingInput) {
+    if (ref != kResamplingInput && ref != kNoAudioInput) {
         const auto choices = audioInputs();
         if (std::none_of(choices.begin(), choices.end(), [&](const auto &choice) { return choice.ref == ref; }))
             return fail("That external input is unavailable. Open Audio Settings to configure inputs.");
     }
+    if (trackAudioInput && trackAudioInput(id) && replaceTrackAudioInput)
+        return replaceTrackAudioInput(id, ref);
     if (track->inputRef && *track->inputRef == ref)
         return true;
     return submitEdit("track.setInput", {{"id", id}, {"input", std::string(ref)}}, "Audio From");

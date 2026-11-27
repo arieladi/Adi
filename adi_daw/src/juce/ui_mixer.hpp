@@ -237,6 +237,7 @@ class MixerStrip final : public juce::Component,
     void setDropPreview(bool);
     void paintInOut(juce::Graphics &, int x) const;
     const char *audioInputLabel() const;
+    const char *audioInputSourceLabel() const noexcept;
     bool resampling() const noexcept;
     void showAudioInputMenu();
 

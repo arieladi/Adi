@@ -1622,6 +1622,24 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto *device = manager_.getCurrentAudioDevice();
             return device != nullptr ? device->getActiveOutputChannels().getHighestBit() + 1 : 0;
         };
+        root->trackAudioInputChoices = [this](std::int64_t receiver) {
+            return document_->trackAudioInputChoices(receiver);
+        };
+        root->trackAudioInput = [this](std::int64_t receiver) {
+            return document_->trackAudioInput(receiver);
+        };
+        root->setTrackAudioInput = [this](engine::TrackInputRoute route) {
+            const bool ok = document_->setTrackAudioInput(route);
+            if (root_)
+                root_->say(ok ? std::string{} : document_->error());
+            return ok;
+        };
+        root->replaceTrackAudioInput = [this](std::int64_t receiver, std::string_view external) {
+            const bool ok = document_->replaceTrackAudioInput(receiver, external);
+            if (root_)
+                root_->say(ok ? std::string{} : document_->error());
+            return ok;
+        };
         root->trackAudioOutputChoices = [this](std::int64_t source) {
             return document_->trackAudioOutputChoices(source);
         };

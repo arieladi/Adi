@@ -4,10 +4,13 @@
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
+#include "adi/track_audio_input.hpp"
 #include "adi/track_image.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
 
 namespace {
@@ -151,6 +154,95 @@ void copyAGroup() {
     }
     check(refused, "a clipboard cannot attach a different sample that took the old media ID");
 }
+
+void trackAudioInputHistoryAndCopy() {
+    Project project;
+    auto& store = *project.store;
+    OpJournal journal(store);
+    History history(store);
+    using engine::Tap;
+    using engine::TrackInputRoute;
+    const TrackInputRoute first{101, 104, Tap::PreFx};
+    const TrackInputRoute replacement{101, 200, Tap::PostFx};
+    const TrackInputRoute outside{200, 101, Tap::PostMixer};
+
+    check(!hasTrackInputStorage(store) && readTrackAudioInputs(store).empty() &&
+              !journal.commit(setTrackAudioInput(first.destinationTrack, first)).ok,
+          "a legacy project has no Audio From routes until the staged schema is installed");
+    std::ifstream file(ADI_TRACK_ROUTING_SCHEMA, std::ios::binary);
+    if (!file) throw std::runtime_error("could not read staged track routing schema");
+    const std::string sql{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    store.db().exec(sql);
+
+    check(hasTrackInputStorage(store) && journal.commit(setTrackAudioInput(first.destinationTrack, first)).ok &&
+              readTrackAudioInputs(store) == std::vector{first},
+          "a MIDI track's Pre FX audio route is persisted with the receiver as its owner");
+    check(journal.commit(setTrackAudioInput(replacement.destinationTrack, replacement)).ok &&
+              readTrackAudioInputs(store) == std::vector{replacement} &&
+              history.undo().ok && readTrackAudioInputs(store) == std::vector{first} &&
+              history.redo().ok && readTrackAudioInputs(store) == std::vector{replacement},
+          "changing Audio From and its tap is one undoable edit");
+    check(journal.commit(setTrackAudioInput(101, std::nullopt)).ok && readTrackAudioInputs(store).empty() &&
+              history.undo().ok && readTrackAudioInputs(store) == std::vector{replacement},
+          "clearing Audio From restores the previous source and tap on Undo");
+
+    const auto head = journal.headSeq();
+    const std::array invalid{
+        setTrackAudioInput(101, TrackInputRoute{101, 101, Tap::PostMixer}),
+        setTrackAudioInput(101, TrackInputRoute{101, 900, Tap::PostMixer}),
+        setTrackAudioInput(101, TrackInputRoute{101, 12345, Tap::PostMixer}),
+        setTrackAudioInput(104, TrackInputRoute{104, 101, Tap::PostMixer}),
+        op("routing.setTrackAudioInput", {{"id", 101}, {"source", 200}}),
+        op("routing.setTrackAudioInput", {{"id", 101}, {"source", 200}, {"tap", "post_midi_fx"}}),
+    };
+    for (const auto& request : invalid)
+        check(!journal.commit(request).ok, "refuse malformed or unavailable audio routes");
+    check(journal.headSeq() == head && readTrackAudioInputs(store) == std::vector{replacement},
+          "refused route changes leave audio storage and history untouched");
+
+    check(journal.commit(setTrackAudioInput(first.destinationTrack, first)).ok &&
+              journal.commit(setTrackAudioInput(outside.destinationTrack, outside)).ok,
+          "prepare internal and external Audio From dependencies for copying");
+    store.db().exec("INSERT INTO tracks(id,kind,name) VALUES(201,'midi','Reserved');"
+                    "INSERT INTO track_inputs VALUES(201,200,'post_midi_fx');");
+    check(readTrackAudioInputs(store) == std::vector{first, outside},
+          "the staged MIDI tap is outside the audio reader");
+
+    const auto duplicate = [&](std::int64_t source, const char* kind) {
+        const auto captured = detail::captureTrackForCopy(store.db(), source);
+        const auto copied = detail::copyTrackContents(store.db(), captured, 0, 4);
+        const auto id = copied.at("root").get<std::int64_t>();
+        const auto created = journal.commit(op("track.create", {{"id", id}, {"kind", kind}, {"contents", copied}}));
+        if (!created.ok) throw std::runtime_error("track copy failed: " + created.error);
+        return id;
+    };
+    const auto group = duplicate(100, "group");
+    SQLite::Statement groupRoute(store.db(), "SELECT t.track_id,t.source_track_id,t.tap FROM track_inputs t "
+                                             "JOIN tracks dst ON dst.id=t.track_id "
+                                             "JOIN tracks src ON src.id=t.source_track_id "
+                                             "WHERE dst.parent_id=? AND src.parent_id IN "
+                                             "(SELECT id FROM tracks WHERE parent_id=?)");
+    groupRoute.bind(1, group);
+    groupRoute.bind(2, group);
+    check(groupRoute.executeStep() && groupRoute.getColumn(2).getString() == "pre_fx" &&
+              readTrackAudioInputs(store).size() == 3 &&
+              project.scalar("SELECT source_track_id FROM track_inputs WHERE track_id=200") == 101,
+          "a group copy remaps its owned receiver and source without recabling an external receiver");
+    groupRoute.reset();
+
+    const auto receiver = duplicate(200, "audio");
+    const TrackInputRoute copiedOutside{receiver, 101, Tap::PostMixer};
+    check(readTrackAudioInputs(store).size() == 4 && readTrackAudioInputs(store).back() == copiedOutside &&
+              project.scalar("SELECT source_track_id FROM track_inputs WHERE track_id=201") == 200,
+          "copying only the receiver retains its external source without copying another receiver");
+
+    const auto beforeDelete = readTrackAudioInputs(store);
+    check(journal.commit(op("track.delete", {{"id", 104}})).ok &&
+              project.scalar("SELECT count(*) FROM track_inputs WHERE track_id=101") == 0 &&
+              history.undo().ok && readTrackAudioInputs(store) == beforeDelete,
+          "deleting a source cascades to its route and Undo restores the receiver's original tap");
+}
+
 void batchAndConflicts() {
     Project project;auto& store=*project.store;const auto before=digestProject(store).text;
     std::array<OpRequest,2> batch={op("track.delete",{{"id",100}}),op("track.rename",{{"id",200},{"name","Kept"}})};
@@ -197,4 +289,4 @@ void legacyAndReplay() {
     {SQLite::Transaction transaction(first->db());check(OpRegistry::instance().find("track.create")->apply(context,{{"id",3},{"kind","audio"},{"name","Legacy"},{"parent",nullptr},{"index",4}},why),"old four-field captured inverse remains playable");transaction.commit();}
 }
 }
-int main(){try{fullInverse();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{fullInverse();mainCannotBeDeleted();copyAGroup();trackAudioInputHistoryAndCopy();batchAndConflicts();ungroupAndGuards();legacyAndReplay();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

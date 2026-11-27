@@ -173,6 +173,7 @@ public:
     /// head or tail -- a clip reader pushing into `inputFor`, or a device
     /// chain being registered. Same lifetime warning as `currentGraph`.
     [[nodiscard]] RealizedGraph* current() const noexcept { return live_; }
+    [[nodiscard]] std::uint64_t currentGeneration() const noexcept { return pub_.publishedSeq(); }
 
     /// Applied to each graph as it is built. Kept on the host because it
     /// outlives any one graph (ADR-0088).
@@ -269,6 +270,7 @@ public:
         bool process(const AudioIo&) noexcept;
         /// Copy this slice's program before presentation and hardware routing.
         [[nodiscard]] bool copyMainOutput(const AudioIo&) const noexcept;
+        [[nodiscard]] bool copyTrackInputTap(std::int64_t source, Tap tap, const AudioIo&) const noexcept;
     private:
         friend class GraphHost;
         explicit RenderBlock(GraphHost&) noexcept;

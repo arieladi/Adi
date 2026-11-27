@@ -315,6 +315,8 @@ public:
     bool setAudioMonitorInputs(std::span<const RecordingTarget>);
     /// Owner only. Replace this session's receiver-side audio monitoring routes.
     bool setTrackInputRoutes(std::span<const TrackInputRoute>, std::string& error);
+    /// Owner only. Check the proposed complete route set without publishing it.
+    bool validateTrackInputRoutes(std::span<const TrackInputRoute>, std::string& error);
 
     /// Drain plugin callbacks, answer restart requests, free retired graphs.
     /// Returns true when a latency change was applied.

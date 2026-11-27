@@ -4,6 +4,9 @@
 #include "adi/engine/process.hpp"
 #include "adi/engine/transport.hpp"
 #include "adi/media/peaks.hpp"
+#include <array>
+#include <compare>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -16,17 +19,24 @@ namespace adi::engine {
 class Transport;
 struct AudioMemorySnapshot;
 struct TempoMap;
+enum class Tap : std::uint8_t;
 struct AudioMemoryTakeSpec {
     std::filesystem::path workFolder;
     std::string sourceProject; // resolved by recording::captureMemory on the owner
     std::int64_t trackId=0,startSample=0; // explicit destination timeline, NOT input stream clock
 };
-enum class RecordingSource : std::uint8_t { Hardware, Main };
+enum class RecordingSource : std::uint8_t { Hardware, Main, TrackTap };
+struct TrackRecordingTap {
+    std::int64_t sourceTrack = 0;
+    Tap tap{};
+    auto operator<=>(const TrackRecordingTap&) const = default;
+};
 struct RecordingTarget {
     std::int64_t trackId=0;
     std::vector<std::uint32_t> channels; // indices in the selected source
     std::optional<std::int64_t> placementOffsetSamples{}; // linear take override for this track
     RecordingSource source=RecordingSource::Hardware;
+    std::optional<TrackRecordingTap> trackTap{};
 };
 /// Explicit frozen sample-domain loop contract. One row per nonempty pass,
 /// allocated before callback publication. Musical loop retiming ends this job.
@@ -56,6 +66,7 @@ struct AudioRecordingSpec {
     std::vector<RecordingTarget> targets;
     std::optional<AudioRecordingLoop> loop; // absent retains linear capture
     std::int64_t placementOffsetSamples = 0; // captured with the device settings for a linear take
+    std::uint64_t firstGraphGeneration = 0; // Session pins this for named graph inputs
 };
 enum class RecordingFailure : std::uint8_t {None,Overflow,MissingInput,BlockSize,Discontinuity,Cancelled,Io,NoFrames,InvalidCapture,PassLimit};
 struct RecordedTrack {
@@ -161,9 +172,17 @@ public:
         Slice& operator=(const Slice&) = delete;
         [[nodiscard]] std::span<const std::int64_t> tracks() const noexcept;
         [[nodiscard]] std::span<const std::int64_t> resamplingTracks() const noexcept;
+        struct TrackTapBuffer {
+            TrackRecordingTap source;
+            std::array<float*, 2> planes{};
+            bool rendered = false;
+        };
+        // One owner-allocated stereo buffer per distinct tap. Fill it from
+        // this slice's graph and mark it rendered before calling write().
+        [[nodiscard]] std::span<TrackTapBuffer> trackTaps() noexcept;
         // Valid once, before the transport advances or another slice begins.
         // Hardware-only capture needs no Main planes. Missing planes for a
-        // resampling target fail the whole slice without changing its prefix.
+        // rendered target fail the whole slice without changing its prefix.
         bool write(std::span<const float* const> main = {}) noexcept;
     private:
         friend class AudioInputRecorder;

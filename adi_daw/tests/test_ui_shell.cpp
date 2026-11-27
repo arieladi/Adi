@@ -15679,6 +15679,87 @@ void armFollowsSelection(AppCommands &commands, const std::filesystem::path &dir
               !states().at(3).armed && !states().at(4).armed,
           "a focused text editor keeps plain C [SC-264]");
 }
+void trackAudioInputMenus(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    const auto project = dir / "track-audio-input.adi";
+    auto seed = ProjectDocument::open(project, true, {}, error);
+    check(seed != nullptr, "SC-277: seed a project for Audio From taps");
+    if (!seed)
+        return;
+    seed->store().db().exec("CREATE TABLE track_inputs ("
+        "track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,"
+        "source_track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,"
+        "tap TEXT NOT NULL);");
+    seed.reset();
+    auto document = ProjectDocument::open(project, false, {}, error);
+    check(document != nullptr, "SC-277: open the project with the staged input table");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "track-audio-input");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.trackAudioInput = [&](std::int64_t receiver) { return document->trackAudioInput(receiver); };
+    root.trackAudioInputChoices = [&](std::int64_t receiver) { return document->trackAudioInputChoices(receiver); };
+    root.setTrackAudioInput = [&](engine::TrackInputRoute route) { return document->setTrackAudioInput(route); };
+    root.replaceTrackAudioInput = [&](std::int64_t id, std::string_view ref) {
+        return document->replaceTrackAudioInput(id, ref);
+    };
+    root.setSize(1440, 1200);
+    if (!root.state().inOut)
+        root.command(AppCommands::ToggleInOut);
+    check(root.submitEdit("track.create", {{"id", 77}, {"kind", "audio"}, {"name", "Vocals"}}, "Create Track"),
+          "SC-277: create a named source track");
+    root.frame();
+    const auto findStrip = [](MixerPanel &panel) -> MixerStrip * {
+        for (const auto &strip : panel.strips())
+            if (strip->isVisible() && strip->track() == 4)
+                return strip.get();
+        return nullptr;
+    };
+    const auto pick = [](MixerStrip *strip, juce::Point<float> point, const char *name, const char *tap) {
+        if (!strip)
+            return false;
+        bool chosen = false;
+        const auto choose = [&](const juce::PopupMenu::Item &item) {
+            if (item.action) {
+                item.action();
+                chosen = true;
+            }
+        };
+        strip->onAudioInputMenu = [&](juce::PopupMenu menu) {
+            for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+                const auto &item = it.getItem();
+                if (item.text != name)
+                    continue;
+                if (!tap) {
+                    choose(item);
+                } else if (item.subMenu) {
+                    for (juce::PopupMenu::MenuItemIterator next(*item.subMenu); next.next();)
+                        if (next.getItem().text == tap)
+                            choose(next.getItem());
+                }
+            }
+        };
+        strip->mouseDown(pressAt(*strip, point, juce::ModifierKeys::leftButtonModifier));
+        strip->onAudioInputMenu = {};
+        return chosen;
+    };
+    check(pick(findStrip(root.mixer), {10.f, 8.f}, "Vocals", "Post FX") &&
+              document->trackAudioInput(4) == engine::TrackInputRoute{4, 77, engine::Tap::PostFx},
+          "SC-277: the Arrangement chooses a receiving track's source and Post FX tap");
+    if (!root.state().mixerView)
+        root.command(AppCommands::ToggleMixerView);
+    if (!root.state().mixerInOut)
+        root.command(AppCommands::ToggleMixerInOut);
+    root.resizeMixerView(360);
+    root.frame();
+    check(pick(findStrip(root.mixerView), {10.f, 38.f}, "Resampling", nullptr) &&
+              !document->trackAudioInput(4),
+          "SC-277: Mixer View can replace a track tap with Resampling");
+    check(root.command(AppCommands::Undo) &&
+              document->trackAudioInput(4) == engine::TrackInputRoute{4, 77, engine::Tap::PostFx},
+          "SC-277: one Undo restores the track input and the old input choice");
+}
 void trackAudioOutputMenus(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "track-audio-output.adi", true, {}, error);
@@ -25456,6 +25537,7 @@ int main(int argc, char **argv) {
     trace("automationArm", [&] { automationArm(commands, temp.path()); });
     trace("armFollowsSelection", [&] { armFollowsSelection(commands, temp.path()); });
     trace("externalAudioInputMenus", [&] { externalAudioInputMenus(commands, temp.path()); });
+    trace("trackAudioInputMenus", [&] { trackAudioInputMenus(commands, temp.path()); });
     trace("trackAudioOutputMenus", [&] { trackAudioOutputMenus(commands, temp.path()); });
     trace("selectionArmsTrack", [&] { selectionArmsTrack(commands, temp.path()); });
     trace("armAndRecord", [&] { armAndRecord(commands, temp.path()); });

@@ -320,6 +320,12 @@ bool GraphHost::RenderBlock::process(const AudioIo& io) noexcept {
 bool GraphHost::RenderBlock::copyMainOutput(const AudioIo& io) const noexcept {
     return valid() && snapshot_->graph().graph().copyMainOutput(io);
 }
+bool GraphHost::RenderBlock::copyTrackInputTap(std::int64_t source, Tap tap, const AudioIo& io) const noexcept {
+    if (!valid()) return false;
+    const auto& graph = snapshot_->graph();
+    const auto node = graph.trackInputTapSource(source, tap);
+    return node != kInvalidNode && graph.graph().copyNodeOutput(node, io);
+}
 void GraphHost::process(const AudioIo& io) noexcept {
     auto block = beginRender();
     (void)block.process(io);
