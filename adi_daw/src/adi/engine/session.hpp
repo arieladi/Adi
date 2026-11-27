@@ -598,6 +598,7 @@ private:
     // Borrowed from the recorder for one rendered slice. Graph workers join
     // before the driver clears it or acquires the next recorder snapshot.
     std::span<const std::int64_t> recordingAudioTracks_;
+    std::span<const std::int64_t> resamplingAudioTracks_;
     std::string recordingProject_;
     // Message-thread construction/publication; audio reads one immutable view
     // per block. No model_ or spec_ access from process while refresh rebuilds.
@@ -613,6 +614,7 @@ private:
         mutable std::vector<const float *> inputSlice;
         mutable std::vector<float *> outputSlice;
         mutable std::vector<double *> outputSlice64;
+        mutable std::vector<float> resamplingMain; // two owner-prepared planes, at the callback stride
         std::int64_t loopBegin=0,loopEnd=0;
     std::int64_t punchOutSample=0; // brace end without the one-frame minimum for loops
         TempoMap tempo;

@@ -20,6 +20,12 @@ struct ExternalAudioInput {
     std::vector<std::uint32_t> channels;
 };
 
+inline constexpr std::string_view kResamplingInput = "resampling";
+
+inline bool isResamplingInput(const std::optional<std::string> &ref) noexcept {
+    return ref && *ref == kResamplingInput;
+}
+
 inline const ExternalAudioInput *resolveExternalAudioInput(std::span<const ExternalAudioInput> inputs,
                                                           const std::optional<std::string> &ref) noexcept {
     const std::string_view wanted = ref ? std::string_view(*ref) : "ext:stereo:1";

@@ -369,6 +369,12 @@ bool Session::startRecording(const AudioRecordingSpec& options,std::string& erro
         if(track==model_.tracks.end() || !recordArmed(*track) || (track->kind!="audio" && track->kind!="midi")) {
             error="Recording target must be an armed audio or MIDI track";return false;
         }
+        if (target.source == RecordingSource::Main &&
+            (track->kind != "audio" || track->frozen || frozenGroupChildren_.contains(track->id) ||
+             !spec_.performanceState || spec_.offline || spec_.exporting)) {
+            error = "Resampling needs an armed, unfrozen audio track in a live session";
+            return false;
+        }
     }
     auto captured=options;captured.sourceProject=recordingProject_;
     return recording_->start(captured,error);
@@ -1185,6 +1191,8 @@ bool Session::rebuild() {
     timing->inputSlice.resize(64);
     timing->outputSlice.resize(static_cast<std::size_t>(std::max(64, spec_.channels)));
     timing->outputSlice64.resize(timing->outputSlice.size());
+    if (spec_.maxFrames > 0 && spec_.performanceState && !spec_.offline && !spec_.exporting)
+        timing->resamplingMain.resize(static_cast<std::size_t>(spec_.maxFrames) * 2);
     // Same construction as MidiClips: TempoMap integrates STEP tempos, even
     // when a stored event requests a ramp. Do not create a second converter.
     for (const auto& e : playbackModel_.tempo)
@@ -2636,6 +2644,7 @@ const TransportInfo* Session::TimingView::beginBlock()const noexcept {
     const StripLaneBindings* overlay=gestureAudio?gestureAudio->apply(gestureGeneration):nullptr;
     applyLoop();
     blockInfo=at(session->transport_);
+    blockInfo.resamplingTracks = session->resamplingAudioTracks_;
     blockInfo.deviceClock = &session->transport_;
     blockInfo.deviceClockContext = this;
     blockInfo.devicePosition = [](const void* context, std::int64_t sample) noexcept {
@@ -2914,10 +2923,15 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         tail.out64 = io.out64 ? timing->outputSlice64.data() : nullptr;
         return process(tail, captureRecording);
     }
-    session_.recordingAudioTracks_ = captureRecording
-        ? session_.recording_->capture(io, session_.transport_, punch, punchWindow,
-                                       timing ? &timing->tempo : nullptr, graph_.generation())
-        : std::span<const std::int64_t>{};
+    auto audioCapture = captureRecording
+        ? session_.recording_->beginCapture(io, transport, punch, punchWindow,
+                                            timing ? &timing->tempo : nullptr, graph_.generation())
+        : AudioInputRecorder::Slice{};
+    session_.resamplingAudioTracks_ = audioCapture.resamplingTracks();
+    const bool resampling = !session_.resamplingAudioTracks_.empty();
+    bool capturedAudio = !resampling && audioCapture.write();
+    session_.recordingAudioTracks_ = resampling || capturedAudio
+        ? audioCapture.tracks() : std::span<const std::int64_t>{};
     session_.playbackRunning_.store(session_.transport_.playing(), std::memory_order_release);
     AudioIo block = io;
     if (timing) {
@@ -2935,14 +2949,33 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         inputMonitors->channels = io.numIn;
     }
     const bool rendered = graph_.process(block);
+    if (resampling) {
+        std::span<const float* const> main;
+        std::array<const float*, 2> readable{};
+        if (rendered && timing && !timing->resamplingMain.empty()) {
+            auto* channels = timing->resamplingMain.data();
+            float* planes[]{channels, channels + timing->spec.maxFrames};
+            AudioIo tap;
+            tap.out = planes;
+            tap.numOut = 2;
+            tap.frames = io.frames;
+            if (graph_.copyMainOutput(tap)) {
+                readable = {planes[0], planes[1]};
+                main = readable;
+            }
+        }
+        capturedAudio = audioCapture.write(main);
+    }
     // MIDI can still report Recording after a locate outside the punch. Only
     // a playing slice inside the punch can contribute to the capture gate.
     const bool capturing = captureRecording
-        ? !session_.recordingAudioTracks_.empty() ||
+        ? capturedAudio ||
               (transport.playing() && punch == RecordingPunch::Within &&
                session_.midiInputCapture_->state() == MidiCaptureState::Recording)
         : transport.playing() && session_.recordingForDevices_.load(std::memory_order_acquire);
     session_.recordingAudioTracks_ = {};
+    session_.resamplingAudioTracks_ = {};
+    if (timing) timing->blockInfo.resamplingTracks = {};
     if (inputMonitors) {
         inputMonitors->input = nullptr;
         inputMonitors->channels = 0;
