@@ -24,7 +24,7 @@ public:
         if (session_ == session)
             return;
         stopTimer();
-        releaseAll();
+        releaseAll(true);
         bindings_.clear();
         routes_.clear();
         session_ = session;
@@ -36,8 +36,18 @@ public:
     }
 
     bool canChoose(std::int64_t track, const std::optional<MidiOutputRoute> &desired) {
-        return session_ && (!desired || (session_->midiOutputEligible(track) &&
-            resolveMidiOutput(ports_.trackOutputs(), *desired) && desired->channel >= 1 && desired->channel <= 16));
+        if (!session_ || !desired)
+            return session_ != nullptr;
+        const auto *port = resolveMidiOutput(ports_.trackOutputs(), *desired);
+        if (!session_->midiOutputEligible(track) || !port || desired->channel < 1 || desired->channel > 16 ||
+            (desired->mpeZone && !desired->mpeZone->valid()))
+            return false;
+        return std::none_of(routes_.begin(), routes_.end(), [&](const auto &entry) {
+            const auto &other = entry.second;
+            const auto *otherPort = resolveMidiOutput(ports_.trackOutputs(), other);
+            return track != entry.first && port == otherPort &&
+                   overlaps(desired->channel, desired->mpeZone, other.channel, other.mpeZone);
+        });
     }
 
     bool choose(std::int64_t track, std::optional<MidiOutputRoute> desired) {
@@ -69,25 +79,31 @@ public:
         std::map<std::int64_t, Binding> replacement;
         for (const auto &[track, route] : routes_) {
             const auto *port = resolveMidiOutput(ports_.trackOutputs(), route);
-            if (!port || !session_->midiOutputEligible(track) || !session_->midiOutputAudible(track))
+            if (!port || !session_->midiOutputEligible(track) || !session_->midiOutputAudible(track) ||
+                route.channel < 1 || route.channel > 16 || (route.mpeZone && !route.mpeZone->valid()))
+                continue;
+            if (std::any_of(replacement.begin(), replacement.end(), [&](const auto &entry) {
+                    const auto &other = entry.second;
+                    return port->first == other.port && overlaps(route.channel, route.mpeZone, other.channel, other.zone);
+                }))
                 continue;
             const auto previous = bindings_.find(track);
             if (previous != bindings_.end() && previous->second.port == port->first &&
-                previous->second.channel == route.channel) {
+                previous->second.channel == route.channel && previous->second.zone == route.mpeZone) {
                 replacement.emplace(track, previous->second);
             } else {
                 if (++token_ == 0)
                     ++token_;
-                replacement.emplace(track, Binding{port->first, route.channel, token_, {}, false});
+                replacement.emplace(track, Binding{port->first, route.channel, route.mpeZone, token_, {}, {}});
             }
-            destinations.push_back({track, replacement.at(track).token});
+            destinations.push_back({track, replacement.at(track).token, route.mpeZone});
         }
         if (!session_->setMidiOutputDestinations(destinations))
             return false;
         for (auto &[track, active] : bindings_) {
             const auto next = replacement.find(track);
             if (next == replacement.end() || next->second.token != active.token)
-                release(active);
+                release(active, true);
         }
         bindings_.swap(replacement);
         if (bindings_.empty()) {
@@ -113,47 +129,78 @@ public:
     void closingPort(std::string_view id) {
         for (auto &[track, binding] : bindings_)
             if (binding.port == id)
-                release(binding);
+                release(binding, true);
     }
 
 private:
     struct Binding {
         std::string port;
         int channel;
+        std::optional<engine::MpeOutputZone> zone;
         std::uint64_t token;
-        std::bitset<128> held;
-        bool sustain;
+        std::array<std::bitset<128>, 16> held;
+        std::array<std::bitset<16>, 3> pedals;
+        bool mpeConfigured = false;
     };
 
-    static std::uint8_t statusFor(const Binding &binding, unsigned status) noexcept {
-        return static_cast<std::uint8_t>(status | static_cast<unsigned>(binding.channel - 1));
+    static unsigned channelMask(int channel, std::optional<engine::MpeOutputZone> zone) noexcept {
+        if (zone && zone->valid()) {
+            const auto members = static_cast<unsigned>(zone->memberCount);
+            const auto contiguous = (1u << (members + 1)) - 1u;
+            return zone->upper ? contiguous << (15u - members) : contiguous;
+        }
+        return channel >= 1 && channel <= 16 ? 1u << static_cast<unsigned>(channel - 1) : 0u;
     }
 
-    bool heldElsewhere(const Binding &binding, std::size_t note) const {
+    static bool overlaps(int first, std::optional<engine::MpeOutputZone> firstZone,
+                         int second, std::optional<engine::MpeOutputZone> secondZone) noexcept {
+        return (firstZone || secondZone) && (channelMask(first, firstZone) & channelMask(second, secondZone)) != 0u;
+    }
+
+    static std::uint8_t statusFor(std::size_t channel, unsigned status) noexcept {
+        return static_cast<std::uint8_t>(status | static_cast<unsigned>(channel));
+    }
+
+    bool heldElsewhere(const Binding &binding, std::size_t channel, std::size_t note) const {
         return std::any_of(bindings_.begin(), bindings_.end(), [&](const auto &entry) {
             const auto &other = entry.second;
-            return other.token != binding.token && other.port == binding.port && other.channel == binding.channel &&
-                   other.held[note];
+            return other.token != binding.token && other.port == binding.port && other.held[channel][note];
         });
     }
 
-    void release(Binding &binding) {
-        if (binding.sustain) {
-            ports_.sendTrackOutput(binding.port, statusFor(binding, 0xb0), 64, 0);
-            binding.sustain = false;
-        }
-        for (std::size_t note = 0; note < binding.held.size(); ++note) {
-            if (!binding.held[note])
+    static constexpr std::array<std::uint8_t, 3> pedalControllers{64, 66, 69};
+
+    void release(Binding &binding, bool disconnect = false) {
+        for (std::size_t channel = 0; channel < binding.held.size(); ++channel) {
+            for (std::size_t pedal = 0; pedal < pedalControllers.size(); ++pedal) {
+                if (binding.pedals[pedal][channel])
+                    ports_.sendTrackOutput(binding.port, statusFor(channel, 0xb0), pedalControllers[pedal], 0);
+            }
+            auto &held = binding.held[channel];
+            if (held.none())
                 continue;
-            if (!heldElsewhere(binding, note))
-                ports_.sendTrackOutput(binding.port, statusFor(binding, 0x80), static_cast<std::uint8_t>(note), 0);
-            binding.held.reset(note);
+            for (std::size_t note = 0; note < held.size(); ++note) {
+                if (held[note] && !heldElsewhere(binding, channel, note))
+                    ports_.sendTrackOutput(binding.port, statusFor(channel, 0x80), static_cast<std::uint8_t>(note), 0);
+            }
+            held.reset();
+        }
+        for (auto &pedal : binding.pedals)
+            pedal.reset();
+        if (disconnect && binding.zone && binding.mpeConfigured) {
+            const auto status = statusFor(binding.zone->masterChannel(), 0xb0);
+            ports_.sendTrackOutput(binding.port, status, 101, 0);
+            ports_.sendTrackOutput(binding.port, status, 100, 6);
+            ports_.sendTrackOutput(binding.port, status, 6, 0);
+            ports_.sendTrackOutput(binding.port, status, 101, 127);
+            ports_.sendTrackOutput(binding.port, status, 100, 127);
+            binding.mpeConfigured = false;
         }
     }
 
-    void releaseAll() {
+    void releaseAll(bool disconnect = false) {
         for (auto &[track, binding] : bindings_)
-            release(binding);
+            release(binding, disconnect);
     }
 
     void send(const engine::MidiOutputEvent &event) {
@@ -166,19 +213,27 @@ private:
         const auto family = static_cast<unsigned>(event.bytes[0] & 0xf0);
         const auto key = event.bytes[1];
         const auto value = event.bytes[2];
-        if (key >= binding.held.size())
+        const auto channel = binding.zone ? static_cast<std::size_t>(event.bytes[0] & 0x0f)
+                                          : static_cast<std::size_t>(binding.channel - 1);
+        auto &held = binding.held[channel];
+        if (key >= held.size())
             return;
         if (family == 0x80 || (family == 0x90 && value == 0)) {
-            binding.held.reset(key);
-            if (heldElsewhere(binding, key))
+            held.reset(key);
+            if (heldElsewhere(binding, channel, key))
                 return;
         }
-        if (!ports_.sendTrackOutput(binding.port, statusFor(binding, family), key, value))
+        if (!ports_.sendTrackOutput(binding.port, statusFor(channel, family), key, value))
             return;
         if (family == 0x90 && value != 0)
-            binding.held.set(key);
-        if (family == 0xb0 && key == 64)
-            binding.sustain = value >= 64;
+            held.set(key);
+        if (event.mpeConfiguration)
+            binding.mpeConfigured = true;
+        if (family == 0xb0) {
+            const auto pedal = std::find(pedalControllers.begin(), pedalControllers.end(), key);
+            if (pedal != pedalControllers.end())
+                binding.pedals[static_cast<std::size_t>(pedal - pedalControllers.begin())][channel] = value >= 64;
+        }
     }
 
     void timerCallback() override {

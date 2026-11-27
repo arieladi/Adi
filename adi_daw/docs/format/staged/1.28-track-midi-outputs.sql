@@ -8,5 +8,8 @@ CREATE TABLE track_midi_outputs (
     port_id   TEXT    NOT NULL CHECK (substr(port_id, 1, 4) = 'out:' AND length(port_id) > 4
                                       AND instr(port_id, char(0)) = 0),
     port_name TEXT    NOT NULL CHECK (instr(port_name, char(0)) = 0),
-    channel   INTEGER NOT NULL CHECK (channel BETWEEN 1 AND 16)
+    channel   INTEGER NOT NULL CHECK (channel BETWEEN 1 AND 16),
+    mpe_upper   INTEGER CHECK (mpe_upper IN (0, 1)),
+    mpe_members INTEGER CHECK (mpe_members BETWEEN 1 AND 15),
+    CHECK ((mpe_upper IS NULL) = (mpe_members IS NULL))
 ) STRICT;

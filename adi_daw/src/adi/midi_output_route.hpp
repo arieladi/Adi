@@ -2,6 +2,7 @@
 #pragma once
 
 #include "adi/ops.hpp"
+#include "adi/engine/mpe_output.hpp"
 
 #include <map>
 #include <optional>
@@ -13,6 +14,7 @@ struct TrackMidiOutput {
     std::string port;
     std::string name;
     int channel = 1;
+    std::optional<engine::MpeOutputZone> mpeZone{};
     friend bool operator==(const TrackMidiOutput&, const TrackMidiOutput&) = default;
 };
 

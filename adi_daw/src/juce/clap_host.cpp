@@ -181,15 +181,6 @@ bool ClapEventList::add(const engine::Event& in, std::int32_t blockOffset,
     return true;
 }
 
-namespace {
-
-std::uint8_t unit7(double v) noexcept {
-    const double c = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
-    return static_cast<std::uint8_t>(std::lround(c * 127.0));
-}
-
-}  // namespace
-
 ClapDialect resolveClapDialect(ClapDialectChoice choice, const ClapNotePorts& p) noexcept {
     if (!p.extension) return ClapDialect::Clap;
     if (!p.input) return ClapDialect::None;
@@ -273,41 +264,8 @@ bool ClapEventList::addOut(const engine::MpeOut& o, ClapDialect dialect,
     } else {
         // Raw MIDI. The route already chose channels and words (ADR-0097);
         // this only lays out the bytes.
-        const auto ch = static_cast<std::uint8_t>(o.channel & 0x0F);
-        const auto key = static_cast<std::uint8_t>(o.key & 0x7F);
-        std::uint8_t b0 = 0, b1 = 0, b2 = 0;
-        switch (o.kind) {
-            case K::NoteOn: {
-                // Velocity 0 is a note-off in MIDI 1.0, so a note-on never sends it.
-                const std::uint8_t v = unit7(o.value);
-                b0 = static_cast<std::uint8_t>(0x90 | ch); b1 = key; b2 = v == 0 ? 1 : v;
-                break;
-            }
-            case K::NoteOff:
-                b0 = static_cast<std::uint8_t>(0x80 | ch); b1 = key; b2 = unit7(o.value);
-                break;
-            case K::PolyPressure:
-                b0 = static_cast<std::uint8_t>(0xA0 | ch); b1 = key; b2 = unit7(o.value);
-                break;
-            case K::Control:
-                if (o.ctrl == engine::kCtrlPitchBend) {
-                    b0 = static_cast<std::uint8_t>(0xE0 | ch);
-                    b1 = static_cast<std::uint8_t>(o.word & 0x7F);
-                    b2 = static_cast<std::uint8_t>((o.word >> 7) & 0x7F);
-                } else if (o.ctrl == engine::kCtrlAfterTouch) {
-                    b0 = static_cast<std::uint8_t>(0xD0 | ch);
-                    b1 = static_cast<std::uint8_t>(o.word & 0x7F);
-                } else if (o.ctrl < 128) {
-                    b0 = static_cast<std::uint8_t>(0xB0 | ch);
-                    b1 = static_cast<std::uint8_t>(o.ctrl);
-                    b2 = static_cast<std::uint8_t>(o.word & 0x7F);
-                } else {
-                    return false;
-                }
-                break;
-            case K::Expression:
-                return false;                  // MIDI routes never produce one
-        }
+        std::array<std::uint8_t, 3> bytes{};
+        if (engine::encodeMpeMidi1(o, bytes) == 0) return false;
         slot.midi = clap_event_midi_t{};
         slot.midi.header.size     = sizeof(clap_event_midi_t);
         slot.midi.header.time     = time;
@@ -315,9 +273,7 @@ bool ClapEventList::addOut(const engine::MpeOut& o, ClapDialect dialect,
         slot.midi.header.type     = CLAP_EVENT_MIDI;
         slot.midi.header.flags    = 0;
         slot.midi.port_index = 0;
-        slot.midi.data[0] = b0;
-        slot.midi.data[1] = b1;
-        slot.midi.data[2] = b2;
+        std::copy(bytes.begin(), bytes.end(), slot.midi.data);
     }
     events_.push_back(slot);
     return true;
@@ -359,8 +315,39 @@ void ClapDevice::applyDialect(ClapDialectChoice choice) {
     dialect_ = resolveClapDialect(choice, notePorts_);
     engine::ExpressionCaps expressionCaps;
     expressionCaps.preservePitchWheelChannel = true;
-    router_.configure(routeFor(dialect_), expressionCaps);
+    const auto zone = engine::MpeOutputZone::fromPacked(requestedMpeZone_.load(std::memory_order_acquire));
+    router_.configure(routeFor(dialect_), expressionCaps, zone);
+    expressionConfigBlock_ = 0;
     dialectInUse_.store(static_cast<std::uint8_t>(dialect_), std::memory_order_release);
+}
+
+bool ClapDevice::setExpressionRoute(engine::RouteChoice choice) noexcept {
+    if (!loaded()) return false;
+    const auto choose = [this](ClapDialectChoice requested, ClapDialect expected) {
+        if (resolveClapDialect(requested, notePorts_) != expected) return false;
+        setNoteDialect(requested);
+        return true;
+    };
+    switch (choice) {
+        case engine::RouteChoice::Auto:
+            setNoteDialect(ClapDialectChoice::Auto);
+            return true;
+        case engine::RouteChoice::NoteExpression: return choose(ClapDialectChoice::Clap, ClapDialect::Clap);
+        case engine::RouteChoice::MpeMidi: return choose(ClapDialectChoice::MidiMpe, ClapDialect::MidiMpe);
+        case engine::RouteChoice::Plain: return choose(ClapDialectChoice::Midi, ClapDialect::Midi);
+    }
+    return false;
+}
+
+std::optional<engine::MpeOutputZone> ClapDevice::mpeOutputZone() const noexcept {
+    if ((notePorts_.supported & CLAP_NOTE_DIALECT_MIDI_MPE) == 0) return std::nullopt;
+    return engine::MpeOutputZone::fromPacked(requestedMpeZone_.load(std::memory_order_acquire));
+}
+
+bool ClapDevice::setMpeOutputZone(engine::MpeOutputZone zone) noexcept {
+    if (!zone.valid() || !mpeOutputZone()) return false;
+    requestedMpeZone_.store(zone.packed(), std::memory_order_release);
+    return true;
 }
 
 bool ClapDevice::pushEvent(const engine::Event& e) noexcept {
@@ -1417,15 +1404,20 @@ void ClapDevice::process(const engine::NodeIo& io) noexcept {
     // note is ended IN THE DIALECT IT BEGAN IN -- a MIDI note-on is not ended
     // by a CLAP note-off -- before the new one starts.
     routed_.clear();
-    const auto want = requestedDialect_.load(std::memory_order_acquire);
-    if (want != appliedDialect_) {
-        const ClapDialect next = resolveClapDialect(static_cast<ClapDialectChoice>(want), notePorts_);
-        router_.switchTo(routeFor(next), io.blockOffset, routed_);
-        for (const engine::MpeOut& o : routed_) events_.addOut(o, dialect_, io.blockOffset, n);
-        routed_.clear();
-        dialect_ = next;
-        appliedDialect_ = want;
-        dialectInUse_.store(static_cast<std::uint8_t>(dialect_), std::memory_order_release);
+    if (io.renderBlock == 0 || io.renderBlock != expressionConfigBlock_) {
+        expressionConfigBlock_ = io.renderBlock;
+        const auto want = requestedDialect_.load(std::memory_order_acquire);
+        const auto zone = requestedMpeZone_.load(std::memory_order_acquire);
+        if (want != appliedDialect_ || zone != router_.zone().packed()) {
+            const auto next = resolveClapDialect(static_cast<ClapDialectChoice>(want), notePorts_);
+            router_.switchTo(routeFor(next), engine::MpeOutputZone::fromPacked(zone), io.blockOffset, routed_);
+            for (const auto& o : routed_)
+                events_.addOut(o, o.previousMpeWire ? ClapDialect::MidiMpe : dialect_, io.blockOffset, n);
+            routed_.clear();
+            dialect_ = next;
+            appliedDialect_ = want;
+            dialectInUse_.store(static_cast<std::uint8_t>(dialect_), std::memory_order_release);
+        }
     }
 
     // The note stream, through the route the dialect implies. The graph's
@@ -1437,7 +1429,7 @@ void ClapDevice::process(const engine::NodeIo& io) noexcept {
         router_.route(injected_.data(), static_cast<std::int32_t>(injectedUsed_),
                       io.blockOffset, routed_);
         for (const engine::MpeOut &o : routed_) {
-            auto wire = dialect_;
+            auto wire = o.previousMpeWire ? ClapDialect::MidiMpe : dialect_;
             if (o.kind == engine::MpeOut::Kind::Control && wire == ClapDialect::Clap) {
                 if ((notePorts_.supported & (CLAP_NOTE_DIALECT_MIDI | CLAP_NOTE_DIALECT_MIDI_MPE)) == 0) {
                     unsupportedControllers_.fetch_add(1, std::memory_order_relaxed);

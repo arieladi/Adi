@@ -1246,7 +1246,7 @@ class AdiApplication final : public juce::JUCEApplication,
         root.setMidiOutputRoute = [this](std::int64_t track, std::optional<MidiOutputRoute> route) {
             if (!midiOutput_ || !midiOutput_->canChoose(track, route)) {
                 if (root_)
-                    root_->say("Choose an open MIDI output on a MIDI track.");
+                    root_->say("Choose an open MIDI output and a channel range that does not overlap another MPE route.");
                 return false;
             }
             if (storedMidiOutput_) {
@@ -1566,6 +1566,19 @@ class AdiApplication final : public juce::JUCEApplication,
                 root_->say("The choice is kept in this project, not for the plug-in's next instance: " + why);
         };
         root->retainedDeviceId = [this] { return document_->retainedDeviceId(); };
+        root->devices.readMpeOutputZone = [this](const DevicePanelData &target) -> std::optional<engine::MpeOutputZone> {
+            if (!document_ || !document_->deviceTargetCurrent(target.id, target.runtime, target.instance))
+                return std::nullopt;
+            const auto *instance = document_->session().instanceFor(target.id);
+            return instance ? instance->mpeOutputZone() : std::nullopt;
+        };
+        root->devices.setMpeOutputZone = [this](const DevicePanelData &target, engine::MpeOutputZone zone) {
+            if (!document_ || !document_->deviceTargetCurrent(target.id, target.runtime, target.instance))
+                return;
+            auto *instance = document_->session().instanceFor(target.id);
+            if (instance && !instance->setMpeOutputZone(zone) && root_)
+                root_->say("This plug-in does not accept a configurable MIDI-MPE zone.");
+        };
         root->devices.savePreset = [this](const DevicePanelData &target) { promptDevicePreset(target); };
         root->devices.hotSwap = [this](const DevicePanelData &target, std::optional<std::int32_t> slot) {
             beginHotSwap(target, slot);

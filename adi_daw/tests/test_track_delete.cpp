@@ -194,6 +194,17 @@ void midiOutputFollowsItsTrack() {
     check(clear.ok && readTrackMidiOutputs(store).empty() && history.undo().ok && checkOnlyOriginal(),
           "clearing MIDI To removes its row and Undo restores it");
 
+    auto expressive = synth;
+    expressive.mpeZone = engine::MpeOutputZone{true, 6};
+    auto invalid = expressive;
+    invalid.mpeZone->memberCount = 16;
+    const auto justMpe = std::map<std::int64_t, TrackMidiOutput>{{104, expressive}};
+    check(!journal.commit(setTrackMidiOutput(104, invalid)).ok && checkOnlyOriginal() &&
+              journal.commit(setTrackMidiOutput(104, expressive)).ok && readTrackMidiOutputs(store) == justMpe &&
+              history.undo().ok && checkOnlyOriginal() && history.redo().ok &&
+              readTrackMidiOutputs(store) == justMpe && history.undo().ok && checkOnlyOriginal(),
+          "SC-406: the zone is validated, stored and restored with the MIDI output route");
+
     const auto captured = detail::captureTrackForCopy(store.db(), 104);
     const auto copied = detail::copyTrackContents(store.db(), captured, 103, 1);
     const auto duplicate = copied.at("root").get<std::int64_t>();

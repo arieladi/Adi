@@ -225,6 +225,46 @@ void hardwareMidiOutput() {
     check(!offline.session.midiOutputEligible(1) && result.count == 0 && !result.release,
           "an authored route produces no hardware events in an export session");
 }
+void hardwareMidiOutputMpe() {
+    Fixture f(48000, 64);
+    f.store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent,monitor_mode) "
+                       "VALUES(3,'midi','MPE synth',2,1)");
+    f.load();
+    f.session.transport().play(false);
+    std::array routes{MidiOutputDestination{3, 700, MpeOutputZone{true, 2}}};
+    if (!f.session.setMidiOutputDestinations(routes))
+        throw std::runtime_error(f.session.error());
+    const auto at = [&](std::int32_t frame, Event event) { return f.session.enqueueMidiInput(f.clock + frame, event); };
+    const auto pitch = static_cast<std::uint16_t>(ExpressionDim::Pitch);
+    check(at(2, {0, EventType::NoteOn, 1, 60, 61, 0, 1}) &&
+              at(3, {0, EventType::NoteOn, 2, 63, 62, 0, 1}) &&
+              at(4, {0, EventType::NoteExpression, 1, pitch, 61, 0, 48}) &&
+              at(5, {0, EventType::Controller, 5, 0, 0, 64, 1}) &&
+              at(6, {0, EventType::NoteOff, 1, 60, 61, 0, 0}),
+          "SC-406: queue two notes with independently addressed pitch and a pedal");
+    f.render();
+    std::array<MidiOutputEvent, 32> events{};
+    auto output = f.session.drainMidiOutput(events);
+    const auto got = [&](std::array<std::uint8_t, 3> bytes, std::int32_t offset) {
+        return std::any_of(events.begin(), events.begin() + static_cast<std::ptrdiff_t>(output.count),
+            [&](const auto &event) { return event.routeToken == 700 && event.offset == offset && event.bytes == bytes; });
+    };
+    check(output.count >= 5 && events[0].bytes == std::array<std::uint8_t, 3>{0xbf, 101, 0} &&
+              events[1].bytes == std::array<std::uint8_t, 3>{0xbf, 100, 6} &&
+              events[2].mpeConfiguration && events[2].bytes == std::array<std::uint8_t, 3>{0xbf, 6, 2} &&
+              events[3].bytes == std::array<std::uint8_t, 3>{0xbf, 101, 127} &&
+              events[4].bytes == std::array<std::uint8_t, 3>{0xbf, 100, 127},
+          "SC-406: the hardware stream sets a two-member upper zone and deselects RPN 6");
+    check(got({0x9e, 60, 127}, 2) && got({0x9d, 63, 127}, 3) && got({0xee, 127, 127}, 4) &&
+              got({0xbf, 64, 127}, 5) && got({0x8e, 60, 0}, 6),
+          "SC-406: notes and expression use their member channels while pedals use the zone manager");
+    f.session.resetMidiOutput();
+    check(at(1, {0, EventType::NoteOn, 0, 70, 63, 0, 1}), "SC-406: play a fresh note after output reset");
+    f.render();
+    output = f.session.drainMidiOutput(events);
+    check(output.release && output.count > 5 && events[2].mpeConfiguration && got({0x9e, 70, 127}, 1),
+          "SC-406: a reset requests wire releases, clears the allocator and resends configuration");
+}
 void liveInput() {
     for (const auto width : {Precision::Float32, Precision::Float64}) {
         Fixture f(48000, 64, width);
@@ -1733,7 +1773,7 @@ int main(int argc,char** argv){
     catch(const std::exception& e) {check(false,e.what());}
     try { if (only == "all" || only == "live-input") liveInput(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "hardware-output") hardwareMidiOutput(); }
+    try { if (only == "all" || only == "hardware-output") { hardwareMidiOutput(); hardwareMidiOutputMpe(); } }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "monitor") midiMonitoring(); }
     catch (const std::exception& e) { check(false,e.what()); }

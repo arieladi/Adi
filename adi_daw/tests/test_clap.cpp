@@ -1676,6 +1676,74 @@ bool releasesOnOriginalWire(const DialectNote& attack, const DialectNote& releas
            release.key == attack.key && release.id == attack.id && release.frame == 0;
 }
 
+void testConfiguredClapMpeZone() {
+    section("SC-406 -- a CLAP instrument applies its configured MPE zone at a physical callback boundary");
+    Fake f;
+    f.declareNotePorts = true;
+    f.noteSupported = CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI_MPE;
+    f.notePreferred = CLAP_NOTE_DIALECT_CLAP;
+    DeviceIdentity id;
+    ClapDevice d(&f.plugin, id);
+    check(!d.setMpeOutputZone({true, 0}) && d.setMpeOutputZone({true, 2}) &&
+              d.setExpressionRoute(engine::RouteChoice::MpeMidi) &&
+              !d.setExpressionRoute(engine::RouteChoice::Plain),
+          "the device interface accepts a valid zone and a supported route");
+    const auto zone = d.mpeOutputZone();
+    check(zone && zone->upper && zone->memberCount == 2, "the device exposes its requested zone");
+
+    constexpr std::int32_t frames = 16;
+    d.prepare(48000, frames);
+    std::array<float, frames> left{}, right{};
+    float* out[]{left.data(), right.data()};
+    engine::NodeIo io;
+    io.out = out;
+    io.channels = 2;
+    io.frames = frames / 2;
+    io.renderBlock = 1;
+    const auto mcmCount = [&](std::uint8_t status, std::uint8_t count) {
+        return std::any_of(f.seenMidi.begin(), f.seenMidi.end(), [&](const auto& event) {
+            return event.data[0] == status && event.data[1] == 6 && event.data[2] == count;
+        });
+    };
+    check(d.pushEvent(noteOn(1, 60, .8)), "queue the first note");
+    d.process(io);
+    const auto first = dialectNotes(f);
+    check(d.noteDialect() == ClapDialect::MidiMpe && first.size() == 1 && first[0].on &&
+              first[0].channel >= 13 && first[0].channel <= 14 && mcmCount(0xbf, 2),
+          "the plug-in gets two upper-zone members and notes within their contiguous range");
+
+    io.blockOffset = frames / 2;
+    check(d.setMpeOutputZone({false, 1}) && d.pushEvent(noteOn(2, 62, .8, io.blockOffset)),
+          "request a new zone between two segments");
+    d.process(io);
+    const auto second = dialectNotes(f);
+    check(first.size() == 1 && second.size() == 1 && second[0].on &&
+              second[0].channel >= 13 && second[0].channel <= 14 && second[0].channel != first[0].channel,
+          "the second segment keeps the old zone until the next physical callback");
+
+    io.renderBlock = 2;
+    io.blockOffset = 0;
+    check(d.pushEvent(noteOn(3, 64, .8)), "queue the next callback's note");
+    d.process(io);
+    const auto switched = dialectNotes(f);
+    check(first.size() == 1 && second.size() == 1 && switched.size() == 3 &&
+              releasesOnOriginalWire(first[0], switched[0]) && releasesOnOriginalWire(second[0], switched[1]) &&
+              switched[2].on && switched[2].key == 64 && switched[2].channel == 1 && mcmCount(0xb0, 1),
+          "the old member notes release before the new lower-zone attack");
+
+    io.renderBlock = 3;
+    check(d.setExpressionRoute(engine::RouteChoice::Auto) && d.pushEvent(noteOn(4, 65, .8)),
+          "restore automatic dialect selection");
+    d.process(io);
+    check(f.seenNotes.size() == 1 && f.seenNotes[0].channel == 0 && f.seenNotes[0].note_id == 4,
+          "Auto uses the preferred native dialect with its original note identity");
+    io.renderBlock = 4;
+    check(d.setMpeOutputZone({true, 4}), "edit the dormant MPE zone on the native dialect");
+    d.process(io);
+    check(f.seenNotes.empty() && d.noteRouter().liveNotes() == 1,
+          "changing a dormant zone leaves the sounding native note alone");
+}
+
 void testFullClapDialectSwitch() {
     section("DF-E56 -- a full router switches CLAP and MPE MIDI in both directions");
     constexpr std::int32_t frames = 16;
@@ -4024,6 +4092,7 @@ int main() {
     testDialectsThroughTheDevice();
     testFullClapDialectSwitch();
     testPendingClapDialectRelease();
+    testConfiguredClapMpeZone();
     testOrdinaryControllerPorts();
     testTheHostSaysWhichDialectsItSpeaks();
     testBundleSearchIsRecursive();

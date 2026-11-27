@@ -23,15 +23,27 @@ void requireMidiTrack(OpContext& context, std::int64_t track) {
     if (!query.executeStep())
         throw std::runtime_error("MIDI To requires an existing MIDI or instrument track.");
 }
+bool hasMpeColumns(SQLite::Database& db) {
+    SQLite::Statement columns(db, "SELECT count(*) FROM pragma_table_info('track_midi_outputs') "
+                                  "WHERE name IN ('mpe_upper','mpe_members')");
+    return columns.executeStep() && columns.getColumn(0).getInt() == 2;
+}
 Payload encode(const std::optional<TrackMidiOutput>& route) {
-    return route ? Payload{{"port", route->port}, {"name", route->name}, {"channel", route->channel}} : Payload(nullptr);
+    if (!route)
+        return nullptr;
+    Payload encoded{{"port", route->port}, {"name", route->name}, {"channel", route->channel}};
+    if (route->mpeZone) {
+        encoded["mpeUpper"] = route->mpeZone->upper;
+        encoded["mpeMembers"] = route->mpeZone->memberCount;
+    }
+    return encoded;
 }
 std::optional<TrackMidiOutput> decode(const Payload& payload) {
     const auto route = payload.find("route");
     if (route == payload.end() || route->is_null())
         return {};
-    if (!route->is_object() || route->size() != 3)
-        throw std::runtime_error("MIDI To needs an output port, saved name and channel.");
+    if (!route->is_object() || (route->size() != 3 && route->size() != 5))
+        throw std::runtime_error("MIDI To needs an output port, saved name and channel, and optionally an MPE zone.");
     const auto channel = detail::signedInteger(route->at("channel"));
     if (channel < 1 || channel > 16)
         throw std::runtime_error("MIDI To channel must be between 1 and 16.");
@@ -39,17 +51,33 @@ std::optional<TrackMidiOutput> decode(const Payload& payload) {
                            route->at("name").get<std::string>(), static_cast<int>(channel)};
     if (!isPort(result.port) || result.name.find('\0') != std::string::npos)
         throw std::runtime_error("MIDI To needs an output port identifier and a valid saved name.");
+    if (route->size() == 5) {
+        const auto members = detail::signedInteger(route->at("mpeMembers"));
+        const auto upper = route->at("mpeUpper").get<bool>();
+        if (members < 1 || members > 15)
+            throw std::runtime_error("The MPE zone needs between 1 and 15 member channels.");
+        result.mpeZone = engine::MpeOutputZone{upper, static_cast<std::uint8_t>(members)};
+    }
     return result;
 }
 TrackMidiOutput readRoute(SQLite::Statement& query, int column) {
-    return {query.getColumn(column).getString(), query.getColumn(column + 1).getString(),
-            query.getColumn(column + 2).getInt()};
+    TrackMidiOutput route{query.getColumn(column).getString(), query.getColumn(column + 1).getString(),
+                          query.getColumn(column + 2).getInt()};
+    if (!query.getColumn(column + 3).isNull() && !query.getColumn(column + 4).isNull()) {
+        const auto members = query.getColumn(column + 4).getInt();
+        if (members >= 1 && members <= 15)
+            route.mpeZone = engine::MpeOutputZone{query.getColumn(column + 3).getInt() == 1,
+                                                 static_cast<std::uint8_t>(members)};
+    }
+    return route;
 }
 bool inverse(OpContext& context, const Payload& payload, Payload& undo, std::string& error) {
     try {
         const auto track = detail::signedInteger(payload.at("id"));
         requireMidiTrack(context, track);
-        SQLite::Statement existing(context.db, "SELECT port_id,port_name,channel FROM track_midi_outputs WHERE track_id=?");
+        const auto* zone = hasMpeColumns(context.db) ? "mpe_upper,mpe_members" : "NULL,NULL";
+        SQLite::Statement existing(context.db, std::string("SELECT port_id,port_name,channel,") + zone +
+                                               " FROM track_midi_outputs WHERE track_id=?");
         existing.bind(1, track);
         const auto previous = existing.executeStep() ? std::optional(readRoute(existing, 0)) : std::nullopt;
         undo = {{"id", track}, {"route", encode(previous)}};
@@ -64,13 +92,23 @@ bool apply(OpContext& context, const Payload& payload, std::string& error) {
         const auto track = detail::signedInteger(payload.at("id"));
         requireMidiTrack(context, track);
         if (const auto route = decode(payload)) {
-            SQLite::Statement update(context.db,
-                "INSERT INTO track_midi_outputs(track_id,port_id,port_name,channel) VALUES(?,?,?,?) "
-                "ON CONFLICT(track_id) DO UPDATE SET port_id=excluded.port_id,port_name=excluded.port_name,channel=excluded.channel");
+            const bool withZone = hasMpeColumns(context.db);
+            if (route->mpeZone && !withZone)
+                throw std::runtime_error("This project schema cannot save an MPE output zone.");
+            const auto* columns = withZone ? ",mpe_upper,mpe_members" : "";
+            const auto* values = withZone ? ",?,?" : "";
+            const auto* zone = withZone ? ",mpe_upper=excluded.mpe_upper,mpe_members=excluded.mpe_members" : "";
+            SQLite::Statement update(context.db, std::string("INSERT INTO track_midi_outputs(track_id,port_id,port_name,channel") +
+                columns + ") VALUES(?,?,?,?" + values + ") ON CONFLICT(track_id) DO UPDATE SET "
+                "port_id=excluded.port_id,port_name=excluded.port_name,channel=excluded.channel" + zone);
             update.bind(1, track);
             update.bind(2, route->port);
             update.bind(3, route->name);
             update.bind(4, route->channel);
+            if (route->mpeZone) {
+                update.bind(5, route->mpeZone->upper ? 1 : 0);
+                update.bind(6, static_cast<int>(route->mpeZone->memberCount));
+            }
             update.exec();
         } else {
             SQLite::Statement clear(context.db, "DELETE FROM track_midi_outputs WHERE track_id=?");
@@ -98,9 +136,11 @@ std::map<std::int64_t, TrackMidiOutput> readTrackMidiOutputs(const Store& store)
     std::map<std::int64_t, TrackMidiOutput> result;
     if (!hasTrackMidiOutputStorage(store))
         return result;
-    SQLite::Statement rows(const_cast<SQLite::Database&>(store.db()),
-        "SELECT m.track_id,m.port_id,m.port_name,m.channel FROM track_midi_outputs m "
-        "JOIN tracks t ON t.id=m.track_id WHERE t.kind IN ('midi','instrument') ORDER BY m.track_id");
+    auto& db = const_cast<SQLite::Database&>(store.db());
+    const auto* zone = hasMpeColumns(db) ? "m.mpe_upper,m.mpe_members" : "NULL,NULL";
+    SQLite::Statement rows(db, std::string("SELECT m.track_id,m.port_id,m.port_name,m.channel,") + zone +
+        " FROM track_midi_outputs m JOIN tracks t ON t.id=m.track_id "
+        "WHERE t.kind IN ('midi','instrument') ORDER BY m.track_id");
     while (rows.executeStep())
         result.emplace(rows.getColumn(0).getInt64(), readRoute(rows, 1));
     return result;

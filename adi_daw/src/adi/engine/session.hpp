@@ -601,7 +601,7 @@ private:
     struct MidiOutputSink;
     std::unique_ptr<MidiOutput> midiOutput_;
     std::atomic<MidiOutput*> midiOutputForReset_{nullptr}; // device stop can arrive off the owner thread
-    std::map<std::int64_t, std::uint64_t> midiOutputDestinations_;
+    std::map<std::int64_t, MidiOutputDestination> midiOutputDestinations_;
     std::unique_ptr<LiveMidiInput> midiInput_;
     std::unique_ptr<MidiInputCapture> midiInputCapture_;
     std::map<std::size_t, std::shared_ptr<LiveMidiInput::Voices>> midiInputVoices_;

@@ -16035,7 +16035,7 @@ void midiOutputChoosers(AppCommands &commands, const std::filesystem::path &dir)
     const auto pick = [](MixerStrip &strip, juce::Point<float> at, const char *choice) {
         bool picked = false;
         strip.onMidiOutputMenu = [&](juce::PopupMenu menu) {
-            for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+            for (juce::PopupMenu::MenuItemIterator it(menu, true); it.next();) {
                 const auto &item = it.getItem();
                 if (item.text == choice && item.action) {
                     item.action();
@@ -16060,6 +16060,12 @@ void midiOutputChoosers(AppCommands &commands, const std::filesystem::path &dir)
     check(vertical && pick(*vertical, {10.f, 126.f}, "Channel 6") && route && route->channel == 6 &&
               std::string_view(vertical->midiOutputChannelLabel()) == "Channel 6",
           "SC-404: the Mixer changes the chosen port's channel");
+    check(vertical && pick(*vertical, {10.f, 126.f}, "Channels 14-15") && route &&
+              route->mpeZone == engine::MpeOutputZone{true, 2} &&
+              std::string_view(vertical->midiOutputChannelLabel()) == "Upper Zone",
+          "SC-406: the same chooser applies the upper zone and its member range");
+    check(vertical && pick(*vertical, {10.f, 126.f}, "Channel 6") && route && !route->mpeZone,
+          "SC-406: selecting a single channel switches MPE off");
     int closing = 0;
     host.onTrackOutputClosing = [&](std::string_view port) {
         if (host.sendTrackOutput(port, 0x85, 60, 0))

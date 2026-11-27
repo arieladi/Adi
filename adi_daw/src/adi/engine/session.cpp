@@ -75,7 +75,9 @@ struct Session::MidiOutput {
 
     void reset() noexcept { epoch.fetch_add(1, std::memory_order_acq_rel); }
 
-    void push(const MidiOutputEvent& event) noexcept {
+    void push(const MidiOutputEvent& event, std::uint64_t eventEpoch) noexcept {
+        if (eventEpoch != epoch.load(std::memory_order_acquire))
+            return;
         const auto next = written.load(std::memory_order_relaxed);
         if (next - read.load(std::memory_order_acquire) == capacity) {
             // A refused packet might release a note or a pedal. Invalidate the
@@ -85,7 +87,7 @@ struct Session::MidiOutput {
             return;
         }
         full = false;
-        packets[next % capacity] = {event, epoch.load(std::memory_order_acquire)};
+        packets[next % capacity] = {event, eventEpoch};
         written.store(next + 1, std::memory_order_release);
     }
 
@@ -117,14 +119,26 @@ struct Session::MidiOutput {
 };
 
 struct Session::MidiOutputSink final : Node {
-    MidiOutputSink(MidiOutput& queue, std::uint64_t token) : output(queue), routeToken(token) {}
+    MidiOutputSink(MidiOutput& queue, const MidiOutputDestination& destination)
+        : output(queue), routeToken(destination.routeToken), mpeZone(destination.mpeZone) {
+        if (mpeZone) {
+            router = std::make_unique<MpeRouter>();
+            router->configure(ExpressionRoute::MpeMidi, ExpressionCaps{}, *mpeZone);
+            routed.resize(MidiOutput::capacity);
+        }
+    }
 
     void process(const NodeIo& io) noexcept override {
         audio.process(io);
-        if (io.exporting) return;
+        if (io.exporting || io.events.empty()) return;
+        if (router) {
+            processMpe(io);
+            return;
+        }
+        const auto epoch = output.epoch.load(std::memory_order_acquire);
         for (const auto& event : io.events) {
             const auto packet = encode(event, io.streamTimeSamples);
-            if (packet.size != 0) output.push(packet);
+            if (packet.size != 0) output.push(packet, epoch);
         }
     }
 
@@ -133,13 +147,52 @@ struct Session::MidiOutputSink final : Node {
     [[nodiscard]] const char* name() const noexcept override { return "MIDI output"; }
     [[nodiscard]] EventFlow eventFlow() const noexcept override { return EventFlow::Consume; }
 
-    MidiOutputEvent encode(const Event& event, std::int64_t blockStart) const noexcept {
+    MidiOutputEvent stamp(std::int32_t frame, std::int64_t blockStart) const noexcept {
         MidiOutputEvent packet;
-        if (event.channel > 15 || event.frame < 0 || !std::isfinite(event.value)) return packet;
         packet.routeToken = routeToken;
-        packet.offset = event.frame;
-        if (blockStart >= 0 && blockStart <= std::numeric_limits<std::int64_t>::max() - event.frame)
-            packet.sample = blockStart + event.frame;
+        packet.offset = frame;
+        if (frame >= 0 && blockStart >= 0 && blockStart <= std::numeric_limits<std::int64_t>::max() - frame)
+            packet.sample = blockStart + frame;
+        return packet;
+    }
+
+    void processMpe(const NodeIo& io) noexcept {
+        const auto epoch = output.epoch.load(std::memory_order_acquire);
+        if (epoch != routedEpoch) {
+            router->reset();
+            routedEpoch = epoch;
+        }
+        MpeOutList messages(routed.data(), static_cast<std::int32_t>(routed.size()));
+        router->route(io.events.first, io.events.count, io.blockOffset, messages);
+        if (messages.dropped() != 0) {
+            output.reset();
+            return;
+        }
+        for (const auto& message : messages) {
+            auto packet = stamp(message.frame, io.streamTimeSamples);
+            packet.size = encodeMpeMidi1(message, packet.bytes);
+            if (packet.size == 0)
+                continue;
+            const auto master = mpeZone->masterChannel();
+            if (message.fromControllerEvent)
+                packet.bytes[0] = static_cast<std::uint8_t>((packet.bytes[0] & 0xf0) | master);
+            packet.mpeConfiguration = message.kind == MpeOut::Kind::Control && message.ctrl == 6 &&
+                !message.fromControllerEvent && message.channel == master;
+            output.push(packet, epoch);
+            if (packet.mpeConfiguration) {
+                packet.mpeConfiguration = false;
+                packet.bytes[1] = 101;
+                packet.bytes[2] = 127;
+                output.push(packet, epoch);
+                packet.bytes[1] = 100;
+                output.push(packet, epoch);
+            }
+        }
+    }
+
+    MidiOutputEvent encode(const Event& event, std::int64_t blockStart) const noexcept {
+        if (event.channel > 15 || event.frame < 0 || !std::isfinite(event.value)) return {};
+        auto packet = stamp(event.frame, blockStart);
         const auto unitByte = [](double value) {
             return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0, 1.0) * 127.0));
         };
@@ -180,6 +233,10 @@ struct Session::MidiOutputSink final : Node {
 
     MidiOutput& output;
     const std::uint64_t routeToken;
+    const std::optional<MpeOutputZone> mpeZone;
+    std::unique_ptr<MpeRouter> router;
+    std::vector<MpeOut> routed;
+    std::uint64_t routedEpoch = 0;
     const std::shared_ptr<LiveMidiInput::Voices> voices = std::make_shared<LiveMidiInput::Voices>();
     MixNode audio;
 };
@@ -1227,7 +1284,7 @@ bool Session::midiOutputAudible(std::int64_t trackId) const noexcept {
 
 void Session::prepareMidiOutput(TimingView& timing) {
     const auto* previous = dynamic_cast<const TimingView*>(graph_.currentTransportState());
-    for (const auto& [track, token] : midiOutputDestinations_) {
+    for (const auto& [track, destination] : midiOutputDestinations_) {
         if (!midiOutputEligible(track)) continue;
         if (!midiOutput_) {
             midiOutput_ = std::make_unique<MidiOutput>();
@@ -1235,12 +1292,13 @@ void Session::prepareMidiOutput(TimingView& timing) {
         }
         if (previous) {
             const auto old = previous->midiOutputSinks.find(track);
-            if (old != previous->midiOutputSinks.end() && old->second->routeToken == token) {
+            if (old != previous->midiOutputSinks.end() && old->second->routeToken == destination.routeToken &&
+                old->second->mpeZone == destination.mpeZone) {
                 timing.midiOutputSinks.emplace(track, old->second);
                 continue;
             }
         }
-        timing.midiOutputSinks.emplace(track, std::make_shared<MidiOutputSink>(*midiOutput_, token));
+        timing.midiOutputSinks.emplace(track, std::make_shared<MidiOutputSink>(*midiOutput_, destination));
     }
     timing.midiOutput = midiOutput_.get();
 }
@@ -3188,7 +3246,8 @@ bool Session::setMidiOutputDestinations(std::span<const MidiOutputDestination> d
     decltype(midiOutputDestinations_) selected;
     for (const auto& destination : destinations) {
         if (destination.trackId <= 0 || destination.routeToken == 0 ||
-            !selected.emplace(destination.trackId, destination.routeToken).second) {
+            (destination.mpeZone && !destination.mpeZone->valid()) ||
+            !selected.emplace(destination.trackId, destination).second) {
             error_ = "MIDI output needs one route token per track";
             return false;
         }

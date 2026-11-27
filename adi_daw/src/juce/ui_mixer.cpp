@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_mixer.hpp"
+#include "ui_mpe_menu.hpp"
 #include "ui_controls.hpp"
 #include "ui_shell.hpp"
 #include "ui_value_entry.hpp"
@@ -1188,6 +1189,8 @@ const char *MixerStrip::midiOutputChannelLabel() const noexcept {
     const auto *route = !audio_ && panel_.root.midiOutputRoute ? panel_.root.midiOutputRoute(track_) : nullptr;
     if (!route || route->channel < 1 || route->channel > static_cast<int>(kMidiOutputChannelNames.size()))
         return "";
+    if (route->mpeZone)
+        return route->mpeZone->upper ? "Upper Zone" : "Lower Zone";
     return kMidiOutputChannelNames[static_cast<std::size_t>(route->channel - 1)];
 }
 std::optional<bool> MixerStrip::midiOutputAt(juce::Point<int> at) const noexcept {
@@ -1222,18 +1225,25 @@ juce::PopupMenu MixerStrip::midiOutputMenu(bool channel) {
     };
     juce::PopupMenu menu;
     if (channel) {
-        if (current && selected)
-            for (std::size_t i = 0; i < kMidiOutputChannelNames.size(); ++i) {
-                const auto number = static_cast<int>(i + 1);
-                menu.addItem(kMidiOutputChannelNames[i], true, current->channel == number,
-                             [set, route = MidiOutputRoute{selected->first, selected->second, number}] { set(route); });
-            }
+        if (!current || !selected)
+            return menu;
+        for (std::size_t i = 0; i < kMidiOutputChannelNames.size(); ++i) {
+            const auto number = static_cast<int>(i + 1);
+            menu.addItem(kMidiOutputChannelNames[i], true, !current->mpeZone && current->channel == number,
+                         [set, route = MidiOutputRoute{selected->first, selected->second, number}] { set(route); });
+        }
+        menu.addSeparator();
+        menu.addSubMenu("MPE", mpeOutputZoneMenu(current->mpeZone, [set, route = *current](auto zone) mutable {
+            route.mpeZone = zone;
+            set(route);
+        }));
         return menu;
     }
     menu.addItem("No Output", true, !current, [set] { set(std::nullopt); });
     for (const auto &port : ports)
         menu.addItem(juce::String::fromUTF8(port.second.c_str()), true, &port == selected,
-                     [set, route = MidiOutputRoute{port.first, port.second, current ? current->channel : 1}] { set(route); });
+                     [set, route = MidiOutputRoute{port.first, port.second, current ? current->channel : 1,
+                                                   current ? current->mpeZone : std::nullopt}] { set(route); });
     if (root.openMidiSettings) {
         menu.addSeparator();
         menu.addItem("Configure...", [safe] {
