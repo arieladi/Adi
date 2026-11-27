@@ -283,7 +283,7 @@ void MpeRouter::switchRoute(ExpressionRoute route, MpeOutputZone zone, std::int3
             pendingOffs_[static_cast<std::size_t>(i)].previousMpeWire = true;
         if (configuredZone_) {
             if (route != ExpressionRoute::MpeMidi)
-                pendingZoneOffs_ |= zoneBit(false) | zoneBit(true);
+                pendingZoneOffs_ |= static_cast<std::uint8_t>(zoneBit(false) | zoneBit(true));
             else if (configuredZone_->upper != zone.upper)
                 pendingZoneOffs_ |= zoneBit(configuredZone_->upper);
         }
