@@ -416,6 +416,8 @@ class ArrangementCanvas final : public juce::Component,
     std::int64_t toggleOnUp_ = 0;
     // The drag holds Ctrl (Option on the Mac): released, it copies the clips instead of moving them.
     bool copying_ = false;
+    bool movingToNewTrack_ = false;
+    bool inTrackDropArea(juce::Point<int>) const;
     bool contextMenuPress_ = false;
     // The offset the drag gives every selected clip: the dragged clip's, stopped where the earliest
     // of them reaches the arrangement's start.
