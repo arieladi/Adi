@@ -5707,6 +5707,60 @@ void importPrompt(AppCommands &commands, settings::AppSettings &settings, const 
 }
 // E3: the …Time commands and Insert Silence (Live 12 manual 6.11, 41.5; N17): across every track,
 // locators and the loop moving with the time.
+void consolidateMidiCommand(AppCommands &commands, const std::filesystem::path &dir) {
+    StoreError error{};
+    auto store = Store::createEmpty(dir / "consolidate-midi.adi", error);
+    check(store != nullptr, "SC-178 MIDI project opens");
+    if (!store)
+        return;
+    store->db().exec("INSERT INTO project(id,name) VALUES(1,'Consolidate MIDI')");
+    engine::ProjectView view;
+    view.refresh(*store);
+    OpSubmitter submitter(*store, view);
+    TransportMailbox mailbox;
+    ViewStateStore persistence(*store);
+    SessionState session(*store);
+    constexpr auto bar = textproj::kWhole;
+    std::vector<OpRequest> fixture(3);
+    fixture[0].opType = "track.create";
+    fixture[0].payload = {{"id",1},{"kind","midi"},{"name","Keys"}};
+    for (std::size_t i = 1; i < fixture.size(); ++i) {
+        fixture[i].opType = "clip.create";
+        fixture[i].payload = {{"id",10+i},{"track",1},{"kind","midi"},{"pos",static_cast<std::int64_t>(i*2)*bar},
+                              {"length",bar}};
+    }
+    if (!submitter.submit(std::move(fixture)).ok) {
+        check(false, "SC-178 two MIDI clips with a gap");
+        return;
+    }
+    AdiRootComponent root(view, submitter, mailbox, commands, persistence, session, "consolidate-midi");
+    root.setSize(1200, 720);
+    root.frame();
+    auto &arrangement = root.arrangement;
+    auto &sel = arrangement.geometry.selection;
+    sel.track = 1;
+    sel.start = sel.insert = 2*bar;
+    sel.end = 5*bar;
+    sel.marked = true;
+    const auto menu = arrangement.contextMenuItems(false);
+    bool hasCommand = false;
+    for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+        if (it.getItem().itemID == AppCommands::ConsolidateMidi)
+            hasCommand = it.getItem().isEnabled;
+    check(hasCommand, "SC-178 the eligible Arrangement range offers Consolidate");
+    check(root.keyPressed(juce::KeyPress('j', juce::ModifierKeys::commandModifier, 0)),
+          "SC-178 Ctrl/Cmd+J consolidates in the Arrangement");
+    root.frame();
+    const auto *track = root.reader().findTrack(1);
+    check(track != nullptr && track->clips.size() == 1 && track->clips.front()->id == sel.clip &&
+              track->clips.front()->posTicks == 2*bar && track->clips.front()->lengthTicks == 3*bar,
+          "SC-178 one selected clip spans the range including its gap");
+    check(root.command(AppCommands::Undo), "SC-178 one Undo reverses Consolidate");
+    root.frame();
+    track = root.reader().findTrack(1);
+    check(track != nullptr && track->clips.size() == 2 && track->clips[0]->id == 11 && track->clips[1]->id == 12,
+          "SC-178 one Undo restores the two source clips");
+}
 void timeCommands(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "time.adi", true, {}, error);
@@ -9986,6 +10040,141 @@ void clipToTrack(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     check(trackOf(11) == 2 && root.reader().findTrack(2)->clips.front()->posTicks == bar, "and undo puts it back");
 }
+void clipToNewTrack(AppCommands &commands, const std::filesystem::path &dir) {
+    StoreError err{};
+    auto store = Store::createEmpty(dir / "clip-to-new-track.adi", err);
+    check(store != nullptr, "SC-189: a project for dragging a clip below the tracks");
+    if (!store)
+        return;
+    auto &db = store->db();
+    db.exec("INSERT INTO project(id,name) VALUES(1,'Clip To New Track')");
+    engine::ProjectView view;
+    view.refresh(*store);
+    OpSubmitter submitter(*store, view);
+    TransportMailbox mailbox;
+    ViewStateStore persistence(*store);
+    SessionState session(*store);
+    const auto bar = textproj::kWhole;
+    std::vector<OpRequest> fixture;
+    const auto add = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        request.label = "New Track Drop Fixture";
+        fixture.push_back(std::move(request));
+    };
+    for (const auto &[id, kind] : {std::pair{1, "midi"}, {2, "audio"}, {3, "return"}, {4, "master"}})
+        add("track.create", {{"id", id}, {"kind", kind}, {"index", id - 1}, {"name", kind}});
+    add("clip.create", {{"id", 11}, {"track", 1}, {"kind", "midi"}, {"pos", bar}, {"length", bar}});
+    add("clip.create", {{"id", 12}, {"track", 1}, {"kind", "midi"}, {"pos", 3 * bar}, {"length", bar}});
+    add("chain.create", {{"id", 41}, {"track", 1}, {"ord", 0}, {"name", "Devices"}});
+    add("device.insert", {{"id", 51}, {"chain", 41}, {"ord", 0}, {"name", "First"}, {"latency", 0},
+                          {"params", Payload::array({Payload{{"param", "7"}, {"norm", 0.375}}})}});
+    add("device.insert", {{"id", 52}, {"chain", 41}, {"ord", 1}, {"name", "Second"}, {"latency", 0}});
+    automation::LaneSpec lane;
+    lane.id = 61;
+    lane.ownerKind = "device";
+    lane.ownerId = 51;
+    lane.paramRef = "7";
+    fixture.push_back(automation::createLane(lane));
+    const auto ready = submitter.submit(std::move(fixture)).ok;
+    check(ready, "SC-189: source has two clips and two devices before the pinned foot");
+    if (!ready)
+        return;
+    const AutomationPoint point{};
+    const auto stream = writeStream<AutomationPoint>(FourCC::Automation, std::span<const AutomationPoint>(&point, 1));
+    SQLite::Statement addEnvelope(db, "INSERT INTO automation_data(id,lane_id,clip_id,data) VALUES(?,61,?,?)");
+    for (const auto &[id, clip] : {std::pair{71, 11}, {72, 12}, {73, 0}}) {
+        addEnvelope.bind(1, id);
+        if (clip != 0)
+            addEnvelope.bind(2, clip);
+        else
+            addEnvelope.bind(2);
+        addEnvelope.bind(3, stream.data(), static_cast<int>(stream.size()));
+        addEnvelope.exec();
+        addEnvelope.reset();
+    }
+
+    AdiRootComponent root(view, submitter, mailbox, commands, persistence, session, "clip-to-new-track");
+    root.setSize(1200, 720);
+    auto &geo = root.arrangement.geometry;
+    auto &canvas = root.arrangement.canvas;
+    for (std::int64_t id = 1; id <= 4; ++id)
+        geo.resizeTrack(id, 48);
+    root.mark(DirtySet::All);
+    root.frame();
+    geo.grid.fixed = geo.grid.snap = true;
+    geo.grid.fixedQuarters = 4;
+    const auto x = [&geo](std::int64_t tick) { return static_cast<float>(geo.x(tick)) + 6.f; };
+    const juce::Point<float> from{x(bar), static_cast<float>(laneTop(root, 1) + 5)};
+    const auto dropY = geo.tracksHeight(root.reader()) - geo.scrollY + 20;
+    const juce::Point<float> to{x(2 * bar), static_cast<float>(dropY)};
+    const auto inGap = dropY < geo.footTop(root.reader()) && geo.trackAt(root.reader(), dropY) == nullptr;
+    check(inGap, "SC-189: the drop is in the gap above the pinned foot");
+    if (!inGap)
+        return;
+    const auto scalar = [&](const char *sql, std::int64_t id) {
+        SQLite::Statement query(db, sql);
+        query.bind(1, id);
+        return query.executeStep() ? query.getColumn(0).getInt64() : std::int64_t{0};
+    };
+    const auto devicesOn = [&](std::int64_t track) {
+        SQLite::Statement query(db, "SELECT d.id, d.name FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                                    "WHERE c.track_id=? ORDER BY d.ord,d.id");
+        query.bind(1, track);
+        std::vector<std::pair<std::int64_t, std::string>> devices;
+        while (query.executeStep())
+            devices.emplace_back(query.getColumn(0).getInt64(), query.getColumn(1).getString());
+        return devices;
+    };
+    const auto sourceChain = devicesOn(1);
+    const auto before = submitter.nextUndo();
+    for (const bool copy : {false, true}) {
+#if JUCE_MAC
+        const juce::ModifierKeys modifier(copy ? juce::ModifierKeys::altModifier : 0);
+#else
+        const juce::ModifierKeys modifier(copy ? juce::ModifierKeys::ctrlModifier : 0);
+#endif
+        canvas.mouseDown(pressAt(canvas, from, modifier));
+        canvas.mouseDrag(dragAt(canvas, from, to, modifier));
+        const auto previewHead = submitter.nextUndo();
+        check(root.current()->tracks.size() == 4 && before && previewHead && previewHead->txnId == before->txnId,
+              "SC-189: a drag preview leaves the project and its undo head alone");
+        canvas.mouseUp(dragAt(canvas, from, to, modifier));
+        root.frame();
+        const auto destination = geo.selection.track;
+        const auto *newTrack = root.reader().findTrack(destination);
+        check(newTrack && destination > 4 && newTrack->indexInParent == 2 && newTrack->kind == "midi" &&
+                  newTrack->clips.size() == 1 && newTrack->clips.front()->posTicks == 2 * bar &&
+                  newTrack->clips.front()->id == geo.selection.clip && (geo.selection.clip != 11) == copy,
+              "SC-189: the dropped clip is selected on a new MIDI track before the returns");
+        const auto cloned = devicesOn(destination);
+        check(cloned.size() == 2 && cloned[0].first != 51 && cloned[0].second == "First" &&
+                  cloned[1].first != 52 && cloned[1].second == "Second" && devicesOn(1) == sourceChain,
+              "SC-189: the destination keeps the source devices' order and the source keeps its devices");
+        if (cloned.size() == 2) {
+            SQLite::Statement value(db, "SELECT normalized_value FROM plugin_params WHERE device_id=? AND param_id='7'");
+            value.bind(1, cloned.front().first);
+            check(value.executeStep() && value.getColumn(0).getDouble() == 0.375,
+                  "SC-189: the copied device retains its saved parameter");
+        }
+        check(scalar("SELECT track_id FROM clips WHERE id=?", 11) == (copy ? 1 : destination) &&
+                  scalar("SELECT track_id FROM clips WHERE id=?", 12) == 1 &&
+                  scalar("SELECT count(*) FROM automation_data d JOIN automation_lanes l ON l.id=d.lane_id "
+                         "WHERE l.owner_id=? AND (d.clip_id=12 OR d.clip_id IS NULL)", cloned.empty() ? 0 : cloned.front().first) == 0 &&
+                  scalar("SELECT l.owner_id FROM automation_data d JOIN automation_lanes l ON l.id=d.lane_id WHERE d.clip_id=? "
+                         "AND l.owner_id != 51", geo.selection.clip) == (cloned.empty() ? -1 : cloned.front().first),
+              "SC-189: only the dragged clip's envelope follows its cloned device");
+        check(root.command(AppCommands::Undo), "SC-189: undo the drop in one step");
+        root.frame();
+        const auto afterUndo = submitter.nextUndo();
+        check(root.current()->tracks.size() == 4 && devicesOn(1) == sourceChain &&
+                  scalar("SELECT track_id FROM clips WHERE id=?", 11) == 1 &&
+                  scalar("SELECT lane_id FROM automation_data WHERE id=?", 71) == 61 &&
+                  before && afterUndo && afterUndo->txnId == before->txnId,
+              "SC-189: Undo restores the original tracks, clip and device envelope");
+    }
+}
 // Live's copy by dragging (walk-A A8): a clip dragged by its bar with Ctrl held (Option on the Mac) lands
 // a copy where it is dropped, the original staying, one undo step; several selected clips are copied
 // together. A Ctrl/Cmd+click on a clip's bar without a drag only picks it, or lets it go.
@@ -10611,15 +10800,15 @@ void rangeSelection(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-177: Delete after a track title click leaves that track's overlapping clip intact");
 
     const auto popupInsert = pickClip(3);
-    int headerMenus = 0;
+    int retargetedHeaderMenus = 0;
     root.arrangement.onContextMenu = [&](juce::Point<int>, bool header, const engine::AutomationLaneNode *) {
         if (header)
-            ++headerMenus;
+            ++retargetedHeaderMenus;
     };
     headers.mouseDown(pressAt(headers, title(4), juce::ModifierKeys::rightButtonModifier));
     headers.mouseUp(pressAt(headers, title(4)));
     root.arrangement.onContextMenu = nullptr;
-    check(headerMenus == 1 && trackOnly(4, popupInsert),
+    check(retargetedHeaderMenus == 1 && trackOnly(4, popupInsert),
           "SC-177: a popup on another title clears the earlier clip's time range");
 
     canvas.mouseDown(pressAt(canvas, rangeFrom));
@@ -20309,11 +20498,12 @@ int main(int argc, char **argv) {
                                                 C::DeleteTrack, C::DeleteAutomation, 0,
                                                 C::CutTime, C::CopyTime, C::PasteTime, C::DuplicateTime, C::DeleteTime,
                                                 C::InsertSilence, 0, C::RenameTrack, C::EditInfoText,
-                                                C::SelectAll, C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split, C::CropClip, 0,
+                                                C::SelectAll, C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split,
+                                                C::CropClip, C::ConsolidateMidi, 0,
                                                 C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0, C::GroupTracks, C::UngroupTracks},
               "the Edit menu: Cut, Copy, Paste and Duplicate, then Delete and Delete Automation, then the …Time commands and Insert Silence "
               "(6.11), before Rename (§18.2), Select All and Invert Selection, then Loop Selection and Select Loop (§6.6), then "
-              "Split and Crop Clip, the clip commands (6.9, 10.7.1), then Quantize, its settings (10.5.8) and Fit to Time Range (10.5.5), then Group and "
+              "Split, Crop Clip and Consolidate, then Quantize, its settings (10.5.8) and Fit to Time Range (10.5.5), then Group and "
               "Ungroup Tracks");
         // The Edit menu as drawn after a Delete Track, for the picture beside Live 12's (the director's
         // LK-02 capture): its Undo item names the step, as Live's "Undo Change Value" does, and its
@@ -22813,6 +23003,7 @@ int main(int argc, char **argv) {
     trace("deleteArrangementSelection", [&] { deleteArrangementSelection(commands, temp.path()); });
     trace("clipClipboard", [&] { clipClipboard(commands, temp.path()); });
     trace("trackClipboard", [&] { trackClipboard(commands, temp.path()); });
+    trace("consolidateMidiCommand", [&] { consolidateMidiCommand(commands, temp.path()); });
     trace("timeCommands", [&] { timeCommands(commands, temp.path()); });
     trace("colorCabTile", [&] { colorCabTile(commands, temp.path()); });
     trace("oneShotTile", [&] { oneShotTile(commands, temp.path()); });
@@ -22820,6 +23011,7 @@ int main(int argc, char **argv) {
     trace("dragTimeSelection", [&] { dragTimeSelection(commands, temp.path()); });
     trace("selectionDurationAcrossTempo", [&] { selectionDurationAcrossTempo(commands, temp.path()); });
     trace("clipToTrack", [&] { clipToTrack(commands, temp.path()); });
+    trace("clipToNewTrack", [&] { clipToNewTrack(commands, temp.path()); });
     trace("clipCopyDrag", [&] { clipCopyDrag(commands, temp.path()); });
     trace("clipView", [&] { clipView(commands, temp.path(), write); });
     trace("detailViewSwitch", [&] { detailViewSwitch(commands, temp.path()); });

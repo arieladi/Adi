@@ -130,5 +130,6 @@
 29057 Arm Selected Tracks: C
 29058 Volume, Pan and Meters: 
 29059 Switch Clip and Device Views: Shift+Tab, F12
-29060 Previous Locator: Alt+PageUp
-29061 Next Locator: Alt+PageDown
+29060 Consolidate: Cmd+J
+29061 Previous Locator: Alt+PageUp
+29062 Next Locator: Alt+PageDown
