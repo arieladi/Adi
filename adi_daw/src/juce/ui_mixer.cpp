@@ -1046,7 +1046,7 @@ void MixerStrip::paintInOut(juce::Graphics &g, int x) const {
     // A MIDI track records from All Ins on All Channels, as Live's; an audio track from Ext. In.
     chooser(0, midi_ ? "All Ins" : audioInputSourceLabel(), true);
     chooser(1, midi_ ? "All Channels" : audioInputLabel(),
-            midi_ || static_cast<bool>(panel_.root.externalAudioInputs));
+            midi_ || (!resampling() && static_cast<bool>(panel_.root.externalAudioInputs)));
     if (rows > 2)
         drawMonitor(g, static_cast<float>(x + 3), 37, 6, record_.monitor);
     chooser(3, outputLabel(), audio_ && static_cast<bool>(panel_.root.setTrackAudioDestination));
@@ -1328,7 +1328,7 @@ void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
     label(2, midi_ ? "MIDI From" : "Audio From");
     chooser(15, midi_ ? "All Ins" : audioInputSourceLabel(), true);
     chooser(31, midi_ ? "All Channels" : audioInputLabel(),
-            midi_ || static_cast<bool>(panel_.root.externalAudioInputs));
+            midi_ || (!resampling() && static_cast<bool>(panel_.root.externalAudioInputs)));
     label(46, "Monitor");
     drawMonitor(g, 4.f, static_cast<float>(top + 59), 3, record_.monitor);
     label(74, audio_ ? "Audio To" : "MIDI To");
