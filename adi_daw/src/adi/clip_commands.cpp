@@ -5,6 +5,7 @@
 #include "adi/automation_clipboard.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/edit_plan.hpp"
+#include "adi/note_stream_detail.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -530,7 +531,8 @@ PreparedSplits prepareSplits(Store& store,std::span<const ClipSplit> splits,doub
     return result;
 }
 namespace {
-PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t ticks,double referenceRate,std::optional<std::int64_t> exactNanos) {
+PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t ticks,double referenceRate,
+                              std::optional<std::int64_t> exactNanos,bool keepMeterAtStart=false) {
     PreparedEdit result;
     try {
         validRate(referenceRate);
@@ -568,7 +570,9 @@ PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t tic
             points.bind(1,atTicks);
             while(points.executeStep()) {
                 const auto id=points.getColumn(0).getInt64();auto point=*plan.current(table,id);
-                point["pos_ticks"]=edit::addTime(detail::signedInteger(point.at("pos_ticks")),ticks);plan.set(table,id,point);
+                const auto position=detail::signedInteger(point.at("pos_ticks"));
+                if(keepMeterAtStart && position==atTicks && std::string_view(table)=="time_signature_map")continue;
+                point["pos_ticks"]=edit::addTime(position,ticks);plan.set(table,id,point);
             }
         }
         SQLite::Statement markers(db,"SELECT id FROM markers ORDER BY id");
@@ -618,6 +622,9 @@ PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t tic
 } // namespace
 PreparedEdit prepareInsertSilence(Store& store,std::int64_t atTicks,std::int64_t ticks,double referenceRate) {
     return prepareInsertion(store,atTicks,ticks,referenceRate,std::nullopt);
+}
+PreparedEdit prepareCompleteFragmentaryBar(Store& store,std::int64_t atTicks,std::int64_t missingTicks,double referenceRate) {
+    return prepareInsertion(store,atTicks,missingTicks,referenceRate,std::nullopt,true);
 }
 
 PreparedEdit prepareDeleteTime(Store& store,std::int64_t beginTicks,std::int64_t endTicks,double referenceRate) {
@@ -753,31 +760,37 @@ PreparedEdit prepareDeleteTime(Store& store,std::int64_t beginTicks,std::int64_t
 }
 
 namespace {
-RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double referenceRate,ClipLaneScope scope) {
-    RangeCopy result;result.selection=selection;
+RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double referenceRate,ClipLaneScope scope,
+                        std::span<const std::int64_t> selectedClips={}) {
+    RangeCopy result;result.selection=selection;result.clearsRange=selectedClips.empty();
     try {
         validRange(selection);validRate(referenceRate);Read read(store.db());
         result.sourceFile=filename(store);edit::TimeMap time(store.db());CopyIds ids(store.db());OpContext context{store,store.db()};
         for(std::size_t track=0;track<selection.tracks.size();++track) {
             SQLite::Statement clips(store.db(),clipRangeQuery(scope));clips.bind(1,selection.tracks[track]);
             while(clips.executeStep()) {
-                const auto id=clips.getColumn(0).getInt64();const auto root=*edit::row(store.db(),"clips",id);
+                const auto id=clips.getColumn(0).getInt64();
+                if(!result.clearsRange && std::find(selectedClips.begin(),selectedClips.end(),id)==selectedClips.end())
+                    continue;
+                const auto root=*edit::row(store.db(),"clips",id);
                 const int base=static_cast<int>(detail::signedInteger(root.at("time_base")));
                 const char* position=base==0?"pos_ticks":"pos_ns";const char* length=base==0?"length_ticks":"length_ns";
                 const auto begin=coordinate(selection.begin,base,time),end=coordinate(selection.end,base,time);
                 const auto first=detail::signedInteger(root.at(position));
-                if(first>=end)continue;
+                if(result.clearsRange && first>=end)continue;
                 if(root.at(length).is_null())throw std::runtime_error("copy range needs finite clip extents");
                 const auto last=edit::addTime(first,detail::signedInteger(root.at(length)));
-                if(last<=begin || first>=end)continue;
+                if(result.clearsRange && last<=begin)continue;
                 auto image=captureDeleted(context,id);captureMediaKeys(store,image);
                 freezeAudio(store,image,time,referenceRate);
-                if(first<begin)image=splitImage(store,image,ids.next("clips"),{base,begin},time,referenceRate,ids);
-                if(last>end)(void)splitImage(store,image,ids.next("clips"),{base,end},time,referenceRate,ids);
+                if(result.clearsRange && first<begin)image=splitImage(store,image,ids.next("clips"),{base,begin},time,referenceRate,ids);
+                if(result.clearsRange && last>end)(void)splitImage(store,image,ids.next("clips"),{base,end},time,referenceRate,ids);
                 image["row"][position]=detail::signedInteger(image.at("row").at(position))-begin;
                 image["trackIndex"]=track;result.images.push_back(std::move(image));
             }
         }
+        if(!result.clearsRange && result.images.size()!=selectedClips.size())
+            throw std::runtime_error("A selected clip is no longer in the Arrangement.");
         result.ok=true;
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
@@ -785,6 +798,30 @@ RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double refe
 } // namespace
 RangeCopy copyRange(Store& store,const RangeSelection& selection,double referenceRate) {
     return copyRangeImpl(store,selection,referenceRate,ClipLaneScope::MainLane);
+}
+RangeCopy copySelectedClips(Store& store,const RangeSelection& selection,std::span<const std::int64_t> clips,
+                            double referenceRate) {
+    if(clips.empty()) {
+        RangeCopy result;result.error="Select clips to copy.";return result;
+    }
+    return copyRangeImpl(store,selection,referenceRate,ClipLaneScope::MainLane,clips);
+}
+RangeCut prepareCutClips(Store& store,const RangeSelection& selection,std::span<const std::int64_t> clips,
+                         double referenceRate) {
+    RangeCut result;
+    try {
+        Read read(store.db());expectedHead(store,result.edit);
+        result.copy=copySelectedClips(store,selection,clips,referenceRate);
+        if(!result.copy.ok)throw std::runtime_error(result.copy.error);
+        result.edit.sourceFile=result.copy.sourceFile;
+        for(const auto id:clips) {
+            OpRequest request;request.opType="clip.delete";request.payload={{"id",id}};request.label="Cut Clips";
+            request.targetKind="clip";request.targetId=id;
+            result.edit.requests.push_back(std::move(request));
+        }
+        result.edit.ok=true;
+    } catch(const std::exception& exception){result.edit.error=exception.what();}
+    return result;
 }
 RangeCut prepareCutRange(Store& store,const RangeSelection& selection,double referenceRate) {
     return prepareCutRange(store,selection,edit_plan::Options{referenceRate,{}});
@@ -812,6 +849,142 @@ PreparedEdit prepareDeleteRange(Store& store,const RangeSelection& selection,con
         for(const auto& lane:scope.targets)batch.clear.push_back({lane,scope.bounds});
         result=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),options,ids,"Delete Material");
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
+    return result;
+}
+MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& selection,
+    std::span<const std::int64_t> picked, const edit_plan::Options& options) {
+    MidiConsolidation result;
+    try {
+        validRange(selection);
+        constexpr std::int64_t tickLimit = std::int64_t{1} << 50;
+        if (selection.tracks.size() != 1 || selection.begin.base != 0 || selection.end.value > tickLimit)
+            throw std::runtime_error("Consolidate currently needs a musical time range on one MIDI track.");
+        const auto trackId = selection.tracks.front();
+        auto& db = store.db();
+        Read read(db);
+        SQLite::Statement track(db, "SELECT kind FROM tracks WHERE id=?");
+        track.bind(1, trackId);
+        if (!track.executeStep() || (track.getColumn(0).getString() != "midi" &&
+                                     track.getColumn(0).getString() != "instrument"))
+            throw std::runtime_error("Consolidate currently supports MIDI tracks only.");
+        CopyIds ids(db);
+        const auto output = ids.next("clips");
+        auto children = Payload::object();
+        notes::Diff noteDiff;
+        std::set<std::uint64_t> noteIds;
+        std::size_t sources = 0;
+        std::string name;
+        OpContext context{store,db};
+        edit::TimeMap time(db);
+        SQLite::Statement clips(db, "SELECT id FROM clips WHERE track_id=? AND lane_id IS NULL ORDER BY pos_ticks,id");
+        clips.bind(1, trackId);
+        while (clips.executeStep()) {
+            const auto id = clips.getColumn(0).getInt64();
+            const auto row = *edit::row(db, "clips", id);
+            const int base = static_cast<int>(detail::signedInteger(row.at("time_base")));
+            const auto first = detail::signedInteger(row.at(base == 0 ? "pos_ticks" : "pos_ns"));
+            const auto end = coordinate(selection.end, base, time);
+            if (first >= end)
+                continue;
+            const auto length = detail::signedInteger(row.at(base == 0 ? "length_ticks" : "length_ns"));
+            const auto last = edit::addTime(first, length);
+            const auto begin = coordinate(selection.begin, base, time);
+            if (last <= begin)
+                continue;
+            if (!picked.empty() && std::find(picked.begin(), picked.end(), id) == picked.end())
+                throw std::runtime_error("Consolidate would cover an unselected clip.");
+            if (base != 0 || length <= 0 || first < begin || last > end || row.at("kind") != "midi")
+                throw std::runtime_error("Consolidate currently needs whole MIDI clips on the musical timeline.");
+            const auto offset = detail::signedInteger(row.at("content_offset_ticks"));
+            if (offset < -tickLimit || offset > tickLimit)
+                throw std::runtime_error("MIDI clip source offset is outside the supported timeline.");
+            const auto finish = edit::addTime(offset, length);
+            if (detail::signedInteger(row.at("loop_enabled")) != 0) {
+                const auto loopStart = detail::signedInteger(row.at("loop_start_ticks"));
+                const auto& loopLength = row.at("loop_len_ticks");
+                if (loopLength.is_null() || loopStart < 0 || loopStart > offset ||
+                    finish > edit::addTime(loopStart, detail::signedInteger(loopLength)))
+                    throw std::runtime_error("Consolidate cannot yet assign note IDs to repeated MIDI notes.");
+            }
+            const auto image = captureDeleted(context, id);
+            const auto& sourceChildren = image.at("children");
+            if (detail::signedInteger(row.at("muted")) != 0 || !row.at("alias_of").is_null() ||
+                !image.at("alias_links").empty() || !sourceChildren.at("automation_data").empty() ||
+                !sourceChildren.at("automation_segment_ranges").empty() || !sourceChildren.at("audio_clips").empty() ||
+                !sourceChildren.at("clip_properties").empty() || !sourceChildren.at("clip_playback_details").empty() ||
+                !sourceChildren.at("clip_warp_fade_domains").empty())
+                throw std::runtime_error("Consolidate cannot yet combine muted, linked or specially configured clips.");
+            if (sources++ == 0)
+                name = row.at("name").get<std::string>();
+            const auto& streams = sourceChildren.at("event_streams");
+            if (streams.size() > 1 || (streams.size() == 1 && (streams[0].at("stream_kind") != "notes" ||
+                !streams[0].at("channel").is_null() || !streams[0].at("controller").is_null())))
+                throw std::runtime_error("Consolidate cannot yet merge MIDI controller or other event streams.");
+            std::set<std::uint64_t> sourceIds;
+            if (!streams.empty()) {
+                const auto& raw = streams[0].at("data").get_binary();
+                std::string error;
+                const auto source = notes::detail::decodeNotes(std::as_bytes(std::span(raw.data(), raw.size())), error);
+                if (!source)
+                    throw std::runtime_error(error);
+                if (notes::detail::streamVersion(*source) != 1 || !source->trailer.empty() ||
+                    notes::detail::recordStride(*source) != notes::detail::notePrefixBytes)
+                    throw std::runtime_error("Consolidate cannot merge extended MIDI note streams without losing data.");
+                for (const auto& record : source->records) {
+                    auto note = notes::values(record, error);
+                    if (!note)
+                        throw std::runtime_error(error);
+                    if (!noteIds.insert(note->id).second)
+                        throw std::runtime_error("Consolidate cannot yet merge duplicate MIDI note IDs.");
+                    if (note->start < offset || note->start >= finish || note->duration > finish - note->start)
+                        throw std::runtime_error("Consolidate cannot yet trim notes at a source boundary.");
+                    sourceIds.insert(note->id);
+                    note->start = (first - begin) + (note->start - offset);
+                    auto placed = notes::withValues(record, *note, error);
+                    if (!placed)
+                        throw std::runtime_error(error);
+                    noteDiff.added.push_back(std::move(*placed));
+                }
+            }
+            for (auto expression : sourceChildren.at("note_expression")) {
+                if (!sourceIds.contains(notes::detail::expressionNoteId(detail::signedInteger(expression.at("note_id")))))
+                    throw std::runtime_error("Consolidate found expression without its source note.");
+                expression["id"] = ids.next("note_expression");
+                expression["clip_id"] = output;
+                if (!children.contains("note_expression"))
+                    children["note_expression"] = Payload::array();
+                children["note_expression"].push_back(std::move(expression));
+            }
+        }
+        if (sources < 2 || (!picked.empty() && sources != picked.size()))
+            throw std::runtime_error("Select at least two whole MIDI clips on the same track.");
+        if (!noteDiff.added.empty()) {
+            const auto combined = notes::detail::planRecords(notes::detail::emptyNotes(), noteDiff);
+            if (!combined.ok || !combined.changed)
+                throw std::runtime_error(combined.error);
+            std::vector<std::uint8_t> bytes;
+            bytes.reserve(combined.bytes.size());
+            for (const auto byte : combined.bytes)
+                bytes.push_back(std::to_integer<std::uint8_t>(byte));
+            children["event_streams"] = Payload::array({edit::defaultRow(db, "event_streams", {
+                {"id",ids.next("event_streams")},{"clip_id",output},{"stream_kind","notes"},
+                {"data",Payload::binary(std::move(bytes))},
+            })});
+        }
+        const auto begin = selection.begin.value, end = selection.end.value;
+        auto row = edit::defaultRow(db, "clips", {{"id",output},{"track_id",trackId},{"kind","midi"},
+            {"name",name.empty() ? std::string("Consolidated MIDI") : std::move(name)},
+            {"time_base",0},{"pos_ticks",begin},{"length_ticks",end-begin}});
+        edit_plan::detail::PlacementBatch batch;
+        batch.incoming.push_back({{"id",output},{"row",std::move(row)},{"children",std::move(children)},
+                                  {"alias_links",Payload::array()}});
+        const auto scope = edit_plan::materialScope(selection.tracks, edit_plan::PlacementClock::Ticks, {begin,end});
+        result.edit = edit_plan::detail::prepareCaptured(store, scope, std::move(batch), options, ids, "Consolidate");
+        if (result.edit.ok)
+            result.clip = output;
+    } catch (const std::exception& error) {
+        result.edit.error = error.what();
+    }
     return result;
 }
 PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vector<std::int64_t>& tracks,
@@ -859,8 +1032,9 @@ PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vec
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
-PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vector<std::int64_t>& tracks,
-                                TimePoint at,const edit_plan::Options& options) {
+namespace {
+PreparedEdit prepareRangePlacement(Store& store,const RangeCopy& copy,const std::vector<std::int64_t>& tracks,
+                                   TimePoint at,const edit_plan::Options& options,bool move) {
     PreparedEdit result;
     try {
         if(!copy.ok)throw std::runtime_error(copy.error);
@@ -871,19 +1045,23 @@ PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vec
         const auto base=copy.selection.begin.base;
         const auto begin=coordinate(at,base,time),end=edit::addTime(begin,copy.selection.end.value-copy.selection.begin.value);
         RangeSelection destination{tracks,{base,begin},{base,end}};validRange(destination);
-        std::set<std::int64_t> scopeTracks(tracks.begin(),tracks.end());
-        for(const auto track:copy.selection.tracks)if(detail::captureRow(store.db(),"tracks","id",track))scopeTracks.insert(track);
-        const std::vector<std::int64_t> literals(scopeTracks.begin(),scopeTracks.end());
+        std::set<std::int64_t> scopeTracks;
+        edit_plan::detail::PlacementBatch batch;
+        if(copy.clearsRange) {
+            scopeTracks.insert(tracks.begin(),tracks.end());
+            batch.sourceTracks=copy.selection.tracks;
+        }
         const auto beginNs=coordinate({base,begin},1,time),endNs=coordinate({base,end},1,time);
         const auto sourceBeginNs=coordinate(copy.selection.begin,1,time),sourceEndNs=coordinate(copy.selection.end,1,time);
         if(endNs<=beginNs || sourceEndNs<=sourceBeginNs)throw std::runtime_error("range paste span collapses in physical time");
         // This adapter constructs its literal scope. A linear image retains
         // its physical duration when pasted into a faster musical selection;
         // admit and clear that entire image as well as the clipboard's gaps.
-        auto scope=edit_plan::materialScope(literals,edit_plan::PlacementClock::Nanoseconds,
-            {std::min(beginNs,sourceBeginNs),std::max(endNs,sourceEndNs)});
-        edit_plan::detail::PlacementBatch batch;batch.sourceTracks=copy.selection.tracks;
-        for(const auto track:tracks)batch.clear.push_back({{track,std::nullopt},{beginNs,endNs}});
+        auto scopeBegin=std::min(beginNs,sourceBeginNs),scopeEnd=std::max(endNs,sourceEndNs);
+        if(copy.clearsRange)
+            for(const auto track:tracks)batch.clear.push_back({{track,std::nullopt},{beginNs,endNs}});
+        if(move)
+            for(const auto track:copy.selection.tracks)batch.clear.push_back({{track,std::nullopt},{sourceBeginNs,sourceEndNs}});
         for(const auto& image:copy.images)ids.reserve("clips",detail::signedInteger(image.at("id")));
         for(const auto& original:copy.images) {
             verifyMediaKeys(store,original);auto image=cloneImage(original,ids.next("clips"),ids);
@@ -894,13 +1072,33 @@ PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vec
             row[position]=edit::addTime(coordinate(at,native,time),detail::signedInteger(row.at(position)));
             const auto first=detail::signedInteger(row.at(position));
             const auto last=edit::addTime(first,detail::signedInteger(row.at(native==0?"length_ticks":"length_ns")));
-            scope.bounds.begin=std::min(scope.bounds.begin,coordinate({native,first},1,time));
-            scope.bounds.end=std::max(scope.bounds.end,coordinate({native,last},1,time));
+            scopeBegin=std::min(scopeBegin,coordinate({native,first},1,time));
+            scopeEnd=std::max(scopeEnd,coordinate({native,last},1,time));
+            if(!copy.clearsRange) {
+                scopeTracks.insert(tracks[index]);
+                batch.sourceTracks.push_back(copy.selection.tracks[index]);
+            }
             row["track_id"]=tracks[index];row["lane_id"]=nullptr;batch.incoming.push_back(std::move(image));
         }
-        result=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),options,ids,"Paste Material");
+        for(const auto track:batch.sourceTracks)
+            if(detail::captureRow(store.db(),"tracks","id",track))scopeTracks.insert(track);
+        const std::vector<std::int64_t> literals(scopeTracks.begin(),scopeTracks.end());
+        const auto scope=edit_plan::materialScope(literals,edit_plan::PlacementClock::Nanoseconds,{scopeBegin,scopeEnd});
+        result=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),options,ids,move?"Move Material":"Paste Material");
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
+}
+} // namespace
+PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vector<std::int64_t>& tracks,
+                                TimePoint at,const edit_plan::Options& options) {
+    return prepareRangePlacement(store,copy,tracks,at,options,false);
+}
+PreparedEdit prepareMoveRange(Store& store,const RangeSelection& selection,TimePoint at,const edit_plan::Options& options) {
+    try {
+        Read read(store.db());
+        const auto copy=copyRange(store,selection,options.referenceRate);
+        return prepareRangePlacement(store,copy,selection.tracks,at,options,true);
+    } catch(const std::exception& exception){PreparedEdit result;result.error=exception.what();return result;}
 }
 PreparedEdit prepareDuplicateRange(Store& store,const RangeSelection& selection,const edit_plan::Options& options) {
     try {

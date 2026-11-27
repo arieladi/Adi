@@ -249,6 +249,7 @@ class NoteEditor final : public juce::Component {
     // shown clip are copied with their places in the song; Paste puts them into the edited clip at
     // the insert marker, the earliest on it, selected; one undo step.
     bool copySelected();
+    bool hasNoteCopy() const;
     bool cutSelected();
     bool paste();
     // With several clips shown and Focus off, notes of the other clips can be selected too (a drag
@@ -676,6 +677,7 @@ class ClipViewPanel final : public juce::Component {
     // (manual 10.8); after another clip is chosen, all go into the edited one.
     std::vector<std::int64_t> noteClipboardClips, noteClipboardShown;
     std::int64_t noteClipboardEdited = 0;
+    std::uint64_t noteClipboardGeneration = 0;
     // The shown clips' ids, the edited one first.
     std::vector<std::int64_t> shownClips() const;
     // Every place this panel and its editor draw text, in the panel's coordinates.

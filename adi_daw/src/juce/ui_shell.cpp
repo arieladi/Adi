@@ -26,6 +26,7 @@
 #include <cctype>
 #include <cmath>
 #include <initializer_list>
+#include <string_view>
 #include <vector>
 namespace adi::ui {
 namespace {
@@ -312,6 +313,7 @@ const StableEntry *stableEntry(int id) noexcept {
         {"mixer.arm-selected", "Mixer"}, // ArmSelected
         {"arrangement.track-mixer", "View"}, // ToggleTrackMixer
         {"view.switch-detail-view", "View"}, // SwitchDetailView
+        {"edit.consolidate", "Edit"}, // ConsolidateMidi
     }};
     const auto at = id - AppCommands::PlayStop;
     return at >= 0 && at < static_cast<int>(table.size()) ? &table[static_cast<std::size_t>(at)] : nullptr;
@@ -537,7 +539,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Arrange Clip View Panels Vertically", "Clip View", "Fit to Time Range",
                                   "Arrangement Record", "Export Audio/Video...", "Delay Compensation", "Solo Switches", "Cue Switches",
                                   "Live 12 Manual", "Keyboard Shortcuts", "Automation Mode", "Delete Automation",
-                                  "Arm Selected Tracks", "Volume, Pan and Meters", "Switch Clip and Device Views"};
+                                  "Arm Selected Tracks", "Volume, Pan and Meters", "Switch Clip and Device Views", "Consolidate"};
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id == Undo || id == Redo) {
         const bool redo = id == Redo;
@@ -561,6 +563,10 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     switch (id) {
     case PlayStop:
         info.addDefaultKeypress(juce::KeyPress::spaceKey, 0);
+        break;
+    case ConsolidateMidi:
+        info.addDefaultKeypress('j', cmd);
+        info.setActive(active_ != nullptr && active_->canConsolidateMidi());
         break;
     case Undo:
         info.addDefaultKeypress('z', cmd);
@@ -2430,15 +2436,27 @@ ChosenClip chosenClip(const engine::Snapshot &current, const Selection &sel) {
                     return {t.get(), c.get()};
     return {};
 }
-bool holdsClips(const engine::TrackNode &t) { return t.kind == "audio" || t.kind == "midi"; }
+bool holdsClips(const engine::TrackNode &t) { return t.kind == "audio" || isMidiTrack(t); }
+std::string_view clipTrackKind(const engine::TrackNode &t) { return isMidiTrack(t) ? "midi" : std::string_view(t.kind); }
 // A copied clip's kind, as its image holds it ("audio" or "midi").
 std::string imageKind(const Payload &image) {
     if (image.contains("row") && image["row"].contains("kind") && image["row"]["kind"].is_string())
         return image["row"]["kind"].get<std::string>();
     return {};
 }
-std::string kindWord(const std::string &kind) { return kind == "midi" ? "a MIDI" : "an audio"; }
+std::string kindWord(std::string_view kind) { return kind == "midi" ? "a MIDI" : "an audio"; }
 } // namespace
+std::uint64_t AppCommands::claimClipboard() {
+    ++clipboardGeneration_;
+    clipClipboard_.held = std::monostate{};
+    manager.commandStatusChanged();
+    return clipboardGeneration_;
+}
+void AppCommands::putClipCopy(decltype(ClipClipboard::held) copy) {
+    clipClipboard_.held = std::move(copy);
+    ++clipboardGeneration_;
+    manager.commandStatusChanged();
+}
 bool AdiRootComponent::deviceClipboardFirst(DeviceChainStrip::Clip clip) const {
     // The device chain's when a device has the keyboard focus (Live's focus is where the command
     // goes); Paste also at the chain's chosen end while the Arrangement holds no copy.
@@ -2476,6 +2494,46 @@ std::int64_t AdiRootComponent::pasteOrigin() const {
             return id;
     return 0;
 }
+clip_edit::MidiConsolidation AdiRootComponent::prepareMidiConsolidation() const {
+    clip_edit::MidiConsolidation unavailable;
+    unavailable.edit.error = "Select at least two whole MIDI clips on the same Arrangement track.";
+    const auto current = view_.current();
+    const auto &geo = arrangement.geometry;
+    const auto &sel = geo.selection;
+    if (!current || noteEditorHasContext() || sel.track == 0)
+        return unavailable;
+    auto tracks = geo.selectedTracks(reader());
+    if (tracks.size() != 1 || !geo.shown(tracks.front()))
+        return unavailable;
+    const auto *track = current->findTrack(tracks.front());
+    if (track == nullptr || (track->kind != "midi" && track->kind != "instrument"))
+        return unavailable;
+    auto begin = std::min(sel.start, sel.end), end = std::max(sel.start, sel.end);
+    std::vector<std::int64_t> picked;
+    if (sel.clip != 0) {
+        picked = geo.selectedClips();
+        if (picked.size() < 2)
+            return unavailable;
+        begin = std::numeric_limits<std::int64_t>::max();
+        end = 0;
+        std::size_t found = 0;
+        for (const auto &clip : track->clips)
+            if (geo.clipSelected(clip->id)) {
+                begin = std::min(begin, clip->posTicks);
+                end = std::max(end, clip->posTicks + clip->lengthTicks);
+                ++found;
+            }
+        if (found != picked.size())
+            return unavailable;
+    }
+    if (begin >= end)
+        return unavailable;
+    const edit_plan::Options options{editRate(), edit_plan::capturePolicy(commands_.settings())};
+    return clip_edit::prepareMidiConsolidation(submitter_.store(), {std::move(tracks), {0, begin}, {0, end}}, picked, options);
+}
+bool AdiRootComponent::canConsolidateMidi() const {
+    return prepareMidiConsolidation().edit.ok;
+}
 bool AdiRootComponent::canClipClipboard(ClipCommand command) const {
     const auto current = view_.current();
     if (!current)
@@ -2489,7 +2547,7 @@ bool AdiRootComponent::canClipClipboard(ClipCommand command) const {
     if (trackClipboardContext())
         if (const auto *track = current->findTrack(sel.track); track != nullptr && track->kind != "master")
             return true;
-    if (chosenClip(*current, sel).clip != nullptr)
+    if (!sel.pickedClips.empty() || chosenClip(*current, sel).clip != nullptr)
         return true;
     if (sel.start == sel.end)
         return false;
@@ -2545,7 +2603,7 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
                     sel.picked.clear();
                     publishSelection();
                 }
-                board.held = std::move(copy);
+                commands_.putClipCopy(std::move(copy));
                 error_.clear();
                 dirty_.mark(DirtySet::Status);
                 commands_.manager.commandStatusChanged();
@@ -2625,7 +2683,8 @@ bool AdiRootComponent::clipClipboard(ClipCommand command) {
                                               return t == nullptr || !arrangement.geometry.shown(id) || !holdsClips(*t);
                                           }),
                            selection.tracks.end());
-    if (command != ClipCommand::Paste && chosen.clip == nullptr && (!range || selection.tracks.empty()))
+    if (command != ClipCommand::Paste && sel.pickedClips.empty() && chosen.clip == nullptr &&
+        (!range || selection.tracks.empty()))
         return fail("Select a device, a clip, or a time selection on tracks with clips, first.");
     // A clip chosen after an edit: the new one, at its span in the refreshed snapshot.
     const auto chooseClip = [&](std::int64_t id) {
@@ -2659,18 +2718,79 @@ bool AdiRootComponent::clipClipboard(ClipCommand command) {
         dirty_.mark(DirtySet::Status);
         arrangement.changed();
     };
+    if (command != ClipCommand::Paste && !sel.pickedClips.empty()) {
+        const auto ids = arrangement.geometry.selectedClips();
+        std::vector<std::int64_t> lanes;
+        std::vector<ClipPlace> places;
+        std::size_t firstLane = 0, lastLane = 0;
+        auto begin = std::numeric_limits<std::int64_t>::max();
+        std::int64_t end = 0;
+        for (const auto row : arrangement.geometry.rows(reader())) {
+            const auto *track = row.track;
+            if (!arrangement.geometry.shown(track->id) || !holdsClips(*track))
+                continue;
+            const auto lane = lanes.size();
+            lanes.push_back(track->id);
+            for (const auto &clip : track->clips) {
+                if (!clip || !arrangement.geometry.clipSelected(clip->id))
+                    continue;
+                if (places.empty())
+                    firstLane = lane;
+                lastLane = lane;
+                begin = std::min(begin, clip->posTicks);
+                end = std::max(end, clip->posTicks + clip->lengthTicks);
+                places.push_back({clip->id, track->id, clip->posTicks});
+            }
+        }
+        if (places.size() != ids.size() || end <= begin)
+            return fail("The selected clips are no longer in the Arrangement.");
+
+        if (command == ClipCommand::Duplicate) {
+            const auto span = end - begin;
+            if (end > std::numeric_limits<std::int64_t>::max() - span)
+                return fail("The duplicates would extend past the end of the timeline.");
+            for (auto &place : places)
+                place.position += span;
+            const auto copies = copyClips(places, "Duplicate Clips");
+            if (copies.empty())
+                return false;
+            chooseClip(copies.front());
+            sel.pickedClips.assign(std::next(copies.begin()), copies.end());
+        } else {
+            clip_edit::RangeSelection group{{}, {0, begin}, {0, end}};
+            for (auto lane = firstLane; lane <= lastLane; ++lane)
+                group.tracks.push_back(lanes[lane]);
+            if (command == ClipCommand::Cut) {
+                auto cut = clip_edit::prepareCutClips(store, group, ids, rate);
+                if (!cut.copy.ok)
+                    return fail(cut.copy.error);
+                if (!commitEdit(std::move(cut.edit)))
+                    return false;
+                commands_.putClipCopy(std::move(cut.copy));
+                timeSelection(group.tracks.front(), group.tracks.front(), begin, begin);
+            } else {
+                auto copy = clip_edit::copySelectedClips(store, group, ids, rate);
+                if (!copy.ok)
+                    return fail(copy.error);
+                commands_.putClipCopy(std::move(copy));
+            }
+            commands_.manager.commandStatusChanged();
+        }
+        succeeded();
+        return true;
+    }
     switch (command) {
     case ClipCommand::Copy: {
         if (chosen.clip != nullptr) {
             auto copy = clip_edit::copyClip(store, chosen.clip->id, rate);
             if (!copy.ok)
                 return fail(copy.error);
-            board.held = std::move(copy);
+            commands_.putClipCopy(std::move(copy));
         } else {
             auto copy = clip_edit::copyRange(store, selection, rate);
             if (!copy.ok)
                 return fail(copy.error);
-            board.held = std::move(copy);
+            commands_.putClipCopy(std::move(copy));
         }
         // Copy writes nothing, so nothing else clears an earlier refusal from the Status Bar.
         error_.clear();
@@ -2686,7 +2806,7 @@ bool AdiRootComponent::clipClipboard(ClipCommand command) {
                 return fail(cut.copy.error);
             if (!commitEdit(std::move(cut.edit)))
                 return false;
-            board.held = std::move(cut.copy);
+            commands_.putClipCopy(std::move(cut.copy));
             timeSelection(chosen.track->id, chosen.track->id, from, from);
         } else {
             auto cut = clip_edit::prepareCutRange(store, selection, options);
@@ -2694,7 +2814,7 @@ bool AdiRootComponent::clipClipboard(ClipCommand command) {
                 return fail(cut.copy.error);
             if (!commitEdit(std::move(cut.edit)))
                 return false;
-            board.held = std::move(cut.copy);
+            commands_.putClipCopy(std::move(cut.copy));
         }
         commands_.manager.commandStatusChanged();
         succeeded();
@@ -2715,9 +2835,9 @@ bool AdiRootComponent::clipClipboard(ClipCommand command) {
             return fail("Select an audio or MIDI track to paste on.");
         if (const auto *copy = std::get_if<clip_edit::ClipCopy>(&board.held)) {
             // Audio on audio tracks, MIDI on MIDI tracks, as Live places them.
-            if (const auto kind = imageKind(copy->image); !kind.empty() && kind != track->kind)
+            if (const auto kind = imageKind(copy->image); !kind.empty() && kind != clipTrackKind(*track))
                 return fail("The copied clip goes on " + kindWord(kind) + " track: " + shownName(arrangement.geometry, reader(), track->id) + " is " +
-                            kindWord(track->kind) + " track.");
+                            kindWord(clipTrackKind(*track)) + " track.");
             // A new identity, never the copied clip's own: after a Cut of the newest clip, the
             // project's next free id is the one the copy still carries.
             auto id = audio_drop_detail::newClipId(*current);
@@ -2757,17 +2877,23 @@ bool AdiRootComponent::clipClipboard(ClipCommand command) {
             // Each source track's material onto a track of its kind: the source's kind from the
             // project, else from its copied clips.
             for (std::size_t i = 0; i < wanted; ++i) {
+                if (!rangeCopy.clearsRange &&
+                    std::none_of(rangeCopy.images.begin(), rangeCopy.images.end(), [i, wanted](const auto &image) {
+                        return image.value("trackIndex", wanted) == i;
+                    }))
+                    continue;
                 const auto source = rangeCopy.selection.tracks[i];
                 std::string kind;
                 if (const auto *t = reader().findTrack(source))
-                    kind = t->kind;
+                    kind = clipTrackKind(*t);
                 for (const auto &image : rangeCopy.images)
                     if (kind.empty() && image.contains("row") && image["row"].value("track_id", std::int64_t{0}) == source)
                         kind = imageKind(image);
                 const auto *target = reader().findTrack(targets[i]);
-                if (!kind.empty() && target != nullptr && target->kind != kind)
+                if (!kind.empty() && target != nullptr && clipTrackKind(*target) != kind)
                     return fail("The copy's track " + std::to_string(i + 1) + " goes on " + kindWord(kind) +
-                                " track: " + shownName(arrangement.geometry, reader(), target->id) + " is " + kindWord(target->kind) + " track.");
+                                " track: " + shownName(arrangement.geometry, reader(), target->id) + " is " +
+                                kindWord(clipTrackKind(*target)) + " track.");
             }
             if (!commitEdit(clip_edit::preparePasteRange(store, rangeCopy, targets, {0, at}, options)))
                 return false;
@@ -2861,7 +2987,26 @@ bool AdiRootComponent::canTimeCommand(int id) const {
         return (std::holds_alternative<clip_edit::TimeCopy>(held) || std::holds_alternative<clip_edit::RangeCopy>(held)) &&
                (sel.marked || sel.start != sel.end);
     }
+    if (id == AppCommands::InsertSilence && sel.marked && promptInsertSilence)
+        return true;
     return sel.start != sel.end;
+}
+bool AdiRootComponent::insertSilence(std::int64_t at, std::int64_t length) {
+    if (at < 0 || length <= 0 || at > std::numeric_limits<std::int64_t>::max() - length)
+        return fail("Enter a positive time in bars, beats and sixteenths.");
+    if (!commitEdit(clip_edit::prepareInsertSilence(submitter_.store(), at, length, editRate())))
+        return false;
+    auto &sel = arrangement.geometry.selection;
+    sel.clip = 0;
+    sel.pickedClips.clear();
+    sel.insert = sel.start = at;
+    sel.end = at + length;
+    sel.marked = true;
+    error_.clear();
+    dirty_.mark(DirtySet::Status);
+    commands_.manager.commandStatusChanged();
+    arrangement.changed();
+    return true;
 }
 bool AdiRootComponent::timeCommand(int id) {
     const auto current = view_.current();
@@ -2873,6 +3018,22 @@ bool AdiRootComponent::timeCommand(int id) {
     const auto rate = editRate();
     const auto from = std::max<std::int64_t>(0, std::min(sel.start, sel.end)), to = std::max(sel.start, sel.end);
     const auto length = to - from;
+    if (id == AppCommands::InsertSilence && length == 0 && sel.marked && promptInsertSilence) {
+        promptInsertSilence([self = SafePointer<AdiRootComponent>(this), at = sel.insert](auto answer) {
+            if (self == nullptr || !answer)
+                return;
+            const auto current = self->current();
+            if (!current)
+                return;
+            const auto duration = parseLength(*answer);
+            if (!duration) {
+                self->fail("Enter a positive time in bars, beats and sixteenths, such as 1.0.0.");
+                return;
+            }
+            self->insertSilence(at, lengthTicks(at, *duration, current->meters));
+        });
+        return true;
+    }
     if (id != AppCommands::PasteTime && length <= 0)
         return fail("Select the time to act on first: drag across the lanes.");
     // The selection after an edit: a span of time on the tracks it was on, or the marker.
@@ -2895,7 +3056,7 @@ bool AdiRootComponent::timeCommand(int id) {
         auto copy = clip_edit::copyTime(store, from, to, rate);
         if (!copy.ok)
             return fail(copy.error);
-        board.held = std::move(copy);
+        commands_.putClipCopy(std::move(copy));
         return done();
     }
     case AppCommands::CutTime: {
@@ -2905,7 +3066,7 @@ bool AdiRootComponent::timeCommand(int id) {
             return fail(cut.copy.error);
         if (!commitEdit(std::move(cut.edit)))
             return false;
-        board.held = std::move(cut.copy);
+        commands_.putClipCopy(std::move(cut.copy));
         select(from, from);
         return done();
     }
@@ -2947,13 +3108,9 @@ bool AdiRootComponent::timeCommand(int id) {
         select(from, from);
         return done();
     }
-    case AppCommands::InsertSilence: {
+    case AppCommands::InsertSilence:
         // The selection's length at its start (manual 6.11); the silence stays selected.
-        if (!commitEdit(clip_edit::prepareInsertSilence(store, from, length, rate)))
-            return false;
-        select(from, to);
-        return done();
-    }
+        return insertSilence(from, length);
     default:
         return false;
     }
@@ -3784,8 +3941,7 @@ bool AdiRootComponent::toggleRecord() {
     return true;
 }
 ExportChoices AdiRootComponent::exportDefaults() const {
-    // Live renders the time selection, else the loop brace (manual 5.2.1); a project has a brace from New,
-    // so the whole song (its start to the end of its last clip or locator) is for a project without one.
+    // R36: without a time selection or an active loop, export covers the Arrangement.
     ExportChoices c;
     const auto &sel = arrangement.geometry.selection;
     const auto current = view_.current();
@@ -3793,8 +3949,8 @@ ExportChoices AdiRootComponent::exportDefaults() const {
         // A selection made right to left is the same range.
         c.startTicks = std::min(sel.start, sel.end);
         c.lengthTicks = std::max(sel.start, sel.end) - c.startTicks;
-    } else if (current && current->transport.loopEndTicks > current->transport.loopStartTicks) {
-        // The loop brace, whether the loop is switched on or not, as Live's.
+    } else if (current && current->transport.loopEnabled &&
+               current->transport.loopEndTicks > current->transport.loopStartTicks) {
         c.startTicks = current->transport.loopStartTicks;
         c.lengthTicks = current->transport.loopEndTicks - current->transport.loopStartTicks;
     } else {
@@ -4765,7 +4921,7 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::PlayStop:
     case AppCommands::Stop:
     case AppCommands::ContinuePlay: {
-        // Space plays from the insert marker, Shift+Space from where it stopped.
+        // Space starts a time selection at its left edge. Shift+Space continues from where it stopped.
         const bool wasPlaying = mailbox_.desiredPlaying();
         const bool rewind = id == AppCommands::Stop && !wasPlaying;
         const bool play = id != AppCommands::Stop && !wasPlaying;
@@ -4781,8 +4937,11 @@ bool AdiRootComponent::command(int id) {
         const auto result = submitter_.submit(std::move(request));
         if (!result)
             return fail(result.error);
-        if (fromMarker)
-            locate(arrangement.geometry.selection.insert);
+        if (fromMarker) {
+            const auto &sel = arrangement.geometry.selection;
+            const bool timeSelection = sel.clip == 0 && sel.pickedClips.empty() && sel.start != sel.end;
+            locate(timeSelection ? std::min(sel.start, sel.end) : sel.insert);
+        }
         using Command = TransportMailbox::Command;
         mailbox_.post(!play ? Command::Stop : fromMarker ? Command::Play : Command::Continue);
         if (rewind)
@@ -5020,6 +5179,13 @@ bool AdiRootComponent::command(int id) {
         arrangement.selectedMeter = markerAt(current->meters, pos) != 0 ? pos : -1;
         return arrangement.scrub.beginMeterEdit(pos, true);
     }
+    case AppCommands::ConsolidateMidi: {
+        auto prepared = prepareMidiConsolidation();
+        if (!commitEdit(std::move(prepared.edit)))
+            return false;
+        selectClip(prepared.clip);
+        return true;
+    }
     case AppCommands::GroupTracks:
     case AppCommands::UngroupTracks:
         if (!trackGroupingContext() || !groupTracks(id == AppCommands::UngroupTracks))
@@ -5204,13 +5370,14 @@ const std::vector<MenuEntries> &menuBar() {
         // Live's Cut, Copy, Paste and Duplicate, then Delete (§18.2, 41.5); the four act on devices.
         // Loop Selection and Select Loop (manual 6.6, §42.8) after Select All; their place in Live 12's
         // Edit menu is to be read on Live. Split (6.9) heads the clip commands' group, after the
-        // clipboard's and the selection's, with Crop Clip (10.7.1); Consolidate will join them.
+        // clipboard's and the selection's, with Crop Clip (10.7.1) and Consolidate.
         // Invert Selection follows Select All, as measured on Live 12; Quantize and its settings
         // (10.5.8) have a group of their own, with Fit to Time Range (10.5.5); the group's place in
         // Live's menu is to be read on Live.
         {"Edit", {C::Undo, C::Redo, 0, C::Cut, C::Copy, C::Paste, C::Duplicate, C::DeleteTrack, C::DeleteAutomation, 0, C::CutTime, C::CopyTime,
                   C::PasteTime, C::DuplicateTime, C::DeleteTime, C::InsertSilence, 0, C::RenameTrack, C::EditInfoText, C::SelectAll,
-                  C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split, C::CropClip, 0, C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0,
+                  C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split, C::CropClip, C::ConsolidateMidi, 0,
+                  C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0,
                   C::GroupTracks, C::UngroupTracks}},
         // Add Locator and Delete Locator (manual 6.4) after Insert Time Signature Change, then
         // Create Fade In/Out and Delete Fades/Crossfades (6.8); their place in Live 12's Create

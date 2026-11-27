@@ -176,7 +176,8 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         ArmSelected,
         ToggleTrackMixer,
         SwitchDetailView,
-        LastId = SwitchDetailView
+        ConsolidateMidi,
+        LastId = ConsolidateMidi
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -276,6 +277,10 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         }
     };
     ClipClipboard &clipClipboard() noexcept { return clipClipboard_; }
+    void putClipCopy(decltype(ClipClipboard::held) copy);
+    // A new copy replaces the last one. The note and device editors check this generation on Paste.
+    std::uint64_t claimClipboard();
+    std::uint64_t clipboardGeneration() const noexcept { return clipboardGeneration_; }
     // Each window's interface zoom, kept per window and per display in `window.zoom` (N4;
     // ADR-0129 d3, ADR-0203 d11): what was kept for that window on that display, if anything;
     // and keeping a window's zoom there, saved at once.
@@ -303,6 +308,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     bool linkLoop_ = false;
     bool splitAll_ = true;
     ClipClipboard clipClipboard_;
+    std::uint64_t clipboardGeneration_ = 0;
 };
 // WIN-04: the Settings window's Shortcuts page, in place of the shortcuts.overrides row: JUCE's key
 // mapping editor on the application's commands, under Live's menus, in the theme's colours. Each change
@@ -467,6 +473,9 @@ class AdiRootComponent final : public juce::Component,
     // Live's Export Audio/Video (EX-11): the application shows the Export page with these choices, the
     // render range the selection, else the loop, else the whole song. Unset outside the application.
     std::function<void(const ExportChoices &)> exportAudio;
+    // Ask for bars, beats and sixteenths when Insert Silence starts at a point.
+    using InsertSilenceReply = std::function<void(std::optional<std::string>)>;
+    std::function<void(InsertSilenceReply)> promptInsertSilence;
     // Opens a Help target (WIN-09): the manual's address, or the keyboard reference's file. Empty, the
     // system's browser opens it; a test puts its own here.
     std::function<bool(const juce::URL &)> openHelp;
@@ -726,6 +735,7 @@ class AdiRootComponent final : public juce::Component,
     bool trackClipboardContext() const;
     bool trackGroupingContext() const;
     bool canClipClipboard(ClipCommand) const;
+    bool canConsolidateMidi() const;
     // Whether Cut, Copy, Paste or Duplicate (an AppCommands id) has something to act on, on a device
     // or in the Arrangement; and whether the device chain takes it first.
     bool canClipboard(int commandId) const;
@@ -738,6 +748,7 @@ class AdiRootComponent final : public juce::Component,
     // says whether there is something to act on.
     bool timeCommand(int commandId);
     bool canTimeCommand(int commandId) const;
+    bool insertSilence(std::int64_t at, std::int64_t length);
     // The rate an edit's seconds and ticks convert at: the device's, else the project's.
     double editRate() const noexcept;
     // The store an engine edit is prepared against, and the settings its policy is captured from.
@@ -925,6 +936,7 @@ class AdiRootComponent final : public juce::Component,
 
   private:
     void globalFocusChanged(juce::Component *) override;
+    clip_edit::MidiConsolidation prepareMidiConsolidation() const;
     std::int64_t referenceTrack(const SnapshotReader &) const noexcept;
     std::vector<std::int64_t> trackAutomationLanes(std::int64_t track);
     bool deleteAutomationLanes(const std::vector<std::int64_t> &, const char *label);

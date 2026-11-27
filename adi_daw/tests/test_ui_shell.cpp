@@ -1676,9 +1676,7 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     check(meterOf(bar3) == "5/4" && submitter.nextUndo()->txnId == stepsBefore,
           "four undos (the two refused moves made none): back at bar 3");
-    // Live's fragmentary bar (manual 6.5): 5/4 from bar 3 makes bars of five quarters, so the 7/8 on
-    // quarter 14 cuts the second short, from quarter 13; its menu holds Live's two commands, which
-    // wait for the time ops.
+    // Live's fragmentary bar (manual 6.5): the 7/8 at quarter 14 cuts the second 5/4 bar short.
     auto names = [](const juce::PopupMenu &menu) {
         std::vector<std::pair<std::string, bool>> out;
         for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
@@ -1687,13 +1685,80 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
         return out;
     };
     root.arrangement.selectedMeter = -1;
-    const auto inFragment = names(scrub.menu(13 * q + q / 2));
+    const auto inside = 13 * q + q / 2;
+    const auto inFragment = names(scrub.menu(inside));
     check(inFragment.size() == 4 && inFragment[0].first == "Add Locator" &&
-              inFragment[2] == std::pair<std::string, bool>{"Delete Fragmentary Bar Time", false} &&
-              inFragment[3] == std::pair<std::string, bool>{"Complete Fragmentary Bar (Insert Time)", false} &&
-              root.error().find("time ops") != std::string::npos,
-          "the menu on the fragment: Live's two commands, dimmed, and the Status Bar says why");
+              inFragment[2] == std::pair<std::string, bool>{"Delete Fragmentary Bar Time", true} &&
+              inFragment[3] == std::pair<std::string, bool>{"Complete Fragmentary Bar (Insert Time)", true},
+          "SC-186: the fragment's menu offers both repairs");
     check(names(scrub.menu(10 * q)).size() == 2, "elsewhere: Add Locator and Insert Time Signature Change alone");
+
+    const auto chooseRepair = [&](std::int64_t at, const juce::String &name) {
+        const auto menu = scrub.menu(at);
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+            if (const auto &item = it.getItem(); item.text == name && item.isEnabled && item.action) {
+                item.action();
+                root.frame();
+                return true;
+            }
+        return false;
+    };
+    const auto undoRepair = [&](std::int64_t before) {
+        const auto repaired = submitter.nextUndo();
+        check(repaired && repaired->txnId != before && root.command(AppCommands::Undo), "SC-186: undo the repair");
+        root.frame();
+        const auto restored = submitter.nextUndo();
+        check(restored && restored->txnId == before, "SC-186: the repair takes one Undo");
+    };
+    const auto selectionBeforeRepair = lanes.selection;
+    OpRequest locatorInFragment;
+    locatorInFragment.opType = "marker.create";
+    locatorInFragment.payload = {{"id", 901}, {"pos", inside}, {"kind", "position"}, {"name", "In the fragment"}};
+    locatorInFragment.label = "Add test locator";
+    check(submitter.submit(std::move(locatorInFragment)).ok, "SC-186 fixture places a locator inside the fragment");
+    root.frame();
+    const auto locatorPosition = [&] {
+        for (const auto &locator : locatorsOf(*root.current()))
+            if (locator.id == 901)
+                return locator.pos;
+        return std::int64_t{-1};
+    };
+    const auto beforeRepair = submitter.nextUndo()->txnId;
+    check(chooseRepair(inside, "Complete Fragmentary Bar (Insert Time)"), "SC-186: choose Complete");
+    check(meterOf(18 * q) == "7/8" && meterOf(sevenEighths).empty() && locatorPosition() == inside + 4 * q,
+          "SC-186: completing the bar inserts four beats at its start, before the locator");
+    undoRepair(beforeRepair);
+    check(meterOf(sevenEighths) == "7/8" && locatorPosition() == inside, "SC-186: Undo restores the fragment");
+
+    check(chooseRepair(inside, "Delete Fragmentary Bar Time"), "SC-186: choose Delete");
+    check(meterOf(13 * q) == "7/8" && meterOf(sevenEighths).empty() && locatorPosition() == -1,
+          "SC-186: deleting the fragment removes its locator and brings the next meter back one beat");
+    undoRepair(beforeRepair);
+    check(meterOf(sevenEighths) == "7/8" && locatorPosition() == inside &&
+              root.command(AppCommands::Undo),
+          "SC-186: Undo restores the fragment again, then remove the fixture locator");
+    root.frame();
+
+    OpRequest ownMeter;
+    ownMeter.opType = "project.insertTimeSignature";
+    ownMeter.payload = {{"pos", 10 * q}, {"num", 3}, {"den", 4}};
+    ownMeter.label = "Add test signature";
+    check(submitter.submit(std::move(ownMeter)).ok, "SC-186 fixture makes the first 5/4 bar fragmentary");
+    root.frame();
+    const auto beforeOwnMeterRepair = submitter.nextUndo()->txnId;
+    check(chooseRepair(9 * q, "Complete Fragmentary Bar (Insert Time)"), "SC-186: complete a fragment at its meter marker");
+    check(meterOf(bar3) == "5/4" && meterOf(10 * q).empty() && meterOf(13 * q) == "3/4",
+          "SC-186: the fragment's own meter stays put when the missing beats are inserted");
+    undoRepair(beforeOwnMeterRepair);
+    check(meterOf(10 * q) == "3/4" && root.command(AppCommands::Undo),
+          "SC-186: Undo restores the first fragment, then remove the fixture signature");
+    root.frame();
+    check(submitter.nextUndo()->txnId == stepsBefore && meterOf(bar3) == "5/4" &&
+              meterOf(sevenEighths) == "7/8" && locatorPosition() == -1,
+          "SC-186: the original meter fixture is restored");
+    lanes.selection = selectionBeforeRepair;
+    root.publishSelection();
+
     lanes.left = 7;
     root.mark(DirtySet::All);
     root.frame();
@@ -4631,6 +4696,65 @@ void splitAndRangeEdits(AppCommands &commands, settings::AppSettings &settings, 
     check(root.command(AppCommands::Undo), "undo");
     root.frame();
     check(clipsOf(3).size() == 1, "one undo puts the whole clip back");
+
+    auto &geo = root.arrangement.geometry;
+    geo.hidden.clear();
+    geo.grid.fixed = true;
+    geo.grid.fixedQuarters = 1.;
+    geo.grid.snap = true;
+    const juce::Point<float> body(static_cast<float>(geo.x(bar / 2)) + 1.f,
+                                 static_cast<float>(laneTop(root, 2) + 20));
+    canvas.mouseDown(pressAt(canvas, body));
+    canvas.mouseUp(pressAt(canvas, body));
+    check(sel.track == 2 && sel.marked && sel.insert == bar / 2 && sel.start == sel.end && sel.clip == 0,
+          "SC-175: a plain clip body click places only the insert marker");
+    const auto clipsBeforeDelete = clipsOf(2);
+    canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey));
+    root.frame();
+    check(clipsOf(2) == clipsBeforeDelete, "SC-175: Delete after a body click does not remove the clip");
+    const auto dragInsideClip = [&](std::int64_t track, std::int64_t from, std::int64_t to) {
+        const auto y = static_cast<float>(laneTop(root, track) + 20);
+        const juce::Point<float> press(static_cast<float>(geo.x(from)) + 1.f, y);
+        const juce::Point<float> release(static_cast<float>(geo.x(to)) + (to > from ? -1.f : 1.f), y);
+        canvas.mouseDown(pressAt(canvas, press));
+        canvas.mouseDrag(dragAt(canvas, press, release));
+        canvas.mouseUp(dragAt(canvas, press, release));
+        check(sel.track == track && sel.start == from && sel.end == to && sel.insert == from &&
+                  sel.clip == 0 && sel.pickedClips.empty(),
+              "SC-175: a clip body drag keeps its press point as the anchor and selects only time");
+    };
+
+    // SC-180: a time selection moves only the material it covers.
+    dragInsideClip(2, bar / 2, bar);
+    const auto beforeArrow = document->ops().nextUndo();
+    check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)), "SC-180: Left moves part of the clip");
+    root.frame();
+    check(clipsOf(2) == std::vector<std::pair<std::int64_t, std::int64_t>>{
+                            {0, bar / 4}, {bar / 4, bar / 2}, {bar, bar}, {3 * bar, bar / 2}},
+          "SC-180: the moved part overwrites the destination overlap and keeps the outer pieces");
+    check(sel.clip == 0 && sel.start == bar / 4 && sel.end == 3 * bar / 4 && sel.insert == bar / 4,
+          "SC-180: the time selection follows the moved material");
+    const auto afterArrow = document->ops().nextUndo();
+    check(beforeArrow && afterArrow && beforeArrow->txnId != afterArrow->txnId && root.command(AppCommands::Undo),
+          "SC-180: undo the time selection move");
+    root.frame();
+    const auto undoneArrow = document->ops().nextUndo();
+    check(beforeArrow && undoneArrow && beforeArrow->txnId == undoneArrow->txnId &&
+              clipsOf(2) == std::vector<std::pair<std::int64_t, std::int64_t>>{{0, 2 * bar}, {3 * bar, bar / 2}},
+          "SC-180: one Undo rejoins the original clip");
+
+    dragInsideClip(2, bar / 2, bar);
+    check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)), "SC-175: Delete the dragged range");
+    root.frame();
+    check(clipsOf(2) == std::vector<std::pair<std::int64_t, std::int64_t>>{
+                            {0, bar / 2}, {bar, bar}, {3 * bar, bar / 2}},
+          "SC-175: Delete keeps both fragments and the later clip");
+
+    dragInsideClip(3, bar, bar / 2);
+    check(canvas.keyPressed(split), "SC-175: Ctrl/Cmd+E after dragging backwards inside a clip");
+    root.frame();
+    check(clipsOf(3) == std::vector<std::pair<std::int64_t, std::int64_t>>{{0, bar / 2}, {bar / 2, bar / 2}, {bar, bar}},
+          "SC-175: Ctrl/Cmd+E splits at both ends of a backwards drag");
     commands.detach(root);
     document->release();
 }
@@ -5317,6 +5441,100 @@ void clipClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     // With nothing chosen, Copy says what to choose.
     marker(2, 0);
     check(!root.command(AppCommands::Copy) && !root.error().empty(), "Copy with no clip or time selection says what to select");
+
+    // SC-179: two explicitly picked clips with both a time gap and an unpicked track between them.
+    std::vector<OpRequest> multi;
+    const auto add = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        request.label = "Set up clip selection";
+        multi.push_back(std::move(request));
+    };
+    const auto pasteAt = 5 * bar;
+    const auto gapAt = pasteAt + 3 * bar / 2;
+    add("track.create", {{"id", 20}, {"kind", "instrument"}, {"name", "Lower MIDI"}, {"index", 2}});
+    add("clip.create", {{"id", 61}, {"track", 20}, {"kind", "midi"}, {"pos", 2 * bar}, {"length", bar / 2}});
+    add("clip.create", {{"id", 62}, {"track", 2}, {"kind", "midi"}, {"pos", bar}, {"length", bar / 2}});
+    add("clip.create", {{"id", 63}, {"track", 2}, {"kind", "midi"}, {"pos", gapAt}, {"length", bar / 4}});
+    add("clip.create", {{"id", 64}, {"track", 3}, {"kind", "midi"}, {"pos", pasteAt + bar / 2}, {"length", bar / 4}});
+    check(document->ops().submit(std::move(multi)).ok && document->synchronise(), "SC-179 fixture creates the sparse selection");
+    root.frame();
+    const Clips upper{{0, bar}, {bar, bar / 2}, {gapAt, bar / 4}};
+    const Clips between{{0, bar / 2}, {pasteAt + bar / 2, bar / 4}};
+    const Clips lower{{2 * bar, bar / 2}};
+    auto &arrangement = root.arrangement;
+    auto &canvas = arrangement.canvas;
+    const auto pickBoth = [&] {
+        const auto clickTitle = [&](std::int64_t track, std::int64_t at, juce::ModifierKeys mods) {
+            const juce::Point<float> p{static_cast<float>(arrangement.geometry.x(at)) + 5.f,
+                                        static_cast<float>(laneTop(root, track) + 5)};
+            canvas.mouseDown(pressAt(canvas, p, mods));
+            canvas.mouseUp(pressAt(canvas, p));
+        };
+        clickTitle(20, 2 * bar, {});
+        clickTitle(2, 0, juce::ModifierKeys::commandModifier);
+        check(sel.clip == 61 && sel.pickedClips == std::vector<std::int64_t>{50},
+              "SC-179 fixture picks two clips, starting with the later one");
+    };
+    const auto fixtureStep = document->ops().nextUndo();
+    const auto undoOne = [&](const char *caption) {
+        const auto step = document->ops().nextUndo();
+        check(fixtureStep && step && step->txnId != fixtureStep->txnId && root.command(AppCommands::Undo), caption);
+        root.frame();
+        const auto after = document->ops().nextUndo();
+        check(fixtureStep && after && after->txnId == fixtureStep->txnId &&
+                  clipsOf(2) == upper && clipsOf(3) == between && clipsOf(20) == lower,
+              "SC-179: one Undo restores the full arrangement");
+    };
+
+    pickBoth();
+    check(root.keyPressed(copyKey), "SC-179: Copy two clips");
+    marker(2, pasteAt);
+    check(root.keyPressed(pasteKey), "SC-179: paste the two clips at the new marker");
+    root.frame();
+    check(clipsOf(2) == Clips{{0, bar}, {bar, bar / 2}, {pasteAt, bar}, {gapAt, bar / 4}} &&
+              clipsOf(3) == between && clipsOf(20) == Clips{{2 * bar, bar / 2}, {pasteAt + 2 * bar, bar / 2}},
+          "SC-179: Paste preserves clip offsets and leaves the unpicked material in the gaps");
+    undoOne("SC-179: undo Paste");
+
+    pickBoth();
+    check(root.keyPressed(cutKey), "SC-179: Cut the picked clips");
+    root.frame();
+    check(clipsOf(2) == Clips{{bar, bar / 2}, {gapAt, bar / 4}} && clipsOf(3) == between && clipsOf(20).empty(),
+          "SC-179: Cut removes exactly the two picked clips");
+    undoOne("SC-179: undo Cut");
+
+    pickBoth();
+    check(root.keyPressed(duplicateKey), "SC-179: Duplicate the picked clips");
+    root.frame();
+    const auto offset = 5 * bar / 2;
+    check(clipsOf(2) == Clips{{0, bar}, {bar, bar / 2}, {offset, bar}, {gapAt, bar / 4}} &&
+              clipsOf(3) == between && clipsOf(20) == Clips{{2 * bar, bar / 2}, {offset + 2 * bar, bar / 2}},
+          "SC-179: Duplicate places both clips at their original offsets after the selection");
+    const auto selectedCopy = [&](std::int64_t track, std::int64_t at) {
+        const auto *row = root.reader().findTrack(track);
+        return row != nullptr && std::any_of(row->clips.begin(), row->clips.end(), [&](const auto &clip) {
+            return clip->posTicks == at && arrangement.geometry.clipSelected(clip->id);
+        });
+    };
+    check(arrangement.geometry.selectedClips().size() == 2 &&
+              selectedCopy(2, offset) && selectedCopy(20, offset + 2 * bar),
+          "SC-179: both duplicates are selected");
+    undoOne("SC-179: undo Duplicate");
+
+    pickBoth();
+    // The later clip is between grid lines, so both must use the earlier clip's step size.
+    arrangement.geometry.grid.fixed = true;
+    arrangement.geometry.grid.fixedQuarters = 16.;
+    check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)), "SC-180: Right moves the picked clips");
+    root.frame();
+    check(clipsOf(2) == Clips{{bar, bar / 2}, {4 * bar, bar}, {gapAt, bar / 4}} &&
+              clipsOf(3) == between && clipsOf(20) == Clips{{6 * bar, bar / 2}},
+          "SC-180: both clips move by the earlier clip's grid step and keep their track offsets");
+    check(sel.clip == 61 && sel.pickedClips == std::vector<std::int64_t>{50},
+          "SC-180: both moved clips stay selected");
+    undoOne("SC-180: undo the picked clips' move");
     commands.clipClipboard().held = std::monostate{};
     commands.detach(root);
     document->release();
@@ -5489,6 +5707,60 @@ void importPrompt(AppCommands &commands, settings::AppSettings &settings, const 
 }
 // E3: the …Time commands and Insert Silence (Live 12 manual 6.11, 41.5; N17): across every track,
 // locators and the loop moving with the time.
+void consolidateMidiCommand(AppCommands &commands, const std::filesystem::path &dir) {
+    StoreError error{};
+    auto store = Store::createEmpty(dir / "consolidate-midi.adi", error);
+    check(store != nullptr, "SC-178 MIDI project opens");
+    if (!store)
+        return;
+    store->db().exec("INSERT INTO project(id,name) VALUES(1,'Consolidate MIDI')");
+    engine::ProjectView view;
+    view.refresh(*store);
+    OpSubmitter submitter(*store, view);
+    TransportMailbox mailbox;
+    ViewStateStore persistence(*store);
+    SessionState session(*store);
+    constexpr auto bar = textproj::kWhole;
+    std::vector<OpRequest> fixture(3);
+    fixture[0].opType = "track.create";
+    fixture[0].payload = {{"id",1},{"kind","midi"},{"name","Keys"}};
+    for (std::size_t i = 1; i < fixture.size(); ++i) {
+        fixture[i].opType = "clip.create";
+        fixture[i].payload = {{"id",10+i},{"track",1},{"kind","midi"},{"pos",static_cast<std::int64_t>(i*2)*bar},
+                              {"length",bar}};
+    }
+    if (!submitter.submit(std::move(fixture)).ok) {
+        check(false, "SC-178 two MIDI clips with a gap");
+        return;
+    }
+    AdiRootComponent root(view, submitter, mailbox, commands, persistence, session, "consolidate-midi");
+    root.setSize(1200, 720);
+    root.frame();
+    auto &arrangement = root.arrangement;
+    auto &sel = arrangement.geometry.selection;
+    sel.track = 1;
+    sel.start = sel.insert = 2*bar;
+    sel.end = 5*bar;
+    sel.marked = true;
+    const auto menu = arrangement.contextMenuItems(false);
+    bool hasCommand = false;
+    for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+        if (it.getItem().itemID == AppCommands::ConsolidateMidi)
+            hasCommand = it.getItem().isEnabled;
+    check(hasCommand, "SC-178 the eligible Arrangement range offers Consolidate");
+    check(root.keyPressed(juce::KeyPress('j', juce::ModifierKeys::commandModifier, 0)),
+          "SC-178 Ctrl/Cmd+J consolidates in the Arrangement");
+    root.frame();
+    const auto *track = root.reader().findTrack(1);
+    check(track != nullptr && track->clips.size() == 1 && track->clips.front()->id == sel.clip &&
+              track->clips.front()->posTicks == 2*bar && track->clips.front()->lengthTicks == 3*bar,
+          "SC-178 one selected clip spans the range including its gap");
+    check(root.command(AppCommands::Undo), "SC-178 one Undo reverses Consolidate");
+    root.frame();
+    track = root.reader().findTrack(1);
+    check(track != nullptr && track->clips.size() == 2 && track->clips[0]->id == 11 && track->clips[1]->id == 12,
+          "SC-178 one Undo restores the two source clips");
+}
 void timeCommands(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "time.adi", true, {}, error);
@@ -5563,6 +5835,40 @@ void timeCommands(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.command(AppCommands::Undo), "undo Insert Silence");
     root.frame();
     check(clipsOf(2) == Clips{{2 * bar, bar}} && locator() == 4 * bar, "as before");
+
+    AdiRootComponent::InsertSilenceReply answer;
+    root.promptInsertSilence = [&](AdiRootComponent::InsertSilenceReply reply) { answer = std::move(reply); };
+    select(bar, bar);
+    juce::ApplicationCommandInfo insertInfo(AppCommands::InsertSilence);
+    commands.getCommandInfo(AppCommands::InsertSilence, insertInfo);
+    check((insertInfo.flags & juce::ApplicationCommandInfo::isDisabled) == 0 && root.keyPressed(insertKey) && answer,
+          "SC-187: Ctrl/Cmd+I at the insert marker asks for a duration");
+    if (answer) {
+        answer(std::nullopt);
+        answer = {};
+    }
+    check(clipsOf(2) == Clips{{2 * bar, bar}} && locator() == 4 * bar && sel.start == sel.end,
+          "SC-187: Cancel leaves the Arrangement and marker in place");
+    check(root.keyPressed(insertKey) && answer, "SC-187: the point can ask again after cancellation");
+    if (answer) {
+        answer("0.0.0");
+        answer = {};
+    }
+    check(!root.error().empty() && clipsOf(2) == Clips{{2 * bar, bar}} && locator() == 4 * bar,
+          "SC-187: a zero duration is refused without an edit");
+    check(root.keyPressed(insertKey) && answer, "SC-187: ask for a positive duration");
+    if (answer)
+        answer("1.0.0");
+    answer = {};
+    root.promptInsertSilence = {};
+    root.frame();
+    check(clipsOf(2) == Clips{{3 * bar, bar}} && clipsOf(3) == Clips{{5 * bar, bar}} && locator() == 5 * bar &&
+              loopStart() == 5 * bar && sel.start == bar && sel.end == 2 * bar,
+          "SC-187: confirming one bar inserts it across tracks and selects the new time");
+    check(root.command(AppCommands::Undo), "SC-187: undo the insertion in one step");
+    root.frame();
+    check(clipsOf(2) == Clips{{2 * bar, bar}} && locator() == 4 * bar, "SC-187: Undo restores the material");
+
     // The window as drawn, for the PR's picture (ADI_UI_PARITY).
     const auto picture = [&](const char *name) {
         const auto folder = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {});
@@ -5633,6 +5939,75 @@ void timeCommands(AppCommands &commands, const std::filesystem::path &dir) {
     // Nothing selected: the …Time commands say what to do.
     select(bar, bar);
     check(!root.command(AppCommands::DeleteTime) && !root.error().empty(), "Delete Time with no time selected says so");
+
+    // SC-176: the two menus offer the commands that can act on their selections.
+    commands.clipClipboard().held = std::monostate{};
+    auto &arrangement = root.arrangement;
+    auto &canvas = arrangement.canvas;
+    const auto x = [&](std::int64_t tick) { return static_cast<float>(arrangement.geometry.x(tick)); };
+    const auto item = [](const juce::PopupMenu &menu, const juce::String &caption) -> const juce::PopupMenu::Item * {
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+            if (it.getItem().text == caption)
+                return &it.getItem();
+        return nullptr;
+    };
+    const auto enabled = [&](const juce::PopupMenu &menu, const juce::String &caption) {
+        const auto *entry = item(menu, caption);
+        return entry != nullptr && entry->isEnabled;
+    };
+    const auto invoke = [&](const juce::PopupMenu &menu, const juce::String &caption) {
+        if (const auto *entry = item(menu, caption); entry != nullptr && entry->isEnabled && entry->action) {
+            entry->action();
+            return true;
+        }
+        return false;
+    };
+    const auto y = static_cast<float>(laneTop(root, 2));
+    const juce::Point<float> clipTitle{x(2 * bar) + 5.f, y + 5.f};
+    canvas.mouseDown(pressAt(canvas, clipTitle));
+    canvas.mouseUp(pressAt(canvas, clipTitle));
+    check(sel.clip == 50, "SC-176 fixture selects the MIDI clip by its title");
+    const auto clipMenu = arrangement.contextMenuItems(false);
+    check(enabled(clipMenu, "Delete") && enabled(clipMenu, "Deactivate") && enabled(clipMenu, "Loop Selection"),
+          "SC-176: a MIDI clip's menu offers Delete, Deactivate and Loop Selection");
+    const auto *colour = item(clipMenu, "Clip Colour");
+    check(colour != nullptr && colour->customComponent != nullptr, "SC-176: the clip menu offers individual colour");
+    if (colour != nullptr && colour->customComponent != nullptr) {
+        auto *palette = colour->customComponent.get();
+        palette->mouseUp(pressAt(*palette, {4.f + 3.f * 17.f + 2.f, 8.f}));
+        root.frame();
+        check(root.reader().findTrack(2)->clips.front()->color == 3,
+              "SC-176: choosing a swatch changes the clip's colour");
+    }
+    juce::StringArray inapplicable;
+    for (juce::PopupMenu::MenuItemIterator it(clipMenu); it.next();)
+        for (const auto *word : {"Crop", "Consolidate", "Fade"})
+            if (it.getItem().text.containsIgnoreCase(word))
+                inapplicable.add(it.getItem().text);
+    check(inapplicable.isEmpty(), "SC-176: a MIDI clip's menu omits Crop, Consolidate and audio fades");
+    check(invoke(clipMenu, "Deactivate"), "SC-176: choose Deactivate from the clip's menu");
+    root.frame();
+    const auto &midi = root.reader().findTrack(2)->clips;
+    check(midi.size() == 1 && midi.front()->id == 50 && midi.front()->muted &&
+              !root.reader().findTrack(3)->clips.front()->muted,
+          "SC-176: Deactivate acts on the selected clip");
+
+    const juce::Point<float> from{x(2 * bar) + 1.f, y + 20.f}, to{x(3 * bar) - 1.f, y + 20.f};
+    canvas.mouseDown(pressAt(canvas, from));
+    canvas.mouseDrag(dragAt(canvas, from, to));
+    canvas.mouseUp(dragAt(canvas, from, to));
+    check(sel.clip == 0 && sel.start == 2 * bar && sel.end == 3 * bar, "SC-176 fixture selects time over the MIDI clip");
+    const auto timeMenu = arrangement.contextMenuItems(false);
+    for (const auto *caption : {"Cut", "Copy", "Delete", "Duplicate", "Cut Time", "Copy Time", "Delete Time",
+                                "Duplicate Time", "Insert Silence"})
+        check(enabled(timeMenu, caption), ("SC-176: the time selection's menu offers " + juce::String(caption)).toRawUTF8());
+    check(item(timeMenu, "Paste Time") == nullptr, "SC-176: Paste Time is absent with an empty clipboard");
+    check(root.command(AppCommands::CopyTime) && enabled(arrangement.contextMenuItems(false), "Paste Time"),
+          "SC-176: a time copy makes Paste Time available");
+    check(invoke(timeMenu, "Delete"), "SC-176: choose Delete from the time selection's menu");
+    root.frame();
+    check(clipsOf(2).empty() && clipsOf(3) == Clips{{4 * bar, bar}} && locator() == 4 * bar,
+          "SC-176: Delete removes selected material without deleting time");
     commands.clipClipboard().held = std::monostate{};
     commands.detach(root);
     document->release();
@@ -8934,6 +9309,58 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         ed.select({});
     }
 
+    // SC-188: changing editing context cannot bring back an older copy.
+    {
+        const auto count = details().notes.size();
+        const auto clipSelection = geo.selection;
+        const auto copyClip = [&] {
+            ed.contextOverride = false;
+            const juce::Point<float> title{static_cast<float>(geo.x(bar)) + 8.f,
+                                           static_cast<float>(laneTop(root, 1) + 5)};
+            canvas.mouseDown(pressAt(canvas, title));
+            canvas.mouseUp(pressAt(canvas, title));
+            root.frame();
+            check(geo.selection.clip == 11 && root.keyPressed(key('c', command)) &&
+                      root.canClipClipboard(AdiRootComponent::ClipCommand::Paste),
+                  "SC-188: Ctrl/Cmd+C in the Arrangement copies the clip");
+        };
+        copyClip();
+        ed.contextOverride = true;
+        ed.select({2});
+        check(root.keyPressed(key('c', command)) && ed.contextEntry(NoteEditor::kPaste).enabled,
+              "SC-188: Ctrl/Cmd+C in the Note Editor copies the note");
+        ed.contextOverride = false;
+        const bool clipPasteAvailable = root.canClipClipboard(AdiRootComponent::ClipCommand::Paste);
+        const bool pastedOldClip = root.command(AppCommands::Paste);
+        check(!clipPasteAvailable && !pastedOldClip, "SC-188: copying a note makes the old clip copy unavailable");
+        if (pastedOldClip)
+            check(undo(), "SC-188: restore the clip after the unexpected Paste");
+
+        ed.contextOverride = true;
+        ed.selectTime(song(4 * beat), song(4 * beat));
+        check(root.keyPressed(key('v', command)) && details().notes.size() == count + 1 &&
+                  ed.selected().size() == 1 && note(ed.selected().front()).key == 62,
+              "SC-188: the latest note copy still pastes in the Note Editor");
+        if (details().notes.size() != count)
+            check(undo(), "SC-188: undo the note paste");
+
+        copyClip();
+        ed.contextOverride = true;
+        ed.selectTime(song(4 * beat), song(4 * beat));
+        const bool notePasteAvailable = ed.contextEntry(NoteEditor::kPaste).enabled;
+        const bool pastedOldNote = root.command(AppCommands::Paste);
+        check(!notePasteAvailable && !pastedOldNote && details().notes.size() == count,
+              "SC-188: copying a clip makes the old note copy unavailable");
+        if (pastedOldNote)
+            check(undo(), "SC-188: restore the notes after the unexpected Paste");
+        ed.contextOverride.reset();
+        ed.keyPressed(key(juce::KeyPress::escapeKey));
+        ed.select({});
+        geo.selection = clipSelection;
+        root.publishSelection();
+        commands.clipClipboard().held = std::monostate{};
+    }
+
     // The editor's other commands in the window's Edit, View and Options menus (manual 10.5 and on).
     {
         using C = AppCommands;
@@ -10033,7 +10460,7 @@ void rangeSelection(AppCommands &commands, const std::filesystem::path &dir) {
     {
         const auto pick = juce::ModifierKeys::commandModifier;
         auto clickClip = [&](std::int64_t track, juce::ModifierKeys mods = {}) {
-            const juce::Point<float> at(x(bar) + 10, lane(track));
+            const juce::Point<float> at(x(bar) + 10, static_cast<float>(laneTop(root, track) + 5));
             canvas.mouseDown(pressAt(canvas, at, mods));
             canvas.mouseUp(pressAt(canvas, at, mods));
         };
@@ -10271,6 +10698,281 @@ void rangeSelection(AppCommands &commands, const std::filesystem::path &dir) {
     click(title(2));
     check(geo.selectedTracks(root.reader()) == std::vector<std::int64_t>{2} && geo.selection.picked.empty(),
           "a plain click on 2 selects it alone");
+
+    // SC-174: opening a menu on selected material keeps the target of its commands.
+    int laneMenus = 0, headerMenus = 0;
+    root.arrangement.onContextMenu = [&](juce::Point<int>, bool header, const engine::AutomationLaneNode *) {
+        if (header)
+            ++headerMenus;
+        else
+            ++laneMenus;
+    };
+    const auto popup = [](juce::Component &component, juce::Point<float> at) {
+        component.mouseDown(pressAt(component, at, juce::ModifierKeys::rightButtonModifier));
+        component.mouseUp(pressAt(component, at));
+    };
+    const juce::Point<float> rangeFrom{x(0) + 1, lane(1)}, rangeTo{x(2 * bar) - 1, lane(3)};
+    canvas.mouseDown(pressAt(canvas, rangeFrom));
+    canvas.mouseDrag(dragAt(canvas, rangeFrom, rangeTo));
+    canvas.mouseUp(dragAt(canvas, rangeFrom, rangeTo));
+    const auto timeSelection = geo.selection;
+    check(timeSelection.clip == 0 && timeSelection.toTrack == 3 && timeSelection.start < timeSelection.end,
+          "SC-174 fixture selects time across three tracks");
+    popup(canvas, {x(bar) + 6, lane(2)});
+    check(geo.selection == timeSelection, "SC-174: a clip under a selected range keeps the time selection");
+
+    const auto clipTitle = [&](std::int64_t id) {
+        return juce::Point<float>{x(bar) + 6, static_cast<float>(laneTop(root, id) + 5)};
+    };
+    canvas.mouseDown(pressAt(canvas, clipTitle(1)));
+    canvas.mouseUp(pressAt(canvas, clipTitle(1)));
+    const juce::Point<float> splitPoint{x(bar + bar / 2) + 1, lane(1)};
+    auto singleClipSelection = geo.selection;
+    singleClipSelection.insert = geo.tick(juce::roundToInt(splitPoint.x));
+    check(singleClipSelection.insert != geo.selection.insert, "SC-174 fixture opens at a new point in the clip");
+    const bool wasSnapping = std::exchange(geo.grid.snap, false);
+    popup(canvas, splitPoint);
+    geo.grid.snap = wasSnapping;
+    check(geo.selection == singleClipSelection, "SC-174: a single clip keeps its selection and Split uses the popup point");
+
+    canvas.mouseDown(pressAt(canvas, clipTitle(3), cmd));
+    canvas.mouseUp(pressAt(canvas, clipTitle(3)));
+    const auto clipSelection = geo.selection;
+    check(clipSelection.clip == 11 && clipSelection.pickedClips == std::vector<std::int64_t>{13},
+          "SC-174 fixture picks two clips");
+    popup(canvas, clipTitle(3));
+    check(geo.selection == clipSelection, "SC-174: a right-click keeps both picked clips");
+
+    click(title(1));
+    click(title(3), cmd);
+    const auto trackSelection = geo.selection;
+    popup(headers, title(3));
+    check(geo.selection == trackSelection && geo.selectedTracks(root.reader()) == std::vector<std::int64_t>{1, 3},
+          "SC-174: a right-click on a selected header keeps both picked tracks");
+
+    engine::Transport driver;
+    mailbox.setSampleRate(48000.);
+    mailbox.drain(driver);
+    driver.locate(1357);
+    driver.play();
+    mailbox.publish(driver);
+    root.frame();
+    const auto position = driver.position();
+    const auto revision = driver.revision();
+    const juce::Point<float> outside{x(2 * bar) + 6, lane(4)};
+    popup(canvas, outside);
+    mailbox.drain(driver);
+    const auto insert = geo.snap(geo.tick(static_cast<int>(outside.x)), false);
+    check(geo.selection.track == 4 && geo.selection.clip == 14 && geo.selection.insert == insert,
+          "SC-174: a right-click outside the selection chooses the clicked clip and sets the insert marker");
+    check(driver.playing() && driver.position() == position && driver.revision() == revision,
+          "SC-174: opening the menu outside the selection does not seek during playback");
+    check(laneMenus == 4 && headerMenus == 1, "SC-174: each right-click requests the matching menu");
+
+    const auto pickClip = [&](std::int64_t track) {
+        canvas.mouseDown(pressAt(canvas, clipTitle(track)));
+        canvas.mouseUp(pressAt(canvas, clipTitle(track)));
+        return geo.selection.insert;
+    };
+    const auto trackOnly = [&](std::int64_t track, std::int64_t insert) {
+        const auto &sel = geo.selection;
+        return sel.track == track && sel.toTrack == 0 && sel.picked.empty() && sel.clip == 0 &&
+               sel.pickedClips.empty() && sel.marked && sel.insert == insert && sel.start == insert &&
+               sel.end == insert;
+    };
+    const auto sameTrackInsert = pickClip(1);
+    check(geo.selection.clip == 11, "SC-177 fixture selects the clip on track 1");
+    click(title(1));
+    check(trackOnly(1, sameTrackInsert), "SC-177: clicking the same track's title clears the clip and time selection");
+    canvas.keyPressed(juce::KeyPress('0'));
+    root.frame();
+    check(!clipOf(1)->muted, "SC-177: 0 on the selected track leaves the clip active");
+
+    const auto otherTrackInsert = pickClip(3);
+    check(geo.selection.clip == 13, "SC-177 fixture selects the clip on track 3");
+    click(title(4));
+    check(trackOnly(4, otherTrackInsert), "SC-177: clicking another track's title selects only that track");
+    canvas.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey));
+    root.frame();
+    const auto &fourth = root.reader().findTrack(4)->clips;
+    check(fourth.size() == 1 && fourth.front()->id == 14 && fourth.front()->posTicks == bar &&
+              fourth.front()->lengthTicks == 2 * bar,
+          "SC-177: Delete after a track title click leaves that track's overlapping clip intact");
+
+    const auto popupInsert = pickClip(3);
+    int retargetedHeaderMenus = 0;
+    root.arrangement.onContextMenu = [&](juce::Point<int>, bool header, const engine::AutomationLaneNode *) {
+        if (header)
+            ++retargetedHeaderMenus;
+    };
+    headers.mouseDown(pressAt(headers, title(4), juce::ModifierKeys::rightButtonModifier));
+    headers.mouseUp(pressAt(headers, title(4)));
+    root.arrangement.onContextMenu = nullptr;
+    check(retargetedHeaderMenus == 1 && trackOnly(4, popupInsert),
+          "SC-177: a popup on another title clears the earlier clip's time range");
+
+    canvas.mouseDown(pressAt(canvas, rangeFrom));
+    canvas.mouseDrag(dragAt(canvas, rangeFrom, rangeTo));
+    canvas.mouseUp(dragAt(canvas, rangeFrom, rangeTo));
+    const auto rangeInsert = geo.selection.insert;
+    check(geo.selection.track == 1 && geo.selection.toTrack == 3 && geo.selection.start < geo.selection.end,
+          "SC-177 fixture selects a time range across tracks");
+    headers.mouseDown(pressAt(headers, title(2)));
+    check(geo.selectedTracks(root.reader()) == std::vector<std::int64_t>{1, 2, 3},
+          "SC-177: pressing a selected track title keeps multiple tracks for dragging");
+    headers.mouseUp(pressAt(headers, title(2)));
+    check(trackOnly(2, rangeInsert), "SC-177: releasing without dragging selects just the clicked track");
+    canvas.keyPressed(juce::KeyPress('x', cmd, 0));
+    root.frame();
+    const auto &second = root.reader().findTrack(2)->clips;
+    check(second.size() == 1 && second.front()->id == 12 && second.front()->posTicks == bar &&
+              second.front()->lengthTicks == bar,
+          "SC-177: Cut after releasing a track title leaves the clip intact");
+
+    const juce::KeyPress space(juce::KeyPress::spaceKey);
+    const auto stopPlayback = [&] {
+        check(canvas.keyPressed(space), "SC-182 fixture stops playback");
+        mailbox.drain(driver);
+        root.frame();
+        check(!driver.playing(), "SC-182 fixture is stopped before selecting");
+    };
+    mailbox.drain(driver);
+    stopPlayback();
+    const auto sampleAt = [&](std::int64_t tick) {
+        return static_cast<std::int64_t>(root.current()->tempo->ticksToSeconds(tick) * mailbox.sampleRate());
+    };
+    geo.grid.fixed = true;
+    geo.grid.fixedQuarters = 1.;
+    geo.grid.snap = true;
+    const juce::Point<float> right{x(2 * bar) + 1.f, lane(1)}, left{x(bar / 2) + 1.f, lane(1)};
+    canvas.mouseDown(pressAt(canvas, right));
+    canvas.mouseDrag(dragAt(canvas, right, left));
+    canvas.mouseUp(dragAt(canvas, right, left));
+    check(geo.selection.start == 2 * bar && geo.selection.end == bar / 2 && geo.selection.insert == 2 * bar &&
+              geo.selection.clip == 0,
+          "SC-182: a backwards drag keeps the insert marker where the press began");
+    check(canvas.keyPressed(space), "SC-182: Space starts playback after a backwards drag");
+    mailbox.drain(driver);
+    check(driver.playing() && driver.position() == sampleAt(bar / 2) && geo.selection.insert == 2 * bar,
+          "SC-182: playback starts at the left edge without moving the insert marker");
+    stopPlayback();
+
+    const juce::Point<float> point{x(3 * bar) + 1.f, lane(1)};
+    canvas.mouseDown(pressAt(canvas, point));
+    canvas.mouseUp(pressAt(canvas, point));
+    check(geo.selection.start == geo.selection.end && geo.selection.insert == 3 * bar,
+          "SC-182 fixture places only the insert marker");
+    check(canvas.keyPressed(space), "SC-182: Space starts playback from an insert marker alone");
+    mailbox.drain(driver);
+    check(driver.playing() && driver.position() == sampleAt(3 * bar), "SC-182: point playback uses the marker");
+}
+void dragTimeSelection(AppCommands &commands, const std::filesystem::path &dir) {
+    StoreError err{};
+    auto store = Store::createEmpty(dir / "drag-time-selection.adi", err);
+    check(store != nullptr, "the time-selection drag project opens");
+    if (!store)
+        return;
+    store->db().exec("INSERT INTO project(id,name) VALUES(1,'Drag Time Selection')");
+    engine::ProjectView view;
+    view.refresh(*store);
+    OpSubmitter submitter(*store, view);
+    TransportMailbox mailbox;
+    ViewStateStore persistence(*store);
+    SessionState session(*store);
+    const auto bar = textproj::kWhole;
+    for (std::int64_t id = 1; id <= 4; ++id) {
+        OpRequest track;
+        track.opType = "track.create";
+        track.payload = {{"id", id}, {"kind", id == 3 ? "instrument" : "midi"}, {"name", "MIDI"}, {"index", id - 1}};
+        check(submitter.submit(std::move(track)).ok, "create a track for the time-selection drag");
+    }
+    auto makeClip = [&](std::int64_t id, std::int64_t track, std::int64_t position, std::int64_t length) {
+        OpRequest clip;
+        clip.opType = "clip.create";
+        clip.payload = {{"id", id}, {"track", track}, {"kind", "midi"}, {"pos", position}, {"length", length}};
+        check(submitter.submit(std::move(clip)).ok, "create a clip for the time-selection drag");
+    };
+    makeClip(11, 1, 0, 4 * bar);
+    makeClip(12, 2, bar, bar);
+    makeClip(13, 3, 2 * bar, bar);
+    makeClip(14, 3, 4 * bar, bar);
+    makeClip(15, 4, 2 * bar, bar);
+    const auto before = submitter.nextUndo()->txnId;
+    AdiRootComponent root(view, submitter, mailbox, commands, persistence, session, "drag-time-selection");
+    root.setSize(1200, 720);
+    auto &geo = root.arrangement.geometry;
+    auto &canvas = root.arrangement.canvas;
+    geo.scale = 24.;
+    geo.grid.snap = geo.grid.fixed = true;
+    geo.grid.fixedQuarters = 4.;
+    for (std::int64_t id = 1; id <= 4; ++id)
+        geo.resizeTrack(id, 48);
+    root.mark(DirtySet::All);
+    root.frame();
+
+    const auto x = [&](std::int64_t tick) { return static_cast<float>(geo.x(tick)); };
+    const juce::Point<float> from{x(bar) + 1.f, static_cast<float>(laneTop(root, 1) + 30)};
+    const juce::Point<float> to{x(3 * bar) - 1.f, static_cast<float>(laneTop(root, 3) + 30)};
+    const juce::Point<float> title{x(bar) + 6.f, static_cast<float>(laneTop(root, 2) + 5)};
+    const juce::Point<float> drop{x(5 * bar) + 6.f, title.y};
+    const auto selectRange = [&] {
+        canvas.mouseDown(pressAt(canvas, from));
+        canvas.mouseDrag(dragAt(canvas, from, to));
+        canvas.mouseUp(dragAt(canvas, from, to));
+        check(geo.selection.clip == 0 && geo.selection.start == bar && geo.selection.end == 3 * bar &&
+                  geo.selectedTracks(root.reader()) == std::vector<std::int64_t>{1, 2, 3},
+              "drag across three lanes to select two bars with partial and whole clips");
+    };
+    selectRange();
+    const auto selection = geo.selection;
+    canvas.mouseDown(pressAt(canvas, title));
+    canvas.mouseDrag(dragAt(canvas, title, drop));
+    canvas.mouseDrag(dragAt(canvas, title, title));
+    canvas.mouseUp(dragAt(canvas, title, title));
+    check(geo.selection == selection && submitter.nextUndo()->txnId == before,
+          "dragging back to the original position leaves the time range selected without an edit");
+
+    canvas.mouseDown(pressAt(canvas, title));
+    canvas.mouseUp(pressAt(canvas, title));
+    check(geo.selection.clip == 12 && geo.selection.toTrack == 0 && submitter.nextUndo()->txnId == before,
+          "a title click without a drag selects only the clicked clip");
+
+    selectRange();
+    canvas.mouseDown(pressAt(canvas, title));
+    canvas.mouseDrag(dragAt(canvas, title, drop));
+    check(submitter.nextUndo()->txnId == before && geo.selection.clip == 0 && geo.selection.toTrack == 3,
+          "dragging a title inside the range keeps the three-track selection and previews without an edit");
+    canvas.mouseUp(dragAt(canvas, title, drop));
+    root.frame();
+
+    using Span = std::pair<std::int64_t, std::int64_t>;
+    const auto spans = [&](std::int64_t track) {
+        std::vector<Span> result;
+        for (const auto &clip : root.reader().findTrack(track)->clips)
+            result.emplace_back(clip->posTicks, clip->lengthTicks);
+        std::sort(result.begin(), result.end());
+        return result;
+    };
+    check(spans(1) == std::vector<Span>{{0, bar}, {3 * bar, bar}, {5 * bar, 2 * bar}} &&
+              spans(2) == std::vector<Span>{{5 * bar, bar}} &&
+              spans(3) == std::vector<Span>{{4 * bar, bar}, {6 * bar, bar}} &&
+              spans(4) == std::vector<Span>{{2 * bar, bar}},
+          "the three-track move preserves gaps and both unselected fragments of the longer clip");
+    const auto &firstTrack = root.reader().findTrack(1)->clips;
+    const auto moved = std::find_if(firstTrack.begin(), firstTrack.end(), [&](const auto &clip) {
+        return clip->posTicks == 5 * bar;
+    });
+    const auto details = moved == firstTrack.end() ? engine::ClipDetailsRead{} : engine::readClipDetails(*store, (*moved)->id);
+    check(details.clip && details.clip->contentOffsetTicks == bar, "the moved fragment retains its source offset");
+    check(geo.selection.clip == 0 && geo.selection.start == 5 * bar && geo.selection.end == 7 * bar &&
+              geo.selection.insert == 5 * bar && geo.selectedTracks(root.reader()) == std::vector<std::int64_t>{1, 2, 3} &&
+              root.undoTitle(false) == "Undo Move Material",
+          "the selection follows the material as a single move");
+    check(root.command(AppCommands::Undo), "undo the time-selection drag");
+    root.frame();
+    check(spans(1) == std::vector<Span>{{0, 4 * bar}} && spans(2) == std::vector<Span>{{bar, bar}} &&
+              spans(3) == std::vector<Span>{{2 * bar, bar}, {4 * bar, bar}} && submitter.nextUndo()->txnId == before,
+          "one undo restores all three tracks");
 }
 // Live's foot (Live 12 manual 6.1, its demo arrangement): the returns and Main pinned at the
 // bottom of the lanes, below the drop area, whatever the scroll.
@@ -14268,14 +14970,26 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
           "outside the application it says where it runs");
     std::optional<ExportChoices> asked;
     root.exportAudio = [&](const ExportChoices &c) { asked = c; };
-    // With nothing selected: the loop brace, whether the loop is on or not (New's brace: four bars), Main,
-    // at the project's rate.
-    const auto &transport = root.reader().transport();
+    // R36: leave the loop off and place the insert marker beyond a song longer than its brace.
+    const auto songLength = 11 * textproj::kWhole;
+    OpRequest clip;
+    clip.opType = "clip.create";
+    clip.payload = {{"id", 20}, {"track", 2}, {"kind", "midi"}, {"pos", 0}, {"length", songLength}};
+    check(document->ops().submit(std::move(clip)).ok && document->synchronise(), "SC-394 fixture creates an eleven-bar song");
+    root.frame();
+    auto &selection = root.arrangement.geometry.selection;
+    selection.insert = selection.start = selection.end = 19 * textproj::kWhole;
+    selection.marked = true;
+    const auto transport = root.reader().transport();
     check(root.command(AppCommands::ExportAudio) && asked && !transport.loopEnabled &&
-              asked->startTicks == transport.loopStartTicks &&
-              asked->lengthTicks == transport.loopEndTicks - transport.loopStartTicks && asked->lengthTicks == 4 * textproj::kWhole &&
+              asked->startTicks == 0 && asked->lengthTicks == songLength &&
               asked->track == 0 && asked->sampleRate == root.reader().sampleRate(),
-          "the loop brace with the loop off, Main, at the project's rate");
+          "SC-394: with no range and looping off, export defaults to the whole song");
+    check(root.toggleLoop() && root.command(AppCommands::ExportAudio) &&
+              asked->startTicks == transport.loopStartTicks &&
+              asked->lengthTicks == transport.loopEndTicks - transport.loopStartTicks,
+          "SC-394: with looping on, export still defaults to the brace");
+    check(root.toggleLoop(), "SC-394 fixture turns looping off again");
     auto &sel = root.arrangement.geometry.selection;
     sel.start = 3840;
     sel.end = 3840 * 5;
@@ -19566,11 +20280,12 @@ int main(int argc, char **argv) {
                                                 C::DeleteTrack, C::DeleteAutomation, 0,
                                                 C::CutTime, C::CopyTime, C::PasteTime, C::DuplicateTime, C::DeleteTime,
                                                 C::InsertSilence, 0, C::RenameTrack, C::EditInfoText,
-                                                C::SelectAll, C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split, C::CropClip, 0,
+                                                C::SelectAll, C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split,
+                                                C::CropClip, C::ConsolidateMidi, 0,
                                                 C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0, C::GroupTracks, C::UngroupTracks},
               "the Edit menu: Cut, Copy, Paste and Duplicate, then Delete and Delete Automation, then the …Time commands and Insert Silence "
               "(6.11), before Rename (§18.2), Select All and Invert Selection, then Loop Selection and Select Loop (§6.6), then "
-              "Split and Crop Clip, the clip commands (6.9, 10.7.1), then Quantize, its settings (10.5.8) and Fit to Time Range (10.5.5), then Group and "
+              "Split, Crop Clip and Consolidate, then Quantize, its settings (10.5.8) and Fit to Time Range (10.5.5), then Group and "
               "Ungroup Tracks");
         // The Edit menu as drawn after a Delete Track, for the picture beside Live 12's (the director's
         // LK-02 capture): its Undo item names the step, as Live's "Undo Change Value" does, and its
@@ -20143,15 +20858,18 @@ int main(int argc, char **argv) {
             const auto origin =
                 peerRoot.getLocalPoint(&arrangement.canvas, juce::Point<int>{10, laneTop(integrated, 2) + 35})
                     .toFloat();
+            const auto title =
+                peerRoot.getLocalPoint(&arrangement.canvas, juce::Point<int>{10, laneTop(integrated, 2) + 5})
+                    .toFloat();
             juce::int64 when = 100000;
             auto mouse = [&](juce::Point<float> point, int mods) {
                 peer->handleMouseEvent(juce::MouseInputSource::InputSourceType::mouse, point,
                                        juce::ModifierKeys(mods), 1.f, 0.f, when += 100);
             };
             arrangement.geometry.selection.clip = 0;
-            mouse(origin, 0);
-            mouse(origin, juce::ModifierKeys::leftButtonModifier);
-            mouse(origin, 0);
+            mouse(title, 0);
+            mouse(title, juce::ModifierKeys::leftButtonModifier);
+            mouse(title, 0);
             check(arrangement.geometry.selection.clip == 1 && arrangement.geometry.selection.marked,
                   "peer dispatch hit-tests, selects the painted clip and places the marker");
             mouse(origin, juce::ModifierKeys::leftButtonModifier);
@@ -22067,10 +22785,12 @@ int main(int argc, char **argv) {
     trace("deleteArrangementSelection", [&] { deleteArrangementSelection(commands, temp.path()); });
     trace("clipClipboard", [&] { clipClipboard(commands, temp.path()); });
     trace("trackClipboard", [&] { trackClipboard(commands, temp.path()); });
+    trace("consolidateMidiCommand", [&] { consolidateMidiCommand(commands, temp.path()); });
     trace("timeCommands", [&] { timeCommands(commands, temp.path()); });
     trace("colorCabTile", [&] { colorCabTile(commands, temp.path()); });
     trace("oneShotTile", [&] { oneShotTile(commands, temp.path()); });
     trace("rangeSelection", [&] { rangeSelection(commands, temp.path()); });
+    trace("dragTimeSelection", [&] { dragTimeSelection(commands, temp.path()); });
     trace("selectionDurationAcrossTempo", [&] { selectionDurationAcrossTempo(commands, temp.path()); });
     trace("clipToTrack", [&] { clipToTrack(commands, temp.path()); });
     trace("clipToNewTrack", [&] { clipToNewTrack(commands, temp.path()); });

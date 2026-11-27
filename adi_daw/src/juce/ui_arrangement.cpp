@@ -5,6 +5,7 @@
 #include "adi/engine/audio_recording.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/engine/clip_fade.hpp"
+#include "adi/ui/clip_edits.hpp"
 #include "adi/ui/fade_edits.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/ui/meter_edits.hpp"
@@ -18,6 +19,54 @@
 #include <limits>
 #include <span>
 namespace adi::ui {
+namespace {
+class ColourChooser final : public juce::PopupMenu::CustomComponent {
+  public:
+    static constexpr int kSwatch = 14, kPitch = 17, kColumns = 14;
+    ColourChooser(std::function<void(int)> pick, std::int64_t current)
+        : juce::PopupMenu::CustomComponent(false), pick_(std::move(pick)), current_(current) {}
+    void getIdealSize(int &width, int &height) override {
+        width = 8 + kColumns * kPitch;
+        height = kSwatch + 8;
+    }
+    void paint(juce::Graphics &g) override {
+        for (int i = 0; i < kColumns; ++i) {
+            const juce::Rectangle<float> r(static_cast<float>(4 + i * kPitch), 4.f, kSwatch, kSwatch);
+            g.setColour(look::paletteColour(i));
+            g.fillRect(r);
+            if (i == current_ || i == hover_) {
+                g.setColour(i == current_ ? look::textBright : look::textBright.withAlpha(.6f));
+                g.drawRect(r.expanded(1.5f), 1.5f);
+            }
+        }
+    }
+    void mouseMove(const juce::MouseEvent &e) override {
+        if (const int at = swatchAt(e.x); at != hover_) {
+            hover_ = at;
+            repaint();
+        }
+    }
+    void mouseExit(const juce::MouseEvent &) override {
+        hover_ = -1;
+        repaint();
+    }
+    void mouseUp(const juce::MouseEvent &e) override {
+        if (const int at = swatchAt(e.x); at >= 0) {
+            pick_(at);
+            triggerMenuItem();
+        }
+    }
+
+  private:
+    static int swatchAt(int x) noexcept {
+        const int i = (x - 4) / kPitch;
+        return x >= 4 && i < kColumns && (x - 4) % kPitch < kSwatch ? i : -1;
+    }
+    std::function<void(int)> pick_;
+    std::int64_t current_;
+    int hover_ = -1;
+};
+} // namespace
 ArrangementOverview::ArrangementOverview(ArrangementView &v) : view(v) {
     setTitle("Overview");
     setTooltip("The whole arrangement. Drag sideways to scroll, up or down to zoom; "
@@ -544,17 +593,41 @@ juce::PopupMenu ScrubArea::menu(std::int64_t at) {
         out.addCommandItem(&commands.manager, AppCommands::RenameTrack);
         out.addCommandItem(&commands.manager, AppCommands::DeleteTrack);
     }
-    // On a fragmentary bar, Live's two ways to make it whole (manual 6.5, its figure). Both delete or
-    // insert time across every track, which waits for the time ops (the …Time commands' kind, N17);
-    // the Status Bar says so.
     if (at >= 0 && fragmentAt(at, view.reader().meters()).first >= 0) {
         out.addSeparator();
-        out.addItem(juce::PopupMenu::Item("Delete Fragmentary Bar Time").setEnabled(false));
-        out.addItem(juce::PopupMenu::Item("Complete Fragmentary Bar (Insert Time)").setEnabled(false));
-        view.root.say("Deleting or completing a fragmentary bar inserts or deletes time across the tracks, "
-                      "which waits for the time ops.");
+        const juce::Component::SafePointer<ScrubArea> safe(this);
+        out.addItem("Delete Fragmentary Bar Time", [safe, at] {
+            if (safe != nullptr)
+                safe->repairFragmentaryBar(at, false);
+        });
+        out.addItem("Complete Fragmentary Bar (Insert Time)", [safe, at] {
+            if (safe != nullptr)
+                safe->repairFragmentaryBar(at, true);
+        });
     }
     return out;
+}
+void ScrubArea::repairFragmentaryBar(std::int64_t at, bool complete) {
+    const auto current = view.root.current();
+    if (!current)
+        return;
+    const auto [start, end] = fragmentAt(at, current->meters);
+    if (start < 0) {
+        view.root.say("The fragmentary bar is no longer there.");
+        return;
+    }
+    // Completion inserts the missing portion at the beginning of the fragment (Live 12 manual 6.5).
+    const auto missing = meterAt(start, current->meters).barTicks() - (end - start);
+    auto &store = view.root.editStore();
+    const auto rate = view.root.editRate();
+    auto edit = complete ? clip_edit::prepareCompleteFragmentaryBar(store, start, missing, rate)
+                         : clip_edit::prepareDeleteTime(store, start, end, rate);
+    if (!edit.requests.empty())
+        edit.requests.front().label = complete ? "Complete Fragmentary Bar" : "Delete Fragmentary Bar Time";
+    if (view.root.commitEdit(std::move(edit))) {
+        view.selectedMeter = -1;
+        view.changed();
+    }
 }
 bool ScrubArea::beginMeterEdit(std::int64_t pos, bool inserting) {
     if (pos < 0)
@@ -810,55 +883,6 @@ class ProjectViewMenuLook final : public juce::LookAndFeel_V4 {
         g.drawRect(0, 0, width, height, 1);
     }
     int getPopupMenuBorderSize() override { return 3; }
-};
-// Live's colour chooser in a track's menu (Live 12 manual 2.3.2): a row of swatches of Live's palette,
-// the track's own outlined. Only the palette's first row is measured (ADR-0211 d3), so only it is
-// offered; a click colours the selected tracks and closes the menu.
-class ColourChooser final : public juce::PopupMenu::CustomComponent {
-  public:
-    static constexpr int kSwatch = 14, kPitch = 17, kColumns = 14;
-    ColourChooser(ArrangementView &view, std::int64_t current)
-        : juce::PopupMenu::CustomComponent(false), view_(view), current_(current) {}
-    void getIdealSize(int &width, int &height) override {
-        width = 8 + kColumns * kPitch;
-        height = kSwatch + 8;
-    }
-    void paint(juce::Graphics &g) override {
-        for (int i = 0; i < kColumns; ++i) {
-            const juce::Rectangle<float> r(static_cast<float>(4 + i * kPitch), 4.f, kSwatch, kSwatch);
-            g.setColour(look::paletteColour(i));
-            g.fillRect(r);
-            if (i == current_ || i == hover_) {
-                g.setColour(i == current_ ? look::textBright : look::textBright.withAlpha(.6f));
-                g.drawRect(r.expanded(1.5f), 1.5f);
-            }
-        }
-    }
-    void mouseMove(const juce::MouseEvent &e) override {
-        if (const int at = swatchAt(e.x); at != hover_) {
-            hover_ = at;
-            repaint();
-        }
-    }
-    void mouseExit(const juce::MouseEvent &) override {
-        hover_ = -1;
-        repaint();
-    }
-    void mouseUp(const juce::MouseEvent &e) override {
-        if (const int at = swatchAt(e.x); at >= 0) {
-            view_.recolour(at);
-            triggerMenuItem();
-        }
-    }
-
-  private:
-    static int swatchAt(int x) noexcept {
-        const int i = (x - 4) / kPitch;
-        return x >= 4 && i < kColumns && (x - 4) % kPitch < kSwatch ? i : -1;
-    }
-    ArrangementView &view_;
-    std::int64_t current_;
-    int hover_ = -1;
 };
 // One entry: indented by how deep it sits, a folder in its group's colour, its name.
 class ViewMenuItem final : public juce::PopupMenu::CustomComponent {
@@ -1547,22 +1571,39 @@ void ArrangementView::showInsertMarkerAt(std::int64_t tick) {
     changed();
 }
 void ArrangementView::locate() { root.locate(geometry.selection.insert, true); }
-void ArrangementView::select(int x, int y, bool snapToGrid) {
+void ArrangementView::select(int x, int y, bool snapToGrid, SelectionPurpose purpose) {
     if (const auto *t = geometry.trackAt(reader(), y)) {
+        const auto at = geometry.tick(x);
+        // The clip under the mouse is hit where it is; the insert marker snaps (§6.10).
+        const auto *c = purpose == SelectionPurpose::InsertMarker ? nullptr : geometry.hit(*t, at);
+        const auto tick = snapToGrid ? geometry.snap(at, false) : at;
+        if (purpose == SelectionPurpose::ContextMenu) {
+            auto &sel = geometry.selection;
+            if (c != nullptr && geometry.clipSelected(c->id)) {
+                if (sel.pickedClips.empty()) {
+                    // Split from a single clip's menu uses the point where it was opened.
+                    sel.insert = tick;
+                    sel.marked = true;
+                    changed();
+                }
+                return;
+            }
+            const auto [start, end] = std::minmax(sel.start, sel.end);
+            if (sel.clip == 0 && sel.pickedClips.empty() && at >= start && at < end &&
+                geometry.inSelection(reader(), t->id))
+                return;
+        }
         geometry.selection.track = t->id;
         geometry.selection.toTrack = 0;
         geometry.selection.picked.clear();
-        const auto at = geometry.tick(x);
-        // The clip under the mouse is hit where it is; the insert marker snaps (§6.10).
-        const auto *c = geometry.hit(*t, at);
-        const auto tick = snapToGrid ? geometry.snap(at, false) : at;
         geometry.selection.clip = c ? c->id : 0;
         geometry.selection.pickedClips.clear();
         geometry.selection.insert = tick;
         geometry.selection.marked = true;
         geometry.selection.start = c ? c->posTicks : tick;
         geometry.selection.end = c ? c->posTicks + c->lengthTicks : tick;
-        locate();
+        if (purpose != SelectionPurpose::ContextMenu)
+            locate();
         changed();
     }
 }
@@ -1760,8 +1801,10 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
                 safe->root.insertReturnTrack(track);
         });
     }
-    menu.addCustomItem(1, std::make_unique<ColourChooser>(*this, colourIndex(track)), nullptr,
-                       "Colour");
+    menu.addCustomItem(1, std::make_unique<ColourChooser>([safe = SafePointer<ArrangementView>(this)](int colour) {
+        if (safe != nullptr)
+            safe->recolour(colour);
+    }, colourIndex(track)), nullptr, "Colour");
     return menu;
 }
 void ArrangementView::contextMenu(juce::Point<int> where, bool header, const engine::AutomationLaneNode *lane) {
@@ -1786,25 +1829,77 @@ juce::PopupMenu ArrangementView::contextMenuItems(bool header, const engine::Aut
     if (!header) {
         auto &commands = root.commands();
         commands.activate(root);
-        // A clip's menu (Live 12 manual 6.9): Cut, Copy, Paste and Duplicate, then Split at where it
-        // was clicked, above the lanes' items. The lanes' own menu offers Paste.
-        if (geometry.selection.clip != 0) {
-            for (const auto id : {AppCommands::Cut, AppCommands::Copy, AppCommands::Paste, AppCommands::Duplicate,
-                                  AppCommands::DeleteTrack})
+        using Command = AppCommands;
+        const auto addActive = [&commands, &menu](Command::Id id) {
+            juce::ApplicationCommandInfo info(id);
+            commands.getCommandInfo(id, info);
+            if ((info.flags & juce::ApplicationCommandInfo::isDisabled) == 0)
                 menu.addCommandItem(&commands.manager, id);
+        };
+        const auto &sel = geometry.selection;
+        const bool clips = sel.clip != 0 || !sel.pickedClips.empty();
+        const bool time = !clips && sel.start != sel.end;
+        if (clips || time) {
+            for (const auto id : {Command::Cut, Command::Copy, Command::Paste, Command::Duplicate})
+                addActive(id);
+            juce::Component::SafePointer<ArrangementView> safe(this);
+            menu.addItem("Delete", [safe] {
+                if (safe != nullptr)
+                    safe->canvas.editMaterialSelection(false);
+            });
+            if (const auto current = root.current()) {
+                if (clips) {
+                    const auto ids = geometry.selectedClips();
+                    const auto activation = deactivateClips(current->tracks, ids);
+                    if (!activation.ops.empty())
+                        menu.addItem(activation.ops.front().payload.value("muted", false) ? "Deactivate" : "Activate", [safe] {
+                            if (safe != nullptr)
+                                safe->canvas.editMaterialSelection(true);
+                        });
+                    if (!deleteFades(current->tracks, ids).ops.empty())
+                        addActive(Command::DeleteFades);
+                    auto colour = colourIndex(sel.track);
+                    if (const auto *track = reader().findTrack(sel.track))
+                        for (const auto &clip : track->clips)
+                            if (clip->id == sel.clip)
+                                colour = clip->color.value_or(colour);
+                    menu.addCustomItem(1, std::make_unique<ColourChooser>([safe, ids](int index) {
+                        if (safe == nullptr)
+                            return;
+                        std::vector<OpRequest> ops;
+                        for (const auto id : ids) {
+                            const auto details = engine::readClipDetails(safe->root.editStore(), id, false);
+                            if (!details.clip) {
+                                safe->root.say(details.error);
+                                return;
+                            }
+                            auto edit = recolourClip(*details.clip, index);
+                            for (auto &op : edit.ops)
+                                ops.push_back(std::move(op));
+                        }
+                        if (!ops.empty() && safe->root.submitEdits(std::move(ops)))
+                            safe->changed();
+                    }, colour), nullptr, "Clip Colour");
+                } else if (!createFades(current->tracks, geometry.selectedTracks(reader()), sel.start, sel.end).ops.empty()) {
+                    addActive(Command::CreateFade);
+                }
+            }
+            addActive(Command::ConsolidateMidi);
+            addActive(Command::LoopSelection);
             menu.addSeparator();
-            menu.addCommandItem(&commands.manager, AppCommands::Split);
-            menu.addSeparator();
-            // Rename, the clip's (walk-B B14): the same command as Ctrl/Cmd+R, which acts on the
-            // selected clip.
-            menu.addCommandItem(&commands.manager, AppCommands::RenameTrack);
+            if (clips) {
+                addActive(Command::Split);
+                addActive(Command::RenameTrack);
+            } else {
+                for (const auto id : {Command::CutTime, Command::CopyTime, Command::PasteTime, Command::DuplicateTime,
+                                      Command::DeleteTime, Command::InsertSilence})
+                    addActive(id);
+            }
             menu.addSeparator();
         } else if (!commands.clipClipboard().empty()) {
-            menu.addCommandItem(&commands.manager, AppCommands::Paste);
+            addActive(Command::Paste);
             menu.addSeparator();
         }
-        if (geometry.selection.clip == 0 && geometry.selection.start != geometry.selection.end)
-            menu.addCommandItem(&commands.manager, AppCommands::DeleteTrack);
         menu.addCommandItem(&commands.manager, AppCommands::InsertAudioTrack);
         menu.addCommandItem(&commands.manager, AppCommands::InsertMidiTrack);
         // The lanes' menu sets the grid as well (§6.10).
@@ -2303,41 +2398,49 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
             }
     resizeId = 0;
     moveId_ = 0;
-    moving_ = selectOnUp_ = false;
+    moving_ = false;
+    selectOnUp_ = 0;
+    const bool popup = e.mods.isPopupMenu();
     if (auto *t = view.geometry.trackAt(view.reader(), e.y)) {
         focusIfShowing(*this);
+        auto &sel = view.geometry.selection;
+        if (popup && sel.clip == 0 && sel.pickedClips.empty() &&
+            view.geometry.inSelection(view.reader(), t->id)) {
+            view.contextMenu(e.getScreenPosition(), true);
+            return;
+        }
         // The split line at the row's foot resizes it; the rest of the title moves it, Main and
         // the returns aside.
         const auto pressed = view.geometry.rowAt(view.reader(), e.y, &top);
         const bool split = e.y >= top + view.geometry.heightFor(t->id) - kSplitLine;
-        const bool plain = !e.mods.isCommandDown() && !e.mods.isShiftDown() && !e.mods.isPopupMenu();
+        const bool plain = !e.mods.isCommandDown() && !e.mods.isShiftDown() && !popup;
         // Ctrl/Cmd+click picks a track apart from the others, or lets it go again (Live: non-adjacent
         // tracks); Shift+click on another header reaches the selection across the tracks between.
         // A plain press on one of several selected tracks keeps them for a drag; released
         // without one, it selects that track alone.
         if (plain && !split && view.geometry.inSelection(view.reader(), t->id) &&
             view.geometry.selectedTracks(view.reader()).size() > 1)
-            selectOnUp_ = true;
-        else if (e.mods.isCommandDown() && view.geometry.selection.track != 0 && !e.mods.isPopupMenu()) {
-            auto &picked = view.geometry.selection.picked;
-            if (t->id != view.geometry.selection.track) {
+            selectOnUp_ = t->id;
+        else if (e.mods.isCommandDown() && sel.track != 0 && !popup) {
+            auto &picked = sel.picked;
+            if (t->id != sel.track) {
                 if (const auto at = std::find(picked.begin(), picked.end(), t->id); at != picked.end())
                     picked.erase(at);
                 else
                     picked.push_back(t->id);
             }
-        } else if (e.mods.isShiftDown() && view.geometry.selection.track != 0 && !e.mods.isPopupMenu())
-            view.geometry.selection.toTrack = t->id == view.geometry.selection.track ? 0 : t->id;
+        } else if (e.mods.isShiftDown() && sel.track != 0 && !popup)
+            sel.toTrack = t->id == sel.track ? 0 : t->id;
         else {
-            view.geometry.selection.track = t->id;
-            view.geometry.selection.toTrack = 0;
-            view.geometry.selection.picked.clear();
+            sel.track = t->id;
+            sel.toTrack = 0;
+            sel.picked.clear();
         }
         // A title chooses tracks. The insert marker can stay at its previous position.
-        view.geometry.selection.clearMaterial();
+        sel.clearMaterial();
         if (split)
             resizeId = t->id;
-        else if (!e.mods.isPopupMenu() && pressed < rows.size() && !rows[pressed].place.main) {
+        else if (!popup && pressed < rows.size() && !rows[pressed].place.main) {
             moveId_ = t->id;
             movingReturn_ = rows[pressed].place.ret;
             // Held still at the lanes' edge, the drag repeats, so they keep scrolling.
@@ -2346,7 +2449,7 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
         initialHeight = view.geometry.heightFor(t->id);
         view.changed();
     }
-    if (e.mods.isPopupMenu()) {
+    if (popup) {
         resizeId = moveId_ = 0;
         view.contextMenu(e.getScreenPosition(), true);
     }
@@ -2516,7 +2619,7 @@ void TrackHeaderList::mouseDrag(const juce::MouseEvent &e) {
         // Live: "Tracks can be reordered by selecting and dragging them above or below other
         // tracks"; the line shows where they would land.
         moving_ = true;
-        selectOnUp_ = false;
+        selectOnUp_ = 0;
         // At the lanes' top or foot they scroll, and the line follows; the returns stand still.
         if (!movingReturn_ && view.edgeScroll(0, e.y, false))
             view.frame(true);
@@ -2531,12 +2634,11 @@ void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
     const bool moved = moving_;
     resizeId = moveId_ = 0;
     moving_ = false;
-    if (selectOnUp_ && !moved && dragged != 0) {
-        view.geometry.selection.track = dragged;
+    if (const auto selected = std::exchange(selectOnUp_, 0); selected != 0 && !moved) {
+        view.geometry.selection.track = selected;
         view.geometry.selection.toTrack = 0;
         view.geometry.selection.picked.clear();
     }
-    selectOnUp_ = false;
     view.changed();
     // After the window's state is kept, which clears the Status Bar: a refusal stays on it.
     if (moved) {
@@ -2717,6 +2819,16 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
                     for (const auto &c : other->clips)
                         if (movingTargetOf(c->id) == t->id)
                             drawClip(*c);
+        if (selected && rangeDrag_) {
+            const auto [start, end] = std::minmax(rangeDrag_->from.start, rangeDrag_->from.end);
+            const auto length = end - start;
+            if (const auto to = rangeDrag_->to; to != start && to <= std::numeric_limits<std::int64_t>::max() - length) {
+                const auto left = static_cast<float>(geo.x(to));
+                const auto right = static_cast<float>(geo.x(to + length));
+                g.setColour(look::selection);
+                g.drawRect(left, static_cast<float>(y + 1), right - left, static_cast<float>(h - 4), 1.f);
+            }
+        }
         // Draw the captured audio over the lane from its actual first sample. The preview can lag
         // the playhead while the writer drains, and the playhead can keep rolling after Record stops.
         if (const auto &live = view.liveTake();
@@ -3579,9 +3691,9 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
         view.selectedMeter = -1; // a click in the lanes lets a selected marker go
         view.scrub.repaint();
     }
-    view.followPaused = false; // a click in the Arrangement starts Follow again (§6.2)
     last = e.position;
     moving_ = resizing_ = 0;
+    rangeDrag_.reset();
     copying_ = false;
     if (std::exchange(movingToNewTrack_, false))
         clearDropPreview();
@@ -3593,13 +3705,17 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     pointDrag_.reset();
     chosenPoint_.reset(); // chosen again below when the press is on a breakpoint
     pointAdded_ = false;
-    if (!panning && automationDown(e))
-        return;
-    if (e.mods.isPopupMenu()) {
-        view.select(e.x, e.y, view.snaps(e.mods));
+    contextMenuPress_ = e.mods.isPopupMenu();
+    if (contextMenuPress_) {
+        view.select(e.x, e.y, view.snaps(e.mods), ArrangementView::SelectionPurpose::ContextMenu);
         // In Automation Mode the menu is the envelope's too: its lane's Re-Enable Automation (AU-04).
         view.contextMenu(e.getScreenPosition(), false, view.automationLaneAt(e.y));
-    } else if (!panning) {
+        return;
+    }
+    view.followPaused = false; // a primary press in the Arrangement starts Follow again (§6.2)
+    if (!panning && automationDown(e))
+        return;
+    if (!panning) {
         // Held still at the lanes' edge, a drag repeats, so they keep scrolling.
         beginDragAutoRepeat(ArrangementView::kAutoRepeatMs);
         // A fade's handle (manual 6.8): its length or its curve, the clip chosen with it.
@@ -3690,12 +3806,27 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
             extendTo(e.x, e.y, view.snaps(e.mods));
             return;
         }
-        view.select(e.x, e.y, view.snaps(e.mods));
-        if (const auto *c = barAt(e.x, e.y, track, edge); c != nullptr && c->id == view.geometry.selection.clip) {
-            moving_ = c->id;
-            movingFrom_ = movingTo_ = c->posTicks;
+        const auto *bar = barAt(e.x, e.y, track, edge);
+        const auto &sel = view.geometry.selection;
+        const auto [start, end] = std::minmax(sel.start, sel.end);
+        const auto at = view.geometry.tick(e.x);
+        // A clip title inside a time selection moves the selected material on its existing tracks.
+        // A click without a drag still selects the single clip, and modified presses work as before.
+        if (bar != nullptr && !e.mods.isAnyModifierKeyDown() && sel.clip == 0 && sel.pickedClips.empty() &&
+            at >= start && at < end && view.geometry.inSelection(view.reader(), track)) {
+            rangeDrag_ = RangeDrag{sel, start};
+            grabTicks_ = at - start;
+            pressedAt_ = e.getPosition();
+            return;
+        }
+        using Purpose = ArrangementView::SelectionPurpose;
+        const auto purpose = bar != nullptr ? Purpose::Edit : Purpose::InsertMarker;
+        view.select(e.x, e.y, view.snaps(e.mods), purpose);
+        if (bar != nullptr && bar->id == view.geometry.selection.clip) {
+            moving_ = bar->id;
+            movingFrom_ = movingTo_ = bar->posTicks;
             movingSource_ = movingTrack_ = track;
-            grabTicks_ = view.geometry.tick(e.x) - c->posTicks;
+            grabTicks_ = view.geometry.tick(e.x) - bar->posTicks;
         }
     }
 }
@@ -3764,7 +3895,7 @@ void ArrangementCanvas::mouseMove(const juce::MouseEvent &e) {
                                         : juce::MouseCursor::NormalCursor);
 }
 void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
-    if (e.mods.isPopupMenu())
+    if (contextMenuPress_ || e.mods.isPopupMenu())
         return;
     if (automationStroke_) {
         if (view.root.automationMode() && view.root.drawMode())
@@ -3814,6 +3945,18 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         if (scrolled)
             view.frame(true);
         repaint();
+        return;
+    }
+    if (rangeDrag_) {
+        if (e.mouseWasDraggedSinceMouseDown()) {
+            const bool scrolled = view.edgeScroll(e.x, e.y, true, false);
+            const auto raw = std::max<std::int64_t>(0, view.geometry.tick(e.x) - grabTicks_);
+            const auto down = view.geometry.snap(raw, false), up = view.geometry.snap(raw, true);
+            rangeDrag_->to = !view.snaps(e.mods) ? raw : (raw - down <= up - raw ? down : up);
+            if (scrolled)
+                view.frame(true);
+            repaint();
+        }
         return;
     }
     if (moving_ != 0) {
@@ -3896,20 +4039,22 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
                                            view.geometry.maxScroll(view.reader()));
         last = e.position;
     } else {
+        auto &sel = view.geometry.selection;
         // Dragged across lanes, the selection reaches every track between (Live 12 manual 6.9); at
         // the lanes' edge they scroll, and it reaches on.
         if (e.mouseWasDraggedSinceMouseDown())
             view.edgeScroll(e.x, e.y, true);
         if (const auto *over = view.geometry.trackAt(view.reader(), e.y))
-            view.geometry.selection.toTrack = over->id == view.geometry.selection.track ? 0 : over->id;
+            sel.toTrack = over->id == sel.track ? 0 : over->id;
         // A time selection covers whole grid cells while snapping (§6.10).
         const auto at = view.geometry.tick(e.x);
-        view.geometry.selection.end =
-            view.snaps(e.mods) ? view.geometry.snap(at, at >= view.geometry.selection.start) : at;
+        sel.end = view.snaps(e.mods) ? view.geometry.snap(at, at >= sel.start) : at;
     }
     view.frame(true);
 }
 void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
+    if (std::exchange(contextMenuPress_, false))
+        return;
     if (automationStroke_) {
         const bool drawing = view.root.automationMode() && view.root.drawMode();
         if (drawing)
@@ -3968,6 +4113,22 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
             clipEdit("clip.resize", {{"id", clip}, {"pos", resizeStart_}, {"length", length}}, "Resize Clip"))
             sel.end = resizeStart_ + length;
         repaint();
+    }
+    if (const auto drag = std::exchange(rangeDrag_, std::nullopt)) {
+        bool landed = false;
+        if (view.geometry.selection == drag->from) {
+            if (!e.mouseWasDraggedSinceMouseDown()) {
+                view.select(pressedAt_.x, pressedAt_.y, view.snaps(e.mods));
+                return;
+            }
+            landed = drag->to != std::min(drag->from.start, drag->from.end) && moveTimeSelection(drag->to);
+            if (landed)
+                view.locate();
+        }
+        view.changed(); // Clear the destination outline even if the range stayed where it was.
+        if (landed)
+            view.root.linkLoopToSelection();
+        return;
     }
     if (moving_ != 0 && !view.geometry.selection.pickedClips.empty()) {
         // Several selected clips: one drag moves them all by the same offset, one undo step; a
@@ -4514,6 +4675,41 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         announce(view.root.selectionText());
         return true;
     }
+    if (!sel.pickedClips.empty()) {
+        std::vector<AdiRootComponent::ClipPlace> clips;
+        auto first = std::numeric_limits<std::int64_t>::max();
+        if (const auto current = view.root.current())
+            for (const auto &row : current->tracks)
+                if (row)
+                    for (const auto &clip : row->clips)
+                        if (clip && geo.clipSelected(clip->id)) {
+                            first = std::min(first, clip->posTicks);
+                            clips.push_back({clip->id, row->id, clip->posTicks});
+                        }
+        if (clips.size() != geo.selectedClips().size() || clips.empty()) {
+            view.root.say("A selected clip is no longer in the Arrangement.");
+            return true;
+        }
+        const auto delta = geo.nextGridLine(first, forward) - first;
+        if (delta == 0)
+            return true;
+        if (delta > 0 && std::any_of(clips.begin(), clips.end(), [delta](const auto &clip) {
+                return clip.position > std::numeric_limits<std::int64_t>::max() - delta;
+            })) {
+            view.root.say("The clips would move past the end of the timeline.");
+            return true;
+        }
+        for (auto &clip : clips)
+            clip.position += delta;
+        if (view.root.placeClips(clips, "Move Clips")) {
+            sel.start += delta;
+            sel.end += delta;
+            sel.insert = sel.start;
+            view.changed();
+            announce(view.root.selectionText());
+        }
+        return true;
+    }
     if (sel.clip != 0) {
         // Move Clips with Arrow Keys, on by default in Live (§41.1.1): the selected clip moves
         // to the next or previous grid line, one undo step a press.
@@ -4533,30 +4729,11 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         return true;
     }
     if (sel.start != sel.end) {
-        // A time selection moves by the grid when it holds no clip. Part of a clip moves once Split
-        // has cut it there (which selects the part inside); a whole clip moves once selected.
-        const auto lo = std::min(sel.start, sel.end), hi = std::max(sel.start, sel.end);
-        if (track != nullptr) {
-            bool crosses = false, holds = false;
-            for (const auto &c : track->clips) {
-                const auto a = c->posTicks, b = c->posTicks + c->lengthTicks;
-                if (a < hi && b > lo)
-                    (a < lo || b > hi ? crosses : holds) = true;
-            }
-            if (crosses || holds) {
-                view.root.say(crosses ? "The arrow keys move whole clips: split the clip at the selection first "
-                                        "(Ctrl/Cmd+E), which selects the part inside."
-                                      : "The arrow keys move a selected clip: click the clip to move it.");
-                return true;
-            }
+        if (moveTimeSelection(geo.nextGridLine(std::min(sel.start, sel.end), forward))) {
+            view.locate();
+            view.changed();
+            announce(view.root.selectionText());
         }
-        const auto delta = geo.nextGridLine(lo, forward) - lo;
-        sel.start += delta;
-        sel.end += delta;
-        sel.insert = lo + delta;
-        view.locate();
-        view.changed();
-        announce(view.root.selectionText());
         return true;
     }
     // The insert marker moves by the grid.
@@ -4565,6 +4742,35 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
     view.locate();
     view.changed();
     announce(view.root.selectionText());
+    return true;
+}
+bool ArrangementCanvas::moveTimeSelection(std::int64_t target) {
+    auto &geo = view.geometry;
+    auto &sel = geo.selection;
+    const auto lo = std::min(sel.start, sel.end), hi = std::max(sel.start, sel.end);
+    const auto delta = target - lo;
+    if (delta > 0 && hi > std::numeric_limits<std::int64_t>::max() - delta) {
+        view.root.say("The selection would move past the end of the timeline.");
+        return false;
+    }
+    if (delta != 0)
+        if (const auto current = view.root.current()) {
+            auto selected = geo.selectedTracks(view.reader());
+            std::erase_if(selected, [&](const auto id) {
+                const auto *row = view.reader().findTrack(id);
+                return row == nullptr || !geo.shown(id) || (row->kind != "audio" && !isMidiTrack(*row));
+            });
+            const auto content = rangeContent(current->tracks, selected, lo, hi);
+            if (!content.inside.empty() || content.crossing != 0) {
+                const clip_edit::RangeSelection range{std::move(selected), {0, lo}, {0, hi}};
+                const edit_plan::Options options{view.root.editRate(), edit_plan::capturePolicy(view.root.commandSettings())};
+                if (!view.root.commitEdit(clip_edit::prepareMoveRange(view.root.editStore(), range, {0, target}, options)))
+                    return false;
+            }
+        }
+    sel.start += delta;
+    sel.end += delta;
+    sel.insert = target;
     return true;
 }
 std::int64_t ArrangementCanvas::clipEdge(std::int64_t tick, bool forward) const {
