@@ -101,48 +101,52 @@ void MidiPortHost::publishTrackOutputs() {
         if (port.output && port.open)
             trackOutputs_.emplace_back(port.id, port.name);
 }
-std::uint64_t MidiPortHost::nextOpening() noexcept {
-    if (++serials_ == 0)
-        ++serials_;
-    return serials_;
-}
 std::uint64_t MidiPortHost::trackOutputOpening(std::string_view id) const noexcept {
-    const auto port = std::find_if(ports_.begin(), ports_.end(), [&](const auto &entry) {
-        return entry.id == id && entry.output && entry.open;
-    });
-    if (port == ports_.end())
-        return 0;
-    if (!fixed_) {
-        const auto connection = std::find_if(outputs_.begin(), outputs_.end(), [&](const auto &entry) {
-            return entry.first == id;
-        });
-        if (connection == outputs_.end() || !connection->second.isAlive())
-            return 0;
-    }
-    return port->opening;
+    const auto output = std::find_if(outputs_.begin(), outputs_.end(), [id](const auto &port) { return port.id == id; });
+    return output != outputs_.end() && (!output->connection || output->connection->isAlive()) ? output->opening : 0;
 }
 bool MidiPortHost::sendTrackOutput(std::string_view id, std::uint8_t status, std::uint8_t data1, std::uint8_t data2,
                                    std::uint64_t expectedOpening) {
-    if (expectedOpening != 0 && trackOutputOpening(id) != expectedOpening)
-        return false;
     if (status < 0x80 || status >= 0xf0 || data1 > 0x7f || data2 > 0x7f)
         return false;
     const auto kind = status & 0xf0;
     if (kind == 0xc0 || kind == 0xd0)
         data2 = 0;
-    if (fixed_) {
-        const auto output = std::find_if(trackOutputs_.begin(), trackOutputs_.end(),
-                                         [id](const auto &port) { return port.first == id; });
-        return output != trackOutputs_.end() && fixedTrackOutput_(id, status, data1, data2);
-    }
-    const auto output = std::find_if(outputs_.begin(), outputs_.end(),
-                                     [id](const auto &port) { return port.first == id; });
-    if (output == outputs_.end() || !output->second.isAlive())
+    const auto output = std::find_if(outputs_.begin(), outputs_.end(), [id](const auto &port) { return port.id == id; });
+    if (output == outputs_.end() || (expectedOpening != 0 && output->opening != expectedOpening))
+        return false;
+    if (!output->connection)
+        return fixedTrackOutput_(id, status, data1, data2);
+    if (!output->connection->isAlive())
         return false;
     // A single MIDI 1.0 channel voice UMP on group zero.
     const std::uint32_t word = 0x20000000u | (static_cast<std::uint32_t>(status) << 16u) |
                                (static_cast<std::uint32_t>(data1) << 8u) | static_cast<std::uint32_t>(data2);
-    return output->second.send(ump::Iterator{&word, 1}, ump::Iterator{&word + 1, 0});
+    return output->connection->send(ump::Iterator{&word, 1}, ump::Iterator{&word + 1, 0});
+}
+bool MidiPortHost::retainTrackOutputs(std::vector<Port> &listed) {
+    bool changed = false;
+    for (auto it = outputs_.begin(); it != outputs_.end();) {
+        const auto wanted = std::find_if(listed.begin(), listed.end(), [&](const Port &port) {
+            return port.output && port.switches.track && port.id == it->id;
+        });
+        if (wanted != listed.end() && (!it->connection || it->connection->isAlive())) {
+            wanted->open = true;
+            ++it;
+            continue;
+        }
+        if (onTrackOutputClosing)
+            onTrackOutputClosing(it->id);
+        it = outputs_.erase(it);
+        changed = true;
+    }
+    return changed;
+}
+void MidiPortHost::addTrackOutput(Port &port, std::optional<juce::ump::Output> connection) {
+    if (++outputOpenings_ == 0)
+        ++outputOpenings_;
+    outputs_.push_back({port.id, std::move(connection), outputOpenings_});
+    port.open = true;
 }
 void MidiPortHost::endpointsChanged() { refresh(); }
 // The record, brought up to date with the ports listed now (N61) when a writer takes it.
@@ -165,22 +169,16 @@ void MidiPortHost::refresh() {
         const auto record = reconciled(listed);
         for (auto &p : listed) {
             p.switches = midiPortSwitches(record, p.id);
-            if (p.output) {
-                p.open = p.switches.track && static_cast<bool>(fixedTrackOutput_);
-                p.opening = p.open ? trackOutputOpening(p.id) : 0;
-                if (p.open && p.opening == 0)
-                    p.opening = nextOpening();
-            }
+            if (p.output)
+                p.open = false;
         }
         sortPorts(listed);
-        const bool changed = listed != ports_;
-        if (onTrackOutputClosing)
-            for (const auto &port : ports_)
-                if (port.output && port.open &&
-                    std::none_of(listed.begin(), listed.end(), [&](const Port &next) {
-                        return next.output && next.open && next.id == port.id;
-                    }))
-                    onTrackOutputClosing(port.id);
+        const bool retiredOutput = retainTrackOutputs(listed);
+        if (fixedTrackOutput_)
+            for (auto &port : listed)
+                if (port.output && port.switches.track && !port.open)
+                    addTrackOutput(port, std::nullopt);
+        const bool changed = retiredOutput || listed != ports_;
         ports_ = std::move(listed);
         publishTrackOutputs();
         if (changed && onChange)
@@ -259,29 +257,14 @@ void MidiPortHost::refresh() {
             slot = inputs_.end() - 1;
         }
         auto input = std::make_unique<Input>(*this, static_cast<std::uint32_t>(slot - inputs_.begin()), p.id);
-        input->serial = nextOpening();
+        input->serial = ++serials_;
         input->connection = std::move(connection);
         input->connection.addConsumer(*input);
         *slot = std::move(input);
         p.open = true;
         inputsChanged = true;
     }
-    bool outputsChanged = false;
-    for (auto it = outputs_.begin(); it != outputs_.end();) {
-        const auto wanted = std::find_if(listed.begin(), listed.end(), [&](const Port &port) {
-            return port.output && port.switches.track && port.id == it->first;
-        });
-        if (wanted != listed.end() && it->second.isAlive()) {
-            wanted->open = true;
-            wanted->opening = trackOutputOpening(wanted->id);
-            ++it;
-            continue;
-        }
-        if (onTrackOutputClosing)
-            onTrackOutputClosing(it->first);
-        it = outputs_.erase(it);
-        outputsChanged = true;
-    }
+    bool outputsChanged = retainTrackOutputs(listed);
     for (auto &p : listed) {
         if (!p.output || !p.switches.track || p.open)
             continue;
@@ -293,9 +276,7 @@ void MidiPortHost::refresh() {
         auto connection = session_->connectOutput(*destination);
         if (!connection.isAlive())
             continue;
-        outputs_.emplace_back(p.id, std::move(connection));
-        p.open = true;
-        p.opening = nextOpening();
+        addTrackOutput(p, std::move(connection));
         outputsChanged = true;
     }
     const auto isOutput = [](const Port &port) { return !port.input; };
