@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "../src/juce/app_audio_page.hpp"
+#include "../src/juce/app_midi_output.hpp"
 #include "../src/juce/app_midi_ports.hpp"
 #include "../src/juce/builtin_host.hpp"
 #include "../src/juce/ui_diagnostic_log.hpp"
@@ -16076,6 +16077,108 @@ void midiOutputChoosers(AppCommands &commands, const std::filesystem::path &dir)
               pick(*vertical, {10.f, 110.f}, "No Output") && !route,
           "SC-404: a closed port keeps its unavailable label until the route is cleared");
 }
+void midiOutputOwnerLifecycle(const std::filesystem::path &dir) {
+    StoreError error{};
+    auto store = Store::createEmpty(dir / "midi-output-lifecycle.adi", error);
+    if (!store) throw std::runtime_error(toString(error));
+    store->db().exec("INSERT INTO tracks(id,kind,name,monitor_mode) VALUES"
+                     "(1,'midi','External Synth',1),(9,'master','Main',0)");
+    engine::Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*store, {}, engine::SessionSpec{2, 48000, 64}))
+        throw std::runtime_error(session.error());
+
+    MidiPortHost::Port synth;
+    synth.id = "out:owned-synth";
+    synth.name = "External Synth";
+    synth.output = true;
+    auto portSettings = settings::Value{{synth.id, {{"track", true}}}};
+    using Message = std::array<std::uint8_t, 3>;
+    std::vector<Message> sent;
+    bool refuse = false;
+    MidiPortHost host([&] { return portSettings; }, {synth}, {}, {},
+        [&](std::string_view id, std::uint8_t status, std::uint8_t first, std::uint8_t second) {
+            if (id != synth.id || refuse) return false;
+            sent.push_back({status, first, second});
+            return true;
+        });
+    MidiOutputPump pump(host);
+    host.onTrackOutputClosing = [&](std::string_view id) { pump.closingPort(id); };
+    pump.bind(&session);
+    if (!pump.choose(1, MidiOutputRoute{synth.id, synth.name, 3}))
+        throw std::runtime_error("select the injected MIDI output");
+
+    std::int64_t clock = 0;
+    const auto render = [&] {
+        std::array<float, 64> left{}, right{};
+        std::array<float *, 2> outputs{left.data(), right.data()};
+        engine::AudioIo io;
+        io.out = outputs.data();
+        io.numOut = 2;
+        io.frames = 64;
+        io.streamTimeSamples = clock;
+        session.process(io);
+        clock += io.frames;
+    };
+    const auto note = [&](std::uint16_t key, std::uint64_t id) {
+        return session.enqueueMidiInput(clock + 1, {0, engine::EventType::NoteOn, 0, key, id, 0, 1});
+    };
+    const auto pedals = [&] {
+        for (const auto cc : {64u, 66u, 69u})
+            if (!session.enqueueMidiInput(clock + 2, {0, engine::EventType::Controller, 0, 0, 0, cc, 1}))
+                return false;
+        return true;
+    };
+    const auto releases = [](std::uint8_t key) {
+        return std::vector<Message>{{0xb2, 64, 0}, {0xb2, 66, 0}, {0xb2, 69, 0}, {0x82, key, 0}};
+    };
+
+    session.transport().play();
+    check(note(60, 1) && pedals(), "SC-404: queue a note and the three hold pedals");
+    render();
+    pump.pump();
+    check(sent == std::vector<Message>{{0x92, 60, 127}, {0xb2, 64, 127}, {0xb2, 66, 127}, {0xb2, 69, 127}},
+          "SC-404: the owner forwards notes and pedals on the chosen channel");
+    sent.clear();
+    session.transport().play(false);
+    render();
+    pump.pump();
+    check(sent == releases(60), "SC-404: Stop releases all three pedals and the held note on the wire");
+
+    check(note(61, 2) && pedals(), "SC-404: queue another held note on the live track");
+    render();
+    pump.pump();
+    sent.clear();
+    check(note(62, 3), "SC-404: leave one old-opening attack queued");
+    render();
+    const auto retired = host.trackOutputOpening(synth.id);
+    refuse = true;
+    portSettings[synth.id]["track"] = false;
+    host.refresh();
+    portSettings[synth.id]["track"] = true;
+    host.refresh();
+    const auto reopened = host.trackOutputOpening(synth.id);
+    refuse = false;
+    check(retired != 0 && reopened != 0 && reopened != retired &&
+              !host.sendTrackOutput(synth.id, 0x92, 62, 127, retired),
+          "SC-404: the old opening cannot address the reopened exact port");
+    pump.pump();
+    check(sent == releases(61), "SC-404: a reopened port receives failed releases and no queued old attack");
+
+    if (!pump.refresh()) throw std::runtime_error(session.error());
+    check(note(63, 4) && pedals(), "SC-404: queue fresh notes after rebinding the open port");
+    render();
+    pump.pump();
+    sent.clear();
+    check(pump.choose(1, MidiOutputRoute{synth.id, synth.name, 6}) && sent == releases(63),
+          "SC-404: a channel edit releases the original channel before applying the new channel");
+    sent.clear();
+    check(note(64, 5), "SC-404: queue a new note after changing channels");
+    render();
+    pump.pump();
+    check(sent == std::vector<Message>{{0x95, 64, 127}}, "SC-404: new attacks go to the new channel only");
+    pump.bind(nullptr);
+}
 void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "arm-record.adi", true, {}, error);
@@ -25465,6 +25568,7 @@ int main(int argc, char **argv) {
     trace("armFollowsSelection", [&] { armFollowsSelection(commands, temp.path()); });
     trace("externalAudioInputMenus", [&] { externalAudioInputMenus(commands, temp.path()); });
     trace("midiOutputChoosers", [&] { midiOutputChoosers(commands, temp.path()); });
+    trace("midiOutputOwnerLifecycle", [&] { midiOutputOwnerLifecycle(temp.path()); });
     trace("selectionArmsTrack", [&] { selectionArmsTrack(commands, temp.path()); });
     trace("armAndRecord", [&] { armAndRecord(commands, temp.path()); });
     trace("recordWaitsForPlay", [&] { recordWaitsForPlay(commands, settings, temp.path()); });
