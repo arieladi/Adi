@@ -75,20 +75,21 @@ struct Session::MidiOutput {
 
     void reset() noexcept { epoch.fetch_add(1, std::memory_order_acq_rel); }
 
-    void push(const MidiOutputEvent& event, std::uint64_t eventEpoch) noexcept {
+    bool push(const MidiOutputEvent& event, std::uint64_t eventEpoch) noexcept {
         if (eventEpoch != epoch.load(std::memory_order_acquire))
-            return;
+            return false;
         const auto next = written.load(std::memory_order_relaxed);
         if (next - read.load(std::memory_order_acquire) == capacity) {
             // A refused packet might release a note or a pedal. Invalidate the
             // old epoch so the owner can reset the wire as well as the queue.
             if (!full) reset();
             full = true;
-            return;
+            return false;
         }
         full = false;
         packets[next % capacity] = {event, eventEpoch};
         written.store(next + 1, std::memory_order_release);
+        return true;
     }
 
     MidiOutputDrain drain(std::span<MidiOutputEvent> output) noexcept {
@@ -168,6 +169,14 @@ struct Session::MidiOutputSink final : Node {
             output.reset();
             return;
         }
+        const auto submit = [&](const auto& packet) {
+            if (output.push(packet, epoch))
+                return true;
+            // The owner never received this batch. Retry from a fresh
+            // configuration even if the ring stays full in the new epoch.
+            routedEpoch = 0;
+            return false;
+        };
         for (const auto& message : messages) {
             auto packet = stamp(message.frame, io.streamTimeSamples);
             packet.size = encodeMpeMidi1(message, packet.bytes);
@@ -178,14 +187,17 @@ struct Session::MidiOutputSink final : Node {
                 packet.bytes[0] = static_cast<std::uint8_t>((packet.bytes[0] & 0xf0) | master);
             packet.mpeConfiguration = message.kind == MpeOut::Kind::Control && message.ctrl == 6 &&
                 !message.fromControllerEvent && message.channel == master;
-            output.push(packet, epoch);
+            if (!submit(packet))
+                return;
             if (packet.mpeConfiguration) {
                 packet.mpeConfiguration = false;
                 packet.bytes[1] = 101;
                 packet.bytes[2] = 127;
-                output.push(packet, epoch);
+                if (!submit(packet))
+                    return;
                 packet.bytes[1] = 100;
-                output.push(packet, epoch);
+                if (!submit(packet))
+                    return;
             }
         }
     }

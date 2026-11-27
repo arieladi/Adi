@@ -264,6 +264,23 @@ void hardwareMidiOutputMpe() {
     output = f.session.drainMidiOutput(events);
     check(output.release && output.count > 5 && events[2].mpeConfiguration && got({0x9e, 70, 127}, 1),
           "SC-406: a reset requests wire releases, clears the allocator and resends configuration");
+
+    const Event mod{0, EventType::Controller, 0, 0, 0, 1, 1};
+    for (int block = 0; block < 9; ++block) {
+        for (int i = 0; i < 256; ++i)
+            if (!at(0, mod))
+                throw std::runtime_error("fill the MPE hardware queue");
+        f.render();
+    }
+    check(at(1, {0, EventType::NoteOn, 0, 67, 64, 0, 1}), "SC-406: attempt an attack while the queue is still full");
+    f.render();
+    output = f.session.drainMidiOutput(events);
+    check(output.release && output.count == 0, "SC-406: discard the undelivered MPE batch and release the endpoint");
+    check(at(1, {0, EventType::NoteOn, 0, 71, 65, 0, 1}), "SC-406: queue a note after the owner drains");
+    f.render();
+    output = f.session.drainMidiOutput(events);
+    check(!output.release && output.count > 5 && events[2].mpeConfiguration && got({0x9e, 71, 127}, 1),
+          "SC-406: an unheard configuration is rebuilt before the next member attack");
 }
 void liveInput() {
     for (const auto width : {Precision::Float32, Precision::Float64}) {
