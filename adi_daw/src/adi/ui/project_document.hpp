@@ -340,6 +340,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     // SC-325 (ADR-0134 d7): the expression route remembered for a plug-in (format, uid), the default of a
     // new instance `loadPlugin` makes; the project then keeps it on the device row. Unset: Auto.
     std::function<std::optional<engine::RouteChoice>(const std::string &, const std::string &)> pluginRouteDefault;
+    std::vector<std::int64_t> trackAudioOutputChoices(std::int64_t source);
+    bool setTrackAudioOutput(std::span<const std::int64_t> sources, std::int64_t destination);
     bool addMixFunction(mix::Function, std::int64_t track);
     std::vector<DeviceKeyChoice> deviceKeyChoices(const DevicePanelData&);
     bool setDeviceKeyChoice(const DevicePanelData&,const DeviceKeyChoice&);

@@ -109,7 +109,7 @@ void projectFadeHandles(ClipNode& clip,const TempoMap& tempo,std::int64_t offset
 bool same(const TrackNode& a, const TrackNode& b) {
     if (a.id != b.id || a.name != b.name || a.parent != b.parent || a.indexInParent != b.indexInParent ||
         a.kind != b.kind || a.role != b.role || a.recording != b.recording || a.returnSendTap != b.returnSendTap || a.color != b.color || a.muted != b.muted || a.soloed != b.soloed ||
-        a.recordArmed != b.recordArmed || a.monitorMode != b.monitorMode || a.inputRef != b.inputRef ||
+        a.recordArmed != b.recordArmed || a.monitorMode != b.monitorMode || a.inputRef != b.inputRef || a.outputRoute != b.outputRoute ||
         a.volumeDb != b.volumeDb || a.pan != b.pan || a.panMode != b.panMode ||
         a.panLeft != b.panLeft || a.panRight != b.panRight || a.delaySamples != b.delaySamples ||
         a.clips != b.clips || a.takeClips != b.takeClips || // pointer identity: already shared
@@ -500,6 +500,19 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
         }
     } catch (const std::exception &) {
     }
+    std::map<std::int64_t, TrackOutputRoute> outputRoutes;
+    try {
+        SQLite::Statement routes(db, "SELECT id, src_id, dst_kind, dst_id FROM routing "
+                                     "WHERE src_kind='track' AND kind='main' AND enabled=1 ORDER BY id");
+        while (routes.executeStep()) {
+            const auto destination = routes.getColumn(2).getString() == "track" ? routes.getColumn(3).getInt64() : 0;
+            const auto [route, inserted] = outputRoutes.try_emplace(routes.getColumn(1).getInt64(),
+                TrackOutputRoute{routes.getColumn(0).getInt64(), destination});
+            if (!inserted)
+                route->second.competingRoutes = true;
+        }
+    } catch (const std::exception &) {
+    }
     // --- tracks --------------------------------------------------------------------
     // This deterministic flat traversal is not a display order. The window
     // orders the tree using parent and indexInParent from the snapshot.
@@ -527,6 +540,10 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             t.parent = st.getColumn(6).getInt64();
             t.indexInParent = st.getColumn(7).getInt64();
             t.kind = st.getColumn(8).getString();
+            if (t.kind == "master" && (snap->mainTrackId == 0 || t.id < snap->mainTrackId))
+                snap->mainTrackId = t.id;
+            if (const auto output = outputRoutes.find(t.id); output != outputRoutes.end())
+                t.outputRoute = output->second;
             if(const auto tap=returnTaps.find(t.id);tap!=returnTaps.end())t.returnSendTap=tap->second;
             if (!st.getColumn(9).isNull()) t.color = st.getColumn(9).getInt64();
             t.delaySamples = st.getColumn(10).getInt64();

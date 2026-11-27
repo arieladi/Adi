@@ -15,6 +15,7 @@
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
 #include "adi/history.hpp"
+#include "adi/track_audio_output.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
@@ -480,6 +481,46 @@ void testTrackDelaySnapshot() {
     check(removed->findTrack(1)->delaySamples==0 && removed->tracks[0]!=changed->tracks[0],"removing the strip resets delay and replaces its node");
 }
 
+void testTrackAudioOutputEdit() {
+    section("SC-277 explicit audio destinations");
+    Scratch scratch("track-audio-output");
+    if (!scratch.store)
+        return;
+    auto &store = *scratch.store;
+    auto &db = store.db();
+    db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Routing',48000);"
+            "INSERT INTO tracks(id,kind,name,parent_id) VALUES"
+            "(1,'master','Main',NULL),(21,'audio','Source',NULL),(22,'audio','Receiver',NULL),"
+            "(24,'group','Group',NULL),(25,'return','Room',24);"
+            "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind) VALUES(500,'track',22,'track',21,'send');");
+    const std::array<std::int64_t, 1> source{21};
+    const auto conflict = prepareTrackAudioOutput(store, source, 22);
+    check(!conflict.ok && conflict.requests.empty() && db.execAndGet("SELECT COUNT(*) FROM routing").getInt() == 1,
+          "a track destination cannot silently displace the return-path send");
+    db.exec("DELETE FROM routing WHERE id=500");
+    const auto toReceiver = prepareTrackAudioOutput(store, source, 22);
+    check(toReceiver.ok && toReceiver.requests.size() == 1 && OpJournal(store).commit(toReceiver.requests).ok &&
+              db.execAndGet("SELECT dst_id FROM routing WHERE src_id=21").getInt64() == 22,
+          "the track can send its main output directly to a receiving audio track");
+    const std::array<std::int64_t, 1> receiver{22};
+    check(!prepareTrackAudioOutput(store, receiver, 21).ok,
+          "direct and transitive main feedback is refused");
+    const auto toGroup = prepareTrackAudioOutput(store, source, 24);
+    check(toGroup.ok && toGroup.requests.size() == 2 && OpJournal(store).commit(toGroup.requests).ok &&
+              db.execAndGet("SELECT dst_id FROM routing WHERE src_id=21").getInt64() == 24,
+          "a replacement writes exactly one main output");
+    check(History(store).undo().ok && db.execAndGet("SELECT dst_id FROM routing WHERE src_id=21").getInt64() == 22,
+          "one undo restores the prior explicit destination");
+    const auto toMain = prepareTrackAudioOutput(store, source, 1);
+    check(toMain.ok && toMain.requests.size() == 1 && toMain.requests.front().opType == "routing.disconnect" &&
+              OpJournal(store).commit(toMain.requests).ok &&
+              db.execAndGet("SELECT COUNT(*) FROM routing WHERE src_id=21 AND kind='main'").getInt() == 0,
+          "returning to the implicit destination removes the override");
+    const std::array<std::int64_t, 1> groupedReturn{25};
+    check(!prepareTrackAudioOutput(store, groupedReturn, 1).ok,
+          "a return inside a group keeps that group's output boundary");
+}
+
 void testSendSnapshots() {
     section("N11 -- send rows are immutable and shared independently of tracks");
     Scratch scratch("sends");auto& store=*scratch.store;auto& db=store.db();
@@ -800,6 +841,7 @@ int main() {
         testWindowMetadata();
         testSendSnapshots();
         testTrackDelaySnapshot();
+    testTrackAudioOutputEdit();
         testRecordingSnapshot();
         testTempoConversion();
         testSnapshotFromRealProject();

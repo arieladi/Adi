@@ -558,6 +558,8 @@ class AdiRootComponent final : public juce::Component,
     // How many outputs the audio device has open (the highest open channel's number), for Cue Out's
     // stereo pairs (MX-08). Unset or 0: none known, and Cue Out offers only 1/2.
     std::function<int()> outputChannels;
+    std::function<std::vector<std::int64_t>(std::int64_t)> trackAudioOutputChoices;
+    std::function<bool(std::int64_t, std::int64_t)> setTrackAudioDestination;
     std::function<std::span<const ExternalAudioInput>()> externalAudioInputs;
     std::shared_ptr<ExternalInputMeter> externalInputMeter;
     std::function<void()> configureExternalInputs;

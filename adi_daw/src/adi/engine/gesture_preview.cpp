@@ -613,6 +613,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             return std::nullopt;
         };
         options.monitors=owner->cueMonitor_.points([owner](std::int64_t id,Tap tap){return owner->tapFor(id,tap);});
+        options.trackInputs=owner->trackInputPoints(*timing);
         auto fixedLatencies = std::make_shared<std::map<const Node*, std::int32_t>>();
         out->controls->mixer->captureLatencies(*fixedLatencies, owner->spec_.sampleRate);
         out->controls->cue->captureLatencies(*fixedLatencies, owner->spec_.sampleRate);
@@ -627,7 +628,8 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         out->rebuild.tapFor=options.tapFor;out->rebuild.sendFor=options.sendFor;out->rebuild.sendTailFor=options.sendTailFor;
         out->rebuild.feedbackFor=options.feedbackFor;out->rebuild.eventSourceFor=options.eventSourceFor;
         out->rebuild.fixedLatencyFor=options.fixedLatencyFor;
-        out->rebuild.monitors=options.monitors;out->rebuild.transportState=timing;
+        out->rebuild.monitors=options.monitors;out->rebuild.trackInputs=options.trackInputs;
+        out->rebuild.transportState=timing;
         out->rebuild.nodePreparation=NodePreparePolicy::PreservePrepared;
         auto ready=owner->graph_.prepare(image->model,options,owner->spec_.sampleRate,owner->spec_.maxFrames,
                                         out->rebuild.transformPlan,timing,NodePreparePolicy::PreservePrepared);

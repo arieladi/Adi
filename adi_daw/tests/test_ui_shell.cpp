@@ -15679,6 +15679,81 @@ void armFollowsSelection(AppCommands &commands, const std::filesystem::path &dir
               !states().at(3).armed && !states().at(4).armed,
           "a focused text editor keeps plain C [SC-264]");
 }
+void trackAudioOutputMenus(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "track-audio-output.adi", true, {}, error);
+    check(document != nullptr, "SC-277: a project for track Audio To");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "track-audio-output");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.trackAudioOutputChoices = [&](std::int64_t source) { return document->trackAudioOutputChoices(source); };
+    root.setTrackAudioDestination = [&](std::int64_t source, std::int64_t destination) {
+        return document->setTrackAudioOutput(std::span(&source, 1), destination);
+    };
+    root.setSize(1440, 1200);
+    if (!root.state().inOut)
+        root.command(AppCommands::ToggleInOut);
+    check(root.submitEdit("track.create", {{"id", 77}, {"kind", "audio"}, {"name", "Submix"}}, "Create Track"),
+          "SC-277: create the receiving audio track");
+    root.frame();
+    root.arrangement.geometry.resizeTrack(4, 88, false);
+    root.mark(DirtySet::All);
+    root.frame();
+
+    const auto findStrip = [](MixerPanel &panel) -> MixerStrip * {
+        for (const auto &strip : panel.strips())
+            if (strip->isVisible() && strip->track() == 4)
+                return strip.get();
+        return nullptr;
+    };
+    const auto pick = [](MixerStrip *strip, juce::Point<float> where, const char *current, const char *next) {
+        if (!strip)
+            return false;
+        bool marked = false, picked = false;
+        strip->onTrackAudioOutputMenu = [&](juce::PopupMenu menu) {
+            for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+                const auto &item = it.getItem();
+                if (item.text == current)
+                    marked = item.isTicked;
+                if (item.text == next && item.action) {
+                    item.action();
+                    picked = true;
+                }
+            }
+        };
+        strip->mouseDown(pressAt(*strip, where, juce::ModifierKeys::leftButtonModifier));
+        strip->onTrackAudioOutputMenu = {};
+        return marked && picked;
+    };
+    check(pick(findStrip(root.mixer), {10.f, 57.f}, "Main", "Submix"),
+          "SC-277: Arrangement offers the receiving track and marks Main");
+    root.frame();
+    const auto *source = root.reader().findTrack(4);
+    check(source && source->outputRoute && source->outputRoute->destination == 77,
+          "SC-277: Audio To publishes the saved audio track");
+    const auto reverseChoices = document->trackAudioOutputChoices(77);
+    check(std::find(reverseChoices.begin(), reverseChoices.end(), 4) == reverseChoices.end(),
+          "SC-277: the menu excludes a destination that feeds back");
+
+    if (!root.state().mixerView)
+        root.command(AppCommands::ToggleMixerView);
+    if (!root.state().mixerInOut)
+        root.command(AppCommands::ToggleMixerInOut);
+    root.resizeMixerView(360);
+    root.frame();
+    check(pick(findStrip(root.mixerView), {10.f, 110.f}, "Submix", "Main"),
+          "SC-277: Mixer View reflects the route and can restore Main");
+    root.frame();
+    source = root.reader().findTrack(4);
+    check(source && !source->outputRoute, "SC-277: choosing Main restores the implicit output");
+    check(root.command(AppCommands::Undo), "SC-277: undo the output change");
+    root.frame();
+    source = root.reader().findTrack(4);
+    check(source && source->outputRoute && source->outputRoute->destination == 77,
+          "SC-277: Undo restores the previous destination");
+}
 void externalAudioInputMenus(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "input-menu.adi", true, {}, error);
@@ -25369,6 +25444,7 @@ int main(int argc, char **argv) {
     trace("automationArm", [&] { automationArm(commands, temp.path()); });
     trace("armFollowsSelection", [&] { armFollowsSelection(commands, temp.path()); });
     trace("externalAudioInputMenus", [&] { externalAudioInputMenus(commands, temp.path()); });
+    trace("trackAudioOutputMenus", [&] { trackAudioOutputMenus(commands, temp.path()); });
     trace("selectionArmsTrack", [&] { selectionArmsTrack(commands, temp.path()); });
     trace("armAndRecord", [&] { armAndRecord(commands, temp.path()); });
     trace("recordWaitsForPlay", [&] { recordWaitsForPlay(commands, settings, temp.path()); });

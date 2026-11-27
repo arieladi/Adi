@@ -356,6 +356,7 @@ add_library(adi_core STATIC
     src/juce/builtin_host.cpp
     src/juce/builtin_values.cpp
     src/adi/track_recording.cpp
+    src/adi/track_audio_output.cpp
     src/adi/row_capture.cpp
     src/adi/row_capture.cpp
     src/adi/track_image.cpp

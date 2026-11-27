@@ -172,6 +172,9 @@ class MixerStrip final : public juce::Component,
     bool onAudioInput(juce::Point<int>) const noexcept;
     juce::PopupMenu audioInputMenu();
     std::function<void(juce::PopupMenu)> onAudioInputMenu;
+    bool onTrackAudioOutput(juce::Point<int>) const noexcept;
+    juce::PopupMenu trackAudioOutputMenu();
+    std::function<void(juce::PopupMenu)> onTrackAudioOutputMenu;
     // Whether the sends show, in the row and in the Mixer View: the View menu's Sends (§42.1).
     bool showsSends() const noexcept;
     // The switches the keyboard reaches, in the row's order: the Track Activator, Solo, Arm.

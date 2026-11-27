@@ -17,6 +17,7 @@
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
 
+#include <array>
 #include <cmath>
 #include <map>
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -792,6 +793,85 @@ void testADeviceKnowsADIRecords() {
     check(warm->sawPlaying && !warm->sawRecording, "the take ended: playing only");
 }
 
+void testTrackInputTaps() {
+    section("SC-277 -- transient track input taps monitor the selected stage without replacing Audio To");
+    const adi::test::TempDirectory scratch("session", "track-inputs");
+    StoreError status{};
+    auto store = Store::createEmpty(scratch.path() / "song.adi", status);
+    check(store != nullptr, "create track-input fixture");
+    if (!store) return;
+    store->db().exec(
+        "INSERT INTO tracks(id,kind,name,monitor_mode) VALUES"
+        "(1,'audio','Source',0),(2,'audio','Receiver',1),(9,'master','Main',0);"
+        "INSERT INTO mixer_strip(track_id,volume_db) VALUES(1,-6.020599913279624);"
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'vst3','adi.test.half','Half','effect');"
+        "INSERT INTO device_chains(id,track_id) VALUES(1,1);"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'Half')");
+    ToneNode tone(0.5f);
+    Loader loader;
+    Session session;
+    session.setSourcesFor([&](std::int64_t id) {
+        return id == 1 ? std::vector<Node*>{&tone} : std::vector<Node*>{};
+    });
+    if (!session.load(*store, loader.fn(), SessionSpec{2, 48000, 128})) {
+        check(false, session.error());
+        return;
+    }
+    session.transport().play();
+    std::string reason;
+    Out output(128);
+    auto io = makeIo(output, 128);
+    const auto render = [&](float expected, const char* message) {
+        for (int i = 0; i < 3; ++i) {
+            session.process(io);
+            io.streamTimeSamples += io.frames;
+        }
+        check(output.last() == expected, message);
+    };
+    auto routes = std::array{TrackInputRoute{2, 1, Tap::PreFx}};
+    check(session.setTrackInputRoutes(routes, reason), "select Pre FX from a receiver");
+    render(0.625f, "Pre FX bypasses the source device and strip, while its original output remains audible");
+    routes.front().tap = Tap::PostFx;
+    check(session.setTrackInputRoutes(routes, reason), "select Post FX");
+    render(0.375f, "Post FX takes the effect output before the source strip");
+    routes.front().tap = Tap::PostMixer;
+    check(session.setTrackInputRoutes(routes, reason), "select Post Mixer");
+    render(0.25f, "Post Mixer takes the source strip output");
+
+    const std::array cycle{routes.front(), TrackInputRoute{1, 2, Tap::PreFx}};
+    check(!session.setTrackInputRoutes(cycle, reason) && reason.find("feedback loop") != std::string::npos,
+          "preflight refuses a reciprocal pull even with one monitor Off");
+    render(0.25f, "a refused cycle leaves the previous live route intact");
+    auto reverseMain = session.model();
+    rows::Routing route;
+    route.id = 20;
+    route.srcKind = route.dstKind = "track";
+    route.srcId = 2;
+    route.dstId = 1;
+    route.kind = "main";
+    reverseMain.routing.push_back(route);
+    check(!session.validateDeviceKey(reverseMain, reason) && reason.find("feedback loop") != std::string::npos,
+          "normal route preflight also sees a loop through the configured input");
+
+    store->db().exec("UPDATE tracks SET monitor_mode=0 WHERE id=2");
+    check(session.refresh(*store), "apply Monitor Off");
+    render(0.125f, "Monitor Off keeps the receiver's tap quiet");
+    store->db().exec("UPDATE tracks SET monitor_mode=2 WHERE id=2");
+    check(session.refresh(*store), "apply Monitor Auto");
+    render(0.125f, "unarmed Auto does not monitor the tap");
+    check(session.setSelectionArmedTrack(2), "arm the Auto receiver");
+    render(0.25f, "armed Auto monitors the tap on an empty lane");
+
+    store->db().exec("UPDATE tracks SET soloed=1 WHERE id=2");
+    check(session.refresh(*store), "solo the receiving track");
+    render(0, "soloing the receiver does not open the source strip's Post Mixer output");
+    routes.front().tap = Tap::PreFx;
+    check(session.setTrackInputRoutes(routes, reason), "change the tap while soloed");
+    render(0.5f, "Pre FX remains audible through the soloed receiver before the source strip");
+    check(session.setTrackInputRoutes({}, reason), "clear the runtime input routes");
+    render(0, "clearing removes the receiver's connection");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("adi_session_tests -- a project, live (ADR-0122)\n\n");
@@ -805,6 +885,7 @@ int main() {
     testARouteADeviceCannotTake();
     testAPlaceholderWakesOnceInstalled();
     testADeviceKnowsADIRecords();
+    testTrackInputTaps();
     std::printf("\n%s -- %d checks, %d failure(s)\n",
                 g_failures ? "FAILED" : "PASS", g_checks, g_failures);
     return g_failures ? 1 : 0;

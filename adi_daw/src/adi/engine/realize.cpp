@@ -393,6 +393,34 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
         rec.bus = e.bus;
         r->planEdges_.push_back(rec);
     }
+    // A receiver-side pull leaves the source's primary output alone. The
+    // sidechain leg carries only audio, and enters the receiver on Main.
+    for (const auto& input : opts.trackInputs) {
+        const auto tapNode = opts.keyTapFor ? opts.keyTapFor(input.source, input.tap) : std::nullopt;
+        const auto from = !tapNode ? kInvalidNode : *tapNode ? r->graph_.find(**tapNode) : r->inputFor(input.source);
+        const auto to = r->inputFor(input.destination);
+        const auto name = trackRef(input.destination) + " input from " + trackRef(input.source);
+        if (!input.gate || from == kInvalidNode || to == kInvalidNode ||
+            (input.tap != Tap::PreFx && input.tap != Tap::PostFx && input.tap != Tap::PostMixer)) {
+            r->problems_.push_back(name + ": the tap or receiver is unavailable");
+            continue;
+        }
+        if (r->graph_.wouldCycle(from, to)) {
+            r->problems_.push_back(name + ": would close a feedback loop");
+            continue;
+        }
+        if (!placeOnce(input.gate, name, "a track input gate")) continue;
+        const auto gate = add(*input.gate, 0);
+        r->graph_.connect(from, gate, Bus::Sidechain);
+        r->graph_.connect(gate, to);
+        const auto tap = static_cast<std::uint8_t>(input.tap);
+        const auto wire = *tapNode ? (*tapNode)->wireKind() : 0;
+        RealizedGraph::EdgeKey key{input.source, input.destination, static_cast<std::uint8_t>(Bus::Sidechain),
+                                   wire, 0, 0, tap};
+        r->planEdges_.push_back({key, from, gate, Bus::Sidechain});
+        key.bus = static_cast<std::uint8_t>(Bus::Main);
+        r->planEdges_.push_back({key, gate, to, Bus::Main});
+    }
     // Monitoring is a downstream sink: a sidechain from Main aligns its
     // clock without copying Main audio or running any source/device again.
     const auto mainTrack=plan.nodes[*plan.output].trackId;

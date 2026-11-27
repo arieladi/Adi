@@ -134,6 +134,12 @@ struct ClipNode {
     std::shared_ptr<const MidiClipPreview> midiPreview{};
 };
 
+struct TrackOutputRoute {
+    std::int64_t id = 0, destination = 0;
+    bool competingRoutes = false;
+    friend bool operator==(const TrackOutputRoute&, const TrackOutputRoute&) = default;
+};
+
 struct TrackNode {
     std::int64_t id = 0;
     std::int64_t parent = 0;      // 0 at the top of the tree
@@ -159,6 +165,7 @@ struct TrackNode {
     bool recordArmed = false;
     std::int64_t monitorMode = 0;
     std::optional<std::string> inputRef;
+    std::optional<TrackOutputRoute> outputRoute; // first enabled main route; null uses the implicit route
     std::vector<std::shared_ptr<const ClipNode>> takeClips; // same ordering; each node names its lane
 };
 
@@ -216,6 +223,7 @@ struct Snapshot : Sequenced {
     // All routing kinds, including disabled rows. Zero if no positive id.
     // Observation only: caller must guard INT64_MAX and reserve pending ids.
     std::int64_t maxRoutingId = 0;
+    std::int64_t mainTrackId = 0;
     std::vector<std::shared_ptr<const SampleSlotNode>> sampleSlots;
     int sampleRate = 44100;
     TransportSettings transport;

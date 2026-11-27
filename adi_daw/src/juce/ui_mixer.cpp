@@ -1039,7 +1039,7 @@ void MixerStrip::paintInOut(juce::Graphics &g, int x) const {
     // Main plays to the outputs, a return and a group to Main or their group; none records, so none
     // has an input or the monitoring switch, as Live's (manual 18.3: a group "cannot contain clips").
     if (kind_ == "master" || kind_ == "return" || kind_ == "group") {
-        chooser(0, outputLabel(), true);
+        chooser(0, outputLabel(), kind_ == "master" || static_cast<bool>(panel_.root.setTrackAudioDestination));
         return;
     }
     // A MIDI track records from All Ins on All Channels, as Live's; an audio track from Ext. In.
@@ -1048,7 +1048,7 @@ void MixerStrip::paintInOut(juce::Graphics &g, int x) const {
             midi_ || static_cast<bool>(panel_.root.externalAudioInputs));
     if (rows > 2)
         drawMonitor(g, static_cast<float>(x + 3), 37, 6, record_.monitor);
-    chooser(3, outputLabel(), true);
+    chooser(3, outputLabel(), audio_ && static_cast<bool>(panel_.root.setTrackAudioDestination));
     chooser(4, "", false);
 }
 const char *MixerStrip::audioInputLabel() const {
@@ -1160,16 +1160,72 @@ juce::PopupMenu MixerStrip::monitorMenu() {
                  [this, id = track_, on] { panel_.root.setKeepMonitoringLatency(id, !on); });
     return menu;
 }
+namespace {
+std::int64_t displayedTrackAudioOutput(const engine::Snapshot &snapshot, const engine::TrackNode &track) {
+    const auto *parent = snapshot.findTrack(track.parent);
+    if (track.outputRoute) {
+        if (track.outputRoute->destination == 0)
+            return 0;
+        if (snapshot.findTrack(track.outputRoute->destination) &&
+            (track.kind != "return" || !parent || parent->kind != "group"))
+            return track.outputRoute->destination;
+    }
+    return parent ? parent->id : snapshot.mainTrackId;
+}
+} // namespace
+
+bool MixerStrip::onTrackAudioOutput(juce::Point<int> at) const noexcept {
+    if (!audio_ || kind_ == "master" || !panel_.root.setTrackAudioDestination)
+        return false;
+    if (panel_.vertical())
+        return io_ > 0 && juce::Rectangle<int>(4, kMixerTop + 87, getWidth() - 10, 13).contains(at);
+    const auto row = kind_ == "group" || kind_ == "return" ? 0 : 3;
+    return showsInOut() && (getHeight() - 1) / 17 > row &&
+            juce::Rectangle<int>(5, 3 + 17 * row, 70, 13).contains(at);
+}
+
+juce::PopupMenu MixerStrip::trackAudioOutputMenu() {
+    auto &root = panel_.root;
+    juce::PopupMenu menu;
+    const auto snapshot = root.current();
+    const auto *source = snapshot ? snapshot->findTrack(track_) : nullptr;
+    if (!source || !root.trackAudioOutputChoices || !root.setTrackAudioDestination)
+        return menu;
+    const auto current = displayedTrackAudioOutput(*snapshot, *source);
+    const auto choices = root.trackAudioOutputChoices(source->id);
+    const auto safe = SafePointer<MixerStrip>(this);
+    for (const auto destination : choices) {
+        const auto *target = snapshot->findTrack(destination);
+        if (!target)
+            continue;
+        const auto label = target->kind == "master" ? "Main" :
+            target->kind == "group" && target->id == source->parent ? "Group" : target->name.c_str();
+        menu.addItem(juce::String::fromUTF8(label), true, current == destination,
+                     [safe, sourceId = source->id, destination] {
+                         if (safe && safe->panel_.root.setTrackAudioDestination)
+                             safe->panel_.root.setTrackAudioDestination(sourceId, destination);
+                     });
+    }
+    return menu;
+}
+
 const char *MixerStrip::outputLabel() const noexcept {
-    // Main plays to the outputs; a MIDI track with no instrument to nothing (No Output); a track in a
-    // group to its group, as Live assigns a grouped track's Audio To (manual 18.3), shown as Live's
-    // "Group"; every other track to Main. ADI's fixed routing: the snapshot carries none yet
-    // (look-live11 row 5).
     if (kind_ == "master")
         return "1/2";
     if (!audio_)
         return "No Output";
-    return inGroup_ ? "Group" : "Main";
+    const auto *snapshot = panel_.root.reader().get();
+    const auto *source = snapshot ? snapshot->findTrack(track_) : nullptr;
+    if (!source)
+        return inGroup_ ? "Group" : "Main";
+    const auto *destination = snapshot->findTrack(displayedTrackAudioOutput(*snapshot, *source));
+    if (!destination)
+        return "No Output";
+    if (destination->kind == "master")
+        return "Main";
+    if (destination->kind == "group" && destination->id == source->parent)
+        return "Group";
+    return destination->name.c_str();
 }
 void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
     // Live 12's In/Out section in the Mixer (manual, the Mixer in Arrangement View): where the track
@@ -1196,7 +1252,7 @@ void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
     }
     if (kind_ == "return" || kind_ == "group") {
         label(74, "Audio To");
-        chooser(87, outputLabel(), true);
+        chooser(87, outputLabel(), static_cast<bool>(panel_.root.setTrackAudioDestination));
         chooser(103, "", false);
         return;
     }
@@ -1207,7 +1263,7 @@ void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
     label(46, "Monitor");
     drawMonitor(g, 4.f, static_cast<float>(top + 59), 3, record_.monitor);
     label(74, audio_ ? "Audio To" : "MIDI To");
-    chooser(87, outputLabel(), true);
+    chooser(87, outputLabel(), audio_ && static_cast<bool>(panel_.root.setTrackAudioDestination));
     chooser(103, "", false);
 }
 void MixerStrip::paintMeter(juce::Graphics &g, juce::Rectangle<int> area) const {
@@ -1411,6 +1467,14 @@ void MixerStrip::mouseDown(const juce::MouseEvent &e) {
     // Main's Cue Out chooser opens on any click, as Live's choosers do (MX-08).
     if (e.eventComponent == this && onCueOut(e.getPosition())) {
         cueOutMenu();
+        return;
+    }
+    if (e.eventComponent == this && onTrackAudioOutput(e.getPosition())) {
+        auto menu = trackAudioOutputMenu();
+        if (onTrackAudioOutputMenu)
+            onTrackAudioOutputMenu(std::move(menu));
+        else if (menu.getNumItems() > 0)
+            menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(this).withMousePosition());
         return;
     }
     if (e.eventComponent == this && onAudioInput(e.getPosition())) {

@@ -1622,6 +1622,15 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto *device = manager_.getCurrentAudioDevice();
             return device != nullptr ? device->getActiveOutputChannels().getHighestBit() + 1 : 0;
         };
+        root->trackAudioOutputChoices = [this](std::int64_t source) {
+            return document_->trackAudioOutputChoices(source);
+        };
+        root->setTrackAudioDestination = [this](std::int64_t source, std::int64_t destination) {
+            const bool ok = document_->setTrackAudioOutput(std::span(&source, 1), destination);
+            if (root_)
+                root_->say(ok ? std::string{} : document_->error());
+            return ok;
+        };
         root->externalAudioInputs = [this] { return document_->externalAudioInputs(); };
         root->externalInputMeter = document_->externalInputMeter();
         root->configureExternalInputs = [this] {

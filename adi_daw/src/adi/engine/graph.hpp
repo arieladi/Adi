@@ -935,6 +935,8 @@ public:
     /// what makes a group a node with no device rather than a special case
     /// (ADR-0044).
     bool connect(NodeId from, NodeId to, Bus bus = Bus::Main);
+    /// Owner only. Whether adding a dependency from `from` to `to` closes a loop.
+    [[nodiscard]] bool wouldCycle(NodeId from, NodeId to) const;
 
     /// How many nodes have been added. Lets a caller assert what it built
     /// rather than describe it -- realisation's decision to emit no node for a

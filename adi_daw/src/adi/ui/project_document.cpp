@@ -15,6 +15,7 @@
 #include "adi/row_capture.hpp"
 #include "adi/row_ids.hpp"
 #include "adi/device_key_routes.hpp"
+#include "adi/track_audio_output.hpp"
 #include "adi/recording_commands.hpp"
 #include "adi/render/host_dispatch.hpp"
 #include "adi/automation_splice_store.hpp"
@@ -2147,6 +2148,38 @@ bool ProjectDocument::setDeviceKey(const DevicePanelData& target,std::optional<s
     const auto result=ops_.commitPrepared(std::move(prepared),[](Store& store,PreparedDeviceKey& p,Actor actor){return commitDeviceKey(store,p,actor);});
     error_=result.error;if(!result.ok || !synchronise())return false;
     feed_.publish(session_,realisedGeneration_);return true;
+}
+
+std::vector<std::int64_t> ProjectDocument::trackAudioOutputChoices(std::int64_t source) {
+    if (!synchronise())
+        return {};
+    std::vector<std::int64_t> choices;
+    for (const auto &track : session_.model().tracks) {
+        const auto prepared = prepareTrackAudioOutput(*store_, std::span(&source, 1), track.id);
+        std::string error;
+        if (prepared.ok && (prepared.requests.empty() || session_.validateDeviceKey(prepared.candidate, error)))
+            choices.push_back(track.id);
+    }
+    return choices;
+}
+
+bool ProjectDocument::setTrackAudioOutput(std::span<const std::int64_t> sources, std::int64_t destination) {
+    if (!synchronise())
+        return false;
+    auto prepared = prepareTrackAudioOutput(*store_, sources, destination);
+    error_ = prepared.error;
+    if (!prepared.ok)
+        return false;
+    if (prepared.requests.empty())
+        return true;
+    if (!session_.validateDeviceKey(prepared.candidate, error_))
+        return false;
+    const auto result = ops_.submit(prepared.requests);
+    error_ = result.error;
+    if (!result.ok || !synchronise())
+        return false;
+    feed_.publish(session_, realisedGeneration_);
+    return true;
 }
 
 bool ProjectDocument::addMixFunction(mix::Function kind, std::int64_t track) {

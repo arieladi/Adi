@@ -108,6 +108,7 @@ bool DeviceHost::rebuildModel(const rows::Model& model, engine::NodePreparePolic
     if (!host_) { lastError_ = "no host attached"; return false; }
     engine::RealizeOptions opts;
     opts.monitors=spec_.monitors;
+    opts.trackInputs=spec_.trackInputs;
     opts.channels = spec_.channels;
     opts.devicesFor = spec_.devicesFor ? spec_.devicesFor : chainSupplier();
     opts.sourcesFor = spec_.sourcesFor;

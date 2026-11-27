@@ -113,7 +113,7 @@ struct Session::InputMonitors {
     public:
         Source(const InputMonitors& owner, const Transport& transport,
                const std::span<const std::int64_t>& recordingTracks, std::int64_t track,
-               std::array<std::int32_t, 2> channels, std::vector<ClipPlayback::SampleRange> ranges)
+               std::optional<std::array<std::int32_t, 2>> channels, std::vector<ClipPlayback::SampleRange> ranges)
             : owner_(owner), transport_(transport), recordingTracks_(recordingTracks), track_(track),
               channels_(channels), ranges_(std::move(ranges)) {
             std::sort(ranges_.begin(), ranges_.end());
@@ -126,31 +126,40 @@ struct Session::InputMonitors {
             }
             ranges_.resize(count);
         }
+        bool hardware() const noexcept { return channels_.has_value(); }
         bool processesDouble() const noexcept override { return true; }
-        const char* name() const noexcept override { return "hardware input monitor"; }
+        std::int64_t tailSamples() const noexcept override { return hardware() ? kInfiniteTail : 0; }
+        const char* name() const noexcept override { return hardware() ? "hardware input monitor" : "track input monitor"; }
         void process(const NodeIo& io) noexcept override {
-            if (io.wide()) copy(io, io.out64);
-            else copy(io, io.out);
+            if (io.wide()) copy(io, io.sidechain64, io.out64);
+            else copy(io, io.sidechain, io.out);
         }
     private:
         const InputMonitors& owner_;
         const Transport& transport_;
         const std::span<const std::int64_t>& recordingTracks_;
         std::int64_t track_;
-        std::array<std::int32_t, 2> channels_;
+        std::optional<std::array<std::int32_t, 2>> channels_;
         std::vector<ClipPlayback::SampleRange> ranges_;
 
         template <class Sample>
-        void copy(const NodeIo& io, Sample* const* out) noexcept {
+        void copy(const NodeIo& io, const Sample* const* tapped, Sample* const* out) noexcept {
             if (!out) return;
-            const bool mono = channels_[0] == channels_[1];
+            const bool mono = hardware() && (*channels_)[0] == (*channels_)[1];
             for (std::int32_t c = 0; c < io.channels; ++c) {
                 if (!out[c]) continue;
-                const auto channel = mono ? channels_[0] : c < 2 ? channels_[static_cast<std::size_t>(c)] : -1;
-                const float* source = owner_.input && channel >= 0 && channel < owner_.channels
-                    ? owner_.input[channel] : nullptr;
-                if (source) std::copy_n(source + io.blockOffset, io.frames, out[c] + io.blockOffset);
-                else std::fill_n(out[c] + io.blockOffset, io.frames, Sample{});
+                auto* output = out[c] + io.blockOffset;
+                if (hardware()) {
+                    const auto channel = mono ? (*channels_)[0] : c < 2 ? (*channels_)[static_cast<std::size_t>(c)] : -1;
+                    const float* source = owner_.input && channel >= 0 && channel < owner_.channels
+                        ? owner_.input[channel] : nullptr;
+                    if (source) std::copy_n(source + io.blockOffset, io.frames, output);
+                    else std::fill_n(output, io.frames, Sample{});
+                } else if (tapped && tapped[c]) {
+                    std::copy_n(tapped[c] + io.blockOffset, io.frames, output);
+                } else {
+                    std::fill_n(output, io.frames, Sample{});
+                }
             }
             if (ranges_.empty() || !transport_.playing())
                 return;
@@ -814,6 +823,7 @@ void Session::syncRoute(Entry& e, device::DeviceInstance& inst) {
 void Session::attach(std::shared_ptr<const TimingView> timing) {
     device::DeviceHost::RebuildSpec rs;
     rs.transportState=timing;
+    rs.trackInputs = trackInputPoints(*timing);
     rs.model = [this] { return &model_; };
     if (!frozenGroupChildren_.empty())
         rs.transformPlan = [this](GraphPlan &plan) {
@@ -877,6 +887,11 @@ SourceFn Session::playbackSources(ClipPlayback* clipSource, MidiClips* midiSourc
 }
 
 bool Session::validateDeviceKey(const rows::Model& candidate,std::string& error) {
+    return validateGraphRoutes(candidate, trackInputRoutes_, error);
+}
+
+bool Session::validateGraphRoutes(const rows::Model& candidate, std::span<const TrackInputRoute> inputs,
+                                  std::string& error, bool requireInputs) {
     RealizeOptions options;options.channels=spec_.channels;
     options.devicesFor=[this](std::int64_t track){return trackChain(track);};
     options.keyTapFor=[this](std::int64_t track,Tap tap)->std::optional<Node*> {
@@ -891,14 +906,33 @@ bool Session::validateDeviceKey(const rows::Model& candidate,std::string& error)
     options.sendFor=[this](std::int64_t id)->Node*{return strips_.sendFor(id);};
     options.sendTailFor=[this](std::int64_t id){return summing_.sendTailFor(id);};
     options.feedbackFor=[this](std::int64_t id){auto* loop=strips_.loopFor(id);return loop?FeedbackNodes{&loop->writer(),&loop->reader()}:FeedbackNodes{};};
+    // Validate a saved choice even while the receiver's monitor is Off or disarmed.
+    std::vector<std::unique_ptr<MixNode>> probes;
+    const auto addInputs = [&](std::span<const TrackInputRoute> routes) {
+        options.trackInputs.clear();
+        for (const auto& route : routes) {
+            probes.push_back(std::make_unique<MixNode>());
+            options.trackInputs.push_back({route.destinationTrack, route.sourceTrack, route.tap, probes.back().get()});
+        }
+    };
+    addInputs(inputs);
     auto draft=realize(planGraph(candidate),options);
     if(!draft->ok()){error=draft->error();return false;}
     if(!draft->problems().empty()) {
+        addInputs(trackInputRoutes_);
         const auto baseline=realize(planGraph(model_),options);
         for(const auto& problem:draft->problems())
             if(std::find(baseline->problems().begin(),baseline->problems().end(),problem)==baseline->problems().end()) {
                 error=problem;return false;
             }
+    }
+    if (requireInputs) {
+        const auto connected = static_cast<std::size_t>(std::count_if(draft->planEdges().begin(), draft->planEdges().end(),
+            [](const auto& edge) { return edge.bus == Bus::Main && edge.key.routing == 0 && edge.key.tap != 0; }));
+        if (connected != inputs.size()) {
+            error = "One or more track inputs are unavailable in the running graph";
+            return false;
+        }
     }
     if(!draft->graph().validateTopology()){error=draft->graph().error();return false;}
     return true;
@@ -907,7 +941,18 @@ bool Session::validateDeviceKey(const rows::Model& candidate,std::string& error)
 Node* Session::TimingView::inputMonitorSource(std::int64_t track) const noexcept {
     if (!inputMonitors) return nullptr;
     const auto found = inputMonitors->tracks.find(track);
-    return found == inputMonitors->tracks.end() ? nullptr : found->second.get();
+    return found == inputMonitors->tracks.end() || !found->second->hardware() ? nullptr : found->second.get();
+}
+
+std::vector<TrackInputPoint> Session::trackInputPoints(const TimingView& timing) const {
+    std::vector<TrackInputPoint> points;
+    if (!timing.inputMonitors) return points;
+    for (const auto& route : trackInputRoutes_) {
+        const auto monitor = timing.inputMonitors->tracks.find(route.destinationTrack);
+        if (monitor != timing.inputMonitors->tracks.end() && !monitor->second->hardware())
+            points.push_back({route.destinationTrack, route.sourceTrack, route.tap, monitor->second.get()});
+    }
+    return points;
 }
 
 void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model, ClipPlayback& clips) {
@@ -922,12 +967,16 @@ void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model,
         if (armedAuto || (armedOff && kMonitorOffMutesPreviousTake))
             clips.muteWhileRecording(track.id, recordingAudioTracks_);
         if (!inputOnly && !armedAuto) continue;
+        const auto route = std::lower_bound(trackInputRoutes_.begin(), trackInputRoutes_.end(), track.id,
+            [](const TrackInputRoute& input, std::int64_t id) { return input.destinationTrack < id; });
+        const bool trackInput = route != trackInputRoutes_.end() && route->destinationTrack == track.id;
         const auto binding = monitorInputs_.find(track.id);
-        if (binding == monitorInputs_.end()) continue;
+        if (!trackInput && binding == monitorInputs_.end()) continue;
         if (!timing.inputMonitors) timing.inputMonitors = std::make_shared<InputMonitors>();
         auto ranges = armedAuto ? clips.arrangementRanges(track.id) : std::vector<ClipPlayback::SampleRange>{};
+        const auto channels = trackInput ? std::nullopt : std::optional{binding->second};
         timing.inputMonitors->tracks.emplace(track.id, std::make_unique<InputMonitors::Source>(
-            *timing.inputMonitors, transport_, recordingAudioTracks_, track.id, binding->second, std::move(ranges)));
+            *timing.inputMonitors, transport_, recordingAudioTracks_, track.id, channels, std::move(ranges)));
         if (inputOnly) clips.useMonitoredInput(track.id);
     }
 }
@@ -2155,6 +2204,48 @@ bool Session::setAudioMonitorInputs(std::span<const RecordingTarget> targets) {
     monitorInputs_.swap(selected);
     (void)rebuild();
     error_ = failure;
+    return false;
+}
+
+bool Session::setTrackInputRoutes(std::span<const TrackInputRoute> routes, std::string& error) {
+    if (!loaded_ || !spec_.performanceState || spec_.exporting || spec_.offline) {
+        error = "Track input monitoring needs a live project";
+        return false;
+    }
+    std::vector<TrackInputRoute> requested(routes.begin(), routes.end());
+    std::sort(requested.begin(), requested.end(), [](const auto& a, const auto& b) {
+        return a.destinationTrack < b.destinationTrack;
+    });
+    const auto findTrack = [&](std::int64_t id) {
+        return std::find_if(model_.tracks.begin(), model_.tracks.end(), [id](const auto& track) { return track.id == id; });
+    };
+    std::int64_t preceding = 0;
+    for (const auto& route : requested) {
+        const auto to = findTrack(route.destinationTrack), from = findTrack(route.sourceTrack);
+        if (route.destinationTrack <= 0 || route.sourceTrack <= 0 || route.destinationTrack == preceding ||
+            route.destinationTrack == route.sourceTrack || to == model_.tracks.end() || from == model_.tracks.end() ||
+            to->kind != "audio" || to->frozen || frozenGroupChildren_.contains(to->id) ||
+            from->kind == "master" || from->kind == "vca" || frozenGroupChildren_.contains(from->id) ||
+            (route.tap != Tap::PreFx && route.tap != Tap::PostFx && route.tap != Tap::PostMixer) ||
+            (route.tap == Tap::PreFx && (from->frozen || frozenSources_.contains(from->id)))) {
+            error = "Each audio track input needs one available tap on a different source track";
+            return false;
+        }
+        preceding = route.destinationTrack;
+    }
+    if (requested == trackInputRoutes_) {
+        error.clear();
+        return true;
+    }
+    if (!validateGraphRoutes(model_, requested, error, true)) return false;
+    trackInputRoutes_.swap(requested);
+    if (rebuild()) {
+        error.clear();
+        return true;
+    }
+    error = error_;
+    trackInputRoutes_.swap(requested);
+    (void)rebuild();
     return false;
 }
 

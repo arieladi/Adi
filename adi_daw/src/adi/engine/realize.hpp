@@ -127,9 +127,17 @@ struct MonitorPoint {
     Node* aligned=nullptr;
 };
 
+struct TrackInputPoint {
+    std::int64_t destination = 0;
+    std::int64_t source = 0;
+    Tap tap = Tap::PostMixer;
+    Node* gate = nullptr; // borrows the tapped audio from its sidechain input
+};
+
 struct RealizeOptions {
     std::int32_t channels = 2;
     std::vector<MonitorPoint> monitors;
+    std::vector<TrackInputPoint> trackInputs;
 
     /// Unset means every track is bare, which is the right behaviour for a
     /// project with no plugins and for every test that is about topology.

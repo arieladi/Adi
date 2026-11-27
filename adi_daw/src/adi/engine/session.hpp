@@ -90,6 +90,13 @@ struct AudioRecordingSpec;
 class MidiInputCapture;
 struct RecordingTarget;
 
+struct TrackInputRoute {
+    std::int64_t destinationTrack = 0;
+    std::int64_t sourceTrack = 0;
+    Tap tap = Tap::PostMixer;
+    bool operator==(const TrackInputRoute&) const = default;
+};
+
 /// The format the session is asked to run at. `load` takes the expected one;
 /// `prepare` replaces it with what the driver actually granted.
 struct SessionSpec {
@@ -306,6 +313,8 @@ public:
     /// disconnects monitoring inputs. Track Arm and Monitor Mode come from
     /// the published project generation.
     bool setAudioMonitorInputs(std::span<const RecordingTarget>);
+    /// Owner only. Replace this session's receiver-side audio monitoring routes.
+    bool setTrackInputRoutes(std::span<const TrackInputRoute>, std::string& error);
 
     /// Drain plugin callbacks, answer restart requests, free retired graphs.
     /// Returns true when a latency change was applied.
@@ -561,6 +570,9 @@ private:
     struct InputMonitors;
     void attach(std::shared_ptr<const TimingView>);
     void prepareInputMonitors(TimingView&, const rows::Model&, ClipPlayback&);
+    std::vector<TrackInputPoint> trackInputPoints(const TimingView&) const;
+    bool validateGraphRoutes(const rows::Model&, std::span<const TrackInputRoute>, std::string& error,
+                             bool requireInputs = false);
     bool readPlayback(const Store &);
     // The tempo this Session plays a model at: performed history (with its
     // authored resume), else the external tempo, else the model's map.
@@ -594,6 +606,7 @@ private:
     // retain any pending releases even if the device temporarily leaves the graph.
     std::map<const Node*, LiveMidiInput::PreviewVoice> midiPreviewVoices_;
     std::map<std::int64_t, std::array<std::int32_t, 2>> monitorInputs_;
+    std::vector<TrackInputRoute> trackInputRoutes_;
     std::unique_ptr<AudioInputRecorder> recording_;
     // Borrowed from the recorder for one rendered slice. Graph workers join
     // before the driver clears it or acquires the next recorder snapshot.
