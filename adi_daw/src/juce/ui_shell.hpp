@@ -176,7 +176,8 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         ArmSelected,
         ToggleTrackMixer,
         SwitchDetailView,
-        LastId = SwitchDetailView
+        ConsolidateMidi,
+        LastId = ConsolidateMidi
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -734,6 +735,7 @@ class AdiRootComponent final : public juce::Component,
     bool trackClipboardContext() const;
     bool trackGroupingContext() const;
     bool canClipClipboard(ClipCommand) const;
+    bool canConsolidateMidi() const;
     // Whether Cut, Copy, Paste or Duplicate (an AppCommands id) has something to act on, on a device
     // or in the Arrangement; and whether the device chain takes it first.
     bool canClipboard(int commandId) const;
@@ -778,6 +780,7 @@ class AdiRootComponent final : public juce::Component,
     // stay, each copy clears what it lands on (`clip_edit::prepareDuplicates`), one undo step named
     // `label`. The copies' ids, in the order given; none when refused, which is said.
     std::vector<std::int64_t> copyClips(const std::vector<ClipPlace> &, const char *label);
+    bool dropClipOnNewTrack(std::int64_t source, std::int64_t clip, std::int64_t position, bool copy);
     // Live's Automation Mode (AU-01; manual 25.2): each track's Volume envelope drawn on its lane, and its
     // breakpoints edited there, each edit one undo step. Off in a new window, as Live's.
     bool automationMode() const noexcept { return automationMode_; }
@@ -935,6 +938,7 @@ class AdiRootComponent final : public juce::Component,
 
   private:
     void globalFocusChanged(juce::Component *) override;
+    clip_edit::MidiConsolidation prepareMidiConsolidation() const;
     std::int64_t referenceTrack(const SnapshotReader &) const noexcept;
     std::vector<std::int64_t> trackAutomationLanes(std::int64_t track);
     bool deleteAutomationLanes(const std::vector<std::int64_t> &, const char *label);
