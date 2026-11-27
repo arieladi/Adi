@@ -10776,11 +10776,26 @@ void rangeSelection(AppCommands &commands, const std::filesystem::path &dir) {
     check(driver.playing() && driver.position() == sampleAt(3 * bar), "SC-182: point playback uses the marker");
 }
 void playBoundedSelection(AppCommands &commands, const std::filesystem::path &dir) {
+    class TransportProbe final : public engine::Node {
+      public:
+        void process(const engine::NodeIo &io) noexcept override {
+            const bool playing = io.transport && io.transport->playing;
+            (playing ? playingFrames : stoppedFrames) += io.frames;
+            for (int channel = 0; channel < io.channels; ++channel)
+                std::fill_n(io.out[channel] + io.blockOffset, io.frames, playing ? .125f : 0.f);
+        }
+        const char *name() const noexcept override { return "selection playback probe"; }
+        std::int64_t playingFrames = 0, stoppedFrames = 0;
+    } probe;
     std::string error;
     auto document = ProjectDocument::open(dir / "play-selection.adi", true, {}, error);
     check(document != nullptr, "a project for bounded playback");
     if (!document)
         return;
+    document->session().setSourcesFor([&](std::int64_t id) {
+        return id == 4 ? std::vector<engine::Node *>{&probe} : std::vector<engine::Node *>{};
+    });
+    check(document->session().rebuild(), "the bounded playback project's audio probe is ready");
     document->prepare(48000, 64);
     AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
                           document->sessionState(), "play-selection");
@@ -10820,6 +10835,8 @@ void playBoundedSelection(AppCommands &commands, const std::filesystem::path &di
     check(!document->mailbox().desiredPlaying() && document->mailbox().position() == samples.second &&
               selection.insert == to,
           "SC-373: the driver stops at the exact end of the selection and keeps the insert marker");
+    check(probe.playingFrames == samples.second - samples.first && probe.stoppedFrames > 0,
+          "SC-373: the crossing callback renders the trailing frames with playback stopped");
 }
 void dragTimeSelection(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
