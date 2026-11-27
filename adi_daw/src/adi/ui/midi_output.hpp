@@ -17,18 +17,6 @@ using MidiOutputRoute = TrackMidiOutput;
 inline const MidiOutputPort *resolveMidiOutput(std::span<const MidiOutputPort> ports,
                                                const MidiOutputRoute &route) noexcept {
     const auto exact = std::find_if(ports.begin(), ports.end(), [&](const auto &port) { return port.first == route.port; });
-    if (exact != ports.end())
-        return &*exact;
-    if (route.name.empty())
-        return nullptr;
-    const MidiOutputPort *unique = nullptr;
-    for (const auto &port : ports) {
-        if (port.second != route.name)
-            continue;
-        if (unique)
-            return nullptr;
-        unique = &port;
-    }
-    return unique;
+    return exact == ports.end() ? nullptr : &*exact;
 }
 } // namespace adi::ui
