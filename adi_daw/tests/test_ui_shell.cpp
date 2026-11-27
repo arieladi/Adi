@@ -125,7 +125,7 @@ juce::Colour renderedPixel(juce::Component &component, juce::Point<int> at) {
     component.paintEntireComponent(g, true);
     return image.getPixelAt(at.x, at.y);
 }
-void maskBrowserDeviceLabels(AdiRootComponent &root, juce::Image &image) {
+void maskBrowserResultLabels(AdiRootComponent &root, juce::Image &image) {
     if (!root.browser.isVisible())
         return;
     const auto &list = root.browser.list;
@@ -134,11 +134,10 @@ void maskBrowserDeviceLabels(AdiRootComponent &root, juce::Image &image) {
     juce::Graphics graphics(image);
     for (std::size_t index = 0; index < rows.size(); ++index) {
         const auto &row = rows[index];
-        if (row.device == nullptr)
-            continue;
         const auto bounds = root.getLocalArea(&list, list.getRowPosition(static_cast<int>(index), true));
-        // The leading icon, row edges and right-hand collection marks stay in the comparison.
-        const auto label = bounds.withTrimmedLeft(24 + 12 * row.depth)
+        // Keep row edges and any leading icon or right-hand collection mark in the comparison.
+        const auto left = (row.heading.isEmpty() ? 24 : 6) + 12 * row.depth;
+        const auto label = bounds.withTrimmedLeft(left)
                                .withTrimmedRight(16).reduced(0, 1).getIntersection(visible);
         const juce::Point<int> background(bounds.getX() + 1, label.getCentreY());
         if (label.isEmpty() || !visible.contains(background))
@@ -289,8 +288,8 @@ void reference(AdiRootComponent &root, const char *name, bool write) {
             g.fillRect(root.devices.getBounds().withTrimmedLeft(
                 std::max(0, chainEnd - root.devices.getX())));
     }
-    // The Browser uses the platform font for device names. Apply the same mask to old and new goldens.
-    maskBrowserDeviceLabels(root, image);
+    // The Browser uses the platform font for result labels. Apply the same mask to old and new goldens.
+    maskBrowserResultLabels(root, image);
     const auto file = juce::File(ADI_UI_REFERENCES).getChildFile(juce::String(name) + ".png");
     if (write) {
         file.getParentDirectory().createDirectory();
@@ -311,7 +310,7 @@ void reference(AdiRootComponent &root, const char *name, bool write) {
         expected.getWidth() == image.getWidth() && expected.getHeight() == image.getHeight();
     int differences = 0;
     if (equal) {
-        maskBrowserDeviceLabels(root, expected);
+        maskBrowserResultLabels(root, expected);
         for (int y = 0; y < image.getHeight(); ++y)
             for (int x = 0; x < image.getWidth(); ++x)
                 if (image.getPixelAt(x, y) != expected.getPixelAt(x, y))
