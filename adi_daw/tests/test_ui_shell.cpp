@@ -8827,7 +8827,7 @@ void arrangementKeyboardNavigation(AppCommands &commands, const std::filesystem:
     host.addToDesktop(0);
     root.frame();
     auto *peer = host.getPeer();
-    check(peer != nullptr && peer->getNativeHandle() == nullptr, "Arrangement navigation uses only a software peer");
+    check(dynamic_cast<UiFakePeer *>(peer) != nullptr, "Arrangement navigation uses the software peer's dispatch");
     if (peer == nullptr)
         return;
 
