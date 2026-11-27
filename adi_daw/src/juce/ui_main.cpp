@@ -385,8 +385,7 @@ class AdiApplication final : public juce::JUCEApplication,
                                                         });
             midiPorts_->setFeed(&midiFeed_);
             midiOutput_ = std::make_unique<MidiOutputPump>(*midiPorts_);
-            if (document_)
-                midiOutput_->bind(&document_->session());
+            bindDocumentMidiOutput();
             if (root_)
                 wireMidiOutput(*root_);
             midiPorts_->onTrackOutputClosing = [this](std::string_view id) {
@@ -1228,6 +1227,14 @@ class AdiApplication final : public juce::JUCEApplication,
         bridge_.reset();
         live_.reset();
     }
+    void bindDocumentMidiOutput() {
+        if (!midiOutput_ || !document_)
+            return;
+        midiOutput_->bind(&document_->session());
+        storedMidiOutput_ = hasTrackMidiOutputStorage(document_->store());
+        if (storedMidiOutput_)
+            (void)midiOutput_->load(readTrackMidiOutputs(document_->store()));
+    }
     void wireMidiOutput(AdiRootComponent &root) {
         if (!midiOutput_)
             return;
@@ -1237,9 +1244,20 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root.midiOutputRoute = [this](std::int64_t track) { return midiOutput_ ? midiOutput_->route(track) : nullptr; };
         root.setMidiOutputRoute = [this](std::int64_t track, std::optional<MidiOutputRoute> route) {
-            if (!midiOutput_ || !midiOutput_->choose(track, std::move(route))) {
+            if (!midiOutput_ || !midiOutput_->canChoose(track, route)) {
                 if (root_)
                     root_->say("Choose an open MIDI output on a MIDI track.");
+                return false;
+            }
+            if (storedMidiOutput_) {
+                const auto *current = midiOutput_->route(track);
+                if ((!current && !route) || (current && route && *current == *route))
+                    return true;
+                return root_ && root_->submitEdits({setTrackMidiOutput(track, std::move(route))});
+            }
+            if (!midiOutput_->choose(track, std::move(route))) {
+                if (root_)
+                    root_->say(document_->session().error());
                 return false;
             }
             if (root_) {
@@ -1262,6 +1280,7 @@ class AdiApplication final : public juce::JUCEApplication,
         const bool mayDiscard = takeSettled && document_->pendingParameterGestures().empty();
         if (midiOutput_)
             midiOutput_->bind(nullptr);
+        storedMidiOutput_ = false;
         document_.reset();
         if (untitledIdentity_) {
             if (mayDiscard && discardUntouchedProject(path, *untitledIdentity_)) {
@@ -1359,8 +1378,7 @@ class AdiApplication final : public juce::JUCEApplication,
         releaseWindow(window_, root_);
         closeProject(takeSettled);
         document_ = std::move(next);
-        if (midiOutput_)
-            midiOutput_->bind(&document_->session());
+        bindDocumentMidiOutput();
         projectPlugins_ = std::move(plugins);
         document_->pluginRouteDefault = [](const std::string &format, const std::string &uid)
             -> std::optional<engine::RouteChoice> {
@@ -1848,6 +1866,13 @@ class AdiApplication final : public juce::JUCEApplication,
         root->afterEdit = [this] {
             if (!document_->synchronise()) {
                 report(document_->error());
+            } else if (midiOutput_ && storedMidiOutput_) {
+                if (!midiOutput_->load(readTrackMidiOutputs(document_->store())) && root_)
+                    root_->say(document_->session().error());
+                if (root_) {
+                    root_->mixer.repaint();
+                    root_->mixerView.repaint();
+                }
             } else if (midiOutput_) {
                 if (const auto snapshot = document_->view().current())
                     midiOutput_->follow(*snapshot);
@@ -2963,6 +2988,7 @@ class AdiApplication final : public juce::JUCEApplication,
     MidiInputFeed midiFeed_;
     std::unique_ptr<MidiPortHost> midiPorts_;
     std::unique_ptr<MidiOutputPump> midiOutput_;
+    bool storedMidiOutput_ = false;
     std::uint64_t midiSeen_ = 0;
     juce::uint32 midiLitUntil_ = 0;
     struct PendingProjectOpen {

@@ -27,6 +27,7 @@
 #include "adi/note_flags_ops.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/midi_capture.hpp"
+#include "adi/midi_output_route.hpp"
 #include "adi/controller_maps.hpp"
 #include "adi/freeze_groups.hpp"
 #include "adi/freeze_state.hpp"
@@ -2533,6 +2534,8 @@ std::span<const OpDescriptor> builtinOps() {
         const auto builtins=builtinReferenceOps();v.insert(v.end(),builtins.begin(),builtins.end());
         const auto recording=trackRecordingOps();
         v.insert(v.end(),recording.begin(),recording.end());
+        const auto midiOutputs=trackMidiOutputOps();
+        v.insert(v.end(),midiOutputs.begin(),midiOutputs.end());
         const auto taps=returnSendTapOps();v.insert(v.end(),taps.begin(),taps.end());
         const auto keys=deviceKeyRouteOps();v.insert(v.end(),keys.begin(),keys.end());
         const auto automation = automation::descriptors();

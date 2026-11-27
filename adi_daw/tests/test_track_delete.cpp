@@ -2,12 +2,15 @@
 #include "temp_directory.hpp"
 #include "adi/digest.hpp"
 #include "adi/history.hpp"
+#include "adi/midi_output_route.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
 #include "adi/track_image.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
 
 namespace {
@@ -151,6 +154,60 @@ void copyAGroup() {
     }
     check(refused, "a clipboard cannot attach a different sample that took the old media ID");
 }
+void midiOutputFollowsItsTrack() {
+    Project project;
+    auto& store = *project.store;
+    OpJournal journal(store);
+    History history(store);
+    const TrackMidiOutput synth{"out:synth", "External Synth", 16};
+    const auto checkOnlyOriginal = [&] {
+        return readTrackMidiOutputs(store) == std::map<std::int64_t, TrackMidiOutput>{{104, synth}};
+    };
+    if (!hasTrackMidiOutputStorage(store)) {
+        const auto head = journal.headSeq();
+        check(readTrackMidiOutputs(store).empty() && !journal.commit(setTrackMidiOutput(104, synth)).ok &&
+                  journal.headSeq() == head,
+              "projects without MIDI output storage read as unassigned and leave history alone");
+        std::ifstream schema(ADI_STAGED_MIDI_OUTPUT_SQL);
+        if (!schema)
+            throw std::runtime_error("could not read the staged MIDI output schema");
+        const auto version = store.db().execAndGet("SELECT value FROM adi_meta WHERE key='schema_minor'").getString();
+        const std::string sql((std::istreambuf_iterator<char>(schema)), std::istreambuf_iterator<char>());
+        store.db().exec(sql);
+        check(hasTrackMidiOutputStorage(store) &&
+                  store.db().execAndGet("SELECT value FROM adi_meta WHERE key='schema_minor'").getString() == version,
+              "the reserved SQL installs only the optional route table in this fixture");
+    }
+    const auto before = digestProject(store).text;
+    const auto head = journal.headSeq();
+    check(!journal.commit(setTrackMidiOutput(101, synth)).ok &&
+              !journal.commit(setTrackMidiOutput(800, synth)).ok &&
+              !journal.commit(setTrackMidiOutput(104, TrackMidiOutput{"in:synth", "Input", 1})).ok &&
+              !journal.commit(setTrackMidiOutput(104, TrackMidiOutput{"out:synth", "Output", 17})).ok &&
+              digestProject(store).text == before && journal.headSeq() == head,
+          "an ineligible track, missing destination, input port and invalid channel refuse atomically");
+    const auto assigned = journal.commit(setTrackMidiOutput(104, synth));
+    check(assigned.ok && checkOnlyOriginal() && history.undo().ok && readTrackMidiOutputs(store).empty() &&
+              history.redo().ok && checkOnlyOriginal(),
+          "assign, undo and redo recover the complete endpoint, name and channel");
+    const auto clear = journal.commit(setTrackMidiOutput(104, std::nullopt));
+    check(clear.ok && readTrackMidiOutputs(store).empty() && history.undo().ok && checkOnlyOriginal(),
+          "clearing MIDI To removes its row and Undo restores it");
+
+    const auto captured = detail::captureTrackForCopy(store.db(), 104);
+    const auto copied = detail::copyTrackContents(store.db(), captured, 103, 1);
+    const auto duplicate = copied.at("root").get<std::int64_t>();
+    const auto created = journal.commit(op("track.create", {{"id", duplicate}, {"kind", "midi"}, {"contents", copied}}));
+    const auto both = std::map<std::int64_t, TrackMidiOutput>{{104, synth}, {duplicate, synth}};
+    check(created.ok && readTrackMidiOutputs(store) == both &&
+              history.undo().ok && checkOnlyOriginal() &&
+              history.redo().ok && readTrackMidiOutputs(store) == both,
+          "duplicating a MIDI track remaps the route owner and keeps the endpoint");
+    const auto deleted = journal.commit(op("track.delete", {{"id", 104}}));
+    check(deleted.ok && readTrackMidiOutputs(store) == std::map<std::int64_t, TrackMidiOutput>{{duplicate, synth}} &&
+              history.undo().ok && readTrackMidiOutputs(store) == both,
+          "deleting the original removes only its route, and Undo restores it");
+}
 void batchAndConflicts() {
     Project project;auto& store=*project.store;const auto before=digestProject(store).text;
     std::array<OpRequest,2> batch={op("track.delete",{{"id",100}}),op("track.rename",{{"id",200},{"name","Kept"}})};
@@ -197,4 +254,4 @@ void legacyAndReplay() {
     {SQLite::Transaction transaction(first->db());check(OpRegistry::instance().find("track.create")->apply(context,{{"id",3},{"kind","audio"},{"name","Legacy"},{"parent",nullptr},{"index",4}},why),"old four-field captured inverse remains playable");transaction.commit();}
 }
 }
-int main(){try{fullInverse();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{fullInverse();mainCannotBeDeleted();copyAGroup();midiOutputFollowsItsTrack();batchAndConflicts();ungroupAndGuards();legacyAndReplay();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

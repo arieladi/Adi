@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include "adi/midi_output_route.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <span>
@@ -10,12 +12,7 @@
 namespace adi::ui {
 using MidiOutputPort = std::pair<std::string, std::string>; // settings identifier, endpoint name
 
-struct MidiOutputRoute {
-    std::string port;
-    std::string name;
-    int channel = 1;
-    bool operator==(const MidiOutputRoute &) const = default;
-};
+using MidiOutputRoute = TrackMidiOutput;
 
 inline const MidiOutputPort *resolveMidiOutput(std::span<const MidiOutputPort> ports,
                                                const MidiOutputRoute &route) noexcept {

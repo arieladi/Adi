@@ -450,6 +450,7 @@ the five existing relational scale tables. No schema/binary-layout change.
 | `track.setKeepMonitoringLatency` | e | S | pair `track.restoreRecording` | P1 |
 | `track.restoreRecording` | e | S | cap | P1 |
 | `track.setInput` | e | G | sym | P0 |
+| `track.setMidiOutput` | e | S | sym | P0 |
 | `track.setTimeBase` | e | S | sym | P0 |
 | `track.setAutomationMode` | e | N | sym | P2 |
 | `track.setLocked` | e | N | sym | P1 |

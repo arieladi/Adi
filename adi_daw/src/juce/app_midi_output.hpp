@@ -35,9 +35,13 @@ public:
         return found == routes_.end() ? nullptr : &found->second;
     }
 
+    bool canChoose(std::int64_t track, const std::optional<MidiOutputRoute> &desired) {
+        return session_ && (!desired || (session_->midiOutputEligible(track) &&
+            resolveMidiOutput(ports_.trackOutputs(), *desired) && desired->channel >= 1 && desired->channel <= 16));
+    }
+
     bool choose(std::int64_t track, std::optional<MidiOutputRoute> desired) {
-        if (!session_ || (desired && (!session_->midiOutputEligible(track) ||
-            !resolveMidiOutput(ports_.trackOutputs(), *desired) || desired->channel < 1 || desired->channel > 16)))
+        if (!canChoose(track, desired))
             return false;
         const auto *current = route(track);
         const std::optional<MidiOutputRoute> previous = current ? std::optional(*current) : std::nullopt;
@@ -99,6 +103,11 @@ public:
     void follow(const engine::Snapshot &snapshot) {
         std::erase_if(routes_, [&](const auto &entry) { return !snapshot.findTrack(entry.first); });
         (void)refresh();
+    }
+
+    bool load(std::map<std::int64_t, TrackMidiOutput> routes) {
+        routes_ = std::move(routes);
+        return refresh();
     }
 
     void closingPort(std::string_view id) {
