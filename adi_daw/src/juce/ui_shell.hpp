@@ -12,6 +12,7 @@
 #include "adi/ui/automation_mode.hpp"
 #include "adi/ui/import_choices.hpp"
 #include "adi/ui/live_midi_take.hpp"
+#include "adi/ui/midi_output.hpp"
 #include "adi/ui/locator_edits.hpp"
 #include "adi/ui/loop_edits.hpp"
 #include "adi/ui/op_submitter.hpp"
@@ -494,6 +495,10 @@ class AdiRootComponent final : public juce::Component,
     // the engine refresh after an edit belong to whoever owns the document.
     std::function<bool(int)> applicationCommand;
     std::function<void()> openAudioSettings;
+    std::function<void()> openMidiSettings;
+    std::function<std::span<const MidiOutputPort>()> midiOutputs;
+    std::function<const MidiOutputRoute *(std::int64_t)> midiOutputRoute;
+    std::function<bool(std::int64_t, std::optional<MidiOutputRoute>)> setMidiOutputRoute;
     bool needsFirstSave = false;
     std::function<void(const juce::File &)> openRecentProject;
     std::function<void()> afterEdit;

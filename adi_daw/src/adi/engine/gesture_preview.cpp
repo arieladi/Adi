@@ -529,6 +529,9 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         auto out=std::make_shared<Generation>();out->image=image;
         auto playback=image->model;
         playback.tempo=owner->playbackTempo(image->model);
+        auto timing=std::make_shared<Session::TimingView>();timing->session=owner;
+        timing->spec=owner->spec_;
+        owner->prepareMidiOutput(*timing);
         const auto& previousGraph = owner->devices_.rebuildSpec();
         const auto* previousTiming = dynamic_cast<const Session::TimingView*>(previousGraph.transportState.get());
         if (preserveReaders && previousTiming && previousTiming->spec.sampleRate == owner->spec_.sampleRate &&
@@ -543,7 +546,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             out->clips=std::make_shared<ClipPlayback>(image->clips,owner->transport_,owner->spec_.sampleRate,
                 owner->spec_.channels,owner->spec_.maxFrames,owner->spec_.progressiveDecoder);
             out->midi=std::make_shared<MidiClips>(playback,owner->transport_,owner->spec_.sampleRate,owner->midiState_,
-                                                 owner->eventPathFor(image->model),clipNoteExpressions(*image->clips),
+                                                 owner->eventPathFor(image->model,*timing),clipNoteExpressions(*image->clips),
                                                  owner->spec_.performanceState && !owner->spec_.exporting);
         }
         const auto program=compileAutomation(playback,owner->spec_.sampleRate);
@@ -551,11 +554,10 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         out->strips=bindStripAutomation(program,excluded);
         out->devices=bindDeviceAutomation(program,excluded,owner->transport_,owner->spec_.sampleRate);
         out->controls=controls(image->model,excluded);
-        auto timing=std::make_shared<Session::TimingView>();timing->session=owner;
         timing->generationControls=out->controls;timing->gestureAudio=owner->gestureAudio_;
         out->tag=owner->gestureAudio_->reserveGeneration();timing->gestureGeneration=out->tag;
         timing->sampleRate=owner->spec_.sampleRate;timing->settings=owner->spec_.performanceState?image->transport:TransportSettings{};
-        timing->spec=owner->spec_;timing->stripLanes=out->controls->lanes;
+        timing->stripLanes=out->controls->lanes;
         owner->prepareMidiInput(*timing, image->model, *out->midi);
         if (reusedReaders) timing->inputMonitors = previousTiming->inputMonitors;
         else owner->prepareInputMonitors(*timing,image->model,*out->clips);
@@ -577,7 +579,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         if(!reusedReaders)owner->primeWhilePlaying(*out->clips,*timing); // walk-A A21: no cold swap
         out->timing=timing;
         RealizeOptions options;options.channels=owner->spec_.channels;
-        options.devicesFor=[owner](std::int64_t id){return owner->trackChain(id);};
+        options.devicesFor=[owner,timing](std::int64_t id){return owner->trackChainWithMidiOutput(id,*timing);};
         // The GUI publishes both preview and committed generations through here.
         // Keep auxiliary edges when an ordinary edit replaces the playing graph.
         options.keyTapFor=[owner](std::int64_t track,Tap tap)->std::optional<Node*> {

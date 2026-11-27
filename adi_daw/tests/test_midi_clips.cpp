@@ -124,6 +124,107 @@ struct Fixture {
     }
     void refresh(){if(!session.refresh(*store))throw std::runtime_error(session.error());}
 };
+void hardwareMidiOutput() {
+    Fixture f(48000, 64);
+    f.store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent,monitor_mode) "
+                       "VALUES(3,'midi','Hardware clip',2,0),(4,'midi','Hardware input',3,1)");
+    f.clip(1, 24024, 24024);
+    f.clip(2, 24024, 24024);
+    f.store->db().exec("UPDATE clips SET track_id=3 WHERE id=2");
+    const std::array<controllers::Point, 1> cc{{{0, 0, 0.5, 0, 0, 0}}};
+    const auto prepared = controllers::prepareWrite(*f.store, 2, 3, 7, cc);
+    if (!prepared.ok || !controllers::commitPrepared(*f.store, prepared).ok)
+        throw std::runtime_error("controller prepare/commit");
+    f.load();
+    check(!f.session.midiOutputEligible(1) && f.session.midiOutputEligible(3) && f.session.midiOutputEligible(4),
+          "a virtual instrument consumes its own MIDI while clip and idle hardware tracks are eligible");
+    check(f.session.midiOutputAudible(3) && f.session.midiOutputAudible(4), "both hardware routes start audible");
+    std::array routes{MidiOutputDestination{1, 700}, MidiOutputDestination{3, 701}, MidiOutputDestination{4, 702}};
+    if (!f.session.setMidiOutputDestinations(routes)) throw std::runtime_error(f.session.error());
+    std::array<MidiOutputEvent, 8> output{};
+    const auto matches = [&](std::size_t i, std::uint64_t token, std::int64_t sample, std::int32_t frame,
+                             std::array<std::uint8_t, 3> bytes, std::uint8_t size = 3) {
+        const auto& event = output[i];
+        return event.routeToken == token && event.sample == sample && event.offset == frame &&
+               event.bytes == bytes && event.size == size;
+    };
+    f.render();
+    auto result = f.session.drainMidiOutput(output);
+    check(result.count == 1 && !result.release && matches(0, 701, 0, 0, {0xb3, 7, 64}),
+          "authored CC reaches the selected hardware destination");
+    f.render();
+    result = f.session.drainMidiOutput(output);
+    check(result.count == 1 && matches(0, 701, 100, 36, {0x93, 60, 93}) && f.instrument->balance() == 1,
+          "the routed track delivers its exact onset while the virtual instrument still plays its own note");
+    f.render();
+    f.render();
+    result = f.session.drainMidiOutput(output);
+    check(result.count == 1 && matches(0, 701, 200, 8, {0x83, 60, 37}) && f.instrument->balance() == 0,
+          "hardware and virtual output both release at the authored end");
+
+    const auto input = [&](std::int32_t frame, Event event) { return f.session.enqueueMidiInput(f.clock + frame, event); };
+    f.session.transport().play(false);
+    check(input(2, {0, EventType::NoteOn, 15, 65, 6, 0, 1}) &&
+          input(3, {0, EventType::NoteExpression, 15, static_cast<std::uint16_t>(ExpressionDim::Pressure), 0, 0, 0.5}) &&
+          input(4, {0, EventType::NoteOff, 15, 65, 6, 0, 0}), "idle track input is queued against the device clock");
+    f.render();
+    result = f.session.drainMidiOutput(output);
+    check(result.release && result.count == 3 && matches(0, 702, 258, 2, {0x9f, 65, 127}) &&
+          matches(1, 702, 259, 3, {0xdf, 64, 0}, 2) && matches(2, 702, 260, 4, {0x8f, 65, 0}),
+          "Stop requests release and an idle monitored track still emits live note and channel bytes");
+
+    const Event mod{0, EventType::Controller, 0, 0, 0, 1, 1};
+    if (!input(1, mod)) throw std::runtime_error("queue old route");
+    f.render();
+    routes.back().routeToken = 703;
+    if (!f.session.setMidiOutputDestinations(routes) || !input(2, mod)) throw std::runtime_error("replace route");
+    f.render();
+    result = f.session.drainMidiOutput(output);
+    check(result.count == 2 && matches(0, 702, 321, 1, {0xb0, 1, 127}) &&
+          matches(1, 703, 386, 2, {0xb0, 1, 127}), "queued output retains its original route token through reassignment");
+
+    for (int block = 0; block < 9; ++block) {
+        for (int i = 0; i < 256; ++i)
+            if (!input(0, mod)) throw std::runtime_error("fill hardware MIDI output via live input");
+        f.render();
+    }
+    result = f.session.drainMidiOutput(output);
+    check(result.release && result.count == 0, "a full hardware output queue discards old events and asks for release");
+    const auto recoveredAt = f.clock;
+    if (!input(0, mod)) throw std::runtime_error("queue after overflow");
+    f.render();
+    result = f.session.drainMidiOutput(output);
+    check(!result.release && result.count == 1 && matches(0, 703, recoveredAt, 0, {0xb0, 1, 127}),
+          "the next hardware MIDI event is delivered after overflow recovery");
+
+    f.store->db().exec("UPDATE tracks SET muted=1 WHERE id=4; UPDATE tracks SET soloed=1 WHERE id=1");
+    f.refresh();
+    check(f.session.midiOutputEligible(3) && f.session.midiOutputEligible(4) &&
+          !f.session.midiOutputAudible(3) && !f.session.midiOutputAudible(4),
+          "mixer mute and solo suppress both hardware bindings while keeping the routes selectable");
+    f.session.release();
+    result = f.session.drainMidiOutput(output);
+    check(result.release && result.count == 0, "device stop releases hardware notes without another audio callback");
+
+    Fixture offline(48000, 64);
+    offline.store->db().exec("DELETE FROM devices");
+    offline.clip(1, 0);
+    SessionSpec spec;
+    spec.maxFrames = 64;
+    spec.exporting = true;
+    if (!offline.session.setMidiOutputDestinations(std::array{MidiOutputDestination{1, 801}}) ||
+        !offline.session.load(*offline.store, {}, spec)) throw std::runtime_error(offline.session.error());
+    offline.session.transport().play();
+    {
+        const audio::CallbackScope callback;
+        AudioIo io;
+        io.frames = 64;
+        offline.session.process(io);
+    }
+    result = offline.session.drainMidiOutput(output);
+    check(!offline.session.midiOutputEligible(1) && result.count == 0 && !result.release,
+          "an authored route produces no hardware events in an export session");
+}
 void liveInput() {
     for (const auto width : {Precision::Float32, Precision::Float64}) {
         Fixture f(48000, 64, width);
@@ -1631,6 +1732,8 @@ int main(int argc,char** argv){
     try { if(only=="all" || only=="expression")sessionExpression(); }
     catch(const std::exception& e) {check(false,e.what());}
     try { if (only == "all" || only == "live-input") liveInput(); }
+    catch (const std::exception& e) { check(false, e.what()); }
+    try { if (only == "all" || only == "hardware-output") hardwareMidiOutput(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "monitor") midiMonitoring(); }
     catch (const std::exception& e) { check(false,e.what()); }

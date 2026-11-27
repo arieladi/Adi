@@ -11,9 +11,9 @@
 //   lock-free ring on the port's input thread; one consumer drains all the rings (`drain`), never
 //   waiting and never allocating. The engine's live MIDI input (ADR-0248 d6 item 4) is that consumer
 //   once it is on main; until then the window reads the activity for the Control Bar's MIDI Indicators.
-// - Message thread only, `drain` included: `refresh` closes inputs and their rings there. The engine's
-//   consumer, when it comes, takes the rings through a published list instead. `activity` and `dropped`
-//   may be read from any thread.
+// - An output whose Track switch is on receives MIDI channel voice messages from tracks.
+// - The host opens, closes and sends to ports on the message thread. The engine sees only the
+//   published input feed. The activity and dropped counters may be read from any thread.
 #pragma once
 #include "adi/settings/registry.hpp"
 #include "adi/settings/store.hpp"
@@ -28,6 +28,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 namespace adi::ui {
 class MidiPortHost final : private juce::ump::EndpointsListener {
@@ -38,12 +40,13 @@ class MidiPortHost final : private juce::ump::EndpointsListener {
     // Track switch for a new input. Without a writer the record is only read.
     using Writer = std::function<bool(const settings::Value &)>;
     using NewInputTrack = std::function<bool()>;
+    using FixedTrackOutput = std::function<bool(std::string_view, std::uint8_t, std::uint8_t, std::uint8_t)>;
     explicit MidiPortHost(std::function<settings::Value()> ports, Writer write = {}, NewInputTrack newInputTrack = {});
     struct Port;
     // For tests: a host over a fixed list of ports, their switches read from the record as the system's
-    // are; it opens nothing and follows no hot-plug.
+    // are. A test sender models an open Track output without opening any devices.
     MidiPortHost(std::function<settings::Value()> ports, std::vector<Port> fixed, Writer write = {},
-                 NewInputTrack newInputTrack = {});
+                 NewInputTrack newInputTrack = {}, FixedTrackOutput fixedTrackOutput = {});
     ~MidiPortHost() override;
     MidiPortHost(const MidiPortHost &) = delete;
     MidiPortHost &operator=(const MidiPortHost &) = delete;
@@ -51,16 +54,21 @@ class MidiPortHost final : private juce::ump::EndpointsListener {
         std::string id;   // the system's identifier: the key of its record in `midi.ports`
         std::string name; // as the system names it
         bool input = false, output = false;
-        bool open = false; // an input this host listens to
+        bool open = false; // a connection this host opened
         MidiPortSwitches switches;
+        friend bool operator==(const Port &, const Port &) = default;
     };
     // Every port the system lists, inputs first, each by name.
     const std::vector<Port> &ports() const noexcept { return ports_; }
+    // Successfully opened Track outputs as Settings key and display name. Message thread only.
+    const std::vector<std::pair<std::string, std::string>> &trackOutputs() const noexcept { return trackOutputs_; }
+    // Complete MIDI 1.0 channel-voice status (including channel) and data bytes. Message thread only.
+    // Returns false if the bytes are invalid or the destination is gone or refused the message.
+    bool sendTrackOutput(std::string_view id, std::uint8_t status, std::uint8_t data1, std::uint8_t data2);
     // The system's MIDI backend in words, as the Settings name it ("Win32" on Windows); empty when the
     // platform has no MIDI.
     std::string backend() const;
-    // Lists the ports again and opens or closes each input by its switches: after a hot-plug, and when
-    // the Settings' MIDI Ports change.
+    // Lists ports and applies Track output and input switches after a hot-plug or Settings change.
     void refresh();
     // Called on the message thread after `refresh` changed what is listed or open.
     std::function<void()> onChange;
@@ -68,6 +76,9 @@ class MidiPortHost final : private juce::ump::EndpointsListener {
     // releases the notes held from them (`Session::resetMidiInput`), so a key held on a port closed,
     // unplugged or switched off does not sound on.
     std::function<void()> onInputsChanged;
+    // Called before refresh retires an open output. An owner may send final releases while the
+    // connection still responds. The callback must not refresh ports.
+    std::function<void(std::string_view)> onTrackOutputClosing;
     // The rings' one consumer (N60), owned by the application so it outlives the device callback that
     // pumps it: `refresh` publishes the open inputs to it, and the host's end takes them all back
     // before their rings go. None (tests): the rings fill and nothing drains them.
@@ -88,19 +99,23 @@ class MidiPortHost final : private juce::ump::EndpointsListener {
     NewInputTrack newInputTrack_;
     bool fixed_ = false;
     std::vector<Port> fixedPorts_;
+    FixedTrackOutput fixedTrackOutput_;
     std::optional<juce::ump::Session> session_; // none for a fixed list
     std::vector<Port> ports_;
     // Open inputs by slot; a slot's index is its events' `port`. A closed one stays null, so indexes hold.
     std::vector<std::unique_ptr<Input>> inputs_;
+    std::vector<std::pair<std::string, juce::ump::Output>> outputs_;
+    std::vector<std::pair<std::string, std::string>> trackOutputs_;
     std::atomic<std::uint64_t> activity_{0};
     std::atomic<std::uint64_t> dropped_{0};
     MidiInputFeed *feed_ = nullptr;
     std::uint64_t serials_ = 0;
     void publish();
+    void publishTrackOutputs();
 };
 // Live's MIDI Ports table on the Tempo & MIDI Settings page (Live 12 manual 41.6): one row per port and
 // direction, its Track, Sync, Remote and MPE switches. A switch is written to the `midi.ports` record at
-// once and saved, and the host opens or closes the input. The look is the Settings' own controls until
+// once and saved, and the host opens or closes its connection. The look is the Settings' own controls until
 // the Settings' sheet is agreed (ADR-0243 d1); this table adds content to the page.
 class MidiPortsTable final : public juce::Component {
   public:

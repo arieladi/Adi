@@ -18,6 +18,7 @@
 #include "juce/clap_host.hpp"
 #include "adi/engine/audio_recording.hpp"
 #include "adi/engine/midi_input_capture.hpp"
+#include "adi/engine/mpe_output.hpp"
 #include "adi/gesture_capture_detail.hpp"
 
 #include <algorithm>
@@ -64,6 +65,124 @@ std::string recordingIdentity(const Store& store) {
 }
 
 }  // namespace
+
+struct Session::MidiOutput {
+    static constexpr std::size_t capacity = 2048;
+    struct Packet {
+        MidiOutputEvent event;
+        std::uint64_t epoch = 0;
+    };
+
+    void reset() noexcept { epoch.fetch_add(1, std::memory_order_acq_rel); }
+
+    void push(const MidiOutputEvent& event) noexcept {
+        const auto next = written.load(std::memory_order_relaxed);
+        if (next - read.load(std::memory_order_acquire) == capacity) {
+            // A refused packet might release a note or a pedal. Invalidate the
+            // old epoch so the owner can reset the wire as well as the queue.
+            if (!full) reset();
+            full = true;
+            return;
+        }
+        full = false;
+        packets[next % capacity] = {event, epoch.load(std::memory_order_acquire)};
+        written.store(next + 1, std::memory_order_release);
+    }
+
+    MidiOutputDrain drain(std::span<MidiOutputEvent> output) noexcept {
+        MidiOutputDrain result;
+        const auto current = epoch.load(std::memory_order_acquire);
+        auto next = read.load(std::memory_order_relaxed);
+        const auto end = written.load(std::memory_order_acquire);
+        for (; next != end; ++next) {
+            const auto& packet = packets[next % capacity];
+            if (packet.epoch < current) continue;
+            if (packet.epoch > current || result.count == output.size()) break;
+            output[result.count++] = packet.event;
+        }
+        read.store(next, std::memory_order_release);
+        const auto latest = epoch.load(std::memory_order_acquire);
+        if (latest != current) result.count = 0;
+        result.release = latest != drainedEpoch;
+        drainedEpoch = latest;
+        return result;
+    }
+
+    std::array<Packet, capacity> packets{};
+    std::atomic<std::size_t> read{0}, written{0};
+    std::atomic<std::uint64_t> epoch{1};
+    std::uint64_t drainedEpoch = 1;
+    bool full = false; // driver only
+    bool wasPlaying = false; // driver only
+};
+
+struct Session::MidiOutputSink final : Node {
+    MidiOutputSink(MidiOutput& queue, std::uint64_t token) : output(queue), routeToken(token) {}
+
+    void process(const NodeIo& io) noexcept override {
+        audio.process(io);
+        if (io.exporting) return;
+        for (const auto& event : io.events) {
+            const auto packet = encode(event, io.streamTimeSamples);
+            if (packet.size != 0) output.push(packet);
+        }
+    }
+
+    [[nodiscard]] bool processesDouble() const noexcept override { return true; }
+    [[nodiscard]] std::int64_t tailSamples() const noexcept override { return 0; }
+    [[nodiscard]] const char* name() const noexcept override { return "MIDI output"; }
+    [[nodiscard]] EventFlow eventFlow() const noexcept override { return EventFlow::Consume; }
+
+    MidiOutputEvent encode(const Event& event, std::int64_t blockStart) const noexcept {
+        MidiOutputEvent packet;
+        if (event.channel > 15 || event.frame < 0 || !std::isfinite(event.value)) return packet;
+        packet.routeToken = routeToken;
+        packet.offset = event.frame;
+        if (blockStart >= 0 && blockStart <= std::numeric_limits<std::int64_t>::max() - event.frame)
+            packet.sample = blockStart + event.frame;
+        const auto unitByte = [](double value) {
+            return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0, 1.0) * 127.0));
+        };
+        const auto wire = [&](unsigned status, unsigned first, unsigned second, std::uint8_t size = 3) {
+            packet.bytes = {static_cast<std::uint8_t>(status | event.channel),
+                            static_cast<std::uint8_t>(first), static_cast<std::uint8_t>(second)};
+            packet.size = size;
+        };
+        switch (event.type) {
+            case EventType::NoteOn:
+            case EventType::NoteOff:
+                if (event.dim <= 127)
+                    wire(event.type == EventType::NoteOn ? 0x90 : 0x80, event.dim,
+                         event.type == EventType::NoteOn ? std::max<unsigned>(1, unitByte(event.value))
+                                                         : unitByte(event.value));
+                break;
+            case EventType::Controller:
+                if (event.paramId <= 127) wire(0xb0, event.paramId, unitByte(event.value));
+                break;
+            case EventType::NoteExpression:
+                // A fixed MIDI channel can represent channel expression.
+                // Per-note pitch and timbre would change unrelated voices.
+                if (event.noteId != 0) break;
+                if (event.dim == static_cast<std::uint16_t>(ExpressionDim::Pitch)) {
+                    const auto bend = semitonesToBendWord(event.value, kChannelBendSemitones);
+                    wire(0xe0, bend & 0x7fu, bend >> 7);
+                } else if (event.dim == static_cast<std::uint16_t>(ExpressionDim::Pressure)) {
+                    wire(0xd0, unitByte(event.value), 0, 2);
+                } else if (event.dim == static_cast<std::uint16_t>(ExpressionDim::Timbre)) {
+                    wire(0xb0, kTimbreCc, unitByte(event.value));
+                }
+                break;
+            default:
+                break;
+        }
+        return packet;
+    }
+
+    MidiOutput& output;
+    const std::uint64_t routeToken;
+    const std::shared_ptr<LiveMidiInput::Voices> voices = std::make_shared<LiveMidiInput::Voices>();
+    MixNode audio;
+};
 
 struct ScopeLease::State {
     mutable std::mutex mutex;
@@ -825,7 +944,7 @@ void Session::attach(std::shared_ptr<const TimingView> timing) {
     rs.channels = spec_.channels;
     rs.sampleRate = spec_.sampleRate;
     rs.maxFrames = spec_.maxFrames;
-    rs.devicesFor = [this](std::int64_t trackId) { return trackChain(trackId); };
+    rs.devicesFor = [this, timing](std::int64_t trackId) { return trackChainWithMidiOutput(trackId, *timing); };
     rs.keyTapFor = [this](std::int64_t track,Tap tap)->std::optional<Node*> {
         if(tap==Tap::PreFx && frozenSources_.contains(track))return std::nullopt;
         return tapFor(track,tap);
@@ -967,6 +1086,13 @@ std::vector<Node*> Session::trackChain(std::int64_t trackId) {
     return nodes;
 }
 
+std::vector<Node*> Session::trackChainWithMidiOutput(std::int64_t trackId, const TimingView& timing) {
+    auto chain = trackChain(trackId);
+    if (const auto sink = timing.midiOutputSinks.find(trackId); sink != timing.midiOutputSinks.end())
+        chain.push_back(sink->second.get());
+    return chain;
+}
+
 Node* Session::tapFor(std::int64_t trackId, Tap tap) {
     StripNode* strip = strips_.stripFor(trackId);
     const std::vector<Node*> nodes = trackChain(trackId);
@@ -1046,8 +1172,8 @@ std::optional<OfflineSourceInfo> Session::offlineSourceInfo(std::int64_t trackId
     return info;
 }
 
-DeviceChainFn Session::eventPathFor(const rows::Model& model) {
-    return [this, plan = std::make_shared<const GraphPlan>(planGraph(model))](std::int64_t track) {
+DeviceChainFn Session::eventPathFor(const rows::Model& model, const TimingView& timing) {
+    return [this, &timing, plan = std::make_shared<const GraphPlan>(planGraph(model))](std::int64_t track) {
         std::vector<Node*> result;
         const auto start = plan->indexOf(track);
         if (!start) return result;
@@ -1064,6 +1190,11 @@ DeviceChainFn Session::eventPathFor(const rows::Model& model) {
                 if (node->eventFlow() != EventFlow::Through) { through = false; break; }
             }
             if (!through) continue;
+            if (const auto sink = timing.midiOutputSinks.find(plan->nodes[index].trackId);
+                sink != timing.midiOutputSinks.end()) {
+                result.push_back(sink->second.get());
+                continue;
+            }
             // Sends stop notes and sidechains carry only audio. An
             // unconsumed main path can reach more than one instrument;
             // retain every destination identity, never its later audio FX.
@@ -1074,6 +1205,44 @@ DeviceChainFn Session::eventPathFor(const rows::Model& model) {
         }
         return result;
     };
+}
+
+bool Session::midiOutputEligible(std::int64_t trackId) noexcept {
+    if (!loaded_ || !spec_.performanceState || spec_.exporting || spec_.offline || frozenSources_.contains(trackId) ||
+        frozenGroupChildren_.contains(trackId)) return false;
+    const auto track = std::find_if(model_.tracks.begin(), model_.tracks.end(),
+        [trackId](const rows::Track& row) { return row.id == trackId; });
+    if (track == model_.tracks.end() || track->frozen ||
+        (track->kind != "midi" && track->kind != "instrument")) return false;
+    return std::none_of(entries_.begin(), entries_.end(), [this, trackId](const Entry& entry) {
+        return entry.trackId == trackId && !entry.retired &&
+               devices_.nodeAt(entry.hostIndex).eventFlow() != EventFlow::Through;
+    });
+}
+
+bool Session::midiOutputAudible(std::int64_t trackId) const noexcept {
+    const auto* strip = strips_.stripFor(trackId);
+    return strip && strip->trackAudible();
+}
+
+void Session::prepareMidiOutput(TimingView& timing) {
+    const auto* previous = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    for (const auto& [track, token] : midiOutputDestinations_) {
+        if (!midiOutputEligible(track)) continue;
+        if (!midiOutput_) {
+            midiOutput_ = std::make_unique<MidiOutput>();
+            midiOutputForReset_.store(midiOutput_.get(), std::memory_order_release);
+        }
+        if (previous) {
+            const auto old = previous->midiOutputSinks.find(track);
+            if (old != previous->midiOutputSinks.end() && old->second->routeToken == token) {
+                timing.midiOutputSinks.emplace(track, old->second);
+                continue;
+            }
+        }
+        timing.midiOutputSinks.emplace(track, std::make_shared<MidiOutputSink>(*midiOutput_, token));
+    }
+    timing.midiOutput = midiOutput_.get();
 }
 
 void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, const MidiClips& clips) {
@@ -1107,6 +1276,10 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
             continue;
         const auto blocked = midi && track.monitorMode == 2 ? clips.monitorRanges(track.id)
                                                            : std::span<const MidiMonitorRange>{};
+        if (const auto sink = timing.midiOutputSinks.find(track.id); sink != timing.midiOutputSinks.end()) {
+            monitored.emplace(sink->second.get(), Target{track.id, blocked});
+            continue;
+        }
         for (const auto* node : chainFor(track.id)) {
             if (node->eventFlow() == EventFlow::Consume) {
                 monitored.emplace(node, Target{track.id, blocked});
@@ -1138,6 +1311,18 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
             const auto ranges = target->second.blockedRanges;
             if (!ranges.empty())
                 route.blockedRanges.assign(ranges.begin(), ranges.end());
+        }
+        timing.midiInputRoutes.push_back(std::move(route));
+    }
+    for (const auto& [track, sink] : timing.midiOutputSinks) {
+        LiveMidiInput::Route route;
+        route.node = sink.get();
+        route.voices = sink->voices;
+        route.processes = true;
+        if (const auto target = monitored.find(sink.get()); target != monitored.end()) {
+            route.monitorTrack = track;
+            const auto ranges = target->second.blockedRanges;
+            if (!ranges.empty()) route.blockedRanges.assign(ranges.begin(), ranges.end());
         }
         timing.midiInputRoutes.push_back(std::move(route));
     }
@@ -1199,7 +1384,8 @@ bool Session::rebuild() {
     std::shared_ptr<ClipPlayback> nextClips;
     std::shared_ptr<MidiClips> nextMidi;
     try {
-        const DeviceChainFn eventPath = eventPathFor(model_);
+        prepareMidiOutput(*timing);
+        const DeviceChainFn eventPath = eventPathFor(model_, *timing);
         nextClips = std::make_shared<ClipPlayback>(clipProject_, transport_, spec_.sampleRate,
                                                 spec_.channels, spec_.maxFrames, spec_.progressiveDecoder,
                                                 spec_.synchronousClipReads);
@@ -1928,7 +2114,7 @@ std::optional<bool> Session::refreshLocalEdit(const Store& store, const ProjectV
             authoredNotes = candidate.notes;
         }
         auto midi = std::make_shared<MidiClips>(candidate, transport_, spec_.sampleRate, midiState_,
-            eventPathFor(model_), clipNoteExpressions(*clipProject_), midi_.get(), affected);
+            eventPathFor(model_, *timing), clipNoteExpressions(*clipProject_), midi_.get(), affected);
         if (!view.storeCurrent(store)) return {};
         if (!devices_.publishSources(candidate, playbackSources(clips_.get(), midi.get(), timing))) return {};
         // The graph now owns the affected MIDI sources and the old timing.
@@ -2450,6 +2636,7 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
         recording_->stop();
         midiInputCapture_->deviceStopped();
         resetMidiInput();
+        resetMidiOutput();
         clearMidiPreviewDevice();
         if (transport_.countInRemaining() > 0)
             transport_.play(false);
@@ -2921,6 +3108,11 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
     session_.playbackRunning_.store(session_.transport_.playing(), std::memory_order_release);
     AudioIo block = io;
     if (timing) {
+        if (auto* output = timing->midiOutput) {
+            const bool playing = transport.playing();
+            if (output->wasPlaying && !playing) output->reset();
+            output->wasPlaying = playing;
+        }
         block.transport = &timing->blockInfo;
         block.exporting = timing->spec.exporting;
         auto* capture = captureRecording && timing->spec.performanceState && !timing->spec.exporting
@@ -2990,6 +3182,33 @@ bool Session::enqueueMidiInput(std::int64_t sample, const Event& event, std::int
 }
 void Session::resetMidiInput() noexcept {
     midiInput_->reset();
+}
+
+bool Session::setMidiOutputDestinations(std::span<const MidiOutputDestination> destinations) {
+    decltype(midiOutputDestinations_) selected;
+    for (const auto& destination : destinations) {
+        if (destination.trackId <= 0 || destination.routeToken == 0 ||
+            !selected.emplace(destination.trackId, destination.routeToken).second) {
+            error_ = "MIDI output needs one route token per track";
+            return false;
+        }
+    }
+    if (selected == midiOutputDestinations_) return true;
+    midiOutputDestinations_.swap(selected);
+    if (!loaded_ || rebuild()) return true;
+    const auto failure = error_;
+    midiOutputDestinations_.swap(selected);
+    (void)rebuild();
+    error_ = failure;
+    return false;
+}
+
+MidiOutputDrain Session::drainMidiOutput(std::span<MidiOutputEvent> events) noexcept {
+    return midiOutput_ ? midiOutput_->drain(events) : MidiOutputDrain{};
+}
+
+void Session::resetMidiOutput() noexcept {
+    if (auto* output = midiOutputForReset_.load(std::memory_order_acquire)) output->reset();
 }
 
 std::optional<Session::MidiRecordMonitor> Session::midiRecordMonitor(std::int64_t track) const {
@@ -3274,6 +3493,7 @@ void Session::release() {
     recording_->stop();
     midiInputCapture_->deviceStopped();
     resetMidiInput();
+    resetMidiOutput();
     clearMidiPreviewDevice();
     // A device stop cancels a pending lead-in, as a format change does in
     // prepare(): the recorder it was counting in for has just stopped, so a

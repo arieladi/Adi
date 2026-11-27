@@ -48,6 +48,7 @@
 #include "adi/engine/gain_stage.hpp"
 #include "adi/engine/main_loudness.hpp"
 #include "adi/engine/live_midi_input.hpp"
+#include "adi/engine/midi_output.hpp"
 #include "adi/engine/input_gain.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/engine/clip_playback.hpp"
@@ -388,6 +389,16 @@ public:
     /// Discard queued events and release held live notes on the next callback.
     /// Call when the producer disconnects or replaces its port configuration.
     void resetMidiInput() noexcept;
+    /// Owner only. Route tokens identify the owner's port/channel binding across graph swaps.
+    bool setMidiOutputDestinations(std::span<const MidiOutputDestination>);
+    /// Owner only. A MIDI-only track can output notes without a virtual instrument.
+    [[nodiscard]] bool midiOutputEligible(std::int64_t track) noexcept;
+    /// Owner only. Gate the connected port with the mixer while retaining its selected route.
+    [[nodiscard]] bool midiOutputAudible(std::int64_t track) const noexcept;
+    /// Single owner consumer. The audio driver does no I/O and never waits for the consumer.
+    MidiOutputDrain drainMidiOutput(std::span<MidiOutputEvent>) noexcept;
+    /// Discard pending events and request release of the owner's held outputs.
+    void resetMidiOutput() noexcept;
     /// Owner only. Start a new capture with the listed armed MIDI tracks.
     bool startMidiInputCapture(std::span<const std::int64_t> tracks, std::string& error, bool overdub = false);
     struct MidiRecordMonitor {
@@ -560,13 +571,14 @@ private:
     SourceFn playbackSources(ClipPlayback*, MidiClips*, std::shared_ptr<const TimingView>);
     struct InputMonitors;
     void attach(std::shared_ptr<const TimingView>);
+    [[nodiscard]] std::vector<Node*> trackChainWithMidiOutput(std::int64_t, const TimingView&);
     void prepareInputMonitors(TimingView&, const rows::Model&, ClipPlayback&);
     bool readPlayback(const Store &);
     // The tempo this Session plays a model at: performed history (with its
     // authored resume), else the external tempo, else the model's map.
     [[nodiscard]] std::vector<rows::TempoEvent> playbackTempo(const rows::Model&) const;
     // Every node a track's events reach, which is MIDI's controller route identity.
-    [[nodiscard]] DeviceChainFn eventPathFor(const rows::Model&);
+    [[nodiscard]] DeviceChainFn eventPathFor(const rows::Model&, const TimingView&);
     bool parkedDevice(const rows::Device &) const;
     void resolveNewRows(const Store& store);
     void resolveOne(const Store& store, const rows::Device& row,
@@ -585,6 +597,11 @@ private:
     // raw pointers to device nodes, and the devices must still exist while
     // it is freed. (Nothing dereferences them today; the order is the rule.)
     Transport transport_;
+    struct MidiOutput;
+    struct MidiOutputSink;
+    std::unique_ptr<MidiOutput> midiOutput_;
+    std::atomic<MidiOutput*> midiOutputForReset_{nullptr}; // device stop can arrive off the owner thread
+    std::map<std::int64_t, std::uint64_t> midiOutputDestinations_;
     std::unique_ptr<LiveMidiInput> midiInput_;
     std::unique_ptr<MidiInputCapture> midiInputCapture_;
     std::map<std::size_t, std::shared_ptr<LiveMidiInput::Voices>> midiInputVoices_;
@@ -621,6 +638,8 @@ private:
         std::vector<LiveMidiInput::Route> midiInputRoutes;
         std::vector<std::shared_ptr<LiveMidiInput::History>> midiHistories;
         std::vector<LiveMidiInput::PreviewRoute> midiPreviewRoutes;
+        std::map<std::int64_t, std::shared_ptr<MidiOutputSink>> midiOutputSinks;
+        MidiOutput* midiOutput = nullptr; // Session owns it once a route has been realised
         std::shared_ptr<const StripLaneBindings> stripLanes;
         ClipPlayback::Readiness sourceReadiness;
         std::shared_ptr<InputMonitors> inputMonitors;
@@ -637,6 +656,7 @@ private:
         [[nodiscard]] const TransportInfo* beginBlock()const noexcept override;
         [[nodiscard]] Node* inputMonitorSource(std::int64_t track) const noexcept;
     };
+    void prepareMidiOutput(TimingView&);
     void prepareMidiInput(TimingView&, const rows::Model&, const MidiClips&);
     void prepareMidiPreview(TimingView&, const rows::Model&);
     [[nodiscard]] const LiveMidiInput::PreviewRoute* midiPreviewRoute(std::int64_t track) const noexcept;

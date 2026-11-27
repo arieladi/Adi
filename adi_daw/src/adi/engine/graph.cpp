@@ -1928,6 +1928,7 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
         nio.configuredLatency = configuredLatency;
         nio.exporting = exporting_;
         nio.deviceTransport = deviceTiming ? &devicePosition : nullptr;
+        nio.streamTimeSamples = streamTimeSamples_;
 
         // The summed, compensated input belongs to this graph's arrival,
         // before the node's own latency. No device implementation is involved.
@@ -2149,6 +2150,7 @@ void Graph::process(const AudioIo& io) noexcept {
     static std::atomic<std::uint64_t> directSerial{0};
     renderBlock_ = io.renderBlock != 0 ? io.renderBlock :
         ((std::uint64_t{1} << 63) | (directSerial.fetch_add(1, std::memory_order_relaxed) + 1));
+    streamTimeSamples_ = io.streamTimeSamples;
     pinPhysicalPdc(renderBlock_);
     exporting_ = io.exporting;
 

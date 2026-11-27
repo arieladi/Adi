@@ -45,9 +45,9 @@ MidiPortHost::MidiPortHost(std::function<settings::Value()> ports, Writer write,
     refresh();
 }
 MidiPortHost::MidiPortHost(std::function<settings::Value()> ports, std::vector<Port> fixed, Writer write,
-                           NewInputTrack newInputTrack)
+                           NewInputTrack newInputTrack, FixedTrackOutput fixedTrackOutput)
     : read_(std::move(ports)), write_(std::move(write)), newInputTrack_(std::move(newInputTrack)),
-      fixed_(true), fixedPorts_(std::move(fixed)) {
+      fixed_(true), fixedPorts_(std::move(fixed)), fixedTrackOutput_(std::move(fixedTrackOutput)) {
     refresh();
 }
 MidiPortHost::~MidiPortHost() {
@@ -95,6 +95,32 @@ void MidiPortHost::setFeed(MidiInputFeed *feed) {
     feed_ = feed;
     publish();
 }
+void MidiPortHost::publishTrackOutputs() {
+    trackOutputs_.clear();
+    for (const auto &port : ports_)
+        if (port.output && port.open)
+            trackOutputs_.emplace_back(port.id, port.name);
+}
+bool MidiPortHost::sendTrackOutput(std::string_view id, std::uint8_t status, std::uint8_t data1, std::uint8_t data2) {
+    if (status < 0x80 || status >= 0xf0 || data1 > 0x7f || data2 > 0x7f)
+        return false;
+    const auto kind = status & 0xf0;
+    if (kind == 0xc0 || kind == 0xd0)
+        data2 = 0;
+    if (fixed_) {
+        const auto output = std::find_if(trackOutputs_.begin(), trackOutputs_.end(),
+                                         [id](const auto &port) { return port.first == id; });
+        return output != trackOutputs_.end() && fixedTrackOutput_(id, status, data1, data2);
+    }
+    const auto output = std::find_if(outputs_.begin(), outputs_.end(),
+                                     [id](const auto &port) { return port.first == id; });
+    if (output == outputs_.end() || !output->second.isAlive())
+        return false;
+    // A single MIDI 1.0 channel voice UMP on group zero.
+    const std::uint32_t word = 0x20000000u | (static_cast<std::uint32_t>(status) << 16u) |
+                               (static_cast<std::uint32_t>(data1) << 8u) | static_cast<std::uint32_t>(data2);
+    return output->second.send(ump::Iterator{&word, 1}, ump::Iterator{&word + 1, 0});
+}
 void MidiPortHost::endpointsChanged() { refresh(); }
 // The record, brought up to date with the ports listed now (N61) when a writer takes it.
 settings::Value MidiPortHost::reconciled(const std::vector<Port> &listed) {
@@ -114,21 +140,29 @@ void MidiPortHost::refresh() {
     if (fixed_) {
         auto listed = fixedPorts_;
         const auto record = reconciled(listed);
-        for (auto &p : listed)
+        for (auto &p : listed) {
             p.switches = midiPortSwitches(record, p.id);
+            if (p.output)
+                p.open = p.switches.track && static_cast<bool>(fixedTrackOutput_);
+        }
         sortPorts(listed);
-        const bool changed = listed.size() != ports_.size() ||
-                             !std::equal(listed.begin(), listed.end(), ports_.begin(), [](const Port &a, const Port &b) {
-                                 return a.id == b.id && a.switches == b.switches;
-                             });
+        const bool changed = listed != ports_;
+        if (onTrackOutputClosing)
+            for (const auto &port : ports_)
+                if (port.output && port.open &&
+                    std::none_of(listed.begin(), listed.end(), [&](const Port &next) {
+                        return next.output && next.open && next.id == port.id;
+                    }))
+                    onTrackOutputClosing(port.id);
         ports_ = std::move(listed);
+        publishTrackOutputs();
         if (changed && onChange)
             onChange();
         return;
     }
     auto *endpoints = ump::Endpoints::getInstance();
     std::vector<Port> listed;
-    std::vector<ump::EndpointId> sources;
+    std::vector<ump::EndpointId> sources, destinations;
     for (const auto &id : endpoints->getEndpoints()) {
         const auto info = endpoints->getEndpoint(id);
         if (!info)
@@ -152,13 +186,14 @@ void MidiPortHost::refresh() {
             p.name = name;
             p.output = true;
             listed.push_back(std::move(p));
+            destinations.push_back(id);
         }
     }
     const auto record = reconciled(listed);
     for (auto &p : listed)
         p.switches = midiPortSwitches(record, p.id);
     sortPorts(listed);
-    bool changed = listed.size() != ports_.size();
+    bool inputsChanged = false;
     // Close every input that is gone or switched off; open those switched on that are not open. A
     // closed input's ring stays until the feed has been told, so the audio thread never reads it freed.
     std::vector<std::unique_ptr<Input>> retired;
@@ -171,7 +206,7 @@ void MidiPortHost::refresh() {
             if (input->connection.isAlive())
                 input->connection.removeConsumer(*input);
             retired.push_back(std::move(input));
-            changed = true;
+            inputsChanged = true;
         }
     }
     for (auto &p : listed) {
@@ -202,19 +237,48 @@ void MidiPortHost::refresh() {
         input->connection.addConsumer(*input);
         *slot = std::move(input);
         p.open = true;
-        changed = true;
+        inputsChanged = true;
     }
-    if (!changed)
-        for (std::size_t i = 0; i < listed.size(); ++i)
-            if (listed[i].id != ports_[i].id || listed[i].name != ports_[i].name || listed[i].open != ports_[i].open ||
-                listed[i].switches != ports_[i].switches) {
-                changed = true;
-                break;
-            }
+    bool outputsChanged = false;
+    for (auto it = outputs_.begin(); it != outputs_.end();) {
+        const auto wanted = std::find_if(listed.begin(), listed.end(), [&](const Port &port) {
+            return port.output && port.switches.track && port.id == it->first;
+        });
+        if (wanted != listed.end() && it->second.isAlive()) {
+            wanted->open = true;
+            ++it;
+            continue;
+        }
+        if (onTrackOutputClosing)
+            onTrackOutputClosing(it->first);
+        it = outputs_.erase(it);
+        outputsChanged = true;
+    }
+    for (auto &p : listed) {
+        if (!p.output || !p.switches.track || p.open)
+            continue;
+        const auto destination = std::find_if(destinations.begin(), destinations.end(), [&](const ump::EndpointId &id) {
+            return "out:" + id.dst.toStdString() == p.id;
+        });
+        if (destination == destinations.end())
+            continue;
+        auto connection = session_->connectOutput(*destination);
+        if (!connection.isAlive())
+            continue;
+        outputs_.emplace_back(p.id, std::move(connection));
+        p.open = true;
+        outputsChanged = true;
+    }
+    const auto isOutput = [](const Port &port) { return !port.input; };
+    inputsChanged = inputsChanged ||
+                    !std::equal(listed.begin(), std::find_if(listed.begin(), listed.end(), isOutput),
+                                ports_.begin(), std::find_if(ports_.begin(), ports_.end(), isOutput));
+    const bool changed = inputsChanged || outputsChanged || listed != ports_;
     ports_ = std::move(listed);
+    publishTrackOutputs();
     publish();
     retired.clear();
-    if (changed && onInputsChanged)
+    if (inputsChanged && onInputsChanged)
         onInputsChanged();
     if (changed && onChange)
         onChange();

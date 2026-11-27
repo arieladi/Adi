@@ -1049,7 +1049,9 @@ void MixerStrip::paintInOut(juce::Graphics &g, int x) const {
     if (rows > 2)
         drawMonitor(g, static_cast<float>(x + 3), 37, 6, record_.monitor);
     chooser(3, outputLabel(), true);
-    chooser(4, "", false);
+    const auto *route = !audio_ && panel_.root.midiOutputRoute ? panel_.root.midiOutputRoute(track_) : nullptr;
+    chooser(4, midiOutputChannelLabel(), route && panel_.root.midiOutputs &&
+            resolveMidiOutput(panel_.root.midiOutputs(), *route));
 }
 const char *MixerStrip::audioInputLabel() const {
     if (!panel_.root.externalAudioInputs)
@@ -1167,9 +1169,79 @@ const char *MixerStrip::outputLabel() const noexcept {
     // (look-live11 row 5).
     if (kind_ == "master")
         return "1/2";
-    if (!audio_)
-        return "No Output";
+    if (!audio_) {
+        const auto &root = panel_.root;
+        const auto *route = root.midiOutputRoute ? root.midiOutputRoute(track_) : nullptr;
+        if (!route)
+            return "No Output";
+        const auto *port = root.midiOutputs ? resolveMidiOutput(root.midiOutputs(), *route) : nullptr;
+        return port ? port->second.c_str() : "Unavailable";
+    }
     return inGroup_ ? "Group" : "Main";
+}
+namespace {
+constexpr std::array<const char *, 16> kMidiOutputChannelNames{
+    "Channel 1", "Channel 2", "Channel 3", "Channel 4", "Channel 5", "Channel 6", "Channel 7", "Channel 8",
+    "Channel 9", "Channel 10", "Channel 11", "Channel 12", "Channel 13", "Channel 14", "Channel 15", "Channel 16"};
+} // namespace
+const char *MixerStrip::midiOutputChannelLabel() const noexcept {
+    const auto *route = !audio_ && panel_.root.midiOutputRoute ? panel_.root.midiOutputRoute(track_) : nullptr;
+    if (!route || route->channel < 1 || route->channel > static_cast<int>(kMidiOutputChannelNames.size()))
+        return "";
+    return kMidiOutputChannelNames[static_cast<std::size_t>(route->channel - 1)];
+}
+std::optional<bool> MixerStrip::midiOutputAt(juce::Point<int> at) const noexcept {
+    if (audio_ || !panel_.root.setMidiOutputRoute)
+        return std::nullopt;
+    if (panel_.vertical()) {
+        if (io_ <= 0)
+            return std::nullopt;
+        const int width = getWidth() - 10;
+        if (juce::Rectangle<int>(4, kMixerTop + 87, width, 13).contains(at))
+            return false;
+        if (juce::Rectangle<int>(4, kMixerTop + 103, width, 13).contains(at))
+            return true;
+    } else if (showsInOut()) {
+        const int rows = std::max(1, (getHeight() - 1) / 17);
+        if (rows > 3 && juce::Rectangle<int>(5, 54, 70, 13).contains(at))
+            return false;
+        if (rows > 4 && juce::Rectangle<int>(5, 71, 70, 13).contains(at))
+            return true;
+    }
+    return std::nullopt;
+}
+juce::PopupMenu MixerStrip::midiOutputMenu(bool channel) {
+    auto &root = panel_.root;
+    const auto *current = root.midiOutputRoute ? root.midiOutputRoute(track_) : nullptr;
+    const auto ports = root.midiOutputs ? root.midiOutputs() : std::span<const MidiOutputPort>{};
+    const auto *selected = current ? resolveMidiOutput(ports, *current) : nullptr;
+    const auto safe = SafePointer<MixerStrip>(this);
+    const auto set = [safe, track = track_](std::optional<MidiOutputRoute> route) {
+        if (safe && safe->panel_.root.setMidiOutputRoute)
+            safe->panel_.root.setMidiOutputRoute(track, std::move(route));
+    };
+    juce::PopupMenu menu;
+    if (channel) {
+        if (current && selected)
+            for (std::size_t i = 0; i < kMidiOutputChannelNames.size(); ++i) {
+                const auto number = static_cast<int>(i + 1);
+                menu.addItem(kMidiOutputChannelNames[i], true, current->channel == number,
+                             [set, route = MidiOutputRoute{selected->first, selected->second, number}] { set(route); });
+            }
+        return menu;
+    }
+    menu.addItem("No Output", true, !current, [set] { set(std::nullopt); });
+    for (const auto &port : ports)
+        menu.addItem(juce::String::fromUTF8(port.second.c_str()), true, &port == selected,
+                     [set, route = MidiOutputRoute{port.first, port.second, current ? current->channel : 1}] { set(route); });
+    if (root.openMidiSettings) {
+        menu.addSeparator();
+        menu.addItem("Configure...", [safe] {
+            if (safe && safe->panel_.root.openMidiSettings)
+                safe->panel_.root.openMidiSettings();
+        });
+    }
+    return menu;
 }
 void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
     // Live 12's In/Out section in the Mixer (manual, the Mixer in Arrangement View): where the track
@@ -1208,7 +1280,9 @@ void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
     drawMonitor(g, 4.f, static_cast<float>(top + 59), 3, record_.monitor);
     label(74, audio_ ? "Audio To" : "MIDI To");
     chooser(87, outputLabel(), true);
-    chooser(103, "", false);
+    const auto *route = !audio_ && panel_.root.midiOutputRoute ? panel_.root.midiOutputRoute(track_) : nullptr;
+    chooser(103, midiOutputChannelLabel(), route && panel_.root.midiOutputs &&
+            resolveMidiOutput(panel_.root.midiOutputs(), *route));
 }
 void MixerStrip::paintMeter(juce::Graphics &g, juce::Rectangle<int> area) const {
     // Live's meter: two dark channels on Live's scale, the level in green, the peak a
@@ -1417,6 +1491,15 @@ void MixerStrip::mouseDown(const juce::MouseEvent &e) {
         showAudioInputMenu();
         return;
     }
+    if (e.eventComponent == this)
+        if (const auto channel = midiOutputAt(e.getPosition())) {
+            auto menu = midiOutputMenu(*channel);
+            if (onMidiOutputMenu)
+                onMidiOutputMenu(std::move(menu));
+            else if (menu.getNumItems() != 0 && isShowing() && getPeer() && getPeer()->getNativeHandle())
+                menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(this).withMousePosition());
+            return;
+        }
     // A click on a Mixer View strip's title bar selects its track, as a click on its header does
     // (Live 12 manual 18.1): Ctrl/Cmd+click picks it apart or lets it go, Shift+click reaches across
     // the tracks between. So Ctrl+G after picking strips groups them (walk-B B10).

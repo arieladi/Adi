@@ -172,6 +172,7 @@ class MixerStrip final : public juce::Component,
     bool onAudioInput(juce::Point<int>) const noexcept;
     juce::PopupMenu audioInputMenu();
     std::function<void(juce::PopupMenu)> onAudioInputMenu;
+    std::function<void(juce::PopupMenu)> onMidiOutputMenu;
     // Whether the sends show, in the row and in the Mixer View: the View menu's Sends (§42.1).
     bool showsSends() const noexcept;
     // The switches the keyboard reaches, in the row's order: the Track Activator, Solo, Arm.
@@ -188,6 +189,7 @@ class MixerStrip final : public juce::Component,
     // Where the track plays to, as its output chooser shows it: Main's outputs (1/2), Main, its
     // group ("Group"), or No Output.
     const char *outputLabel() const noexcept;
+    const char *midiOutputChannelLabel() const noexcept;
     // Main's strip in the Mixer View: each return's Pre/Post switch in its Sends section, as Live's.
     const std::vector<std::unique_ptr<juce::TextButton>> &returnSwitches() const noexcept { return returnSwitches_; }
     // One send per return, the returns in the arrangement's order (ADR-0203 d3): Live's value
@@ -235,6 +237,8 @@ class MixerStrip final : public juce::Component,
     void paintInOut(juce::Graphics &, int x) const;
     const char *audioInputLabel() const;
     void showAudioInputMenu();
+    std::optional<bool> midiOutputAt(juce::Point<int>) const noexcept;
+    juce::PopupMenu midiOutputMenu(bool channel);
 
     // The Mixer View strip's In/Out section, as Live 12's Mixer draws it.
     void paintMixerInOut(juce::Graphics &) const;

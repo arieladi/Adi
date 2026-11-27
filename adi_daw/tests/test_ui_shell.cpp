@@ -15981,6 +15981,98 @@ void selectionArmsTrack(AppCommands &commands, const std::filesystem::path &dir)
     mode(saved);
     document->release();
 }
+void midiOutputChoosers(AppCommands &commands, const std::filesystem::path &dir) {
+    auto portSettings = settings::Value{{"out:synth", {{"track", false}}}};
+    MidiPortHost::Port synth;
+    synth.id = "out:synth";
+    synth.name = "Desktop Synth";
+    synth.output = true;
+    std::vector<std::array<std::uint8_t, 3>> sent;
+    MidiPortHost host([&] { return portSettings; }, {synth}, {}, {},
+                      [&](std::string_view port, std::uint8_t status, std::uint8_t byte1, std::uint8_t byte2) {
+        if (port != synth.id)
+            return false;
+        sent.push_back({status, byte1, byte2});
+        return true;
+    });
+    check(host.trackOutputs().empty(), "SC-404: a disabled Track output is not open");
+    portSettings["out:synth"]["track"] = true;
+    host.refresh();
+    check(host.trackOutputs() == std::vector<MidiOutputPort>{{"out:synth", "Desktop Synth"}},
+          "SC-404: the Track switch opens and publishes the output");
+    check(host.sendTrackOutput(synth.id, 0x95, 60, 90) && host.sendTrackOutput(synth.id, 0xb5, 74, 32) &&
+              sent == std::vector<std::array<std::uint8_t, 3>>{{{0x95, 60, 90}}, {{0xb5, 74, 32}}},
+          "SC-404: the open output can send channel notes and controllers");
+
+    std::string error;
+    auto document = ProjectDocument::open(dir / "midi-output-choosers.adi", true, {}, error);
+    check(document != nullptr, "SC-404: a project for the MIDI Out menus");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "midi-output");
+    std::optional<MidiOutputRoute> route;
+    root.midiOutputs = [&] { return std::span<const MidiOutputPort>(host.trackOutputs()); };
+    root.midiOutputRoute = [&](std::int64_t track) { return track == 2 && route ? &*route : nullptr; };
+    root.setMidiOutputRoute = [&](std::int64_t track, std::optional<MidiOutputRoute> choice) {
+        if (track != 2)
+            return false;
+        route = std::move(choice);
+        return true;
+    };
+    root.setSize(1440, 1200);
+    if (!root.state().inOut)
+        root.command(AppCommands::ToggleInOut);
+    if (!root.state().mixerInOut)
+        root.command(AppCommands::ToggleMixerInOut);
+    root.frame();
+    const auto findMidi = [](MixerPanel &panel) -> MixerStrip * {
+        for (const auto &strip : panel.strips())
+            if (strip->isVisible() && strip->track() == 2)
+                return strip.get();
+        return nullptr;
+    };
+    const auto pick = [](MixerStrip &strip, juce::Point<float> at, const char *choice) {
+        bool picked = false;
+        strip.onMidiOutputMenu = [&](juce::PopupMenu menu) {
+            for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+                const auto &item = it.getItem();
+                if (item.text == choice && item.action) {
+                    item.action();
+                    picked = true;
+                    return;
+                }
+            }
+        };
+        strip.mouseDown(pressAt(strip, at, juce::ModifierKeys::leftButtonModifier));
+        strip.onMidiOutputMenu = {};
+        return picked;
+    };
+    auto *horizontal = findMidi(root.mixer);
+    check(horizontal && pick(*horizontal, {10.f, 57.f}, "Desktop Synth") && route &&
+              route->port == synth.id && route->channel == 1,
+          "SC-404: the Arrangement picks the enabled MIDI port");
+    if (!root.state().mixerView)
+        root.command(AppCommands::ToggleMixerView);
+    root.resizeMixerView(360);
+    root.frame();
+    auto *vertical = findMidi(root.mixerView);
+    check(vertical && pick(*vertical, {10.f, 126.f}, "Channel 6") && route && route->channel == 6 &&
+              std::string_view(vertical->midiOutputChannelLabel()) == "Channel 6",
+          "SC-404: the Mixer changes the chosen port's channel");
+    int closing = 0;
+    host.onTrackOutputClosing = [&](std::string_view port) {
+        if (host.sendTrackOutput(port, 0x85, 60, 0))
+            ++closing;
+    };
+    portSettings["out:synth"]["track"] = false;
+    host.refresh();
+    check(host.trackOutputs().empty() && closing == 1 && !host.sendTrackOutput(synth.id, 0x95, 60, 90),
+          "SC-404: disabling the port allows a final release and closes it");
+    check(vertical && std::string_view(vertical->outputLabel()) == "Unavailable" &&
+              pick(*vertical, {10.f, 110.f}, "No Output") && !route,
+          "SC-404: a closed port keeps its unavailable label until the route is cleared");
+}
 void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "arm-record.adi", true, {}, error);
@@ -25369,6 +25461,7 @@ int main(int argc, char **argv) {
     trace("automationArm", [&] { automationArm(commands, temp.path()); });
     trace("armFollowsSelection", [&] { armFollowsSelection(commands, temp.path()); });
     trace("externalAudioInputMenus", [&] { externalAudioInputMenus(commands, temp.path()); });
+    trace("midiOutputChoosers", [&] { midiOutputChoosers(commands, temp.path()); });
     trace("selectionArmsTrack", [&] { selectionArmsTrack(commands, temp.path()); });
     trace("armAndRecord", [&] { armAndRecord(commands, temp.path()); });
     trace("recordWaitsForPlay", [&] { recordWaitsForPlay(commands, settings, temp.path()); });

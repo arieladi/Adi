@@ -210,6 +210,11 @@ public:
     /// Applying the scalar image leaves the owner's lane/holder pair intact.
     [[nodiscard]] StripControlImage captureControls() const;
     void applyPublishedControls(const StripControlImage&) noexcept;
+    /// The track's scalar Solo/Reference gate and Track Activator. Automation
+    /// belongs to the playing generation and is evaluated on its own clock.
+    [[nodiscard]] bool trackAudible() const noexcept {
+        return hearingGates_.load(std::memory_order_relaxed) == (kAudible | kUnmuted);
+    }
 
     [[nodiscard]] std::shared_ptr<void> sourceLifetime() const override { return keepAlive_; }
 

@@ -24,6 +24,7 @@
 #include "juce/juce_device_loader.hpp"
 #include "juce/plugin_search_settings.hpp"
 #include "app_audio_page.hpp"
+#include "app_midi_output.hpp"
 #include "app_midi_ports.hpp"
 #include "ui_diagnostic_log.hpp"
 #include "ui_export.hpp"
@@ -383,6 +384,15 @@ class AdiApplication final : public juce::JUCEApplication,
                                                             return settings_->get(settings::kNewMidiInputTrackKey).get<bool>();
                                                         });
             midiPorts_->setFeed(&midiFeed_);
+            midiOutput_ = std::make_unique<MidiOutputPump>(*midiPorts_);
+            if (document_)
+                midiOutput_->bind(&document_->session());
+            if (root_)
+                wireMidiOutput(*root_);
+            midiPorts_->onTrackOutputClosing = [this](std::string_view id) {
+                if (midiOutput_)
+                    midiOutput_->closingPort(id);
+            };
             midiPorts_->onInputsChanged = [this] {
                 if (document_)
                     document_->session().resetMidiInput();
@@ -391,7 +401,15 @@ class AdiApplication final : public juce::JUCEApplication,
             // Posted: a refresh can run inside a Settings row's own commit, which the page must outlive.
             midiPorts_->onChange = [this] {
                 juce::MessageManager::callAsync([this] {
-                    if (juce::JUCEApplicationBase::getInstance() != this || !settingsWindow_)
+                    if (juce::JUCEApplicationBase::getInstance() != this)
+                        return;
+                    if (midiOutput_ && document_)
+                        (void)midiOutput_->refresh();
+                    if (root_) {
+                        root_->mixer.repaint();
+                        root_->mixerView.repaint();
+                    }
+                    if (!settingsWindow_)
                         return;
                     auto &panel = settingsWindow_->panel();
                     if (auto *table = dynamic_cast<MidiPortsTable *>(panel.midiPortsTable())) {
@@ -1093,6 +1111,7 @@ class AdiApplication final : public juce::JUCEApplication,
         stopRender();
         stopLibrary();
         stopPluginCatalogue();
+        midiOutput_.reset();
         midiPorts_.reset();
         chooser_.reset();
         replaceProjectPrompt_.reset();
@@ -1209,11 +1228,40 @@ class AdiApplication final : public juce::JUCEApplication,
         bridge_.reset();
         live_.reset();
     }
+    void wireMidiOutput(AdiRootComponent &root) {
+        if (!midiOutput_)
+            return;
+        root.midiOutputs = [this] {
+            return midiPorts_ ? std::span<const MidiOutputPort>(midiPorts_->trackOutputs())
+                              : std::span<const MidiOutputPort>{};
+        };
+        root.midiOutputRoute = [this](std::int64_t track) { return midiOutput_ ? midiOutput_->route(track) : nullptr; };
+        root.setMidiOutputRoute = [this](std::int64_t track, std::optional<MidiOutputRoute> route) {
+            if (!midiOutput_ || !midiOutput_->choose(track, std::move(route))) {
+                if (root_)
+                    root_->say("Choose an open MIDI output on a MIDI track.");
+                return false;
+            }
+            if (root_) {
+                root_->mixer.repaint();
+                root_->mixerView.repaint();
+            }
+            return true;
+        };
+        root.openMidiSettings = [this] {
+            if (applicationCommand(AppCommands::Settings) && settingsWindow_)
+                settingsWindow_->panel().showPage("Tempo & MIDI");
+        };
+        root.mixer.repaint();
+        root.mixerView.repaint();
+    }
     void closeProject(bool takeSettled) {
         if (!document_)
             return;
         const auto path = document_->store().path();
         const bool mayDiscard = takeSettled && document_->pendingParameterGestures().empty();
+        if (midiOutput_)
+            midiOutput_->bind(nullptr);
         document_.reset();
         if (untitledIdentity_) {
             if (mayDiscard && discardUntouchedProject(path, *untitledIdentity_)) {
@@ -1311,6 +1359,8 @@ class AdiApplication final : public juce::JUCEApplication,
         releaseWindow(window_, root_);
         closeProject(takeSettled);
         document_ = std::move(next);
+        if (midiOutput_)
+            midiOutput_->bind(&document_->session());
         projectPlugins_ = std::move(plugins);
         document_->pluginRouteDefault = [](const std::string &format, const std::string &uid)
             -> std::optional<engine::RouteChoice> {
@@ -1335,6 +1385,7 @@ class AdiApplication final : public juce::JUCEApplication,
                                                        document_->views(),
                                                        document_->sessionState(), "main");
         root_ = root.get();
+        wireMidiOutput(*root);
         root->sendComputerMidi = [this](const engine::Event &event) {
             (void)midiFeed_.pushComputerMidi(juce::Time::getMillisecondCounterHiRes(), event);
         };
@@ -1795,8 +1846,12 @@ class AdiApplication final : public juce::JUCEApplication,
             return ok;
         };
         root->afterEdit = [this] {
-            if (!document_->synchronise())
+            if (!document_->synchronise()) {
                 report(document_->error());
+            } else if (midiOutput_) {
+                if (const auto snapshot = document_->view().current())
+                    midiOutput_->follow(*snapshot);
+            }
         };
         // The audio clips' waveforms, from the document's own worker (N40).
         root->arrangement.waveforms = &document_->waveforms();
@@ -2907,6 +2962,7 @@ class AdiApplication final : public juce::JUCEApplication,
     // processor and the bridge that pump it, so it outlives all three.
     MidiInputFeed midiFeed_;
     std::unique_ptr<MidiPortHost> midiPorts_;
+    std::unique_ptr<MidiOutputPump> midiOutput_;
     std::uint64_t midiSeen_ = 0;
     juce::uint32 midiLitUntil_ = 0;
     struct PendingProjectOpen {

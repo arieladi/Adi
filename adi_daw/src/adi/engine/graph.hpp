@@ -169,6 +169,7 @@ struct NodeIo {
     std::int32_t configuredLatency = 0; ///< this graph publication's cached slot latency
     bool exporting = false; ///< explicit quality intent, not inferred from transport state
     const DeviceTransport* deviceTransport = nullptr; ///< valid only during this call
+    std::int64_t streamTimeSamples = -1; ///< physical stream sample at the start of this block
 
     /// This call is at full width: `out64` is the buffer to write.
     [[nodiscard]] bool wide() const noexcept { return out64 != nullptr; }
@@ -1429,6 +1430,7 @@ private:
     NodePreparePolicy nodePreparePolicy_ = NodePreparePolicy::PrepareAll;
     std::int32_t renderedFrames_ = 0;
     std::uint64_t renderBlock_ = 0;
+    std::int64_t streamTimeSamples_ = -1;
     bool exporting_ = false;
     bool reverseWithinLevel_ = false;
     std::string error_;
