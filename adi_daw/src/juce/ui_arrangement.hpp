@@ -423,7 +423,7 @@ class ArrangementCanvas final : public juce::Component,
     bool copying_ = false;
     bool movingToNewTrack_ = false;
     bool inTrackDropArea(juce::Point<int>) const;
-    bool contextMenuPress_ = false;
+    bool ignoreDragAndRelease_ = false;
     // The offset the drag gives every selected clip: the dragged clip's, stopped where the earliest
     // of them reaches the arrangement's start.
     std::int64_t movingDelta() const noexcept { return movingTo_ - movingFrom_; }

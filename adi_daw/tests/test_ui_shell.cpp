@@ -10227,6 +10227,17 @@ void clipToNewTrack(AppCommands &commands, const std::filesystem::path &dir) {
     };
     const auto sourceChain = devicesOn(1);
     const auto before = submitter.nextUndo();
+    const auto cancelledDrop = dragAt(canvas, from, to);
+    canvas.mouseDown(pressAt(canvas, from));
+    canvas.mouseDrag(cancelledDrop);
+    check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)), "SC-372: Escape cancels an active clip drag");
+    canvas.mouseDrag(cancelledDrop);
+    canvas.mouseUp(cancelledDrop);
+    root.frame();
+    const auto afterCancel = submitter.nextUndo();
+    check(before && afterCancel && before->txnId == afterCancel->txnId && root.reader().findTrack(1)->clips.size() == 2,
+          "SC-372: releasing a cancelled drag creates no track or edit");
+
     for (const bool copy : {false, true}) {
 #if JUCE_MAC
         const juce::ModifierKeys modifier(copy ? juce::ModifierKeys::altModifier : 0);

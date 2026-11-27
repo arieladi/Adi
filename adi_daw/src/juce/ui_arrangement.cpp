@@ -3825,8 +3825,8 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     pointDrag_.reset();
     chosenPoint_.reset(); // chosen again below when the press is on a breakpoint
     pointAdded_ = false;
-    contextMenuPress_ = e.mods.isPopupMenu();
-    if (contextMenuPress_) {
+    ignoreDragAndRelease_ = e.mods.isPopupMenu();
+    if (ignoreDragAndRelease_) {
         view.select(e.x, e.y, view.snaps(e.mods), ArrangementView::SelectionPurpose::ContextMenu);
         // In Automation Mode the menu is the envelope's too: its lane's Re-Enable Automation (AU-04).
         view.contextMenu(e.getScreenPosition(), false, view.automationLaneAt(e.y));
@@ -4015,7 +4015,7 @@ void ArrangementCanvas::mouseMove(const juce::MouseEvent &e) {
                                         : juce::MouseCursor::NormalCursor);
 }
 void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
-    if (contextMenuPress_ || e.mods.isPopupMenu())
+    if (ignoreDragAndRelease_ || e.mods.isPopupMenu())
         return;
     if (automationStroke_) {
         if (view.root.automationMode() && view.root.drawMode())
@@ -4173,7 +4173,8 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
     view.frame(true);
 }
 void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
-    if (std::exchange(contextMenuPress_, false))
+    panning = false;
+    if (std::exchange(ignoreDragAndRelease_, false))
         return;
     if (automationStroke_) {
         const bool drawing = view.root.automationMode() && view.root.drawMode();
@@ -4611,10 +4612,24 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &k) {
     }
     if (k == juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0))
         return view.selectionMenu(false);
-    if (k == juce::KeyPress::escapeKey && view.headers.focusSelected()) {
-        chosenPoint_.reset();
-        selectedFade_.reset();
-        return true;
+    if (k == juce::KeyPress::escapeKey) {
+        if (moving_ != 0 || resizing_ != 0 || rangeDrag_ || pointDrag_ || fadeDrag_ || panning) {
+            moving_ = resizing_ = 0;
+            rangeDrag_.reset();
+            pointDrag_.reset();
+            fadeDrag_.reset();
+            panning = false;
+            if (std::exchange(movingToNewTrack_, false))
+                clearDropPreview();
+            ignoreDragAndRelease_ = true;
+            repaint();
+            return true;
+        }
+        if (view.headers.focusSelected()) {
+            chosenPoint_.reset();
+            selectedFade_.reset();
+            return true;
+        }
     }
     // U folds or unfolds the selected track; Alt+U unfolds every track.
     if (k == juce::KeyPress('u')) {
