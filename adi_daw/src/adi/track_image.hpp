@@ -11,6 +11,15 @@ Payload captureTrackForCopy(SQLite::Database &, std::int64_t);
 // been cut since capture, so new identities also skip every captured identity.
 Payload copyTrackContents(SQLite::Database &, const Payload &capture, std::int64_t parent, std::int64_t index,
                           std::int64_t retainedDeviceId = 0);
+struct ClipDropTrack {
+    Payload contents;
+    std::int64_t id = 0, clip = 0;
+    std::optional<OpRequest> moveEnvelopes;
+};
+// Clone the source track's device chain and static settings. Copy carries the one clip; Move
+// keeps the original clip id and transfers its envelopes to the cloned device/track lanes.
+ClipDropTrack copyTrackForClipDrop(SQLite::Database &, std::int64_t source, std::int64_t clip, bool copy,
+                                  std::int64_t parent, std::int64_t index, std::int64_t retainedDeviceId = 0);
 // Read-only causal source rows for render fingerprints. Includes restrictive
 // FK dependants, with no delete/restore safety relaxation. Freeze metadata and
 // purely visual/controller layout rows are excluded to avoid self-reference.
