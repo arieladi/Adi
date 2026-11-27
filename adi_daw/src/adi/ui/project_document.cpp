@@ -3329,7 +3329,8 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     const auto availableInputs = static_cast<std::uint32_t>(std::max(0, inputs));
     const bool hasHardwareTargets = std::any_of(armed.audio.begin(), armed.audio.end(), [&](auto id) {
         const auto *track = current->findTrack(id);
-        return track && !isResamplingInput(track->inputRef);
+        return track && !trackAudioInput(id) && !isResamplingInput(track->inputRef) &&
+               !isNoAudioInput(track->inputRef);
     });
     if (hasHardwareTargets && availableInputs == 0 && !externalAudioInputs_) {
         error_ = "The audio device has no inputs to record from. Choose an input device in the Settings' Audio page.";

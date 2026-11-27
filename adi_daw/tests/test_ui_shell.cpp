@@ -15759,6 +15759,11 @@ void trackAudioInputMenus(AppCommands &commands, const std::filesystem::path &di
     check(root.command(AppCommands::Undo) &&
               document->trackAudioInput(4) == engine::TrackInputRoute{4, 77, engine::Tap::PostFx},
           "SC-277: one Undo restores the track input and the old input choice");
+    document->prepare(48000, 64);
+    check(root.submitEdit("track.setArm", {{"id", 4}, {"armed", true}}, "Arm Track") &&
+              document->startRecording(0, 0, false) && document->recording(),
+          "SC-277: a tap-only project can record when the audio device has zero inputs");
+    document->release();
 }
 void trackAudioOutputMenus(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
