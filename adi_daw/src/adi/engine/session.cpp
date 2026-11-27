@@ -222,7 +222,7 @@ struct Session::MidiOutputSink final : Node {
                 } else if (event.dim == static_cast<std::uint16_t>(ExpressionDim::Pressure)) {
                     wire(0xd0, unitByte(event.value), 0, 2);
                 } else if (event.dim == static_cast<std::uint16_t>(ExpressionDim::Timbre)) {
-                    wire(0xb0, kTimbreCc, unitByte(event.value));
+                    wire(0xb0, kCtrlTimbre, unitByte(event.value));
                 }
                 break;
             default:
