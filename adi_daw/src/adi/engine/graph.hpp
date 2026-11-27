@@ -44,6 +44,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -115,6 +116,8 @@ struct TransportInfo {
     const Transport* deviceClock = nullptr;
     const void* deviceClockContext = nullptr;
     DeviceTransport (*devicePosition)(const void*, std::int64_t) noexcept = nullptr;
+    /// Sorted recording destinations whose outgoing audio stays out of Main for this slice.
+    std::span<const std::int64_t> resamplingTracks{};
 };
 
 /// What a node is handed for one SEGMENT of one block.
@@ -816,6 +819,7 @@ public:
 
 private:
     friend class Graph;
+    bool resamplingSuppressed_ = false; // graph's audio-thread slice gate, independent of line history
     void manageGraph(std::atomic<std::uint64_t>* sequence,std::atomic<std::int32_t>* target) noexcept {
         graphSequence_=sequence;graphTarget_=target;graphWarmTarget_=0;
     }
@@ -934,7 +938,8 @@ public:
     /// `from` feeds `to`. Multiple edges into one node are SUMMED, which is
     /// what makes a group a node with no device rather than a special case
     /// (ADR-0044).
-    bool connect(NodeId from, NodeId to, Bus bus = Bus::Main);
+    /// Set `sourceTrack` on the final edge of an outgoing track route.
+    bool connect(NodeId from, NodeId to, Bus bus = Bus::Main, std::int64_t sourceTrack = 0);
     /// Owner only. Whether adding a dependency from `from` to `to` closes a loop.
     [[nodiscard]] bool wouldCycle(NodeId from, NodeId to) const;
 
@@ -1029,6 +1034,7 @@ public:
     /// False (and clears output) for an invalid node, stale/unprepared graph or
     /// a frame count different from the last successful process call.
     [[nodiscard]] bool copyNodeOutput(NodeId, const AudioIo&) const noexcept;
+    [[nodiscard]] bool copyMainOutput(const AudioIo& io) const noexcept { return copyNodeOutput(output_, io); }
     /// Cached arrival + node latency, at the same output point. No device call.
     [[nodiscard]] std::optional<std::int64_t> outputLatencyOf(NodeId) const noexcept;
 
@@ -1308,6 +1314,15 @@ private:
     static constexpr std::uint64_t kLinesUnchecked = ~std::uint64_t{0};
 
     std::vector<std::pair<Node*, NodeId>> bypassNodes_;
+    struct OutgoingAudio {
+        std::int64_t track;
+        NodeId to;
+        Bus bus;
+        std::size_t input;
+    };
+    std::vector<OutgoingAudio> outgoingAudio_;
+    bool resamplingActive_ = false;
+    void applyResamplingTracks(std::span<const std::int64_t>) noexcept;
 
     bool topoSort();
 
@@ -1325,7 +1340,7 @@ private:
     /// `accumulate`, so the count of live inputs, the choice of the last and
     /// the reads skipped cannot disagree: the message thread moves `busy()`
     /// (an offer, a collection) between any two reads of it.
-    [[nodiscard]] static bool idle(const Slot& src, const DelayLine& delay) noexcept;
+    [[nodiscard]] bool idle(const Slot& src, const DelayLine& delay) const noexcept;
 
     /// Accumulate one input's segment into a mix buffer. `first` copies, the
     /// rest add -- which is the whole of ADR-0044's summing, and why a group

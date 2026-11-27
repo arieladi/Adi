@@ -6,6 +6,7 @@
 #include "adi/engine/transport.hpp"
 #include "adi/audio/io_audit.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -15,6 +16,7 @@
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 namespace adi::engine {
 namespace fs=std::filesystem;
 std::optional<std::int64_t> recordingPlacementStart(std::int64_t startSample,
@@ -120,7 +122,10 @@ fs::path reserve(const fs::path& parent) {
     }
     throw std::runtime_error("cannot reserve recording directory");
 }
-struct Job {
+constexpr std::uint32_t hardwareChannels = 64, mainChannels = 2;
+using CaptureChannel = std::pair<RecordingSource, std::uint32_t>;
+}
+struct AudioInputRecorder::Job {
     static constexpr std::size_t maxPreviewBins = 4096;
     static constexpr std::uint64_t firstPreviewBinFrames = 64;
     static constexpr auto previewInterval = std::chrono::milliseconds(50);
@@ -130,7 +135,8 @@ struct Job {
     fs::path directory;
     std::vector<RecordedTrack> tracks;
     std::vector<std::int64_t> trackIds;
-    std::vector<std::uint32_t> inputChannels;
+    std::vector<std::int64_t> mainTrackIds;
+    std::vector<CaptureChannel> inputChannels;
     std::vector<std::vector<std::size_t>> mappings;
     std::vector<std::unique_ptr<AudioRecordingSink>> writers;
     std::vector<std::vector<float>> output;
@@ -311,8 +317,8 @@ struct Job {
         publishPreview(Clock::now());
         done.store(true,std::memory_order_release);
     }
-    bool capture(const AudioIo& io,const Transport& transport,RecordingPunch punch,
-                 const RecordingPunchWindow& window,const TempoMap* clock,std::uint64_t clockGeneration)noexcept {
+    bool preflight(const AudioIo& io,const Transport& transport,RecordingPunch punch,
+                   const RecordingPunchWindow& window,const TempoMap* clock,std::uint64_t clockGeneration)noexcept {
         if(failure.load(std::memory_order_relaxed)!=RecordingFailure::None || transportEnded.load(std::memory_order_relaxed))return false;
         if(begun && !spec.loop && window!=punchWindow){fail(RecordingFailure::Discontinuity);return false;}
         if(!transport.playing() || punch==RecordingPunch::After) {
@@ -326,7 +332,11 @@ struct Job {
         if(io.frames==0)return false;
         if(io.frames<0 || static_cast<std::uint32_t>(io.frames)>spec.maxFrames){fail(RecordingFailure::BlockSize);return false;}
         const auto frames=static_cast<std::uint32_t>(io.frames);
-        for(const auto channel:inputChannels)if(!io.in || io.numIn<=0 || channel>=static_cast<std::uint32_t>(io.numIn) || !io.in[channel]){fail(RecordingFailure::MissingInput);return false;}
+        for(const auto& [source,channel]:inputChannels)
+            if(source==RecordingSource::Hardware && (!io.in || io.numIn<=0 ||
+               channel>=static_cast<std::uint32_t>(io.numIn) || !io.in[channel])) {
+                fail(RecordingFailure::MissingInput);return false;
+            }
         const auto position=spec.loop?transport.sampleAt(0):transport.position();
         if(position<0 || io.streamTimeSamples<0 || io.streamTimeSamples>std::numeric_limits<std::int64_t>::max()-frames ||
            (begun && (position!=nextTimeline || io.streamTimeSamples!=nextStream))){fail(RecordingFailure::Discontinuity);return false;}
@@ -361,6 +371,23 @@ struct Job {
         }
         const auto head=written.load(std::memory_order_relaxed),tail=read.load(std::memory_order_acquire);
         if(head>std::numeric_limits<std::uint64_t>::max()-frames || head-tail+frames>spec.ringFrames){fail(RecordingFailure::Overflow);return false;}
+        return true;
+    }
+    bool write(const AudioIo& io,const Transport& transport,const RecordingPunchWindow& window,
+               std::span<const float* const> main)noexcept {
+        // Cancellation or a writer failure may have arrived while Main was rendering.
+        if(failure.load(std::memory_order_acquire)!=RecordingFailure::None)return false;
+        std::array<const float*,hardwareChannels+mainChannels> planes;
+        std::size_t plane=0;
+        for(const auto& [source,channel]:inputChannels) {
+            if(source==RecordingSource::Main && (channel>=main.size() || !main[channel])) {
+                fail(RecordingFailure::MissingInput);return false;
+            }
+            planes[plane++]=source==RecordingSource::Hardware?io.in[channel]:main[channel];
+        }
+        const auto frames=static_cast<std::uint32_t>(io.frames);
+        const auto head=written.load(std::memory_order_relaxed);
+        const auto position=spec.loop?transport.sampleAt(0):transport.position();
         if(spec.loop)for(std::int64_t offset=0;offset<frames;) {
             const auto at=transport.sampleAt(offset),count=transport.contiguousFrames(offset,frames-offset);
             if(passCount==0 || passes[passCount-1].timelineEndSample!=at)
@@ -368,7 +395,7 @@ struct Job {
             auto& pass=passes[passCount-1];pass.frames+=static_cast<std::uint64_t>(count);pass.timelineEndSample=at+count;offset+=count;
         }
         for(std::uint32_t frame=0;frame<frames;++frame)for(std::size_t channel=0;channel<inputChannels.size();++channel)
-            ring[static_cast<std::size_t>((head+frame)%spec.ringFrames)*inputChannels.size()+channel]=io.in[inputChannels[channel]][frame];
+            ring[static_cast<std::size_t>((head+frame)%spec.ringFrames)*inputChannels.size()+channel]=planes[channel][frame];
         if(!begun){
             if(!spec.loop)punchWindow=window;
             firstSample.store(position,std::memory_order_relaxed);transportRevision=transport.revision();begun=true;
@@ -378,8 +405,6 @@ struct Job {
         return true;
     }
 };
-struct State final:Sequenced {std::shared_ptr<Job> job;};
-}
 AudioRecordingResult AudioRecordingResult::fromMemory(const AudioMemorySnapshot& memory,const AudioMemoryTakeSpec& spec) {
     AudioRecordingResult result;result.failure=RecordingFailure::InvalidCapture;fs::path owned;
     try {
@@ -409,9 +434,11 @@ AudioRecordingResult AudioRecordingResult::fromMemory(const AudioMemorySnapshot&
     return result;
 }
 struct AudioInputRecorder::Impl {
+    struct State final:Sequenced {std::shared_ptr<Job> job;};
     std::unique_ptr<SnapshotPublisher<State>> published=std::make_unique<SnapshotPublisher<State>>();
     std::shared_ptr<Job> job;
     std::uint64_t stoppedSeq=0;
+    std::uint64_t driverSlice=0; // audio thread only
 };
 AudioInputRecorder::AudioInputRecorder():impl_(std::make_unique<Impl>()){}
 AudioInputRecorder::~AudioInputRecorder()=default;
@@ -430,14 +457,22 @@ bool AudioInputRecorder::start(const AudioRecordingSpec& spec,std::string& error
         if(spec.format!=audio::WavFormat::Float32 && spec.format!=audio::WavFormat::Pcm16 && spec.format!=audio::WavFormat::Pcm24)throw std::runtime_error("invalid recording encoding");
         if(spec.loop && (spec.loop->beginSample<0 || spec.loop->endSample<=spec.loop->beginSample || spec.loop->maxPasses==0 || spec.loop->maxPasses>65536))
             throw std::runtime_error("invalid recording loop bounds or pass capacity");
-        auto job=std::make_shared<Job>();job->spec=spec;std::set<std::int64_t> targetIds;std::set<std::uint32_t> channels;
+        auto job=std::make_shared<Job>();job->spec=spec;std::set<std::int64_t> targetIds;std::set<CaptureChannel> channels;
         if(spec.loop)job->passes.resize(spec.loop->maxPasses);
         for(const auto& target:spec.targets) {
-            if(target.trackId<=0 || !targetIds.insert(target.trackId).second || target.channels.empty() || target.channels.size()>64)throw std::runtime_error("invalid or duplicate recording track");
+            if(target.trackId<=0 || !targetIds.insert(target.trackId).second || target.channels.empty() ||
+               target.channels.size()>hardwareChannels)throw std::runtime_error("invalid or duplicate recording track");
+            if(target.source!=RecordingSource::Hardware && target.source!=RecordingSource::Main)
+                throw std::runtime_error("invalid recording source");
+            const auto limit=target.source==RecordingSource::Main?mainChannels:hardwareChannels;
             std::set<std::uint32_t> unique;
-            for(const auto channel:target.channels)if(channel>=64 || !unique.insert(channel).second)throw std::runtime_error("invalid or duplicate input channel");
-            channels.insert(target.channels.begin(),target.channels.end());
+            for(const auto channel:target.channels) {
+                if(channel>=limit || !unique.insert(channel).second)throw std::runtime_error("invalid or duplicate input channel");
+                channels.emplace(target.source,channel);
+            }
+            if(target.source==RecordingSource::Main)job->mainTrackIds.push_back(target.trackId);
         }
+        std::sort(job->mainTrackIds.begin(),job->mainTrackIds.end());
         if(static_cast<std::uint64_t>(spec.ringFrames)*channels.size()*sizeof(float)>256ULL*1024*1024)throw std::runtime_error("recording ring exceeds memory bound");
         job->trackIds.assign(targetIds.begin(),targetIds.end());
         job->inputChannels.assign(channels.begin(),channels.end());job->ring.resize(static_cast<std::size_t>(spec.ringFrames)*channels.size());job->readBuffer.resize(4096*channels.size());
@@ -447,20 +482,22 @@ bool AudioInputRecorder::start(const AudioRecordingSpec& spec,std::string& error
             const auto width=static_cast<std::uint16_t>(target.channels.size());
             job->tracks.push_back({target.trackId,width,file,spec.loop ? std::nullopt : target.placementOffsetSamples});
             std::vector<std::size_t> mapping;
-            for(const auto channel:target.channels)mapping.push_back(static_cast<std::size_t>(std::lower_bound(job->inputChannels.begin(),job->inputChannels.end(),channel)-job->inputChannels.begin()));
+            for(const auto channel:target.channels)
+                mapping.push_back(static_cast<std::size_t>(std::lower_bound(job->inputChannels.begin(),job->inputChannels.end(),
+                    CaptureChannel{target.source,channel})-job->inputChannels.begin()));
             job->mappings.push_back(std::move(mapping));job->output.emplace_back(4096*target.channels.size());
             auto writer=factory?factory(file,spec.sampleRate,width,spec.format):std::make_unique<WaveSink>(file,spec.sampleRate,width,spec.format);
             if(!writer)throw std::runtime_error("recording writer was not created");
             job->writers.push_back(std::move(writer));
         }
         job->worker=std::thread([raw=job.get()]{raw->run();});
-        auto state=std::make_unique<State>();state->job=job;impl_->published->publish(std::move(state));impl_->job=std::move(job);impl_->stoppedSeq=0;error.clear();return true;
+        auto state=std::make_unique<Impl::State>();state->job=job;impl_->published->publish(std::move(state));impl_->job=std::move(job);impl_->stoppedSeq=0;error.clear();return true;
     }catch(const std::exception& exception){error=exception.what();if(!owned.empty()){std::error_code cleanup;fs::remove_all(owned,cleanup);}return false;}
 }
 void AudioInputRecorder::stop(bool cancel) {
     if(!impl_->job)return;
     if(cancel){impl_->job->discardRequested=true;impl_->job->fail(RecordingFailure::Cancelled);}
-    if(impl_->stoppedSeq==0){impl_->published->publish(std::make_unique<State>());impl_->stoppedSeq=impl_->published->publishedSeq();}
+    if(impl_->stoppedSeq==0){impl_->published->publish(std::make_unique<Impl::State>());impl_->stoppedSeq=impl_->published->publishedSeq();}
 }
 std::optional<AudioRecordingResult> AudioInputRecorder::poll(bool deviceStopped) {
     auto& job=impl_->job;if(!job)return {};
@@ -504,7 +541,7 @@ std::optional<AudioRecordingResult> AudioInputRecorder::poll(bool deviceStopped)
     }
     result.files_=std::make_shared<AudioRecordingResult::Files>();result.files_->directory=job->directory;
     job.reset();
-    if(deviceStopped)impl_->published=std::make_unique<SnapshotPublisher<State>>();
+    if(deviceStopped)impl_->published=std::make_unique<SnapshotPublisher<Impl::State>>();
     else impl_->published->collect();
     impl_->stoppedSeq=0;
     if(result.failure==RecordingFailure::Cancelled) {
@@ -513,12 +550,34 @@ std::optional<AudioRecordingResult> AudioInputRecorder::poll(bool deviceStopped)
     }
     return result;
 }
+AudioInputRecorder::Slice::Slice(Job& job,const AudioIo& io,const Transport& transport,
+                                 const RecordingPunchWindow& window,const std::uint64_t& driverSlice) noexcept
+    :job_(&job),io_(io),transport_(&transport),window_(window),driverSlice_(&driverSlice),slice_(driverSlice) {}
+bool AudioInputRecorder::Slice::valid() const noexcept {
+    return job_ && *driverSlice_==slice_;
+}
+std::span<const std::int64_t> AudioInputRecorder::Slice::tracks() const noexcept {
+    return valid()?std::span<const std::int64_t>{job_->trackIds}:std::span<const std::int64_t>{};
+}
+std::span<const std::int64_t> AudioInputRecorder::Slice::resamplingTracks() const noexcept {
+    return valid()?std::span<const std::int64_t>{job_->mainTrackIds}:std::span<const std::int64_t>{};
+}
+bool AudioInputRecorder::Slice::write(std::span<const float* const> main) noexcept {
+    if(!valid() || std::exchange(finished_,true))return false;
+    return job_->write(io_,*transport_,window_,main);
+}
+AudioInputRecorder::Slice AudioInputRecorder::beginCapture(const AudioIo& io,const Transport& transport,
+    RecordingPunch punch,const RecordingPunchWindow& window,const TempoMap* clock,std::uint64_t clockGeneration) noexcept {
+    ++impl_->driverSlice;
+    SnapshotPublisher<Impl::State>::AudioRead state(*impl_->published);
+    if(state.valid() && state->job && state->job->preflight(io,transport,punch,window,clock,clockGeneration))
+        return Slice(*state->job,io,transport,window,impl_->driverSlice);
+    return {};
+}
 std::span<const std::int64_t> AudioInputRecorder::capture(const AudioIo& io,const Transport& transport,
                                                         RecordingPunch punch,const RecordingPunchWindow& window,
                                                         const TempoMap* clock,std::uint64_t clockGeneration)noexcept {
-    SnapshotPublisher<State>::AudioRead state(*impl_->published);
-    if(state.valid() && state->job && state->job->capture(io,transport,punch,window,clock,clockGeneration))
-        return state->job->trackIds;
-    return {};
+    auto slice=beginCapture(io,transport,punch,window,clock,clockGeneration);
+    return slice.write()?slice.tracks():std::span<const std::int64_t>{};
 }
 }

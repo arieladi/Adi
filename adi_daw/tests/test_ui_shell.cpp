@@ -15818,9 +15818,21 @@ void externalAudioInputMenus(AppCommands &commands, const std::filesystem::path 
     root.frame();
     auto *vertical = findAudio(root.mixerView);
     check(vertical != nullptr, "SC-23: the Mixer View exposes the same track input");
-    if (vertical)
+    if (vertical) {
         choose(*vertical, {12.f, 54.f}, "Spoken word", "ext:mono:2", "Keys");
-    check(configured == 2, "SC-23: both input menus reach Audio Settings");
+        choose(*vertical, {12.f, 38.f}, "Resampling", "resampling", "Spoken word");
+        root.frame();
+        vertical = findAudio(root.mixerView);
+        if (vertical) {
+            int channelMenus = 0;
+            vertical->onAudioInputMenu = [&](juce::PopupMenu) { ++channelMenus; };
+            vertical->mouseDown(pressAt(*vertical, {12.f, 54.f}, juce::ModifierKeys::leftButtonModifier));
+            vertical->onAudioInputMenu = {};
+            check(channelMenus == 0, "SC-269: the stereo Main input has no external channel chooser");
+            choose(*vertical, {12.f, 38.f}, "Keys", "ext:stereo:5", "Resampling");
+        }
+    }
+    check(configured == 4, "SC-23 and SC-269: both views and input modes reach Audio Settings");
     document->release();
 }
 // SC-257: deferred Arrangement Record is UI intent until playback begins.

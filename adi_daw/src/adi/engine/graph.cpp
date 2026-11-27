@@ -58,12 +58,20 @@ bool Graph::preparationCurrent() const noexcept {
     return true;
 }
 
-bool Graph::connect(NodeId from, NodeId to, Bus bus) {
+bool Graph::connect(NodeId from, NodeId to, Bus bus, std::int64_t sourceTrack) {
     const auto n = static_cast<NodeId>(slots_.size());
     if (from < 0 || from >= n || to < 0 || to >= n || from == to) return false;
     Slot& dst = slots_[static_cast<std::size_t>(to)];
-    if (bus == Bus::Sidechain) dst.sidechains.push_back(from);
-    else                       dst.inputs.push_back(from);
+    auto& edges = bus == Bus::Sidechain ? dst.sidechains : dst.inputs;
+    edges.push_back(from);
+    if (sourceTrack != 0) {
+        try {
+            outgoingAudio_.push_back({sourceTrack, to, bus, edges.size() - 1});
+        } catch (...) {
+            edges.pop_back();
+            throw;
+        }
+    }
     prepared_ = false;
     return true;
 }
@@ -207,6 +215,7 @@ bool Graph::topoSort() {
 // ---------------------------------------------------------------------------
 
 void DelayLine::prepare(std::int32_t channels, std::int32_t capacity, bool wide) {
+    resamplingSuppressed_ = false;
     graphSequence_=nullptr;graphTarget_=nullptr;graphWarmTarget_=graphActiveTarget_=0;
     channels_ = channels > 0 ? channels : 0;
     capacity_ = capacity > 0 ? capacity : 0;
@@ -1319,8 +1328,21 @@ std::int32_t Graph::adoptEventHistory(const Graph& old) noexcept {
 // process
 // ---------------------------------------------------------------------------
 
-bool Graph::idle(const Slot& src, const DelayLine& delay) noexcept {
-    return src.zeroed && !delay.busy() && delay.delay() == 0;
+void Graph::applyResamplingTracks(std::span<const std::int64_t> tracks) noexcept {
+    resamplingActive_ = !tracks.empty();
+    if (!resamplingActive_) return;
+    for (std::size_t i = 0; i < outgoingAudio_.size(); ++i) {
+        const auto& route = outgoingAudio_[i];
+        auto& slot = slots_[static_cast<std::size_t>(route.to)];
+        auto& delays = route.bus == Bus::Sidechain ? slot.sideDelays : slot.inDelays;
+        delays[route.input].resamplingSuppressed_ =
+            std::binary_search(tracks.data(), tracks.data() + tracks.size(), route.track);
+    }
+}
+
+bool Graph::idle(const Slot& src, const DelayLine& delay) const noexcept {
+    return (resamplingActive_ && delay.resamplingSuppressed_) ||
+           (src.zeroed && !delay.busy() && delay.delay() == 0);
 }
 
 template <typename T>
@@ -1366,7 +1388,16 @@ void Graph::accumulate(RenderState& r, std::vector<Acc*>& dst, const Slot& src, 
         if (first)
             for (std::size_t c = 0; c < ch; ++c)
                 std::memset(dst[c] + begin, 0, n * sizeof(Acc));
-        delay.forget();   // its ring went unwritten
+        if (resamplingActive_ && delay.resamplingSuppressed_ && (delay.busy() || delay.delay() != 0)) {
+            // A punch can open this route again in the next slice. Keep its
+            // compensation history and retaps moving while discarding its audio.
+            const auto edge = delay.beginEdge();
+            for (std::size_t c = 0; c < ch; ++c)
+                delay.process(edge, static_cast<std::int32_t>(c), from[c] + begin, scratch<Src>(r), frames);
+            delay.endEdge(edge, src.silent);
+        } else {
+            delay.forget(); // its ring went unwritten
+        }
         ++r.stats.inputsSkipped;
         return;
     }
@@ -2172,6 +2203,7 @@ void Graph::process(const AudioIo& io) noexcept {
         ((std::uint64_t{1} << 63) | (directSerial.fetch_add(1, std::memory_order_relaxed) + 1));
     pinPhysicalPdc(renderBlock_);
     exporting_ = io.exporting;
+    applyResamplingTracks(io.transport ? io.transport->resamplingTracks : std::span<const std::int64_t>{});
 
     ++stats_.blocks;
     render_.stats=GraphStats{};

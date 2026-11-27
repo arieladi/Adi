@@ -984,6 +984,8 @@ void ProjectDocument::setInputChannels(std::int32_t inputs) {
 }
 std::span<const std::uint32_t> ProjectDocument::channelsForInput(const std::optional<std::string> &ref,
                                                                 std::int32_t legacyCount) const noexcept {
+    if (isResamplingInput(ref))
+        return {};
     if (externalAudioInputs_) {
         if (const auto *input = resolveExternalAudioInput(*externalAudioInputs_, ref))
             return input->channels;
@@ -3202,7 +3204,11 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         return true;
     }
     const auto availableInputs = static_cast<std::uint32_t>(std::max(0, inputs));
-    if (!armed.audio.empty() && availableInputs == 0 && !externalAudioInputs_) {
+    const bool hasHardwareTargets = std::any_of(armed.audio.begin(), armed.audio.end(), [&](auto id) {
+        const auto *track = current->findTrack(id);
+        return track && !isResamplingInput(track->inputRef);
+    });
+    if (hasHardwareTargets && availableInputs == 0 && !externalAudioInputs_) {
         error_ = "The audio device has no inputs to record from. Choose an input device in the Settings' Audio page.";
         return false;
     }
@@ -3262,6 +3268,10 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     spec.ringFrames = std::max<std::uint32_t>(spec.sampleRate * 2, spec.maxFrames * 8);
     for (const auto id : armed.audio) {
         const auto *track = current->findTrack(id);
+        if (track && isResamplingInput(track->inputRef)) {
+            spec.targets.push_back({id, {0, 1}, 0, engine::RecordingSource::Main});
+            continue;
+        }
         const auto channels = track ? channelsForInput(track->inputRef, inputs) : std::span<const std::uint32_t>{};
         if (channels.empty() || std::any_of(channels.begin(), channels.end(), [availableInputs](auto channel) {
                 return channel >= availableInputs;

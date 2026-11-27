@@ -2758,6 +2758,68 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
               partial.startSample == 100 && partial.sourceStartFrame == 88 && partial.frames == 24,
           "SC-27: the live waveform uses wrapped pass bounds and cumulative file offsets");
 }
+void arrangementResampling(const std::filesystem::path &dir) {
+    std::string error;
+    WorkerTone source, destination;
+    auto doc = ui::ProjectDocument::open(dir / "resampling.adi", true, {}, error);
+    check(doc != nullptr, "SC-269: open a project to resample");
+    if (!doc)
+        return;
+    doc->session().setSourcesFor([&](std::int64_t track) -> std::vector<engine::Node *> {
+        if (track == 4)
+            return {&destination};
+        if (track == 5)
+            return {&source};
+        return {};
+    });
+    OpRequest input;
+    input.opType = "track.setInput";
+    input.payload = {{"id", 4}, {"input", "resampling"}};
+    OpRequest arm;
+    arm.opType = "track.setArm";
+    arm.payload = {{"id", 4}, {"armed", true}};
+    check(doc->ops().submit(input).ok && doc->ops().submit(arm).ok && doc->synchronise(),
+          "SC-269: the armed audio track takes its input from Main");
+    doc->prepare(48000, 64);
+    constexpr auto start = 2 * textproj::kPPQ;
+    if (!doc->startRecording(start, 0, false, 8192)) {
+        check(false, doc->error().c_str());
+        return;
+    }
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+    for (int block = 0; block < 4; ++block) {
+        io.streamTimeSamples = block * 64;
+        doc->process(io);
+    }
+    doc->release();
+    check(doc->settleRecording(), "SC-269: the Main take settles with no hardware input");
+    const auto take = doc->takeLanded();
+    check(take && take->ok && take->clips.size() == 1, "SC-269: one stereo take is published");
+    if (!take || !take->ok || take->clips.size() != 1)
+        return;
+    const auto *track = doc->view().current()->findTrack(4);
+    check(track && track->clips.size() == 1 && track->clips.front()->posTicks == start,
+          "SC-269: driver input latency does not shift a Main take");
+    SQLite::Statement path(doc->store().db(), "SELECT m.rel_path FROM audio_clips a JOIN media_files m "
+                                              "ON m.id=a.media_id WHERE a.clip_id=?");
+    path.bind(1, take->clips.front());
+    if (!path.executeStep()) {
+        check(false, "SC-269: the published take has source media");
+        return;
+    }
+    audio::WavReader wav(media::projectFolder(doc->store()) / media::pathFromUtf8(path.getColumn(0).getString()));
+    std::array<float, 512> samples{};
+    const bool stereo = wav.channels() == 2 && wav.frames() == 256 && wav.read(samples.data(), 256) == 256;
+    check(stereo && std::all_of(samples.begin(), samples.end(), [](float value) {
+              return std::abs(value - 0.125f) < .00001f;
+          }),
+          "SC-269: the captured Main contains the other track and excludes the destination");
+}
 void refusedRecordingKeepsAudio(const std::filesystem::path &dir, bool loop = false) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "record.adi", true, {}, error);
@@ -5061,6 +5123,8 @@ int main(int argc, char **argv) {
         test::TempDirectory externalInputDir("ui_document", "external-input");
         externalInputRecording(externalInputDir.path());
         arrangementRecord(recordDir.path());
+        test::TempDirectory resamplingDir("ui_document", "resampling");
+        arrangementResampling(resamplingDir.path());
         test::TempDirectory midiRecordingDir("ui_document", "record-midi");
         arrangementMidiRecord(midiRecordingDir.path() / "midi.adi", false);
         test::TempDirectory mixedRecordingDir("ui_document", "record-mixed");

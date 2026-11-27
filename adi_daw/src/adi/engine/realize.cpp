@@ -266,7 +266,7 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
             }
             auto gain=std::make_unique<KeyGain>(e.keyGainDb,e.keyPan);
             const auto gainId=add(*gain,0);r->owned_.push_back(std::move(gain));
-            if(!r->graph_.connect(source,gainId) || !r->graph_.connect(gainId,targetId,Bus::Sidechain)) {
+            if(!r->graph_.connect(source,gainId) || !r->graph_.connect(gainId,targetId,Bus::Sidechain,srcId)) {
                 r->problems_.push_back(ref+": graph refused device key");continue;
             }
             // Distinct logical identities survive unrelated rebuilds, while a
@@ -334,7 +334,8 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
                 const NodeId sid = add(*send);
                 const NodeId wid = add(*loop.writer);
                 const NodeId rid = add(*loop.reader);
-                if (!r->graph_.connect(at, sid) || !r->graph_.connect(sid, wid) || !r->graph_.connect(rid, to)) {
+                if (!r->graph_.connect(at, sid) || !r->graph_.connect(sid, wid, Bus::Main, srcId) ||
+                    !r->graph_.connect(rid, to, Bus::Main, srcId)) {
                     r->problems_.push_back(ref + ": the graph refused the loop");
                     continue;
                 }
@@ -355,8 +356,9 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
             const NodeId sid = add(*send);
             const NodeId hid = half != nullptr ? add(*half) : kInvalidNode;
             const bool joined = r->graph_.connect(at, sid) &&
-                                (half == nullptr ? r->graph_.connect(sid, to)
-                                                 : r->graph_.connect(sid, hid) && r->graph_.connect(hid, to));
+                                (half == nullptr ? r->graph_.connect(sid, to, Bus::Main, srcId)
+                                                 : r->graph_.connect(sid, hid) &&
+                                                       r->graph_.connect(hid, to, Bus::Main, srcId));
             if (!joined) {
                 r->problems_.push_back(ref + ": the graph refused the send");
                 continue;
@@ -377,7 +379,7 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
             }
             continue;
         }
-        if (!r->graph_.connect(from, to, e.bus)) {
+        if (!r->graph_.connect(from, to, e.bus, srcId)) {
             r->problems_.push_back(trackRef(srcId) + " -> " + trackRef(dstId) +
                                    ": the graph refused the connection");
             continue;
@@ -412,7 +414,7 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
         if (!placeOnce(input.gate, name, "a track input gate")) continue;
         const auto gate = add(*input.gate, 0);
         r->graph_.connect(from, gate, Bus::Sidechain);
-        r->graph_.connect(gate, to);
+        r->graph_.connect(gate, to, Bus::Main, input.source);
         const auto tap = static_cast<std::uint8_t>(input.tap);
         const auto wire = *tapNode ? (*tapNode)->wireKind() : 0;
         RealizedGraph::EdgeKey key{input.source, input.destination, static_cast<std::uint8_t>(Bus::Sidechain),

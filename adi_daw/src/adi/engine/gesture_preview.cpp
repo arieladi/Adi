@@ -563,6 +563,8 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         timing->inputSlice.resize(64);
         timing->outputSlice.resize(static_cast<std::size_t>(std::max(64,owner->spec_.channels)));
         timing->outputSlice64.resize(timing->outputSlice.size());
+        if (timing->spec.maxFrames > 0 && timing->spec.performanceState && !timing->spec.offline && !timing->spec.exporting)
+            timing->resamplingMain.resize(static_cast<std::size_t>(timing->spec.maxFrames) * 2);
         for(const auto& event:playback.tempo)timing->tempo.events.push_back({event.posTicks,event.bpm,static_cast<int>(event.curve)});
         if(timing->tempo.events.empty())timing->tempo.events.push_back({0,120.0,0});
         auto sample=[&](std::int64_t tick){

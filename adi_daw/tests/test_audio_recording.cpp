@@ -77,6 +77,98 @@ void actualFilesAndAcknowledgment() {
         check(!std::filesystem::exists(owned),"explicit discard removes only the recording's owned staging directory");
     }
 }
+void mainAndHardwareSharePinnedSlice() {
+    test::TempDirectory directory{"audio_recording","resampling_mixed"};
+    AudioInputRecorder recorder;
+    auto request=spec(directory.path());
+    request.targets={{22,{1,0},0,RecordingSource::Main},{21,{0}}};
+    std::string error;
+    if(!recorder.start(request,error))throw std::runtime_error(error);
+    Transport transport;
+    transport.locate(34);
+    transport.play();
+    const std::array<float,3> hardware{0.125f,0.25f,0.5f}, left{-0.5f,-0.25f,-0.125f}, right{0.75f,0.625f,0.0f};
+    const float* inputChannels[]{hardware.data()};
+    const float* main[]{left.data(),right.data()};
+    AudioIo io;
+    io.in=inputChannels;
+    io.numIn=1;
+    io.frames=3;
+    const auto begin=[&] {
+        audio::CallbackScope callback;
+        return recorder.beginCapture(io,transport);
+    };
+    auto slice=begin();
+    check(std::ranges::equal(slice.tracks(),std::array<std::int64_t,2>{21,22}) &&
+          std::ranges::equal(slice.resamplingTracks(),std::array<std::int64_t,1>{22}) &&
+          recorder.acceptedFrames()==0,"preflight admits both tracks, identifies only the resampling destination and writes nothing");
+    recorder.stop();
+    check(!recorder.poll(),"Stop cannot finish a take while the render still holds its admitted slice");
+    bool accepted=false, duplicate=false;
+    {
+        audio::CallbackScope callback;
+        accepted=slice.write(main);
+        duplicate=slice.write(main);
+    }
+    check(accepted && !duplicate && recorder.acceptedFrames()==3,
+          "the in-flight slice writes exactly once to the same take after Stop");
+    { const auto idle=begin();check(idle.tracks().empty() && slice.tracks().empty(),"the next slice acknowledges Stop and expires the old handle"); }
+    auto result=finish(recorder);
+    check(result.failure==RecordingFailure::None && result.frames==3 && result.startSample==34 &&
+          result.tracks.size()==2 && result.tracks[0].placementOffsetSamples==0,
+          "mixed sources finalize one common extent and preserve the resampling placement override");
+    if(result.tracks.size()==2) {
+        audio::WavReader mainTake(result.tracks[0].file), micTake(result.tracks[1].file);
+        std::array<float,6> stereo{};
+        std::array<float,3> mono{};
+        const std::array<float,6> expected{right[0],left[0],right[1],left[1],right[2],left[2]};
+        check(mainTake.channels()==2 && mainTake.read(stereo.data(),3)==3 && stereo==expected &&
+              micTake.channels()==1 && micTake.read(mono.data(),3)==3 && mono==hardware,
+              "each WAV contains only its selected source, with exact samples and channel ordering");
+    }
+    result.discard();
+}
+void mainWithoutHardwareKeepsOnlyWrittenLoopPasses() {
+    test::TempDirectory directory{"audio_recording","resampling_loop"};
+    AudioInputRecorder recorder;
+    auto request=spec(directory.path());
+    request.targets={{21,{0,1},{},RecordingSource::Main}};
+    request.loop=AudioRecordingLoop{8,13,2};
+    std::string error;
+    auto invalid=request;
+    invalid.targets.front().channels={0,2};
+    check(!recorder.start(invalid,error),"resampling refuses a channel outside the stereo Main bus");
+    if(!recorder.start(request,error))throw std::runtime_error(error);
+    Transport transport;
+    transport.loop(8,13);
+    transport.locate(10);
+    transport.play();
+    const std::array<float,3> left{0.125f,0.25f,0.5f}, right{-0.125f,-0.25f,-0.5f};
+    const float* main[]{left.data(),right.data()};
+    AudioIo io;
+    io.frames=3;
+    {
+        audio::CallbackScope callback;
+        auto before=recorder.beginCapture(io,transport,RecordingPunch::Before);
+        check(before.resamplingTracks().empty() && !before.write(main),"before the punch, Main is neither suppressed nor recorded");
+        auto first=recorder.beginCapture(io,transport);
+        check(first.write(main),"Main-only recording accepts a render with no hardware input");
+    }
+    transport.advance(io.frames);
+    io.streamTimeSamples=3;
+    {
+        audio::CallbackScope callback;
+        auto unavailable=recorder.beginCapture(io,transport);
+        check(!unavailable.resamplingTracks().empty() && !unavailable.write(),"a missing rendered Main fails the admitted slice");
+    }
+    recorder.stop();
+    auto result=finish(recorder,true);
+    check(result.failure==RecordingFailure::MissingInput && result.hasAttachableAudio() &&
+          result.frames==3 && result.passes().size()==1 && result.passes()[0].sourceStartFrame==0 &&
+          result.passes()[0].timelineStartSample==10 && result.passes()[0].timelineEndSample==13,
+          "the missing Main slice cannot append a pass or overwrite the captured prefix");
+    result.discard();
+}
 void stopDrainsLastShortBlock() {
     test::TempDirectory directory{"audio_recording","stop_short_block"};
     auto request=spec(directory.path());
@@ -892,10 +984,104 @@ void loopDiscontinuities() {
         result.discard();
     }
 }
+void sessionResamplingTapsMainAndExcludesDestinationRoutes() {
+    class StereoSource final : public Node {
+    public:
+        StereoSource(float left, float right) : values{left, right} {}
+        void process(const NodeIo& io) noexcept override {
+            for (std::int32_t ch = 0; ch < io.channels; ++ch)
+                std::fill_n(io.out[ch] + io.blockOffset, io.frames, values[static_cast<std::size_t>(ch)]);
+        }
+    private:
+        std::array<float, 2> values;
+    };
+    for (const auto width : {Precision::Float32, Precision::Float64}) {
+        test::TempDirectory directory{"audio_recording", "resampling"};
+        StoreError error{};
+        auto store = Store::createEmpty(directory.path() / "song.adi", error);
+        if (!store) throw std::runtime_error(toString(error));
+        store->db().exec(
+            "INSERT INTO tracks(id,kind,name,record_armed) VALUES"
+            "(1,'audio','Program',0),(2,'audio','Resampling destination',1),"
+            "(3,'audio','Microphone',1),(4,'return','Pre send',0),(5,'return','Post send',0),(9,'master','Main',0);"
+            "INSERT INTO mixer_strip(track_id,volume_db) VALUES(9,-6.020599913279624);"
+            "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db,pre_fader) VALUES"
+            "(1,'track',2,'track',4,'send',0,1),(2,'track',2,'track',5,'send',0,0)");
+        StereoSource program(0.125f, 0.25f), destination(0.5f, 0.5f);
+        Session session;
+        session.setSourcesFor([&](std::int64_t track) {
+            if (track == 1) return std::vector<Node*>{&program};
+            if (track == 2) return std::vector<Node*>{&destination};
+            return std::vector<Node*>{};
+        });
+        if (!session.load(*store, {}, SessionSpec{2, 48000, 8, width})) throw std::runtime_error(session.error());
+        session.transport().play();
+        std::array<float, 8> input{};
+        input.fill(0.75f);
+        const float* in[]{input.data()};
+        std::array<float, 16> output{};
+        float* out[]{output.data(), output.data() + 8};
+        AudioIo io;
+        io.in = in;
+        io.numIn = 1;
+        io.out = out;
+        io.numOut = 2;
+        io.frames = 5;
+        const auto render = [&] {
+            const audio::CallbackScope callback;
+            session.process(io);
+            io.streamTimeSamples += io.frames;
+        };
+        render();
+        check(output[0] == 0.8125f && output[8] == 0.875f,
+              "before capture Main includes the destination and both active sends");
+
+        auto request = spec(directory.path());
+        request.sampleRate = 48000;
+        request.maxFrames = 8;
+        request.targets = {{2, {0, 1}, 0, RecordingSource::Main}, {3, {0}}};
+        std::string reason;
+        if (!session.startRecording(request, reason)) throw std::runtime_error(reason);
+        session.setMainAudition(MainAudition::Left);
+        render();
+        check(output[0] == 0.0625f && output[8] == 0.0625f,
+              "the physical mix omits the destination and its Pre and Post sends while recording");
+        io.out = nullptr;
+        io.numOut = 0;
+        io.frames = 3;
+        render();
+        session.recording().stop();
+        session.setMainAudition(MainAudition::Stereo);
+        io.out = out;
+        io.numOut = 2;
+        render();
+        check(output[0] == 0.8125f && output[8] == 0.875f,
+              "the next non-capturing slice restores the destination's routes");
+
+        auto take = finish(session.recording());
+        const bool completed = take.failure == RecordingFailure::None && take.frames == 8 && take.startSample == 5 &&
+                               take.tracks.size() == 2 && take.tracks[0].trackId == 2 && take.tracks[1].trackId == 3;
+        check(completed, "a mixed resampling job records the exact contiguous slices on both destinations");
+        if (!completed) continue;
+        {
+            audio::WavReader main(take.tracks[0].file), hardware(take.tracks[1].file);
+            std::array<float, 16> stereo{};
+            std::array<float, 8> mic{};
+            const bool read = main.channels() == 2 && hardware.channels() == 1 &&
+                              main.read(stereo.data(), 8) == 8 && hardware.read(mic.data(), 8) == 8;
+            bool samples = read;
+            for (std::size_t frame = 0; frame < mic.size(); ++frame)
+                samples = samples && stereo[2 * frame] == 0.0625f && stereo[2 * frame + 1] == 0.125f && mic[frame] == 0.75f;
+            check(samples, "resampling captures post-fader stereo before monitor audition, even without hardware outputs");
+        }
+        take.discard();
+    }
+}
 }
 int main() {
     try {
-        actualFilesAndAcknowledgment();stopDrainsLastShortBlock();formatAndInputFailures();
+        actualFilesAndAcknowledgment();mainAndHardwareSharePinnedSlice();mainWithoutHardwareKeepsOnlyWrittenLoopPasses();
+        stopDrainsLastShortBlock();formatAndInputFailures();
         boundedOverflow();actualQueueWraps();waveformPreviewUsesCapturedFrames();
         discontinuityAndWriterFailures();closeFailureAfterDiscontinuity();
         keepPrefixAfterPartialDiskFailure();cancelAfterPartialDiskFailure();
@@ -903,6 +1089,7 @@ int main() {
         cancelReportsCleanupDenial();
 #endif
         stoppedDriverReleasesRetiredCapture();actualSessionBothWidths();punchCapturesOnlyTheBrace();
+        sessionResamplingTapsMainAndExcludesDestinationRoutes();
         sessionLoopPasses();loopPunchKeepsEveryPass();loopClockChangeKeepsTheCapturedPrefix();
         loopBoundsAndCapacity();loopDiscontinuities();
     } catch(const std::exception& error) {

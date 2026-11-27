@@ -837,7 +837,7 @@ class AdiRootComponent final : public juce::Component,
     // one batch.
     bool armTrack(std::int64_t id, bool add);
     bool setMonitor(std::int64_t id, Monitor mode);
-    bool setExternalAudioInput(std::int64_t id, std::string_view ref);
+    bool setAudioInput(std::int64_t id, std::string_view ref);
     // Arrangement Record (F9, the Control Bar's Record): records every armed audio track; again,
     // stops recording and the transport plays on.
     bool toggleRecord(bool alternate = false);

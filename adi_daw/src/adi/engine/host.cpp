@@ -317,6 +317,9 @@ bool GraphHost::RenderBlock::process(const AudioIo& io) noexcept {
     host_.fadeIn(io);
     return true;
 }
+bool GraphHost::RenderBlock::copyMainOutput(const AudioIo& io) const noexcept {
+    return valid() && snapshot_->graph().graph().copyMainOutput(io);
+}
 void GraphHost::process(const AudioIo& io) noexcept {
     auto block = beginRender();
     (void)block.process(io);

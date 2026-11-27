@@ -1043,7 +1043,7 @@ void MixerStrip::paintInOut(juce::Graphics &g, int x) const {
         return;
     }
     // A MIDI track records from All Ins on All Channels, as Live's; an audio track from Ext. In.
-    chooser(0, midi_ ? "All Ins" : "Ext. In", true);
+    chooser(0, midi_ ? "All Ins" : resampling() ? "Resampling" : "Ext. In", true);
     chooser(1, midi_ ? "All Channels" : audioInputLabel(),
             midi_ || static_cast<bool>(panel_.root.externalAudioInputs));
     if (rows > 2)
@@ -1052,6 +1052,8 @@ void MixerStrip::paintInOut(juce::Graphics &g, int x) const {
     chooser(4, "", false);
 }
 const char *MixerStrip::audioInputLabel() const {
+    if (resampling())
+        return "";
     if (!panel_.root.externalAudioInputs)
         return "1/2";
     const auto *track = panel_.root.reader().findTrack(track_);
@@ -1060,16 +1062,21 @@ const char *MixerStrip::audioInputLabel() const {
             return input->label.c_str();
     return track && track->inputRef ? "Unavailable" : "No Input";
 }
+bool MixerStrip::resampling() const noexcept {
+    const auto *track = panel_.root.reader().findTrack(track_);
+    return track && isResamplingInput(track->inputRef);
+}
 bool MixerStrip::onAudioInput(juce::Point<int> at) const noexcept {
     if (kind_ != "audio" || !panel_.root.externalAudioInputs)
         return false;
     if (panel_.vertical()) {
         const auto width = getWidth() - 10;
         return io_ > 0 && (juce::Rectangle<int>(4, kMixerTop + 15, width, 13).contains(at) ||
-                           juce::Rectangle<int>(4, kMixerTop + 31, width, 13).contains(at));
+                           (!resampling() && juce::Rectangle<int>(4, kMixerTop + 31, width, 13).contains(at)));
     }
     return showsInOut() && (juce::Rectangle<int>(5, 3, 70, 13).contains(at) ||
-                            ((getHeight() - 1) / 17 > 1 && juce::Rectangle<int>(5, 20, 70, 13).contains(at)));
+                            (!resampling() && (getHeight() - 1) / 17 > 1 &&
+                             juce::Rectangle<int>(5, 20, 70, 13).contains(at)));
 }
 juce::PopupMenu MixerStrip::audioInputMenu() {
     juce::PopupMenu menu;
@@ -1079,12 +1086,16 @@ juce::PopupMenu MixerStrip::audioInputMenu() {
     const auto choices = panel_.root.audioInputs();
     const auto *selected = resolveExternalAudioInput(choices, track->inputRef);
     const auto safe = SafePointer<MixerStrip>(this);
+    menu.addItem("Resampling", true, isResamplingInput(track->inputRef), [safe, id = track_] {
+        if (safe)
+            safe->panel_.root.setAudioInput(id, kResamplingInput);
+    });
     for (const auto &input : choices) {
         const bool inputSelected = &input == selected;
         juce::PopupMenu::Item item(juce::String::fromUTF8(input.label.c_str()));
         item.setID(-1).setTicked(inputSelected).setAction([safe, id = track_, ref = input.ref] {
             if (safe)
-                safe->panel_.root.setExternalAudioInput(id, ref);
+                safe->panel_.root.setAudioInput(id, ref);
         });
         if (panel_.root.externalInputMeter)
             item.setCustomComponent(new InputMenuRow(input, panel_.root.externalInputMeter, inputSelected));
@@ -1257,7 +1268,7 @@ void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
         return;
     }
     label(2, midi_ ? "MIDI From" : "Audio From");
-    chooser(15, midi_ ? "All Ins" : "Ext. In", true);
+    chooser(15, midi_ ? "All Ins" : resampling() ? "Resampling" : "Ext. In", true);
     chooser(31, midi_ ? "All Channels" : audioInputLabel(),
             midi_ || static_cast<bool>(panel_.root.externalAudioInputs));
     label(46, "Monitor");

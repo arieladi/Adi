@@ -21,10 +21,12 @@ struct AudioMemoryTakeSpec {
     std::string sourceProject; // resolved by recording::captureMemory on the owner
     std::int64_t trackId=0,startSample=0; // explicit destination timeline, NOT input stream clock
 };
+enum class RecordingSource : std::uint8_t { Hardware, Main };
 struct RecordingTarget {
     std::int64_t trackId=0;
-    std::vector<std::uint32_t> channels; // indices in the current AudioIo.in
+    std::vector<std::uint32_t> channels; // indices in the selected source
     std::optional<std::int64_t> placementOffsetSamples{}; // linear take override for this track
+    RecordingSource source=RecordingSource::Hardware;
 };
 /// Explicit frozen sample-domain loop contract. One row per nonempty pass,
 /// allocated before callback publication. Musical loop retiming ends this job.
@@ -138,6 +140,7 @@ using AudioRecordingSinkFactory=std::function<std::unique_ptr<AudioRecordingSink
 /// keeps one source per target and a bounded pass log; it does not publish take
 /// lanes. Seeks, stream discontinuities and loop reconfiguration fail explicitly.
 class AudioInputRecorder {
+    struct Job;
 public:
     AudioInputRecorder();
     ~AudioInputRecorder();
@@ -149,8 +152,37 @@ public:
     /// and the worker has drained/finalized it. A result is returned once.
     /// deviceStopped=true requires the driver already quiescent.
     [[nodiscard]] std::optional<AudioRecordingResult> poll(bool deviceStopped=false);
+    // One admitted callback slice. The recorder keeps its published job alive
+    // until the driver begins the next slice, even if the owner calls stop().
+    class Slice {
+    public:
+        Slice() noexcept = default;
+        Slice(const Slice&) = delete;
+        Slice& operator=(const Slice&) = delete;
+        [[nodiscard]] std::span<const std::int64_t> tracks() const noexcept;
+        [[nodiscard]] std::span<const std::int64_t> resamplingTracks() const noexcept;
+        // Valid once, before the transport advances or another slice begins.
+        // Hardware-only capture needs no Main planes. Missing planes for a
+        // resampling target fail the whole slice without changing its prefix.
+        bool write(std::span<const float* const> main = {}) noexcept;
+    private:
+        friend class AudioInputRecorder;
+        Slice(Job&, const AudioIo&, const Transport&, const RecordingPunchWindow&, const std::uint64_t&) noexcept;
+        [[nodiscard]] bool valid() const noexcept;
+        Job* job_ = nullptr;
+        AudioIo io_;
+        const Transport* transport_ = nullptr;
+        RecordingPunchWindow window_;
+        const std::uint64_t* driverSlice_ = nullptr;
+        std::uint64_t slice_ = 0;
+        bool finished_ = false;
+    };
+    [[nodiscard]] Slice beginCapture(const AudioIo&,const Transport&,
+                                    RecordingPunch=RecordingPunch::Within,
+                                    const RecordingPunchWindow& = {}, const TempoMap* clock=nullptr,
+                                    std::uint64_t clockGeneration=0) noexcept;
     // Callback only. Returns the sorted track IDs whose input was accepted in
-    // this slice. The view is valid until the next capture call on the driver.
+    // this hardware-only slice. The view is valid until the next beginCapture.
     std::span<const std::int64_t> capture(const AudioIo&,const Transport&,
                                          RecordingPunch=RecordingPunch::Within,
                                          const RecordingPunchWindow& = {}, const TempoMap* clock=nullptr,

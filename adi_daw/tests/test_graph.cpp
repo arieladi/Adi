@@ -129,6 +129,54 @@ AudioIo makeIo(Out& o, std::int32_t frames, std::int64_t t = 0) {
 
 // ===========================================================================
 
+void testResamplingGatesOnlyOutgoingAudio() {
+    section("SC-269 -- a resampling destination's delayed audio is excluded without dropping its events");
+    class Output final : public Node {
+    public:
+        void process(const NodeIo& io) noexcept override {
+            sum.process(io);
+            for (const auto& event : io.events)
+                if (event.type == EventType::NoteOn && event.frame == 4) ++notes;
+            if (io.sidechain && io.sidechain[0])
+                for (int i = 0; i < io.frames; ++i) key = key || io.sidechain[0][i + io.blockOffset] != 0;
+        }
+        EventFlow eventFlow() const noexcept override { return EventFlow::Consume; }
+        SumNode sum;
+        int notes = 0;
+        bool key = false;
+    } output;
+    ConstNode program(0.25f), destination(0.5f);
+    Graph graph;
+    const auto fromProgram = graph.addNode(program, 4), fromDestination = graph.addNode(destination, 0);
+    const auto main = graph.addNode(output);
+    graph.connect(fromProgram, main);
+    graph.connect(fromDestination, main, Bus::Main, 21);
+    graph.connect(fromDestination, main, Bus::Sidechain, 21);
+    graph.setOutput(main);
+    graph.prepare(48000, 8);
+    Out audio(8);
+    auto io = makeIo(audio, 8);
+    TransportInfo timing;
+    io.transport = &timing;
+    graph.process(io);
+    check(audio.l.back() == 0.75f && output.key, "the ungated destination and its key play with compensation");
+
+    destination.set(0.75f);
+    output.key = false;
+    const std::array<std::int64_t, 1> tracks{21};
+    timing.resamplingTracks = tracks;
+    graph.pushInputEvent(fromDestination, {0, EventType::NoteOn, 0, 60, 1, 0, 1.0});
+    graph.process(io);
+    check(std::all_of(audio.l.begin(), audio.l.end(), [](float x) { return x == 0.25f; }) && !output.key,
+          "pre-existing compensation history cannot leak to Main or a device key during resampling");
+    eqi(output.notes, 1, "the destination's note still reaches its consumer at the compensated frame");
+
+    timing.resamplingTracks = {};
+    graph.process(io);
+    check(std::all_of(audio.l.begin(), audio.l.end(), [](float x) { return x == 1.0f; }) && output.key,
+          "after the punch the edge resumes with up-to-date alignment and no cold fill");
+}
+
 void testTopologicalOrder() {
     section("a diamond runs in dependency order, deterministically");
 
@@ -2496,6 +2544,7 @@ int main() {
     std::printf("adi_graph_tests -- the audio graph\n\n");
     try {
         testTopologicalOrder();
+        testResamplingGatesOnlyOutgoingAudio();
         testSinkNodeRunsWithoutFeedingTheOutput();
         testCycleIsRefused();
         testRampIsNotAStaircase();
