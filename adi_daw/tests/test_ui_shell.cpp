@@ -16052,6 +16052,9 @@ void midiOutputChoosers(AppCommands &commands, const std::filesystem::path &dir)
     check(horizontal && pick(*horizontal, {10.f, 57.f}, "Desktop Synth") && route &&
               route->port == synth.id && route->channel == 1,
           "SC-404: the Arrangement picks the enabled MIDI port");
+    const std::array<MidiOutputPort, 1> identicalName{{{"out:different", synth.name}}};
+    check(route && !resolveMidiOutput(identicalName, *route),
+          "SC-404: another output with the same name cannot receive the track's notes");
     if (!root.state().mixerView)
         root.command(AppCommands::ToggleMixerView);
     root.resizeMixerView(360);

@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 -- SC-404. Reserved 1.28 fragment. Apply when minors 1.24 through 1.27 have landed.
 -- A track with no row has no external MIDI output. The destination identifies
--- a MIDI Ports Settings output and keeps its name for unambiguous reconnects.
+-- a MIDI Ports Settings output by its identifier and keeps its original name.
 
 CREATE TABLE track_midi_outputs (
     track_id  INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
