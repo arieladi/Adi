@@ -3076,6 +3076,52 @@ std::vector<std::int64_t> AdiRootComponent::copyClips(const std::vector<ClipPlac
         return {};
     return ids;
 }
+bool AdiRootComponent::dropClipOnNewTrack(std::int64_t source, std::int64_t clip, std::int64_t position, bool copy) {
+    const auto current = view_.current();
+    const auto *track = current != nullptr ? current->findTrack(source) : nullptr;
+    if (track == nullptr || (track->kind != "audio" && !isMidiTrack(*track)))
+        return fail("A new clip track needs a source audio or MIDI track.");
+    if (!copy && (track->frozen || track->frozenByGroup != 0))
+        return fail("Unfreeze the source track before moving its clip.");
+    std::string error;
+    if (beforeDeleteTrack && !beforeDeleteTrack(error))
+        return fail(std::move(error));
+
+    using namespace track_edits_detail;
+    try {
+        const auto order = children(current->tracks, 0);
+        const auto beforeFoot = std::find_if(order.begin(), order.end(), [](const auto *t) { return rank(*t) != 0; });
+        const auto index = static_cast<std::int64_t>(beforeFoot - order.begin());
+        auto drop = detail::copyTrackForClipDrop(submitter_.store().db(), source, clip, copy, track->parent, index,
+                                                retainedDeviceId ? retainedDeviceId() : 0);
+        const char *label = copy ? "Copy Clip to New Track" : "Move Clip to New Track";
+        std::vector<OpRequest> ops;
+        ops.push_back(op("track.create", {{"id", drop.id}, {"kind", track->kind}, {"name", track->name},
+                                           {"contents", std::move(drop.contents)}}, label));
+        // Match Track Paste: moving out of a group gives the new track top-level routing and sends.
+        if (track->parent != 0)
+            ops.push_back(op("track.setParent", {{"id", drop.id}, {"parent", nullptr}}, label));
+        for (std::size_t i = 0; i < order.size(); ++i) {
+            const auto oldIndex = static_cast<std::int64_t>(i);
+            const auto next = oldIndex + (oldIndex >= index ? 1 : 0);
+            if (order[i]->indexInParent != next)
+                ops.push_back(op("track.reorder", {{"id", order[i]->id}, {"index", next}}, label));
+        }
+        // The destination has no other material, so ordinary placement preserves the clip's time base.
+        ops.push_back(op("clip.move", {{"id", drop.clip}, {"track", drop.id}, {"to", position}}, label));
+        if (drop.moveEnvelopes) {
+            drop.moveEnvelopes->label = label;
+            ops.push_back(std::move(*drop.moveEnvelopes));
+        }
+        if (!submitEdits(std::move(ops)))
+            return false;
+        arrangement.revealTrack = drop.id;
+        selectClip(drop.clip);
+        return true;
+    } catch (const std::exception &e) {
+        return fail(e.what());
+    }
+}
 bool AdiRootComponent::commitEdit(clip_edit::PreparedEdit prepared, std::optional<OpRequest> appended) {
     if (!prepared.ok)
         return fail(prepared.error.empty() ? "The edit could not be prepared." : prepared.error);

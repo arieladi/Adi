@@ -1001,6 +1001,7 @@ class AdiRootComponent final : public juce::Component,
     // stay, each copy clears what it lands on (`clip_edit::prepareDuplicates`), one undo step named
     // `label`. The copies' ids, in the order given; none when refused, which is said.
     std::vector<std::int64_t> copyClips(const std::vector<ClipPlace> &, const char *label);
+    bool dropClipOnNewTrack(std::int64_t source, std::int64_t clip, std::int64_t position, bool copy);
     // Live's Automation Mode (AU-01; manual 25.2): each track's Volume envelope drawn on its lane, and its
     // breakpoints edited there, each edit one undo step. Off in a new window, as Live's.
     bool automationMode() const noexcept { return automationMode_; }
