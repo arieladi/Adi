@@ -5,10 +5,13 @@
 #include "adi/ui/midi_output.hpp"
 #include "app_midi_ports.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bitset>
 #include <map>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace adi::ui {
@@ -18,7 +21,10 @@ namespace adi::ui {
 class MidiOutputPump final : private juce::Timer {
 public:
     explicit MidiOutputPump(MidiPortHost &ports) : ports_(ports) {}
-    ~MidiOutputPump() override { bind(nullptr); }
+    ~MidiOutputPump() override {
+        bind(nullptr);
+        stopTimer();
+    }
 
     void bind(engine::Session *session) {
         if (session_ == session)
@@ -28,6 +34,8 @@ public:
         bindings_.clear();
         routes_.clear();
         session_ = session;
+        pendingRefresh_ = false;
+        schedulePump();
     }
 
     const MidiOutputRoute *route(std::int64_t track) const noexcept {
@@ -73,13 +81,18 @@ public:
     bool refresh() {
         if (!session_)
             return false;
-        if (routes_.empty() && bindings_.empty())
+        (void)settleReleaseDebt();
+        if (routes_.empty() && bindings_.empty()) {
+            schedulePump();
             return true;
+        }
         std::vector<engine::MidiOutputDestination> destinations;
         std::map<std::int64_t, Binding> replacement;
         for (const auto &[track, route] : routes_) {
             const auto *port = resolveMidiOutput(ports_.trackOutputs(), route);
-            if (!port || !session_->midiOutputEligible(track) || !session_->midiOutputAudible(track) ||
+            const auto opening = port ? ports_.trackOutputOpening(port->first) : 0;
+            if (!opening || releaseDebt_.contains(port->first) ||
+                !session_->midiOutputEligible(track) || !session_->midiOutputAudible(track) ||
                 route.channel < 1 || route.channel > 16 || (route.mpeZone && !route.mpeZone->valid()))
                 continue;
             if (std::any_of(replacement.begin(), replacement.end(), [&](const auto &entry) {
@@ -89,12 +102,13 @@ public:
                 continue;
             const auto previous = bindings_.find(track);
             if (previous != bindings_.end() && previous->second.port == port->first &&
-                previous->second.channel == route.channel && previous->second.zone == route.mpeZone) {
+                previous->second.channel == route.channel && previous->second.zone == route.mpeZone &&
+                previous->second.opening == opening) {
                 replacement.emplace(track, previous->second);
             } else {
                 if (++token_ == 0)
                     ++token_;
-                replacement.emplace(track, Binding{port->first, route.channel, route.mpeZone, token_, {}, {}});
+                replacement.emplace(track, Binding{port->first, route.channel, route.mpeZone, opening, token_});
             }
             destinations.push_back({track, replacement.at(track).token, route.mpeZone});
         }
@@ -107,12 +121,10 @@ public:
         }
         bindings_.swap(replacement);
         if (bindings_.empty()) {
-            stopTimer();
             session_->resetMidiOutput();
             (void)session_->drainMidiOutput({});
-        } else if (!isTimerRunning()) {
-            startTimer(1);
         }
+        schedulePump();
         return true;
     }
 
@@ -128,8 +140,29 @@ public:
 
     void closingPort(std::string_view id) {
         for (auto &[track, binding] : bindings_)
-            if (binding.port == id)
+            if (binding.port == id && binding.opening != 0) {
                 release(binding, true);
+                binding.opening = 0;
+            }
+        schedulePump();
+    }
+
+    // One owner-thread pass. The timer and the fixed-port fixture use the same drain.
+    void pump() {
+        const bool settled = settleReleaseDebt();
+        if (session_ && (pendingRefresh_ || settled))
+            pendingRefresh_ = !refresh();
+        if (session_ && !bindings_.empty()) {
+            std::array<engine::MidiOutputEvent, 512> events;
+            const auto drain = session_->drainMidiOutput(events);
+            if (drain.release)
+                releaseAll();
+            const auto end = events.begin() + static_cast<std::ptrdiff_t>(drain.count);
+            std::stable_sort(events.begin(), end, [](const auto &a, const auto &b) { return a.sample < b.sample; });
+            for (auto event = events.begin(); event != end; ++event)
+                send(*event);
+        }
+        schedulePump();
     }
 
 private:
@@ -137,10 +170,23 @@ private:
         std::string port;
         int channel;
         std::optional<engine::MpeOutputZone> zone;
+        std::uint64_t opening;
         std::uint64_t token;
-        std::array<std::bitset<128>, 16> held;
-        std::array<std::bitset<16>, 3> pedals;
+        std::array<std::bitset<128>, 16> held{};
+        std::array<std::bitset<16>, 3> pedals{};
         bool mpeConfigured = false;
+    };
+
+    struct ReleaseDebt {
+        std::array<std::bitset<128>, 16> held{};
+        std::array<std::bitset<16>, 3> pedals{};
+        std::bitset<16> zones{};
+
+        bool empty() const noexcept {
+            return std::none_of(held.begin(), held.end(), [](const auto &notes) { return notes.any(); }) &&
+                   std::none_of(pedals.begin(), pedals.end(), [](const auto &pedal) { return pedal.any(); }) &&
+                   zones.none();
+        }
     };
 
     static unsigned channelMask(int channel, std::optional<engine::MpeOutputZone> zone) noexcept {
@@ -164,38 +210,101 @@ private:
     bool heldElsewhere(const Binding &binding, std::size_t channel, std::size_t note) const {
         return std::any_of(bindings_.begin(), bindings_.end(), [&](const auto &entry) {
             const auto &other = entry.second;
-            return other.token != binding.token && other.port == binding.port && other.held[channel][note];
+            return other.token != binding.token && other.port == binding.port &&
+                   other.opening == binding.opening && other.held[channel][note];
+        });
+    }
+
+    bool pedalHeldElsewhere(const Binding &binding, std::size_t pedal, std::size_t channel) const {
+        return std::any_of(bindings_.begin(), bindings_.end(), [&](const auto &entry) {
+            const auto &other = entry.second;
+            return other.token != binding.token && other.port == binding.port &&
+                   other.opening == binding.opening && other.pedals[pedal][channel];
         });
     }
 
     static constexpr std::array<std::uint8_t, 3> pedalControllers{64, 66, 69};
 
+    bool sendReleaseDebt(const std::string &port, std::uint64_t opening, ReleaseDebt &debt) {
+        if (opening == 0)
+            return false;
+        const auto write = [&](std::size_t channel, unsigned family, std::uint8_t key, std::uint8_t value) {
+            return ports_.sendTrackOutput(port, statusFor(channel, family), key, value, opening);
+        };
+        for (std::size_t channel = 0; channel < debt.held.size(); ++channel) {
+            for (std::size_t pedal = 0; pedal < pedalControllers.size(); ++pedal) {
+                if (!debt.pedals[pedal][channel])
+                    continue;
+                if (!write(channel, 0xb0, pedalControllers[pedal], 0))
+                    return false;
+                debt.pedals[pedal].reset(channel);
+            }
+            auto &held = debt.held[channel];
+            if (held.none())
+                continue;
+            for (std::size_t note = 0; note < held.size(); ++note) {
+                if (!held[note])
+                    continue;
+                if (!write(channel, 0x80, static_cast<std::uint8_t>(note), 0))
+                    return false;
+                held.reset(note);
+            }
+        }
+        for (std::size_t manager = 0; manager < debt.zones.size(); ++manager) {
+            if (!debt.zones[manager])
+                continue;
+            if (!write(manager, 0xb0, 101, 0) || !write(manager, 0xb0, 100, 6) ||
+                !write(manager, 0xb0, 6, 0) || !write(manager, 0xb0, 101, 127) ||
+                !write(manager, 0xb0, 100, 127))
+                return false;
+            debt.zones.reset(manager);
+        }
+        return true;
+    }
+
+    bool settleReleaseDebt() {
+        bool settled = false;
+        for (auto at = releaseDebt_.begin(); at != releaseDebt_.end();) {
+            if (sendReleaseDebt(at->first, ports_.trackOutputOpening(at->first), at->second)) {
+                at = releaseDebt_.erase(at);
+                settled = true;
+            } else {
+                ++at;
+            }
+        }
+        return settled;
+    }
+
     void release(Binding &binding, bool disconnect = false) {
+        ReleaseDebt released;
         for (std::size_t channel = 0; channel < binding.held.size(); ++channel) {
             for (std::size_t pedal = 0; pedal < pedalControllers.size(); ++pedal) {
-                if (binding.pedals[pedal][channel])
-                    ports_.sendTrackOutput(binding.port, statusFor(channel, 0xb0), pedalControllers[pedal], 0);
+                if (binding.pedals[pedal][channel] && !pedalHeldElsewhere(binding, pedal, channel))
+                    released.pedals[pedal].set(channel);
+                binding.pedals[pedal].reset(channel);
             }
             auto &held = binding.held[channel];
             if (held.none())
                 continue;
-            for (std::size_t note = 0; note < held.size(); ++note) {
+            for (std::size_t note = 0; note < held.size(); ++note)
                 if (held[note] && !heldElsewhere(binding, channel, note))
-                    ports_.sendTrackOutput(binding.port, statusFor(channel, 0x80), static_cast<std::uint8_t>(note), 0);
-            }
+                    released.held[channel].set(note);
             held.reset();
         }
-        for (auto &pedal : binding.pedals)
-            pedal.reset();
         if (disconnect && binding.zone && binding.mpeConfigured) {
-            const auto status = statusFor(binding.zone->masterChannel(), 0xb0);
-            ports_.sendTrackOutput(binding.port, status, 101, 0);
-            ports_.sendTrackOutput(binding.port, status, 100, 6);
-            ports_.sendTrackOutput(binding.port, status, 6, 0);
-            ports_.sendTrackOutput(binding.port, status, 101, 127);
-            ports_.sendTrackOutput(binding.port, status, 100, 127);
+            released.zones.set(binding.zone->masterChannel());
             binding.mpeConfigured = false;
         }
+        if (released.empty())
+            return;
+        auto &debt = releaseDebt_[binding.port];
+        for (std::size_t channel = 0; channel < debt.held.size(); ++channel)
+            debt.held[channel] |= released.held[channel];
+        for (std::size_t pedal = 0; pedal < pedalControllers.size(); ++pedal)
+            debt.pedals[pedal] |= released.pedals[pedal];
+        debt.zones |= released.zones;
+        if (sendReleaseDebt(binding.port, binding.opening, debt))
+            releaseDebt_.erase(binding.port);
     }
 
     void releaseAll(bool disconnect = false) {
@@ -210,6 +319,8 @@ private:
         if (found == bindings_.end() || event.size < 2)
             return;
         auto &binding = found->second;
+        if (binding.opening == 0 || ports_.trackOutputOpening(binding.port) != binding.opening)
+            return;
         const auto family = static_cast<unsigned>(event.bytes[0] & 0xf0);
         const auto key = event.bytes[1];
         const auto value = event.bytes[2];
@@ -218,13 +329,22 @@ private:
         auto &held = binding.held[channel];
         if (key >= held.size())
             return;
-        if (family == 0x80 || (family == 0x90 && value == 0)) {
+        const bool noteOff = family == 0x80 || (family == 0x90 && value == 0);
+        if (noteOff && heldElsewhere(binding, channel, key)) {
             held.reset(key);
-            if (heldElsewhere(binding, channel, key))
-                return;
-        }
-        if (!ports_.sendTrackOutput(binding.port, statusFor(channel, family), key, value))
             return;
+        }
+        if (releaseDebt_.contains(binding.port) ||
+            !ports_.sendTrackOutput(binding.port, statusFor(channel, family), key, value, binding.opening)) {
+            // The receiver may have missed part of an MPE configuration.
+            // Resume with a fresh token and a full configuration after cleanup.
+            release(binding, true);
+            binding.opening = 0;
+            pendingRefresh_ = true;
+            return;
+        }
+        if (noteOff)
+            held.reset(key);
         if (family == 0x90 && value != 0)
             held.set(key);
         if (event.mpeConfiguration)
@@ -236,24 +356,23 @@ private:
         }
     }
 
-    void timerCallback() override {
-        if (!session_)
-            return;
-        std::array<engine::MidiOutputEvent, 512> events;
-        const auto drain = session_->drainMidiOutput(events);
-        if (drain.release)
-            releaseAll();
-        const auto end = events.begin() + static_cast<std::ptrdiff_t>(drain.count);
-        std::stable_sort(events.begin(), end, [](const auto &a, const auto &b) { return a.sample < b.sample; });
-        for (auto event = events.begin(); event != end; ++event)
-            send(*event);
+    void schedulePump() {
+        const auto interval = !bindings_.empty() || pendingRefresh_ ? 1 : releaseDebt_.empty() ? 0 : 50;
+        if (interval == 0)
+            stopTimer();
+        else if (getTimerInterval() != interval)
+            startTimer(interval);
     }
+
+    void timerCallback() override { pump(); }
 
     MidiPortHost &ports_;
     engine::Session *session_ = nullptr;
     std::map<std::int64_t, MidiOutputRoute> routes_;
     std::map<std::int64_t, Binding> bindings_;
+    std::map<std::string, ReleaseDebt> releaseDebt_;
     std::uint64_t token_ = 0;
+    bool pendingRefresh_ = false;
 };
 
 } // namespace adi::ui

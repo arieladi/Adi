@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "../src/juce/app_audio_page.hpp"
 #include "../src/juce/app_midi_ports.hpp"
+#include "../src/juce/app_midi_output.hpp"
 #include "../src/juce/builtin_host.hpp"
 #include "../src/juce/ui_diagnostic_log.hpp"
 #include "../src/juce/ui_export.hpp"
@@ -16082,6 +16083,96 @@ void midiOutputChoosers(AppCommands &commands, const std::filesystem::path &dir)
               pick(*vertical, {10.f, 110.f}, "No Output") && !route,
           "SC-404: a closed port keeps its unavailable label until the route is cleared");
 }
+
+void mpeOutputReconnect(const std::filesystem::path &dir) {
+    using Bytes = std::array<std::uint8_t, 3>;
+    auto portSettings = settings::Value{{"out:synth", {{"track", true}}}};
+    MidiPortHost::Port synth;
+    synth.id = "out:synth";
+    synth.name = "MPE Synth";
+    synth.output = true;
+    bool reachable = true;
+    std::vector<Bytes> sent;
+    MidiPortHost host([&] { return portSettings; }, {synth}, {}, {},
+                      [&](std::string_view port, std::uint8_t status, std::uint8_t first, std::uint8_t second) {
+        if (!reachable || port != synth.id)
+            return false;
+        sent.push_back({status, first, second});
+        return true;
+    });
+    const auto oldOpening = host.trackOutputOpening(synth.id);
+
+    StoreError error{};
+    auto store = Store::createEmpty(dir / "mpe-output-reconnect.adi", error);
+    check(store != nullptr && oldOpening != 0, "SC-406: set up a live hardware MPE opening");
+    if (!store || oldOpening == 0)
+        return;
+    store->db().exec("INSERT INTO tracks(id,kind,name,monitor_mode) VALUES "
+                     "(1,'midi','Hardware',1),(9,'master','Main',0)");
+    engine::Session session;
+    check(session.load(*store, {}, engine::SessionSpec{2, 48000, 64}),
+          "SC-406: load a monitored MIDI track without an instrument");
+    MidiOutputPump pump(host);
+    host.onTrackOutputClosing = [&](std::string_view port) { pump.closingPort(port); };
+    pump.bind(&session);
+    check(pump.choose(1, MidiOutputRoute{synth.id, synth.name, 1, engine::MpeOutputZone{true, 2}}),
+          "SC-406: route the track to a two-member upper zone");
+    std::int64_t sample = 0;
+    const auto queue = [&](std::int64_t offset, engine::Event event) {
+        return session.enqueueMidiInput(sample + offset, event);
+    };
+    const auto render = [&] {
+        engine::AudioIo io;
+        io.frames = 64;
+        io.streamTimeSamples = sample;
+        session.process(io);
+        sample += io.frames;
+    };
+    const auto has = [&](Bytes bytes) { return std::find(sent.begin(), sent.end(), bytes) != sent.end(); };
+    check(queue(1, {0, engine::EventType::NoteOn, 0, 60, 61, 0, 1}) &&
+              queue(2, {0, engine::EventType::Controller, 0, 0, 0, 64, 1}) &&
+              queue(3, {0, engine::EventType::Controller, 0, 0, 0, 66, 1}) &&
+              queue(4, {0, engine::EventType::Controller, 0, 0, 0, 69, 1}),
+          "SC-406: queue a note and all three tracked pedals");
+    render();
+    pump.pump();
+    check(has({0xbf, 6, 2}) && has({0x9e, 60, 127}) &&
+              has({0xbf, 64, 127}) && has({0xbf, 66, 127}) && has({0xbf, 69, 127}),
+          "SC-406: the first opening receives the zone, note, and pedals");
+
+    check(queue(1, {0, engine::EventType::NoteOn, 0, 67, 62, 0, 1}),
+          "SC-406: leave an attack queued on the old opening");
+    render();
+    sent.clear();
+    reachable = false;
+    portSettings[synth.id]["track"] = false;
+    host.refresh();
+    check(host.trackOutputOpening(synth.id) == 0 && sent.empty(),
+          "SC-406: closing an unreachable endpoint retains its failed releases");
+    reachable = true;
+    portSettings[synth.id]["track"] = true;
+    host.refresh();
+    const auto newOpening = host.trackOutputOpening(synth.id);
+    check(newOpening != 0 && newOpening != oldOpening &&
+              !host.sendTrackOutput(synth.id, 0x9d, 67, 127, oldOpening),
+          "SC-406: a same-ID reopening rejects the old connection serial");
+    pump.pump();
+    check(sent == std::vector<Bytes>{{0x8e, 60, 0}, {0xbf, 64, 0}, {0xbf, 66, 0}, {0xbf, 69, 0},
+                                     {0xbf, 101, 0}, {0xbf, 100, 6}, {0xbf, 6, 0},
+                                     {0xbf, 101, 127}, {0xbf, 100, 127}},
+          "SC-406: reopen releases the old note and pedals and deactivates the zone without leaking the queued attack");
+
+    sent.clear();
+    check(queue(1, {0, engine::EventType::NoteOn, 0, 71, 63, 0, 1}),
+          "SC-406: queue a note for the current opening");
+    render();
+    pump.pump();
+    const auto configured = std::find(sent.begin(), sent.end(), Bytes{0xbf, 6, 2});
+    const auto note = std::find(sent.begin(), sent.end(), Bytes{0x9e, 71, 127});
+    check(configured != sent.end() && note != sent.end() && configured < note,
+          "SC-406: a fresh token configures the revived zone before sending its first attack");
+}
+
 void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "arm-record.adi", true, {}, error);
@@ -25471,6 +25562,7 @@ int main(int argc, char **argv) {
     trace("armFollowsSelection", [&] { armFollowsSelection(commands, temp.path()); });
     trace("externalAudioInputMenus", [&] { externalAudioInputMenus(commands, temp.path()); });
     trace("midiOutputChoosers", [&] { midiOutputChoosers(commands, temp.path()); });
+    trace("mpeOutputReconnect", [&] { mpeOutputReconnect(temp.path()); });
     trace("selectionArmsTrack", [&] { selectionArmsTrack(commands, temp.path()); });
     trace("armAndRecord", [&] { armAndRecord(commands, temp.path()); });
     trace("recordWaitsForPlay", [&] { recordWaitsForPlay(commands, settings, temp.path()); });

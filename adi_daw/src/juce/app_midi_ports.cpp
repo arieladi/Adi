@@ -101,7 +101,30 @@ void MidiPortHost::publishTrackOutputs() {
         if (port.output && port.open)
             trackOutputs_.emplace_back(port.id, port.name);
 }
-bool MidiPortHost::sendTrackOutput(std::string_view id, std::uint8_t status, std::uint8_t data1, std::uint8_t data2) {
+std::uint64_t MidiPortHost::nextOpening() noexcept {
+    if (++serials_ == 0)
+        ++serials_;
+    return serials_;
+}
+std::uint64_t MidiPortHost::trackOutputOpening(std::string_view id) const noexcept {
+    const auto port = std::find_if(ports_.begin(), ports_.end(), [&](const auto &entry) {
+        return entry.id == id && entry.output && entry.open;
+    });
+    if (port == ports_.end())
+        return 0;
+    if (!fixed_) {
+        const auto connection = std::find_if(outputs_.begin(), outputs_.end(), [&](const auto &entry) {
+            return entry.first == id;
+        });
+        if (connection == outputs_.end() || !connection->second.isAlive())
+            return 0;
+    }
+    return port->opening;
+}
+bool MidiPortHost::sendTrackOutput(std::string_view id, std::uint8_t status, std::uint8_t data1, std::uint8_t data2,
+                                   std::uint64_t expectedOpening) {
+    if (expectedOpening != 0 && trackOutputOpening(id) != expectedOpening)
+        return false;
     if (status < 0x80 || status >= 0xf0 || data1 > 0x7f || data2 > 0x7f)
         return false;
     const auto kind = status & 0xf0;
@@ -142,8 +165,12 @@ void MidiPortHost::refresh() {
         const auto record = reconciled(listed);
         for (auto &p : listed) {
             p.switches = midiPortSwitches(record, p.id);
-            if (p.output)
+            if (p.output) {
                 p.open = p.switches.track && static_cast<bool>(fixedTrackOutput_);
+                p.opening = p.open ? trackOutputOpening(p.id) : 0;
+                if (p.open && p.opening == 0)
+                    p.opening = nextOpening();
+            }
         }
         sortPorts(listed);
         const bool changed = listed != ports_;
@@ -232,7 +259,7 @@ void MidiPortHost::refresh() {
             slot = inputs_.end() - 1;
         }
         auto input = std::make_unique<Input>(*this, static_cast<std::uint32_t>(slot - inputs_.begin()), p.id);
-        input->serial = ++serials_;
+        input->serial = nextOpening();
         input->connection = std::move(connection);
         input->connection.addConsumer(*input);
         *slot = std::move(input);
@@ -246,6 +273,7 @@ void MidiPortHost::refresh() {
         });
         if (wanted != listed.end() && it->second.isAlive()) {
             wanted->open = true;
+            wanted->opening = trackOutputOpening(wanted->id);
             ++it;
             continue;
         }
@@ -267,6 +295,7 @@ void MidiPortHost::refresh() {
             continue;
         outputs_.emplace_back(p.id, std::move(connection));
         p.open = true;
+        p.opening = nextOpening();
         outputsChanged = true;
     }
     const auto isOutput = [](const Port &port) { return !port.input; };

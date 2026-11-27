@@ -56,15 +56,19 @@ class MidiPortHost final : private juce::ump::EndpointsListener {
         bool input = false, output = false;
         bool open = false; // a connection this host opened
         MidiPortSwitches switches;
+        std::uint64_t opening = 0; // exact live Track output connection
         friend bool operator==(const Port &, const Port &) = default;
     };
     // Every port the system lists, inputs first, each by name.
     const std::vector<Port> &ports() const noexcept { return ports_; }
     // Successfully opened Track outputs as Settings key and display name. Message thread only.
     const std::vector<std::pair<std::string, std::string>> &trackOutputs() const noexcept { return trackOutputs_; }
-    // Complete MIDI 1.0 channel-voice status (including channel) and data bytes. Message thread only.
+    // Nonzero only for a live Track opening of this exact endpoint. Message thread only.
+    std::uint64_t trackOutputOpening(std::string_view id) const noexcept;
+    // Complete MIDI 1.0 channel-voice status and data bytes. A nonzero opening fences a stale sender.
     // Returns false if the bytes are invalid or the destination is gone or refused the message.
-    bool sendTrackOutput(std::string_view id, std::uint8_t status, std::uint8_t data1, std::uint8_t data2);
+    bool sendTrackOutput(std::string_view id, std::uint8_t status, std::uint8_t data1, std::uint8_t data2,
+                         std::uint64_t expectedOpening = 0);
     // The system's MIDI backend in words, as the Settings name it ("Win32" on Windows); empty when the
     // platform has no MIDI.
     std::string backend() const;
@@ -112,6 +116,7 @@ class MidiPortHost final : private juce::ump::EndpointsListener {
     std::uint64_t serials_ = 0;
     void publish();
     void publishTrackOutputs();
+    std::uint64_t nextOpening() noexcept;
 };
 // Live's MIDI Ports table on the Tempo & MIDI Settings page (Live 12 manual 41.6): one row per port and
 // direction, its Track, Sync, Remote and MPE switches. A switch is written to the `midi.ports` record at
