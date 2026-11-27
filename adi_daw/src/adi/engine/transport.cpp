@@ -13,12 +13,14 @@ void Transport::locate(std::int64_t sample) noexcept {
     ++revision_;
 }
 void Transport::loop(std::int64_t begin, std::int64_t end, bool enabled) noexcept {
+    begin_ = std::max<std::int64_t>(0, begin); end_ = end;
+    looping_ = enabled && end_ > begin_;
+    if (playbackEnd_ >= 0)
+        return; // The authored loop takes effect after the current linear selection run.
     ++revision_;
     streamed_ = 0;
     firstWrap_ = -1;
     retimedLeadInWrap_ = -1;
-    begin_ = std::max<std::int64_t>(0, begin); end_ = end;
-    looping_ = enabled && end_ > begin_;
 }
 void Transport::retimeLoop(std::int64_t begin, std::int64_t end, bool enabled) noexcept {
     begin_ = std::max<std::int64_t>(0, begin);

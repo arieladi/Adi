@@ -116,6 +116,9 @@ void boundedPlayback() {
     t.play();
     check(!t.looping() && t.sampleAt(0) == 80 && t.playbackRemaining() == 23,
           "SC-373: selection starts on the linear timeline with the loop enabled");
+    const auto revision = t.revision();
+    t.loop(40, 70, true);
+    check(t.revision() == revision, "SC-373: editing the authored loop leaves the selection playback revision intact");
     t.retimeLoop(40, 70, true);
     t.advance(19);
     check(t.position() == 99 && t.playing() && t.playbackRemaining() == 4,
