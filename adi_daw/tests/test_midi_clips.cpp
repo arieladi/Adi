@@ -102,8 +102,8 @@ struct Fixture {
         StoreError e{};store=Store::createEmpty(dir.path()/"session.adi",e);if(!store)throw std::runtime_error("create");
         store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'midi','Keys',0),(9,'master','Master',1); INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'vst3','test.midi','Recorder','instrument'); INSERT INTO device_chains(id,track_id) VALUES(1,1); INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'Recorder')");
     }
-    void clip(int id=1,std::int64_t on=24024,std::int64_t duration=480480,std::int64_t length=5765760){
-        SQLite::Statement q(store->db(),"INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks) VALUES(?,1,'midi',0,0,?)");q.bind(1,id);q.bind(2,length);q.exec();
+    void clip(int id=1,std::int64_t on=24024,std::int64_t duration=480480,std::int64_t length=5765760,int track=1){
+        SQLite::Statement q(store->db(),"INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks) VALUES(?,?,'midi',0,0,?)");q.bind(1,id);q.bind(2,track);q.bind(3,length);q.exec();
         NoteRecord note{};note.start_ticks=on;note.dur_ticks=duration;note.note_id=42;note.key=60;note.channel=3;note.vel_on=93;note.vel_off=37;note.probability=10000;note.tuning_cents=31.25f;
         auto bytes=writeStream<NoteRecord>(FourCC::Notes,std::vector<NoteRecord>{note});
         if(!store->putEventStream(id,"notes",bytes))throw std::runtime_error("ANOT write");
@@ -124,6 +124,35 @@ struct Fixture {
     }
     void refresh(){if(!session.refresh(*store))throw std::runtime_error(session.error());}
 };
+
+void explicitMidiRoutesShareInstrument() {
+    Fixture f(48000, 128);
+    f.store->db().exec(
+        "INSERT INTO tracks(id,kind,name,index_in_parent,monitor_mode) VALUES"
+        "(3,'midi','First source',2,0),(4,'midi','Second source',3,0);"
+        "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind) VALUES"
+        "(1,'track',3,'track',1,'main'),(2,'track',4,'track',1,'main')");
+    f.clip(11, 0, 48048, 96096, 3);
+    f.clip(12, 24024, 48048, 96096, 4);
+    f.load();
+    for (int block = 0; block < 3; ++block) f.render();
+
+    std::array<Heard, 4> notes{};
+    std::size_t count = 0;
+    for (std::size_t index = 0; index < f.instrument->count; ++index) {
+        const auto& heard = f.instrument->heard[index];
+        if (heard.e.type != EventType::NoteOn && heard.e.type != EventType::NoteOff) continue;
+        if (count < notes.size()) notes[count] = heard;
+        ++count;
+    }
+    check(count == notes.size() && notes[0].e.type == EventType::NoteOn && notes[1].e.type == EventType::NoteOn &&
+              notes[2].e.type == EventType::NoteOff && notes[3].e.type == EventType::NoteOff &&
+              notes[0].clock == 0 && notes[1].clock == 100 && notes[2].clock == 200 && notes[3].clock == 300 &&
+              notes[0].e.noteId != notes[1].e.noteId && notes[0].e.noteId == notes[2].e.noteId &&
+              notes[1].e.noteId == notes[3].e.noteId && f.instrument->balance() == 0,
+          "two MIDI-only tracks on explicit Main routes play and release independent notes on one instrument");
+}
+
 void liveInput() {
     for (const auto width : {Precision::Float32, Precision::Float64}) {
         Fixture f(48000, 64, width);
@@ -1631,6 +1660,8 @@ int main(int argc,char** argv){
     try { if(only=="all" || only=="expression")sessionExpression(); }
     catch(const std::exception& e) {check(false,e.what());}
     try { if (only == "all" || only == "live-input") liveInput(); }
+    catch (const std::exception& e) { check(false, e.what()); }
+    try { if (only == "all" || only == "explicit-midi-routes") explicitMidiRoutesShareInstrument(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "monitor") midiMonitoring(); }
     catch (const std::exception& e) { check(false,e.what()); }

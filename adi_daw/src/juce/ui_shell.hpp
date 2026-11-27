@@ -563,8 +563,10 @@ class AdiRootComponent final : public juce::Component,
     std::function<std::optional<engine::TrackInputRoute>(std::int64_t)> trackAudioInput;
     std::function<bool(engine::TrackInputRoute)> setTrackAudioInput;
     std::function<bool(std::int64_t, std::string_view)> replaceTrackAudioInput;
-    std::function<std::vector<std::int64_t>(std::int64_t)> trackAudioOutputChoices;
-    std::function<bool(std::int64_t, std::int64_t)> setTrackAudioDestination;
+    std::function<std::vector<std::int64_t>(std::span<const std::int64_t>)> trackAudioOutputChoices;
+    std::function<bool(std::span<const std::int64_t>, std::int64_t)> setTrackAudioDestination;
+    std::function<std::vector<rows::TrackAudioOutputMode>(std::span<const std::int64_t>)> trackAudioOutputModes;
+    std::function<bool(std::span<const std::int64_t>, rows::TrackAudioOutputMode)> setTrackAudioOutputMode;
     std::function<std::span<const ExternalAudioInput>()> externalAudioInputs;
     std::shared_ptr<ExternalInputMeter> externalInputMeter;
     std::function<void()> configureExternalInputs;

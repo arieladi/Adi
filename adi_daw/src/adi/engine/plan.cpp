@@ -176,6 +176,8 @@ GraphPlan planGraph(const rows::Model& m) {
             continue;
         }
 
+        if (r->kind == "main" && tracks[from->second]->audioOutputMode != rows::TrackAudioOutputMode::Normal)
+            continue;
         const auto group = tracks[from->second]->parentId;
         if (r->kind == "main" && plan.nodes[from->second].kind == PlannedKind::Return && group &&
             byId.contains(*group) && plan.nodes[byId.at(*group)].kind == PlannedKind::Group &&
@@ -213,7 +215,7 @@ GraphPlan planGraph(const rows::Model& m) {
     // master if I have none". The rule, not a row -- so the common project
     // stores no routing at all and this is where its graph comes from.
     for (const rows::Track* t : tracks) {
-        if (mainDecided.count(t->id)) continue;
+        if (mainDecided.count(t->id) || t->audioOutputMode != rows::TrackAudioOutputMode::Normal) continue;
         if (kindOf(t->kind) == PlannedKind::Master) continue;   // the output itself
         if (kindOf(t->kind) == PlannedKind::Vca) continue;      // control, not audio
 
@@ -264,6 +266,8 @@ GraphPlan planGraph(const rows::Model& m) {
             plan.problems.push_back(ref + ": names a track that is not there");
             continue;
         }
+        if (tracks[from->second]->audioOutputMode == rows::TrackAudioOutputMode::NoOutput)
+            continue;
         const PlannedKind src = plan.nodes[from->second].kind, dst = plan.nodes[to->second].kind;
         const auto groupId = tracks[to->second]->parentId;
         if (dst == PlannedKind::Return && groupId && byId.contains(*groupId) &&

@@ -24,6 +24,7 @@
 #include "adi/ui/op_submitter.hpp"
 #include "adi/ui/parameter_feed.hpp"
 #include "adi/ui/recording_edits.hpp"
+#include "adi/track_audio_output.hpp"
 #include "adi/ui/session_state.hpp"
 #include "adi/ui/shared_analysis.hpp"
 #include "adi/ui/track_edits.hpp"
@@ -344,8 +345,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     [[nodiscard]] std::optional<engine::TrackInputRoute> trackAudioInput(std::int64_t destination) const;
     bool setTrackAudioInput(engine::TrackInputRoute);
     bool replaceTrackAudioInput(std::int64_t destination, std::string_view external);
-    std::vector<std::int64_t> trackAudioOutputChoices(std::int64_t source);
+    std::vector<std::int64_t> trackAudioOutputChoices(std::span<const std::int64_t> sources);
     bool setTrackAudioOutput(std::span<const std::int64_t> sources, std::int64_t destination);
+    std::vector<rows::TrackAudioOutputMode> trackAudioOutputModes(std::span<const std::int64_t> sources);
+    bool setTrackAudioOutputMode(std::span<const std::int64_t> sources, rows::TrackAudioOutputMode);
     bool addMixFunction(mix::Function, std::int64_t track);
     std::vector<DeviceKeyChoice> deviceKeyChoices(const DevicePanelData&);
     bool setDeviceKeyChoice(const DevicePanelData&,const DeviceKeyChoice&);
@@ -466,6 +469,7 @@ class ProjectDocument final : public engine::BlockProcessor {
         std::int64_t id, const engine::DeviceRuntimeToken& expected);
     void refreshLimiterReductionSources();
     // The session's monitoring inputs for the tracks as they stand, given when they changed.
+    bool commitTrackAudioOutput(TrackAudioOutputEdit);
     void syncStoredTrackAudioInputs();
     void syncMonitorInputs();
     std::span<const std::uint32_t> channelsForInput(const std::optional<std::string> &ref,

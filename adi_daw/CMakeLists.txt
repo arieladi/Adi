@@ -1153,6 +1153,7 @@ add_test(NAME adi_transport_settings_tests COMMAND adi_transport_settings_tests)
 
 add_executable(adi_session_tests tests/test_session.cpp)
 target_link_libraries(adi_session_tests PRIVATE adi_core adi_warnings)
+target_compile_definitions(adi_session_tests PRIVATE ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/staged/track-routing.sql")
 add_test(NAME adi_session_tests COMMAND adi_session_tests)
 add_executable(adi_external_tempo_tests tests/test_external_tempo.cpp)
 target_link_libraries(adi_external_tempo_tests PRIVATE adi_core adi_warnings)

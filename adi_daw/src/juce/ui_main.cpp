@@ -1640,11 +1640,20 @@ class AdiApplication final : public juce::JUCEApplication,
                 root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
-        root->trackAudioOutputChoices = [this](std::int64_t source) {
-            return document_->trackAudioOutputChoices(source);
+        root->trackAudioOutputChoices = [this](std::span<const std::int64_t> sources) {
+            return document_->trackAudioOutputChoices(sources);
         };
-        root->setTrackAudioDestination = [this](std::int64_t source, std::int64_t destination) {
-            const bool ok = document_->setTrackAudioOutput(std::span(&source, 1), destination);
+        root->setTrackAudioDestination = [this](std::span<const std::int64_t> sources, std::int64_t destination) {
+            const bool ok = document_->setTrackAudioOutput(sources, destination);
+            if (root_)
+                root_->say(ok ? std::string{} : document_->error());
+            return ok;
+        };
+        root->trackAudioOutputModes = [this](std::span<const std::int64_t> sources) {
+            return document_->trackAudioOutputModes(sources);
+        };
+        root->setTrackAudioOutputMode = [this](std::span<const std::int64_t> sources, rows::TrackAudioOutputMode mode) {
+            const bool ok = document_->setTrackAudioOutputMode(sources, mode);
             if (root_)
                 root_->say(ok ? std::string{} : document_->error());
             return ok;

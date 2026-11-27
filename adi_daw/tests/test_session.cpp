@@ -16,6 +16,8 @@
 #include "adi/engine/session.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
+#include "adi/history.hpp"
+#include "adi/track_audio_output.hpp"
 
 #include <array>
 #include <cmath>
@@ -24,6 +26,8 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -872,6 +876,87 @@ void testTrackInputTaps() {
     render(0, "clearing removes the receiver's connection");
 }
 
+
+void testTrackAudioOutputModes() {
+    section("SC-277 -- Sends Only and No Output with a receiving tap");
+    const adi::test::TempDirectory scratch("session", "track-output-modes");
+    StoreError status{};
+    auto store = Store::createEmpty(scratch.path() / "song.adi", status);
+    check(store != nullptr, "create staged output-mode fixture");
+    if (!store) return;
+
+    store->db().exec(
+        "INSERT INTO tracks(id,kind,name,monitor_mode) VALUES"
+        "(1,'audio','Source',0),(2,'audio','Listener',1),(3,'audio','Receiver',0),"
+        "(4,'return','Return',0),(9,'master','Main',0);"
+        "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db) VALUES"
+        "(10,'track',1,'track',3,'main',0),(11,'track',1,'track',4,'send',0);");
+    const std::array<std::int64_t, 1> source{1};
+    using rows::TrackAudioOutputMode;
+    check(!hasTrackAudioOutputStorage(*store) &&
+              !prepareTrackAudioOutputMode(*store, source, TrackAudioOutputMode::NoOutput).ok,
+          "legacy files keep their normal routes without staged mode storage");
+
+    std::ifstream file(ADI_TRACK_ROUTING_SCHEMA, std::ios::binary);
+    check(static_cast<bool>(file), "open staged track routing schema");
+    if (!file) return;
+    const std::string sql{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    store->db().exec(sql);
+    OpJournal journal(*store);
+    const auto noOutput = prepareTrackAudioOutputMode(*store, source, TrackAudioOutputMode::NoOutput);
+    check(noOutput.ok && journal.commit(noOutput.requests).ok, "save No Output before loading the Session");
+    const auto dormant = store->db().execAndGet("SELECT count(*) FROM routing WHERE src_id=1").getInt();
+    eqi(dormant, 2, "No Output preserves the authored main and send rows");
+
+    ToneNode tone(0.25f);
+    Loader loader;
+    Session session;
+    session.setSourcesFor([&](std::int64_t id) {
+        return id == 1 ? std::vector<Node*>{&tone} : std::vector<Node*>{};
+    });
+    if (!session.load(*store, loader.fn(), SessionSpec{2, 48000, 128})) {
+        check(false, session.error());
+        return;
+    }
+    session.transport().play();
+    Out output(128);
+    auto io = makeIo(output, 128);
+    const auto render = [&](float expected, const char* message) {
+        for (int block = 0; block < 3; ++block) {
+            session.process(io);
+            io.streamTimeSamples += io.frames;
+        }
+        check(output.last() == expected, message);
+    };
+    render(0, "No Output silences main and return paths");
+    std::string reason;
+    const std::array routes{TrackInputRoute{2, 1, Tap::PostMixer}};
+    check(session.setTrackInputRoutes(routes, reason), "connect a receiver to the source tap");
+    render(0.25f, "No Output leaves the source's receiver-side tap available");
+
+    const auto sendsOnly = prepareTrackAudioOutputMode(*store, source, TrackAudioOutputMode::SendsOnly);
+    check(sendsOnly.ok && session.validateDeviceKey(sendsOnly.candidate, reason),
+          "preflight the send even though its node was absent when the session loaded");
+    check(journal.commit(sendsOnly.requests).ok && session.refresh(*store), "enable Sends Only");
+    render(0.5f, "Sends Only plays the receiver tap and the return");
+
+    const auto normal = prepareTrackAudioOutput(*store, source, 3);
+    check(normal.ok && normal.requests.size() == 1 && session.validateDeviceKey(normal.candidate, reason) &&
+              journal.commit(normal.requests).ok && session.refresh(*store),
+          "selecting the previous output clears the mode without replacing the route");
+    eqi(store->db().execAndGet("SELECT count(*) FROM routing WHERE id=10 AND dst_id=3").getInt(), 1,
+        "the original main route identity survives");
+    render(0.75f, "Normal restores the original route in addition to the send and tap");
+
+    History history(*store);
+    check(history.undo().ok && session.refresh(*store), "undo restoring the original output");
+    render(0.5f, "Undo restores Sends Only");
+    check(history.undo().ok && session.refresh(*store), "undo enabling Sends Only");
+    render(0.25f, "the next Undo restores No Output");
+    check(history.redo().ok && session.refresh(*store), "redo restoring the send path");
+    render(0.5f, "Redo restores Sends Only");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("adi_session_tests -- a project, live (ADR-0122)\n\n");
@@ -886,6 +971,7 @@ int main() {
     testAPlaceholderWakesOnceInstalled();
     testADeviceKnowsADIRecords();
     testTrackInputTaps();
+    testTrackAudioOutputModes();
     std::printf("\n%s -- %d checks, %d failure(s)\n",
                 g_failures ? "FAILED" : "PASS", g_checks, g_failures);
     return g_failures ? 1 : 0;

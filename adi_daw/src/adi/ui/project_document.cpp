@@ -2253,12 +2253,12 @@ bool ProjectDocument::replaceTrackAudioInput(std::int64_t destination, std::stri
     return true;
 }
 
-std::vector<std::int64_t> ProjectDocument::trackAudioOutputChoices(std::int64_t source) {
+std::vector<std::int64_t> ProjectDocument::trackAudioOutputChoices(std::span<const std::int64_t> sources) {
     if (!synchronise())
         return {};
     std::vector<std::int64_t> choices;
     for (const auto &track : session_.model().tracks) {
-        const auto prepared = prepareTrackAudioOutput(*store_, std::span(&source, 1), track.id);
+        const auto prepared = prepareTrackAudioOutput(*store_, sources, track.id);
         std::string error;
         if (prepared.ok && (prepared.requests.empty() || session_.validateDeviceKey(prepared.candidate, error)))
             choices.push_back(track.id);
@@ -2269,7 +2269,29 @@ std::vector<std::int64_t> ProjectDocument::trackAudioOutputChoices(std::int64_t 
 bool ProjectDocument::setTrackAudioOutput(std::span<const std::int64_t> sources, std::int64_t destination) {
     if (!synchronise())
         return false;
-    auto prepared = prepareTrackAudioOutput(*store_, sources, destination);
+    return commitTrackAudioOutput(prepareTrackAudioOutput(*store_, sources, destination));
+}
+
+std::vector<rows::TrackAudioOutputMode> ProjectDocument::trackAudioOutputModes(std::span<const std::int64_t> sources) {
+    if (!hasTrackAudioOutputStorage(*store_) || !synchronise())
+        return {};
+    std::vector<rows::TrackAudioOutputMode> choices;
+    for (const auto mode : {rows::TrackAudioOutputMode::SendsOnly, rows::TrackAudioOutputMode::NoOutput}) {
+        const auto prepared = prepareTrackAudioOutputMode(*store_, sources, mode);
+        std::string error;
+        if (prepared.ok && (prepared.requests.empty() || session_.validateDeviceKey(prepared.candidate, error)))
+            choices.push_back(mode);
+    }
+    return choices;
+}
+
+bool ProjectDocument::setTrackAudioOutputMode(std::span<const std::int64_t> sources, rows::TrackAudioOutputMode mode) {
+    if (!synchronise())
+        return false;
+    return commitTrackAudioOutput(prepareTrackAudioOutputMode(*store_, sources, mode));
+}
+
+bool ProjectDocument::commitTrackAudioOutput(TrackAudioOutputEdit prepared) {
     error_ = prepared.error;
     if (!prepared.ok)
         return false;
@@ -2277,7 +2299,7 @@ bool ProjectDocument::setTrackAudioOutput(std::span<const std::int64_t> sources,
         return true;
     if (!session_.validateDeviceKey(prepared.candidate, error_))
         return false;
-    const auto result = ops_.submit(prepared.requests);
+    const auto result = ops_.submit(std::move(prepared.requests));
     error_ = result.error;
     if (!result.ok || !synchronise())
         return false;

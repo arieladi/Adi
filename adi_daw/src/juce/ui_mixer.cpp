@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_mixer.hpp"
+#include "adi/track_audio_output.hpp"
 #include "ui_controls.hpp"
 #include "ui_shell.hpp"
 #include "ui_value_entry.hpp"
@@ -1238,7 +1239,16 @@ juce::PopupMenu MixerStrip::trackAudioOutputMenu() {
     if (!source || !root.trackAudioOutputChoices || !root.setTrackAudioDestination)
         return menu;
     const auto current = displayedTrackAudioOutput(*snapshot, *source);
-    const auto choices = root.trackAudioOutputChoices(source->id);
+    auto sources = root.arrangement.geometry.selectedTracks(root.reader());
+    if (std::find(sources.begin(), sources.end(), source->id) == sources.end())
+        sources = {source->id};
+    const auto devices = root.devices.publication ? root.devices.publication() : nullptr;
+    std::erase_if(sources, [&](std::int64_t id) {
+        const auto *track = snapshot->findTrack(id);
+        return !track || track->kind == "master" || track->kind == "vca" ||
+               !hasAudioMixer(*track, devices.get());
+    });
+    const auto choices = root.trackAudioOutputChoices(sources);
     const auto safe = SafePointer<MixerStrip>(this);
     for (const auto destination : choices) {
         const auto *target = snapshot->findTrack(destination);
@@ -1246,11 +1256,23 @@ juce::PopupMenu MixerStrip::trackAudioOutputMenu() {
             continue;
         const auto label = target->kind == "master" ? "Main" :
             target->kind == "group" && target->id == source->parent ? "Group" : target->name.c_str();
-        menu.addItem(juce::String::fromUTF8(label), true, current == destination,
-                     [safe, sourceId = source->id, destination] {
+        menu.addItem(juce::String::fromUTF8(label), true,
+                     source->audioOutputMode == rows::TrackAudioOutputMode::Normal && current == destination,
+                     [safe, sources, destination] {
                          if (safe && safe->panel_.root.setTrackAudioDestination)
-                             safe->panel_.root.setTrackAudioDestination(sourceId, destination);
+                             safe->panel_.root.setTrackAudioDestination(sources, destination);
                      });
+    }
+    if (root.trackAudioOutputModes && root.setTrackAudioOutputMode) {
+        const auto modes = root.trackAudioOutputModes(sources);
+        if (!modes.empty() && menu.getNumItems() > 0)
+            menu.addSeparator();
+        for (const auto mode : modes)
+            menu.addItem(trackAudioOutputModeLabel(mode), true, mode == source->audioOutputMode,
+                         [safe, sources, mode] {
+                             if (safe && safe->panel_.root.setTrackAudioOutputMode)
+                                 safe->panel_.root.setTrackAudioOutputMode(sources, mode);
+                         });
     }
     return menu;
 }
@@ -1264,6 +1286,8 @@ const char *MixerStrip::outputLabel() const noexcept {
     const auto *source = snapshot ? snapshot->findTrack(track_) : nullptr;
     if (!source)
         return inGroup_ ? "Group" : "Main";
+    if (source->audioOutputMode != rows::TrackAudioOutputMode::Normal)
+        return trackAudioOutputModeLabel(source->audioOutputMode);
     const auto *destination = snapshot->findTrack(displayedTrackAudioOutput(*snapshot, *source));
     if (!destination)
         return "No Output";
@@ -1276,8 +1300,7 @@ const char *MixerStrip::outputLabel() const noexcept {
 void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
     // Live 12's In/Out section in the Mixer (manual, the Mixer in Arrangement View): where the track
     // records from, its monitoring, where it plays to, each under its label; a return's output only,
-    // level with the tracks'; Main's Cue Out and Main Out. ADI's fixed routing, as the track
-    // controls' column shows it (the routing is not in the snapshot yet, look-live11 row 5).
+    // level with the tracks', and Main's Cue Out and Main Out.
     const int top = kMixerTop, w = getWidth() - 2;
     auto label = [&](int y, const char *text) {
         g.setColour(look::text);

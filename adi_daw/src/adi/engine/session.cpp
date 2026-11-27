@@ -21,6 +21,8 @@
 #include "adi/gesture_capture_detail.hpp"
 
 #include <algorithm>
+#include <array>
+#include <map>
 #include <numbers>
 #include <limits>
 #include <cmath>
@@ -928,9 +930,20 @@ bool Session::validateGraphRoutes(const rows::Model& candidate, std::span<const 
         return e && !e->retired && !e->parked && !e->placeholder && i && i->loaded() && i->sidechainInputChannels()>0?nodeFor(device):nullptr;
     };
     options.tapFor=[this](std::int64_t track,Tap tap){return tapFor(track,tap==Tap::PostFader?Tap::PostFx:tap);};
-    options.sendFor=[this](std::int64_t id)->Node*{return strips_.sendFor(id);};
+    // A candidate can restore sends that never had live nodes, e.g. when
+    // leaving No Output after loading a project. Their topology is enough here.
+    std::map<std::int64_t, MixNode> sendProbes;
+    std::map<std::int64_t, std::array<MixNode, 2>> loopProbes;
+    options.sendFor = [&](std::int64_t id) -> Node* {
+        if (auto* send = strips_.sendFor(id)) return send;
+        return &sendProbes.try_emplace(id).first->second;
+    };
     options.sendTailFor=[this](std::int64_t id){return summing_.sendTailFor(id);};
-    options.feedbackFor=[this](std::int64_t id){auto* loop=strips_.loopFor(id);return loop?FeedbackNodes{&loop->writer(),&loop->reader()}:FeedbackNodes{};};
+    options.feedbackFor = [&](std::int64_t id) {
+        if (auto* loop = strips_.loopFor(id)) return FeedbackNodes{&loop->writer(), &loop->reader()};
+        auto& nodes = loopProbes.try_emplace(id).first->second;
+        return FeedbackNodes{&nodes[0], &nodes[1]};
+    };
     // Validate a saved choice even while the receiver's monitor is Off or disarmed.
     std::vector<std::unique_ptr<MixNode>> probes;
     const auto addInputs = [&](std::span<const TrackInputRoute> routes) {

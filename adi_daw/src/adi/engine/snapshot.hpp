@@ -31,6 +31,7 @@
 #include "adi/engine/automation_snapshot.hpp"
 #include "adi/textproj.hpp"
 #include "adi/transport_settings.hpp"
+#include "adi/store_rows.hpp"
 #include "adi/track_recording.hpp"
 #include "adi/cue_settings.hpp"
 
@@ -166,6 +167,7 @@ struct TrackNode {
     std::int64_t monitorMode = 0;
     std::optional<std::string> inputRef;
     std::optional<TrackOutputRoute> outputRoute; // first enabled main route; null uses the implicit route
+    rows::TrackAudioOutputMode audioOutputMode = rows::TrackAudioOutputMode::Normal;
     std::vector<std::shared_ptr<const ClipNode>> takeClips; // same ordering; each node names its lane
 };
 

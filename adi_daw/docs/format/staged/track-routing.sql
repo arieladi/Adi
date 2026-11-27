@@ -9,3 +9,8 @@ CREATE TABLE track_inputs (
 ) STRICT;
 
 CREATE INDEX track_inputs_source ON track_inputs(source_track_id);
+
+CREATE TABLE track_outputs (
+    track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+    mode     TEXT NOT NULL CHECK (mode IN ('sends_only','no_output'))
+) STRICT;

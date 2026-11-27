@@ -110,6 +110,7 @@ bool same(const TrackNode& a, const TrackNode& b) {
     if (a.id != b.id || a.name != b.name || a.parent != b.parent || a.indexInParent != b.indexInParent ||
         a.kind != b.kind || a.role != b.role || a.recording != b.recording || a.returnSendTap != b.returnSendTap || a.color != b.color || a.muted != b.muted || a.soloed != b.soloed ||
         a.recordArmed != b.recordArmed || a.monitorMode != b.monitorMode || a.inputRef != b.inputRef || a.outputRoute != b.outputRoute ||
+        a.audioOutputMode != b.audioOutputMode ||
         a.volumeDb != b.volumeDb || a.pan != b.pan || a.panMode != b.panMode ||
         a.panLeft != b.panLeft || a.panRight != b.panRight || a.delaySamples != b.delaySamples ||
         a.clips != b.clips || a.takeClips != b.takeClips || // pointer identity: already shared
@@ -513,6 +514,17 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
         }
     } catch (const std::exception &) {
     }
+    std::map<std::int64_t, rows::TrackAudioOutputMode> outputModes;
+    if (db.tableExists("track_outputs")) {
+        SQLite::Statement modes(db, "SELECT track_id,mode FROM track_outputs");
+        while (modes.executeStep()) {
+            const auto mode = modes.getColumn(1).getString();
+            if (mode == "sends_only")
+                outputModes.emplace(modes.getColumn(0).getInt64(), rows::TrackAudioOutputMode::SendsOnly);
+            else if (mode == "no_output")
+                outputModes.emplace(modes.getColumn(0).getInt64(), rows::TrackAudioOutputMode::NoOutput);
+        }
+    }
     // --- tracks --------------------------------------------------------------------
     // This deterministic flat traversal is not a display order. The window
     // orders the tree using parent and indexInParent from the snapshot.
@@ -544,6 +556,8 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 snap->mainTrackId = t.id;
             if (const auto output = outputRoutes.find(t.id); output != outputRoutes.end())
                 t.outputRoute = output->second;
+            if (const auto mode = outputModes.find(t.id); mode != outputModes.end())
+                t.audioOutputMode = mode->second;
             if(const auto tap=returnTaps.find(t.id);tap!=returnTaps.end())t.returnSendTap=tap->second;
             if (!st.getColumn(9).isNull()) t.color = st.getColumn(9).getInt64();
             t.delaySamples = st.getColumn(10).getInt64();

@@ -15769,9 +15769,15 @@ void trackAudioOutputMenus(AppCommands &commands, const std::filesystem::path &d
     AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
                           document->sessionState(), "track-audio-output");
     root.afterEdit = [&] { document->synchronise(); };
-    root.trackAudioOutputChoices = [&](std::int64_t source) { return document->trackAudioOutputChoices(source); };
-    root.setTrackAudioDestination = [&](std::int64_t source, std::int64_t destination) {
-        return document->setTrackAudioOutput(std::span(&source, 1), destination);
+    document->store().db().exec("CREATE TABLE track_outputs ("
+        "track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE, mode TEXT NOT NULL);");
+    root.trackAudioOutputChoices = [&](auto sources) { return document->trackAudioOutputChoices(sources); };
+    root.trackAudioOutputModes = [&](auto sources) { return document->trackAudioOutputModes(sources); };
+    root.setTrackAudioOutputMode = [&](auto sources, rows::TrackAudioOutputMode mode) {
+        return document->setTrackAudioOutputMode(sources, mode);
+    };
+    root.setTrackAudioDestination = [&](auto sources, std::int64_t destination) {
+        return document->setTrackAudioOutput(sources, destination);
     };
     root.setSize(1440, 1200);
     if (!root.state().inOut)
@@ -15814,7 +15820,8 @@ void trackAudioOutputMenus(AppCommands &commands, const std::filesystem::path &d
     const auto *source = root.reader().findTrack(4);
     check(source && source->outputRoute && source->outputRoute->destination == 77,
           "SC-277: Audio To publishes the saved audio track");
-    const auto reverseChoices = document->trackAudioOutputChoices(77);
+    const std::array<std::int64_t, 1> reverseSource{77};
+    const auto reverseChoices = document->trackAudioOutputChoices(reverseSource);
     check(std::find(reverseChoices.begin(), reverseChoices.end(), 4) == reverseChoices.end(),
           "SC-277: the menu excludes a destination that feeds back");
 
@@ -15834,6 +15841,23 @@ void trackAudioOutputMenus(AppCommands &commands, const std::filesystem::path &d
     source = root.reader().findTrack(4);
     check(source && source->outputRoute && source->outputRoute->destination == 77,
           "SC-277: Undo restores the previous destination");
+    check(pick(findStrip(root.mixerView), {10.f, 110.f}, "Submix", "Sends Only"),
+          "SC-277: choose Sends Only from Audio To");
+    root.frame();
+    auto *strip = findStrip(root.mixerView);
+    check(strip && std::string_view(strip->outputLabel()) == "Sends Only" &&
+              pick(strip, {10.f, 110.f}, "Sends Only", "No Output"),
+          "SC-277: the chooser displays Sends Only and can switch to No Output");
+    root.frame();
+    strip = findStrip(root.mixerView);
+    check(strip && std::string_view(strip->outputLabel()) == "No Output" &&
+              pick(strip, {10.f, 110.f}, "No Output", "Submix"),
+          "SC-277: choosing a track reconnects an explicit destination");
+    root.frame();
+    source = root.reader().findTrack(4);
+    check(source && source->audioOutputMode == rows::TrackAudioOutputMode::Normal &&
+              source->outputRoute && source->outputRoute->destination == 77,
+          "SC-277: choosing a destination clears the output mode and keeps the route");
 }
 void externalAudioInputMenus(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;

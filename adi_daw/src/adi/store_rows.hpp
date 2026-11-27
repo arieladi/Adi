@@ -36,6 +36,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace adi {
@@ -89,6 +90,10 @@ struct KeyDegree {std::int64_t keyId=0,degree=0;};
 
 // --- Layer 1: tracks and their mixer strip ----------------------------------
 
+enum class TrackAudioOutputMode { Normal, SendsOnly, NoOutput };
+
+inline constexpr std::array<std::string_view, 3> kTrackAudioOutputModeKeys{"normal", "sends_only", "no_output"};
+
 struct Track {
     std::int64_t id = 0;
     std::optional<std::int64_t> parentId;
@@ -109,6 +114,7 @@ struct Track {
     std::optional<std::int64_t> freezeMediaId;
     TrackRecordingOptions recording;
     std::optional<ReturnSendTap> returnSendTap{};
+    TrackAudioOutputMode audioOutputMode = TrackAudioOutputMode::Normal;
 };
 
 /// One row, inlined onto its track by the projection (TEXT-PROJECTION §2): the
