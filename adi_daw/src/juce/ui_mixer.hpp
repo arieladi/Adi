@@ -169,8 +169,8 @@ class MixerStrip final : public juce::Component,
     // Which of In, Auto and Off is under `at`, where this strip draws the monitoring switch (MX-09).
     std::optional<Monitor> monitorAt(juce::Point<int>) const noexcept;
     juce::PopupMenu monitorMenu();
-    bool onAudioInput(juce::Point<int>) const noexcept;
-    juce::PopupMenu audioInputMenu();
+    std::optional<bool> audioInputAt(juce::Point<int>) const noexcept;
+    juce::PopupMenu audioInputMenu(bool channel);
     std::function<void(juce::PopupMenu)> onAudioInputMenu;
     bool onTrackAudioOutput(juce::Point<int>) const noexcept;
     juce::PopupMenu trackAudioOutputMenu();
@@ -239,7 +239,7 @@ class MixerStrip final : public juce::Component,
     const char *audioInputLabel() const;
     const char *audioInputSourceLabel() const noexcept;
     bool resampling() const noexcept;
-    void showAudioInputMenu();
+    void showAudioInputMenu(bool channel);
 
     // The Mixer View strip's In/Out section, as Live 12's Mixer draws it.
     void paintMixerInOut(juce::Graphics &) const;

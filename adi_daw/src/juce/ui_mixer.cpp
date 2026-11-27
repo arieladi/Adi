@@ -1085,22 +1085,24 @@ bool MixerStrip::resampling() const noexcept {
     const auto *track = panel_.root.reader().findTrack(track_);
     return track && isResamplingInput(track->inputRef);
 }
-bool MixerStrip::onAudioInput(juce::Point<int> at) const noexcept {
-    if (kind_ != "audio" || (!panel_.root.externalAudioInputs && !panel_.root.trackAudioInputChoices))
+std::optional<bool> MixerStrip::audioInputAt(juce::Point<int> at) const noexcept {
+    const bool vertical = panel_.vertical();
+    if (kind_ != "audio" || (!panel_.root.externalAudioInputs && !panel_.root.trackAudioInputChoices) ||
+        (vertical ? io_ <= 0 : !showsInOut()))
+        return std::nullopt;
+    const auto x = vertical ? 4 : 5;
+    const auto width = vertical ? getWidth() - 10 : 70;
+    if (juce::Rectangle<int>(x, vertical ? kMixerTop + 15 : 3, width, 13).contains(at))
         return false;
     const auto *track = panel_.root.reader().findTrack(track_);
     const bool trackInput = panel_.root.trackAudioInput && panel_.root.trackAudioInput(track_).has_value();
     const bool channel = !resampling() && (trackInput || !track || !isNoAudioInput(track->inputRef));
-    if (panel_.vertical()) {
-        const auto width = getWidth() - 10;
-        return io_ > 0 && (juce::Rectangle<int>(4, kMixerTop + 15, width, 13).contains(at) ||
-                           (channel && juce::Rectangle<int>(4, kMixerTop + 31, width, 13).contains(at)));
-    }
-    return showsInOut() && (juce::Rectangle<int>(5, 3, 70, 13).contains(at) ||
-                            (channel && (getHeight() - 1) / 17 > 1 &&
-                             juce::Rectangle<int>(5, 20, 70, 13).contains(at)));
+    if (channel && (vertical || (getHeight() - 1) / 17 > 1) &&
+        juce::Rectangle<int>(x, vertical ? kMixerTop + 31 : 20, width, 13).contains(at))
+        return true;
+    return std::nullopt;
 }
-juce::PopupMenu MixerStrip::audioInputMenu() {
+juce::PopupMenu MixerStrip::audioInputMenu(bool channel) {
     juce::PopupMenu menu;
     const auto *track = panel_.root.reader().findTrack(track_);
     if (!track || track->kind != "audio")
@@ -1110,6 +1112,20 @@ juce::PopupMenu MixerStrip::audioInputMenu() {
     const auto trackRoute = root.trackAudioInput ? root.trackAudioInput(track_) : std::nullopt;
     const auto *selected = trackRoute ? nullptr : resolveExternalAudioInput(choices, track->inputRef);
     const auto safe = SafePointer<MixerStrip>(this);
+    const auto taps = root.trackAudioInputChoices && root.setTrackAudioInput
+        ? root.trackAudioInputChoices(track_) : std::vector<engine::TrackInputRoute>{};
+    const auto addTap = [&](juce::PopupMenu &destination, const engine::TrackInputRoute &route) {
+        destination.addItem(trackAudioTapLabel(route.tap), true, trackRoute == route, [safe, route] {
+            if (safe && safe->panel_.root.setTrackAudioInput)
+                safe->panel_.root.setTrackAudioInput(route);
+        });
+    };
+    if (channel && trackRoute) {
+        for (const auto &route : taps)
+            if (route.sourceTrack == trackRoute->sourceTrack)
+                addTap(menu, route);
+        return menu;
+    }
     menu.addItem("No Input", true, !trackRoute && isNoAudioInput(track->inputRef), [safe, id = track_] {
         if (safe)
             safe->panel_.root.setAudioInput(id, kNoAudioInput);
@@ -1131,17 +1147,14 @@ juce::PopupMenu MixerStrip::audioInputMenu() {
     }
     if (choices.empty())
         menu.addItem("No enabled external inputs", false, false, [] {});
-    if (root.trackAudioInputChoices && root.setTrackAudioInput) {
+    if (!taps.empty()) {
         const auto snapshot = root.current();
         std::map<std::int64_t, juce::PopupMenu> menus;
-        for (const auto &route : root.trackAudioInputChoices(track_))
-            menus[route.sourceTrack].addItem(trackAudioTapLabel(route.tap), true, trackRoute == route, [safe, route] {
-                if (safe && safe->panel_.root.setTrackAudioInput)
-                    safe->panel_.root.setTrackAudioInput(route);
-            });
-        for (const auto &[source, taps] : menus)
-            if (const auto *track = snapshot ? snapshot->findTrack(source) : nullptr)
-                menu.addSubMenu(juce::String::fromUTF8(track->name.c_str()), taps);
+        for (const auto &route : taps)
+            addTap(menus[route.sourceTrack], route);
+        for (const auto &[source, submenu] : menus)
+            if (const auto *sourceTrack = snapshot ? snapshot->findTrack(source) : nullptr)
+                menu.addSubMenu(juce::String::fromUTF8(sourceTrack->name.c_str()), submenu);
     }
     menu.addSeparator();
     menu.addItem("Configure...", static_cast<bool>(panel_.root.configureExternalInputs), false, [safe] {
@@ -1150,12 +1163,14 @@ juce::PopupMenu MixerStrip::audioInputMenu() {
     });
     return menu;
 }
-void MixerStrip::showAudioInputMenu() {
-    auto menu = audioInputMenu();
+void MixerStrip::showAudioInputMenu(bool channel) {
+    auto menu = audioInputMenu(channel);
     if (onAudioInputMenu) {
         onAudioInputMenu(std::move(menu));
         return;
     }
+    if (menu.getNumItems() == 0)
+        return;
     std::shared_ptr<InputMenuReading> reading;
     if (panel_.root.externalInputMeter)
         reading = std::make_shared<InputMenuReading>(panel_.root.externalInputMeter);
@@ -1551,10 +1566,11 @@ void MixerStrip::mouseDown(const juce::MouseEvent &e) {
             menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(this).withMousePosition());
         return;
     }
-    if (e.eventComponent == this && onAudioInput(e.getPosition())) {
-        showAudioInputMenu();
-        return;
-    }
+    if (e.eventComponent == this)
+        if (const auto channel = audioInputAt(e.getPosition())) {
+            showAudioInputMenu(*channel);
+            return;
+        }
     // A click on a Mixer View strip's title bar selects its track, as a click on its header does
     // (Live 12 manual 18.1): Ctrl/Cmd+click picks it apart or lets it go, Shift+click reaches across
     // the tracks between. So Ctrl+G after picking strips groups them (walk-B B10).

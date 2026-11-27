@@ -15747,6 +15747,9 @@ void trackAudioInputMenus(AppCommands &commands, const std::filesystem::path &di
     check(pick(findStrip(root.mixer), {10.f, 8.f}, "Vocals", "Post FX") &&
               document->trackAudioInput(4) == engine::TrackInputRoute{4, 77, engine::Tap::PostFx},
           "SC-277: the Arrangement chooses a receiving track's source and Post FX tap");
+    check(pick(findStrip(root.mixer), {10.f, 25.f}, "Pre FX", nullptr) &&
+              document->trackAudioInput(4) == engine::TrackInputRoute{4, 77, engine::Tap::PreFx},
+          "SC-277: the second field changes the selected source's tap");
     if (!root.state().mixerView)
         root.command(AppCommands::ToggleMixerView);
     if (!root.state().mixerInOut)
@@ -15757,7 +15760,7 @@ void trackAudioInputMenus(AppCommands &commands, const std::filesystem::path &di
               !document->trackAudioInput(4),
           "SC-277: Mixer View can replace a track tap with Resampling");
     check(root.command(AppCommands::Undo) &&
-              document->trackAudioInput(4) == engine::TrackInputRoute{4, 77, engine::Tap::PostFx},
+              document->trackAudioInput(4) == engine::TrackInputRoute{4, 77, engine::Tap::PreFx},
           "SC-277: one Undo restores the track input and the old input choice");
     document->prepare(48000, 64);
     check(root.submitEdit("track.setArm", {{"id", 4}, {"armed", true}}, "Arm Track") &&
