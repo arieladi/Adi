@@ -180,13 +180,21 @@ std::optional<std::string> keptRedoStateHash(SQLite::Database& db, std::int64_t 
 bool hasPendingRedoTip(SQLite::Database& db, std::int64_t tip) {
     return redoStateHash(db, pendingRedoKey(tip)).has_value();
 }
-void recordPendingRedoTip(Store& store, std::int64_t tip) {
-    auto& db = store.db();
+std::optional<PendingRedoTip> capturePendingRedoTip(Store& store, std::optional<std::int64_t> tip) {
+    if (!tip) return {};
+    try {
+        return PendingRedoTip{*tip, checkpointState(store)};
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+void recordPendingRedoTip(SQLite::Database& db, const std::optional<PendingRedoTip>& tip) {
+    if (!tip) return;
     optionalRedoUpdate(db, [&] {
-        const auto hash = storeCheckpointContent(db, checkpointState(store));
+        const auto hash = storeCheckpointContent(db, tip->state);
         SQLite::Statement record(db, "INSERT INTO adi_meta(key,value) VALUES(?,?) "
                                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
-        record.bind(1, pendingRedoKey(tip));
+        record.bind(1, pendingRedoKey(tip->seq));
         record.bind(2, hash);
         record.exec();
     });

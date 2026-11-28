@@ -6,9 +6,14 @@
 namespace adi::history_detail {
 inline constexpr std::string_view kRestoreRedoOp = "history.restoreState";
 
-// These run in the owner's journal transaction. Record the still-live tip
-// before its first inverse, and release a pending record when Redo reaches it.
-void recordPendingRedoTip(Store&, std::int64_t tip);
+// In the owner's journal transaction, read the still-live tip into memory
+// before applying an inverse. Persist it only after the history move succeeds.
+struct PendingRedoTip {
+    std::int64_t seq;
+    Payload state;
+};
+std::optional<PendingRedoTip> capturePendingRedoTip(Store&, std::optional<std::int64_t> tip);
+void recordPendingRedoTip(SQLite::Database&, const std::optional<PendingRedoTip>&);
 bool hasPendingRedoTip(SQLite::Database&, std::int64_t tip);
 void finishPendingRedoTip(SQLite::Database&, std::int64_t tip);
 // Promote the recorded tip when an edit diverts Redo. Older projects can

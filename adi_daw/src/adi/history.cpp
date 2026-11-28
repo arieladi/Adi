@@ -417,8 +417,8 @@ History::Result History::undo(StoredRestore access) {
         // the next undo would then act on the wrong transaction.
         SQLite::Transaction txn(db);
         const auto here = head();
-        if (here && !childOf(db, here))
-            history_detail::recordPendingRedoTip(store_, *here);
+        const auto pending = history_detail::capturePendingRedoTip(
+            store_, here && !childOf(db, here) ? here : std::nullopt);
         detail::AppliedBatchBuilder applied(store_, r.sessionReloadRequired ? AppliedBatchKind::ReplayBaseReset
                                                                             : AppliedBatchKind::Undo, here);
 
@@ -456,6 +456,7 @@ History::Result History::undo(StoredRestore access) {
 
         freeze::validate(store_);
         auto delivery = finishApplied(applied, store_, ops.front().parentSeq);
+        history_detail::recordPendingRedoTip(db, pending);
         txn.commit();
         freeze::remember(store_);
         r.ok = true;
@@ -663,8 +664,8 @@ History::Result History::moveTo(std::optional<std::int64_t> target, std::int64_t
         // without new metadata; otherwise keep an unheld departing tip once.
         const auto tip = tipOf(db, here);
         const auto targetTip = tipOf(db, target);
-        if (here && here == tip && tip == targetTip)
-            history_detail::recordPendingRedoTip(store_, *here);
+        const auto pending = history_detail::capturePendingRedoTip(
+            store_, here == tip && tip == targetTip ? here : std::nullopt);
         // A named snapshot keeps a stored root addressable through compaction.
         // An unheld childless root still needs a branch when its head moves.
         if (tip && tip != targetTip &&
@@ -679,6 +680,7 @@ History::Result History::moveTo(std::optional<std::int64_t> target, std::int64_t
             history_detail::finishPendingRedoTip(db, *target);
         freeze::validate(store_);
         auto delivery = finishApplied(applied, store_, target);
+        history_detail::recordPendingRedoTip(db, pending);
         txn.commit();
         freeze::remember(store_);
         r.ok = true;
@@ -736,8 +738,8 @@ History::Result History::switchToBranch(std::int64_t branchId, StoredRestore acc
         SQLite::Transaction txn(db);
         const auto tip = tipOf(db, here);
         const auto targetTip = tipOf(db, target);
-        if (here && here == tip && tip == targetTip)
-            history_detail::recordPendingRedoTip(store_, *here);
+        const auto pending = history_detail::capturePendingRedoTip(
+            store_, here == tip && tip == targetTip ? here : std::nullopt);
         if (tip && tip != here && tip != targetTip) {
             using namespace std::chrono;
             const auto nowUtc = duration_cast<microseconds>(system_clock::now().time_since_epoch());
@@ -761,6 +763,7 @@ History::Result History::switchToBranch(std::int64_t branchId, StoredRestore acc
         history_detail::syncCurrentRoot(store_);
         freeze::validate(store_);
         auto delivery = finishApplied(applied, store_, target);
+        history_detail::recordPendingRedoTip(db, pending);
         txn.commit();
         freeze::remember(store_);
         r.ok = true;
@@ -1004,8 +1007,8 @@ History::Result History::revertToSnapshot(std::int64_t snapshotId, std::int64_t 
         // the current branch's head is about to leave it, so name it now.
         const auto tip = tipOf(db, here);
         const auto targetTip = tipOf(db, target);
-        if (here && here == tip && tip == targetTip)
-            history_detail::recordPendingRedoTip(store_, *here);
+        const auto pending = history_detail::capturePendingRedoTip(
+            store_, here == tip && tip == targetTip ? here : std::nullopt);
         if (tip && tip != targetTip)
             keepBranchTip(store_, *tip, "before revert to '" + name + "'", nowUtc);
 
@@ -1024,6 +1027,7 @@ History::Result History::revertToSnapshot(std::int64_t snapshotId, std::int64_t 
             history_detail::finishPendingRedoTip(db, *target);
         freeze::validate(store_);
         auto delivery = finishApplied(applied, store_, target);
+        history_detail::recordPendingRedoTip(db, pending);
         txn.commit();
         freeze::remember(store_);
         r.ok = true;
