@@ -369,11 +369,15 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
             const auto firstWrapTick = position.anchorTick+untilEnd;
             const auto untilGrid = restart.tick-firstWrapTick;
             const auto lapSpan = sourceEnd-slot.loopStartTick;
-            const auto laps = untilGrid/lapSpan;
-            const auto sinceWrap = untilGrid%lapSpan;
+            // A grid tied to an ordinary Loop End owns that sample.
+            // Count only earlier wraps so its last ordinary lap remains
+            // intact when the two authored ticks are identical.
+            const auto laps = (untilGrid-1)/lapSpan;
+            const auto sinceWrap = untilGrid-laps*lapSpan;
             const auto nextWrap = lapSpan-sinceWrap;
-            if (sinceWrap < sampleTicks || nextWrap < sampleTicks || nextWrap > exactCueTickLimit-restart.tick)
-                return wraps;
+            if (sinceWrap < sampleTicks || (nextWrap != 0 && nextWrap < sampleTicks) ||
+                nextWrap > exactCueTickLimit-restart.tick ||
+                (nextWrap == 0 && !pages.player().sourceEndAtLeast(sourceEnd))) return wraps;
             const auto compress = laps >= static_cast<std::int64_t>(ordinaryWraps.size());
             const auto explicitLaps = compress ? 0 : laps;
             for (std::int64_t index = 0; index <= explicitLaps; ++index) {
