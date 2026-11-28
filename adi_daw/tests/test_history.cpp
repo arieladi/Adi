@@ -184,6 +184,7 @@ void testKeptRedoRestoresRecordedState() {
     const auto original = digestProject(*s).text;
     const auto oldTip = history.head();
     check(history.undo().ok && history.canRedo(), "Undo leaves the original line available as Redo");
+    s->db().exec("UPDATE project SET notes='An ambient change while undone'");
     const auto forkPoint = history.head();
     const auto refusedEdit = mkTrack(2, "Refused fork");
     CommitOptions refuse;
@@ -286,6 +287,50 @@ void testKeptRedoRestoresRecordedState() {
     }
     check(replayed && digestProject(*replay).text == original,
           "replay copies the immutable state required by the recorded restore step");
+}
+
+void testPendingRedoCaptureAndLegacyFallback() {
+    section("a fork never needs to replay a stale Redo line");
+    for (const bool legacy : {false, true}) {
+        Scratch sc(legacy ? "redo_legacy_stale" : "redo_history_move");
+        auto s = project(sc / "p.adi");
+        if (!s) return;
+        OpJournal journal(*s);
+        History history(*s);
+        check(journal.commit(mkTrack(1, "Base")).ok, "commit the base track");
+        const auto before = history.head();
+        check(journal.commit(mkTrack(2, "Recorded")).ok, "commit a later track creation");
+        const auto tip = history.head();
+        const auto recorded = digestProject(*s).text;
+        if (legacy)
+            s->db().exec("CREATE TRIGGER refuse_capture BEFORE INSERT ON history_state_rows "
+                         "BEGIN SELECT RAISE(ABORT,'no space for checkpoint'); END");
+        const auto opened = legacy ? history.undo() : history.moveTo(before);
+        if (legacy) s->db().exec("DROP TRIGGER refuse_capture");
+        check(opened.ok && history.canRedo() && history.head() == before,
+              "Undo works without capture and a same-line history move exposes Redo");
+        if (!opened.ok) return;
+        s->db().exec("INSERT INTO tracks(id,kind,name) VALUES(2,'midi','Ambient replacement');"
+                     "INSERT INTO mixer_strip(track_id) VALUES(2);");
+        const auto fork = journal.commit(mkTrack(3, "New edit"));
+        check(fork.ok && fork.keptRedoBranch && trackName(*s, 3) == "New edit",
+              "a new edit commits even though replay would collide with an ambient ID: " + fork.error);
+        if (!fork.ok || !fork.keptRedoBranch) return;
+        const auto branches = history.branches();
+        const auto kept = std::find_if(branches.begin(), branches.end(), [&](const auto& branch) {
+            return branch.id == *fork.keptRedoBranch;
+        });
+        check(kept != branches.end() && kept->headSeq == tip && kept->keptRedoStateHash.has_value() != legacy,
+              "the old line is still named and only a trustworthy checkpoint is offered for restore");
+        if (legacy) {
+            check(!history.restoreKeptRedo(*fork.keptRedoBranch).ok && trackName(*s, 2) == "Ambient replacement",
+                  "an unrecoverable legacy state cannot overwrite the new line");
+        } else {
+            constexpr auto prepared = History::StoredRestore::SessionReloadPrepared;
+            check(history.restoreKeptRedo(*fork.keptRedoBranch, prepared).ok && digestProject(*s).text == recorded,
+                  "the history move captured the actual tip before reverting it");
+        }
+    }
 }
 
 void testLoopPassUndoGroups() {
@@ -784,6 +829,7 @@ int runAll() {
     testUndoRedoRoundTrip();
     testTransactionUndoesAsOne();
     testKeptRedoRestoresRecordedState();
+    testPendingRedoCaptureAndLegacyFallback();
     testLoopPassUndoGroups();
     testSurvivesRestart();
     testForkPreservesTheAbandonedLine();

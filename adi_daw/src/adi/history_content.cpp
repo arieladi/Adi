@@ -41,6 +41,37 @@ Payload decodeObject(SQLite::Database& db,const char* table,const std::string& h
 std::string keptRedoKey(std::int64_t branch) {
     return "history.kept_redo." + std::to_string(branch);
 }
+std::string pendingRedoKey(std::int64_t tip) {
+    return "history.pending_redo." + std::to_string(tip);
+}
+std::optional<std::string> redoStateHash(SQLite::Database& db, const std::string& key) {
+    SQLite::Statement row(db, "SELECT value FROM adi_meta WHERE key=?");
+    row.bind(1, key);
+    if (row.executeStep()) return row.getColumn(0).getString();
+    return {};
+}
+bool removeRedoHash(SQLite::Database& db, const std::string& key) {
+    SQLite::Statement erase(db, "DELETE FROM adi_meta WHERE key=?");
+    erase.bind(1, key);
+    return erase.exec() != 0;
+}
+template<class Work>
+bool optionalRedoUpdate(SQLite::Database& db, Work&& work) {
+    bool active = false;
+    try {
+        db.exec("SAVEPOINT adi_pending_redo");
+        active = true;
+        work();
+        db.exec("RELEASE adi_pending_redo");
+        return true;
+    } catch (const std::exception&) {
+        if (active) {
+            db.exec("ROLLBACK TO adi_pending_redo");
+            db.exec("RELEASE adi_pending_redo");
+        }
+        return false;
+    }
+}
 struct RestoreReferences {
     std::int64_t seq;
     std::string forward, inverse;
@@ -74,20 +105,22 @@ void visitKeptRedoStates(SQLite::Database& db, const std::function<bool(Payload&
         }
         return entry->second;
     };
-    std::vector<std::pair<std::int64_t, std::string>> kept;
+    std::vector<std::pair<std::string, std::string>> kept;
     {
-        SQLite::Statement rows(db, "SELECT b.id,m.value FROM op_branches b JOIN adi_meta m "
-                                   "ON m.key='history.kept_redo.'||b.id");
+        SQLite::Statement rows(db, "SELECT m.key,m.value FROM op_branches b JOIN adi_meta m "
+                                   "ON m.key='history.kept_redo.'||b.id UNION ALL "
+                                   "SELECT m.key,m.value FROM ops o JOIN adi_meta m "
+                                   "ON m.key='history.pending_redo.'||o.seq WHERE o.op_type<>'history.root'");
         while (rows.executeStep())
-            kept.emplace_back(rows.getColumn(0).getInt64(), rows.getColumn(1).getString());
+            kept.emplace_back(rows.getColumn(0).getString(), rows.getColumn(1).getString());
     }
-    for (const auto& [branch, oldHash] : kept) {
+    for (const auto& [key, oldHash] : kept) {
         const auto& hash = visit(oldHash);
         if (hash == oldHash)
             continue;
         SQLite::Statement writeHash(db, "UPDATE adi_meta SET value=? WHERE key=?");
         writeHash.bind(1, hash);
-        writeHash.bind(2, keptRedoKey(branch));
+        writeHash.bind(2, key);
         writeHash.exec();
     }
     for (const auto& edge : restoreReferences(db)) {
@@ -142,15 +175,36 @@ Payload readCheckpointContent(SQLite::Database& db,const std::string& hash) {
     return result;
 }
 std::optional<std::string> keptRedoStateHash(SQLite::Database& db, std::int64_t branch) {
-    SQLite::Statement row(db, "SELECT value FROM adi_meta WHERE key=?");
-    row.bind(1, keptRedoKey(branch));
-    if (row.executeStep())
-        return row.getColumn(0).getString();
-    return {};
+    return redoStateHash(db, keptRedoKey(branch));
+}
+bool hasPendingRedoTip(SQLite::Database& db, std::int64_t tip) {
+    return redoStateHash(db, pendingRedoKey(tip)).has_value();
+}
+void recordPendingRedoTip(Store& store, std::int64_t tip) {
+    auto& db = store.db();
+    optionalRedoUpdate(db, [&] {
+        const auto hash = storeCheckpointContent(db, checkpointState(store));
+        SQLite::Statement record(db, "INSERT INTO adi_meta(key,value) VALUES(?,?) "
+                                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
+        record.bind(1, pendingRedoKey(tip));
+        record.bind(2, hash);
+        record.exec();
+    });
+}
+void finishPendingRedoTip(SQLite::Database& db, std::int64_t tip) {
+    if (removeRedoHash(db, pendingRedoKey(tip)))
+        optionalRedoUpdate(db, [&] { pruneCheckpointContent(db, [] {}); });
 }
 std::int64_t keepRedoState(Store& store, std::int64_t tip, std::string_view name, std::int64_t nowUtc) {
     auto& db = store.db();
-    const auto hash = storeCheckpointContent(db, checkpointAt(store, tip));
+    const auto pendingKey = pendingRedoKey(tip);
+    auto hash = redoStateHash(db, pendingKey);
+    if (!hash) {
+        // A line already open before upgrading may have no before-image. Try
+        // to recover it in isolation; unrelated edits must still be allowed.
+        if (!optionalRedoUpdate(db, [&] { hash = storeCheckpointContent(db, checkpointAt(store, tip)); }))
+            hash.reset();
+    }
     std::int64_t branch = 0;
     {
         SQLite::Statement held(db, "SELECT b.id,m.value FROM op_branches b LEFT JOIN adi_meta m "
@@ -161,7 +215,8 @@ std::int64_t keepRedoState(Store& store, std::int64_t tip, std::string_view name
             const auto candidate = held.getColumn(0).getInt64();
             if (held.getColumn(1).isNull()) {
                 if (branch == 0) branch = candidate;
-            } else if (held.getColumn(1).getString() == hash) {
+            } else if (!hash || held.getColumn(1).getString() == *hash) {
+                removeRedoHash(db, pendingKey);
                 return candidate;
             }
         }
@@ -175,10 +230,13 @@ std::int64_t keepRedoState(Store& store, std::int64_t tip, std::string_view name
         keep.exec();
         branch = db.getLastInsertRowid();
     }
-    SQLite::Statement record(db, "INSERT INTO adi_meta(key,value) VALUES(?,?)");
-    record.bind(1, keptRedoKey(branch));
-    record.bind(2, hash);
-    record.exec();
+    if (hash) {
+        SQLite::Statement record(db, "INSERT INTO adi_meta(key,value) VALUES(?,?)");
+        record.bind(1, keptRedoKey(branch));
+        record.bind(2, *hash);
+        record.exec();
+        removeRedoHash(db, pendingKey);
+    }
     return branch;
 }
 std::set<std::string> historyRestoreStateHashes(SQLite::Database& db) {
@@ -258,12 +316,16 @@ void visitCheckpointState(SQLite::Database& db,const std::function<bool(Payload&
 }
 void pruneCheckpointContent(SQLite::Database& db, const std::function<void()>& checkCancellation) {
     const auto restoreHashes = historyRestoreStateHashes(db);
+    db.exec("DELETE FROM adi_meta AS m WHERE key GLOB 'history.pending_redo.*' AND NOT EXISTS "
+            "(SELECT 1 FROM ops o WHERE o.seq=CAST(substr(m.key,length('history.pending_redo.')+1) AS INTEGER) "
+            "AND o.op_type<>'history.root')");
     {
         SQLite::Statement manifests(db, "SELECT hash FROM history_state_manifests AS m WHERE NOT EXISTS "
                                        "(SELECT 1 FROM history_roots WHERE state_hash=m.hash) AND NOT EXISTS "
                                        "(SELECT 1 FROM history_checkpoint_content WHERE state_hash=m.hash) AND NOT EXISTS "
                                        "(SELECT 1 FROM op_branches b JOIN adi_meta a ON "
-                                       "a.key='history.kept_redo.'||b.id WHERE a.value=m.hash)");
+                                       "a.key='history.kept_redo.'||b.id WHERE a.value=m.hash) AND NOT EXISTS "
+                                       "(SELECT 1 FROM adi_meta a WHERE a.key GLOB 'history.pending_redo.*' AND a.value=m.hash)");
         std::vector<std::string> unused;
         while (manifests.executeStep()) {
             checkCancellation();

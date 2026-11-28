@@ -184,8 +184,13 @@ std::optional<std::int64_t> tipOf(SQLite::Database& db, std::optional<std::int64
     return tip;
 }
 
-void keepBranchTip(SQLite::Database& db, std::int64_t tip, const std::string& name,
+void keepBranchTip(Store& store, std::int64_t tip, const std::string& name,
                    std::int64_t nowUtc) {
+    auto& db = store.db();
+    if (history_detail::hasPendingRedoTip(db, tip)) {
+        (void)history_detail::keepRedoState(store, tip, name, nowUtc);
+        return;
+    }
     SQLite::Statement held(db, "SELECT 1 FROM op_branches WHERE is_current=0 AND head_seq=?");
     held.bind(1, tip);
     if (held.executeStep()) return;
@@ -411,8 +416,11 @@ History::Result History::undo(StoredRestore access) {
         // them would leave the project changed and the head disagreeing, and
         // the next undo would then act on the wrong transaction.
         SQLite::Transaction txn(db);
+        const auto here = head();
+        if (here && !childOf(db, here))
+            history_detail::recordPendingRedoTip(store_, *here);
         detail::AppliedBatchBuilder applied(store_, r.sessionReloadRequired ? AppliedBatchKind::ReplayBaseReset
-                                                                            : AppliedBatchKind::Undo, head());
+                                                                            : AppliedBatchKind::Undo, here);
 
         const auto ops = txnOps(db, step->txnId);
 
@@ -499,6 +507,8 @@ History::Result History::redo(StoredRestore access) {
             r.error = "could not move the undo head";
             return r;
         }
+        if (!childOf(db, ops.back().seq))
+            history_detail::finishPendingRedoTip(db, ops.back().seq);
 
         freeze::validate(store_);
         auto delivery = finishApplied(applied, store_, ops.back().seq);
@@ -652,16 +662,21 @@ History::Result History::moveTo(std::optional<std::int64_t> target, std::int64_t
         // work. Following redo from the destination preserves the same line
         // without new metadata; otherwise keep an unheld departing tip once.
         const auto tip = tipOf(db, here);
+        const auto targetTip = tipOf(db, target);
+        if (here && here == tip && tip == targetTip)
+            history_detail::recordPendingRedoTip(store_, *here);
         // A named snapshot keeps a stored root addressable through compaction.
         // An unheld childless root still needs a branch when its head moves.
-        if (tip && tip != tipOf(db, target) &&
+        if (tip && tip != targetTip &&
             (tip != here || !namedSnapshotHoldsRoot(db, *tip)))
-            keepBranchTip(db, *tip, "before history move", nowUtc);
+            keepBranchTip(store_, *tip, "before history move", nowUtc);
         std::string error;
         if (!moveBetween(ctx, here, target, r.opsApplied, error, reset ? nullptr : &applied))
             throw std::runtime_error(error);
         if (!journal_.writeHeadSeq(target))
             throw std::runtime_error("could not move the undo head");
+        if (target && target == targetTip)
+            history_detail::finishPendingRedoTip(db, *target);
         freeze::validate(store_);
         auto delivery = finishApplied(applied, store_, target);
         txn.commit();
@@ -720,10 +735,13 @@ History::Result History::switchToBranch(std::int64_t branchId, StoredRestore acc
         OpContext ctx{store_, db};
         SQLite::Transaction txn(db);
         const auto tip = tipOf(db, here);
-        if (tip && tip != here && tip != tipOf(db, target)) {
+        const auto targetTip = tipOf(db, target);
+        if (here && here == tip && tip == targetTip)
+            history_detail::recordPendingRedoTip(store_, *here);
+        if (tip && tip != here && tip != targetTip) {
             using namespace std::chrono;
             const auto nowUtc = duration_cast<microseconds>(system_clock::now().time_since_epoch());
-            keepBranchTip(db, *tip, "before branch switch", nowUtc.count());
+            keepBranchTip(store_, *tip, "before branch switch", nowUtc.count());
         }
         detail::AppliedBatchBuilder applied(
             store_, (reset ? AppliedBatchKind::ReplayBaseReset : AppliedBatchKind::BranchSwitch),
@@ -738,6 +756,8 @@ History::Result History::switchToBranch(std::int64_t branchId, StoredRestore acc
         SQLite::Statement up(db, "UPDATE op_branches SET is_current = 1 WHERE id = ?");
         up.bind(1, branchId);
         up.exec();
+        if (target && target == targetTip)
+            history_detail::finishPendingRedoTip(db, *target);
         history_detail::syncCurrentRoot(store_);
         freeze::validate(store_);
         auto delivery = finishApplied(applied, store_, target);
@@ -983,8 +1003,11 @@ History::Result History::revertToSnapshot(std::int64_t snapshotId, std::int64_t 
         // forks it off exactly as it would after an undo (SPEC 8.2). Otherwise
         // the current branch's head is about to leave it, so name it now.
         const auto tip = tipOf(db, here);
-        if (tip && tip != tipOf(db, target))
-            keepBranchTip(db, *tip, "before revert to '" + name + "'", nowUtc);
+        const auto targetTip = tipOf(db, target);
+        if (here && here == tip && tip == targetTip)
+            history_detail::recordPendingRedoTip(store_, *here);
+        if (tip && tip != targetTip)
+            keepBranchTip(store_, *tip, "before revert to '" + name + "'", nowUtc);
 
         std::string err;
         if (!moveBetween(ctx, here, target, r.opsApplied, err, reset ? nullptr : &applied)) {
@@ -997,6 +1020,8 @@ History::Result History::revertToSnapshot(std::int64_t snapshotId, std::int64_t 
             r.opsApplied = 0;
             return r;
         }
+        if (target && target == targetTip)
+            history_detail::finishPendingRedoTip(db, *target);
         freeze::validate(store_);
         auto delivery = finishApplied(applied, store_, target);
         txn.commit();

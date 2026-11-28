@@ -6,8 +6,13 @@
 namespace adi::history_detail {
 inline constexpr std::string_view kRestoreRedoOp = "history.restoreState";
 
-// Keep the abandoned tip before writing the edit that diverts Redo. The
-// caller owns the edit transaction; the probe leaves its working rows alone.
+// These run in the owner's journal transaction. Record the still-live tip
+// before its first inverse, and release a pending record when Redo reaches it.
+void recordPendingRedoTip(Store&, std::int64_t tip);
+bool hasPendingRedoTip(SQLite::Database&, std::int64_t tip);
+void finishPendingRedoTip(SQLite::Database&, std::int64_t tip);
+// Promote the recorded tip when an edit diverts Redo. Older projects can
+// still keep the branch pointer when no trustworthy state can be captured.
 std::int64_t keepRedoState(Store&, std::int64_t tip, std::string_view name, std::int64_t nowUtc);
 std::optional<std::string> keptRedoStateHash(SQLite::Database&, std::int64_t branch);
 std::set<std::string> historyRestoreStateHashes(SQLite::Database&);

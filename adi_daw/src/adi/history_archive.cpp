@@ -101,15 +101,17 @@ struct CheckpointBytes {
 
 CheckpointBytes checkpointBytes(SQLite::Database &db, const std::set<std::int64_t> &protectedTxns) {
     SQLite::Statement references(db, std::string(protectedPoints) +
-        "SELECT r.state_hash FROM protected_points p JOIN history_roots r ON r.seq=p.seq "
-        "UNION SELECT r.state_hash FROM protected_points p JOIN history_origin_root o ON p.seq IS NULL "
+        "SELECT r.state_hash,1 FROM protected_points p JOIN history_roots r ON r.seq=p.seq "
+        "UNION SELECT r.state_hash,1 FROM protected_points p JOIN history_origin_root o ON p.seq IS NULL "
         "JOIN history_roots r ON r.seq=o.root_seq "
-        "UNION SELECT a.value FROM adi_meta a JOIN op_branches b ON a.key='history.kept_redo.' || b.id");
+        "UNION SELECT a.value,1 FROM adi_meta a JOIN op_branches b ON a.key='history.kept_redo.' || b.id "
+        "UNION SELECT a.value,0 FROM adi_meta a JOIN ops o ON a.key='history.pending_redo.' || o.seq "
+        "WHERE o.op_type<>'history.root'");
     CheckpointBytes result;
     while (references.executeStep()) {
         auto &object = result.manifests[references.getColumn(0).getString()].object;
         ++object.references;
-        object.protectedState = true;
+        object.protectedState = object.protectedState || references.getColumn(1).getInt() != 0;
     }
     // A restored line is also reachable from its Undo entry after its original branch was dropped.
     SQLite::Statement restores(db, "SELECT txn_id,payload,inverse FROM ops WHERE op_type='history.restoreState'");
