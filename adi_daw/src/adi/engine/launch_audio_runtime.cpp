@@ -118,6 +118,20 @@ NativeCueWraps nativeCueWraps(const LaunchBlock& block, const LaunchSlot& slot,
     return wraps;
 }
 
+constexpr auto exactCueTickLimit = std::int64_t{1} << std::numeric_limits<double>::digits;
+constexpr auto exactCueFrameLimit = exactCueTickLimit / 64;
+
+struct CueTempoUnits {
+    std::int64_t ticks, frames;
+};
+
+CueTempoUnits cueTempoUnits(std::uint32_t bpm, std::uint32_t rate) noexcept {
+    const auto numerator = std::int64_t{60} * rate;
+    const auto denominator = textproj::kPPQ * static_cast<std::int64_t>(bpm);
+    const auto factor = std::gcd(numerator,denominator);
+    return {denominator / factor,numerator / factor};
+}
+
 struct IntegralCueLoop {
     std::int64_t firstWrap, lapFrames;
     bool integralSourceHead;
@@ -128,8 +142,7 @@ std::optional<IntegralCueLoop> constantCueLoop(
     std::uint32_t fixedTempoBpm, std::uint32_t rate) noexcept {
     // The zero-origin projection uses exact integer ticks and at most four
     // rounded operations. Keep their accumulated error below half a frame.
-    constexpr auto tickLimit = std::int64_t{1} << std::numeric_limits<double>::digits;
-    constexpr auto frameLimit = tickLimit / 64;
+    constexpr auto tickLimit = exactCueTickLimit, frameLimit = exactCueFrameLimit;
     if (fixedTempoBpm == 0 || rate == 0 || block.sampleRate != rate || frames <= 0 ||
         cue.frame < 0 || cue.frame > frameLimit - frames || cue.anchorTick < 0 ||
         cue.anchorTick >= tickLimit || cue.anchorSourceTick < 0 || cue.anchorSourceTick >= slot.loopEndTick ||
@@ -138,11 +151,7 @@ std::optional<IntegralCueLoop> constantCueLoop(
     if (untilWrap > tickLimit - cue.anchorTick) return {};
     const auto wrapTick = cue.anchorTick + untilWrap;
     const auto lapTicks = slot.loopEndTick - slot.loopStartTick;
-    const auto numerator = std::int64_t{60} * rate;
-    const auto denominator = textproj::kPPQ * static_cast<std::int64_t>(fixedTempoBpm);
-    const auto factor = std::gcd(numerator,denominator);
-    const auto frameUnits = numerator / factor;
-    const auto tickUnits = denominator / factor;
+    const auto [tickUnits,frameUnits] = cueTempoUnits(fixedTempoBpm,rate);
     if (wrapTick % tickUnits != 0 || lapTicks % tickUnits != 0) return {};
     const auto end = cue.frame + frames;
     if (wrapTick / tickUnits > (end-1) / frameUnits || lapTicks / tickUnits > frames / frameUnits) return {};
@@ -246,6 +255,55 @@ NativeCueWraps nativeCueRepeat(const LaunchBlock& block, const LaunchSlot& slot,
 
     // The Launcher uses a new clock anchor for saved Start, even on an End tie.
     wraps.positions[wraps.count++] = {first,restart.tick,restart.sourceTick};
+    wraps.bounded = true;
+    return wraps;
+}
+
+NativeCueWraps nativeCueRepeatWithIntegralGrid(const LaunchBlock& block, const LaunchSlot& slot,
+    LaunchWarpPosition position, std::int32_t frames, const LaunchSourceCue& cue,
+    const LaunchWarpSource& pages, std::uint32_t fixedTempoBpm, std::uint32_t rate) noexcept {
+    auto wraps = nativeCueRepeat(block,slot,position,frames,cue,true);
+    if (wraps.bounded || wraps.count != wraps.positions.size() || !cue.repeat || slot.fade ||
+        slot.loopEndTick > slot.loopStartTick || fixedTempoBpm == 0 || rate == 0 || block.sampleRate != rate ||
+        position.frame < 0 || position.frame > exactCueFrameLimit-frames || !pages.player().matchesUnrolledClock(fixedTempoBpm,rate))
+        return wraps;
+
+    const auto& restart = *cue.repeat;
+    // Subdivision grids are anchored at zero and survive meter changes.
+    if (restart.grid < LaunchQuantization::Half || restart.grid > LaunchQuantization::ThirtySecond ||
+        restart.tick <= position.anchorTick || restart.followingTick <= restart.tick ||
+        restart.followingTick >= exactCueTickLimit || restart.sourceTick != slot.startTick) return wraps;
+    const auto step = restart.followingTick-restart.tick;
+    if (slot.endTick > exactCueTickLimit || step > slot.endTick-restart.sourceTick ||
+        restart.tick-position.anchorTick > slot.endTick-position.anchorSourceTick ||
+        launch_quantize::nextGridTick(position.anchorTick+1,restart.grid,block.meters) != restart.tick ||
+        launch_quantize::nextGridTick(restart.tick+1,restart.grid,block.meters) != restart.followingTick)
+        return wraps;
+
+    const auto [tickUnits,frameUnits] = cueTempoUnits(fixedTempoBpm,rate);
+    const auto end = position.frame+frames;
+    if (restart.tick % tickUnits != 0 || step % tickUnits != 0 || restart.sourceTick % tickUnits != 0 ||
+        restart.tick/tickUnits > (end-1)/frameUnits || step/tickUnits > frames/frameUnits ||
+        restart.sourceTick/tickUnits > exactCueFrameLimit/frameUnits) return wraps;
+    const auto first = restart.tick/tickUnits*frameUnits;
+    const auto period = step/tickUnits*frameUnits;
+    if (first <= position.frame || period <= 0) return wraps;
+    const auto resets = 1 + (end-1-first)/period;
+    if (resets <= static_cast<std::int64_t>(wraps.positions.size()) ||
+        resets > (exactCueTickLimit-restart.tick)/step) return wraps;
+    const auto next = first+resets*period;
+    if (next > exactCueFrameLimit || wraps.positions.data()[0].frame != first ||
+        wraps.positions.data()[1].frame != first+period ||
+        block.sampleAtTick(block.clock,restart.tick+resets*step) != next) return wraps;
+
+    const auto inherited = pages.player().launchAt(static_cast<double>(position.anchorTick),
+                                                   static_cast<double>(position.anchorSourceTick));
+    const auto saved = pages.player().launchAt(static_cast<double>(restart.tick),static_cast<double>(restart.sourceTick));
+    // Leave a sample past the repeated span in the unrolled reader so an
+    // independent End rounding cannot truncate a later representative lap.
+    if (!inherited || !saved || inherited.endFrame < first || saved.endFrame <= first+period) return wraps;
+    wraps.count = 2;
+    wraps.demandFrames = static_cast<std::int32_t>(first+period+1-position.frame);
     wraps.bounded = true;
     return wraps;
 }
@@ -1087,7 +1145,7 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             }
         }
         return next;
-    }, [](void* state, const LaunchTrackStatus& track) noexcept {
+    }, [](void* state, const LaunchTrackStatus& track, const LaunchSourceCue::ScheduledRepeat* repeat) noexcept {
         const auto& call = *static_cast<const Context*>(state);
         if (!track.queued.legatoSourceTick) return;
         const auto due = call.block.sampleAtTick(call.block.clock, track.queued.tick);
@@ -1102,13 +1160,20 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
                 [](const LaunchSlot& item) noexcept { return std::pair{item.track,item.scene}; });
             const auto* nativePages = clip->warpPageReader();
             if (nativePages && !nativePages->wholeSourceFitsPageCache() && slot != slots.end() &&
-                slot->clip == track.queued.clip && slot->mode != LaunchMode::Repeat &&
+                slot->clip == track.queued.clip &&
                 nativeCueClockStable(call.block,call.follow,call.driver.performedSceneToken(),slot->clip)) {
                 const auto stableClock = !call.runtime.beforeClock_ && !call.arrangementLoop &&
                     slot->track == track.track && slot->scene == track.queued.scene;
-                wraps = stableClock ? nativeCueWrapsWithIntegralLap(call.block,*slot,cue,call.runtime.maxFrames_,
-                    *nativePages,call.fixedTempoBpm,clip->rate(),LaunchCueAdmission::Scheduled)
-                    : nativeCueWraps(call.block,*slot,cue,call.runtime.maxFrames_);
+                if (slot->mode != LaunchMode::Repeat) {
+                    wraps = stableClock ? nativeCueWrapsWithIntegralLap(call.block,*slot,cue,call.runtime.maxFrames_,
+                        *nativePages,call.fixedTempoBpm,clip->rate(),LaunchCueAdmission::Scheduled)
+                        : nativeCueWraps(call.block,*slot,cue,call.runtime.maxFrames_);
+                } else if (repeat && stableClock) {
+                    const LaunchSourceCue source{cue.anchorSourceTick,-1,*repeat};
+                    auto planned = nativeCueRepeatWithIntegralGrid(call.block,*slot,cue,call.runtime.maxFrames_,
+                        source,*nativePages,call.fixedTempoBpm,clip->rate());
+                    if (planned.demandFrames > 0) wraps = planned;
+                }
             }
             clip->prefetchWarp(cue,wraps.bounded ? wraps.span() : std::span<const LaunchWarpPosition>{},wraps.demandFrames);
         } else if (clip && clip->pageReader()) {
@@ -1200,7 +1265,10 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             const auto linkedLoop = nativeLinked && target.loopEndTick > target.loopStartTick;
             const auto cueFrames = linkedLoop ? call.runtime.maxFrames_ : remaining;
             const auto fixedScheduled = scheduled && !call.runtime.beforeClock_ && !call.arrangementLoop;
-            const auto wraps = nativeRepeat ? nativeCueRepeat(call.block,target,position,cueFrames,cue,scheduled)
+            const auto wraps = nativeRepeat
+                ? fixedScheduled ? nativeCueRepeatWithIntegralGrid(call.block,target,position,cueFrames,cue,
+                    *nativePages,call.fixedTempoBpm,pcm->rate())
+                    : nativeCueRepeat(call.block,target,position,cueFrames,cue,scheduled)
                 : (linkedLoop || nativeImmediate || fixedScheduled) ? nativeCueWrapsWithIntegralLap(call.block,target,position,cueFrames,*nativePages,
                                                  call.fixedTempoBpm,pcm->rate(),cueAdmission)
                              : nativeCueWraps(call.block,target,position,cueFrames);

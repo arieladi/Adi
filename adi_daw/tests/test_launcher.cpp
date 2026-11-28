@@ -776,7 +776,7 @@ void statusTapAndStoppedAdmission() {
         std::array<LaunchTrackStatus,2> rows{};
         std::size_t count = 0;
     } trace;
-    const LaunchSink sink{&trace,nullptr,nullptr,nullptr,[](void* p,const LaunchTrackStatus& status) noexcept {
+    const LaunchSink sink{&trace,nullptr,nullptr,nullptr,[](void* p,const LaunchTrackStatus& status,const LaunchSourceCue::ScheduledRepeat*) noexcept {
         auto& trace = *static_cast<TapTrace*>(p);
         trace.rows[trace.count++ % trace.rows.size()] = status;
     }};

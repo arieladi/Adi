@@ -189,6 +189,14 @@ LaunchSourceCue launchSourceCue(const LaunchSlot& target, const LaunchSlot* prev
     return {cuedPhysicalLap(&target,0,frame).tickAt(0),frame};
 }
 
+std::optional<LaunchSourceCue::ScheduledRepeat> repeatCue(const LaunchBlock& block, const LaunchSlot& target,
+    std::int64_t tick, std::int64_t restart, LaunchQuantization grid) noexcept {
+    if (restart <= tick || restart == lastTick) return {};
+    const auto following = grid == LaunchQuantization::None ? lastTick :
+        launch_quantize::nextGridTick(add(restart,1),grid,block.meters).value_or(lastTick);
+    return LaunchSourceCue::ScheduledRepeat{restart,launchSourceTick(target,nullptr,0),following,grid};
+}
+
 LaunchSourceCue cueFromPrevious(const LaunchSlot& target, const LaunchSlot* previous,
                                 const PhysicalLap& lap, std::int64_t elapsed, std::int64_t sourceTick) noexcept {
     const auto frame = lap.startFrame < 0 ? -1 :
@@ -681,12 +689,7 @@ bool Launcher::transition(Track& track, const LaunchBlock& block, const LaunchVi
         if (pending.repeat) {
             repeatTick = repeatAtSourceEnd ? add(tick,sourceEnd(*target) - cue.tick)
                 : launch_quantize::nextGridTick(add(tick,1),pending.grid,block.meters).value_or(lastTick);
-            if (repeatTick > tick && repeatTick != lastTick) {
-                const auto following = pending.grid == LaunchQuantization::None ? lastTick :
-                    launch_quantize::nextGridTick(add(repeatTick,1),pending.grid,block.meters).value_or(lastTick);
-                cue.repeat = LaunchSourceCue::ScheduledRepeat{
-                    repeatTick,launchSourceTick(*target,nullptr,0),following,pending.grid};
-            }
+            cue.repeat = repeatCue(block,*target,tick,repeatTick,pending.grid);
         }
         if (legato && sink.admitLegatoCue && !sink.admitLegatoCue(sink.context,*target,cue,tick,offset,cueAdmission)) return false;
     }
@@ -1393,7 +1396,7 @@ std::optional<LaunchLegatoForecast> Launcher::queuedLegatoSourceCue(const Track&
 }
 
 LaunchTrackStatus Launcher::trackStatus(const Track& track, const LaunchBlock& block,
-                                        const LaunchView& view, std::int64_t endSample) const noexcept {
+    const LaunchView& view, std::int64_t endSample, std::optional<LaunchSourceCue::ScheduledRepeat>* repeat) const noexcept {
     const auto& run = track.run;
     LaunchTrackStatus status;
     status.track = track.id;
@@ -1444,6 +1447,11 @@ LaunchTrackStatus Launcher::trackStatus(const Track& track, const LaunchBlock& b
             if (const auto forecast = queuedLegatoSourceCue(track,*pending,*target,slot,block,endSample)) {
                 status.queued.legatoSourceTick = forecast->cue.tick;
                 if (forecast->cue.physicalFrame >= 0) status.queued.legatoSourceFrame = forecast->cue.physicalFrame;
+                if (repeat && pending->repeat && !pending->sceneGesture && pending->grid != LaunchQuantization::None &&
+                    forecast->tick == pending->tick) {
+                    const auto first = launch_quantize::nextGridTick(add(pending->tick,1),pending->grid,block.meters);
+                    if (first) *repeat = repeatCue(block,*target,pending->tick,*first,pending->grid);
+                }
             }
         }
     }
@@ -1501,10 +1509,11 @@ void Launcher::publishStatus(const LaunchBlock& block, const LaunchView& view, L
     if (!frame && !sink.trackStatus && !prefetch) return;
     auto back = false;
     for (std::size_t row = 0; row < trackCount_; ++row) {
-        const auto status = trackStatus(activeTracks_[row],block,view,endSample);
+        std::optional<LaunchSourceCue::ScheduledRepeat> repeat;
+        const auto status = trackStatus(activeTracks_[row],block,view,endSample,playing && sink.trackStatus ? &repeat : nullptr);
         back = back || status.source != LaunchTrackSource::Arrangement;
         if (frame) frame->rows[row] = status;
-        if (sink.trackStatus) sink.trackStatus(sink.context,status);
+        if (sink.trackStatus) sink.trackStatus(sink.context,status,repeat ? &*repeat : nullptr);
         if (prefetch) prefetchLinkedLegato(activeTracks_[row],view,block,sink,endSample);
     }
     if (frame) {

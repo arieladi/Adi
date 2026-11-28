@@ -182,7 +182,7 @@ struct LaunchSink {
     // A returned same-track action belongs to this run and is discarded when
     // another launch replaces it. Its tick must follow the launch tick.
     std::optional<LaunchFollowRequest> (*followOnLaunch)(void*, const LaunchTransition&) noexcept = nullptr;
-    void (*trackStatus)(void*, const LaunchTrackStatus&) noexcept = nullptr;
+    void (*trackStatus)(void*, const LaunchTrackStatus&, const LaunchSourceCue::ScheduledRepeat*) noexcept = nullptr;
     void (*scenePerformed)(void*, const LaunchSceneTransition&) noexcept = nullptr;
     std::optional<LaunchFollowRequest> (*followOnSceneLaunch)(void*, const LaunchSceneTransition&) noexcept = nullptr;
     void (*retargeted)(void*,const LaunchSlot& previous,const LaunchSlot& next,std::uint64_t run) noexcept = nullptr;
@@ -338,8 +338,8 @@ private:
         const LaunchSlot& target, const LaunchSlot* current, const LaunchBlock&, std::int64_t endSample) const noexcept;
     void prefetchLinkedLegato(const Track&, const LaunchView&, const LaunchBlock&, LaunchSink,
                               std::int64_t endSample) const noexcept;
-    [[nodiscard]] LaunchTrackStatus trackStatus(const Track&, const LaunchBlock&,
-                                                const LaunchView&, std::int64_t) const noexcept;
+    [[nodiscard]] LaunchTrackStatus trackStatus(const Track&, const LaunchBlock&, const LaunchView&, std::int64_t,
+        std::optional<LaunchSourceCue::ScheduledRepeat>*) const noexcept;
     void publishStatus(const LaunchBlock&, const LaunchView&, LaunchSink, bool, std::int64_t) noexcept;
 
     // The driver only claims a spare frame. Readers pin a published frame with
