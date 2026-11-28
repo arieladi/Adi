@@ -1,5 +1,42 @@
 # Basics project
 
+## Round of 28 November: the chain `basics/project-chain`
+
+Every item below is a commit on `basics/project-chain`, from origin/main (land/basics-1128c is on main).
+No pull request: win lands the chain. Builds and tests run on the build PC through slot 6 (MSVC Debug,
+warnings as errors); Linux and macOS run later in CI.
+
+**Where the queue stands.** Every per-item branch of 26 November in the table further down
+(`basics/sc-*`) is an ancestor of origin/main at `629a48341`: SC-07, SC-08, SC-09, SC-34, SC-40,
+SC-100 (early part), SC-102, SC-103, SC-104, SC-105, SC-106, SC-107, SC-108, SC-135, SC-148,
+SC-149, SC-150, SC-152, SC-154 and SC-160 have their code on main, though SANITY-CHECK.md does not
+yet mark most of them "on main". Marking them is win's. What was left of the queue: the Documents part
+of SC-100 (it waited for SC-159, which is on main as `1e8d065a4`) and the wave-3 rows.
+
+| SC | Branch and head | What changed | How it was proved | State |
+|---|---|---|---|---|
+| SC-100 (Documents) | `basics/project-chain` `80a2a90d4` | With `files.projectsFolder` unset, projects (and every Untitled) go to `<Documents>/ADI/Projects`, beside the User Library, as ADR-0258 d7 rules. A launch with ADI_HOME (every ctest suite) keeps `<config>/projects`, so no test reaches the user's documents. New `defaultProjectsFolder(settings, documents)` in `ui_shell` is the seam; the setting's help line names the default. Touched window/window-fn (`ui_shell`) and engine-win settings (`registry.cpp`, its description only). | `adi_ui_shell_tests` `untitledProjects`: the default is ADI/Projects under a given documents folder and is not made until used; with none, it stays beside the settings; `projectsFolder` under the suite's ADI_HOME stays there. Slot 6 check: see the row below for the full check on the chain's head. | proving on slot 6 |
+| SC-162 | `basics/project-chain` `63882a742` | Restore Defaults in Settings asks first ("Put every setting on the <tab> tab back to its default? This cannot be undone.", Cancel preferred, Restore Defaults) in the window's existing alert, and resets only on yes. `SettingsPanel::onAskRestoreDefaults` is the headless seam; `restoreDefaults()` is the reset. A yes is dropped if the page changed meanwhile. Live has no such button (its Preferences have no reset), so the button itself is ADI's; only its question is new. Touched window/window-fn (`ui_settings`). | `adi_ui_shell_tests` settings panel: a click asks once with the page's name and changes nothing, in memory or on disk; no answer leaves it; yes resets the page. The other Restore Defaults checks call `restoreDefaults()`. | proving on slot 6 |
+
+### Not now (each once, so nobody rereads them)
+
+- SC-161 (Save as Default / Template, Templates in the Browser): Late, wave 3, PD-14.
+- SC-163 (something on first launch shows where to begin): a new surface the user would see (lessons or a welcome); needs a sheet and the director's word (ADR-0243). See "For the director".
+- SC-164 (a project file dropped on the window): Live does not open a dropped Set, it brings the Set's tracks in (manual, Merging Sets), which is SC-403's; needs the director's word. See "For the director".
+- SC-173 (start with a full disk or a read-only projects folder): To run.
+- SC-403 (bring a track from another song): Late, PD-15.
+- SC-472, SC-473: the director's-test session's rows (basics/test-log).
+
+### Next, for whoever continues
+
+The project queue has nothing left that can be worked without the director. The second queue (safety)
+has its own session (`basics/safety-log`). If the director answers SC-164 as Live, it is SC-403's
+import, not an open; if he wants the refusal message fixed first, it is in
+`ArrangementCanvas::filesDropped` (`src/juce/ui_arrangement.cpp`), where a `.adi` goes to
+`dropAudioPaths` with every non-MIDI file.
+
+## 26 November: one branch per item
+
 The director requested one branch per item. From SC-100 onward each item includes the previous item in its history. The early SC-148, SC-149 and SC-150 branches join that history at SC-100.
 
 | SC | Branch and head | What changed | How it was proved | State |
@@ -17,7 +54,7 @@ The director requested one branch per item. From SC-100 onward each item include
 | SC-104, SC-105 | `basics/sc-104-105-user-samples` `4e90c208` | Settings picks sample folders and refreshes the Browser without restart. Double-click and Enter import a sample at the selected audio track and insert marker. The MIDI instrument gesture belongs to SC-283. Touched window/window-fn and the Browser. | Linux JUCE/Pd Debug with WERROR. The offscreen UI shell, UI document and all three acceptance tests passed. Library and settings suites passed. The shell checks folder picking, notification and both activation gestures. The Xvfb walk picked a folder in Settings and the running app indexed it. | PR requested |
 | SC-34 | `basics/sc-34-import-audio` `66a20e91` | Create > Import Audio File uses the same import path as dropping audio, at the chosen audio track and insert marker. Touched window/window-fn. | Linux JUCE/Pd Debug with WERROR. The offscreen UI shell, UI document and all three acceptance tests passed. Material commands passed. The shell checks selection, chooser cancellation, import options and placement after selection changes. The Xvfb walk imported a WAV through the Create menu and confirmed the clip's track and marker in the project. | PR requested |
 | SC-08 | `basics/sc-08-settings-availability` `d9845ea0` | Wired Audio Test Tone and decode-cache limits. Unbuilt preferences stay visible and disabled with an explanation. Touched window/window-fn and engine-win settings and decode integration. | Linux JUCE/Pd Debug with WERROR. The offscreen UI shell, UI document and all three acceptance tests passed. Settings and decode suites passed. The audit lists controls without a verified reader. | PR requested |
-| SC-100 (Documents) | Local draft only | Move the default project location to the user's Documents folder after the synced-project protection lands. | Checked the upstream main history and the safety queue. SC-159 is still pending. | blocked by SC-159 landing |
+| SC-100 (Documents) | Local draft only | Move the default project location to the user's Documents folder after the synced-project protection lands. | Checked the upstream main history and the safety queue. SC-159 is still pending. | done on 28 November on `basics/project-chain`: see the round above |
 | SC-106 | `basics/sc-106-confirm-save-as-replacement` `aef37849` | Save As confirms replacement of the resolved song file and checks its identity before changing it, including an explicitly chosen legacy flat song. First save reserves distinct media names and publishes recordings before replacing the old database. Touched engine Store and publication and window/window-fn. | Linux JUCE/Pd Debug with WERROR. The offscreen UI shell, UI document and all three acceptance tests passed. Project replace, project files and recording commands passed. The document regression covers stale approval, legacy flat targets, first-save media and one-step undo. The replacement suite covers name collisions involving absent recordings. The Xvfb walk verified that Cancel preserved the existing file byte for byte and Replace used the exact path. | PR requested |
 | SC-108 | `basics/sc-108-resize-browser` `b23086cd` | The Browser edge resizes in either panel order. Width persists after release and does not affect Undo. Touched window/window-fn. | Linux JUCE/Pd Debug with WERROR. The offscreen UI shell, UI document and all three acceptance tests passed. Window state passed. The shell fixture drives the handle, checks both sides and reloads its persisted width. The Xvfb drag persisted the measured width. | PR requested |
 | SC-40 | `basics/sc-40-relink-missing-media` `d00f0968` | An offline audio clip has a visible missing-media mark and Locate Missing Sample. The chooser checks the current clip identity and the candidate hash, refreshes waveforms and supports Undo. Touched window, engine playback and media. | Linux JUCE/Pd Debug with WERROR. The offscreen UI shell, UI document and all three acceptance tests passed. Clip playback, media and peaks passed. A reopened project fixture checks refusal of different bytes, audible relinking and Undo. The clip playback suite checks missing sources on muted and reversed clips. The Xvfb walk showed Sample Offline and used Locate Missing Sample to save the moved path. | PR requested |
@@ -25,6 +62,24 @@ The director requested one branch per item. From SC-100 onward each item include
 | SC-160 | `basics/sc-160-import-prompt-opt-out` `beeee700` | Import Audio can remember the choices and stop asking on confirmation. Cancel leaves the setting alone. Settings can re-enable the prompt. Touched window/window-fn and the import options helper. | Linux JUCE/Pd Debug with WERROR. The offscreen UI shell, UI document and all three acceptance tests passed. Settings passed. The shell regression exercises cancellation, silent repeat import and re-enabling the prompt. The Xvfb walk selected the opt-out and completed a second import without a prompt. | PR requested |
 
 ## For the director
+
+Added 28 November, each with a recommendation; reply with the letter.
+
+- **SC-100, the folder's name.** ADR-0258 d7 put projects under your documents; the name inside was
+  mine: `Documents/ADI/Projects`, beside `Documents/ADI/User Library` (Windows). Every Untitled song is
+  made there too, as before in the hidden folder. (a) keep `ADI/Projects` (recommended); (b) another
+  name. Reply: "SC-100 a" or the name.
+- **SC-164, a project file dropped on the window.** The row asks that it be opened. Live does not open
+  a dropped Set: it brings the Set's tracks into the open one (Live's manual, Merging Sets), which is
+  SC-403 (Late, PD-15). (a) as Live: the drop imports the tracks, built with SC-403, and until then the
+  drop says "an ADI project: open it with File > Open" instead of "holds no audio" (recommended);
+  (b) the drop opens the project, an addition beside Live. Reply: "SC-164 a" or "b".
+- **SC-163, where to begin on first launch.** Live shows its Help View lessons. ADI has a manual and
+  the key list only. Any welcome is a new surface and needs a picture first (ADR-0243). I recommend
+  it waits for the Tip Zone (ADR-0264), which is a goal, not near work. Reply: "SC-163 waits" or a
+  sheet to draw.
+
+Earlier:
 
 - Should an edited Untitled file reopened explicitly still prompt for a name on its next Ctrl+S? I recommend persisting its unnamed status if that recovery workflow should resume first-save behavior. The current branch distinguishes songs created in the active document from explicitly opened files.
 
