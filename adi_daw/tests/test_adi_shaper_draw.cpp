@@ -210,6 +210,11 @@ void drawnCurveIsHeard() {
         writeCurve(*drawn, Shaper::waveCurve(stage, Band::Mid), Points{{0.f, height, 0.f, Shape::Hold}});
         for (int n = 0; n < 8; ++n)
             legacy->set(Shaper::bandParam(stage, Band::Mid, static_cast<Shaper::BandControl>(Shaper::Point1 + n)), percent);
+        if (stage == Stage::Pan) {
+            // Level panning only: a held eight-point tap reads whole samples of delay.
+            drawn->set(Shaper::PanMidDelayBlend, 0.f);
+            legacy->set(Shaper::PanMidDelayBlend, 0.f);
+        }
         drawn->sync(0., false);
         legacy->sync(0., false);
         bool equal = true;
