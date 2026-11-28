@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <limits>
 #ifdef _MSC_VER
 #include <crtdbg.h>
 #endif
@@ -43,29 +44,52 @@ int main() {
         {"other.wav", std::string(64, 'a')},
         {"reference.wav", std::string(64, 'b')},
         {"similar.wav", std::string(64, 'c')}};
-    std::vector<SimilarSampleCandidate> candidates;
-    std::vector<const SampleAnalysis *> measurements;
-    for (const auto &entry : entries) {
-        mark("find");
-        const auto name = std::ranges::find(names, entry.relativePath);
-        if (name != names.end()) {
-            mark("path");
-            candidates.push_back({root / *name, entry.hash});
-            mark("measurement");
-            measurements.push_back(&analysis[static_cast<std::size_t>(name - names.begin())]);
+    const auto rescanAndRank = [&] {
+        std::vector<SimilarSampleCandidate> candidates;
+        std::vector<const SampleAnalysis *> measurements;
+        for (const auto &entry : entries) {
+            mark("find");
+            const auto name = std::ranges::find(names, entry.relativePath);
+            if (name != names.end()) {
+                mark("path");
+                candidates.push_back({root / *name, entry.hash});
+                mark("measurement");
+                measurements.push_back(&analysis[static_cast<std::size_t>(name - names.begin())]);
+            }
         }
-    }
-    mark("query");
+        mark("query");
+        SampleQuery query;
+        query.rank = SampleQueryRank::Similar;
+        query.reference = &analysis[0];
+        std::vector<SampleQueryMatch> matches;
+        querySamples(measurements, query, matches);
+        mark("collect");
+        std::vector<SimilarSampleCandidate> ranked;
+        for (const auto &match : matches)
+            ranked.push_back(candidates[match.row]);
+        std::printf("ranked %zu of %zu indexed samples\n", ranked.size(), entries.size());
+        mark("compare");
+        return ranked;
+    };
+    const auto ranked = rescanAndRank();
+    if (ranked.size() != 2 || ranked.front().file.filename() != names[1])
+        return 1;
+
+    mark("missing, empty and non-finite candidates");
+    SampleAnalysis empty{};
+    auto invalid = analysis[2];
+    invalid.descriptors.spectralEnergy[0] = std::numeric_limits<float>::quiet_NaN();
+    const std::array<const SampleAnalysis *, 5> incomplete{nullptr, &empty, &analysis[1], &invalid, &analysis[0]};
     SampleQuery query;
     query.rank = SampleQueryRank::Similar;
     query.reference = &analysis[0];
     std::vector<SampleQueryMatch> matches;
-    querySamples(measurements, query, matches);
-    mark("collect");
-    std::vector<SimilarSampleCandidate> ranked;
-    for (const auto &match : matches)
-        ranked.push_back(candidates[match.row]);
-    std::printf("ranked %zu of %zu indexed samples\n", ranked.size(), entries.size());
-    mark("compare");
-    return ranked.size() == 2 && ranked.front().file.filename() == names[1] ? 0 : 1;
+    querySamples(incomplete, query, matches);
+    if (matches.size() != 1 || matches.front().row != 2)
+        return 2;
+    query.limit = 1;
+    querySamples(incomplete, query, matches);
+    if (matches.size() != 1 || matches.front().row != 2)
+        return 3;
+    return 0;
 }
