@@ -219,6 +219,10 @@ void testKeptRedoRestoresRecordedState() {
     });
     check(kept != branches.end() && kept->headSeq == oldTip && kept->keptRedoStateHash && !kept->isCurrent,
           "the inactive line and its immutable state survive reopening");
+    const auto timeline = History(*s).readTimeline();
+    check(timeline.error.empty() && std::any_of(timeline.branches.begin(), timeline.branches.end(),
+          [branchId](const auto &branch) { return branch.id == branchId && branch.keptRedoStateHash.has_value(); }),
+          "the reopened Undo History list contains the kept Redo state");
     const auto unprepared = History(*s).restoreKeptRedo(branchId);
     check(!unprepared.ok && unprepared.sessionReloadRequired && History(*s).head() == divergedHead &&
           digestProject(*s).text == diverged, "restore preflight refuses before any project or head change");

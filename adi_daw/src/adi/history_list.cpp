@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/history.hpp"
+#include "adi/history_content.hpp"
 #include "adi/history_roots.hpp"
 #include "adi/store.hpp"
 
@@ -52,7 +53,8 @@ History::Timeline History::readTimeline() const {
             if (!ops.getColumn(2).isNull()) parent = ops.getColumn(2).getInt64();
             std::optional<std::string> hash;
             if (!ops.getColumn(9).isNull()) hash = ops.getColumn(9).getString();
-            const bool root = ops.getColumn(7).getString() == "history.root";
+            const auto opType = ops.getColumn(7).getString();
+            const bool root = opType == "history.root";
             if (root != hash.has_value())
                 throw std::runtime_error("history baseline mapping mismatch");
             if (root) {
@@ -80,6 +82,7 @@ History::Timeline History::readTimeline() const {
             if (entry.step.opCount == std::numeric_limits<int>::max())
                 throw std::runtime_error("history transaction has too many ops");
             ++entry.step.opCount; entry.step.lastSeq = seq;
+            entry.step.sessionReloadRequired = entry.step.sessionReloadRequired || opType == "history.restoreState";
         }
         std::size_t rootCount = 0;
         // Validate every retained node once. Ordinary parents are older and
@@ -134,6 +137,7 @@ History::Timeline History::readTimeline() const {
             if (!branchesQuery.getColumn(2).isNull()) branch.headSeq = branchesQuery.getColumn(2).getInt64();
             branch.isCurrent = branchesQuery.getColumn(3).getInt64() != 0;
             branch.createdUtc = branchesQuery.getColumn(4).getInt64();
+            branch.keptRedoStateHash = history_detail::keptRedoStateHash(db, branch.id);
             if (branch.isCurrent) {
                 if (result.currentBranchId) throw std::runtime_error("history has multiple current branches");
                 result.currentBranchId = branch.id; result.headSeq = branch.headSeq;
