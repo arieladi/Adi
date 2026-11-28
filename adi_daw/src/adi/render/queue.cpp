@@ -147,7 +147,7 @@ int deliveryChannels(const Job& job, ChannelFold fold) {
 }
 void validateEncoding(const Job& j, const Encoding& encoding, int channels) {
     if (encoding.format != audio::WavFormat::Float32 && encoding.format != audio::WavFormat::Pcm16 && encoding.format != audio::WavFormat::Pcm24)
-        throw std::invalid_argument("unsupported export sample encoding");
+        throw std::invalid_argument("unsupported export WAV encoding (sample format)");
     if (!audio::validDither(encoding.dither))
         throw std::invalid_argument("unsupported export dither");
     (void)containerName(encoding.container);

@@ -197,6 +197,8 @@ void damagedLeaf() {
     }
     require(OpJournal(*store).commit(edits).ok, "actual multi-operation history fixture");
     const auto expected = ops(store->db());
+    // The count is read from the fixture, not written as a literal: SC-437 changed New's track set after this test.
+    const auto expectedTracks = store->db().execAndGet("SELECT count(*) FROM tracks").getInt();
     const auto root = static_cast<std::uint32_t>(store->db().execAndGet("SELECT rootpage FROM sqlite_schema WHERE name='ops'").getInt());
     close(store); auto bytes = read(input);
     auto pageSize = static_cast<std::size_t>(be(bytes, 16, 2)); if (pageSize == 1) pageSize = 65536;
@@ -217,7 +219,8 @@ void damagedLeaf() {
         for (const auto& [id, value] : expected)
             check(damaged.ids.contains(id) ? !actual.contains(id) : actual.contains(id) && actual.at(id) == value,
                 "every intact op retains every column's storage type and exact value");
-        check(recovered->db().execAndGet("SELECT count(*) FROM tracks").getInt() == 7, "rest of actual project schema/data recovered");
+        check(recovered->db().execAndGet("SELECT count(*) FROM tracks").getInt() == expectedTracks && expectedTracks > 0,
+              "rest of actual project schema/data recovered");
     }
     check(read(input) == bytes && noStages(temp.path()), "damaged source unchanged and private stage removed");
     check(cli(input, temp.path() / "cli-dirty.adi", temp.path() / "cli.log") == 1, "actual CLI distinguishes published findings");
