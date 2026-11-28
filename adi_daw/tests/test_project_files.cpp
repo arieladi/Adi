@@ -378,9 +378,16 @@ void backupWhileEditsAreWritten() {
         const auto plain = fixture.target("plain-copy", "Plain.adi");
         std::ifstream in(fixture.source, std::ios::binary);
         std::ofstream(plain, std::ios::binary) << in.rdbuf();
-        SQLite::Database copy(media::pathUtf8(plain), SQLite::OPEN_READWRITE);
-        check(copy.execAndGet("SELECT name FROM project").getString() != "Before the backup",
-              "backup while editing: a plain copy of the open project's file misses the newest edit");
+        // Even the fixture's project row, or its tables, may still be in the write-ahead file only: no row,
+        // no table or no readable database is a miss too.
+        bool missed = true;
+        try {
+            SQLite::Database copy(media::pathUtf8(plain), SQLite::OPEN_READWRITE);
+            SQLite::Statement name(copy, "SELECT name FROM project");
+            missed = !name.executeStep() || name.getColumn(0).getString() != "Before the backup";
+        } catch (const SQLite::Exception&) {
+        }
+        check(missed, "backup while editing: a plain copy of the open project's file misses the newest edit");
     }
 
     const auto restoredState = [&](const fs::path& backupFile, const char* what) -> std::string {
