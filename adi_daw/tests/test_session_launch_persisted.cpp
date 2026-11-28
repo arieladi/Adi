@@ -151,6 +151,74 @@ void persisted(Fixture& fixture) {
                 "0 callback allocations/file calls\n", static_cast<long long>(render.edges[1].sample));
 }
 
+void launchQuantizeOnSavedRamp() {
+    constexpr auto quarter = textproj::kPPQ;
+    struct Reading {
+        int curve;
+        double rate;
+        std::int64_t secondQuarter, thirdQuarter;
+    };
+    // Independently integrate 60/BPM from the saved 90 BPM lead-in and
+    // through the ramp that starts at half a quarter, then round to frames.
+    constexpr std::array readings{
+        Reading{1,44100,50462,68161}, Reading{1,48000,54925,74189}, Reading{1,96000,109849,148378},
+        Reading{2,44100,58017,84317}, Reading{2,48000,63148,91774}, Reading{2,96000,126296,183547},
+    };
+    for (const auto& reading : readings) {
+        Fixture fixture;
+        fixture.store->db().exec(
+            "DELETE FROM tempo_map; UPDATE clip_launch SET launch_quant=8 WHERE clip_id=101;"
+            "UPDATE media_files SET sample_rate=44100,channels=2,frames=176400 WHERE id=1;"
+            "UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,pos_ns=0,length_ns=4000000000 WHERE id=101");
+        {
+            SQLite::Statement ramp(fixture.store->db(),
+                "INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(?,90,?,?),(?,210,0,0)");
+            ramp.bind(1,quarter/2);
+            ramp.bind(2,reading.curve);
+            ramp.bind(3,reading.curve == 2 ? 1.0 : 0.0);
+            ramp.bind(4,quarter/2 + 4*quarter);
+            ramp.exec();
+        }
+        fixture.store.reset();
+        StoreError error{};
+        fixture.store = Store::open(fixture.directory.path()/"song.adi",error);
+        require(static_cast<bool>(fixture.store),"reopen the saved launch ramp");
+
+        for (const auto delta : {-1,0,1}) {
+            Session session;
+            session.graph().setFadeFrames(0);
+            if (!session.load(*fixture.store,{}, {2,reading.rate,blockSize}))
+                throw std::runtime_error(session.error());
+            const auto start = reading.secondQuarter + delta;
+            const auto due = delta <= 0 ? reading.secondQuarter : reading.thirdQuarter;
+            session.transport().locate(start);
+            session.transport().play();
+            OpRequest press;
+            press.opType = "session.launchClip";
+            press.payload = {{"track",1},{"scene",10},{"clip",101},{"incarnation",session.launchIncarnation()}};
+            require(OpJournal(*fixture.store).commit(press).ok,"queue a saved Quarter clip on the ramp");
+
+            Render render{session};
+            auto blockStart = start;
+            while (blockStart <= due) {
+                render.block();
+                const auto prefix = std::min<std::int64_t>(blockSize,due-blockStart);
+                require(render.left == render.right && std::all_of(render.left.data(),render.left.data()+prefix,
+                    [](float sample) { return sample == 0.f; }),"the rounded launch grid preserves the silent prefix");
+                if (prefix == blockSize) require(render.size == 0,"a press after the rounded sample waits for the next quarter");
+                blockStart += blockSize;
+            }
+            const auto& edge = render.edges[0];
+            require(render.size == 1 && edge.newClip == 101 && edge.sample == due &&
+                edge.tick == (delta <= 0 ? 2 : 3)*quarter && render.left.back() > .4f,
+                "the stored clip starts on the exact integrated physical frame and authored grid tick");
+        }
+        std::printf("PASS -- saved launch curve %d at %.0f Hz, second/third quarters %lld/%lld\n",
+            reading.curve,reading.rate,static_cast<long long>(reading.secondQuarter),static_cast<long long>(reading.thirdQuarter));
+    }
+    require(allocations == 0 && audio::callbackFileIo == 0,"the saved ramp launch callback allocates and reads no files");
+}
+
 void tempoSceneFromArrangementLoop(bool startsAtEnd) {
     constexpr auto loopEnd = 2 * textproj::kPPQ;
     Fixture fixture;
@@ -1695,6 +1763,7 @@ int main() {
                     nativeLegatoHandoff(noGrid,testCase,-1,blockSize,outgoing);
         Fixture fixture;
         persisted(fixture);
+        launchQuantizeOnSavedRamp();
         ramModes(fixture);
         tempoSceneFromArrangementLoop(false);
         tempoSceneFromArrangementLoop(true);
