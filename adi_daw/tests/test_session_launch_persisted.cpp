@@ -876,7 +876,7 @@ enum class NativeLegatoGesture {
     HeldFiveGridLoopResetsAfterWrap, HeldSixGridLoopResetsAfterWrap,
     HeldFiveGridLoopResetsAfterTwoWraps, HeldSixGridLoopResetsAfterTwoWraps,
     HeldFiveGridLoopResetsAfterFourWraps, HeldSixGridLoopResetsAfterSixWraps,
-    HeldSixFadedEndResets
+    HeldSixFadedEndResets, HeldSixFadedLoopEndResets
 };
 
 void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = NativeLegatoGesture::Immediate,
@@ -886,7 +886,9 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     const bool deferred = gesture == NativeLegatoGesture::HeldDeferred;
     const bool immediateDeferred = gesture == NativeLegatoGesture::HeldImmediateDeferred;
     const bool laterRepeat = deferred || immediateDeferred;
-    const auto endLoopHold = gesture == NativeLegatoGesture::HeldOneLoopEndReset || gesture == NativeLegatoGesture::HeldSixLoopEndResets;
+    const auto fadedLoopRepeat = gesture == NativeLegatoGesture::HeldSixFadedLoopEndResets;
+    const auto endLoopHold = fadedLoopRepeat || gesture == NativeLegatoGesture::HeldOneLoopEndReset ||
+        gesture == NativeLegatoGesture::HeldSixLoopEndResets;
     const auto twoOrdinaryWraps = gesture == NativeLegatoGesture::HeldFiveGridLoopResetsAfterTwoWraps ||
         gesture == NativeLegatoGesture::HeldSixGridLoopResetsAfterTwoWraps;
     const auto manyOrdinaryWraps = gesture == NativeLegatoGesture::HeldFiveGridLoopResetsAfterFourWraps ||
@@ -900,7 +902,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     const auto gridLoopHold = gridLoopAfterWrap || gesture == NativeLegatoGesture::HeldFiveGridLoopResets ||
         gesture == NativeLegatoGesture::HeldSixGridLoopResets;
     const auto loopHold = endLoopHold || gridLoopHold;
-    const auto fadedEndRepeat = gesture == NativeLegatoGesture::HeldSixFadedEndResets;
+    const auto fadedEndRepeat = fadedLoopRepeat || gesture == NativeLegatoGesture::HeldSixFadedEndResets;
     const auto endDriven = fadedEndRepeat || endLoopHold ||
         (gesture >= NativeLegatoGesture::HeldOneEndReset && gesture <= NativeLegatoGesture::HeldSixEndResets);
     const auto singleEnd = gesture == NativeLegatoGesture::HeldOneEndReset || gesture == NativeLegatoGesture::HeldOneLoopEndReset;
@@ -1632,7 +1634,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                                 "the canceled grid precedes the real Loop End inside the Release callback");
                     const auto expectedFrames = (endDriven || gridLoopHold) ? static_cast<std::int32_t>(releasedEnd-sample) : framesPerBlock;
                     renderLaunchAudio(oracle,0,expectedFrames,reference,0,1.0f,-1,held);
-                    if (fadedEndRepeat) mixEndpoint(last,releasedEnd,expectedFrames);
+                    if (fadedEndRepeat && !loopHold) mixEndpoint(last,releasedEnd,expectedFrames);
                     auto continued = output.count == before;
                     if (loopHold) {
                         const auto loopFrames = sampleAt(loopEnd)-sampleAt(loopBegin);
@@ -1712,6 +1714,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                                                "four grid resets after one ordinary wrap","five grid resets after one ordinary wrap",
                                                "six grid resets after one ordinary wrap"}[expectedResets-2] :
                 gridLoopHold ? (expectedResets == 5 ? "five grid resets before Loop End" : "six grid resets before Loop End") :
+                fadedLoopRepeat ? "six exact cropped Loop End resets with Fade" :
                 loopHold ? (singleEnd ? "one held Loop-End reset" : "six held Loop-End resets") :
                 fadedEndRepeat ? "six exact cropped End resets with Fade" :
                 endDriven ? std::array{"one End-driven repeat","two End-driven repeats","three End-driven repeats",
@@ -2283,6 +2286,7 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
 
 int main() {
     try {
+        nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedLoopEndResets);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedEndResets);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldFiveGridLoopResetsAfterFourWraps,true);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixGridLoopResetsAfterSixWraps,true);

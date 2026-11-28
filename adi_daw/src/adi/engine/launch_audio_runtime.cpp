@@ -276,7 +276,7 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     auto wraps = nativeCueRepeat(block,slot,position,frames,cue,scheduled);
     const auto singleEnd = !scheduled && wraps.bounded && wraps.count == 1;
     const auto looping = slot.loopEndTick > slot.loopStartTick;
-    const auto fadedEndRepeat = slot.fade && !scheduled && !looping && !singleEnd;
+    const auto fadedEndRepeat = slot.fade && !scheduled && !singleEnd;
     const auto ordinaryWrapCandidate = scheduled && looping && wraps.count == 0;
     const auto sourceEnd = looping ? slot.loopEndTick : slot.endTick;
     if ((wraps.bounded && !singleEnd) || (scheduled && wraps.count != wraps.positions.size() && !ordinaryWrapCandidate) ||
