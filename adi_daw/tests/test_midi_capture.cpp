@@ -148,6 +148,40 @@ void sampleOriginRounding() {
           tempo.secondsToTicks(std::numeric_limits<double>::max())==std::numeric_limits<std::int64_t>::max(),
           "nonfinite and huge inverse tempo inputs avoid an out-of-range conversion");
 }
+
+void lateFirstSavedTempo() {
+    constexpr auto quarter = static_cast<std::int64_t>(textproj::kPPQ);
+    constexpr auto position = quarter - 1922;
+    for (const auto curve : {1, 2}) {
+        for (const auto rate : {44100u, 48000u, 96000u}) {
+            Fixture fixture;
+            {
+                SQLite::Statement tempo(fixture.store->db(),
+                    "INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(5765760,90,?,1),(11531520,140,0,0)");
+                tempo.bind(1,curve);
+                tempo.exec();
+            }
+            fixture.store.reset();
+            StoreError opened{};
+            fixture.store = Store::open(fixture.temp.path()/"a.adi",opened);
+            if (!fixture.store) throw std::runtime_error("reopen a Capture project with a late first tempo");
+            const auto start = std::llround(static_cast<double>(position) / quarter * 60 / 90 * rate);
+            std::string error;
+            const auto take = capture::prepareMidi(*fixture.store,transcript(rate),spec(7,position),error);
+            const bool committed = take && capture::commitMidi(*fixture.store,*take).ok;
+            if (!committed) throw std::runtime_error("prepare and commit the saved tempo lead-in: " + error);
+            const auto heard = fixture.play(Precision::Float64,rate,128,start);
+            bool exact = heard.ons == 3 && heard.offs == 3 && heard.active == 0;
+            for (std::size_t frame = 0; frame < heard.audio.size(); ++frame)
+                exact = exact && heard.audio[frame] == expected(static_cast<std::int64_t>(frame));
+            if (!exact)
+                std::printf("late Capture lead-in: curve %d, rate %u, origin %lld\n",
+                            curve,rate,static_cast<long long>(start));
+            check(exact,"Capture follows the first saved BPM through the ramp and every driver sample");
+        }
+    }
+}
+
 void nativeHistory() {
     for(const auto precision:{Precision::Float32,Precision::Float64}) {
         Fixture f;auto source=transcript();
@@ -471,6 +505,6 @@ void largeCapture() {
         "large Capture retains every identity and one undo/redo restores the complete stream");
 }
 }
-int main(){try{nativeHistory();expressionHistory();channelPitchHistory();liveHistoryConsumption();clocksAndSourceConventions();sampleOriginRounding();guardsAndTransactions();refusalCases();nativePackets();largeCapture();check(allocations==0 && audio::callbackFileIo==0,"actual input/Capture playback and callback refusal allocate nothing and perform no callback file I/O");}
+int main(){try{nativeHistory();expressionHistory();channelPitchHistory();liveHistoryConsumption();clocksAndSourceConventions();sampleOriginRounding();lateFirstSavedTempo();guardsAndTransactions();refusalCases();nativePackets();largeCapture();check(allocations==0 && audio::callbackFileIo==0,"actual input/Capture playback and callback refusal allocate nothing and perform no callback file I/O");}
 catch(const std::exception& e){std::printf("EXCEPTION: %s\n",e.what());check(false,"fixture must complete");}
 std::printf("midi_capture: %d checks, %d failures\n",checks,failures);return failures?1:0;}
