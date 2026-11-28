@@ -4,6 +4,7 @@
 #include "adi/engine/curves.hpp"
 #include "adi/engine/launch_audio_runtime.hpp"
 #include "adi/engine/launch_midi.hpp"
+#include "adi/engine/midi_expression_clock.hpp"
 #include "adi/engine/timeline_clips.hpp"
 #include "adi/blob.hpp"
 #include "adi/engine/midi_controllers.hpp"
@@ -782,6 +783,11 @@ void prepareExpression(Occurrence& note,const ExpressionCurves& curves,std::vect
         return checkedSample(std::max(0.0,time),rate);
     };
     const auto noteTickAt=[&](std::int64_t sample) {
+        if (originSeconds == 0.0) {
+            // Session capture replays musical notes on the same sampled clock.
+            const auto position = tempo.positionAtFrameExact(sample);
+            return MidiNotePosition{position.wholeTick,position.fraction}.relativeTo(sourceStart);
+        }
         const auto tempoFrame=std::fma(-originSeconds,rate,static_cast<double>(sample));
         return tempo.tickAtFrame(tempoFrame)-static_cast<double>(sourceStart);
     };
