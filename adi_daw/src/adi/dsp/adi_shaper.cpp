@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/dsp/adi_shaper.hpp"
+#include "adi/dsp/adi_shaper_draw.hpp"
 #include "adi/dsp/adi_shaper_sample.hpp"
 #include <algorithm>
 #include <bit>
@@ -143,7 +144,7 @@ void applyWidth(float width, float& left, float& right) noexcept {
 }
 } // namespace
 
-AdiShaper::AdiShaper() noexcept {
+AdiShaper::AdiShaper() noexcept : free_(new (std::nothrow) FreeCurves) {
     for (const Stage kind : activeStages) {
         const auto i = static_cast<std::size_t>(kind);
         ranks_[i] = static_cast<std::uint8_t>(8 + 10 * i);
@@ -599,7 +600,7 @@ void AdiShaper::syncClock(double quarterNotes, bool playing) noexcept {
         const bool retainHoldClock = continuous && &stage == &stages_[static_cast<std::size_t>(Stage::Crush)];
         for (auto& band : stage.bands) {
             if (band.hertz || (retainHoldClock && !band.secondary.constant)) continue;
-            band.phase = cyclePhase(quarterNotes / band.beats);
+            band.phase = cyclePhase(songCycles(band, quarterNotes));
             if (changed) updateStep(band);
         }
     }
@@ -692,8 +693,13 @@ void AdiShaper::clock(CurveBand& band, BandControl control, float value) const n
     if (control == Clock) band.hertz = value >= 0.5f;
     else if (control == Cycle) band.beats = std::clamp(value, 0.03125f, 128.0f);
     else band.hz = std::clamp(value, 0.02f, 5240.0f);
-    if (control != Rate && !band.hertz) band.phase = cyclePhase(quarterNotes_ / band.beats);
+    if (control != Rate && !band.hertz) band.phase = cyclePhase(songCycles(band, quarterNotes_));
     updateStep(band);
+}
+
+double AdiShaper::songCycles(const CurveBand& band, double quarterNotes) noexcept {
+    // Unanchored bands keep the exact expression they always used.
+    return band.anchored ? (quarterNotes - band.anchor) / band.beats : quarterNotes / band.beats;
 }
 
 void AdiShaper::restart(Stage kind) noexcept {
@@ -702,7 +708,7 @@ void AdiShaper::restart(Stage kind) noexcept {
     stage.high.reset();
     updateSplits(stage, true);
     for (auto& band : stage.bands) {
-        band.phase = band.hertz ? 0 : cyclePhase(quarterNotes_ / band.beats);
+        band.phase = band.hertz ? 0 : cyclePhase(songCycles(band, quarterNotes_));
         updateStep(band);
     }
     resetKernels(kind);
@@ -898,6 +904,16 @@ void AdiShaper::setTrigger(Param id, float value) noexcept {
 
 void AdiShaper::set(Param id, float value) noexcept {
     if (!hasParameter(id) || !std::isfinite(value)) return;
+    if (id >= WaveFirst) {
+        // A point word: the curves are rebuilt at the start of the next process call.
+        if (free_) {
+            const auto word = static_cast<std::size_t>(id - WaveFirst);
+            free_->bank.set(static_cast<int>(id) + 1, value);
+            free_->words[word] = static_cast<int>(std::lround(std::clamp(value, 0.f, static_cast<float>(AdiShaperWaveBank::wordMax))));
+            free_->dirty = true;
+        }
+        return;
+    }
     if (id >= HoldFollowerLow && id <= HoldHighLowPass) {
         if (id >= HoldLowPassLow) {
             holdInputFilters_[static_cast<std::size_t>(id - HoldLowPassLow)].setLowPass(value);
@@ -1073,9 +1089,12 @@ void AdiShaper::Contour::update() noexcept {
         differences[i] = points[(i + 1) % points.size()] - points[i];
         if (differences[i] != 0.0f) constant = false;
     }
+    // A free curve always takes the per-sample paths, flat or not.
+    if (free) constant = false;
 }
 
 float AdiShaper::Contour::at(std::uint64_t position) const noexcept {
+    if (free) return freeOffset + freeScale * AdiShaperWaveBank::at(*free, position);
     if (constant) return points[0];
     const auto index = static_cast<std::size_t>(position >> 61);
     if (!linear) return points[index];
@@ -1084,6 +1103,7 @@ float AdiShaper::Contour::at(std::uint64_t position) const noexcept {
 }
 
 double AdiShaper::Contour::heldPanAt(std::uint64_t position) const noexcept {
+    if (free) return at(position);
     // A held segment occupies 1,024 of the 8,192 contour samples. Only the
     // samples next to a step need the four-point interpolation.
     // Round the sub-cell fraction before splitting it. A host beat restored
@@ -1194,7 +1214,8 @@ void AdiShaper::PanHistory::process(const Tap& tap, float& left, float& right) n
 }
 
 float AdiShaper::Contour::returnAt(std::uint64_t position, std::uint64_t step) const noexcept {
-    if (linear && !constant && step != 0) {
+    // A free curve's zero is heard where the curve reaches it (not checked between samples).
+    if (linear && !constant && step != 0 && !free) {
         // A linear return may touch zero between samples. Assign a crossed
         // node to its nearest frame so transport resync and callback size
         // cannot skip it. Inspect the authored height, including tiny
@@ -1282,7 +1303,10 @@ void AdiShaper::render(StageData& stage, const float* inL, const float* inR,
                 const float ret = room.clearsTails() ? band.secondary.returnAt(p, band.step) : band.secondary.at(p);
                 room.processStereo(l, r, primary, ret, band.blend != 0.f);
             } else if constexpr (kind == Stage::Time) {
-                times_[index].processStereo(l, r, timeDistance(index, primary), band.primary.linear && !band.primary.constant);
+                bool movingCurve = band.primary.linear && !band.primary.constant;
+                // A free curve says itself whether it moves here (a hard step does not glide).
+                if (band.primary.free) (void)AdiShaperWaveBank::at(*band.primary.free, p, &movingCurve);
+                times_[index].processStereo(l, r, timeDistance(index, primary), movingCurve);
             } else {
                 float holdHeight = band.secondary.at(p);
                 // A constant Hold contour may take the flat capture; a followed one moves.
@@ -1326,7 +1350,7 @@ void AdiShaper::render(StageData& stage, const float* inL, const float* inR,
             if constexpr (kind == Stage::Pan) {
                 auto& history = panHistory_[index];
                 if (band.primary.constant) history.process(history.blockTap, l, r);
-                else if (band.primary.linear) history.process(history.tap(band.primary.at(p), sampleRate_, false), l, r);
+                else if (!band.primary.stepped()) history.process(history.tap(band.primary.at(p), sampleRate_, false), l, r);
                 else {
                     const double position = band.primary.heldPanAt(p);
                     if (position != previousPan[index]) {
@@ -1343,7 +1367,7 @@ void AdiShaper::render(StageData& stage, const float* inL, const float* inR,
                 // An else, not a return: MSVC /WX rejects the gain path as unreachable code (C4702) for Pan.
                 Gain g;
                 if (band.primary.constant) g = band.heldGains[0];
-                else if (!band.primary.linear) g = band.heldGains[static_cast<std::size_t>(p >> 61)];
+                else if (band.primary.stepped()) g = band.heldGains[static_cast<std::size_t>(p >> 61)];
                 else g = gain(kind, band.primary.at(p), band.blend);
                 applyGain(g, l, r);
             }
@@ -1486,8 +1510,108 @@ void AdiShaper::useVolumeNotes(Band band, bool enabled) noexcept {
     if (index < 3) trigger_.useNotes(index, enabled);
 }
 
+void AdiShaper::useNotes(Stage stage, Band band, bool enabled) noexcept {
+    const auto s = static_cast<std::size_t>(stage), b = static_cast<std::size_t>(band);
+    if (s >= stages_.size() || b >= 3 || stage == Stage::Volume) return;
+    auto& curve = stages_[s].bands[b];
+    if (curve.notes == enabled) return;
+    curve.notes = enabled;
+    if (!enabled && curve.anchored) {
+        // Back to the song's own grid at once.
+        curve.anchored = false;
+        if (!curve.hertz) curve.phase = cyclePhase(songCycles(curve, quarterNotes_));
+    }
+}
+
 void AdiShaper::noteOn(int note, int velocity) noexcept {
-    if (note >= 0 && note <= 127 && velocity > 0 && velocity <= 127) trigger_.noteOn();
+    if (note < 0 || note > 127 || velocity <= 0 || velocity > 127) return;
+    if (waveNotes_) {
+        // C# to A switch the held shapes; C still restarts; A# and B do nothing.
+        const int pitchClass = note % 12;
+        if (pitchClass >= 1 && pitchClass <= waveSlots) {
+            (void)recallWave(pitchClass - 1);
+            return;
+        }
+        if (pitchClass != 0) return;
+    }
+    trigger_.noteOn();
+    notePending_ = true;
+}
+
+void AdiShaper::restartNoteBands() noexcept {
+    for (const Stage kind : activeStages) {
+        if (kind == Stage::Volume) continue;
+        for (auto& band : stages_[static_cast<std::size_t>(kind)].bands) {
+            if (!band.notes) continue;
+            band.phase = 0;
+            band.anchored = !band.hertz;
+            band.anchor = quarterNotes_;
+        }
+    }
+}
+
+std::span<const int> AdiShaper::waveWords() const noexcept {
+    if (!free_) return {};
+    return free_->words;
+}
+
+void AdiShaper::writeWaveWords(const std::array<int, 2 * AdiShaperWaveBank::slots>& words) noexcept {
+    auto& curves = *free_;
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        if (words[i] == curves.words[i]) continue;
+        curves.words[i] = words[i];
+        curves.bank.set(AdiShaperWaveBank::firstId + static_cast<int>(i), static_cast<float>(words[i]));
+    }
+    curves.dirty = true;
+}
+
+bool AdiShaper::storeWave(int slot, int curve, std::span<const AdiShaperWaveBank::Point> points) noexcept {
+    if (!free_ || slot < 0 || slot >= waveSlots || curve < 0 || curve >= AdiShaperWaveBank::curves
+        || points.size() > static_cast<std::size_t>(AdiShaperWaveBank::slots)) return false;
+    auto& held = free_->held[static_cast<std::size_t>(slot)];
+    held.curve = curve;
+    held.count = points.size();
+    std::copy(points.begin(), points.end(), held.points.begin());
+    return true;
+}
+
+void AdiShaper::clearWave(int slot) noexcept {
+    if (free_ && slot >= 0 && slot < waveSlots) free_->held[static_cast<std::size_t>(slot)] = {};
+}
+
+bool AdiShaper::recallWave(int slot) noexcept {
+    if (!free_ || slot < 0 || slot >= waveSlots) return false;
+    const auto& held = free_->held[static_cast<std::size_t>(slot)];
+    if (held.curve < 0) return false;
+    auto words = free_->words;
+    if (!shaper_draw::replaceCurve(words, held.curve, std::span(held.points).first(held.count))) return false;
+    writeWaveWords(words);
+    return true;
+}
+
+void AdiShaper::refreshFreeCurves() noexcept {
+    auto& curves = *free_;
+    curves.dirty = false;
+    curves.bank.prepareBlock();
+    for (const Stage kind : activeStages) {
+        auto& stage = stages_[static_cast<std::size_t>(kind)];
+        const bool twoLanes = kind >= Stage::Filter && kind != Stage::Drive && kind != Stage::Time;
+        for (std::size_t b = 0; b < stage.bands.size(); ++b) {
+            auto& band = stage.bands[b];
+            for (int lane = 0; lane < 2; ++lane) {
+                auto& contour = lane == 0 ? band.primary : band.secondary;
+                const auto key = static_cast<std::size_t>(waveCurve(kind, static_cast<Band>(b), lane));
+                auto& view = curves.views[key];
+                view = curves.bank.view(static_cast<int>(key));
+                contour.free = view.empty() || (lane == 1 && !twoLanes) ? nullptr : &view;
+                // Heights 0..1: Width reads 0..2 (natural width at the middle), Pan -1..1.
+                contour.freeScale = lane == 0 && (kind == Stage::Width || kind == Stage::Pan) ? 2.f : 1.f;
+                contour.freeOffset = lane == 0 && kind == Stage::Pan ? -1.f : 0.f;
+            }
+            updateBand(kind, band);
+        }
+        updateActivity(stage);
+    }
 }
 
 void AdiShaper::process(const float* inL, const float* inR, float* outL, float* outR,
@@ -1498,6 +1622,11 @@ void AdiShaper::process(const float* inL, const float* inR, float* outL, float* 
 void AdiShaper::process(const float* inL, const float* inR, float* outL, float* outR,
                         std::size_t frames, KeyInput key) noexcept {
     if (!frames) return;
+    if (free_ && free_->dirty) refreshFreeCurves();
+    if (notePending_) {
+        notePending_ = false;
+        restartNoteBands();
+    }
     // Replace a bad upstream sample before it reaches any recursive or delayed
     // stage. A finite sample, including signed zero, is passed through intact.
     sanitizeStereo(inL, inR, outL, outR, frames);

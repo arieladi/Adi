@@ -10,9 +10,12 @@
 #include "adi/dsp/adi_shaper_follower_filter.hpp"
 #include "adi/dsp/adi_shaper_sweep.hpp"
 #include "adi/dsp/adi_shaper_time.hpp"
+#include "adi/dsp/adi_shaper_wave.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <vector>
 
 namespace adi::dsp {
@@ -71,7 +74,9 @@ class AdiShaper {
                  PanLowGainLaw = 924, PanMidGainLaw, PanHighGainLaw,
                  DriveLowRounded = 927, DriveMidRounded, DriveHighRounded,
                  DriveLowPower, DriveMidPower, DriveHighPower,
-                 DriveLowFold, DriveMidFold, DriveHighFold, Count };
+                 DriveLowFold, DriveMidFold, DriveHighFold,
+                 // The free curves' point pool: two words per point (AdiShaperWaveBank).
+                 WaveFirst = AdiShaperWaveBank::firstId - 1, WaveLast = AdiShaperWaveBank::lastId - 1, Count };
     using StageRanks = std::array<std::uint8_t, stageSlots>;
     using StageOrder = std::array<Stage, stageCount>;
     static constexpr Param orderParam(Stage stage) noexcept {
@@ -143,7 +148,13 @@ class AdiShaper {
             || (id >= FilterLowPeak && id <= FilterHighSteep)
             || (id >= PanLowDelayBlend && id <= PanHighDelayBlend)
             || (id >= PanLowTransfer && id <= PanHighGainLaw)
-            || (id >= DriveLowRounded && id <= DriveHighFold);
+            || (id >= DriveLowRounded && id <= DriveHighFold)
+            || (id >= WaveFirst && id <= WaveLast);
+    }
+    // The free curve of a stage's band: lane 0 is the primary contour, lane 1
+    // the secondary. A curve with any point replaces that contour's eight points.
+    static constexpr int waveCurve(Stage stage, Band band, int lane = 0) noexcept {
+        return AdiShaperWaveBank::key(static_cast<int>(stage), static_cast<int>(band), lane);
     }
     enum DriveControl { DriveStyle, DriveMix, DriveClock, DriveCycle, DriveRate, DriveCurve,
                         Drive1, Drive2, Drive3, Drive4, Drive5, Drive6, Drive7, Drive8, InputTrim, OutputTrim };
@@ -176,8 +187,26 @@ class AdiShaper {
     };
     void useExternalWidthKey(Band band, bool enabled) noexcept;
     void useVolumeNotes(Band band, bool enabled) noexcept;
+    // A note restarts this band's contour at the start of the next process
+    // span. A tempo-synced band then stays locked to the song from that note:
+    // its phase is the song position since the note, divided by its cycle.
+    // Volume restarts through its trigger (useVolumeNotes) and ignores this.
+    void useNotes(Stage stage, Band band, bool enabled) noexcept;
     // Apply at the start of the next process span, including spans beginning within a host block.
     void noteOn(int note, int velocity) noexcept;
+
+    // Shapes held ready: up to nine drawn curves, each tied to the stage, band
+    // and lane it was stored from. With wave notes on, the notes C# to A (any
+    // octave) switch slots 1 to 9 onto their own curves; C still restarts;
+    // A# and B do nothing. Recalling a slot changes what plays, not the saved
+    // point words a host holds.
+    static constexpr int waveSlots = 9;
+    bool storeWave(int slot, int curve, std::span<const AdiShaperWaveBank::Point> points) noexcept;
+    void clearWave(int slot) noexcept;
+    bool recallWave(int slot) noexcept;
+    void useWaveNotes(bool enabled) noexcept { waveNotes_ = enabled; }
+    // The point words the core plays now, one-based host ID order from AdiShaperWaveBank::firstId.
+    [[nodiscard]] std::span<const int> waveWords() const noexcept;
     void process(const float* inL, const float* inR, float* outL, float* outR,
                  std::size_t frames) noexcept;
     void process(const float* inL, const float* inR, float* outL, float* outR,
@@ -191,6 +220,11 @@ class AdiShaper {
     struct Contour {
         std::array<float, 8> points{}, differences{};
         bool linear = false, constant = true;
+        // A drawn free curve replaces the eight points while it has a point.
+        // Its heights 0..1 map to this contour's units by scale and offset.
+        const AdiShaperWaveBank::View* free = nullptr;
+        float freeScale = 1.0f, freeOffset = 0.0f;
+        [[nodiscard]] bool stepped() const noexcept { return !linear && !free; }
         void update() noexcept;
         [[nodiscard]] float at(std::uint64_t position) const noexcept;
         [[nodiscard]] double heldPanAt(std::uint64_t position) const noexcept;
@@ -203,6 +237,9 @@ class AdiShaper {
         float mix = 1.0f, blend = 1.0f, returnDry = 0.0f, returnWet = 1.0f;
         int type = 0;
         bool hertz = false, active = false, followWidth = false;
+        // Restart by note: a synced band counts its cycles from the note's song position.
+        bool notes = false, anchored = false;
+        double anchor = 0.0;
         std::array<Gain, 8> heldGains{};
     };
     struct Split {
@@ -301,6 +338,26 @@ class AdiShaper {
     void setTrigger(Param id, float value) noexcept;
     template <Stage kind, bool moving, bool triggered = false> void render(StageData& stage, const float* inL, const float* inR,
                                      float* outL, float* outR, std::size_t frames, KeyInput key) noexcept;
+    struct HeldWave {
+        int curve = -1;
+        std::size_t count = 0;
+        std::array<AdiShaperWaveBank::Point, AdiShaperWaveBank::slots> points{};
+    };
+    // Heap-held (about 140 KiB): the point pool, the words it was given, one
+    // view per curve and the nine held shapes. Allocated with the rack.
+    struct FreeCurves {
+        AdiShaperWaveBank bank;
+        std::array<int, 2 * AdiShaperWaveBank::slots> words{};
+        std::array<AdiShaperWaveBank::View, AdiShaperWaveBank::curves> views{};
+        std::array<HeldWave, waveSlots> held{};
+        bool dirty = false;
+    };
+    void refreshFreeCurves() noexcept;
+    void writeWaveWords(const std::array<int, 2 * AdiShaperWaveBank::slots>& words) noexcept;
+    void restartNoteBands() noexcept;
+    [[nodiscard]] static double songCycles(const CurveBand& band, double quarterNotes) noexcept;
+    std::unique_ptr<FreeCurves> free_;
+    bool waveNotes_ = false, notePending_ = false;
     std::array<StageData, stageSlots> stages_;
     StageRanks ranks_{};
     StageOrder order_ = activeStages;

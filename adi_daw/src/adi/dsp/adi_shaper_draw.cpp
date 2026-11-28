@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "adi/dsp/adi_shaper_draw.hpp"
+#include <algorithm>
+#include <cmath>
+#include <initializer_list>
+#include <memory>
+#include <tuple>
+#include <utility>
+
+namespace adi::dsp::shaper_draw {
+namespace {
+
+using Bank = AdiShaperWaveBank;
+
+float unit(double v) noexcept { return static_cast<float>(std::clamp(v, 0.0, 1.0)); }
+
+std::pair<double, double> ordered(double x0, double x1) noexcept {
+    x0 = std::clamp(x0, 0.0, 1.0);
+    x1 = std::clamp(x1, 0.0, 1.0);
+    return x0 <= x1 ? std::pair{x0, x1} : std::pair{x1, x0};
+}
+
+bool within(const Point& p, double x0, double x1) noexcept {
+    return static_cast<double>(p.x) >= x0 && static_cast<double>(p.x) <= x1;
+}
+
+void place(Points& points, double x0, double x1, std::initializer_list<Point> added) {
+    erase(points, x0, x1);
+    points.insert(points.end(), added.begin(), added.end());
+    sortPoints(points);
+}
+
+// SplitMix64: a small generator whose sequence is fixed by its seed on every platform.
+struct Random {
+    std::uint64_t state;
+    double next() noexcept {
+        std::uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        z ^= z >> 31;
+        return static_cast<double>(z >> 11) * 0x1p-53;
+    }
+    double signedNext() noexcept { return 2.0 * next() - 1.0; }
+};
+
+bool usedByOther(int addressWord, int curve) noexcept {
+    const int k = Bank::curveOf(addressWord);
+    return k >= 0 && k < Bank::curves && k != curve;
+}
+
+} // namespace
+
+void sortPoints(Points& points) {
+    std::stable_sort(points.begin(), points.end(), [](const Point& a, const Point& b) { return a.x < b.x; });
+}
+
+void erase(Points& points, double x0, double x1) {
+    const auto [lo, hi] = ordered(x0, x1);
+    std::erase_if(points, [lo = lo, hi = hi](const Point& p) { return within(p, lo, hi); });
+}
+
+void line(Points& points, double x0, double y0, double x1, double y1) {
+    if (x1 < x0) { std::swap(x0, x1); std::swap(y0, y1); }
+    place(points, x0, x1, {{unit(x0), unit(y0), 0.f, Shape::Line}, {unit(x1), unit(y1), 0.f, Shape::Line}});
+}
+
+void arc(Points& points, double x0, double y0, double x1, double y1, double bend) {
+    if (x1 < x0) { std::swap(x0, x1); std::swap(y0, y1); bend = -bend; }
+    const auto b = static_cast<float>(std::clamp(bend, -1.0, 1.0));
+    place(points, x0, x1, {{unit(x0), unit(y0), b, Shape::Bend}, {unit(x1), unit(y1), 0.f, Shape::Line}});
+}
+
+void sCurve(Points& points, double x0, double y0, double x1, double y1, double bend) {
+    if (x1 < x0) { std::swap(x0, x1); std::swap(y0, y1); bend = -bend; }
+    const auto b = static_cast<float>(std::clamp(bend, -1.0, 1.0));
+    const double xm = .5 * (x0 + x1), ym = .5 * (y0 + y1);
+    place(points, x0, x1, {{unit(x0), unit(y0), b, Shape::Bend}, {unit(xm), unit(ym), -b, Shape::Bend},
+                           {unit(x1), unit(y1), 0.f, Shape::Line}});
+}
+
+void steps(Points& points, double x0, double x1, int count, double y0, double y1) {
+    if (count < 1) return;
+    const auto [lo, hi] = ordered(x0, x1);
+    erase(points, lo, hi);
+    const double width = (hi - lo) / count;
+    for (int i = 0; i < count; ++i) {
+        const double y = count == 1 ? y0 : y0 + (y1 - y0) * i / (count - 1);
+        points.push_back({unit(lo + width * i), unit(y), 0.f, Shape::Hold});
+    }
+    sortPoints(points);
+}
+
+void ramps(Points& points, double x0, double x1, int count, double y0, double y1) {
+    if (count < 1) return;
+    const auto [lo, hi] = ordered(x0, x1);
+    erase(points, lo, hi);
+    const double width = (hi - lo) / count;
+    // Each ramp's end and the next ramp's start share one x (the same
+    // expression), in that order: a hard step back.
+    for (int i = 0; i < count; ++i) {
+        points.push_back({unit(lo + width * i), unit(y0), 0.f, Shape::Line});
+        points.push_back({unit(i + 1 == count ? hi : lo + width * (i + 1)), unit(y1), 0.f, Shape::Line});
+    }
+    sortPoints(points);
+}
+
+void corners(Points& points, double x0, double x1, Corner corner) {
+    const auto [lo, hi] = ordered(x0, x1);
+    const float bend = corner == Corner::Hard ? -1.f : corner == Corner::Soft ? 1.f : 0.f;
+    for (auto& p : points) {
+        if (!within(p, lo, hi)) continue;
+        p.shape = Shape::SourceCorner;
+        p.bend = bend;
+    }
+}
+
+void smooth(Points& points, double x0, double x1, double amount, int passes) {
+    const auto [lo, hi] = ordered(x0, x1);
+    const std::size_t n = points.size();
+    if (n < 3) return;
+    const auto a = std::clamp(amount, 0.0, 1.0);
+    for (int pass = 0; pass < passes; ++pass) {
+        const Points before = points;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!within(before[i], lo, hi)) continue;
+            const double mean = .5 * (static_cast<double>(before[(i + n - 1) % n].y) + before[(i + 1) % n].y);
+            points[i].y = unit(before[i].y + a * (mean - before[i].y));
+        }
+    }
+}
+
+void snap(Points& points, double x0, double x1, int divisions, bool triplet, int levels) {
+    if (divisions < 1) return;
+    const auto [lo, hi] = ordered(x0, x1);
+    const double cells = triplet ? std::round(divisions * 1.5) : divisions;
+    for (auto& p : points) {
+        if (!within(p, lo, hi)) continue;
+        p.x = unit(std::round(p.x * cells) / cells);
+        if (levels > 0) p.y = unit(std::round(p.y * levels) / levels);
+    }
+    sortPoints(points);
+}
+
+void randomise(Points& points, double x0, double x1, double amount, std::uint64_t seed, bool keepRhythm) {
+    const auto [lo, hi] = ordered(x0, x1);
+    const auto a = std::clamp(amount, 0.0, 1.0);
+    Random rng{seed};
+    const Points before = points;
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        auto& p = points[i];
+        if (!within(before[i], lo, hi)) continue;
+        p.y = unit(p.y + a * rng.signedNext());
+        const double turn = rng.signedNext();
+        if (p.shape == Shape::Bend || p.shape == Shape::SourceCorner)
+            p.bend = static_cast<float>(std::clamp(p.bend + 2.0 * a * turn, -1.0, 1.0));
+        const double shift = rng.signedNext();
+        if (keepRhythm) continue;
+        // Half the gap to each neighbour: two neighbours that move toward each other meet, never cross.
+        const double previous = i == 0 ? 0.0 : before[i - 1].x;
+        const double next = i + 1 == points.size() ? 1.0 : before[i + 1].x;
+        const double room = shift < 0 ? before[i].x - previous : next - before[i].x;
+        p.x = unit(before[i].x + a * shift * .5 * room);
+    }
+    sortPoints(points);
+}
+
+void repeat(Points& points, int times) {
+    if (times < 2) return;
+    const Points one = points;
+    points.clear();
+    points.reserve(one.size() * static_cast<std::size_t>(times));
+    for (int k = 0; k < times; ++k)
+        for (auto p : one) {
+            p.x = unit((k + static_cast<double>(p.x)) / times);
+            points.push_back(p);
+        }
+    sortPoints(points);
+}
+
+void flipVertical(Points& points, double x0, double x1) {
+    const auto [lo, hi] = ordered(x0, x1);
+    for (auto& p : points)
+        if (within(p, lo, hi)) p.y = unit(1.0 - p.y);
+}
+
+double heightAt(const Points& points, double x) {
+    auto bank = std::make_unique<Bank>();
+    std::array<int, 2 * Bank::slots> words{};
+    if (!replaceCurve(words, 0, points)) return 0.0;
+    for (std::size_t i = 0; i < words.size(); ++i)
+        if (words[i] != 0) bank->set(Bank::firstId + static_cast<int>(i), static_cast<float>(words[i]));
+    bank->prepareBlock();
+    const double part = x - std::floor(x);
+    const auto phase = part < 1.0 ? static_cast<std::uint64_t>(part * 0x1p64) : 0;
+    return Bank::at(bank->view(0), phase);
+}
+
+bool replaceCurve(std::span<int> words, int curve, std::span<const Point> points) noexcept {
+    if (curve < 0 || curve >= Bank::curves || words.size() != 2 * static_cast<std::size_t>(Bank::slots)) return false;
+    std::size_t available = 0;
+    for (std::size_t slot = 0; slot < static_cast<std::size_t>(Bank::slots); ++slot)
+        if (!usedByOther(words[2 * slot], curve)) ++available;
+    if (points.size() > available) return false;
+    for (std::size_t slot = 0; slot < static_cast<std::size_t>(Bank::slots); ++slot) {
+        if (Bank::curveOf(words[2 * slot]) == curve) words[2 * slot] = words[2 * slot + 1] = 0;
+    }
+    std::size_t slot = 0;
+    for (const auto& p : points) {
+        while (usedByOther(words[2 * slot], curve) || Bank::curveOf(words[2 * slot]) == curve) ++slot;
+        words[2 * slot] = Bank::address(curve, p);
+        words[2 * slot + 1] = Bank::value(p);
+        ++slot;
+    }
+    return true;
+}
+
+Points readCurve(std::span<const int> words, int curve) {
+    std::vector<std::pair<int, Point>> found;
+    for (std::size_t slot = 0; 2 * slot + 1 < words.size(); ++slot)
+        if (Bank::curveOf(words[2 * slot]) == curve)
+            found.emplace_back(static_cast<int>(slot), Bank::unpack(words[2 * slot], words[2 * slot + 1]));
+    std::stable_sort(found.begin(), found.end(), [](const auto& a, const auto& b) {
+        return std::tuple(a.second.x, a.first) < std::tuple(b.second.x, b.first);
+    });
+    Points result;
+    result.reserve(found.size());
+    for (const auto& [slot, point] : found) result.push_back(point);
+    return result;
+}
+
+} // namespace adi::dsp::shaper_draw
