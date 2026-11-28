@@ -10,6 +10,7 @@
 #include "adi/engine/midi_clips.hpp"
 #include "adi/engine/process.hpp"
 #include "adi/engine/session.hpp"
+#include "adi/engine/warp_arrangement_clock.hpp"
 #include "adi/history.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/store.hpp"
@@ -441,12 +442,16 @@ void prepareMidiProbe(Project& project, float tuningCents) {
             "store a native note crossing the capture exit");
 }
 
-void roundedPrefixSceneCapture() {
+enum class PrefixRows { Original, ExplicitZero, Late, Redundant };
+
+void roundedPrefixSceneCapture(PrefixRows rows) {
     Project project;
     prepareMidiProbe(project,0.0f);
     constexpr std::uint32_t rate = 44'100;
-    constexpr auto boundary = 5*textproj::kPPQ/4;
-    constexpr std::int64_t cut = 59'063, savedStep = 2*textproj::kPPQ, savedFrame = 94'500;
+    const bool original = rows == PrefixRows::Original;
+    const auto boundary = (original ? 5 : 3)*textproj::kPPQ/4;
+    const auto cut = original ? 59'063 : 35'438;
+    constexpr std::int64_t savedStep = 2*textproj::kPPQ, savedFrame = 94'500;
     constexpr std::int64_t endTick = 3*textproj::kPPQ, endFrame = 118'125;
     project.db().exec(
         "UPDATE project SET sample_rate=44100;"
@@ -455,6 +460,36 @@ void roundedPrefixSceneCapture() {
         "DELETE FROM time_signature_map;"
         "INSERT INTO time_signature_map(id,pos_ticks,numerator,denominator) VALUES(1,0,5,16);"
         "UPDATE scenes SET signature_enabled=1,signature_numerator=7,signature_denominator=8 WHERE id=1;");
+    if (!original) project.db().exec("UPDATE time_signature_map SET numerator=3 WHERE id=1");
+    if (rows == PrefixRows::Late)
+        project.db().exec("UPDATE tempo_map SET pos_ticks=90090,tension=0.125 WHERE id=1");
+    if (rows == PrefixRows::Redundant)
+        project.db().exec("INSERT INTO tempo_map(id,pos_ticks,bpm,tension) VALUES(3,90090,56,0.125)");
+
+    constexpr std::int32_t pcmFrames = 2100;
+    std::array<float,2*pcmFrames> signal{};
+    if (!original) {
+        for (std::size_t frame = 0; frame < pcmFrames; ++frame) {
+            signal[2*frame] = 0.125f + static_cast<float>(frame)/8192.0f;
+            signal[2*frame+1] = -0.25f + static_cast<float>(frame)/16384.0f;
+        }
+        const auto path = project.path.parent_path()/"source.wav";
+        audio::WavWriter writer(path,rate,2,audio::WavFormat::Float32);
+        writer.write(signal.data(),pcmFrames);
+        writer.close();
+        const auto hash = media::blake3File(path);
+        require(static_cast<bool>(hash),"hash the real signed stereo source");
+        SQLite::Statement media(project.db(),
+            "UPDATE media_files SET hash_blake3=?,sample_rate=44100,channels=2,frames=2100 WHERE id=88");
+        media.bind(1,hash.hex);
+        media.exec();
+        project.db().exec(
+            "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES(52,23,'audio','Signed stereo',0,256256);"
+            "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(52,88,0,2100);"
+            "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(23,1,52);"
+            "INSERT INTO clip_launch(clip_id,launch_quant,ram_mode) VALUES(52,1,1);");
+    }
+
     OpRequest grid;
     grid.opType = "transport.setLaunchQuantization";
     grid.payload = {{"code",static_cast<std::int64_t>(LaunchQuantization::Bar)}};
@@ -475,6 +510,11 @@ void roundedPrefixSceneCapture() {
         LaunchSceneTransition edge{};
         unsigned count = 0;
     } receipt;
+    struct Performance {
+        std::vector<HeardNote> notes;
+        std::array<std::vector<float>,2> pcm;
+        bool operator==(const Performance&) const = default;
+    };
     const auto render = [&](LaunchCaptureBuffer* tape) {
         Session session;
         session.graph().setFadeFrames(0);
@@ -483,6 +523,7 @@ void roundedPrefixSceneCapture() {
         SessionSpec spec{2,rate,width};
         spec.performanceState = tape != nullptr;
         spec.offline = !spec.performanceState;
+        spec.synchronousClipReads = true;
         if (!session.load(*project.store,[&probe](const DeviceRequest&,std::string&) {
             auto device = std::make_unique<NoteProbe>();
             probe = device.get();
@@ -490,11 +531,13 @@ void roundedPrefixSceneCapture() {
         },spec)) throw std::runtime_error(session.error());
         require(probe && session.problems().empty(),"load the real MIDI Session or reopened Arrangement");
         session.transport().play();
-        std::array<float,2*width> pcm{};
-        std::array output{pcm.data(),pcm.data()+width};
+        Performance result;
+        for (auto& channel : result.pcm) channel.resize(endFrame);
         for (std::int64_t at = 0; at < endFrame; at += width) {
             if (tape && at == width && !session.prepareSceneLaunch(*project.store,1,boundary,1.0f))
                 throw std::runtime_error(session.error());
+            if (auto* clips = session.clips()) require(clips->prime(),"prime the actual Arrangement readers");
+            std::array output{result.pcm[0].data()+at,result.pcm[1].data()+at};
             AudioIo io;
             io.out = output.data();
             io.numOut = 2;
@@ -505,9 +548,9 @@ void roundedPrefixSceneCapture() {
             if (tape) {
                 block.observeLaunchCapture(*tape);
                 block.observeSceneLaunches(&receipt,[](void* context,const LaunchSceneTransition& edge,std::int64_t) noexcept {
-                    auto& result = *static_cast<MeterReceipt*>(context);
-                    result.edge = edge;
-                    ++result.count;
+                    auto& observed = *static_cast<MeterReceipt*>(context);
+                    observed.edge = edge;
+                    ++observed.count;
                 });
             }
             if (at == 0 || at+io.frames == endFrame) {
@@ -520,7 +563,8 @@ void roundedPrefixSceneCapture() {
             }
             require(block.process(io),"render the native Scene capture through the later saved clock");
         }
-        return std::vector(probe->notes.begin(),probe->notes.begin()+static_cast<std::ptrdiff_t>(probe->count));
+        result.notes.assign(probe->notes.begin(),probe->notes.begin()+static_cast<std::ptrdiff_t>(probe->count));
+        return result;
     };
 
     const auto before = digestProject(*project.store).text;
@@ -532,9 +576,20 @@ void roundedPrefixSceneCapture() {
             receipt.edge.sample == cut && receipt.edge.tempoBpm == 0 &&
             receipt.edge.signatureNumerator == 7 && receipt.edge.signatureDenominator == 8,
             "observe a real prepared meter receipt at the exact rounded cut");
-    require(heard.size() == 2 && heard[0].sample == cut+525 && heard[0].type == EventType::NoteOn &&
-            heard[1].sample == cut+1050 && heard[1].type == EventType::NoteOff,
+    require(heard.notes.size() == 2 && heard.notes[0].sample == cut+525 && heard.notes[0].type == EventType::NoteOn &&
+            heard.notes[1].sample == cut+1050 && heard.notes[1].type == EventType::NoteOff,
             "the performed note starts and ends at the advertised sample offsets");
+    if (!original) {
+        for (std::size_t channel = 0; channel < heard.pcm.size(); ++channel) {
+            for (std::int64_t frame = 0; frame < endFrame; ++frame) {
+                const auto phase = frame-cut;
+                const auto expected = phase >= 0 && phase < pcmFrames
+                    ? signal[2*static_cast<std::size_t>(phase)+channel] : 0.0f;
+                require(heard.pcm[channel][static_cast<std::size_t>(frame)] == expected,
+                        "the performed signed stereo starts exactly at the meter cut");
+            }
+        }
+    }
     const auto plan = planLaunchCapture(tape,{0,0},{endFrame,endTick},{});
     const auto performed = std::ranges::find(plan.spans,51,&LaunchCapturedSpan::clip);
     require(plan.error == LaunchCaptureError::None && performed != plan.spans.end() &&
@@ -554,19 +609,41 @@ void roundedPrefixSceneCapture() {
     }
     const auto committed = clip_edit::commitPrepared(*project.store,prepared);
     if (!committed.ok) throw std::runtime_error(committed.error);
-    require(project.count("SELECT count(*) FROM tempo_map") == 2 &&
+    const auto capturedMeter = [&] {
+        SQLite::Statement savedMeter(project.db(),
+            "SELECT count(*) FROM time_signature_map WHERE pos_ticks=? AND numerator=7 AND denominator=8");
+        savedMeter.bind(1,boundary);
+        return savedMeter.executeStep() && savedMeter.getColumn(0).getInt() == 1;
+    }();
+    require(capturedMeter &&
             project.count("SELECT count(*) FROM tempo_map WHERE id=2 AND pos_ticks=11531520 AND bpm=112") == 1 &&
-            project.count("SELECT count(*) FROM time_signature_map WHERE pos_ticks=7207200 AND numerator=7 AND denominator=8") == 1,
+            project.count("SELECT count(*) FROM tempo_map") == (rows == PrefixRows::Redundant ? 3 : 2),
             "commit the actual meter cut and preserve the following authored BPM");
+    if (rows == PrefixRows::Late || rows == PrefixRows::Redundant)
+        require(project.count("SELECT count(*) FROM tempo_map WHERE pos_ticks=90090 AND bpm=56 AND tension=0.125") == 1,
+                "the authored equal-BPM row and its metadata survive capture");
     const auto after = digestProject(*project.store).text;
     project.store.reset();
     StoreError error{};
     project.store = Store::open(project.path,error,false);
-    require(project.store && digestProject(*project.store).text == after && render(nullptr) == heard &&
-            History(*project.store).undo().ok && digestProject(*project.store).text == before &&
+    require(project.store && digestProject(*project.store).text == after,"reopen the exact materialized clock rows");
+    const auto replay = render(nullptr);
+    require(replay == heard,"reopen matches the performed signed stereo and MIDI");
+    require(History(*project.store).undo().ok && digestProject(*project.store).text == before &&
             History(*project.store).redo().ok && digestProject(*project.store).text == after,
-            "reopen matches the performed MIDI and retains exact capture Undo and Redo");
-    std::puts("PASS -- captured a real half-frame Scene at 59063 and preserved the following tempo step");
+            "retain exact capture Undo and Redo");
+    std::printf("PASS -- exact Scene capture and reopen at %d with saved tempo case %d\n",cut,static_cast<int>(rows));
+}
+
+void heldPrefixStopsAtRealClockChange() {
+    constexpr std::int64_t ramp = 90'090, end = 4'324'320;
+    for (const auto curve : {1,2}) {
+        TempoMap tempo{{{0,56,0},{ramp,56,curve,0.375,TempoRampSpan{ramp,end,56,112}},{end,56,0}}};
+        const WarpArrangementClock clock(tempo,44'100);
+        require(heldTempoPrefixEnd(tempo) == ramp && clock.exactPrefixSample(ramp) == 738 &&
+                !clock.exactPrefixSample(ramp+1) && clock.bpmAt((ramp+end)/2) > 56,
+                "the exact prefix closes where a real ramp starts, even with equal saved endpoint BPM");
+    }
 }
 
 void expressionCapture(Curve shape) {
@@ -754,7 +831,9 @@ void multipleHeldControllersCapture() {
 
 int main() {
     try {
-        roundedPrefixSceneCapture();
+        heldPrefixStopsAtRealClockChange();
+        for (const auto rows : {PrefixRows::Original,PrefixRows::ExplicitZero,PrefixRows::Late,PrefixRows::Redundant})
+            roundedPrefixSceneCapture(rows);
         captureAndReopen();
         refusals();
         sourceMediaChanged();

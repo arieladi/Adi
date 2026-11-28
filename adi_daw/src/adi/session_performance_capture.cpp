@@ -44,6 +44,15 @@ struct Meter {
 using MeterMap = std::map<std::int64_t, Meter>;
 using ControllerOwner = std::pair<std::int64_t, std::int64_t>; // clip and stream IDs
 using ControllerOwners = std::map<std::int64_t, std::vector<ControllerOwner>>;
+
+struct CaptureClock {
+    engine::TempoMap tempo;
+    std::int64_t heldPrefixEnd = 0;
+
+    CaptureClock() = default;
+    explicit CaptureClock(engine::TempoMap map)
+        : tempo(std::move(map)), heldPrefixEnd(engine::heldTempoPrefixEnd(tempo)) {}
+};
 }
 
 struct SessionPerformanceSource::Data {
@@ -53,7 +62,7 @@ struct SessionPerformanceSource::Data {
     };
     AppliedSource source;
     std::optional<std::int64_t> head;
-    engine::TempoMap clock;
+    CaptureClock clock;
     MeterMap meters;
     ControllerOwners controllerOwners;
     std::map<std::int64_t, Payload> clips;
@@ -129,18 +138,19 @@ bool validMeter(Meter meter, std::int64_t maxNumerator, std::int64_t maxDenomina
         (meter.denominator & (meter.denominator - 1)) == 0;
 }
 
-std::int64_t sampleAt(const engine::TempoMap& clock, std::int64_t tick, std::uint32_t rate) {
+std::int64_t sampleAt(const CaptureClock& clock, std::int64_t tick, std::uint32_t rate) {
     if (tick < 0 || tick > clockLimit)
         throw std::runtime_error("Session capture exceeds musical clock precision");
-    const auto held = engine::projectFixedTempoFrame(tick,rate,clock.fixedBpmForInterval(0,tick));
-    const auto sample = held ? held->unrounded : clock.ticksToSeconds(tick) * rate;
+    const auto held = !clock.tempo.events.empty() && tick <= clock.heldPrefixEnd
+        ? engine::projectFixedTempoFrame(tick,rate,clock.tempo.events.front().bpm) : std::nullopt;
+    const auto sample = held ? held->unrounded : clock.tempo.ticksToSeconds(tick) * rate;
     if (!std::isfinite(sample) || sample < 0 || sample > static_cast<double>(clockLimit))
         throw std::runtime_error("Session capture exceeds sample clock precision");
     return held ? held->rounded : std::llround(sample);
 }
 
 struct ClockPlan {
-    engine::TempoMap clock;
+    CaptureClock projection;
     Payload changes = Payload::array();
 };
 
@@ -174,13 +184,13 @@ void replaceClockRows(SQLite::Database& db, const std::string& table, std::int64
     }
 }
 
-ClockPlan planClock(Store& store, const engine::TempoMap& authored, const MeterMap& meters,
+ClockPlan planClock(Store& store, const CaptureClock& authored, const MeterMap& meters,
                     const std::optional<SessionPerformanceClock>& performance, std::uint32_t rate,
                     clip_edit::CopyIds& ids) {
     ClockPlan result{authored};
     if (!performance) {
-        if (std::any_of(authored.events.begin(), authored.events.end(), [&](const auto& e) {
-                return e.bpm != authored.events.front().bpm;
+        if (std::any_of(authored.tempo.events.begin(), authored.tempo.events.end(), [&](const auto& e) {
+                return e.bpm != authored.tempo.events.front().bpm;
             })) throw std::runtime_error("varying Session tempo needs the performed clock receipts");
         return result;
     }
@@ -193,7 +203,7 @@ ClockPlan planClock(Store& store, const engine::TempoMap& authored, const MeterM
 
     std::map<std::int64_t, double> replacements;
     MeterMap replacementMeters;
-    if (performed.initialBpm != authored.bpmAt(performed.begin.tick))
+    if (performed.initialBpm != authored.tempo.bpmAt(performed.begin.tick))
         replacements.emplace(performed.begin.tick, performed.initialBpm);
     auto previousTick = performed.begin.tick - 1;
     auto previousSample = performed.begin.sample - 1;
@@ -217,28 +227,30 @@ ClockPlan planClock(Store& store, const engine::TempoMap& authored, const MeterM
     const auto end = performed.end.tick;
     if (!replacements.empty()) {
         const auto first = replacements.begin()->first;
-        const auto resumedBpm = authored.bpmAt(end);
-        const auto storedStop = std::find_if(authored.events.begin(), authored.events.end(),
+        const auto resumedBpm = authored.tempo.bpmAt(end);
+        const auto storedStop = std::find_if(authored.tempo.events.begin(), authored.tempo.events.end(),
             [end](const auto& event) { return event.posTicks == end; });
-        if (storedStop == authored.events.end() && replacements.rbegin()->second != resumedBpm)
+        if (storedStop == authored.tempo.events.end() && replacements.rbegin()->second != resumedBpm)
             replacements.emplace(end, resumedBpm);
 
         // setExternalTempoAt holds each performed scene's BPM until the next
         // receipt. Only the shadowed authored points inside that interval
         // are replaced. The existing authored point at capture end wins.
         std::map<std::int64_t, double> prospective = replacements;
-        for (const auto& point : authored.events)
+        for (const auto& point : authored.tempo.events)
             if (point.posTicks < first || point.posTicks >= end)
                 prospective.try_emplace(point.posTicks, point.bpm);
-        result.clock.events.clear();
-        for (const auto& [tick, bpm] : prospective) result.clock.events.push_back({tick, bpm, 0});
+        engine::TempoMap tempo;
+        tempo.events.reserve(prospective.size());
+        for (const auto& [tick, bpm] : prospective) tempo.events.push_back({tick, bpm, 0});
+        result.projection = CaptureClock(std::move(tempo));
 
         // Once a performed point becomes the first saved row, playback would
         // otherwise hold its new tempo from tick zero on reopen.
-        if (first > 0 && replacements.begin()->second != authored.events.front().bpm) {
+        if (first > 0 && replacements.begin()->second != authored.tempo.events.front().bpm) {
             SQLite::Statement firstSaved(store.db(), "SELECT pos_ticks FROM main.tempo_map ORDER BY pos_ticks LIMIT 1");
             if (!firstSaved.executeStep() || firstSaved.getColumn(0).getInt64() >= first)
-                replacements.emplace(0, authored.events.front().bpm);
+                replacements.emplace(0, authored.tempo.events.front().bpm);
         }
     }
     replaceClockRows(store.db(), "tempo_map", end, std::move(replacements),
@@ -256,9 +268,9 @@ ClockPlan planClock(Store& store, const engine::TempoMap& authored, const MeterM
     result.changes = rows.changes();
 
     for (const auto& edge : performed.sceneEdges)
-        if ((edge.tempoBpm != 0 || edge.signatureNumerator != 0) && sampleAt(result.clock, edge.tick, rate) != edge.sample)
+        if ((edge.tempoBpm != 0 || edge.signatureNumerator != 0) && sampleAt(result.projection, edge.tick, rate) != edge.sample)
             throw std::runtime_error("performed scene receipt disagrees with the Arrangement clock");
-    if (sampleAt(result.clock, performed.end.tick, rate) != performed.end.sample)
+    if (sampleAt(result.projection, performed.end.tick, rate) != performed.end.sample)
         throw std::runtime_error("performed Session end disagrees with the Arrangement clock");
     return result;
 }
@@ -491,7 +503,7 @@ void checkNoteExpression(Store& store, const Payload& image, const engine::Launc
 }
 
 void checkAudioPhase(const engine::LaunchCapturedSpan& span, const SourceExtent& source,
-                     const engine::TempoMap& authored, const engine::TempoMap& fixed,
+                     const CaptureClock& authored, const CaptureClock& fixed,
                      std::uint32_t rate, const Payload* warp) {
     const auto start = sampleAt(fixed, span.sourceTick, rate);
     const auto sourceEnd = source.loopEnd > 0 ? source.loopEnd : source.end;
@@ -499,9 +511,9 @@ void checkAudioPhase(const engine::LaunchCapturedSpan& span, const SourceExtent&
     const auto frames = span.end.sample - span.begin.sample;
     if (warp) {
         const auto origin = span.begin.tick - span.sourceTick;
-        if (engine::warpSourceSamples(authored, origin, span.sourceTick, rate) != start ||
-            engine::warpSourceSamples(authored, origin, sourceEnd, rate) != limit ||
-            (source.loopEnd > 0 && engine::warpSourceSamples(authored, origin, source.loopBegin, rate) !=
+        if (engine::warpSourceSamples(authored.tempo, origin, span.sourceTick, rate) != start ||
+            engine::warpSourceSamples(authored.tempo, origin, sourceEnd, rate) != limit ||
+            (source.loopEnd > 0 && engine::warpSourceSamples(authored.tempo, origin, source.loopBegin, rate) !=
                 sampleAt(fixed, source.loopBegin, rate)))
             throw std::runtime_error("Warp source phase cannot be reproduced on the Arrangement clock");
         const auto sourceFrames = detail::signedInteger(warp->at("src_len_frames"));
@@ -511,8 +523,8 @@ void checkAudioPhase(const engine::LaunchCapturedSpan& span, const SourceExtent&
         const auto& bytes = markers.get_binary();
         const auto map = audio::readWarpMap(std::as_bytes(std::span(bytes.data(), bytes.size())),
                                            static_cast<std::uint64_t>(sourceFrames));
-        if (!map || engine::projectWarpAnchors(map.markers, fixed, 0, rate) !=
-                    engine::projectWarpAnchors(map.markers, authored, origin, rate))
+        if (!map || engine::projectWarpAnchors(map.markers, fixed.tempo, 0, rate) !=
+                    engine::projectWarpAnchors(map.markers, authored.tempo, origin, rate))
             throw std::runtime_error("Session Warp preparation differs on the Arrangement clock");
     }
     if (source.loopEnd <= 0) {
@@ -525,14 +537,14 @@ void checkAudioPhase(const engine::LaunchCapturedSpan& span, const SourceExtent&
     if (frames <= std::min(firstWrap, limit - start)) return;
     const auto loopTicks = source.loopEnd - source.loopBegin;
     const auto loopFrames = static_cast<long double>(loopTicks) * 60 * rate /
-        (static_cast<long double>(textproj::kPPQ) * fixed.bpmAt(0));
+        (static_cast<long double>(textproj::kPPQ) * fixed.tempo.bpmAt(0));
     if (firstWrap != limit - start || loopFrames != std::round(loopFrames) ||
         loopFrames != static_cast<long double>(limit - sampleAt(fixed, source.loopBegin, rate)))
         throw std::runtime_error("fractional Session audio wrap requires a performed source range trace");
 }
 
 Payload arrangeRun(Store& store, const Payload& image, const engine::LaunchCapturedSpan& span,
-                   const engine::TempoMap& authored, const engine::TempoMap& fixed,
+                   const CaptureClock& authored, const CaptureClock& fixed,
                    std::uint32_t rate, const std::optional<SessionPerformanceAudio>& audioCapture,
                    clip_edit::CopyIds& ids, bool authoredClock, bool performedPcm = false) {
     const auto& source = image.at("row");
@@ -552,22 +564,22 @@ Payload arrangeRun(Store& store, const Payload& image, const engine::LaunchCaptu
             (gainDb != 0 && (!audioCapture || audioCapture->precision != engine::Precision::Float32)))
             throw std::runtime_error("authored Session audio gain needs an exact Float32 render receipt");
     }
-    if (!midi && !muted && std::any_of(authored.events.begin(), authored.events.end(), [&](const auto& point) {
-            return point.posTicks > span.begin.tick && point.posTicks < span.end.tick && point.bpm != fixed.bpmAt(0);
+    if (!midi && !muted && std::any_of(authored.tempo.events.begin(), authored.tempo.events.end(), [&](const auto& point) {
+            return point.posTicks > span.begin.tick && point.posTicks < span.end.tick && point.bpm != fixed.tempo.bpmAt(0);
         })) throw std::runtime_error("Session audio spanning a tempo change needs a performed source range trace");
     const auto& sourceChildren = image.at("children");
     if (!muted && (!sourceChildren.at("automation_data").empty() ||
                    !sourceChildren.at("automation_segment_ranges").empty()))
         throw std::runtime_error("Session clip envelopes are not present in this performance trace");
     const bool warped = audio && audio->at("warp_enabled") == 1;
-    const auto extent = sourceExtent(image, fixed, !midi && !warped);
+    const auto extent = sourceExtent(image, fixed.tempo, !midi && !warped);
     if (span.sourceTick < 0 || span.sourceTick >= (extent.loopEnd > 0 ? extent.loopEnd : extent.end))
         throw std::runtime_error("performed Session source phase is outside the frozen clip");
     if (midi) {
         if (extent.loopEnd <= 0 && span.end.tick - span.begin.tick > extent.end - span.sourceTick)
             throw std::runtime_error("Session MIDI runs past its exactly representable source range");
         if (!muted && !sourceChildren.at("note_expression").empty())
-            checkNoteExpression(store, image, span, extent, authored, rate, authoredClock);
+            checkNoteExpression(store, image, span, extent, authored.tempo, rate, authoredClock);
     } else if (!muted && !performedPcm) {
         checkAudioPhase(span, extent, authored, fixed, rate, warped ? audio : nullptr);
     }
@@ -641,8 +653,8 @@ double capturedGainDb(double authored, float multiplier) {
 
 void arrangeRawPcm(Store& store, const Payload& image, const engine::LaunchCapturedSpan& span,
                    std::span<const engine::LaunchCapturedPcmRange> ranges, const std::filesystem::path& path,
-                   const edit::TimeMap& placementClock, const engine::TempoMap& authored,
-                   const engine::TempoMap& fixed, std::uint32_t rate,
+                   const edit::TimeMap& placementClock, const CaptureClock& authored,
+                   const CaptureClock& fixed, std::uint32_t rate,
                    const std::optional<SessionPerformanceAudio>& audioCapture, clip_edit::CopyIds& ids,
                    std::vector<Payload>& incoming) {
     const auto* audioRow = firstChild(image, "audio_clips");
@@ -660,7 +672,7 @@ void arrangeRawPcm(Store& store, const Payload& image, const engine::LaunchCaptu
 
     // Match the resident bank's unrolled raw reader. It can contain silence
     // after the file window or an authored End. Refuse those reads here.
-    const auto extent = sourceExtent(image, fixed, true);
+    const auto extent = sourceExtent(image, fixed.tempo, true);
     auto sourceLimit = std::min(fileLength, sampleAt(fixed, std::max(extent.end, extent.loopEnd), rate));
     const auto* pins = firstChild(image, "clip_playback_details");
     const auto* props = firstChild(image, "clip_properties");
@@ -704,7 +716,7 @@ void arrangeRawPcm(Store& store, const Payload& image, const engine::LaunchCaptu
         row["length_ticks"] = nullptr;
         row["pos_ns"] = start;
         row["length_ns"] = finish - start;
-        row["content_offset_ticks"] = fixed.storedNanosecondsToTicks(sourceBegin);
+        row["content_offset_ticks"] = fixed.tempo.storedNanosecondsToTicks(sourceBegin);
         row["gain_db"] = capturedGainDb(authoredGain, range.playbackGain);
         row["loop_enabled"] = 0;
         row["loop_start_ticks"] = 0;
@@ -716,7 +728,7 @@ void arrangeRawPcm(Store& store, const Payload& image, const engine::LaunchCaptu
         detail["loop_begin_ns"] = nullptr;
         detail["loop_end_ns"] = nullptr;
         if (auto& properties = children.at("clip_properties"); !properties.empty())
-            properties.front()["end_marker_ticks"] = fixed.storedNanosecondsToTicks(sourceEnd);
+            properties.front()["end_marker_ticks"] = fixed.tempo.storedNanosecondsToTicks(sourceEnd);
         incoming.push_back(std::move(piece));
     }
 }
@@ -793,7 +805,7 @@ std::optional<SessionPerformanceSource> captureSessionPerformanceSource(Store& s
         auto source = std::make_shared<SessionPerformanceSource::Data>();
         source->source = appliedSource(store);
         source->head = OpJournal(store).headSeq();
-        source->clock = captureClock(store.db());
+        source->clock = CaptureClock(captureClock(store.db()));
         source->meters = captureMeters(store.db());
         source->controllerOwners = readControllerOwners(store.db());
         const auto folder = media::projectFolder(store);
@@ -854,12 +866,12 @@ clip_edit::PreparedEdit prepareSessionPerformance(Store& store, const SessionPer
             throw std::runtime_error("Session performance trace is invalid at this rate");
         Read read(store.db());
         const auto& frozen = *source.data_;
-        if (OpJournal(store).headSeq() != frozen.head || captureClock(store.db()).events != frozen.clock.events ||
+        if (OpJournal(store).headSeq() != frozen.head || captureClock(store.db()).events != frozen.clock.tempo.events ||
             captureMeters(store.db()) != frozen.meters)
             throw std::runtime_error("project material or clock changed during Session capture");
         clip_edit::CopyIds ids(store.db());
         auto clock = planClock(store, frozen.clock, frozen.meters, performed, rate, ids);
-        const bool authoredClock = clock.clock.events == frozen.clock.events;
+        const bool authoredClock = clock.projection.tempo.events == frozen.clock.tempo.events;
         if (capture.spans.empty() && clock.changes.empty())
             throw std::runtime_error("no Session material or scene clock was performed in this capture");
         edit_plan::detail::PlacementBatch placement;
@@ -873,14 +885,14 @@ clip_edit::PreparedEdit prepareSessionPerformance(Store& store, const SessionPer
                 throw std::runtime_error("invalid performed Session PCM identity");
             pcmByRun[{range.track, range.run}].push_back(range);
         }
-        const edit::TimeMap prospective(clock.clock);
+        const edit::TimeMap prospective(clock.projection.tempo);
         auto first = clockLimit, last = std::int64_t{0};
         for (const auto& span : capture.spans) {
             if (span.track <= 0 || span.clip < 0 || span.begin.tick >= span.end.tick ||
                 span.begin.sample >= span.end.sample ||
                 (performed && (span.begin.tick < performed->begin.tick || span.end.tick > performed->end.tick)) ||
-                sampleAt(clock.clock, span.begin.tick, rate) != span.begin.sample ||
-                sampleAt(clock.clock, span.end.tick, rate) != span.end.sample)
+                sampleAt(clock.projection, span.begin.tick, rate) != span.begin.sample ||
+                sampleAt(clock.projection, span.end.tick, rate) != span.end.sample)
                 throw std::runtime_error("Session performance edge is not sample-exact on the Arrangement clock");
             const auto [entry, inserted] = trackEnds.try_emplace(span.track, span.end);
             if (!inserted) {
@@ -897,7 +909,7 @@ clip_edit::PreparedEdit prepareSessionPerformance(Store& store, const SessionPer
             const auto image = frozen.clips.find(span.clip);
             if (image == frozen.clips.end() || image->second.at("row").at("track_id") != span.track)
                 throw std::runtime_error("performed clip is absent from the frozen Session source");
-            const engine::TempoMap fixed{{{0, clock.clock.bpmAt(span.begin.tick), 0}}};
+            const CaptureClock fixed(engine::TempoMap{{{0, clock.projection.tempo.bpmAt(span.begin.tick), 0}}});
             const auto& row = image->second.at("row");
             const auto pcm = pcmByRun.find({span.track, span.run});
             if (pcm != pcmByRun.end() && std::any_of(pcm->second.begin(), pcm->second.end(),
@@ -909,7 +921,7 @@ clip_edit::PreparedEdit prepareSessionPerformance(Store& store, const SessionPer
                 }));
             Payload placed;
             if (!needsPcm)
-                placed = arrangeRun(store, image->second, span, clock.clock, fixed, rate, audio, ids, authoredClock);
+                placed = arrangeRun(store, image->second, span, clock.projection, fixed, rate, audio, ids, authoredClock);
             const auto* audioRow = firstChild(image->second, "audio_clips");
             const SessionPerformanceSource::Data::SourceFile* verified = nullptr;
             if (audioRow && row.at("muted") == 0) {
@@ -926,7 +938,7 @@ clip_edit::PreparedEdit prepareSessionPerformance(Store& store, const SessionPer
             if (needsPcm) {
                 if (!verified || row.at("kind") != "audio" || !frozen.residentClips.contains(span.clip))
                     throw std::runtime_error("performed Session PCM has no frozen resident audio clip");
-                arrangeRawPcm(store, image->second, span, pcm->second, verified->path, prospective, clock.clock,
+                arrangeRawPcm(store, image->second, span, pcm->second, verified->path, prospective, clock.projection,
                     fixed, rate, audio, ids, placement.incoming);
                 pcmByRun.erase(pcm);
                 continue;
@@ -937,7 +949,7 @@ clip_edit::PreparedEdit prepareSessionPerformance(Store& store, const SessionPer
                     throw std::runtime_error("held Session controller capture needs one performed run on its track");
                 if (!currentOwners) currentOwners = readControllerOwners(store.db());
                 controllerProofs.emplace(span.track, checkHeldControllers(store, image->second, placed, span,
-                    clock.clock, rate, frozen.controllerOwners, *currentOwners));
+                    clock.projection.tempo, rate, frozen.controllerOwners, *currentOwners));
             }
             placement.incoming.push_back(std::move(placed));
         }
