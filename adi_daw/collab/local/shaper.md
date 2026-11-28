@@ -91,7 +91,7 @@ Built to the manual, not yet measured against the model.
 | `294d2d1ae` (main merged) | `all` | Core build OK; 290/295 passed. Failed: `adi_project_files_tests` (a busy external writer), `adi_agent_log_tests` (three child writers), `adi_scan_cache_tests` (two crash strikes), `adi_link_playback_tests` (tempo publish and repair), `adi_ui_document_tests` (yield between slow loads). Window: build OK, 4/4 passed. |
 | `257229435` | `core`, `shaper\|` + the five | Build OK (warnings as errors). 16/18 passed: every shaper suite, the new `adi_shaper_wave_tests` and `adi_shaper_draw_tests` included; `adi_project_files_tests`, `adi_scan_cache_tests`, `adi_ui_document_tests` passed this time. Failed again: `adi_agent_log_tests`, `adi_link_playback_tests`. |
 | `411b3a5ca` (`origin/main`, checked out alone for this) | `core`, those two | Both fail on main too, with the same checks. They are the build PC's tonight (process spawning; Link tempo timing under eight sessions' load), not this branch's. |
-| `0498e529c` (this round's code) | `all` | **Core build OK; 296/297 passed**: all 14 shaper suites, `adi_shaper_wave_tests` and `adi_shaper_draw_tests` among them. The one failure is `adi_agent_log_tests` (three child writers), which fails on `origin/main` too. `adi_link_playback_tests` passed this time. Window: build OK, 4/4 passed. |
+| `0498e529c` (this round's code) | `all` | **Core build OK; 296/297 passed**: all 13 shaper suites, `adi_shaper_wave_tests` and `adi_shaper_draw_tests` among them. The one failure is `adi_agent_log_tests` (three child writers), which fails on `origin/main` too. `adi_link_playback_tests` passed this time. Window: build OK, 4/4 passed. |
 
 Five validators pass at every head above.
 
