@@ -1,4 +1,3 @@
-#include "adi/library/index.hpp"
 #include "adi/library/sample_query.hpp"
 #include "adi/library/sample_swap.hpp"
 
@@ -11,6 +10,11 @@
 
 using namespace adi::library;
 namespace fs = std::filesystem;
+
+struct Entry {
+    std::string relativePath;
+    std::string hash;
+};
 
 void mark(const char *name) {
     std::puts(name);
@@ -36,15 +40,15 @@ int main() {
         analysis[i].descriptors.spectralEnergy[1] = 1.f - energy[i];
     }
     const std::vector<Entry> entries{
-        {"test", "other.wav", std::string(64, 'a'), "", 1580, 0, true},
-        {"test", "reference.wav", std::string(64, 'b'), "", 1580, 0, true},
-        {"test", "similar.wav", std::string(64, 'c'), "", 1580, 0, true}};
+        {"other.wav", std::string(64, 'a')},
+        {"reference.wav", std::string(64, 'b')},
+        {"similar.wav", std::string(64, 'c')}};
     std::vector<SimilarSampleCandidate> candidates;
     std::vector<const SampleAnalysis *> measurements;
     for (const auto &entry : entries) {
         mark("find");
         const auto name = std::ranges::find(names, entry.relativePath);
-        if (entry.present && name != names.end()) {
+        if (name != names.end()) {
             mark("path");
             candidates.push_back({root / *name, entry.hash});
             mark("measurement");
