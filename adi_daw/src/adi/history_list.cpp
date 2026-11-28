@@ -130,7 +130,8 @@ History::Timeline History::readTimeline() const {
         // Read directly, without the legacy convenience readers' empty-on-error
         // contract: a broken metadata table must not look like empty history.
         SQLite::Statement branchesQuery(db,
-            "SELECT id,name,head_seq,is_current,created_utc FROM op_branches ORDER BY id");
+            "SELECT id,name,head_seq,is_current,created_utc FROM op_branches b WHERE NOT EXISTS("
+            "SELECT 1 FROM adi_meta WHERE key='history.dropped_branch.' || b.id) ORDER BY id");
         while (branchesQuery.executeStep()) {
             Branch branch;
             branch.id = branchesQuery.getColumn(0).getInt64(); branch.name = branchesQuery.getColumn(1).getString();
@@ -214,12 +215,15 @@ History::Timeline History::readTimeline() const {
         // Exact-base branches/snapshots stay in their metadata lists.
         result.steps.reserve(steps.size());
         for (auto& [txn, step] : steps) {
-            if (stored || result.baseSeq == 0 || step.step.lastSeq != result.baseSeq)
+            if (stored || result.baseSeq == 0 || step.step.lastSeq != result.baseSeq) {
+                if (step.applied) ++result.undoSteps;
                 result.steps.push_back(std::move(step));
+            }
         }
         std::sort(result.steps.begin(), result.steps.end(), [](const TimelineStep& a, const TimelineStep& b) {
             return a.step.lastSeq > b.step.lastSeq; // monotonic journal order, not wall-clock timestamps
         });
+        result.retention = history_detail::undoRetentionStatus(db, result.baseSeq);
         transaction.commit();
     } catch (const std::exception& e) {
         result = Timeline{};

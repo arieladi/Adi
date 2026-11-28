@@ -7,6 +7,28 @@ namespace {
 juce::String historyTime(std::int64_t utcMicros) {
     return utcMicros != 0 ? juce::Time(utcMicros / 1000).formatted("%Y-%m-%d %H:%M") : juce::String{};
 }
+juce::String limits(bool steps, bool bytes) {
+    if (steps && bytes) return "Step and byte limits";
+    return steps ? "Step limit" : "Byte limit";
+}
+juce::String retentionSummaryFor(const History::Timeline &timeline) {
+    const auto &budget = timeline.retention;
+    if (budget.maxTransactions == 0) return {};
+    const auto count = juce::String(timeline.undoSteps);
+    const auto steps = count + (timeline.undoSteps == 1 ? " step" : " steps");
+    const bool cropped = timeline.baseSeq > 0 && timeline.originSeq != timeline.baseSeq;
+    auto text = "Undo to " + juce::String(cropped ? "retained boundary" : "project start") + " in " + steps;
+    if (cropped && (budget.stepBoundary || budget.byteBoundary))
+        text += "\n" + limits(budget.stepBoundary, budget.byteBoundary) + " set this boundary";
+    if (budget.stepLimit() || budget.byteLimit())
+        text += "\n" + limits(budget.stepLimit(), budget.byteLimit()) +
+                (budget.protectedOverBudget() ? " exceeded by protected history" : " exceeded; edits still allowed");
+    if (!budget.stepBoundary && !budget.byteBoundary && !budget.stepLimit() && !budget.byteLimit())
+        text += "\nLimits " + juce::String(budget.maxTransactions) + " steps or " +
+                (budget.maxBytes >= 1000000 ? juce::String(static_cast<double>(budget.maxBytes) / 1000000.0, 0) + " MB"
+                                            : juce::String(budget.maxBytes) + " bytes");
+    return text;
+}
 } // namespace
 UndoHistoryPanel::UndoHistoryPanel() {
     setTitle("Undo History");
@@ -16,6 +38,9 @@ UndoHistoryPanel::UndoHistoryPanel() {
     list.setColour(juce::ListBox::outlineColourId, look::outline);
     list.setOutlineThickness(1);
     addAndMakeVisible(list);
+    retentionText_.setFont(look::font(look::fontCaption));
+    retentionText_.setColour(juce::Label::textColourId, look::textDim);
+    addAndMakeVisible(retentionText_);
     for (auto *tab : {&stepsTab, &snapshotsTab})
         addAndMakeVisible(tab);
     for (auto *button : {&restoreKeptRedoButton, &revertButton, &renameButton, &removeButton, &cancelButton})
@@ -54,6 +79,7 @@ void UndoHistoryPanel::refresh() {
     snapshots_.clear();
     currentStep_ = -1;
     error_.clear();
+    retentionText_.setText({}, juce::dontSendNotification);
     if (!read) {
         list.updateContent();
         updateActions();
@@ -66,6 +92,7 @@ void UndoHistoryPanel::refresh() {
         updateActions();
         return;
     }
+    retentionText_.setText(retentionSummaryFor(timeline), juce::dontSendNotification);
     std::map<std::int64_t, std::string> branchNames;
     for (const auto &b : timeline.branches)
         branchNames[b.id] = b.name;
@@ -77,6 +104,7 @@ void UndoHistoryPanel::refresh() {
     }
     const auto opening = openingHead ? openingHead : timeline.originSeq;
     const bool atOpening = timeline.headSeq == opening;
+    const bool cropped = timeline.baseSeq > 0 && timeline.originSeq != timeline.baseSeq;
     for (const auto &s : timeline.steps) {
         Row row;
         row.txnId = s.step.txnId;
@@ -90,6 +118,8 @@ void UndoHistoryPanel::refresh() {
                                                                           : branchNames[s.branchIds.front()]);
         if (opening == s.step.lastSeq)
             row.detail += (row.detail.empty() ? "" : ", ") + std::string("Project opened here");
+        if (cropped && s.onCurrentLine && s.parentSeq == timeline.baseSeq)
+            row.detail += (row.detail.empty() ? "" : ", ") + std::string("Undo ends before this step");
         for (const auto id : s.snapshotIds)
             for (const auto &snap : timeline.snapshots)
                 if (snap.id == id)
@@ -164,6 +194,9 @@ void UndoHistoryPanel::resized() {
     stepsTab.setBounds(tabs.removeFromLeft(76).reduced(2, 0));
     snapshotsTab.setBounds(tabs.removeFromLeft(96).reduced(2, 0));
     area.removeFromTop(4);
+    const auto retention = retentionText_.getText();
+    retentionText_.setBounds(area.removeFromTop(retention.isEmpty() ? 0 :
+        17 * juce::StringArray::fromLines(retention).size()).reduced(4, 0));
     if (restoreKeptRedoButton.isVisible()) {
         auto actions = area.removeFromBottom(25);
         restoreKeptRedoButton.setBounds(actions.removeFromLeft(76).reduced(2, 0));

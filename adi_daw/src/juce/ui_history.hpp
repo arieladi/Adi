@@ -45,6 +45,7 @@ class UndoHistoryPanel final : public juce::Component, private juce::ListBoxMode
         std::optional<std::int64_t> keptRedoBranchId;
     };
     const std::vector<Row> &rows() const noexcept { return rows_; }
+    juce::String retentionSummary() const { return retentionText_.getText(); }
     // Restores the row at `index` (Enter on the selected row does it too).
     bool restoreRow(int index);
     struct SnapshotRow {
@@ -76,6 +77,7 @@ class UndoHistoryPanel final : public juce::Component, private juce::ListBoxMode
     std::vector<Row> rows_;
     std::vector<SnapshotRow> snapshots_;
     std::string error_;
+    juce::Label retentionText_;
     int currentStep_ = -1;
     bool showSnapshots_ = false;
     std::optional<std::int64_t> renaming_;

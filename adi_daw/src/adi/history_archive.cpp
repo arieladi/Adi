@@ -12,6 +12,42 @@
 #include <stdexcept>
 namespace adi::history_detail {
 namespace {
+struct UndoRow {
+    std::int64_t seq, txn, bytes;
+    std::optional<std::int64_t> parent;
+};
+
+std::vector<UndoRow> undoRows(SQLite::Database &db, std::int64_t legacyBase) {
+    SQLite::Statement query(db,
+        "SELECT seq,txn_id,COALESCE(length(payload),0)+COALESCE(length(inverse),0)+"
+        "COALESCE(length(sel_before),0)+length(CAST(actor AS BLOB))+length(CAST(actor_detail AS BLOB))+"
+        "length(CAST(op_type AS BLOB))+length(CAST(target_kind AS BLOB))+length(CAST(label AS BLOB))+"
+        "length(CAST(tags AS BLOB))+80,parent_seq FROM ops WHERE tags<>'ephemeral' AND "
+        "op_type<>'history.root' AND seq<>? ORDER BY seq");
+    query.bind(1, legacyBase);
+    std::vector<UndoRow> rows;
+    while (query.executeStep()) {
+        UndoRow row{query.getColumn(0).getInt64(), query.getColumn(1).getInt64(), query.getColumn(2).getInt64(), {}};
+        if (!query.getColumn(3).isNull()) row.parent = query.getColumn(3).getInt64();
+        rows.push_back(row);
+    }
+    return rows;
+}
+
+constexpr auto protectedPoints =
+    "WITH RECURSIVE branch_path(seq) AS ("
+    "SELECT head_seq FROM op_branches WHERE is_current=0 AND head_seq IS NOT NULL "
+    "UNION SELECT o.parent_seq FROM ops o JOIN branch_path p ON p.seq=o.seq WHERE o.parent_seq IS NOT NULL), "
+    "protected_points(seq) AS (SELECT seq FROM branch_path UNION SELECT op_seq FROM history_snapshots WHERE auto=0) ";
+
+std::set<std::int64_t> protectedGroups(SQLite::Database &db) {
+    SQLite::Statement query(db, std::string(protectedPoints) +
+        "SELECT DISTINCT o.txn_id FROM branch_path p JOIN ops o ON o.seq=p.seq WHERE o.op_type<>'history.root'");
+    std::set<std::int64_t> result;
+    while (query.executeStep()) result.insert(query.getColumn(0).getInt64());
+    return result;
+}
+
 std::vector<std::byte> bytesOf(const SQLite::Column &column) {
     std::vector<std::byte> bytes;
     if (column.getBytes() > 0) {
@@ -20,6 +56,93 @@ std::vector<std::byte> bytesOf(const SQLite::Column &column) {
     }
     return bytes;
 }
+
+struct CheckpointBytes {
+    std::int64_t all = 0, protectedOnly = 0;
+};
+
+CheckpointBytes checkpointBytes(SQLite::Database &db, const std::set<std::int64_t> &protectedTxns) {
+    SQLite::Statement references(db, std::string(protectedPoints) +
+        "SELECT r.state_hash FROM protected_points p JOIN history_roots r ON r.seq=p.seq "
+        "UNION SELECT r.state_hash FROM protected_points p JOIN history_origin_root o ON p.seq IS NULL "
+        "JOIN history_roots r ON r.seq=o.root_seq "
+        "UNION SELECT a.value FROM adi_meta a JOIN op_branches b ON a.key='history.kept_redo.' || b.id");
+    std::map<std::string, bool> manifests;
+    while (references.executeStep()) manifests.emplace(references.getColumn(0).getString(), true);
+    // A restored line is also reachable from its Undo entry after its original branch was dropped.
+    SQLite::Statement restores(db, "SELECT txn_id,payload,inverse FROM ops WHERE op_type='history.restoreState'");
+    while (restores.executeStep()) {
+        const bool protectedStep = protectedTxns.contains(restores.getColumn(0).getInt64());
+        for (int column : {1, 2}) {
+            std::string error;
+            const auto edge = decodeFromLog(bytesOf(restores.getColumn(column)), error);
+            if (!edge) throw std::runtime_error("invalid stored history restore edge: " + error);
+            auto &isProtected = manifests[edge->at("state_hash").get<std::string>()];
+            isProtected = isProtected || protectedStep;
+        }
+    }
+    const auto metadata = db.execAndGet("SELECT COALESCE((SELECT SUM(length(CAST(name AS BLOB))+40) "
+        "FROM history_snapshots WHERE auto=0),0)+COALESCE((SELECT SUM(length(CAST(name AS BLOB))+40) "
+        "FROM op_branches b WHERE is_current=0 AND NOT EXISTS(SELECT 1 FROM adi_meta WHERE "
+        "key='history.dropped_branch.' || b.id)),0)").getInt64();
+    CheckpointBytes result{metadata, metadata};
+    std::map<std::string, bool> rowHashes;
+    SQLite::Statement manifest(db, "SELECT data FROM history_state_manifests WHERE hash=?");
+    for (const auto &[hash, isProtected] : manifests) {
+        manifest.reset();
+        manifest.bind(1, hash);
+        if (!manifest.executeStep()) throw std::runtime_error("retained history manifest is missing");
+        const auto encoded = bytesOf(manifest.getColumn(0));
+        result.all += static_cast<std::int64_t>(encoded.size());
+        if (isProtected) result.protectedOnly += static_cast<std::int64_t>(encoded.size());
+        std::string error;
+        const auto decoded = decodeFromLog(encoded, error);
+        if (!decoded) throw std::runtime_error("invalid retained history manifest: " + error);
+        for (const auto &table : decoded->at("tables"))
+            for (const auto &rowHash : table.at("row_hashes")) {
+                auto &isProtectedRow = rowHashes[rowHash.get<std::string>()];
+                isProtectedRow = isProtectedRow || isProtected;
+            }
+    }
+    SQLite::Statement row(db, "SELECT length(data) FROM history_state_rows WHERE hash=?");
+    for (const auto &[hash, isProtected] : rowHashes) {
+        row.reset();
+        row.bind(1, hash);
+        if (!row.executeStep()) throw std::runtime_error("retained history row is missing");
+        const auto size = row.getColumn(0).getInt64();
+        result.all += size;
+        if (isProtected) result.protectedOnly += size;
+    }
+    return result;
+}
+
+UndoRetentionStatus budgetUsage(SQLite::Database &db, const UndoRetentionPolicy &policy,
+                                const std::vector<UndoRow> &rows, const std::set<std::int64_t> &protectedTxns) {
+    UndoRetentionStatus result;
+    result.maxTransactions = policy.maxTransactions;
+    result.maxBytes = policy.maxBytes;
+    const auto content = checkpointBytes(db, protectedTxns);
+    result.protectedBytes = content.protectedOnly;
+    result.bytes = content.all;
+    std::set<std::int64_t> seen;
+    std::optional<std::int64_t> previous;
+    for (const auto &row : rows) {
+        const auto isProtected = protectedTxns.contains(row.txn);
+        if (previous != row.txn) {
+            if (!seen.insert(row.txn).second)
+                throw std::runtime_error("history transaction is not contiguous");
+            previous = row.txn;
+            ++result.transactions;
+            if (isProtected) ++result.protectedTransactions;
+        }
+        result.bytes += row.bytes;
+        if (isProtected) result.protectedBytes += row.bytes;
+    }
+    return result;
+}
+
+std::string boundaryKey(std::int64_t seq) { return "history.undo.boundary." + std::to_string(seq); }
+
 // Validate the actual canonical row-content restore before discarding any log.
 // This also expands an older checkpoint into the current schema/defaults.
 std::string validatedContent(Store &store, const Payload &captured) {
@@ -66,6 +189,18 @@ std::string validatedContent(Store &store, const Payload &captured) {
     }
 }
 } // namespace
+UndoRetentionStatus undoRetentionStatus(SQLite::Database &db, std::int64_t baseSeq) {
+    auto result = budgetUsage(db, undoPolicy(db), undoRows(db, baseSeq), protectedGroups(db));
+    SQLite::Statement boundary(db, "SELECT value FROM adi_meta WHERE key=?");
+    boundary.bind(1, boundaryKey(baseSeq));
+    if (boundary.executeStep()) {
+        const auto label = boundary.getColumn(0).getString();
+        result.stepBoundary = label == "steps" || label == "both";
+        result.byteBoundary = label == "bytes" || label == "both";
+    }
+    return result;
+}
+
 UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &policy) {
     auto &db = store.db();
     UndoCompactionResult result;
@@ -76,48 +211,21 @@ UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &
             legacyBase = row.getColumn(0).getInt64();
     }
     result.baseSeq = legacyBase.value_or(0);
-    struct Row {
-        std::int64_t seq, txn, bytes;
-        std::optional<std::int64_t> parent;
+    const auto rows = undoRows(db, result.baseSeq);
+    const auto protectedTxns = protectedGroups(db);
+    const auto setUsage = [&](UndoRetentionStatus usage) {
+        result.retention = usage;
+        result.transactions = usage.transactions;
+        result.bytes = usage.bytes;
+        result.protectedHistory = usage.stepLimit() || usage.byteLimit();
     };
-    std::vector<Row> rows;
-    const std::string size =
-        "COALESCE(length(payload),0)+COALESCE(length(inverse),0)+COALESCE(length("
-        "sel_before),0)+length(CAST(actor AS BLOB))+length(CAST(actor_detail AS "
-        "BLOB))+length(CAST(op_type AS BLOB))+length(CAST(target_kind AS "
-        "BLOB))+length(CAST(label AS BLOB))+length(CAST(tags AS BLOB))+80";
-    SQLite::Statement query(db, "SELECT seq,txn_id," + size +
-                                    ",parent_seq FROM ops WHERE tags<>'ephemeral' AND "
-                                    "op_type<>'history.root' AND seq<>? ORDER BY seq");
-    query.bind(1, legacyBase.value_or(0));
-    std::set<std::int64_t> transactions;
-    while (query.executeStep()) {
-        Row row{query.getColumn(0).getInt64(),
-                query.getColumn(1).getInt64(),
-                query.getColumn(2).getInt64(),
-                {}};
-        if (!query.getColumn(3).isNull())
-            row.parent = query.getColumn(3).getInt64();
-        transactions.insert(row.txn);
-        result.bytes += row.bytes;
-        rows.push_back(row);
-    }
-    // A retained transaction must occupy one contiguous real-edit group.
-    std::set<std::int64_t> seenGroups;
-    std::optional<std::int64_t> previous;
-    for (const auto &row : rows) {
-        if (previous != row.txn && !seenGroups.insert(row.txn).second)
-            throw std::runtime_error("history transaction is not contiguous");
-        previous = row.txn;
-    }
-    result.transactions = static_cast<std::int64_t>(transactions.size());
-    const auto over = [&] {
-        return result.transactions > policy.maxTransactions || result.bytes > policy.maxBytes;
-    };
-    if (!over()) {
+    setUsage(budgetUsage(db, policy, rows, protectedTxns));
+    if (!result.protectedHistory) {
         result.ok = true;
         return result;
     }
+    const auto stepLimit = result.retention.stepLimit();
+    const auto byteLimit = result.retention.byteLimit();
     if (db.execAndGet("SELECT count(*) FROM media_files WHERE embedded<>0").getInt64() != 0 ||
         db.execAndGet("SELECT count(*) FROM media_blobs").getInt64() != 0) {
         result.ok = true;
@@ -129,12 +237,11 @@ UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &
     const auto upload = policy.collaboration ? policy.uploadedThroughSeq.value_or(0)
                                              : std::numeric_limits<std::int64_t>::max();
     std::int64_t cut = 0;
-    std::set<std::int64_t> groups;
+    std::vector<std::int64_t> prunedTransactions;
+    std::set<std::int64_t> removed;
     for (std::size_t i = 0;
          i < rows.size() && (result.transactions > lowTransactions || result.bytes > lowBytes);) {
         const auto txn = rows[i].txn;
-        if (!groups.insert(txn).second)
-            throw std::runtime_error("history transaction is not contiguous");
         std::size_t end = i;
         std::int64_t bytes = 0;
         while (end < rows.size() && rows[end].txn == txn) {
@@ -143,12 +250,15 @@ UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &
         }
         if (end == rows.size() || rows[end - 1].seq > upload)
             break;
-        cut = rows[end - 1].seq;
-        --result.transactions;
-        result.bytes -= bytes;
+        if (!protectedTxns.contains(txn)) {
+            cut = rows[end - 1].seq;
+            prunedTransactions.push_back(txn);
+            for (auto j = i; j < end; ++j) removed.insert(rows[j].seq);
+            --result.transactions;
+            result.bytes -= bytes;
+        }
         i = end;
     }
-    result.protectedHistory = over();
     if (cut == 0) {
         result.ok = true;
         return result;
@@ -157,7 +267,7 @@ UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &
     // are removed. Follow Redo's highest-child rule through retained ops only.
     std::map<std::optional<std::int64_t>, std::int64_t> redoChildren;
     for (const auto &row : rows)
-        if (row.seq > cut)
+        if (!removed.contains(row.seq))
             redoChildren[row.parent] = row.seq;
     auto liveTip = OpJournal(store).headSeq();
     for (std::size_t hops = 0;; ++hops) {
@@ -173,7 +283,8 @@ UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &
                                    "o.op_type<>'history.root' AND NOT EXISTS(SELECT 1 FROM ops c "
                                    "WHERE c.parent_seq=o.seq AND c.tags<>'ephemeral' AND "
                                    "c.op_type<>'history.root') AND NOT EXISTS(SELECT 1 FROM "
-                                   "op_branches b WHERE b.head_seq=o.seq)");
+                                   "op_branches b WHERE b.head_seq=o.seq) AND NOT EXISTS(SELECT 1 FROM "
+                                   "adi_meta WHERE key GLOB 'history.dropped_branch.*' AND value=CAST(o.seq AS TEXT))");
         std::vector<std::pair<std::int64_t, std::int64_t>> held;
         while (tips.executeStep()) {
             const auto seq = tips.getColumn(0).getInt64();
@@ -208,25 +319,23 @@ UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &
         else if (!storedRootHash(db, *seq))
             points.insert(*seq);
     };
+    if (legacyBase && !hasStoredRoots(db)) point(legacyBase);
     {
-        SQLite::Statement refs(db,
-                               "SELECT op_seq FROM history_snapshots WHERE auto=0 AND (op_seq IS "
-                               "NULL OR op_seq<=?) UNION SELECT head_seq FROM op_branches WHERE "
-                               "head_seq IS NULL OR head_seq<=?");
-        refs.bind(1, cut);
-        refs.bind(2, cut);
+        SQLite::Statement refs(db, "SELECT op_seq FROM history_snapshots WHERE auto=0 "
+                                   "UNION SELECT head_seq FROM op_branches b WHERE NOT EXISTS("
+                                   "SELECT 1 FROM adi_meta WHERE key='history.dropped_branch.' || b.id)");
         while (refs.executeStep()) {
             if (refs.getColumn(0).isNull())
                 point({});
-            else
+            else if (removed.contains(refs.getColumn(0).getInt64()))
                 point(refs.getColumn(0).getInt64());
         }
     }
     for (const auto &row : rows)
-        if (row.seq > cut && (!row.parent || *row.parent <= cut))
+        if (!removed.contains(row.seq) && (!row.parent || removed.contains(*row.parent)))
             point(row.parent);
     const auto opening = store.openingHistory();
-    if (opening && (!opening->seq || *opening->seq <= cut))
+    if (opening && (!opening->seq || removed.contains(*opening->seq)))
         point(opening->seq);
     std::map<std::int64_t, std::string> captures;
     std::optional<std::string> originHash;
@@ -264,8 +373,14 @@ UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &
         keep.bind(1, *origin);
         keep.exec();
     }
-    for (const auto &[seq, hash] : captures)
+    for (const auto &[seq, hash] : captures) {
         (void)materializeRoot(store, seq, hash);
+        SQLite::Statement why(db, "INSERT INTO adi_meta(key,value) VALUES(?,?) "
+                                  "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
+        why.bind(1, boundaryKey(seq));
+        why.bind(2, stepLimit && byteLimit ? "both" : stepLimit ? "steps" : "bytes");
+        why.exec();
+    }
     if (origin) {
         SQLite::Statement parents(db, "UPDATE ops SET parent_seq=? WHERE parent_seq IS NULL AND "
                                       "tags<>'ephemeral' AND op_type<>'history.root'");
@@ -275,17 +390,17 @@ UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &
                                         "WHERE op_seq IS NULL AND auto=0");
         snapshots.bind(1, *origin);
         snapshots.exec();
-        SQLite::Statement branches(db, "UPDATE op_branches SET head_seq=? WHERE head_seq IS NULL");
+        SQLite::Statement branches(db, "UPDATE op_branches AS b SET head_seq=? WHERE head_seq IS NULL AND "
+                                       "NOT EXISTS(SELECT 1 FROM adi_meta WHERE key='history.dropped_branch.' || b.id)");
         branches.bind(1, *origin);
         branches.exec();
     }
     std::vector<std::int64_t> automatic;
     {
-        SQLite::Statement old(db, "SELECT id FROM history_snapshots WHERE auto=1 "
-                                  "AND (op_seq IS NULL OR op_seq<=?)");
-        old.bind(1, cut);
+        SQLite::Statement old(db, "SELECT id,op_seq FROM history_snapshots WHERE auto=1");
         while (old.executeStep())
-            automatic.push_back(old.getColumn(0).getInt64());
+            if (old.getColumn(1).isNull() || removed.contains(old.getColumn(1).getInt64()))
+                automatic.push_back(old.getColumn(0).getInt64());
     }
     for (const auto id : automatic) {
         clearDailyReference(db, id);
@@ -295,9 +410,15 @@ UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &
     }
     // The old compatibility row can reference a boundary being pruned.
     syncCurrentRoot(store);
-    SQLite::Statement prune(db, "DELETE FROM ops WHERE seq<=? AND op_type<>'history.root'");
-    prune.bind(1, cut);
-    result.removedOps = prune.exec();
+    SQLite::Statement pruneEphemeral(db, "DELETE FROM ops WHERE seq<=? AND tags='ephemeral'");
+    pruneEphemeral.bind(1, cut);
+    result.removedOps = pruneEphemeral.exec();
+    SQLite::Statement prune(db, "DELETE FROM ops WHERE txn_id=? AND op_type<>'history.root'");
+    for (auto id = prunedTransactions.rbegin(); id != prunedTransactions.rend(); ++id) {
+        prune.reset();
+        prune.bind(1, *id);
+        result.removedOps += prune.exec();
+    }
     // Roots are metadata, not active edits. Keep every referenced baseline;
     // an unreferenced synthetic maximum stays until a newer edit preserves
     // the monotonic clock floor.
@@ -321,6 +442,7 @@ UndoCompactionResult compactStoredUndo(Store &store, const UndoRetentionPolicy &
             "ops.txn_id=agent_requests.txn_id)");
     const auto current = rootForPoint(db, OpJournal(store).headSeq());
     result.baseSeq = current;
+    setUsage(undoRetentionStatus(db, current));
     result.ok = true;
     return result;
 }

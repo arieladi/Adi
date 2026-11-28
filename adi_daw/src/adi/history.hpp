@@ -110,6 +110,8 @@ public:
     // Caps are project metadata. Setting a policy also compacts atomically.
     UndoCompactionResult setUndoRetentionPolicy(const UndoRetentionPolicy &);
     UndoCompactionResult compactUndo();
+    /// Drops a saved line without changing the current project or named snapshots.
+    Result dropBranch(std::int64_t branchId);
     struct ReplayBaseResult {
         bool ok = false;
         std::int64_t baseSeq = 0;
@@ -163,6 +165,8 @@ public:
         std::int64_t baseSeq = 0; // retained structural root; zero when history has not compacted
         std::string error; // no partial data on failure
         std::optional<std::int64_t> originSeq; // structural root for the pre-edit state, if materialized
+        UndoRetentionStatus retention;
+        std::int64_t undoSteps = 0; // complete applied edits through baseSeq
     };
 
     /// Message-thread metadata read, outside journal mutations. One consistent

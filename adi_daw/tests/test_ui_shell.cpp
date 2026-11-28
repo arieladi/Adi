@@ -16466,6 +16466,9 @@ void undoHistoryWindow(AppCommands &commands, const std::filesystem::path &dir) 
     check(root.keyPressed(juce::KeyPress('z', juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier, 0)),
           "Ctrl/Cmd+Alt+Z");
     const auto &rows = history.rows();
+    check(history.retentionSummary().contains("project start in 2 steps") &&
+              history.retentionSummary().contains("2000 steps or 1000 MB"),
+          "Undo History names the exact two-press boundary and the default soft caps");
     // New's project is the history's root (#307), listed last as Live lists "Open Live Set".
     check(rows.size() == 4 && rows[0].label == "Rename Drums" && rows[1].label == "Rename Pads" &&
               rows[2].label == "Rename Keys" && rows[3].root && rows[3].label == history.rootLabel && !rows[3].current,

@@ -180,6 +180,10 @@ void exactBytesAndLegacy() {
     policy.maxBytes = size - 1;
     check(h.setUndoRetentionPolicy(policy).baseSeq == 1,
           "one byte above budget compacts the oldest whole transaction");
+    const auto clipped = h.readTimeline();
+    check(clipped.error.empty() && clipped.undoSteps == 2 && clipped.retention.byteBoundary &&
+              !clipped.retention.stepBoundary && !clipped.retention.byteLimit(),
+          "the byte cap that set the retained boundary remains visible below its threshold");
     policy.maxBytes = 1000000001;
     check(!h.setUndoRetentionPolicy(policy).ok, "byte budget cannot exceed 1000 decimal MB");
     Project legacy;
@@ -238,14 +242,71 @@ void anchors() {
         if (!branch.isCurrent)
             old = branch.id;
     const auto cap = tree.setUndoRetentionPolicy(budget(2));
-    check(cap.ok && !cap.protectedHistory && cap.baseSeq == 7 && cap.transactions == 1 && old != 0,
-          "dead ends become stored states before their bridge is pruned");
-    check(tree.switchToBranch(old, prepared).ok && fork.name() == "6" && !tree.canUndo(),
-          "old dead end opens from its saved baseline after active history crosses the fork");
-    const auto oldCap = tree.compactUndo();
-    check(oldCap.ok && !oldCap.protectedHistory && oldCap.baseSeq == 6 &&
-              checkProject(*fork.store).clean(),
-          "switching to a stored dead end preserves cap and integrity");
+    check(cap.ok && cap.protectedHistory && cap.baseSeq == 7 && cap.transactions == 7 && old != 0,
+          "a low step budget compacts plain edits independently of a reachable old branch");
+    check(cap.retention.protectedTransactions == 6 && cap.retention.stepLimit() &&
+              !cap.retention.byteLimit() && cap.retention.protectedOverBudget(),
+          "the step limit remains soft when the saved line alone exceeds it");
+    const auto next = fork.edit("B3");
+    check(next.ok && !next.retentionWarning.empty() && fork.name() == "B3",
+          "ordinary work commits and reports the soft step overage");
+    check(tree.switchToBranch(old, prepared).ok && fork.name() == "6" && tree.canUndo(),
+          "the old branch opens with its full edits after current-line compaction");
+    for (int named = 5; named >= 1; --named)
+        check(tree.undo().ok && fork.name() == std::to_string(named), "the old branch still undoes one edit at a time");
+    check(tree.undo().ok && !tree.canUndo() && checkProject(*fork.store).clean(),
+          "the saved branch's original project remains its Undo boundary");
+}
+
+void softByteBudgetAndBranchDrop() {
+    Project project;
+    History history(*project.store);
+    const auto initial = project.name();
+    const auto savedSnapshot = history.takeSnapshot("Named original", 1, 0);
+    const auto alias = history.takeSnapshot("Same point", 2, 0);
+    project.edits(1, 4);
+    auto policy = budget(2);
+    check(history.setUndoRetentionPolicy(policy).ok, "checkpoint the two names for a single project point");
+    const auto named = history.readTimeline();
+    check(savedSnapshot.ok && alias.ok && named.snapshots.size() == 2 &&
+              named.snapshots[0].storedStateHash && named.snapshots[0].storedStateHash == named.snapshots[1].storedStateHash &&
+              named.retention.protectedBytes > 100,
+          "two named snapshots share the exact protected checkpoint content");
+    const auto namedBytes = named.retention.protectedBytes;
+    check(history.removeSnapshot(alias.id).ok && history.readTimeline().retention.protectedBytes < namedBytes &&
+              history.readTimeline().retention.protectedBytes > 100,
+          "dropping an alias releases its metadata and keeps the single shared checkpoint");
+    policy.maxTransactions = 2000;
+    policy.maxBytes = 100;
+    check(history.setUndoRetentionPolicy(policy).ok, "set a budget smaller than the remaining named point");
+    const auto edit = project.edit("Allowed above the byte cap");
+    const auto over = history.readTimeline();
+    check(edit.ok && !edit.retentionWarning.empty() && over.retention.byteLimit() &&
+              !over.retention.stepLimit() && over.retention.protectedOverBudget(),
+          "a protected saved state alone passes the byte limit and never refuses a valid edit");
+    check(history.revertToSnapshot(savedSnapshot.id, 3, History::StoredRestore::SessionReloadPrepared).ok &&
+              project.name() == initial && history.removeSnapshot(savedSnapshot.id).ok,
+          "the protected point restores exactly and the user can drop it independently");
+
+    Project branchProject;
+    History branchHistory(*branchProject.store);
+    branchProject.edits(1, 5);
+    check(branchHistory.undo().ok && branchHistory.undo().ok && branchProject.edit("Fork").ok &&
+              branchProject.edit("Continue").ok,
+          "detached branch fixture");
+    const auto branches = branchHistory.branches();
+    const auto saved = std::find_if(branches.begin(), branches.end(), [](const auto &b) { return !b.isCurrent; });
+    if (saved == branches.end()) throw std::runtime_error("no detached line");
+    const auto protectedLine = branchHistory.setUndoRetentionPolicy(budget(2));
+    const auto before = digestProject(*branchProject.store).text;
+    check(protectedLine.ok && protectedLine.protectedHistory && branchHistory.dropBranch(saved->id).ok &&
+              !branchHistory.dropBranch(saved->id).ok && branchHistory.branches().size() == 1 &&
+              digestProject(*branchProject.store).text == before && checkProject(*branchProject.store).clean(),
+          "dropping one protected branch releases only its old line and keeps current content");
+    const auto released = branchHistory.compactUndo();
+    check(released.ok && !released.protectedHistory && released.retention.protectedTransactions == 0 &&
+              branchHistory.branches().size() == 1,
+          "freed ordinary transactions can compact without recreating a dropped branch");
 }
 
 void openingState() {
@@ -523,6 +584,7 @@ int main() {
         richCheckpoint();
         exactBytesAndLegacy();
         anchors();
+        softByteBudgetAndBranchDrop();
         openingState();
         undoneHead();
         connectedRedo();

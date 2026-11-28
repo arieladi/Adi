@@ -520,7 +520,8 @@ std::vector<History::Branch> History::branches() const {
     std::vector<Branch> out;
     try {
         SQLite::Statement st(store_.db(),
-            "SELECT id, name, head_seq, is_current, created_utc FROM op_branches "
+            "SELECT id, name, head_seq, is_current, created_utc FROM op_branches b "
+            "WHERE NOT EXISTS(SELECT 1 FROM adi_meta WHERE key='history.dropped_branch.' || b.id) "
             "ORDER BY id");
         while (st.executeStep()) {
             Branch b;
@@ -684,7 +685,8 @@ History::Result History::switchToBranch(std::int64_t branchId, StoredRestore acc
 
     auto& db = store_.db();
     try {
-        SQLite::Statement look(db, "SELECT head_seq FROM op_branches WHERE id = ?");
+        SQLite::Statement look(db, "SELECT head_seq FROM op_branches b WHERE id=? AND "
+                                   "NOT EXISTS(SELECT 1 FROM adi_meta WHERE key='history.dropped_branch.' || b.id)");
         look.bind(1, branchId);
         if (!look.executeStep()) { r.error = "no such branch"; return r; }
         std::optional<std::int64_t> target;
@@ -830,6 +832,68 @@ History::Result History::removeSnapshot(std::int64_t id) {
             return result;
         }
         history_detail::clearDailyReference(db, id);
+        transaction.commit();
+        result.ok = true;
+    } catch (const std::exception &error) {
+        result.error = error.what();
+    }
+    return result;
+}
+
+History::Result History::dropBranch(std::int64_t branchId) {
+    Result result;
+    if (!mutationAllowed(store_, result.error)) return result;
+    if (store_.readOnly()) {
+        result.error = "project is open read-only";
+        return result;
+    }
+    try {
+        auto &db = store_.db();
+        SQLite::Transaction transaction(db);
+        const auto key = "history.dropped_branch." + std::to_string(branchId);
+        SQLite::Statement find(db, "SELECT head_seq FROM op_branches WHERE id=? AND is_current=0 AND "
+                                   "NOT EXISTS(SELECT 1 FROM adi_meta WHERE key=?)");
+        find.bind(1, branchId);
+        find.bind(2, key);
+        if (!find.executeStep()) {
+            result.error = "that saved branch is unavailable or current";
+            return result;
+        }
+        std::optional<std::int64_t> tip;
+        if (!find.getColumn(0).isNull()) tip = find.getColumn(0).getInt64();
+        find.reset();
+        // Keep the branch id as provenance for any snapshots taken while it was
+        // current. The dropped line has no live head or retained state of its own.
+        SQLite::Statement mark(db, "INSERT INTO adi_meta(key,value) VALUES(?,?)");
+        mark.bind(1, key);
+        if (tip) mark.bind(2, std::to_string(*tip)); else mark.bind(2);
+        mark.exec();
+        SQLite::Statement release(db, "UPDATE op_branches SET head_seq=NULL WHERE id=?");
+        release.bind(1, branchId);
+        release.exec();
+        SQLite::Statement state(db, "DELETE FROM adi_meta WHERE key=?");
+        state.bind(1, "history.kept_redo." + std::to_string(branchId));
+        state.exec();
+        if (tip) {
+            // Delete only this line's exclusive ancestry. Other branch heads,
+            // snapshots, the opening point and the live Redo line remain reachable.
+            const auto live = tipOf(db, head());
+            const auto opening = store_.openingHistory();
+            SQLite::Statement prune(db,
+                "WITH RECURSIVE dropped(seq) AS (SELECT ?1 UNION SELECT o.parent_seq FROM ops o "
+                "JOIN dropped d ON d.seq=o.seq WHERE o.parent_seq IS NOT NULL), kept(seq) AS ("
+                "SELECT ?2 UNION SELECT ?3 UNION SELECT head_seq FROM op_branches "
+                "UNION SELECT op_seq FROM history_snapshots UNION SELECT base_seq FROM history_checkpoint "
+                "UNION SELECT o.seq FROM ops o WHERE o.seq<>?1 AND o.tags<>'ephemeral' AND "
+                "NOT EXISTS(SELECT 1 FROM ops c WHERE c.parent_seq=o.seq) "
+                "UNION SELECT o.parent_seq FROM ops o JOIN kept k ON k.seq=o.seq WHERE o.parent_seq IS NOT NULL) "
+                "DELETE FROM ops WHERE op_type<>'history.root' AND seq IN (SELECT seq FROM dropped EXCEPT SELECT seq FROM kept)");
+            prune.bind(1, *tip);
+            if (live) prune.bind(2, *live); else prune.bind(2);
+            if (opening && opening->seq) prune.bind(3, *opening->seq); else prune.bind(3);
+            prune.exec();
+            db.exec("DELETE FROM agent_requests WHERE NOT EXISTS(SELECT 1 FROM ops WHERE ops.txn_id=agent_requests.txn_id)");
+        }
         transaction.commit();
         result.ok = true;
     } catch (const std::exception &error) {
