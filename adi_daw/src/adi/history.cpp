@@ -894,6 +894,7 @@ History::Result History::dropBranch(std::int64_t branchId) {
             prune.exec();
             db.exec("DELETE FROM agent_requests WHERE NOT EXISTS(SELECT 1 FROM ops WHERE ops.txn_id=agent_requests.txn_id)");
         }
+        history_detail::pruneCheckpointContent(db, [] {});
         transaction.commit();
         result.ok = true;
     } catch (const std::exception &error) {

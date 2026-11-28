@@ -53,6 +53,11 @@ UndoRetentionPolicy budget(std::int64_t steps) {
     p.maxTransactions = steps;
     return p;
 }
+bool manifestExists(Store &store, const std::string &hash) {
+    SQLite::Statement manifest(store.db(), "SELECT 1 FROM history_state_manifests WHERE hash=?");
+    manifest.bind(1, hash);
+    return manifest.executeStep();
+}
 void linear() {
     Project p;
     History h(*p.store);
@@ -296,17 +301,67 @@ void softByteBudgetAndBranchDrop() {
           "detached branch fixture");
     const auto branches = branchHistory.branches();
     const auto saved = std::find_if(branches.begin(), branches.end(), [](const auto &b) { return !b.isCurrent; });
-    if (saved == branches.end()) throw std::runtime_error("no detached line");
+    if (saved == branches.end() || !saved->keptRedoStateHash)
+        throw std::runtime_error("no detached line with captured state");
     const auto protectedLine = branchHistory.setUndoRetentionPolicy(budget(2));
     const auto before = digestProject(*branchProject.store).text;
+    const auto storedRows = [&] {
+        return branchProject.store->db().execAndGet("SELECT count(*) FROM history_state_rows").getInt64();
+    };
+    const auto capturedRows = storedRows();
+    check(manifestExists(*branchProject.store, *saved->keptRedoStateHash), "the abandoned branch owns a manifest");
     check(protectedLine.ok && protectedLine.protectedHistory && branchHistory.dropBranch(saved->id).ok &&
               !branchHistory.dropBranch(saved->id).ok && branchHistory.branches().size() == 1 &&
               digestProject(*branchProject.store).text == before && checkProject(*branchProject.store).clean(),
           "dropping one protected branch releases only its old line and keeps current content");
+    check(!manifestExists(*branchProject.store, *saved->keptRedoStateHash) && storedRows() < capturedRows,
+          "dropping also reclaims the branch's unreferenced manifest and rows");
     const auto released = branchHistory.compactUndo();
     check(released.ok && !released.protectedHistory && released.retention.protectedTransactions == 0 &&
               branchHistory.branches().size() == 1,
           "freed ordinary transactions can compact without recreating a dropped branch");
+}
+
+void releasedRestoreBudget() {
+    constexpr auto prepared = History::StoredRestore::SessionReloadPrepared;
+    Project project;
+    auto &store = *project.store;
+    History history(store);
+    // Both recorded states share this unchanged row. Only their content pool
+    // exceeds the cap, so the newer plain edits can all fit if it is released.
+    SQLite::Statement notes(store.db(), "UPDATE project SET notes=? WHERE id=1");
+    notes.bind(1, std::string(65536, 'A'));
+    notes.exec();
+    project.edits(1, 2);
+    if (!history.undo().ok) throw std::runtime_error("undo prior to restore fixture fork");
+    const auto fork = project.edit("Fork");
+    if (!fork.ok || !fork.keptRedoBranch) throw std::runtime_error("create a captured restore fixture fork");
+    const auto restored = history.restoreKeptRedo(*fork.keptRedoBranch, prepared);
+    if (!restored.ok) throw std::runtime_error(restored.error);
+    const auto op = OpJournal(store).recent(1).front();
+    const auto forward = op.payload.at("state_hash").get<std::string>();
+    const auto inverse = op.inverse->at("state_hash").get<std::string>();
+    check(forward != inverse && history.dropBranch(*fork.keptRedoBranch).ok &&
+              manifestExists(store, forward) && manifestExists(store, inverse),
+          "dropping a kept branch preserves both manifests referenced by its restore step");
+    check(history.undo(prepared).ok && project.name() == "Fork" &&
+              history.redo(prepared).ok && project.name() == "2",
+          "the kept restore step reverses and redoes after the original branch was dropped");
+    project.edits(3, 5);
+    const auto before = history.readTimeline();
+    check(before.error.empty() && before.retention.bytes > 65536 && before.retention.protectedBytes == 0,
+          "the plain restore step still owns its shared checkpoint bytes before compaction");
+    UndoRetentionPolicy policy;
+    policy.maxBytes = 4096;
+    const auto retained = history.setUndoRetentionPolicy(policy);
+    const auto timeline = history.readTimeline();
+    check(retained.ok && !retained.protectedHistory && retained.baseSeq == op.seq &&
+              timeline.error.empty() && timeline.undoSteps == 3 && project.name() == "5",
+          "reclaiming the restore's recorded states leaves the three newer edits within budget");
+    check(!manifestExists(store, inverse), "compaction removes the unreferenced inverse manifest");
+    check(history.undo().ok && project.name() == "4" && history.undo().ok && project.name() == "3" &&
+              history.undo().ok && project.name() == "2" && !history.canUndo() && checkProject(store).clean(),
+          "all three retained plain edits undo to the compacted restore boundary");
 }
 
 void openingState() {
@@ -585,6 +640,7 @@ int main() {
         exactBytesAndLegacy();
         anchors();
         softByteBudgetAndBranchDrop();
+        releasedRestoreBudget();
         openingState();
         undoneHead();
         connectedRedo();
