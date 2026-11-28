@@ -124,12 +124,15 @@ Payload checkpointLoopRange(SQLite::Database &db) {
 
 void installLoopRange(Store &target, const Payload &range) {
     auto &db = target.db();
-    const bool enabled = readTransportSettings(target).loopEnabled;
+    const auto transport = readTransportSettings(target);
+    // Preserve the effective switch independently of the row the history is replacing.
+    if (transport.hasLoop || !range.is_null()) {
+        SQLite::Statement keep(db, "INSERT INTO session_state(key,value) VALUES('transport.loopEnabled',?) "
+                                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
+        keep.bind(1, transport.loopEnabled ? "true" : "false");
+        keep.exec();
+    }
     if (range.is_null()) {
-        // Legacy projects can still hold their switch in the geometry row.
-        if (enabled)
-            db.exec("INSERT INTO session_state(key,value) VALUES('transport.loopEnabled','true') "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
         db.exec("DELETE FROM session_state WHERE key='transport.loop'");
         return;
     }
@@ -137,7 +140,7 @@ void installLoopRange(Store &target, const Payload &range) {
     const auto end = detail::signedInteger(range.at("end"));
     if (start < 0 || end <= start)
         throw std::runtime_error("invalid checkpoint loop range");
-    const Payload value = {{"start", start}, {"end", end}, {"on", enabled}};
+    const Payload value = {{"start", start}, {"end", end}, {"on", transport.loopEnabled}};
     SQLite::Statement set(db, "INSERT INTO session_state(key,value) VALUES('transport.loop',?) "
                               "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
     set.bind(1, value.dump());

@@ -130,6 +130,44 @@ void checkpointLoopRange() {
           "a checkpoint written before positions were recorded keeps the active range");
 }
 
+void retainedLoopRange() {
+    Project source;
+    Project target;
+    const auto move = [&](int start, int end) {
+        OpRequest request;
+        request.opType = "transport.setLoopRange";
+        request.payload = {{"start", start}, {"end", end}};
+        const auto result = OpJournal(*source.store).commit(request);
+        if (!result.ok)
+            throw std::runtime_error(result.error);
+    };
+    move(960, 2880);
+    move(3840, 7680);
+    UndoRetentionPolicy policy;
+    policy.maxTransactions = 1;
+    const auto compacted = History(*source.store).setUndoRetentionPolicy(policy);
+    check(compacted.ok && compacted.removedOps == 1, "position fixture compacts its oldest step");
+    target.store->db().exec("INSERT INTO session_state(key,value) VALUES('transport.loopEnabled','true')");
+    const auto restored = History::restoreReplayBase(*source.store, *target.store);
+    const auto initial = readTransportSettings(*target.store);
+    check(restored.ok && restored.retainedSeqs.size() == 1 && initial.loopStartTicks == 960 &&
+              initial.loopEndTicks == 2880 && initial.loopEnabled,
+          "replay starts at the compacted position without changing the target's Loop switch");
+    if (!restored.ok || restored.retainedSeqs.size() != 1)
+        return;
+    for (const auto &op : OpJournal(*source.store).recent(4)) {
+        if (op.seq != restored.retainedSeqs.front())
+            continue;
+        OpRequest request;
+        request.opType = op.opType;
+        request.payload = op.payload;
+        check(OpJournal(*target.store).commit(request).ok, "the retained range edit replays after the checkpoint");
+    }
+    const auto after = readTransportSettings(*target.store);
+    check(after.loopStartTicks == 3840 && after.loopEndTicks == 7680 && after.loopEnabled,
+          "checkpoint and retained edit reproduce the last position with the independent switch");
+}
+
 void dates() {
     Project p;
     DailyHistorySnapshots service(*p.store);
@@ -284,6 +322,7 @@ int main() {
     try {
         daily();
         checkpointLoopRange();
+        retainedLoopRange();
         dates();
         budgets();
         blockedAndRollback();

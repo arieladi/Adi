@@ -28,7 +28,9 @@ std::string validatedContent(Store &store, const Payload &captured) {
     db.exec("SAVEPOINT adi_validate_history_state");
     try {
         installCheckpoint(store, captured);
-        const auto normalized = checkpointState(store);
+        auto normalized = checkpointState(store);
+        if (!captured.contains("loop_range"))
+            normalized.erase("loop_range");
         db.exec("ROLLBACK TO adi_validate_history_state");
         db.exec("RELEASE adi_validate_history_state");
         if (!deferred)
