@@ -1774,6 +1774,7 @@ rate conversion, missing-file snapshot and immutable-content publication limit.
 | `routing.setPreFader` | e | G | sym | P0 |
 | `routing.setSendTap` | e | G | cap, sym | P1 |
 | `routing.setEnabled` | e | S | sym | P0 |
+| `routing.setTrackAudioOutputMode` | e | G | cap | P1 |
 | `routing.reorder` | e | S | sym | P1 |
 | `mixer.setVolume` | e | S | sym, coalescable | P0 |
 | `mixer.setPan` | e | S | sym, coalescable | P0 |
@@ -1812,6 +1813,12 @@ It persists with zero sends and changes the inherited tap in one undo step.
 an external MIDI destination on a MIDI or instrument track. Use `dstKind`
 `hw_out`, `dst` 0 and `kind` `main`. Disconnect and Undo preserve the
 port identifier and its selected channel.
+
+`routing.setTrackAudioOutputMode {id, mode}` requires the staged `track_outputs`
+table. `sends_only` suppresses the track's direct audio output. `no_output`
+also suppresses its sends. Sidechain keys and hardware MIDI keep their routes.
+Both modes preserve the saved routing rows. `normal` removes the track's
+optional mode row and restores those routes. Undo restores the prior mode.
 
 Ordinary new routing.connect sends inherit an explicit choice on their return.
 A conflicting new per-edge routing.setPreFader edit refuses; the same value is

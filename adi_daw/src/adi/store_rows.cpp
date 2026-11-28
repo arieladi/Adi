@@ -208,6 +208,19 @@ Model readModel(const Store& store) {
 
     std::map<std::int64_t,Track*> trackById;
     for(auto& track:m.tracks)trackById.emplace(track.id,&track);
+    if (db.tableExists("track_outputs"))
+        query(m, db, "track_outputs", "SELECT track_id,mode FROM track_outputs ORDER BY track_id",
+              [&](const SQLite::Statement& st) {
+                  const auto id = st.getColumn(0).getInt64();
+                  const auto track = trackById.find(id);
+                  const auto mode = st.getColumn(1).getString();
+                  if (track == trackById.end() || (mode != kTrackAudioOutputModeKeys[1] && mode != kTrackAudioOutputModeKeys[2])) {
+                      m.problems.push_back("track_outputs#" + std::to_string(id) + ": invalid track or output mode");
+                      return;
+                  }
+                  track->second->audioOutputMode = mode == kTrackAudioOutputModeKeys[1]
+                      ? TrackAudioOutputMode::SendsOnly : TrackAudioOutputMode::NoOutput;
+              });
     query(m,db,"track_recording_options",
         "SELECT track_id,record_enabled,record_grid,play_enabled,play_grid,play_forgiveness_ms,keep_monitoring_latency FROM track_recording_options",
         [&](const SQLite::Statement& statement) {

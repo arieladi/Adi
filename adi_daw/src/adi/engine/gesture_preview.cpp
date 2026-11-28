@@ -30,7 +30,7 @@ using gesture::Error;
 using Tables=std::map<std::string,std::vector<Payload>>;
 using TempoFor=std::function<std::vector<rows::TempoEvent>(const rows::Model&)>;
 const std::set<std::string> materialTables{
-    "project","tracks","track_recording_options","mixer_strip","mixer_pan_settings","group_summing",
+    "project","tracks","track_outputs","track_recording_options","mixer_strip","mixer_pan_settings","group_summing",
     "tempo_map","time_signature_map","tuning_systems","tuning_degrees","key_map","key_map_tunings","key_map_degrees",
     "lanes","clips","clip_properties","clip_playback_details","clip_warp_fade_domains","audio_clips","warp_markers",
     "event_streams","note_expression","automation_lanes","automation_data","automation_segment_ranges",
@@ -136,7 +136,7 @@ Tables topology(Tables value, const std::set<std::int64_t>& trackDelayTargets = 
         {"group_summing",{"track_id","enabled","flavor"}},
         {"routing",{"id","src_kind","src_id","dst_kind","dst_id","kind","ord","pre_fader","enabled","origin","channel_map"}}};
     const std::set<std::string> whole{"plugin_refs","device_chains","devices","plugin_params","plugin_state",
-        "device_expression_routes","track_recording_options","frozen_renders","frozen_groups","return_send_taps","routing_send_taps","routing_key_taps"};
+        "device_expression_routes","track_outputs","track_recording_options","frozen_renders","frozen_groups","return_send_taps","routing_send_taps","routing_key_taps"};
     for(auto it=value.begin();it!=value.end();) {
         const auto fields=retained.find(it->first);
         if(fields==retained.end()) {if(whole.contains(it->first)){++it;continue;}it=value.erase(it);continue;}

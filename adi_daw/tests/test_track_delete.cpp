@@ -4,10 +4,13 @@
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
+#include "adi/track_audio_output.hpp"
 #include "adi/track_image.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
 
 namespace {
@@ -196,5 +199,44 @@ void legacyAndReplay() {
     // Old logs captured the four descriptive track fields, without contents.
     {SQLite::Transaction transaction(first->db());check(OpRegistry::instance().find("track.create")->apply(context,{{"id",3},{"kind","audio"},{"name","Legacy"},{"parent",nullptr},{"index",4}},why),"old four-field captured inverse remains playable");transaction.commit();}
 }
+void outputModeFollowsTrackLifecycle() {
+    test::TempDirectory directory{"track_delete", "output-mode"};
+    const auto path = directory.path() / "song.adi";
+    StoreError error{};
+    auto store = Store::createEmpty(path, error);
+    check(store != nullptr, "create project for track output mode lifecycle");
+    if (!store) return;
+    store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Source'),(9,'master','Main')");
+    std::ifstream schema(ADI_TRACK_OUTPUT_SCHEMA, std::ios::binary);
+    check(static_cast<bool>(schema), "open staged output mode schema");
+    if (!schema) return;
+    store->db().exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
+
+    const std::array<std::int64_t, 1> source{1};
+    const auto edit = prepareTrackAudioOutputMode(*store, source, rows::TrackAudioOutputMode::SendsOnly);
+    const bool saved = edit.ok && OpJournal(*store).commit(edit.requests).ok;
+    check(saved, "save Sends Only on the original track");
+    if (!saved) return;
+
+    const auto capture = detail::captureTrackForCopy(store->db(), 1);
+    const auto copied = detail::copyTrackContents(store->db(), capture, 0, 2);
+    const auto copyId = copied.at("root").get<std::int64_t>();
+    const auto created = OpJournal(*store).commit(op("track.create", {{"id", copyId}, {"kind", "audio"}, {"contents", copied}}));
+    const auto mode = [&store](std::int64_t track) {
+        SQLite::Statement row(store->db(), "SELECT mode FROM track_outputs WHERE track_id=?");
+        row.bind(1, track);
+        return row.executeStep() ? row.getColumn(0).getString() : std::string{};
+    };
+    check(created.ok && copyId != 1 && mode(1) == "sends_only" && mode(copyId) == "sends_only",
+          "duplicate remaps the owned mode to the new track");
+    check(OpJournal(*store).commit(op("track.delete", {{"id", 1}})).ok && mode(1).empty() && mode(copyId) == "sends_only",
+          "deleting the source removes only its output mode");
+    store.reset();
+    store = Store::open(path, error);
+    check(store && History(*store).undo().ok && mode(1) == "sends_only" && mode(copyId) == "sends_only",
+          "reopening and Undo restore the original mode row without changing the duplicate");
+    check(store && History(*store).redo().ok && mode(1).empty() && mode(copyId) == "sends_only",
+          "Redo cascades only the original mode again");
 }
-int main(){try{fullInverse();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+}
+int main(){try{fullInverse();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();outputModeFollowsTrackLifecycle();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
