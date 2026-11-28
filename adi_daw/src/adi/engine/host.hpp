@@ -51,7 +51,8 @@ public:
     virtual ~GraphTransportState()=default;
     // Driver only, before carrying history from the still-pinned generation.
     // A false result leaves that generation playing for this block.
-    [[nodiscard]] virtual bool readyToAdopt(const GraphTransportState*, bool /*zeroDelay*/) const noexcept { return true; }
+    [[nodiscard]] virtual bool readyToAdopt(const GraphTransportState*, bool /*zeroDelay*/,
+                                           std::int64_t /*mixerNativeTrack*/) const noexcept { return true; }
     // Called once per actually adopted generation, before beginBlock. Apply
     // prevalidated raw control bindings only; no allocation/lock/destruction.
     virtual void adopted() const noexcept {}
@@ -66,6 +67,9 @@ public:
     [[nodiscard]] virtual std::int64_t timedAdoptionSample() const noexcept { return -1; }
     [[nodiscard]] virtual bool mayPublishTimedAdoption() const noexcept { return true; }
     [[nodiscard]] virtual std::uint64_t restoredTimedGeneration() const noexcept { return 0; }
+    // An ordinary paused format change can ask the host to prove the Mixer
+    // route before transporting the retained native run to the new width.
+    [[nodiscard]] virtual TimedSceneLatency pausedMixerWidthLatency(const GraphTransportState*) const noexcept { return {}; }
 };
 class PublishedGraph final : public Sequenced {
 public:
@@ -333,7 +337,7 @@ private:
     [[nodiscard]] const RealizedGraph* adoptedGraph() const noexcept;
     [[nodiscard]] static const Node* launchOverlaySource(const RealizedGraph&, std::int64_t track) noexcept;
     [[nodiscard]] static bool matchedTimedCompensation(const RealizedGraph&, const RealizedGraph&,
-                                                        TimedSceneLatency) noexcept;
+                                                        TimedSceneLatency, bool convertMixerWidth = false) noexcept;
 
     using Pub = SnapshotPublisher<PublishedGraph>;
 

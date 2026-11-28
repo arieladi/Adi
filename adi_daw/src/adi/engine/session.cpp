@@ -1355,6 +1355,11 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
         timing.protectCompatiblePinnedPages = priorCompatible || adoptedCompatible;
         sameBankSources = priorCompatible &&
             sameStoredLaunchSources(*prior->launchSource,*clipProject_);
+        if (adoptedCompatible && adopted->spec.precision != timing.spec.precision &&
+            adopted->timedCutLatency.origin == TimedSceneLatency::Origin::Mixer &&
+            timedNativeContinuationTrack(model,timing.sampleRate,adopted->timedCutLatency,graph_.renderedLatency()) &&
+            ((adopted == prior && sameBankSources) || sameStoredLaunchSources(*adopted->launchSource,*clipProject_)))
+            timing.mixerWidthSourceGeneration = adopted->gestureGeneration;
         const bool preparedHandover = beforeClock && sceneClockPending() && preparedScene_->tempoBpm > 0 &&
             sceneTempoBanks_->tick == preparedScene_->tick;
         const auto beforeLatency = timedSceneLatency(timing,model,beforeClock.get());
@@ -4112,14 +4117,29 @@ bool Session::TimingView::readyForTimedCut(const TimingView& previous) const noe
 
 bool Session::TimingView::compatibleNativeClock(const TimingView& previous, bool zeroDelay) const noexcept {
     // A retained native reader interpolates float PCM at the same source clock
-    // regardless of output width. Positive-delay handovers retain the old rule.
+    // regardless of output width. The mixer route has a separate history proof.
     return previous.sampleRate == sampleRate && previous.spec.channels == spec.channels &&
         previous.spec.maxFrames == spec.maxFrames && previous.tempoRevision == tempoRevision &&
         previous.spec.delayCompensation == spec.delayCompensation &&
         (previous.spec.precision == spec.precision || zeroDelay);
 }
 
-bool Session::TimingView::readyToAdopt(const GraphTransportState* before, bool zeroDelay) const noexcept {
+TimedSceneLatency Session::TimingView::pausedMixerWidthLatency(const GraphTransportState* before) const noexcept {
+    const auto* previous = dynamic_cast<const TimingView*>(before);
+    auto* driver = session->launchAudioDriver_.get();
+    if (!previous || previous->session != session || !driver || !launchAudio || !mixerWidthSourceGeneration ||
+        previous->gestureGeneration != mixerWidthSourceGeneration || previous->spec.precision == spec.precision ||
+        timedCutLatency.origin != TimedSceneLatency::Origin::Mixer || timedCutLatency != previous->timedCutLatency ||
+        !compatibleNativeClock(*previous,true)) return {};
+    const auto resolved = driver->performedSceneToken();
+    if ((preparedScene && preparedScene->token > resolved) ||
+        (previous->preparedScene && previous->preparedScene->token > resolved) ||
+        !driver->canRetainPausedMixerNative(*launchAudio,session->transport_,timedCutLatency.track)) return {};
+    return timedCutLatency;
+}
+
+bool Session::TimingView::readyToAdopt(const GraphTransportState* before, bool zeroDelay,
+                                      std::int64_t mixerNativeTrack) const noexcept {
     const auto* previous = dynamic_cast<const TimingView*>(before);
     if (!previous || previous->session != session) return true;
     const auto playing = session->transport_.playing();
@@ -4154,7 +4174,7 @@ bool Session::TimingView::readyToAdopt(const GraphTransportState* before, bool z
     }
     if (driver) {
         driver->discardIncompatiblePinnedRuns(compatibleFormat ? launchAudio.get() : nullptr,position,
-                                              compatibleNativeClock(*previous,zeroDelay));
+                                              compatibleNativeClock(*previous,zeroDelay),mixerNativeTrack);
         // A prepared Scene already owns its outgoing bank through the cut.
         // Only an ordinary handover needs a separate lease for the running pager.
         if (compatibleFormat && previous->launchAudio && launchAudio && (dropped || !preparedScene))

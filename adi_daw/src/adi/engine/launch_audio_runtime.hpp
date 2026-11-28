@@ -107,7 +107,9 @@ public:
     void retainPinnedRuns(const LaunchAudioRuntime& before, const LaunchAudioRuntime& after,
                           const Transport&, bool preserveExisting) noexcept;
     void discardIncompatiblePinnedRuns(const LaunchAudioRuntime*,std::int64_t sample,
-                                       bool compatibleNativeClock = false) noexcept;
+                                       bool compatibleNativeClock = false,std::int64_t mixerNativeTrack = 0) noexcept;
+    [[nodiscard]] bool canRetainPausedMixerNative(const LaunchAudioRuntime&,const Transport&,
+                                                 std::int64_t track) noexcept;
     void collectPinnedSourceOwners() noexcept; // owner only
     // Driver only. A selected clock is irreversible once its graph has
     // been announced. If its suffix could not emit a Scene receipt, consume
@@ -145,6 +147,8 @@ private:
     void finishRanges() noexcept;
     [[nodiscard]] std::shared_ptr<LaunchPinnedSource> ownerFor(const LaunchAudioClip&);
     [[nodiscard]] std::optional<std::uint64_t> pinnedResumeRevision(const Transport&) const noexcept;
+    [[nodiscard]] static bool matchesRetainedNative(const Retained&,const LaunchAudioRuntime*,
+                                                    std::int64_t sample) noexcept;
     Launcher launcher_;
     LaunchClipGainEdits gains_;
     std::vector<Tail> tails_;

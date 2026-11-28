@@ -737,6 +737,7 @@ private:
         bool protectExternalSessionAudio=false;
         bool protectCompatiblePinnedPages = false;
         bool preparedPinnedRestart = false;
+        std::uint64_t mixerWidthSourceGeneration = 0;
         mutable std::optional<std::uint64_t> comparedPausedTempo;
         mutable bool matchesComparedPausedTempo = false;
         std::shared_ptr<InputMonitors> inputMonitors;
@@ -754,7 +755,9 @@ private:
         void applyLoop() const noexcept;
         [[nodiscard]] bool projectLoop(Transport&) const noexcept;
         [[nodiscard]] bool compatibleNativeClock(const TimingView&, bool zeroDelay) const noexcept;
-        [[nodiscard]] bool readyToAdopt(const GraphTransportState*, bool zeroDelay) const noexcept override;
+        [[nodiscard]] bool readyToAdopt(const GraphTransportState*, bool zeroDelay,
+                                        std::int64_t mixerNativeTrack) const noexcept override;
+        [[nodiscard]] TimedSceneLatency pausedMixerWidthLatency(const GraphTransportState*) const noexcept override;
         std::int64_t timedCutSample = -1;
         std::uint64_t timedCutRevision = 0;
         std::uint64_t timedCutPreviousGeneration = 0;

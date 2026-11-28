@@ -856,25 +856,23 @@ void LaunchAudioDriver::suspend() noexcept {
 }
 
 void LaunchAudioDriver::discardIncompatiblePinnedRuns(const LaunchAudioRuntime* after,
-                                                       std::int64_t sample,bool compatibleNativeClock) noexcept {
+        std::int64_t sample,bool compatibleNativeClock,std::int64_t mixerNativeTrack) noexcept {
     finishRanges();
     std::size_t retained = 0;
     for (std::size_t index = 0; index < retainedCount_; ++index) {
         auto& entry = retained_.data()[index];
-        const auto* next = after ? after->pinnedCandidate(sample,entry.track,entry.clip) : nullptr;
-        if (const auto* previousWarp = entry.source->pcm.warpPageReader()) {
-            const auto* nextWarp = next && next->source ? next->source->pcm.warpPageReader() : nullptr;
-            const auto mapEnd = previousWarp->player().linearRePitchExtent(entry.slot.endTick);
-            if (compatibleNativeClock && nextWarp && after->incarnation() == entry.incarnation &&
-                samePinnedShape(entry.slot,next->slot) && mapEnd &&
-                mapEnd == nextWarp->player().linearRePitchExtent(next->slot.endTick)) {
+        if (entry.source->pcm.warpPageReader()) {
+            if ((compatibleNativeClock || entry.track == mixerNativeTrack) && matchesRetainedNative(entry,after,sample)) {
                 // Keep the opened reader under the same authored mapping,
                 // even when the new bank opened the same path.
                 retained_.data()[retained++] = entry;
             } else {
                 entry.source->leases.fetch_sub(1,std::memory_order_release);
             }
-        } else if (next && after->incarnation() == entry.incarnation && samePinnedShape(entry.slot,next->slot)) {
+            continue;
+        }
+        const auto* next = after ? after->pinnedCandidate(sample,entry.track,entry.clip) : nullptr;
+        if (next && after->incarnation() == entry.incarnation && samePinnedShape(entry.slot,next->slot)) {
             retained_.data()[retained++] = entry;
         } else if (next && after->incarnation() == entry.incarnation && next->source.get() == entry.source &&
                    (samePinnedEndOrigin(entry.slot,next->slot) || pinnedStartAdvance(entry.slot,next->slot) > 0)) {
@@ -895,6 +893,28 @@ void LaunchAudioDriver::discardIncompatiblePinnedRuns(const LaunchAudioRuntime* 
         }
         tailCount_ = activeTails;
     }
+}
+
+bool LaunchAudioDriver::matchesRetainedNative(const Retained& entry,const LaunchAudioRuntime* after,
+                                              std::int64_t sample) noexcept {
+    if (!after || after->incarnation() != entry.incarnation) return false;
+    const auto* previous = entry.source->pcm.warpPageReader();
+    const auto* next = after->pinnedCandidate(sample,entry.track,entry.clip);
+    const auto* nextWarp = next && next->source ? next->source->pcm.warpPageReader() : nullptr;
+    if (!previous || !nextWarp || !samePinnedShape(entry.slot,next->slot)) return false;
+    const auto mapEnd = previous->player().linearRePitchExtent(entry.slot.endTick);
+    return mapEnd && mapEnd == nextWarp->player().linearRePitchExtent(next->slot.endTick);
+}
+
+bool LaunchAudioDriver::canRetainPausedMixerNative(const LaunchAudioRuntime& after,const Transport& transport,
+                                                  std::int64_t track) noexcept {
+    if (track <= 0 || wasPlaying_ || tailCount_ != 0 || !pinnedResumeRevision(transport)) return false;
+    const auto runs = std::span(retained_).first(retainedCount_);
+    const auto entry = std::ranges::find(runs,track,&Retained::track);
+    if (entry == runs.end() || entry->run == 0) return false;
+    const auto placement = launcher_.nativePlacement(track,entry->clip,entry->run);
+    const auto sample = transport.position();
+    return placement && sample >= placement.first && sample < placement.end && matchesRetainedNative(*entry,&after,sample);
 }
 
 std::optional<std::uint64_t> LaunchAudioDriver::pinnedResumeRevision(const Transport& transport) const noexcept {
