@@ -757,6 +757,44 @@ void editedFades() {
               "undo restores both offset fade envelopes sample exactly");
     }
 }
+
+void editedFadesUseSavedTempoLeadIn() {
+    Fixture fixture(48000,2,800,-1);
+    fixture.add(1,100,600,0,800);
+    fixture.store->db().exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(5765760,90)");
+    fixture.store.reset();
+    StoreError opened{};
+    fixture.store = Store::open(fixture.dir.path()/"session.adi",opened);
+    if (!fixture.store) throw std::runtime_error("reopen the legacy tempo lead-in before editing fades");
+    OpRequest fade;
+    fade.opType = "clip.setFades";
+    const Payload handle = {{"ticks",27027},{"startTicks",9009},{"curve",1}};
+    fade.payload = {{"id",1},{"in",handle},{"out",handle}};
+    if (!OpJournal(*fixture.store).commit(fade).ok)
+        throw std::runtime_error("write the two 100-frame fade domains at 90 BPM");
+    fixture.load(1024);
+    const auto playback = [&] {
+        fixture.session.transport().locate(0);
+        return fixture.render(1024);
+    };
+    const auto matches = [](const auto& pcm) {
+        return pcm[99] == 0 && pcm[149] == 0 && pcm[150] == 0 &&
+            std::abs(pcm[200]-.25f) < 1e-7f && pcm[250] == .5f && pcm[549] == .5f &&
+            std::abs(pcm[599]-.25f) < 1e-7f && pcm[649] == 0 && pcm[700] == 0;
+    };
+    const auto edited = playback();
+    if (!matches(edited)) std::printf("saved lead-in fade samples: %.9f %.9f\n",edited[200],edited[599]);
+    check(matches(edited),"both retained fade windows use the rendered 90 BPM tempo lead-in");
+    if (!History(*fixture.store).undo().ok || !fixture.session.refresh(*fixture.store))
+        throw std::runtime_error("undo the physical fade domains");
+    const auto undone = playback();
+    check(undone[99] == 0 && undone[100] == .5f &&
+          undone[699] == .5f && undone[700] == 0,"Undo restores the original raw edges");
+    if (!History(*fixture.store).redo().ok || !fixture.session.refresh(*fixture.store))
+        throw std::runtime_error("redo the physical fade domains");
+    check(matches(playback()),"Redo restores both exact fade windows from history");
+}
+
 void shortenedFade() {
     for (const int start : {0, 400}) {
         Fixture f(48000, 2, 4000, -1);
@@ -2192,6 +2230,7 @@ int main(int argc,char** argv) {
         if(only=="all" || only=="take-lanes")takeLanePlayback();
         if(only=="all" || only=="properties"){properties();legacyUnwarpedLoopPastSource();legacyUnwarpedLoopRetainsEnd();}
         if(only=="all" || only=="fades"){editedFades();shortenedFade();resizeClampsFades();}
+        if(only=="all" || only=="fade-lead")editedFadesUseSavedTempoLeadIn();
         if(only=="all" || only=="split"){splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
         if(only=="all" || only=="seeks")seeksAndStalls();
         if(only=="all" || only=="conversion"){conversion();stereoConversionMatchesSinc();}

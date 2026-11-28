@@ -3,7 +3,6 @@
 #include "adi/edit_rows.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/row_capture.hpp"
-#include "adi/engine/snapshot.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
 #include <algorithm>
@@ -34,20 +33,8 @@ FadeTarget target(OpContext& context,const Payload& payload,bool needSpan) {
         if(st.getColumn(2).isNull() || st.getColumn(4).isNull())throw std::runtime_error("fade needs a finite linear clip");
         const auto begin=st.getColumn(2).getInt64(),length=st.getColumn(4).getInt64();
         if(begin<0 || length<0 || begin>std::numeric_limits<std::int64_t>::max()-length)throw std::runtime_error("linear fade time is outside range");
-        engine::TempoMap tempo;
-        SQLite::Statement points(context.db,"SELECT pos_ticks,bpm,curve,tension FROM tempo_map ORDER BY pos_ticks,id");
-        double fastest=120;
-        while(points.executeStep()) {
-            const auto position=points.getColumn(0).getInt64();const auto bpm=points.getColumn(1).getDouble();
-            if(position<0 || !std::isfinite(bpm) || bpm<=0)throw std::runtime_error("fade tempo map is invalid");
-            fastest=std::max(fastest,bpm);
-            tempo.events.push_back({position,bpm,points.getColumn(2).getInt(),points.getColumn(3).getDouble()});
-        }
-        const long double bound=static_cast<long double>(begin+length)/1e9L*fastest*textproj::kPPQ/60;
-        if(!std::isfinite(bound) || bound>static_cast<long double>(std::numeric_limits<std::int64_t>::max())-4096)
-            throw std::runtime_error("linear fade exceeds supported tick range");
-        if(tempo.events.empty() || tempo.events.front().posTicks!=0)tempo.events.insert(tempo.events.begin(),{0,120,0});
-        result.span=tempo.storedNanosecondsToTicks(begin+length)-tempo.storedNanosecondsToTicks(begin);
+        const edit::TimeMap time(context.db);
+        result.span=time.ticks(begin+length)-time.ticks(begin);
     }
     if(result.span<0)throw std::runtime_error("fade needs a nonnegative clip length");
     return result;
