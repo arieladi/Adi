@@ -334,7 +334,8 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
         // Subdivision grids are anchored at zero and survive meter changes.
         if (restart.grid < LaunchQuantization::Half || restart.grid > LaunchQuantization::ThirtySecond ||
             restart.followingTick <= restart.tick || restart.followingTick >= exactCueTickLimit ||
-            ((restart.followingTick-restart.tick > step) != oneShotGap) ||
+            (!oneShotGap && restart.followingTick-restart.tick > step) ||
+            (oneShotGap && restart.followingTick-restart.tick == step) ||
             launch_quantize::nextGridTick(position.anchorTick+1,restart.grid,block.meters) != restart.tick ||
             launch_quantize::nextGridTick(restart.tick+1,restart.grid,block.meters) != restart.followingTick)
             return wraps;
@@ -346,7 +347,8 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
 
     const auto [tickUnits,frameUnits] = cueTempoUnits(fixedTempoBpm,rate);
     if (oneShotGap && (savedSpan % tickUnits != 0 || (untilFirst-untilEnd) % tickUnits != 0 ||
-                       !pages.player().sourceEndsAt(sourceEnd))) return wraps;
+                       savedSpan > exactCueTickLimit-restart.tick || !pages.player().sourceEndsAt(sourceEnd)))
+        return wraps;
     const auto end = position.frame+frames;
     if (restart.tick % tickUnits != 0 || step % tickUnits != 0 || restart.sourceTick % tickUnits != 0 ||
         (looping && slot.loopStartTick % tickUnits != 0) ||
@@ -466,11 +468,12 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
             if (spills) wraps.carryFadeAt = lastReset;
         } else if (oneShotGap) {
             const auto gapUnits = (untilFirst-untilEnd)/tickUnits;
-            if (gapUnits > (first-position.frame-1)/frameUnits) return wraps;
+            if (gapUnits > (first-position.frame-1)/frameUnits ||
+                savedSpan/tickUnits > (exactCueFrameLimit-first)/frameUnits) return wraps;
             const auto oldEnd = first-gapUnits*frameUnits;
             const auto savedEnd = first+savedSpan/tickUnits*frameUnits;
-            // The cropped reader covers only the audible range. Each grid
-            // reanchor can reuse it without claiming any of the silent gap.
+            // The inherited crop bounds the first body. The saved crop
+            // bounds a later body only when its natural End precedes the grid.
             if (inherited.endFrame != oldEnd || saved.endFrame != savedEnd ||
                 block.sampleAtTick(block.clock,position.anchorTick+untilEnd) != oldEnd ||
                 block.sampleAtTick(block.clock,restart.tick+savedSpan) != savedEnd) return wraps;
