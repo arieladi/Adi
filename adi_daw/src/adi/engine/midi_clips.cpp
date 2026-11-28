@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/engine/midi_clips.hpp"
-#include "adi/engine/midi_expression_clock.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/engine/curves.hpp"
 #include "adi/engine/launch_audio_runtime.hpp"
@@ -783,8 +782,8 @@ void prepareExpression(Occurrence& note,const ExpressionCurves& curves,std::vect
         return checkedSample(std::max(0.0,time),rate);
     };
     const auto noteTickAt=[&](std::int64_t sample) {
-        const double seconds=static_cast<double>(sample)/rate-originSeconds;
-        return midiNotePosition(tempo, seconds).relativeTo(sourceStart);
+        const auto tempoFrame=std::fma(-originSeconds,rate,static_cast<double>(sample));
+        return tempo.tickAtFrame(tempoFrame)-static_cast<double>(sourceStart);
     };
     std::uint64_t identity=14695981039346656037ULL,timing=identity;
     for(std::size_t dimension=0;dimension<expressionDimensions;++dimension) {
