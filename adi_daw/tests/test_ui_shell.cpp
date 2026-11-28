@@ -14375,6 +14375,30 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
         return count * ArrangementGeometry::takeLaneHeight + ArrangementGeometry::takeLaneFooterHeight;
     };
     const juce::KeyPress show('u', command | juce::ModifierKeys::altModifier, 0);
+    geo.selection.track = 2;
+    for (const bool folded : {false, true}) {
+        if (folded)
+            arrangement.toggleFold(2);
+        const auto menu = arrangement.headerMenu(2);
+        bool showDisabled = false, insertEnabled = false;
+        for (juce::PopupMenu::MenuItemIterator item(menu); item.next();) {
+            const auto &entry = item.getItem();
+            if (entry.text == "Show Take Lanes")
+                showDisabled = !entry.isEnabled;
+            if (entry.text == "Insert Take Lane")
+                insertEnabled = entry.isEnabled;
+        }
+        const int height = geo.tracksHeight(root.reader());
+        root.say({});
+        root.keyPressed(show);
+        check(showDisabled && insertEnabled &&
+                  root.error().find("Insert Take Lane") != std::string::npos &&
+                  !geo.shownTakeLanes.contains(2) && (geo.foldedTracks.contains(2) == folded) &&
+                  geo.tracksHeight(root.reader()) == height,
+              "SC-253: empty Show is disabled and its shortcut points to Insert without changing the row");
+    }
+    arrangement.toggleFold(2);
+    geo.selection.track = 1;
     check(root.keyPressed(show) && geo.rowTop(root.reader(), 2) ==
               rowWithoutTakes + takeRowsHeight(2),
           "SC-253: the global Show Take Lanes shortcut exposes both passes before the next track");
