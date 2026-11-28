@@ -73,8 +73,8 @@ private:
     std::vector<LaunchSceneClock> sceneClocks_;
 };
 
-// Graph catalogs and the owner registry share these descriptors. The audio
-// driver only increments/decrements the independent raw lease count.
+// Graph catalogs and the owner registry share these descriptors. Driver
+// runs hold an atomic lease while the owner keeps the source alive.
 struct LaunchPinnedSource {
     explicit LaunchPinnedSource(LaunchAudioClip source) : pcm(std::move(source)) {}
     LaunchAudioClip pcm;
@@ -106,7 +106,8 @@ public:
     void suspend() noexcept;
     void retainPinnedRuns(const LaunchAudioRuntime& before, const LaunchAudioRuntime& after,
                           const Transport&, bool preserveExisting) noexcept;
-    void discardIncompatiblePinnedRuns(const LaunchAudioRuntime*, std::int64_t sample) noexcept;
+    void discardIncompatiblePinnedRuns(const LaunchAudioRuntime*,std::int64_t sample,
+                                       bool compatibleNativeClock = false) noexcept;
     void collectPinnedSourceOwners() noexcept; // owner only
     // Driver only. A selected clock is irreversible once its graph has
     // been announced. If its suffix could not emit a Scene receipt, consume
@@ -135,6 +136,8 @@ private:
     [[nodiscard]] Retained* findRetained(std::int64_t track, std::size_t count) noexcept;
     [[nodiscard]] const Retained* retainedFor(std::int64_t, std::int64_t, std::uint64_t) const noexcept;
     void retireRun(std::int64_t, std::uint64_t) noexcept;
+    void retainNativeRun(const LaunchSlot&,std::uint64_t run,std::uint64_t incarnation,
+                         std::uint64_t gain,LaunchPinnedSource&) noexcept;
     void retargetPinnedRun(const LaunchSlot& previous,const LaunchSlot& next,std::uint64_t run) noexcept;
     void retire(LaunchPinnedSource*) noexcept;
     void finishRanges() noexcept;
@@ -150,10 +153,10 @@ private:
     std::vector<LaunchPinnedSource*> retiring_;
     std::size_t retiringCount_ = 0;
     struct SourceKey {
-        const LaunchPagedAudio* reader;
+        const void* reader;
         std::int64_t clip;
         bool operator<(const SourceKey& other) const noexcept {
-            return reader == other.reader ? clip < other.clip : std::less<const LaunchPagedAudio*>{}(reader,other.reader);
+            return reader == other.reader ? clip < other.clip : std::less<const void*>{}(reader,other.reader);
         }
     };
     std::map<SourceKey,std::shared_ptr<LaunchPinnedSource>> sourceOwners_; // owner thread only
@@ -229,6 +232,7 @@ private:
         std::int64_t fadeElapsed;
         LaunchWarpPosition warp;
         std::int64_t sourceEndFrame = -1;
+        LaunchPcmPlacement exact{};
     };
     struct TrackRanges {
         std::vector<Range> items;
@@ -244,6 +248,9 @@ private:
         LaunchWarpSource* warpCuePages = nullptr;
         std::int64_t cueClip = 0;
         std::int64_t timedCueFrame = -1, timedWarpCueTick = -1;
+        std::uint64_t timedWarpOutgoingRun = 0;
+        LaunchPcmPlacement timedWarpPlacement{};
+        const Candidate* timedWarpOwner = nullptr;
     };
     [[nodiscard]] TrackRanges* trackRanges(std::int64_t track) noexcept;
     [[nodiscard]] bool addTail(LaunchAudioDriver::Tail&, std::int32_t offset,

@@ -16,6 +16,8 @@ namespace adi::engine {
 class LaunchPagedAudio;
 class LaunchWarpSource;
 class WarpArrangementClock;
+class WarpClipPlayer;
+struct LaunchPcmPlacement;
 
 inline constexpr std::size_t kMaximumLaunchWarpCueWraps = 4;
 
@@ -93,12 +95,17 @@ public:
         if (!pages_ || followsTempo() || latencySamples() != 0) return std::nullopt;
         return fromPages(clip_,rate_,channels_,renderedFrames_,pages_,legacyRaw_);
     }
+    [[nodiscard]] std::optional<LaunchAudioClip> shareWarpPages() const {
+        if (!pagedWarp_) return std::nullopt;
+        return fromPagedWarp(clip_,rate_,channels_,renderedFrames_,pagedWarp_);
+    }
     [[nodiscard]] std::int32_t latencySamples() const noexcept;
     [[nodiscard]] bool allWorkerPhasesPrimed() const noexcept;
     [[nodiscard]] bool usesPages() const noexcept { return pages_ || pagedWarp_; }
     [[nodiscard]] bool followsTempo() const noexcept { return warp_ || pagedWarp_; }
     [[nodiscard]] bool allWarpPhasesPrimed() const noexcept;
     [[nodiscard]] LaunchWarpSource* warpPageReader() const noexcept { return pagedWarp_.get(); }
+    [[nodiscard]] const WarpClipPlayer* warpPlayer() const noexcept;
     void prefetchWarp(LaunchWarpPosition, std::span<const LaunchWarpPosition> wraps = {},
                       std::int32_t demandFrames = 0) const noexcept;
     [[nodiscard]] bool reserveWarpCue(LaunchWarpPosition, std::int32_t frames,
@@ -108,6 +115,8 @@ public:
     bool renderWarp(const AudioIo&, std::int32_t offset, std::int32_t frames,
                     LaunchWarpPosition, double gain, std::int64_t fadeElapsed,
                     bool tail = false) const noexcept;
+    bool renderWarp(const AudioIo&,std::int32_t offset,std::int32_t frames,LaunchWarpPosition,
+                    double gain,std::int64_t fadeElapsed,bool tail,const LaunchPcmPlacement*) const noexcept;
 
 private:
     struct Warp;

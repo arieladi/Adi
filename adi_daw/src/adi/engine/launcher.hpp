@@ -12,6 +12,12 @@ namespace adi::engine {
 
 struct MidiNotePosition;
 
+struct LaunchPcmPlacement {
+    double sourceOrigin = 0;
+    std::int64_t first = -1, end = -1;
+    [[nodiscard]] explicit operator bool() const noexcept { return first >= 0 && end > first; }
+};
+
 /// Owner-prepared launch metadata. Source boundaries use clip-local ADI ticks.
 /// An empty slot can override the default Stop button with hasStop = false.
 struct LaunchSlot {
@@ -193,6 +199,11 @@ struct LaunchSink {
     void (*prefetchLinkedLegato)(void*, const LaunchSlot&, const LaunchLegatoForecast&) noexcept = nullptr;
     std::int64_t (*legacyRawAnchor)(void*, std::int64_t clip, std::int64_t tick) noexcept = nullptr;
     bool (*supportsNativeLoopCue)(void*, const LaunchSlot&) noexcept = nullptr;
+
+    LaunchPcmPlacement (*timedNativePlacement)(void*,const LaunchSlot&,std::uint64_t outgoingRun,
+                                              std::uint64_t incomingRun,std::int64_t sample) noexcept = nullptr;
+    bool (*keepsNativePlacement)(void*,std::int64_t track,std::int64_t clip,
+                                 std::uint64_t run,bool continuous) noexcept = nullptr;
 };
 
 enum class TimedSceneActionKind { Start, Stop, Continue, KeepIdle };
@@ -213,6 +224,10 @@ struct TimedSceneAction {
 class Launcher {
 public:
     explicit Launcher(std::size_t maximumTracks);
+    ~Launcher();
+    [[nodiscard]] std::optional<std::pair<std::int64_t,std::int64_t>> nativeAnchor(
+        std::int64_t track, std::int64_t clip, std::uint64_t run) noexcept;
+    [[nodiscard]] LaunchPcmPlacement nativePlacement(std::int64_t track, std::int64_t clip, std::uint64_t run) noexcept;
     [[nodiscard]] bool post(std::span<const LaunchRequest> requests) noexcept {
         return gestures_.push(requests);
     }
@@ -282,6 +297,7 @@ private:
         double legacyRawFrameRate = 0;
         std::int64_t carryPhysicalFollowAt = -1;
         std::uint64_t carryPhysicalFollowRevision = 0;
+        LaunchPcmPlacement nativePlacement{};
     };
     struct RegionRequest {
         LaunchClipRegionEdit edit;

@@ -84,6 +84,30 @@ public:
         return {origin, std::llround(frame), endFrame(origin)};
     }
 
+    [[nodiscard]] std::optional<WarpMarker> linearRePitchExtent(std::int64_t end) const noexcept {
+        const auto* player = get();
+        if (!player || loopLength_ != 0 || reverseEndTick_ != 0 || endTick_ < static_cast<double>(end)) return {};
+        return player->linearRePitchExtent();
+    }
+
+    [[nodiscard]] std::optional<double> fixedSourcePhase(Placement placement, std::int64_t frame) const noexcept {
+        if (framesPerTick_ == 0 || !placement || frame < placement.firstFrame || frame >= placement.endFrame) return {};
+        const auto view = clockView(placement,0);
+        return static_cast<double>(view.processorFrame(frame)) / framesPerTick_;
+    }
+
+    [[nodiscard]] Placement launchAtFrame(std::int64_t frame, double sourceTick, std::int64_t logicalEnd) const noexcept {
+        if (framesPerTick_ != 0 || frame < 0 || frame >= (std::int64_t{1} << 50) ||
+            logicalEnd <= 0 || static_cast<double>(logicalEnd) > endTick_) return {};
+        const auto project = tempo_.tickAtFrame(static_cast<double>(frame));
+        auto placement = launchAt(project,sourceTick);
+        if (!placement || placement.firstFrame != frame || project-placement.sourceOrigin != sourceTick) return {};
+        const auto end = tempo_.frameAtTick(placement.sourceOrigin+static_cast<double>(logicalEnd));
+        if (!std::isfinite(end) || end >= 0x1p50 || end < static_cast<double>(frame)) return {};
+        placement.endFrame = std::min(placement.endFrame,static_cast<std::int64_t>(std::llround(end)));
+        return placement;
+    }
+
     bool renderFrame(std::int64_t frame, audio::WarpStreamInput input,
                      std::span<float> output) const noexcept {
         return renderFrame(arrangement_, frame, input, output);

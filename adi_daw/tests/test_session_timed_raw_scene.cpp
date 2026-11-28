@@ -19,6 +19,7 @@
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
+#include "adi/warp_commands.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -740,15 +741,20 @@ void exerciseExpiredRenderHandle() {
                 "the next valid render preserves the selected tempo without another Scene receipt");
     }
 }
-enum class NativeCut { Warm, ColdNative, ColdRaw, TiedStop, TiedBack, IdleRaw, FullWindowGuard, RoundedUpGuard };
+enum class NativeCut { Warm, ColdNative, ColdRaw, TiedStop, TiedBack, IdleRaw, FullWindowGuard, MismatchedNativeWarp };
+enum class FractionalProbe { None, NaturalEnd, ExplicitStop, ReplaceAndStop, TiedNativeStop, WarpEdit };
+
+constexpr std::int64_t fractionalEnd = 250052;
+constexpr std::int64_t retainedStop = 171268, replacementStart = 191408;
 
 struct NativeCutPcm {
     std::vector<float> left, right;
     std::int64_t oldInverse = 0, selectedInverse = 0, oldCue = 0, nativeCue = 0, prefixCue = 0;
+    std::int64_t oldNativeStart = -1, nativeStop = -1;
 };
 
 void verifyNativeCutWindow(const Store& store, Clock clock, std::int64_t savedStart,
-                           std::int64_t cue, bool cold) {
+                           std::int64_t cue, bool cold, std::optional<double> phase = {}, bool savedRawStop = false) {
     TempoMap clockMap;
     clockMap.events = {{0,static_cast<double>(clock.before),0},{bar,static_cast<double>(clock.after),0}};
     const auto project = readClipProject(store,rows::readModel(store),true);
@@ -756,11 +762,13 @@ void verifyNativeCutWindow(const Store& store, Clock clock, std::int64_t savedSt
     const auto bank = prepareStoredLaunchProject(*project,clockMap,rate,2,blockFrames,1,problems,
         kSessionResidentPcmBudget,static_cast<double>(clock.after),{},{},true);
     require(bank && problems.empty(),"prepare an independent candidate bank for the saved native aperture");
-    const auto* raw = bank->clip(clips[3]);
-    auto* rawPages = raw ? raw->pageReader() : nullptr;
-    require(rawPages && rawPages->reserveCue(clips[3],starts[3] + 8000,blockFrames,false,false),
-            "the earlier raw action has a warm inherited aperture");
-    rawPages->releaseCue(clips[3]);
+    if (!savedRawStop) {
+        const auto* raw = bank->clip(clips[3]);
+        auto* rawPages = raw ? raw->pageReader() : nullptr;
+        require(rawPages && rawPages->reserveCue(clips[3],starts[3]+8000,blockFrames,false,false),
+                "the paired raw action has a warm inherited aperture");
+        rawPages->releaseCue(clips[3]);
+    }
     const auto* pcm = bank->clip(clips[2]);
     auto* pages = pcm ? pcm->warpPageReader() : nullptr;
     require(pages && !pages->wholeSourceFitsPageCache(),"the saved target uses a genuinely bounded native pager");
@@ -771,7 +779,9 @@ void verifyNativeCutWindow(const Store& store, Clock clock, std::int64_t savedSt
     };
     const auto source = static_cast<double>(savedStart);
     const auto primed = pages->player().launchAt(source,source);
-    const auto performed = pages->player().launchAt(static_cast<double>(bar),static_cast<double>(cue));
+    const WarpArrangementClock clockAtCut(clockMap,rate);
+    const auto performed = phase ? pages->player().launchAt(clockAtCut.tickAtFrame(static_cast<double>(clock.cut)),*phase)
+                                 : pages->player().launchAt(static_cast<double>(bar),static_cast<double>(cue));
     require(primed && performed && performed.firstFrame == clock.cut && ready(primed),
             "only the owner pre-cut Start aperture is required to be primed");
     require(ready(performed) != cold,
@@ -781,7 +791,13 @@ void verifyNativeCutWindow(const Store& store, Clock clock, std::int64_t savedSt
 std::int64_t compensatedTrack(const RealizedGraph&);
 
 NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, Clock clock = {},
-                             std::optional<std::int64_t> idleNativeFrame = {}, bool mixerCompensated = false) {
+                             std::optional<std::int64_t> idleNativeFrame = {}, bool mixerCompensated = false,
+                             FractionalProbe fractional = FractionalProbe::None) {
+    const bool fractionalRun = fractional != FractionalProbe::None;
+    const bool replacePath = fractional == FractionalProbe::ReplaceAndStop;
+    const bool explicitStop = replacePath || fractional == FractionalProbe::ExplicitStop;
+    const bool tiedNativeStop = fractional == FractionalProbe::TiedNativeStop;
+    const bool warpEdit = fractional == FractionalProbe::WarpEdit;
     const bool idleNative = idleNativeFrame.has_value();
     const auto rawTrack = std::int64_t{idleNative ? 1 : 2};
     const auto nativeTrack = std::int64_t{idleNative ? 2 : 1};
@@ -803,6 +819,8 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
     const auto delay = mixerCompensated ? savedDelay : 0;
     constexpr auto impulseFrame = starts[1] + 8000 - 39;
     const auto end = clock.cut + delay + 3 * blockFrames;
+    const auto final = fractionalRun && changesClock
+        ? (replacePath ? replacementStart : explicitStop ? retainedStop : fractionalEnd)+blockFrames : end;
     const auto warmNativeStart = clock.cut - 2000;
     const auto offerScene = !reference || changesClock;
     test::TempDirectory folder{"mixed_exact_native_cut",reference ? "reference" : "paged"};
@@ -822,6 +840,14 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
                                   " WHERE clip_id IN (101,102)");
         warp.bind(1,markers.bytes.data(),static_cast<int>(markers.bytes.size()));
         warp.exec();
+        if (mode == NativeCut::MismatchedNativeWarp) {
+            const auto mismatched = audio::writeWarpMap(std::array<WarpMarker,2>{{{0,0},{mediaFrames,11 * textproj::kPPQ}}},
+                                                        static_cast<std::uint32_t>(mediaFrames));
+            require(static_cast<bool>(mismatched),"serialize a different target Warp slope");
+            SQLite::Statement change(db,"UPDATE audio_clips SET warp_markers=? WHERE clip_id=102");
+            change.bind(1,mismatched.bytes.data(),static_cast<int>(mismatched.bytes.size()));
+            change.exec();
+        }
         if (idleNative) {
             SQLite::Statement start(db,"UPDATE clips SET content_offset_ticks=? WHERE id=102");
             start.bind(1,savedNativeTick);
@@ -849,7 +875,7 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
             (!mixerCompensated || compensatedTrack(*session.graph().current()) == rawTrack),
             "the original graph assigns compensation only to the raw track");
     session.transport().play();
-    NativeCutPcm pcm{std::vector<float>(static_cast<std::size_t>(end)),std::vector<float>(static_cast<std::size_t>(end))};
+    NativeCutPcm pcm{std::vector<float>(static_cast<std::size_t>(final)),std::vector<float>(static_cast<std::size_t>(final))};
     Playback playback{session,pcm.left,clock,pcm.right};
     const auto initialAllocations = test::sceneClockCallbackAllocations();
     const auto initialFileIo = audio::callbackFileIo.load();
@@ -884,6 +910,17 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
     }
     if (!reference && ((idleNative && (changesClock || coldNative)) || rejectsActiveNative))
         verifyNativeCutWindow(*store,clock,savedNativeTick,pcm.oldCue,coldNative);
+    if (fractionalRun) {
+        const auto edges = std::span(playback.transitions).first(playback.transitionCount);
+        const auto launch = std::ranges::find(edges,clips[0],&LaunchTransition::newClip);
+        require(launch != edges.end() && launch->sample >= 0,"the original native launch sample is audited");
+        pcm.oldNativeStart = launch->sample;
+        if (!reference) {
+            const auto phase = static_cast<double>(clock.cut-launch->sample) *
+                clock.before * textproj::kPPQ / (60.0 * rate);
+            verifyNativeCutWindow(*store,clock,0,0,coldNative,phase,savedRawStop);
+        }
+    }
 
     const auto oldHistory = session.graph().stats().historyCarried;
     if (offerScene) {
@@ -915,8 +952,8 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
         } else {
             OpRequest stop;
             stop.opType = "session.stopTrack";
-            stop.payload = {{"track",rawTrack},{"incarnation",session.launchIncarnation()}};
-            require(OpJournal(*store).commit(stop).ok,"queue the independent raw Stop on the exact old Bar");
+            stop.payload = {{"track",tiedNativeStop ? nativeTrack : rawTrack},{"incarnation",session.launchIncarnation()}};
+            require(OpJournal(*store).commit(stop).ok,"queue the independent track Stop on the exact old Bar");
         }
     }
     playback.through(end);
@@ -970,6 +1007,12 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
                     raw.oldPhysicalSourceAnchorFrame == starts[1] && raw.oldFramesSinceSourceAnchor == 8000,
                     "the raw replacement inherits the exact sample count from the old source anchor");
         }
+    } else if (tiedNativeStop) {
+        const auto& edge = playback.transitions[started];
+        require(edge.track == nativeTrack && edge.oldRun == old[0].run && edge.newClip == 0 &&
+                edge.sample == clock.cut && edge.tick == bar && !edge.arrangement && after[0].clip == 0 &&
+                after[1].clip == old[1].clip && after[1].run == old[1].run,
+                "the exact tied native Stop retires the old run without acquiring a replacement");
     } else {
         require(after[0].clip == old[0].clip && after[0].run == old[0].run,
                 "refusal preserves the original native track state");
@@ -983,6 +1026,126 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
         } else {
             require(after[1].clip == old[1].clip && after[1].run == old[1].run,
                     "a refused native cue preserves the raw track state");
+        }
+    }
+    if (fractionalRun && changesClock) {
+        const auto oldPath = folder.path() / "held-102.wav";
+        if (replacePath) {
+            const auto savedPath = folder.path() / "102.wav";
+            std::filesystem::rename(savedPath,oldPath);
+            std::vector<float> newPcm(mediaFrames*2);
+            for (std::size_t frame = 0; frame < mediaFrames; ++frame) {
+                newPcm[2*frame] = .375f;
+                newPcm[2*frame+1] = -.25f;
+            }
+            audio::WavWriter swapped(savedPath,rate,2,audio::WavFormat::Float32);
+            swapped.write(newPcm.data(),static_cast<std::uint32_t>(mediaFrames));
+            swapped.close();
+        }
+        if (warpEdit) {
+            const auto readBounds = [&] {
+                const auto saved = rows::readModel(*store);
+                const auto slot = std::ranges::find(saved.slotClips,clips[2],&rows::Clip::id);
+                require(slot != saved.slotClips.end(),"read the active slot bounds from disk");
+                return std::tuple{slot->contentOffsetTicks,slot->lengthTicks,slot->endMarkerTicks};
+            };
+            const auto beforeEdit = readBounds();
+            audio::AutoWarpOptions options;
+            options.sourceBpm = 132;
+            const auto edited = clip_edit::prepareWarpFromHere(*store,clips[2],0,{},options,rate);
+            if (!edited.ok) throw std::runtime_error(edited.error);
+            const auto committed = clip_edit::commitPrepared(*store,edited);
+            if (!committed.ok) throw std::runtime_error(committed.error);
+            const auto saved = rows::readModel(*store);
+            const auto changed = std::ranges::find(saved.audioClips,clips[2],&rows::AudioClip::clipId);
+            require(changed != saved.audioClips.end() && changed->warpMarkers && readBounds() == beforeEdit,
+                    "the public saved Warp edit leaves both audible slot bounds intact");
+            const auto markers = audio::readWarpMap(*changed->warpMarkers,mediaFrames);
+            require(markers && markers.markers.size() == 2 && markers.markers.back() == WarpMarker{mediaFrames,11*textproj::kPPQ},
+                    "Warp From Here edits the actual two-marker slope without changing source extent");
+        }
+        require(session.refresh(*store),"ordinary publication refreshes the selected graph at the performed clock");
+        playback.through(clock.cut+23000);
+        const auto afterFirstRefresh = readRoles(session);
+        require(afterFirstRefresh[0].run == after[0].run,"first benign refresh retains the native run identity");
+        const auto* firstRefresh = session.graph().adoptedTransportState();
+        require(session.refresh(*store),"republish a second graph without changing the open native run");
+        playback.through(clock.cut+23000+blockFrames);
+        require(session.graph().adoptedTransportState() != firstRefresh && readRoles(session)[0].run == after[0].run,
+                "second adopted graph still uses the same retained native run");
+        (void)session.graph().collect();
+        const auto countOriginalHandles = [&]() -> std::size_t {
+#if defined(__linux__)
+            std::size_t count = 0;
+            for (const auto& fd : std::filesystem::directory_iterator("/proc/self/fd")) {
+                std::error_code error;
+                const auto path = std::filesystem::read_symlink(fd.path(),error);
+                if (!error && path == oldPath) ++count;
+            }
+            return count;
+#else
+            return 0;
+#endif
+        };
+        const auto heldHandles = replacePath ? countOriginalHandles() : 0u;
+        if (explicitStop) {
+            const auto [stopFrame,nextQuarter] = [&] {
+                const auto view = session.beginRender();
+                return std::pair{view.sampleAtTick(2*bar),view.sampleAtTick(2*bar+textproj::kPPQ)};
+            }();
+            require(stopFrame == retainedStop && nextQuarter == replacementStart,
+                    "the refreshed graph retains the performed clock for Stop and next Start");
+            LaunchRequest stop;
+            stop.kind = LaunchRequestKind::StopTrack;
+            stop.track = nativeTrack;
+            stop.incarnation = session.launchIncarnation();
+            require(session.postLaunchGesture({&stop,1}),"queue explicit Stop for the retained native run");
+        }
+        const auto runEnd = explicitStop ? retainedStop : fractionalEnd;
+        playback.through(runEnd-(warpEdit ? 2 : 1));
+        const auto beforeEnd = readRoles(session);
+        require(beforeEnd[0].clip == clips[2] && beforeEnd[0].run == after[0].run &&
+                playback.transitionCount == started+2 &&
+                (explicitStop || warpEdit || beforeEnd[0].remainingSamples == 1),
+                "the exact source continues through the published refresh to its final sample");
+        if (explicitStop) {
+            playback.through(runEnd);
+            const auto* beforeStopGraph = session.graph().adoptedTransportState();
+            require(session.refresh(*store),"publish a benign refresh opening on the exact scheduled Stop");
+            playback.through(runEnd+1);
+            require(session.graph().adoptedTransportState() != beforeStopGraph,
+                    "the normal graph adoption and terminal explicit Stop share one callback sample");
+        }
+        playback.through(replacePath ? runEnd+1 : final);
+        const auto stoppedTrack = readRoles(session);
+        const auto& stop = playback.transitions[started+2];
+        pcm.nativeStop = stop.sample;
+        require(playback.transitionCount == started+3 && playback.sceneCount == 1 &&
+                (warpEdit || stop.sample == runEnd) && stop.track == nativeTrack && stop.oldClip == clips[2] &&
+                stop.newClip == 0 && stop.oldRun == after[0].run && !stop.arrangement && stoppedTrack[0].clip == 0,
+                "the retained native run stops exactly once, then releases its source lease");
+        if (replacePath) {
+            (void)session.graph().collect();
+            const auto remainingHandles = countOriginalHandles();
+#if defined(__linux__)
+            require(heldHandles > remainingHandles,
+                    "owner graph collection closes an original opened WAV after driver's explicit Stop");
+#endif
+            std::printf("Original WAV descriptors while retained %zu, after explicit Stop and owner collection %zu\n",
+                        heldHandles,remainingHandles);
+            LaunchRequest restart;
+            restart.track = nativeTrack;
+            restart.clip = clips[2];
+            restart.scene = 20;
+            restart.incarnation = session.launchIncarnation();
+            require(session.postLaunchGesture({&restart,1}),"a fresh saved slot launch uses the current prepared bank");
+            playback.through(final);
+            const auto& startAgain = playback.transitions[started+3];
+            const auto at = static_cast<std::size_t>(replacementStart+100);
+            require(playback.transitionCount == started+4 && playback.sceneCount == 1 &&
+                    startAgain.sample == replacementStart && startAgain.newClip == clips[2] &&
+                    startAgain.newRun != after[0].run && pcm.left[at] > .3f && pcm.right[at] < -.2f,
+                    "the new run reads the same-path replacement while the old run heard its originally open WAV");
         }
     }
     require(test::sceneClockCallbackAllocations() == initialAllocations && audio::callbackFileIo.load() == initialFileIo,
@@ -1038,19 +1201,116 @@ void exerciseRoundedNativeTimedCut(bool savedRawStop) {
         }
     }
 
+
+}
+
+
+void exerciseFractionalNativeRun(bool savedRawStop, FractionalProbe probe = FractionalProbe::NaturalEnd) {
     constexpr Clock up{90709,127,143,true};
-    const auto independent = renderNativeCut(NativeCut::Warm,true,savedRawStop,up);
-    require(independent.oldInverse > bar && independent.selectedInverse != independent.oldInverse &&
-            independent.nativeCue != independent.oldCue,
-            "rounded-up resident preparation observes a different source cue from the captured old run");
-    const auto oldUp = renderNativeCut(NativeCut::RoundedUpGuard,true,savedRawStop,up);
-    const auto heldUp = renderNativeCut(NativeCut::RoundedUpGuard,false,savedRawStop,up);
-    require(heldUp.left == oldUp.left && heldUp.right == oldUp.right,
-            "divergent rounded-up clocks preserve both old runs and exact stereo PCM");
-    const auto delta = independent.nativeCue - independent.oldCue;
-    std::printf("Rounded-up native plus raw %s: cue differs by %lld ticks (%.6f raw frames); kept at old clock\n",
-                rawAction,static_cast<long long>(delta),
-                static_cast<double>(delta) * (rate/2) / static_cast<double>(textproj::kPPQ));
+    const auto actual = renderNativeCut(NativeCut::Warm,false,savedRawStop,up,{},false,probe);
+    const bool replacePath = probe == FractionalProbe::ReplaceAndStop;
+    const bool explicitStop = replacePath || probe == FractionalProbe::ExplicitStop;
+    const bool warpEdit = probe == FractionalProbe::WarpEdit;
+    require(actual.oldNativeStart == up.cut-2000 && actual.nativeCue == 508508 &&
+            actual.oldInverse == bar+86 && actual.selectedInverse == bar+96,
+            "rounded-up adoption keeps the old native phase, authored cut and distinct clock inverses");
+
+    constexpr std::array markers{WarpMarker{0,0},WarpMarker{mediaFrames,10*textproj::kPPQ}};
+    audio::WarpRenderPlan plan;
+    plan.mode = audio::WarpMode::RePitch;
+    plan.sourceFrames = mediaFrames;
+    const audio::StreamingWarp kernel(plan,markers,rate,2);
+    constexpr std::array editedMarkers{WarpMarker{0,0},WarpMarker{mediaFrames,11*textproj::kPPQ}};
+    const audio::StreamingWarp editedKernel(plan,editedMarkers,rate,2);
+    struct FixedClock { double phase,step; };
+    constexpr FixedClock before{0,127.0*textproj::kPPQ/(60.0*rate)};
+    constexpr FixedClock after{508508,143.0*textproj::kPPQ/(60.0*rate)};
+    constexpr auto exactBarFrame = 4.0 * 60 * rate / 127;
+    constexpr FixedClock afterEdit{after.phase+(up.cut-exactBarFrame)*after.step,after.step};
+    constexpr auto editSample = up.cut + 3 * blockFrames;
+    const auto warpClock = [](const FixedClock& state) noexcept -> audio::WarpStreamClock {
+        return {&state,[](const void* opaque,double frame) noexcept {
+            const auto& clock = *static_cast<const FixedClock*>(opaque);
+            return clock.phase+clock.step*frame;
+        },[](const void* opaque,double tick) noexcept {
+            const auto& clock = *static_cast<const FixedClock*>(opaque);
+            return (tick-clock.phase)/clock.step;
+        }};
+    };
+    std::size_t nativeClip = 0;
+    const audio::WarpStreamInput input{&nativeClip,[](void* opaque,std::int64_t frame,std::uint16_t channel) noexcept {
+        const auto clip = *static_cast<const std::size_t*>(opaque);
+        return channel == 0 ? signal(clip,frame) : rightSignal(clip,frame);
+    }};
+    const auto runEnd = explicitStop ? retainedStop : fractionalEnd-static_cast<int>(warpEdit);
+    const auto verify = [&](std::int64_t first, std::int64_t end) {
+        const auto rawStarted = up.cut-8000;
+        for (auto frame = first; frame < end; ++frame) {
+            const auto isBefore = frame < up.cut;
+            nativeClip = isBefore ? 0u : 2u;
+            const auto rawClip = isBefore ? 1u : 3u;
+            std::array<float,2> expected{};
+            const auto hasEdit = warpEdit && frame >= editSample;
+            if (frame >= actual.oldNativeStart && frame < runEnd) {
+                const auto& renderer = hasEdit ? editedKernel : kernel;
+                require(renderer.renderFrame(frame-(isBefore ? actual.oldNativeStart : up.cut),
+                    input,warpClock(isBefore ? before : hasEdit ? afterEdit : after),expected),
+                    "independent Re-Pitch stride must be supported");
+            }
+            if (frame >= rawStarted && (isBefore || !savedRawStop)) {
+                const auto frameAt = starts[rawClip]+frame-rawStarted;
+                expected[0] += signal(rawClip,frameAt);
+                expected[1] += rightSignal(rawClip,frameAt);
+            }
+            const auto index = static_cast<std::size_t>(frame);
+            if (actual.left[index] != expected[0] || actual.right[index] != expected[1]) {
+                std::printf("First oracle mismatch at %lld: real %.12g/%.12g, expected %.12g/%.12g\n",
+                    static_cast<long long>(frame),static_cast<double>(actual.left[index]),
+                    static_cast<double>(actual.right[index]),static_cast<double>(expected[0]),static_cast<double>(expected[1]));
+                require(false,"persisted PCM must match independent stereo projection");
+            }
+        }
+    };
+    verify(up.cut-8000,up.cut+4*blockFrames);
+    verify(up.cut+47500,up.cut+47512); // past original contents of the prewarmed page cache
+    verify(runEnd-2,runEnd+2);
+    if (warpEdit) {
+        require(actual.nativeStop == runEnd,"the saved slope returns to the ordinary authored End projection");
+        const auto sample = static_cast<std::size_t>(editSample);
+        std::printf("Saved native Warp slope follows committed edit at %lld: stereo step %.9g/%.9g FS, "
+                    "natural End %lld\n",static_cast<long long>(editSample),
+            static_cast<double>(actual.left[sample])-actual.left[sample-1],
+            static_cast<double>(actual.right[sample])-actual.right[sample-1],
+            static_cast<long long>(actual.nativeStop));
+        return;
+    }
+    std::printf("Rounded-up native + raw %s: exact old-reader stereo across %s and %s at %lld\n",
+        savedRawStop ? "Stop" : "Start",replacePath ? "same-path replacement" : "no-edit refresh",
+        explicitStop ? "same-sample refresh and explicit Stop" : "natural End",static_cast<long long>(runEnd));
+    if (explicitStop) return;
+    if (!savedRawStop) {
+        const auto reference = renderNativeCut(NativeCut::TiedStop,true,false,up,{},false,FractionalProbe::TiedNativeStop);
+        const auto held = renderNativeCut(NativeCut::TiedStop,false,false,up,{},false,FractionalProbe::TiedNativeStop);
+        require(held.left == reference.left && held.right == reference.right,
+                "the same-sample native Stop wins before any replacement source lease is acquired");
+        std::printf("Rounded-up prepared cut, tied native Stop: exact old-clock stereo, no new run or receipt\n");
+        const auto mismatched = NativeCut::MismatchedNativeWarp;
+        const auto original = renderNativeCut(mismatched,true,false,up,{},false,FractionalProbe::NaturalEnd);
+        const auto refused = renderNativeCut(mismatched,false,false,up,{},false,FractionalProbe::NaturalEnd);
+        require(original.left == refused.left && original.right == refused.right,
+                "a warmed target with a different Warp slope cannot inherit this exact source placement");
+        std::printf("Rounded-up prepared cut, different native Warp slope: exact old-clock stereo\n");
+    }
+
+    for (const auto mode : {NativeCut::ColdNative,NativeCut::TiedStop,NativeCut::TiedBack}) {
+        const auto reference = renderNativeCut(mode,true,savedRawStop,up,{},false,FractionalProbe::NaturalEnd);
+        const auto held = renderNativeCut(mode,false,savedRawStop,up,{},false,FractionalProbe::NaturalEnd);
+        require(held.left == reference.left && held.right == reference.right,
+                "a cold target or tied command preserves exact old-clock stereo");
+        std::printf("Rounded-up + raw %s %s: both tracks match old-clock stereo\n",
+            savedRawStop ? "Stop" : "Start",mode == NativeCut::ColdNative ? "cold" :
+                mode == NativeCut::TiedStop ? "tied Stop" : "tied Back");
+    }
 }
 
 void exerciseIdleNativeTimedCut() {
@@ -1531,6 +1791,14 @@ void runTimedRawSceneTests() {
     exerciseNativeTimedCut();
     exerciseRoundedNativeTimedCut(false);
     exerciseRoundedNativeTimedCut(true);
+    exerciseFractionalNativeRun(false);
+    exerciseFractionalNativeRun(true);
+    exerciseFractionalNativeRun(true,FractionalProbe::ExplicitStop);
+    exerciseFractionalNativeRun(true,FractionalProbe::WarpEdit);
+#if defined(__linux__)
+    // The Windows WAV reader does not promise delete-sharing for rename.
+    exerciseFractionalNativeRun(true,FractionalProbe::ReplaceAndStop);
+#endif
     exerciseIdleNativeTimedCut();
     exerciseMixerPdcNativeCut();
     for (const auto mode : {"warm", "cold", "different-owner", "restore", "active", "transition"})

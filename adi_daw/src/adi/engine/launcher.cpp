@@ -300,6 +300,20 @@ Launcher::Launcher(std::size_t maximumTracks)
     for (auto& frame : statusBuffers_) frame.rows = std::make_unique<LaunchTrackStatus[]>(maximumTracks);
 }
 
+Launcher::~Launcher() = default;
+
+std::optional<std::pair<std::int64_t,std::int64_t>> Launcher::nativeAnchor(
+        std::int64_t track, std::int64_t clip, std::uint64_t run) noexcept {
+    const auto* item = findTrack(track);
+    if (!item || item->run.serial != run || item->run.clip != clip || item->run.nativePlacement) return {};
+    return std::pair{item->run.anchorTick,item->run.anchorSourceTick};
+}
+
+LaunchPcmPlacement Launcher::nativePlacement(std::int64_t track, std::int64_t clip, std::uint64_t run) noexcept {
+    const auto* item = findTrack(track);
+    return item && item->run.serial == run && item->run.clip == clip ? item->run.nativePlacement : LaunchPcmPlacement{};
+}
+
 bool Launcher::postRegionEdit(const LaunchClipRegionEdit& edit, const LaunchSlot* prepared) noexcept {
     if (edit.track <= 0 || edit.clip <= 0 || edit.incarnation == 0 || edit.run == 0 ||
         !validRegion(edit.region) || edit.rate > ClipUpdateRate::Bar)
@@ -704,6 +718,9 @@ bool Launcher::transition(Track& track, const LaunchBlock& block, const LaunchVi
         track.run = {target->scene,target->clip,position,0,launchVelocity(*target,pending.velocity),
                      ++runSerial_,false,tick,position,position,0,0,target->fade};
         track.run.physicalCueFrame = cue.physicalFrame;
+        if (pending.prepared && previous.serial && target->legato && sink.timedNativePlacement)
+            track.run.nativePlacement = sink.timedNativePlacement(sink.context,*target,previous.serial,
+                                                                  track.run.serial,block.sample+offset);
         if (target->startTick > 0 && target->physicalStartFrame < 0 && !target->legato &&
             !loops(*target) && sink.legacyRawAnchor) {
             track.run.legacyRawAnchorFrame = sink.legacyRawAnchor(sink.context,target->clip,position);
@@ -780,6 +797,10 @@ void Launcher::render(Track& track, const LaunchBlock& block, const LaunchView& 
                 sourceOffset = cursor + static_cast<std::int32_t>(remaining);
                 sourceTick = atSample(block,block.sample + sourceOffset);
             }
+        } else if (slot && track.run.nativePlacement) {
+            projectedEnd = track.run.nativePlacement.end;
+            sourceTick = atSample(block,projectedEnd);
+            sourceOffset = std::max(cursor,offsetForSample(block,projectedEnd));
         } else if (slot) {
             const auto untilEnd = std::max<std::int64_t>(0,sourceEnd(*slot) - track.run.anchorSourceTick);
             sourceTick = add(track.run.anchorTick,untilEnd);
@@ -846,8 +867,8 @@ void Launcher::render(Track& track, const LaunchBlock& block, const LaunchView& 
             edgeTick = atSample(block,block.sample + boundary);
         const auto nextTick = boundary < end ? edgeTick : atSample(block,block.sample + boundary);
         const auto atSourceEdge = slot && sourceOffset == boundary &&
-            (boundary < block.frames || (sourceTick != lastTick &&
-             block.sampleAtTick(block.clock,sourceTick) == block.sample + boundary));
+            (boundary < block.frames || (track.run.nativePlacement ? projectedEnd == block.sample+boundary
+             : sourceTick != lastTick && block.sampleAtTick(block.clock,sourceTick) == block.sample+boundary));
         if (boundary > cursor) {
             auto endSource = track.run.sourceTick;
             if (slot) {
@@ -925,6 +946,9 @@ void Launcher::render(Track& track, const LaunchBlock& block, const LaunchView& 
             track.run.physicalRegion = track.regionEdit->physical;
             track.regionEdit.reset();
             track.run.region = region;
+            if (track.run.nativePlacement && sink.keepsNativePlacement)
+                sink.keepsNativePlacement(sink.context,track.id,track.run.clip,track.run.serial,false);
+            track.run.nativePlacement = {};
             if (const auto& frames = track.run.physicalRegion; frames && lap.startFrame >= 0) {
                 const auto played = std::min(lap.length(),track.run.frames - track.run.pcmAnchorFrame);
                 auto frame = std::max(frames->startFrame,lap.originFrame() + played);
@@ -995,8 +1019,8 @@ Launcher::RetargetResult Launcher::retarget(std::span<const LaunchRequest> reque
             *request.clip <= 0 || request.clip == request.expectedClip || request.expectedRun == 0)
             return RetargetResult::Rejected;
         const auto* track = findTrack(*request.track);
-        if (!track || track->run.clip != *request.expectedClip || track->run.serial != request.expectedRun)
-            return RetargetResult::Rejected;
+        if (!track || track->run.clip != *request.expectedClip || track->run.serial != request.expectedRun ||
+            track->run.nativePlacement) return RetargetResult::Rejected;
         tracks[count++] = *request.track;
     }
     auto* end = tracks.data() + count;
@@ -1145,7 +1169,7 @@ std::optional<std::size_t> Launcher::planTimedSceneActions(const LaunchBlock& bl
     auto count = std::size_t{0};
     for (const auto& track : std::span(activeTracks_,trackCount_)) {
         if (candidate.tracks[static_cast<std::size_t>(&track - activeTracks_)] != track.id ||
-            track.regionEdit || track.run.region || track.run.physicalRegion ||
+            track.regionEdit || track.run.region || track.run.physicalRegion || track.run.nativePlacement ||
             track.user || track.back || track.gateStop || track.follow || track.repeat ||
             track.dueScene || track.sceneFollow) return {};
         const auto action = preparedFollower(track,candidate,pending,block.sample,scene.tick);
@@ -1222,6 +1246,11 @@ bool Launcher::process(const LaunchBlock& block, const LaunchView& view, LaunchS
     discardUnpublishedScene(block);
     const auto now = atSample(block,block.sample);
     const auto active = std::span(activeTracks_,trackCount_);
+    const auto uninterrupted = nextSample_ < 0 || block.sample == nextSample_;
+    for (auto& track : active)
+        if (track.run.nativePlacement && (!sink.keepsNativePlacement ||
+            !sink.keepsNativePlacement(sink.context,track.id,track.run.clip,track.run.serial,uninterrupted)))
+            track.run.nativePlacement = {};
     if (followPass_ != block.followPass) {
         for (auto& track : active) {
             track.followOrdinal = 0;
@@ -1420,6 +1449,8 @@ LaunchTrackStatus Launcher::trackStatus(const Track& track, const LaunchBlock& b
             status.loopLengthTicks = slot->loopEndTick - slot->loopStartTick;
         } else if (lap.startFrame >= 0) {
             status.remainingSamples = std::max<std::int64_t>(0,lap.length() - elapsed);
+        } else if (run.nativePlacement) {
+            status.remainingSamples = std::max<std::int64_t>(0,run.nativePlacement.end-endSample);
         } else if (occupied(slot)) {
             const auto end = add(run.anchorTick,std::max<std::int64_t>(0,slot->endTick - run.anchorSourceTick));
             status.remainingSamples = std::max<std::int64_t>(0,block.sampleAtTick(block.clock,end) - endSample);

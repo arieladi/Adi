@@ -626,8 +626,12 @@ LaunchAudioRuntime::LaunchAudioRuntime(std::shared_ptr<const LaunchAudioProject>
                 if (slot.clip == 0) continue;
                 const auto* pcm = bank.clip(slot.clip);
                 const bool legacyPaged = pcm && pcm->pageReader() && pcm->legacyRaw();
-                if (slot.physicalFrames <= 0 && !legacyPaged) continue;
-                into.push_back({slot, pcm && (legacyPaged || needsRetainedPages(slot,pcm->rate()))
+                const auto* native = pcm ? pcm->warpPageReader() : nullptr;
+                const bool nativeTarget = beforeClock_ && native && slot.legato && !slot.fade &&
+                    slot.mode == LaunchMode::Trigger && slot.loopEndTick <= slot.loopStartTick &&
+                    native->player().linearRePitchExtent(slot.endTick).has_value();
+                if (slot.physicalFrames <= 0 && !legacyPaged && !nativeTarget) continue;
+                into.push_back({slot, pcm && (nativeTarget || legacyPaged || needsRetainedPages(slot,pcm->rate()))
                     ? owner->ownerFor(*pcm) : nullptr});
             }
         };
@@ -673,11 +677,12 @@ void LaunchAudioDriver::collectPinnedSourceOwners() noexcept {
 }
 
 std::shared_ptr<LaunchPinnedSource> LaunchAudioDriver::ownerFor(const LaunchAudioClip& clip) {
-    const SourceKey key{clip.pageReader(),clip.clip()};
+    const auto* warp = clip.warpPageReader();
+    const SourceKey key{warp ? static_cast<const void*>(warp) : static_cast<const void*>(clip.pageReader()),clip.clip()};
     if (!key.reader) return {};
     const auto position = sourceOwners_.lower_bound(key);
     if (position != sourceOwners_.end() && !(key < position->first)) return position->second;
-    auto shared = clip.shareRawPages();
+    auto shared = warp ? clip.shareWarpPages() : clip.shareRawPages();
     if (!shared) return {};
     auto owner = std::make_shared<LaunchPinnedSource>(std::move(*shared));
     sourceOwners_.emplace_hint(position,key,owner);
@@ -733,6 +738,19 @@ void LaunchAudioDriver::retireRun(std::int64_t track, std::uint64_t run) noexcep
     endedRetainedRun_ = true;
 }
 
+void LaunchAudioDriver::retainNativeRun(const LaunchSlot& slot,std::uint64_t run,std::uint64_t incarnation,
+                                       std::uint64_t gain,LaunchPinnedSource& source) noexcept {
+    auto* end = retained_.data()+retainedCount_;
+    auto* at = std::lower_bound(retained_.data(),end,slot.track,[](const Retained& entry,std::int64_t track) {
+        return entry.track < track;
+    });
+    // Timed reservation proved capacity and that this track has no lease.
+    source.leases.fetch_add(1,std::memory_order_relaxed);
+    std::move_backward(at,end,end+1);
+    *at = {slot.track,slot.clip,run,incarnation,gain,&source,slot};
+    ++retainedCount_;
+}
+
 void LaunchAudioDriver::finishRanges() noexcept {
     while (retiringCount_ != 0)
         retiring_.data()[--retiringCount_]->leases.fetch_sub(1,std::memory_order_release);
@@ -757,13 +775,25 @@ void LaunchAudioDriver::suspend() noexcept {
 }
 
 void LaunchAudioDriver::discardIncompatiblePinnedRuns(const LaunchAudioRuntime* after,
-                                                       std::int64_t sample) noexcept {
+                                                       std::int64_t sample,bool compatibleNativeClock) noexcept {
     finishRanges();
     std::size_t retained = 0;
     for (std::size_t index = 0; index < retainedCount_; ++index) {
         auto& entry = retained_.data()[index];
         const auto* next = after ? after->pinnedCandidate(sample,entry.track,entry.clip) : nullptr;
-        if (next && after->incarnation() == entry.incarnation && samePinnedShape(entry.slot,next->slot)) {
+        if (const auto* previousWarp = entry.source->pcm.warpPageReader()) {
+            const auto* nextWarp = next && next->source ? next->source->pcm.warpPageReader() : nullptr;
+            const auto mapEnd = previousWarp->player().linearRePitchExtent(entry.slot.endTick);
+            if (compatibleNativeClock && nextWarp && after->incarnation() == entry.incarnation &&
+                samePinnedShape(entry.slot,next->slot) && mapEnd &&
+                mapEnd == nextWarp->player().linearRePitchExtent(next->slot.endTick)) {
+                // Keep the opened reader under the same authored mapping,
+                // even when the new bank opened the same path.
+                retained_.data()[retained++] = entry;
+            } else {
+                entry.source->leases.fetch_sub(1,std::memory_order_release);
+            }
+        } else if (next && after->incarnation() == entry.incarnation && samePinnedShape(entry.slot,next->slot)) {
             retained_.data()[retained++] = entry;
         } else if (next && after->incarnation() == entry.incarnation && next->source.get() == entry.source &&
                    (samePinnedEndOrigin(entry.slot,next->slot) || pinnedStartAdvance(entry.slot,next->slot) > 0)) {
@@ -812,7 +842,8 @@ void LaunchAudioDriver::retainPinnedRuns(const LaunchAudioRuntime& before, const
         auto& driver = call.driver;
         const auto* old = call.before.pinnedCandidate(call.sample,track,clip);
         const auto* next = call.after.pinnedCandidate(call.sample,track,clip);
-        if (!old || !old->source || !next) return false;
+        // Native leases are admitted only by the matching timed launch.
+        if (!old || !old->source || !old->source->pcm.pageReader() || !next) return false;
         const bool sameSource = old->source == next->source;
         const bool editedEnd = sameSource && samePinnedEndOrigin(old->slot,next->slot);
         const auto startAdvance = sameSource && call.resumeRevision ? pinnedStartAdvance(old->slot,next->slot) : 0;
@@ -1098,14 +1129,44 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
                 finish();
                 return false;
             }
-            // A shared inverse preserves the captured run anchor even when the
-            // authored event rounds down to this sample.
             const auto sampledTick = previous.tickAtSample(previous.clock,clockSample_);
-            if (sampledTick > tick || candidate.tickAtSample(candidate.clock,clockSample_) != sampledTick) {
+            const auto newSampledTick = candidate.tickAtSample(candidate.clock,clockSample_);
+            const auto roundedUp = sampledTick > tick && newSampledTick != sampledTick;
+            auto placement = native->player().launchAt(static_cast<double>(tick),static_cast<double>(action.cue.tick));
+            const Candidate* nativeOwner = nullptr;
+            if (roundedUp && !idleNative) {
+                nativeOwner = pinnedCandidate(clockSample_,action.track,action.clip);
+                if (!nativeOwner || !nativeOwner->source || nativeOwner->source->pcm.warpPageReader() != native ||
+                    driver.retainedCount_ == driver.retained_.size() || driver.findRetained(action.track,driver.retainedCount_)) {
+                    finish();
+                    return false;
+                }
+                const auto view = beforeClock_->view();
+                const auto* outgoingPcm = beforeClock_->clip(action.outgoingClip);
+                const auto* oldPlayer = outgoingPcm ? outgoingPcm->warpPlayer() : nullptr;
+                const auto anchor = driver.launcher_.nativeAnchor(action.track,action.outgoingClip,action.outgoingRun);
+                const auto before = std::ranges::find(view.slots,action.outgoingClip,&LaunchSlot::clip);
+                const auto after = std::ranges::find(candidateView.slots,action.clip,&LaunchSlot::clip);
+                if (!oldPlayer || !anchor || before == view.slots.end() || after == candidateView.slots.end() ||
+                    before->startTick != after->startTick || before->endTick != after->endTick ||
+                    before->track != action.track || after->track != action.track) {
+                    finish();
+                    return false;
+                }
+                const auto oldGeometry = oldPlayer->linearRePitchExtent(before->endTick);
+                const auto newGeometry = native->player().linearRePitchExtent(after->endTick);
+                const auto oldPlacement = oldPlayer->launchAt(static_cast<double>(anchor->first),static_cast<double>(anchor->second));
+                const auto phase = oldPlayer->fixedSourcePhase(oldPlacement,clockSample_);
+                if (!oldGeometry || oldGeometry != newGeometry || !phase ||
+                    *phase < static_cast<double>(after->startTick) || *phase >= static_cast<double>(after->endTick)) {
+                    finish();
+                    return false;
+                }
+                placement = native->player().launchAtFrame(clockSample_,*phase,after->endTick);
+            } else if (sampledTick > tick || newSampledTick != sampledTick) {
                 finish();
                 return false;
             }
-            const auto placement = native->player().launchAt(static_cast<double>(tick),static_cast<double>(action.cue.tick));
             if (!placement || placement.firstFrame != clockSample_ || placement.endFrame < clockSample_ + candidate.frames ||
                 !native->reserveCue({placement,clockSample_},candidate.frames,{})) {
                 finish();
@@ -1114,6 +1175,11 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
             ranges.warpCuePages = native;
             ranges.cueClip = action.clip;
             ranges.timedWarpCueTick = action.cue.tick;
+            if (nativeOwner) {
+                ranges.timedWarpPlacement = {placement.sourceOrigin,placement.firstFrame,placement.endFrame};
+                ranges.timedWarpOutgoingRun = action.outgoingRun;
+                ranges.timedWarpOwner = nativeOwner;
+            }
             continue;
         }
         auto* reader = pcm ? pcm->pageReader() : nullptr;
@@ -1173,6 +1239,9 @@ void LaunchAudioRuntime::finish() noexcept {
             ranges.warpCuePages->releaseCue();
             ranges.warpCuePages = nullptr;
             ranges.timedWarpCueTick = -1;
+            ranges.timedWarpPlacement = {};
+            ranges.timedWarpOutgoingRun = 0;
+            ranges.timedWarpOwner = nullptr;
         }
     }
 }
@@ -1543,6 +1612,21 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
         const auto* pages = pcm ? pcm->warpPageReader() : nullptr;
         return pages && !pages->wholeSourceFitsPageCache() &&
             nativeLinkedTarget(target,*pages,LaunchCueAdmission::MusicalLinked,call.runtime.maxFrames_);
+    }, [](void* state, const LaunchSlot& target, std::uint64_t outgoingRun,std::uint64_t incomingRun,
+           std::int64_t sample) noexcept -> LaunchPcmPlacement {
+        auto& call = *static_cast<Context*>(state);
+        const auto* ranges = call.runtime.trackRanges(target.track);
+        if (!ranges || ranges->cueClip != target.clip || ranges->timedWarpOutgoingRun != outgoingRun ||
+            ranges->timedWarpPlacement.first != sample || !ranges->timedWarpOwner) return {};
+        call.driver.retainNativeRun(target,incomingRun,call.incarnation,call.runtime.gainRevision(),
+                                   *ranges->timedWarpOwner->source);
+        return ranges->timedWarpPlacement;
+    }, [](void* state,std::int64_t track,std::int64_t clip,std::uint64_t run,bool continuous) noexcept {
+        auto& liveDriver = static_cast<Context*>(state)->driver;
+        const auto* entry = liveDriver.retainedFor(track,clip,run);
+        if (!entry || !entry->source->pcm.warpPageReader()) return false;
+        if (!continuous) liveDriver.retireRun(track,run);
+        return continuous;
     }};
     while (context.offset < frames) {
         block.sample = transport.sampleAt(context.offset);
@@ -1657,7 +1741,9 @@ void LaunchAudioRuntime::add(LaunchAudioDriver& driver, const LaunchAudioProject
     if (!ranges.midi.empty()) ranges.midi.data()[ranges.size] = {section, block, base};
     const auto* retained = driver.retainedFor(section.track,section.clip,section.run);
     const auto* declared = retained ? pinnedCandidate(block.sample,section.track,section.clip) : nullptr;
-    const auto* pinned = declared && samePinnedShape(retained->slot,declared->slot) ? retained->source : nullptr;
+    const auto exact = driver.launcher_.nativePlacement(section.track,section.clip,section.run);
+    const auto* pinned = retained && ((exact && retained->source->pcm.warpPageReader()) ||
+        (declared && samePinnedShape(retained->slot,declared->slot))) ? retained->source : nullptr;
     const auto* bankClip = media.clip(section.clip);
     const auto* pcm = pinned ? &pinned->pcm : bankClip;
     const auto anchor = section.physicalSourceAnchorFrame >= 0 ? section.physicalSourceAnchorFrame
@@ -1683,7 +1769,7 @@ void LaunchAudioRuntime::add(LaunchAudioDriver& driver, const LaunchAudioProject
         const auto first = block.sample + section.offset + skip;
         const LaunchWarpPosition warp{first,section.clockAnchorTick,section.clockAnchorSourceTick};
         ranges.items.data()[ranges.size++] = {base + section.offset + skip, frames, pcm, firstSource,
-            section.velocity * multiplier, fadeElapsed, warp, sourceEnd};
+            section.velocity * multiplier, fadeElapsed, warp, sourceEnd, exact};
         if (tapePcm) {
             (void)capture->appendPcmRange({section.track, section.clip, section.run, first, first + frames, firstSource,
                 section.regionIsLiveEdit, multiplier});
@@ -1761,6 +1847,8 @@ void LaunchAudioRuntime::overlay(std::int64_t track, const NodeIo& node, std::sp
             std::min<std::int64_t>(advance, std::numeric_limits<std::int64_t>::max() - range->fadeElapsed);
         auto warp = range->warp;
         warp.frame += std::min<std::int64_t>(advance,std::numeric_limits<std::int64_t>::max()-warp.frame);
+        if (range->exact && range->pcm && range->pcm->renderWarp(io,start,finish-start,warp,
+                range->velocity,fadeElapsed,false,&range->exact)) continue;
         renderLaunchAudio(io, start, finish - start, available ? range->pcm : nullptr,
                           available ? range->sourceFrame + advance : 0, range->velocity, fadeElapsed, warp,
                           range->sourceEndFrame);

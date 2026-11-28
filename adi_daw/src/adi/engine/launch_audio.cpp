@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/engine/launch_audio.hpp"
+#include "adi/engine/launcher.hpp"
 
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -149,6 +150,10 @@ bool LaunchAudioClip::allWarpPhasesPrimed() const noexcept {
     return warp_ || (pagedWarp_ && pagedWarp_->allPhasesPrimed());
 }
 
+const WarpClipPlayer* LaunchAudioClip::warpPlayer() const noexcept {
+    return pagedWarp_ ? &pagedWarp_->player() : warp_ ? &warp_->player : nullptr;
+}
+
 std::int64_t LaunchAudioClip::frameForTick(std::int64_t tick, double bpm) const noexcept {
     return frameForTick(tick,bpm,rate_,firstTick_);
 }
@@ -214,14 +219,20 @@ bool LaunchAudioClip::reserveWarpCue(LaunchWarpPosition position, std::int32_t f
 bool LaunchAudioClip::renderWarp(const AudioIo& io, std::int32_t offset, std::int32_t count,
                                  LaunchWarpPosition position, double gain, std::int64_t fadeElapsed,
                                  bool tail) const noexcept {
+    return renderWarp(io,offset,count,position,gain,fadeElapsed,tail,nullptr);
+}
+
+bool LaunchAudioClip::renderWarp(const AudioIo& io, std::int32_t offset, std::int32_t count,
+                                 LaunchWarpPosition position, double gain, std::int64_t fadeElapsed,
+                                 bool tail, const LaunchPcmPlacement* exact) const noexcept {
     if (!followsTempo()) return false;
     auto* pages = pagedWarp_.get();
     const auto& player = pages ? pages->player() : warp_->player;
     const auto sourceChannels = pages ? pages->channels() : warp_->channels;
     const auto channelMode = pages ? pages->channelMode() : warp_->channelMode;
     const auto sourceGain = pages ? pages->gain() : warp_->gain;
-    const auto placement = player.launchAt(static_cast<double>(position.anchorTick),
-                                           static_cast<double>(position.anchorSourceTick));
+    const auto placement = exact ? WarpClipPlayer::Placement{exact->sourceOrigin,exact->first,exact->end}
+        : player.launchAt(static_cast<double>(position.anchorTick),static_cast<double>(position.anchorSourceTick));
     struct Input { const float* data; std::uint64_t frames; std::uint16_t channels; } input{
         samples_.data(), samples_.size()/sourceChannels, sourceChannels};
     const audio::WarpStreamInput reader{&input, [](void* state, std::int64_t frame, std::uint16_t ch) noexcept {

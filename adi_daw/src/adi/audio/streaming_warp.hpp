@@ -90,6 +90,10 @@ public:
     [[nodiscard]] double sourceAtTick(double tick) const noexcept;
     [[nodiscard]] double tickAtSource(double frame) const noexcept;
 
+    [[nodiscard]] std::optional<WarpMarker> linearRePitchExtent() const noexcept {
+        return mode_ == WarpMode::RePitch && markers_.size() == 2 ? std::optional{markers_.back()} : std::nullopt;
+    }
+
 private:
     struct Slice {
         std::int64_t frame;

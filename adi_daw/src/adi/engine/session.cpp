@@ -3988,7 +3988,9 @@ bool Session::TimingView::readyToAdopt(const GraphTransportState* before) const 
         if (!delayedSourceReadiness(requested,spec.maxFrames,true)) return false;
     }
     if (driver) {
-        driver->discardIncompatiblePinnedRuns(compatibleFormat ? launchAudio.get() : nullptr,position);
+        const auto compatibleNativeClock = previous->tempoRevision == tempoRevision &&
+            previous->spec.precision == spec.precision && previous->spec.delayCompensation == spec.delayCompensation;
+        driver->discardIncompatiblePinnedRuns(compatibleFormat ? launchAudio.get() : nullptr,position,compatibleNativeClock);
         // A prepared Scene already owns its outgoing bank through the cut.
         // Only an ordinary handover needs a separate lease for the running pager.
         if (compatibleFormat && previous->launchAudio && launchAudio && (dropped || !preparedScene))
