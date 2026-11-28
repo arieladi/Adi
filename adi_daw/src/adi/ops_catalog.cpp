@@ -39,6 +39,7 @@
 #include "adi/note_diff_ops.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
+#include "adi/store_rows.hpp"
 #include "adi/cue_settings.hpp"
 #include "adi/transport_settings.hpp"
 #include "adi/marker_ops.hpp"
@@ -754,24 +755,22 @@ Payload captureUnwarpedTempoLengths(SQLite::Database& db, const Payload& p, bool
     Payload lengths = Payload::array();
     if (!clips.executeStep()) return lengths;
 
-    engine::TempoMap oldTempo, newTempo;
+    std::vector<rows::TempoEvent> oldTempo, newTempo;
     const auto position = detail::signedInteger(p.at("pos"));
     SQLite::Statement points(db, "SELECT pos_ticks,bpm,curve,tension FROM tempo_map ORDER BY pos_ticks,id");
     while (points.executeStep()) {
-        const engine::TempoEvent event{points.getColumn(0).getInt64(),points.getColumn(1).getDouble(),
-                                       points.getColumn(2).getInt(),points.getColumn(3).getDouble()};
-        oldTempo.events.push_back(event);
-        if (event.posTicks != position) newTempo.events.push_back(event);
+        const rows::TempoEvent event{points.getColumn(0).getInt64(),points.getColumn(1).getDouble(),
+                                     points.getColumn(2).getInt64(),points.getColumn(3).getDouble()};
+        oldTempo.push_back(event);
+        if (event.posTicks != position) newTempo.push_back(event);
     }
     if (insert) {
-        const auto at = std::ranges::lower_bound(newTempo.events, position, {}, &engine::TempoEvent::posTicks);
-        newTempo.events.insert(at, engine::TempoEvent{position, p.at("bpm").get<double>(),
-                                                     p.value("curve", 0), p.value("tension", 0.0)});
+        const auto at = std::ranges::lower_bound(newTempo, position, {}, &rows::TempoEvent::posTicks);
+        newTempo.insert(at, rows::TempoEvent{position, p.at("bpm").get<double>(),
+                                           p.value("curve", std::int64_t{0}), p.value("tension", 0.0)});
     }
-    for (auto* map : {&oldTempo, &newTempo})
-        if (map->events.empty() || map->events.front().posTicks > 0)
-            map->events.insert(map->events.begin(), {0,120,0});
 
+    // Use the playback lead-in when older saved maps have no tick-zero row.
     // The journal projects seconds and whole ticks independently of device rate.
     const engine::WarpArrangementClock before(oldTempo, 1.0), after(newTempo, 1.0);
     do {
