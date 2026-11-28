@@ -325,7 +325,9 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     const auto period = step/tickUnits*frameUnits;
     if (first <= position.frame || period <= 0) return wraps;
     const auto resets = 1 + (end-1-first)/period;
-    const auto explicitLimit = scheduled ? static_cast<std::int64_t>(wraps.positions.size()) : 1;
+    // The explicit planner handles just one grid reset after an ordinary wrap.
+    const auto explicitLimit = scheduled && !ordinaryWrapCandidate
+        ? static_cast<std::int64_t>(wraps.positions.size()) : 1;
     if (resets <= explicitLimit || resets > (exactCueTickLimit-restart.tick)/step) return wraps;
     std::optional<LaunchWarpPosition> ordinaryWrap;
     if (scheduled && looping) {
