@@ -1152,11 +1152,13 @@ std::optional<std::size_t> Launcher::planTimedSceneActions(const LaunchBlock& bl
         const bool savedStop = cell && cell->clip == 0 && cell->hasStop && action && action->action == Action::Stop;
 
         const auto& run = track.run;
-        if ((continues || savedStop) && run.clip == 0 && run.serial == 0) {
+        const bool idle = run.clip == 0 && run.serial == 0;
+        const bool clearIdle = !run.fade && run.physicalCueFrame < 0 && run.legacyRawAnchorFrame < 0 &&
+            run.completedLoops == 0;
+        if ((continues || savedStop) && idle) {
             // Both empty cells can act on a clear track without a source.
             // An active run at End still follows the live-run path.
-            if (run.fade || run.physicalCueFrame >= 0 || run.legacyRawAnchorFrame >= 0 || run.completedLoops != 0)
-                return {};
+            if (!clearIdle) return {};
             const auto kind = savedStop ? TimedSceneActionKind::Stop : TimedSceneActionKind::KeepIdle;
             result[count++] = {kind,track.id,0,0,0,{}};
             continue;
@@ -1188,15 +1190,19 @@ std::optional<std::size_t> Launcher::planTimedSceneActions(const LaunchBlock& bl
             if (endTick != lastTick && block.sampleAtTick(block.clock,endTick) <= block.sample)
                 sourceTick = sourceEnd(*previous);
         }
-        if (target.physicalFrames <= 0 &&
-            (!target.legato || !previous || !run.serial || previous->clip == target.clip ||
-             lap.startFrame >= 0 || loops(target) || loops(*previous) || !block.tickAtSample ||
-             sourceTick < previous->startTick ||
-             sourceTick >= sourceEnd(*previous))) return {};
+        if (target.physicalFrames <= 0) {
+            if (!target.legato || loops(target) || !block.tickAtSample) return {};
+            if (idle) {
+                if (!clearIdle) return {};
+            } else if (!previous || !run.serial || previous->clip == target.clip || lap.startFrame >= 0 ||
+                       loops(*previous) || sourceTick < previous->startTick || sourceTick >= sourceEnd(*previous)) {
+                return {};
+            }
+        }
         auto cue = cueFromPrevious(target,previous,lap,run.frames-run.pcmAnchorFrame,sourceTick);
         // An idle track opens its first physical lap at saved Start. Keep
         // that exact aperture in the plan even when no phase was inherited.
-        if (run.clip == 0 && run.serial == 0 && target.physicalFrames > 0)
+        if (idle && target.physicalFrames > 0)
             cue.physicalFrame = target.physicalStartFrame;
         result[count++] = {TimedSceneActionKind::Start,track.id,target.clip,run.clip,run.serial,cue};
     }

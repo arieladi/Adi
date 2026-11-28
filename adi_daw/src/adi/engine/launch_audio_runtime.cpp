@@ -849,7 +849,11 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
     for (std::size_t index = 0; index < actions.size(); ++index) {
         const auto& action = actions[index];
         auto& ranges = ranges_.data()[index];
-        const bool needsIdleClearance = action.kind == TimedSceneActionKind::KeepIdle ||
+        const auto* pcm = project_->clip(action.clip);
+        auto* native = pcm ? pcm->warpPageReader() : nullptr;
+        const bool idleNative = native && action.kind == TimedSceneActionKind::Start &&
+            action.outgoingRun == 0 && action.outgoingClip == 0;
+        const bool needsIdleClearance = idleNative || action.kind == TimedSceneActionKind::KeepIdle ||
             (action.kind == TimedSceneActionKind::Stop && action.outgoingRun == 0);
         if (needsIdleClearance) {
             const auto tails = std::span(driver.tails_).first(driver.tailCount_);
@@ -859,14 +863,13 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
                 finish();
                 return false;
             }
-            continue;
         }
-        if (action.kind == TimedSceneActionKind::Stop) continue;
-        const auto* pcm = project_->clip(action.clip);
-        if (auto* native = pcm ? pcm->warpPageReader() : nullptr) {
+        if (action.kind == TimedSceneActionKind::Stop || action.kind == TimedSceneActionKind::KeepIdle)
+            continue;
+        if (native) {
             const auto tick = candidate.preparedScene->tick;
             if (actions.size() != 2 || action.kind != TimedSceneActionKind::Start ||
-                (!nativeWithSavedStop && (startCount != 2 || inherited != 2 ||
+                (!nativeWithSavedStop && (startCount != 2 || inherited != (idleNative ? 1u : 2u) ||
                                           actions[1 - index].cue.physicalFrame < 0)) ||
                 action.cue.physicalFrame >= 0 || ranges.cuePages || ranges.warpCuePages ||
                 !previous.tickAtSample || !previous.sampleAtTick || !candidate.tickAtSample ||

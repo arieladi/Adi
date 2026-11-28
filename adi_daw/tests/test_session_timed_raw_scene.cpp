@@ -5,7 +5,11 @@
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/edit_rows.hpp"
 #include "adi/engine/clip_playback.hpp"
+#include "adi/engine/launch_audio_runtime.hpp"
+#include "adi/engine/launch_paged_audio.hpp"
+#include "adi/engine/launch_warp_source.hpp"
 #include "adi/engine/launcher.hpp"
 #include "adi/engine/project_view.hpp"
 #include "adi/engine/session.hpp"
@@ -27,6 +31,7 @@
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <semaphore>
 #include <span>
 #include <stdexcept>
@@ -83,10 +88,10 @@ constexpr std::int32_t savedDelay = 2048;
 constexpr std::array<float,2> dryImpulse{0.5f,-0.1875f};
 
 void persistSlot(Store& store, const std::filesystem::path& directory, std::size_t index, bool stereo,
-                 std::int64_t impulseFrame = -1) {
+                 std::int64_t impulseFrame, bool nativeLast) {
     const auto id = clips[index];
     const bool legato = index >= 2;
-    const auto track = static_cast<std::int64_t>(index % 2 + 1);
+    const auto track = static_cast<std::int64_t>((index + static_cast<std::size_t>(nativeLast)) % 2 + 1);
     const std::int64_t startNs = starts[index] * 1'000'000'000 / rate;
     const auto name = std::to_string(id) + ".wav";
     const auto path = directory / name;
@@ -129,7 +134,7 @@ void persistSlot(Store& store, const std::filesystem::path& directory, std::size
 }
 
 std::unique_ptr<Store> persistedProject(const test::TempDirectory& folder, Clock clock, bool stereo = false,
-                                       std::int32_t delay = 0, std::int64_t impulseFrame = -1) {
+                                       std::int32_t delay = 0, std::int64_t impulseFrame = -1, bool nativeLast = false) {
     StoreError error{};
     const auto project = folder.path() / "song.adi";
     auto store = Store::createEmpty(project,error);
@@ -150,7 +155,7 @@ std::unique_ptr<Store> persistedProject(const test::TempDirectory& folder, Clock
         early.bind(1,-delay); early.exec();
     }
     for (std::size_t index = 0; index < clips.size(); ++index)
-        persistSlot(*store,folder.path(),index,stereo,impulseFrame);
+        persistSlot(*store,folder.path(),index,stereo,impulseFrame,nativeLast);
     store.reset();
     store = Store::open(project,error);
     require(static_cast<bool>(store),"reopen the saved Session scenes and sources");
@@ -243,11 +248,11 @@ g::Status attemptStructuralPreview(g::Coordinator& coordinator) {
     return attempted.status;
 }
 
-bool postOldSlot(Session& session, std::size_t index) {
+bool postOldSlot(Session& session, std::size_t index, std::int64_t track = 0) {
     LaunchRequest request;
     request.kind = LaunchRequestKind::SlotPress;
     request.incarnation = session.launchIncarnation();
-    request.track = static_cast<std::int64_t>(index + 1);
+    request.track = track ? track : static_cast<std::int64_t>(index + 1);
     request.scene = 10;
     request.clip = clips[index];
     return session.postLaunchGesture({&request,1});
@@ -730,7 +735,47 @@ struct NativeCutPcm {
     std::int64_t oldInverse = 0, selectedInverse = 0, oldCue = 0, nativeCue = 0, prefixCue = 0;
 };
 
-NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, Clock clock = {}) {
+void verifyIdleNativeStartWindow(const Store& store, Clock clock, std::int64_t savedStart, bool cold) {
+    TempoMap clockMap;
+    clockMap.events = {{0,static_cast<double>(clock.before),0},{bar,static_cast<double>(clock.after),0}};
+    const auto project = readClipProject(store,rows::readModel(store),true);
+    std::vector<std::string> problems;
+    const auto bank = prepareStoredLaunchProject(*project,clockMap,rate,2,blockFrames,1,problems,
+        kSessionResidentPcmBudget,static_cast<double>(clock.after),{},{},true);
+    require(bank && problems.empty(),"prepare an independent candidate bank for the saved native aperture");
+    const auto* raw = bank->clip(clips[3]);
+    auto* rawPages = raw ? raw->pageReader() : nullptr;
+    require(rawPages && rawPages->reserveCue(clips[3],starts[3] + 8000,blockFrames,false,false),
+            "the earlier raw action has a warm inherited aperture");
+    rawPages->releaseCue(clips[3]);
+    const auto* pcm = bank->clip(clips[2]);
+    auto* pages = pcm ? pcm->warpPageReader() : nullptr;
+    require(pages && !pages->wholeSourceFitsPageCache(),"the saved target uses a genuinely bounded native pager");
+    const auto ready = [&](const WarpClipPlayer::Placement& placement) {
+        if (!pages->reserveCue({placement,placement.firstFrame},blockFrames,{})) return false;
+        pages->releaseCue();
+        return true;
+    };
+    const auto source = static_cast<double>(savedStart);
+    const auto primed = pages->player().launchAt(source,source);
+    const auto performed = pages->player().launchAt(static_cast<double>(bar),source);
+    require(primed && performed && performed.firstFrame == clock.cut && ready(primed),
+            "only the owner pre-cut Start aperture is required to be primed");
+    require(ready(performed) != cold,
+            "the performed aperture independently witnesses the required warm or missing native page");
+}
+
+NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, Clock clock = {},
+                             std::optional<std::int64_t> idleNativeFrame = {}) {
+    const bool idleNative = idleNativeFrame.has_value();
+    const auto rawTrack = std::int64_t{idleNative ? 1 : 2};
+    const auto nativeTrack = std::int64_t{idleNative ? 2 : 1};
+    const auto savedNativeTick = idleNativeFrame.value_or(0) * textproj::kPPQ / (rate/2);
+    const auto readRoles = [&](const Session& session) {
+        auto rows = trackStates(session);
+        if (idleNative) std::swap(rows[0],rows[1]);
+        return rows;
+    };
     const bool coldNative = mode == NativeCut::ColdNative;
     const bool coldRaw = mode == NativeCut::ColdRaw;
     const bool back = mode == NativeCut::TiedBack;
@@ -738,12 +783,12 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
     const bool stopped = mode == NativeCut::TiedStop || back;
     const bool guard = mode == NativeCut::FullWindowGuard;
     const bool changesClock = mode == NativeCut::Warm;
-    clock.opensAtCut |= stopped;
+    clock.opensAtCut |= stopped || idleNative;
     const auto end = clock.cut + 3 * blockFrames;
     const auto warmNativeStart = clock.cut - 2000;
     const auto offerScene = !reference || changesClock;
     test::TempDirectory folder{"mixed_exact_native_cut",reference ? "reference" : "paged"};
-    auto store = persistedProject(folder,clock,true);
+    auto store = persistedProject(folder,clock,true,/*delay=*/0,/*impulseFrame=*/-1,idleNative);
     {
         auto& db = store->db();
         SQLite::Transaction write(db);
@@ -759,6 +804,11 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
                                   " WHERE clip_id IN (101,102)");
         warp.bind(1,markers.bytes.data(),static_cast<int>(markers.bytes.size()));
         warp.exec();
+        if (idleNative) {
+            SQLite::Statement start(db,"UPDATE clips SET content_offset_ticks=? WHERE id=102");
+            start.bind(1,savedNativeTick);
+            start.exec();
+        }
         if (reference && changesClock) db.exec("UPDATE clip_launch SET ram_mode=1 WHERE clip_id=102");
         if (savedRawStop) {
             db.exec("UPDATE clip_slots SET clip_id=NULL,has_stop=1 WHERE track_id=2 AND scene_id=20;"
@@ -773,6 +823,8 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
     StoreError storeError{};
     store = Store::open(folder.path() / "song.adi",storeError);
     require(static_cast<bool>(store),"reopen the two-track raw and native Warp Scene");
+    if (!reference && idleNative && (changesClock || coldNative))
+        verifyIdleNativeStartWindow(*store,clock,savedNativeTick,coldNative);
 
     Session session;
     session.graph().setFadeFrames(0);
@@ -784,25 +836,26 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
     Playback playback{session,pcm.left,clock,pcm.right};
     const auto initialAllocations = test::sceneClockCallbackAllocations();
     const auto initialFileIo = audio::callbackFileIo.load();
-    if (coldNative || coldRaw) {
+    if ((coldNative && !idleNative) || coldRaw) {
         playback.through(blockFrames);
         require(postOldSlot(session,coldNative ? 0u : 1u),
                 "start the cold target's outgoing run far beyond its initial raw window");
     }
     if (!coldRaw && !idleRaw) {
         playback.through(clock.cut - 8000);
-        require(postOldSlot(session,1),"start the pinned raw run with a warm inherited cue");
+        require(postOldSlot(session,1,rawTrack),"start the pinned raw run with a warm inherited cue");
     }
-    if (!coldNative) {
+    if (!coldNative && !idleNative) {
         playback.through(warmNativeStart);
         require(postOldSlot(session,0),"start the native run shortly before the future exact cue");
     }
     playback.through(clock.prepareAt());
-    const auto old = trackStates(session);
-    require(old[0].clip == clips[0] && old[0].run != 0,"the outgoing native run is live at the offer");
+    const auto old = readRoles(session);
+    require(idleNative ? old[0].clip == 0 && old[0].run == 0 : old[0].clip == clips[0] && old[0].run != 0,
+            "the native track has the expected run state at the offer");
     require(idleRaw ? old[1].clip == 0 && old[1].run == 0 : old[1].clip == clips[1] && old[1].run != 0,
             "the raw track has the expected driver-run identity");
-    const auto started = idleRaw ? 1u : 2u;
+    const auto started = idleRaw || idleNative ? 1u : 2u;
     require(playback.transitionCount == started && playback.sceneCount == 0,
             "only manual starts occurred before preparing the mixed Scene");
 
@@ -810,7 +863,7 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
         const auto projected = session.beginRender();
         require(projected.sampleAtTick(bar) == clock.cut,"the old clock projects the authored event to the cut");
         pcm.oldInverse = projected.tickAtSample(clock.cut);
-        pcm.oldCue = pcm.oldInverse - projected.tickAtSample(warmNativeStart);
+        pcm.oldCue = idleNative ? savedNativeTick : pcm.oldInverse - projected.tickAtSample(warmNativeStart);
     }
     if (offerScene) {
         const auto admitted = session.prepareSceneLaunch(*store,20,bar);
@@ -824,24 +877,24 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
     }
     if (clock.opensAtCut) {
         playback.through(clock.cut);
-        pcm.prefixCue = trackStates(session)[0].sourceTick;
+        pcm.prefixCue = readRoles(session)[0].sourceTick;
     }
     if (stopped) {
         if (back) {
             LaunchRequest request;
             request.kind = LaunchRequestKind::BackToArrangement;
             request.incarnation = session.launchIncarnation();
-            request.track = 2;
+            request.track = rawTrack;
             require(session.postLaunchGesture({&request,1}),"queue independent Back on the exact old Bar");
         } else {
             OpRequest stop;
             stop.opType = "session.stopTrack";
-            stop.payload = {{"track",2},{"incarnation",session.launchIncarnation()}};
+            stop.payload = {{"track",rawTrack},{"incarnation",session.launchIncarnation()}};
             require(OpJournal(*store).commit(stop).ok,"queue the independent raw Stop on the exact old Bar");
         }
     }
     playback.through(end);
-    const auto after = trackStates(session);
+    const auto after = readRoles(session);
     {
         const auto selected = session.beginRender();
         require(selected.sampleAtTick(bar) == clock.cut,"the rendered clock projects the same authored cut sample");
@@ -855,15 +908,16 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
         require(playback.openCrossingBpm == clock.before,"the outer callback opens on the old published clock");
     require(session.graph().currentGraph()->latencySamples() == 0,"the performed clock keeps both routes unshifted");
     if (changesClock) {
-        const auto& native = playback.transitions[2];
-        const auto& raw = playback.transitions[3];
+        const auto& native = playback.transitions[started + (idleNative ? 1u : 0u)];
+        const auto& raw = playback.transitions[started + (idleNative ? 0u : 1u)];
         pcm.nativeCue = native.sourceTick;
-        const auto expected = reference ? pcm.oldCue + pcm.selectedInverse - pcm.oldInverse : pcm.oldCue;
+        const auto expected = reference && !idleNative ? pcm.oldCue + pcm.selectedInverse - pcm.oldInverse : pcm.oldCue;
         require(playback.scenes[0].sample == clock.cut && playback.scenes[0].tick == bar &&
                 playback.scenes[0].tempoBpm == clock.after && native.sample == clock.cut && raw.sample == clock.cut &&
                 native.tick == bar && raw.tick == bar &&
+                native.track == nativeTrack && raw.track == rawTrack && native.oldClip == old[0].clip &&
                 native.oldRun == old[0].run && native.newClip == clips[2] && native.sourceTick == expected &&
-                (!clock.opensAtCut || pcm.nativeCue == pcm.prefixCue) &&
+                (idleNative || !clock.opensAtCut || pcm.nativeCue == pcm.prefixCue) &&
                 raw.oldRun == old[1].run && raw.newClip == (savedRawStop ? 0 : clips[3]) &&
                 after[0].clip == clips[2] && after[0].run != old[0].run,
                 "both saved actions use the old run identities at the exact inherited cut");
@@ -878,12 +932,12 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
                     "the raw replacement inherits the exact sample count from the old source anchor");
         }
     } else {
-        require(after[0].clip == clips[0] && after[0].run == old[0].run,
-                "refusal leaves the old native run and phase active");
+        require(after[0].clip == old[0].clip && after[0].run == old[0].run,
+                "refusal preserves the original native track state");
         if (stopped) {
-            const auto& edge = playback.transitions[2];
+            const auto& edge = playback.transitions[started];
             const auto manualTick = back ? pcm.oldInverse : bar;
-            require(edge.track == 2 && edge.oldRun == old[1].run && edge.newClip == 0 &&
+            require(edge.track == rawTrack && edge.oldRun == old[1].run && edge.newClip == 0 &&
                     edge.sample == clock.cut && edge.tick == manualTick && edge.arrangement == back &&
                     after[1].clip == 0 && after[1].run == 0,
                     "the independent Stop or Back executes exactly once with the old clock");
@@ -958,6 +1012,22 @@ void exerciseRoundedNativeTimedCut(bool savedRawStop) {
     std::printf("Rounded-up native plus raw %s: cue differs by %lld ticks (%.6f raw frames); kept at old clock\n",
                 rawAction,static_cast<long long>(delta),
                 static_cast<double>(delta) * (rate/2) / static_cast<double>(textproj::kPPQ));
+}
+
+void exerciseIdleNativeTimedCut() {
+    constexpr std::array cases{NativeCut::Warm,NativeCut::ColdNative,NativeCut::TiedStop,NativeCut::TiedBack};
+    constexpr std::array names{"warm","cold saved Start","tied Stop","tied Back"};
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        // With 257 output frames, the faster performed aperture reaches
+        // across a raw page boundary from 7750, while the owner prime stays
+        // below it. The native target is second in the plan after raw.
+        const auto startFrame = cases[i] == NativeCut::ColdNative ? 7750 : 4000;
+        const auto reference = renderNativeCut(cases[i],true,false,{},startFrame);
+        const auto actual = renderNativeCut(cases[i],false,false,{},startFrame);
+        require(reference.left == actual.left && reference.right == actual.right,
+                "the idle native saved Start preserves exact resident or old-clock stereo PCM");
+        std::printf("Idle native timed Scene %s: exact stereo PCM\n",names[i]);
+    }
 }
 
 std::int64_t compensatedTrack(const RealizedGraph& realized) {
@@ -1107,5 +1177,6 @@ void runTimedRawSceneTests() {
     exerciseNativeTimedCut();
     exerciseRoundedNativeTimedCut(false);
     exerciseRoundedNativeTimedCut(true);
+    exerciseIdleNativeTimedCut();
 }
 } // namespace adi::test
