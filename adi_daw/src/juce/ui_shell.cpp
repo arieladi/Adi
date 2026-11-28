@@ -559,7 +559,7 @@ bool AppCommands::importShortcuts(const juce::File &file, std::string &why) {
     // Each field's type checked before it is read: a wrong type is a file that is not a key set.
     const auto format = set.is_object() ? set.find("format") : set.end();
     const auto overrides = set.is_object() ? set.find("overrides") : set.end();
-    if (!set.is_object() || format == set.end() || !format->is_string() || *format != "adi-shortcuts" ||
+    if (!set.is_object() || format == set.end() || !format->is_string() || format->get_ref<const std::string &>() != "adi-shortcuts" ||
         overrides == set.end() || !overrides->is_object()) {
         why = file.getFileName().toStdString() + " is not a key set.";
         return false;
