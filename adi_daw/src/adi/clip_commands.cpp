@@ -1112,15 +1112,20 @@ PreparedEdit prepareDeleteTime(Store& store,std::int64_t beginTicks,std::int64_t
 }
 
 namespace {
-enum class RangeCapture { Clipboard, Move };
+enum class RangeCapture { Clipboard, Move, TakeComp };
 
 RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double referenceRate,ClipLaneScope scope,
                         std::optional<std::int64_t> lane={},std::span<const std::int64_t> selectedClips={},
-                        bool copyClipEnvelopes=false,RangeCapture purpose=RangeCapture::Clipboard) {
+                        bool copyClipEnvelopes=false,RangeCapture purpose=RangeCapture::Clipboard,
+                        const edit::TimeMap* compClock=nullptr) {
     RangeCopy result;result.selection=selection;result.clearsRange=selectedClips.empty();
     try {
         validRange(selection);validRate(referenceRate);Read read(store.db());
-        result.sourceFile=filename(store);edit::TimeMap time(store.db());CopyIds ids(store.db());OpContext context{store,store.db()};
+        result.sourceFile=filename(store);
+        std::optional<edit::TimeMap> storedClock;
+        if(!compClock)storedClock.emplace(store.db());
+        const auto& time=compClock?*compClock:*storedClock;
+        CopyIds ids(store.db());OpContext context{store,store.db()};
         for(std::size_t track=0;track<selection.tracks.size();++track) {
             SQLite::Statement clips(store.db(),clipRangeQuery(store.db(), scope));clips.bind(1,selection.tracks[track]);
             if (lane)
@@ -1147,8 +1152,11 @@ RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double refe
                 }
                 captureMediaKeys(store,image);
                 freezeAudio(store,image,time,referenceRate);
-                if(result.clearsRange && first<begin)image=splitImage(store,image,ids.next("clips"),{base,begin},time,referenceRate,ids);
-                if(result.clearsRange && last>end)(void)splitImage(store,image,ids.next("clips"),{base,end},time,referenceRate,ids);
+                const bool cutIn=result.clearsRange && first<begin;
+                const bool cutOut=result.clearsRange && last>end;
+                if(cutIn)image=splitImage(store,image,ids.next("clips"),{base,begin},time,referenceRate,ids);
+                if(cutOut)(void)splitImage(store,image,ids.next("clips"),{base,end},time,referenceRate,ids);
+                if(purpose==RangeCapture::TakeComp)edit_plan::detail::applyCompEdgeFades(image,time,cutIn,cutOut);
                 image["row"][position]=detail::signedInteger(image.at("row").at(position))-begin;
                 if(copyClipEnvelopes)
                     result.clipEnvelopes.push_back(edit::copyAutomationMaterial(store,time,selection.tracks[track],
@@ -1488,19 +1496,24 @@ PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vec
 }
 namespace {
 PreparedEdit prepareRangePlacement(Store& store,const RangeCopy& copy,const std::vector<std::int64_t>& tracks,
-                                   TimePoint at,const edit_plan::Options& options,bool move) {
+                                   TimePoint at,const edit_plan::Options& options,bool move,bool compEdgeFades=false,
+                                   const char* placementLabel=nullptr,const edit::TimeMap* compClock=nullptr) {
     PreparedEdit result;
     try {
         if(!copy.ok)throw std::runtime_error(copy.error);
         validRange(copy.selection);validRate(options.referenceRate);Read read(store.db());
         if(copy.sourceFile!=filename(store))throw std::runtime_error("range clipboard belongs to a different project");
         if(tracks.size()!=copy.selection.tracks.size())throw std::runtime_error("paste needs one destination for each copied track");
-        edit::TimeMap time(store.db());CopyIds ids(store.db());
+        std::optional<edit::TimeMap> storedClock;
+        if(!compClock)storedClock.emplace(store.db());
+        const auto& time=compClock?*compClock:*storedClock;
+        CopyIds ids(store.db());
         const auto base=copy.selection.begin.base;
         const auto begin=coordinate(at,base,time),end=edit::addTime(begin,copy.selection.end.value-copy.selection.begin.value);
         RangeSelection destination{tracks,{base,begin},{base,end}};validRange(destination);
         std::set<std::int64_t> scopeTracks;
         edit_plan::detail::PlacementBatch batch;
+        batch.compEdgeFades=compEdgeFades;
         if(copy.clearsRange) {
             scopeTracks.insert(tracks.begin(),tracks.end());
             batch.sourceTracks=copy.selection.tracks;
@@ -1552,7 +1565,8 @@ PreparedEdit prepareRangePlacement(Store& store,const RangeCopy& copy,const std:
             if(detail::captureRow(store.db(),"tracks","id",track))scopeTracks.insert(track);
         const std::vector<std::int64_t> literals(scopeTracks.begin(),scopeTracks.end());
         const auto scope=edit_plan::materialScope(literals,edit_plan::PlacementClock::Nanoseconds,{scopeBegin,scopeEnd});
-        result=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),options,ids,move?"Move Material":"Paste Material");
+        const char* label=placementLabel?placementLabel:(move?"Move Material":"Paste Material");
+        result=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),options,ids,label,compClock);
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
@@ -1580,28 +1594,52 @@ PreparedEdit prepareMoveRange(Store& store,const RangeSelection& selection,TimeP
     } catch(const std::exception& exception){result.error=exception.what();}
     return result;
 }
-PreparedEdit prepareTakeToMain(Store& store, std::int64_t track, std::int64_t lane,
-                                   TimePoint begin, TimePoint end, double referenceRate) {
+PreparedEdit prepareTakeToMain(Store& store,std::int64_t track,std::int64_t lane,TimePoint begin,TimePoint end,
+                               double referenceRate) {
     try {
         Read read(store.db());
         const auto row = edit::row(store.db(), "lanes", lane);
         if (!row || row->at("kind") != "take" || row->at("track_id") != track)
             throw std::runtime_error("the take lane is no longer on this track");
+        if(begin.base==end.base && begin.value>end.value)std::swap(begin,end);
         const RangeSelection selection{{track}, begin, end};
-        const auto copy = copyRangeImpl(store, selection, referenceRate, ClipLaneScope::OneTake, lane);
+        const edit::TimeMap clock(store.db(),edit::TimeMap::Prelude::Playback);
+        const auto copy = copyRangeImpl(store,selection,referenceRate,ClipLaneScope::OneTake,lane,{},false,
+                                       RangeCapture::TakeComp,&clock);
         if (!copy.ok)
             throw std::runtime_error(copy.error);
         if (copy.images.empty())
             throw std::runtime_error("the selected take range has no clips");
         edit_plan::Options options{referenceRate, {}};
         options.policy.automationFollowsClips = false;
-        auto prepared = preparePasteRange(store, copy, selection.tracks, begin, options);
-        for (auto& request : prepared.requests)
-            request.label = "Copy Take to Main Lane";
-        return prepared;
+        const bool audio=std::any_of(copy.images.begin(),copy.images.end(),[](const Payload& image) {
+            return image.at("row").at("kind")=="audio";
+        });
+        return prepareRangePlacement(store,copy,selection.tracks,begin,options,false,audio,
+                                     "Copy Take to Main Lane",&clock);
     } catch (const std::exception& error) {
         PreparedEdit refused;
         refused.error = error.what();
+        return refused;
+    }
+}
+PreparedEdit prepareChooseTake(Store& store,std::int64_t takeClip,double referenceRate) {
+    try {
+        Read read(store.db());
+        const auto row=edit::row(store.db(),"clips",takeClip);
+        if(!row || row->at("lane_id").is_null() || row->at("kind")!="audio")
+            throw std::runtime_error("choose an audio clip on a take lane");
+        const int base=static_cast<int>(detail::signedInteger(row->at("time_base")));
+        const auto begin=detail::signedInteger(row->at(base==0?"pos_ticks":"pos_ns"));
+        const auto end=edit::addTime(begin,detail::signedInteger(row->at(base==0?"length_ticks":"length_ns")));
+        const auto track=detail::signedInteger(row->at("track_id"));
+        const auto lane=detail::signedInteger(row->at("lane_id"));
+        const edit_plan::EditScope scope{base==0?edit_plan::PlacementClock::Ticks:edit_plan::PlacementClock::Nanoseconds,
+            {{track,std::nullopt},{track,lane}},{begin,end},edit_plan::Domains::Clips};
+        return edit_plan::prepareCompTake(store,scope,takeClip,{referenceRate,{}});
+    } catch(const std::exception& error) {
+        PreparedEdit refused;
+        refused.error=error.what();
         return refused;
     }
 }
@@ -1844,6 +1882,86 @@ void freezeImage(Store& store,Payload& image,const edit::TimeMap& time,double ra
     clip_edit::freezeAudio(store,image,time,rate);
 }
 void retainImageDetails(edit::RowEdits& plan,const Payload& image) {clip_edit::retainDetails(plan,image);}
+namespace {
+enum class EdgeFade { None, Partial, Silent };
+EdgeFade compFadeAtEdge(const Payload& image,const edit::TimeMap& time,bool in) {
+    const auto& row=image.at("row");
+    const auto& children=image.at("children");
+    const auto& sources=children.at("audio_clips");
+    const bool warped=!sources.empty() && sources.front().at("warp_enabled")!=0;
+    const auto domain=children.find(warped?"clip_warp_fade_domains":"clip_playback_details");
+    if(domain!=children.end() && !domain->empty()) {
+        const auto& clock=domain->front();
+        const std::string prefix=in?"in":"out";
+        const auto* suffix=warped?"_ticks":"_ns";
+        const auto& first=clock.at(prefix+"_begin"+suffix);
+        const auto& last=clock.at(prefix+"_end"+suffix);
+        if(!first.is_null() && !last.is_null()) {
+            const auto origin=clip_edit::originTicks(row,time);
+            auto point=adi::detail::signedInteger(row.at("content_offset_ticks"));
+            const bool musical=row.at("time_base")==0;
+            if(warped) {
+                if(!in) {
+                    const auto endTick=musical?edit::addTime(origin,adi::detail::signedInteger(row.at("length_ticks"))):
+                        time.ticks(edit::addTime(adi::detail::signedInteger(row.at("pos_ns")),
+                                                 adi::detail::signedInteger(row.at("length_ns"))));
+                    point=edit::addTime(point,endTick-origin);
+                }
+            } else {
+                const auto& offset=clock.at("content_offset_ns");
+                point=offset.is_null()?time.duration(origin,point):adi::detail::signedInteger(offset);
+                if(!in) {
+                    const auto length=musical?time.duration(origin,adi::detail::signedInteger(row.at("length_ticks"))):
+                        adi::detail::signedInteger(row.at("length_ns"));
+                    point=edit::addTime(point,length);
+                }
+            }
+            const auto begin=adi::detail::signedInteger(first);
+            const auto end=adi::detail::signedInteger(last);
+            if(in)return point<=begin?EdgeFade::Silent:point<end?EdgeFade::Partial:EdgeFade::None;
+            return point>=end?EdgeFade::Silent:point>begin?EdgeFade::Partial:EdgeFade::None;
+        }
+    }
+    return row.at(in?"fade_in_ticks":"fade_out_ticks")==0?EdgeFade::None:EdgeFade::Silent;
+}
+} // namespace
+bool hasCompEdgeFade(const Payload& image,const edit::TimeMap& time,bool in) {
+    return image.at("row").at("kind")=="audio" && compFadeAtEdge(image,time,in)!=EdgeFade::None;
+}
+void applyCompEdgeFades(Payload& image,const edit::TimeMap& time,bool in,bool out) {
+    auto& row=image.at("row");
+    if(row.at("kind")!="audio" || (!in && !out))return;
+    constexpr std::int64_t kDefaultCompEdgeNs=4'000'000;
+    const bool musical=row.at("time_base")==0;
+    const auto begin=adi::detail::signedInteger(row.at(musical?"pos_ticks":"pos_ns"));
+    const auto end=edit::addTime(begin,adi::detail::signedInteger(row.at(musical?"length_ticks":"length_ns")));
+    const auto beginNs=musical?time.nanos(begin):begin;
+    const auto endNs=musical?time.nanos(end):end;
+    const auto beginTick=musical?begin:time.ticks(beginNs);
+    const auto endTick=musical?end:time.ticks(endNs);
+    const auto width=std::min(kDefaultCompEdgeNs,(endNs-beginNs)/2);
+    const auto ticksPerSide=(endTick-beginTick)/2;
+    auto* linear=clip_edit::playback(image);
+    auto& warped=image.at("children")["clip_warp_fade_domains"];
+    const auto set=[&](const char* side,std::int64_t ticks) {
+        const std::string prefix=side;
+        row["fade_"+prefix+"_ticks"]=std::clamp(ticks,std::int64_t{0},ticksPerSide);
+        row["fade_"+prefix+"_curve"]=1;
+        // A source trim can carry an inherited fade domain past a new edge.
+        // Keep the opposite side and author this side at its new visible edge.
+        if(linear) {
+            (*linear)[prefix+"_begin_ns"]=nullptr;
+            (*linear)[prefix+"_end_ns"]=nullptr;
+            (*linear)[prefix+"_tension"]=nullptr;
+        }
+        if(!warped.empty()) {
+            warped[0][prefix+"_begin_ticks"]=nullptr;
+            warped[0][prefix+"_end_ticks"]=nullptr;
+        }
+    };
+    if(in && compFadeAtEdge(image,time,true)!=EdgeFade::Silent)set("in",time.ticks(beginNs+width)-beginTick);
+    if(out && compFadeAtEdge(image,time,false)!=EdgeFade::Silent)set("out",endTick-time.ticks(endNs-width));
+}
 void trimFrozenImage(Payload& image,std::int64_t begin,std::int64_t end,const edit::TimeMap& time,double rate) {
     const auto base=static_cast<int>(adi::detail::signedInteger(image.at("row").at("time_base")));
     const char* position=base==0?"pos_ticks":"pos_ns";

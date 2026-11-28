@@ -7,7 +7,8 @@ namespace adi::edit {
 /// Construct on the Store owner thread, under the edit's read transaction.
 class TimeMap {
 public:
-    explicit TimeMap(SQLite::Database&);
+    enum class Prelude { Edit, Playback };
+    explicit TimeMap(SQLite::Database&, Prelude = Prelude::Edit);
     /// Plan an edit against an exact, not-yet-committed tempo row image.
     explicit TimeMap(engine::TempoMap);
     [[nodiscard]] double seconds(std::int64_t ticks)const;

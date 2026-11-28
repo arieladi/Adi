@@ -258,6 +258,34 @@ void activeResizeFade(Precision width,bool musical,bool warped) {
     check(exact,"authored fade-out reanchors its captured 100-sample duration at the new end, with an exact zero last sample");
     f.undoRedo(before,after);
 }
+void takeCompEdgePcm(Precision width,bool musical) {
+    Fixture f(48000,width,musical,false,true);
+    f.add(1,0,1200,0);f.add(2,0,1200,1200);
+    f.store->db().exec("INSERT INTO lanes(id,track_id,kind) VALUES(31,1,'take');UPDATE clips SET lane_id=31 WHERE id=2;"
+                       "UPDATE clips SET fade_in_ticks=9609,fade_out_ticks=9609,fade_in_curve=2,fade_out_curve=4 WHERE id=1");
+    if(!f.load())return;
+    const auto before=f.render(1300);
+    if(!f.apply(clip_edit::prepareTakeToMain(*f.store,1,31,f.point(400),f.point(800),48000),
+        "prepare comp swipe with four edited audio edges"))return;
+    const auto after=f.render(1300);
+    bool exact=true;
+    constexpr std::array<std::size_t,4> edges{400,400,800,800};
+    constexpr std::size_t fade=192; // 4 ms at 48 kHz
+    for(std::size_t frame=0;frame<1300;++frame) {
+        double gain=1;
+        for(std::size_t i=0;i<edges.size();++i) {
+            const auto edge=edges[i];
+            if(i%2==0 && frame>=edge-fade && frame<edge)gain=static_cast<double>(edge-1-frame)/fade;
+            if(i%2!=0 && frame>=edge && frame<edge+fade)gain=static_cast<double>(frame-edge)/fade;
+        }
+        for(std::size_t channel=0;channel<2;++channel) {
+            const auto sample=frame*2+channel;
+            exact=exact && std::abs(after[sample]-before[sample]*gain)<(width==Precision::Float64?1e-12:1e-7);
+        }
+    }
+    check(exact,"rendered comp fades reach zero at all four edges and preserve PCM and authored opposite fades elsewhere");
+    f.undoRedo(before,after);
+}
 void setAppData(const std::filesystem::path& path) {
 #if defined(_WIN32)
     if(_wputenv_s(L"ADI_HOME",path.wstring().c_str())!=0)throw std::runtime_error("set placement app data");
@@ -276,6 +304,7 @@ int main() {
             groupMovePcm(sourceRate,width,musical);
         for(const auto width:{Precision::Float32,Precision::Float64})for(const bool musical:{false,true}) {
             warpDestinationTrim(width,musical);
+            takeCompEdgePcm(width,musical);
             for(const bool warped:{false,true}) {
                 for(const bool incomingFade:{false,true})inheritedResizeFade(width,musical,warped,incomingFade);
                 activeResizeFade(width,musical,warped);

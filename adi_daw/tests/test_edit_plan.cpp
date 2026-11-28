@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "temp_directory.hpp"
+#include "adi/audio/wav_file.hpp"
 #include "adi/blob.hpp"
 #include "adi/automation_clipboard.hpp"
 #include "adi/digest.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/history.hpp"
+#include "adi/render/queue.hpp"
 #include "adi/settings/store.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
@@ -610,6 +613,220 @@ void takeLaneEdits() {
           tableRows(store,"clips","WHERE id=10")==sibling && unaffected(),
           "Delete removes the selected take only, even with an overlapping clip in the same lane");
     check(History(store).undo().ok && typedRows(store)==beforeDelete,"one Undo restores exactly the removed take");
+}
+void takeCompEdits() {
+    Project project;
+    auto& store=*project.store;
+    auto& db=store.db();
+    db.exec("INSERT INTO lanes(id,track_id,kind) VALUES(301,21,'take'),(302,21,'take'),(303,21,'take'),(304,23,'take');"
+            "INSERT INTO media_files(id,orig_name,format) VALUES(41,'First.wav','wav'),(42,'Second.wav','wav');"
+            "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref) VALUES(91,'track',21,'pan')");
+    addClip(store,7,21,0,0,8*q,"audio");
+    addClip(store,8,21,0,q,4*q,"audio");
+    addClip(store,9,21,0,q,4*q,"audio");
+    addClip(store,10,23,0,q,4*q,"audio");
+    db.exec("UPDATE clips SET lane_id=301,name='Take 1' WHERE id=8;"
+            "UPDATE clips SET lane_id=302,name='Take 2' WHERE id=9;"
+            "UPDATE clips SET lane_id=304 WHERE id=10;"
+            "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES"
+            "(7,41,1000,400000),(8,41,12000,400000),(9,42,29000,400000),(10,41,0,400000)");
+    db.exec("UPDATE tracks SET frozen=1 WHERE id=21");
+    check(!clip_edit::prepareChooseTake(store,8,48000).ok &&
+          !clip_edit::prepareTakeToMain(store,21,301,{0,q},{0,2*q},48000).ok,
+          "a frozen track refuses take choice and range comp placement");
+    db.exec("UPDATE tracks SET frozen=0 WHERE id=21");
+    const ReadGuard initial(store);
+    const auto sources=tableRows(store,"clips","WHERE lane_id IS NOT NULL");
+    const auto audio=tableRows(store,"audio_clips","WHERE clip_id IN (8,9,10)");
+    const auto automation=tableRows(store,"automation_lanes");
+    const auto unaffected=[&] {
+        return tableRows(store,"clips","WHERE lane_id IS NOT NULL")==sources &&
+            tableRows(store,"audio_clips","WHERE clip_id IN (8,9,10)")==audio &&
+            tableRows(store,"automation_lanes")==automation;
+    };
+    check(!clip_edit::prepareChooseTake(store,7,48000).ok &&
+          !clip_edit::prepareTakeToMain(store,21,304,{0,q},{0,2*q},48000).ok &&
+          !clip_edit::prepareTakeToMain(store,21,303,{0,q},{0,2*q},48000).ok &&
+          !clip_edit::prepareTakeToMain(store,21,301,{0,q},{1,ns},48000).ok && initial.unchanged(store),
+          "a main clip, foreign lane, empty lane or mixed clock cannot prepare a comp change");
+    const auto choose=clip_edit::prepareChooseTake(store,8,48000);
+    const auto stale=clip_edit::prepareChooseTake(store,9,48000);
+    check(choose.ok && choose.requests.size()==1 && choose.requests.front().opType=="arranger.splice" &&
+          initial.unchanged(store) && commit(store,choose),"whole-take choice stages and commits one captured splice");
+    check(db.execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id WHERE c.lane_id IS NULL "
+                       "AND c.name='Take 1' AND c.pos_ticks=5765760 AND c.length_ticks=23063040 "
+                       "AND c.fade_in_ticks>0 AND c.fade_out_ticks>0 AND a.media_id=41 AND a.src_start_frames=12000").getInt()==1 &&
+          unaffected(),"whole-pass choice copies exact span, source and name to a faded independent comp clip");
+    const auto chosen=typedRows(store);
+    check(stale.ok && !clip_edit::commitPrepared(store,stale).ok && typedRows(store)==chosen,
+          "a prepared choice cannot commit against a newer journal head");
+    const auto drag=clip_edit::prepareTakeToMain(store,21,302,{0,2*q},{0,3*q},48000);
+    check(drag.ok && drag.requests.size()==1 && commit(store,drag),"a forward drag commits one comp splice");
+    const auto dragged=typedRows(store);
+    check(db.execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id JOIN clip_playback_details p ON p.clip_id=c.id "
+                       "WHERE c.lane_id IS NULL AND c.name='Take 2' AND c.pos_ticks=11531520 AND c.length_ticks=5765760 "
+                       "AND c.fade_in_ticks>0 AND c.fade_out_ticks>0 AND a.media_id=42 AND a.src_start_frames=29000 "
+                       "AND p.content_offset_ns=500000000").getInt()==1 && unaffected(),
+          "drag uses the corresponding recorded source offset, leaving take rows and track automation unchanged");
+    const auto swipe=clip_edit::prepareTakeToMain(store,21,302,{0,4*q},{0,3*q},48000);
+    check(swipe.ok && swipe.requests.size()==1 && commit(store,swipe) && unaffected(),
+          "a reverse swipe normalizes its endpoints and commits one comp splice");
+    const auto swiped=typedRows(store);
+    check(db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NULL AND name='Take 2' AND pos_ticks=17297280 "
+                       "AND length_ticks=5765760 AND fade_in_ticks>0 AND fade_out_ticks>0").getInt()==1,
+          "the reverse swipe places the next aligned range with both fades");
+    check(History(store).undo().ok && typedRows(store)==dragged && History(store).undo().ok && typedRows(store)==chosen,
+          "one Undo each restores the exact prior drag and whole-take states");
+    check(History(store).undo().ok && typedRows(store)==initial.rows,
+          "one Undo restores the project before the whole-take choice");
+    check(History(store).redo().ok && History(store).redo().ok && History(store).redo().ok && typedRows(store)==swiped,
+          "one Redo each reapplies the captured comp, including its fades");
+    project.reopen();
+    check(typedRows(*project.store)==swiped,"reopening the project restores the chosen comp from its saved rows");
+}
+void compTakeAudio() {
+    Project project;
+    auto& store = *project.store;
+    using audio::WavFormat;
+    auto& db = store.db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(29,'master','Master');"
+            "INSERT INTO lanes(id,track_id,kind) VALUES(301,21,'take'),(302,21,'take');"
+            "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain) VALUES(91,'track',21,'pan','real');"
+            "INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES"
+            "(101,'main','main.wav','wav'),(102,'first','first.wav','wav'),(103,'second','second.wav','wav')");
+    constexpr std::int64_t ms = 1000000;
+    constexpr std::size_t frames = 576;
+    std::array<std::vector<float>, 3> pcm{
+        std::vector<float>(frames * 2), std::vector<float>(frames * 2), std::vector<float>(frames * 2)};
+    const std::array names{"main.wav", "first.wav", "second.wav"};
+    for (std::size_t i = 0; i < pcm.size(); ++i) {
+        for (std::size_t k = 0; k < pcm[i].size(); ++k) {
+            const auto code = static_cast<int>(i) * 37 - 20 + static_cast<int>(k % 31);
+            pcm[i][k] = static_cast<float>(code) / 128.0f;
+        }
+        audio::WavWriter writer(project.temporary.path() / names[i], 48000, 2, WavFormat::Float32);
+        writer.write(pcm[i].data(), static_cast<std::uint32_t>(frames));
+        writer.close();
+        addClip(store, 7 + static_cast<std::int64_t>(i), 21, 1, 0, 12 * ms, "audio");
+    }
+    db.exec("UPDATE clips SET lane_id=301, name='Take one' WHERE id=8;"
+            "UPDATE clips SET lane_id=302, name='Take two' WHERE id=9;"
+            "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES"
+            "(7,101,0,576),(8,102,0,576),(9,103,0,576);");
+    const auto initial = typedRows(store);
+    const auto lanes = tableRows(store, "clips", "WHERE lane_id IS NOT NULL");
+    const auto automation = tableRows(store, "automation_lanes");
+    const auto hear = [&](const char* name) {
+        render::Job job;
+        job.project = store.path();
+        job.directory = project.temporary.path();
+        job.nameTemplate = name;
+        job.endSample = static_cast<std::int64_t>(frames);
+        job.session = {2, 48000, 64};
+        job.source.trackId = 21;
+        job.encoding.format = WavFormat::Float32;
+        const auto result = render::renderWav(job, {});
+        check(result.state == render::JobState::Completed,
+              result.error.empty() ? "take comp render completes" : result.error.c_str());
+        if (result.state != render::JobState::Completed) return std::vector<float>{};
+        audio::WavReader wav(result.output);
+        std::vector<float> output(frames * 2);
+        if (wav.read(output.data(), static_cast<std::uint32_t>(frames)) != frames) output.clear();
+        return output;
+    };
+    check(hear("before") == pcm[0], "uncomped playback renders the main lane only");
+    const EditScope first{PlacementClock::Nanoseconds, {{21, {}}, {21, 301}}, {2 * ms, 6 * ms}, Domains::Clips};
+    const EditScope second{PlacementClock::Nanoseconds, {{21, {}}, {21, 302}}, {6 * ms, 9 * ms}, Domains::Clips};
+    const auto firstComp = prepareCompTake(store, first, 8, {});
+    check(firstComp.ok && firstComp.requests.size() == 1 &&
+          firstComp.requests.front().opType == "arranger.splice" && commit(store, firstComp),
+          "one guarded splice copies the take and splits the destination");
+    const auto afterFirst = typedRows(store);
+    const auto secondComp = prepareCompTake(store, second, 9, {});
+    check(secondComp.ok && secondComp.requests.size() == 1 && commit(store, secondComp),
+          "comping a second take applies a distinct single step");
+    check(tableRows(store, "clips", "WHERE lane_id IS NOT NULL") == lanes &&
+          tableRows(store, "automation_lanes") == automation &&
+          db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NULL AND name IN ('Take one','Take two')").getInt() == 2,
+          "main copies keep take names and leave source takes and automation intact");
+
+    std::vector<float> reference(frames * 2);
+    const auto overlay = [&](std::size_t lane, std::size_t from, std::size_t to, std::size_t in, std::size_t out) {
+        for (auto frame = from; frame < to; ++frame) {
+            float gain = 1.0f;
+            if (in != 0) gain = std::min(gain, static_cast<float>(frame - from) / static_cast<float>(in));
+            if (out != 0) gain = std::min(gain, static_cast<float>(to - 1 - frame) / static_cast<float>(out));
+            for (std::size_t channel = 0; channel < 2; ++channel)
+                reference[frame * 2 + channel] = pcm[lane][frame * 2 + channel] * gain;
+        }
+    };
+    overlay(0, 0, 96, 0, 48);
+    overlay(1, 96, 288, 96, 96);
+    overlay(2, 288, 432, 72, 72);
+    overlay(0, 432, frames, 72, 0);
+    const auto comp = hear("faded-comp");
+    check(comp.size() == reference.size() && std::equal(comp.begin(), comp.end(), reference.begin(),
+          [](float a, float b) { return std::abs(a - b) < 1e-7f; }),
+          "offline comp plays the exact source windows with fades halved for short clips");
+    const auto both = typedRows(store);
+    check(History(store).undo().ok && typedRows(store) == afterFirst, "one Undo removes only the second comp");
+    check(History(store).undo().ok && typedRows(store) == initial, "one Undo restores the pre-comp main clip");
+    check(History(store).redo().ok && History(store).redo().ok && typedRows(store) == both &&
+          hear("redone-comp") == comp, "redo restores identical regions, source offsets and PCM");
+
+    auto tooWide = second;
+    tooWide.bounds.end = 13 * ms;
+    const ReadGuard stable(store);
+    check(!prepareCompTake(store, tooWide, 9, {}).ok && !prepareCompTake(store, second, 8, {}).ok &&
+          !prepareCompTake(store, second, 7, {}).ok && stable.unchanged(store),
+          "an uncovered range, wrong take lane and main input refuse without writes");
+}
+void compRetainsSplitFade() {
+    Project project;
+    auto& store=*project.store;
+    auto& db=store.db();
+    db.exec("INSERT INTO lanes(id,track_id,kind) VALUES(301,21,'take');"
+            "INSERT INTO media_files(id,orig_name,format) VALUES(41,'Fade.wav','wav')");
+    addClip(store,7,21,0,0,6*q,"audio");
+    addClip(store,8,21,0,0,2*q,"audio");
+    db.exec("UPDATE clips SET fade_in_ticks=28828800,fade_in_curve=2 WHERE id=7;"
+            "UPDATE clips SET lane_id=301,fade_in_ticks=2882880,fade_in_curve=4 WHERE id=8;"
+            "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(7,41,192000),(8,41,192000)");
+    check(commit(store,clip_edit::prepareSplit(store,7,9,{0,2*q},48000)),
+          "split the comp during its authored 2.5-second fade-in");
+    const auto right=tableRows(store,"clips","WHERE id=9");
+    const auto fade=tableRows(store,"clip_playback_details","WHERE clip_id=9");
+    check(db.execAndGet("SELECT count(*) FROM clips c JOIN clip_playback_details p ON p.clip_id=c.id "
+                       "WHERE c.id=9 AND c.fade_in_ticks=0 AND p.in_begin_ns=0 AND p.in_end_ns=2500000000 "
+                       "AND p.content_offset_ns=1000000000").getInt()==1,
+          "the remaining 1.5 seconds of the split fade live in its source domain despite a zero visible handle");
+    check(commit(store,clip_edit::prepareChooseTake(store,8,48000)),"choose the take immediately before the split fade");
+    check(tableRows(store,"clips","WHERE id=9")==right && tableRows(store,"clip_playback_details","WHERE clip_id=9")==fade,
+          "choosing against the split boundary leaves its authored fade and source clock byte-for-byte intact");
+    check(db.execAndGet("SELECT count(*) FROM clips c JOIN clip_playback_details p ON p.clip_id=c.id "
+                       "WHERE c.lane_id IS NULL AND c.pos_ticks=0 AND c.fade_in_ticks=2882880 AND c.fade_in_curve=4 "
+                       "AND p.in_begin_ns=0 AND p.in_end_ns=250000000 AND c.fade_out_ticks>0").getInt()==1,
+          "the chosen clip keeps the authored uncut fade-in and gets a default fade-out");
+}
+void compLegacyTempoPrelude() {
+    for(const bool whole:{false,true}) {
+        Project project;
+        auto& store=*project.store;
+        auto& db=store.db();
+        db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(23063040,90);"
+                "INSERT INTO lanes(id,track_id,kind) VALUES(301,21,'take')");
+        addClip(store,7,21,1,275000000,225000000,"audio");
+        addClip(store,8,21,0,0,q/2,"audio");
+        db.exec("UPDATE clips SET lane_id=301 WHERE id=8");
+        const auto edit=whole?clip_edit::prepareChooseTake(store,8,48000):
+            clip_edit::prepareTakeToMain(store,21,301,{0,0},{0,q/2},48000);
+        check(commit(store,edit) &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NULL AND time_base=1 "
+                            "AND pos_ns=333333333 AND length_ns=166666667").getInt()==1 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NULL AND time_base=0 "
+                            "AND pos_ticks=0 AND length_ticks=2882880").getInt()==1,
+              "a mixed-clock comp uses the first authored playback tempo before its marker and leaves no overlap");
+    }
 }
 void roundedPhysicalBoundaries() {
     Project p;auto& store=*p.store;addClip(store,7,21,1,0,900);addClip(store,8,22,0,100,10);
@@ -1249,6 +1466,7 @@ void seededTransactions() {
 int main() {
     try {
         clipEditBoundaries();anchoredLeftTrim();trimSourceZeroAndCollapse();trimPhysicalPinsAndCapture();trimWarpFadeDomains();relationsAndSurvivors();swapsAndSparseGroups();completeChildrenAndResize();explicitScopeAndConversions();takeLaneEdits();roundedPhysicalBoundaries();
+        takeCompEdits();compTakeAudio();compRetainsSplitFade();compLegacyTempoPrelude();
         signedIdentitiesAndKinds();preparationAndTransactions();descriptionBinding();automationAdmissionAndPolicy();
         explicitEnvelopeRanges();irrelevantRowsAndAliasDeletion();placementAdapters();sparseClipClipboard();seededTransactions();
     } catch(const std::exception& error) {check(false,error.what());}

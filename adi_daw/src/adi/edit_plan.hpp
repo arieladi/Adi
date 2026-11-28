@@ -61,6 +61,11 @@ struct Trim {std::int64_t id=0;clip_edit::TimePoint begin;};
     std::span<const std::int64_t> clips,const Options&);
 [[nodiscard]] clip_edit::PreparedEdit prepareDelete(Store&,std::span<const std::int64_t> clips,const Options&);
 
+/// Copy a covered range of one explicit take into its track's main lane.
+/// Scope names both lanes on that track. Audio edges fade in the same splice.
+[[nodiscard]] clip_edit::PreparedEdit prepareCompTake(Store&,const EditScope&,
+    std::int64_t takeClip,const Options&);
+
 enum class EffectKind { Removed, Trimmed, Split, Created, Moved, Resized };
 struct MaterialState {
     std::int64_t id=0;
@@ -107,6 +112,8 @@ struct PlacementBatch {
     std::vector<std::int64_t> sourceTracks;
     std::vector<EnvelopePlacement> envelopes;
     EffectKind incomingKind=EffectKind::Created;
+    /// Author default audio fades on the incoming comp and around its cuts.
+    bool compEdgeFades=false;
 };
 [[nodiscard]] clip_edit::PreparedEdit prepareCaptured(Store&,const EditScope&,
     PlacementBatch,const Options&,clip_edit::CopyIds&,const char* label);
@@ -121,5 +128,9 @@ void trimFrozenImage(Payload&,std::int64_t nativeBegin,std::int64_t nativeEnd,
 void resizeFrozenEnd(Payload&,std::int64_t nativeEnd,const edit::TimeMap&,double);
 void trimFrozenStart(Payload&,std::int64_t nativeBegin,const edit::TimeMap&,double);
 void retainImageDetails(edit::RowEdits&,const Payload&);
+/// An authored fade may still affect the edge after a split clears its handle.
+[[nodiscard]] bool hasCompEdgeFade(const Payload&,const edit::TimeMap&,bool in);
+/// Set the selected audio edges to the short comp fade unless already silent.
+void applyCompEdgeFades(Payload&,const edit::TimeMap&,bool in,bool out);
 }
 } // namespace adi::edit_plan
