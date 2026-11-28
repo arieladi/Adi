@@ -1,8 +1,49 @@
 # Export and background render safety
 
-Work started on 28 November 2026 on `basics/export-safety-chain`. The baseline includes the export session's pinned-project and named second-load work through `e7623bee3`. The director's new ruling governs the user Export workflow. Background rendering remains under test for proposal jobs.
+28 November 2026. The implementation is on `basics/export-safety-chain` and follows ADR-0270 decisions 1–7. The baseline includes the export session’s pinned-project and named second-instance work through `e7623bee3`. The earlier export fixtures supply that evidence. The focused tests below were written against the 28 November review claims. [Export session log](https://github.com/arieladi/Adi/blob/basics/export-log/adi_daw/collab/basics/export.md) · [ADR-0270](https://github.com/arieladi/Adi/blob/2454a3e70/adi_daw/docs/DECISIONS.md#L21325) · [Review and proposed reproducers](https://github.com/arieladi/Adi/blob/dd80908a2/adi_daw/collab/gemini.md#L84-L103)
 
-| Job | What is being checked | State |
-|---|---|---|
-| A | Stop playback, make Export modal, restore replaced files after cancellation, and name the completed file or any blocking device or track. | In progress |
-| B | Pin one input snapshot, require explicit acceptance, reject stale or real-time-dependent results, and measure playback under contention. | In progress |
+## Job A · Audio Export
+
+- Export requests Stop and waits for the driver to acknowledge it. The document and operation journal hold the export boundary until delivery or cancellation cleanup. The Export page owns input and shows progress and Cancel. The Status Bar names a delivered file and offers Show File.
+- The confirmed destination is backed up and sent to the Trash before rendering. Cancellation discards the staged batch and restores the replaced file. If another program changes the destination in the meantime, the verified backup is retained and named.
+- Capture of live plug-in state is best-effort. Configured but unavailable devices are warned by name before audio is written. A failed second load refuses the render by name. A hardware MIDI destination or external audio route in the selected mix is refused by track name before reporting progress.
+- The baseline UI probe failed 2 of 53 checks. It let commands and Export settings bypass the lock. The baseline destination probe lost the replaced file at its original path after cancellation. A real callback fixture also emitted one hardware MIDI event and 128 live-monitor samples, while the two corresponding offline renders both succeeded silently.
+
+## Job B · Background rendering
+
+- A tracked batch uses one private database image per project. Stale output is caught before publication. The stem-result gateway offers a proposal and checks the source again at explicit acceptance. Acceptance is one Undo step. A failed or cancelled worker cannot apply a proposal.
+- Freeze and both Bounce commands pin their start revision, apply automatically in one Undo step, and report rejection if the project changed. A read-only worker avoids a checkpoint that the owner would otherwise mistake for an outside edit. Actual external database edits still trip the staleness check.
+- Named refusals cover devices that fail to load and tracks that require hardware MIDI, external audio, or live input monitoring. One process slot covers Export, Freeze, Bounces, tracked rendering and stem work. The Status Bar shows the slot’s progress and can cancel it. Cancellation retains the slot through cleanup.
+- Further limits cover a held fader or automation edit, a recording or take landing, and projected output disk use. The disk admission checks budget two hours including preroll, 4 GiB of concurrent staging, 16 GiB of estimated writes, and 512 MiB left on the output volume. The dedicated fixture went from seven failed checks to nine passed checks. The staged loader’s Debug test went from 20 plug-ins in one 174.02 ms owner turn to 20 turns with an 8.16 ms maximum. Cancelling after load four now leaves the other 16 untouched. The baseline cancel loaded all 20.
+
+### Playback deadline measurement
+
+Linux Release, four pinned logical CPUs, a paced headless driver, a 12-track project, 256 frames at 48 kHz, 220,000 synthetic DSP iterations per node, and 240 callbacks per run. Each cell shows the late count in its own playback-only control and then with a real overlapping render. The priority candidate ran at lowered OS priority and yielded between audio blocks. It executed over 2,000 offline device blocks per overlap, with zero clip-underrun frames.
+
+| Render | Before priority changes | Lowered-priority candidate |
+|---|---:|---:|
+| Proposal render | 13 → 92 | 6 → 10 |
+| Freeze | 65 → 166 | 1 → 33 |
+| Bounce Track in Place | 8 → 99 | 3 → 8 |
+| Bounce to New Track | 32 → 9 | 5 → 11 |
+
+Scheduling varied between runs. The candidate also falsely rejected the three unchanged track results after measurement. That was traced separately to its writable worker connection checkpointing the live database. The measurements count the callbacks while the jobs ran, before that check.
+
+The candidate increased late callbacks for all four jobs in the isolated comparison. The chain therefore requires acknowledged Stop before starting these jobs and blocks playback and recording until cleanup completes. Freeze publishes while stopped, so the live track does not change sound under an audible callback.
+
+### Scope on this stack
+
+One individual in-process plug-in SDK call can still delay its owner turn. Staged loading puts a cancellation point between devices. Cancellation within one SDK call, active shared Warp work, and third-party sampler memory headroom remain unverified. The stack has a stem result gateway and a tracked render utility. Its built-in separation inference process and the Browser’s audition and review panel belong to existing follow-up work. The deadline proof uses Linux headless callbacks with synthetic devices. Windows and physical audio-device testing are pending.
+
+## Verification
+
+| Work | Tested chain head | Evidence | State |
+|---|---|---|---|
+| Job A | `e1e3aea56` | Export UI 63/63, destination 31/31 and the real document’s Stop, edit, Save As, recording and render gates | Linux passed |
+| Job B | `e1e3aea56` | Pinned and stale results, named refusal, staged loading, proposal acceptance and Undo, automatic track results and Undo, and 100 admission races | Linux passed with stopped transport |
+
+The GCC Debug build included the app, JUCE and Pd with warnings treated as errors. With `DISPLAY` unset, `ctest -LE performance` passed 307/307 in 286.93 seconds. A separate `ctest -R '^adi_ui_'` passed 18/18 in 50.65 seconds.
+
+The final paced-driver fixture attempted all four jobs during audible playback and observed zero offline device blocks. It then verified that each completed after an acknowledged Stop. The 240-callback Debug controls and refused attempts were 15/32 for proposal, 7/5 for Freeze, 38/3 for Bounce in Place, and 0/0 for Bounce to New Track. Those pairs show scheduling variation across runs without an overlapping render. The Release overlap measurements above establish the reason for the limit.
+
+The last delivery test requested cancellation during the final destination sync. The old implementation failed three checks. The final fixture passed all 31, restoring the old bytes and timestamp and clearing staging. The document test also reproduced a fresh-state capture failure after device release and verified that Export can continue from stored state.
