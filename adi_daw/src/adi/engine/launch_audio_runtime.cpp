@@ -1111,7 +1111,7 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
         return action.kind == TimedSceneActionKind::Start && action.outgoingRun != 0;
     }));
     if (inherited == 0) return false;
-    bool workerWithSavedStop = false;
+    bool workerWithPairedRaw = false;
     if (latency.origin == TimedSceneLatency::Origin::LaunchOverlay) {
         const auto* oldDormant = beforeClock_->clip(latency.dormantClip);
         const auto* newDormant = project_->clip(latency.dormantClip);
@@ -1119,19 +1119,20 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
             !oldDormant || !newDormant || oldDormant->latencySamples() != latency.frames ||
             newDormant->latencySamples() != latency.frames) return false;
 
-        workerWithSavedStop = workerTarget && startCount == 1 && inherited == 1 &&
+        workerWithPairedRaw = workerTarget && startCount == 1 && inherited == 1 &&
             std::ranges::any_of(actions,[&](const auto& action) {
                 return action.kind == TimedSceneActionKind::Start && action.clip == workerTarget &&
                     action.track == latency.track && action.outgoingRun != 0;
             }) && std::ranges::any_of(actions,[&](const auto& action) {
-                return action.kind == TimedSceneActionKind::Stop && action.clip == 0 &&
-                    action.track != latency.track && action.outgoingClip > 0 && action.outgoingRun != 0;
+                if (action.track == latency.track || action.outgoingClip <= 0 || action.outgoingRun == 0) return false;
+                return (action.kind == TimedSceneActionKind::Stop && action.clip == 0) ||
+                    (action.kind == TimedSceneActionKind::Continue && action.clip == action.outgoingClip);
             });
-        if (inherited != 2 && !workerWithSavedStop) return false;
+        if (inherited != 2 && !workerWithPairedRaw) return false;
         for (const auto& action : actions) {
             const auto* from = beforeClock_->clip(action.outgoingClip);
             if (!from || from->latencySamples() != 0 || from->followsTempo()) return false;
-            if (workerWithSavedStop && action.kind == TimedSceneActionKind::Stop) continue;
+            if (workerWithPairedRaw && action.kind == TimedSceneActionKind::Stop) continue;
             const auto* to = project_->clip(action.clip);
             if (!to || to->followsTempo() || !to->pageReader()) return false;
             if (workerTarget && action.clip == workerTarget) {
@@ -1159,7 +1160,7 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
             const auto* pcm = action.kind == TimedSceneActionKind::Start ? project_->clip(action.clip) : nullptr;
             return pcm && pcm->warpPageReader();
         });
-    if (!nativeWithSavedStop && !workerWithSavedStop && startCount != actions.size()) {
+    if (!nativeWithSavedStop && !workerWithPairedRaw && startCount != actions.size()) {
         if (startCount < 2 || inherited != startCount) return false;
         const auto stopCount = static_cast<std::size_t>(
             std::ranges::count(actions,TimedSceneActionKind::Stop,&TimedSceneAction::kind));
@@ -1305,7 +1306,12 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
             // already closes it at its exclusive physical End.
             const auto elapsed = action.cue.physicalFrame - before->slot.physicalStartFrame;
             const auto remaining = before->slot.physicalFrames - elapsed;
-            if (remaining == 0) continue;
+            if (remaining == 0) {
+                // The paired overlay requires an active continuation.
+                if (!workerWithPairedRaw) continue;
+                finish();
+                return false;
+            }
             leaseFrames = static_cast<std::int32_t>(std::min<std::int64_t>(leaseFrames,remaining));
         } else if ((action.outgoingRun == 0) != (action.outgoingClip == 0) || action.outgoingClip == action.clip) {
             finish();

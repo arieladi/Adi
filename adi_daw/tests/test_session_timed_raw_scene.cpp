@@ -80,14 +80,17 @@ struct TimedSceneOverlayTestAccess {
     struct Pending {
         std::shared_ptr<const LaunchAudioProject> bank;
         std::int64_t sceneSample, cutTick, endSample;
+        std::shared_ptr<const LaunchAudioProject> adoptedBank;
     };
     static Pending pending(const Session& session,std::int64_t sample,std::int64_t endTick) {
         const auto* state = dynamic_cast<const Session::TimingView*>(session.graph_.currentTransportState());
         if (!state || !state->launchAudio || !state->preparedScene || state->timedCutSample != sample ||
             state->timedCutLatency.origin != TimedSceneLatency::Origin::LaunchOverlay) return {};
+        const auto* adopted = dynamic_cast<const Session::TimingView*>(session.graph_.adoptedTransportState());
         return {state->launchAudio->mediaAt(sample),state->sampleForTick(state->preparedScene->tick),
                 state->tempoClock.secondsToTicks(static_cast<double>(sample)/state->sampleRate),
-                state->sampleForTick(endTick)};
+                state->sampleForTick(endTick),
+                adopted && adopted->launchAudio ? adopted->launchAudio->mediaAt(sample - 1) : nullptr};
     }
 };
 }
@@ -186,9 +189,11 @@ void persistSlot(Store& store, const std::filesystem::path& directory, std::size
     launch.bind(4,legato ? 8 : 1); launch.exec();
 }
 
+enum class RawScenePeer { Start, Stop, NoStop };
+
 std::unique_ptr<Store> persistedProject(const test::TempDirectory& folder, Clock clock, bool stereo = false,
                                        std::int32_t delay = 0, std::int64_t impulseFrame = -1, bool nativeLast = false,
-                                       std::int64_t overlayImpulseFrame = -1, bool savedStop = false) {
+                                       std::int64_t overlayImpulseFrame = -1, RawScenePeer peer = RawScenePeer::Start) {
     StoreError error{};
     const auto project = folder.path() / "song.adi";
     auto store = Store::createEmpty(project,error);
@@ -213,10 +218,14 @@ std::unique_ptr<Store> persistedProject(const test::TempDirectory& folder, Clock
         early.bind(1,nativeLast ? 2 : 1);
         early.bind(2,-delay); early.exec();
     }
-    const auto sourceCount = clips.size() - (savedStop ? 1 : 0);
+    const auto sourceCount = clips.size() - (peer != RawScenePeer::Start ? 1 : 0);
     for (std::size_t index = 0; index < sourceCount; ++index)
         persistSlot(*store,folder.path(),index,stereo,index == 0 ? overlayImpulseFrame : impulseFrame,nativeLast);
-    if (savedStop) store->db().exec("INSERT INTO clip_slots(track_id,scene_id,has_stop) VALUES(2,20,1)");
+    if (peer != RawScenePeer::Start) {
+        SQLite::Statement cell(store->db(),"INSERT INTO clip_slots(track_id,scene_id,has_stop) VALUES(2,20,?)");
+        cell.bind(1,peer == RawScenePeer::Stop ? 1 : 0);
+        cell.exec();
+    }
     store.reset();
     store = Store::open(project,error);
     require(static_cast<bool>(store),"reopen the saved Session scenes and sources");
@@ -254,6 +263,7 @@ struct Playback {
     std::binary_semaphore* receipt = nullptr;
     std::binary_semaphore* complete = nullptr;
     std::span<double> wideLeft{}, wideRight{};
+    bool pacePaged = false;
 
     void through(std::int64_t end) {
         std::array<float,blockFrames> left{}, right{};
@@ -301,7 +311,7 @@ struct Playback {
                 std::copy_n(right64.begin(),frames,wideRight.begin()+first);
             }
             first += frames;
-            if (first >= clock.prepareAt()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (pacePaged || first >= clock.prepareAt()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
 };
@@ -2190,7 +2200,8 @@ void exerciseComplexTarget(std::string_view mode,std::optional<RoundedComplexCut
     const auto finish = checkEnd ? rounded->logicalEnd + savedDelay + blockFrames
                                  : (cold ? 2*clock.cut : clock.cut) + savedDelay + 3*blockFrames;
     test::TempDirectory folder{savedStop ? "timed_new_complex_saved_stop" : "timed_new_complex",mode.data()};
-    auto store = persistedProject(folder,clock,true,0,bImpulse-startB+starts[1],false,aImpulse-startA+starts[0],savedStop);
+    auto store = persistedProject(folder,clock,true,0,bImpulse-startB+starts[1],false,aImpulse-startA+starts[0],
+                                  savedStop ? RawScenePeer::Stop : RawScenePeer::Start);
     persistComplexTarget(*store,savedStart,savedEnd);
     store.reset();
     StoreError error{};
@@ -2345,6 +2356,182 @@ void exerciseComplexTarget(std::string_view mode,std::optional<RoundedComplexCut
         static_cast<long long>(rounded->logicalEnd),static_cast<long long>(rounded->pcmEnd));
 }
 
+void exerciseComplexContinuation(std::string_view mode) {
+    const bool warm = mode == "warm";
+    const bool cold = mode == "cold";
+    const bool stop = mode == "stop";
+    const bool back = mode == "back";
+    const bool idle = mode == "idle";
+    const bool endAtCut = mode == "end-at-cut";
+    const bool changedCell = mode == "changed-cell";
+    const bool manual = stop || back;
+    Clock clock;
+    clock.opensAtCut = back;
+    const auto startA = clock.cut - (cold ? 27504 : 17947);
+    const auto startB = clock.cut - 6000;
+    const auto gainAt = startB + 2*blockFrames;
+    const auto endB = clock.cut + (endAtCut ? 0 : 2*blockFrames);
+    const auto cue = cold ? 24575 : 16383;
+    const auto cueTick = savedComplexStart + (clock.cut-startA)*textproj::kPPQ/(rate/2);
+    const auto aImpulse = clock.cut - 39, bImpulse = clock.cut - 17;
+    const auto finish = (cold ? 2*clock.cut : clock.cut) + savedDelay + 3*blockFrames;
+    test::TempDirectory folder{"timed_new_complex_no_stop",mode.data()};
+    auto store = persistedProject(folder,clock,true,0,bImpulse-startB+starts[1],false,aImpulse-startA+starts[0],
+                                  RawScenePeer::NoStop);
+    persistComplexTarget(*store,savedComplexStart,complexMapEnd);
+    {
+        auto& db = store->db();
+        db.exec("UPDATE clip_launch SET ram_mode=0 WHERE clip_id=201");
+        const auto length = (endB-startB)*1'000'000'000/rate;
+        SQLite::Statement clipLength(db,"UPDATE clips SET length_ns=? WHERE id=201");
+        clipLength.bind(1,length);
+        clipLength.exec();
+        SQLite::Statement sourceEnd(db,"UPDATE clip_playback_details SET source_end_ns=content_offset_ns+? WHERE clip_id=201");
+        sourceEnd.bind(1,length);
+        sourceEnd.exec();
+    }
+    store.reset();
+    StoreError error{};
+    store = Store::open(folder.path()/"song.adi",error);
+    require(static_cast<bool>(store),"reopen the saved No Stop and the independent source windows");
+    const auto control = warm ? complexReference(*store,clock,cue,3*blockFrames) : std::array<std::vector<float>,2>{};
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*store,{},SessionSpec{2,rate,blockFrames})) throw std::runtime_error(session.error());
+    require(session.problems().empty(),"build the overlay and paged physical track");
+    verifyDormantCompensation(*session.graph().current());
+    session.transport().play();
+    std::vector<float> left(static_cast<std::size_t>(finish)),right(left.size());
+    Playback playback{session,left,clock,right};
+    const auto allocations = test::sceneClockCallbackAllocations();
+    const auto reads = audio::callbackFileIo.load();
+    playback.through(startA);
+    startSource(*store,session,0);
+    if (!idle) {
+        playback.through(startB);
+        startSource(*store,session,1);
+        playback.pacePaged = true;
+        playback.through(gainAt);
+        if (!changedCell) {
+            const auto run = trackStates(session)[1].run;
+            require(run && session.postLaunchClipGainEdit({2,clips[1],session.launchIncarnation(),run,0.5f,ClipUpdateRate::None}),
+                    "apply half gain to the exact B run on the old clock");
+        }
+    }
+    playback.through(clock.prepareAt());
+    const auto old = trackStates(session);
+    require(old[0].clip==clips[0] && old[0].run && old[1].clip==(idle ? 0 : clips[1]) && (old[1].run==0)==idle,
+            "observe the actual adopted B run or idle state before the ticket");
+    const auto* adopted = session.graph().adoptedTransportState();
+    const auto history = session.graph().stats().historyCarried;
+    if (!session.prepareSceneLaunch(*store,20,bar)) throw std::runtime_error("owner admission: "+session.error());
+    const auto pending = TimedSceneOverlayTestAccess::pending(session,clock.cut,bar+complexMapEnd-cueTick);
+    require(pending.bank && pending.adoptedBank && pending.sceneSample==clock.cut && pending.bank->bpm()==clock.after &&
+            session.graph().adoptedTransportState()==adopted,"the Scene waits on the adopted overlay");
+    const auto* beforeRaw = pending.adoptedBank->clip(clips[1]);
+    const auto* afterRaw = pending.bank->clip(clips[1]);
+    const auto* target = pending.bank->clip(complexTarget);
+    require(beforeRaw && afterRaw && beforeRaw->pageReader() && beforeRaw->pageReader()==afterRaw->pageReader() &&
+            target && target->pageReader() && target->frameForTick(cueTick,clock.after)==cue,
+            "both graphs declare the same paged raw reader and the candidate has the exact new worker cue");
+    auto& rawPages = *afterRaw->pageReader();
+    auto& targetPages = *target->pageReader();
+    const auto suffix = blockFrames-static_cast<std::int32_t>(clock.cut-clock.crossingStart());
+    if (!idle && !endAtCut) {
+        const audio::CallbackScope callback;
+        require(rawPages.reserveCue(clips[1],starts[1]+6000,suffix,false,false),"the actual B suffix is ready");
+        rawPages.releaseCue(clips[1]);
+    }
+    require(readyComplex(targetPages,cue,1) && readyComplex(targetPages,cue,suffix)==!cold,
+            "observe the actual candidate first and required suffix worker pages");
+    if (changedCell) {
+        const auto savedNoStop = readClipProject(*store,rows::readModel(*store),true);
+        store->db().exec("UPDATE clip_slots SET has_stop=1 WHERE track_id=2 AND scene_id=20");
+        const auto savedStop = readClipProject(*store,rows::readModel(*store),true);
+        require(!sameStoredLaunchSources(*savedNoStop,*savedStop),"saved Stop changes the source catalog identity");
+        require(session.refresh(*store) && !TimedSceneOverlayTestAccess::pending(session,clock.cut,bar).bank,
+                "changing the saved cell withdraws the old No Stop ticket before the driver claims it");
+    }
+    playback.through(clock.crossingStart());
+    if (back) {
+        LaunchRequest request;
+        request.kind=LaunchRequestKind::BackToArrangement;
+        request.incarnation=session.launchIncarnation();
+        request.track=2;
+        require(session.postLaunchGesture({&request,1}),"post Back exactly before the old grid opens");
+    } else if (stop) {
+        OpRequest request;
+        request.opType="session.stopTrack";
+        request.payload={{"track",2},{"incarnation",session.launchIncarnation()}};
+        require(OpJournal(*store).commit(request).ok,"post Stop for the old grid");
+    }
+    playback.through(clock.crossingStart()+blockFrames);
+    const auto after = trackStates(session);
+    const auto priorEdges = idle ? 1u : 2u;
+    require(playback.crossed && playback.openCrossingBpm==clock.before && playback.sceneCount==(warm ? 1u : 0u) &&
+            playback.transitionCount==priorEdges+(warm || manual || endAtCut) &&
+            session.beginRender().bpmAtTick(bar)==(warm ? clock.after : clock.before) &&
+            session.graph().renderedLatency()==savedDelay &&
+            (changedCell || session.graph().stats().historyCarried-history==(warm ? 3u : 0u)),
+            "only the complete timed transaction changes the clock and carries compensation");
+    if (warm) {
+        const auto& scene = playback.scenes[0];
+        const auto& edge = playback.transitions[priorEdges];
+        require(scene.sample==clock.cut && scene.tick==bar && scene.tempoBpm==clock.after &&
+                edge.track==1 && edge.oldRun==old[0].run && edge.newClip==complexTarget &&
+                edge.sourceTick==cueTick && edge.sample==clock.cut && after[1].run==old[1].run,
+                "the sole inherited Start leaves B on the same run");
+    } else {
+        require(after[0].run==old[0].run && (changedCell || session.graph().adoptedTransportState()==adopted),
+                "the rejected Scene preserves the adopted A run and overlay");
+    }
+    if (manual || endAtCut) {
+        const auto& edge = playback.transitions[priorEdges];
+        require(edge.track==2 && edge.oldRun==old[1].run && edge.newClip==0 && edge.sample==clock.cut &&
+                edge.arrangement==back && after[1].run==0,
+                "the independent Stop, Back or physical End settles once under the original clock");
+    } else {
+        require(after[1].clip==old[1].clip && after[1].run==old[1].run,"B keeps its exact run identity or stays idle");
+    }
+    if (cold) primeComplex(targetPages,cue,suffix);
+    if (!warm && !changedCell) require(session.refresh(*store),"reconcile the unperformed Scene");
+    playback.through(finish);
+    if (warm || cold || changedCell) {
+        const auto& edge = playback.transitions[priorEdges+warm];
+        require(edge.track==2 && edge.oldRun==old[1].run && edge.newClip==0 && edge.sample==endB && !edge.arrangement,
+                "the original B run stops at its own exclusive physical End");
+    }
+    require(playback.transitionCount==priorEdges+(!idle)+warm && playback.sceneCount==(warm ? 1u : 0u) &&
+            targetPages.underrunSamples()==0 && rawPages.underrunSamples()==0 &&
+            test::sceneClockCallbackAllocations()==allocations && audio::callbackFileIo.load()==reads,
+            "no delayed Scene, extra edge, callback read, allocation or missed page");
+    const auto bStop = manual ? clock.cut : endB;
+    for (std::int64_t frame=0;frame<finish;++frame) {
+        const auto logical = frame-savedDelay;
+        for (std::size_t channel=0;channel<2;++channel) {
+            const auto wave = [channel](std::size_t source,std::int64_t position) {
+                return channel==0 ? signal(source,position) : rightSignal(source,position);
+            };
+            auto a = logical<startA ? 0.0f : wave(0,starts[0]+logical-startA);
+            if (logical==aImpulse) a+=overlayImpulse[channel];
+            if (warm && logical>=clock.cut) a=control[channel][static_cast<std::size_t>(logical-clock.cut)];
+            auto b = idle || logical<startB || logical>=bStop ? 0.0f : wave(1,starts[1]+logical-startB);
+            if (!idle && logical==bImpulse) b+=dryImpulse[channel];
+            if (!changedCell && logical>=gainAt) b*=0.5f;
+            const auto actual = (channel==0 ? left : right)[static_cast<std::size_t>(frame)];
+            if (actual!=a+b) {
+                std::fprintf(stderr,"No Stop %.*s differs at physical %lld ch %zu: %.9g vs %.9g\n",
+                    static_cast<int>(mode.size()),mode.data(),static_cast<long long>(frame),channel,
+                    static_cast<double>(actual),static_cast<double>(a+b));
+                throw std::runtime_error("continued paged raw run's exact stereo oracle");
+            }
+        }
+    }
+    std::printf("Timed new Complex with saved No Stop %.*s: B run %llu, live gain %.1f, physical Stop %lld, receipt %zu, exact stereo\n",
+        static_cast<int>(mode.size()),mode.data(),static_cast<unsigned long long>(old[1].run),
+        idle ? 0.0 : changedCell ? 1.0 : 0.5,static_cast<long long>(idle ? -1 : bStop+savedDelay),playback.sceneCount);
+}
+
 }  // namespace
 
 namespace adi::test {
@@ -2363,6 +2550,7 @@ void runTimedRawSceneTests() {
     exerciseComplexTarget("back",downWarm);
     for (auto mode : {"warm","cold","stop","back"}) exerciseComplexTarget(mode);
     for (auto mode : {"warm","cold","stop","back"}) exerciseComplexTarget(mode,{},true);
+    for (auto mode : {"warm","cold","stop","back","idle","end-at-cut","changed-cell"}) exerciseComplexContinuation(mode);
     for (const auto mode : {"warm","opening","cold","stop","cancel","supersede","locate","alternate",
                             "round-up","round-down","cold-up","cold-down","fade","structural","reuse"})
         exercise(mode);
