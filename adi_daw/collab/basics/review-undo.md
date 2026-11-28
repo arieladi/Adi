@@ -15,6 +15,7 @@ Base of the chain: `origin/land/basics-1128c` until it is in main, then `origin/
 | SC-11 (proof only, no fault) | same chain, `5b142700a` | Nothing in the program. The tempo ops rewrite the length of Warp-off clips beside the tempo row (`_unwarpedLengths`), and that landed on 26 November with no Undo test at all. | `unwarpedRecordingTempoChanges` in `tests/test_recording_commands.cpp` now compares every stored row before the tempo change, after one Undo and after one Redo, at a faster and a slower tempo. | see "Slot checks" |
 | SC-186, SC-252, SC-158 (proof only, no fault) | same chain, `b6e824d5c` | Nothing in the program. Complete Fragmentary Bar and Delete Fragmentary Bar Time (SC-186, landed 28 Nov) had no core test at all; Copy Take to Main Lane (SC-252) had none; the audio-drop batch (SC-158) checked clip and track counts only, not the media pool. | `fragmentaryBarRepair` (beside `loopSetAfterTimeEdit`) and `takeToMainRoundTrip` (beside `ordinaryRangeLaneScope`) in `tests/test_clip_edit.cpp`; two more checks at the end of `batchImports` in `tests/test_material_commands.cpp`. Each compares every stored row before, after ONE Undo (the head back where it was) and after one Redo. The fragmentary bar is a 3/4 bar cut short by a 4/4 marker, with a clip, a tempo change and a locator across it. | see "Slot checks" |
 | SC-252 (proof only, no fault) | same chain, `4a67192ac` | Nothing in the program. A take that covers clips now also lands a "Previous Take" lane with copies of what it covered; `mixedLinearTake` checked its Redo by clip counts. | `mixedLinearTake` in `tests/test_recording_commands.cpp`: Redo compared with every stored row after the first commit. | see "Slot checks" |
+| SC-178, SC-35 and the Warp stretch (proof only, no fault) | same chain, `9a1a66b38`, `691597682` + `6245622ae` (a const fix for MSVC), `e26e38497` | Nothing in the program. Reverse (26 Nov) was proved by its sound only, Consolidate (SC-178) by its note streams, the Warp-stretch drag of a clip edge (`prepareStretchWarpedClip`, 27 Nov) not at all, the Arrangement drop that replaces what it covers (SC-35, `arrangementPlacement`) only in the window suite, and Capture MIDI with channel pitch wheels (26 Nov) by its controller lanes. | Every stored row before, after one Undo and after one Redo: `reverseSelectedRange` in `tests/test_clip_playback.cpp`; `consolidateMidi` in `tests/test_clip_edit.cpp`; new `stretchHistory` (left and right edge) in `tests/test_warp_actions.cpp`; new `dropReplacesCovered` in `tests/test_material_commands.cpp` (the covered clip, the media pool, the head back where it was); `channelPitchHistory` in `tests/test_midi_capture.cpp`. | see "Slot checks" |
 
 ## Slot checks
 
@@ -31,8 +32,18 @@ Base of the chain: `origin/land/basics-1128c` until it is in main, then `origin/
   generation; it failed in the warm-up before the chain was ever built, too), `adi_ui_document_tests`
   (one FAIL line: "opening yields to the owner between slow plug-in loads", a timing check, 345 s).
   All three look like timing under a loaded build PC; I did not look further.
-- **The proofs of round 2:** slot 11, core, the whole suite, at `4a67192ac`: started 28 Nov 18:50; result
-  in the line below when it finishes.
+- **The proofs of round 2, first batch:** slot 11, core, the whole suite, at `4a67192ac`, finished 28 Nov
+  19:11: build OK, 287 of 291 passed. `adi_clip_edit_tests`, `adi_material_commands_tests` and
+  `adi_recording_commands_tests` pass. The four that failed are again not from this chain: between
+  `a3a026130` and `4a67192ac` only three test files changed, and none of the four builds from them.
+  They were `adi_library_tests` (timeout at 120 s), `adi_warp_playback_tests` ("prime warped
+  project", 16 s), `adi_ui_document_tests` (the same timing line as before: a 592 ms owner turn) and
+  `adi_acceptance_wts01`. A different set from the run before: timing under load.
+- **The proofs of round 2, second batch:** slot 11, core, at `6245622ae`, every target built with
+  warnings as errors, ctest filter `adi_clip_edit_tests|adi_clip_playback_tests|adi_warp_actions_tests|`
+  `adi_material_commands_tests|adi_recording_commands_tests|adi_midi_capture_tests`: 6 of 6 passed
+  (28 Nov 20:25). The run before it, at `691597682`, did not build: `commitMaterial` takes the
+  prepared edit by non-const reference, fixed in `6245622ae`.
 - The warm-up of slot 11 on another branch, before my first check: 1 of 291 failed,
   `adi_link_playback_tests` (eight FAIL lines about the Link tempo clock, 60 s). Not from this chain:
   the chain had not been built yet. A timing test under a loaded build PC is my guess; I did not look.
@@ -119,8 +130,10 @@ what the forward changes, Redo uses recorded values and not the surroundings, a 
 
 ## For the next session
 
-Done in round 1: F1 (test + fix), the SC-11 proof. Done in round 2: the proofs for SC-186, SC-252
-and SC-158 (no fault found), the full check of F1. All on the chain. The chain's base is origin/main
+Done in round 1: F1 (test + fix), the SC-11 proof. Done in round 2: the full check of F1, and
+row-by-row proofs of Undo and Redo for SC-186, SC-252 (two), SC-158, SC-35, SC-178, Reverse, the Warp
+stretch and Capture MIDI with pitch wheels. No new fault: every one restored and repeated every
+stored row. All on the chain, head `6245622ae` when round 2 last checked it. The chain's base is origin/main
 (`land/basics-1128c` is in it); merge origin/main before each push.
 
 Round 2 worked in another worktree while the round-1 worktree still held the local branch
@@ -136,14 +149,10 @@ branches (`seats/stretcher-session-integration`, "exact clip history"). My chang
 
 Not done, in the order I would take them:
 
-1. A digest round trip (before, Undo, Redo) for the commands whose tests check single fields only:
-   `prepareStretchWarpedClip` (none), `prepareAudioDropReplacement` (only through the window),
-   `prepareReverse` (`tests/test_clip_playback.cpp` compares the sound, not the rows),
-   `prepareMidiConsolidation`. Round 2 did `prepareTakeToMain`, `prepareCompleteFragmentaryBar` and the
-   import batch.
-2. `capture.createMidi`: the same round trip. (Round 2 found the pitch wheel, address 129, already
-   proved byte for byte: `channelPitchBend` in `tests/test_controller_lanes.cpp`. The mixed audio and
-   MIDI take is proved by `mixedLinearTake`, Undo since round 1 and Redo since round 2.)
+1. Round 2 finished the list of digest round trips it inherited. (The pitch wheel, address 129, was
+   already proved byte for byte: `channelPitchBend` in `tests/test_controller_lanes.cpp`.)
+2. Run the whole core suite once at the chain's head (round 2's last check was filtered to the six
+   suites it touched) and the acceptance label.
 3. `freeze::flatten` and `audioTrackConversion` (`freeze_commands.cpp`), the device hot-swap and preset
    recall (`device_presets.cpp`, `device_copy.cpp` `prepareDevicePaste` for a block).
 4. Suspected 2 above needs a session that records with automation armed; `tests/test_ui_document.cpp`
