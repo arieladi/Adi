@@ -5934,15 +5934,15 @@ bool AdiRootComponent::restoreHistoryHead(std::optional<std::int64_t> head) {
     });
 }
 bool AdiRootComponent::restoreStep(std::int64_t txnId) {
-    return restoreHistory([this, txnId] { return submitter_.restore(txnId); }, [this, txnId] {
-        if (!restoreStoredHistory)
-            return false;
-        const auto timeline = submitter_.timeline();
-        const auto step = std::find_if(timeline.steps.begin(), timeline.steps.end(), [txnId](const auto &entry) {
-            return entry.step.txnId == txnId;
-        });
-        return step != timeline.steps.end() && restoreStoredHistory(HistoryHeadTarget{step->step.lastSeq});
+    const auto timeline = submitter_.timeline();
+    if (!timeline.error.empty())
+        return fail(timeline.error);
+    const auto step = std::find_if(timeline.steps.begin(), timeline.steps.end(), [txnId](const auto &entry) {
+        return entry.step.txnId == txnId;
     });
+    if (step == timeline.steps.end())
+        return fail("That step is no longer in the history.");
+    return restoreHistoryHead(step->step.lastSeq);
 }
 bool AdiRootComponent::restoreHistory(const std::function<History::Result()> &restore,
                                      const std::function<bool()> &reload) {

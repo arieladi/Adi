@@ -302,6 +302,15 @@ void keptRedoReload(const std::filesystem::path &path) {
     if (redo.document)
         document = std::move(redo.document);
     check(redo.error.empty() && name() == "Kept", "ADR-0269 d11: Redo restores the same recorded state");
+    if (rename("Later edit")) {
+        const auto later = History(document->store()).head();
+        const auto pending = document->ops().restoreHistoryHead(head, 500);
+        check(!pending.ok && pending.sessionReloadRequired && name() == "Later edit" &&
+                  History(document->store()).head() == later,
+              "ADR-0269 d11: history navigation preflights reload before undoing any later edits");
+    } else {
+        check(false, "ADR-0269 d11: add a step after the restore");
+    }
 }
 
 void capturedPluginState(const std::filesystem::path &dir) {
