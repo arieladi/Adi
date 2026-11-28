@@ -251,7 +251,8 @@ void renderTexture(const WarpRenderPlan& plan,WavReader& reader,WavWriter& write
 
 template<class Read, class Write>
 void renderR3(const WarpRenderPlan& plan,std::uint32_t sourceRate,std::uint16_t channels,
-              Read&& readSource,Write&& write,std::stop_token stop) {
+              Read&& readSource,Write&& write,std::stop_token stop,
+              std::optional<std::uint64_t> stopAfterOutput = std::nullopt) {
     using Stretcher=RubberBand::RubberBandStretcher;
     auto options=Stretcher::OptionProcessOffline|Stretcher::OptionEngineFiner|Stretcher::OptionThreadingNever;
     if(plan.mode==WarpMode::Tones) {
@@ -310,7 +311,14 @@ void renderR3(const WarpRenderPlan& plan,std::uint32_t sourceRate,std::uint16_t 
     for(std::uint64_t position=0;position<plan.sourceFrames;) {
         const auto count=static_cast<std::uint32_t>(std::min<std::uint64_t>(blockFrames,plan.sourceFrames-position));
         read(position,count);position+=count;
-        stretcher.process(input.data(),count,position==plan.sourceFrames);drain();
+        stretcher.process(input.data(),count,position==plan.sourceFrames);
+        drain();
+        // Each retrieved sample is final. The cropped-page caller already has
+        // its complete output once this prefix has drained.
+        if (stopAfterOutput && position < plan.sourceFrames && written >= *stopAfterOutput) {
+            cancelled(stop);
+            return;
+        }
     }
     drain();
     if(written!=outputFrames || stretcher.available()!=-1)throw Failure{WarpError::Process,"R3 did not produce its declared duration"};
@@ -411,6 +419,8 @@ void renderReversedUnityR3Page(const WarpPcmReader& reader,std::uint64_t sourceS
     reader.read(reader.context,sourceStart+cropBegin,raw.data(),static_cast<std::uint32_t>(plan.sourceFrames));
     const auto wantedBegin = forwardBegin-cropBegin;
     const auto wantedEnd = forwardEnd-cropBegin;
+    // Preserve the full final drain for any crop that touches the true End.
+    const auto stopAfter = cropEnd < sourceFrames ? std::optional{wantedEnd} : std::nullopt;
     try {
         renderR3(plan,rate,channels,[&](std::uint64_t position,float* pcm,std::uint32_t frames) {
             std::copy_n(raw.data()+position*channels,static_cast<std::size_t>(frames)*channels,pcm);
@@ -419,7 +429,7 @@ void renderReversedUnityR3Page(const WarpPcmReader& reader,std::uint64_t sourceS
             const auto end = std::min(position+frames,wantedEnd);
             for (auto frame = begin; frame < end; ++frame)
                 std::copy_n(pcm+(frame-position)*channels,channels,output.data()+(wantedEnd-1-frame)*channels);
-        },{});
+        },{},stopAfter);
     } catch (const Failure& failure) {
         throw std::runtime_error(failure.text);
     }

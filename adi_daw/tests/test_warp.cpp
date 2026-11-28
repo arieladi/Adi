@@ -8,6 +8,8 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/io_audit.hpp"
 #include <algorithm>
+#include <array>
+#include <random>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -267,6 +269,72 @@ void formants() {
     }
 }
 
+void reverseR3OutputPrefix() {
+    constexpr auto rate = std::uint32_t{96000};
+    constexpr auto channels = std::uint16_t{2};
+    constexpr auto page = std::uint32_t{16384};
+    constexpr auto start = std::uint32_t{263};
+    constexpr auto length = 4*page+37;
+    test::TempDirectory folder{"warp","reverse-output-prefix"};
+    audio::WarpRenderPlan plan;
+    plan.source = folder.path()/"source.wav";
+    plan.workFolder = folder.path()/"prepared";
+    plan.sourceStart = start;
+    plan.sourceFrames = length;
+    plan.outputRate = rate;
+    plan.mode = audio::WarpMode::Complex;
+    plan.anchors = {{0,0},{length,length}};
+
+    std::vector<float> samples(static_cast<std::size_t>(start+length+59)*channels,.875f);
+    std::mt19937 random(804197);
+    for (std::uint32_t frame=0;frame<length;++frame) {
+        for (std::size_t channel=0;channel<channels;++channel) {
+            const auto at = static_cast<std::size_t>(start+frame)*channels+channel;
+            const auto noise = static_cast<float>(static_cast<int>(random() & 0xffffu)-32768)/65536.0f;
+            samples[at] = (frame/283u+channel)%7 == 0 ? 0.0f : noise;
+            if (frame % 4096u == channel) samples[at] = channel == 0 ? -.75f : .75f;
+        }
+    }
+    {
+        audio::WavWriter wav(plan.source,rate,channels,audio::WavFormat::Float32);
+        wav.write(samples.data(),static_cast<std::uint32_t>(samples.size()/channels));
+        wav.close();
+    }
+    const auto prepared = audio::prepareWarp(plan);
+    if (!prepared) throw std::runtime_error(prepared.detail);
+    const auto reference = read(*prepared.prepared);
+    check(reference.size() == static_cast<std::size_t>(length)*channels,
+          "whole-file reference keeps the historical R3 duration");
+    if (reference.size() != static_cast<std::size_t>(length)*channels) return;
+
+    audio::WavReader reopened(plan.source);
+    const audio::WarpPcmReader wav{&reopened,
+        [](void* context,std::uint64_t first,float* out,std::uint32_t count) {
+            auto& source = *static_cast<audio::WavReader*>(context);
+            source.seek(first);
+            if (source.read(out,count) != count) throw std::runtime_error("short reopened R3 crop");
+        }};
+    const audio::WarpPcmReader resident{&samples,
+        [](void* context,std::uint64_t first,float* out,std::uint32_t count) {
+            const auto& source = *static_cast<const std::vector<float>*>(context);
+            std::copy_n(source.data()+first*channels,static_cast<std::size_t>(count)*channels,out);
+        }};
+    struct Crop { std::uint32_t first, count; };
+    const auto compare = [&](const audio::WarpPcmReader& source,Crop crop) {
+        std::vector<float> actual(static_cast<std::size_t>(crop.count)*channels,-2.0f), expected(actual.size());
+        audio::renderReversedUnityR3Page(source,start,length,rate,plan.mode,channels,crop.first,actual);
+        for (std::uint32_t frame=0;frame<crop.count;++frame)
+            std::copy_n(reference.data()+static_cast<std::size_t>(length-1-crop.first-frame)*channels,
+                        channels,expected.data()+static_cast<std::size_t>(frame)*channels);
+        return std::memcmp(actual.data(),expected.data(),actual.size()*sizeof(float))==0;
+    };
+    constexpr Crop interior{page+page/2,page};
+    check(compare(wav,interior) && compare(resident,interior),
+          "seeded R3 interior output is byte-exact with reopened WAV and resident input");
+    check(compare(wav,{0,page}),"reversed R3 preserves the full final buffer at the true source End");
+    check(compare(resident,{4*page,37}),"reversed R3 preserves a short final page at the true source Start");
+}
+
 void guardsAndLifetime() {
     test::TempDirectory temporary{"warp","guards"};const auto source=temporary.path()/"source.wav";
     std::vector<float> silence(4800,0);
@@ -289,4 +357,4 @@ void guardsAndLifetime() {
           audio::callbackFileIo.load()==io && !std::filesystem::exists(changed.workFolder),"callback refuses before allocation or file I/O");
 }
 }
-int main(){try{markerCodec();renderModes();rePitch();nativeModesAndOnsets();formants();guardsAndLifetime();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{markerCodec();renderModes();rePitch();nativeModesAndOnsets();formants();reverseR3OutputPrefix();guardsAndLifetime();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
