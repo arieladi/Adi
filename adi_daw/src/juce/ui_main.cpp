@@ -2868,7 +2868,7 @@ class AdiApplication final : public juce::JUCEApplication,
             return false;
         };
         // Undo and Redo commit the knob edits still held first (DF-W29).
-        root->editsHeld = [this] { return !document_->pendingParameterGestures().empty(); };
+        root->editsHeld = [this] { return document_->hasPendingParameterGestures(); };
         root->pluginEditorStateHeld = [this] { return document_->hasPluginEditorState(); };
         root->beforeDeleteTrack = [this](std::string &reason) {
             if (document_->requirePluginState())
@@ -4848,6 +4848,7 @@ class AdiApplication final : public juce::JUCEApplication,
             }
             if (auto rendered = document_->takeTrackRenderStatus())
                 root_->say(std::move(*rendered));
+            root_->refreshHistoryControls();
         }
         pollBackgroundRender();
         updateProjectSave();
