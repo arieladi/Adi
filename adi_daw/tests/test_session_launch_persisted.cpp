@@ -887,7 +887,7 @@ enum class NativeLegatoGesture {
     HeldFiveGridLoopResetsAfterWrap, HeldSixGridLoopResetsAfterWrap,
     HeldFiveGridLoopResetsAfterTwoWraps, HeldSixGridLoopResetsAfterTwoWraps,
     HeldFiveGridLoopResetsAfterFourWraps, HeldSixGridLoopResetsAfterSixWraps,
-    HeldSixFadedEndResets, HeldSixFadedLoopEndResets, HeldSixFadedLoopResetsAcrossCut, HeldSixFadedLoopResetsWithPriorFade
+    HeldSixFadedEndResets, HeldSixFadedLoopEndResets, HeldSixFadedLoopResetsAcrossCut, HeldSixFadedLoopResetsWithPriorFade, HeldOneFadedLoopResetAcrossCut
 };
 
 void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = NativeLegatoGesture::Immediate,
@@ -898,7 +898,8 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     const bool immediateDeferred = gesture == NativeLegatoGesture::HeldImmediateDeferred;
     const bool laterRepeat = deferred || immediateDeferred;
     const auto priorFade = gesture == NativeLegatoGesture::HeldSixFadedLoopResetsWithPriorFade;
-    const auto crossTail = priorFade || gesture == NativeLegatoGesture::HeldSixFadedLoopResetsAcrossCut;
+    const auto singleCarriedFade = gesture == NativeLegatoGesture::HeldOneFadedLoopResetAcrossCut;
+    const auto crossTail = singleCarriedFade || priorFade || gesture == NativeLegatoGesture::HeldSixFadedLoopResetsAcrossCut;
     const auto fadedLoopRepeat = crossTail || gesture == NativeLegatoGesture::HeldSixFadedLoopEndResets;
     const auto endLoopHold = fadedLoopRepeat || gesture == NativeLegatoGesture::HeldOneLoopEndReset ||
         gesture == NativeLegatoGesture::HeldSixLoopEndResets;
@@ -920,7 +921,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         (gesture >= NativeLegatoGesture::HeldOneEndReset && gesture <= NativeLegatoGesture::HeldSixEndResets);
     const auto singleEnd = gesture == NativeLegatoGesture::HeldOneEndReset || gesture == NativeLegatoGesture::HeldOneLoopEndReset;
     const auto gridBurst = gesture >= NativeLegatoGesture::HeldTwoGridResets && gesture <= NativeLegatoGesture::HeldSixGridResets;
-    const auto expectedResets = fadedEndRepeat ? 6u : manyOrdinaryWraps ? (initialWrapCount == 4 ? 5u : 6u) : twoOrdinaryWraps ?
+    const auto expectedResets = singleCarriedFade ? 1u : fadedEndRepeat ? 6u : manyOrdinaryWraps ? (initialWrapCount == 4 ? 5u : 6u) : twoOrdinaryWraps ?
         (gesture == NativeLegatoGesture::HeldFiveGridLoopResetsAfterTwoWraps ? 5u : 6u) : gridLoopAfterWrap
         ? static_cast<unsigned>(gesture)-static_cast<unsigned>(NativeLegatoGesture::HeldTwoGridLoopResetsAfterWrap)+2
         : gridLoopHold ? (gesture == NativeLegatoGesture::HeldFiveGridLoopResets ? 5u : 6u) :
@@ -940,7 +941,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     constexpr auto ppq = textproj::kPPQ;
     const std::int64_t framesPerBeat = priorFade ? 4800 : endDriven ? 5760 : expectedResets == 6 ? 4800 : expectedResets == 5 ? 5760 :
         expectedResets == 4 ? 7200 : expectedResets == 3 ? 9000 : expectedResets == 2 ? 12000 : 24000;
-    const auto endPeriod = priorFade ? 600 : twoOrdinaryWraps || manyOrdinaryWraps ? (expectedResets == 5 ? 2920 : 2420) :
+    const auto endPeriod = singleCarriedFade ? 3860 : priorFade ? 600 : twoOrdinaryWraps || manyOrdinaryWraps ? (expectedResets == 5 ? 2920 : 2420) :
         gridLoopAfterWrap ? std::array{3500,2800,2300,3200,2600}[expectedResets-2] : gridLoopHold ? 3800 : endDriven ? std::array{5000,2100,1500,1100,900,720}[expectedResets-1] : 0;
     const auto bpm = rate * 60.0 / static_cast<double>(framesPerBeat);
     const auto ticksForFrames = [framesPerBeat](std::int64_t frames) {
@@ -956,7 +957,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         repeat ? ticksForFrames(deferred ? 10'000 : immediateDeferred ? 4'000 : afterWrap ? 14'500 : quantized ? 15'000 : 10'000)
                : start;
     constexpr std::int64_t cueAge = 11'952;
-    const std::int32_t restartOffset = priorFade ? endPeriod-40 : endDriven ? 40 : expectedResets != 0 ? static_cast<std::int32_t>(framesPerBeat/8) :
+    const std::int32_t restartOffset = singleCarriedFade ? framesPerBlock-96 : priorFade ? endPeriod-40 : endDriven ? 40 : expectedResets != 0 ? static_cast<std::int32_t>(framesPerBeat/8) :
         deferred ? 6000 : immediateDeferred ? 1048 : quantized ? 3000 : 48;
     const auto repeatPeriod = endDriven ? endPeriod : restartOffset;
     constexpr std::int64_t coldPage = 1;
@@ -1637,7 +1638,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
             }
             if (crossTail) {
                 const auto& activeStart = gridPlacements.back();
-                const auto& oldStart = gridPlacements[gridPlacements.size()-2];
+                const auto& oldStart = gridPlacements.size() == 1 ? cue : gridPlacements[gridPlacements.size()-2];
                 const auto sample = transport.position();
                 const auto age = sample-activeStart.frame;
                 const auto suffix = static_cast<std::int32_t>(fadeFrames-age);
@@ -1785,7 +1786,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     if (crossTail) {
         run(Attempt::Warm);
         run(Attempt::Stop);
-        std::printf("PASS -- exact Float32/Float64 native carried Fade and tied Stop\n");
+        std::printf("PASS -- exact Float32/Float64 native carried Fade and tied Stop after %u resets\n",expectedResets);
         return;
     }
     run(Attempt::Warm);
@@ -2397,6 +2398,7 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
 
 int main() {
     try {
+        nativeManualLegato("re-pitch",NativeLegatoGesture::HeldOneFadedLoopResetAcrossCut);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedLoopResetsAcrossCut);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedLoopResetsWithPriorFade);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedLoopEndResets);

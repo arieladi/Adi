@@ -278,7 +278,7 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     auto wraps = nativeCueRepeat(block,slot,position,frames,cue,scheduled);
     const auto singleEnd = !scheduled && wraps.bounded && wraps.count == 1;
     const auto looping = slot.loopEndTick > slot.loopStartTick;
-    const auto fadedEndRepeat = slot.fade && !scheduled && !singleEnd;
+    const auto fadedEndRepeat = slot.fade && !scheduled && (!singleEnd || allowCarriedFade);
     const auto ordinaryWrapCandidate = scheduled && looping && wraps.count == 0;
     const auto sourceEnd = looping ? slot.loopEndTick : slot.endTick;
     if ((wraps.bounded && !singleEnd) || (scheduled && wraps.count != wraps.positions.size() && !ordinaryWrapCandidate) ||
@@ -319,9 +319,24 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
         return wraps;
     const auto first = restart.tick/tickUnits*frameUnits;
     if (singleEnd) {
-        // The private reader can continue beyond the stored End. Lease only
-        // the inherited samples before the exact unfaded saved-Start reset.
-        wraps.endAtFirstWrap = first > position.frame && wraps.positions.data()->frame == first;
+        const auto exactCut = first > position.frame && wraps.positions.data()->frame == first;
+        if (!slot.fade) {
+            // The private reader can continue beyond the stored End. Lease only
+            // the inherited samples before the exact unfaded saved-Start reset.
+            wraps.endAtFirstWrap = exactCut;
+            return wraps;
+        }
+        const auto fadeFrames = launchFadeFrames(rate);
+        if (!exactCut || end-first >= fadeFrames || !pages.player().sourceEndsAt(sourceEnd) ||
+            step > exactCueTickLimit-restart.tick || step/tickUnits > (exactCueFrameLimit-first)/frameUnits) return wraps;
+        const auto savedEnd = first+step/tickUnits*frameUnits;
+        if (savedEnd < end || savedEnd-first < fadeFrames ||
+            block.sampleAtTick(block.clock,restart.tick+step) != savedEnd) return wraps;
+        const auto inherited = pages.player().launchAt(static_cast<double>(position.anchorTick),
+                                                       static_cast<double>(position.anchorSourceTick));
+        const auto saved = pages.player().launchAt(static_cast<double>(restart.tick),static_cast<double>(restart.sourceTick));
+        if (inherited && saved && inherited.endFrame == first && saved.endFrame == savedEnd)
+            wraps.carryFadeAt = first;
         return wraps;
     }
     if (step/tickUnits > frames/frameUnits) return wraps;
