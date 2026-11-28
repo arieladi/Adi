@@ -304,6 +304,62 @@ void sourceRatesAndTempoBoundary() {
     check(anchors==std::vector<audio::WarpAnchor>{{0,0},{6000,12000},{12000,36000}},"tempo projection inserts its exact interior anchor instead of flattening a bar");
     check(warpSourceSamples(tempo,-q,q,48000)==24000 && warpSourceSamples(tempo,-q,2*q,48000)==60000,"trimmed source clock extends the initial tempo before the project origin");
 }
+void redundantTempoWarpBoundary() {
+    const auto hear = [](const char* rows) {
+        Fixture fixture;
+        auto& db = fixture.store->db();
+        db.exec("DELETE FROM tempo_map; UPDATE audio_clips SET warp_mode='re-pitch',formant_shift=1");
+        db.exec(rows);
+        const auto count = db.execAndGet("SELECT count(*) FROM tempo_map").getInt();
+        StoreError error{};
+        fixture.store.reset();
+        fixture.store = Store::open(fixture.temporary.path()/"song.adi",error);
+        if (!fixture.store) throw std::runtime_error(toString(error));
+        fixture.load(Precision::Float32);
+        auto output = fixture.render(36008,Precision::Float32);
+        check(fixture.store->db().execAndGet("SELECT count(*) FROM tempo_map").getInt()==count,
+              "Warp preparation leaves the authored project tempo rows intact after reopen");
+        if (!fixture.session.problems().empty())
+            std::printf("Prepared Warp clock: %s\n",fixture.session.problems().front().c_str());
+        check(fixture.session.problems().empty() && fixture.session.clips()->underrunSamples()==0,
+              "prepared Re-Pitch can reopen without a false tempo precision fault");
+        return output;
+    };
+    const auto canonical = hear("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),(2882880,60)");
+    const auto late = hear("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(1,120),(2882880,60)");
+    const auto repeated = hear("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),(1,120),(2882880,60)");
+    const auto onset = canonical.begin()+72000;
+    check(std::any_of(canonical.begin()+48000,onset,[](double pcm){return pcm>.08;}) &&
+              std::any_of(canonical.begin()+48000,onset,[](double pcm){return pcm<-.08;}) &&
+              std::all_of(onset,canonical.end(),[](double pcm){return pcm==0;}),
+          "the genuine half-quarter clock step retains signed stereo until the exclusive frame 36,000");
+    check(late==canonical && repeated==canonical,
+          "late first and repeated equal-BPM tempo rows preserve the prepared signed stereo PCM exactly");
+
+    const std::array markers{WarpMarker{0,0},WarpMarker{12000,q}};
+    const TempoMap lateStep{{{1,120,0},{q/2,60,0}}};
+    const TempoMap rampStart{{{0,120,0},{q/4,120,2,.65},{q/2,60,0}}};
+    const TempoMap rampEnd{{{0,90,1},{q/4,120,0},{q/2,60,0}}};
+    try {
+        check(projectWarpAnchors(markers,lateStep,0,48000)==
+                  std::vector<audio::WarpAnchor>{{0,0},{6000,12000},{12000,36000}},
+              "a redundant late first event inserts no marker next to the physical source head");
+    } catch (const std::runtime_error& error) { check(false,error.what()); }
+    const auto start = projectWarpAnchors(markers,rampStart,0,48000);
+    const auto end = projectWarpAnchors(markers,rampEnd,0,48000);
+    check(std::ranges::find(start,audio::WarpAnchor{3000,6000})!=start.end(),
+          "an equal-BPM boundary remains an anchor when its outgoing ramp is active");
+    const auto rampEndFrame = static_cast<std::uint64_t>(std::llround(48000*.25*60*std::log(120./90)/30));
+    check(std::ranges::find(end,audio::WarpAnchor{3000,rampEndFrame})!=end.end(),
+          "a genuine incoming ramp keeps its terminal anchor");
+    try {
+        const TempoMap subSampleStep{{{0,120,0},{1,121,0},{q/2,60,0}}};
+        (void)projectWarpAnchors(markers,subSampleStep,0,48000);
+        check(false,"genuine unrepresentable tempo boundaries still fail explicitly");
+    } catch (const std::runtime_error&) {
+        check(true,"genuine unrepresentable tempo boundaries still fail explicitly");
+    }
+}
 void sourceRelativeHalfFrame() {
     struct Case { std::uint32_t rate; std::int64_t bpm,origin,tick,offset; };
     const std::array cases{
@@ -834,10 +890,11 @@ int main(int argc,char** argv) {
         if(setenv("ADI_HOME",home.path().c_str(),1)!=0)throw std::runtime_error("set Warp playback app data");
 #endif
         if(argc==2 && std::string_view(argv[1])=="--long-warp-speed-only")longWarpResponse();
+        else if(argc==2 && std::string_view(argv[1])=="--redundant-tempo-only")redundantTempoWarpBoundary();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-native-end-only")nativeEndAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-native-wrap-only")nativeWrapAtHeldHalfFrame();
         else {
-            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();sourceRelativeHalfFrame();nativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();rampProjection();modelAndRefusals();workerFailure();
+            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();redundantTempoWarpBoundary();sourceRelativeHalfFrame();nativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();rampProjection();modelAndRefusals();workerFailure();
             replacementSourceInvalidatesWarp();
             unwarpedPitch();compressedPitchAndRecordingWarp();
             trimmedMusicalOffset();trimAtWarpMarker();extendWarpWithStalePhysicalPin();warpedEditsKeepHeardFades();

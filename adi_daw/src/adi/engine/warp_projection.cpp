@@ -45,12 +45,13 @@ std::vector<audio::WarpAnchor> projectAnchors(std::span<const WarpMarker> marker
         if(markers[index].sourceFrame<=markers[index-1].sourceFrame || markers[index].tick<=markers[index-1].tick)
             throw std::runtime_error("warp marker clocks must increase");
     std::vector<WarpMarker> points(markers.begin(),markers.end());
-    for(const auto& event:tempo.events) {
+    for (std::size_t i = 0; i < tempo.events.size(); ++i) {
+        const auto& event = tempo.events[i];
         if(event.posTicks<0)throw std::runtime_error("warp needs a nonnegative project tempo map");
         if(origin<0 && event.posTicks>std::numeric_limits<std::int64_t>::max()+origin)
             throw std::runtime_error("warp source tick exceeds signed range");
         const auto tick=event.posTicks-origin;
-        if(tick<=0 || tick>=markers.back().tick)continue;
+        if (tick <= 0 || tick >= markers.back().tick || tempo.heldThroughEvent(i)) continue;
         const auto next=std::lower_bound(markers.begin(),markers.end(),tick,[](const WarpMarker& point,auto at){return point.tick<at;});
         if(next->tick==tick)continue;
         const auto& a=*(next-1);const auto& b=*next;

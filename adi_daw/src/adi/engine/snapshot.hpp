@@ -81,6 +81,8 @@ struct TempoMap {
     /// Project an integer nanosecond, preserving an exact tick rounded to those bytes.
     [[nodiscard]] std::int64_t storedNanosecondsToTicks(std::int64_t nanos) const noexcept;
     [[nodiscard]] double bpmAt(std::int64_t ticks) const noexcept;
+    /// Whether the same held tempo applies immediately before and after this event.
+    [[nodiscard]] bool heldThroughEvent(std::size_t index) const noexcept;
     /// BPM when the whole interval lies in one step, or zero otherwise.
     [[nodiscard]] double fixedBpmForInterval(std::int64_t firstTick, std::int64_t endTick) const noexcept;
 };

@@ -203,6 +203,16 @@ double TempoMap::bpmAt(std::int64_t ticks) const noexcept {
     return left.bpm;
 }
 
+bool TempoMap::heldThroughEvent(std::size_t index) const noexcept {
+    if (index >= events.size()) return false;
+    const auto& point = events[index];
+    if (index != 0) {
+        const auto& before = events[index - 1];
+        if (before.bpm != point.bpm || isRamp(before,point)) return false;
+    }
+    return index + 1 == events.size() || !isRamp(point,events[index + 1]);
+}
+
 double TempoMap::fixedBpmForInterval(std::int64_t firstTick, std::int64_t endTick) const noexcept {
     if (events.empty()) return 0;
     if (endTick <= 0) return bpmAt(0);
