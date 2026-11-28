@@ -27,7 +27,9 @@
 #include <memory>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -378,6 +380,88 @@ void testUpgradeCopiesCommittedWal() {
 }
 
 #ifndef _WIN32
+struct UpgradePathSwap {
+    fs::path project, displaced, replacement;
+    bool beforePublication;
+    sqlite3* writer = nullptr;
+    bool attempted = false;
+    std::error_code error;
+};
+
+// An application lease protects against ADI's own file operations. On POSIX a
+// separate sync process can still replace the pathname beneath an open file.
+UpgradePathSwap* activeUpgradeSwap = nullptr;
+
+int swapUpgradePath(unsigned, void* context, void* statement, void*) {
+    auto& swap = *static_cast<UpgradePathSwap*>(context);
+    auto* stmt = static_cast<sqlite3_stmt*>(statement);
+    const auto* sql = sqlite3_sql(stmt);
+    if (!sql || swap.attempted) return 0;
+    const std::string_view text(sql);
+    auto* db = sqlite3_db_handle(stmt);
+    if (text.starts_with("BEGIN IMMEDIATE")) swap.writer = db;
+    const bool atSwap = swap.beforePublication ? text == "PRAGMA journal_mode=DELETE" && db != swap.writer
+                                              : text == "PRAGMA user_version" && db == swap.writer;
+    if (!swap.writer || !atSwap) return 0;
+    swap.attempted = true;
+    fs::rename(swap.project, swap.displaced, swap.error);
+    if (!swap.error) fs::rename(swap.replacement, swap.project, swap.error);
+    return 0;
+}
+
+int traceUpgradeOpen(sqlite3* db, char**, const sqlite3_api_routines*) {
+    if (!activeUpgradeSwap) return SQLITE_OK;
+    return sqlite3_trace_v2(db, SQLITE_TRACE_STMT, swapUpgradePath, activeUpgradeSwap);
+}
+
+class ScopedUpgradePathSwap {
+public:
+    explicit ScopedUpgradePathSwap(UpgradePathSwap& swap) {
+        if (sqlite3_auto_extension(extension()) != SQLITE_OK)
+            throw std::runtime_error("could not install the migration test trace");
+        activeUpgradeSwap = &swap;
+    }
+    ~ScopedUpgradePathSwap() {
+        sqlite3_cancel_auto_extension(extension());
+        activeUpgradeSwap = nullptr;
+    }
+private:
+    static auto extension() { return reinterpret_cast<void (*)()>(traceUpgradeOpen); }
+};
+
+void testUpgradeRefusesReplacedPath() {
+    section("a replaced source pathname cannot publish a pre-upgrade copy or run DDL");
+    for (bool beforePublication : {false, true}) {
+        const std::string when = beforePublication ? "before publication" : "after the writer lock";
+        adi::test::TempDirectory temp("migrate", "upgrade-replaced");
+        const auto project = buildOld(temp.path(), 8);
+        const auto replacement = temp.path() / "replacement.adi";
+        const auto displaced = temp.path() / "original.adi";
+        fs::copy_file(project, replacement);
+        {
+            SQLite::Database other(replacement.string(), SQLite::OPEN_READWRITE);
+            other.exec("UPDATE tracks SET name='Replacement Keys' WHERE id=1");
+        }
+        const auto originalBytes = readFile(project);
+        const auto replacementBytes = readFile(replacement);
+        UpgradePathSwap swap{project, displaced, replacement, beforePublication, nullptr, false, {}};
+        StoreError error{};
+        {
+            const ScopedUpgradePathSwap hook(swap);
+            const auto opened = Store::open(project, error);
+            check(!opened && error == StoreError::MigrationBackupFailed,
+                  when + ": the identity mismatch refuses the safety copy");
+        }
+        check(swap.attempted && !swap.error, when + ": the test replaced the project pathname");
+        if (!swap.attempted || swap.error) continue;
+        check(readFile(displaced) == originalBytes && readFile(project) == replacementBytes,
+              when + ": the original and replacement both keep their bytes");
+        const bool noBackup = std::none_of(fs::directory_iterator(temp.path()), fs::directory_iterator{},
+            [](const auto& file) { return file.path().filename().string().starts_with("Before upgrade from "); });
+        check(noBackup, when + ": no pre-upgrade copy was published");
+    }
+}
+
 void testUpgradeRequiresSafetyCopy() {
     if (geteuid() == 0) return; // Root can write to the fixture regardless of the mode.
     section("an unwritable directory prevents upgrading the source");
@@ -452,6 +536,7 @@ int runAll() {
     testProjectMigrationRefusesDataLoss();
     testUpgradeCopiesCommittedWal();
 #ifndef _WIN32
+    testUpgradeRefusesReplacedPath();
     testUpgradeRequiresSafetyCopy();
 #endif
     testOrder();

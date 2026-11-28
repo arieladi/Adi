@@ -461,11 +461,16 @@ class AdiApplication final : public juce::JUCEApplication,
         if (catalogue_) {
             // SC-327: Alt held as ADI starts skips the scan, to get past a plug-in that takes it down.
             const bool skip = juce::ModifierKeys::getCurrentModifiersRealtime().isAltDown();
+            auto opening = root_ && document_->store().upgradedFromMinor() ? root_->error() : std::string{};
+            if (!skip && !opening.empty())
+                startupScanNotice_ = StartupScanNotice{std::move(opening)};
             catalogue_->startup(skip);
+            if (!catalogue_->running())
+                startupScanNotice_.reset();
             if (!skip)
                 discoverAfter();
             else if (root_)
-                root_->say(pluginScanStatus(catalogue_->state()));
+                root_->say(withWarning(std::move(opening), pluginScanStatus(catalogue_->state())));
         }
         // The MIDI ports (SRF-05): listed and opened by the Settings' MIDI Ports; never in a smoke run.
         if (smokeOutput_ == juce::File{}) {
@@ -981,8 +986,28 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->browser.setPluginScan(state);
             // SC-330: the scan's progress stands in the Status Bar while it runs, wherever the Browser is,
             // unless another message holds it; at its end the line goes, or says what went wrong.
-            if (auto line = scanLine_.next(state, root_->error()))
-                root_->say(std::move(*line));
+            const auto &shown = root_->error();
+            const auto *scanShown = &shown;
+            std::string withoutOpening;
+            const auto job = catalogue_->job();
+            if (startupScanNotice_) {
+                auto &startup = *startupScanNotice_;
+                if (startup.job == 0)
+                    startup.job = job;
+                // ScanStatusLine compares its own text to the displayed line, even with the opening notice attached.
+                const auto size = startup.opening.size();
+                if (shown.starts_with(startup.opening) && shown.size() > size && shown[size] == ' ') {
+                    withoutOpening = shown.substr(size + 1);
+                    scanShown = &withoutOpening;
+                }
+            }
+            const bool anotherScan = startupScanNotice_ && job != 0 && job != startupScanNotice_->job;
+            if (auto line = scanLine_.next(state, *scanShown))
+                root_->say(startupScanNotice_ && !anotherScan ? withWarning(startupScanNotice_->opening, *line)
+                                                              : std::move(*line));
+            // The catalogue can start a queued manual scan before sending a Done update.
+            if (startupScanNotice_ && startupScanNotice_->job != 0 && job != startupScanNotice_->job)
+                startupScanNotice_.reset();
         };
     }
     // The loader's job API (N58) in the service's words.
@@ -1475,15 +1500,25 @@ class AdiApplication final : public juce::JUCEApplication,
                 return;
             if (crashed)
                 askHeldOff(*crashed);
+            std::optional<std::string> recoveryNotice;
             if (auto take = std::exchange(startupTake_, {})) {
-                if (document_->startTakeRecovery(*take))
-                    root_->say("Recovering the interrupted recording…");
-                else
-                    root_->say(document_->error());
+                const bool started = document_->startTakeRecovery(*take);
+                std::string message = started ? "Recovering the interrupted recording…" : document_->error();
+                if (document_->store().upgradedFromMinor()) {
+                    // Startup services and a fast recovery can both publish before the first paint.
+                    const auto &opening = root_->error();
+                    recoveryNotice = withWarning(opening, message);
+                    if (started)
+                        startupTakeOpeningNotice_ = opening;
+                } else {
+                    root_->say(std::move(message));
+                }
             }
             requestProjectBackup();
             if (first)
                 startAfterFirstOpen();
+            if (recoveryNotice)
+                root_->say(std::move(*recoveryNotice));
             break;
         }
         }
@@ -1813,6 +1848,8 @@ class AdiApplication final : public juce::JUCEApplication,
         if (!afterHistoryReload)
             closeProject(takeSettled);
         document_ = std::move(next);
+        startupTakeOpeningNotice_.clear();
+        startupScanNotice_.reset();
         document_->setDailyHistoryClock([] {
             const auto now = juce::Time::getCurrentTime();
             return std::pair<std::int64_t, int>{now.toMilliseconds() * 1000, now.getUTCOffsetSeconds() / 60};
@@ -3647,7 +3684,7 @@ class AdiApplication final : public juce::JUCEApplication,
             if (auto landed = document_->takeLanded()) {
                 if (projectSave_ && projectSave_->kind != SaveKind::copy && !landed->ok)
                     projectSave_->takeWarning = landed->message + " ";
-                root_->say(landed->message);
+                root_->say(withWarning(std::exchange(startupTakeOpeningNotice_, {}), landed->message));
                 if (landed->ok && !landed->clips.empty())
                     root_->selectClip(landed->clips.front());
             }
@@ -3717,6 +3754,11 @@ class AdiApplication final : public juce::JUCEApplication,
     // The plug-in catalogue's service (DF-W34, N58), declared after the loader it drives so it goes
     // first, and the Settings' plug-in folders the last discovery searched.
     std::unique_ptr<PluginCatalogueService> catalogue_;
+    struct StartupScanNotice {
+        std::string opening;
+        std::uint64_t job = 0;
+    };
+    std::optional<StartupScanNotice> startupScanNotice_;
     std::string pluginSourcesKey_;
     bool discoverWakePending_ = false;
     std::vector<std::pair<int, std::string>> audioOutputs_;
@@ -3766,6 +3808,7 @@ class AdiApplication final : public juce::JUCEApplication,
     using InterruptedTake = engine::recording_recovery::LaunchTake;
     std::future<std::vector<InterruptedTake>> interruptedRecordings_;
     std::optional<InterruptedTake> startupTake_;
+    std::string startupTakeOpeningNotice_;
     juce::File startupProject_;
     juce::Component::SafePointer<juce::AlertWindow> recordingRecoveryPrompt_;
     std::future<BackupJobResult> backupJob_;

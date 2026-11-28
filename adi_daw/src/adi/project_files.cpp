@@ -687,15 +687,40 @@ fs::path Store::copyBeforeMigration(SQLite::Database& source, int fromMinor, std
                                     const std::shared_ptr<media::ProjectFileLease>& sourceLease) {
     // The migration connection holds the writer lock. Read the committed
     // image, including pages in a WAL, without using the writer as backup source.
+    const auto* filename = sqlite3_db_filename(source.getHandle(), "main");
+    if (!sourceLease || !filename || !*filename)
+        throw std::runtime_error("the project has no leased file to copy before upgrade");
+    const auto sourcePath = media::pathFromUtf8(filename);
+    const auto hasMoved = [](SQLite::Database& db) {
+        int moved = 0;
+        return sqlite3_file_control(db.getHandle(), "main", SQLITE_FCNTL_HAS_MOVED, &moved) == SQLITE_OK && moved != 0;
+    };
+    const auto checkSource = [&](SQLite::Database* reader = nullptr) {
+        if (!pathHasIdentity(sourcePath, sourceLease->identity()) ||
+            !pathHasIdentity(sourceLease->path(), sourceLease->identity()) ||
+            hasMoved(source) || (reader && hasMoved(*reader)))
+            throw std::runtime_error("the project file changed while preparing its pre-upgrade copy");
+    };
     const auto folder = media::projectFolder(source);
     const auto backupPath = folder / ("Before upgrade from 1." + std::to_string(fromMinor) + "-" +
                                       std::to_string(now) + ".adi");
-    SQLite::Database reader(sqlite3_db_filename(source.getHandle(), "main"), SQLite::OPEN_READONLY);
+    checkSource();
+    SQLite::Database reader(filename, SQLite::OPEN_READONLY);
+    checkSource(&reader);
+    SQLite::Transaction read(reader, SQLite::TransactionBehavior::DEFERRED);
+    if (reader.execAndGet("PRAGMA application_id").getInt() != kApplicationId ||
+        reader.execAndGet("PRAGMA user_version").getInt() != kSchemaMajor * 1000 + fromMinor)
+        throw std::runtime_error("the pre-upgrade reader does not match the project's application and version");
     const auto copied = writeFileCopy(backupPath, folder, sourceLease,
         kSchemaMajor, StoreFileCollision::Fail, [&](SQLite::Database& destination) {
+            checkSource(&reader);
             SQLite::Backup backup(destination, reader);
             if (backup.executeStep() != SQLITE_DONE)
                 throw std::runtime_error("pre-upgrade database snapshot was incomplete");
+            checkSource(&reader);
+        }, {}, [&](StoreSaveProgress stage) {
+            if (stage.phase == StoreSavePhase::publishing)
+                checkSource(&reader);
         });
     if (!copied.ok || !copied.durable)
         throw std::runtime_error("could not publish a durable safety copy");
