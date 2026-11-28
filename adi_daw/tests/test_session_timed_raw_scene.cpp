@@ -2533,7 +2533,7 @@ void exerciseComplexContinuation(std::string_view mode) {
         idle ? 0.0 : changedCell ? 1.0 : 0.5,static_cast<long long>(idle ? -1 : bStop+savedDelay),playback.sceneCount);
 }
 
-void exerciseFractionalNativeContinuation(std::string_view mode) {
+void exerciseFractionalNativeContinuation(std::string_view mode,bool mixerCompensated = false) {
     constexpr Clock clock{90709,127,143,true};
     const bool warm = mode == "warm";
     const bool cold = mode == "cold";
@@ -2541,6 +2541,9 @@ void exerciseFractionalNativeContinuation(std::string_view mode) {
     const bool back = mode == "back";
     const bool idle = mode == "idle";
     const bool atEnd = mode == "end-at-cut";
+    const bool wrongRoute = mode == "wrong-route";
+    const bool disabledHistory = mode == "disabled-history";
+    const auto delay = mixerCompensated ? savedDelay : 0;
     constexpr auto cut = clock.cut;
     constexpr auto startB = cut-8000;
     constexpr auto gainAt = startB+blockFrames;
@@ -2550,16 +2553,17 @@ void exerciseFractionalNativeContinuation(std::string_view mode) {
     const auto endB = cut+(atEnd ? 0 : 2*blockFrames);
     const auto phase = cold ? 1906905 : 508508;
     const auto placementEnd = cold ? 245167 : fractionalEnd;
-    const auto finish = warm ? fractionalEnd+blockFrames : (cold ? 2*cut : cut)+3*blockFrames;
+    const auto finish = warm ? fractionalEnd+blockFrames : (cold ? 2*cut : cut)+3*blockFrames+delay;
     constexpr auto extent = 8 * textproj::kPPQ;
     constexpr std::array markers{WarpMarker{0,0},WarpMarker{mediaFrames,10*textproj::kPPQ}};
-    test::TempDirectory folder{"timed_fractional_native_no_stop",mode.data()};
-    auto store = persistedProject(folder,clock,true,0,pulseFrame,false,-1,RawScenePeer::NoStop);
+    test::TempDirectory folder{mixerCompensated ? "timed_mixer_native_no_stop" : "timed_fractional_native_no_stop",mode.data()};
+    auto store = persistedProject(folder,clock,true,delay,pulseFrame,false,-1,RawScenePeer::NoStop);
     {
         auto& db = store->db();
         SQLite::Transaction write(db);
         db.exec("DELETE FROM clip_playback_details WHERE clip_id IN (101,102);"
                 "UPDATE clip_launch SET ram_mode=0 WHERE clip_id=201;");
+        if (wrongRoute) db.exec("UPDATE mixer_strip SET track_id=2 WHERE track_id=1");
         SQLite::Statement length(db,"UPDATE clips SET time_base=0,pos_ns=NULL,length_ns=NULL,pos_ticks=0,"
                                     "length_ticks=? WHERE id IN (101,102)");
         length.bind(1,extent);
@@ -2586,8 +2590,9 @@ void exerciseFractionalNativeContinuation(std::string_view mode) {
     Session session;
     session.graph().setFadeFrames(0);
     if (!session.load(*store,{},SessionSpec{2,rate,blockFrames})) throw std::runtime_error(session.error());
-    require(session.problems().empty() && session.graph().currentGraph()->latencySamples()==0,
-            "the admitted native fixture has zero compensation");
+    require(session.problems().empty() && session.graph().currentGraph()->latencySamples()==delay &&
+            (!mixerCompensated || compensatedTrack(*session.graph().current())==(wrongRoute ? 1 : 2)),
+            "the adopted graph has the exact saved latency and delayed route");
     session.transport().play();
     std::vector<float> left(static_cast<std::size_t>(finish)),right(left.size());
     Playback playback{session,left,clock,right};
@@ -2607,6 +2612,7 @@ void exerciseFractionalNativeContinuation(std::string_view mode) {
     playback.through(clock.prepareAt());
     const auto old = trackStates(session);
     const auto* adopted = session.graph().adoptedTransportState();
+    const auto history = session.graph().stats().historyCarried;
     const auto priorEdges = idle ? 1u : 2u;
     require(old[0].clip==clips[0] && old[0].run && old[1].clip==(idle ? 0 : clips[1]) && (old[1].run==0)==idle &&
             playback.transitionCount==priorEdges && playback.transitions[priorEdges-1].sample==startA,
@@ -2616,10 +2622,32 @@ void exerciseFractionalNativeContinuation(std::string_view mode) {
         require(before.sampleAtTick(bar)==cut && before.tickAtSample(cut)==bar+86,
                 "the old clock places the authored Scene on the exact rounded sample");
     }
-    if (!session.prepareSceneLaunch(*store,20,bar)) throw std::runtime_error("native No Stop owner admission: "+session.error());
-    const auto pending = TimedSceneOverlayTestAccess::pending(session,cut,bar+extent-phase,TimedSceneLatency::Origin::None);
+    const bool staged = session.prepareSceneLaunch(*store,20,bar);
+    if (wrongRoute) {
+        require(!staged,"a saved negative strip on the raw track cannot type the native continuation");
+        playback.through(cut);
+        playback.through(cut+blockFrames);
+        const auto after = trackStates(session);
+        const auto at = static_cast<std::size_t>(pulse);
+        require(playback.crossed && playback.sceneCount==0 && playback.transitionCount==priorEdges &&
+                after[0].run==old[0].run && after[1].run==old[1].run &&
+                session.graph().adoptedTransportState()==adopted && session.graph().renderedLatency()==delay &&
+                session.graph().stats().historyCarried==history && session.beginRender().bpmAtTick(bar)==clock.before,
+                "the same latency on the wrong saved route leaves both old runs and clock");
+        require(left[at]==(signal(1,pulseFrame)+dryImpulse[0])*0.5f &&
+                right[at]==(rightSignal(1,pulseFrame)+dryImpulse[1])*0.5f,
+                "the raw half-gain pulse is direct when the native route has the delay");
+        std::printf("Mixer fractional native with paged No Stop wrong route: %d frames, direct raw stereo pulse, no receipt\n",delay);
+        return;
+    }
+    if (!staged) throw std::runtime_error("native No Stop owner admission: "+session.error());
+    const auto origin = mixerCompensated ? TimedSceneLatency::Origin::Mixer : TimedSceneLatency::Origin::None;
+    const auto pending = TimedSceneOverlayTestAccess::pending(session,cut,bar+extent-phase,origin);
     require(pending.bank && pending.adoptedBank && pending.sceneSample==cut && pending.cutTick==bar+96 &&
             session.graph().adoptedTransportState()==adopted,"the candidate retains the exact old and new forward clocks");
+    require(session.graph().currentGraph()->latencySamples()==delay &&
+            (!mixerCompensated || compensatedTrack(*session.graph().current())==2),
+            "the candidate retains the adopted dry route at the same total latency");
     const auto* target = pending.bank->clip(clips[2]);
     const auto* beforeB = pending.adoptedBank->clip(clips[1]);
     const auto* afterB = pending.bank->clip(clips[1]);
@@ -2646,6 +2674,7 @@ void exerciseFractionalNativeContinuation(std::string_view mode) {
         raw.releaseCue(clips[1]);
     }
     playback.through(cut);
+    if (disabledHistory) session.graph().setKeepHistory(false);
     if (stop) {
         OpRequest request;
         request.opType="session.stopTrack";
@@ -2663,8 +2692,11 @@ void exerciseFractionalNativeContinuation(std::string_view mode) {
     const bool edgeAtCut = warm || stop || back || atEnd;
     require(playback.crossed && playback.openCrossingBpm==clock.before && playback.sceneCount==(warm ? 1u : 0u) &&
             playback.transitionCount==priorEdges+edgeAtCut &&
-            session.beginRender().bpmAtTick(bar)==(warm ? clock.after : clock.before),
+            session.beginRender().bpmAtTick(bar)==(warm ? clock.after : clock.before) &&
+            session.graph().renderedLatency()==delay &&
+            (!mixerCompensated || session.graph().stats().historyCarried-history==(warm ? 2u : 0u)),
             "only the complete two-reader transaction performs the timed Scene");
+    if (disabledHistory) session.graph().setKeepHistory(true);
     if (edgeAtCut) {
         const auto& edge = playback.transitions[priorEdges];
         const auto track = warm || back ? 1 : 2;
@@ -2742,25 +2774,26 @@ void exerciseFractionalNativeContinuation(std::string_view mode) {
             if (frame>=startA && !(back && frame>=cut) && (!warm || frame<fractionalEnd))
                 require(reference.renderFrame(frame-(switched ? cut : startA),input,warpClock,expected),
                         "independently render the exact source phase");
-            if (!idle && frame>=startB && frame<(stop ? cut : endB)) {
-                const auto source = starts[1]+frame-startB;
-                const auto gain = frame>=gainAt ? 0.5f : 1.0f;
-                expected[0]+=(signal(1,source)+(frame==pulse ? dryImpulse[0] : 0.0f))*gain;
-                expected[1]+=(rightSignal(1,source)+(frame==pulse ? dryImpulse[1] : 0.0f))*gain;
+            const auto rawFrame = frame-delay;
+            if (!idle && rawFrame>=startB && rawFrame<(stop ? cut : endB)) {
+                const auto source = starts[1]+rawFrame-startB;
+                const auto gain = rawFrame>=gainAt ? 0.5f : 1.0f;
+                expected[0]+=(signal(1,source)+(rawFrame==pulse ? dryImpulse[0] : 0.0f))*gain;
+                expected[1]+=(rightSignal(1,source)+(rawFrame==pulse ? dryImpulse[1] : 0.0f))*gain;
             }
             const auto index = static_cast<std::size_t>(frame);
             require(left[index]==expected[0] && right[index]==expected[1],
                     "independent stereo agrees at the cut, physical raw End and native End");
         }
     };
-    verify(startB,cut+3*blockFrames);
+    verify(startB,cut+3*blockFrames+delay);
     if (warm) {
         verify(cut+47500,cut+47512);
         verify(fractionalEnd-2,finish);
     } else if (cold) verify(finish-blockFrames,finish);
-    std::printf("Fractional native plus paged No Stop %.*s: exact phase %d, End %lld, B run %llu, %zu Scene receipts, exact stereo\n",
+    std::printf("Fractional native plus paged No Stop %.*s: exact phase %d, End %lld, B run %llu, %zu Scene receipts, delay %d, exact stereo\n",
         static_cast<int>(mode.size()),mode.data(),phase,static_cast<long long>(placementEnd),
-        static_cast<unsigned long long>(old[1].run),playback.sceneCount);
+        static_cast<unsigned long long>(old[1].run),playback.sceneCount,delay);
 }
 
 }  // namespace
@@ -2783,6 +2816,7 @@ void runTimedRawSceneTests() {
     for (auto mode : {"warm","cold","stop","back"}) exerciseComplexTarget(mode,{},true);
     for (auto mode : {"warm","cold","stop","back","idle","end-at-cut","changed-cell"}) exerciseComplexContinuation(mode);
     for (auto mode : {"warm","cold","stop","back","idle","end-at-cut"}) exerciseFractionalNativeContinuation(mode);
+    for (auto mode : {"warm","cold","stop","back","disabled-history","wrong-route"}) exerciseFractionalNativeContinuation(mode,true);
     for (const auto mode : {"warm","opening","cold","stop","cancel","supersede","locate","alternate",
                             "round-up","round-down","cold-up","cold-down","fade","structural","reuse"})
         exercise(mode);

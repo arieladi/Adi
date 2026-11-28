@@ -1200,17 +1200,21 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
             const auto* pcm = action.kind == TimedSceneActionKind::Start ? project_->clip(action.clip) : nullptr;
             return pcm && pcm->warpPageReader();
         });
-    const bool nativeWithRawContinuation = latency.origin == TimedSceneLatency::Origin::None &&
+    const bool mixer = latency.origin == TimedSceneLatency::Origin::Mixer;
+    const bool nativeWithRawContinuation = (latency.origin == TimedSceneLatency::Origin::None ||
+        (mixer && latency.frames > 0 && latency.track > 0)) &&
         actions.size() == 2 && startCount == 1 && inherited == 1 && driver.tailCount_ == 0 &&
         std::ranges::any_of(actions,[&](const auto& action) {
-            if (action.kind != TimedSceneActionKind::Start || !action.outgoingRun || action.outgoingClip <= 0) return false;
+            if (action.kind != TimedSceneActionKind::Start || !action.outgoingRun || action.outgoingClip <= 0 ||
+                (mixer && action.track != latency.track)) return false;
             const auto* old = beforeClock_->clip(action.outgoingClip);
             const auto* next = project_->clip(action.clip);
             const auto* pages = next ? next->warpPageReader() : nullptr;
             return old && old->warpPlayer() && pages && !pages->wholeSourceFitsPageCache();
-        }) && std::ranges::any_of(actions,[](const auto& action) {
+        }) && std::ranges::any_of(actions,[&](const auto& action) {
             return action.kind == TimedSceneActionKind::Continue && action.clip == action.outgoingClip &&
-                action.clip > 0 && action.outgoingRun != 0 && action.cue.physicalFrame >= 0;
+                action.clip > 0 && action.outgoingRun != 0 && action.cue.physicalFrame >= 0 &&
+                (!mixer || action.track != latency.track);
         });
     if (!nativeWithSavedStop && !nativeWithRawContinuation && !workerWithPairedRaw && startCount != actions.size()) {
         if (startCount < 2 || inherited != startCount) return false;
@@ -1273,10 +1277,9 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
         }
         if (native) {
             const auto tick = candidate.preparedScene->tick;
-            // Only a saved Start on a truly idle native track can share a
-            // mixer-compensated cut with the other track's raw inherited Start.
+            // The active native Mixer cut is scoped to the shared raw reader.
             if (actions.size() != 2 || action.kind != TimedSceneActionKind::Start ||
-                (latency.origin == TimedSceneLatency::Origin::Mixer && !idleNative) ||
+                (mixer && !idleNative && !nativeWithRawContinuation) ||
                 (!nativeWithSavedStop && !nativeWithRawContinuation && (startCount != 2 || inherited != (idleNative ? 1u : 2u) ||
                                           actions[1 - index].cue.physicalFrame < 0)) ||
                 action.cue.physicalFrame >= 0 || ranges.cuePages || ranges.warpCuePages ||

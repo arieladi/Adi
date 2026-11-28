@@ -58,12 +58,29 @@ struct TimedNativeTarget {
     bool continuesRaw = false;
 };
 
+struct TimedNativeContinuation {
+    std::int64_t clip;
+    TimedSceneLatency latency;
+    bool operator==(const TimedNativeContinuation&) const = default;
+};
+
+std::optional<std::int64_t> timedNativeContinuationTrack(const rows::Model& model, double rate,
+        TimedSceneLatency latency, std::int32_t renderedLatency) noexcept {
+    if (latency.origin == TimedSceneLatency::Origin::None && renderedLatency == 0) return std::int64_t{0};
+    if (latency.origin != TimedSceneLatency::Origin::Mixer || latency.track <= 0 ||
+        renderedLatency <= 0 || renderedLatency != latency.frames ||
+        static_cast<double>(model.project.sampleRate) != rate) return {};
+    const auto strip = std::ranges::find(model.strips,latency.track,&rows::MixerStrip::trackId);
+    if (strip == model.strips.end() || strip->delaySamples != -latency.frames) return {};
+    return latency.track;
+}
+
 } // namespace
 
 struct Session::PreparedScene : PreparedSceneLaunch {
     // This launch was admitted only as a timed transaction on its adopted overlay.
     std::optional<TimedWorkerPair> requiredWorkerPair;
-    std::int64_t requiredNativeContinuation;
+    std::optional<TimedNativeContinuation> requiredNativeContinuation;
 };
 
 namespace {
@@ -201,7 +218,7 @@ bool sameNativeWarpWindow(const LaunchAudioClip* beforeAudio, const LaunchSlot& 
 // The mixed cut leases the native Legato cue and the paired raw action.
 // The catalog proves the before/after source geometry for both tracks.
 TimedNativeTarget timedNativeLegatoTarget(const LaunchAudioProject& before, std::int64_t scene,
-                                        bool allowSavedStop, bool allowRawContinuation) noexcept {
+                                        bool allowSavedStop, std::optional<std::int64_t> continuationTrack) noexcept {
     const auto view = before.view();
     if (!before.stored() || view.tracks.size() != 2 ||
         std::ranges::any_of(view.tracks,[&](auto track) { return before.isMidiTrack(track); })) return {};
@@ -220,7 +237,9 @@ TimedNativeTarget timedNativeLegatoTarget(const LaunchAudioProject& before, std:
     for (const auto& slot : view.slots) {
         if (!slot.clip) {
             if (slot.scene != scene) continue;
-            if (slot.track == target->track || (slot.hasStop ? !allowSavedStop : !allowRawContinuation)) return {};
+            if (slot.track == target->track) return {};
+            if (slot.hasStop ? !allowSavedStop :
+                !continuationTrack || (*continuationTrack && *continuationTrack != target->track)) return {};
             continuesRaw = !slot.hasStop;
             ++cells;
             continue;
@@ -1270,7 +1289,7 @@ TimedSceneLatency Session::timedSceneLatency(const TimingView& timing, const row
     auto origin = Origin::Mixer;
     if (wideMixer) origin = audioTracks == 3 ? Origin::MixerThreeTracks : Origin::MixerFourTracks;
     return delay > 0 && delay <= GraphHost::kDefaultLatencyHeadroom && delay <= graph_.latencyHeadroom()
-        ? TimedSceneLatency{origin,delay,wideMixer ? strip.trackId : 0} : TimedSceneLatency{};
+        ? TimedSceneLatency{origin,delay,strip.trackId} : TimedSceneLatency{};
 }
 
 bool Session::canPrepareTimedRawScene(const TimingView& timing, const rows::Model& model,
@@ -1290,8 +1309,8 @@ bool Session::canPrepareTimedRawScene(const TimingView& timing, const rows::Mode
 void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, ClipPlayback& clips) {
     const bool pendingScene = sceneClockPending();
     const auto requiredWorkerPair = pendingScene ? preparedScene_->requiredWorkerPair : std::nullopt;
-    const auto requiredNativeContinuation = pendingScene ? preparedScene_->requiredNativeContinuation : 0;
-    const bool requiredPair = requiredWorkerPair.has_value() || requiredNativeContinuation != 0;
+    const auto requiredNativeContinuation = pendingScene ? preparedScene_->requiredNativeContinuation : std::nullopt;
+    const bool requiredPair = requiredWorkerPair.has_value() || requiredNativeContinuation.has_value();
     constexpr auto pairCutError = "a paired timed Scene needs its adopted two-track graph and saved cells";
     if (!timing.spec.performanceState || timing.spec.exporting || !launchAudioDriver_) {
         if (requiredPair) throw std::runtime_error(pairCutError);
@@ -1343,11 +1362,11 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
             preparedScene_->signatureNumerator == 0 && adoptedCompatible &&
             adopted->mapsTimedCut(preparedScene_->tick,clockSample) &&
             timing.mapsTimedCut(preparedScene_->tick,clockSample);
-        const auto zeroLatency = graph_.renderedLatency() == 0;
+        const auto renderedLatency = graph_.renderedLatency();
         const auto native = timedEligible && (beforeLatency.origin == TimedSceneLatency::Origin::None ||
             beforeLatency.origin == TimedSceneLatency::Origin::Mixer)
-            ? timedNativeLegatoTarget(*beforeClock,preparedScene_->scene,zeroLatency,
-                zeroLatency && beforeLatency.origin == TimedSceneLatency::Origin::None) : TimedNativeTarget{};
+            ? timedNativeLegatoTarget(*beforeClock,preparedScene_->scene,renderedLatency == 0,
+                timedNativeContinuationTrack(model,timing.sampleRate,beforeLatency,renderedLatency)) : TimedNativeTarget{};
         const auto timedNative = native.clip;
         const bool pinnedLegato = timedNative || (preparedHandover &&
             std::ranges::any_of(beforeClock->view().slots,[&](const LaunchSlot& slot) {
@@ -1358,7 +1377,9 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
         std::optional<TimedWorkerPair> workerPair;
         timedRaw = timedEligible && verifyBanks &&
             (timedNative || timedRawScene(*beforeClock,preparedScene_->scene,beforeLatency,model,&workerPair));
-        if (workerPair != requiredWorkerPair || (native.continuesRaw ? timedNative : 0) != requiredNativeContinuation)
+        const auto nativeContinuation = native.continuesRaw
+            ? std::optional{TimedNativeContinuation{timedNative,beforeLatency}} : std::nullopt;
+        if (workerPair != requiredWorkerPair || nativeContinuation != requiredNativeContinuation)
             throw std::runtime_error(pairCutError);
         if (requiredPair) {
             if (adopted->timedCutLatency != beforeLatency ||
@@ -3133,7 +3154,7 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
     auto signature = clock->signature;
     auto nextBanks = sceneTempoBanks_;
     std::optional<TimedWorkerPair> requiredWorkerPair;
-    std::int64_t requiredNativeContinuation = 0;
+    std::optional<TimedNativeContinuation> requiredNativeContinuation;
     const auto hasAudio = [&](const rows::Clip& clip) {
         return clip.kind == "audio" && !clip.muted && timing->launchAudio->hasTrack(clip.trackId);
     };
@@ -3157,7 +3178,8 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
     std::optional<std::int64_t> missingPin;
     std::optional<std::int64_t> changedPin;
     if (bpm && tick > 0) {
-        const bool allowNativeWithStop = graph_.renderedLatency() == 0;
+        const auto renderedLatency = graph_.renderedLatency();
+        const bool allowNativeWithStop = renderedLatency == 0;
         const auto* audible = dynamic_cast<const TimingView*>(graph_.adoptedTransportState());
         const auto* outgoing = timing;
         // A retry in the same owner call can supersede its restoration graph
@@ -3172,7 +3194,7 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
             sameStoredLaunchSources(*audible->launchSource,*timing->launchSource) &&
             (timedRawScene(*audible->launchAudio->mediaAt(sample - 1),scene,audible->timedCutLatency,model_) ||
              timedNativeLegatoTarget(*audible->launchAudio->mediaAt(sample - 1),scene,allowNativeWithStop,
-                allowNativeWithStop && audible->timedCutLatency.origin == TimedSceneLatency::Origin::None).clip))
+                timedNativeContinuationTrack(model_,audible->sampleRate,audible->timedCutLatency,renderedLatency)).clip))
             outgoing = audible;
         const auto& before = outgoing->launchAudio->mediaAt(sample - 1);
         if ((*bpm != before->bpm() || *bpm != timing->tempo.bpmAt(tick)) &&
@@ -3191,9 +3213,9 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
                 const auto native = timedEligible && (beforeLatency.origin == TimedSceneLatency::Origin::None ||
                     beforeLatency.origin == TimedSceneLatency::Origin::Mixer)
                     ? timedNativeLegatoTarget(*before,scene,allowNativeWithStop,
-                        allowNativeWithStop && beforeLatency.origin == TimedSceneLatency::Origin::None) : TimedNativeTarget{};
+                        timedNativeContinuationTrack(model_,timing->sampleRate,beforeLatency,renderedLatency)) : TimedNativeTarget{};
                 const auto nativeTarget = native.clip;
-                if (native.continuesRaw) requiredNativeContinuation = nativeTarget;
+                if (native.continuesRaw) requiredNativeContinuation = TimedNativeContinuation{nativeTarget,beforeLatency};
                 const auto timedRaw = timedEligible &&
                     (nativeTarget || timedRawScene(*before,scene,beforeLatency,model_,&requiredWorkerPair));
                 const auto workerTarget = requiredWorkerPair ? requiredWorkerPair->worker :
