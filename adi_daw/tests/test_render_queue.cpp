@@ -131,6 +131,21 @@ struct Delay : device::DeviceInstance {
         if (changeAfter > 0 && processed >= changeAfter && epoch == 0) {++delay; ++epoch;}
     }
 };
+struct TempoProbe final : device::DeviceInstance {
+    device::DeviceIdentity identity_;
+    const device::DeviceIdentity& identity() const noexcept override { return identity_; }
+    bool loaded() const noexcept override { return true; }
+    bool wantsDeviceTransport() const noexcept override { return true; }
+    bool processesDouble() const noexcept override { return true; }
+    void process(const NodeIo& io) noexcept override {
+        const auto bpm = io.deviceTransport ? io.deviceTransport->bpm : 0;
+        for (int channel = 0; channel < io.channels; ++channel) {
+            if (io.wide()) std::fill_n(io.out64[channel] + io.blockOffset,io.frames,bpm / 256);
+            else std::fill_n(io.out[channel] + io.blockOffset,io.frames,static_cast<float>(bpm / 256));
+        }
+    }
+};
+
 std::vector<float> read(const Result& result, std::uint64_t frames, std::uint32_t rate = 48000,
                         audio::WavFormat format = audio::WavFormat::Float32) {
     check(result.state==JobState::Completed, result.error.empty() ? "job completed" : result.error.c_str());
@@ -768,6 +783,45 @@ void regionOnHeldHalfFrame() {
               "held half-frame region starts on the actual signed stereo clip onset");
     }
 }
+void namesScheduledTempoAtRangeStart() {
+    struct Reading { int start; int bpm; bool region; };
+    for (const auto arm : {Reading{261,120,false},Reading{262,143,false},
+                          Reading{262,143,true},Reading{263,143,false}}) {
+        constexpr auto rate = 44100u;
+        Fixture f(rate);
+        f.effect();
+        // Both new tempo points occur between physical frames 262 and 263.
+        // Each rounds onto 262 and the later point is audible at that frame.
+        f.store->db().exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(68638,125),(68639,143);"
+                           "INSERT INTO markers(id,time_base,pos_ticks,length_ticks,name,kind)"
+                           " VALUES(1,0,68639,5000,'Rounded','cycle');");
+        auto job = f.job("{bpm}");
+        job.source.trackId = 1;
+        job.session.sampleRate = rate;
+        job.beginSample = arm.start;
+        job.endSample = arm.start + (arm.start == 261 ? 1 : 6);
+        if (arm.region) {
+            job.regionId = 1;
+            job.session.precision = Precision::Float64;
+        }
+        const DeviceLoader load = [](const DeviceRequest&,std::string&) {
+            return std::make_unique<TempoProbe>();
+        };
+        const auto result = renderWav(job,load);
+        const auto pcm = read(result,result.framesWritten,rate);
+        const auto heard = pcm.empty() ? 0 : pcm.front() * 256;
+        std::printf("Queued BPM start %d region %d: label %s, first %.0f, expected %d\n",
+                    arm.start,arm.region,result.snapshot ? result.snapshot->names.bpm.c_str() : "-",
+                    static_cast<double>(heard),arm.bpm);
+        const auto expected = std::to_string(arm.bpm) + ".0";
+        check(result.snapshot && result.snapshot->beginSample == arm.start && heard == static_cast<float>(arm.bpm),
+              "export renders the actual hosted tempo on the selected physical range start");
+        check(result.snapshot && result.snapshot->names.bpm == expected &&
+              result.output.filename() == expected + ".wav",
+              "export names the same scheduled tempo heard at the range start");
+    }
+}
+
 void returnStem() {
     Fixture f;
     std::vector<float> click(8192,0.0f);click[200]=click[201]=1.0f;
@@ -1864,7 +1918,7 @@ void mediaIdentities() {
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--export-speed-only") largeSongExportSpeed();
-        else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); queueEdits(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); regionOnLateTempoLeadIn(); regionOnHeldHalfFrame(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); normalizedRenders(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
+        else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); queueEdits(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); regionOnLateTempoLeadIn(); regionOnHeldHalfFrame(); namesScheduledTempoAtRangeStart(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); normalizedRenders(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
     }
     catch(const std::exception& e) {check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures ? "FAIL" : "PASS",checks,failures);
