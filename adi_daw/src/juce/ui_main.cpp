@@ -931,13 +931,13 @@ class AdiApplication final : public juce::JUCEApplication,
                 reportAudioExport((running ? running->label : std::string("Another render")) + " is already running.");
                 return;
             }
-            audioExport_.emplace(AudioExport{c, output, target, std::move(lease),
-                                              std::chrono::steady_clock::now() + std::chrono::seconds(5), false});
+            audioExport_.emplace(AudioExport{c, output, target, std::move(lease), {}, false});
             if (!document_->beginExport()) {
                 finishAudioExport({document_->error(), {}});
                 return;
             }
             audioExport_->documentLocked = true;
+            audioExport_->stopDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             root_->releaseComputerMidiKeys();
             if (root_->stopSamplePreview)
                 root_->stopSamplePreview();
@@ -964,7 +964,7 @@ class AdiApplication final : public juce::JUCEApplication,
             return;
         if (render_.joinable()) {
             const auto status = audioExport_->lease->status();
-            if (status.phase != render::HeavyJobPhase::rendering && !status.cancelling)
+            if (!status.cancelling && (status.phase != render::HeavyJobPhase::rendering || status.fraction < 0.0))
                 exportPage_->showPreparing(renderStage(status));
             return;
         }

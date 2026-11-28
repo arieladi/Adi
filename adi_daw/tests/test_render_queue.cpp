@@ -385,17 +385,15 @@ void missingSources() {
         "VALUES(1,'device',1,'7',1,'normalized');");
     Control foreground;
     std::vector<std::string> notices;
-    bool wroteBeforeNotice = false;
+    bool startedBeforeNotice = false;
     foreground.onWarning = [&](const std::string& warning) { notices.push_back(warning); };
-    foreground.progress = [&](JobId, std::uint64_t written, std::uint64_t) {
-        wroteBeforeNotice |= written != 0 && notices.empty();
-    };
+    foreground.progress = [&](JobId, std::uint64_t, std::uint64_t) { startedBeforeNotice |= notices.empty(); };
     const auto missingPlugin=renderWav(f.job("missing-file-and-plugin"),{},foreground);
     check(matches(read(missingPlugin,866),137) && f.noStage(),
           "an unavailable audio effect with automation is bypassed as it is during playback");
     check(missingPlugin.warnings.size() == 1 && missingPlugin.warnings.front().find("Delay") != std::string::npos,
           "foreground export uses the plugin name when a bypassed device has no row name");
-    check(notices == missingPlugin.warnings && !wroteBeforeNotice,
+    check(notices == missingPlugin.warnings && !startedBeforeNotice,
           "foreground export names a bypassed device before writing PCM");
     Control background;
     background.offlineAdmission = OfflineAdmission::Background;
