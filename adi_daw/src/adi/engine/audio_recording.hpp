@@ -41,6 +41,19 @@ struct RecordedPass {
     std::uint64_t sourceStartFrame=0,frames=0;
     std::int64_t timelineStartSample=0,timelineEndSample=0; // half-open
 };
+// Input the writer had no room for (a slow disk or writer). Those frames are
+// silence in the take's file, so everything after them keeps its time (ADR-0271 d13).
+struct RecordedGap {
+    std::uint64_t sourceStartFrame=0,frames=0;
+    std::int64_t timelineStartSample=0; // the song position of its first frame
+};
+// Bytes a take needs free on its disk. Below `stop` a running take is stopped,
+// keeping what was recorded; a take does not start below `start`.
+struct RecordingSpaceNeed {
+    std::uint64_t stop=0,start=0;
+};
+struct AudioRecordingSpec;
+[[nodiscard]] RecordingSpaceNeed recordingSpaceNeed(const AudioRecordingSpec&) noexcept;
 // Subtract the signed correction from the captured timeline position and clamp
 // at song zero. An unrepresentable sample position cannot be placed.
 [[nodiscard]] std::optional<std::int64_t> recordingPlacementStart(std::int64_t startSample,
@@ -67,8 +80,12 @@ struct AudioRecordingSpec {
     // The document owner supplies this through recording::configureRecovery.
     // Empty keeps transient callers and custom recorder sinks unchanged.
     std::string recoveryProjectUuid{};
+    // Gaps a take may hold before an overflow stops it instead (0: the first overflow stops it).
+    std::uint32_t maxGaps=1024;
+    // Free bytes on the take's disk, nothing when unknown. Empty uses std::filesystem::space.
+    std::function<std::optional<std::uintmax_t>(const std::filesystem::path&)> freeSpace{};
 };
-enum class RecordingFailure : std::uint8_t {None,Overflow,MissingInput,BlockSize,Discontinuity,Cancelled,Io,NoFrames,InvalidCapture,PassLimit};
+enum class RecordingFailure : std::uint8_t {None,Overflow,MissingInput,BlockSize,Discontinuity,Cancelled,Io,NoFrames,InvalidCapture,PassLimit,DiskFull};
 struct RecordedTrack {
     std::int64_t trackId=0;
     std::uint16_t channels=0;
@@ -116,6 +133,8 @@ public:
     [[nodiscard]] const std::optional<AudioRecordingLoop>& loopSpec()const noexcept{return loop_;}
     [[nodiscard]] const RecordingPunchWindow& punchWindow()const noexcept{return punchWindow_;}
     [[nodiscard]] std::span<const RecordedPass> passes()const noexcept{return passes_;}
+    // In file order. Their frames are silence in every target's file.
+    [[nodiscard]] std::span<const RecordedGap> gaps()const noexcept{return gaps_;}
     [[nodiscard]] bool hasAttachableAudio()const noexcept;
     [[nodiscard]] const std::string& recordingId()const noexcept{return recordingId_;}
     [[nodiscard]] const std::string& recoveryProjectUuid()const noexcept{return recoveryProjectUuid_;}
@@ -143,6 +162,7 @@ private:
     std::optional<AudioRecordingLoop> loop_;
     RecordingPunchWindow punchWindow_;
     std::vector<RecordedPass> passes_;
+    std::vector<RecordedGap> gaps_;
     bool finalizedPrefix_=false;
     std::string recordingId_,recoveryProjectUuid_,recoveryWarning_;
     std::filesystem::path recoverySource_;

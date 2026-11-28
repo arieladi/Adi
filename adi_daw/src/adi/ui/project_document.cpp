@@ -3755,11 +3755,38 @@ std::optional<ProjectDocument::TakeLanded> ProjectDocument::takeLanded() {
     return out;
 }
 namespace {
+// A length or a song position in minutes, seconds and tenths: "1:23.4".
+std::string recordedTime(std::uint64_t frames, std::uint32_t sampleRate) {
+    if (sampleRate == 0)
+        return "0:00.0";
+    const auto tenths = (frames * 10 + sampleRate / 2) / sampleRate;
+    const auto seconds = tenths / 10;
+    auto text = std::to_string(seconds / 60) + ":";
+    if (seconds % 60 < 10)
+        text += "0";
+    return text + std::to_string(seconds % 60) + "." + std::to_string(tenths % 10);
+}
+// ADR-0271 d13: a gap a slow disk left in the take is said when the take lands.
+std::string recordingGaps(const engine::AudioRecordingResult &r) {
+    const auto gaps = r.gaps();
+    if (gaps.empty())
+        return {};
+    std::uint64_t silent = 0;
+    for (const auto &gap : gaps)
+        silent += gap.frames;
+    const auto at = static_cast<std::uint64_t>(std::max<std::int64_t>(0, gaps.front().timelineStartSample));
+    const auto times = gaps.size() == 1 ? std::string("once") : std::to_string(gaps.size()) + " times";
+    return " The disk could not keep up " + times + ": " + recordedTime(silent, r.sampleRate) +
+           (gaps.size() == 1 ? " of input is silence in the take, at " : " of input in all is silence in the take, the first at ") +
+           recordedTime(at, r.sampleRate) + " in the song.";
+}
 std::string recordingFailure(const engine::AudioRecordingResult &r) {
     using F = engine::RecordingFailure;
     switch (r.failure) {
     case F::None: return {};
     case F::Overflow: return "the input came faster than it could be written, and the take was stopped";
+    case F::DiskFull:
+        return "the recording drive was nearly full, so recording stopped after " + recordedTime(r.frames, r.sampleRate);
     case F::MissingInput: return "the audio device did not deliver the input channels the track records from";
     case F::BlockSize: return "the audio device changed its block size while recording";
     case F::Discontinuity: return "the audio stream jumped while recording (a locate, a loop or a device change)";
@@ -4069,6 +4096,7 @@ void ProjectDocument::landTake() {
         if (!audio->recoveryWarning().empty()) outcome.message += " " + audio->recoveryWarning();
         if (!audioProblem.empty())
             outcome.message += " Capture stopped because " + audioProblem + ".";
+        outcome.message += recordingGaps(*audio);
         landed_ = std::move(outcome);
         return;
     }
@@ -4192,6 +4220,7 @@ void ProjectDocument::pollTakePublication() {
                                                    take.midiProblem, true, take.midi != nullptr);
         if (take.recorded.recovered()) take.outcome.message = "Recovered the interrupted audio recording.";
         if (!take.recorded.recoveryWarning().empty()) take.outcome.message += " " + take.recorded.recoveryWarning();
+        take.outcome.message += recordingGaps(take.recorded);
         const auto skippedAudioTracks = take.ids.size() - edit.placedAudioClips.size();
         if (skippedAudioTracks > 0) {
             take.outcome.message += skippedAudioTracks == 1
