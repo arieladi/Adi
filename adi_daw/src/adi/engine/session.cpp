@@ -4033,7 +4033,18 @@ bool Session::TimingView::readyForTimedCut(const TimingView& previous) const noe
         launchAudio && previous.launchAudio && launchAudio->incarnation() == previous.launchAudio->incarnation();
 }
 
-bool Session::TimingView::readyToAdopt(const GraphTransportState* before) const noexcept {
+bool Session::TimingView::compatibleNativeClock(const TimingView& previous, bool zeroDelay) const noexcept {
+    const auto widthOnly = zeroDelay && previous.spec.precision == Precision::Float32 &&
+        spec.precision == Precision::Float64;
+    // A retained native reader interpolates float PCM at the same source clock
+    // regardless of output width. Positive-delay handovers retain the old rule.
+    return previous.sampleRate == sampleRate && previous.spec.channels == spec.channels &&
+        previous.spec.maxFrames == spec.maxFrames && previous.tempoRevision == tempoRevision &&
+        previous.spec.delayCompensation == spec.delayCompensation &&
+        (previous.spec.precision == spec.precision || widthOnly);
+}
+
+bool Session::TimingView::readyToAdopt(const GraphTransportState* before, bool zeroDelay) const noexcept {
     const auto* previous = dynamic_cast<const TimingView*>(before);
     if (!previous || previous->session != session) return true;
     const auto playing = session->transport_.playing();
@@ -4067,9 +4078,8 @@ bool Session::TimingView::readyToAdopt(const GraphTransportState* before) const 
         if (!delayedSourceReadiness(requested,spec.maxFrames,true)) return false;
     }
     if (driver) {
-        const auto compatibleNativeClock = previous->tempoRevision == tempoRevision &&
-            previous->spec.precision == spec.precision && previous->spec.delayCompensation == spec.delayCompensation;
-        driver->discardIncompatiblePinnedRuns(compatibleFormat ? launchAudio.get() : nullptr,position,compatibleNativeClock);
+        driver->discardIncompatiblePinnedRuns(compatibleFormat ? launchAudio.get() : nullptr,position,
+                                              compatibleNativeClock(*previous,zeroDelay));
         // A prepared Scene already owns its outgoing bank through the cut.
         // Only an ordinary handover needs a separate lease for the running pager.
         if (compatibleFormat && previous->launchAudio && launchAudio && (dropped || !preparedScene))

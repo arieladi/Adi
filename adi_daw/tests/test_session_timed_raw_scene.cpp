@@ -50,6 +50,32 @@ struct TimedSceneOverlayTestAccess {
     static bool reuse(ClipPlayback& pending, const Node& donor) noexcept {
         return pending.reuseLaunchOverlay(donor);
     }
+    static const LaunchWarpSource* leasedNative(const Session& session, std::int64_t track,
+                                               std::int64_t clip, std::uint64_t run) noexcept {
+        const auto* held = session.launchAudioDriver_->retainedFor(track,clip,run);
+        return held ? held->source->pcm.warpPageReader() : nullptr;
+    }
+    static const LaunchWarpSource* declaredNative(const Session& session, std::int64_t sample,
+                                                 std::int64_t clip) noexcept {
+        const auto* clock = dynamic_cast<const Session::TimingView*>(session.graph_.currentTransportState());
+        const auto* audio = clock && clock->launchAudio ? clock->launchAudio->mediaAt(sample)->clip(clip) : nullptr;
+        return audio ? audio->warpPageReader() : nullptr;
+    }
+    static bool widthClockComparison() {
+        const Session::TimingView base({},48000);
+        Session::TimingView candidate({},48000);
+        candidate.spec.precision = Precision::Float64;
+        const bool width = candidate.compatibleNativeClock(base,true);
+        const bool positiveDelay = candidate.compatibleNativeClock(base,false);
+        candidate.sampleRate = 96000;
+        candidate.spec.sampleRate = 96000;
+        const bool differentRate = candidate.compatibleNativeClock(base,true);
+        candidate.sampleRate = 48000;
+        candidate.spec.sampleRate = 48000;
+        ++candidate.spec.maxFrames;
+        const bool differentBlock = candidate.compatibleNativeClock(base,true);
+        return width && !positiveDelay && !differentRate && !differentBlock;
+    }
     struct Pending {
         std::shared_ptr<const LaunchAudioProject> bank;
         std::int64_t sceneSample, cutTick, endSample;
@@ -226,10 +252,13 @@ struct Playback {
     std::binary_semaphore* released = nullptr;
     std::binary_semaphore* receipt = nullptr;
     std::binary_semaphore* complete = nullptr;
+    std::span<double> wideLeft{}, wideRight{};
 
     void through(std::int64_t end) {
         std::array<float,blockFrames> left{}, right{};
         float* out[]{left.data(),right.data()};
+        std::array<double,blockFrames> left64{}, right64{};
+        double* out64[]{left64.data(),right64.data()};
         while (first < end) {
             const auto frames = static_cast<std::int32_t>(std::min<std::int64_t>(end-first,blockFrames));
             AudioIo data{out,nullptr,2,0,frames,first};
@@ -237,6 +266,7 @@ struct Playback {
             {
                 const audio::CallbackScope callback;
                 auto block = session.beginRender();
+                if (!wideLeft.empty() && block.precision() == Precision::Float64) data.out64 = out64;
                 if (first == clock.crossingStart()) {
                     openCrossingBpm = block.bpmAtTick(bar);
                     if (pinned) {
@@ -265,6 +295,10 @@ struct Playback {
                 crossed = first == clock.crossingStart() && frames == blockFrames;
             std::copy_n(left.begin(),frames,pcm.begin()+first);
             if (!rightPcm.empty()) std::copy_n(right.begin(),frames,rightPcm.begin()+first);
+            if (data.out64) {
+                std::copy_n(left64.begin(),frames,wideLeft.begin()+first);
+                std::copy_n(right64.begin(),frames,wideRight.begin()+first);
+            }
             first += frames;
             if (first >= clock.prepareAt()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -763,9 +797,10 @@ void exerciseExpiredRenderHandle() {
     }
 }
 enum class NativeCut { Warm, ColdNative, ColdRaw, TiedStop, TiedBack, IdleRaw, FullWindowGuard, MismatchedNativeWarp };
-enum class FractionalProbe { None, NaturalEnd, ExplicitStop, ReplaceAndStop, TiedNativeStop, WarpEdit };
+enum class FractionalProbe { None, NaturalEnd, ExplicitStop, ReplaceAndStop, TiedNativeStop, WarpEdit, PrecisionEnd, PrecisionStop };
 
 constexpr std::int64_t fractionalEnd = 250052;
+constexpr auto nativePrecisionPause = 2 * blockFrames;
 constexpr std::int64_t retainedStop = 171268, replacementStart = 191408;
 constexpr std::int64_t rampFractionalEnd = 248243, completedRampFractionalEnd = 247394;
 
@@ -808,6 +843,7 @@ struct NativeCutPcm {
     std::vector<float> left, right;
     std::int64_t oldInverse = 0, selectedInverse = 0, oldCue = 0, nativeCue = 0, prefixCue = 0;
     std::int64_t oldNativeStart = -1, oldNativeLaunchTick = -1, nativeStop = -1;
+    std::vector<double> left64{}, right64{};
 };
 
 void verifyNativeCutWindow(const Store& store, Clock clock, std::int64_t savedStart,
@@ -861,7 +897,9 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
                              FractionalProbe fractional = FractionalProbe::None) {
     const bool fractionalRun = fractional != FractionalProbe::None;
     const bool replacePath = fractional == FractionalProbe::ReplaceAndStop;
-    const bool explicitStop = replacePath || fractional == FractionalProbe::ExplicitStop;
+    const bool widthChange = fractional == FractionalProbe::PrecisionEnd || fractional == FractionalProbe::PrecisionStop;
+    const bool explicitStop = replacePath || fractional == FractionalProbe::ExplicitStop ||
+        fractional == FractionalProbe::PrecisionStop;
     const bool tiedNativeStop = fractional == FractionalProbe::TiedNativeStop;
     const bool warpEdit = fractional == FractionalProbe::WarpEdit;
     const bool idleNative = idleNativeFrame.has_value();
@@ -891,7 +929,8 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
     const auto replacementSample = clock.rampEnd ?
         std::llround(rampPerformedFrameAt(clock,2.0*bar+textproj::kPPQ)) : replacementStart;
     const auto final = fractionalRun && changesClock
-        ? (replacePath ? replacementSample : explicitStop ? stopSample : naturalEnd)+blockFrames : end;
+        ? (replacePath ? replacementSample : explicitStop ? stopSample : naturalEnd)+blockFrames +
+            (widthChange ? nativePrecisionPause : 0) : end;
     const auto warmNativeStart = clock.cut - 2000;
     const auto offerScene = !reference || changesClock;
     test::TempDirectory folder{"mixed_exact_native_cut",reference ? "reference" : "paged"};
@@ -948,6 +987,12 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
     session.transport().play();
     NativeCutPcm pcm{std::vector<float>(static_cast<std::size_t>(final)),std::vector<float>(static_cast<std::size_t>(final))};
     Playback playback{session,pcm.left,clock,pcm.right};
+    if (widthChange) {
+        pcm.left64.resize(static_cast<std::size_t>(final),-2);
+        pcm.right64.resize(static_cast<std::size_t>(final),-2);
+        playback.wideLeft = pcm.left64;
+        playback.wideRight = pcm.right64;
+    }
     const auto initialAllocations = test::sceneClockCallbackAllocations();
     const auto initialFileIo = audio::callbackFileIo.load();
     if ((coldNative && !idleNative) || coldRaw) {
@@ -1102,7 +1147,77 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
                     "a refused native cue preserves the raw track state");
         }
     }
-    if (fractionalRun && changesClock) {
+    if (widthChange && changesClock) {
+        require(savedRawStop,"use the saved paired raw Stop to isolate the Float64 native source");
+        const auto holdAt = clock.cut + 23000;
+        const auto run = after[0].run;
+        const auto leased = [&] { return TimedSceneOverlayTestAccess::leasedNative(session,nativeTrack,clips[2],run); };
+        require(leased(),"the real fractional scene owns its original paged native reader");
+        playback.through(holdAt);
+        const auto* originalReader = leased();
+        const auto held = readRoles(session)[0];
+        require(originalReader && held.run == run && held.remainingSamples == naturalEnd-holdAt &&
+                originalReader->underrunSamples() == 0 && !originalReader->readErrors(),
+                "settle the independent fractional read aperture before changing output width");
+        session.transport().play(false);
+        playback.through(holdAt+blockFrames);
+        const auto revision = session.transport().revision();
+        const auto swaps = session.graph().stats().swaps;
+        require(session.refresh(*store) && session.setPrecision(Precision::Float64),
+                "supersede the ordinary refresh with the same-clock Float64 graph");
+        const auto* freshReader = TimedSceneOverlayTestAccess::declaredNative(session,holdAt,clips[2]);
+        require(freshReader && freshReader != originalReader,
+                "the newly published bank has a different native pager at the same geometry");
+        playback.through(holdAt+nativePrecisionPause);
+        const auto [adoptedWidth,adoptedLatency] = [&] {
+            const auto graph = session.beginRender();
+            return std::pair{graph.precision(),graph.latencySamples()};
+        }();
+        const auto afterWidth = readRoles(session)[0];
+        require(adoptedWidth == Precision::Float64 && adoptedLatency == 0 &&
+                session.graph().stats().swaps == swaps+1 &&
+                !session.transport().playing() && session.transport().position() == holdAt &&
+                session.transport().revision() == revision && afterWidth.run == run &&
+                afterWidth.sourceTick == held.sourceTick && afterWidth.remainingSamples == held.remainingSamples,
+                "adopt exactly one zero-delay Float64 graph while preserving the held musical state");
+        const auto silent = [&](const auto& samples) {
+            return std::all_of(samples.begin()+holdAt+blockFrames,samples.begin()+holdAt+nativePrecisionPause,
+                               [](double value) { return value == 0; });
+        };
+        require(silent(pcm.left64) && silent(pcm.right64),"the adopted Float64 paused block clears both channels");
+        (void)session.graph().collect();
+        const auto beforeResume = leased() == originalReader;
+        session.transport().play();
+        playback.through(holdAt+nativePrecisionPause+blockFrames);
+        const auto afterResume = leased() == originalReader;
+        const auto endAt = explicitStop ? stopSample : naturalEnd;
+        if (explicitStop) {
+            LaunchRequest stop;
+            stop.kind = LaunchRequestKind::StopTrack;
+            stop.track = nativeTrack;
+            stop.incarnation = session.launchIncarnation();
+            require(session.postLaunchGesture({&stop,1}),"schedule a terminal Stop for the same native run");
+        }
+        playback.through(endAt+nativePrecisionPause-1);
+        const auto beforeStop = readRoles(session)[0];
+        const auto leasedToLast = leased() == originalReader;
+        const auto noUnderrun = leasedToLast && leased()->underrunSamples() == 0 && !leased()->readErrors();
+        playback.through(final);
+        const auto stoppedRun = readRoles(session)[0];
+        const auto& stop = playback.transitions[started+2];
+        pcm.nativeStop = stop.sample;
+        std::printf("Native Float64 %s at %lld: original reader after collect/resume/last %d/%d/%d, "
+                    "held run %llu, stop %lld expected %lld, underrun-free %d\n",explicitStop ? "Stop" : "End",
+                    static_cast<long long>(holdAt),beforeResume,afterResume,leasedToLast,
+                    static_cast<unsigned long long>(run),static_cast<long long>(pcm.nativeStop),
+                    static_cast<long long>(endAt),noUnderrun);
+        require(beforeResume && afterResume && leasedToLast && noUnderrun && beforeStop.run == run &&
+                (explicitStop || beforeStop.remainingSamples == 1) &&
+                playback.sceneCount == 1 && playback.transitionCount == started+3 && stop.track == nativeTrack &&
+                stop.oldRun == run && stop.newClip == 0 && pcm.nativeStop == endAt && stoppedRun.clip == 0 && !leased(),
+                "the actual reader and exact run survive width change, then stop once without callback misses");
+    }
+    if (fractionalRun && changesClock && !widthChange) {
         const auto oldPath = folder.path() / "held-102.wav";
         if (replacePath) {
             const auto savedPath = folder.path() / "102.wav";
@@ -1286,7 +1401,8 @@ void exerciseFractionalNativeRun(bool savedRawStop, FractionalProbe probe = Frac
     constexpr Clock up{90709,127,143,true};
     const auto actual = renderNativeCut(NativeCut::Warm,false,savedRawStop,up,{},false,probe);
     const bool replacePath = probe == FractionalProbe::ReplaceAndStop;
-    const bool explicitStop = replacePath || probe == FractionalProbe::ExplicitStop;
+    const bool widthChange = probe == FractionalProbe::PrecisionEnd || probe == FractionalProbe::PrecisionStop;
+    const bool explicitStop = replacePath || probe == FractionalProbe::ExplicitStop || probe == FractionalProbe::PrecisionStop;
     const bool warpEdit = probe == FractionalProbe::WarpEdit;
     require(actual.oldNativeStart == up.cut-2000 && actual.nativeCue == 508508 &&
             actual.oldInverse == bar+86 && actual.selectedInverse == bar+96,
@@ -1348,6 +1464,26 @@ void exerciseFractionalNativeRun(bool savedRawStop, FractionalProbe probe = Frac
             }
         }
     };
+    if (widthChange) {
+        require(savedRawStop,"the independent double reference has one stereo source after the Scene");
+        const auto first = up.cut+23000;
+        std::size_t matched = 0;
+        nativeClip = 2;
+        for (auto frame = first; frame < runEnd+blockFrames; ++frame) {
+            std::array<float,2> expected{};
+            if (frame < runEnd)
+                require(kernel.renderFrame(frame-up.cut,input,warpClock(after),expected),
+                        "independent reference renders the fractional stereo source");
+            const auto index = static_cast<std::size_t>(frame+nativePrecisionPause);
+            const auto left = actual.left64[index], right = actual.right64[index];
+            require(left == static_cast<double>(expected[0]) && right == static_cast<double>(expected[1]),
+                    "every resumed stereo Float64 value matches the independent source and terminal silence");
+            ++matched;
+        }
+        std::printf("Native Float64 %s: %zu exact stereo frames including terminal silence\n",
+                    explicitStop ? "Stop" : "End",matched);
+        return;
+    }
     verify(up.cut-8000,up.cut+4*blockFrames);
     verify(up.cut+47500,up.cut+47512); // past original contents of the prewarmed page cache
     verify(runEnd-2,runEnd+2);
@@ -2233,6 +2369,10 @@ void runTimedRawSceneTests() {
     exerciseFractionalNativeRun(true);
     exerciseFractionalNativeRun(true,FractionalProbe::ExplicitStop);
     exerciseFractionalNativeRun(true,FractionalProbe::WarpEdit);
+    require(TimedSceneOverlayTestAccess::widthClockComparison(),
+            "the pure width-handover comparison rejects a delay, different rate, and different block size");
+    exerciseFractionalNativeRun(true,FractionalProbe::PrecisionEnd);
+    exerciseFractionalNativeRun(true,FractionalProbe::PrecisionStop);
 #if defined(__linux__)
     // The Windows WAV reader does not promise delete-sharing for rename.
     exerciseFractionalNativeRun(true,FractionalProbe::ReplaceAndStop);

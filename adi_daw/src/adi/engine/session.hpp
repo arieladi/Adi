@@ -750,7 +750,8 @@ private:
         [[nodiscard]] const std::pair<std::int64_t, std::int64_t>* nextDeviceClockChange(std::int64_t sample) const noexcept;
         void applyLoop() const noexcept;
         [[nodiscard]] bool projectLoop(Transport&) const noexcept;
-        [[nodiscard]] bool readyToAdopt(const GraphTransportState*) const noexcept override;
+        [[nodiscard]] bool compatibleNativeClock(const TimingView&, bool zeroDelay) const noexcept;
+        [[nodiscard]] bool readyToAdopt(const GraphTransportState*, bool zeroDelay) const noexcept override;
         std::int64_t timedCutSample = -1;
         std::uint64_t timedCutRevision = 0;
         std::uint64_t timedCutPreviousGeneration = 0;

@@ -119,6 +119,7 @@ public:
 
 private:
     friend class LaunchAudioRuntime;
+    friend struct TimedSceneOverlayTestAccess;
     struct Tail {
         std::int64_t track, clip, sourceFrame, elapsed, fadeInAtExit;
         float velocity;

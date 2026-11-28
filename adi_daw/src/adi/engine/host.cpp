@@ -287,7 +287,20 @@ const PublishedGraph* GraphHost::selectRenderGraph(const PublishedGraph* snap, b
         const auto* previous = lastSnap_.load(std::memory_order_relaxed);
         if (!timed && previous != nullptr) {
             const auto* state = snap->transportState();
-            if (state && !state->readyToAdopt(previous->transportState())) return previous;
+            if (state) {
+                auto& before = previous->graph().graph();
+                auto& after = snap->graph().graph();
+                bool zeroDelay = false;
+                if (before.precision() == Precision::Float32 && after.precision() == Precision::Float64 &&
+                    before.latencySamples() == 0 && after.latencySamples() == 0 &&
+                    before.pdcSequence_.load(std::memory_order_acquire) == before.pdcApplied_) {
+                    // Fix the candidate plan for this physical callback before using its delay.
+                    after.pinPhysicalPdc(renderSerial_);
+                    zeroDelay = after.latencySamples() == 0 &&
+                        after.pdcSequence_.load(std::memory_order_acquire) == after.pdcApplied_;
+                }
+                if (!state->readyToAdopt(previous->transportState(),zeroDelay)) return previous;
+            }
         }
         // Accepted MIDI ownership is independent of the optional audio ring
         // history policy. Transfer pending deliveries before the old graph can
