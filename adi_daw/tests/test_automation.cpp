@@ -498,6 +498,63 @@ void clipEnvelopeHeldHalfFrame() {
     }
 }
 
+void clipEnvelopeHeldLoopHalfFrame() {
+    constexpr auto tie = std::int64_t{37180};
+    constexpr auto rate = 44100;
+    constexpr auto rounded = 228;
+    static_assert(2*tie*60*rate==(2*rounded-1)*kQuarter*75);
+    for (const auto neighbor : {-1,0,1}) {
+        const test::TempDirectory scratch("automation","clip-loop-half-frame");
+        const auto path = scratch.path()/"half-loop.adi";
+        StoreError error{};
+        auto store=Store::createEmpty(path,error);
+        if (!store) throw std::runtime_error("create the saved half-frame loop");
+        auto& db=store->db();
+        db.exec("DELETE FROM tempo_map;"
+                "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,75,0),(11531520,75,1),(23063040,150,0);"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'midi','Loop boundary',0),"
+                 "(2,'midi','Loop knot',1);"
+                "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain,default_value)"
+                 " VALUES(1,'track',1,'volume',0,'real',0),(2,'track',2,'volume',0,'real',0);");
+        const auto tick=tie+neighbor;
+        const auto first=rounded-(neighbor<0 ? 1 : 0);
+        {
+            SQLite::Statement clip(db,"INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks,"
+                                      "loop_enabled,loop_start_ticks,loop_len_ticks) VALUES(?,?,'midi',0,0,5765760,1,0,?)");
+            const auto add=[&](int id,std::int64_t loop) {
+                clip.bind(1,id); clip.bind(2,id); clip.bind(3,loop); clip.exec(); clip.reset();
+            };
+            add(1,tick);
+            add(2,2*tie);
+        }
+        if (!store->putAutomationData(1,1,stream({pt(0,0,0),pt(tie/2,-6,0)},false)) ||
+            !store->putAutomationData(2,2,stream({pt(0,0,0),pt(tick,-6,0)},false)))
+            throw std::runtime_error("save the wrapping controls and the interior knot");
+        if (!store->close()) throw std::runtime_error("close the saved half-frame loop");
+        store.reset();
+        store=Store::open(path,error);
+        if (!store) throw std::runtime_error("reopen the saved half-frame loop");
+        const auto program=compileAutomation(rows::readModel(*store),rate);
+        const auto* wrap=program->lane(1);
+        const auto* knot=program->lane(2);
+        if (!wrap || !knot || !program->problems().empty())
+            throw std::runtime_error("compile the reopened looping envelopes");
+        std::printf("Clip envelope held loop tick %lld: wrap %lld, knot %lld, exact %d\n",
+                    static_cast<long long>(tick),static_cast<long long>(automationBoundaryAfter(*wrap,200)),
+                    static_cast<long long>(automationBoundaryAfter(*knot,200)),first);
+        check(automationBoundaryAfter(*wrap,200)==first &&
+              valueAt(*wrap,first-1)==-6 && valueAt(*wrap,first)==0,
+              "a held loop envelope uses the exact first wrap sample");
+        check(automationBoundaryAfter(*knot,200)==first &&
+              valueAt(*knot,first-1)==0 && valueAt(*knot,first)==-6 &&
+              automationBoundaryAfter(*knot,655)==455+first &&
+              valueAt(*knot,454+first)==0 && valueAt(*knot,455+first)==-6,
+              "the held musical knot stays exact on both loops");
+        check(automationBoundaryAfter(*wrap,400)==455 && valueAt(*wrap,454)==-6 && valueAt(*wrap,455)==0,
+              "the second loop boundary still uses the independent integral sample");
+    }
+}
+
 void clipEnvelopeFractionalTempoLoop() {
     constexpr double rate=48000.0, firstBpm=.005, lastBpm=.025, delta=lastBpm-firstBpm;
     constexpr double timePerTick=60.0/static_cast<double>(kQuarter);
@@ -645,6 +702,7 @@ int main() {
         throughTheStore();
         clipClockBeforeLateTempo();
         clipEnvelopeHeldHalfFrame();
+        clipEnvelopeHeldLoopHalfFrame();
         clipEnvelopeFractionalTempoLoop();
         concurrent();
     } catch (const std::exception& ex) {

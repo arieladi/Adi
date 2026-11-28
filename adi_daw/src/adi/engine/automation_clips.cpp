@@ -15,19 +15,20 @@ struct AutomationClock {
     struct Knot { long double tick=0, seconds=0, ticksPerSecond=0; };
     double rate=0;
     std::vector<Knot> knots;
-    std::shared_ptr<const WarpArrangementClock> rampClock;
+    std::shared_ptr<const WarpArrangementClock> tempo;
+    bool ramps=false;
     long double secondsAt(long double tick) const noexcept {
-        if (rampClock) return rampClock->secondsAtPosition(tick);
+        if (ramps) return tempo->secondsAtPosition(tick);
         const auto* first = knots.data();
         auto i=std::upper_bound(first,first+knots.size(),tick,[](long double t,const Knot& k){return t<k.tick;});
         if(i!=first)--i;
         return i->seconds+(tick-i->tick)/i->ticksPerSecond;
     }
     long double integratedSecondsAt(long double tick) const noexcept {
-        return rampClock ? rampClock->integratedSecondsAtPosition(tick) : secondsAt(tick);
+        return ramps ? tempo->integratedSecondsAtPosition(tick) : secondsAt(tick);
     }
     long double ticksAt(long double seconds) const noexcept {
-        if (rampClock) return rampClock->tickAtFrame(static_cast<double>(seconds * rate));
+        if (ramps) return tempo->tickAtFrame(static_cast<double>(seconds * rate));
         const auto* first = knots.data();
         auto i=std::upper_bound(first,first+knots.size(),seconds,[](long double t,const Knot& k){return t<k.seconds;});
         if(i!=first)--i;
@@ -64,7 +65,7 @@ std::int64_t sampleAtNs(std::int64_t ns,double rate) {
     return sampleAt(static_cast<long double>(ns)*1e-9L,rate);
 }
 std::shared_ptr<const AutomationClock> clockFor(const rows::Model& model,const std::shared_ptr<const WarpArrangementClock>& tempo,double rate) {
-    auto clock=std::make_shared<AutomationClock>();clock->rate=rate;
+    auto clock=std::make_shared<AutomationClock>();clock->rate=rate;clock->tempo=tempo;
     const auto initialBpm = model.tempo.empty() ? 120.0L : static_cast<long double>(model.tempo.front().bpm);
     clock->knots.push_back({0, 0, 5765760.0L * initialBpm / 60.0L});
     for(const auto& row:model.tempo) {
@@ -78,9 +79,8 @@ std::shared_ptr<const AutomationClock> clockFor(const rows::Model& model,const s
             throw std::runtime_error("invalid clip envelope tempo map");
         if(t==clock->knots.back().tick)clock->knots.back()=knot;else clock->knots.push_back(knot);
     }
-    if (std::any_of(model.tempo.begin(), model.tempo.end(),
-                    [](const rows::TempoEvent& event) { return event.curve == 1 || event.curve == 2; }))
-        clock->rampClock = tempo;
+    clock->ramps = std::any_of(model.tempo.begin(), model.tempo.end(),
+        [](const rows::TempoEvent& event) { return event.curve == 1 || event.curve == 2; });
     return clock;
 }
 std::optional<std::int64_t> deviceTrack(const rows::Model& model,std::int64_t device) {
@@ -103,16 +103,24 @@ std::int64_t roundedSample(long double seconds,double rate) noexcept {
     if(!std::isfinite(value))return INT64_MAX;
     return static_cast<std::int64_t>(std::llround(value));
 }
+std::optional<std::int64_t> heldSampleAt(const WarpArrangementClock& tempo,long double tick) noexcept {
+    if(tick>=0 && tick<0x1p53L && tick==std::trunc(tick))
+        return tempo.exactPrefixSample(static_cast<std::int64_t>(tick));
+    return std::nullopt;
+}
+std::int64_t integratedSampleAt(const AutomationClock& clock,long double tick) noexcept {
+    if(const auto held=heldSampleAt(*clock.tempo,tick))return *held;
+    return roundedSample(clock.integratedSecondsAt(tick),clock.rate);
+}
 long double cycleAt(const ClipEnvelope& e,const AutomationClock& clock,std::int64_t sample,long double tick) noexcept {
     if(!e.loop)return 0;
     auto cycle=tick>=e.loopStart?std::floor((tick-e.loopStart)/e.loopLength):0;
-    const auto next=clock.integratedSecondsAt(e.originTick+e.loopStart+(cycle+1)*e.loopLength-e.offsetTicks);
-    if(roundedSample(next,clock.rate)<=sample)++cycle;
-    else if(cycle>0 && roundedSample(clock.integratedSecondsAt(e.originTick+e.loopStart+cycle*e.loopLength-e.offsetTicks),clock.rate)>sample)--cycle;
+    if(integratedSampleAt(clock,e.originTick+e.loopStart+(cycle+1)*e.loopLength-e.offsetTicks)<=sample)++cycle;
+    else if(cycle>0 && integratedSampleAt(clock,e.originTick+e.loopStart+cycle*e.loopLength-e.offsetTicks)>sample)--cycle;
     return cycle;
 }
 bool wrapBoundary(const ClipEnvelope& e,const AutomationClock& clock,std::int64_t sample,long double cycle) noexcept {
-    return e.loop && cycle>0 && roundedSample(clock.integratedSecondsAt(e.originTick+e.loopStart+cycle*e.loopLength-e.offsetTicks),clock.rate)==sample;
+    return e.loop && cycle>0 && integratedSampleAt(clock,e.originTick+e.loopStart+cycle*e.loopLength-e.offsetTicks)==sample;
 }
 long double sourceTime(const ClipEnvelope& e,const AutomationClock& clock,std::int64_t sample,long double loopTick,
                        long double cycle,bool wrap) noexcept {
@@ -144,7 +152,7 @@ std::int64_t unshiftedPointSample(const AutomationPoint& p,const ClipEnvelope& e
 std::int64_t loopPointSample(const AutomationPoint& p,const ClipEnvelope& e,const AutomationClock& clock,long double shift) noexcept {
     // A zero source shift leaves the literal nanosecond knot untouched.
     if(e.nanos && shift==0)return unshiftedPointSample(p,e,clock.rate);
-    return roundedSample(clock.integratedSecondsAt(e.originTick+pointTick(p,e)+shift),clock.rate);
+    return integratedSampleAt(clock,e.originTick+pointTick(p,e)+shift);
 }
 std::int64_t pointSample(const AutomationPoint& p,const ClipEnvelope& e,const AutomationClock& clock,long double cycle) noexcept {
     if(e.loop)return loopPointSample(p,e,clock,cycle*e.loopLength-e.offsetTicks);
@@ -153,7 +161,7 @@ std::int64_t pointSample(const AutomationPoint& p,const ClipEnvelope& e,const Au
     return e.musicalSamples.data()[&p-e.points.data()];
 }
 long double storedTickAt(const AutomationClock& clock,long double seconds) noexcept {
-    return clock.rampClock ? clock.rampClock->positionAtSeconds(seconds) : clock.ticksAt(seconds);
+    return clock.ramps ? clock.tempo->positionAtSeconds(seconds) : clock.ticksAt(seconds);
 }
 void changesFor(const ClipEnvelope& e,const AutomationClock& clock,std::vector<std::int64_t>& out) {
     const auto addSample=[&](std::int64_t at) {
@@ -195,8 +203,11 @@ void changesFor(const ClipEnvelope& e,const AutomationClock& clock,std::vector<s
     if(e.loop) {
         const auto first=e.offsetTicks<e.loopStart?loopEnd-e.offsetTicks:
             e.loopLength-std::fmod(e.offsetTicks-e.loopStart,e.loopLength);
-        for(auto local=first;local<elapsedEnd;local+=e.loopLength)
-            add(clock.integratedSecondsAt(e.originTick+local));
+        for(auto local=first;local<elapsedEnd;local+=e.loopLength) {
+            const auto tick=e.originTick+local;
+            if(const auto held=heldSampleAt(*clock.tempo,tick))addSample(*held);
+            else add(clock.integratedSecondsAt(tick));
+        }
     }
 }
 } // namespace
@@ -310,8 +321,7 @@ void compileClipEnvelopes(AutomationLaneProgram& lane,const rows::AutomationLane
                 }
                 if(!e.nanos && !e.loop) {
                     const auto tick=e.originTick+static_cast<long double>(p->time)-e.offsetTicks;
-                    const auto held=tick>=0 && tick<0x1p53L && tick==std::trunc(tick) ?
-                        tempo->exactPrefixSample(static_cast<std::int64_t>(tick)) : std::nullopt;
+                    const auto held=heldSampleAt(*tempo,tick);
                     e.musicalSamples.push_back(held ? *held : roundedSample(clock.secondsAt(tick),rate));
                 }
             }
