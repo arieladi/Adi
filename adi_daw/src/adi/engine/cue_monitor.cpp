@@ -282,6 +282,15 @@ void filterStereo(T* const* output, int frames, const ListenFilter& filter, List
         }
     }
 }
+int mainOutputPair(const AudioIo& io, int selected) noexcept {
+    if (const int packed = io.packedOutputPair(selected); packed >= 0)
+        return packed;
+    // An earlier mono output can put the first full stereo pair past packed slot zero.
+    for (int first = 0; first < OutputChannelMap::maximumChannels; first += 2)
+        if (const int packed = io.packedOutputPair(first); packed >= 0)
+            return packed;
+    return 0;
+}
 template<class T>
 void moveMainOutput(T* const* output, int frames, int first) noexcept {
     if (!output)
@@ -327,9 +336,8 @@ void CueMonitor::process(const GraphHost& graph,const AudioIo& io,Click click) n
     }
     int mainOut = 0;
     if (!io.exporting && buffers.channels == 2) {
-        const int packedMain = io.packedOutputPair(scene->settings.firstMainOutputChannel);
-        if (packedMain > 0) {
-            mainOut = packedMain;
+        mainOut = mainOutputPair(io, scene->settings.firstMainOutputChannel);
+        if (mainOut > 0) {
             moveMainOutput(io.out, io.frames, mainOut);
             moveMainOutput(io.out64, io.frames, mainOut);
         }

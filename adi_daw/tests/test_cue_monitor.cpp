@@ -697,6 +697,16 @@ void hardwareMainOut() {
     check(near(block.narrow[2][511], .075) && near(block.wide[3][511], .0375) &&
           block.wide[0][511] == 0 && block.narrow[1][511] == 0,
           "SC-261: stereo Main follows the selected pair on a device with sparse physical outputs");
+    check(f.op("mixer.setMainOutput", {{"first", 2}}), "SC-261: save a different Main Out pair");
+    Block fallback(512, 3);
+    fallback.io.outputChannels.enabled = 0b11000001; // physical 1, 7 and 8
+    f.process(fallback);
+    check(fallback.narrow[0][511] == 0 && fallback.wide[0][511] == 0 &&
+          near(fallback.narrow[1][511], .075) && near(fallback.wide[1][511], .075) &&
+          near(fallback.narrow[2][511], .0375) && near(fallback.wide[2][511], .0375) &&
+          readCueSettings(*f.store).firstMainOutputChannel == 2,
+          "SC-261: a missing Main pair falls back to a complete pair after a lone channel without changing the song");
+    check(f.op("mixer.setMainOutput", {{"first", 6}}), "SC-261: restore the available Main pair");
     check(f.op("cue.setOutput", {{"first", 6}}) &&
           f.op("cue.setReference", {{"on", true}, {"id", 2}}),
           "SC-261: Cue and reference may share the remapped Main pair");

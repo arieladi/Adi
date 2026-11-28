@@ -20107,6 +20107,9 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     check(document != nullptr, "SC-261: a project for the routing menus");
     if (!document)
         return;
+    const std::array<std::pair<int, std::string>, 2> pairs{{{0, "Speakers"}, {6, "Headphones"}}};
+    std::span<const std::pair<int, std::string>> configuredPairs = pairs;
+    std::optional<engine::OutputChannelMap> grantedOutputs = engine::OutputChannelMap{0b11000011};
     document->prepare(48000, 64);
     AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
                           document->sessionState(), "routing");
@@ -20114,9 +20117,8 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     root.validateAudioRouting = [&](const rows::Model &model, std::string &why) {
         return document->session().validateRouting(model, why);
     };
-    const std::array<std::pair<int, std::string>, 2> pairs{{{0, "Speakers"}, {6, "Headphones"}}};
-    root.externalAudioOutputs = [&] { return std::span<const std::pair<int, std::string>>(pairs); };
-    root.physicalOutputChannels = [] { return engine::OutputChannelMap{0b11000011}; };
+    root.externalAudioOutputs = [&] { return configuredPairs; };
+    root.physicalOutputChannels = [&] { return grantedOutputs; };
     int configureMidi = 0;
     root.configureMidiRouting = [&] { ++configureMidi; };
     const auto current = root.current();
@@ -20154,7 +20156,8 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
         return nullptr;
     };
     const auto choose = [&](MixerStrip *strip, juce::Point<float> at, Chooser chooser, const juce::String &marked,
-                            const juce::String &pick, const juce::String &omitted = {}) {
+                            const juce::String &pick, const juce::String &omitted = {},
+                            const std::function<void()> &beforePick = {}) {
         check(strip != nullptr, "SC-261: that track's chooser is visible");
         if (!strip)
             return;
@@ -20168,11 +20171,13 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
                 sawMark |= item.text == marked && item.isTicked;
                 check(omitted.isEmpty() || item.text != omitted, "SC-261: unavailable routes are omitted");
                 if (item.text == pick && item.isEnabled && item.action) {
+                    if (beforePick)
+                        beforePick();
                     item.action();
                     selected = true;
                 }
             }
-            check(sawMark && selected, "SC-261: the current choice is checked and an available action works");
+            check(sawMark && selected, "SC-261: the current choice is checked and the matching menu action is invoked");
         };
         strip->mouseDown(pressAt(*strip, at, juce::ModifierKeys::leftButtonModifier));
         strip->onRoutingMenu = {};
@@ -20229,6 +20234,22 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
           root.undoTitle(false) == undo, "SC-261: Main Out changes independently of Cue and Undo");
     choose(row(root.mixerView, mainId), {12.f, 96.f}, Chooser::CueOut, "Speakers", "Headphones");
     check(root.current()->cue.firstOutputChannel == 6, "SC-261: Cue Out still uses the configured output names");
+    root.frame();
+    choose(row(root.mixerView, mainId), {12.f, 125.f}, Chooser::MainOut, "Headphones", "Speakers", {}, [&] {
+        grantedOutputs = engine::OutputChannelMap{0b11000001};
+    });
+    check(root.current()->cue.firstMainOutputChannel == 6, "SC-261: an open Main Out menu cannot select half a pair");
+    grantedOutputs = engine::OutputChannelMap{0b11000011};
+    choose(row(root.mixerView, mainId), {12.f, 125.f}, Chooser::MainOut, "Headphones", "Speakers", {}, [&] {
+        configuredPairs = std::span(pairs).last(1);
+    });
+    check(root.current()->cue.firstMainOutputChannel == 6, "SC-261: an open Main Out menu rejects a disabled stereo pair");
+    configuredPairs = pairs;
+    choose(row(root.mixerView, mainId), {12.f, 96.f}, Chooser::CueOut, "Headphones", "Speakers", {}, [&] {
+        grantedOutputs.reset();
+    });
+    check(root.current()->cue.firstOutputChannel == 6, "SC-261: an open Cue Out menu rejects a disconnected endpoint");
+    grantedOutputs = engine::OutputChannelMap{0b11000011};
     MidiOutputFeed hardwareFeed;
     MidiPortHost::Port hardware;
     hardware.id = "out:fixture";
