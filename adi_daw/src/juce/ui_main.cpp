@@ -1091,10 +1091,7 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         auto &store = document_->store();
         try {
-            const backup::Schedule::Revision revision{
-                sqlite3_total_changes64(store.db().getHandle()),
-                store.db().execAndGet("PRAGMA data_version").getInt64()
-            };
+            const auto revision = backup::revisionOf(store.db());
             if (!backupSchedule_.claim(now, revision))
                 return;
             const auto path = store.path();

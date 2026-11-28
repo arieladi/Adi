@@ -5667,6 +5667,39 @@ void projectBackupSchedule() {
     check(!schedule.claim(opened + 7 * interval, externalEdit), "an ineligible project stays out of the schedule");
 }
 
+// The review of saving (N3 of the review of the three reviews): the schedule's revision was SQLite's count of
+// changes, which a selection, Play or Stop also moves, so an hour of listening and clicking wrote six
+// backups of one unchanged song and pushed distinct ones to the Recycle Bin.
+void projectBackupRevision(const std::filesystem::path &dir) {
+    StoreError error{};
+    auto store = Store::create(dir / "Revision.adi", error);
+    if (!store) {
+        check(false, "backup revision: create a project");
+        return;
+    }
+    auto &db = store->db();
+    const auto commit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return OpJournal(*store).commit(request).ok;
+    };
+    const auto opened = backup::revisionOf(db);
+    db.exec("INSERT INTO session_state(key,value) VALUES('selection','{\"track\":1}') "
+            "ON CONFLICT DO UPDATE SET value=excluded.value");
+    check(backup::revisionOf(db) == opened, "backup revision: a selection change is not an edit");
+    check(commit("transport.play", Payload::object()) && commit("transport.stop", Payload::object()) &&
+              backup::revisionOf(db) == opened,
+          "backup revision: Play and Stop are not edits");
+    check(commit("project.setName", {{"name", "Renamed"}}), "backup revision: rename the project");
+    const auto edited = backup::revisionOf(db);
+    check(!(edited == opened), "backup revision: an edit is a new revision");
+    History history(*store);
+    check(history.undo().ok && !(backup::revisionOf(db) == edited), "backup revision: Undo is a new revision");
+    check(history.redo().ok && backup::revisionOf(db) == edited,
+          "backup revision: Redo comes back to the revision already backed up");
+}
+
 void firstSavePreservesLaterSourceEdits(const std::filesystem::path &dir) {
     namespace fs = std::filesystem;
     const auto staging = dir / "Untitled";
@@ -5981,6 +6014,10 @@ int main(int argc, char **argv) {
         waveformDetail(waveDir.path());
     }
     projectBackupSchedule();
+    {
+        test::TempDirectory revisionDir("ui_document", "backup-revision");
+        projectBackupRevision(revisionDir.path());
+    }
     {
         test::TempDirectory syncDir("ui_document", "shared-storage");
         sharedStorageWarning(syncDir.path());
