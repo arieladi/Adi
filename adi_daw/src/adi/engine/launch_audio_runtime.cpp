@@ -331,6 +331,9 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     if (resets <= explicitLimit || resets > (exactCueTickLimit-restart.tick)/step) return wraps;
     std::array<LaunchWarpPosition,kMaximumLaunchWarpCueWraps-2> ordinaryWraps;
     std::size_t ordinaryCount = 0;
+    auto demandStartTick = restart.tick;
+    auto demandStartFrame = first;
+    std::optional<LaunchWarpPosition> lastOrdinary;
     if (scheduled && looping) {
         // Leave a full sample between grid and Loop End even when source
         // ticks fall between samples. Keep two placements for saved Start
@@ -347,14 +350,30 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
             const auto laps = untilGrid/lapSpan;
             const auto sinceWrap = untilGrid%lapSpan;
             const auto nextWrap = lapSpan-sinceWrap;
-            if (laps >= static_cast<std::int64_t>(ordinaryWraps.size()) || sinceWrap < sampleTicks ||
-                nextWrap < sampleTicks || nextWrap > exactCueTickLimit-restart.tick) return wraps;
-            for (std::int64_t index = 0; index <= laps; ++index) {
+            if (sinceWrap < sampleTicks || nextWrap < sampleTicks || nextWrap > exactCueTickLimit-restart.tick)
+                return wraps;
+            const auto compress = laps >= static_cast<std::int64_t>(ordinaryWraps.size());
+            const auto explicitLaps = compress ? 0 : laps;
+            for (std::int64_t index = 0; index <= explicitLaps; ++index) {
                 const auto wrapTick = firstWrapTick+index*lapSpan;
                 if (wrapTick % tickUnits != 0) return wraps;
                 const auto wrapFrame = wrapTick/tickUnits*frameUnits;
                 if (wrapFrame <= position.frame || block.sampleAtTick(block.clock,wrapTick) != wrapFrame) return wraps;
                 ordinaryWraps.data()[ordinaryCount++] = {wrapFrame,wrapTick,slot.loopStartTick};
+            }
+            if (compress) {
+                // On the fixed reader clock each ordinary lap reuses the same
+                // source interval. Put the saved-Start demand after one full
+                // lap. Only the reader demand uses this earlier placement.
+                if (lapSpan % tickUnits != 0 || slot.loopStartTick/tickUnits > exactCueFrameLimit/frameUnits) return wraps;
+                demandStartTick = firstWrapTick+lapSpan;
+                demandStartFrame = demandStartTick/tickUnits*frameUnits;
+                const auto lastWrapTick = firstWrapTick+laps*lapSpan;
+                const auto lastWrapFrame = lastWrapTick/tickUnits*frameUnits;
+                if (block.sampleAtTick(block.clock,demandStartTick) != demandStartFrame ||
+                    block.sampleAtTick(block.clock,demandStartTick+step) != demandStartFrame+period ||
+                    block.sampleAtTick(block.clock,lastWrapTick) != lastWrapFrame) return wraps;
+                lastOrdinary = LaunchWarpPosition{lastWrapFrame,lastWrapTick,slot.loopStartTick};
             }
         } else if (untilEnd-untilFirst < sampleTicks) {
             return wraps;
@@ -377,17 +396,27 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
             const auto& wrap = ordinaryWraps.data()[index];
             const auto head = pages.player().launchAt(static_cast<double>(wrap.anchorTick),
                                                       static_cast<double>(wrap.anchorSourceTick));
-            const auto headEnd = index+1 == ordinaryCount ? first : ordinaryWraps.data()[index+1].frame;
-            if (!head || head.endFrame < headEnd) return wraps;
+            const auto headEnd = index+1 == ordinaryCount ? demandStartFrame : ordinaryWraps.data()[index+1].frame;
+            // Leave one sample after the full representative lap for the
+            // same independent reader End rounding as for saved Start.
+            if (!head || head.endFrame < headEnd + static_cast<int>(lastOrdinary.has_value())) return wraps;
+        }
+        if (lastOrdinary) {
+            const auto representative = pages.player().launchAt(static_cast<double>(demandStartTick),
+                                                                static_cast<double>(restart.sourceTick));
+            const auto partial = pages.player().launchAt(static_cast<double>(lastOrdinary->anchorTick),
+                                                         static_cast<double>(lastOrdinary->anchorSourceTick));
+            if (!representative || representative.endFrame <= demandStartFrame+period || !partial || partial.endFrame < first)
+                return wraps;
         }
     }
     // A held End reset owns the End sample, including a saved Loop End.
     // Each saved-Start interval ends at that same relative sample.
     std::copy_n(ordinaryWraps.data(),ordinaryCount,wraps.positions.data());
     wraps.count = ordinaryCount;
-    wraps.positions.data()[wraps.count++] = {first,restart.tick,restart.sourceTick};
-    wraps.positions.data()[wraps.count++] = {first+period,restart.tick+step,restart.sourceTick};
-    wraps.demandFrames = static_cast<std::int32_t>(first+period+1-position.frame);
+    wraps.positions.data()[wraps.count++] = {demandStartFrame,demandStartTick,restart.sourceTick};
+    wraps.positions.data()[wraps.count++] = {demandStartFrame+period,demandStartTick+step,restart.sourceTick};
+    wraps.demandFrames = static_cast<std::int32_t>(demandStartFrame+period+1-position.frame);
     wraps.bounded = true;
     return wraps;
 }
