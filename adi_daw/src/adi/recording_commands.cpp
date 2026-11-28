@@ -6,7 +6,7 @@
 #include "adi/engine/recording_recovery_plan.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/engine/snapshot.hpp"
-#include "adi/engine/timeline_clip_sql.hpp"
+#include "adi/engine/warp_arrangement_clock.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
@@ -286,9 +286,11 @@ std::int64_t tickAt(const engine::TempoMap& tempo,std::int64_t sample,std::uint3
         throw std::runtime_error("recording boundary cannot preserve its sample on this musical clock");
     return tick;
 }
-void validatePunchBoundary(const engine::TempoMap& tempo,const engine::RecordingPunchWindow::Boundary& boundary,
-                           std::uint32_t rate) {
-    const auto sample = static_cast<long double>(tempo.ticksToSeconds(boundary.tick)) * rate;
+void validatePunchBoundary(const engine::WarpArrangementClock& tempo,
+                           const engine::RecordingPunchWindow::Boundary& boundary, std::uint32_t rate) {
+    const auto held = tempo.exactPrefixSample(boundary.tick);
+    const auto sample = held ? static_cast<long double>(*held) :
+        static_cast<long double>(tempo.ticksToSeconds(boundary.tick)) * rate;
     if(!std::isfinite(sample) || sample < 0 || sample > 0x1p50L || std::llround(sample)!=boundary.sample)
         throw std::runtime_error("the recording clock changed at a punch boundary");
 }
@@ -1092,10 +1094,11 @@ RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioReco
                 result.audioOutsidePunch = true;
                 throw std::runtime_error("no audio remains within the compensated punch range");
             }
-            if (punch.in)
-                validatePunchBoundary(tempo, *punch.in, recorded.sampleRate);
-            if (punch.out)
-                validatePunchBoundary(tempo, *punch.out, recorded.sampleRate);
+            if (punch.active()) {
+                const engine::WarpArrangementClock clock(tempo,recorded.sampleRate);
+                if (punch.in) validatePunchBoundary(clock,*punch.in,recorded.sampleRate);
+                if (punch.out) validatePunchBoundary(clock,*punch.out,recorded.sampleRate);
+            }
             auto sources = prepareSources(store, recorded, ids, result, sourceIndices, staged);
             for (std::size_t ordinal = 0; ordinal < placements.size(); ++ordinal) {
                 const auto index = sourceIndices[ordinal];
