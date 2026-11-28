@@ -513,7 +513,8 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
                 throw std::runtime_error(why);
             }
             names.project = store->db().execAndGet("SELECT name FROM project WHERE id=1").getString();
-            const auto& tracks = session.model().tracks;
+            const auto& model = session.model();
+            const auto& tracks = model.tracks;
             auto selected = tracks.end();
             for (auto it = tracks.begin(); it != tracks.end(); ++it)
                 if (job.source.trackId ? it->id == job.source.trackId : it->kind == "master") { selected=it; break; }
@@ -527,9 +528,9 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
                 const auto idOfParent = *parent->parentId;
                 parent = std::find_if(tracks.begin(), tracks.end(), [idOfParent](const auto& t) {return t.id==idOfParent;});
             }
-            const auto snap = engine::SnapshotBuilder::fromStore(*store);
-            if (job.regionId) resolveRegion(job, session.model(), *snap->tempo, names);
-            names.bpm = textproj::renderF64(snap->tempo->bpmAt(snap->tempo->secondsToTicks(
+            const auto tempo = engine::TempoMap::fromRows(model.tempo);
+            if (job.regionId) resolveRegion(job, model, tempo, names);
+            names.bpm = textproj::renderF64(tempo.bpmAt(tempo.secondsToTicks(
                 static_cast<double>(job.beginSample) / job.session.sampleRate)));
             result.snapshot = RenderSnapshot{journalHead, job.source, job.beginSample, job.endSample,
                 job.session.sampleRate, job.regionId, names};

@@ -8,6 +8,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/store.hpp"
+#include "adi/digest.hpp"
 #include "adi/ops.hpp"
 #include "adi/history.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -683,6 +684,51 @@ void regionStems() {
     check(renderWav(j,{}).state==JobState::Failed,"overflowing region end is refused before any render");
     f.store->db().exec("UPDATE markers SET pos_ns=0,length_ns=1 WHERE id=2;");
     check(renderWav(j,{}).state==JobState::Failed,"sub-sample region rounded empty is refused");
+}
+void regionOnLateTempoLeadIn() {
+    for (const bool savedAtZero : {false,true}) {
+        Fixture f;
+        auto& db = f.store->db();
+        db.exec("DELETE FROM tempo_map;"
+                "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(240240,90,1),(480480,180,0);"
+                "INSERT INTO markers(id,time_base,pos_ticks,length_ticks,name,kind)"
+                " VALUES(1,0,120120,240240,'Ramp','cycle');"
+                "UPDATE clips SET time_base=0,pos_ns=NULL,length_ns=NULL,pos_ticks=120120,length_ticks=480480"
+                " WHERE id=1;");
+        if (savedAtZero) db.exec("INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,90,0)");
+        const auto path = f.store->path();
+        if (!f.store->close()) throw std::runtime_error("close the saved render region");
+        f.store.reset();
+        StoreError error{};
+        f.store = Store::open(path,error);
+        if (!f.store) throw std::runtime_error("reopen the saved render region");
+        const auto before = digestProject(*f.store).text;
+        auto job = f.job("{region}-{track}-{bpm}");
+        job.source.trackId = 1;
+        job.regionId = 1;
+        // The region starts at 1/48 quarter on the 90 BPM lead-in.
+        // It ends halfway through the adjacent 1/24-quarter 90->180 ramp.
+        const auto begin = std::llround(48000 * (60.0 / 90 / 48));
+        const auto end = std::llround(48000 * (60.0 / 90 / 24) * (1 + std::log1p(.5)));
+        const auto result = renderWav(job,{});
+        const auto pcm = read(result,result.framesWritten);
+        const auto first = pcm.empty() ? 0 : pcm[0];
+        const auto firstAudio = std::find_if(pcm.begin(),pcm.end(),[](float value) { return value != 0; });
+        std::printf("Render region saved at zero %d: %lld-%lld, first audio %td, first sample %.6f\n",
+                    savedAtZero,
+                    static_cast<long long>(result.snapshot ? result.snapshot->beginSample : -1),
+                    static_cast<long long>(result.snapshot ? result.snapshot->endSample : -1),
+                    (firstAudio - pcm.begin()) / 2, static_cast<double>(first));
+        check(result.snapshot && result.snapshot->beginSample == begin && result.snapshot->endSample == end &&
+              result.framesWritten == static_cast<std::uint64_t>(end-begin),
+              "saved musical render region uses the playback lead-in and exact active ramp");
+        check(result.output.filename() == "Ramp-Audio-90.0.wav" && result.snapshot &&
+              result.snapshot->names.bpm == "90.0",
+              "the queued name and report read the same 90 BPM lead-in as the exported audio");
+        check(matches(pcm,0),"region begins at the actual clip onset with exact stereo source PCM");
+        check(digestProject(*f.store).text == before,
+              "offline region resolution leaves the authored tempo, marker and history intact");
+    }
 }
 void returnStem() {
     Fixture f;
@@ -1780,7 +1826,7 @@ void mediaIdentities() {
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--export-speed-only") largeSongExportSpeed();
-        else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); queueEdits(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); normalizedRenders(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
+        else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); queueEdits(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); regionOnLateTempoLeadIn(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); normalizedRenders(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
     }
     catch(const std::exception& e) {check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures ? "FAIL" : "PASS",checks,failures);
