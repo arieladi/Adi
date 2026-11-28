@@ -20,6 +20,7 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -522,6 +523,122 @@ void takeLanePlayback() {
     check(f.session.model().clips.size() == 1 &&
           std::ranges::all_of(takeOnly, [](float sample) { return sample == 0; }),
           "refresh with only a stored take delivers silence");
+}
+void takeAuditionWhilePlaying() {
+    constexpr int block = 64;
+    Fixture f;
+    f.add(1, 0, 800, 0, 800);
+    f.add(2, 0, 800, 100, 800);
+    f.add(3, 0, 800, 200, 800);
+    f.add(4, 0, 800, 300, 800);
+    f.store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(2,'audio','Other',2);"
+                       "INSERT INTO mixer_strip(track_id,volume_db) VALUES(1,-6.020599913279624);"
+                       "INSERT INTO lanes(id,track_id,name) VALUES(7,1,'Pass 1'),(8,1,'Pass 2'),"
+                       "(9,1,'Empty'),(10,2,'Other Take');"
+                       "UPDATE clips SET lane_id=7 WHERE id=2;"
+                       "UPDATE clips SET lane_id=8 WHERE id=3;"
+                       "UPDATE clips SET track_id=2 WHERE id=4;");
+    f.load(block);
+    const auto original = History(*f.store).head();
+    using Pcm = std::array<float, 2 * block>;
+    const auto hasPcm = [&](const Pcm& pcm, int from, std::optional<int> source) {
+        for (std::size_t channel = 0; channel < 2; ++channel)
+            for (int index = 0; index < block; ++index) {
+                const auto frame = from + index;
+                const auto other = f.media[static_cast<std::size_t>(frame + 300) * 2 + channel];
+                const auto selected = source ? f.media[static_cast<std::size_t>(frame + *source) * 2 + channel] * 0.5f : 0.0f;
+                if (pcm[channel * block + static_cast<std::size_t>(index)] != other + selected) return false;
+            }
+        return true;
+    };
+    const auto expect = [&](Session& session, int from, std::optional<int> source) {
+        if (!session.clips()->prime()) throw std::runtime_error("could not prime audition source");
+        Pcm pcm{};
+        float* out[]{pcm.data(), pcm.data() + block};
+        const auto allocations = callbackAllocations.load(std::memory_order_relaxed);
+        session.process({out, nullptr, 2, 0, block, from});
+        return session.transport().position() == from + block && hasPcm(pcm, from, source) &&
+               callbackAllocations.load(std::memory_order_relaxed) == allocations;
+    };
+    check(expect(f.session, 0, 0), "the main comp starts at the live playhead through its track fader");
+
+    // Keep the comp graph pinned until the owner publishes the audition.
+    std::atomic_bool acquired{false}, published{false};
+    const auto waitFor = [](const std::atomic_bool& flag) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!flag.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::yield();
+        }
+        return true;
+    };
+    Pcm pinnedPcm{};
+    bool pinnedRendered = false, switched = false;
+    {
+        const std::jthread driver([&] {
+            auto pinned = f.session.beginRender();
+            acquired.store(true, std::memory_order_release);
+            float* out[]{pinnedPcm.data(), pinnedPcm.data() + block};
+            if (waitFor(published)) pinnedRendered = pinned.process({out, nullptr, 2, 0, block, block});
+        });
+        switched = waitFor(acquired) && f.session.auditionTakeLane(*f.store, 1, 7);
+        published.store(true, std::memory_order_release);
+    }
+    check(switched && pinnedRendered && hasPcm(pinnedPcm, block, 0),
+          "a callback pinned before audition finishes rendering the original comp");
+    check(switched && f.session.auditionedTakeLane(1) == 7 && expect(f.session, 2 * block, 100),
+          "the next callback replaces only its own comp at the rolling playhead without allocation");
+    check(!f.session.auditionTakeLane(*f.store, 1, 10) && !f.session.auditionTakeLane(*f.store, 999, 0) &&
+              f.session.auditionedTakeLane(1) == 7,
+          "a foreign lane and a missing track leave the current audition intact");
+    check(f.session.auditionTakeLane(*f.store, 1, 8) && f.session.auditionedTakeLane(1) == 8 &&
+              expect(f.session, 3 * block, 200),
+          "the most recently auditioned pass replaces the former pass without seeking");
+    check(f.session.auditionTakeLane(*f.store, 1, 9) && expect(f.session, 4 * block, std::nullopt),
+          "an empty lane silences its track during audition while the other track remains audible");
+    check(f.session.auditionTakeLane(*f.store, 1, 0) && !f.session.auditionedTakeLane(1) &&
+              expect(f.session, 5 * block, 0),
+          "comp audition restores the ordinary main lane while the transport keeps rolling");
+    check(f.session.auditionTakeLane(*f.store, 1, 8) && History(*f.store).head() == original,
+          "all live audition changes leave the journal head untouched");
+
+    StoreError opened{};
+    const auto isolatedStore = Store::open(f.store->path(), opened, true);
+    if (!isolatedStore) throw std::runtime_error(toString(opened));
+    Session exportSession;
+    SessionSpec spec{2, 48000.0, block};
+    spec.performanceState = false;
+    spec.exporting = true;
+    spec.offline = true;
+    exportSession.graph().setFadeFrames(0);
+    if (!exportSession.load(*isolatedStore, {}, spec)) throw std::runtime_error(exportSession.error());
+    check(!f.session.auditionTakeLane(*isolatedStore, 1, 7) && f.session.auditionedTakeLane(1) == 8,
+          "a Store from another session cannot retarget a live audition");
+    check(!exportSession.auditionedTakeLane(1) && !exportSession.auditionTakeLane(*isolatedStore, 1, 7),
+          "an isolated export ignores the live take selection and refuses a performance audition");
+    exportSession.transport().play();
+    check(expect(exportSession, 0, 0), "the exported Arrangement uses the persisted comp PCM");
+
+    const auto* previousClips = f.session.clips();
+    f.session.setSourcesFor([](std::int64_t) -> std::vector<Node*> {
+        throw std::runtime_error("refused test source preparation");
+    });
+    const bool refused = !f.session.auditionTakeLane(*f.store, 1, 7);
+    check(refused && f.session.auditionedTakeLane(1) == 8 && f.session.clips() == previousClips,
+          "failed graph preparation restores the prior audition and its owner-side source");
+    f.session.setSourcesFor({});
+    check(f.session.rebuild() && expect(f.session, 6 * block, 200),
+          "an ordinary rebuild after refusal still plays the prior audition's PCM");
+
+    OpRequest remove;
+    remove.opType = "lane.delete";
+    remove.payload = {{"id", 8}};
+    check(OpJournal(*f.store).commit(remove).ok && f.session.refresh(*f.store) &&
+              !f.session.auditionedTakeLane(1) && expect(f.session, 7 * block, 0),
+          "deleting the auditioned lane returns live playback to the comp on refresh");
+    check(History(*f.store).undo().ok && f.session.refresh(*f.store) &&
+              !f.session.auditionedTakeLane(1) && expect(f.session, 8 * block, 0),
+          "undo restores the lane without restoring the old audition");
 }
 void properties() {
     Fixture f;f.add(1,0,500,10,1000);f.add(2,0,500,10,1000);f.add(3,0,500,10,1000);
@@ -2066,7 +2183,7 @@ int main(int argc,char** argv) {
         if(only=="all" || only=="unwarped-tempo")unwarpedTempoChanges();
         if(only=="all" || only=="reverse"){reversedSource();reverseSelectedRange();reverseSelectedRepeats();}
         if(only=="all" || only=="monitor-input")liveInputMonitoring();
-        if(only=="all" || only=="take-lanes")takeLanePlayback();
+        if(only=="all" || only=="take-lanes"){takeLanePlayback();takeAuditionWhilePlaying();}
         if(only=="all" || only=="properties"){properties();legacyUnwarpedLoopPastSource();legacyUnwarpedLoopRetainsEnd();}
         if(only=="all" || only=="fades"){editedFades();shortenedFade();resizeClampsFades();}
         if(only=="all" || only=="split"){splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
