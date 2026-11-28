@@ -8,6 +8,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/store.hpp"
+#include "adi/textproj.hpp"
 #include "adi/digest.hpp"
 #include "adi/ops.hpp"
 #include "adi/history.hpp"
@@ -57,7 +58,7 @@ float source(std::int64_t frame, int channel) {
 struct Fixture {
     test::TempDirectory dir{"render_queue","project"};
     std::unique_ptr<Store> store;
-    Fixture() {
+    explicit Fixture(std::uint32_t rate = 48000) {
         StoreError error{};
         store = Store::createEmpty(dir.path()/"project.adi", error);
         if (!store) throw std::runtime_error("fixture store");
@@ -70,7 +71,7 @@ struct Fixture {
         std::vector<float> samples(8192);
         for (int i = 0; i < 4096; ++i) for (int c = 0; c < 2; ++c)
             samples[static_cast<std::size_t>(2*i+c)] = source(i,c);
-        audio::WavWriter wave(dir.path()/"audio.wav",48000,2,audio::WavFormat::Float32);
+        audio::WavWriter wave(dir.path()/"audio.wav",rate,2,audio::WavFormat::Float32);
         wave.write(samples.data(),4096); wave.close();
         fs::create_directory(dir.path()/"out");
     }
@@ -728,6 +729,43 @@ void regionOnLateTempoLeadIn() {
         check(matches(pcm,0),"region begins at the actual clip onset with exact stereo source PCM");
         check(digestProject(*f.store).text == before,
               "offline region resolution leaves the authored tempo, marker and history intact");
+    }
+}
+void regionOnHeldHalfFrame() {
+    constexpr auto tick = 68640;
+    constexpr auto rate = 44100u;
+    constexpr auto exact = 263;
+    static_assert(2 * static_cast<std::int64_t>(tick) * 60 * rate ==
+                  static_cast<std::int64_t>(2 * exact - 1) * textproj::kPPQ * 120);
+    for (const auto neighbor : {-1,0,1}) {
+        Fixture f(rate);
+        auto& db = f.store->db();
+        const auto begin = tick + neighbor;
+        {
+            SQLite::Statement region(db,"INSERT INTO markers(id,time_base,pos_ticks,length_ticks,name,kind)"
+                                        " VALUES(1,0,?,?,'Tie','cycle')");
+            region.bind(1,begin);
+            region.bind(2,2*tick-begin);
+            region.exec();
+            SQLite::Statement clip(db,"UPDATE clips SET time_base=0,pos_ns=NULL,length_ns=NULL,pos_ticks=?,"
+                                      "length_ticks=5765760 WHERE id=1");
+            clip.bind(1,begin);
+            clip.exec();
+        }
+        const auto start = exact - (neighbor < 0 ? 1 : 0);
+        constexpr auto end = 2*exact-1;
+        auto job = f.job("{region}-{bpm}");
+        job.source.trackId = 1;
+        job.session.sampleRate = rate;
+        job.regionId = 1;
+        const auto result = renderWav(job,{});
+        const auto pcm = read(result,result.framesWritten,rate);
+        std::printf("Held render region tick %d: %lld-%lld, expected %d-%d\n",begin,
+                    static_cast<long long>(result.snapshot ? result.snapshot->beginSample : -1),
+                    static_cast<long long>(result.snapshot ? result.snapshot->endSample : -1),start,end);
+        check(result.snapshot && result.snapshot->beginSample == start && result.snapshot->endSample == end &&
+              result.framesWritten == static_cast<std::uint64_t>(end-start) && matches(pcm,0),
+              "held half-frame region starts on the actual signed stereo clip onset");
     }
 }
 void returnStem() {
@@ -1826,7 +1864,7 @@ void mediaIdentities() {
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--export-speed-only") largeSongExportSpeed();
-        else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); queueEdits(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); regionOnLateTempoLeadIn(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); normalizedRenders(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
+        else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); queueEdits(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); regionOnLateTempoLeadIn(); regionOnHeldHalfFrame(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); normalizedRenders(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
     }
     catch(const std::exception& e) {check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures ? "FAIL" : "PASS",checks,failures);

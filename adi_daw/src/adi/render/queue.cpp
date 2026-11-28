@@ -4,6 +4,7 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/engine/warp_arrangement_clock.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
@@ -182,13 +183,14 @@ std::int64_t nsSample(std::int64_t ns, std::int64_t rate) {
     constexpr std::int64_t billion=1000000000;
     return (ns/billion)*rate + ((ns%billion)*rate+billion/2)/billion;
 }
-std::int64_t tickSample(std::int64_t ticks, const engine::TempoMap& tempo, double rate) {
+std::int64_t tickSample(std::int64_t ticks, const engine::WarpArrangementClock& tempo, double rate) {
+    if (const auto held = tempo.exactPrefixSample(ticks)) return *held;
     const double sample=tempo.ticksToSeconds(ticks)*rate;
     if (!std::isfinite(sample) || sample < 0 || sample >= static_cast<double>(std::numeric_limits<std::int64_t>::max()))
         throw std::invalid_argument("export region exceeds the supported timeline");
     return static_cast<std::int64_t>(std::llround(sample));
 }
-void resolveRegion(Job& job, const rows::Model& model, const engine::TempoMap& tempo, NameContext& names) {
+void resolveRegion(Job& job, const rows::Model& model, const engine::WarpArrangementClock& tempo, NameContext& names) {
     const auto region=std::find_if(model.markers.begin(),model.markers.end(),
         [&](const auto& m) {return m.id==*job.regionId;});
     if (region==model.markers.end() || region->kind!="cycle")
@@ -528,7 +530,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
                 const auto idOfParent = *parent->parentId;
                 parent = std::find_if(tracks.begin(), tracks.end(), [idOfParent](const auto& t) {return t.id==idOfParent;});
             }
-            const auto tempo = engine::TempoMap::fromRows(model.tempo);
+            const engine::WarpArrangementClock tempo(model.tempo,job.session.sampleRate);
             if (job.regionId) resolveRegion(job, model, tempo, names);
             names.bpm = textproj::renderF64(tempo.bpmAt(tempo.secondsToTicks(
                 static_cast<double>(job.beginSample) / job.session.sampleRate)));
