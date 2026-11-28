@@ -151,6 +151,27 @@ void persisted(Fixture& fixture) {
                 "0 callback allocations/file calls\n", static_cast<long long>(render.edges[1].sample));
 }
 
+void saveLaunchRamp(Fixture& fixture, int curve) {
+    constexpr auto quarter = textproj::kPPQ;
+    fixture.store->db().exec(
+        "DELETE FROM tempo_map; UPDATE clip_launch SET launch_quant=8 WHERE clip_id=101;"
+        "UPDATE media_files SET sample_rate=44100,channels=2,frames=176400 WHERE id=1;"
+        "UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,pos_ns=0,length_ns=4000000000 WHERE id=101");
+    {
+        SQLite::Statement ramp(fixture.store->db(),
+            "INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(?,90,?,?),(?,210,0,0)");
+        ramp.bind(1,quarter/2);
+        ramp.bind(2,curve);
+        ramp.bind(3,curve == 2 ? 1.0 : 0.0);
+        ramp.bind(4,quarter/2 + 4*quarter);
+        ramp.exec();
+    }
+    fixture.store.reset();
+    StoreError error{};
+    fixture.store = Store::open(fixture.directory.path()/"song.adi",error);
+    require(static_cast<bool>(fixture.store),"reopen the saved launch ramp");
+}
+
 void launchQuantizeOnSavedRamp() {
     constexpr auto quarter = textproj::kPPQ;
     struct Reading {
@@ -166,23 +187,7 @@ void launchQuantizeOnSavedRamp() {
     };
     for (const auto& reading : readings) {
         Fixture fixture;
-        fixture.store->db().exec(
-            "DELETE FROM tempo_map; UPDATE clip_launch SET launch_quant=8 WHERE clip_id=101;"
-            "UPDATE media_files SET sample_rate=44100,channels=2,frames=176400 WHERE id=1;"
-            "UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,pos_ns=0,length_ns=4000000000 WHERE id=101");
-        {
-            SQLite::Statement ramp(fixture.store->db(),
-                "INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(?,90,?,?),(?,210,0,0)");
-            ramp.bind(1,quarter/2);
-            ramp.bind(2,reading.curve);
-            ramp.bind(3,reading.curve == 2 ? 1.0 : 0.0);
-            ramp.bind(4,quarter/2 + 4*quarter);
-            ramp.exec();
-        }
-        fixture.store.reset();
-        StoreError error{};
-        fixture.store = Store::open(fixture.directory.path()/"song.adi",error);
-        require(static_cast<bool>(fixture.store),"reopen the saved launch ramp");
+        saveLaunchRamp(fixture,reading.curve);
 
         for (const auto delta : {-1,0,1}) {
             Session session;
@@ -217,6 +222,52 @@ void launchQuantizeOnSavedRamp() {
             reading.curve,reading.rate,static_cast<long long>(reading.secondQuarter),static_cast<long long>(reading.thirdQuarter));
     }
     require(allocations == 0 && audio::callbackFileIo == 0,"the saved ramp launch callback allocates and reads no files");
+}
+
+void launchQuantizeOnPerformedRamp() {
+    constexpr auto quarter = textproj::kPPQ;
+    for (const auto tempo : {70.0,150.0}) {
+        Fixture fixture;
+        saveLaunchRamp(fixture,1);
+        Session session;
+        session.graph().setFadeFrames(0);
+        if (!session.load(*fixture.store,{}, {2,48000,blockSize}))
+            throw std::runtime_error(session.error());
+        constexpr std::int64_t start = 42500, oldDue = 54925;
+        // Keep the integrated prefix through 1.5 quarters, then add a half
+        // quarter at the external rate to get the new second-quarter sample.
+        const std::int64_t due = tempo == 70.0 ? 64189 : 53217;
+        session.transport().locate(start);
+        session.transport().play();
+        OpRequest press;
+        press.opType = "session.launchClip";
+        press.payload = {{"track",1},{"scene",10},{"clip",101},{"incarnation",session.launchIncarnation()}};
+        require(OpJournal(*fixture.store).commit(press).ok,"queue the clip before the performed clock exists");
+        Render render{session};
+        render.block();
+        {
+            auto clock = session.beginRender();
+            require(render.size == 0 && clock.sampleAtTick(2*quarter) == oldDue,"the original ramp leaves an outstanding launch");
+        }
+        if (!session.setExternalTempoAt(*fixture.store,tempo,3*quarter/2))
+            throw std::runtime_error(session.error());
+        for (auto at = start+blockSize; at <= due; at += blockSize) {
+            render.block();
+            const auto prefix = std::min<std::int64_t>(blockSize,due-at);
+            require(render.left == render.right && std::all_of(render.left.data(),render.left.data()+prefix,
+                [](float sample) { return sample == 0.f; }),"the performed tempo keeps the entire prelaunch prefix silent");
+        }
+        const auto& edge = render.edges[0];
+        require(render.size == 1 && edge.sample == due && edge.tick == 2*quarter && edge.newClip == 101 &&
+            render.left.back() > 0.4f,"the queued launch retains its authored tick and follows the performed deadline");
+        require(fixture.store->db().execAndGet("SELECT count(*) FROM tempo_map").getInt() == 2 &&
+            fixture.store->db().execAndGet("SELECT count(*) FROM tempo_map WHERE "
+                "(pos_ticks=2882880 AND bpm=90 AND curve=1) OR (pos_ticks=25945920 AND bpm=210 AND curve=0)").getInt() == 2,
+            "the saved ramp keeps both authored rows through the performed retime");
+        std::printf("PASS -- performed %.0f BPM projects queued quarter from %lld to %lld\n",tempo,
+            static_cast<long long>(oldDue),static_cast<long long>(due));
+    }
+    require(allocations == 0 && audio::callbackFileIo == 0,"the performed launch callback allocates and reads no files");
 }
 
 void tempoSceneFromArrangementLoop(bool startsAtEnd) {
@@ -1867,6 +1918,7 @@ int main() {
         Fixture fixture;
         persisted(fixture);
         launchQuantizeOnSavedRamp();
+        launchQuantizeOnPerformedRamp();
         ramModes(fixture);
         tempoSceneFromArrangementLoop(false);
         tempoSceneFromArrangementLoop(true);
