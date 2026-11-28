@@ -104,17 +104,13 @@ bool matchesControllerStream(SQLite::Database& db, std::int64_t stream, const Co
 }
 
 engine::TempoMap captureClock(SQLite::Database& db) {
-    engine::TempoMap clock;
-    SQLite::Statement tempo(db, "SELECT pos_ticks,bpm,curve FROM main.tempo_map ORDER BY pos_ticks");
-    while (tempo.executeStep()) {
-        const auto tick = tempo.getColumn(0).getInt64();
-        const auto bpm = tempo.getColumn(1).getDouble();
-        if (clock.events.empty() && tick != 0) clock.events.push_back({0, 120, 0});
-        if (!std::isfinite(bpm) || bpm < 20 || bpm > 999 || tempo.getColumn(2).getInt() != 0)
+    auto clock = edit::readTempoMap(db);
+    for (auto& event : clock.events) {
+        if (event.bpm < 20 || event.bpm > 999 || event.curve != 0)
             throw std::runtime_error("exact Session capture needs an authored step-tempo map");
-        clock.events.push_back({tick, bpm, 0});
+        // Tension has no effect on a held segment or its captured preimage.
+        event.tension = 0;
     }
-    if (clock.events.empty()) clock.events.push_back({0, 120, 0});
     return clock;
 }
 
@@ -234,6 +230,14 @@ ClockPlan planClock(Store& store, const engine::TempoMap& authored, const MeterM
                 prospective.try_emplace(point.posTicks, point.bpm);
         result.clock.events.clear();
         for (const auto& [tick, bpm] : prospective) result.clock.events.push_back({tick, bpm, 0});
+
+        // Once a performed point becomes the first saved row, playback would
+        // otherwise hold its new tempo from tick zero on reopen.
+        if (first > 0 && replacements.begin()->second != authored.events.front().bpm) {
+            SQLite::Statement firstSaved(store.db(), "SELECT pos_ticks FROM main.tempo_map ORDER BY pos_ticks LIMIT 1");
+            if (!firstSaved.executeStep() || firstSaved.getColumn(0).getInt64() >= first)
+                replacements.emplace(0, authored.events.front().bpm);
+        }
     }
     replaceClockRows(store.db(), "tempo_map", end, std::move(replacements),
         [](double bpm) { return Payload{{"bpm", bpm}}; }, ids, rows);

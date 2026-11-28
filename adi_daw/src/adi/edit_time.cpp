@@ -22,7 +22,7 @@ std::int64_t nanosFromSeconds(double seconds) {
 }
 engine::TempoMap readTempoMap(SQLite::Database& db) {
     std::vector<rows::TempoEvent> events;
-    SQLite::Statement st(db,"SELECT pos_ticks,bpm,curve,tension FROM tempo_map ORDER BY pos_ticks,id");
+    SQLite::Statement st(db,"SELECT pos_ticks,bpm,curve,tension FROM main.tempo_map ORDER BY pos_ticks,id");
     while(st.executeStep()) {
         const auto position=st.getColumn(0).getInt64();const auto bpm=st.getColumn(1).getDouble();
         if(position<0 || !std::isfinite(bpm) || bpm<=0)throw std::runtime_error("edit needs a valid tempo map");

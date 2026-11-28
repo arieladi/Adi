@@ -213,8 +213,21 @@ void followThroughGraph() {
             "the pinned global switch suppresses both clip and scene follows");
 }
 
-void proof(bool captureClock) {
+void proof(bool captureClock, std::optional<std::int64_t> heldFirst = std::nullopt) {
     Project project;
+    const auto initialBpm = heldFirst ? 90.0 : 120.0;
+    if (heldFirst) {
+        SQLite::Statement tempo(project.store->db(),
+            "UPDATE tempo_map SET pos_ticks=?,bpm=90,tension=0.25 WHERE id=1");
+        tempo.bind(1,*heldFirst);
+        tempo.exec();
+    }
+    const auto originalTempoStillPresent = [&] {
+        auto& db = project.store->db();
+        SQLite::Statement tempo(db,"SELECT pos_ticks,bpm,tension FROM tempo_map WHERE id=1");
+        return tempo.executeStep() && tempo.getColumn(0).getInt64() == heldFirst.value_or(0) &&
+            tempo.getColumn(1).getDouble() == initialBpm && tempo.getColumn(2).getDouble() == (heldFirst ? 0.25 : 0.0);
+    };
     if (captureClock) {
         project.store->db().exec("UPDATE scenes SET tempo_bpm=180,tempo_enabled=1,signature_numerator=7,"
             "signature_denominator=8,signature_enabled=1 WHERE id=21;"
@@ -238,12 +251,17 @@ void proof(bool captureClock) {
     }
     const auto plan = planLaunchCapture(buffer, {0, 0}, {frames, endTick}, {});
     require(plan.error == LaunchCaptureError::None && plan.spans.size() == 3, "fold the live capture edges");
+    if (heldFirst) {
+        require(plan.spans.front().begin.sample == 100 &&
+                plan.spans.front().begin.tick == 100*textproj::kPPQ/32'000,
+                "the actual launch uses the held 90 BPM before the first authored row");
+    }
     std::optional<SessionPerformanceClock> clock;
     if (captureClock) {
         require(scenes.size == 2 && scenes.edges[1].sample == edge && scenes.edges[1].tempoBpm == 180 &&
             scenes.edges[1].signatureNumerator == 7 && scenes.edges[1].signatureDenominator == 8,
             "collect the actual tempo and meter receipt at the performed scene boundary");
-        clock.emplace(SessionPerformanceClock{{0, 0}, {frames, endTick}, 120, std::span(scenes.edges).first(scenes.size)});
+        clock.emplace(SessionPerformanceClock{{0, 0}, {frames, endTick}, initialBpm, std::span(scenes.edges).first(scenes.size)});
     }
     const auto prepared = prepareSessionPerformance(*project.store, *source, plan, sampleRate, clock,
         SessionPerformanceAudio{Precision::Float32, true});
@@ -251,6 +269,13 @@ void proof(bool captureClock) {
     const auto committed = clip_edit::commitPrepared(*project.store, prepared);
     require(committed.ok, committed.error);
     require(render(*project.store) == heard, "Arrangement capture matches 1000 live frames bit-for-bit");
+    if (heldFirst) {
+        auto& db = project.store->db();
+        require(originalTempoStillPresent(), "capture preserves the original authored row and dormant tension");
+        require(captureClock ? db.execAndGet("SELECT count(*) FROM tempo_map WHERE pos_ticks=0 AND bpm=90").getInt() == 1
+                             : db.execAndGet("SELECT count(*) FROM tempo_map").getInt() == 1,
+                "only a new first performed tempo needs a saved lead-in point");
+    }
     const auto wroteClock = [&] {
         auto& db = project.store->db();
         return db.execAndGet("SELECT count(*) FROM tempo_map WHERE bpm=180").getInt() == 1 &&
@@ -259,7 +284,9 @@ void proof(bool captureClock) {
     require(!captureClock || wroteClock(), "the arrangement contains both performed clock changes");
     require(History(*project.store).undo().ok && render(*project.store) == arrangementBefore,
             "one undo restores the original Arrangement PCM");
-    require(!captureClock || !wroteClock(), "the same Undo restores the authored clock");
+    require((!captureClock || !wroteClock()) && originalTempoStillPresent() &&
+            project.store->db().execAndGet("SELECT count(*) FROM tempo_map").getInt() == 1,
+            "the same Undo restores the authored tempo row and removes any saved lead-in");
     require(History(*project.store).redo().ok && render(*project.store) == heard,
             "one redo restores the captured waveform");
     require(project.store->close(), "close the captured project");
@@ -269,8 +296,31 @@ void proof(bool captureClock) {
     require(project.store && render(*project.store) == heard, "read-only reopen preserves the rendered take");
     require(!captureClock || wroteClock(), "read-only reopen preserves the performed Arrangement clock");
     require(callbackAllocations == 0 && audio::callbackFileIo == 0, "capture processing stays callback-safe");
-    std::puts(captureClock ? "PASS -- captured actual tempo and meter with 1000 bit-identical graph frames" :
-        "PASS -- captured 1000 real graph frames bit-identically through commit, redo and reopen");
+    if (heldFirst)
+        std::puts(captureClock ? "PASS -- an actual early Scene tempo preserves the held lead-in on reopen" :
+            *heldFirst == 0 ? "PASS -- the explicit tick-zero tempo reopens with exact capture PCM" :
+            "PASS -- the late first held tempo reopens with exact capture PCM");
+    else
+        std::puts(captureClock ? "PASS -- captured actual tempo and meter with 1000 bit-identical graph frames" :
+            "PASS -- captured 1000 real graph frames bit-identically through commit, redo and reopen");
+}
+
+void clockCaptureRefusals() {
+    Project project;
+    auto& db = project.store->db();
+    std::string error;
+    db.exec("UPDATE tempo_map SET pos_ticks=5765760,bpm=19 WHERE id=1");
+    require(!captureSessionPerformanceSource(*project.store,error) &&
+            error.find("authored step-tempo map") != std::string::npos,
+            "a malformed late BPM outside the capture range is refused");
+    db.exec("UPDATE tempo_map SET bpm=90,curve=1 WHERE id=1;"
+            "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(2,11531520,120)");
+    const auto clock = TempoMap::fromRows(rows::readModel(*project.store).tempo);
+    require(clock.bpmAt(textproj::kPPQ/2) == 90 && clock.bpmAt(3*textproj::kPPQ/2) == 105 &&
+            !captureSessionPerformanceSource(*project.store,error) &&
+            error.find("authored step-tempo map") != std::string::npos,
+            "capture still refuses a live ramp from the late first point to its successor");
+    std::puts("PASS -- malformed BPM and active authored ramp remain refused");
 }
 
 void fractionalRawLoop() {
@@ -508,6 +558,10 @@ void liveRawGain() {
 
 int main() {
     try {
+        proof(false,0);
+        proof(false,textproj::kPPQ);
+        proof(true,textproj::kPPQ);
+        clockCaptureRefusals();
         proof(false);
         proof(true);
         followThroughGraph();
