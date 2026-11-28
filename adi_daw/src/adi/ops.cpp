@@ -780,7 +780,7 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
             std::all_of(descs.begin(), descs.end(), [](const auto* descriptor) {
                 return descriptor->ephemeral &&
                     (isEphemeralTransportNavigation(descriptor->name) ||
-                     engine::isSessionLaunchOperation(descriptor->name));
+                     engine::isSessionLaunchOperation(descriptor->name) || descriptor->name == "session.setTrackArm");
             });
         if (!navigationOnly) {
             // ADR-0213: optional compaction owns its savepoint. A failure

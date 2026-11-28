@@ -4785,7 +4785,7 @@ bool AdiRootComponent::toggleArm(std::optional<std::int64_t> clicked, bool add) 
     }
     if (!submitEdits(std::move(edit.ops)))
         return false;
-    // Publish after submission so Undo restores the selection from before the Arm click.
+    // An explicit Arm click also reveals its track without moving the insert marker.
     if (clicked && !::adi::ui::recordState(states, anchor).armed && selection.track != anchor) {
         if (const auto found = std::find(selected.begin(), selected.end(), anchor); found != selected.end())
             selected.erase(found);

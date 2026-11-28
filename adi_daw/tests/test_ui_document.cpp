@@ -5049,6 +5049,54 @@ void largeSongResponse(const std::filesystem::path &dir) {
     });
     check(doc->mailbox().desiredPlaying() && undoCount() == afterDrag + 3, "large song: transport reaches mailbox and journal");
 }
+void manualArmHistory(const std::filesystem::path &file) {
+    std::string error;
+    auto document = ui::ProjectDocument::open(file, true, {}, error);
+    check(document != nullptr, "ADR-0269 d13: a project for manual Arm and track history");
+    if (!document) return;
+    const auto submit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return document->ops().submit(std::move(request)).ok && document->synchronise();
+    };
+    const auto state = [&](bool mute, bool solo) {
+        const auto *track = document->view().current()->findTrack(4);
+        return track && track->muted == mute && track->soloed == solo && track->recordArmed &&
+               document->recordStates().at(4).armed &&
+               document->store().db().execAndGet("SELECT record_armed FROM tracks WHERE id=4").getInt() == 0;
+    };
+    const auto head = [&] { return OpJournal(document->store()).headSeq(); };
+    const auto initial = head();
+    const bool muted = submit("track.setMute", {{"id", 4}, {"muted", true}});
+    const auto muteStep = head();
+    const bool soloed = submit("track.setSolo", {{"id", 4}, {"soloed", true}});
+    const auto soloStep = head();
+    check(muted && soloed && initial != muteStep && muteStep != soloStep &&
+              submit("session.setTrackArm", {{"id", 4}, {"armed", true}}) && head() == soloStep && state(true, true),
+          "ADR-0269 d13: Mute and Solo add steps; manual Arm changes only the effective recording state");
+
+    document.reset();
+    document = ui::ProjectDocument::open(file, false, {}, error);
+    check(document != nullptr, "ADR-0269 d13: reopen the armed project");
+    if (!document) return;
+    check(state(true, true) && head() == soloStep,
+          "ADR-0269 d13: reopening keeps manual Arm together with the original edit history");
+    check(document->ops().undo().ok && document->synchronise() && head() == muteStep && state(true, false) &&
+              document->ops().undo().ok && document->synchronise() && head() == initial && state(false, false),
+          "ADR-0269 d13: Undo reverses Solo then Mute while preserving the manual Arm");
+    check(document->ops().redo().ok && document->synchronise() && head() == muteStep && state(true, false) &&
+              document->ops().redo().ok && document->synchronise() && head() == soloStep && state(true, true),
+          "ADR-0269 d13: Redo restores Mute then Solo while preserving the manual Arm");
+
+    constexpr std::int64_t reused = 20;
+    const auto create = [&] { return submit("track.create", {{"id", reused}, {"kind", "audio"}}); };
+    check(create() && submit("session.setTrackArm", {{"id", reused}, {"armed", true}}) &&
+              document->recordStates().at(reused).armed && document->ops().undo().ok && document->synchronise() &&
+              !document->view().current()->findTrack(reused) && create() && !document->recordStates().at(reused).armed,
+          "ADR-0269 d13: an undone track's manual Arm cannot leak into a new track with the same ID");
+}
+
 void trackRenderLifecycle(const std::filesystem::path &dir) {
     const auto project = dir / "freeze-document.adi";
     {
@@ -5151,9 +5199,18 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
               db.execAndGet("SELECT COALESCE(MAX(frames),0) FROM frozen_renders").getInt64() == 6750 &&
               doc->ops().nextUndo() && doc->ops().nextUndo()->label == "Freeze Tracks",
           "a new Freeze publishes its cache and configured tail in one step");
-    if (track && track->frozen)
+    if (track && track->frozen) {
         check(doc->ops().undo().ok && doc->synchronise() && !doc->view().current()->findTrack(2)->frozen,
               "one Undo gives back the original unfrozen track");
+        auto arm = OpRequest{};
+        arm.opType = "session.setTrackArm";
+        arm.payload = {{"id", 2}, {"armed", true}};
+        check(doc->ops().submit(arm).ok && doc->synchronise() && doc->recordStates().at(2).armed &&
+                  doc->ops().redo().ok && doc->synchronise() && doc->view().current()->findTrack(2)->frozen &&
+                  !doc->recordStates().at(2).armed && !doc->ops().submit(arm).ok &&
+                  doc->ops().undo().ok && doc->synchronise() && doc->recordStates().at(2).armed,
+              "ADR-0269 d13: a manual Arm cannot stale Freeze redo and is suppressed while frozen");
+    }
     doc->release();
 }
 void peakSpans() {
@@ -6068,6 +6125,8 @@ int main(int argc, char **argv) {
         largeSongResponse(speedDir.path());
         test::TempDirectory renderDir("ui_document", "track-render");
         trackRenderLifecycle(renderDir.path());
+        test::TempDirectory armDir("ui_document", "manual-arm-history");
+        manualArmHistory(armDir.path() / "manual-arm.adi");
     }
     test::TempDirectory temp("ui_document", "lifetime");
     std::string error;

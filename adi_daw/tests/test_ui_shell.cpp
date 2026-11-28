@@ -22179,6 +22179,16 @@ void armFollowsSelection(AppCommands &commands, const std::filesystem::path &dir
           "the Device View follows 2 MIDI before using another row's Arm");
     if (strip == root.mixer.strips().end())
         return;
+    const auto head = [&] { return OpJournal(document->store()).headSeq(); };
+    const auto trackName = [&] { return document->view().current()->findTrack(5)->name; };
+    const auto oldName = trackName();
+    const auto beforeRename = head();
+    check(root.submitEdit("track.rename", {{"id", 5}, {"name", "Rename available for redo"}}, "Rename Track"),
+          "ADR-0269 d13: an authored step precedes the Arm click");
+    const auto renamed = head();
+    check(root.command(AppCommands::Undo) && head() == beforeRename && trackName() == oldName,
+          "ADR-0269 d13: undo the edit to leave a redo line");
+    root.frame();
     auto *arm = &(*strip)->arm;
     arm->onClick();
     root.frame();
@@ -22187,13 +22197,15 @@ void armFollowsSelection(AppCommands &commands, const std::filesystem::path &dir
               selection.insert == before.insert && root.devices.panels.size() == 1 &&
               root.devices.panels.front()->id == audio.id,
           "arming 3 Audio selects it and shows its device without moving the insert marker [SC-264]");
-    check(root.command(AppCommands::Undo), "undo the Arm click");
+    check(head() == beforeRename && root.command(AppCommands::Redo) && head() == renamed && states().at(4).armed &&
+              trackName() == "Rename available for redo",
+          "ADR-0269 d13: Arm leaves the redo line reachable and Redo keeps the Arm switch");
+    check(root.command(AppCommands::Undo) && head() == beforeRename && states().at(4).armed && trackName() == oldName,
+          "ADR-0269 d13: Undo affects the previous edit and keeps the manual Arm switch");
     root.frame();
-    check(!states().at(4).armed && document->sessionState().selection() == before &&
-              root.devices.panels.size() == 1 && root.devices.panels.front()->id == midi.id,
-          "one Undo disarms 3 Audio and restores the prior Device View selection [SC-264]");
 
-    check(root.armTrack(4, true) && root.armTrack(5, true), "seed a mixed arm state with an armed outside track");
+    check(root.armTrack(5, true) && states().at(4).armed && states().at(5).armed && head() == beforeRename,
+          "ADR-0269 d13: a second additive Arm preserves the first arm and the history head");
     selection.track = 3;
     selection.toTrack = 4;
     selection.picked.clear();
@@ -22205,12 +22217,8 @@ void armFollowsSelection(AppCommands &commands, const std::filesystem::path &dir
     check(peer && peer->handleKeyPress(c) && states().at(3).armed && states().at(4).armed &&
               !states().at(5).armed && document->sessionState().selection() == pair,
           "C arms both selected tracks and disarms the outside track under Exclusive Arm [SC-264]");
-    check(root.command(AppCommands::Undo), "undo Arm Selected Tracks");
-    root.frame();
-    check(!states().at(3).armed && states().at(4).armed && states().at(5).armed,
-          "one Undo restores all three arm states [SC-264]");
-    check(peer && peer->handleKeyPress(c) && peer->handleKeyPress(c) &&
-              !states().at(3).armed && !states().at(4).armed && document->sessionState().selection() == pair,
+    check(head() == beforeRename && peer && peer->handleKeyPress(c) && !states().at(3).armed && !states().at(4).armed &&
+              document->sessionState().selection() == pair && head() == beforeRename,
           "C toggles the selected tracks together and keeps their selection [SC-264]");
 
     root.transport.keyboard.setToggleState(true, juce::dontSendNotification);
@@ -22889,7 +22897,7 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
     three->arm.onClick();
     frame();
     check(states().at(4).armed && three->arm.getToggleState() && root.error().empty(),
-          "a click on 3 Audio's Arm arms it (track.setArm), lit from the rows [P:recording#2]");
+          "a click on 3 Audio's Arm arms it and lights the switch [P:recording#2]");
     midi->arm.onClick();
     frame();
     check(states().at(3).armed && !states().at(4).armed && midi->arm.getToggleState() && !three->arm.getToggleState(),
@@ -23156,7 +23164,7 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
                   root.error().find("MIDI") != std::string::npos,
               "SC-27: loop recording explains why it cannot start with an armed MIDI track");
         OpRequest disarm;
-        disarm.opType = "track.setArm";
+        disarm.opType = "session.setTrackArm";
         disarm.payload = {{"id", 3}, {"armed", false}};
         check(document->ops().submit(disarm).ok && document->synchronise(), "disarm MIDI for the loop take");
         frame();

@@ -2269,6 +2269,7 @@ Two §7 points specific to remarks:
 | `session.cancelSceneLaunch` | s | N | — | P2 |
 | `session.backToArrangement` | s | N | — | P2 |
 | `session.setFollowActionsEnabled` | s | S | — | P2 |
+| `session.setTrackArm` | s | G | — | P0 |
 | `capture.sessionPerformance` | e | G | cap | P2 |
 
 - `scene.create {id, ord, name?, color?}` inserts at an explicit order.
