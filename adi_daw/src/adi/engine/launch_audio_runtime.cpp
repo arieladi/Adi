@@ -276,10 +276,11 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     auto wraps = nativeCueRepeat(block,slot,position,frames,cue,scheduled);
     const auto singleEnd = !scheduled && wraps.bounded && wraps.count == 1;
     const auto looping = slot.loopEndTick > slot.loopStartTick;
+    const auto fadedEndRepeat = slot.fade && !scheduled && !looping && !singleEnd;
     const auto ordinaryWrapCandidate = scheduled && looping && wraps.count == 0;
     const auto sourceEnd = looping ? slot.loopEndTick : slot.endTick;
     if ((wraps.bounded && !singleEnd) || (scheduled && wraps.count != wraps.positions.size() && !ordinaryWrapCandidate) ||
-        !cue.repeat || slot.fade ||
+        !cue.repeat || (slot.fade && !fadedEndRepeat) ||
         (looping && slot.loopStartTick < 0) || fixedTempoBpm == 0 || rate == 0 || block.sampleRate != rate ||
         frames <= 0 || position.frame < 0 || position.frame > exactCueFrameLimit-frames ||
         position.anchorTick < 0 || position.anchorSourceTick < 0 || position.anchorSourceTick >= sourceEnd ||
@@ -387,14 +388,25 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
         block.sampleAtTick(block.clock,restart.tick+step) != first+period ||
         block.sampleAtTick(block.clock,restart.tick+resets*step) != next) return wraps;
 
-    if (scheduled) {
+    if (scheduled || fadedEndRepeat) {
         const auto inherited = pages.player().launchAt(static_cast<double>(position.anchorTick),
                                                        static_cast<double>(position.anchorSourceTick));
         const auto saved = pages.player().launchAt(static_cast<double>(restart.tick),static_cast<double>(restart.sourceTick));
-        // Leave a sample past the repeated span in the unrolled reader so an
-        // independent End rounding cannot truncate a later representative lap.
+        if (!inherited || !saved) return wraps;
         const auto inheritedEnd = ordinaryCount == 0 ? first : ordinaryWraps.data()[0].frame;
-        if (!inherited || !saved || inherited.endFrame < inheritedEnd || saved.endFrame <= first+period) return wraps;
+        if (fadedEndRepeat) {
+            // At an exact natural End the tail repeats End-1. Both endpoint
+            // samples are already in the admitted ranges. Keep each tail
+            // inside the callback that owns the reservation.
+            const auto fadeFrames = launchFadeFrames(rate);
+            if (!pages.player().sourceEndsAt(sourceEnd) || inherited.endFrame != first || saved.endFrame != first+period ||
+                period < fadeFrames || end-(next-period) < fadeFrames) return wraps;
+        } else if (inherited.endFrame < inheritedEnd || saved.endFrame <= first+period) {
+            // Leave a sample past each scheduled span for independent End rounding.
+            return wraps;
+        }
+    }
+    if (scheduled) {
         for (std::size_t index = 0; index < ordinaryCount; ++index) {
             const auto& wrap = ordinaryWraps.data()[index];
             const auto head = pages.player().launchAt(static_cast<double>(wrap.anchorTick),
