@@ -41,14 +41,21 @@ said plainly in its row.
 **Chain head at the end of round 1: `1f017567`.** Last full check: MSVC Debug /WX core, 302 of 303 passed
 (`adi_link_playback_tests` failed, unrelated, above); window suites last run at `2df6b6502`, 4/4.
 
+| Round | Item | Chain head | What changed | How it was proved | State |
+|---|---|---|---|---|---|
+| 2 | Base moved to main | `2f12c0124` (merge below it) | `land/basics-1128c` is now an ancestor of `origin/main`, so BASE is `origin/main`; merged at `629a48341`, no conflicts. The local branch `held/server-chain` is checked out in round 1's worktree, so this round works on a local `r2/server-chain` and pushes to `origin/held/server-chain` (same for the log). | merge clean | done |
+| 2 | The app's hosting owner, engine half (Next step 1) | `2f12c0124` | New `src/juce/net_plugin_pairing.{hpp,cpp}`: `PluginServerPairings`, the app-local pairing store: address + protocol (`adps-v1` or `audiogridder`) to connection id + server fingerprint, in `config/<app>/plugin-servers/pairings.json`, an owner-only file written through the AGT-03 private-file helpers (`control::detail::writeConsentFile`, its lock). Read at every lookup, so a pairing removed by another process is gone at once; an invalid file pairs nothing and is never overwritten; at most 64 records; an empty connection id is made (`pair-` + 32 hex). New `src/juce/net_plugin_owner.{hpp,cpp}`: `PluginServerHosting`, the one owner: `PluginHostingLeases(ConsentLedger(file))`, the pairing store, `PluginServerCatalogue(pluginServerCataloguePath(app))`, and `loader()` = `makePluginServerLoader(app, cataloguedPluginServerResolver(catalogue, pairings.lookup()), leases.authorizer())`; the loader shares the owner's state and may outlive it. `ui_main.cpp`: a `hosting_` member beside `loader_`; the three sites now call `loader_.fn(hosting_.loader())` (export render, project open, new project); `refreshPluginHosting()` from the 20 ms timer calls `refresh()` once a second (it touches no file while no remote device holds a lease). `play.cpp`: the player uses the same owner and records no grant (B is still open). CMake: both sources in `adi_control`; `adi_play` and `adi_play_render_tests` link `adi_control`. The `localVst3` argument stays empty: see Next step 4. | `adi_plugin_hosting_tests` gains `pairings()` (round trip, replace, second protocol, bad protocol/host/fingerprint refused, removal by another owner, audio thread refused, invalid file pairs nothing and survives a new pairing) and `owner()` against an in-process loopback listener that accepts and closes: unpaired, paired for the other protocol, paired with no cached list each refuse by name with no socket and no question; catalogued asks one question naming the paired connection, fingerprint, address and app; This time then connects to the paired port exactly once and the offline load fails by name with no local fallback; a live load with the grant spent falls back to the local loader; after another owner unpairs, nothing connects or asks. | slot 19, mode all: pending (below) | check pending |
+
 ## The gate, where it stands
 
 1. Plays as a device through ADI's player: proved at the engine (Session, the render queue, WAV export)
    against a loopback server in a second process: `adi_remote_session_tests` (actual CLAP, all compensated
    samples equal to local), `adi_native_plugin_host_tests`, `adi_remote_tcp_playback_tests`, all green on
-   MSVC. **Not yet in the application or `adi_play`**: both call `JuceDeviceLoader::fn()` with no remote
-   loader (`ui_main.cpp` lines near 897, 1392, 1752; `play.cpp` near 609), so in the shipped program a
-   remote device always takes the local fallback. That is the next step.
+   MSVC. Round 2 wired the owner into the application and `adi_play` (`loader_.fn(hosting_.loader())`):
+   a device row on a paired, catalogued and granted server now loads remotely in the shipped program.
+   Nothing in the program yet **makes** a pairing, a catalogue refresh or a grant (the window's half needs
+   a picture; `adi_play` flags need answer B), so in practice it still takes the local fallback until one
+   of those lands.
 2. Opened without the server, loads the plug-in locally: proved (`withRemoteDevices`, the live fallback
    and the named placeholder in `adi_remote_session_tests`). It is also what the shipped app does today.
 3. Never a socket on the audio thread: guarded and counted in the socket layer this round.
@@ -61,20 +68,25 @@ switch. Everything else above runs on one machine over loopback.
 
 ## Next, in order (for whoever continues)
 
-1. **The app's hosting owner, engine half.** One object in the app that composes `PluginHostingLeases`
-   (default `ConsentLedger()`), `PluginServerCatalogue(pluginServerCataloguePath(...))`,
-   `cataloguedPluginServerResolver(...)` and `makePluginServerLoader("adi-daw", ...)`, and hands the result
-   to `loader_.fn(grantedRemote, localVst3)` at the three `ui_main.cpp` sites and in `play.cpp`; calls
-   `refresh()` on the message thread on a timer. It needs a **pairing store** (app-local: address and
-   protocol to connection id and server fingerprint, the `PluginServerPairLookup`); none exists. Stock v13
-   cannot prove a fingerprint, so what pairing means depends on director's question A below.
+1. ~~The app's hosting owner, engine half.~~ Built in round 2 (`PluginServerHosting`,
+   `PluginServerPairings`, rows above). What a stock-server pairing's fingerprint proves still depends on
+   question A; the store records what its owner gives it and decides nothing.
 2. `adi_play` options to pair a loopback server and grant This time from the command line, with a test
    that plays the native CLAP fixture server through `adi_play --render` and compares it to the local
    render. That is gate 1 through ADI's own player without the window.
 3. The window's half (consent prompt from `takeQuestions`/`answer`, the server list, Revoke in the
    Privacy list) needs pictures agreed first (ADR-0243): not to be built before the director's sheet.
 4. DEV-25's full-class-ID lookup for the VST3 fallback and the trusted stock parameter map (call sites
-   exist: `Vst3ClassLookup`, `PluginServerPairing::stockParameters`).
+   exist: `Vst3ClassLookup`, `PluginServerPairing::stockParameters`). Found in round 2: the local
+   catalogue cannot answer it today. JUCE's `PluginDescription` keeps only a 32-bit hash of a VST3 class
+   (`uniqueId`, used by `movedVst3` in `juce_device_loader.cpp`), and the scanner records no full
+   16-byte class ID anywhere (`git grep -i "tuid\|fuid"` finds only the event-list COM code). So the
+   lookup first needs the isolated scanner to read each class's full ID from the module's factory and the
+   plug-in registry (`data/plugins.sqlite`) to keep it: a registry change for DEV-25's owner, not this
+   stream. Until then `hosting_.loader()` is passed with an empty `localVst3`, so a stock (VST3) device
+   with no server falls back by the project's saved JUCE identifier, which a server-authored row (full
+   class ID) does not have: it becomes the named placeholder. A native (CLAP) device falls back by its
+   descriptor ID, which works today.
 
 ## For the director
 
