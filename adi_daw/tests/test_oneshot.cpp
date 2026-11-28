@@ -709,6 +709,48 @@ void sliceSensitivity() {
               OneShot::transientSlices(*prepared, 100).size() == 5,
           "the window can read the slices each Sensitivity plays");
 }
+// SC-482: Trigger and Gate for slices, and the fades measured against the
+// slice (Mono, Poly) or against the whole region from the slice on (Thru).
+// A DC sample of 1 in four regions of 1,024; Fade in and Fade out 2 ms (96
+// samples): output k of a note is min(1, (k + 1) / 96) x min(1, left / 96),
+// `left` the samples still to play before the note's end.
+void sliceFades() {
+    OneShot d;
+    configure(d);
+    check(d.publishSample(std::vector<float>(4096, 1.f), 1, 48000), "slice fade DC publishes");
+    set(d, OneShot::Mode, 2);
+    set(d, OneShot::Regions, 4);  // key 37 is the slice 1,024..2,048
+    set(d, OneShot::FadeIn, 2);
+    set(d, OneShot::FadeOut, 2);
+    const auto heard = [](float x, double want) { return std::abs(x - want) < 1e-6; };
+    const auto silentFrom = [](const std::vector<float> &x, std::size_t at) { return energy(x, at) == 0; };
+    for (int playback = 0; playback < 3; ++playback) {
+        set(d, OneShot::SlicePlayback, playback);
+        // The note ends at the slice's end, or in Thru at the region's (4,096).
+        const std::size_t length = playback == 2 ? std::size_t{3072} : std::size_t{1024};
+        set(d, OneShot::Gate, 0);
+        // Trigger: a note released early plays on, fading in at the slice's
+        // start and out at its end.
+        const auto trigger = render(d, 64, 4096, 37, 200);
+        check(heard(trigger[47], .5) && heard(trigger[95], 1) && heard(trigger[700], 1),
+              "Trigger: the fade in starts at the slice and a note-off is ignored");
+        check(heard(trigger[length - 48], .5) && trigger[length - 1] > 0 && silentFrom(trigger, length),
+              playback == 2 ? "Thru: the fade out ends at the region's end"
+                            : "Mono, Poly: the fade out ends at the slice's end");
+        check(playback != 2 || heard(trigger[1500], 1), "Thru plays on past the slice's end at full level");
+        set(d, OneShot::Gate, 1);
+        // Gate, held: as Trigger.
+        const auto held = render(d, 64, 4096, 37);
+        check(heard(held[47], .5) && heard(held[length - 48], .5) && silentFrom(held, length),
+              "Gate, held: the same fades as Trigger");
+        // Gate, released early: the fade out runs from the note-off.
+        const std::size_t off = playback == 2 ? std::size_t{2000} : std::size_t{200};
+        const auto released = render(d, 64, 4096, 37, static_cast<int>(off));
+        check(heard(released[off - 1], 1) && heard(released[off + 47], .5) && released[off + 94] > 0 &&
+                  silentFrom(released, off + 97),
+              "Gate: an early note-off fades out over Fade out from the note-off");
+    }
+}
 void liveDefaults() {
     struct Row {
         OneShot::Param param;
@@ -1002,6 +1044,7 @@ void filterCircuits() {
 int main() {
     sliceKeys();
     sliceSensitivity();
+    sliceFades();
     liveDefaults();
     legacyState();
     filterEnvelope();
