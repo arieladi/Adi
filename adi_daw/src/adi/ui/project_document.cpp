@@ -3651,6 +3651,8 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         return false;
     }
     recording_ = true;
+    dropoutsAtStart_ = deviceDropouts();
+    dropoutNote_.clear();
     session_.setRecordingForDevices(true); // SC-333
     session_.setAutomationWriteState(automationArmed(), true);
     error_.clear();
@@ -3752,7 +3754,15 @@ void ProjectDocument::pollRecording(bool deviceStopped) {
 std::optional<ProjectDocument::TakeLanded> ProjectDocument::takeLanded() {
     auto out = std::move(landed_);
     landed_.reset();
+    if (out && !dropoutNote_.empty())
+        out->message += std::exchange(dropoutNote_, std::string());
     return out;
+}
+std::optional<int> ProjectDocument::deviceDropouts() const {
+    if (!deviceDropoutCount)
+        return std::nullopt;
+    const int count = deviceDropoutCount();
+    return count < 0 ? std::nullopt : std::optional<int>(count);
 }
 namespace {
 // A length or a song position in minutes, seconds and tenths: "1:23.4".
@@ -4004,7 +4014,19 @@ void ProjectDocument::landTake() {
     audioTake_.reset();
     auto midi = std::move(midiRecording_);
     recordingAudio_ = false;
+    // Dropouts the device counted while the take ran: input that never reached ADI, said with the take.
+    const auto dropoutsBefore = std::exchange(dropoutsAtStart_, std::nullopt);
+    dropoutNote_.clear();
+    if (const auto dropoutsAfter = deviceDropouts();
+        audio && dropoutsBefore && dropoutsAfter && *dropoutsAfter > *dropoutsBefore) {
+        const auto count = *dropoutsAfter - *dropoutsBefore;
+        dropoutNote_ = count == 1 ? std::string(" The audio device reported a dropout while recording, so part of the "
+                                                "take may be missing.")
+                                  : " The audio device reported " + std::to_string(count) +
+                                        " dropouts while recording, so parts of the take may be missing.";
+    }
     if (std::exchange(cancelTake_, false)) {
+        dropoutNote_.clear();
         landing_ = false;
         if (audio) {
             const auto kept = discardTake(*audio);

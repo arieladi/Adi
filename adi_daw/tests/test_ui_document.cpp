@@ -3662,6 +3662,65 @@ void refusedDeviceBlockEndsTheTake(const std::filesystem::path &dir) {
         exact = audio[i] == static_cast<float>(i) / 8192.f;
     check(exact, "refused block: the take holds the input up to the gap and nothing from after it");
 }
+// SC-447: a cycle the driver drops never reaches ADI's stream clock, so the take cannot see it. The
+// device counts its dropouts; a take during which the count rose says so when it lands, never silently
+// (ADR-0271 d13/d14). A device that cannot count (-1) and a take with none add nothing.
+void dropoutsWhileRecordingAreSaid(const std::filesystem::path &dir) {
+    const auto take = [&](const char *file, int before, int after) -> std::optional<ui::ProjectDocument::TakeLanded> {
+        std::string error;
+        auto doc = ui::ProjectDocument::open(dir / file, true, {}, error);
+        check(doc != nullptr, "dropouts: a project to record into");
+        if (!doc)
+            return std::nullopt;
+        OpRequest arm;
+        arm.opType = "track.setArm";
+        arm.payload = {{"id", 4}, {"armed", true}};
+        check(doc->ops().submit(arm).ok && doc->synchronise(), "dropouts: arm the audio track");
+        int dropouts = before;
+        doc->deviceDropoutCount = [&dropouts] { return dropouts; };
+        constexpr int granted = 256;
+        device::DeviceCore driver;
+        check(driver.open(*doc, 48000, granted, granted).opened, "dropouts: the device opens");
+        if (!doc->startRecording(0, 1, false)) {
+            check(false, "dropouts: start the take");
+            driver.close();
+            return std::nullopt;
+        }
+        std::array<float, granted> input{}, left{}, right{};
+        const float *inputs[]{input.data()};
+        float *outputs[]{left.data(), right.data()};
+        for (int block = 0; block < 4; ++block)
+            driver.process(outputs, 2, inputs, 1, granted, engine::OutputChannelMap{3});
+        dropouts = after;
+        for (int block = 0; block < 4; ++block)
+            driver.process(outputs, 2, inputs, 1, granted, engine::OutputChannelMap{3});
+        doc->stopRecording();
+        driver.process(outputs, 2, inputs, 1, granted, engine::OutputChannelMap{3});
+        driver.close();
+        check(doc->settleRecording(), "dropouts: settle the take");
+        auto landed = doc->takeLanded();
+        if (landed)
+            std::printf("dropouts: %s\n", landed->message.c_str());
+        doc->deviceDropoutCount = nullptr;
+        return landed;
+    };
+    const auto two = take("two-dropouts.adi", 5, 7);
+    check(two && two->ok && two->clips.size() == 1 &&
+              two->message.find("The audio device reported 2 dropouts while recording, so parts of the take may be "
+                                "missing.") != std::string::npos,
+          "dropouts: a take during which the device dropped input twice lands and says so");
+    const auto one = take("one-dropout.adi", 0, 1);
+    check(one && one->ok &&
+              one->message.find("reported a dropout while recording, so part of the take may be missing.") !=
+                  std::string::npos,
+          "dropouts: one dropout is said in the singular");
+    const auto none = take("no-dropouts.adi", 3, 3);
+    check(none && none->ok && none->message.find("dropout") == std::string::npos,
+          "dropouts: a take with no dropouts says nothing of them");
+    const auto uncounted = take("uncounted.adi", -1, -1);
+    check(uncounted && uncounted->ok && uncounted->message.find("dropout") == std::string::npos,
+          "dropouts: a device that cannot count its dropouts adds nothing");
+}
 void mixedRecordingLatency(const std::filesystem::path &dir) {
     constexpr int rate = 48000, frames = 64, reportedSamples = 32;
     constexpr const char *setting = "audio.driverErrorCompensationMs";
@@ -6278,6 +6337,8 @@ int main(int argc, char **argv) {
         takeIsWholeWhileTheOwnerWorks(wholeTakeDir.path());
         test::TempDirectory refusedBlockDir("ui_document", "refused-block");
         refusedDeviceBlockEndsTheTake(refusedBlockDir.path());
+        test::TempDirectory dropoutsDir("ui_document", "dropouts");
+        dropoutsWhileRecordingAreSaid(dropoutsDir.path());
         test::TempDirectory mixedLatencyDir("ui_document", "mixed-latency");
         mixedRecordingLatency(mixedLatencyDir.path());
         test::TempDirectory refusedPublicationDir{"ui_document", "recording_publication_refused"};

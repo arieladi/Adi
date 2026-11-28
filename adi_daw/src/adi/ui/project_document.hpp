@@ -347,6 +347,11 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool saveDefaultDevicePreset(const DevicePanelData &, const std::filesystem::path &library);
     // The current User Library, read when a new device is loaded. An empty path has no defaults.
     std::function<std::filesystem::path()> devicePresetLibrary;
+    // The audio device's dropout count (its driver's under- and overruns), read on this thread when a
+    // take starts and when it lands; negative when the device cannot count them. A dropout while a
+    // take records is input that never reached ADI, so the landed take says so (SC-447, ADR-0271
+    // d13/d14: a take never loses audio silently). Empty: nothing is counted.
+    std::function<int()> deviceDropoutCount;
     std::int64_t loadDevicePreset(preset::Preset, std::int64_t track, std::optional<std::int64_t> before,
                                   const std::optional<rows::PluginRef> &installed = {});
     struct HotSwapTargetInfo {
@@ -563,6 +568,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::atomic<bool> captureReady_{false};
     std::atomic<bool> deviceStopped_{true}; // `release` without a `prepare` since
     std::optional<TakeLanded> landed_;
+    // deviceDropoutCount when the take started, and what the landed take adds about the dropouts.
+    std::optional<int> dropoutsAtStart_;
+    std::string dropoutNote_;
+    std::optional<int> deviceDropouts() const;
     std::unique_ptr<TakePublication> takePublication_;
     // The mixer drag's gesture (MX-23): the coordinator of this store's gestures, and the open session.
     std::shared_ptr<gesture::Coordinator> coordinator_;

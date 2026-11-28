@@ -1828,6 +1828,8 @@ class AdiApplication final : public juce::JUCEApplication,
         if (appControl_) appControl_->attach(document_.get());
         projectPlugins_ = std::move(plugins);
         document_->devicePresetLibrary = [this] { return userLibraryPath(); };
+        // The driver's under- and overruns and the callbacks that overran their time (SC-447).
+        document_->deviceDropoutCount = [this] { return manager_.getXRunCount(); };
         document_->pluginRouteDefault = [](const std::string &format, const std::string &uid)
             -> std::optional<engine::RouteChoice> {
             std::string why;
