@@ -4034,14 +4034,12 @@ bool Session::TimingView::readyForTimedCut(const TimingView& previous) const noe
 }
 
 bool Session::TimingView::compatibleNativeClock(const TimingView& previous, bool zeroDelay) const noexcept {
-    const auto widthOnly = zeroDelay && previous.spec.precision == Precision::Float32 &&
-        spec.precision == Precision::Float64;
     // A retained native reader interpolates float PCM at the same source clock
     // regardless of output width. Positive-delay handovers retain the old rule.
     return previous.sampleRate == sampleRate && previous.spec.channels == spec.channels &&
         previous.spec.maxFrames == spec.maxFrames && previous.tempoRevision == tempoRevision &&
         previous.spec.delayCompensation == spec.delayCompensation &&
-        (previous.spec.precision == spec.precision || widthOnly);
+        (previous.spec.precision == spec.precision || zeroDelay);
 }
 
 bool Session::TimingView::readyToAdopt(const GraphTransportState* before, bool zeroDelay) const noexcept {

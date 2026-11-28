@@ -291,7 +291,7 @@ const PublishedGraph* GraphHost::selectRenderGraph(const PublishedGraph* snap, b
                 auto& before = previous->graph().graph();
                 auto& after = snap->graph().graph();
                 bool zeroDelay = false;
-                if (before.precision() == Precision::Float32 && after.precision() == Precision::Float64 &&
+                if (before.precision() != after.precision() &&
                     before.latencySamples() == 0 && after.latencySamples() == 0 &&
                     before.pdcSequence_.load(std::memory_order_acquire) == before.pdcApplied_) {
                     // Fix the candidate plan for this physical callback before using its delay.
