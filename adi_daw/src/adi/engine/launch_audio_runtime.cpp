@@ -650,6 +650,13 @@ LaunchAudioRuntime::LaunchAudioRuntime(std::shared_ptr<const LaunchAudioProject>
     const auto known = project_->view().tracks;
     if (!positiveAscending(tracks_) || !std::includes(known.begin(), known.end(), tracks_.begin(), tracks_.end()))
         throw std::invalid_argument("Session audio runtime needs known tracks in ascending order");
+    if (tracks_.size() == 2 && project_->stored() && !beforeClock_) {
+        for (const auto& slot : project_->view().slots) {
+            if (slot.clip == 0 || !slot.fade) continue;
+            if (slot.track == tracks_.front()) savedFadeTracks_.front() = true;
+            if (slot.track == tracks_.back()) savedFadeTracks_.back() = true;
+        }
+    }
     if (owner && project_->stored()) {
         owner->collectPinnedSourceOwners();
         const auto gather = [&](const LaunchAudioProject& bank, std::vector<Candidate>& into) {
@@ -1050,6 +1057,17 @@ LaunchAudioRuntime::TrackRanges* LaunchAudioRuntime::trackRanges(std::int64_t tr
     const auto* end = first + tracks_.size();
     const auto* found = std::lower_bound(first,end,track);
     return found != end && *found == track ? ranges_.data() + (found - first) : nullptr;
+}
+
+bool LaunchAudioRuntime::hasCarriedFadeCapacity(LaunchAudioDriver& driver, const TrackRanges& rendered) const noexcept {
+    if (rendered.tailCount != 0 || driver.tailCount_ != 0) return false;
+    if (tracks_.size() == 1) return !driver.tails_.empty();
+    if (tracks_.size() != 2 || !project_->stored() || beforeClock_ || driver.tails_.size() < 2) return false;
+    const auto other = &rendered == ranges_.data() ? 1u : 0u;
+    // A surviving run may still carry an older bank's Fade setting until
+    // the launcher renders this track. A spent tail can already be in its ranges.
+    return !savedFadeTracks_.data()[other] && ranges_.data()[other].tailCount == 0 &&
+        !driver.launcher_.hasFadedRun(tracks_.data()[other]);
 }
 
 bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const LaunchAudioRuntime& outgoing,
@@ -1574,8 +1592,8 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             const auto stableClock = !call.runtime.beforeClock_ && !call.arrangementLoop;
             const auto fixedScheduled = scheduled && stableClock;
             const auto canCarryFade = cueAdmission == LaunchCueAdmission::HeldRepeat && target.fade &&
-                pcm->stereoOutput() && call.runtime.tracks_.size() == 1 && !call.driver.tails_.empty() &&
-                rendered->tailCount == 0 && call.driver.tailCount_ == 0 && call.offset == 0 && call.block.frames == call.frames;
+                pcm->stereoOutput() && stableClock && call.offset == 0 && call.block.frames == call.frames &&
+                call.runtime.hasCarriedFadeCapacity(call.driver,*rendered);
             const auto wraps = nativeRepeat
                 ? stableClock ? nativeCueRepeatWithIntegralPeriod(call.block,target,position,cueFrames,cue,
                     scheduled,*nativePages,call.fixedTempoBpm,pcm->rate(),canCarryFade)

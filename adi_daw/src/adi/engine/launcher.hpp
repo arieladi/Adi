@@ -259,6 +259,8 @@ public:
     void advancePinnedStart(const LaunchSlot&,std::uint64_t run,std::int64_t startAdvance) noexcept;
     void carryPinnedLoopFollow(std::int64_t track,std::uint64_t run,std::int64_t sample,
                                std::uint64_t resumeRevision) noexcept;
+    /// Driver only, before this track may have visited the current bank.
+    [[nodiscard]] bool hasFadedRun(std::int64_t track) noexcept;
     [[nodiscard]] bool anyRunningClip(const void*,
         bool (*matches)(const void*, std::int64_t track, std::int64_t clip, std::uint64_t run) noexcept) const noexcept;
 

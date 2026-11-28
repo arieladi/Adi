@@ -269,6 +269,7 @@ private:
         const Candidate* timedWarpOwner = nullptr;
     };
     [[nodiscard]] TrackRanges* trackRanges(std::int64_t track) noexcept;
+    [[nodiscard]] bool hasCarriedFadeCapacity(LaunchAudioDriver&, const TrackRanges&) const noexcept;
     [[nodiscard]] bool addTail(LaunchAudioDriver::Tail&, std::int32_t offset,
                                std::int32_t frames) noexcept;
     void fadeOut(LaunchAudioDriver&, const LaunchAudioProject&, const LaunchTransition&, std::int32_t offset,
@@ -283,6 +284,7 @@ private:
     std::vector<TrackRanges> ranges_;
     std::int32_t maxFrames_;
     bool active_ = false;
+    std::array<bool,2> savedFadeTracks_{};
     std::uint64_t compatibleGainRevision_;
     // Sized once from the rendered track catalog on the owner. Ordinary
     // generations do not need a timed plan buffer.

@@ -1607,6 +1607,11 @@ void Launcher::carryPinnedLoopFollow(std::int64_t id,std::uint64_t run,std::int6
     }
 }
 
+bool Launcher::hasFadedRun(std::int64_t track) noexcept {
+    const auto* active = findTrack(track);
+    return active && active->run.clip != 0 && active->run.fade;
+}
+
 bool Launcher::anyRunningClip(const void* context,
     bool (*matches)(const void*, std::int64_t track, std::int64_t clip, std::uint64_t run) noexcept) const noexcept {
     for (std::size_t index = 0; index < trackCount_; ++index) {

@@ -28,11 +28,23 @@
 
 namespace adi::engine {
 struct LaunchAudioCarryTestAccess {
+    static bool firstTrackHasCarryCapacity(const LaunchAudioRuntime& runtime, LaunchAudioDriver& driver) noexcept {
+        return runtime.hasCarriedFadeCapacity(driver,runtime.ranges_.front());
+    }
     static bool hasUnrelatedFadeWithoutCarriedAdmission(const LaunchAudioRuntime& runtime) noexcept {
         const auto& ranges = runtime.ranges_.front();
         if (ranges.tailCount == 0 || ranges.carryFadeAt >= 0) return false;
         const auto& earlier = ranges.tails.front().range;
         return earlier.pcm && earlier.pcm->clip() == 103 && earlier.offset == 0 && earlier.frames == 152;
+    }
+    static bool refusedPeerFade(const LaunchAudioRuntime& runtime) noexcept {
+        return runtime.ranges_.front().carryFadeAt < 0;
+    }
+    static bool hasPeerTail(const LaunchAudioRuntime& runtime) noexcept {
+        const auto& peer = runtime.ranges_.back();
+        if (peer.tailCount != 1) return false;
+        const auto& tail = peer.tails.front().range;
+        return tail.pcm && tail.pcm->clip() == 107 && tail.offset == 0 && tail.frames == 152;
     }
 };
 }
@@ -890,8 +902,28 @@ enum class NativeLegatoGesture {
     HeldSixFadedEndResets, HeldSixFadedLoopEndResets, HeldSixFadedLoopResetsAcrossCut, HeldSixFadedLoopResetsWithPriorFade, HeldOneFadedLoopResetAcrossCut
 };
 
+enum class CarriedFadePeer { None, Stop, SavedFade, LiveFade, PriorTail };
+
+void injectedBankCarryCapacity() {
+    LaunchSlot peer;
+    peer.track = 2;
+    peer.scene = 1;
+    peer.clip = 1;
+    peer.endTick = 1;
+    peer.fade = true;
+    const auto bank = std::make_shared<const LaunchAudioProject>(1,120.0,std::vector<std::int64_t>{1,2},
+        std::vector{peer},std::vector<std::int64_t>{peer.scene},
+        std::vector{LaunchAudioClip::fromSamples(peer.clip,48000,2,{.25f,-.125f})});
+    LaunchAudioDriver driver(2);
+    const LaunchAudioRuntime single(bank,{1},1), pair(bank,{1,2},1);
+    require(LaunchAudioCarryTestAccess::firstTrackHasCarryCapacity(single,driver) &&
+            !LaunchAudioCarryTestAccess::firstTrackHasCarryCapacity(pair,driver),
+            "only the sole-track capacity rule applies to an injected bank");
+    std::puts("PASS -- two-track carried Fade requires a stored bank");
+}
+
 void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = NativeLegatoGesture::Immediate,
-                        bool cropAtLoopEnd = false) {
+                        bool cropAtLoopEnd = false, CarriedFadePeer peer = CarriedFadePeer::None) {
     const bool repeat = gesture != NativeLegatoGesture::Immediate;
     const bool afterWrap = gesture == NativeLegatoGesture::HeldQuantizedAfterWrap;
     const bool deferred = gesture == NativeLegatoGesture::HeldDeferred;
@@ -900,6 +932,11 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     const auto priorFade = gesture == NativeLegatoGesture::HeldSixFadedLoopResetsWithPriorFade;
     const auto singleCarriedFade = gesture == NativeLegatoGesture::HeldOneFadedLoopResetAcrossCut;
     const auto crossTail = singleCarriedFade || priorFade || gesture == NativeLegatoGesture::HeldSixFadedLoopResetsAcrossCut;
+    const bool twoTracks = peer != CarriedFadePeer::None;
+    const bool peerStop = peer == CarriedFadePeer::Stop;
+    const bool oldPeerBank = peer == CarriedFadePeer::LiveFade || peer == CarriedFadePeer::PriorTail;
+    constexpr std::int64_t peerTrack = 2, peerClip = 107, peerScene = 60;
+    constexpr float peerLeft = .25f, peerRight = -.125f;
     const auto fadedLoopRepeat = crossTail || gesture == NativeLegatoGesture::HeldSixFadedLoopEndResets;
     const auto endLoopHold = fadedLoopRepeat || gesture == NativeLegatoGesture::HeldOneLoopEndReset ||
         gesture == NativeLegatoGesture::HeldSixLoopEndResets;
@@ -1047,6 +1084,21 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                 "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(106,1,'audio',0,40360320);"
                 "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,60,106);"
                 "INSERT INTO clip_launch(clip_id,legato,ram_mode) VALUES(106,1,0)");
+        if (twoTracks) {
+            fixture.write("peer.wav",rate,24'000,peerLeft,peerRight);
+            db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(2,'audio','Independent track',2);"
+                    "INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames) VALUES(7,'peer','peer.wav','wav',48000,2,24000);"
+                    "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES"
+                    "(107,2,'audio',0,46126080),(108,2,'audio',0,46126080);"
+                    "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(107,7,24000),(108,7,24000);"
+                    "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(2,60,107),(2,20,108);"
+                    "INSERT INTO clip_launch(clip_id,clip_fade,ram_mode) VALUES(107,0,1),(108,0,1);"
+                    "UPDATE clip_launch SET launch_quant=1 WHERE clip_id=106;");
+            if (peer == CarriedFadePeer::SavedFade)
+                db.exec("UPDATE clip_launch SET clip_fade=1 WHERE clip_id=108");
+            if (peer == CarriedFadePeer::PriorTail)
+                db.exec("UPDATE clip_launch SET ram_mode=0 WHERE clip_id=107");
+        }
         if (priorFade) {
             db.exec("INSERT INTO scenes(id,ord,name) VALUES(62,11,'Unrelated Fade');"
                     "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(103,1,'audio',0,46126080);"
@@ -1317,15 +1369,28 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         if (!repeat || immediateDeferred)
             require(!ready(),"the inherited cue is outside the owner's saved Start and loop pages");
 
-        LaunchAudioRuntime runtime(bank,{1},framesPerBlock);
-        LaunchAudioDriver driver(crossTail ? kMaximumStoredLaunchTracks : 1);
+        const std::vector<std::int64_t> tracks = twoTracks ? std::vector<std::int64_t>{1,peerTrack}
+                                                            : std::vector<std::int64_t>{1};
+        LaunchAudioDriver driver(twoTracks ? tracks.size() : crossTail ? kMaximumStoredLaunchTracks : 1);
+        LaunchAudioRuntime runtime(bank,tracks,framesPerBlock);
+        auto* rendering = &runtime;
+        std::unique_ptr<LaunchAudioRuntime> oldRuntime, peerReplacement;
+        if (oldPeerBank) {
+            auto& db = fixture.store->db();
+            db.exec("UPDATE clip_launch SET clip_fade=1 WHERE clip_id=107");
+            oldRuntime = std::make_unique<LaunchAudioRuntime>(prepare(false),tracks,framesPerBlock,nullptr,0,0,&driver);
+            if (peer == CarriedFadePeer::PriorTail)
+                peerReplacement = std::make_unique<LaunchAudioRuntime>(prepare(false),tracks,framesPerBlock,nullptr,0,0,&driver);
+            db.exec("UPDATE clip_launch SET clip_fade=0 WHERE clip_id=107");
+        }
         Transport transport;
         transport.play();
         struct Output {
-            std::array<float,maxFrames> left{}, right{};
-            std::array<double,maxFrames> left64{}, right64{};
+            std::array<float,maxFrames> left{}, right{}, peerL{}, peerR{};
+            std::array<double,maxFrames> left64{}, right64{}, peerL64{}, peerR64{};
             std::array<LaunchTransition,12> edges{};
-            std::size_t count = 0;
+            std::array<LaunchTransition,3> peerEdges{};
+            std::size_t count = 0, peerCount = 0;
         } output;
         auto global = LaunchQuantization::None;
         const auto render = [&](std::int32_t frames) {
@@ -1349,20 +1414,40 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
             io.sampleRate = rate;
             {
                 const audio::CallbackScope scope;
-                runtime.begin(driver,block,transport,transport.position(),&output,
+                rendering->begin(driver,block,transport,transport.position(),&output,
                     [](void* data,const LaunchTransition& edge,std::int64_t) noexcept {
                         auto& current = *static_cast<Output*>(data);
-                        if (current.count < current.edges.size()) current.edges[current.count++] = edge;
+                        if (edge.track == 1) {
+                            if (current.count < current.edges.size()) current.edges[current.count++] = edge;
+                        } else if (current.peerCount < current.peerEdges.size()) {
+                            current.peerEdges[current.peerCount++] = edge;
+                        }
                     },nullptr,nullptr,nullptr,exactRepeatWindow ? static_cast<std::uint32_t>(bpm) : 0u);
-                runtime.overlay(1,io);
-                runtime.finish(driver);
+                rendering->overlay(1,io);
+                if (twoTracks) {
+                    std::fill_n(output.peerL.data(),frames,0.0f);
+                    std::fill_n(output.peerR.data(),frames,0.0f);
+                    std::fill_n(output.peerL64.data(),frames,0.0);
+                    std::fill_n(output.peerR64.data(),frames,0.0);
+                    float* peerChannels[]{output.peerL.data(),output.peerR.data()};
+                    double* peerChannels64[]{output.peerL64.data(),output.peerR64.data()};
+                    io.out = peerChannels;
+                    io.out64 = peerChannels64;
+                    rendering->overlay(peerTrack,io);
+                }
+                rendering->finish(driver);
             }
             transport.advance(frames);
         };
-        const auto post = [&](std::int64_t sceneId,std::int64_t clipId) {
-            const std::array requests{LaunchRequest{LaunchRequestKind::SlotPress,1,sceneId,clipId,incarnation}};
+        const auto post = [&](std::int64_t sceneId,std::int64_t clipId,std::int64_t trackId = 1) {
+            const std::array requests{LaunchRequest{LaunchRequestKind::SlotPress,trackId,sceneId,clipId,incarnation}};
             require(driver.post(requests),"post the native slot gesture");
         };
+        const auto stopPeer = [&] {
+            const std::array requests{LaunchRequest{LaunchRequestKind::StopTrack,peerTrack,{},{},incarnation}};
+            require(driver.post(requests),"post the independent track Stop");
+        };
+        if (peerStop) post(peerScene,peerClip,peerTrack);
         if (priorFade) {
             post(62,103);
             render(static_cast<std::int32_t>(dryStart));
@@ -1383,8 +1468,28 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                 render(static_cast<std::int32_t>(std::min<std::int64_t>(framesPerBlock,end-transport.position())));
         };
         post(10,101);
+        if (oldRuntime) {
+            rendering = oldRuntime.get();
+            post(peerScene,peerClip,peerTrack);
+            if (peerReplacement) {
+                through(due-40);
+                require(oldRuntime->dropsPinnedPages(peerReplacement.get(),due-40,peerTrack,peerClip),
+                        "prepare a real older paged reader that can be leased across the bank replacement");
+                driver.retainPinnedRuns(*oldRuntime,*peerReplacement,transport,true);
+                rendering = peerReplacement.get();
+                stopPeer();
+            }
+        }
         through(quantized ? due-512 : due);
-        std::array<LaunchTrackStatus,1> rows{};
+        rendering = &runtime;
+        if (oldRuntime) {
+            require(output.peerCount >= 1 && output.peerEdges[0].newClip == peerClip && output.peerEdges[0].fade,
+                    "the old stored bank has a real faded run on the later track");
+            if (peerReplacement)
+                require(output.peerCount == 2 && output.peerEdges[1].oldFade && output.peerEdges[1].newClip == 0 &&
+                        output.peerEdges[1].sample == due-40,"the old bank's Stop leaves a real 152-frame Fade");
+        }
+        std::array<LaunchTrackStatus,2> rows{};
         LaunchStatusHeader status{};
         require(driver.readStatus(rows,status) && rows[0].clip == 101,"observe the outgoing dry run");
         const auto runId = rows[0].run;
@@ -1459,6 +1564,10 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         }
 
         post(targetScene,targetId);
+        if (peerStop) {
+            global = LaunchQuantization::ThirtySecond;
+            stopPeer();
+        }
         if (quantized) through(due);
         if (holdUnusedTail) {
             require(wait([&] { return state.held.load(std::memory_order_acquire); }) && ready() &&
@@ -1502,6 +1611,35 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                                   : std::ranges::equal(actual,expected);
         };
         render(framesPerBlock);
+        global = peerStop ? LaunchQuantization::None : global;
+        if (twoTracks && !peerStop) {
+            if (peerReplacement)
+                require(LaunchAudioCarryTestAccess::hasPeerTail(runtime),
+                        "the real old Fade survived the bank replacement and was wholly consumed into the peer ranges");
+            require(output.count == 3 + expectedResets && output.edges[2].newClip == targetId &&
+                    output.edges[2].sample == due && LaunchAudioCarryTestAccess::refusedPeerFade(runtime),
+                    "another track's saved Fade, inherited live Fade or surviving tail excludes carried admission");
+            require(allocations == 0 && audio::callbackFileIo == 0,"peer Fade rejection stays off the callback heap and disk");
+            return;
+        }
+        if (peerStop) {
+            const auto grid = framesPerBeat/8;
+            const auto deadline = (due+grid-1)/grid*grid;
+            const auto offset = static_cast<std::size_t>(deadline-due);
+            require(offset > 0 && offset < static_cast<std::size_t>(framesPerBlock) &&
+                    output.peerCount == 2 && output.peerEdges[0].newClip == peerClip && !output.peerEdges[0].fade &&
+                    output.peerEdges[1].oldClip == peerClip && output.peerEdges[1].newClip == 0 &&
+                    !output.peerEdges[1].oldFade && output.peerEdges[1].sample == deadline,
+                    "the independent no-Fade track obeys its quantized Stop inside the held Repeat callback");
+            const auto stoppedExactly = [&](const auto& buffer,auto value) {
+                const auto samples = active(buffer);
+                return std::ranges::all_of(samples.first(offset),[value](auto sample) { return sample == value; }) &&
+                    std::ranges::all_of(samples.subspan(offset),[](auto pcm) { return pcm == 0; });
+            };
+            require(stoppedExactly(output.peerL,peerLeft) && stoppedExactly(output.peerR,peerRight) &&
+                    stoppedExactly(output.peerL64,peerLeft) && stoppedExactly(output.peerR64,peerRight),
+                    "the independent signed stereo body stops without a tail in both precisions");
+        }
         if (priorFade) {
             require(output.count == 3 + expectedResets && output.edges[2].newClip == targetId &&
                     output.edges[2].sample == due && output.edges[2].sourceTick == sourceTick &&
@@ -1684,6 +1822,15 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                         std::memcmp(output.left64.data(),expectedLeft64.data(),bytes64) == 0 &&
                         std::memcmp(output.right64.data(),expectedRight64.data(),bytes64) == 0,
                         "the carried natural Fade adds the exact endpoint after its worker page is evicted");
+                if (peerStop) {
+                    const auto silent = [suffix](const auto& buffer) {
+                        return std::ranges::all_of(std::span{buffer}.first(static_cast<std::size_t>(suffix)),
+                                                   [](auto value) { return value == 0; });
+                    };
+                    require(output.peerCount == 2 && silent(output.peerL) && silent(output.peerR) &&
+                            silent(output.peerL64) && silent(output.peerR64),
+                            "the stopped track stays silent while the other track mixes its cold carried endpoint");
+                }
                 state.resume.store(true,std::memory_order_release);
                 require(wait([&] { return windowReady(endpoint,1); }),"rewarm the old endpoint independently before the Stop control");
             }
@@ -1785,8 +1932,15 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     }
     if (crossTail) {
         run(Attempt::Warm);
+        if (twoTracks && !peerStop) {
+            std::printf("PASS -- two-track carried Fade refuses the %s control\n",
+                        peer == CarriedFadePeer::SavedFade ? "saved Fade" :
+                        peer == CarriedFadePeer::LiveFade ? "older live Fade" : "surviving prior tail");
+            return;
+        }
         run(Attempt::Stop);
-        std::printf("PASS -- exact Float32/Float64 native carried Fade and tied Stop after %u resets\n",expectedResets);
+        std::printf("PASS -- exact Float32/Float64 native carried Fade and tied Stop after %u resets%s\n",
+                    expectedResets,peerStop ? " with an independent no-Fade track Stop" : "");
         return;
     }
     run(Attempt::Warm);
@@ -2398,6 +2552,10 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
 
 int main() {
     try {
+        injectedBankCarryCapacity();
+        for (const auto peer : {CarriedFadePeer::Stop,CarriedFadePeer::SavedFade,
+                                CarriedFadePeer::LiveFade,CarriedFadePeer::PriorTail})
+            nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedLoopResetsAcrossCut,false,peer);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldOneFadedLoopResetAcrossCut);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedLoopResetsAcrossCut);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedLoopResetsWithPriorFade);
