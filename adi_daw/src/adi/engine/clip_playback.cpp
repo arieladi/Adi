@@ -1630,16 +1630,32 @@ static std::optional<std::int64_t> wholeRawSourceRate(const rows::AudioClip& aud
     return media->sampleRate;
 }
 
+static bool hasUntrimmedAbsoluteRegion(const rows::Clip& clip) noexcept {
+    return clip.timeBase == 1 && clip.lengthNs && *clip.lengthNs > 0 &&
+        !clip.contentOffsetNs && !clip.sourceEndNs && clip.contentOffsetTicks == 0 &&
+        !clip.endMarkerTicks && !clip.loopEnabled;
+}
+
 static bool hasWholeAbsoluteSource(const rows::Clip& clip, const rows::AudioClip& audio,
                                    std::span<const rows::Media> allMedia) {
     // Flatten stores an absolute duration and an untrimmed recording window.
-    // Tick-authored source edits still need their original source clock.
-    if (clip.timeBase != 1 || !clip.lengthNs || *clip.lengthNs <= 0 ||
-        clip.contentOffsetNs || clip.sourceEndNs || clip.contentOffsetTicks != 0 ||
-        clip.endMarkerTicks || clip.loopEnabled)
-        return false;
+    if (!hasUntrimmedAbsoluteRegion(clip)) return false;
     const auto rate = wholeRawSourceRate(audio,allMedia);
     return rate && samplesAtNs(*clip.lengthNs,*rate) == audio.srcLenFrames;
+}
+
+static std::optional<std::uint64_t> boundedAbsoluteAttachmentFileFrames(const rows::Clip& clip,
+    const rows::AudioClip& audio, std::span<const rows::Media> allMedia, std::uint32_t rate) {
+    // Only infer pins for a native window that the paged reader can prime
+    // completely. Preparation verifies the actual opened source afterward.
+    if (!hasUntrimmedAbsoluteRegion(clip) || clip.aliasOf || clip.loopBeginNs || clip.loopEndNs || audio.reverse ||
+        audio.transposeSemis != 0 || audio.srcStartFrames < 0 || audio.srcLenFrames <= 0 ||
+        audio.srcLenFrames > 3 * ClipPlayback::readAheadFrames(rate)) return {};
+    const auto media = std::ranges::find(allMedia,audio.mediaId,&rows::Media::id);
+    if (media == allMedia.end() || media->sampleRate != rate || !media->frames || *media->frames <= audio.srcLenFrames ||
+        audio.srcStartFrames > *media->frames || audio.srcLenFrames > *media->frames - audio.srcStartFrames ||
+        samplesAtNs(*clip.lengthNs,rate) != audio.srcLenFrames) return {};
+    return static_cast<std::uint64_t>(*media->frames);
 }
 
 static std::optional<std::int64_t> legacyRawDuration(const rows::Clip& clip, const rows::AudioClip& audio,
@@ -1825,7 +1841,8 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
     const auto fixedFrame = [&](std::int64_t tick) { return samples(fixedClock.ticksToSeconds(tick), rate); };
     const auto addPreparedPages = [&](const rows::Clip& clip, const LaunchSlot& slot, std::int64_t end,
                                       bool warmPhysicalWindow = false, std::optional<std::int64_t> sourceEndNs = {},
-                                      PagedAperture legacy = {}) {
+                                      PagedAperture legacy = {},
+                                      std::optional<std::uint64_t> nativeFileFrames = {}) {
         const auto pinned = slot.physicalStartFrame >= 0;
         const auto extent = sourceEndNs ? samplesAtNs(*sourceEndNs,rate) : fixedFrame(end);
         if (extent <= 0) throw std::runtime_error("Session clip source is shorter than one frame");
@@ -1835,7 +1852,7 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
         paged.push_back({clip.id,clip.id,first,
             pinned ? slot.physicalLoopBeginFrame : fixedFrame(slot.loopStartTick),
             pinned ? slot.physicalLoopEndFrame : fixedFrame(slot.loopEndTick),extent,
-            pinned && warmPhysicalWindow, pinned || legacy.aperture.has_value()});
+            pinned && warmPhysicalWindow, pinned || legacy.aperture.has_value(),nativeFileFrames});
         pagedApertures.push_back(std::move(legacy));
     };
     const auto sameRawSlotSource = [&](const StoredLaunchPageReuse& prior, const rows::Clip& clip) {
@@ -1922,7 +1939,11 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
             const bool usePins = clip->kind == "audio" && !warped;
             auto sourceStartNs = clip->contentOffsetNs;
             auto sourceEndNs = clip->sourceEndNs;
-            if (usePins && audioRow != original.rows.audioClips.end() && hasWholeAbsoluteSource(*clip,*audioRow,original.rows.media)) {
+            const auto attachedFileFrames = usePins && audioRow != original.rows.audioClips.end() &&
+                !setting.ramMode && !slot.fade && slot.mode == LaunchMode::Trigger
+                ? boundedAbsoluteAttachmentFileFrames(*clip,*audioRow,original.rows.media,rate) : std::nullopt;
+            if (usePins && audioRow != original.rows.audioClips.end() &&
+                (attachedFileFrames || hasWholeAbsoluteSource(*clip,*audioRow,original.rows.media))) {
                 sourceStartNs = 0;
                 sourceEndNs = clip->lengthNs;
             }
@@ -2147,7 +2168,7 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
                     pcm.push_back(std::move(clipAudio));
                 } else {
                     addPreparedPages(*clip,launchSlots.back(),preparedEnd,warmPhysicalWindow,
-                                     pinned ? sourceEndNs : rawEndNs,{legacyAperture,std::move(pageSource)});
+                                     pinned ? sourceEndNs : rawEndNs,{legacyAperture,std::move(pageSource)},attachedFileFrames);
                 }
             }
         } catch (const std::exception& e) {
@@ -2217,14 +2238,15 @@ std::vector<Node*> ClipPlayback::sourcesFor(std::int64_t id) {
     return {};
 }
 
-std::int64_t ClipPlayback::nativeRawEnd(const Node& node) noexcept {
+std::int64_t ClipPlayback::nativeRawEnd(const Node& node, std::optional<std::uint64_t> expectedFileFrames) noexcept {
     if (audio::onAudioThread) return -1;
     const auto* track = dynamic_cast<const TrackSource*>(&node);
     if (!track || track->clips.size() != 1) return -1;
     const auto& clip = *track->clips[0];
     if (clip.warp || clip.r3Warp || clip.streamingWarp || clip.reversedUnityR3 || clip.progressive ||
-        !clip.reader || clip.rate != clip.sourceRate || clip.reverse || clip.start != 0 ||
-        clip.sourceStart != 0 || clip.offset != 0 || clip.loopLength != 0) return -1;
+        !clip.reader || clip.rate != clip.sourceRate || clip.rate != clip.reader->wav.sampleRate() ||
+        clip.reverse || clip.start != 0 || clip.offset != 0 || clip.loopLength != 0 ||
+        (expectedFileFrames && clip.reader->wav.frames() != *expectedFileFrames)) return -1;
     return std::min(clip.end,clip.pageSourceEnd());
 }
 

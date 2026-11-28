@@ -4198,6 +4198,173 @@ void linkedLongPagedLegato(bool ramp, LinkedPagedLegato action, bool noGrid = fa
             "Linked Follow prefetch and physical cue admission do no callback allocation or file IO");
 }
 
+void boundedAttachedRawFollow(std::string_view mode) {
+    constexpr std::int64_t fileFrames = 200000, sourceOffset = 64000, targetOffset = 145000;
+    constexpr std::int64_t lap = 8200, targetFrames = 16800;
+    const bool steady = mode == "steady";
+    const bool performed = mode == "retime";
+    const bool badDuration = mode == "duration";
+    const bool badWindow = mode == "window";
+    const bool staleFrames = mode == "stale-frames";
+    const bool shortData = mode == "short-wav";
+    const bool staleRate = mode == "stale-rate";
+    const bool wrongFileMetadata = staleFrames || shortData || staleRate;
+    const bool refuses = badDuration || badWindow || wrongFileMetadata;
+    const auto stopAt = refuses ? lap - 137 : mode == "stop" ? lap + 3137 : targetFrames;
+    std::vector<float> source(static_cast<std::size_t>(fileFrames));
+    for (std::size_t i = 0; i < source.size(); ++i)
+        source[i] = (static_cast<float>(i) + 1.f) / 524288.f;
+    const std::string label(mode);
+    test::TempDirectory folder{"session_attached_raw_follow",label.c_str()};
+    auto store = sceneProject(folder.path());
+    const auto writeWave = [&](const char* name, std::uint32_t actualRate, std::int64_t actualFrames) {
+        const auto file = folder.path()/name;
+        {
+            audio::WavWriter writer(file,actualRate,1,audio::WavFormat::Float32);
+            writer.write(source.data(),static_cast<std::uint32_t>(actualFrames));
+            writer.close();
+        }
+        const auto hash = media::blake3File(file);
+        require(static_cast<bool>(hash),"hash the actual native PCM used by the attachment");
+        return hash.hex;
+    };
+    const auto sourceHash = writeWave("raw.wav",rate,fileFrames);
+    const auto targetHash = wrongFileMetadata ? writeWave("target.wav",staleRate ? rate/2 : rate,
+        staleFrames ? 170000 : shortData ? targetOffset + targetFrames - 1 : fileFrames) : sourceHash;
+    {
+        auto& db = store->db();
+        db.exec(steady || performed ? "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)"
+                                    : "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,1),(5765760,140,0)");
+        db.exec("INSERT INTO session_state(key,value) VALUES('transport.launchQuantization','0')");
+        const auto addMedia = [&](int id, const char* file, const std::string& hash) {
+            SQLite::Statement mediaRow(db,"INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames)"
+                                         " VALUES(?,?,?,'wav',48000,1,?)");
+            mediaRow.bind(1,id);
+            mediaRow.bind(2,hash);
+            mediaRow.bind(3,file);
+            mediaRow.bind(4,fileFrames);
+            mediaRow.exec();
+        };
+        addMedia(201,"raw.wav",sourceHash);
+        if (wrongFileMetadata) addMedia(202,"target.wav",targetHash);
+        const auto add = [&](int clip, int sceneId, int mediaId, std::int64_t offset, std::int64_t frames,
+                             std::int64_t ns, bool legato) {
+            std::array<OpRequest,4> ops;
+            ops[0].opType = "clip.create";
+            ops[0].payload = {{"id",clip},{"track",1},{"kind","audio"},{"pos",quarter},{"length",quarter}};
+            ops[1].opType = "clip.attachAudio";
+            ops[1].payload = {{"id",clip},{"media",mediaId},{"frames",frames}};
+            ops[2].opType = "session.setSlotClip";
+            ops[2].payload = {{"track",1},{"scene",sceneId},{"clip",clip}};
+            ops[3].opType = "session.setLaunchSettings";
+            ops[3].payload = {{"clip",clip},{"ram",false},{"fade",false},{"legato",legato}};
+            require(OpJournal(*store).commit(ops).ok,"save the paged raw attachment and its slot");
+            SQLite::Statement attached(db,"UPDATE audio_clips SET src_start_frames=? WHERE clip_id=?");
+            attached.bind(1,offset);
+            attached.bind(2,clip);
+            attached.exec();
+            SQLite::Statement absolute(db,"UPDATE clips SET time_base=1,pos_ticks=NULL,pos_ns=0,length_ticks=NULL,"
+                                          "length_ns=? WHERE id=?");
+            absolute.bind(1,ns);
+            absolute.bind(2,clip);
+            absolute.exec();
+        };
+        add(101,10,201,sourceOffset,lap,170833333,false);
+        add(102,20,wrongFileMetadata ? 202 : 201,badWindow ? fileFrames - 4096 : targetOffset,targetFrames,
+            badDuration ? 350020833 : 350000000,true);
+        db.exec("UPDATE clip_launch SET follow_enabled=1,follow_linked=1,follow_a=4 WHERE clip_id=101;"
+                "UPDATE clip_launch SET launch_quant=1 WHERE clip_id=102");
+    }
+    store.reset();
+    StoreError error{};
+    store = Store::open(folder.path()/"song.adi",error);
+    require(store && store->db().execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id IN (101,102)").getInt() == 0,
+            "reopen the absolute slots without stored source pins");
+
+    const auto rows = rows::readModel(*store);
+    const auto project = readClipProject(*store,rows,true);
+    auto clock = TempoMap::fromRows(rows.tempo);
+    std::vector<std::string> problems;
+    const auto prepared = prepareStoredLaunchProject(*project,clock,rate,2,blockFrames,1,problems);
+    const auto* exactSource = prepared ? prepared->clip(101) : nullptr;
+    const auto* exactTarget = prepared ? prepared->clip(102) : nullptr;
+    auto* sourceReader = exactSource ? exactSource->pageReader() : nullptr;
+    auto* targetReader = exactTarget ? exactTarget->pageReader() : nullptr;
+    const bool sourceReady = sourceReader && exactSource->frames() == lap &&
+        sourceReader->matchesFormat(rate,2,blockFrames) && sourceReader->allPhysicalPhasesPrimed(101);
+    const bool targetReady = targetReader && exactTarget->frames() == targetFrames &&
+        targetReader->matchesFormat(rate,2,blockFrames) && targetReader->allPhysicalPhasesPrimed(102);
+    bool exactCue = false, rejectsPastEnd = false;
+    if (targetReady) {
+        const audio::CallbackScope callback;
+        if (targetReader->reserveCue(102,lap,blockFrames,false) && targetReader->read(102,lap,blockFrames)) {
+            const auto channel = targetReader->channel(0);
+            exactCue = channel.size() == blockFrames && std::equal(channel.begin(),channel.end(),source.begin()+targetOffset+lap);
+        }
+        targetReader->releaseCue(102);
+        rejectsPastEnd = !targetReader->reserveCue(102,targetFrames,blockFrames,false);
+        targetReader->releaseCue(102);
+    }
+    std::printf("Prepared %.*s: source %d, target %d, inherited cue exact %d, past End rejected %d, diagnostics %zu\n",
+        static_cast<int>(mode.size()),mode.data(),sourceReady,targetReady,exactCue,rejectsPastEnd,problems.size());
+    if (refuses) {
+        const std::string_view diagnostic = shortData ? "clips#102: source window outside audio; silent"
+            : wrongFileMetadata ? "Session clips#102: opened PCM does not match its native attachment"
+            : "Session clips#102: Session audio requires a constant prepared tempo";
+        require(sourceReady && !exactTarget && problems.size() == 1 && problems.front() == diagnostic,
+                "saved geometry and actual native PCM must both cover the complete attachment");
+    }
+
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*store,{}, {2,rate,blockFrames})) throw std::runtime_error(session.error());
+    std::vector<float> pcm(static_cast<std::size_t>(stopAt + blockFrames));
+    Playback playback{session,pcm};
+    playback.paged = true;
+    scene(*store,session,10);
+    if (performed) {
+        playback.through(1000);
+        require(session.setExternalTempoAt(*store,90,quarter/8),"slow the stable running raw slot with a performed step");
+    }
+    playback.through(lap-257);
+    const auto initial = trackState(session);
+    const auto step = session.beginRender().bpmAtTick(quarter);
+    playback.through(stopAt);
+    const auto beforeStop = trackState(session);
+    if (mode == "stop" || refuses) {
+        OpRequest stop;
+        stop.opType = "session.stopTrack";
+        stop.payload = {{"track",1},{"incarnation",session.launchIncarnation()}};
+        require(OpJournal(*store).commit(stop).ok,"send manual Stop on the same timeline");
+    }
+    playback.through(static_cast<std::int64_t>(pcm.size()));
+    std::int64_t mismatch = -1;
+    for (std::int64_t at = 0; at < static_cast<std::int64_t>(pcm.size()); ++at) {
+        const auto index = (at < lap ? sourceOffset : targetOffset) + at;
+        const auto expected = at < stopAt ? source[static_cast<std::size_t>(index)] : 0.f;
+        if (pcm[static_cast<std::size_t>(at)] != expected) {
+            mismatch = at;
+            break;
+        }
+    }
+    const auto count = refuses ? std::size_t{2} : std::size_t{3};
+    const auto oldStop = playback.count == count ? playback.edges[count-1].sample : -1;
+    std::printf("Linked %.*s: launch edges %zu, next clip %lld at %lld, Stop %lld, first PCM mismatch %lld, alloc %u, IO %u\n",
+        static_cast<int>(mode.size()),mode.data(),playback.count,
+        static_cast<long long>(playback.edges[1].newClip),static_cast<long long>(playback.edges[1].sample),
+        static_cast<long long>(oldStop),static_cast<long long>(mismatch),callbackAllocations,audio::callbackFileIo.load());
+    require(step == (steady ? 120 : performed ? 90 : 140) && (steady || sourceReady) &&
+            initial.clip == 101 && initial.queued.action == LaunchQueuedAction::None &&
+            mismatch == -1 && playback.count == count && playback.edges[0].sample == 0 &&
+            oldStop == stopAt && trackState(session).clip == 0 && callbackAllocations == 0 && audio::callbackFileIo == 0,
+            "the stored raw Session preserves exact output and physical Stop on the varying clock");
+    if (!refuses) {
+        require((steady || (targetReady && exactCue && rejectsPastEnd)) && problems.empty() && session.problems().empty() && beforeStop.clip == 102 &&
+                playback.edges[1].newClip == 102 && playback.edges[1].sample == lap,
+                "private Linked Follow starts at the inherited local raw frame after the outgoing physical lap");
+    }
+}
+
 enum class LongLoopLaunch { Scheduled, Immediate, Linked, LinkedUser, LinkedStop };
 
 struct LongLoopTiming {
@@ -4679,8 +4846,9 @@ void heldRepeatProtectsSavedStart() {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc > 1) { boundedAttachedRawFollow(argv[1]); return 0; }
         const auto resident = exercise();
         require(exercise(false, 7) == resident,
             "resident Re-Pitch follows the same ramp and Legato phase with a saved pitch edit");
@@ -4776,6 +4944,9 @@ int main() {
             scheduledPhysicalPagedLegato(true,stop);
             coldPhysicalPagedLegato(stop);
         }
+        for (const auto* mode : {"steady", "natural", "stop", "retime", "duration", "window",
+                                "stale-frames", "short-wav", "stale-rate"})
+            boundedAttachedRawFollow(mode);
         linkedLongPagedLegato(false,LinkedPagedLegato::Follow);
         linkedLongPagedLegato(true,LinkedPagedLegato::Follow);
         linkedLongPagedLegato(true,LinkedPagedLegato::EarlierUser);

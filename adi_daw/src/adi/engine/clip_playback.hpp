@@ -63,8 +63,10 @@ public:
     /// Driver-only lookahead for an idle source. Each candidate is a physical
     /// source window. Queue pages with the same worker used by playback.
     static void prefetchSource(Node&, std::span<const Transport> candidates) noexcept;
-    /// Owner-only aperture of an already open, native zero-offset raw reader.
-    [[nodiscard]] static std::int64_t nativeRawEnd(const Node&) noexcept;
+    /// Owner-only local aperture of an already open, unrolled native raw reader.
+    /// A supplied backing extent must match the opened PCM file.
+    [[nodiscard]] static std::int64_t nativeRawEnd(const Node&,
+                                                   std::optional<std::uint64_t> expectedFileFrames = {}) noexcept;
     /// Driver only. One private source, reserving every page read by the first
     /// render window. Releases partial admission on refusal. A zero alternate
     /// width uses the primary width for every alternate.

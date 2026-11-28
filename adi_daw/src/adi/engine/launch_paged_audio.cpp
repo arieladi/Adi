@@ -34,6 +34,11 @@ LaunchPagedAudio::LaunchPagedAudio(std::shared_ptr<const ClipProject> project,
             throw std::invalid_argument("invalid unwarped Session page window");
         const auto nodes = pages_.sourcesFor(source.sourceTrack);
         if (nodes.size() == 1) {
+            if (source.nativeFileFrames && ClipPlayback::nativeRawEnd(*nodes.front(),source.nativeFileFrames) != source.endFrame) {
+                problems_.push_back("Session clips#" + std::to_string(source.clip) +
+                                    ": opened PCM does not match its native attachment");
+                continue;
+            }
             if (source.keepPhysicalStartWarm) ClipPlayback::keepSourceStartWarm(*nodes.front(), source.firstFrame);
             const auto latency = pages_.warpLatencyFor(source.sourceTrack);
             const bool primesAll = latency > 0 && source.endFrame > 0 &&
@@ -45,7 +50,7 @@ LaunchPagedAudio::LaunchPagedAudio(std::shared_ptr<const ClipProject> project,
     if (std::ranges::adjacent_find(sources_, {}, [](const Entry& entry) { return entry.source.clip; }) != sources_.end())
         throw std::invalid_argument("duplicate Session paged source");
     const auto fatal = pages_.fatalProblems();
-    problems_.assign(fatal.begin(), fatal.end());
+    problems_.insert(problems_.end(),fatal.begin(),fatal.end());
 }
 
 bool LaunchPagedAudio::prime(std::chrono::milliseconds timeout) {
