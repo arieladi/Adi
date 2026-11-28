@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include "adi/engine/mpe_output.hpp"
+
 #include <cstddef>
 #include <optional>
 #include <span>
@@ -10,6 +12,7 @@ namespace adi::rows {
 struct MidiOutput {
     std::string port; // the direction-qualified identifier in MIDI Settings
     int channel = 1;
+    std::optional<engine::MpeOutputZone> mpeZone{};
     bool operator==(const MidiOutput&) const = default;
 };
 

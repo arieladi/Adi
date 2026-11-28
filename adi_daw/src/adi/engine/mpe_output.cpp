@@ -212,7 +212,15 @@ void MpeRouter::configure(ExpressionRoute route, const ExpressionCaps& caps, Mpe
     caps_ = caps;
     zone_ = zone.valid() ? zone : MpeOutputZone{};
     manageReceiverZone_ = zone_ != MpeOutputZone{};
+    hardwareZone_ = false;
     reset();
+}
+
+void MpeRouter::configureHardwareZone(MpeOutputZone zone) noexcept {
+    configure(ExpressionRoute::MpeMidi, ExpressionCaps{}, zone);
+    hardwareZone_ = true;
+    manageReceiverZone_ = false;
+    mcmPending_ = false;
 }
 
 void MpeRouter::resetLiveState() noexcept {
@@ -221,7 +229,7 @@ void MpeRouter::resetLiveState() noexcept {
     lastOn_.fill(0);
     lastOff_.fill(0);
     clock_ = 0;
-    mcmPending_ = route_ == ExpressionRoute::MpeMidi;
+    mcmPending_ = route_ == ExpressionRoute::MpeMidi && !hardwareZone_;
     heldPedals_ = 0;
 }
 
@@ -487,7 +495,7 @@ void MpeRouter::route(const Event* events, std::int32_t n, std::int32_t segmentS
             case EventType::Controller: {
                 const auto& event = events[i];
                 const bool mpe = route_ == ExpressionRoute::MpeMidi;
-                const auto channel = mpe && event.channel == 0 ? zone_.masterChannel() : event.channel;
+                const auto channel = mpe && (hardwareZone_ || event.channel == 0) ? zone_.masterChannel() : event.channel;
                 if (event.paramId == kCtrlPitchBend) {
                     Event mapped = event;
                     mapped.channel = channel;

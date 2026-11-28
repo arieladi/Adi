@@ -66,7 +66,20 @@ std::optional<MidiOutput> decodeMidiOutput(std::span<const std::byte> data) {
     auto port = mapping->at("midiPort").get<std::string>();
     const auto channel = mapping->at("midiChannel").get<std::int64_t>();
     if (!port.starts_with("out:") || port.size() <= 4 || channel < 1 || channel > 16) return {};
-    return MidiOutput{std::move(port), static_cast<int>(channel)};
+    MidiOutput result{std::move(port), static_cast<int>(channel)};
+    // Staged reader for the hardware graph fixture. The routing writer
+    // still emits only the conventional port and channel fields.
+    if (mapping->contains("mpeZone") || mapping->contains("mpeMembers")) {
+        const auto zone = mapping->find("mpeZone");
+        const auto count = mapping->find("mpeMembers");
+        if (zone == mapping->end() || count == mapping->end() ||
+            !zone->is_string() || !count->is_number_integer()) return {};
+        const auto& name = zone->get_ref<const std::string&>();
+        const auto members = count->get<std::int64_t>();
+        if ((name != "lower" && name != "upper") || members < 1 || members > 15) return {};
+        result.mpeZone = engine::MpeOutputZone{name == "upper", static_cast<std::uint8_t>(members)};
+    }
+    return result;
 }
 
 // --- notes ------------------------------------------------------------------

@@ -827,9 +827,12 @@ void Session::syncRoute(Entry& e, device::DeviceInstance& inst) {
 
 struct Session::MidiHardwareNode final : Node {
     MidiHardwareNode(Session& owner, const StripNode& strip, std::int64_t track, rows::MidiOutput route,
-                     std::uint64_t serial)
+                     std::uint64_t serial, bool wireEnabled)
         : owner_(owner), strip_(strip), track_(track), route_(std::move(route)), port_(midiPortKey(route_.port)),
-          serial_(serial) {}
+          serial_(serial), wireEnabled_(wireEnabled) {
+        if (wireEnabled_ && route_.mpeZone)
+            mpe_ = std::make_unique<MpeRuntime>(*route_.mpeZone);
+    }
 
     EventFlow eventFlow() const noexcept override { return EventFlow::Consume; }
     bool processesDouble() const noexcept override { return true; }
@@ -839,13 +842,19 @@ struct Session::MidiHardwareNode final : Node {
         if (io.wide()) copyAudio(io.in64, io.out64, io.channels, io.blockOffset, io.frames);
         else copyAudio(io.in, io.out, io.channels, io.blockOffset, io.frames);
         const auto* sink = owner_.midiHardwareSink_;
-        if (!sink || !sink->send || io.exporting) return;
+        if (!wireEnabled_ || !sink || !sink->send || io.exporting) return;
         const auto now = owner_.midiHardwareStreamSample_;
         const bool heard = strip_.midiAudible(io);
-        if (heard_ && !heard)
+        if (heard_ && !heard) {
             sink->send(sink->context, port_, track_, now + io.blockOffset, kMidiHardwareRelease);
+            if (mpe_) mpe_->epoch.reset();
+        }
         heard_ = heard;
         if (!heard) return;
+        if (mpe_) {
+            processMpe(*sink, io, now);
+            return;
+        }
         for (const auto& event : io.events)
             if (const auto word = midiHardwareWord(event, route_.channel); word != 0)
                 sink->send(sink->context, port_, track_, now + event.frame, word);
@@ -854,11 +863,51 @@ struct Session::MidiHardwareNode final : Node {
     const rows::MidiOutput& route() const noexcept { return route_; }
     const StripNode& strip() const noexcept { return strip_; }
     std::uint64_t serial() const noexcept { return serial_; }
+    bool wireEnabled() const noexcept { return wireEnabled_; }
     // Only the owner accesses this reference. Each prepared input route
     // retains its own shared reference for audio-thread use.
     std::shared_ptr<LiveMidiInput::Voices> liveVoices;
 
 private:
+    struct MpeRuntime {
+        explicit MpeRuntime(MpeOutputZone zone) { router.configureHardwareZone(zone); }
+        MpeRouter router;
+        std::array<MpeOut, 4096> scratch{};
+        std::optional<std::uint32_t> epoch;
+    };
+
+    void processMpe(const MidiHardwareSink& sink, const NodeIo& io, std::int64_t now) noexcept {
+        if (!sink.configureZone || !sink.epoch)
+            return;
+        auto& state = *mpe_;
+        const auto epoch = sink.epoch(sink.context);
+        const bool configure = state.epoch != epoch;
+        if (configure)
+            state.router.reset();
+        MpeOutList out(state.scratch.data(), static_cast<std::int32_t>(state.scratch.size()));
+        state.router.route(io.events.first, io.events.count, io.blockOffset, out);
+        if (out.dropped() != 0) {
+            // This track's transfer lost events. Release it without resetting
+            // healthy routes on other hardware outputs.
+            sink.send(sink.context, port_, track_, now + io.blockOffset, kMidiHardwareRelease);
+            state.epoch.reset();
+            return;
+        }
+        if (configure) {
+            const auto zone = *route_.mpeZone;
+            sink.configureZone(sink.context, port_, track_, now + io.blockOffset, zone.upper, zone.memberCount);
+            state.epoch = epoch;
+        }
+        for (const auto& message : out) {
+            std::array<std::uint8_t, 3> bytes{};
+            if (encodeMpeMidi1(message, bytes) != 0) {
+                const auto word = 0x20000000u | (std::uint32_t{bytes[0]} << 16) |
+                                  (std::uint32_t{bytes[1]} << 8) | bytes[2];
+                sink.send(sink.context, port_, track_, now + message.frame, word);
+            }
+        }
+    }
+
     template<class Sample>
     static void copyAudio(const Sample* const* input, Sample* const* output,
                           std::int32_t channels, std::int32_t offset, std::int32_t frames) noexcept {
@@ -876,7 +925,9 @@ private:
     rows::MidiOutput route_;
     std::uint64_t port_;
     std::uint64_t serial_;
+    bool wireEnabled_;
     bool heard_ = false;
+    std::unique_ptr<MpeRuntime> mpe_;
 };
 
 void Session::attach(std::shared_ptr<const TimingView> timing) {
@@ -1165,25 +1216,55 @@ DeviceChainFn Session::eventPathFor(const rows::Model& model, const TimingView& 
 }
 
 void Session::prepareMidiHardware(TimingView& timing, const rows::Model& model, const TimingView* previous) {
+    struct Candidate {
+        const rows::MidiOutput& route;
+        const StripNode& strip;
+    };
+    std::map<std::int64_t, Candidate> candidates;
     for (const auto& route : model.routing) {
-        if (!route.enabled || !route.midiOutput || timing.midiHardware.contains(route.srcId)) continue;
+        if (!route.enabled || !route.midiOutput || candidates.contains(route.srcId)) continue;
         const auto track = std::find_if(model.tracks.begin(), model.tracks.end(),
             [&](const rows::Track& row) { return row.id == route.srcId; });
         if (track == model.tracks.end() || (track->kind != "midi" && track->kind != "instrument") ||
             track->frozen || frozenGroupChildren_.contains(track->id)) continue;
-        const auto* strip = strips_.stripFor(track->id);
-        if (!strip) continue;
+        if (const auto* strip = strips_.stripFor(track->id))
+            candidates.emplace(track->id, Candidate{*route.midiOutput, *strip});
+    }
+
+    // Zone ranges include their manager. Ordinary routes retain their selected
+    // channels and may share one. A conflicting staged MPE route stays silent.
+    std::map<std::string_view, std::uint32_t> reserved;
+    if (std::ranges::any_of(candidates, [](const auto& item) { return item.second.route.mpeZone.has_value(); }))
+        for (const auto& entry : candidates) {
+            const auto& route = entry.second.route;
+            if (!route.mpeZone && route.channel >= 1 && route.channel <= 16)
+                reserved[route.port] |= std::uint32_t{1} << static_cast<unsigned>(route.channel - 1);
+        }
+    for (const auto& [track, candidate] : candidates) {
+        const auto& [route, strip] = candidate;
+        bool wireEnabled = true;
+        if (const auto zone = route.mpeZone) {
+            wireEnabled = zone->valid();
+            if (wireEnabled) {
+                const auto members = static_cast<unsigned>(zone->memberCount);
+                const auto contiguous = (std::uint32_t{1} << (members + 1)) - 1;
+                const auto mask = zone->upper ? contiguous << (15 - members) : contiguous;
+                auto& occupied = reserved[route.port];
+                wireEnabled = (occupied & mask) == 0;
+                if (wireEnabled) occupied |= mask;
+            }
+        }
         std::shared_ptr<MidiHardwareNode> output;
         if (previous) {
-            const auto found = previous->midiHardware.find(track->id);
-            if (found != previous->midiHardware.end() && found->second->route() == *route.midiOutput &&
-                &found->second->strip() == strip)
+            const auto found = previous->midiHardware.find(track);
+            if (found != previous->midiHardware.end() && found->second->route() == route &&
+                &found->second->strip() == &strip && found->second->wireEnabled() == wireEnabled)
                 output = found->second;
         }
         if (!output)
-            output = std::make_shared<MidiHardwareNode>(*this, *strip, track->id, *route.midiOutput,
-                                                        ++midiHardwareNodeSerial_);
-        timing.midiHardware.emplace(track->id, std::move(output));
+            output = std::make_shared<MidiHardwareNode>(*this, strip, track, route,
+                                                        ++midiHardwareNodeSerial_, wireEnabled);
+        timing.midiHardware.emplace(track, std::move(output));
     }
     if (timing.midiHardware.empty()) return;
 

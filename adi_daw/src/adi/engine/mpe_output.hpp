@@ -328,6 +328,9 @@ public:
     void configure(ExpressionRoute route, const ExpressionCaps& caps,
                    int memberChannels = 15) noexcept;
     void configure(ExpressionRoute route, const ExpressionCaps& caps, MpeOutputZone zone) noexcept;
+    /// The hardware worker sends zone configuration and teardown. The router
+    /// still allocates members and maps track-wide controllers to the manager.
+    void configureHardwareZone(MpeOutputZone zone) noexcept;
 
     /// At prepare: forget every note, and send MpeMidi's Configuration
     /// Message again -- a re-activated plugin has forgotten it.
@@ -411,6 +414,7 @@ private:
     MpeOutputZone zone_;
     bool mcmPending_ = false;
     bool manageReceiverZone_ = false;
+    bool hardwareZone_ = false;
     std::optional<MpeOutputZone> configuredZone_;
     std::uint8_t pendingZoneOffs_ = 0; // one bit per manager channel
     std::uint8_t heldPedals_ = 0;
