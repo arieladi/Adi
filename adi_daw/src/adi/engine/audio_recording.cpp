@@ -468,9 +468,16 @@ struct Job {
                 }
                 const auto frames=static_cast<std::uint32_t>(std::min<std::uint64_t>(4096,head-tail));
                 if(tail==0 && recovery) {
-                    auto warning=recording_recovery::writeStart(
-                        directory,recovery->plan.recordingId,firstSample.load(std::memory_order_relaxed),punchWindow);
-                    if(!warning.empty())recoveryWarning=std::move(warning);
+                    // Without its start note the take cannot be recovered after a crash; it
+                    // is still written in full, so a refused note is a warning, never a failure.
+                    try {
+                        auto warning=recording_recovery::writeStart(
+                            directory,recovery->plan.recordingId,firstSample.load(std::memory_order_relaxed),punchWindow);
+                        if(!warning.empty())recoveryWarning=std::move(warning);
+                    } catch(const std::exception& refused) {
+                        recoveryWarning=std::string("This take could not be made recoverable after a crash (")+
+                                        refused.what()+").";
+                    }
                 }
                 const auto width=inputChannels.size();
                 for(auto at=tail;at<tail+frames;) {
