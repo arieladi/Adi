@@ -3817,6 +3817,8 @@ double Session::TimingView::quartersAt(std::int64_t sample) const noexcept {
     constexpr double ppq = static_cast<double>(textproj::kPPQ);
     if (seconds >= lastTickSeconds)
         return static_cast<double>(maximumTick) / ppq;
+    if (const auto rampTick = tempoClock.rampTickAtFrame(static_cast<double>(sample)))
+        return *rampTick / ppq;
     const auto wholeTick = tempoClock.secondsToTicks(seconds);
     const double remainder = seconds - tempoClock.ticksToSeconds(wholeTick);
     return static_cast<double>(wholeTick) / ppq + remainder * tempoClock.bpmAt(wholeTick) / 60.0;

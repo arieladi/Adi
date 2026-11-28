@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -28,6 +29,8 @@ public:
     [[nodiscard]] double tickAtFrame(double frame) const noexcept;
     /// Invert a driver sample without rounding the large whole tick into its fractional part.
     [[nodiscard]] TempoTickPosition positionAtFrameExact(std::int64_t frame) const noexcept;
+    /// Fractional inverse only on a ramp, for readers with an existing held clock.
+    [[nodiscard]] std::optional<double> rampTickAtFrame(double frame) const noexcept;
     /// Preserve TempoMap's seconds projection where an existing caller
     /// makes its own sample-rounding decision.
     [[nodiscard]] double ticksToSeconds(std::int64_t tick) const noexcept;
@@ -51,6 +54,7 @@ private:
     [[nodiscard]] const Segment& segmentAtTick(double tick) const noexcept;
     [[nodiscard]] const Segment& segmentAtFrame(double frame) const noexcept;
     [[nodiscard]] const Segment& segmentAtExactTick(std::int64_t tick) const noexcept;
+    [[nodiscard]] double rampTickAtFrame(const Segment&, double frame) const noexcept;
 
     double sampleRate_;
     double leadInBpm_;

@@ -155,6 +155,7 @@ struct Content {
     bool warpLandmarks = false;
     std::string_view warpMode = "re-pitch";
     bool fractional = false;
+    std::optional<int> interiorCurve = {};
 };
 
 void addLandmark(std::vector<float>& pcm, std::size_t channel, std::size_t position) {
@@ -208,6 +209,17 @@ struct Project {
             db.exec("DELETE FROM tempo_map;INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) "
                     "VALUES(0,127,2,1),(23063040,167,0,0);"
                     "INSERT INTO time_signature_map(pos_ticks,numerator,denominator) VALUES(5765760,3,8)");
+        if (content.interiorCurve) {
+            db.exec("UPDATE audio_clips SET warp_enabled=0 WHERE clip_id=7");
+            SQLite::Statement event(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(?,?,?,?)");
+            const auto add = [&](std::int64_t tick, double bpm, int curve, double tension) {
+                event.bind(1,tick);event.bind(2,bpm);event.bind(3,curve);event.bind(4,tension);
+                event.exec();event.reset();
+            };
+            add(ppq/8,.005,*content.interiorCurve,1);
+            add(ppq/8+1,.025,0,0);
+            add(ppq/8+2,120,0,0);
+        }
         if (content.warpLandmarks) {
             std::vector<float> dry(96000, 0);
             for (const auto at : {10000u, 22000u, 34000u}) addLandmark(dry, 1, at);
@@ -249,7 +261,7 @@ struct Project {
         session.graph().setFadeFrames(0);
         session.graph().setLatencyHeadroom(0);
         SessionSpec spec{2, rate, blockSize}; spec.precision = precision; spec.externalTempoBpm = external;
-        if (!session.load(*store, [this, position=content.fractional](const DeviceRequest&, std::string&) -> std::unique_ptr<device::DeviceInstance> {
+        if (!session.load(*store, [this, position=content.fractional || content.interiorCurve.has_value()](const DeviceRequest&, std::string&) -> std::unique_ptr<device::DeviceInstance> {
             auto value = std::make_unique<Instrument>();
             value->positionDevice=position;
             instrument = value.get(); ++instances; return value;
@@ -1101,6 +1113,115 @@ void backwardSeekRepair() {
     }
 }
 
+void fractionalPerformedPrefixPhase() {
+    constexpr auto originTick=ppq/8;
+    constexpr auto originSample=3000;
+    constexpr double peerTempo=143;
+    constexpr long double first=.005L, difference=.02L;
+    // Quadrature is performed in the independent curve parameter, including
+    // the endpoint where the full-tension Bézier is steep in musical ticks.
+    for (const int curve : {0,1,2}) {
+        const auto framesAt = [curve](long double tick) {
+            constexpr long double scale=60.L*rate/ppq;
+            if (curve==0) return scale*tick/first;
+            if (curve==1) return scale*std::log1p(difference*tick/first)/difference;
+            const auto parameter=1-std::sqrt(1-tick);
+            constexpr int intervals=1024;
+            const auto step=parameter / intervals;
+            long double sum=0;
+            for(int i=0;i<=intervals;++i) {
+                const auto t=i*step;
+                const auto derivative=2*(1-t);
+                const auto bpm=first+difference*t*t;
+                const auto weight=(i==0 || i==intervals) ? 1 : (i%2==0 ? 2 : 4);
+                sum+=weight*derivative/bpm;
+            }
+            return scale*sum*step/3;
+        };
+        const auto interior=curve==1 ? 32 : 48;
+        const auto cutFrame=originSample+std::llround(framesAt(1));
+        const auto exactCut=originSample+framesAt(1);
+        long double low=0,high=1;
+        for(int i=0;i<48;++i) {
+            const auto middle=(low+high)/2;
+            if(framesAt(middle)<interior) low=middle;
+            else high=middle;
+        }
+        const auto expectedTick=(low+high)/2;
+        const auto expectedBeat=static_cast<double>((originTick+expectedTick)/ppq);
+        Content material;
+        material.clipStart=originTick-ppq/120;
+        material.interiorCurve=curve;
+        Project project(Precision::Float64,std::nullopt,material);
+        check(project.session.setExternalTempoAt(*project.store,peerTempo,originTick+1),
+              "owner preserves the authored short prefix of the private Link clock");
+        const auto prefix=originSample+interior;
+        double beat=0;
+        std::int64_t clipSample=0;
+        {
+            const auto clock=project.session.beginRender();
+            beat=clock.beatAtSample(prefix);
+            clipSample=clock.sampleAtTick(material.clipStart);
+            check(clock.sampleAtTick(originTick)==originSample && clock.sampleAtTick(originTick+1)==cutFrame &&
+                  clock.tickAtSample(prefix)==originTick && clock.externalTempoBpm()==peerTempo,
+                  "integer clip placements and raw inverse keep the original prefix and private cut");
+            const auto cutBeat=static_cast<double>(originTick+1)/ppq;
+            const auto roundedCut=static_cast<long double>(cutFrame);
+            const auto afterBeat=cutBeat+static_cast<double>(roundedCut+1-exactCut)*peerTempo/(60*rate);
+            check((clock.beatAtSample(cutFrame)<cutBeat)==(roundedCut<exactCut) &&
+                  std::abs(clock.beatAtSample(cutFrame+1)-afterBeat)<1e-13,
+                  "raw projection keeps the sub-sample cut and the following held arithmetic");
+        }
+        project.session.transport().locate(clipSample);
+        project.session.transport().play();
+        project.prime();
+        auto link=participant();
+        LinkPlayback playback(project.session,*link);
+        auto frame=captured(20000000,true,peerTempo);
+        frame.beat=expectedBeat;
+        Buffer buffer(Precision::Float64);
+        Audit audit;
+        const auto rollTo = [&](std::int64_t end) {
+            auto remaining=end-project.session.transport().position();
+            while (remaining>0) {
+                buffer.io.frames=static_cast<std::int32_t>(std::min<std::int64_t>(blockSize,remaining));
+                project.session.process(buffer.io);
+                remaining-=buffer.io.frames;
+            }
+        };
+        rollTo(prefix);
+        buffer.io.frames=1;
+        const auto playing=render(playback,buffer,frame);
+        const auto& device=project.instrument->exact;
+        const auto actualTick=(static_cast<long double>(device.quarterNotes)-.125L)*ppq;
+        const auto frameError=framesAt(actualTick)-interior;
+        std::printf("Performed prefix curve %d: frame %d, cut %lld, exact tick %.9Lf, hosted %.9Lf, "
+                    "hosted time error %.9Lf frames, Link phase error %.9g frames, PCM %.9g/%.9g\n",curve,prefix,
+                    static_cast<long long>(cutFrame),expectedTick,actualTick,frameError,playing.phaseErrorFrames,
+                    buffer.sample(0,0),buffer.sample(1,0));
+        check(playing.valid && device.sample==prefix && buffer.sounds(0,1),
+              "active native audio and MIDI render through the pinned device clock");
+        check(std::abs(beat-expectedBeat)<1e-13 && std::abs(frameError)<1e-5L &&
+              std::abs(playing.phaseErrorFrames)<1e-9,
+              "native device and Link use the integrated fractional position in the authored prefix");
+        rollTo(cutFrame-1);
+        buffer.io.frames=1;
+        project.session.process(buffer.io);
+        std::printf("Cut predecessor: clock %lld/%.9g, next %lld, PCM %.9g/%.9g\n",
+                    static_cast<long long>(project.instrument->exact.sample),project.instrument->exact.bpm,
+                    static_cast<long long>(project.instrument->exact.nextChange),buffer.sample(0,0),buffer.sample(1,0));
+        check(project.instrument->exact.sample==cutFrame-1 && project.instrument->exact.bpm!=peerTempo &&
+              project.instrument->exact.nextChange==cutFrame && buffer.sounds(0,1),
+              "the prior physical sample remains on the authored prefix with its scheduled successor");
+        project.session.process(buffer.io);
+        check(project.instrument->exact.sample==cutFrame && project.instrument->exact.bpm==peerTempo &&
+              project.instrument->exact.quarterNotes>=static_cast<double>(originTick+1)/ppq && buffer.sounds(0,1),
+              "private cut remains on the existing rounded sample with continuous native audio and MIDI");
+        check(audit.clean() && project.sqlOnCallback==0 && project.instances==1 && project.unchanged(),
+              "the performed prefix keeps driver resources and the persisted project intact");
+    }
+}
+
 void fractionalPerformedRepair() {
     constexpr auto endTick=ppq + ppq/400;
     constexpr auto initialTick=ppq + ppq/2000;
@@ -1314,7 +1435,7 @@ int main(int argc, char** argv) {
         pendingLaunchUpdates(); restartClearsPerformedHistory(); cancelPendingIntent();
         captureTimeAdmission(); sdkCaptureExpiry(); slowOwnerAndLoops(); repeatedLocalPlay(); localPlayCancelsPendingPeerStop();
         distantLaunchReadiness();
-        performedHistoryLoopRepair(); backwardSeekRepair(); fractionalPerformedRepair();
+        performedHistoryLoopRepair(); backwardSeekRepair(); fractionalPerformedRepair(); fractionalPerformedPrefixPhase();
         if (argc == 2 && std::string_view(argv[1]) == "--peers") peers();
     } catch (const std::exception& error) {
         ++failures; std::printf("EXCEPTION: %s\n", error.what());
