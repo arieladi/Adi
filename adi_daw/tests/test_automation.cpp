@@ -3,9 +3,11 @@
 // Automation read into the engine (ADR-0159, part two): placement in session
 // samples, validation that refuses a whole lane, and valueAt/fill evaluated
 // through SPEC §6.3.2's curves without allocating.
+#include "adi/audio/wav_file.hpp"
 #include "adi/blob.hpp"
 #include "adi/engine/automation.hpp"
 #include "adi/engine/curves.hpp"
+#include "adi/engine/session.hpp"
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
 #include "temp_directory.hpp"
@@ -15,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -128,6 +131,90 @@ void placement() {
     const auto* rampLane = pr.lane(1);
     check(pr.problems().empty() && rampLane && rampLane->points.size() == 2 && rampLane->points[1].sample == 49039,
           "a musical automation point lands on the integrated midpoint of the tempo ramp");
+}
+
+void savedHeldHalfFrame() {
+    constexpr std::int64_t tie = 37180, sample = 228;
+    constexpr auto rate = 44100u;
+    static_assert(2 * tie * 60 * rate == (2 * sample - 1) * kQuarter * 75);
+    constexpr auto halfDb = -6.020599913279624;
+    for (const bool ramp : {false,true}) {
+        for (const auto neighbor : {-1,0,1}) {
+            const test::TempDirectory scratch("automation","held-half-frame");
+            const auto path = scratch.path()/"half.adi";
+            StoreError error{};
+            auto store = Store::createEmpty(path,error);
+            if (!store) throw std::runtime_error("create saved half-frame automation");
+            store->db().exec("DELETE FROM tempo_map;"
+                "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(11531520,75,0);"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Track',0),(9,'master','Main',1);"
+                "INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames)"
+                " VALUES(1,'held-fixture','half.wav','wav',44100,2,512);"
+                "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(1,1,'audio',1,0,100000000);"
+                "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(1,1,512);"
+                "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain,default_value)"
+                " VALUES(1,'track',1,'volume',0,'real',0)");
+            if (ramp) store->db().exec("UPDATE tempo_map SET curve=1;"
+                "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(23063040,150,0)");
+            const auto knot = tie+neighbor;
+            if (!store->putAutomationData(1,std::nullopt,stream({pt(0,0,0),pt(knot,halfDb,0),pt(3*kQuarter,0,0)},false)))
+                throw std::runtime_error("save the held step and later musical knot");
+            std::array<float,1024> input{};
+            for (std::size_t i=0; i<input.size(); i+=2) {
+                input[i] = .5f;
+                input[i+1] = -.25f;
+            }
+            {
+                audio::WavWriter writer(scratch.path()/"half.wav",rate,2,audio::WavFormat::Float32);
+                writer.write(input.data(),512);
+                writer.close();
+            }
+            if (!store->close()) throw std::runtime_error("close saved half-frame automation");
+            store.reset();
+            store = Store::open(path,error);
+            if (!store) throw std::runtime_error("reopen saved half-frame automation");
+            const auto expected = sample-(neighbor<0 ? 1 : 0);
+            const auto later = std::llround(rate * (ramp ? 1.6 + 1.6 * std::log1p(.5) : 2.4));
+            const auto program = compileAutomation(rows::readModel(*store),rate);
+            const auto* lane = program->lane(1);
+            const auto placed = lane && lane->points.size()==3 ? lane->points[1].sample : -1;
+            check(lane && lane->points.size()==3 && lane->points[2].sample==later &&
+                  valueAt(*lane,later-1)==halfDb && valueAt(*lane,later)==0,
+                  "the later automation boundary still follows the authored held clock or integrated ramp");
+
+            const auto render = [&] {
+                Session session;
+                session.graph().setFadeFrames(0);
+                if (!session.load(*store,{}, {2,rate,512})) throw std::runtime_error(session.error());
+                session.transport().play();
+                if (!session.clips()->prime(std::chrono::seconds(10))) throw std::runtime_error("prime half-frame source");
+                std::array<std::array<float,512>,2> pcm{};
+                std::int64_t first = 0;
+                for (const auto last : {expected-1,expected,expected+1,std::int64_t{512}}) {
+                    float* out[]{pcm[0].data()+first,pcm[1].data()+first};
+                    session.process({out,nullptr,2,0,static_cast<std::int32_t>(last-first),first});
+                    first = last;
+                }
+                return pcm;
+            };
+            const auto actual = render();
+            const auto nanos = [](std::int64_t frames) { return (frames*1'000'000'000+rate/2)/rate; };
+            store->db().exec("UPDATE automation_lanes SET time_base=1 WHERE id=1");
+            if (!store->putAutomationData(1,std::nullopt,
+                stream({pt(0,0,0),pt(nanos(expected),halfDb,0),pt(nanos(later),0,0)},true)))
+                throw std::runtime_error("save the independent physical reference");
+            const auto reference = render();
+            const auto firstChange = [](const auto& left) {
+                return std::find_if(left.begin(),left.end(),[](float value) { return value != .5f; }) - left.begin();
+            };
+            std::printf("Held automation ramp %d tick %lld: placed %lld/%lld, audible %td/%td\n",
+                        ramp,static_cast<long long>(knot),static_cast<long long>(placed),
+                        static_cast<long long>(expected),firstChange(actual[0]),firstChange(reference[0]));
+            check(placed==expected && actual==reference && firstChange(reference[0])>=expected &&
+                  firstChange(reference[0])<static_cast<std::ptrdiff_t>(reference[0].size()),
+                  "the reopened automation step reaches exact signed stereo at the held half-frame sample");
+        }
+    }
 }
 
 // --- evaluation ------------------------------------------------------------------------
@@ -490,6 +577,7 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
         placement();
+        savedHeldHalfFrame();
         evaluation();
         refusals();
         notPlayedYet();
