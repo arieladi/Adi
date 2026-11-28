@@ -361,6 +361,89 @@ double WarpArrangementClock::tickAtFrame(double frame) const noexcept {
     return tick;
 }
 
+TempoTickPosition WarpArrangementClock::positionAtFrameExact(std::int64_t frame) const noexcept {
+    const auto seconds = static_cast<double>(frame) / sampleRate_;
+    if (frame <= 0) return {0, seconds * bpmAt(0) * ticksPerQuarter / 60.0};
+
+    // Above the exact integer range of double, a frame rounded up to the
+    // next segment must still be compared on the correct side of its boundary.
+    const auto& segment = [&]() -> const Segment& {
+        if (frame <= (std::int64_t{1} << 53)) return segmentAtFrame(static_cast<double>(frame));
+        const auto* first = segments_.data();
+        const auto* after = std::upper_bound(first + 1, first + segments_.size(), frame,
+            [](std::int64_t position, const Segment& candidate) noexcept {
+                return candidate.startFrame >= 0x1p63 ||
+                    position < static_cast<std::int64_t>(std::ceil(candidate.startFrame));
+            });
+        return *(after - 1);
+    }();
+    const auto& left = segment.left;
+    const auto& right = segment.right;
+    if (!isRamp(left, right)) {
+        // Session capture and replay already rely on the held clock's rounding.
+        const auto heldPosition = [&](std::int64_t tick, const Segment& at) noexcept -> TempoTickPosition {
+            const double tickSeconds = tick <= 0 ? 0 : at.startSeconds + segmentSeconds(at.left,at.right,tick);
+            return {tick, (seconds - tickSeconds) * segmentBpm(at.left,at.right,static_cast<long double>(tick)) *
+                    ticksPerQuarter / 60.0};
+        };
+        const auto* after = &segment + 1;
+        const auto* end = segments_.data() + segments_.size();
+        if (seconds > segment.startSeconds && (after == end || seconds < after->startSeconds)) {
+            const auto whole = stepTick(left,segment.startSeconds,seconds);
+            if (after == end || whole < after->left.posTicks) return heldPosition(whole,segment);
+        }
+        // Rounded boundary ties use the original integer/seconds convention.
+        const auto whole = secondsToTicks(seconds);
+        return heldPosition(whole,segmentAtExactTick(whole));
+    }
+
+    const auto firstFrame = static_cast<std::int64_t>(segment.startFrame);
+    const auto elapsed = (static_cast<long double>(frame - firstFrame) -
+        (static_cast<long double>(segment.startFrame) - static_cast<long double>(firstFrame))) / sampleRate_;
+    const auto length = right.posTicks - left.posTicks;
+    const auto span = spanFor(left,right);
+    const auto spanLength = span.lastTick - span.firstTick;
+    const auto spanFromLeft = left.posTicks - span.firstTick;
+    const auto normalized = [&](long double offset) noexcept {
+        return (static_cast<long double>(spanFromLeft) + offset) / static_cast<long double>(spanLength);
+    };
+    const auto startBpm = static_cast<long double>(span.firstBpm);
+    const auto change = static_cast<long double>(span.lastBpm) - startBpm;
+    const auto tension = tensionOf(left);
+    long double offset;
+    if (tension == 0) {
+        const auto slope = change / static_cast<long double>(spanLength);
+        const auto bpm = startBpm + change * normalized(0);
+        offset = bpm / slope * std::expm1(slope * elapsed * ticksPerQuarter / 60);
+    } else {
+        const auto scale = 60.0L * static_cast<long double>(spanLength) / ticksPerQuarter;
+        const auto integralAt = [&](long double candidate) noexcept {
+            return integral(startBpm,change,tension,normalized(candidate));
+        };
+        const auto begin = integralAt(0);
+        const auto duration = scale * (integralAt(static_cast<long double>(length)) - begin);
+        if (!(duration > 0) || elapsed >= duration) return {right.posTicks,0};
+        long double low = 0, high = static_cast<long double>(length);
+        offset = std::clamp(elapsed / duration,0.0L,1.0L) * high;
+        for (int i = 0; i < 48; ++i) {
+            const auto error = scale * (integralAt(offset) - begin) - elapsed;
+            if (std::abs(error * sampleRate_) < 1e-11L) break;
+            if (error > 0) high = offset;
+            else low = offset;
+            const auto bpm = curveValue(span.firstBpm,span.lastBpm,static_cast<double>(normalized(offset)),
+                static_cast<std::uint8_t>(CurveShape::Bezier),tension);
+            const auto next = offset - error * bpm * ticksPerQuarter / 60;
+            const auto candidate = next > low && next < high ? next : std::midpoint(low,high);
+            if (candidate == offset) break;
+            offset = candidate;
+        }
+    }
+    if (!(offset > 0)) return {left.posTicks,0};
+    if (offset >= static_cast<long double>(length)) return {right.posTicks,0};
+    const auto whole = static_cast<std::int64_t>(offset);
+    return {left.posTicks + whole, static_cast<double>(offset - static_cast<long double>(whole))};
+}
+
 double WarpArrangementClock::framesPerTickAt(double tick) const noexcept {
     const auto& segment = segmentAtTick(tick);
     const double bpm = segmentBpm(segment.left, segment.right, tick);

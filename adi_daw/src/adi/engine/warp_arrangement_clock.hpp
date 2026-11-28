@@ -11,6 +11,11 @@ namespace adi { namespace rows { struct TempoEvent; } }
 namespace adi::engine {
 struct TempoMap;
 
+struct TempoTickPosition {
+    std::int64_t wholeTick;
+    double fraction;
+};
+
 // A prepared sample-clock index over the effective TempoMap. It shares tempo
 // curve math with TempoMap, with bounded per-frame lookup and inversion.
 class WarpArrangementClock {
@@ -21,6 +26,8 @@ public:
 
     [[nodiscard]] double frameAtTick(double tick) const noexcept;
     [[nodiscard]] double tickAtFrame(double frame) const noexcept;
+    /// Invert a driver sample without rounding the large whole tick into its fractional part.
+    [[nodiscard]] TempoTickPosition positionAtFrameExact(std::int64_t frame) const noexcept;
     /// Preserve TempoMap's seconds projection where an existing caller
     /// makes its own sample-rounding decision.
     [[nodiscard]] double ticksToSeconds(std::int64_t tick) const noexcept;
