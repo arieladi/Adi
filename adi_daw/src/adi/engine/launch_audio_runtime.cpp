@@ -221,6 +221,20 @@ bool needsRetainedPages(const LaunchSlot& slot, std::uint32_t rate) noexcept {
     return slot.physicalLoopEndFrame > 0 || slot.physicalFrames > 3 * ClipPlayback::readAheadFrames(rate);
 }
 
+bool pinnedOneShot(const LaunchSlot& slot) noexcept {
+    return slot.physicalStartFrame >= 0 && slot.physicalFrames > 0 &&
+        !slot.physicalLoopBeginFrame && !slot.physicalLoopEndFrame &&
+        !slot.loopStartTick && !slot.loopEndTick;
+}
+
+bool samePinnedEndOrigin(const LaunchSlot& before,const LaunchSlot& after) noexcept {
+    return pinnedOneShot(before) && pinnedOneShot(after) && before.track == after.track &&
+        before.clip == after.clip && before.scene == after.scene &&
+        before.physicalStartFrame == after.physicalStartFrame && before.physicalFrames != after.physicalFrames &&
+        !before.fade && !after.fade && !before.legato && !after.legato &&
+        before.mode == LaunchMode::Trigger && after.mode == LaunchMode::Trigger;
+}
+
 bool samePinnedShape(const LaunchSlot& a, const LaunchSlot& b) noexcept {
     return a.track == b.track && a.scene == b.scene && a.clip == b.clip &&
         a.physicalStartFrame == b.physicalStartFrame && a.physicalFrames == b.physicalFrames &&
@@ -512,11 +526,15 @@ void LaunchAudioDriver::discardIncompatiblePinnedRuns(const LaunchAudioRuntime* 
     finishRanges();
     std::size_t retained = 0;
     for (std::size_t index = 0; index < retainedCount_; ++index) {
-        const auto& entry = retained_.data()[index];
+        auto& entry = retained_.data()[index];
         const auto* next = after ? after->pinnedCandidate(sample,entry.track,entry.clip) : nullptr;
-        if (next && after->incarnation() == entry.incarnation && samePinnedShape(entry.slot,next->slot))
+        if (next && after->incarnation() == entry.incarnation && samePinnedShape(entry.slot,next->slot)) {
             retained_.data()[retained++] = entry;
-        else
+        } else if (next && after->incarnation() == entry.incarnation && next->source.get() == entry.source &&
+                   samePinnedEndOrigin(entry.slot,next->slot)) {
+            entry.slot = next->slot;
+            retained_.data()[retained++] = entry;
+        } else
             entry.source->leases.fetch_sub(1,std::memory_order_release);
     }
     retainedCount_ = retained;
@@ -548,16 +566,20 @@ void LaunchAudioDriver::retainPinnedRuns(const LaunchAudioRuntime& before, const
                                               std::int64_t clip, std::uint64_t run) noexcept {
         const auto& call = *static_cast<const Context*>(opaque);
         auto& driver = call.driver;
-        if (driver.retainedCount_ == driver.retained_.size() || driver.findRetained(track,call.settledRuns) ||
-            !call.before.dropsPinnedPages(&call.after,call.sample,track,clip,true) ||
-            (!call.preserveExisting && !call.before.canRetainLegacyPages(&call.after,call.sample,track,clip)))
+        if (driver.retainedCount_ == driver.retained_.size() || driver.findRetained(track,call.settledRuns))
             return false;
         const auto* old = call.before.pinnedCandidate(call.sample,track,clip);
         const auto* next = call.after.pinnedCandidate(call.sample,track,clip);
-        if (!old || !old->source || !next || !samePinnedShape(old->slot,next->slot)) return false;
+        if (!old || !old->source || !next) return false;
+        const bool editedEnd = old->source == next->source && samePinnedEndOrigin(old->slot,next->slot);
+        if (!editedEnd && (!samePinnedShape(old->slot,next->slot) ||
+            !call.before.dropsPinnedPages(&call.after,call.sample,track,clip,true) ||
+            (!call.preserveExisting && !call.before.canRetainLegacyPages(&call.after,call.sample,track,clip))))
+            return false;
         auto* source = old->source.get();
         source->leases.fetch_add(1,std::memory_order_relaxed);
-        driver.retained_.data()[driver.retainedCount_++] = {track,clip,run,call.before.incarnation(),call.before.gainRevision(),source,old->slot};
+        driver.retained_.data()[driver.retainedCount_++] = {track,clip,run,call.before.incarnation(),call.before.gainRevision(),
+                                                           source,editedEnd ? next->slot : old->slot};
         return false;
     });
     if (retainedCount_ > context.settledRuns)
@@ -626,6 +648,40 @@ bool LaunchAudioRuntime::dropsPinnedPages(const LaunchAudioRuntime* after, std::
         return !next || next->pageReader() != source->pageReader();
     }
     return false;
+}
+
+bool LaunchAudioDriver::blocksPinnedOneShotEdit(const LaunchAudioRuntime& before,const LaunchAudioRuntime* after,
+                                                const ClipProject& declarations,std::int64_t sample,
+                                                bool pausedClockChange) const noexcept {
+    if (after && before.incarnation() != after->incarnation()) return false;
+    struct Check {
+        const LaunchAudioDriver& driver;
+        const LaunchAudioRuntime& before;
+        const LaunchAudioRuntime* after;
+        const ClipProject& declarations;
+        std::int64_t sample;
+        bool pausedClockChange;
+    };
+    const Check check{*this,before,after,declarations,sample,pausedClockChange};
+    return launcher_.anyRunningClip(&check,[](const void* opaque,std::int64_t track,std::int64_t clip,
+                                              std::uint64_t run) noexcept {
+        const auto& call = *static_cast<const Check*>(opaque);
+        const auto* old = call.before.pinnedCandidate(call.sample,track,clip);
+        if (!old || !old->source || !pinnedOneShot(old->slot) ||
+            (call.after && !call.after->hasTrack(track))) return false;
+        const auto* next = call.after ? call.after->pinnedCandidate(call.sample,track,clip) : nullptr;
+        // Preparation may omit a malformed pin or an unavailable source.
+        // A removed, moved or muted slot is a different authored decision.
+        if (!next || !pinnedOneShot(next->slot) || !call.after->mediaAt(call.sample)->clip(clip))
+            return declaresAudibleLaunchClip(call.declarations,track,old->slot.scene,clip);
+        if (old->slot.scene != next->slot.scene ||
+            (old->slot.physicalStartFrame == next->slot.physicalStartFrame &&
+             old->slot.physicalFrames == next->slot.physicalFrames)) return false;
+        const auto* held = call.driver.retainedFor(track,clip,run);
+        return !call.pausedClockChange || !samePinnedEndOrigin(old->slot,next->slot) ||
+            old->source != next->source || (held && held->source != old->source.get()) ||
+            !call.driver.launcher_.plainPinnedRun(track,run);
+    });
 }
 
 bool LaunchAudioDriver::dropsRunningProtectedAudio(const LaunchAudioRuntime& before, const LaunchAudioRuntime* after,

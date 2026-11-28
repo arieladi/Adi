@@ -1507,6 +1507,18 @@ void Launcher::suspendStatus() noexcept {
     finishStatusBuffer(index);
 }
 
+bool Launcher::plainPinnedRun(std::int64_t id,std::uint64_t run) const noexcept {
+    if (trackCount_ == 0) return false;
+    const auto* begin = activeTracks_;
+    const auto* end = begin + trackCount_;
+    const auto* track = std::lower_bound(begin,end,id,
+        [](const Track& item,std::int64_t target) { return item.id < target; });
+    return track != end && track->id == id && track->run.serial == run &&
+        track->run.completedLoops == 0 && track->run.physicalCueFrame < 0 &&
+        !track->run.region && !track->run.physicalRegion && !track->regionEdit &&
+        !track->repeat && !track->follow;
+}
+
 bool Launcher::anyRunningClip(const void* context,
     bool (*matches)(const void*, std::int64_t track, std::int64_t clip, std::uint64_t run) noexcept) const noexcept {
     for (std::size_t index = 0; index < trackCount_; ++index) {

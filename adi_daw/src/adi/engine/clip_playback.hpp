@@ -30,6 +30,8 @@ struct ClipMediaSource {
 std::shared_ptr<const ClipProject> readClipProject(const Store&, const rows::Model&, bool readSession = false);
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject&) noexcept;
 bool sameStoredLaunchSources(const ClipProject&, const ClipProject&);
+/// Driver-safe saved declaration even when a candidate had no valid PCM.
+bool declaresAudibleLaunchClip(const ClipProject&,std::int64_t track,std::int64_t scene,std::int64_t clip) noexcept;
 bool sameStoredWarpSource(const ClipProject&, const ClipProject&, std::int64_t clip);
 inline constexpr std::uint64_t kSessionResidentPcmBudget = std::uint64_t{256} << 20;
 struct StoredLaunchPageReuse {
@@ -61,6 +63,8 @@ public:
     /// Driver-only lookahead for an idle source. Each candidate is a physical
     /// source window. Queue pages with the same worker used by playback.
     static void prefetchSource(Node&, std::span<const Transport> candidates) noexcept;
+    /// Owner-only aperture of an already open, native zero-offset raw reader.
+    [[nodiscard]] static std::int64_t nativeRawEnd(const Node&) noexcept;
     /// Driver only. One private source, reserving every page read by the first
     /// render window. Releases partial admission on refusal. A zero alternate
     /// width uses the primary width for every alternate.

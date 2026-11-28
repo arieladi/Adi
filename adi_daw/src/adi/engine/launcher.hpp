@@ -235,6 +235,7 @@ public:
     /// Returns false before publication, on contention or on short storage.
     [[nodiscard]] bool readStatus(std::span<LaunchTrackStatus>, LaunchStatusHeader&) const noexcept;
     /// Driver only, at a graph boundary before consuming the next gestures.
+    [[nodiscard]] bool plainPinnedRun(std::int64_t track,std::uint64_t run) const noexcept;
     [[nodiscard]] bool anyRunningClip(const void*,
         bool (*matches)(const void*, std::int64_t track, std::int64_t clip, std::uint64_t run) noexcept) const noexcept;
 

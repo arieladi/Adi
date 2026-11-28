@@ -1975,6 +1975,191 @@ void pausedSupersessionReturnsToSameClock(bool nonconstant) {
             "equal clock across superseded B preserves old PCM and prepares a correct new start");
 }
 
+void pausedPinnedEnd() {
+    enum class Edit {Shorten, Tie, Behind, Regrow, Extend, ChangedStart, ChangedGain, DifferentHeldReader,
+                     MissingPins, InvalidEnd, Muted};
+    constexpr auto fileFrames=264000;
+    constexpr auto start=2400, initialEnd=194400, cursor=122400, elapsed=cursor-start;
+    constexpr auto stepTick=quarter;
+    constexpr auto ns=[](std::int64_t f) { return (f*1000000000+rate/2)/rate; };
+    std::vector<float> source(fileFrames);
+    for (std::size_t index=0;index<source.size();++index)
+        source[index]=.25f + static_cast<float>(index%349)*.0005f;
+    bool all=true;
+    for (const auto edit:{Edit::Shorten,Edit::Tie,Edit::Behind,Edit::Regrow,Edit::Extend,Edit::ChangedStart,Edit::ChangedGain,Edit::DifferentHeldReader,
+                          Edit::MissingPins,Edit::InvalidEnd,Edit::Muted}) {
+        const char* label=std::array{"shorten","tie","behind","covered-regrow","extend","changed-start","changed-gain","different-held-reader",
+                                   "missing-pins","invalid-end","muted"}[
+            static_cast<std::size_t>(edit)];
+        const bool muted = edit == Edit::Muted;
+        const bool malformed = edit == Edit::MissingPins || edit == Edit::InvalidEnd;
+        const bool adopted = !malformed && edit!=Edit::Extend && edit!=Edit::ChangedStart &&
+            edit!=Edit::ChangedGain && edit!=Edit::DifferentHeldReader;
+        auto end=cursor+2617;
+        if(edit==Edit::Tie) end=cursor;
+        if(edit==Edit::Behind) end=cursor-111;
+        if(edit==Edit::Extend) end=initialEnd+27317;
+        test::TempDirectory folder{"pinned-end",label};
+        auto store=residentLegacyRawSlot(folder,source,false,false);
+        pinUnwarpedOneShot(*store,ns(start),ns(initialEnd-start));
+        store.reset();
+        StoreError error{};
+        store=Store::open(folder.path()/"song.adi",error);
+        require(static_cast<bool>(store),"reopen actual saved pins");
+        auto& db=store->db();
+        Session session;
+        session.graph().setFadeFrames(0);
+        require(session.load(*store,{}, {2,rate,blockFrames}),"load a longer-than-warm-aperture pinned paged slot");
+        require(session.problems().empty(),"initial pager has no problems");
+        std::vector<float> heard(2*fileFrames+4096);
+        Playback playback{session,heard};
+        playback.paged=true;
+        scene(*store,session,10);
+        playback.through(elapsed);
+        const auto before=trackState(session);
+        auto oldSwaps=session.graph().stats().swaps;
+        require(before.clip==101 && before.run>0 && before.remainingSamples==initialEnd-cursor &&
+                session.transport().position()==elapsed && heard[elapsed-1]==source[cursor-1],
+                "initial physical cursor is validated by dense PCM and exact distance to End");
+
+        const auto saveEnd=[&](std::int64_t target,double clock) {
+            SQLite::Statement pins(db,"UPDATE clip_playback_details SET source_end_ns=? WHERE clip_id=101");
+            pins.bind(1,ns(target));
+            pins.exec();
+            SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,?) "
+                                      "ON CONFLICT(pos_ticks) DO UPDATE SET bpm=excluded.bpm");
+            tempo.bind(1,stepTick);
+            tempo.bind(2,clock);
+            tempo.exec();
+        };
+        auto prefixClock=120.;
+        auto liveGain=1.f;
+        if(edit==Edit::Regrow) {
+            liveGain=.75f;
+            require(session.postLaunchClipGainEdit({1,101,session.launchIncarnation(),before.run,liveGain,ClipUpdateRate::None}),
+                    "keep a live gain on the actual raw run across both End changes");
+        }
+        auto playhead=playback.first;
+        if(edit==Edit::DifferentHeldReader) {
+            db.exec("UPDATE clips SET gain_db=-6.020599913279624 WHERE id=101");
+            saveEnd(initialEnd,140);
+            require(session.refresh(*store),"stage a same-geometry, changed-gain bank");
+            session.transport().play(false);
+            playback.through(++playhead);
+            require(trackState(session).run==before.run && session.beginRender().bpmAtTick(stepTick)==140,
+                    "the declared current bank has changed, while the actual 120 BPM raw reader lease remains");
+            oldSwaps=session.graph().stats().swaps;
+            prefixClock=140;
+        }
+        saveEnd(end,150);
+        if(edit==Edit::ChangedStart) db.exec("UPDATE clip_playback_details SET content_offset_ns=80000000 WHERE clip_id=101");
+        if(edit==Edit::ChangedGain) db.exec("UPDATE clips SET gain_db=-6.020599913279624 WHERE id=101");
+        if(edit==Edit::MissingPins)
+            db.exec("UPDATE clip_playback_details SET source_end_ns=NULL WHERE clip_id=101");
+        if(edit==Edit::InvalidEnd)
+            db.exec("UPDATE clip_playback_details SET source_end_ns=25000000 WHERE clip_id=101");
+        if(muted) db.exec("UPDATE clips SET muted=1 WHERE id=101");
+        require(session.refresh(*store),"publish the saved End with a new clock");
+        require(session.beginRender().bpmAtTick(stepTick)==prefixClock &&
+                session.graph().stats().swaps==oldSwaps,"a rolling End change cannot silently switch reader");
+        session.transport().play(false);
+        playback.through(++playhead);
+        auto actualClock=session.beginRender().bpmAtTick(stepTick);
+        bool exact=session.transport().position()==elapsed && trackState(session).run==before.run &&
+            (adopted ? actualClock==150 && session.graph().stats().swaps>oldSwaps
+                     : actualClock==prefixClock && session.graph().stats().swaps==oldSwaps);
+        (void)session.graph().collect();
+
+        if(edit==Edit::Regrow) {
+            const auto prior=actualClock;
+            end=cursor+40037;
+            saveEnd(end,155);
+            require(session.refresh(*store),"regrow only inside the original held reader coverage");
+            playback.through(playback.first+1);
+            actualClock=session.beginRender().bpmAtTick(stepTick);
+            exact=exact && prior==150 && actualClock==155 && trackState(session).run==before.run;
+            (void)session.graph().collect();
+        }
+        const auto resume=playback.first;
+        session.transport().play();
+        const auto expectedStop=muted ? 0 : adopted ? std::max(0,end-cursor) : 16;
+        playback.through(resume+expectedStop+1);
+        for(auto i=0;i<expectedStop;++i)
+            exact=exact && heard[static_cast<std::size_t>(resume+i)]==source[static_cast<std::size_t>(cursor+i)]*liveGain;
+        const auto endState=trackState(session);
+        if(muted) {
+            exact=exact && heard[static_cast<std::size_t>(resume)]==0;
+        } else if(adopted) {
+            exact=exact && heard[static_cast<std::size_t>(resume+expectedStop)]==0 &&
+                endState.clip==0 && playback.count==2 && playback.edges[1].sample==elapsed+expectedStop;
+        } else {
+            exact=exact && endState.run==before.run && session.beginRender().bpmAtTick(stepTick)==prefixClock &&
+                heard[static_cast<std::size_t>(resume+expectedStop)]==source[static_cast<std::size_t>(cursor+expectedStop)];
+            OpRequest stop;
+            stop.opType="session.stopTrack";
+            stop.payload={{"track",1},{"incarnation",session.launchIncarnation()}};
+            require(OpJournal(*store).commit(stop).ok,"explicitly end the old reader's run");
+            playback.through(playback.first+2);
+            exact=exact && session.beginRender().bpmAtTick(stepTick)==150 && trackState(session).clip==0;
+            if(malformed) {
+                saveEnd(end,150);
+                require(session.refresh(*store),"restore the bad geometry after old run Stop");
+                playback.through(playback.first+1);
+                exact=exact && session.problems().empty();
+            }
+            const auto restart=playback.first;
+            scene(*store,session,10);
+            const auto restartStart=edit==Edit::ChangedStart ? 3840 : start;
+            const auto multiplier=edit==Edit::ChangedGain || edit==Edit::DifferentHeldReader ? .5f : 1.f;
+            const auto beyond=edit==Edit::Extend ? (initialEnd+64-restartStart) : 16;
+            playback.through(restart+beyond+1);
+            for(auto i=0;i<=beyond;++i)
+                exact=exact && heard[static_cast<std::size_t>(restart+i)]==source[static_cast<std::size_t>(restartStart+i)]*multiplier;
+        }
+        const auto persisted= db.execAndGet("SELECT source_end_ns FROM clip_playback_details WHERE clip_id=101").getInt64();
+        exact=exact && persisted==ns(end) && callbackAllocations==0 && audio::callbackFileIo.load()==0;
+        std::printf("Pinned End %s oldEnd %d newEnd %d held %d clock %.0f resume %.7f wanted %.7f "
+                    "remaining %lld, clip %lld, edges %zu, exact %d\n",
+                    label,initialEnd,end,cursor,actualClock,static_cast<double>(heard[static_cast<std::size_t>(resume)]),
+                    expectedStop ? static_cast<double>(source[cursor]*liveGain) : 0.,
+                    static_cast<long long>(endState.remainingSamples),static_cast<long long>(endState.clip),playback.count,exact);
+        all=all && exact;
+    }
+    require(all,"paused End changes use only the actual raw reader extent and preserve exact phase and stopping");
+
+    for(const auto physicalRate:{static_cast<unsigned>(rate),2u*static_cast<unsigned>(rate)}) {
+        test::TempDirectory folder{"pinned-end","aperture-metadata"};
+        auto store=residentLegacyRawSlot(folder,source,false,false);
+        pinUnwarpedOneShot(*store,ns(start),ns(initialEnd-start));
+        // Make the saved rate stale without making the file's saved content
+        // identity stale. Reader eligibility must follow the open source.
+        if(physicalRate!=rate) {
+            const auto path=folder.path()/"dense.wav";
+            audio::WavWriter wav(path,physicalRate,1,audio::WavFormat::Float32);
+            wav.write(source.data(),static_cast<std::uint32_t>(source.size()));
+            wav.close();
+            const auto hash=media::blake3File(path);
+            require(static_cast<bool>(hash),"hash the real nonnative WAV");
+            SQLite::Statement identity(store->db(),"UPDATE media_files SET hash_blake3=? WHERE id=101");
+            identity.bind(1,hash.hex);
+            identity.exec();
+        }
+        const auto model=rows::readModel(*store);
+        const auto project=readClipProject(*store,model,true);
+        const auto clock=TempoMap::fromRows(model.tempo);
+        std::vector<std::string> problems;
+        const auto bank=prepareStoredLaunchProject(*project,clock,rate,2,blockFrames,1,problems);
+        const auto* clip=bank ? bank->clip(101) : nullptr;
+        require(clip && clip->pageReader() && problems.empty() && clip->frames()==initialEnd,
+                "both files build the same declared pager extent");
+        const auto confirmed=clip->pageReader()->nativeRawEnd(101);
+        require(confirmed==(physicalRate==rate ? initialEnd : -1),
+                "reader eligibility checks actual native PCM geometry rather than the stored rate or claimed extent");
+        std::printf("Pinned End aperture file %u Hz declared End %d, confirmed %lld\n",
+                    physicalRate,initialEnd,static_cast<long long>(confirmed));
+    }
+}
+
 void pausedSupersessionAdoptsChangedClock(float originalGain, bool capture) {
     test::TempDirectory folder{"session_unwarped_one_shot","different-clock-pause"};
     auto store = sceneProject(folder.path());
@@ -4540,6 +4725,7 @@ int main() {
         fadedLegacyRawSceneAtFirstAdoption(true);
         retainPagedOneShotOnSlotRefresh();
         relaunchEditedPinnedOneShot();
+        pausedPinnedEnd();
         pausedSupersessionReturnsToSameClock(false);
         pausedSupersessionReturnsToSameClock(true);
         pausedSupersessionAdoptsChangedClock(1.0f,false);

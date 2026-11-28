@@ -37,6 +37,7 @@ public:
     }
     [[nodiscard]] bool hasClip(std::int64_t clip) const noexcept;
     [[nodiscard]] std::int64_t firstFrame(std::int64_t clip) const noexcept;
+    [[nodiscard]] std::int64_t nativeRawEnd(std::int64_t clip) const noexcept; // owner only
     [[nodiscard]] std::int32_t latencySamples(std::int64_t clip) const noexcept;
     /// Owner query after prime for a newly published worker-backed bank.
     [[nodiscard]] bool allWorkerPhasesPrimed(std::int64_t clip) const noexcept;

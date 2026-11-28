@@ -54,6 +54,7 @@ struct ClipProject {
     std::unordered_map<std::int64_t, fs::path> hints;
     NoteExpressionsRead noteExpressions;
     std::optional<launch::LaunchData> session;
+    std::vector<std::int64_t> audibleSlotClipIds;
 };
 std::shared_ptr<const ClipProject> readClipProject(const Store& store, const rows::Model& rows, bool readSession) {
     auto p = std::make_shared<ClipProject>(); p->rows = rows;
@@ -65,7 +66,12 @@ std::shared_ptr<const ClipProject> readClipProject(const Store& store, const row
     SQLite::Statement q(store.db(), "SELECT id,abs_path_hint FROM media_files WHERE abs_path_hint IS NOT NULL");
     while (q.executeStep()) p->hints.emplace(q.getColumn(0).getInt64(), utf8Path(q.getColumn(1).getString()));
     p->noteExpressions=readNoteExpressions(store);
-    if (readSession) p->session = launch::readLaunchData(store, rows);
+    if (readSession) {
+        p->session = launch::readLaunchData(store, rows);
+        for (const auto& clip : rows.slotClips)
+            if (clip.kind == "audio" && !clip.muted) p->audibleSlotClipIds.push_back(clip.id);
+        std::sort(p->audibleSlotClipIds.begin(),p->audibleSlotClipIds.end());
+    }
     return p;
 }
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject& project) noexcept {
@@ -80,6 +86,15 @@ bool sameStoredLaunchSources(const ClipProject& a, const ClipProject& b) {
         std::ranges::equal(a.session->scenes(), b.session->scenes()) &&
         std::ranges::equal(a.session->slots(), b.session->slots()) &&
         std::ranges::equal(a.session->settingsRows(), b.session->settingsRows());
+}
+
+bool declaresAudibleLaunchClip(const ClipProject& project,std::int64_t track,std::int64_t scene,
+                               std::int64_t clip) noexcept {
+    if (!project.session || project.audibleSlotClipIds.empty()) return false;
+    const auto* cell = project.session->findSlotForClip(clip);
+    const auto* ids = project.audibleSlotClipIds.data();
+    return cell && cell->key == launch::SlotKey{track,scene} &&
+        std::binary_search(ids,ids + project.audibleSlotClipIds.size(),clip);
 }
 
 static bool sameStoredAudioBacking(const ClipProject& a, const ClipProject& b, std::int64_t id) {
@@ -1988,6 +2003,38 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
                             pcm.push_back(*prior);
                             continue;
                         }
+                        // This reader was already adopted. Its prepared raw
+                        // aperture can remain wider than the new logical End.
+                        // An extension outside that aperture is never reused.
+                        if (!preparedBpm && adoptedRawBank.source && adoptedRawBank.bank &&
+                            !physicalLoop && !clip->loopEnabled && !clip->aliasOf && !setting.legato &&
+                            !setting.clipFade && setting.mode == LaunchMode::Trigger && !setting.follow.enabled &&
+                            audioRow != original.rows.audioClips.end() && !audioRow->reverse &&
+                            wholeRawSourceRate(*audioRow,original.rows.media) == rate &&
+                            endFrame <= audioRow->srcLenFrames && sameStoredAudioBacking(*adoptedRawBank.source,original,clip->id)) {
+                            const auto& oldRows = adoptedRawBank.source->rows.slotClips;
+                            const auto oldRow = std::ranges::find(oldRows,clip->id,&rows::Clip::id);
+                            const auto slots = adoptedRawBank.bank->view().slots;
+                            const auto old = std::ranges::find(slots,clip->id,&LaunchSlot::clip);
+                            const auto* previousAudio = adoptedRawBank.bank->clip(clip->id);
+                            if (oldRow != oldRows.end() && oldRow->sourceEndNs && old != slots.end() && previousAudio &&
+                                old->track == prepared.track && old->scene == prepared.scene &&
+                                old->physicalStartFrame == startFrame && old->physicalFrames > 3 * ClipPlayback::readAheadFrames(rate) &&
+                                prepared.physicalFrames > 3 * ClipPlayback::readAheadFrames(rate) &&
+                                !old->physicalLoopBeginFrame && !old->physicalLoopEndFrame && !old->legato &&
+                                !old->fade && old->mode == LaunchMode::Trigger && previousAudio->pageReader() &&
+                                previousAudio->latencySamples() == 0 && !previousAudio->legacyRaw() &&
+                                previousAudio->pageReader()->matchesFormat(rate,channels,maxFrames) &&
+                                static_cast<std::uint64_t>(endFrame) <= previousAudio->frames() &&
+                                endFrame <= previousAudio->pageReader()->nativeRawEnd(clip->id)) {
+                                auto unchanged = *oldRow;
+                                unchanged.sourceEndNs = clip->sourceEndNs;
+                                if (unchanged == *clip) {
+                                    pcm.push_back(*previousAudio);
+                                    continue;
+                                }
+                            }
+                        }
                         if (!hasPreparedClock && !allowColdPinnedPages && !warmPhysicalWindow)
                             throw std::runtime_error("Session unwarped source needs an identical running page bank");
                     }
@@ -2168,6 +2215,17 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
 std::vector<Node*> ClipPlayback::sourcesFor(std::int64_t id) {
     for(auto& t:impl_->tracks) if(t->track==id) return {t.get()};
     return {};
+}
+
+std::int64_t ClipPlayback::nativeRawEnd(const Node& node) noexcept {
+    if (audio::onAudioThread) return -1;
+    const auto* track = dynamic_cast<const TrackSource*>(&node);
+    if (!track || track->clips.size() != 1) return -1;
+    const auto& clip = *track->clips[0];
+    if (clip.warp || clip.r3Warp || clip.streamingWarp || clip.reversedUnityR3 || clip.progressive ||
+        !clip.reader || clip.rate != clip.sourceRate || clip.reverse || clip.start != 0 ||
+        clip.sourceStart != 0 || clip.offset != 0 || clip.loopLength != 0) return -1;
+    return std::min(clip.end,clip.pageSourceEnd());
 }
 
 void ClipPlayback::prefetchSource(Node& node, std::span<const Transport> candidates) noexcept {

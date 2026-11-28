@@ -96,6 +96,11 @@ std::int64_t LaunchPagedAudio::firstFrame(std::int64_t clip) const noexcept {
     return found ? found->source.firstFrame : -1;
 }
 
+std::int64_t LaunchPagedAudio::nativeRawEnd(std::int64_t clip) const noexcept {
+    const auto* item = find(clip);
+    return item ? std::min(item->source.endFrame,ClipPlayback::nativeRawEnd(*item->playback)) : -1;
+}
+
 std::int32_t LaunchPagedAudio::latencySamples(std::int64_t clip) const noexcept {
     const auto* source = find(clip);
     return source ? source->latency : 0;
