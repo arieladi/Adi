@@ -21383,3 +21383,80 @@ seven stops finds.
 | `docs/SANITY-CHECK.md` | SC-479 closes as not pursued when d1 lands; SC-470 stands |
 | `collab/README.md` | ADR 0270 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0271 |
+
+## ADR-0271 — A song's audio files: what is kept, the trash, where imports live, frozen audio as kept files, the recording's rate, a package to move a song, and no ban on sync folders — `DECIDED` (2026-11-28) — **DIRECTOR'S ANSWERS OF 28 NOVEMBER ("V a, W a, X a, Y a, Z a, AA a"); ADDS TO ADR-0127, ADR-0203 d13 AND ADR-0270**
+
+**What this records.** Win put to the director's outside panel how ADI stores, plays, freezes, exports and
+saves audio, with eight points not yet decided. The panel answered; win brought six choices and took the
+rest as its reading. His answers are decisions 1 to 6; his own word is decision 7.
+
+### Decisions
+
+1. **Trashed files are removed only when the user empties the trash ("V a").** A purge by age exists as
+   a setting, off by default.
+2. **An imported file is copied into the song's folder by default ("W a"),** with an explicit "use in
+   place" for large libraries. A file used in place is named in every check before a song is moved.
+   Recordings and renders always go into the song's folder.
+3. **One copy for each song ("X a").** Inside a song a file used many times is stored once, by its
+   hash. A store shared between songs may come later as an option behind the same interface; "one song is
+   one folder" stays true.
+4. **Frozen and bounced audio are kept files ("Y a"),** never evicted. A frozen track plays where its
+   plug-in is missing. The recipe key of a render says that two renders are the same; it is no licence to
+   delete one. Only what can always be made again is evictable: decoded audio, analysis, overviews.
+5. **A take is recorded at the audio device's rate ("Z a"),** without loss, and converted for playback and
+   in renders. Renders are at the project's rate. Samples that clipped at the input are marked.
+6. **A song is moved by a package ("AA a"):** one command gathers a consistent copy of the project, every
+   file it refers to, a list of hashes and facts, and the plug-ins it uses, and verifies it. The files that
+   Undo's reachable history needs are included by default, with the size shown and "the present state
+   only" offered. What can be rebuilt on the other side is left out.
+7. **A project may sit in a synced folder or on a network drive.** His words: "i have no real issue with
+   project file that sit in a sync folder or on a network drive only if it makes problems or performance
+   issue we can put some warning but no blocking or limiting for no reason". ADI refuses nothing there. It
+   warns only when it sees a real fault: a write that fails or is slow enough to matter, a file changed
+   under it by something else, a lock it cannot take. The panel's rule that the working file must never be
+   in such a place is not taken.
+
+### Win's readings from the panel's answers, his to strike
+
+8. **One rule for Undo and for removing files.** A file is kept while the present state, a snapshot, a
+   reachable branch of the history or a running job refers to it. When the history is compacted or a
+   branch is dropped, what nothing refers to any more goes to a trash folder inside the song, with its
+   size shown. Nothing is deleted at once. A take that was undone stays in reach until then.
+9. **Audio does not count toward the cap of Undo** (ADR-0203 d13, ADR-0269 d12). The journal holds
+   references; the cap measures the journal.
+10. **A background job holds the files it reads** for as long as it runs, as well as its snapshot of the
+    project (ADR-0270 d4).
+11. **A hash is pending or verified.** A file plays at once; its hash is made in the background. Finding
+    a moved file again uses verified hashes only. A match by name and size may be offered and is never
+    applied by itself. Redo checks the hash before it restores a reference.
+12. **An export is written under a temporary name** and takes its real name only when it is whole.
+13. **Before a recording starts ADI checks the free space,** and when space runs out it stops cleanly and
+    says what was saved. A gap caused by a slow disk is written into the take and shown.
+14. **The promise is worded as it can be kept:** ADI never silently discards audio that was committed,
+    and says what it could not recover, with the longest loss after a crash stated as a number. The tests
+    behind it: a kill at every step of a take and of a freeze; write and space faults at random points;
+    reachable files recomputed and compared with the disk after random edits, Undo, Redo, branches and
+    compaction; every backup restored and checked; one bit flipped in a file; a package opened on a clean
+    machine without the plug-ins; a renamed folder found again and an impostor of the same name and size
+    refused; one conversion only from device rate to render; recording, playback, a background bounce and
+    analysis at once, with every overflow counted in the take.
+
+**To check in the code first (handed to the reviews of saving and of recording).** Whether the timed
+backup copies the project file while it is open and so can miss what is still in the database's side
+file; whether an overflow of the recorder's buffer is written into the take or lost.
+
+**Parked, each a row of the deferred register when he says so.** A second hash of the decoded sound, so a
+file that was only re-tagged is still found; sending a collaborator only the missing pieces of a large
+file; a check of the files against their hashes while ADI is idle.
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0127 | the hash has a state, pending or verified (d11); one copy for each song (d3) |
+| ADR-0203 d13; ADR-0269 d12 | audio is outside the cap; what leaves the history goes to the trash (d8, d9) |
+| ADR-0270 d4 | a job holds its files as well as its snapshot (d10) |
+| PLAN TM-FC-03 | the recipe key identifies a render and never evicts one (d4) |
+| PLAN PD-02 | Collect All and Save becomes the package of d6 |
+| `collab/README.md` | ADR 0271 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0272 |
