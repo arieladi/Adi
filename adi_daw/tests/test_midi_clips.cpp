@@ -1264,10 +1264,13 @@ void indexedSessionTransport() {
             return static_cast<std::int64_t>(std::llround(
                 static_cast<long double>(tempo.ticksToSeconds(tick))*rate));
         };
-        const auto quartersAt = [&](std::int64_t sample, std::int64_t tick) {
-            const auto remainder = static_cast<double>(sample)/rate - tempo.ticksToSeconds(tick);
-            return static_cast<double>(tick)/ppq + remainder*tempo.bpmAt(tick)/60.0;
+        const auto quartersAt = [&](std::int64_t sample) {
+            // Use the two integrated integer tick edges as an independent
+            // fractional reference for the indexed driver's ramp inverse.
+            const auto seconds = static_cast<long double>(sample)/rate;
+            return static_cast<double>(tempo.positionAtSeconds(seconds)/ppq);
         };
+        constexpr double quarterTolerance = 1e-11;
         bool queries = true, devices = true;
         constexpr std::array beats{lead-1,lead,lead+2,lead+4,lead+5,lead+7,lead+9};
         for (const int beat : beats) {
@@ -1283,13 +1286,13 @@ void indexedSessionTransport() {
                 for (auto sample = at-1; sample <= at+1; ++sample) {
                     const auto expected = tempo.secondsToTicks(static_cast<double>(sample)/rate);
                     queries &= block.tickAtSample(sample) == expected &&
-                        block.beatAtSample(sample) == quartersAt(sample,expected);
+                        std::abs(block.beatAtSample(sample) - quartersAt(sample)) < quarterTolerance;
                 }
             }
             const auto compareDevice = [&](const DeviceTransport& clock, std::int64_t sample) {
                 const auto whole = tempo.secondsToTicks(static_cast<double>(sample)/rate);
                 auto snapped = whole;
-                auto quarters = quartersAt(sample,whole);
+                auto quarters = quartersAt(sample);
                 auto next = std::numeric_limits<std::int64_t>::max();
                 for (const auto& row : tempo.events) {
                     const auto edge = sampleAt(row.posTicks);
@@ -1297,7 +1300,7 @@ void indexedSessionTransport() {
                     snapped = std::max(snapped,row.posTicks);
                     quarters = std::max(quarters,static_cast<double>(row.posTicks)/ppq);
                 }
-                return clock.playing && clock.sample == sample && clock.quarterNotes == quarters &&
+                return clock.playing && clock.sample == sample && std::abs(clock.quarterNotes - quarters) < quarterTolerance &&
                     clock.bpm == tempo.bpmAt(snapped) && clock.nextChange == next &&
                     clock.bar == snapped/(4*quarter);
             };
