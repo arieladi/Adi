@@ -727,6 +727,59 @@ void exactHeldFadeDurations() {
         }
     }
 }
+void exactHeldLegacySourceRange() {
+    constexpr std::int64_t quarter=textproj::kPPQ, tie=3003, lapTicks=6006;
+    constexpr std::int64_t placement=24000, source=17;
+    constexpr auto round=[](std::int64_t ticks) { return (ticks*24000+quarter/2)/quarter; };
+    static_assert(tie*24000*2==25*quarter && round(lapTicks)==25);
+    enum class Source { Offset, Loop, End, Physical };
+    for (const auto shape : {Source::Offset,Source::Loop,Source::End,Source::Physical}) {
+        for (const int delta : {-1,0,1}) {
+            const auto tick=tie+delta;
+            Fixture f(48000,2,10000);
+            f.add(1,0,24000,source,9000);
+            {
+                auto& db=f.store->db();
+                db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+                SQLite::Statement row(db,
+                    "UPDATE clips SET time_base=0,pos_ns=NULL,length_ns=NULL,pos_ticks=?,length_ticks=?,"
+                    "content_offset_ticks=?,loop_enabled=?,loop_start_ticks=?,loop_len_ticks=? WHERE id=1");
+                const auto looping=shape==Source::Loop || shape==Source::Physical;
+                row.bind(1,quarter);row.bind(2,quarter);row.bind(3,shape==Source::End ? 0 : tick);
+                row.bind(4,looping ? 1 : 0);row.bind(5,tick);row.bind(6,lapTicks);row.exec();
+                if (shape==Source::End) {
+                    SQLite::Statement end(db,"INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(1,?)");
+                    end.bind(1,tick);end.exec();
+                }
+                if (shape==Source::Physical) {
+                    SQLite::Statement pins(db,"INSERT INTO clip_playback_details(clip_id,content_offset_ns,loop_begin_ns,loop_end_ns) VALUES(1,?,?,?)");
+                    pins.bind(1,ns(5));pins.bind(2,ns(5));pins.bind(3,ns(20));pins.exec();
+                }
+            }
+            StoreError error{};
+            f.store.reset();
+            f.store=Store::open(f.dir.path()/"session.adi",error);
+            if (!f.store) throw std::runtime_error(toString(error));
+            f.load(64);
+            f.session.transport().locate(placement);
+            const auto heard=f.render(64);
+            const auto loopWidth=round(tick+lapTicks)-round(tick);
+            bool exact=f.session.problems().empty() && f.session.clips()->underrunSamples()==0;
+            for (std::int64_t frame=0;frame<64;++frame) {
+                const auto offset=shape==Source::Physical ? 5+frame%15 : shape==Source::Loop ? round(tick)+frame%loopWidth :
+                    shape==Source::Offset ? round(tick)+frame : frame;
+                const auto silent=shape==Source::End && frame>=round(tick);
+                for (std::size_t channel=0;channel<2;++channel) {
+                    const auto want=silent ? 0.0f : f.media[static_cast<std::size_t>(source+offset)*2+channel];
+                    exact=exact && heard[channel*64+static_cast<std::size_t>(frame)]==want;
+                }
+            }
+            std::printf("Held legacy source %d, delta %d, projected sample %lld, exact %d\n",
+                        static_cast<int>(shape),delta,static_cast<long long>(round(tick)),exact);
+            check(exact,"saved legacy source offset, loop or exclusive End uses the exact device clock");
+        }
+    }
+}
 void properties() {
     Fixture f;f.add(1,0,500,10,1000);f.add(2,0,500,10,1000);f.add(3,0,500,10,1000);
     f.store->db().exec("UPDATE clips SET gain_db=-6.020599913279624 WHERE id=1; UPDATE clips SET muted=1 WHERE id=3; UPDATE audio_clips SET channel_mode=2 WHERE clip_id=2");
@@ -2315,6 +2368,7 @@ int main(int argc,char** argv) {
         if(only=="all" || only=="fades"){editedFades();shortenedFade();resizeClampsFades();}
         if(only=="all" || only=="fade-lead")editedFadesUseSavedTempoLeadIn();
         if(only=="all" || only=="fade-held")exactHeldFadeDurations();
+        if(only=="all" || only=="source-held")exactHeldLegacySourceRange();
         if(only=="all" || only=="split"){splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
         if(only=="all" || only=="seeks")seeksAndStalls();
         if(only=="all" || only=="conversion"){conversion();stereoConversionMatchesSinc();}
