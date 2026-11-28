@@ -1191,7 +1191,7 @@ std::optional<std::size_t> Launcher::planTimedSceneActions(const LaunchBlock& bl
         if (target.physicalFrames <= 0 &&
             (!target.legato || !previous || !run.serial || previous->clip == target.clip ||
              lap.startFrame >= 0 || loops(target) || loops(*previous) || !block.tickAtSample ||
-             atSample(block,block.sample) != scene.tick || sourceTick < previous->startTick ||
+             sourceTick < previous->startTick ||
              sourceTick >= sourceEnd(*previous))) return {};
         auto cue = cueFromPrevious(target,previous,lap,run.frames-run.pcmAnchorFrame,sourceTick);
         // An idle track opens its first physical lap at saved Start. Keep

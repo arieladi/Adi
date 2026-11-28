@@ -868,7 +868,16 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
                 (!nativeWithSavedStop && (startCount != 2 || inherited != 2 ||
                                           actions[1 - index].cue.physicalFrame < 0)) ||
                 action.cue.physicalFrame >= 0 || ranges.cuePages || ranges.warpCuePages ||
-                !previous.tickAtSample || previous.tickAtSample(previous.clock,clockSample_) != tick) {
+                !previous.tickAtSample || !previous.sampleAtTick || !candidate.tickAtSample ||
+                previous.sampleAtTick(previous.clock,tick) != clockSample_) {
+                finish();
+                return false;
+            }
+            // A shared inverse preserves the captured run anchor even when the
+            // authored event rounds down to this sample.
+            const auto sampledTick = previous.tickAtSample(previous.clock,clockSample_);
+            if (sampledTick > tick || (nativeWithSavedStop && sampledTick != tick) ||
+                candidate.tickAtSample(candidate.clock,clockSample_) != sampledTick) {
                 finish();
                 return false;
             }
