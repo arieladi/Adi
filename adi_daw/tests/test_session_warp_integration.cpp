@@ -4723,10 +4723,12 @@ void longPagedLoopCuePages(bool holdCue, bool linked = false, bool noGrid = fals
         gate.arm.store(true,std::memory_order_release);
         const auto retainedTail = read(cue);
         const auto retainedHead = read(9600);
+        const auto disjointWhileHeld = gate.disjoint.load(std::memory_order_acquire);
+        const auto evictedWhileHeld = gate.evicted.load(std::memory_order_acquire);
         pages.releaseCue(102);
         std::printf("Leased loop: disjoint worker request %d, head evicted %d, tail %.6f, head %.6f\n",
-            gate.disjoint.load(),gate.evicted.load(),static_cast<double>(retainedTail),static_cast<double>(retainedHead));
-        require(gate.disjoint.load() && !gate.evicted.load() && retainedTail == -.6f && retainedHead == -.5f,
+            disjointWhileHeld,evictedWhileHeld,static_cast<double>(retainedTail),static_cast<double>(retainedHead));
+        require(disjointWhileHeld && !evictedWhileHeld && retainedTail == -.6f && retainedHead == -.5f,
                 "later speculative reads cannot release either mandatory cue page");
         return;
     }
