@@ -625,16 +625,13 @@ double expressionValueAt(const std::vector<ExpressionPoint>& points,double tick)
         (static_cast<double>(next->time_ticks)-static_cast<double>(before.time_ticks));
     return curveValue(before.value,next->value,x,before.curve,before.tension);
 }
-template <typename SecondsAt>
+template <typename SampleAt>
 void prepareExpression(Occurrence& note,const ExpressionCurves& curves,std::vector<ExpressionSample>& samples,
-                       const WarpArrangementClock& tempo,double rate,double originSeconds,const SecondsAt& secondsAt,
+                       const WarpArrangementClock& tempo,double rate,double originSeconds,const SampleAt& projectSample,
                        std::int64_t sourceStart,std::int64_t visibleStart) {
     constexpr auto tickLimit=std::int64_t{1}<<50;
     const auto step=static_cast<std::int64_t>(std::floor(rate/500.0));
-    const auto sampleAt=[&](std::int64_t tick) {
-        const double time=secondsAt(sourceStart+tick);
-        return checkedSample(std::max(0.0,time),rate);
-    };
+    const auto sampleAt=[&](std::int64_t tick) { return projectSample(sourceStart+tick); };
     const auto noteTickAt=[&](std::int64_t sample) {
         const auto tempoFrame=std::fma(-originSeconds,rate,static_cast<double>(sample));
         return tempo.tickAtFrame(tempoFrame)-static_cast<double>(sourceStart);
@@ -869,18 +866,17 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
                 (*clip.endMarkerTicks <= clip.contentOffsetTicks || *clip.endMarkerTicks > tickLimit))
                 throw std::runtime_error("invalid MIDI clip End marker; silent");
             const auto tempoAtOrigin = tempo.ticksToSeconds(origin);
-            // One conversion keeps note edges and curve knots on the same
-            // side of the sample rounding boundary.
-            const auto secondsAt = [&](std::int64_t tick) {
-                return startSeconds + tempo.ticksToSeconds(tick) - tempoAtOrigin;
-            };
-            const auto at = [&](std::int64_t local) {
-                const auto tick = origin + local;
+            // Share rounding between note edges and expression knots.
+            // Knots before the timeline origin need a nonnegative sample.
+            const auto sampleAt = [&](std::int64_t tick, bool clampNegative) {
                 if (clip.timeBase == 0) {
                     if (const auto held = tempo.exactPrefixSample(tick)) return *held;
                 }
-                return checkedSample(secondsAt(tick),rate);
+                const auto seconds = startSeconds + tempo.ticksToSeconds(tick) - tempoAtOrigin;
+                return checkedSample(clampNegative ? std::max(0.0,seconds) : seconds,rate);
             };
+            const auto at = [&](std::int64_t local) { return sampleAt(origin+local,false); };
+            const auto expressionAt = [&](std::int64_t tick) { return sampleAt(tick,true); };
             const auto clipEnd=clip.timeBase==0?at(length):checkedSample(endSeconds,rate);
             const auto clipStart = at(0);
             if (clipEnd > clipStart)
@@ -920,7 +916,7 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
                     if(const auto foundCurve=noteCurves.find({clip.id,stable});foundCurve!=noteCurves.end()) {
                         const auto sampleCount=source.expressionSamples.size();
                         try {prepareExpression(n,foundCurve->second,source.expressionSamples,tempo,rate,tempoOrigin,
-                                               secondsAt,origin+authoredStart,origin+on);}
+                                               expressionAt,origin+authoredStart,origin+on);}
                         catch(const std::exception& error) {
                             source.expressionSamples.resize(sampleCount);n.expression={};
                             expressionProblem=error.what();

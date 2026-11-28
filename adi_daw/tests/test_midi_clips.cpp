@@ -2600,6 +2600,117 @@ void expressionKnotFollowsNoteClock() {
 }
 
 
+void expressionHeldPrefixKnots() {
+    constexpr auto quarter = textproj::kPPQ;
+    constexpr auto heldKnot = std::int64_t{37180};
+    constexpr auto rampStart = quarter / 8;
+    constexpr auto rampKnot = 3 * quarter / 16;
+    constexpr auto absoluteKnot = std::int64_t{37425};
+    constexpr auto rampCadence = std::int64_t{4928};
+    constexpr auto absoluteCadence = std::int64_t{352};
+    constexpr double rampStartSample = 4410;
+    constexpr double absoluteStartSample = 227.50308;
+    constexpr double heldFramesPerTick = 7.0 / 1144.0;
+    Fixture f(44100,257);
+    f.clip(1,0,quarter / 2,quarter / 2);
+    f.clip(2,0,quarter / 32,quarter / 32);
+    auto& db = f.store->db();
+    db.exec("INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,75,0),(720720,75,1),(1441440,150,0);"
+            "UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,pos_ns=5158800,length_ns=15000000 WHERE id=2");
+    const auto note = [](std::uint64_t id, std::uint8_t key, std::int64_t start, std::int64_t duration) {
+        NoteRecord result{};
+        result.note_id = id;
+        result.key = key;
+        result.start_ticks = start;
+        result.dur_ticks = duration;
+        result.vel_on = 100;
+        result.vel_off = 64;
+        result.probability = 10000;
+        return result;
+    };
+    const auto heldNotes = writeStream<NoteRecord>(FourCC::Notes,
+        std::vector{note(42,60,0,quarter / 2),note(43,65,heldKnot,quarter / 32)});
+    const auto absoluteNotes = writeStream<NoteRecord>(FourCC::Notes,std::vector{note(44,70,0,quarter / 32)});
+    if (!f.store->putEventStream(1,"notes",heldNotes) || !f.store->putEventStream(2,"notes",absoluteNotes))
+        throw std::runtime_error("write held-prefix expression notes");
+    const auto point = [](std::int64_t tick, float value, Curve shape = Curve::Hold) {
+        ExpressionPoint result{};
+        result.time_ticks = tick;
+        result.value = value;
+        result.curve = static_cast<std::uint8_t>(shape);
+        return result;
+    };
+    const auto write = [&](int clip, int id, ExpressionDim dimension, std::span<const ExpressionPoint> points) {
+        const auto bin = writeStream<ExpressionPoint>(FourCC::Expression,points);
+        SQLite::Statement row(db,"INSERT INTO note_expression(clip_id,note_id,dimension,data) VALUES(?,?,?,?)");
+        row.bind(1,clip);
+        row.bind(2,id);
+        row.bind(3,static_cast<int>(dimension));
+        row.bind(4,bin.data(),static_cast<int>(bin.size()));
+        row.exec();
+    };
+    constexpr std::array dimensions{ExpressionDim::Pressure,ExpressionDim::Timbre,ExpressionDim::Pan};
+    for (std::size_t index=0;index<dimensions.size();++index) {
+        const std::array points{point(-1,.25f),point(heldKnot+static_cast<std::int64_t>(index)-1,.75f)};
+        write(1,42,dimensions[index],points);
+    }
+    const std::array rampPoints{point(rampStart,-24,Curve::Linear),point(rampKnot,-12)};
+    write(1,42,ExpressionDim::Gain,rampPoints);
+    const std::array absolutePoints{point(0,.25f,Curve::Linear),point(absoluteKnot,.75f)};
+    write(2,44,ExpressionDim::Timbre,absolutePoints);
+    f.store.reset();
+    StoreError error{};
+    f.store = Store::open(f.dir.path()/"session.adi",error);
+    if (!f.store) throw std::runtime_error("reopen the saved held-prefix expression project");
+    f.load();
+    const auto expectedRampKnot = std::llround(rampStartSample*(1+std::log(1.5)));
+    while (f.clock<=expectedRampKnot) f.render();
+    const auto heard = std::span(f.instrument->heard).first(f.instrument->count);
+    const auto attack = [&](std::uint16_t key) {
+        return std::ranges::find_if(heard,[&](const Heard& item) {
+            return item.e.type==EventType::NoteOn && item.e.dim==key;
+        });
+    };
+    const auto sustained = attack(60), nearby = attack(65), absolute = attack(70);
+    if (sustained==heard.end() || nearby==heard.end() || absolute==heard.end())
+        throw std::runtime_error("read the persisted note voices at the expression receiver");
+    const auto matches = [](const Heard& item, std::uint64_t voice, ExpressionDim dimension) {
+        return item.e.noteId==voice && item.e.type==EventType::NoteExpression &&
+               item.e.dim==static_cast<std::uint16_t>(dimension);
+    };
+    const auto position = [&](std::uint64_t voice, ExpressionDim dimension, double value) {
+        const auto event = std::ranges::find_if(heard,[&](const Heard& item) {
+            return matches(item,voice,dimension) && item.e.value==value;
+        });
+        return event==heard.end() ? std::int64_t{-1} : event->clock;
+    };
+    const auto checkCurve = [&](std::uint64_t voice, ExpressionDim dimension, std::int64_t sample, double value) {
+        return std::ranges::any_of(heard,[&](const Heard& item) {
+            return matches(item,voice,dimension) && item.clock==sample && std::abs(item.e.value-value)<1e-9;
+        });
+    };
+    const auto heldVoice = sustained->e.noteId;
+    const auto absoluteVoice = absolute->e.noteId;
+    const auto left = position(heldVoice,dimensions[0],.75), exact = position(heldVoice,dimensions[1],.75),
+               right = position(heldVoice,dimensions[2],.75);
+    const auto rampAt = position(heldVoice,ExpressionDim::Gain,-12);
+    const auto absoluteAt = position(absoluteVoice,ExpressionDim::Timbre,.75);
+    check(left==227 && exact==228 && right==228,"adjacent saved note expression knots follow the exact held prefix");
+    check(nearby->clock==228 && exact==nearby->clock,"the saved musical expression knot shares its nearby note's sample");
+    check(position(heldVoice,ExpressionDim::Timbre,.25)==0,"a signed pre-start expression point remains the initial note value");
+    check(rampAt==expectedRampKnot,"the saved expression knot within the later ramp uses the integrated projection");
+    const auto rampFraction = 2*std::expm1((rampCadence-rampStartSample)/rampStartSample);
+    check(checkCurve(heldVoice,ExpressionDim::Gain,rampCadence,-24+12*rampFraction),
+          "expression cadence inside the later ramp still uses a fractional tick");
+    check(absolute->clock==228 && absoluteAt==457,"absolute note expression retains the saved fractional clip offset");
+    const auto absoluteFraction = (absoluteCadence-absoluteStartSample)/(absoluteKnot*heldFramesPerTick);
+    check(checkCurve(absoluteVoice,ExpressionDim::Timbre,absoluteCadence,.25+.5*absoluteFraction),
+          "absolute note expression cadence still uses the displaced fractional clock");
+    std::printf("Expression held prefix: adjacent %lld/%lld/%lld, note %lld, ramp %lld, absolute %lld\n",
+                static_cast<long long>(left),static_cast<long long>(exact),static_cast<long long>(right),
+                static_cast<long long>(nearby->clock),static_cast<long long>(rampAt),static_cast<long long>(absoluteAt));
+}
+
 void expressionSamplesFollowTempoIntegral() {
     constexpr double rate = 48000;
     constexpr double tickFrames = 8.5;
@@ -2711,6 +2822,8 @@ int main(int argc,char** argv){
     try{if(only=="all"||only=="split")twoPointSplits();if(only=="all"||only=="controllers")sessionControllers();if(only=="all"||only=="active")activeFlag();if(only=="all"||only=="markers")sourceMarkers();if(only=="all"||only=="placement")placement();if(only=="all"||only=="cleanup")cleanup();if(only=="all"||only=="musical")musical();if(only=="all"||only=="pending")pendingRelease();if(only=="all"||only=="concurrent")concurrentPublication();if(only=="all"||only=="capacity")capacity();if(only=="all"||only=="overflow")overflowRelease();if(only=="all"||only=="ns"){nanosecondEnd();trimSourcePrefix();}if(only=="all"||only=="maximum")maximumLocate();if(only=="all"||only=="entry")loopEntry();if(only=="all"||only=="held")heldNote();}catch(const std::exception& e){check(false,e.what());}
     try { if (only == "all" || only == "knot-clock") expressionKnotFollowsNoteClock(); }
     catch (const std::exception& e) { check(false,e.what()); }
+    try { if (only == "all" || only == "expression-held-prefix") expressionHeldPrefixKnots(); }
+    catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "expression-ramp") expressionSamplesFollowTempoIntegral(); }
     catch (const std::exception& e) { check(false,e.what()); }
     try { if (only=="all" || only=="stored") storedSplitClock(); }
