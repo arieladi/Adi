@@ -47,6 +47,7 @@ struct PlacedPoint {
 struct AutomationClock;
 struct ClipEnvelope {
     std::int64_t clipId = 0, begin = 0, end = 0;
+    std::int64_t originNanos = -1;
     long double originTick = 0, originSeconds = 0, offsetTicks = 0;
     long double loopStart = 0, loopLength = 0;
     long double originWithOffsetSeconds = 0;

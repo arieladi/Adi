@@ -36,6 +36,7 @@ public:
     [[nodiscard]] double bpmAt(std::int64_t tick) const noexcept;
     [[nodiscard]] long double secondsAtPosition(long double tick) const noexcept;
     [[nodiscard]] long double positionAtSeconds(long double seconds) const noexcept;
+    [[nodiscard]] long double integratedSecondsAtPosition(long double tick) const noexcept;
     [[nodiscard]] double framesPerTickAt(double tick) const noexcept;
     /// Minimum and maximum over a half-open interval, including ramp limits.
     /// Used during owner-side source preparation.
