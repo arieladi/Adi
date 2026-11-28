@@ -377,7 +377,7 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     const auto explicitLimit = scheduled && !ordinaryWrapCandidate
         ? static_cast<std::int64_t>(wraps.positions.size()) : 1;
     if (resets <= explicitLimit || resets > (exactCueTickLimit-restart.tick)/step) return wraps;
-    const auto gridAtEnd = scheduled && looping && savedSpan == step;
+    const auto gridAtEnd = scheduled && savedSpan == step && (looping || untilFirst == untilEnd);
     const auto firstGridAtEnd = scheduled && looping && untilEnd == untilFirst;
     const auto savedMinimumFrames = period + (gridAtEnd ? 0 : 1);
     if ((gridAtEnd || firstGridAtEnd) && !pages.player().sourceEndAtLeast(sourceEnd)) return wraps;
