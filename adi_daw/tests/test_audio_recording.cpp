@@ -21,6 +21,7 @@
 #include <new>
 #include <thread>
 #include <utility>
+#include <vector>
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -1001,6 +1002,78 @@ void loopPunchKeepsEveryPass() {
         result.discard();
     }
 }
+// Parity row 29: with a Count-In a linear take begins only when it is done, at the launch
+// point, holding none of the input heard during it; with Punch-In it begins at the brace.
+// One callback crossing the whole Count-In and both punch edges, and the same input in
+// blocks that split the Count-In's end inside a callback.
+void linearTakeStartsAfterTheCountIn() {
+    for(const bool punchIn:{false,true})for(const bool oneBlock:{true,false}) {
+        test::TempDirectory directory{"audio_recording","linear_count_in"};
+        StoreError storeError{};
+        auto store=Store::createEmpty(directory.path()/"song.adi",storeError);
+        if(!store)throw std::runtime_error(toString(storeError));
+        store->db().exec("INSERT INTO tracks(id,kind,name,record_armed) VALUES"
+                         "(21,'audio','Audio',1),(9,'master','Main',0)");
+        Session session;
+        if(!session.load(*store,{},SessionSpec{2,48000,128}))throw std::runtime_error(session.error());
+        constexpr std::int64_t start=19,end=33,countIn=7;
+        OpRequest brace;
+        brace.opType="transport.setLoop";
+        const auto [startTick,endTick]=[&] {
+            auto clock=session.beginRender();
+            return std::pair{clock.tickAtSample(start),clock.tickAtSample(end)};
+        }();
+        brace.payload={{"on",false},{"start",startTick},{"end",endTick}};
+        OpRequest punch;
+        punch.opType="transport.setPunch";
+        punch.payload={{"in",punchIn},{"out",true}};
+        if(!OpJournal(*store).commit(brace).ok || !OpJournal(*store).commit(punch).ok || !session.refresh(*store))
+            throw std::runtime_error("could not set the linear punch range");
+        auto request=spec(directory.path());
+        request.sampleRate=48000;
+        request.targets={{21,{0}}};
+        std::string reason;
+        if(!session.startRecording(request,reason))throw std::runtime_error(reason);
+        session.transport().locate(0);
+        session.transport().countIn(countIn);
+
+        std::array<float,71> signal{},left{},right{};
+        for(std::size_t i=0;i<signal.size();++i)signal[i]=static_cast<float>(i+1)/128.f;
+        float* outputs[]{left.data(),right.data()};
+        std::int64_t physical=0;
+        for(const int frames:oneBlock?std::vector<int>{71}:std::vector<int>{5,5,61}) {
+            const float* inputs[]{signal.data()+physical};
+            AudioIo io{outputs,inputs,2,1,frames,physical};
+            session.process(io);
+            physical+=frames;
+            if(physical<=countIn)
+                check(session.recording().acceptedFrames()==0 && session.transport().countInRemaining()>0,
+                      "nothing is recorded while the Count-In runs [P:recording#29]");
+        }
+        const auto first=punchIn?start:std::int64_t{0};
+        const auto frames=static_cast<std::uint64_t>(end-first);
+        check(session.recording().acceptedFrames()==frames && session.transport().playing() &&
+              session.transport().position()==static_cast<std::int64_t>(signal.size())-countIn,
+              "the linear take starts after the Count-In (at the brace with Punch-In) and ends at Punch-Out");
+        auto& recorder=session.recording();
+        (void)recorder.poll();
+        AudioIo idle{outputs,nullptr,2,0,1,physical};
+        session.process(idle);
+        auto result=finish(recorder);
+        check(result.failure==RecordingFailure::None && result.startSample==first && result.frames==frames &&
+              result.gaps().empty(),
+              "the take is placed at the launch point, or at Punch-In, not at the Count-In's first beat [P:recording#29]");
+        if(result.hasAttachableAudio()) {
+            std::vector<float> recorded(static_cast<std::size_t>(frames));
+            audio::WavReader wav(result.tracks[0].file);
+            check(wav.frames()==frames &&
+                  wav.read(recorded.data(),static_cast<std::uint32_t>(frames))==frames &&
+                  std::equal(recorded.begin(),recorded.end(),signal.begin()+countIn+first),
+                  "the WAV holds the input from the Count-In's end (or Punch-In) to Punch-Out, none from during it");
+        }
+        result.discard();
+    }
+}
 void sessionLoopPasses() {
     for(const auto width:{Precision::Float32,Precision::Float64})for(const bool partialFirst:{false,true}) {
         test::TempDirectory directory{"audio_recording","session_loop"};StoreError storeError{};auto store=Store::createEmpty(directory.path()/"song.adi",storeError);
@@ -1113,7 +1186,7 @@ int main() {
         cancelReportsCleanupDenial();
 #endif
         stoppedDriverReleasesRetiredCapture();actualSessionBothWidths();punchCapturesOnlyTheBrace();
-        sessionLoopPasses();loopPunchKeepsEveryPass();loopClockChangeKeepsTheCapturedPrefix();
+        linearTakeStartsAfterTheCountIn();sessionLoopPasses();loopPunchKeepsEveryPass();loopClockChangeKeepsTheCapturedPrefix();
         loopBoundsAndCapacity();loopDiscontinuities();
     } catch(const std::exception& error) {
         check(false,error.what());
