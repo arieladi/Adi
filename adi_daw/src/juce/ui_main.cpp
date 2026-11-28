@@ -33,6 +33,7 @@
 #include "juce/juce_device_loader.hpp"
 #include "juce/plugin_search_settings.hpp"
 #include "app_audio_page.hpp"
+#include "adi/control/agent_runtime.hpp"
 #include "app_control.hpp"
 #include "app_midi_ports.hpp"
 #include "ui_backup_trash.hpp"
