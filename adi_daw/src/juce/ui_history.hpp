@@ -12,7 +12,8 @@ namespace adi::ui {
 // newest first, the ones undone greyed; a click on one, or Enter after the arrows, puts the project
 // back to just after it. ADI's history branches (ADR-0128): a step on another branch is shown with
 // its branch's name and greyed, and restoring it switches to that branch. The Snapshots page lists
-// saved versions independently of the retained steps, including compacted history points.
+// saved versions independently of the retained steps, including compacted history points. Kept
+// Redo lines also have their own rows, restoring the captured state rather than replaying a step.
 class UndoHistoryPanel final : public juce::Component, private juce::ListBoxModel {
   public:
     UndoHistoryPanel();
@@ -22,6 +23,7 @@ class UndoHistoryPanel final : public juce::Component, private juce::ListBoxMode
     // Transaction zero selects the original project state.
     std::function<bool(std::int64_t txnId)> restore;
     std::function<bool()> restoreOpening;
+    std::function<bool(std::int64_t branchId)> restoreKeptRedo;
     std::function<bool(std::int64_t snapshotId)> revertSnapshot, removeSnapshot;
     std::function<bool(std::int64_t snapshotId, const std::string &)> renameSnapshot;
     // The last row, as Live lists "Open Live Set" first in its history ("Creating or opening a Set is
@@ -34,12 +36,13 @@ class UndoHistoryPanel final : public juce::Component, private juce::ListBoxMode
     void refresh();
     void paint(juce::Graphics &) override;
     void resized() override;
-    // One row: a step, as the list shows it.
+    // A step, opening point, or kept Redo line in the Steps tab.
     struct Row {
         std::int64_t txnId = 0;
         std::string label, detail; // the step's label; its branch and snapshot names
         bool applied = false, current = false, otherBranch = false, root = false;
         juce::String time;
+        std::optional<std::int64_t> keptRedoBranchId;
     };
     const std::vector<Row> &rows() const noexcept { return rows_; }
     // Restores the row at `index` (Enter on the selected row does it too).
@@ -52,13 +55,15 @@ class UndoHistoryPanel final : public juce::Component, private juce::ListBoxMode
     const std::vector<SnapshotRow> &snapshots() const noexcept { return snapshots_; }
     juce::ListBox list;
     juce::TextButton stepsTab{"Steps"}, snapshotsTab{"Snapshots"};
+    juce::TextButton restoreKeptRedoButton{"Restore"};
     juce::TextButton revertButton{"Revert"}, renameButton{"Rename"}, removeButton{"Remove"}, cancelButton{"Cancel"};
     juce::TextEditor snapshotName;
     static constexpr int kRowHeight = 21;
 
   private:
     void showSnapshots(bool);
-    void updateSnapshotActions();
+    void updateActions();
+    const Row *stepRow(int index) const noexcept;
     const SnapshotRow *selectedSnapshot() const;
     void revertSelectedSnapshot();
     void renameSelectedSnapshot();

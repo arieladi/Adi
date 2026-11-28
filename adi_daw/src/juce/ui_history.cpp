@@ -18,12 +18,18 @@ UndoHistoryPanel::UndoHistoryPanel() {
     addAndMakeVisible(list);
     for (auto *tab : {&stepsTab, &snapshotsTab})
         addAndMakeVisible(tab);
-    for (auto *button : {&revertButton, &renameButton, &removeButton, &cancelButton})
+    for (auto *button : {&restoreKeptRedoButton, &revertButton, &renameButton, &removeButton, &cancelButton})
         addChildComponent(button);
     addChildComponent(snapshotName);
     snapshotName.setTitle("Snapshot name");
+    restoreKeptRedoButton.setTitle("Restore Kept Redo");
     stepsTab.onClick = [this] { showSnapshots(false); };
     snapshotsTab.onClick = [this] { showSnapshots(true); };
+    restoreKeptRedoButton.onClick = [this] {
+        const auto index = list.getSelectedRow();
+        if (const auto *row = stepRow(index); !showSnapshots_ && row && row->keptRedoBranchId)
+            restoreRow(index);
+    };
     revertButton.onClick = [this] { revertSelectedSnapshot(); };
     renameButton.onClick = [this] { renameSelectedSnapshot(); };
     removeButton.onClick = [this] {
@@ -50,14 +56,14 @@ void UndoHistoryPanel::refresh() {
     error_.clear();
     if (!read) {
         list.updateContent();
-        updateSnapshotActions();
+        updateActions();
         return;
     }
     const auto timeline = read();
     if (!timeline.error.empty()) {
         error_ = timeline.error;
         list.updateContent();
-        updateSnapshotActions();
+        updateActions();
         return;
     }
     std::map<std::int64_t, std::string> branchNames;
@@ -106,6 +112,18 @@ void UndoHistoryPanel::refresh() {
             rows_.push_back(std::move(origin));
         }
     }
+    // Kept Redo lines have a captured state even if no step identifies their old tip.
+    for (auto branch = timeline.branches.rbegin(); branch != timeline.branches.rend(); ++branch) {
+        if (!branch->keptRedoStateHash || branch->keptRedoStateHash->empty())
+            continue;
+        Row row;
+        row.label = "Kept Redo";
+        row.detail = branch->name;
+        row.time = historyTime(branch->createdUtc);
+        row.otherBranch = !branch->isCurrent;
+        row.keptRedoBranchId = branch->id;
+        rows_.push_back(std::move(row));
+    }
     // The opening event has its own row even when earlier edits remain visible.
     {
         Row root;
@@ -129,7 +147,7 @@ void UndoHistoryPanel::refresh() {
         list.selectRow(current, true, true);
     else
         list.deselectAllRows();
-    updateSnapshotActions();
+    updateActions();
     repaint();
 }
 void UndoHistoryPanel::paint(juce::Graphics &g) {
@@ -146,7 +164,11 @@ void UndoHistoryPanel::resized() {
     stepsTab.setBounds(tabs.removeFromLeft(76).reduced(2, 0));
     snapshotsTab.setBounds(tabs.removeFromLeft(96).reduced(2, 0));
     area.removeFromTop(4);
-    if (showSnapshots_) {
+    if (restoreKeptRedoButton.isVisible()) {
+        auto actions = area.removeFromBottom(25);
+        restoreKeptRedoButton.setBounds(actions.removeFromLeft(76).reduced(2, 0));
+        area.removeFromBottom(4);
+    } else if (showSnapshots_) {
         auto actions = area.removeFromBottom(25);
         if (renaming_) {
             cancelButton.setBounds(actions.removeFromRight(62).reduced(2, 0));
@@ -171,15 +193,22 @@ void UndoHistoryPanel::showSnapshots(bool shouldShow) {
     list.updateContent();
     if (!showSnapshots_ && currentStep_ >= 0)
         list.selectRow(currentStep_, true, true);
-    updateSnapshotActions();
+    updateActions();
     list.repaint();
+}
+const UndoHistoryPanel::Row *UndoHistoryPanel::stepRow(int index) const noexcept {
+    return index >= 0 && index < static_cast<int>(rows_.size()) ? &rows_[static_cast<std::size_t>(index)] : nullptr;
 }
 const UndoHistoryPanel::SnapshotRow *UndoHistoryPanel::selectedSnapshot() const {
     const int index = list.getSelectedRow();
     return showSnapshots_ && index >= 0 && index < static_cast<int>(snapshots_.size()) ?
                &snapshots_[static_cast<std::size_t>(index)] : nullptr;
 }
-void UndoHistoryPanel::updateSnapshotActions() {
+void UndoHistoryPanel::updateActions() {
+    const auto *row = showSnapshots_ ? nullptr : stepRow(list.getSelectedRow());
+    const bool keptRedoSelected = row && row->keptRedoBranchId.has_value();
+    restoreKeptRedoButton.setVisible(keptRedoSelected);
+    restoreKeptRedoButton.setEnabled(keptRedoSelected && static_cast<bool>(restoreKeptRedo));
     const auto *snapshot = selectedSnapshot();
     if (!snapshot || renaming_ != snapshot->id)
         renaming_.reset();
@@ -207,7 +236,7 @@ void UndoHistoryPanel::renameSelectedSnapshot() {
     if (!renaming_) {
         renaming_ = snapshot->id;
         snapshotName.setText(juce::String::fromUTF8(snapshot->name.c_str()), false);
-        updateSnapshotActions();
+        updateActions();
         if (isShowing())
             snapshotName.grabKeyboardFocus();
         snapshotName.selectAll();
@@ -221,7 +250,7 @@ void UndoHistoryPanel::renameSelectedSnapshot() {
 }
 void UndoHistoryPanel::cancelSnapshotRename() {
     renaming_.reset();
-    updateSnapshotActions();
+    updateActions();
 }
 int UndoHistoryPanel::getNumRows() { return static_cast<int>(showSnapshots_ ? snapshots_.size() : rows_.size()); }
 void UndoHistoryPanel::paintListBoxItem(int index, juce::Graphics &g, int width, int height, bool selected) {
@@ -247,7 +276,7 @@ void UndoHistoryPanel::paintListBoxItem(int index, juce::Graphics &g, int width,
     }
     const auto &row = rows_[static_cast<std::size_t>(index)];
     // An undone step, or one on another branch, greyed, as Live greys the steps after the current one.
-    g.setColour(row.applied ? look::text : look::textDim.withAlpha(0.7f));
+    g.setColour(row.applied || row.keptRedoBranchId ? look::text : look::textDim.withAlpha(0.7f));
     g.setFont(look::font(look::fontBody, row.current));
     const int timeWidth = row.time.isEmpty() ? 0 : std::min(width / 3, 120);
     const int detailWidth = row.detail.empty() ? 0 : std::min((width - timeWidth) / 2, 160);
@@ -263,15 +292,27 @@ void UndoHistoryPanel::paintListBoxItem(int index, juce::Graphics &g, int width,
         g.drawText(row.time, width - timeWidth, 0, timeWidth - 6, height, juce::Justification::centredRight, true);
 }
 bool UndoHistoryPanel::restoreRow(int index) {
-    if (index < 0 || index >= static_cast<int>(rows_.size()))
+    const auto *row = stepRow(index);
+    if (!row)
         return false;
-    const auto &row = rows_[static_cast<std::size_t>(index)];
-    const bool done = row.root && restoreOpening ? restoreOpening() : restore && restore(row.txnId);
+    if (row->keptRedoBranchId) {
+        const auto restoreLine = restoreKeptRedo;
+        if (!restoreLine)
+            return false;
+        // Restoring a captured line can reload the document and close this panel.
+        const SafePointer<UndoHistoryPanel> alive(this);
+        const bool done = restoreLine(*row->keptRedoBranchId);
+        if (done && alive)
+            alive->refresh();
+        return done;
+    }
+    const bool done = row->root && restoreOpening ? restoreOpening() : restore && restore(row->txnId);
     refresh();
     return done;
 }
 void UndoHistoryPanel::listBoxItemClicked(int row, const juce::MouseEvent &) {
-    if (!showSnapshots_)
+    const auto *step = stepRow(row);
+    if (!showSnapshots_ && step && !step->keptRedoBranchId)
         restoreRow(row);
 }
 void UndoHistoryPanel::returnKeyPressed(int lastRowSelected) {
@@ -280,5 +321,5 @@ void UndoHistoryPanel::returnKeyPressed(int lastRowSelected) {
     else if (!showSnapshots_)
         restoreRow(lastRowSelected);
 }
-void UndoHistoryPanel::selectedRowsChanged(int) { updateSnapshotActions(); }
+void UndoHistoryPanel::selectedRowsChanged(int) { updateActions(); }
 } // namespace adi::ui

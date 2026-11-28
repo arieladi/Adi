@@ -16549,6 +16549,51 @@ void undoHistoryWindow(AppCommands &commands, const std::filesystem::path &dir) 
     root.afterEdit = nullptr;
     document->release();
 }
+void undoHistoryKeptRedo() {
+    // A compacted timeline can retain captured Redo lines without any ordinary steps.
+    History::Timeline compacted;
+    compacted.baseSeq = 40;
+    compacted.originSeq = 40;
+    compacted.headSeq = 40;
+    compacted.branches.resize(3);
+    compacted.branches[0].id = 1;
+    compacted.branches[0].isCurrent = true;
+    compacted.branches[1].id = 2;
+    compacted.branches[1].name = "Earlier line";
+    compacted.branches[1].keptRedoStateHash = std::string(64, 'a');
+    compacted.branches[2].id = 3;
+    compacted.branches[2].name = "Later line";
+    compacted.branches[2].keptRedoStateHash = std::string(64, 'b');
+
+    UndoHistoryPanel panel;
+    panel.setSize(320, 420);
+    panel.read = [&] { return compacted; };
+    panel.refresh();
+    const auto &rows = panel.rows();
+    const bool durable = rows.size() == 3 && rows[0].keptRedoBranchId == 3 && rows[0].detail == "Later line" &&
+                         rows[1].keptRedoBranchId == 2 && rows[2].root && rows[2].current;
+    check(durable, "ADR-0269: each kept Redo line is listed after compaction, with Open Project last");
+    if (!durable)
+        return;
+
+    panel.list.selectRow(0);
+    check(panel.restoreKeptRedoButton.isVisible() && !panel.restoreKeptRedoButton.isEnabled(),
+          "ADR-0269: kept Redo stays visible even when restore is unavailable");
+    std::vector<std::int64_t> restored;
+    panel.restoreKeptRedo = [&](std::int64_t branch) {
+        restored.push_back(branch);
+        return true;
+    };
+    panel.refresh();
+    panel.list.selectRow(0);
+    check(restored.empty() && panel.restoreKeptRedoButton.isEnabled(),
+          "ADR-0269: selecting a line offers Restore without restoring it");
+    panel.restoreKeptRedoButton.onClick();
+    panel.list.selectRow(1);
+    const bool entered = panel.list.keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
+    check(entered && restored == std::vector<std::int64_t>{3, 2} && !panel.restoreKeptRedoButton.isVisible(),
+          "ADR-0269: Restore and Enter request the chosen branch and return to the current step");
+}
 void restoreReopenedProject(AppCommands &commands, const std::filesystem::path &dir) {
     const auto path = dir / "history-reopen.adi";
     std::string error;
@@ -35059,6 +35104,7 @@ int main(int argc, char **argv) {
     trace("agentSettingsAvailability", [&] { agentSettingsAvailability(temp.path()); });
     trace("settingsAvailabilityAndTestTone", [&] { settingsAvailabilityAndTestTone(temp.path()); });
     trace("undoHistoryWindow", [&] { undoHistoryWindow(commands, temp.path()); });
+    trace("undoHistoryKeptRedo", undoHistoryKeptRedo);
     trace("restoreReopenedProject", [&] { restoreReopenedProject(commands, temp.path()); });
     trace("snapshotVersions", [&] { snapshotVersions(commands, temp.path()); });
     trace("undoHistoryReopenedProject", [&] { undoHistoryReopenedProject(commands, temp.path()); });
