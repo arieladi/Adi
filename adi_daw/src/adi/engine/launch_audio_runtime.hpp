@@ -238,7 +238,7 @@ private:
         LaunchPagedAudio* cuePages = nullptr;
         LaunchWarpSource* warpCuePages = nullptr;
         std::int64_t cueClip = 0;
-        std::int64_t timedCueFrame = -1;
+        std::int64_t timedCueFrame = -1, timedWarpCueTick = -1;
     };
     [[nodiscard]] TrackRanges* trackRanges(std::int64_t track) noexcept;
     [[nodiscard]] bool addTail(LaunchAudioDriver::Tail&, std::int32_t offset,

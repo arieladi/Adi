@@ -3,6 +3,7 @@
 #include "temp_directory.hpp"
 
 #include "adi/audio/io_audit.hpp"
+#include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/engine/clip_playback.hpp"
 #include "adi/engine/launcher.hpp"
@@ -709,6 +710,141 @@ void exerciseExpiredRenderHandle() {
                 "the next valid render preserves the selected tempo without another Scene receipt");
     }
 }
+enum class NativeCut { Warm, ColdNative, ColdRaw, TiedStop, FullWindowGuard };
+
+struct NativeCutPcm {
+    std::vector<float> left, right;
+};
+
+NativeCutPcm renderNativeCut(NativeCut mode, bool reference) {
+    const bool coldNative = mode == NativeCut::ColdNative;
+    const bool coldRaw = mode == NativeCut::ColdRaw;
+    const bool stopped = mode == NativeCut::TiedStop;
+    const bool guard = mode == NativeCut::FullWindowGuard;
+    const bool changesClock = mode == NativeCut::Warm;
+    Clock clock;
+    clock.opensAtCut = stopped;
+    constexpr auto end = Clock{}.cut + 3 * blockFrames;
+    constexpr auto warmNativeStart = Clock{}.cut - 2000;
+    const auto offerScene = !reference || changesClock;
+    test::TempDirectory folder{"mixed_exact_native_cut",reference ? "reference" : "paged"};
+    auto store = persistedProject(folder,clock,true);
+    {
+        auto& db = store->db();
+        db.exec("DELETE FROM clip_playback_details WHERE clip_id IN (101,102)");
+        const auto markers = audio::writeWarpMap(std::array<WarpMarker,2>{{{0,0},{mediaFrames,10 * textproj::kPPQ}}},
+                                                  static_cast<std::uint32_t>(mediaFrames));
+        require(static_cast<bool>(markers),"serialize exact native markers for both stored slots");
+        SQLite::Statement length(db,"UPDATE clips SET time_base=0,pos_ns=NULL,length_ns=NULL,pos_ticks=0,"
+                                    "length_ticks=? WHERE id IN (101,102)");
+        length.bind(1,8 * textproj::kPPQ);
+        length.exec();
+        SQLite::Statement warp(db,"UPDATE audio_clips SET warp_enabled=1,warp_mode='re-pitch',warp_markers=?"
+                                  " WHERE clip_id IN (101,102)");
+        warp.bind(1,markers.bytes.data(),static_cast<int>(markers.bytes.size()));
+        warp.exec();
+        if (reference && changesClock) db.exec("UPDATE clip_launch SET ram_mode=1 WHERE clip_id=102");
+        if ((reference && changesClock) || guard) db.exec("UPDATE clip_launch SET ram_mode=1 WHERE clip_id=202");
+    }
+    store.reset();
+    StoreError storeError{};
+    store = Store::open(folder.path() / "song.adi",storeError);
+    require(static_cast<bool>(store),"reopen the two-track raw and native Warp Scene");
+
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*store,{}, {2,rate,blockFrames})) throw std::runtime_error(session.error());
+    require(session.problems().empty(),"load both physical and native stored sources");
+    session.transport().play();
+    NativeCutPcm pcm{std::vector<float>(static_cast<std::size_t>(end)),std::vector<float>(static_cast<std::size_t>(end))};
+    Playback playback{session,pcm.left,clock,pcm.right};
+    const auto initialAllocations = test::sceneClockCallbackAllocations();
+    const auto initialFileIo = audio::callbackFileIo.load();
+    if (coldNative || coldRaw) {
+        playback.through(blockFrames);
+        require(postOldSlot(session,coldNative ? 0u : 1u),
+                "start the cold target's outgoing run far beyond its initial raw window");
+    }
+    if (!coldRaw) {
+        playback.through(clock.cut - 8000);
+        require(postOldSlot(session,1),"start the pinned raw run with a warm inherited cue");
+    }
+    if (!coldNative) {
+        playback.through(warmNativeStart);
+        require(postOldSlot(session,0),"start the native run shortly before the future exact cue");
+    }
+    playback.through(clock.prepareAt());
+    const auto old = trackStates(session);
+    require(old[0].clip == clips[0] && old[0].run != 0 && old[1].clip == clips[1] && old[1].run != 0,
+            "both saved outgoing runs are active before the Scene offer");
+    require(playback.transitionCount == 2 && playback.sceneCount == 0,
+            "only two manual starts occurred before preparing the mixed Scene");
+
+    if (offerScene) {
+        const auto admitted = session.prepareSceneLaunch(*store,20,bar);
+        if (guard) {
+            require(!admitted && session.error().find("warm source pages") != std::string::npos,
+                    "ordinary mixed Scene rejects a native cue without its complete warm window");
+        } else if (!admitted) {
+            throw std::runtime_error("scoped mixed native cut refused by owner: " + session.error());
+        }
+    }
+    if (stopped) {
+        playback.through(clock.cut);
+        OpRequest stop;
+        stop.opType = "session.stopTrack";
+        stop.payload = {{"track",2},{"incarnation",session.launchIncarnation()}};
+        require(OpJournal(*store).commit(stop).ok,"queue the independent raw Stop on the exact old Bar");
+    }
+    playback.through(end);
+    const auto after = trackStates(session);
+    require(playback.crossed && session.beginRender().bpmAtTick(bar) == (changesClock ? 140 : 120) &&
+            playback.sceneCount == (changesClock ? 1u : 0u) &&
+            playback.transitionCount == (changesClock ? 4u : stopped ? 3u : 2u),
+            "native PCM, raw action, scene receipt and tempo resolve in one driver decision");
+    if (!reference) require(playback.openCrossingBpm == 120,"the outer callback opens on the old published clock");
+    if (changesClock) {
+        const auto& native = playback.transitions[2];
+        const auto& raw = playback.transitions[3];
+        const auto inheritedTick = (clock.cut - warmNativeStart) * textproj::kPPQ / (rate/2);
+        require(playback.scenes[0].sample == clock.cut && playback.scenes[0].tick == bar &&
+                playback.scenes[0].tempoBpm == 140 && native.sample == clock.cut && raw.sample == clock.cut &&
+                native.oldRun == old[0].run && native.newClip == clips[2] && native.sourceTick == inheritedTick &&
+                raw.oldRun == old[1].run && raw.newClip == clips[3] &&
+                after[0].clip == clips[2] && after[0].run != old[0].run &&
+                after[1].clip == clips[3] && after[1].run != old[1].run,
+                "both replacements consume the exact inherited source placements on one cut");
+    } else {
+        require(after[0].clip == clips[0] && after[0].run == old[0].run,
+                "refusal leaves the old native run and phase active");
+        if (stopped) {
+            const auto& edge = playback.transitions[2];
+            require(edge.track == 2 && edge.oldRun == old[1].run && edge.newClip == 0 &&
+                    edge.sample == clock.cut && edge.tick == bar && after[1].clip == 0,
+                    "the independent Stop executes exactly once with the old clock");
+        } else {
+            require(after[1].clip == clips[1] && after[1].run == old[1].run,
+                    "a refused native cue keeps the pinned raw run active");
+        }
+    }
+    require(test::sceneClockCallbackAllocations() == initialAllocations && audio::callbackFileIo.load() == initialFileIo,
+            "the exact native handoff performs no callback allocation or file I/O");
+    return pcm;
+}
+
+void exerciseNativeTimedCut() {
+    (void)renderNativeCut(NativeCut::FullWindowGuard,false);
+    constexpr std::array names{"warm","cold native","cold raw","tied Stop"};
+    for (const auto mode : {NativeCut::Warm,NativeCut::ColdNative,NativeCut::ColdRaw,NativeCut::TiedStop}) {
+        const auto reference = renderNativeCut(mode,true);
+        const auto actual = renderNativeCut(mode,false);
+        require(actual.left == reference.left && actual.right == reference.right,
+                "both channels match the exact resident reference or old-clock rollback");
+        std::printf("Mixed native/raw timed Scene %s: exact stereo PCM and exact clock/receipt\n",
+                    names[static_cast<std::size_t>(mode)]);
+    }
+}
+
 }  // namespace
 
 namespace adi::test {
@@ -719,5 +855,6 @@ void runTimedRawSceneTests() {
     exerciseTicketBeforeReceipt();
     exerciseIdleSavedStart();
     exerciseExpiredRenderHandle();
+    exerciseNativeTimedCut();
 }
 } // namespace adi::test

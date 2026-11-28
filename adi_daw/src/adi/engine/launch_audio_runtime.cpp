@@ -741,6 +741,26 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
         }
         if (action.kind == TimedSceneActionKind::Stop) continue;
         const auto* pcm = project_->clip(action.clip);
+        if (auto* native = pcm ? pcm->warpPageReader() : nullptr) {
+            const auto tick = candidate.preparedScene->tick;
+            if (actions.size() != 2 || startCount != 2 || inherited != 2 ||
+                action.kind != TimedSceneActionKind::Start || action.cue.physicalFrame >= 0 ||
+                actions[1 - index].cue.physicalFrame < 0 || ranges.cuePages || ranges.warpCuePages ||
+                !previous.tickAtSample || previous.tickAtSample(previous.clock,clockSample_) != tick) {
+                finish();
+                return false;
+            }
+            const auto placement = native->player().launchAt(static_cast<double>(tick),static_cast<double>(action.cue.tick));
+            if (!placement || placement.firstFrame != clockSample_ || placement.endFrame < clockSample_ + candidate.frames ||
+                !native->reserveCue({placement,clockSample_},candidate.frames,{})) {
+                finish();
+                return false;
+            }
+            ranges.warpCuePages = native;
+            ranges.cueClip = action.clip;
+            ranges.timedWarpCueTick = action.cue.tick;
+            continue;
+        }
         auto* reader = pcm ? pcm->pageReader() : nullptr;
         auto leaseFrames = candidate.frames;
         if (action.kind == TimedSceneActionKind::Continue) {
@@ -797,6 +817,7 @@ void LaunchAudioRuntime::finish() noexcept {
         if (ranges.warpCuePages) {
             ranges.warpCuePages->releaseCue();
             ranges.warpCuePages = nullptr;
+            ranges.timedWarpCueTick = -1;
         }
     }
 }
@@ -963,10 +984,19 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
         auto& call = *static_cast<Context*>(state);
         if (!call.media->stored()) return true;
         const auto physical = target.physicalFrames > 0;
-        if (const auto* staged = call.runtime.trackRanges(target.track); staged && staged->timedCueFrame >= 0 &&
+        if (const auto* staged = call.runtime.trackRanges(target.track); staged &&
             call.block.preparedScene && call.block.sample == call.runtime.clockSample_ && offset == 0 &&
-            physical && cueAdmission == LaunchCueAdmission::None)
-            return staged->cuePages && staged->cueClip == target.clip && staged->timedCueFrame == cue.physicalFrame;
+            cueAdmission == LaunchCueAdmission::None) {
+            if (physical && staged->timedCueFrame >= 0)
+                return staged->cuePages && staged->cueClip == target.clip && staged->timedCueFrame == cue.physicalFrame;
+            if (!physical && !call.runtime.timedRawPlan_.empty()) {
+                const auto* pcm = call.media->clip(target.clip);
+                const auto* native = pcm ? pcm->warpPageReader() : nullptr;
+                if (native)
+                    return staged->warpCuePages == native && staged->cueClip == target.clip &&
+                        staged->timedWarpCueTick == cue.tick && call.block.preparedScene->tick == tick;
+            }
+        }
         const auto scheduled = cueAdmission == LaunchCueAdmission::Scheduled;
         const auto linked = cueAdmission == LaunchCueAdmission::Linked;
         const auto musicalLinked = cueAdmission == LaunchCueAdmission::MusicalLinked;
