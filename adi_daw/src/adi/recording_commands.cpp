@@ -1569,9 +1569,11 @@ RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioReco
                 continue;
             const auto track = effect.before->lane.track;
             auto original = clip_edit::captureImage(context, effect.before->id);
-            // A linked clip does not own the material it plays. Let the
-            // normal splice manage its owner's references without adding one.
-            if (!original.at("row").at("alias_of").is_null())
+            const auto& row = original.at("row");
+            const bool alias = !row.at("alias_of").is_null();
+            // A concrete audio clip has all of its source rows even when it
+            // is linked for editing. An unresolved alias has no take to copy.
+            if (alias && (row.at("kind") != "audio" || original.at("children").at("audio_clips").empty()))
                 continue;
             auto [lane, inserted] = lanes.try_emplace(track, 0);
             if (inserted) {
@@ -1582,6 +1584,8 @@ RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioReco
             }
             auto copy = clip_edit::cloneImage(original, allocated.next("clips"), allocated);
             copy.at("row")["lane_id"] = lane->second;
+            if (alias)
+                copy.at("row")["alias_of"] = nullptr; // The splice may have deleted the linked source.
             clip_edit::createImage(archived, copy);
         }
         if (!lanes.empty())
