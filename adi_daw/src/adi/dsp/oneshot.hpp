@@ -107,6 +107,10 @@ class OneShot final : public DeviceInstance {
         PanRandom,
         Spread,
         SliceSensitivity,
+        // SC-482: Live's Morph filter, a switch beside Filter type (a fifth
+        // entry in that menu would move every saved type's value) and Morph.
+        FilterMorphOn,
+        FilterMorph,
         Count
     };
     /// SC-482: the filter circuits, as Live's two choosers name them. Low- and
@@ -200,6 +204,14 @@ class OneShot final : public DeviceInstance {
         /// `drive` is the input gain, applied by the first stage only.
         double runCircuit(double x, double g, double r, double d, int type, int circuit,
                           double drive) noexcept;
+        /// SC-482 Morph: the same stage, its low-, band- and high-pass outputs
+        /// summed with the weights `w` (1, 0, 0 is low-pass exactly).
+        double runMorph(double x, double g, double r, double d, const double *w, int circuit,
+                        double drive) noexcept;
+      private:
+        /// runCircuit's stage: the band (v1), low (v2) and high outputs.
+        void stage(double x, double g, double r, double d, int circuit, double drive, double &v1,
+                   double &v2, double &high) noexcept;
     };
     /// SC-482: a modulation envelope (filter, pitch): linear segments as the
     /// amp envelope's, from 0 at note-on. Stage 0 attack, 1 decay, 2 sustain,

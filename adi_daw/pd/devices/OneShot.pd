@@ -151,6 +151,10 @@
 #X msg 2520 598 p 65 \$1;
 #X obj 2520 650 adi.param \$0 67 0 100 50 % lin Sensitivity;
 #X msg 2520 688 p 66 \$1;
+#X obj 2520 740 adi.param \$0 68 0 1 0 - int Morph_filter;
+#X msg 2520 778 p 67 \$1;
+#X obj 2830 20 adi.param \$0 69 0 100 0 % lin Morph;
+#X msg 2830 58 p 68 \$1;
 #X connect 0 0 1 0;
 #X connect 0 1 1 1;
 #X connect 2 0 3 0;
@@ -302,3 +306,7 @@
 #X connect 149 0 0 0;
 #X connect 150 0 151 0;
 #X connect 151 0 0 0;
+#X connect 152 0 153 0;
+#X connect 153 0 0 0;
+#X connect 154 0 155 0;
+#X connect 155 0 0 0;

@@ -115,7 +115,15 @@ constexpr Spec specs[]{{"mode", "Mode", "", 0, 2, 0, 3},
                        // SC-482: Slice by Transient's Sensitivity: more slices
                        // as it rises (up to 64). 50 % finds the slices OneShot
                        // found before it existed; Live's default is a reading.
-                       {"slice_sensitivity", "Sensitivity", "%", 0, 100, 50, 0}};
+                       {"slice_sensitivity", "Sensitivity", "%", 0, 100, 50, 0},
+                       // SC-482: Live's Morph filter. On, it takes Filter
+                       // type's place: Morph sweeps low-pass (0 %), band-pass
+                       // (25 %), high-pass (50 %), notch (75 %) and back to
+                       // low-pass (100 %), each stop that type exactly, with
+                       // the band-pass/notch circuit chooser. Off, as before.
+                       // Live's crossfade law and range are a reading.
+                       {"filter_morph_on", "Morph filter", "", 0, 1, 0, 2},
+                       {"filter_morph", "Morph", "%", 0, 100, 0, 0}};
 // SC-482: Spread at 100 % detunes its two voices this far apart in cents, half
 // up and half down, and pans them hard left and right (ADI's span and law:
 // Live's are a reading still to take). Each voice plays at half the level, so
@@ -421,20 +429,21 @@ double OneShot::Filter::run(double x, double g, double r, double d, int type) no
     const double high = x - r * v1 - v2;
     return type == 0 ? v2 : type == 1 ? high : type == 2 ? v1 : high + v2;
 }
-double OneShot::Filter::runCircuit(double x, double g, double r, double d, int type, int circuit,
-                                   double drive) noexcept {
+void OneShot::Filter::stage(double x, double g, double r, double d, int circuit, double drive,
+                            double &v1, double &v2, double &high) noexcept {
     // ADI's circuits, each a saturation around Clean's stage (unit slope at
     // 0, so a quiet signal hears little of it): OSR clips its resonance (the
     // band state); MS2 soft-clips its input and its resonance; SMP shapes its
     // input asymmetrically and clips its resonance harder; PRD leaves its input
     // clean and lets the resonance overdrive. Live's own laws are readings.
+    // Clean with a drive of 1 is run()'s arithmetic, bit for bit.
     x *= drive;
     if (circuit == Ms2)
         x = std::tanh(x);
     else if (circuit == Smp)
         x = x >= 0 ? std::tanh(x) : std::tanh(1.5 * x) / 1.5;
-    const double v1 = (a + g * (x - b)) / d;
-    const double v2 = b + g * v1;
+    v1 = (a + g * (x - b)) / d;
+    v2 = b + g * v1;
     a = 2 * v1 - a;
     b = 2 * v2 - b;
     if (circuit == Osr || circuit == Ms2)
@@ -449,8 +458,21 @@ double OneShot::Filter::runCircuit(double x, double g, double r, double d, int t
     if (std::abs(b) < 1e-30) {
         b = 0;
     }
-    const double high = x - r * v1 - v2;
+    high = x - r * v1 - v2;
+}
+double OneShot::Filter::runCircuit(double x, double g, double r, double d, int type, int circuit,
+                                   double drive) noexcept {
+    double v1 = 0, v2 = 0, high = 0;
+    stage(x, g, r, d, circuit, drive, v1, v2, high);
     return type == 0 ? v2 : type == 1 ? high : type == 2 ? v1 : high + v2;
+}
+double OneShot::Filter::runMorph(double x, double g, double r, double d, const double *w,
+                                 int circuit, double drive) noexcept {
+    double v1 = 0, v2 = 0, high = 0;
+    stage(x, g, r, d, circuit, drive, v1, v2, high);
+    // At a stop the weights are 1 and 0: low-pass v2, band-pass v1, high-pass
+    // high, notch v2 + high (run()'s high + v2: the same sum).
+    return w[0] * v2 + w[1] * v1 + w[2] * high;
 }
 double OneShot::read(const Sample &s, double position, int channel) const noexcept {
     position = std::clamp(position, 0., static_cast<double>(s.frames() - 1));
@@ -777,6 +799,9 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
     // cutoff's key (octaves an octave of pitch) and velocity (octaves at 1).
     int filterType = 0, circuit = Clean;
     double driveGain = 1, filterKeyAmount = 0, filterVelAmount = 0;
+    // SC-482 Morph: on, the low-, band- and high-pass weights Morph sets.
+    bool morph = false;
+    double morphWeights[3]{};
     // SC-482: the LFO's attack in samples (0: none) and its rate's key amount.
     double lfoAttack = 0, lfoKeyAmount = 0;
     // SC-482: Spread's amount, 0..1 (its voices' pan), and each voice's detune
@@ -800,9 +825,21 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
         filterEnvHeard = p[FilterEnvAmount] != 0;
         pitchEnvHeard = p[PitchEnvOn] > 0 && p[PitchEnvAmount] != 0;
         filterType = static_cast<int>(p[FilterType]);
-        circuit = static_cast<int>(filterType < 2 ? p[FilterCircuit] : p[FilterCircuitBp]);
-        // Drive: every circuit but Clean, on low-, high- and band-pass.
-        driveGain = circuit != Clean && filterType != 3 ? std::pow(10., p[Drive] / 20.) : 1.;
+        morph = p[FilterMorphOn] > 0;
+        circuit = static_cast<int>(filterType < 2 && !morph ? p[FilterCircuit] : p[FilterCircuitBp]);
+        // Drive: every circuit but Clean, on low-, high- and band-pass, and
+        // on Morph (ADI's choice: Live's is a reading).
+        driveGain = circuit != Clean && (filterType != 3 || morph) ? std::pow(10., p[Drive] / 20.) : 1.;
+        if (morph) {
+            // The stops low, band, high, notch, low; between two, each
+            // weight runs straight from one stop's to the next's.
+            static constexpr double stops[5][3]{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, 0, 1}, {1, 0, 0}};
+            const double at = std::clamp(p[FilterMorph] / 25., 0., 4.);
+            const auto from = static_cast<std::size_t>(std::min(3., std::floor(at)));
+            const double t = at - static_cast<double>(from);
+            for (std::size_t k = 0; k < 3; ++k)
+                morphWeights[k] = stops[from][k] * (1 - t) + stops[from + 1][k] * t;
+        }
         filterKeyAmount = p[FilterKey] / 100.;
         filterVelAmount = p[FilterVel] / 100. * kFilterVelocityOctaves;
         filterFixed = p[FilterOn] > 0 && p[LfoFilter] == 0 && !filterEnvHeard &&
@@ -1014,7 +1051,11 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                     }
                     for (int c = 0; c < 2; ++c) {
                         double x = both[c];
-                        if (p[FilterOn] > 0 && circuit != Clean) {
+                        if (p[FilterOn] > 0 && morph) {
+                            x = v.filters[c][0].runMorph(x, g, r, d, morphWeights, circuit, driveGain);
+                            if (p[Slope] > 0)
+                                x = v.filters[c][1].runMorph(x, g, r, d, morphWeights, circuit, 1.);
+                        } else if (p[FilterOn] > 0 && circuit != Clean) {
                             x = v.filters[c][0].runCircuit(x, g, r, d, filterType, circuit, driveGain);
                             if (p[Slope] > 0)
                                 x = v.filters[c][1].runCircuit(x, g, r, d, filterType, circuit, 1.);

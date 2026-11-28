@@ -52,6 +52,12 @@ copy of the slot's sample to `Samples/Processed/Reverse` or `.../Crop` in the
 project folder and assigns it in one Undo step; the original file and its media
 row stay. Crop cuts to the region between Start and End and moves them to 0 %
 and 100 %.
+Morph (Live's fifth filter type) is a switch beside Filter type, `Morph filter`,
+and its amount, `Morph`: a fifth entry in Filter type's menu would have moved
+the saved value of every type. On, Morph sweeps low-pass (0 %), band-pass
+(25 %), high-pass (50 %), notch (75 %) and back to low-pass (100 %), each stop
+exactly that type, the weights running straight between two stops (ADI's law;
+Live's is a reading); it takes the band-pass/notch circuit chooser and Drive.
 
 Since DEV-21 step 1 the ranges, units and defaults of the controls OneShot
 shares with Simpler are Live 12.4's own, read from the default Simpler preset
@@ -61,8 +67,8 @@ Fade In and Out 0..2000 ms at 0.1 ms; Loop, Snap, Filter and LFO on; Filter
 30 Hz..22 kHz at 22 kHz; Resonance 0..125 %; Voices 6; Vel > Vol 35 %);
 `test_oneshot.cpp` pins them. The LAWS behind them are still ADI's and are not
 claimed as Live's: the linear attack, decay and release (Live has slopes), the
-Vel > Vol blend, the Resonance-to-Q curve, the filter (its Morph type is not
-built; its circuits are ADI's, see below), and the Voices chooser's list (a
+Vel > Vol blend, the Resonance-to-Q curve, the filter (its Morph law and its
+circuits are ADI's, see above), and the Voices chooser's list (a
 reading to take).
 
 Bind parameters and sample declarations with audio stopped. Decode sample slot

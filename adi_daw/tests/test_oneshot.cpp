@@ -1040,6 +1040,73 @@ void filterCircuits() {
               "velocity opens the cutoff by the amount, the harder the note the more");
     }
 }
+// SC-482: Morph. Each stop renders exactly what its Filter type renders (the
+// stops run low, band, high, notch, low; the types low, high, band, notch);
+// at 12 dB a point between two stops is the straight blend of their outputs
+// (one stage, whose state the weights do not touch); a state saved before
+// Morph existed opens with it off.
+void filterMorph() {
+    std::vector<float> noise(8192);
+    std::uint32_t seed = 1;
+    for (auto &x : noise) {
+        seed = 1664525u * seed + 1013904223u;
+        x = static_cast<float>(static_cast<double>(seed) / 4294967296. - .5);
+    }
+    OneShot d;
+    configure(d);
+    check(d.publishSample(noise, 1, 48000), "morph noise publishes");
+    set(d, OneShot::FilterOn, 1);
+    set(d, OneShot::Cutoff, 1000);
+    set(d, OneShot::Resonance, 60);
+    const auto typed = [&](int type) {
+        set(d, OneShot::FilterMorphOn, 0);
+        set(d, OneShot::FilterType, type);
+        return render(d, 64, 4096);
+    };
+    const auto morphed = [&](double amount) {
+        set(d, OneShot::FilterMorphOn, 1);
+        set(d, OneShot::FilterMorph, amount);
+        return render(d, 64, 4096);
+    };
+    const std::array<int, 4> typeAtStop{0, 2, 1, 3};
+    bool stops = true;
+    for (int slope = 0; slope < 2; ++slope) {
+        set(d, OneShot::Slope, slope);
+        for (std::size_t k = 0; k < typeAtStop.size(); ++k)
+            stops &= morphed(25. * static_cast<double>(k)) == typed(typeAtStop[k]);
+        stops &= morphed(100) == typed(0);
+    }
+    check(stops, "each Morph stop plays its filter type exactly, at both slopes; 100 % is low-pass again");
+    set(d, OneShot::Slope, 0);
+    const auto low = typed(0), high = typed(1), band = typed(2), notch = typed(3);
+    const auto blend = [](const std::vector<float> &a, const std::vector<float> &b,
+                          const std::vector<float> &got, double t) {
+        double worst = 0;
+        for (std::size_t i = 0; i < got.size(); ++i)
+            worst = std::max(worst, std::abs(got[i] - ((1 - t) * a[i] + t * b[i])));
+        return worst < 1e-5;
+    };
+    check(blend(low, band, morphed(12.5), .5) && blend(band, high, morphed(40), .6) &&
+              blend(notch, low, morphed(87.5), .5),
+          "between two stops Morph blends their outputs straight");
+    // The band-pass/notch chooser, not the low/high-pass one, and Drive.
+    const auto clean = morphed(30);
+    set(d, OneShot::FilterCircuit, OneShot::Ms2);
+    const bool ownChooser = morphed(30) == clean;
+    set(d, OneShot::FilterCircuitBp, OneShot::Osr);
+    const auto osr = morphed(30);
+    set(d, OneShot::Drive, 24);
+    check(ownChooser && osr != clean && morphed(30) != osr,
+          "Morph takes the band-pass/notch circuit chooser and Drive");
+    auto j = nlohmann::json::from_cbor(d.saveState("component"));
+    for (int k = OneShot::FilterMorphOn; k < OneShot::Count; ++k)
+        j["params"].erase(j["params"].size() - 1);
+    OneShot opened;
+    set(opened, OneShot::FilterMorphOn, 1);
+    check(opened.loadState("component", nlohmann::json::to_cbor(j)) &&
+              opened.getParam("filter_morph_on").real == 0 && opened.getParam("filter_morph").real == 0,
+          "a state saved before Morph opens with Morph off");
+}
 } // namespace
 int main() {
     sliceKeys();
@@ -1050,6 +1117,7 @@ int main() {
     filterEnvelope();
     pitchEnvelope();
     filterCircuits();
+    filterMorph();
     lfoControls();
     glideModes();
     panControls();
