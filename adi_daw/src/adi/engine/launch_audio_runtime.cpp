@@ -1075,18 +1075,19 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
                 action.cue.physicalFrame < 0) return false;
         }
     }
-    if (latency.origin == TimedSceneLatency::Origin::MixerThreeTracks) {
-        if (actions.size() != 3 || startCount < 2 || inherited != startCount || driver.tailCount_ != 0)
+    const bool threeMixer = latency.origin == TimedSceneLatency::Origin::MixerThreeTracks;
+    if (threeMixer || latency.origin == TimedSceneLatency::Origin::MixerFourTracks) {
+        const auto tracks = threeMixer ? 3u : 4u;
+        if (actions.size() != tracks || startCount < tracks - 1 || inherited != startCount || driver.tailCount_ != 0)
             return false;
-        // The third action can stop or continue a live source on a compensated
-        // dry ring. Continuation still reserves the suffix on the adopted reader.
-        if (startCount == 2 && std::ranges::none_of(actions,[&](const auto& action) {
-                return (action.kind == TimedSceneActionKind::Stop || action.kind == TimedSceneActionKind::Continue) &&
+        // A saved Stop only drains the due PCM on a compensated route. The
+        // three-track shape also supports a leased continuation on that route.
+        if (startCount != tracks && std::ranges::none_of(actions,[&](const auto& action) {
+                return (action.kind == TimedSceneActionKind::Stop ||
+                        (threeMixer && action.kind == TimedSceneActionKind::Continue)) &&
                     action.outgoingClip > 0 && action.outgoingRun != 0 && action.track != latency.track;
             })) return false;
     }
-    if (latency.origin == TimedSceneLatency::Origin::MixerFourTracks &&
-        (actions.size() != 4 || inherited != 4 || driver.tailCount_ != 0)) return false;
     const bool nativeWithSavedStop = actions.size() == 2 && startCount == 1 && inherited == 1 &&
         std::ranges::any_of(actions,[](const auto& action) {
             return action.kind == TimedSceneActionKind::Stop && action.outgoingRun != 0 && action.outgoingClip > 0;

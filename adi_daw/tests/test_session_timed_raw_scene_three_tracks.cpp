@@ -983,7 +983,7 @@ void exerciseThreeMixer(std::string_view mode, ThirdCell cell = ThirdCell::Start
             "callbacks do no heap allocation or file I/O");
 }
 
-void exerciseFourMixer(std::string_view mode) {
+void exerciseFourMixer(std::string_view mode, bool savedStop = false) {
     constexpr auto tracks = std::size_t{4};
     constexpr auto last = tracks - 1;
     constexpr auto end = cut + delay + 3 * blockFrames;
@@ -991,9 +991,14 @@ void exerciseFourMixer(std::string_view mode) {
     const bool warm = mode == "warm";
     const bool cold = mode == "cold";
     const bool stop = mode == "stop";
+    const bool back = mode == "back";
+    const bool manual = stop || back;
     const bool moved = mode == "moved-delay";
+    const bool earlyStop = mode == "early-stop";
+    const auto stopsAtCut = [&](std::size_t index) { return index == last && ((warm && savedStop) || manual); };
     std::array<std::int64_t,tracks> startedAt{nearStarts[0],nearStarts[1],nearStarts[2],93'000};
-    if (cold) startedAt[last] = blockFrames;
+    // With D stopped by the Scene, C is the last required cue lease.
+    if (cold) startedAt[savedStop ? last - 1 : last] = blockFrames;
     static_assert(starts[3]+cut-blockFrames > 3*ClipPlayback::readAheadFrames(rate));
     const std::array pulses{
         RawPulse{1,starts[1]+pulseAt[0]-startedAt[1],0.5f},
@@ -1001,7 +1006,8 @@ void exerciseFourMixer(std::string_view mode) {
         RawPulse{0,starts[0]+pulseAt[2]-startedAt[last],0.25f}
     };
     test::TempDirectory folder{"four_mixer_timed_scene",mode.data()};
-    auto store = prepareManyTrackProject(folder,tracks,{},{},delay,pulses);
+    const std::array stopped{earlyStop ? std::size_t{0} : last};
+    auto store = prepareManyTrackProject(folder,tracks,std::span(stopped).first(savedStop ? 1u : 0u),{},delay,pulses);
     Session session;
     session.graph().setFadeFrames(0);
     if (!session.load(*store,{}, {2,rate,blockFrames})) throw std::runtime_error(session.error());
@@ -1038,11 +1044,19 @@ void exerciseFourMixer(std::string_view mode) {
     const auto* adopted = session.graph().adoptedTransportState();
     const auto carried = session.graph().stats().historyCarried;
     if (moved) store->db().exec("UPDATE mixer_strip SET track_id=2 WHERE track_id=1");
-    if (!session.prepareSceneLaunch(*store,20,bar)) throw std::runtime_error(session.error());
+    const bool staged = session.prepareSceneLaunch(*store,20,bar);
+    if (earlyStop) require(!staged,"an empty saved Stop cell on the early strip cannot stage the Scene");
+    else if (!staged) throw std::runtime_error(session.error());
     verifyMixerGraph(*session.graph().current(),moved ? 2 : 1,tracks);
     require(session.graph().adoptedTransportState() == adopted,"before the cut the old graph is still adopted");
-    if (stop) {
-        playback.through(cut);
+    if (manual) playback.through(cut);
+    if (back) {
+        LaunchRequest request;
+        request.kind = LaunchRequestKind::BackToArrangement;
+        request.incarnation = session.launchIncarnation();
+        request.track = static_cast<std::int64_t>(tracks);
+        require(session.postLaunchGesture({&request,1}),"queue Back for delayed track D at the old cut");
+    } else if (stop) {
         OpRequest command;
         command.opType = "session.stopTrack";
         command.payload = {{"track",tracks},{"incarnation",session.launchIncarnation()}};
@@ -1053,20 +1067,20 @@ void exerciseFourMixer(std::string_view mode) {
     const auto bpm = session.beginRender().bpmAtTick(bar);
     const auto transferred = session.graph().stats().historyCarried - carried;
     require(playback.crossedOnOldClock && session.graph().renderedLatency() == delay && bpm == (warm ? 140 : 120) &&
-            playback.sceneCount == (warm ? 1u : 0u) && playback.edgeCount == tracks + (warm ? tracks : stop ? 1u : 0u) &&
+            playback.sceneCount == (warm ? 1u : 0u) && playback.edgeCount == tracks + (warm ? tracks : manual ? 1u : 0u) &&
             transferred == (warm ? 4 : 0) && (session.graph().adoptedTransportState() != adopted) == warm,
             "adopt the complete four-track Scene with four histories or keep the old graph");
     if (warm) require(playback.scene.sample == cut && playback.scene.tick == bar && playback.scene.tempoBpm == 140,
                       "one Scene receipt marks the exact performed cut");
     for (std::size_t i = 0; i < tracks; ++i) {
-        if (warm || (stop && i == last)) {
+        if (warm || stopsAtCut(i)) {
             const auto& edge = playback.edges[tracks + (warm ? i : 0u)];
-            const auto next = warm ? manyClip(i,true) : 0;
+            const auto next = stopsAtCut(i) ? 0 : manyClip(i,true);
             require(edge.track == static_cast<std::int64_t>(i+1) && edge.sample == cut && edge.tick == bar &&
                     edge.oldClip == old[i].clip && edge.oldRun == old[i].run && edge.newClip == next &&
                     after[i].clip == next && after[i].run == edge.newRun &&
-                    (next ? edge.newRun && edge.newRun != old[i].run : edge.newRun == 0 && !edge.arrangement),
-                    "each inherited Start or the independent Stop resolves on the exact Bar");
+                    (next ? edge.newRun && edge.newRun != old[i].run : edge.newRun == 0 && edge.arrangement == back),
+                    "each inherited Start, saved Stop or independent command resolves on the exact Bar");
         } else {
             require(after[i].clip == old[i].clip && after[i].run == old[i].run,"untouched tracks keep the same live runs");
         }
@@ -1077,7 +1091,9 @@ void exerciseFourMixer(std::string_view mode) {
         auto impulse = 0.f;
         for (std::size_t index = 0; index < tracks; ++index) {
             const auto logical = sample - (index == 0 ? 0 : delay);
-            if (logical < startedAt[index] || (stop && index == last && logical >= cut)) continue;
+            // Stop removes this voice from the first physically compensated
+            // sample at cut + delay, after its queued prefix has drained.
+            if (logical < startedAt[index] || (stopsAtCut(index) && logical >= cut)) continue;
             const auto slot = index % 3 + (warm && logical >= cut ? 3u : 0u);
             const auto frame = starts[slot] + logical - startedAt[index];
             expected += signal(slot,frame);
@@ -1093,8 +1109,9 @@ void exerciseFourMixer(std::string_view mode) {
         require(heard[i] == pulses[i].amplitude,"each independent delayed pulse emerges after the logical cut");
     require(test::sceneClockCallbackAllocations() == allocations && audio::callbackFileIo.load() == fileIo,
             "four-track mixer admission and rendering perform no callback allocation or file reads");
-    std::printf("Four mixer PCM %.*s: %.0f BPM, %zu receipts, carry %lld, B %.6f C %.6f D %.6f, exact stereo\n",
-                static_cast<int>(mode.size()),mode.data(),bpm,playback.sceneCount,static_cast<long long>(transferred),
+    std::printf("Four mixer PCM%s %.*s: %.0f BPM, %zu receipts, carry %lld, B %.6f C %.6f D %.6f, exact stereo\n",
+                savedStop ? " with saved Stop" : "",static_cast<int>(mode.size()),mode.data(),bpm,
+                playback.sceneCount,static_cast<long long>(transferred),
                 heard[0],heard[1],heard[2]);
 }
 
@@ -1103,6 +1120,7 @@ void exerciseFourMixer(std::string_view mode) {
 namespace adi::test {
 void runThreeTrackTimedRawSceneTests() {
     for (const auto mode : {"warm","cold","stop","moved-delay"}) exerciseFourMixer(mode);
+    for (const auto mode : {"warm","cold","stop","back","early-stop"}) exerciseFourMixer(mode,true);
     for (const auto mode : {"warm","cold","stop","moved-delay"}) exerciseThreeMixer(mode);
     for (const auto mode : {"warm","cold","stop","back"}) exerciseThreeMixer(mode,ThirdCell::Stop);
     for (const auto mode : {"warm","cold","stop","back"}) exerciseThreeMixer(mode,ThirdCell::NoStop);
