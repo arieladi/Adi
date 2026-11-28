@@ -12,6 +12,8 @@ struct Job {
     StoreFileSave file;
     std::filesystem::path path;
     std::filesystem::path project;
+    // The UTC stamp `prepare` gave this backup. `write` passes it to `expiredBackups`.
+    std::optional<std::int64_t> writtenUtc;
 };
 
 struct Result {

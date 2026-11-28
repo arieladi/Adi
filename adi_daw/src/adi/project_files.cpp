@@ -1079,6 +1079,7 @@ StoreFileResult prepare(Store& store, std::int64_t utcMicros, Job& job) {
             job.file.data_->backup = BackupImageStamp{media::pathUtf8(source.filename()), utcMicros, number - 1};
             job.path = std::move(target);
             job.project = source;
+            job.writtenUtc = utcMicros;
             return result;
         }
         return {false, "could not reserve a name for the project backup", {}};
@@ -1107,8 +1108,8 @@ std::vector<ProjectBackup> expiredBackups(const fs::path& project, std::optional
 
 Result write(Job& job, std::stop_token stop) {
     if (job.path.empty()) return {{false, "backup was not prepared", {}}, {}, {}};
-    const auto writtenUtc = job.file.data_ && job.file.data_->backup ?
-        std::optional<std::int64_t>(job.file.data_->backup->utcMicros) : std::nullopt;
+    // `data_` is private to StoreFileSave and this function is no friend: `prepare` keeps the stamp.
+    const auto writtenUtc = job.writtenUtc;
     Result result{job.file.write(stop), job.path, {}};
     job.file = {};
     if (result.file.ok && result.file.warning.empty() && !stop.stop_requested()) {
