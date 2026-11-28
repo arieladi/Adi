@@ -3905,7 +3905,7 @@ bool Session::TimingView::readyToAdopt(const GraphTransportState* before) const 
             position,protectExternal,protectPinned,protectResident);
     if (dropped && (playing || preparedPinnedRestart || samePausedTempo(*previous))) return false;
     if (protectPinned && !preparedScene && previous->launchAudio && launchSource && driver &&
-        driver->blocksPinnedExtentEdit(*previous->launchAudio,launchAudio.get(),*launchSource,position,
+        driver->blocksPinnedExtentEdit(*previous->launchAudio,launchAudio.get(),*launchSource,session->transport_,
                                         !playing && !preparedPinnedRestart && !samePausedTempo(*previous) &&
                                         previous->spec.precision == spec.precision &&
                                         previous->spec.delayCompensation == spec.delayCompensation)) return false;

@@ -288,6 +288,16 @@ bool samePinnedEndOrigin(const LaunchSlot& before,const LaunchSlot& after) noexc
         before.mode == LaunchMode::Trigger && after.mode == LaunchMode::Trigger;
 }
 
+std::int64_t pinnedStartAdvance(const LaunchSlot& before,const LaunchSlot& after) noexcept {
+    if (!pinnedOneShot(before) || !pinnedOneShot(after) || before.track != after.track ||
+        before.clip != after.clip || before.scene != after.scene || before.fade || after.fade ||
+        before.legato || after.legato || before.mode != LaunchMode::Trigger || after.mode != LaunchMode::Trigger ||
+        before.quantization != after.quantization || before.velocityAmount != after.velocityAmount ||
+        after.physicalStartFrame <= before.physicalStartFrame) return 0;
+    const auto advance = after.physicalStartFrame - before.physicalStartFrame;
+    return before.physicalFrames - advance == after.physicalFrames ? advance : 0;
+}
+
 bool samePinnedShape(const LaunchSlot& a, const LaunchSlot& b) noexcept {
     return a.track == b.track && a.scene == b.scene && a.clip == b.clip &&
         a.physicalStartFrame == b.physicalStartFrame && a.physicalFrames == b.physicalFrames &&
@@ -584,7 +594,7 @@ void LaunchAudioDriver::discardIncompatiblePinnedRuns(const LaunchAudioRuntime* 
         if (next && after->incarnation() == entry.incarnation && samePinnedShape(entry.slot,next->slot)) {
             retained_.data()[retained++] = entry;
         } else if (next && after->incarnation() == entry.incarnation && next->source.get() == entry.source &&
-                   samePinnedEndOrigin(entry.slot,next->slot)) {
+                   (samePinnedEndOrigin(entry.slot,next->slot) || pinnedStartAdvance(entry.slot,next->slot) > 0)) {
             entry.slot = next->slot;
             retained_.data()[retained++] = entry;
         } else
@@ -604,6 +614,14 @@ void LaunchAudioDriver::discardIncompatiblePinnedRuns(const LaunchAudioRuntime* 
     }
 }
 
+std::optional<std::uint64_t> LaunchAudioDriver::pinnedResumeRevision(const Transport& transport) const noexcept {
+    // A normal pause and resume each add exactly one transport revision.
+    // A locate, brace edit or count-in interrupts that transport intent.
+    if (!transport.playing() && !transport.looping() && transport.countInRemaining() == 0 &&
+        transport.revision() == transportRevision_ + 1) return transport.revision() + 1;
+    return {};
+}
+
 void LaunchAudioDriver::retainPinnedRuns(const LaunchAudioRuntime& before, const LaunchAudioRuntime& after,
                                          const Transport& transport, bool preserveExisting) noexcept {
     struct Context {
@@ -615,12 +633,7 @@ void LaunchAudioDriver::retainPinnedRuns(const LaunchAudioRuntime& before, const
         bool preserveExisting;
         std::optional<std::uint64_t> resumeRevision;
     };
-    // A normal pause and resume each add exactly one transport revision.
-    // A locate, brace edit or count-in interrupts that transport intent.
-    const auto resumeRevision = !transport.playing() && !transport.looping() && transport.countInRemaining() == 0 &&
-        transport.revision() == transportRevision_ + 1
-        ? std::optional{transport.revision() + 1} : std::nullopt;
-    const Context context{*this,before,after,transport.position(),retainedCount_,preserveExisting,resumeRevision};
+    const Context context{*this,before,after,transport.position(),retainedCount_,preserveExisting,pinnedResumeRevision(transport)};
     (void)launcher_.anyRunningClip(&context,[](const void* opaque, std::int64_t track,
                                               std::int64_t clip, std::uint64_t run) noexcept {
         const auto& call = *static_cast<const Context*>(opaque);
@@ -628,19 +641,23 @@ void LaunchAudioDriver::retainPinnedRuns(const LaunchAudioRuntime& before, const
         const auto* old = call.before.pinnedCandidate(call.sample,track,clip);
         const auto* next = call.after.pinnedCandidate(call.sample,track,clip);
         if (!old || !old->source || !next) return false;
-        const bool editedEnd = old->source == next->source && samePinnedEndOrigin(old->slot,next->slot);
+        const bool sameSource = old->source == next->source;
+        const bool editedEnd = sameSource && samePinnedEndOrigin(old->slot,next->slot);
+        const auto startAdvance = sameSource && call.resumeRevision ? pinnedStartAdvance(old->slot,next->slot) : 0;
+        if (startAdvance > 0) driver.launcher_.advancePinnedStart(next->slot,run,startAdvance);
         if (editedEnd && pinnedPhysicalLoop(old->slot) && call.resumeRevision)
             driver.launcher_.carryPinnedLoopFollow(track,run,call.sample,*call.resumeRevision);
+        const bool editedExtent = editedEnd || startAdvance > 0;
         if (driver.retainedCount_ == driver.retained_.size() || driver.findRetained(track,call.settledRuns))
             return false;
-        if (!editedEnd && (!samePinnedShape(old->slot,next->slot) ||
+        if (!editedExtent && (!samePinnedShape(old->slot,next->slot) ||
             !call.before.dropsPinnedPages(&call.after,call.sample,track,clip,true) ||
             (!call.preserveExisting && !call.before.canRetainLegacyPages(&call.after,call.sample,track,clip))))
             return false;
         auto* source = old->source.get();
         source->leases.fetch_add(1,std::memory_order_relaxed);
         driver.retained_.data()[driver.retainedCount_++] = {track,clip,run,call.before.incarnation(),call.before.gainRevision(),
-                                                           source,editedEnd ? next->slot : old->slot};
+                                                           source,editedExtent ? next->slot : old->slot};
         return false;
     });
     if (retainedCount_ > context.settledRuns)
@@ -712,7 +729,7 @@ bool LaunchAudioRuntime::dropsPinnedPages(const LaunchAudioRuntime* after, std::
 }
 
 bool LaunchAudioDriver::blocksPinnedExtentEdit(const LaunchAudioRuntime& before,const LaunchAudioRuntime* after,
-                                                const ClipProject& declarations,std::int64_t sample,
+                                                const ClipProject& declarations,const Transport& transport,
                                                 bool pausedClockChange) const noexcept {
     if (after && before.incarnation() != after->incarnation()) return false;
     struct Check {
@@ -721,9 +738,10 @@ bool LaunchAudioDriver::blocksPinnedExtentEdit(const LaunchAudioRuntime& before,
         const LaunchAudioRuntime* after;
         const ClipProject& declarations;
         std::int64_t sample;
-        bool pausedClockChange;
+        bool pausedClockChange, ordinaryPause;
     };
-    const Check check{*this,before,after,declarations,sample,pausedClockChange};
+    const Check check{*this,before,after,declarations,transport.position(),pausedClockChange,
+                      pausedClockChange && pinnedResumeRevision(transport).has_value()};
     return launcher_.anyRunningClip(&check,[](const void* opaque,std::int64_t track,std::int64_t clip,
                                               std::uint64_t run) noexcept {
         const auto& call = *static_cast<const Check*>(opaque);
@@ -739,9 +757,10 @@ bool LaunchAudioDriver::blocksPinnedExtentEdit(const LaunchAudioRuntime& before,
             return declaresAudibleLaunchClip(call.declarations,track,old->slot.scene,clip);
         if (old->slot.scene != next->slot.scene || samePinnedExtent(old->slot,next->slot)) return false;
         const auto* held = call.driver.retainedFor(track,clip,run);
-        return !call.pausedClockChange || !samePinnedEndOrigin(old->slot,next->slot) ||
+        const auto startAdvance = call.ordinaryPause ? pinnedStartAdvance(old->slot,next->slot) : 0;
+        return !call.pausedClockChange || (!startAdvance && !samePinnedEndOrigin(old->slot,next->slot)) ||
             old->source != next->source || (held && held->source != old->source.get()) ||
-            !call.driver.launcher_.canKeepPinnedEndRun(track,run,loop);
+            !call.driver.launcher_.canKeepPinnedExtentRun(track,run,loop,startAdvance);
     });
 }
 

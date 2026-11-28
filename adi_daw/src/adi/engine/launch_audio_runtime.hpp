@@ -101,7 +101,7 @@ public:
                                               std::int64_t sample, bool externalTempo, bool pinnedPages,
                                               bool residentRaw) const noexcept;
     [[nodiscard]] bool blocksPinnedExtentEdit(const LaunchAudioRuntime& before,const LaunchAudioRuntime* after,
-                                              const ClipProject&,std::int64_t sample,bool pausedClockChange) const noexcept;
+                                              const ClipProject&,const Transport&,bool pausedClockChange) const noexcept;
     void suspend() noexcept;
     void retainPinnedRuns(const LaunchAudioRuntime& before, const LaunchAudioRuntime& after,
                           const Transport&, bool preserveExisting) noexcept;
@@ -138,6 +138,7 @@ private:
     void retire(LaunchPinnedSource*) noexcept;
     void finishRanges() noexcept;
     [[nodiscard]] std::shared_ptr<LaunchPinnedSource> ownerFor(const LaunchAudioClip&);
+    [[nodiscard]] std::optional<std::uint64_t> pinnedResumeRevision(const Transport&) const noexcept;
     Launcher launcher_;
     LaunchClipGainEdits gains_;
     std::vector<Tail> tails_;

@@ -2027,9 +2027,8 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
                             pcm.push_back(*prior);
                             continue;
                         }
-                        // This reader was already adopted. Its prepared raw
-                        // aperture can remain wider than the new logical End.
-                        // An extension outside that aperture is never reused.
+                        // The adopted reader can keep a narrowed physical
+                        // region within its actual raw aperture and warm Start.
                         if (!preparedBpm && adoptedRawBank.source && adoptedRawBank.bank &&
                             !clip->aliasOf && !setting.legato && !setting.clipFade && setting.mode == LaunchMode::Trigger &&
                             (!setting.follow.enabled || (physicalLoop && setting.follow.linked)) &&
@@ -2041,11 +2040,10 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
                             const auto slots = adoptedRawBank.bank->view().slots;
                             const auto old = std::ranges::find(slots,clip->id,&LaunchSlot::clip);
                             const auto* previousAudio = adoptedRawBank.bank->clip(clip->id);
-                            const bool unchangedLoopSettings = !physicalLoop || (adoptedRawBank.source->session &&
-                                adoptedRawBank.source->session->settings(clip->id).value_or(launch::ClipLaunchSettings{}) == setting);
-                            if (unchangedLoopSettings && oldRow != oldRows.end() && oldRow->sourceEndNs && old != slots.end() && previousAudio &&
-                                old->track == prepared.track && old->scene == prepared.scene &&
-                                old->physicalStartFrame == startFrame &&
+                            const bool unchangedSettings = adoptedRawBank.source->session &&
+                                adoptedRawBank.source->session->settings(clip->id).value_or(launch::ClipLaunchSettings{}) == setting;
+                            if ((!physicalLoop || unchangedSettings) && oldRow != oldRows.end() && oldRow->sourceEndNs &&
+                                old != slots.end() && previousAudio && old->track == prepared.track && old->scene == prepared.scene &&
                                 (physicalLoop || (old->physicalFrames > 3 * ClipPlayback::readAheadFrames(rate) &&
                                     prepared.physicalFrames > 3 * ClipPlayback::readAheadFrames(rate))) &&
                                 old->physicalLoopBeginFrame == prepared.physicalLoopBeginFrame &&
@@ -2056,7 +2054,16 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
                                 static_cast<std::uint64_t>(endFrame) <= previousAudio->frames() &&
                                 endFrame <= previousAudio->pageReader()->nativeRawEnd(clip->id)) {
                                 auto unchanged = *oldRow;
-                                unchanged.sourceEndNs = clip->sourceEndNs;
+                                if (old->physicalStartFrame == startFrame)
+                                    unchanged.sourceEndNs = clip->sourceEndNs;
+                                else if (!physicalLoop && unchangedSettings && oldRow->contentOffsetNs &&
+                                         old->physicalStartFrame >= 0 && old->physicalStartFrame < startFrame &&
+                                         old->physicalFrames - (startFrame-old->physicalStartFrame) == prepared.physicalFrames &&
+                                         previousAudio->pageReader()->coversNativeStart(clip->id,startFrame)) {
+                                    unchanged.contentOffsetNs = clip->contentOffsetNs;
+                                    unchanged.contentOffsetTicks = clip->contentOffsetTicks;
+                                    unchanged.endMarkerTicks = clip->endMarkerTicks;
+                                }
                                 if (unchanged == *clip) {
                                     pcm.push_back(*previousAudio);
                                     continue;
@@ -2255,6 +2262,17 @@ std::int64_t ClipPlayback::nativeRawEnd(const Node& node, std::optional<std::uin
         clip.reverse || clip.start != 0 || clip.offset != 0 || clip.loopLength != 0 ||
         (expectedFileFrames && clip.reader->wav.frames() != *expectedFileFrames)) return -1;
     return std::min(clip.end,clip.pageSourceEnd());
+}
+
+bool ClipPlayback::nativeRawStartCovered(const Node& node,std::int64_t oldStart,std::int64_t newStart) noexcept {
+    const auto end = nativeRawEnd(node);
+    if (oldStart < 0 || newStart < oldStart || newStart >= end) return false;
+    const auto& track = static_cast<const TrackSource&>(node);
+    const auto pageFrames = track.clips.data()[0]->pageFrames;
+    const auto last = [&](std::int64_t start) {
+        return start + std::min<std::int64_t>(track.maxFrames - 1,end - 1 - start);
+    };
+    return last(newStart) / pageFrames <= last(oldStart) / pageFrames;
 }
 
 void ClipPlayback::prefetchSource(Node& node, std::span<const Transport> candidates) noexcept {

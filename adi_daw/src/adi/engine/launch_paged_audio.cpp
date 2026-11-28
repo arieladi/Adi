@@ -106,6 +106,12 @@ std::int64_t LaunchPagedAudio::nativeRawEnd(std::int64_t clip) const noexcept {
     return item ? std::min(item->source.endFrame,ClipPlayback::nativeRawEnd(*item->playback)) : -1;
 }
 
+bool LaunchPagedAudio::coversNativeStart(std::int64_t clip,std::int64_t newStart) const noexcept {
+    const auto* item = find(clip);
+    return item && item->source.keepPhysicalStartWarm && !item->source.loopEndFrame &&
+        ClipPlayback::nativeRawStartCovered(*item->playback,item->source.firstFrame,newStart);
+}
+
 std::int32_t LaunchPagedAudio::latencySamples(std::int64_t clip) const noexcept {
     const auto* source = find(clip);
     return source ? source->latency : 0;

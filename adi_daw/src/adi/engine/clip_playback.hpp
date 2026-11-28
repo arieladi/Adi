@@ -63,6 +63,9 @@ public:
     /// Driver-only lookahead for an idle source. Each candidate is a physical
     /// source window. Queue pages with the same worker used by playback.
     static void prefetchSource(Node&, std::span<const Transport> candidates) noexcept;
+    /// Owner only. A reused raw pager keeps the original Start block warm.
+    [[nodiscard]] static bool nativeRawStartCovered(const Node&, std::int64_t oldStart,
+                                                     std::int64_t newStart) noexcept;
     /// Owner-only local aperture of an already open, unrolled native raw reader.
     /// A supplied backing extent must match the opened PCM file.
     [[nodiscard]] static std::int64_t nativeRawEnd(const Node&,

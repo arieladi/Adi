@@ -2132,6 +2132,136 @@ void pausedPinnedLoopEnd() {
     require(all,"paused pinned Loop source End edits keep the same native reader and linked Follow boundary");
 }
 
+void pausedPinnedStart(std::string_view filter = {}) {
+    struct Case {
+        std::string_view name;
+        int oldStart, newStart, held;
+        bool adopts = false;
+    };
+    constexpr auto cases = std::array{
+        Case{"covered",2400,3840,122400,true},
+        Case{"at-held",2400,4200,4200},
+        Case{"past-held",2400,4201,4200},
+        Case{"uncovered-page",7700,8000,122400},
+        Case{"changed-gain",2400,3840,122400},
+        Case{"changed-config",2400,3840,122400},
+        Case{"changed-source",2400,3840,122400},
+        Case{"seek-before-adoption",2400,3840,122400},
+    };
+    constexpr int fileFrames = 264000, end = 194400;
+    constexpr auto ns = [](std::int64_t frame) { return (frame * 1000000000 + rate / 2) / rate; };
+    std::vector<float> source(fileFrames);
+    for (std::size_t index = 0; index < source.size(); ++index)
+        source[index] = .25f + static_cast<float>(index % 349) * .0005f;
+    bool all = true;
+    for (const auto test : cases) {
+        if (!filter.empty() && filter != test.name) continue;
+        const auto elapsed = test.held - test.oldStart;
+        const auto remaining = end - test.held;
+        const auto seek = test.name == "seek-before-adoption" ? 237 : 0;
+        const auto liveGain = test.adopts ? .75f : 1.f;
+        test::TempDirectory folder{"paused-pinned-start",test.name.data()};
+        auto store = residentLegacyRawSlot(folder,source,false,false);
+        pinUnwarpedOneShot(*store,ns(test.oldStart),ns(end-test.oldStart));
+        store.reset();
+        StoreError error{};
+        store = Store::open(folder.path()/"song.adi",error);
+        require(static_cast<bool>(store),"reopen the pinned one-shot before editing Start");
+        auto& db = store->db();
+        const auto oldEnd = db.execAndGet("SELECT source_end_ns FROM clip_playback_details WHERE clip_id=101").getInt64();
+        Session session;
+        session.graph().setFadeFrames(0);
+        require(session.load(*store,{}, {2,rate,blockFrames}) && session.problems().empty(),
+                "load the long raw native slot with its old Start");
+        std::vector<float> heard(2*fileFrames+blockFrames);
+        Playback playback{session,heard};
+        playback.paged = true;
+        scene(*store,session,10);
+        playback.through(elapsed-1);
+        const auto before = trackState(session);
+        if (test.adopts)
+            require(session.postLaunchClipGainEdit({1,101,session.launchIncarnation(),before.run,liveGain,ClipUpdateRate::None}),
+                    "post a live gain on the launched old reader");
+        playback.through(elapsed);
+        require(before.clip == 101 && before.run && playback.count == 1 && playback.edges[0].sample == 0 &&
+                session.transport().position() == elapsed && trackState(session).remainingSamples == remaining &&
+                heard[static_cast<std::size_t>(elapsed-1)] == source[static_cast<std::size_t>(test.held-1)]*liveGain,
+                "verify the held absolute cursor against the old native PCM");
+        const auto swaps = session.graph().stats().swaps;
+        session.transport().play(false);
+        OpRequest marker;
+        marker.opType = "clip.setStartMarker";
+        marker.payload = {{"id",101},{"ticks",std::int64_t{test.newStart}*quarter/(rate/2)}};
+        require(OpJournal(*store).commit(marker).ok,"persist Start through the public marker operation");
+        if (test.name == "changed-config") {
+            OpRequest config;
+            config.opType = "session.setLaunchSettings";
+            config.payload = {{"clip",101},{"velocity",.25}};
+            require(OpJournal(*store).commit(config).ok,"also change saved launch velocity");
+        }
+        if (test.name == "changed-gain")
+            db.exec("UPDATE clips SET gain_db=-6.020599913279624 WHERE id=101");
+        if (test.name == "changed-source") {
+            const auto file = folder.path()/"replacement.wav";
+            std::vector<float> replacement = source;
+            for (auto& sample : replacement) sample = -sample;
+            audio::WavWriter wav(file,rate,1,audio::WavFormat::Float32);
+            wav.write(replacement.data(),static_cast<std::uint32_t>(replacement.size()));
+            wav.close();
+            const auto hash = media::blake3File(file);
+            require(static_cast<bool>(hash),"hash the replacement opened source");
+            SQLite::Statement media(db,"UPDATE media_files SET rel_path='replacement.wav',hash_blake3=? WHERE id=101");
+            media.bind(1,hash.hex);
+            media.exec();
+        }
+        const auto savedStart = db.execAndGet("SELECT content_offset_ns FROM clip_playback_details WHERE clip_id=101").getInt64();
+        require(std::llround(static_cast<double>(savedStart)*rate/1e9) == test.newStart &&
+                db.execAndGet("SELECT source_end_ns FROM clip_playback_details WHERE clip_id=101").getInt64() == oldEnd,
+                "save the requested physical Start without moving the physical End");
+        SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,150)");
+        tempo.bind(1,quarter);
+        tempo.exec();
+        require(session.refresh(*store),"offer the saved Start under a changed clock");
+        if (seek) session.transport().locate(elapsed+seek);
+        playback.through(playback.first+1);
+        const auto held = trackState(session);
+        const auto adoptedClock = session.beginRender().bpmAtTick(quarter);
+        const bool adopted = adoptedClock == 150 && session.graph().stats().swaps > swaps;
+        const auto resume = playback.first;
+        session.transport().play();
+        playback.through(resume+1);
+        const auto resumed = trackState(session);
+        playback.through(resume+remaining+1);
+        std::int64_t mismatch = -1;
+        for (int frame = 0; frame < remaining && mismatch < 0; ++frame)
+            if (heard[static_cast<std::size_t>(resume+frame)] != source[static_cast<std::size_t>(test.held+frame)]*liveGain) mismatch = frame;
+        const auto stop = elapsed+seek+remaining;
+        const auto tail = trackState(session);
+        const auto stoppedAt = playback.count == 2 && playback.edges[1].newClip == 0 ? playback.edges[1].sample : -1;
+        bool exact = adopted == test.adopts && (test.adopts || adoptedClock == 120) &&
+            held.run == before.run && held.remainingSamples == remaining && resumed.run == before.run &&
+            resumed.remainingSamples == remaining-1 && mismatch < 0 && stoppedAt == stop &&
+            heard[static_cast<std::size_t>(resume+remaining)] == 0 && tail.clip == 0;
+        playback.through(playback.first+1);
+        const auto restart = playback.first;
+        scene(*store,session,10);
+        playback.through(restart+blockFrames);
+        const auto restartGain = test.name == "changed-gain" ? .5f : test.name == "changed-source" ? -1.f : 1.f;
+        const auto expectedRestart = source.begin()+test.newStart;
+        const bool fresh = std::equal(expectedRestart,expectedRestart+blockFrames,heard.begin()+restart,
+            [restartGain](float expected,float actual) { return expected*restartGain == actual; });
+        exact = exact && fresh && callbackAllocations == 0 && audio::callbackFileIo.load() == 0;
+        std::printf("Pinned Start %.*s old %d new %d held %d clock %.0f, run %llu/%llu, first mismatch %lld, "
+                    "Stop %lld/%d, fresh Start %d, allocations %u, file I/O %u, exact %d\n",
+            static_cast<int>(test.name.size()),test.name.data(),test.oldStart,test.newStart,test.held,adoptedClock,
+            static_cast<unsigned long long>(before.run),static_cast<unsigned long long>(resumed.run),
+            static_cast<long long>(mismatch),static_cast<long long>(stoppedAt),stop,fresh,callbackAllocations,
+            audio::callbackFileIo.load(),exact);
+        all = all && exact;
+    }
+    require(all,"a paused saved Start behind the cursor preserves the held native run and exact End");
+}
+
 void pausedPinnedEnd() {
     enum class Edit {Shorten, Tie, Behind, Regrow, Extend, ChangedStart, ChangedGain, DifferentHeldReader,
                      MissingPins, InvalidEnd, Muted};
@@ -5109,6 +5239,7 @@ int main(int argc, char** argv) {
         retainPagedOneShotOnSlotRefresh();
         relaunchEditedPinnedOneShot();
         pausedPinnedEnd();
+        pausedPinnedStart();
         pausedPinnedLoopEnd();
         pausedSupersessionReturnsToSameClock(false);
         pausedSupersessionReturnsToSameClock(true);

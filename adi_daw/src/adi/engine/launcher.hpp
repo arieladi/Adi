@@ -239,7 +239,9 @@ public:
     /// Returns false before publication, on contention or on short storage.
     [[nodiscard]] bool readStatus(std::span<LaunchTrackStatus>, LaunchStatusHeader&) const noexcept;
     /// Driver only, at a graph boundary before consuming the next gestures.
-    [[nodiscard]] bool canKeepPinnedEndRun(std::int64_t track,std::uint64_t run,bool loop) const noexcept;
+    [[nodiscard]] bool canKeepPinnedExtentRun(std::int64_t track,std::uint64_t run,bool loop,
+                                                std::int64_t startAdvance) const noexcept;
+    void advancePinnedStart(const LaunchSlot&,std::uint64_t run,std::int64_t startAdvance) noexcept;
     void carryPinnedLoopFollow(std::int64_t track,std::uint64_t run,std::int64_t sample,
                                std::uint64_t resumeRevision) noexcept;
     [[nodiscard]] bool anyRunningClip(const void*,

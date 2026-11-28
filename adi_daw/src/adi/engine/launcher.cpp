@@ -1526,7 +1526,8 @@ void Launcher::suspendStatus() noexcept {
     finishStatusBuffer(index);
 }
 
-bool Launcher::canKeepPinnedEndRun(std::int64_t id,std::uint64_t run,bool loop) const noexcept {
+bool Launcher::canKeepPinnedExtentRun(std::int64_t id,std::uint64_t run,bool loop,
+                                       std::int64_t startAdvance) const noexcept {
     if (trackCount_ == 0) return false;
     const auto* begin = activeTracks_;
     const auto* end = begin + trackCount_;
@@ -1534,8 +1535,20 @@ bool Launcher::canKeepPinnedEndRun(std::int64_t id,std::uint64_t run,bool loop) 
         [](const Track& item,std::int64_t target) { return item.id < target; });
     return track != end && track->id == id && track->run.serial == run &&
         (loop || track->run.completedLoops == 0) && track->run.physicalCueFrame < 0 &&
+        (startAdvance == 0 || track->run.frames - track->run.pcmAnchorFrame > startAdvance) &&
         !track->run.region && !track->run.physicalRegion && !track->regionEdit && !track->repeat &&
         (!track->follow || (loop && track->follow->action == Action::Stop && track->follow->physicalLaps > 0));
+}
+
+void Launcher::advancePinnedStart(const LaunchSlot& slot,std::uint64_t run,std::int64_t startAdvance) noexcept {
+    auto* track = findTrack(slot.track);
+    if (!track || track->run.serial != run) return;
+    // Elapsed PCM is relative to saved Start. Account for the narrower
+    // origin without altering the run's absolute source frame or Stop.
+    auto& phase = track->run;
+    phase.pcmAnchorFrame += startAdvance;
+    phase.pcmAnchorTick = slot.startTick;
+    phase.sourceTick = physicalExtent(slot).tickAt(phase.frames - phase.pcmAnchorFrame);
 }
 
 void Launcher::carryPinnedLoopFollow(std::int64_t id,std::uint64_t run,std::int64_t sample,
