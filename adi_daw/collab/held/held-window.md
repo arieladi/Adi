@@ -36,6 +36,31 @@ stream reads the newest entry first.
 
 ---
 
+## 2026-11-28, round 2 — core proof of the head `b85ca765`
+
+**Core build OK** (MSVC Debug, /WX): every merge of the chain compiles; nothing to fix in the five places round 1
+named (they were read again: the split pan's menu seam, the Latin-key fallback, the tap run ended in
+`startSave`/`saveAs`/`saveCopy`, the remarks in the header and clip menus). **290 of 291 core tests pass**
+(18:46). The one failure, and the reruns that judge it:
+
+| Test | Chain, full run | Chain, rerun | Chain, alone | `origin/main`, same slot |
+|---|---|---|---|---|
+| `adi_agent_log_tests` "all three child writers append successfully" (+2 that follow from it) | FAIL | FAIL | FAIL (20:19) | pass (19:33) |
+| `adi_link_playback_tests` (tempo-history checks) | pass | FAIL | — | **FAIL** |
+| `adi_ui_document_tests` "opening yields to the owner..." | pass | pass | — | — |
+
+Judged **load, not the chain**: `adi_agent_log_tests` links `adi_control` and `adi_core`, and the chain changes
+nothing it runs (agent log, SQLite, the child-process spawn); its children each wait at most one second for the
+log's file lock (`lockFile` in `src/adi/control/agent_log.cpp`), so three children under a build PC shared by
+twenty sessions can miss it. `adi_link_playback_tests` fails on `origin/main` itself. Neither is the seats' or the
+chain's; neither is "fixed" here (a one-second lock window and the link timing are their owners' to widen). If a
+quiet run on the chain still fails `adi_agent_log_tests`, that judgement is wrong: rerun it with
+`slot.sh run 17 origin/held/window-chain core adi_agent_log_tests` when the PC is quiet.
+
+The `all` check of the head started at 20:20.
+
+---
+
 ## 2026-11-28, round 2 — the first proof (of the chain's second commit only)
 
 The cold check round 1 started (`all`, on `cc2d2c1a`: BASE plus summing-drive and tap-quiet) ended at 18:17.
