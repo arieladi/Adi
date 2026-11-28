@@ -157,10 +157,10 @@ void replaceUnwarpedSourcePastStart() {
               "the shorter audible replacement keeps Start and Pitch and leaves the Arrangement extent intact");
     }
 }
-std::vector<float> render(Fixture& f) {
+std::vector<float> render(Fixture& f,std::size_t frames=128000) {
     Session session;SessionSpec spec{2,48000,1024};session.graph().setFadeFrames(0);
     if(!session.load(*f.store,{},spec) || !session.problems().empty())throw std::runtime_error("load Warp action audio");
-    session.transport().play();std::vector<float> result(128000);std::array<float,2048> output{};float* channels[]={output.data(),output.data()+1024};
+    session.transport().play();std::vector<float> result(frames);std::array<float,2048> output{};float* channels[]={output.data(),output.data()+1024};
     for(std::size_t first=0;first<result.size();) {
         if(!session.clips()->prime(std::chrono::seconds(5)))throw std::runtime_error("prime Warp action audio");
         const auto count=static_cast<std::int32_t>(std::min<std::size_t>(1024,result.size()-first));AudioIo io;io.frames=count;io.numOut=2;io.out=channels;session.process(io);
@@ -420,6 +420,67 @@ void warpFromHere() {
     const std::vector<WarpMarker> expected{before[0],before[1],{13230,q},{44100,17*q/10}};
     check(map()==expected,"the explicit BPM variant makes a straight suffix through the source endpoint");
 }
+void editAbsoluteWarpOnLateTempoLeadIn() {
+    constexpr std::uint64_t sourceFrames = 45334;
+    constexpr WarpMarker pulse{23284,5*q/2-1};
+    constexpr std::ptrdiff_t heardAt = 156000; // .75 s absolute origin plus 2.5 quarters at 60 BPM
+    std::vector<float> late;
+    for (const bool savedAtZero : {false,true}) {
+        Fixture f;
+        const auto reopen = [&] {
+            const auto path = f.store->path();
+            if (!f.store->close()) throw std::runtime_error("close saved absolute Warp clip");
+            f.store.reset();
+            StoreError error{};
+            f.store = Store::open(path,error);
+            if (!f.store) throw std::runtime_error("reopen saved absolute Warp clip");
+        };
+        {
+            auto& db = f.store->db();
+            db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(23063040,60);"
+                    "UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,"
+                    "pos_ns=750000000,length_ns=3000000000,content_offset_ticks=0 WHERE id=7;");
+            if (savedAtZero) db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,60)");
+            const auto map = audio::writeWarpMap(std::array<WarpMarker,2>{{{0,0},{45334,3*q}}},sourceFrames);
+            if (!map) throw std::runtime_error("write seed Warp map");
+            SQLite::Statement write(db,"UPDATE audio_clips SET warp_enabled=1,warp_mode='re-pitch',"
+                                       "warp_markers=? WHERE clip_id=7");
+            write.bind(1,map.bytes.data(),static_cast<int>(map.bytes.size()));
+            write.exec();
+        }
+        reopen();
+        const auto before = digestProject(*f.store).text;
+        // The actual 60 BPM clip ends at quarter 3.75. Projecting its
+        // absolute origin at 120 BPM would insert the late row at local
+        // quarter 2.5, only one tick past this edited source impulse.
+        const auto edit = clip_edit::prepareWarpMarkerEdit(*f.store,7,clip_edit::WarpMarkerChange::Add,pulse,48000);
+        if (!edit.ok) std::printf("Absolute Warp at zero %d refused: %s\n",savedAtZero,edit.error.c_str());
+        check(edit.ok && edit.requests.size()==1 && digestProject(*f.store).text==before,
+              "prepare an absolute Warp marker inside the actual 60 BPM lead-in");
+        if (!edit.ok) continue;
+        if (!apply(f,edit,"commit the marker at the saved absolute Warp origin")) continue;
+        reopen();
+        {
+            SQLite::Statement query(f.store->db(),"SELECT warp_markers FROM audio_clips WHERE clip_id=7");
+            if (!query.executeStep()) throw std::runtime_error("read reopened Warp markers");
+            const auto bytes = query.getColumn(0);
+            const auto map = audio::readWarpMap({static_cast<const std::byte*>(bytes.getBlob()),
+                                                static_cast<std::size_t>(bytes.getBytes())},sourceFrames);
+            check(map && map.markers==std::vector<WarpMarker>{{0,0},pulse,{45334,3*q}},
+                  "the reopened Warp clip retains the exact edited anchor and endpoints");
+        }
+        const auto audio = render(f,180001);
+        const auto peak = std::max_element(audio.begin()+heardAt-3,audio.begin()+heardAt+4);
+        std::printf("Absolute Warp at zero %d: impulse %td, %.6f FS\n",
+                    savedAtZero,peak-audio.begin(),static_cast<double>(*peak));
+        check(*peak>.5f && peak-audio.begin()==heardAt && audio.back()==0,
+              "the reopened clip sounds its edited source impulse at the exact physical sample");
+        if (!savedAtZero) late = audio;
+        else if (!late.empty()) check(audio==late,"late and explicit tick-zero maps render identical PCM");
+        check(History(*f.store).undo().ok && digestProject(*f.store).text==before,
+              "Undo restores the original absolute source and saved tempo state");
+    }
+}
 void warpWholeSampleAsLoop() {
     Fixture f(false);
     auto warp=f.options();
@@ -489,6 +550,7 @@ int main() {
         changePlacedWarpMode();
         turnTransientsIntoMarkers();
         warpFromHere();
+        editAbsoluteWarpOnLateTempoLeadIn();
         warpWholeSampleAsLoop();
         modesAndGuards();
         futureMapRefusesRewrite();
