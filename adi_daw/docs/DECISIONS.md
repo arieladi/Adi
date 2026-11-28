@@ -21321,3 +21321,57 @@ when the protected history alone passes the limit).
 | PLAN TM-SV-05 | the window is built from sheet 1 (d1, d2) |
 | `collab/README.md` | ADR 0269 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0270 |
+
+## ADR-0270 — An export stops the song; rendering in the background stays for jobs that end as a proposal, with seven stops and a proof — `DECIDED` (2026-11-28) — **DIRECTOR'S WORD OF 28 NOVEMBER ("U a"); REPLACES ADR-0266 d4; CLOSES SC-479 AS NOT PURSUED**
+
+**What this records.** ADR-0266 d4 let playback run during an export, on the condition that a check found
+no harm (SC-479). The review seat read the code and reported that three of the five unproved points make
+it unsafe: an edit made during an export can reach the file, a plug-in that fails to load a second time is
+bypassed without a word, and tracks that need real time export as silence. The director, before any of it
+was verified: "i think its ok to show export and the progress bar, stopping playback and treating export
+in the same respect other daw dose". Then, on the second engine: "it could allow an export of an ai
+process work in background then brought in as a ghost and if approved into the project ... maybe we do
+give that a chance ? just making sure where we need to limit or put stops we do and if its not worth it
+drop it". Win put the split to him and he took it, with a condition: "we must test and approve that this
+will not harm".
+
+### Decisions
+
+1. **The user's Export stops playback and blocks editing until it ends,** as Live does. The Export page
+   shows its progress and a Cancel. While it runs no edit, Save As, recording, Freeze, Bounce or second
+   export can start. Cancel leaves no partial file and puts back a file that was moved aside. When it ends
+   the Status Bar names the file, with the button that shows it in its folder (ADR-0266 d4's button stays).
+2. **An export never writes a wrong file silently.** A plug-in that cannot be loaded for the export, and a
+   track that plays through a hardware MIDI output or an external instrument, are named before the export
+   starts: it refuses or warns, by name.
+3. **Rendering in the background stays for jobs whose result is a proposal:** an agent's work, a stem
+   separation, a bounce prepared while the user works. The result is heard and then applied or dropped
+   (ADR-0261 d7). It is not a way to deliver a file.
+4. **Its seven stops:**
+   - a job reads one snapshot of the project, pinned when it starts, across all its tracks;
+   - its result never enters the project by itself, and applying it is one step of Undo;
+   - if what it read has changed, the result is marked stale or refused, never applied quietly;
+   - playback comes first: the job runs at a lowered priority and gives way;
+   - a plug-in that will not load a second time stops the job, by the plug-in's name;
+   - a track that needs real time is refused by name;
+   - one heavy job at a time, seen and cancellable, and its loading never holds the window.
+5. **It is accepted on proof.** Each stop is a test. The fourth is measured: a heavy project playing while
+   a job renders, late audio callbacks counted with the job and without it. If that cannot be met, jobs
+   render only while the transport is stopped, and nothing else of this entry changes.
+6. **Memory.** The second engine loads its own copies of the plug-ins, so a large sampler is in memory
+   twice while it runs. Releasing the playing engine's plug-ins for an export is not built now; it is
+   weighed when a real project shows the need.
+
+**What is not settled here.** Where a job is watched and cancelled in the window (its sheet first,
+ADR-0243 d1); how a ghost is shown in the Arrangement; what else the review seat's second reading of the
+seven stops finds.
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0266 d4 | replaced: an export stops the song (d1); its button that shows the file stays |
+| ADR-0261 d7 | a background job's result is a proposal like any other (d3) |
+| `docs/SANITY-CHECK.md` | SC-479 closes as not pursued when d1 lands; SC-470 stands |
+| `collab/README.md` | ADR 0270 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0271 |
