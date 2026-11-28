@@ -738,6 +738,7 @@ private:
         bool protectCompatiblePinnedPages = false;
         bool preparedPinnedRestart = false;
         std::uint64_t mixerWidthSourceGeneration = 0;
+        std::uint64_t mixerWidthPendingGeneration = 0;
         mutable std::optional<std::uint64_t> comparedPausedTempo;
         mutable bool matchesComparedPausedTempo = false;
         std::shared_ptr<InputMonitors> inputMonitors;

@@ -1358,8 +1358,14 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
         if (adoptedCompatible && adopted->spec.precision != timing.spec.precision &&
             adopted->timedCutLatency.origin == TimedSceneLatency::Origin::Mixer &&
             timedNativeContinuationTrack(model,timing.sampleRate,adopted->timedCutLatency,graph_.renderedLatency()) &&
-            ((adopted == prior && sameBankSources) || sameStoredLaunchSources(*adopted->launchSource,*clipProject_)))
+            ((adopted == prior && sameBankSources) || sameStoredLaunchSources(*adopted->launchSource,*clipProject_))) {
             timing.mixerWidthSourceGeneration = adopted->gestureGeneration;
+            // The current same-width graph may adopt while the owner prepares this width.
+            if (priorCompatible && prior != adopted && prior->timedCutSample < 0 && !prior->protectExternalSessionAudio &&
+                prior->launchSource == clipProject_ && adopted->launchSource == clipProject_ &&
+                prior->compatibleNativeClock(*adopted,false) && prior->timedCutLatency == adopted->timedCutLatency)
+                timing.mixerWidthPendingGeneration = prior->gestureGeneration;
+        }
         const bool preparedHandover = beforeClock && sceneClockPending() && preparedScene_->tempoBpm > 0 &&
             sceneTempoBanks_->tick == preparedScene_->tick;
         const auto beforeLatency = timedSceneLatency(timing,model,beforeClock.get());
@@ -4128,7 +4134,9 @@ TimedSceneLatency Session::TimingView::pausedMixerWidthLatency(const GraphTransp
     const auto* previous = dynamic_cast<const TimingView*>(before);
     auto* driver = session->launchAudioDriver_.get();
     if (!previous || previous->session != session || !driver || !launchAudio || !mixerWidthSourceGeneration ||
-        previous->gestureGeneration != mixerWidthSourceGeneration || previous->spec.precision == spec.precision ||
+        previous->gestureGeneration == 0 ||
+        (previous->gestureGeneration != mixerWidthSourceGeneration &&
+         previous->gestureGeneration != mixerWidthPendingGeneration) || previous->spec.precision == spec.precision ||
         timedCutLatency.origin != TimedSceneLatency::Origin::Mixer || timedCutLatency != previous->timedCutLatency ||
         !compatibleNativeClock(*previous,true)) return {};
     const auto resolved = driver->performedSceneToken();
