@@ -792,7 +792,8 @@ private:
     std::int32_t storedLaunchBlockFrames_ = 0;
     std::vector<rows::TempoEvent> performedTempo_; // owner-only performance history
     std::vector<rows::TimeSignature> performedSignatures_;
-    std::shared_ptr<const PreparedSceneLaunch> preparedScene_;
+    struct PreparedScene;
+    std::shared_ptr<const PreparedScene> preparedScene_;
     std::uint64_t preparedSceneToken_ = 0;
     struct SceneTempoBanks {
         std::shared_ptr<const LaunchAudioProject> before;

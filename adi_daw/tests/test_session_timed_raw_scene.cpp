@@ -161,7 +161,7 @@ void persistSlot(Store& store, const std::filesystem::path& directory, std::size
 
 std::unique_ptr<Store> persistedProject(const test::TempDirectory& folder, Clock clock, bool stereo = false,
                                        std::int32_t delay = 0, std::int64_t impulseFrame = -1, bool nativeLast = false,
-                                       std::int64_t overlayImpulseFrame = -1) {
+                                       std::int64_t overlayImpulseFrame = -1, bool savedStop = false) {
     StoreError error{};
     const auto project = folder.path() / "song.adi";
     auto store = Store::createEmpty(project,error);
@@ -186,8 +186,10 @@ std::unique_ptr<Store> persistedProject(const test::TempDirectory& folder, Clock
         early.bind(1,nativeLast ? 2 : 1);
         early.bind(2,-delay); early.exec();
     }
-    for (std::size_t index = 0; index < clips.size(); ++index)
+    const auto sourceCount = clips.size() - (savedStop ? 1 : 0);
+    for (std::size_t index = 0; index < sourceCount; ++index)
         persistSlot(*store,folder.path(),index,stereo,index == 0 ? overlayImpulseFrame : impulseFrame,nativeLast);
+    if (savedStop) store->db().exec("INSERT INTO clip_slots(track_id,scene_id,has_stop) VALUES(2,20,1)");
     store.reset();
     store = Store::open(project,error);
     require(static_cast<bool>(store),"reopen the saved Session scenes and sources");
@@ -2022,7 +2024,7 @@ std::array<std::vector<float>,2> complexReference(const Store& store,Clock tempo
     return result;
 }
 
-void exerciseComplexTarget(std::string_view mode,std::optional<RoundedComplexCut> rounded = {}) {
+void exerciseComplexTarget(std::string_view mode,std::optional<RoundedComplexCut> rounded = {},bool savedStop = false) {
     const bool cold = mode == "cold";
     const bool stop = mode == "stop";
     const bool back = mode == "back";
@@ -2040,8 +2042,8 @@ void exerciseComplexTarget(std::string_view mode,std::optional<RoundedComplexCut
     const auto checkEnd = rounded && commits;
     const auto finish = checkEnd ? rounded->logicalEnd + savedDelay + blockFrames
                                  : (cold ? 2*clock.cut : clock.cut) + savedDelay + 3*blockFrames;
-    test::TempDirectory folder{"timed_new_complex",mode.data()};
-    auto store = persistedProject(folder,clock,true,0,bImpulse-startB+starts[1],false,aImpulse-startA+starts[0]);
+    test::TempDirectory folder{savedStop ? "timed_new_complex_saved_stop" : "timed_new_complex",mode.data()};
+    auto store = persistedProject(folder,clock,true,0,bImpulse-startB+starts[1],false,aImpulse-startA+starts[0],savedStop);
     persistComplexTarget(*store,savedStart,savedEnd);
     store.reset();
     StoreError error{};
@@ -2122,9 +2124,10 @@ void exerciseComplexTarget(std::string_view mode,std::optional<RoundedComplexCut
         const auto& raw = playback.transitions[3];
         require(scene.sample==clock.cut && scene.tick==bar && scene.tempoBpm==clock.after &&
                 playback.transitionCount==4 && worker.oldRun==old[0].run && worker.newClip==complexTarget &&
-                worker.sample==clock.cut && worker.sourceTick==cueTick && raw.oldRun==old[1].run &&
-                raw.newClip==clips[3] && raw.sample==clock.cut,
-                "the receipt and both target starts consume the exact leased cue in the same callback");
+                worker.sample==clock.cut && worker.sourceTick==cueTick && raw.track==2 && raw.oldRun==old[1].run &&
+                raw.oldClip==clips[1] && raw.newClip==(savedStop ? 0 : clips[3]) && raw.sample==clock.cut &&
+                !raw.arrangement && (!savedStop || raw.newRun==0),
+                "one receipt settles the worker Start and the second track's saved action at the cut");
     } else if (stop || back) {
         const auto& edge = playback.transitions[2];
         require(playback.transitionCount==3 && edge.track==2 && edge.oldRun==old[1].run && edge.newClip==0 &&
@@ -2145,6 +2148,11 @@ void exerciseComplexTarget(std::string_view mode,std::optional<RoundedComplexCut
     if (checkEnd) primeComplex(targetPages,cue+controlFrames-1,1);
     if (!commits) require(session.refresh(*store),"reconcile the rejected offer against its actual old adopted graph");
     playback.through(finish);
+    if (savedStop && !checkEnd) {
+        const auto expectedTransitions = commits ? 4u : 2u + (stop || back);
+        require(playback.transitionCount==expectedTransitions,
+                "only the committing Scene or the independently posted command stops the old raw track once");
+    }
     if (checkEnd) {
         const auto& end = playback.transitions[4];
         require(playback.transitionCount==5 && end.track==1 && end.oldClip==complexTarget && end.newClip==0 &&
@@ -2166,7 +2174,11 @@ void exerciseComplexTarget(std::string_view mode,std::optional<RoundedComplexCut
                 const auto sourceOffset = static_cast<std::size_t>(logical-clock.cut);
                 a = sourceOffset < control[channel].size() ? control[channel][sourceOffset] : 0.0f;
             }
-            auto b = commits && logical>=clock.cut ? raw(3,startB) : (stop || back) && logical>=clock.cut ? 0.0f : raw(1,startB);
+            auto b = raw(1,startB);
+            if (logical>=clock.cut) {
+                if (stop || back || (commits && savedStop)) b=0.0f;
+                else if (commits) b=raw(3,startB);
+            }
             if (logical==aImpulse) a+=overlayImpulse[channel];
             if (logical==bImpulse) b+=dryImpulse[channel];
             const auto got=(channel==0 ? left : right)[static_cast<std::size_t>(frame)];
@@ -2178,8 +2190,8 @@ void exerciseComplexTarget(std::string_view mode,std::optional<RoundedComplexCut
             }
         }
     }
-    std::printf("Timed new Complex %.*s: logical cut %lld, cue %lld / %lld, first/suffix %d/%d, delay %d, receipt %zu, exact stereo\n",
-        static_cast<int>(mode.size()),mode.data(),static_cast<long long>(clock.cut),static_cast<long long>(cue),
+    std::printf("Timed new Complex%s %.*s: logical cut %lld, cue %lld / %lld, first/suffix %d/%d, delay %d, receipt %zu, exact stereo\n",
+        savedStop ? " with saved raw Stop" : "",static_cast<int>(mode.size()),mode.data(),static_cast<long long>(clock.cut),static_cast<long long>(cue),
         static_cast<long long>(cueTick),firstReady ? 1 : 0,completeReady ? 1 : 0,savedDelay,playback.sceneCount);
     if (rounded) std::printf("Rounded Complex %d→%d raw inverses %lld/%lld, exclusive End projected/PCM %lld/%lld\n",
         clock.before,clock.after,static_cast<long long>(rounded->oldInverse),static_cast<long long>(rounded->newInverse),
@@ -2203,6 +2215,7 @@ void runTimedRawSceneTests() {
     exerciseComplexTarget("stop",upWarm);
     exerciseComplexTarget("back",downWarm);
     for (auto mode : {"warm","cold","stop","back"}) exerciseComplexTarget(mode);
+    for (auto mode : {"warm","cold","stop","back"}) exerciseComplexTarget(mode,{},true);
     for (const auto mode : {"warm","opening","cold","stop","cancel","supersede","locate","alternate",
                             "round-up","round-down","cold-up","cold-down","fade","structural","reuse"})
         exercise(mode);

@@ -44,6 +44,12 @@
 #include <thread>
 
 namespace adi::engine {
+
+struct Session::PreparedScene : PreparedSceneLaunch {
+    // This launch was admitted only as a timed transaction on its adopted overlay.
+    std::int64_t requiredTimedWorker;
+};
+
 namespace {
 
 // Preserve playback with Monitor Off until the overlap behavior is measured (R45).
@@ -97,10 +103,10 @@ std::int64_t timedOverlayWorkerTarget(const LaunchAudioProject& bank, std::int64
 }
 
 // Admit raw, non-looping audio tracks with long disk targets that need
-// exact cue-page leases. Saved Stop and No Stop cells can accompany
-// at least two inherited Starts.
+// exact cue-page leases. A saved Stop can also accompany a sole Complex
+// Start on its adopted overlay.
 bool timedRawScene(const LaunchAudioProject& before, std::int64_t scene, TimedSceneLatency latency,
-                   const rows::Model& model) noexcept {
+                   const rows::Model& model, std::int64_t* pairedWorker = nullptr) noexcept {
     const auto view = before.view();
     if (!before.stored() || !supportsTimedRawSceneTrackCount(view.tracks.size()) ||
         std::ranges::any_of(view.tracks,[&](auto track) { return before.isMidiTrack(track); })) return false;
@@ -142,7 +148,12 @@ bool timedRawScene(const LaunchAudioProject& before, std::int64_t scene, TimedSc
             return false;
         ++targets;
     }
-    if (overlay) return targets == 2 && stops == 0 && noStops == 0 && view.tracks.size() == 2;
+    if (overlay) {
+        if (view.tracks.size() != 2) return false;
+        const bool workerWithStop = workerTarget && targets == 1 && stops == 1 && noStops == 0 && !emptyOnEarlyStrip;
+        if (workerWithStop && pairedWorker) *pairedWorker = workerTarget;
+        return workerWithStop || (targets == 2 && stops == 0 && noStops == 0);
+    }
     if (latency.origin == TimedSceneLatency::Origin::MixerThreeTracks)
         return view.tracks.size() == 3 && targets >= 2 && targets + stops + noStops == 3 && !emptyOnEarlyStrip;
     if (latency.origin == TimedSceneLatency::Origin::MixerFourTracks)
@@ -1252,12 +1263,17 @@ bool Session::canPrepareTimedRawScene(const TimingView& timing, const rows::Mode
 }
 
 void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, ClipPlayback& clips) {
-    if (!timing.spec.performanceState || timing.spec.exporting || !launchAudioDriver_)
+    const auto requiredTimedWorker = sceneClockPending() ? preparedScene_->requiredTimedWorker : 0;
+    constexpr auto workerCutError = "a timed Complex Scene with a saved Stop needs its adopted two-track overlay";
+    if (!timing.spec.performanceState || timing.spec.exporting || !launchAudioDriver_) {
+        if (requiredTimedWorker) throw std::runtime_error(workerCutError);
         return;
+    }
     auto project = timing.spec.launchAudio;
     std::shared_ptr<const LaunchAudioProject> beforeClock;
     std::int64_t clockSample = 0;
     bool timedRaw = false;
+    TimedSceneLatency workerStopLatency;
     auto timedRawPreviousGeneration = std::uint64_t{0};
     const auto* prior = dynamic_cast<const TimingView*>(graph_.currentTransportState());
     bool sameBankSources = false;
@@ -1307,13 +1323,21 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
                 return pinnedLegatoTarget(slot,preparedScene_->scene) ||
                     retainedPinnedLegatoLoop(slot,beforeClock->view().slots,preparedScene_->scene);
             }));
-        timedRaw = timedEligible && pinnedLegato && (timedNative || timedRawScene(*beforeClock,preparedScene_->scene,beforeLatency,model));
+        const bool verifyBanks = pinnedLegato || requiredTimedWorker != 0;
+        std::int64_t pairedWorker = 0;
+        timedRaw = timedEligible && verifyBanks &&
+            (timedNative || timedRawScene(*beforeClock,preparedScene_->scene,beforeLatency,model,&pairedWorker));
+        if (pairedWorker != requiredTimedWorker) throw std::runtime_error(workerCutError);
+        if (requiredTimedWorker) {
+            if (adopted->timedCutLatency != beforeLatency) throw std::runtime_error(workerCutError);
+            workerStopLatency = beforeLatency;
+        }
         const auto timedWorker = timedRaw ? timedOverlayWorkerTarget(*beforeClock,preparedScene_->scene,beforeLatency,model) : 0;
         if (timedRaw) timedRawPreviousGeneration = adopted->gestureGeneration;
         // The driver may replace its outgoing run before the scene bar.
         // Each publication while the cut is pending must keep the same
         // saved sources as the publication that admitted the scene.
-        if (pinnedLegato && !sameBankSources)
+        if (verifyBanks && !sameBankSources)
             throw std::runtime_error("a pinned Session Legato scene needs unchanged saved source audio and gain");
         if (storedLaunchSource_ != clipProject_ || rate != storedLaunchRate_ || channels != storedLaunchChannels_ ||
             storedLaunchBlockFrames_ != timing.spec.maxFrames || storedLaunchTempo_ != timing.tempo.events ||
@@ -1360,7 +1384,7 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
                    prior->launchAudio->mediaAt(std::numeric_limits<std::int64_t>::max()) == storedLaunchProject_) {
             timing.preparedPinnedRestart = true;
         }
-        if (pinnedLegato) {
+        if (verifyBanks) {
             const bool adoptedBefore = adoptedCompatible &&
                 adopted->launchAudio->mediaAt(clockSample - 1) == beforeClock;
             if (timedRaw && !adoptedBefore)
@@ -1423,7 +1447,7 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
         project = storedLaunchProject_;
         timing.launchSource = clipProject_;
     }
-    const bool timedScenePending = preparedScene_ && preparedScene_->token > launchAudioDriver_->performedSceneToken();
+    const bool timedScenePending = requiredTimedWorker != 0 || sceneClockPending();
     if (!project || !project->supportsRate(timing.sampleRate) || (!project->stored() &&
         std::ranges::any_of(timing.tempo.events, [&](const TempoEvent& event) { return event.bpm != project->bpm(); }))) {
         if (timedScenePending) throw std::runtime_error("a committed Session scene needs its prepared project");
@@ -1451,6 +1475,8 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
             gainRevision = prior->launchAudio->gainRevision();
     }
     timing.timedCutLatency = timedSceneLatency(timing,model,project.get());
+    if (requiredTimedWorker && (!timedRaw || tracks.size() != 2 || timing.timedCutLatency != workerStopLatency))
+        throw std::runtime_error(workerCutError);
     timing.launchAudio = std::make_shared<LaunchAudioRuntime>(project, tracks, timing.spec.maxFrames, beforeClock,
                                                             clockSample, gainRevision, launchAudioDriver_.get(), timedRaw);
     if (timedScenePending) {
@@ -3058,6 +3084,7 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
     const auto bpm = clock->bpm;
     auto signature = clock->signature;
     auto nextBanks = sceneTempoBanks_;
+    std::int64_t requiredTimedWorker = 0;
     const auto hasAudio = [&](const rows::Clip& clip) {
         return clip.kind == "audio" && !clip.muted && timing->launchAudio->hasTrack(clip.trackId);
     };
@@ -3114,7 +3141,8 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
                 const auto nativeTarget = timedEligible && (beforeLatency.origin == TimedSceneLatency::Origin::None ||
                     beforeLatency.origin == TimedSceneLatency::Origin::Mixer)
                     ? timedNativeLegatoTarget(*before,scene,allowNativeWithStop) : 0;
-                const auto timedRaw = timedEligible && (nativeTarget || timedRawScene(*before,scene,beforeLatency,model_));
+                const auto timedRaw = timedEligible &&
+                    (nativeTarget || timedRawScene(*before,scene,beforeLatency,model_,&requiredTimedWorker));
                 const auto workerTarget = timedRaw ? timedOverlayWorkerTarget(*before,scene,beforeLatency,model_) : 0;
                 const auto continuesWarp = [&](std::int64_t id) {
                     const auto* source = before->clip(id);
@@ -3257,9 +3285,9 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
     auto previousSignatures = performedSignatures_;
     auto previousClock = SceneClockRollback{performedTempo_, previousSignatures, previousBanks,
         spec_.externalTempoBpm, authoredResumeAt_};
-    auto staged = std::make_shared<const PreparedSceneLaunch>(PreparedSceneLaunch{scene, tick, velocity,
+    auto staged = std::make_shared<const PreparedScene>(PreparedScene{{scene, tick, velocity,
         ++preparedSceneToken_, bpm.value_or(0), signature ? static_cast<std::int32_t>(signature->numerator) : 0,
-        signature ? static_cast<std::int32_t>(signature->denominator) : 0});
+        signature ? static_cast<std::int32_t>(signature->denominator) : 0}, requiredTimedWorker});
     if (signature) {
         auto meters = timing->signatures;
         std::erase_if(meters, [&](const rows::TimeSignature& event) { return event.posTicks >= tick; });
