@@ -94,6 +94,44 @@ void transaction() {
     const auto again=f.session.autoGainStage(*f.store);
     check(again.commit.ok && again.tracks[0].gainDb==r.tracks[0].gainDb && again.tracks[1].gainDb==r.tracks[1].gainDb,"repeat is deterministic");
 }
+void measureOnLateTempoLeadIn() {
+    for (const bool savedAtZero : {false,true}) {
+        Fixture f(512, .1, false);
+        auto& db = f.store->db();
+        db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(46126080,60,0);"
+                "UPDATE clips SET time_base=0,pos_ns=NULL,length_ns=NULL,"
+                "pos_ticks=17297280,length_ticks=5765760 WHERE id=1;");
+        if (savedAtZero) db.exec("INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,60,0)");
+        const auto path = f.store->path();
+        if (!f.store->close()) throw std::runtime_error("close the gain-stage project");
+        f.store.reset();
+        StoreError error{};
+        f.store = Store::open(path,error);
+        if (!f.store) throw std::runtime_error("reopen the gain-stage project");
+        Session session;
+        if (!session.load(*f.store,{}, {2,48000,512})) throw std::runtime_error(session.error());
+        const auto automatic = session.autoGainStage(*f.store);
+        const auto journal = OpJournal(*f.store).recent();
+        // At 60 BPM the one-quarter clip occupies physical frames 144000–191999.
+        GainStageOptions range;
+        range.endSample = 192000;
+        const auto exact = session.autoGainStage(*f.store,range);
+        const bool sawSignal = exact.commit.ok && !exact.tracks.empty() && exact.tracks[0].trackId==1 && !exact.tracks[0].silent;
+        check(sawSignal,"the independent physical range hears the saved musical clip");
+        const bool audible = automatic.commit.ok && !automatic.tracks.empty() &&
+                             automatic.tracks[0].trackId==1 && !automatic.tracks[0].silent;
+        const auto autoDb = audible ? automatic.tracks[0].measuredDb : 0;
+        const auto explicitDb = sawSignal ? exact.tracks[0].measuredDb : 0;
+        std::printf("Gain Stage saved at zero %d: default audible %d, %.6f/%.6f dBFS\n",
+                    savedAtZero,audible,autoDb,explicitDb);
+        check(audible && sawSignal && autoDb==explicitDb &&
+              automatic.tracks[0].peakDbTP==exact.tracks[0].peakDbTP,
+              "default gain staging measures the whole clip on the actual playback lead-in");
+        check(automatic.commit.ok && automatic.commit.seqs.size()==1 &&
+              journal.size()==1 && journal[0].opType=="mixer.setInputGain",
+              "the default measurement commits only the measured track gain");
+    }
+}
 void firstBlockMeasurement() {
     for (const int block : {32,512}) {
         Fixture f(block);
@@ -230,7 +268,7 @@ void modes() {
 int main(int argc, char** argv) {
     std::setvbuf(stdout,nullptr,_IONBF,0);
     if(argc==2 && std::string(argv[1])=="--placement") placement();
-    else { transaction(); modes(); firstBlockMeasurement(); placement(); stale(); }
+    else { transaction(); modes(); measureOnLateTempoLeadIn(); firstBlockMeasurement(); placement(); stale(); }
     std::printf("%s -- %d checks, %d failures\n",failures?"FAIL":"PASS",checks,failures);
     return failures?1:0;
 }
