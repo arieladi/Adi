@@ -1636,9 +1636,7 @@ bool ProjectDocument::bounceTrackToNewTrack(std::int64_t track) {
 }
 
 bool ProjectDocument::bounceTrackInPlace(std::int64_t track) {
-    const auto snapshot = view_.committed();
-    const auto *node = snapshot ? snapshot->findTrack(track) : nullptr;
-    return node && node->frozen ? flattenTrack(track) : startTrackRender(TrackRenderKind::BounceInPlace, track);
+    return startTrackRender(TrackRenderKind::BounceInPlace, track);
 }
 
 bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track) {
@@ -1661,6 +1659,12 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
             throw std::runtime_error(render::currentHeavyJob()
                 ? "Wait for the running render to finish before starting another."
                 : "Stop playback and recording before rendering a track.");
+        if (kind == TrackRenderKind::BounceInPlace) {
+            const auto current = view_.committed();
+            const auto *trackNode = current ? current->findTrack(track) : nullptr;
+            if (trackNode && trackNode->frozen)
+                return flattenTrack(track);
+        }
         if (!requirePluginState())
             return false;
         const auto snapshot = view_.committed();

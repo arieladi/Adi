@@ -1197,15 +1197,16 @@ void backgroundDiskAdmission() {
 
     auto small = f.job("allowed-background");
     small.normalization.mode = NormalizeMode::Peak;
+    const auto beforeAllowed = loads;
     const DeviceLoader loader = [&](const DeviceRequest&, std::string&) { ++loads; return std::make_unique<Delay>(); };
     const auto allowed = renderWav(small, loader, background);
     check(allowed.state == JobState::Completed && allowed.normalization && allowed.framesWritten == 866 &&
-          loads == 1 && fs::exists(allowed.output) && f.noStage(),
+          loads == beforeAllowed + 1 && fs::exists(allowed.output) && f.noStage(),
           "an ordinary background render still loads once, normalizes and publishes the complete range");
 
     const auto foreground = renderWav(multiplePasses, stopBeforeWriting);
     check(foreground.state == JobState::Failed && foreground.error.find("fixture stopped at device loading") !=
-          std::string::npos && loads == 2, "ordinary user Export is not subject to the background disk limit");
+          std::string::npos && loads == beforeAllowed + 2, "ordinary user Export is not subject to the background disk limit");
 }
 
 void namesAndValidation() {

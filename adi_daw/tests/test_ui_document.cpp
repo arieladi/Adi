@@ -4993,15 +4993,26 @@ void exportDocumentGate(const std::filesystem::path &dir) {
         check(false, "export gate: start a recording before export admission");
         doc->release();
     }
-    if (doc->startSave(dir / "pending-save.adi", ui::ProjectDocument::SaveKind::copy)) {
-        const bool admitted = doc->beginExport();
-        check(!admitted && !doc->exporting(), "export gate: refuse an existing Save job");
-        if (admitted)
-            doc->endExport();
-        doc->cancelSave();
-    } else {
-        check(false, "export gate: start a Save job before export admission");
+    doc.reset();
+    doc = ui::ProjectDocument::open(project, false, {}, error);
+    if (!doc) {
+        check(false, ("export gate: reopen for the Save fixture. " + error).c_str());
+        return;
     }
+    using SavePhase = ui::ProjectDocument::SaveProgress::Phase;
+    const bool saveStarted = doc->startSave(dir / "pending-save.adi", ui::ProjectDocument::SaveKind::copy);
+    const auto progress = doc->saveProgress();
+    const bool saveActive = saveStarted && progress && progress->phase != SavePhase::failed &&
+                            progress->phase != SavePhase::cancelled && progress->phase != SavePhase::succeeded;
+    check(saveActive, ("export gate: prepare an active Save job. " + doc->error()).c_str());
+    if (!saveActive)
+        return;
+    const bool admitted = doc->beginExport();
+    check(!admitted && !doc->exporting() && doc->error().find("project save") != std::string::npos,
+          "export gate: refuse an existing Save job by name");
+    if (admitted)
+        doc->endExport();
+    doc->cancelSave();
 }
 
 void trackRenderLifecycle(const std::filesystem::path &dir) {
@@ -5210,9 +5221,20 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
               db.execAndGet("SELECT COALESCE(MAX(frames),0) FROM frozen_renders").getInt64() == 6750 &&
               doc->ops().nextUndo() && doc->ops().nextUndo()->label == "Freeze Tracks",
           "a new Freeze publishes its cache and configured tail in one step");
-    if (track && track->frozen)
+    if (track && track->frozen) {
+        check(command(ui::TransportMailbox::Command::Play, "transport.play"), "play the frozen track");
+        for (int block = 0; block != 16 && !doc->mailbox().playing(); ++block) {
+            drive();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(doc->mailbox().playing() && !doc->bounceTrackInPlace(2) &&
+                  doc->error().find("playback") != std::string::npos && doc->view().current()->findTrack(2)->frozen,
+              "Bounce in Place applies the stopped-transport rule even when it reuses frozen audio");
+        check(command(ui::TransportMailbox::Command::Stop, "transport.stop"), "stop the frozen track");
+        drive();
         check(doc->ops().undo().ok && doc->synchronise() && !doc->view().current()->findTrack(2)->frozen,
               "one Undo gives back the original unfrozen track");
+    }
 
     for (auto bounce : {&ui::ProjectDocument::bounceTrackToNewTrack, &ui::ProjectDocument::bounceTrackInPlace}) {
         hostRequested.store(false, std::memory_order_release);
@@ -5289,6 +5311,14 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
     drive();
     check(!doc->mailbox().playing() && !doc->mailbox().desiredPlaying() && !doc->recording(),
           "stopped-only render: cancellation does not replay a rejected transport command");
+    check(doc->mailbox().post(ui::TransportMailbox::Command::Play), "queue Play before a different job wins admission");
+    auto other = render::tryStartHeavyJob("Different render", render::HeavyJobPlayback::stoppedOnly);
+    drive();
+    check(other && doc->mailbox().settled() && !doc->mailbox().desiredPlaying(),
+          "a queued Play that loses admission is consumed without starting playback");
+    other.reset();
+    drive();
+    check(!doc->mailbox().playing(), "the lost Play is never replayed when the job releases admission");
     arm.payload["armed"] = false;
     check(doc->ops().submit(arm).ok && doc->synchronise(), "stopped-only render: disarm the recording target");
     check(command(ui::TransportMailbox::Command::Continue, "transport.play"),
