@@ -2099,11 +2099,16 @@ void ramModes(Fixture& fixture) {
 enum class NativeFollowCase { Warm, Cold, Manual, Stop, ProjectionChanged, ForecastOrder };
 enum class NativeFollowSource { Physical, Native, AlignedR3 };
 enum class NativeLegatoTrigger { Linked, Press, ScheduledPress };
+enum class NativeLapClock { Existing, RoundedThirds, NonIntegralHead, ShortFirstPlacement };
 
 void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount = -1,
                         std::int32_t dueFrames = blockSize, NativeFollowSource outgoing = NativeFollowSource::Physical,
                         NativeLegatoTrigger trigger = NativeLegatoTrigger::Linked,
-                        bool targetFade = false, bool outgoingFade = false) {
+                        bool targetFade = false, bool outgoingFade = false, NativeLapClock lapClock = NativeLapClock::Existing) {
+    const auto fractionalThirdLap = lapClock != NativeLapClock::Existing;
+    const auto nonIntegralHead = lapClock == NativeLapClock::NonIntegralHead;
+    const auto shortFirstPlacement = lapClock == NativeLapClock::ShortFirstPlacement;
+    const auto refusesCompactLap = nonIntegralHead || shortFirstPlacement;
     const auto directPress = trigger != NativeLegatoTrigger::Linked;
     const auto scheduledPress = trigger == NativeLegatoTrigger::ScheduledPress;
     const auto prefix = targetFade && scheduledPress ? 17 : 0;
@@ -2116,7 +2121,7 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
     const std::int64_t loopHead = physical ? 124800 : 29280;
     const std::int64_t loopEnd = physical ? 134400 : 39937;
     const auto firstEnd = loopEnd-rawStart, period = loopEnd-loopHead;
-    constexpr std::int64_t seam = 18*8192-280;
+    const std::int64_t seam = fractionalThirdLap ? 147175 : 18*8192-280;
     constexpr std::int64_t denseFrame = 60110;
     const auto forecastOrder = testCase == NativeFollowCase::ForecastOrder;
     const auto firstMultiHead = 48*8192+(forecastOrder ? 2600 : 1800);
@@ -2126,10 +2131,11 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
     const auto manyWraps = wrapCount > 4;
     require(!targetFade || (manyWraps && physical && directPress), "exercise exact direct compact Fade");
     require(!outgoingFade || (targetFade && scheduledPress), "exercise a distinct outgoing Fade at an interior cut");
-    const auto firstWrap = forecastOrder ? 4 : manyWraps ? (wrapCount == 5 ? 40 : 20) : wrapCount == 0 ? 400 : 37;
-    const auto lapFrames = forecastOrder ? 44 : !physical && wrapCount == 4 ? 65 :
+    const auto firstWrap = nonIntegralHead ? 25 : fractionalThirdLap ? 17 : forecastOrder ? 4 :
+        manyWraps ? (wrapCount == 5 ? 40 : 20) : wrapCount == 0 ? 400 : 37;
+    const auto lapFrames = fractionalThirdLap ? 42 : forecastOrder ? 44 : !physical && wrapCount == 4 ? 65 :
         multipleWraps ? std::array{135,90,64,44,40}[static_cast<std::size_t>(wrapCount-2)] : seam+firstWrap-90000;
-    const auto headFrame = seam+firstWrap-lapFrames;
+    const auto headFrame = nonIntegralHead ? seam-17 : fractionalThirdLap ? seam-25 : seam+firstWrap-lapFrames;
     const auto sourceShift = multipleWraps ? firstMultiHead+4+12*denseStride-(headFrame+16) : wrapCount == 1 ? 239000 : 0;
     const auto nativeColdPage = multipleWraps ? firstMultiHead/8192-1 : wrapCount == 1 ? (headFrame+sourceShift)/8192 : 18;
     const std::uint32_t sourceFrames = wrapCount > 0 ? 420000 : 180000;
@@ -2142,7 +2148,7 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
     const auto projectionChanged = testCase == NativeFollowCase::ProjectionChanged;
     const auto nsAt = [](std::int64_t frame) { return (frame*1'000'000'000+rate/2)/rate; };
     TempoMap clock;
-    const auto bpm = manyWraps ? 125.0 : 137.3;
+    const auto bpm = fractionalThirdLap ? 120.0 : manyWraps ? 125.0 : 137.3;
     clock.events.push_back({0,bpm,0});
     const auto tickAt = [&](std::int64_t frame) { return clock.secondsToTicks(static_cast<double>(frame)/rate); };
     const auto sampleAt = [&](std::int64_t tick) -> std::int64_t {
@@ -2166,14 +2172,19 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
     const auto sourceStart = nativePhase-inherited;
     const auto manualCue = loopHead+elapsed-rawStart;
     const LaunchWarpPosition placement{due,dueTick,nativePhase};
-    const auto nativeLoopBegin = tickAt(headFrame);
-    const auto nativeLoopLength = nativePhase+tickAt(firstWrap)-nativeLoopBegin;
+    const auto nativeLoopBegin = nonIntegralHead ? tickAt(seam-25)+2002 : tickAt(headFrame);
+    const auto nativeLoopLength = fractionalThirdLap ? 10'010 : nativePhase+tickAt(firstWrap)-nativeLoopBegin;
     std::array<LaunchWarpPosition,6> wrapPlacements{};
-    auto headTick = dueTick+tickAt(firstWrap);
+    const auto ticksUntilWrap = nativeLoopBegin+nativeLoopLength-nativePhase;
+    auto headTick = dueTick+ticksUntilWrap;
     for (auto i=0; i<wrapCount; ++i, headTick+=nativeLoopLength) {
         auto& wrap = wrapPlacements[static_cast<std::size_t>(i)];
         wrap = {sampleAt(headTick),headTick,nativeLoopBegin};
-        require(wrap.frame-due == firstWrap+i*lapFrames && wrap.frame < due+blockSize,
+        constexpr std::array thirdOffsets{17,58,100,142,183,225}, fractionalHeadOffsets{25,67,108,150,192,233};
+        const auto index = static_cast<std::size_t>(i);
+        const auto expected = nonIntegralHead ? fractionalHeadOffsets[index] :
+            fractionalThirdLap ? thirdOffsets[index] : firstWrap+i*lapFrames;
+        require(wrap.frame-due == expected && wrap.frame < due+blockSize,
                 "each independently projected wrap belongs to the saved callback");
     }
     require(!looping || sampleAt(headTick) >= due+blockSize,
@@ -2207,7 +2218,8 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
             "UPDATE clip_launch SET clip_fade=0,launch_quant=1,follow_enabled=1,follow_linked=1,follow_loop_count=1,follow_a=4 WHERE clip_id=101;"
             "UPDATE media_files SET rel_path='linked-native.wav' WHERE id=2;"
             "UPDATE clip_launch SET legato=1,clip_fade=0 WHERE clip_id=102");
-    if (manyWraps) db.exec("UPDATE tempo_map SET bpm=125; UPDATE scenes SET tempo_bpm=125 WHERE id=40");
+    if (fractionalThirdLap) db.exec("UPDATE tempo_map SET bpm=120; UPDATE scenes SET tempo_bpm=120 WHERE id=40");
+    else if (manyWraps) db.exec("UPDATE tempo_map SET bpm=125; UPDATE scenes SET tempo_bpm=125 WHERE id=40");
     if (directPress) db.exec("UPDATE clip_launch SET follow_enabled=0 WHERE clip_id=101");
     if (targetFade) db.exec("UPDATE clip_launch SET clip_fade=1 WHERE clip_id=102");
     if (outgoingFade) db.exec("UPDATE clip_launch SET clip_fade=1 WHERE clip_id=101");
@@ -2264,6 +2276,11 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
         if (looping) {
             SQLite::Statement loop(db,"UPDATE clips SET loop_enabled=1,loop_start_ticks=?,loop_len_ticks=? WHERE id=102");
             loop.bind(1,nativeLoopBegin); loop.bind(2,nativeLoopLength); loop.exec();
+        }
+        if (shortFirstPlacement) {
+            SQLite::Statement crop(db,"INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(102,?)");
+            crop.bind(1,nativeLoopBegin+nativeLoopLength);
+            crop.exec();
         }
         SQLite::Statement grid(db,"UPDATE clip_launch SET launch_quant=? WHERE clip_id=102");
         grid.bind(1,noGrid ? 1 : 8); grid.exec();
@@ -2322,6 +2339,23 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
             previousClip->latencySamples() == (aligned ? 2048 : 0),
             "prepare the selected outgoing source and a native target with a bounded page cache");
     auto& pages = *target->warpPageReader();
+    if (fractionalThirdLap) {
+        const auto& player = pages.player();
+        std::array<double,6> phases{};
+        for (std::size_t index = 0; index < wraps.size(); ++index) {
+            const auto& wrap = wraps[index];
+            const auto position = player.launchAt(static_cast<double>(wrap.anchorTick),static_cast<double>(wrap.anchorSourceTick));
+            const auto phase = player.sourcePhaseAt(position,wrap.frame);
+            require(phase.has_value(),"read the real native processor start for each third-sample wrap");
+            phases[index] = *phase;
+            if (shortFirstPlacement && index == 0)
+                require(position.endFrame-wrap.frame == lapFrames-1,
+                        "the exact crop leaves a shorter first placement than the mandatory representative");
+        }
+        const auto [least,greatest] = std::minmax_element(phases.begin(),phases.end());
+        require(nonIntegralHead ? *least < *greatest : *least == *greatest,
+                "only the integral source head gives the real reader the same processor start for all three phases");
+    }
     auto* previousPages = aligned ? previousClip->pageReader() : nullptr;
     require(!aligned || previousPages,"prepare the outgoing aligned worker reader");
     auto* manualPages = manual && bank->clip(103) ? bank->clip(103)->pageReader() : nullptr;
@@ -2354,6 +2388,7 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
     struct Output {
         std::array<LaunchTransition,4> edges{};
         std::size_t count = 0;
+        bool leasedWarpCue = false;
         std::array<float,blockSize> left{}, right{};
     } output;
     const auto through = [&](std::int64_t end) {
@@ -2382,7 +2417,9 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
                     [](void* state,const LaunchTransition& edge,std::int64_t) noexcept {
                         auto& report = *static_cast<Output*>(state);
                         if (report.count < report.edges.size()) report.edges[report.count++] = edge;
-                    },nullptr,nullptr,nullptr,manyWraps ? 125u : 0u);
+                    },nullptr,nullptr,nullptr,fractionalThirdLap ? 120u : manyWraps ? 125u : 0u);
+                if (refusesCompactLap && transport.position() == due)
+                    output.leasedWarpCue = LaunchAudioCarryTestAccess::firstTrackLeasedWarpCue(*runtime);
                 if (compensatedSource) compensatedSource->process(io);
                 else runtime->overlay(1,io);
                 runtime->finish(driver);
@@ -2433,7 +2470,14 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
                     !nativeGate.blocked.load(std::memory_order_acquire),
                     "the representative lap is cold before the Quarter press");
     }
-    if (directPress && !scheduledPress && cold) {
+    if (fractionalThirdLap && cold) {
+        // Isolate deadline admission from the separate Linked forecast.
+        const auto first = wraps.front();
+        const LaunchWarpPosition representativeEnd{first.frame+lapFrames,wraps[1].anchorTick,first.anchorSourceTick};
+        const std::array required{first,representativeEnd};
+        const audio::CallbackScope scope;
+        target->prefetchWarp(placement,required,static_cast<std::int32_t>(firstWrap+lapFrames+1));
+    } else if (directPress && !scheduledPress && cold) {
         const audio::CallbackScope scope;
         target->prefetchWarp(placement);
     }
@@ -2516,12 +2560,18 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
     const auto oracleTail = [&](const AudioIo& io) {
         if (outgoingFade) mixLaunchAudioTail(io,prefix,nativeFrames,*resident->clip(101),outgoingAt(due),1,0,due,{});
     };
+    if (fractionalThirdLap)
+        std::printf("Third-sample lap at %lld, case %d, transitions %zu, wraps %llu, native underruns %u\n",
+            static_cast<long long>(due),static_cast<int>(testCase),output.count,
+            static_cast<unsigned long long>(rows[0].completedLoops),pages.underrunSamples());
     if (targetFade)
         std::printf("Faded direct %s case %d wraps %d, target clip %lld, edges %zu, offset %d, "
                     "required/unused gate page %lld, underruns %u\n",scheduledPress ? "Quarter" : "None",
                     static_cast<int>(testCase),wrapCount,static_cast<long long>(rows[0].clip),output.count,
                     output.count > 1 ? output.edges[1].offset : -1,static_cast<long long>(nativeGate.page),pages.underrunSamples());
     if (warm) {
+        require(!refusesCompactLap || !output.leasedWarpCue,
+                "a different processor start or short first aperture cannot reserve the representative lap");
         std::array<float,blockSize> left{}, right{};
         float* outputs[]{left.data(),right.data()};
         AudioIo io{outputs,nullptr,2,0,dueFrames,due-prefix};
@@ -2566,8 +2616,9 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
                     output.edges[1].offset == prefix && output.left == left && output.right == right &&
                     pages.underrunSamples() == 0,"the tied Stop wins and renders only the independent outgoing tail");
         } else require(output.count == 2 && output.edges[1].newClip == 0 && output.edges[1].sample == due &&
-                std::ranges::all_of(output.left,[](float x) { return x == 0; }),
-                "the same-sample stop wins and clears every output sample");
+                std::ranges::all_of(output.left,[](float x) { return x == 0; }) &&
+                std::ranges::all_of(output.right,[](float x) { return x == 0; }),
+                "the same-sample stop wins and clears both output channels");
     } else {
         const auto count = static_cast<std::size_t>(dueFrames);
         const auto left = std::span(output.left).first(count);
@@ -2606,6 +2657,12 @@ int main() {
         for (const auto peer : {CarriedFadePeer::Stop,CarriedFadePeer::SavedFade,
                                 CarriedFadePeer::LiveFade,CarriedFadePeer::PriorTail})
             nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedLoopResetsAcrossCut,false,peer);
+        for (const auto testCase : {NativeFollowCase::Warm,NativeFollowCase::Cold,NativeFollowCase::Stop})
+            nativeLegatoHandoff(true,testCase,6,blockSize,NativeFollowSource::Physical,NativeLegatoTrigger::Linked,
+                                false,false,NativeLapClock::RoundedThirds);
+        for (const auto lapClock : {NativeLapClock::NonIntegralHead,NativeLapClock::ShortFirstPlacement})
+            nativeLegatoHandoff(true,NativeFollowCase::Warm,6,blockSize,NativeFollowSource::Physical,NativeLegatoTrigger::Linked,
+                                false,false,lapClock);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixGridResetsTiedAfterFourWraps,true);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixGridResetsTiedAfterOneWrap,true);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixGridResetsAtLoopEnd,true);
