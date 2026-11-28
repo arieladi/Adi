@@ -19,6 +19,11 @@ public:
           pcm_(static_cast<std::size_t>(frames) * channels_),
           replaces_(static_cast<std::size_t>(frames)) {}
 
+    [[nodiscard]] bool currentFor(const Transport& transport, std::int32_t delay) const noexcept {
+        return replaces_.size() == static_cast<std::size_t>(delay) && filled_ == replaces_.size() &&
+            nextFrame_ == transport.streamedFrames() && revision_ == transport.revision();
+    }
+
     template<class Sample>
     void mix(const Transport& transport, std::int32_t offset, std::int32_t frames,
              Sample* const* source, const std::uint8_t* replaces, Sample* const* destination) noexcept {

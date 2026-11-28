@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "adi/engine/host.hpp"
+#include "adi/engine/clip_playback.hpp"
 #include "adi/engine/render_workers.hpp"
 
 #include <cmath>
@@ -224,6 +225,22 @@ std::int32_t carryHistory(const std::vector<Record>& a, const std::vector<Record
 
 }  // namespace
 
+const RealizedGraph* GraphHost::adoptedGraph() const noexcept {
+    const auto* adopted = lastSnap_.load(std::memory_order_acquire);
+    return adopted ? &adopted->graph() : nullptr;
+}
+
+const Node* GraphHost::launchOverlaySource(const RealizedGraph& realized, std::int64_t track) noexcept {
+    const auto& edges = realized.chainEdges();
+    for (std::size_t index = 0; index < edges.size(); ++index) {
+        const auto& edge = edges.data()[index];
+        if (edge.key.track == track && edge.key.leg == RealizedGraph::ChainKey::Leg::Into &&
+            !edge.key.from && edge.key.name == 1)
+            return realized.graph().sourceNode(edge.from);
+    }
+    return nullptr;
+}
+
 std::int32_t GraphHost::handover(const PublishedGraph& from,
                                 const PublishedGraph& to) noexcept {
     Graph& ga = from.graph().graph();
@@ -359,11 +376,13 @@ void GraphHost::RenderBlock::rejectTimedCut(const TimedCut& offer) noexcept {
     }
 }
 
-namespace {
-bool sameSettledMixerDelay(const RealizedGraph& old, const RealizedGraph& next, std::int32_t frames) noexcept {
+bool GraphHost::matchedTimedCompensation(const RealizedGraph& old, const RealizedGraph& next,
+                                         TimedSceneLatency latency) noexcept {
+    const bool overlay = latency.origin == TimedSceneLatency::Origin::LaunchOverlay;
     if (!old.loopReaders().empty() || !next.loopReaders().empty() ||
         old.planEdges().size() != 2 || next.planEdges().size() != 2 ||
-        old.chainEdges().size() != next.chainEdges().size()) return false;
+        old.chainEdges().size() != next.chainEdges().size() ||
+        (overlay && old.chainEdges().size() > Graph::kMaximumTimedOverlayChainEdges)) return false;
     const auto master = old.planEdges().data()[0].key.toTrack;
     const DelayLine* oldDry = nullptr;
     const DelayLine* newDry = nullptr;
@@ -373,53 +392,65 @@ bool sameSettledMixerDelay(const RealizedGraph& old, const RealizedGraph& next, 
         if (a.key < b.key || b.key < a.key || a.key.toTrack != master || a.bus != Bus::Main || b.bus != Bus::Main)
             return false;
         const auto* oldLine = old.graph().edgeLine(a.from, a.to, a.bus);
-        const auto* nextLine = next.graph().edgeLine(b.from, b.to, b.bus);
-        if (!oldLine || !nextLine || oldLine->delay() != nextLine->delay()) return false;
+        const auto* newLine = next.graph().edgeLine(b.from, b.to, b.bus);
+        if (!oldLine || !newLine || oldLine->delay() != newLine->delay()) return false;
+        if (overlay && (a.key.fromTrack == latency.track) != (oldLine->delay() == 0)) return false;
         if (oldLine->delay() != 0) {
-            if (oldDry || oldLine->wide() != nextLine->wide()) return false;
+            if (oldDry || oldLine->wide() != newLine->wide()) return false;
             oldDry = oldLine;
-            newDry = nextLine;
+            newDry = newLine;
         }
     }
 
-    const DelayLine* oldMidi = nullptr;
-    const DelayLine* newMidi = nullptr;
+    const DelayLine* oldMasterMidi = nullptr;
+    const DelayLine* newMasterMidi = nullptr;
+    const DelayLine* oldSourceMidi = nullptr;
+    const DelayLine* newSourceMidi = nullptr;
     for (std::size_t i = 0; i < old.chainEdges().size(); ++i) {
         const auto& a = old.chainEdges().data()[i];
         const auto& b = next.chainEdges().data()[i];
         if (a.key < b.key || b.key < a.key || a.bus != Bus::Main || b.bus != Bus::Main) return false;
         const auto* oldLine = old.graph().edgeLine(a.from, a.to, a.bus);
-        const auto* nextLine = next.graph().edgeLine(b.from, b.to, b.bus);
-        if (!oldLine || !nextLine || oldLine->delay() != nextLine->delay()) return false;
-        if (oldLine->delay() != 0) {
-            // MidiClips' event-only source is history name 2 and writes zeros.
-            if (oldMidi || a.key.track != master || a.key.leg != RealizedGraph::ChainKey::Leg::Into ||
-                a.key.from || a.key.name != 2 || oldLine->wide() != nextLine->wide()) return false;
-            oldMidi = oldLine;
-            newMidi = nextLine;
-        }
+        const auto* newLine = next.graph().edgeLine(b.from, b.to, b.bus);
+        if (!oldLine || !newLine || oldLine->delay() != newLine->delay()) return false;
+        if (oldLine->delay() == 0) continue;
+        // MidiClips' event-only source is history name 2 and writes zeros.
+        if (a.key.leg != RealizedGraph::ChainKey::Leg::Into || a.key.from ||
+            a.key.name != 2 || oldLine->wide() != newLine->wide()) return false;
+        if (a.key.track == master && !oldMasterMidi) {
+            oldMasterMidi = oldLine;
+            newMasterMidi = newLine;
+        } else if (overlay && a.key.track == latency.track && !oldSourceMidi) {
+            oldSourceMidi = oldLine;
+            newSourceMidi = newLine;
+        } else return false;
     }
-    return old.graph().hasStableTimedMixerDelay(oldDry,oldMidi,frames,true) &&
-        next.graph().hasStableTimedMixerDelay(newDry,newMidi,frames,false);
+    if ((overlay && !oldSourceMidi) ||
+        !old.graph().hasSettledTimedCompensation(oldDry,oldMasterMidi,oldSourceMidi,latency.frames,true) ||
+        !next.graph().hasSettledTimedCompensation(newDry,newMasterMidi,newSourceMidi,latency.frames,false)) return false;
+    if (!overlay) return true;
+
+    const auto* oldSource = launchOverlaySource(old,latency.track);
+    const auto* newSource = launchOverlaySource(next,latency.track);
+    return oldSource && newSource && ClipPlayback::sharesCurrentLaunchOverlay(*oldSource,*newSource,latency.frames);
 }
 
-} // namespace
-
 bool GraphHost::RenderBlock::commitTimedCut(const TimedCut& offer, std::int64_t sample,
-                                           std::int32_t timedMixerDelay) noexcept {
+                                           TimedSceneLatency latency) noexcept {
     if (!valid() || offer.renderSerial != serial_ || sample != offer.sample || offer.generation <= snapshot_->seq) return false;
     const auto* next = host_.currentTimedCut(offer);
     if (!next || host_.fadeFrames() != 0) return false;
-    if (timedMixerDelay > 0) {
-        if (timedMixerDelay > GraphHost::kDefaultLatencyHeadroom || !host_.keepHistory()) return false;
+    const bool compensated = latency.origin != TimedSceneLatency::Origin::None;
+    if (compensated) {
+        if (latency.frames <= 0 || latency.frames > GraphHost::kDefaultLatencyHeadroom || !host_.keepHistory()) return false;
         // Pin the candidate's complete plan for this physical callback before
         // checking it. Publication still waits for the timed ticket CAS.
         next->graph().graph().pinPhysicalPdc(serial_);
-        if (!sameSettledMixerDelay(snapshot_->graph(),next->graph(),timedMixerDelay)) return false;
+        if (!matchedTimedCompensation(snapshot_->graph(),next->graph(),latency)) return false;
     } else if (latencySamples() != 0 || next->graph().graph().latencySamples() != 0) return false;
     auto pending = PublishedGraph::Cut::Pending;
     if (!next->cut.compare_exchange_strong(pending, PublishedGraph::Cut::Committing)) return false;
-    snapshot_ = host_.selectRenderGraph(next,true,timedMixerDelay > 0);
+    snapshot_ = host_.selectRenderGraph(next,true,compensated);
     snapshot_->graph().graph().pinPhysicalPdc(serial_);
     return true;
 }

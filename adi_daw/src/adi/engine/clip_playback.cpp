@@ -2358,6 +2358,30 @@ void ClipPlayback::keepSourceStartWarm(Node& node, std::int64_t firstFrame) noex
         clip->warmStartFrames = source->maxFrames;
     }
 }
+bool ClipPlayback::sharesCurrentLaunchOverlay(const Node& from, const Node& to, std::int32_t delay) noexcept {
+    const auto* old = dynamic_cast<const TrackSource*>(&from);
+    const auto* next = dynamic_cast<const TrackSource*>(&to);
+    return old && next && old != next && old->launchAudio && next->launchAudio &&
+        old->launchAudio != next->launchAudio && old->launchDelay && old->launchDelay == next->launchDelay &&
+        old->track == next->track && old->channels == next->channels && &old->transport == &next->transport &&
+        old->playbackDelay == delay && next->playbackDelay == delay &&
+        old->launchDelay->currentFor(old->transport,delay);
+}
+
+bool ClipPlayback::reuseLaunchOverlay(const Node& source) noexcept {
+    const auto* from = dynamic_cast<const TrackSource*>(&source);
+    if (!from || !from->launchDelay || !from->launchAudio) return false;
+    for (auto& to : impl_->tracks) {
+        if (to->track != from->track) continue;
+        if (!to->launchDelay || !to->launchAudio || from->playbackDelay != to->playbackDelay ||
+            &from->transport != &to->transport || from->channels != to->channels ||
+            from->launchAudio->incarnation() != to->launchAudio->incarnation()) return false;
+        to->launchDelay = from->launchDelay;
+        return true;
+    }
+    return false;
+}
+
 std::int32_t ClipPlayback::warpLatencyFor(std::int64_t id) const noexcept {
     std::int32_t delay = 0;
     for (const auto& clip : impl_->clips)

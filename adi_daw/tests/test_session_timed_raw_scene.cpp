@@ -44,6 +44,14 @@ namespace adi::test {
 unsigned sceneClockCallbackAllocations() noexcept;
 }
 
+namespace adi::engine {
+struct TimedSceneOverlayTestAccess {
+    static bool reuse(ClipPlayback& pending, const Node& donor) noexcept {
+        return pending.reuseLaunchOverlay(donor);
+    }
+};
+}
+
 namespace {
 using namespace adi;
 using namespace adi::engine;
@@ -86,6 +94,7 @@ float rightSignal(std::size_t clip, std::int64_t frame) {
 
 constexpr std::int32_t savedDelay = 2048;
 constexpr std::array<float,2> dryImpulse{0.5f,-0.1875f};
+constexpr std::array<float,2> overlayImpulse{0.375f,-0.125f};
 
 void persistSlot(Store& store, const std::filesystem::path& directory, std::size_t index, bool stereo,
                  std::int64_t impulseFrame, bool nativeLast) {
@@ -100,9 +109,10 @@ void persistSlot(Store& store, const std::filesystem::path& directory, std::size
     for (std::size_t frame = 0; frame < mediaFrames; ++frame) {
         source[frame * channels] = signal(index,static_cast<std::int64_t>(frame));
         if (stereo) source[frame * channels + 1] = rightSignal(index,static_cast<std::int64_t>(frame));
-        if (index == 1 && static_cast<std::int64_t>(frame) == impulseFrame) {
-            source[frame * channels] += dryImpulse[0];
-            if (stereo) source[frame * channels + 1] += dryImpulse[1];
+        if (index < 2 && static_cast<std::int64_t>(frame) == impulseFrame) {
+            const auto& impulse = index == 0 ? overlayImpulse : dryImpulse;
+            source[frame * channels] += impulse[0];
+            if (stereo) source[frame * channels + 1] += impulse[1];
         }
     }
     {
@@ -134,7 +144,8 @@ void persistSlot(Store& store, const std::filesystem::path& directory, std::size
 }
 
 std::unique_ptr<Store> persistedProject(const test::TempDirectory& folder, Clock clock, bool stereo = false,
-                                       std::int32_t delay = 0, std::int64_t impulseFrame = -1, bool nativeLast = false) {
+                                       std::int32_t delay = 0, std::int64_t impulseFrame = -1, bool nativeLast = false,
+                                       std::int64_t overlayImpulseFrame = -1) {
     StoreError error{};
     const auto project = folder.path() / "song.adi";
     auto store = Store::createEmpty(project,error);
@@ -156,7 +167,7 @@ std::unique_ptr<Store> persistedProject(const test::TempDirectory& folder, Clock
         early.bind(2,-delay); early.exec();
     }
     for (std::size_t index = 0; index < clips.size(); ++index)
-        persistSlot(*store,folder.path(),index,stereo,impulseFrame,nativeLast);
+        persistSlot(*store,folder.path(),index,stereo,index == 0 ? overlayImpulseFrame : impulseFrame,nativeLast);
     store.reset();
     store = Store::open(project,error);
     require(static_cast<bool>(store),"reopen the saved Session scenes and sources");
@@ -1207,6 +1218,186 @@ void exerciseMixerPdcNativeCut() {
     std::printf("Mixer-compensated active native Scene: both ready targets refused, exact old stereo\n");
 }
 
+constexpr auto dormantClip = std::int64_t{301};
+
+void saveDormantComplex(Store& store, bool quantized) {
+    auto& db = store.db();
+    db.exec("INSERT INTO scenes(id,ord,tempo_bpm,tempo_enabled) VALUES(30,2,120,0);"
+            "INSERT INTO clip_slots(track_id,scene_id,clip_id,has_stop) VALUES(2,30,NULL,1);");
+    constexpr auto sourceFrames = 48000u;
+    constexpr auto ticks = 2 * textproj::kPPQ;
+    SQLite::Statement clip(db,"INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks,loop_enabled) "
+                              "VALUES(301,1,'audio',0,?,0)");
+    clip.bind(1,ticks); clip.exec();
+    const auto warp = audio::writeWarpMap(std::array<WarpMarker,2>{{{0,0},{sourceFrames,ticks}}},sourceFrames);
+    require(static_cast<bool>(warp),"encode the dormant Complex source window");
+    SQLite::Statement sound(db,"INSERT INTO audio_clips(clip_id,media_id,src_len_frames,warp_enabled,warp_mode,warp_markers) "
+                              "VALUES(301,101,48000,1,'complex',?)");
+    sound.bind(1,warp.bytes.data(),static_cast<int>(warp.bytes.size())); sound.exec();
+    db.exec("INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,30,301)");
+    SQLite::Statement launch(db,"INSERT INTO clip_launch(clip_id,legato,ram_mode,clip_fade,launch_quant) "
+                               "VALUES(301,0,0,0,?)");
+    launch.bind(1,quantized ? 8 : 1); launch.exec();
+}
+
+void postDormantComplex(Session& session) {
+    LaunchRequest request;
+    request.kind = LaunchRequestKind::SlotPress;
+    request.incarnation = session.launchIncarnation();
+    request.track = 1;
+    request.scene = 30;
+    request.clip = dormantClip;
+    require(session.postLaunchGesture({&request,1}),"queue the saved Complex slot through the driver");
+}
+
+void verifyDormantCompensation(const RealizedGraph& graph) {
+    require(graph.graph().latencySamples() == savedDelay && compensatedTrack(graph) == 2,
+            "the raw B route keeps the exact same dry tap with the Complex delay");
+    auto silentTaps = 0;
+    for (const auto& edge : graph.chainEdges()) {
+        const auto* line = graph.graph().edgeLine(edge.from,edge.to,edge.bus);
+        require(line != nullptr,"have every chain edge");
+        if (line->delay() == 0) continue;
+        require(line->delay() == savedDelay && edge.key.leg == RealizedGraph::ChainKey::Leg::Into &&
+                edge.key.name == 2 && (edge.key.track == 1 || edge.key.track == 9),
+                "the only additional compensated edges are silent MIDI sources");
+        ++silentTaps;
+    }
+    require(silentTaps == 2,"the Complex bank delay compensates its track's MIDI source and Main");
+}
+
+void substitutePendingOverlay(Session& session, const Store& store) {
+    const auto model = rows::readModel(store);
+    const auto project = readClipProject(store,model,true);
+    const auto tempo = TempoMap::fromRows(model.tempo);
+    std::vector<std::string> problems;
+    const auto bank = prepareStoredLaunchProject(*project,tempo,rate,2,blockFrames,session.launchIncarnation(),problems);
+    require(bank && bank->clip(dormantClip) && bank->clip(dormantClip)->latencySamples() == savedDelay && problems.empty(),
+            "independently prepare a compatible, equally latent Complex launch bank");
+    const auto runtime = std::make_shared<LaunchAudioRuntime>(bank,std::vector<std::int64_t>{1,2},blockFrames);
+    ClipPlayback donor(project,session.transport(),rate,2,blockFrames);
+    donor.attachLaunchAudio(1,runtime,true);
+    const auto sources = donor.sourcesFor(1);
+    require(sources.size() == 1 && TimedSceneOverlayTestAccess::reuse(*session.clips(),*sources.front()),
+            "substitute the pending graph's overlay handle without changing any route or latency");
+}
+
+void exerciseDormantComplexCut(std::string_view mode) {
+    constexpr Clock clock{};
+    constexpr auto cut = clock.cut;
+    constexpr auto startA = cut - 8000;
+    const bool warm = mode == "warm";
+    const bool cold = mode == "cold";
+    const bool restored = mode == "restore";
+    const bool wrongOwner = restored || mode == "different-owner";
+    const bool active = mode == "active";
+    const bool transition = mode == "transition";
+    const auto startB = cold ? blockFrames : cut - 6000;
+    constexpr auto aPulse = cut - 39;
+    constexpr auto bPulse = cut - 17;
+    constexpr auto end = cut + savedDelay + 3 * blockFrames;
+    test::TempDirectory folder{"dormant_complex_scene",mode.data()};
+    auto store = persistedProject(folder,clock,true,0,bPulse-startB+starts[1],false,aPulse-startA+starts[0]);
+    saveDormantComplex(*store,transition);
+    store.reset();
+    StoreError error{};
+    store = Store::open(folder.path() / "song.adi",error);
+    require(static_cast<bool>(store),"reopen saved raw and dormant Complex slots");
+
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*store,{}, {2,rate,blockFrames})) throw std::runtime_error(session.error());
+    require(session.problems().empty(),"load the stored dormant Complex worker");
+    session.transport().play();
+    std::vector<float> left(static_cast<std::size_t>(end)), right(left.size());
+    Playback playback{session,left,clock,right};
+    const auto allocations = test::sceneClockCallbackAllocations();
+    const auto fileIo = audio::callbackFileIo.load();
+    if (cold) {
+        playback.through(startB);
+        startSource(*store,session,1);
+    }
+    playback.through(startA);
+    startSource(*store,session,0);
+    if (!cold) {
+        playback.through(startB);
+        startSource(*store,session,1);
+    }
+    if (active) {
+        playback.through(cut-5000);
+        postDormantComplex(session);
+    }
+    playback.through(clock.prepareAt());
+    const auto old = trackStates(session);
+    require(old[0].clip == (active ? dormantClip : clips[0]) && old[1].clip == clips[1] &&
+            old[0].run && old[1].run,"have the exact outgoing runs");
+    const auto* oldClips = session.clips();
+    const auto* adopted = session.graph().adoptedTransportState();
+    const auto carried = session.graph().stats().historyCarried;
+    verifyDormantCompensation(*session.graph().current());
+    if (!session.prepareSceneLaunch(*store,20,bar)) throw std::runtime_error(session.error());
+    require(session.graph().adoptedTransportState() == adopted && session.clips() != oldClips,
+            "a separate prepared graph is pending while the prior graph is adopted");
+    verifyDormantCompensation(*session.graph().current());
+    if (wrongOwner) substitutePendingOverlay(session,*store);
+    if (transition) postDormantComplex(session);
+
+    playback.through(clock.crossingStart()+blockFrames);
+    if (restored) {
+        require(session.graph().adoptedTransportState() == adopted && playback.sceneCount == 0,
+                "the driver vetoes the wrong overlay before the owner restores the graph");
+        require(session.refresh(*store),"restore the old clock through real owner reconciliation");
+        verifyDormantCompensation(*session.graph().current());
+    }
+    playback.through(end);
+    const auto after = trackStates(session);
+    const auto bpm = session.beginRender().bpmAtTick(bar);
+    require(session.graph().renderedLatency() == savedDelay && playback.crossed && playback.openCrossingBpm == 120,
+            "the old callback opens at 120 with 2048 samples of latency");
+    require(playback.sceneCount == (warm ? 1u : 0u) && bpm == (warm ? 140 : 120),
+            "the clock changes only with the complete raw Scene");
+    if (warm) {
+        require(after[0].clip == clips[2] && after[1].clip == clips[3] && playback.transitionCount == 4 &&
+                playback.scenes[0].sample == cut && playback.transitions[2].sample == cut &&
+                playback.transitions[3].sample == cut,"both inherited starts happen at the same exact cut");
+    } else {
+        require(after[1].clip == old[1].clip && after[1].run == old[1].run,"the original dry run stays adopted");
+        if (transition) {
+            require(after[0].clip == dormantClip && playback.transitionCount == 3 &&
+                    playback.transitions[2].sample == cut && playback.transitions[2].newClip == dormantClip,
+                    "the competing Complex Start occurs once under the old clock");
+        } else {
+            require(after[0].clip == old[0].clip && after[0].run == old[0].run &&
+                    playback.transitionCount == (active ? 3u : 2u),"a refused cut preserves the original overlay run");
+        }
+    }
+    require(session.graph().stats().historyCarried-carried == (warm || restored ? 3 : 0),
+            "only a selected graph carries the three graph-owned histories");
+    require(test::sceneClockCallbackAllocations() == allocations && audio::callbackFileIo.load() == fileIo,
+            "Scene and restoration callbacks allocate nothing and perform no file I/O");
+
+    if (!active && !transition) {
+        for (auto frame = std::int64_t{0}; frame < end; ++frame) {
+            const auto logical = frame - savedDelay;
+            const auto a = warm && logical >= cut ? 2u : 0u;
+            const auto b = warm && logical >= cut ? 3u : 1u;
+            const auto wave = [&](std::size_t clip, std::int64_t start, std::size_t channel) {
+                const auto source = logical - start + starts[clip];
+                return logical < start ? 0.0f : (channel == 0 ? signal(clip,source) : rightSignal(clip,source));
+            };
+            for (auto channel = std::size_t{0}; channel < 2; ++channel) {
+                auto expected = wave(a,startA,channel) + wave(b,startB,channel);
+                if (logical == aPulse) expected += overlayImpulse[channel];
+                if (logical == bPulse) expected += dryImpulse[channel];
+                require((channel == 0 ? left : right)[static_cast<std::size_t>(frame)] == expected,
+                        "retain the original overlay and dry impulses, with sample-exact stereo");
+            }
+        }
+    }
+    std::printf("Dormant Complex timed raw Scene %.*s: 2048 frames, %.0f BPM, %zu receipts, no callback faults\n",
+                static_cast<int>(mode.size()),mode.data(),bpm,playback.sceneCount);
+}
+
 }  // namespace
 
 namespace adi::test {
@@ -1224,5 +1415,7 @@ void runTimedRawSceneTests() {
     exerciseRoundedNativeTimedCut(true);
     exerciseIdleNativeTimedCut();
     exerciseMixerPdcNativeCut();
+    for (const auto mode : {"warm", "cold", "different-owner", "restore", "active", "transition"})
+        exerciseDormantComplexCut(mode);
 }
 } // namespace adi::test

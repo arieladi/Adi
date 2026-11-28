@@ -185,6 +185,12 @@ public:
     // Initial construction problems remain in problems().
     std::vector<std::string> decodeProblems() const;
 private:
+    friend class GraphHost;
+    friend class Session;
+    friend struct TimedSceneOverlayTestAccess;
+    [[nodiscard]] static bool sharesCurrentLaunchOverlay(const Node&, const Node&, std::int32_t) noexcept;
+    // Owner only. Reusing an immutable handle leaves the live tape driver-owned.
+    [[nodiscard]] bool reuseLaunchOverlay(const Node&) noexcept;
     friend struct LaunchWarpPageBank;
     bool primeTargets(const Transport&,const Transport*,std::chrono::milliseconds,bool waitForPendingWarp,
                       std::stop_token stop = {}, std::optional<std::int64_t> track = {},

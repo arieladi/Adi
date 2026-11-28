@@ -906,7 +906,7 @@ LaunchAudioRuntime::TrackRanges* LaunchAudioRuntime::trackRanges(std::int64_t tr
 }
 
 bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const LaunchAudioRuntime& outgoing,
-        LaunchBlock previous, LaunchBlock candidate, const Transport& transport, bool mixerCompensated) noexcept {
+        LaunchBlock previous, LaunchBlock candidate, const Transport& transport, const TimedSceneLatency& latency) noexcept {
     if (active_ || outgoing.active_ || !beforeClock_ || !project_->stored() ||
         !supportsTimedRawSceneTrackCount(timedRawPlan_.size()) ||
         candidate.frames <= 0 || candidate.frames > maxFrames_ ||
@@ -932,6 +932,21 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
         return action.kind == TimedSceneActionKind::Start && action.outgoingRun != 0;
     }));
     if (inherited == 0) return false;
+    if (latency.origin == TimedSceneLatency::Origin::LaunchOverlay) {
+        const auto* oldDormant = beforeClock_->clip(latency.dormantClip);
+        const auto* newDormant = project_->clip(latency.dormantClip);
+        if (actions.size() != 2 || inherited != 2 || driver.tailCount_ != 0 ||
+            !oldDormant || !newDormant || oldDormant->latencySamples() != latency.frames ||
+            newDormant->latencySamples() != latency.frames) return false;
+
+        for (const auto& action : actions) {
+            const auto* from = beforeClock_->clip(action.outgoingClip);
+            const auto* to = project_->clip(action.clip);
+            if (!from || !to || from->latencySamples() != 0 || to->latencySamples() != 0 ||
+                from->followsTempo() || to->followsTempo() || !to->pageReader() ||
+                action.cue.physicalFrame < 0) return false;
+        }
+    }
     const bool nativeWithSavedStop = actions.size() == 2 && startCount == 1 && inherited == 1 &&
         std::ranges::any_of(actions,[](const auto& action) {
             return action.kind == TimedSceneActionKind::Stop && action.outgoingRun != 0 && action.outgoingClip > 0;
@@ -977,7 +992,7 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
             // Only a saved Start on a truly idle native track can share a
             // mixer-compensated cut with the other track's raw inherited Start.
             if (actions.size() != 2 || action.kind != TimedSceneActionKind::Start ||
-                (mixerCompensated && !idleNative) ||
+                (latency.origin == TimedSceneLatency::Origin::Mixer && !idleNative) ||
                 (!nativeWithSavedStop && (startCount != 2 || inherited != (idleNative ? 1u : 2u) ||
                                           actions[1 - index].cue.physicalFrame < 0)) ||
                 action.cue.physicalFrame >= 0 || ranges.cuePages || ranges.warpCuePages ||

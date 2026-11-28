@@ -56,6 +56,16 @@ class StripLaneBindings;
 class EventSource;
 class Transport;
 
+struct TimedSceneLatency {
+    enum class Origin : std::uint8_t { None, Mixer, LaunchOverlay };
+    Origin origin = Origin::None;
+    std::int32_t frames = 0;
+    std::int64_t track = 0;
+    std::int64_t dormantClip = 0;
+
+    bool operator==(const TimedSceneLatency&) const = default;
+};
+
 /// Fixed-format staging preserves compatible nodes already prepared by a
 /// graph. A mismatch refuses staging; it never re-prepares a live plug-in.
 enum class NodePreparePolicy { PrepareAll, PreservePrepared };
@@ -1154,27 +1164,40 @@ public:
         return graphLatency_.load(std::memory_order_acquire);
     }
 
-    // Driver-only check of the actual pinned plan. A raw Session has one
-    // compensated dry track and a silent MIDI source into the master.
-    [[nodiscard]] bool hasStableTimedMixerDelay(const DelayLine* dry, const DelayLine* midi,
-                                                 std::int32_t frames, bool requireHistory) const noexcept {
-        if (!dry || !midi || dry == midi || !prepared_ || !delayCompensation_ || channels_ != 2 ||
+private:
+    friend class GraphHost;
+    [[nodiscard]] const Node* sourceNode(NodeId id) const noexcept {
+        return id >= 0 && static_cast<std::size_t>(id) < slots_.size() ? slots_.data()[id].node : nullptr;
+    }
+
+    // Two audio tracks each allow audio, MIDI, input gain and strip, and
+    // Main allows MIDI, input gain and strip. The two routes are separate.
+    static constexpr std::size_t kMaximumTimedOverlayChainEdges = 11;
+
+    // Driver only. Check the physically settled plan, including any graph
+    // lines not represented by a track routing or source identity.
+    [[nodiscard]] bool hasSettledTimedCompensation(const DelayLine* dry, const DelayLine* masterMidi,
+                                                   const DelayLine* sourceMidi, std::int32_t frames,
+                                                   bool requireHistory) const noexcept {
+        if (!dry || !masterMidi || !prepared_ || !delayCompensation_ || channels_ != 2 ||
+            (sourceMidi && pdcLines_.size() > kMaximumTimedOverlayChainEdges + 2) ||
             frames <= 0 || latencySamples() != frames ||
             pdcSequence_.load(std::memory_order_acquire) != pdcApplied_) return false;
         auto matched = 0;
         for (std::size_t i = 0; i < pdcLines_.size(); ++i) {
             const auto* line = pdcLines_.data()[i];
             if (!line || line->busy() || line->delay() != line->target()) return false;
-            if (line == dry || line == midi) {
+            if (line == dry || line == masterMidi || line == sourceMidi) {
                 if (line->delay() != frames || line->capacity() < frames || line->channels_ != channels_ ||
                     (line == dry && requireHistory && line->filled_ < frames) ||
-                    (line == midi && line->due())) return false;
+                    (line != dry && line->due())) return false;
                 ++matched;
             } else if (line->delay() != 0) return false;
         }
-        return matched == 2;
+        return matched == (sourceMidi ? 3 : 2);
     }
 
+public:
     /// Samples of compensation inserted on the edge `from -> to`, or -1 when
     /// there is no such edge. Exposed so the arithmetic is testable directly
     /// rather than only through its audible effect.

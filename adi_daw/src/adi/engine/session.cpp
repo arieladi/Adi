@@ -82,10 +82,11 @@ bool hasCompletePhysicalWindow(const LaunchAudioProject& bank, const LaunchSlot&
 // Admit raw, non-looping audio tracks with long disk targets that need
 // exact cue-page leases. Saved Stop and No Stop cells can accompany
 // at least two inherited Starts.
-bool timedRawScene(const LaunchAudioProject& before, std::int64_t scene) noexcept {
+bool timedRawScene(const LaunchAudioProject& before, std::int64_t scene, TimedSceneLatency latency) noexcept {
     const auto view = before.view();
     if (!before.stored() || !supportsTimedRawSceneTrackCount(view.tracks.size()) ||
         std::ranges::any_of(view.tracks,[&](auto track) { return before.isMidiTrack(track); })) return false;
+    const bool overlay = latency.origin == TimedSceneLatency::Origin::LaunchOverlay;
     auto targets = std::size_t{0};
     auto stops = std::size_t{0};
     auto noStops = std::size_t{0};
@@ -105,6 +106,10 @@ bool timedRawScene(const LaunchAudioProject& before, std::int64_t scene) noexcep
             continue;
         }
         const auto* clip = before.clip(slot.clip);
+        if (overlay && slot.clip == latency.dormantClip && slot.track == latency.track) {
+            if (slot.scene == scene) return false;
+            continue;
+        }
         if (!hasReadyPhysicalSource(clip,slot) || slot.physicalLoopEndFrame != 0 ||
             slot.fade || slot.mode != LaunchMode::Trigger ||
             (before.followPlayer() && before.followPlayer()->hasClipOrSceneActions(slot.clip))) return false;
@@ -113,6 +118,7 @@ bool timedRawScene(const LaunchAudioProject& before, std::int64_t scene) noexcep
             return false;
         ++targets;
     }
+    if (overlay) return targets == 2 && stops == 0 && noStops == 0 && view.tracks.size() == 2;
     return targets >= 2 && targets + stops + noStops == view.tracks.size();
 }
 
@@ -1136,10 +1142,12 @@ Node* Session::TimingView::inputMonitorSource(std::int64_t track) const noexcept
     return found == inputMonitors->tracks.end() ? nullptr : found->second.get();
 }
 
-std::int32_t Session::timedRawMixerDelay(const TimingView& timing, const rows::Model& model) const noexcept {
+TimedSceneLatency Session::timedSceneLatency(const TimingView& timing, const rows::Model& model,
+                                               const LaunchAudioProject* bank) const noexcept {
+    using Origin = TimedSceneLatency::Origin;
     const auto& spec = timing.spec;
-    // Two default top-level audio routes with one early mixer strip. No other
-    // authored source, device, monitor or arrangement can own audio history.
+    // Two default top-level audio routes. Only one early mixer strip or one
+    // dormant Complex slot may introduce latency in this shape.
     if (!spec.performanceState || spec.offline || spec.exporting || spec.channels != 2 ||
         !spec.delayCompensation || spec.launchAudio || sources_ || !model.clips.empty() ||
         !model.devices.empty() || !model.automationLanes.empty() || timing.settings.metronome ||
@@ -1148,19 +1156,48 @@ std::int32_t Session::timedRawMixerDelay(const TimingView& timing, const rows::M
         std::ranges::count(model.tracks, "master", &rows::Track::kind) != 1 ||
         std::ranges::any_of(model.tracks, [](const auto& track) {
             return track.parentId || track.inputRef || track.monitorMode != 0 || track.frozen || track.recordArmed;
-        })) return 0;
+        })) return {};
     const auto hasDelay = [](const auto& strip) { return strip.delaySamples != 0; };
-    if (std::ranges::count_if(model.strips, hasDelay) != 1) return 0;
+    const auto stripDelays = std::ranges::count_if(model.strips,hasDelay);
+    if (stripDelays == 0 && bank && bank->stored()) {
+        const auto view = bank->view();
+        if (view.tracks.size() != 2 || std::ranges::any_of(view.tracks,[&](auto track) {
+                return bank->isMidiTrack(track);
+            })) return {};
+
+        TimedSceneLatency overlay;
+        for (const auto& slot : view.slots) {
+            if (!slot.clip) continue;
+            const auto* clip = bank->clip(slot.clip);
+            if (!clip || slot.fade || slot.mode != LaunchMode::Trigger ||
+                (bank->followPlayer() && bank->followPlayer()->hasClipOrSceneActions(slot.clip))) return {};
+            const auto frames = clip->latencySamples();
+            if (frames == 0) {
+                if (!hasReadyPhysicalSource(clip,slot) || slot.physicalLoopEndFrame != 0) return {};
+                continue;
+            }
+            const auto stored = std::ranges::find(model.audioClips,slot.clip,&rows::AudioClip::clipId);
+            if (overlay.frames != 0 || frames < 0 || frames > GraphHost::kDefaultLatencyHeadroom ||
+                frames > graph_.latencyHeadroom() || !clip->pageReader() ||
+                slot.physicalLoopEndFrame != 0 || slot.loopEndTick > slot.loopStartTick ||
+                stored == model.audioClips.end() || !stored->warpEnabled || stored->reverse ||
+                stored->warpMode != "complex") return {};
+            overlay = {Origin::LaunchOverlay,frames,slot.track,slot.clip};
+        }
+        return overlay;
+    }
+    if (stripDelays != 1) return {};
     const auto& strip = *std::ranges::find_if(model.strips, hasDelay);
     if (!std::ranges::any_of(model.tracks, [&](const auto& track) {
             return track.kind == "audio" && track.id == strip.trackId;
-        })) return 0;
+        })) return {};
     const auto delay = StripNode::delayLatency(strip.delaySamples, model.project.sampleRate, timing.sampleRate);
     return delay > 0 && delay <= GraphHost::kDefaultLatencyHeadroom && delay <= graph_.latencyHeadroom()
-        ? delay : 0;
+        ? TimedSceneLatency{Origin::Mixer,delay} : TimedSceneLatency{};
 }
 
-bool Session::canPrepareTimedRawScene(const TimingView& timing, const rows::Model& model) const noexcept {
+bool Session::canPrepareTimedRawScene(const TimingView& timing, const rows::Model& model,
+                                         TimedSceneLatency compensation) const noexcept {
     const auto& spec = timing.spec;
     const auto& settings = timing.settings;
     const auto midi = midiInputCapture_->state();
@@ -1170,13 +1207,12 @@ bool Session::canPrepareTimedRawScene(const TimingView& timing, const rows::Mode
         midi == MidiCaptureState::Waiting || midi == MidiCaptureState::Recording || graph_.fadeFrames() != 0)
         return false;
     const auto latency = graph_.renderedLatency();
-    return latency == 0 || (latency > 0 && graph_.keepHistory() && timedRawMixerDelay(timing, model) == latency);
+    return latency == 0 || (latency > 0 && graph_.keepHistory() && compensation.frames == latency);
 }
 
 void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, ClipPlayback& clips) {
     if (!timing.spec.performanceState || timing.spec.exporting || !launchAudioDriver_)
         return;
-    timing.timedCutMixerDelay = timedRawMixerDelay(timing, model);
     auto project = timing.spec.launchAudio;
     std::shared_ptr<const LaunchAudioProject> beforeClock;
     std::int64_t clockSample = 0;
@@ -1217,18 +1253,19 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
             sameStoredLaunchSources(*prior->launchSource,*clipProject_);
         const bool preparedHandover = beforeClock && sceneClockPending() && preparedScene_->tempoBpm > 0 &&
             sceneTempoBanks_->tick == preparedScene_->tick;
-        const auto timedEligible = preparedHandover && canPrepareTimedRawScene(timing,model) &&
+        const auto beforeLatency = timedSceneLatency(timing,model,beforeClock.get());
+        const auto timedEligible = preparedHandover && canPrepareTimedRawScene(timing,model,beforeLatency) &&
             preparedScene_->signatureNumerator == 0 && adoptedCompatible &&
             adopted->mapsTimedCut(preparedScene_->tick,clockSample) &&
             timing.mapsTimedCut(preparedScene_->tick,clockSample);
-        const auto timedNative = timedEligible
+        const auto timedNative = timedEligible && beforeLatency.origin != TimedSceneLatency::Origin::LaunchOverlay
             ? timedNativeLegatoTarget(*beforeClock,preparedScene_->scene,graph_.renderedLatency() == 0) : 0;
         const bool pinnedLegato = timedNative || (preparedHandover &&
             std::ranges::any_of(beforeClock->view().slots,[&](const LaunchSlot& slot) {
                 return pinnedLegatoTarget(slot,preparedScene_->scene) ||
                     retainedPinnedLegatoLoop(slot,beforeClock->view().slots,preparedScene_->scene);
             }));
-        timedRaw = timedEligible && pinnedLegato && (timedNative || timedRawScene(*beforeClock,preparedScene_->scene));
+        timedRaw = timedEligible && pinnedLegato && (timedNative || timedRawScene(*beforeClock,preparedScene_->scene,beforeLatency));
         if (timedRaw) timedRawPreviousGeneration = adopted->gestureGeneration;
         // The driver may replace its outgoing run before the scene bar.
         // Each publication while the cut is pending must keep the same
@@ -1358,6 +1395,7 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
         if (project == priorProject || beforeClock == priorProject || sameBankSources)
             gainRevision = prior->launchAudio->gainRevision();
     }
+    timing.timedCutLatency = timedSceneLatency(timing,model,project.get());
     timing.launchAudio = std::make_shared<LaunchAudioRuntime>(project, tracks, timing.spec.maxFrames, beforeClock,
                                                             clockSample, gainRevision, launchAudioDriver_.get(), timedRaw);
     if (timedScenePending) {
@@ -1380,6 +1418,12 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
                 return slot.track == id && (project->clip(slot.clip) || (beforeClock && beforeClock->clip(slot.clip)));
             });
         clips.attachLaunchAudio(id, timing.launchAudio, createAudioSource, clips_.get());
+    }
+    if (timing.timedCutRollbackGeneration && timing.timedCutLatency.origin == TimedSceneLatency::Origin::LaunchOverlay) {
+        const auto* adopted = graph_.adoptedGraph();
+        const auto* source = adopted ? graph_.launchOverlaySource(*adopted,timing.timedCutLatency.track) : nullptr;
+        if (!source || !clips.reuseLaunchOverlay(*source))
+            throw std::runtime_error("a timed Scene restoration needs its adopted launch delay history");
     }
 }
 
@@ -2988,13 +3032,14 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
         // A retry in the same owner call can supersede its restoration graph
         // before it renders. Keep the actual previous source bank in that case.
         if (timing->timedCutRollbackGeneration != 0 && audible && audible != timing && audible->launchAudio &&
-            audible->launchSource && timing->launchSource && !signature && canPrepareTimedRawScene(*timing,model_) &&
+            audible->launchSource && timing->launchSource && !signature &&
+            canPrepareTimedRawScene(*timing,model_,audible->timedCutLatency) &&
             audible->sampleRate == timing->sampleRate && audible->spec.channels == timing->spec.channels &&
             audible->spec.maxFrames == timing->spec.maxFrames &&
             audible->launchAudio->incarnation() == timing->launchAudio->incarnation() &&
             audible->tempo.events == timing->tempo.events && audible->mapsTimedCut(tick,sample) &&
             sameStoredLaunchSources(*audible->launchSource,*timing->launchSource) &&
-            (timedRawScene(*audible->launchAudio->mediaAt(sample - 1),scene) ||
+            (timedRawScene(*audible->launchAudio->mediaAt(sample - 1),scene,audible->timedCutLatency) ||
              timedNativeLegatoTarget(*audible->launchAudio->mediaAt(sample - 1),scene,allowNativeWithStop)))
             outgoing = audible;
         const auto& before = outgoing->launchAudio->mediaAt(sample - 1);
@@ -3008,11 +3053,12 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
                 nextBanks.reset();
             } else {
                 const auto view = before->view();
-                const auto timedEligible = !signature && canPrepareTimedRawScene(*timing,model_) &&
+                const auto beforeLatency = timedSceneLatency(*timing,model_,before.get());
+                const auto timedEligible = !signature && canPrepareTimedRawScene(*timing,model_,beforeLatency) &&
                     timing->mapsTimedCut(tick,sample);
-                const auto nativeTarget = timedEligible
+                const auto nativeTarget = timedEligible && beforeLatency.origin != TimedSceneLatency::Origin::LaunchOverlay
                     ? timedNativeLegatoTarget(*before,scene,allowNativeWithStop) : 0;
-                const auto timedRaw = timedEligible && (nativeTarget || timedRawScene(*before,scene));
+                const auto timedRaw = timedEligible && (nativeTarget || timedRawScene(*before,scene,beforeLatency));
                 const auto continuesWarp = [&](std::int64_t id) {
                     const auto* source = before->clip(id);
                     if (!source || !source->followsTempo()) return false;
@@ -3881,7 +3927,7 @@ bool Session::TimingView::readyForTimedCut(const TimingView& previous) const noe
         previous.session == session && sampleRate == previous.sampleRate &&
         spec.channels == previous.spec.channels && spec.maxFrames == previous.spec.maxFrames &&
         spec.precision == previous.spec.precision && spec.delayCompensation == previous.spec.delayCompensation &&
-        (timedCutMixerDelay == 0 || timedCutMixerDelay == previous.timedCutMixerDelay) &&
+        (timedCutLatency.frames == 0 || timedCutLatency == previous.timedCutLatency) &&
         launchAudio && previous.launchAudio && launchAudio->incarnation() == previous.launchAudio->incarnation();
 }
 
@@ -4195,8 +4241,8 @@ bool Session::RenderBlock::processSlice(const AudioIo& io, bool captureRecording
                 if (!capturing() && after->readyForTimedCut(*timing) &&
                     incoming->reserveTimedRawScene(*launchDriver,*launchAudio,
                         timing->launchBlock(tailFrames),after->launchBlock(tailFrames),transport,
-                        after->timedCutMixerDelay > 0)) {
-                    if (!capturing() && graph_.commitTimedCut(*offer,transport.position(),after->timedCutMixerDelay)) {
+                        after->timedCutLatency)) {
+                    if (!capturing() && graph_.commitTimedCut(*offer,transport.position(),after->timedCutLatency)) {
                         const auto token = after->preparedScene->token;
                         const auto rendered = processSlice(suffix.io(),captureRecording,false);
                         const bool received = launchDriver->performedSceneToken() == token;

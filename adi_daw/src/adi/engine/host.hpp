@@ -295,7 +295,7 @@ public:
         void rejectTimedCut(const TimedCut&) noexcept;
         // The caller has validated eligibility and pinned every source needed by the suffix.
         [[nodiscard]] bool commitTimedCut(const TimedCut&, std::int64_t sample,
-                                          std::int32_t timedMixerDelay = 0) noexcept;
+                                          TimedSceneLatency latency = {}) noexcept;
         // Close the selected ticket even if a later render handle expired this
         // handle. Only the callback that won the ticket may complete it.
         [[nodiscard]] bool completeTimedCut(const TimedCut&) noexcept;
@@ -327,6 +327,14 @@ public:
     void process(const AudioIo& io) noexcept;
 
 private:
+    friend class Session;
+    // Owner only, borrowed until the owner collects. While a timed
+    // restoration is being built the rejected ticket still pins this graph.
+    [[nodiscard]] const RealizedGraph* adoptedGraph() const noexcept;
+    [[nodiscard]] static const Node* launchOverlaySource(const RealizedGraph&, std::int64_t track) noexcept;
+    [[nodiscard]] static bool matchedTimedCompensation(const RealizedGraph&, const RealizedGraph&,
+                                                        TimedSceneLatency) noexcept;
+
     using Pub = SnapshotPublisher<PublishedGraph>;
 
     const PublishedGraph* acquireRender() noexcept;
