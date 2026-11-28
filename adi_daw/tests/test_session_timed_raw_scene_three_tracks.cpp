@@ -61,9 +61,11 @@ float signal(std::size_t index, std::int64_t frame) {
 }
 
 enum class ThirdCell { Start, Stop, NoStop };
+struct RawPulse { std::size_t clip; std::int64_t frame; float amplitude; };
 
 std::unique_ptr<Store> prepareProject(const test::TempDirectory& folder, ThirdCell thirdCell, bool pagedThird,
-                                      std::int64_t thirdEnd = 0) {
+                                      std::int64_t thirdEnd = 0, std::int32_t delay = 0,
+                                      std::span<const RawPulse> pulses = {}) {
     StoreError error{};
     const auto project = folder.path() / "scene.adi";
     auto store = Store::createEmpty(project,error);
@@ -75,6 +77,10 @@ std::unique_ptr<Store> prepareProject(const test::TempDirectory& folder, ThirdCe
             "(1,'audio','A',0),(2,'audio','B',1),(3,'audio','C',2),(9,'master','Main',3);"
             "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120);"
             "INSERT INTO scenes(id,ord,tempo_bpm,tempo_enabled) VALUES(10,0,120,0),(20,1,140,1);");
+    if (delay != 0) {
+        SQLite::Statement strip(db,"INSERT INTO mixer_strip(track_id,delay_samples) VALUES(1,?)");
+        strip.bind(1,-delay); strip.exec();
+    }
     for (std::size_t index = 0; index < clips.size(); ++index) {
         if (index == clips.size() - 1 && thirdCell != ThirdCell::Start) {
             SQLite::Statement slot(db,"INSERT INTO clip_slots(track_id,scene_id,clip_id,has_stop) VALUES(3,20,NULL,?)");
@@ -90,6 +96,12 @@ std::unique_ptr<Store> prepareProject(const test::TempDirectory& folder, ThirdCe
         std::vector<float> samples(mediaFrames);
         for (std::size_t frame = 0; frame < samples.size(); ++frame)
             samples[frame] = signal(index,static_cast<std::int64_t>(frame));
+        for (const auto& pulse : pulses) {
+            if (pulse.clip == index) {
+                require(pulse.frame >= 0 && pulse.frame < mediaFrames,"place the test impulse inside its raw source");
+                samples[static_cast<std::size_t>(pulse.frame)] += pulse.amplitude;
+            }
+        }
         {
             audio::WavWriter wav(path,rate,1,audio::WavFormat::Float32);
             wav.write(samples.data(),mediaFrames);
@@ -777,10 +789,162 @@ void exerciseWideContinue(WideContinueCase scenario, bool twoContinuations = fal
                 continued.size(),stopMode,mode,playback.edgeCount,playback.sceneCount);
 }
 
+constexpr auto delay = std::int32_t{2048};
+
+void verifyThreeMixerGraph(const RealizedGraph& realized, std::int64_t earlyTrack = 1) {
+    require(realized.graph().latencySamples() == delay && realized.planEdges().size() == 3,
+            "the graph uses the settled three-route 2048-sample plan");
+    std::array<const DelayLine*,2> dry{};
+    auto delayed = std::size_t{0};
+    for (const auto& route : realized.planEdges()) {
+        const auto* tap = realized.graph().edgeLine(route.from,route.to,route.bus);
+        require(tap && route.bus == Bus::Main && route.key.toTrack == 9 &&
+                route.key.fromTrack >= 1 && route.key.fromTrack <= 3 &&
+                tap->delay() == (route.key.fromTrack == earlyTrack ? 0 : delay),
+                "only the two tracks without the early strip have positive Main compensation");
+        if (route.key.fromTrack != earlyTrack) {
+            require(delayed < dry.size(),"the graph has at most two compensated dry routes");
+            dry[delayed++] = tap;
+        }
+    }
+    require(dry[0] && dry[1] && dry[0] != dry[1],"each audible track owns a distinct keyed dry ring");
+    auto midi = 0;
+    for (const auto& edge : realized.chainEdges()) {
+        const auto* tap = realized.graph().edgeLine(edge.from,edge.to,edge.bus);
+        require(tap != nullptr,"find the declared graph line");
+        if (tap->delay() == 0) continue;
+        require(tap->delay() == delay && edge.key.track == 9 && edge.key.name == 2 &&
+                edge.key.leg == RealizedGraph::ChainKey::Leg::Into && edge.bus == Bus::Main,
+                "Main's silent MIDI edge is the only other compensated line");
+        ++midi;
+    }
+    require(midi == 1,"there is exactly one silent compensated line");
+}
+
+void exerciseThreeMixer(std::string_view mode) {
+    const bool moved = mode == "moved-delay";
+    const bool warm = mode == "warm";
+    const bool cold = mode == "cold";
+    const bool stop = mode == "stop";
+    constexpr auto end = cut + delay + 3 * blockFrames;
+    auto startedAt = nearStarts;
+    if (cold) startedAt[2] = blockFrames;
+    constexpr std::array pulseAt{cut-61,cut-29};
+    const std::array pulses{
+        RawPulse{1,starts[1]+pulseAt[0]-startedAt[1],0.5f},
+        RawPulse{2,starts[2]+pulseAt[1]-startedAt[2],-0.375f}
+    };
+    test::TempDirectory folder{"three_mixer_timed_scene",mode.data()};
+    auto store = prepareProject(folder,ThirdCell::Start,false,0,delay,pulses);
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*store,{}, {2,rate,blockFrames})) throw std::runtime_error(session.error());
+    require(session.problems().empty(),"load three raw tracks and the saved early mixer strip");
+    session.transport().play();
+    std::vector<float> pcm(static_cast<std::size_t>(end));
+    Playback playback{session,pcm};
+    const auto allocations = test::sceneClockCallbackAllocations();
+    const auto fileIo = audio::callbackFileIo.load();
+    const auto start = [&](std::size_t index) {
+        playback.through(startedAt[index]);
+        LaunchRequest request;
+        request.kind=LaunchRequestKind::SlotPress;
+        request.incarnation=session.launchIncarnation();
+        request.track=static_cast<std::int64_t>(index+1);
+        request.scene=10;
+        request.clip=clips[index];
+        require(session.postLaunchGesture({&request,1}),"start a saved raw track");
+    };
+    if (cold) start(2);
+    start(0);
+    start(1);
+    if (!cold) start(2);
+    playback.through(prepareAt);
+    const auto old = readTracks(session);
+    for (std::size_t i=0; i<old.size(); ++i)
+        require(old[i].clip==clips[i] && old[i].run,"all three outgoing runs are truly active");
+    require(playback.edgeCount==3 && playback.sceneCount==0,"only the old starts have occurred");
+    verifyThreeMixerGraph(*session.graph().current());
+    const auto* adopted = session.graph().adoptedTransportState();
+    const auto carried = session.graph().stats().historyCarried;
+    if (moved) store->db().exec("UPDATE mixer_strip SET track_id=2 WHERE track_id=1");
+    if (!session.prepareSceneLaunch(*store,20,bar)) throw std::runtime_error(session.error());
+    // In the moved case the candidate still reports 2048, but A and C
+    // have the delayed routes in that graph. The adopted graph delays B and C.
+    verifyThreeMixerGraph(*session.graph().current(),moved ? 2 : 1);
+    require(session.graph().adoptedTransportState()==adopted,"before the cut the old graph is still adopted");
+    if (stop) {
+        playback.through(cut);
+        OpRequest command;
+        command.opType="session.stopTrack";
+        command.payload={{"track",2},{"incarnation",session.launchIncarnation()}};
+        require(OpJournal(*store).commit(command).ok,"queue the independent Stop for delayed track B at the old Bar");
+    }
+    playback.through(end);
+    const auto after = readTracks(session);
+    const auto bpm = session.beginRender().bpmAtTick(bar);
+    const auto transferred = session.graph().stats().historyCarried-carried;
+    if (!warm) require(session.graph().adoptedTransportState()==adopted,
+                       "an unaccepted offer keeps the adopted graph and its original tap identities");
+    require(playback.crossedOnOldClock && session.graph().renderedLatency()==delay &&
+            bpm==(warm ? 140 : 120) && playback.sceneCount==(warm ? 1u : 0u) &&
+            playback.edgeCount==(warm ? 6u : stop ? 4u : 3u) && transferred==(warm ? 3 : 0),
+            "select only the complete Scene and retain the same graph on refusal and Stop");
+    if (warm) require(playback.scene.sample==cut && playback.scene.tick==bar,"the Scene receipt is exact");
+    for (std::size_t i=0; i<old.size(); ++i) {
+        if (warm) {
+            const auto& edge=playback.edges[3+i];
+            require(edge.track==static_cast<std::int64_t>(i+1) && edge.sample==cut &&
+                    edge.oldClip==old[i].clip && edge.oldRun==old[i].run &&
+                    edge.newClip==clips[3+i] && after[i].clip==edge.newClip && after[i].run!=old[i].run,
+                    "each actual inherited target starts on the exact shared sample");
+        } else if (stop && i==1) {
+            const auto& edge=playback.edges[3];
+            require(edge.track==2 && edge.sample==cut && edge.tick==bar && edge.oldRun==old[i].run &&
+                    edge.newClip==0 && after[i].clip==0 && after[i].run==0,
+                    "the independent Stop executes once under 120 and leaves its already queued PCM");
+        } else {
+            require(after[i].clip==old[i].clip && after[i].run==old[i].run,
+                    "the original raw runs stay exact");
+        }
+    }
+    auto mismatches = std::int64_t{0};
+    auto firstMismatch = std::int64_t{-1};
+    std::array<float,2> heard{};
+    for (auto sample=std::int64_t{0}; sample<end; ++sample) {
+        auto expected=0.0f, impulse=0.0f;
+        for (std::size_t i=0; i<startedAt.size(); ++i) {
+            const auto logical=sample-(i==0 ? 0 : delay);
+            if (logical<startedAt[i] || (stop && i==1 && logical>=cut)) continue;
+            const auto slot=i+(warm && logical>=cut ? 3u : 0u);
+            expected+=signal(slot,starts[slot]+logical-startedAt[i]);
+            if (i>0 && logical==pulseAt[i-1]) impulse+=pulses[i-1].amplitude;
+        }
+        const auto actual=pcm[static_cast<std::size_t>(sample)];
+        if (sample==pulseAt[0]+delay) heard[0]=actual-expected;
+        if (sample==pulseAt[1]+delay) heard[1]=actual-expected;
+        if (actual!=expected+impulse) {
+            if (firstMismatch<0) firstMismatch=sample;
+            ++mismatches;
+        }
+    }
+    std::printf("Three mixer PCM %.*s: %.0f BPM, %zu receipts, carry %lld, B@%lld %.6f, C@%lld %.6f, "
+                "mismatches %lld first %lld, alloc %u I/O %u\n",
+        static_cast<int>(mode.size()),mode.data(),bpm,playback.sceneCount,static_cast<long long>(transferred),
+        static_cast<long long>(pulseAt[0]+delay),heard[0],static_cast<long long>(pulseAt[1]+delay),heard[1],
+        static_cast<long long>(mismatches),static_cast<long long>(firstMismatch),
+        test::sceneClockCallbackAllocations()-allocations,audio::callbackFileIo.load()-fileIo);
+    require(mismatches==0 && heard[0]==pulses[0].amplitude && heard[1]==pulses[1].amplitude,
+            "both independent impulses and the full stereo reference match exactly");
+    require(test::sceneClockCallbackAllocations()==allocations && audio::callbackFileIo.load()==fileIo,
+            "callbacks do no heap allocation or file I/O");
+}
+
 } // namespace
 
 namespace adi::test {
 void runThreeTrackTimedRawSceneTests() {
+    for (const auto mode : {"warm","cold","stop","moved-delay"}) exerciseThreeMixer(mode);
     exerciseWideContinue(WideContinueCase::Idle);
     for (const auto scenario : {WideContinueCase::Idle,WideContinueCase::Ended,WideContinueCase::ColdEnded,
                                 WideContinueCase::BackEnded})

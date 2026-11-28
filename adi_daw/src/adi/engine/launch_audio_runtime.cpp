@@ -992,6 +992,8 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
                 action.cue.physicalFrame < 0) return false;
         }
     }
+    if (latency.origin == TimedSceneLatency::Origin::MixerThreeTracks &&
+        (actions.size() != 3 || inherited != 3 || driver.tailCount_ != 0)) return false;
     const bool nativeWithSavedStop = actions.size() == 2 && startCount == 1 && inherited == 1 &&
         std::ranges::any_of(actions,[](const auto& action) {
             return action.kind == TimedSceneActionKind::Stop && action.outgoingRun != 0 && action.outgoingClip > 0;

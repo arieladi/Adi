@@ -4,6 +4,7 @@
 #include "adi/engine/clip_playback.hpp"
 #include "adi/engine/render_workers.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <exception>
@@ -379,13 +380,17 @@ void GraphHost::RenderBlock::rejectTimedCut(const TimedCut& offer) noexcept {
 bool GraphHost::matchedTimedCompensation(const RealizedGraph& old, const RealizedGraph& next,
                                          TimedSceneLatency latency) noexcept {
     const bool overlay = latency.origin == TimedSceneLatency::Origin::LaunchOverlay;
+    const bool threeMixer = latency.origin == TimedSceneLatency::Origin::MixerThreeTracks;
+    const std::size_t routes = threeMixer ? 3 : 2;
     if (!old.loopReaders().empty() || !next.loopReaders().empty() ||
-        old.planEdges().size() != 2 || next.planEdges().size() != 2 ||
+        old.planEdges().size() != routes || next.planEdges().size() != routes ||
         old.chainEdges().size() != next.chainEdges().size() ||
-        (overlay && old.chainEdges().size() > Graph::kMaximumTimedOverlayChainEdges)) return false;
+        (overlay && old.chainEdges().size() > Graph::kMaximumTimedOverlayChainEdges) ||
+        (threeMixer && old.chainEdges().size() > Graph::kMaximumTimedThreeMixerChainEdges)) return false;
     const auto master = old.planEdges().data()[0].key.toTrack;
-    const DelayLine* oldDry = nullptr;
-    const DelayLine* newDry = nullptr;
+    const auto expectedDry = routes - 1;
+    std::array<const DelayLine*,2> oldDry{}, newDry{};
+    auto dryCount = std::size_t{0};
     for (std::size_t i = 0; i < old.planEdges().size(); ++i) {
         const auto& a = old.planEdges().data()[i];
         const auto& b = next.planEdges().data()[i];
@@ -394,12 +399,11 @@ bool GraphHost::matchedTimedCompensation(const RealizedGraph& old, const Realize
         const auto* oldLine = old.graph().edgeLine(a.from, a.to, a.bus);
         const auto* newLine = next.graph().edgeLine(b.from, b.to, b.bus);
         if (!oldLine || !newLine || oldLine->delay() != newLine->delay()) return false;
-        if (overlay && (a.key.fromTrack == latency.track) != (oldLine->delay() == 0)) return false;
-        if (oldLine->delay() != 0) {
-            if (oldDry || oldLine->wide() != newLine->wide()) return false;
-            oldDry = oldLine;
-            newDry = newLine;
-        }
+        if ((overlay || threeMixer) && (a.key.fromTrack == latency.track) != (oldLine->delay() == 0)) return false;
+        if (oldLine->delay() == 0) continue;
+        if (dryCount == expectedDry || oldLine->wide() != newLine->wide()) return false;
+        oldDry[dryCount] = oldLine;
+        newDry[dryCount++] = newLine;
     }
 
     const DelayLine* oldMasterMidi = nullptr;
@@ -425,9 +429,11 @@ bool GraphHost::matchedTimedCompensation(const RealizedGraph& old, const Realize
             newSourceMidi = newLine;
         } else return false;
     }
-    if ((overlay && !oldSourceMidi) ||
-        !old.graph().hasSettledTimedCompensation(oldDry,oldMasterMidi,oldSourceMidi,latency.frames,true) ||
-        !next.graph().hasSettledTimedCompensation(newDry,newMasterMidi,newSourceMidi,latency.frames,false)) return false;
+    if (dryCount != expectedDry || (overlay && !oldSourceMidi) ||
+        !old.graph().hasSettledTimedCompensation(std::span(oldDry).first(dryCount),oldMasterMidi,oldSourceMidi,
+                                                latency.frames,true) ||
+        !next.graph().hasSettledTimedCompensation(std::span(newDry).first(dryCount),newMasterMidi,newSourceMidi,
+                                                 latency.frames,false)) return false;
     if (!overlay) return true;
 
     const auto* oldSource = launchOverlaySource(old,latency.track);

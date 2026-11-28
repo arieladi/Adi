@@ -57,7 +57,7 @@ class EventSource;
 class Transport;
 
 struct TimedSceneLatency {
-    enum class Origin : std::uint8_t { None, Mixer, LaunchOverlay };
+    enum class Origin : std::uint8_t { None, Mixer, LaunchOverlay, MixerThreeTracks };
     Origin origin = Origin::None;
     std::int32_t frames = 0;
     std::int64_t track = 0;
@@ -1173,28 +1173,32 @@ private:
     // Two audio tracks each allow audio, MIDI, input gain and strip, and
     // Main allows MIDI, input gain and strip. The two routes are separate.
     static constexpr std::size_t kMaximumTimedOverlayChainEdges = 11;
+    // Three audio tracks have four chain edges each, Main has three.
+    static constexpr std::size_t kMaximumTimedThreeMixerChainEdges = 15;
 
     // Driver only. Check the physically settled plan, including any graph
     // lines not represented by a track routing or source identity.
-    [[nodiscard]] bool hasSettledTimedCompensation(const DelayLine* dry, const DelayLine* masterMidi,
+    [[nodiscard]] bool hasSettledTimedCompensation(std::span<const DelayLine* const> dry, const DelayLine* masterMidi,
                                                    const DelayLine* sourceMidi, std::int32_t frames,
                                                    bool requireHistory) const noexcept {
-        if (!dry || !masterMidi || !prepared_ || !delayCompensation_ || channels_ != 2 ||
+        if (dry.empty() || dry.size() > 2 || !masterMidi || !prepared_ || !delayCompensation_ || channels_ != 2 ||
             (sourceMidi && pdcLines_.size() > kMaximumTimedOverlayChainEdges + 2) ||
+            (dry.size() == 2 && (dry[0] == dry[1] || pdcLines_.size() > kMaximumTimedThreeMixerChainEdges + 3)) ||
             frames <= 0 || latencySamples() != frames ||
             pdcSequence_.load(std::memory_order_acquire) != pdcApplied_) return false;
-        auto matched = 0;
+        auto matched = std::size_t{0};
         for (std::size_t i = 0; i < pdcLines_.size(); ++i) {
             const auto* line = pdcLines_.data()[i];
             if (!line || line->busy() || line->delay() != line->target()) return false;
-            if (line == dry || line == masterMidi || line == sourceMidi) {
+            const bool audible = line == dry[0] || (dry.size() == 2 && line == dry[1]);
+            if (audible || line == masterMidi || line == sourceMidi) {
                 if (line->delay() != frames || line->capacity() < frames || line->channels_ != channels_ ||
-                    (line == dry && requireHistory && line->filled_ < frames) ||
-                    (line != dry && line->due())) return false;
+                    (audible && requireHistory && line->filled_ < frames) ||
+                    (!audible && line->due())) return false;
                 ++matched;
             } else if (line->delay() != 0) return false;
         }
-        return matched == (sourceMidi ? 3 : 2);
+        return matched == dry.size() + (sourceMidi ? 2u : 1u);
     }
 
 public:
