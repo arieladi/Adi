@@ -51,6 +51,9 @@ class NativePdDevice {
     [[nodiscard]] virtual std::span<const std::string_view> stateRoles() const noexcept { return {}; }
     [[nodiscard]] virtual std::vector<std::uint8_t> saveState(std::string_view) const { return {}; }
     virtual bool loadState(std::string_view, std::span<const std::uint8_t>) { return false; }
+    /// Message thread: the project no longer holds this role (an Undo removed
+    /// its row); the native returns it to what a fresh device holds.
+    virtual bool resetState(std::string_view) { return false; }
     /// Message thread, on the host's timer: frees what the audio thread has left.
     virtual void pumpMainThread() {}
 };

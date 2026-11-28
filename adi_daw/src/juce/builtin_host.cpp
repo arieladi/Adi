@@ -227,6 +227,11 @@ public:
         builtin_values::write(value,declarations_.params,positions.data());
         return Payload::to_cbor(value);
     }
+    bool resetState(const std::string& role)override {
+        // SC-483: a native's own stream with no row is its fresh value.
+        for(const auto own:native_->stateRoles())if(own==role)return native_->resetState(own);
+        return false;
+    }
     bool loadState(const std::string& role,const std::vector<std::uint8_t>& bytes)override {
         if(role!="state") {
             for(const auto own:native_->stateRoles())if(own==role)return native_->loadState(own,bytes);

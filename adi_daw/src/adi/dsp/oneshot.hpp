@@ -115,6 +115,9 @@ class OneShot final : public DeviceInstance {
         double loopCents = 0, releaseCents = 0;
         /// The instrument's Detune, in cents, for every voice.
         double cents = 0;
+        /// Live's Scale of a Sampler zone, as a fraction: the semitones a key
+        /// one away from the root moves the pitch (1: every key a semitone).
+        double keyScale = 1;
         /// How a transposed sample is read between its frames: 0 the nearest
         /// frame below, 1 a straight line (OneShot's own), 2 a four-point cubic.
         int interpolation = 1;

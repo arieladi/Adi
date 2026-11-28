@@ -10,7 +10,7 @@ namespace adi::device {
 // is the matching line of pd/devices/OneShot.pd (test_sampler checks they
 // agree). Ids are fixed: a new parameter takes the next id, and its default is
 // the sound the Sampler had without it, because a project saved before it
-// existed opens with that default (SC-483: 25 to 51).
+// existed opens with that default (SC-483: 25 to 52).
 // Slot N is a zone over every key and velocity until its zone table says otherwise.
 inline constexpr std::string_view samplerDeclarations = R"ADI_DECL(#N canvas 0 0 600 900 12;
 #X obj 20 20 adi.param \$0 1 -36 36 -12 dB lin Volume;
@@ -64,6 +64,7 @@ inline constexpr std::string_view samplerDeclarations = R"ADI_DECL(#N canvas 0 0
 #X obj 20 980 adi.param \$0 49 0 100 0 % lin Filter_env_initial;
 #X obj 20 1000 adi.param \$0 50 0 100 100 % lin Filter_env_peak;
 #X obj 20 1020 adi.param \$0 51 0 100 0 % lin Filter_env_end;
+#X obj 20 1040 adi.param \$0 52 0 1 1 - int Zone_fade:_constant_power;
 #X obj 300 20 adi.sample \$0 1 Sample_1;
 #X obj 300 40 adi.sample \$0 2 Sample_2;
 #X obj 300 60 adi.sample \$0 3 Sample_3;
@@ -99,7 +100,8 @@ inline constexpr std::string_view samplerDeclarations = R"ADI_DECL(#N canvas 0 0
 )ADI_DECL";
 inline constexpr std::string_view samplerUid = "org.adidaw.builtin.sampler";
 // SC-483: the state stream that holds the 32 slots' zones (root key, tuning,
-// level, pan, start and end, loop, and the key, velocity and sample-select
-// ranges with their fades), beside "state" and "sample:1" to "sample:32".
+// scale, level, pan, start and end, the loops, and the key, velocity and
+// sample-select ranges with their fades as positions, Live's and PLAN DEV-02's
+// low, high, rise end, fall start), beside "state" and "sample:1" to "sample:32".
 inline constexpr std::string_view samplerZonesRole = "zones";
 }  // namespace adi::device

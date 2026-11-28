@@ -4,6 +4,13 @@
 namespace adi::device {
 class Sampler final : public DeviceInstance {
   public:
+    /// A key, velocity or sample-select range. In memory the fades are WIDTHS
+    /// (the bank mode's saved form, kept from before SC-483): the first
+    /// fadeLow steps above low rise from silence, the last fadeHigh below high
+    /// fall to it. The slot table's state stream writes them as Live and
+    /// PLAN DEV-02 do, as POSITIONS (low, high, where the rise ends, where the
+    /// fall begins), whole numbers 0..127; saveSlotZones and loadSlotZones
+    /// turn one into the other exactly.
     struct Range {
         double low = 0, high = 127, fadeLow = 0, fadeHigh = 0;
     };
@@ -12,7 +19,13 @@ class Sampler final : public DeviceInstance {
         int root = 60, channels = 1;
         double sampleRate = 48000, start = 0, end = 1, loopStart = 0, crossfade = 0;
         double gainDb = 0, pan = 0, detune = 0;
+        /// The bank mode's zone-fade law. In slot mode the law is the
+        /// instrument's, parameter 52 (Live has one switch for all zones), and
+        /// this field is neither read nor saved.
         bool loop = false, constantPower = true;
+        /// SC-483, Live's Scale of a sample: the percent of a semitone each
+        /// key away from the root moves the pitch (100, as every sample before).
+        double scale = 100;
         // SC-483, Live's Sustain Mode and Release Mode. All are fractions of
         // the whole sample, as start, end and loopStart are.
         double loopEnd = -1;       ///< where the sustain loop ends; below 0, at the zone's end
@@ -58,6 +71,9 @@ class Sampler final : public DeviceInstance {
     /// the whole table, keeping the old one, if any zone is invalid.
     [[nodiscard]] std::vector<std::uint8_t> saveSlotZones() const;
     bool loadSlotZones(std::span<const std::uint8_t>);
+    /// Message thread (slot mode): every slot a fresh zone again, nothing kept
+    /// from a newer build: what a Sampler whose project holds no zone table has.
+    bool resetSlotZones();
     /// Audio thread: every voice of every layer stops (a MIDI reset).
     void resetVoices() noexcept;
     /// Any thread: parameter index to a normalized value, no string lookup.
@@ -93,6 +109,11 @@ class Sampler final : public DeviceInstance {
         std::vector<Layer> layers;
     };
     static bool valid(const Zone &) noexcept;
+    /// A zone's Scale is accepted from -200 % to 200 %: Live's range is a
+    /// reading still owed, and accepting more than it never refuses a saved zone.
+    static constexpr double kScaleLimit = 200;
+    /// The slot table's ranges are whole numbers (PLAN DEV-02's 4-byte form).
+    static bool whole(const Zone &) noexcept;
     static double real(const ParamDescriptor &, double normalized) noexcept;
     static double weight(const Range &, double, bool) noexcept;
     void configure(Layer &);
@@ -108,11 +129,17 @@ class Sampler final : public DeviceInstance {
     /// SC-483: the first of each envelope's nine parameters (on, amount,
     /// attack, decay, sustain, release, initial, peak, end).
     static constexpr std::size_t kPitchEnvelope = 33, kFilterEnvelope = 42, kEnvelopeParams = 9;
+    /// SC-483: the zone fades' law for every slot (Live's one switch), after
+    /// the envelopes: on, constant power, as each zone's was by default.
+    static constexpr std::size_t kZoneFadePower = 51;
     /// Room for every parameter the Sampler has (51) and will have; a block's
     /// values are an array of this size, on the stack.
     static constexpr std::size_t kParamCapacity = 128;
     using Values = std::array<double, kParamCapacity>;
     OneShot::Envelope envelopeAt(const Values &initial, std::size_t first) const noexcept;
+    /// The law the zone fades of layer z follow in this block: the
+    /// instrument's switch in slot mode, the zone's own in the bank mode.
+    bool zonePower(const Values &initial, const Zone &z) const noexcept;
     /// SC-483, Spread: at 100 % the two voices of a note play this many cents
     /// below and above it. ADI's law; Live's is a reading still owed.
     static constexpr double kSpreadCents = 25;
@@ -136,6 +163,12 @@ class Sampler final : public DeviceInstance {
     std::array<std::unique_ptr<OneShot>, kSlots> slotEngines_{};
     engine::SnapshotPublisher<SlotZones> slotZones_;
     std::array<Zone, kSlots> slotTable_{};         // message thread: what slotZones_ holds
+    /// Message thread: what each slot's saved object held that this build does
+    /// not know (a newer build's fields), as CBOR of an object, and the same for
+    /// the table's own object. Written back under the known fields on save, so
+    /// a project opened and saved here keeps them.
+    std::array<std::vector<std::uint8_t>, kSlots> slotUnknown_{};
+    std::vector<std::uint8_t> tableUnknown_;
     std::uint64_t slotZonesSeen_ = 0;              // audio thread
     std::array<std::uint64_t, kSlots> slotSeen_{}; // audio thread
     bool slotMode_ = false;

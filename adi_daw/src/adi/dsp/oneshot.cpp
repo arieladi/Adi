@@ -787,7 +787,9 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                         travel.filter.heard()
                             ? travel.filter.amount * v.filterEnvelope.advance(travel.filter, released, rate_)
                             : 0.;
-                    const double pitch = (p[Mode] == 2 ? 0 : v.key - rootKey_) + p[Transpose] +
+                    // SC-483: a Sampler zone's Scale times the keys from the
+                    // root (a fresh Travel's 1 changes nothing).
+                    const double pitch = (p[Mode] == 2 ? 0. : (v.key - rootKey_) * travel.keyScale) + p[Transpose] +
                                          p[Detune] / 100. + v.tuning + midi.bend + lfo * p[LfoPitch] * midi.modulation +
                                          (loopCents + travel.cents + v.spreadCents) / 100. + pitchEnvelope;
                     // exp2 only when the pitch moves (an LFO, an expression):

@@ -274,8 +274,12 @@ void slotZoneState() {
     const auto sample = device::OneShot::prepareSample(ramp, 1, 48000);
     const auto *prepared = sample.get();
     const auto fill = [&](int, SlotArray &slots) { slots[2] = {prepared, 1}; };
-    const auto heard = [&](const Table &table, int key, double velocity = 1, int count = 1024) {
+    const auto heard = [&](const Table &table, int key, double velocity = 1, int count = 1024,
+                           bool linearFades = false) {
         const auto d = plainSlots();
+        if (linearFades) {
+            set(*d, "zone_fade_power", 0);
+        }
         check(d->publishSlotZones(table), "the zone table publishes");
         const auto note = std::array{on(0, key, velocity)};
         return renderSlots(*d, count, note, fill);
@@ -316,9 +320,32 @@ void slotZoneState() {
         check(heard(table, 60, .3)[100] == 0 && heard(table, 60, 1)[100] != 0, "velocity range: a soft note is not played");
         table = fresh;
         table[2].key = {40, 80, 20, 0};
-        table[2].constantPower = false;
-        check(about(heard(table, 50)[1000], .5 * 1000 * std::exp2(-10. / 12) / 8192),
+        // The law is the instrument's switch (parameter 52), as Live's is; it
+        // was a field of each zone before.
+        check(about(heard(table, 50, 1, 1024, true)[1000], .5 * 1000 * std::exp2(-10. / 12) / 8192),
               "key fade: halfway up a linear fade the layer plays at half level");
+        check(about(heard(table, 50)[1000], std::sqrt(.5) * 1000 * std::exp2(-10. / 12) / 8192),
+              "key fade: halfway up a constant-power fade (the default) the layer plays at sin(45 degrees)");
+        table[2].constantPower = false;
+        check(about(heard(table, 50)[1000], std::sqrt(.5) * 1000 * std::exp2(-10. / 12) / 8192),
+              "in slot mode a zone's own law (the bank mode's field) changes nothing");
+        // SC-483, Scale: the percent of a semitone each key from the root moves.
+        table = fresh;
+        table[2].scale = 50;
+        check(about(heard(table, 72)[1000], 1000 * std::exp2(6. / 12) / 8192) &&
+                  about(heard(table, 48)[1000], 1000 * std::exp2(-6. / 12) / 8192) && heard(table, 60)[100] == 100.f / 8192,
+              "Scale 50 %: an octave above the root sounds a tritone up, an octave below a tritone down, the root as it is");
+        table[2].scale = 0;
+        check(heard(table, 84)[100] == 100.f / 8192 && heard(table, 30)[100] == 100.f / 8192,
+              "Scale 0 %: every key plays the sample at its own pitch");
+        table[2].scale = 200;
+        check(heard(table, 66)[100] == 200.f / 8192, "Scale 200 %: six keys up sound an octave up");
+        table[2].scale = 201;
+        check(!plainSlots()->publishSlotZones(table), "a Scale beyond 200 % is refused");
+        // The slot table's ranges are whole numbers, as PLAN DEV-02's 4-byte zones.
+        table = fresh;
+        table[2].key = {40, 80, 20.5, 0};
+        check(!plainSlots()->publishSlotZones(table), "a range with a fade that is not a whole number of keys is refused");
     }
     {
         // The table as state: only the shaped slots are listed, and a second
@@ -340,7 +367,7 @@ void slotZoneState() {
         table[29].loop = true;
         table[29].loopStart = .5;
         table[29].crossfade = .25;
-        table[29].constantPower = false;
+        table[29].scale = 50;
         table[29].loopEnd = .75;
         table[29].pingPong = true;
         table[29].release = 2;
@@ -357,8 +384,15 @@ void slotZoneState() {
         check(got.root == 53 && got.detune == -25 && got.gainDb == -6 && got.pan == -.5 && got.start == .125 && got.end == .75 &&
                   got.key.low == 36 && got.key.high == 96 && got.key.fadeLow == 4 && got.key.fadeHigh == 8 && got.velocity.low == 10 &&
                   got.select.fadeHigh == 20 && copy->slotZones()[29].loop && copy->slotZones()[29].loopStart == .5 &&
-                  !copy->slotZones()[29].constantPower,
+                  copy->slotZones()[29].scale == 50 && got.scale == 100,
               "every saved field comes back");
+        // The ranges are written as positions, whole numbers, as Live and PLAN
+        // DEV-02 write them: low, high, where the rise ends, where the fall begins.
+        const auto &slot3 = listed.at("zones")[0];
+        check(slot3.at("key") == Payload::array({36, 96, 40, 88}) && slot3.at("velocity") == Payload::array({10, 120, 15, 115}) &&
+                  slot3.at("select") == Payload::array({0, 100, 0, 80}) && slot3.at("key")[0].is_number_integer() &&
+                  !slot3.contains("power"),
+              "the stream holds each range as four whole-number positions, and no zone holds a fade law");
         const auto &loops = copy->slotZones()[29];
         check(loops.loopEnd == .75 && loops.pingPong && loops.release == 2 && loops.releaseLoop == .625 && loops.releaseFade == .5 &&
                   got.loopEnd == -1 && !got.pingPong && got.release == 0,
@@ -389,6 +423,18 @@ void slotZoneState() {
         bad = listed;
         bad["zones"][0]["gain"] = 30;
         refuse(bad, "a level above +24 dB is refused");
+        bad = listed;
+        bad["zones"][0]["key"] = std::array{36., 96., 40.5, 88.};
+        refuse(bad, "a position that is not a whole number is refused");
+        bad = listed;
+        bad["zones"][0]["key"] = std::array{36., 96., 90., 88.};
+        refuse(bad, "a rise that ends after the fall begins is refused");
+        bad = listed;
+        bad["zones"][0]["velocity"] = std::array{10., 128., 15., 115.};
+        refuse(bad, "a position above 127 is refused");
+        bad = listed;
+        bad["zones"][0] = 3;
+        refuse(bad, "a zone that is not an object is refused");
         const std::vector<std::uint8_t> garbage{1, 2, 3};
         check(!copy->loadSlotZones(garbage) && !copy->loadSlotZones({}) && copy->saveSlotZones() == saved,
               "bytes that are not a table are refused");
@@ -397,6 +443,32 @@ void slotZoneState() {
         check(copy->loadSlotZones(Payload::to_cbor(partial)) && copy->slotZones()[4].root == 72 && copy->slotZones()[4].end == 1 &&
                   copy->slotZones()[4].key.high == 127 && copy->slotZones()[2].root == 60,
               "a zone that names only its root is a fresh zone with that root, and the unlisted slots are fresh");
+        // A field a newer build wrote, in a zone or in the table, survives a
+        // load and a save here (the zone model spec, 3.4 item 3); the fields
+        // this build knows are written over it.
+        auto newer = listed;
+        newer["zones"][0]["future"] = "kept";
+        newer["zones"][0]["root"] = 50;
+        newer["later"] = Payload::array({1, 2});
+        newer["zones"].push_back(Payload{{"slot", 9}, {"only", true}});
+        const auto keeper = plainSlots();
+        check(keeper->loadSlotZones(Payload::to_cbor(newer)) && keeper->slotZones()[2].root == 50 &&
+                  keeper->slotZones()[8].root == 60,
+              "a table with fields this build does not know loads");
+        const auto resaved = Payload::from_cbor(keeper->saveSlotZones());
+        // Saved in slot order: 3, 9, 30. Slot 9 is written whole, its fresh fields beside its newer one.
+        check(resaved.at("zones").size() == 3 && resaved.at("zones")[0] == newer.at("zones")[0] &&
+                  resaved.at("zones")[1].at("slot") == 9 && resaved.at("zones")[1].at("only") == true &&
+                  resaved.at("zones")[1].at("root") == 60 && resaved.at("zones")[2] == newer.at("zones")[1] &&
+                  resaved.at("later") == newer.at("later") && resaved.at("version") == 1,
+              "fields a newer build wrote survive a load and a save, a slot that holds only such a field too");
+        auto edited = keeper->slotZones();
+        edited[2].root = 52;
+        const bool republished = keeper->publishSlotZones(edited);
+        const auto after = Payload::from_cbor(keeper->saveSlotZones());
+        check(republished && after.at("zones")[0].at("root") == 52 && after.at("zones")[0].at("future").get_ref<const std::string &>() == "kept" &&
+                  after.at("later").size() == 2,
+              "an edit of a slot keeps the newer fields beside the edited one");
         S bank;
         check(!bank.loadSlotZones(saved), "a bank-mode Sampler takes no slot table");
     }
@@ -886,31 +958,33 @@ void slotRoundRobin() {
 void declarations() {
     const auto parsed = device::parsePdDeclarations(device::samplerDeclarations);
     device::Sampler d(device::Sampler::slotBacked);
-    check(parsed.problems.empty() && parsed.arrays.empty() && parsed.params.size() == 51 &&
+    check(parsed.problems.empty() && parsed.arrays.empty() && parsed.params.size() == 52 &&
               static_cast<int>(parsed.params.size()) == d.paramCount(),
-          "the Sampler's declarations parse: 51 parameters");
+          "the Sampler's declarations parse: 52 parameters");
     // SC-483: ids are fixed. The 24 of 28 November keep their places; what was
     // added since follows them.
-    check(parsed.params.size() == 51 && parsed.params[0].name == "Volume" && parsed.params[23].name == "Sample select" &&
+    check(parsed.params.size() == 52 && parsed.params[0].name == "Volume" && parsed.params[23].name == "Sample select" &&
               parsed.params[24].name == "Reverse" && parsed.params[24].def == 0 && parsed.params[25].def == 1,
           "Volume is still 1 and Sample select 24; Reverse is 25, off; the loop fades' law 26, constant power");
-    check(parsed.params.size() == 51 && parsed.params[26].name == "Round robin" && parsed.params[26].def == 0 &&
+    check(parsed.params.size() == 52 && parsed.params[26].name == "Round robin" && parsed.params[26].def == 0 &&
               parsed.params[27].items == std::vector<std::string>{"Forward", "Backward", "Random", "Other"} &&
               parsed.params[27].def == 0,
           "Round Robin is 27, off; its mode 28: Forward, Backward, Random, Other");
-    check(parsed.params.size() == 51 && parsed.params[28].name == "Interpolation" &&
+    check(parsed.params.size() == 52 && parsed.params[28].name == "Interpolation" &&
               parsed.params[28].items == std::vector<std::string>{"None", "Normal", "Good"} && parsed.params[28].def == 1 &&
               parsed.params[29].name == "Snap" && parsed.params[29].def == 0,
           "Interpolation is 29, Normal; Snap 30, off");
-    check(parsed.params.size() == 51 && parsed.params[30].name == "Detune" && parsed.params[31].name == "Spread" &&
+    check(parsed.params.size() == 52 && parsed.params[30].name == "Detune" && parsed.params[31].name == "Spread" &&
               parsed.params[32].name == "Zone shift" && parsed.params[30].def == 0 && parsed.params[31].def == 0 &&
               parsed.params[32].def == 0,
           "Detune is 31, Spread 32, Zone shift 33, each at 0");
-    check(parsed.params.size() == 51 && parsed.params[33].name == "Pitch env" && parsed.params[33].def == 0 &&
+    check(parsed.params.size() == 52 && parsed.params[33].name == "Pitch env" && parsed.params[33].def == 0 &&
               parsed.params[34].name == "Pitch env amount" && parsed.params[41].name == "Pitch env end" &&
               parsed.params[42].name == "Filter env" && parsed.params[42].def == 0 &&
               parsed.params[43].max == 72 && parsed.params[50].name == "Filter env end",
           "the pitch envelope is 34 to 42, the filter envelope 43 to 51, both off");
+    check(parsed.params.size() == 52 && parsed.params[51].name == "Zone fade: constant power" && parsed.params[51].def == 1,
+          "the zone fades' law is 52, constant power, as every zone's was");
     bool same = true;
     for (std::size_t i = 0; i < parsed.params.size(); ++i) {
         const auto &decl = parsed.params[i];

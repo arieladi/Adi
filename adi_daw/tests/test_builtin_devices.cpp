@@ -4,6 +4,7 @@
 #include "adi/dsp/sampler.hpp"
 #include "adi/pd_builtins/oneshot_midi.hpp"
 #include "adi/engine/snapshot.hpp"
+#include "adi/engine/param_ops.hpp"
 #include "adi/pd_builtins/native_devices.hpp"
 #include "juce/builtin_samples.hpp"
 #include "adi/blob.hpp"
@@ -945,11 +946,62 @@ void samplerZones() {
     // In a project: the note is C3 (key 60). A zone that ends at B2 leaves it
     // silent, through reopening; Undo brings the sound back.
     const double one=.5*std::pow(10.,-12./20);
-    const auto below=samplerZoneTable(5,{{"key",std::array{0.,59.,0.,0.}}});
-    const auto around=samplerZoneTable(5,{{"key",std::array{60.,60.,0.,0.}}});
+    // The stream's ranges are positions (low, high, where the rise ends, where
+    // the fall begins), as Live and PLAN DEV-02 write them: no fade is
+    // {low, high, low, high}. These were fade widths before that was settled.
+    const auto below=samplerZoneTable(5,{{"key",std::array{0.,59.,0.,59.}}});
+    const auto around=samplerZoneTable(5,{{"key",std::array{60.,60.,60.,60.}}});
     check(samplerPeak({5},true,-12,&below)==0,"a zone that ends below the note keeps the slot silent, and again after reopening");
     check(std::abs(samplerPeak({5},true,-12,&around)-one)<2e-3,"a zone around the note plays it, and again after reopening");
     check(std::abs(samplerPeak({5},true,-12,&below,true)-one)<2e-3,"after Undo of the zone edit the project plays the note again");
+}
+// SC-483 (the zone model spec, its test 5): the first zone edit creates the
+// project's "zones" row and its Undo removes the row. The RUNNING Sampler then
+// plays its fresh table again at once, without the project being reopened:
+// the host gives a built-in's own role its fresh value when the row goes.
+void samplerFirstZoneEditUndo() {
+    std::vector<float> ramp(8192);
+    for(std::size_t i=0;i<ramp.size();++i)ramp[i]=static_cast<float>(i)/8192.f;
+    Project project;auto& store=*project.store;auto& db=store.db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(2,'midi','Keys')");
+    const auto inserted=prepareBuiltinInsert(store,std::string(device::samplerUid),2);
+    check(inserted.ok && commitBuiltinInsert(store,inserted).ok,"a Sampler is inserted for the first-edit test");
+    auto sampler=load("org.adidaw.builtin.sampler");
+    sampler->prepare(48000,64);
+    // Volume 0 dB, Release 1 ms, the filter off, velocity at full depth.
+    check(sampler->setParam("1",ParamValue::withReal(0,0)) && sampler->setParam("6",ParamValue::withReal(0,1)) &&
+          sampler->setParam("9",ParamValue::withReal(0,0)) && sampler->setParam("23",ParamValue::withReal(0,100)) &&
+          sampler->loadState("sample:3",samplerSlotState(3,ramp,1,48000)),"the running Sampler holds a ramp in slot 3");
+    ParamOps glue;
+    check(glue.attach(inserted.deviceId,*sampler),"the parameter and state glue attaches the running Sampler");
+    // C3 held for 128 frames: each render's voice has ended before the next.
+    const std::array<Event,2> c3{{{0,EventType::NoteOn,0,60,1,0,1},{128,EventType::NoteOff,0,60,1,0,0}}};
+    const auto fresh=sampler->saveState("zones");
+    const auto before=samplerRender(*sampler,c3,512);
+    const auto zones=samplerZoneTable(3,{{"root",48}});
+    const auto hash=media::blake3Bytes(std::as_bytes(std::span(zones)));
+    {
+        SQLite::Statement blob(db,"INSERT OR IGNORE INTO state_blobs(hash_blake3,data,size_bytes) VALUES(?,?,?)");
+        blob.bind(1,hash.hex);blob.bind(2,zones.data(),static_cast<int>(zones.size()));
+        blob.bind(3,static_cast<std::int64_t>(zones.size()));blob.exec();
+    }
+    OpRequest shaped;shaped.opType="device.loadState";shaped.label="Edit Sampler zones";shaped.targetKind="device";shaped.targetId=inserted.deviceId;
+    shaped.payload={{"dev",inserted.deviceId},{"role",std::string(device::samplerZonesRole)},{"hash",hash.hex},{"hint","adi.sampler.zones.cbor.v1"}};
+    check(OpJournal(store).commit(shaped).ok && db.execAndGet("SELECT count(*) FROM plugin_state WHERE stream_role='zones'").getInt()==1,
+          "the first zone edit creates the project's zones row");
+    check(glue.appliedState(store,shaped.payload,0),"the running Sampler takes the edited table");
+    sampler->pumpMainThread();
+    const auto edited=samplerRender(*sampler,c3,512);
+    check(std::abs(static_cast<double>(before[0][100])-100./8192)<1e-7 && std::abs(static_cast<double>(edited[0][100])-200./8192)<1e-7,
+          "before the edit C3 plays the ramp at its own pitch, after it an octave up (root C2)");
+    const auto logged=OpJournal(store).recent(1);
+    check(History(store).undo().ok && db.execAndGet("SELECT count(*) FROM plugin_state WHERE stream_role='zones'").getInt()==0,
+          "Undo removes the zones row");
+    for(const auto& op:logged)if(op.opType=="device.loadState" && op.inverse)(void)glue.appliedState(store,*op.inverse,1);
+    sampler->pumpMainThread();
+    const auto undone=samplerRender(*sampler,c3,512);
+    check(sampler->saveState("zones")==fresh && undone[0]==before[0] && undone[1]==before[1],
+          "after Undo the running Sampler holds the fresh table again and plays as before the edit, without reopening");
 }
 #endif
 void samplerSession() {
@@ -960,7 +1012,7 @@ void samplerSession() {
     check(!device::makeNativePdDevice(builtinDeclarations(device::samplerUid),0,2) &&
           !device::makeNativePdDevice(builtinDeclarations(device::samplerUid),2,2),"no Pd canvas path can become the Sampler");
     auto instance=load("org.adidaw.builtin.sampler");
-    check(instance->eventFlow()==EventFlow::Consume && instance->paramCount()==51,"it consumes notes and has its 51 parameters");
+    check(instance->eventFlow()==EventFlow::Consume && instance->paramCount()==52,"it consumes notes and has its 52 parameters");
     const auto roles=instance->stateRoles();
     check(roles.size()==34 && roles.front()=="state" && roles[1]=="sample:1" && roles[32]=="sample:32" && roles.back()==device::samplerZonesRole,
           "32 sample roles beside its state, and its zone table (SC-483)");
@@ -991,6 +1043,7 @@ void samplerSession() {
           "a stereo sample holds at most 4M frames, a mono one 8M");
     samplerSavedBefore();  // SC-483
     samplerZones();        // SC-483
+    samplerFirstZoneEditUndo();  // SC-483
 #endif
 }
 #if ADI_WITH_PD

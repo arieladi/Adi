@@ -2200,6 +2200,11 @@ bool ParamOps::Runtime::appliedStateBytes(const Payload& payload,std::span<const
         // first again.
         r.recorded = false;
         a.stateAcknowledgement.reset();
+        // SC-483: a device whose role has a value without a row (an ADI
+        // built-in's own stream: the Sampler's zones) returns to it, so the
+        // Undo of the edit that created the row is heard without reopening.
+        // A plug-in keeps its chunk, as the opener expects.
+        (void) a.inst->resetState(role);
         r.baseline = a.inst->saveState(role);
         r.hash = r.baseline.empty() ? std::string() : hashOf(r.baseline);
         ++stats_.statesCleared;

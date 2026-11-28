@@ -2,44 +2,69 @@
 #include "sampler.hpp"
 #include <algorithm>
 #include <cmath>
+#include <initializer_list>
 #include <nlohmann/json.hpp>
 namespace adi::device {
 namespace {
-// One zone's shape as its saved object: the bank's state and the slot table
-// (SC-483) write the same fields under the same names.
-nlohmann::json zoneJson(const Sampler::Zone &z) {
-    const auto range = [](const Sampler::Range &r) {
-        return std::array{r.low, r.high, r.fadeLow, r.fadeHigh};
+// The two saved forms of a zone. The bank's state (role "component", from
+// before SC-483) writes its ranges with fade WIDTHS and its own fade law; the
+// slot table (role "zones", SC-483) writes them as Live and PLAN DEV-02 do, as
+// whole-number POSITIONS low <= rise end <= fall start <= high, and has no law
+// of its own (the instrument's parameter 52 is it).
+enum class ZoneForm { Bank, Slot };
+nlohmann::json zoneJson(const Sampler::Zone &z, ZoneForm form) {
+    const auto range = [form](const Sampler::Range &r) {
+        if (form == ZoneForm::Bank) {
+            return nlohmann::json(std::array{r.low, r.high, r.fadeLow, r.fadeHigh});
+        }
+        // Whole numbers: publishSlotZones refuses any other.
+        return nlohmann::json(std::array{std::llround(r.low), std::llround(r.high),
+                                         std::llround(r.low + r.fadeLow), std::llround(r.high - r.fadeHigh)});
     };
-    return {{"key", range(z.key)},
-            {"velocity", range(z.velocity)},
-            {"select", range(z.select)},
-            {"root", z.root},
-            {"start", z.start},
-            {"end", z.end},
-            {"loopStart", z.loopStart},
-            {"fade", z.crossfade},
-            {"loop", z.loop},
-            {"power", z.constantPower},
-            {"gain", z.gainDb},
-            {"pan", z.pan},
-            {"detune", z.detune},
-            {"loopEnd", z.loopEnd},
-            {"pingPong", z.pingPong},
-            {"release", z.release},
-            {"releaseLoop", z.releaseLoop},
-            {"releaseFade", z.releaseFade},
-            {"loopDetune", z.loopDetune},
-            {"releaseDetune", z.releaseDetune}};
+    nlohmann::json j = {{"key", range(z.key)},
+                        {"velocity", range(z.velocity)},
+                        {"select", range(z.select)},
+                        {"root", z.root},
+                        {"start", z.start},
+                        {"end", z.end},
+                        {"loopStart", z.loopStart},
+                        {"fade", z.crossfade},
+                        {"loop", z.loop},
+                        {"gain", z.gainDb},
+                        {"pan", z.pan},
+                        {"detune", z.detune},
+                        {"loopEnd", z.loopEnd},
+                        {"pingPong", z.pingPong},
+                        {"release", z.release},
+                        {"releaseLoop", z.releaseLoop},
+                        {"releaseFade", z.releaseFade},
+                        {"loopDetune", z.loopDetune},
+                        {"releaseDetune", z.releaseDetune},
+                        {"scale", z.scale}};
+    if (form == ZoneForm::Bank) {
+        j["power"] = z.constantPower;
+    }
+    return j;
 }
 // The other way. A field the object lacks keeps the value z came with; a field
-// of the wrong type throws, which the caller turns into a refusal.
-void zoneFrom(const nlohmann::json &a, Sampler::Zone &z) {
-    const auto range = [&a](const char *name, Sampler::Range &r) {
-        if (a.contains(name)) {
-            const auto v = a.at(name).get<std::array<double, 4>>();
-            r = {v[0], v[1], v[2], v[3]};
+// of the wrong type throws, and a slot range that is not four whole numbers in
+// 0..127 returns false: the caller turns either into a refusal. A slot range
+// whose positions are out of order becomes widths that valid() refuses.
+bool zoneFrom(const nlohmann::json &a, Sampler::Zone &z, ZoneForm form) {
+    bool whole = true;
+    const auto range = [&](const char *name, Sampler::Range &r) {
+        if (!a.contains(name)) {
+            return;
         }
+        const auto v = a.at(name).get<std::array<double, 4>>();
+        if (form == ZoneForm::Bank) {
+            r = {v[0], v[1], v[2], v[3]};
+            return;
+        }
+        for (double p : v) {
+            whole = whole && std::isfinite(p) && p >= 0 && p <= 127 && p == std::floor(p);
+        }
+        r = {v[0], v[1], v[2] - v[0], v[1] - v[3]};
     };
     range("key", z.key);
     range("velocity", z.velocity);
@@ -50,7 +75,9 @@ void zoneFrom(const nlohmann::json &a, Sampler::Zone &z) {
     z.loopStart = a.value("loopStart", z.loopStart);
     z.crossfade = a.value("fade", z.crossfade);
     z.loop = a.value("loop", z.loop);
-    z.constantPower = a.value("power", z.constantPower);
+    if (form == ZoneForm::Bank) {
+        z.constantPower = a.value("power", z.constantPower);
+    }
     z.gainDb = a.value("gain", z.gainDb);
     z.pan = a.value("pan", z.pan);
     z.detune = a.value("detune", z.detune);
@@ -61,6 +88,28 @@ void zoneFrom(const nlohmann::json &a, Sampler::Zone &z) {
     z.releaseFade = a.value("releaseFade", z.releaseFade);
     z.loopDetune = a.value("loopDetune", z.loopDetune);
     z.releaseDetune = a.value("releaseDetune", z.releaseDetune);
+    z.scale = a.value("scale", z.scale);
+    return whole;
+}
+// What an object holds beyond the names `known` has, as CBOR (empty if nothing).
+std::vector<std::uint8_t> unknownFields(const nlohmann::json &a, const nlohmann::json &known,
+                                        std::initializer_list<const char *> alsoKnown) {
+    auto rest = nlohmann::json::object();
+    for (auto it = a.begin(); it != a.end(); ++it) {
+        const std::string &name = it.key();
+        bool listed = known.contains(name);
+        for (const char *also : alsoKnown) {
+            listed = listed || name == also;
+        }
+        if (!listed) {
+            rest[name] = it.value();
+        }
+    }
+    return rest.empty() ? std::vector<std::uint8_t>{} : nlohmann::json::to_cbor(rest);
+}
+// The object to write a slot's or the table's known fields over.
+nlohmann::json kept(const std::vector<std::uint8_t> &unknown) {
+    return unknown.empty() ? nlohmann::json::object() : nlohmann::json::from_cbor(unknown);
 }
 } // namespace
 Sampler::Sampler() {
@@ -179,6 +228,9 @@ void Sampler::initialise() {
     };
     envelope("pitch_env", "Pitch env", 48);
     envelope("filter_env", "Filter env", 72);
+    // SC-483: Live's one switch for the zone fades' law (the Zone tab's
+    // Lin/Pow), constant power as every zone's was by default.
+    toggle("zone_fade_power", "Zone fade: constant power", 1);
     for (std::size_t i = 0; i < params_.size(); ++i)
         values_[i].store(params_[i].defaultValue.normalized);
 }
@@ -230,10 +282,10 @@ bool Sampler::valid(const Zone &z) noexcept {
             r.fadeLow < 0 || r.fadeHigh < 0 || r.fadeLow + r.fadeHigh > r.high - r.low)
             return false;
     for (double v : {z.start, z.end, z.loopStart, z.crossfade, z.gainDb, z.pan, z.detune, z.loopEnd,
-                     z.releaseLoop, z.releaseFade, z.loopDetune, z.releaseDetune})
+                     z.releaseLoop, z.releaseFade, z.loopDetune, z.releaseDetune, z.scale})
         if (!std::isfinite(v))
             return false;
-    if (std::abs(z.loopDetune) > 50 || std::abs(z.releaseDetune) > 50)
+    if (std::abs(z.loopDetune) > 50 || std::abs(z.releaseDetune) > 50 || std::abs(z.scale) > kScaleLimit)
         return false;
     // SC-483: a sustain loop ends inside the zone, after it starts; a release
     // loop starts inside the zone.
@@ -255,6 +307,19 @@ double Sampler::weight(const Range &r, double x, bool power) noexcept {
         w = std::min(w, (r.high - x) / r.fadeHigh);
     return power ? std::sin(w * 1.5707963267948966) : w;
 }
+bool Sampler::whole(const Zone &z) noexcept {
+    for (const auto &r : {z.key, z.velocity, z.select}) {
+        for (double v : {r.low, r.high, r.fadeLow, r.fadeHigh}) {
+            if (v != std::floor(v)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+bool Sampler::zonePower(const Values &initial, const Zone &z) const noexcept {
+    return slotMode_ ? initial[kZoneFadePower] + modulation_[kZoneFadePower] >= .5 : z.constantPower;
+}
 void Sampler::applyZone(OneShot &engine, const Zone &z) noexcept {
     engine.setRootKey(z.root);
     engine.setRealAt(OneShot::Mode, 0);
@@ -274,7 +339,7 @@ bool Sampler::publishSlotZones(std::span<const Zone, kSlots> zones) {
     }
     auto table = std::make_unique<SlotZones>();
     for (std::size_t i = 0; i < kSlots; ++i) {
-        if (!valid(zones[i]) || !zones[i].samples.empty()) {
+        if (!valid(zones[i]) || !whole(zones[i]) || !zones[i].samples.empty()) {
             return false;
         }
         table->zones[i] = zones[i];
@@ -284,13 +349,19 @@ bool Sampler::publishSlotZones(std::span<const Zone, kSlots> zones) {
     return true;
 }
 std::vector<std::uint8_t> Sampler::saveSlotZones() const {
-    nlohmann::json j = {{"version", 1}, {"zones", nlohmann::json::array()}};
-    const auto fresh = zoneJson(Zone{});
+    // What a newer build wrote and this one does not know is written back,
+    // under the fields this build knows (they win).
+    auto j = kept(tableUnknown_);
+    j["version"] = 1;
+    j["zones"] = nlohmann::json::array();
+    const auto fresh = zoneJson(Zone{}, ZoneForm::Slot);
     for (std::size_t i = 0; i < kSlots; ++i) {
-        auto zone = zoneJson(slotTable_[i]);
-        if (zone == fresh) {
+        const auto known = zoneJson(slotTable_[i], ZoneForm::Slot);
+        if (known == fresh && slotUnknown_[i].empty()) {
             continue;
         }
+        auto zone = kept(slotUnknown_[i]);
+        zone.update(known);
         zone["slot"] = i + 1;
         j["zones"].push_back(std::move(zone));
     }
@@ -308,7 +379,12 @@ bool Sampler::loadSlotZones(std::span<const std::uint8_t> bytes) {
         }
         std::array<Zone, kSlots> table{};
         std::array<bool, kSlots> listed{};
+        std::array<std::vector<std::uint8_t>, kSlots> unknown{};
+        const auto known = zoneJson(Zone{}, ZoneForm::Slot);
         for (const auto &a : j.at("zones")) {
+            if (!a.is_object()) {
+                return false;
+            }
             const auto slot = a.at("slot").get<std::int64_t>();
             if (slot < 1 || slot > static_cast<std::int64_t>(kSlots)) {
                 return false;
@@ -318,12 +394,29 @@ bool Sampler::loadSlotZones(std::span<const std::uint8_t> bytes) {
                 return false;
             }
             listed[index] = true;
-            zoneFrom(a, table[index]);
+            if (!zoneFrom(a, table[index], ZoneForm::Slot)) {
+                return false;
+            }
+            unknown[index] = unknownFields(a, known, {"slot"});
         }
-        return publishSlotZones(table);
+        auto top = unknownFields(j, nlohmann::json::object(), {"version", "zones"});
+        if (!publishSlotZones(table)) {
+            return false;
+        }
+        slotUnknown_ = std::move(unknown);
+        tableUnknown_ = std::move(top);
+        return true;
     } catch (const nlohmann::json::exception &) {
         return false;
     }
+}
+bool Sampler::resetSlotZones() {
+    if (!publishSlotZones(std::array<Zone, kSlots>{})) {
+        return false;
+    }
+    slotUnknown_ = {};
+    tableUnknown_.clear();
+    return true;
 }
 void Sampler::resetVoices() noexcept {
     midiChannels_ = {};
@@ -455,8 +548,9 @@ void Sampler::chooseLayers(const engine::NodeIo &io,
                 continue;
             }
             const auto &z = *zones[i];
-            if (weight(z.key, e.dim + shift, z.constantPower) * weight(z.velocity, e.value * 127, z.constantPower) *
-                    weight(z.select, std::clamp(select + selectMod, 0., 1.) * 127, z.constantPower) > 0) {
+            const bool power = zonePower(initial, z);
+            if (weight(z.key, e.dim + shift, power) * weight(z.velocity, e.value * 127, power) *
+                    weight(z.select, std::clamp(select + selectMod, 0., 1.) * 127, power) > 0) {
                 matching[count++] = static_cast<std::int8_t>(i);
             }
         }
@@ -549,6 +643,9 @@ void Sampler::playLayer(const engine::NodeIo &io, OneShot &engine, const Zone &z
     travel.filter = envelopeAt(initial, kFilterEnvelope);
     const double spread = real(params_[kSpread], initial[kSpread] + modulation_[kSpread]);
     const double shift = real(params_[kZoneShift], initial[kZoneShift] + modulation_[kZoneShift]);
+    const bool power = zonePower(initial, z);
+    // SC-483, Scale: a fraction of a semitone per key (1, OneShot's own, exactly).
+    travel.keyScale = z.scale / 100;
     engine.setTravel(travel);
     engine.setRealAt(OneShot::Snap, initial[kSnap] + modulation_[kSnap] >= .5 ? 1 : 0);
     bool notes = false;  // a note-on this layer takes this block
@@ -579,10 +676,9 @@ void Sampler::playLayer(const engine::NodeIo &io, OneShot &engine, const Zone &z
             }
             // SC-483, Key Zone Shift: the note chooses its zones as the key
             // `shift` semitones away, and keeps its own pitch.
-            const double w = weight(z.key, e.dim + shift, z.constantPower) *
-                             weight(z.velocity, e.value * 127, z.constantPower) *
-                             weight(z.select, std::clamp(select + selectMod, 0., 1.) * 127,
-                                    z.constantPower);
+            const double w = weight(z.key, e.dim + shift, power) *
+                             weight(z.velocity, e.value * 127, power) *
+                             weight(z.select, std::clamp(select + selectMod, 0., 1.) * 127, power);
             if (w <= 0) {
                 continue;
             }
@@ -749,7 +845,7 @@ std::vector<std::uint8_t> Sampler::saveState(const std::string &role) const {
         j["parameters"].push_back(values_[i].load(std::memory_order_relaxed));
     if (messageBank_)
         for (const auto &l : messageBank_->layers) {
-            auto zone = zoneJson(l.zone);
+            auto zone = zoneJson(l.zone, ZoneForm::Bank);
             zone["voice"] = nlohmann::json::binary(l.engine->saveState("component"));
             j["zones"].push_back(std::move(zone));
         }
@@ -779,7 +875,7 @@ bool Sampler::loadState(const std::string &role, const std::vector<std::uint8_t>
             for (const char *name : {"key", "velocity", "select", "root", "start", "end", "loopStart",
                                      "fade", "loop", "power", "gain", "pan", "detune"})
                 (void)a.at(name);
-            zoneFrom(a, z);
+            (void)zoneFrom(a, z, ZoneForm::Bank);
             if (!valid(z))
                 return false;
             l.engine = std::make_unique<OneShot>();

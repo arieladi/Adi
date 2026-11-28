@@ -425,6 +425,9 @@ class SamplerNative final : public NativePdDevice {
     bool loadState(std::string_view role, std::span<const std::uint8_t> bytes) override {
         return role == samplerZonesRole && core_.loadSlotZones(bytes);
     }
+    bool resetState(std::string_view role) override {
+        return role == samplerZonesRole && core_.resetSlotZones();
+    }
     void pumpMainThread() override { core_.pumpMainThread(); }
     void process(const engine::NodeIo& io, const PdTransport*) noexcept override {
         std::array<Sampler::SlotSample, Sampler::kSlots> slots{};
