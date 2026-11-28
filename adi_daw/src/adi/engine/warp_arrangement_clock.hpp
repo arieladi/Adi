@@ -34,6 +34,7 @@ public:
     /// Used during owner-side source preparation.
     [[nodiscard]] std::pair<double, double> framesPerTickRange(double firstTick, double endTick) const noexcept;
     [[nodiscard]] double constantFramesPerTick() const noexcept;
+    [[nodiscard]] bool matchesFixedTempo(std::uint32_t bpm, std::uint32_t rate) const noexcept;
     [[nodiscard]] double maxTicksPerFrame() const noexcept;
     [[nodiscard]] double minTicksPerFrame() const noexcept;
 

@@ -1371,11 +1371,11 @@ public:
         cue_.fill(-1);
     }
 
-    void prefetch(Window cue, std::span<const Window> wraps) noexcept override {
-        if (clip_.cueAdmitted) return;
+    void prefetch(Window cue, std::span<const Window> wraps, std::int32_t demandFrames) noexcept override {
+        if (clip_.cueAdmitted || demandFrames < 0 || demandFrames > maxFrames_) return;
         Pages pages;
         pages.fill(-1);
-        (void)addCueRanges(pages,cue,maxFrames_,wraps);
+        (void)addCueRanges(pages,cue,demandFrames > 0 ? demandFrames : maxFrames_,wraps);
         forecast_ = pages;
         for (const auto page : warmed_)
             if (page >= 0) (void)append(pages,page);

@@ -1225,8 +1225,9 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
     constexpr std::int64_t denseFrame = 60110, firstMultiHead = 48*8192+1800;
     const auto looping = wrapCount >= 0;
     const auto multipleWraps = wrapCount > 1;
-    const auto firstWrap = wrapCount == 0 ? 400 : 37;
-    const auto lapFrames = multipleWraps ? std::array{135,90,64}[static_cast<std::size_t>(wrapCount-2)] : seam+firstWrap-90000;
+    const auto manyWraps = wrapCount > 4;
+    const auto firstWrap = manyWraps ? (wrapCount == 5 ? 40 : 20) : wrapCount == 0 ? 400 : 37;
+    const auto lapFrames = multipleWraps ? std::array{135,90,64,44,40}[static_cast<std::size_t>(wrapCount-2)] : seam+firstWrap-90000;
     const auto headFrame = seam+firstWrap-lapFrames;
     const auto sourceShift = multipleWraps ? firstMultiHead+4+12*32-(headFrame+16) : wrapCount == 1 ? 239000 : 0;
     const auto nativeColdPage = multipleWraps ? firstMultiHead/8192-1 : wrapCount == 1 ? (headFrame+sourceShift)/8192 : 18;
@@ -1239,7 +1240,8 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
     const auto warm = testCase == NativeFollowCase::Warm;
     const auto nsAt = [](std::int64_t frame) { return (frame*1'000'000'000+rate/2)/rate; };
     TempoMap clock;
-    clock.events.push_back({0,137.3,0});
+    const auto bpm = manyWraps ? 125.0 : 137.3;
+    clock.events.push_back({0,bpm,0});
     const auto tickAt = [&](std::int64_t frame) { return clock.secondsToTicks(static_cast<double>(frame)/rate); };
     const auto sampleAt = [&](std::int64_t tick) -> std::int64_t {
         return std::llround(clock.ticksToSeconds(tick)*rate);
@@ -1254,7 +1256,7 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
             "the saved End and fractional grid project onto their authored sample");
     const auto elapsed = (due-firstEnd)%period;
     const auto inherited = rawHeadTick-rawStartTick + (physical ? static_cast<std::int64_t>(
-        static_cast<long double>(elapsed)*static_cast<long double>(rawEndTick-rawHeadTick)/period)
+        static_cast<long double>(elapsed)*static_cast<long double>(rawEndTick-rawHeadTick)/static_cast<long double>(period))
         : noGrid ? 0 : tickAt(due)-firstEndTick);
     require(physical || noGrid || (due-firstEnd < period && inherited != rawHeadTick-rawStartTick+dueTick-firstEndTick),
             "the old musical lap supplies the rendered phase rather than the authored grid tick");
@@ -1264,7 +1266,7 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
     const LaunchWarpPosition placement{due,dueTick,nativePhase};
     const auto nativeLoopBegin = tickAt(headFrame);
     const auto nativeLoopLength = nativePhase+tickAt(firstWrap)-nativeLoopBegin;
-    std::array<LaunchWarpPosition,4> wrapPlacements{};
+    std::array<LaunchWarpPosition,6> wrapPlacements{};
     auto headTick = dueTick+tickAt(firstWrap);
     for (auto i=0; i<wrapCount; ++i, headTick+=nativeLoopLength) {
         auto& wrap = wrapPlacements[static_cast<std::size_t>(i)];
@@ -1294,6 +1296,7 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
             "UPDATE clip_launch SET clip_fade=0,launch_quant=1,follow_enabled=1,follow_linked=1,follow_loop_count=1,follow_a=4 WHERE clip_id=101;"
             "UPDATE media_files SET rel_path='linked-native.wav' WHERE id=2;"
             "UPDATE clip_launch SET legato=1,clip_fade=0 WHERE clip_id=102");
+    if (manyWraps) db.exec("UPDATE tempo_map SET bpm=125; UPDATE scenes SET tempo_bpm=125 WHERE id=40");
     {
         SQLite::Statement oldGeometry(db,"UPDATE clips SET loop_start_ticks=?,loop_len_ticks=? WHERE id=101");
         oldGeometry.bind(1,rawHeadTick); oldGeometry.bind(2,rawEndTick-rawHeadTick); oldGeometry.exec();
@@ -1386,7 +1389,7 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
                         gate.evicting.store(true,std::memory_order_release);
                 }};
         }
-    } nativeGate{cold ? nativeColdPage : -1}, manualGate{manual && !noGrid ? manualCue/8192 : -1};
+    } nativeGate{cold ? nativeColdPage : manyWraps ? 41 : -1}, manualGate{manual && !noGrid ? manualCue/8192 : -1};
     const auto nativeProbe = nativeGate.probe(), manualProbe = manualGate.probe();
     const auto resident = warm ? prepare(true) : nullptr;
     const auto bank = prepare(false);
@@ -1458,7 +1461,7 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
                     [](void* state,const LaunchTransition& edge,std::int64_t) noexcept {
                         auto& report = *static_cast<Output*>(state);
                         if (report.count < report.edges.size()) report.edges[report.count++] = edge;
-                    });
+                    },nullptr,nullptr,nullptr,manyWraps ? 125u : 0u);
                 if (compensatedSource) compensatedSource->process(io);
                 else runtime->overlay(1,io);
                 runtime->finish(driver);
@@ -1479,7 +1482,10 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
         pages.releaseCue();
         return true;
     };
-    const auto nativeReady = [&] { return readyAt(placement,blockSize,wraps); };
+    const auto nativeReady = [&] {
+        return manyWraps ? readyAt(placement,firstWrap) && readyAt(wraps.front(),static_cast<std::int32_t>(lapFrames))
+            : readyAt(placement,blockSize,wraps);
+    };
     if (previousPages) {
         {
             const audio::CallbackScope scope;
@@ -1501,6 +1507,16 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
         }
         require(wait([&]{ return nativeGate.evicted.load(std::memory_order_acquire); }),
                 "the dense Warp window evicts the primed head before Linked Follow is armed");
+    }
+    if (manyWraps && warm) {
+        require(wait([&] { return nativeReady(); }),"prime the exact inherited prefix and repeat lap");
+        const auto unused = tickAt(100000);
+        {
+            const audio::CallbackScope scope;
+            target->prefetchWarp({sampleAt(unused),unused,unused});
+        }
+        require(wait([&] { return nativeGate.blocked.load(std::memory_order_acquire); }),
+                "the worker holds a raw page outside the actual inherited and repeated source ranges");
     }
     require(driver.post(std::array{LaunchRequest{LaunchRequestKind::SlotPress,1,10,101,incarnation}}),"start the saved outgoing source");
     through(blockSize);
@@ -1595,6 +1611,9 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
 
 int main() {
     try {
+        nativeLinkedLegato(true,NativeFollowCase::Warm,5);
+        nativeLinkedLegato(true,NativeFollowCase::Warm,6);
+        nativeLinkedLegato(true,NativeFollowCase::Cold,6);
         for (const auto noGrid : {false,true})
             for (const auto testCase : {NativeFollowCase::Warm,NativeFollowCase::Cold,NativeFollowCase::Manual,NativeFollowCase::Stop})
                 nativeLinkedLegato(noGrid,testCase);

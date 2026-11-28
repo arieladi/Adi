@@ -61,6 +61,10 @@ public:
     [[nodiscard]] bool ready() const noexcept { return get() != nullptr; }
     [[nodiscard]] bool hasConstantClock() const noexcept { return framesPerTick_ != 0; }
 
+    [[nodiscard]] bool matchesUnrolledClock(std::uint32_t bpm, std::uint32_t rate) const noexcept {
+        return reverseEndTick_ == 0 && loopLength_ == 0 && tempo_.matchesFixedTempo(bpm,rate);
+    }
+
     // Driver seam for reusing a prepared voice at any quantized launch.
     // Recompute from the same launch tick and legato phase for a new tempo map.
     [[nodiscard]] Placement launchAt(double projectTick, double sourceTick = 0) const noexcept {

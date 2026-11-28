@@ -68,6 +68,7 @@ struct NativeCueWraps {
     std::array<LaunchWarpPosition,kMaximumLaunchWarpCueWraps> positions;
     std::size_t count = 0;
     bool bounded = true;
+    std::int32_t demandFrames = 0;
 
     [[nodiscard]] std::span<const LaunchWarpPosition> span() const noexcept {
         return {positions.data(),count};
@@ -110,9 +111,14 @@ NativeCueWraps nativeCueWraps(const LaunchBlock& block, const LaunchSlot& slot,
     return wraps;
 }
 
-std::optional<LaunchPagedAudio::WorkerLoopCue> constantWorkerLoop(
+struct IntegralCueLoop {
+    std::int64_t firstWrap, lapFrames;
+    bool integralSourceHead;
+};
+
+std::optional<IntegralCueLoop> constantCueLoop(
     const LaunchBlock& block, const LaunchSlot& slot, LaunchWarpPosition cue, std::int32_t frames,
-    std::int64_t sourceHead, std::uint32_t fixedTempoBpm, std::uint32_t rate) noexcept {
+    std::uint32_t fixedTempoBpm, std::uint32_t rate) noexcept {
     // The zero-origin projection uses exact integer ticks and at most four
     // rounded operations. Keep their accumulated error below half a frame.
     constexpr auto tickLimit = std::int64_t{1} << std::numeric_limits<double>::digits;
@@ -142,7 +148,29 @@ std::optional<LaunchPagedAudio::WorkerLoopCue> constantWorkerLoop(
     const auto next = first + wraps * lapFrames;
     if (next > frameLimit || block.sampleAtTick(block.clock,wrapTick) != first ||
         block.sampleAtTick(block.clock,wrapTick + wraps * lapTicks) != next) return {};
-    return LaunchPagedAudio::WorkerLoopCue{sourceHead,{},first - cue.frame,lapFrames};
+    const auto integralSourceHead = slot.loopEndTick <= tickLimit && slot.loopStartTick % tickUnits == 0 &&
+        slot.loopEndTick / tickUnits <= frameLimit / frameUnits;
+    return IntegralCueLoop{first - cue.frame,lapFrames,integralSourceHead};
+}
+
+NativeCueWraps linkedWarpCueWraps(const LaunchBlock& block, const LaunchSlot& slot, LaunchWarpPosition cue,
+                                 std::int32_t frames, const LaunchWarpSource& pages,
+                                 std::uint32_t fixedTempoBpm, std::uint32_t rate) noexcept {
+    auto wraps = nativeCueWraps(block,slot,cue,frames);
+    if (wraps.bounded || wraps.count != wraps.positions.size() ||
+        !pages.player().matchesUnrolledClock(fixedTempoBpm,rate))
+        return wraps;
+    const auto integral = constantCueLoop(block,slot,cue,frames,fixedTempoBpm,rate);
+    if (integral && integral->integralSourceHead && wraps.positions.data()[0].frame-cue.frame == integral->firstWrap &&
+        wraps.positions.data()[1].frame-wraps.positions.data()[0].frame == integral->lapFrames) {
+        // Every exact reanchor repeats the same processor frames. Bound
+        // demand at the first sample of the second reanchor so both the
+        // inherited prefix and the complete first lap have exact ends.
+        wraps.count = 2;
+        wraps.demandFrames = static_cast<std::int32_t>(integral->firstWrap + integral->lapFrames + 1);
+        wraps.bounded = true;
+    }
+    return wraps;
 }
 
 NativeCueWraps nativeCueRepeat(const LaunchBlock& block, const LaunchSlot& slot, LaunchWarpPosition position,
@@ -1100,9 +1128,12 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             const auto linkedLoop = nativeLinked && target.loopEndTick > target.loopStartTick;
             const auto cueFrames = linkedLoop ? call.runtime.maxFrames_ : remaining;
             const auto wraps = nativeRepeat ? nativeCueRepeat(call.block,target,position,cueFrames,cue,scheduled)
-                                            : nativeCueWraps(call.block,target,position,cueFrames);
+                : linkedLoop ? linkedWarpCueWraps(call.block,target,position,cueFrames,*nativePages,
+                                                 call.fixedTempoBpm,pcm->rate())
+                             : nativeCueWraps(call.block,target,position,cueFrames);
             if (!wraps.bounded) return true;
-            if (!pcm->reserveWarpCue(position,cueFrames,wraps.span())) return false;
+            const auto demandFrames = wraps.demandFrames > 0 ? wraps.demandFrames : cueFrames;
+            if (!pcm->reserveWarpCue(position,demandFrames,wraps.span())) return false;
             rendered->warpCuePages = nativePages;
             return true;
         }
@@ -1163,8 +1194,11 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
                         {wrapOffsets.data(),projected.count}};
                 } else if (!projected.bounded && projected.count == wrapOffsets.size() &&
                            call.fixedTempoBpm == call.media->bpm()) {
-                    loopCue = constantWorkerLoop(call.block,target,{sample,tick,cue.tick},remaining,
-                        pcm->frameForTick(target.loopStartTick,call.media->bpm()),call.fixedTempoBpm,pcm->rate());
+                    const auto integral = constantCueLoop(call.block,target,{sample,tick,cue.tick},remaining,
+                                                          call.fixedTempoBpm,pcm->rate());
+                    if (integral)
+                        loopCue = LaunchPagedAudio::WorkerLoopCue{pcm->frameForTick(target.loopStartTick,call.media->bpm()),
+                            {},integral->firstWrap,integral->lapFrames};
                 }
             }
             std::optional<LaunchPagedAudio::WorkerRepeatCue> repeatCue;
@@ -1199,8 +1233,9 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
                 nativeLinkedTarget(target,*native,forecast.admission) && !native->wholeSourceFitsPageCache() &&
                 nativeCueClockStable(call.block,call.follow,call.driver.performedSceneToken(),target.clip)) {
                 const LaunchWarpPosition position{forecast.sample,forecast.tick,forecast.cue.tick};
-                const auto wraps = nativeCueWraps(call.block,target,position,call.runtime.maxFrames_);
-                if (wraps.bounded) clip->prefetchWarp(position,wraps.span());
+                const auto wraps = linkedWarpCueWraps(call.block,target,position,call.runtime.maxFrames_,*native,
+                                                     call.fixedTempoBpm,clip->rate());
+                if (wraps.bounded) clip->prefetchWarp(position,wraps.span(),wraps.demandFrames);
             }
             return;
         }

@@ -25,7 +25,7 @@ public:
         WarpClipPlayer::Placement placement;
         std::int64_t first = 0;
     };
-    virtual void prefetch(Window cue, std::span<const Window> wraps) noexcept = 0;
+    virtual void prefetch(Window cue, std::span<const Window> wraps, std::int32_t demandFrames) noexcept = 0;
     // An exact cue reservation spans every overlay slice in this driver block.
     [[nodiscard]] virtual bool reserveCue(Window cue, std::int32_t frames, std::span<const Window> wraps) noexcept = 0;
     virtual void releaseCue() noexcept = 0;

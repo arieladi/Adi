@@ -391,6 +391,11 @@ double WarpArrangementClock::constantFramesPerTick() const noexcept {
     return minimumBpm_ == maximumBpm_ ? framesPerTickAt(0) : 0;
 }
 
+bool WarpArrangementClock::matchesFixedTempo(std::uint32_t bpm, std::uint32_t rate) const noexcept {
+    return bpm != 0 && sampleRate_ == rate && segments_.size() == 1 &&
+        segments_.data()->left.posTicks == 0 && segments_.data()->left.bpm == bpm;
+}
+
 double WarpArrangementClock::maxTicksPerFrame() const noexcept {
     return maximumBpm_ * ticksPerQuarter / (sampleRate_ * 60);
 }
