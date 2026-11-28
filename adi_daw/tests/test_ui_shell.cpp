@@ -22526,6 +22526,12 @@ void recordWaitsForPlay(AppCommands &commands, settings::AppSettings &settings, 
     root.recording = [&] { return document->recording(); };
     root.setSize(1440, 900);
     root.frame();
+    const auto trackName = [&] {
+        return document->store().db().execAndGet("SELECT name FROM tracks WHERE id=4").getString();
+    };
+    const auto originalName = trackName();
+    check(root.submitEdit("track.rename", {{"id", 4}, {"name", "Waiting Record"}}, "Rename Track"),
+          "SC-258: seed an Undo step before arming for recording");
     check(root.armTrack(4, false) && root.setCountIn(1), "arm an audio track and set a one-bar Count-In");
 
     std::array<float, 64> left{}, right{}, outL{}, outR{};
@@ -22558,10 +22564,12 @@ void recordWaitsForPlay(AppCommands &commands, settings::AppSettings &settings, 
     block();
     check(starts == 0 && record.getToggleState() && !document->recording() && !mailbox.desiredPlaying(),
           "with the setting off, F9 only lights Record and doesn't prepare capture or play");
-    check(root.canUndo(false) && root.command(AppCommands::Undo) && !document->recordStates().at(4).armed,
-          "SC-258: Undo still takes back track Arm while Record is waiting for Play");
-    check(root.canUndo(true) && root.command(AppCommands::Redo) && document->recordStates().at(4).armed,
-          "SC-258: Redo still restores Arm while Record is waiting for Play");
+    check(root.canUndo(false) && root.command(AppCommands::Undo) && trackName() == originalName &&
+              document->recordStates().at(4).armed,
+          "SC-258: Undo takes back the edit and preserves Arm while Record is waiting for Play");
+    check(root.canUndo(true) && root.command(AppCommands::Redo) && trackName() == "Waiting Record" &&
+              document->recordStates().at(4).armed,
+          "SC-258: Redo restores the edit and preserves Arm while Record is waiting for Play");
     block();
     check(starts == 0 && record.getToggleState() && !mailbox.desiredPlaying(),
           "SC-258: Undo and Redo preserve waiting Record without starting capture or playback");
