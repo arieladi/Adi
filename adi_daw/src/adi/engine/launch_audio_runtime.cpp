@@ -268,7 +268,7 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     const auto looping = slot.loopEndTick > slot.loopStartTick;
     const auto sourceEnd = looping ? slot.loopEndTick : slot.endTick;
     if ((wraps.bounded && !singleEnd) || (scheduled && wraps.count != wraps.positions.size()) || !cue.repeat || slot.fade ||
-        (looping && (scheduled || slot.loopStartTick < 0)) || fixedTempoBpm == 0 || rate == 0 || block.sampleRate != rate ||
+        (looping && slot.loopStartTick < 0) || fixedTempoBpm == 0 || rate == 0 || block.sampleRate != rate ||
         frames <= 0 || position.frame < 0 || position.frame > exactCueFrameLimit-frames ||
         position.anchorTick < 0 || position.anchorSourceTick < 0 || position.anchorSourceTick >= sourceEnd ||
         !pages.player().matchesUnrolledClock(fixedTempoBpm,rate)) return wraps;
@@ -280,7 +280,8 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     const auto untilFirst = restart.tick-position.anchorTick;
     const auto untilEnd = sourceEnd-position.anchorSourceTick;
     if (untilFirst > untilEnd) return wraps;
-    auto step = sourceEnd-restart.sourceTick;
+    const auto savedSpan = sourceEnd-restart.sourceTick;
+    auto step = savedSpan;
     if (scheduled) {
         // Subdivision grids are anchored at zero and survive meter changes.
         if (restart.grid < LaunchQuantization::Half || restart.grid > LaunchQuantization::ThirtySecond ||
@@ -314,6 +315,15 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     const auto resets = 1 + (end-1-first)/period;
     const auto explicitLimit = scheduled ? static_cast<std::int64_t>(wraps.positions.size()) : 1;
     if (resets <= explicitLimit || resets > (exactCueTickLimit-restart.tick)/step) return wraps;
+    if (scheduled && looping) {
+        // Each grid reset must lead the ordinary Loop End by a full sample,
+        // including for a source tick that falls between two samples.
+        const auto sampleTicks = (tickUnits+frameUnits-1)/frameUnits;
+        const auto lastResetTick = restart.tick+(resets-1)*step;
+        if (untilEnd-untilFirst < sampleTicks || savedSpan-step < sampleTicks ||
+            untilEnd > exactCueTickLimit-position.anchorTick || savedSpan > exactCueTickLimit-lastResetTick)
+            return wraps;
+    }
     const auto next = first+resets*period;
     if (next > exactCueFrameLimit || block.sampleAtTick(block.clock,restart.tick) != first ||
         block.sampleAtTick(block.clock,restart.tick+step) != first+period ||
