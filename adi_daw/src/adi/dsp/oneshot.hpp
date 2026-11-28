@@ -111,11 +111,19 @@ class OneShot final : public DeviceInstance {
         // entry in that menu would move every saved type's value) and Morph.
         FilterMorphOn,
         FilterMorph,
+        // SC-482: the amp envelope's Loop chooser (None, the default, is the
+        // envelope as before), Loop's return time and Beat and Sync's Repeat.
+        AmpLoopMode,
+        AmpLoopTime,
+        AmpRepeat,
         Count
     };
     /// SC-482: the filter circuits, as Live's two choosers name them. Low- and
     /// high-pass take all five; band-pass and notch take Clean and OSR.
     enum Circuit { Clean, Osr, Ms2, Smp, Prd };
+    /// SC-482: the amp envelope's Loop chooser, in ADI's order (Live's order
+    /// is a reading). Classic mode only: the other modes play Fade In and Out.
+    enum EnvelopeLoop { LoopNone, LoopTrigger, LoopLoop, LoopBeat, LoopSync };
     /// The parameters a project saved before SC-482 holds (VelToVol was last).
     static constexpr int kLegacyCount = VelToVol + 1;
     OneShot();
@@ -243,6 +251,12 @@ class OneShot final : public DeviceInstance {
         // place in the sample and read increment (the first is position and
         // increment, detuned up), and the detune the increments were made for.
         double position2 = 0, increment2 = 0, spreadSeen = 0;
+        // SC-482 amp envelope loop: stage 4 is the return to 0 (its step a
+        // sample). Beat counts quarter notes from note-on, Sync from the song's
+        // position at note-on (NaN: the transport was stopped, so Sync counts
+        // as Beat); a quarter note's share of a sample at the note's tempo;
+        // the next restart, in the same count (NaN: not yet placed).
+        double loopReturnStep = 0, loopSong0 = 0, loopBeatStep = 0, loopNext = 0;
         // The last cutoff offset's filter coefficients (tan is per offset, not
         // per sample): the same offset gives the same coefficients, bit for bit.
         double cutoffSeen = std::numeric_limits<double>::quiet_NaN(), g = 0, r = 0, d = 0;
@@ -273,6 +287,10 @@ class OneShot final : public DeviceInstance {
     double lfoClock_ = 0;
     /// SC-482: Pan < Rnd's own generator, so the LFO's random shape is untouched.
     std::uint32_t panRng_ = 1;
+    /// SC-482, set at each block's start: the song's position in quarter notes
+    /// at the block's frame 0 (NaN when the transport is stopped or absent)
+    /// and a quarter note's share of a sample at the block's tempo.
+    double songQuarters_ = std::numeric_limits<double>::quiet_NaN(), quarterStep_ = 0;
     int rootKey_ = 60;
     bool borrowed_ = false;
     double rate_ = 48000;

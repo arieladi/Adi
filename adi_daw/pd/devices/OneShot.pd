@@ -155,6 +155,12 @@
 #X msg 2520 778 p 67 \$1;
 #X obj 2830 20 adi.param \$0 69 0 100 0 % lin Morph;
 #X msg 2830 58 p 68 \$1;
+#X obj 2830 110 adi.param \$0 70 0 4 0 - menu Amp_env_loop None Trigger Loop Beat Sync;
+#X msg 2830 148 p 69 \$1;
+#X obj 2830 200 adi.param \$0 71 .1 20000 100 ms lin Amp_env_loop_time;
+#X msg 2830 238 p 70 \$1;
+#X obj 2830 290 adi.param \$0 72 .0625 16 1 quarter\ notes lin Amp_env_repeat;
+#X msg 2830 328 p 71 \$1;
 #X connect 0 0 1 0;
 #X connect 0 1 1 1;
 #X connect 2 0 3 0;
@@ -310,3 +316,9 @@
 #X connect 153 0 0 0;
 #X connect 154 0 155 0;
 #X connect 155 0 0 0;
+#X connect 156 0 157 0;
+#X connect 157 0 0 0;
+#X connect 158 0 159 0;
+#X connect 159 0 0 0;
+#X connect 160 0 161 0;
+#X connect 161 0 0 0;

@@ -4,6 +4,7 @@
 #include "adi/blob.hpp"
 #include "adi/controller_data.hpp"
 #include "adi/engine/mpe_input.hpp"
+#include "adi/textproj.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -123,7 +124,18 @@ constexpr Spec specs[]{{"mode", "Mode", "", 0, 2, 0, 3},
                        // the band-pass/notch circuit chooser. Off, as before.
                        // Live's crossfade law and range are a reading.
                        {"filter_morph_on", "Morph filter", "", 0, 1, 0, 2},
-                       {"filter_morph", "Morph", "%", 0, 100, 0, 0}};
+                       {"filter_morph", "Morph", "%", 0, 100, 0, 0},
+                       // SC-482: the amp envelope's Loop chooser (Classic).
+                       // Trigger plays attack and decay and then releases,
+                       // whatever note-off does; Loop, at the end of the decay
+                       // of a held note, returns to 0 over Loop time and starts
+                       // again; Beat restarts the same way every Repeat (in
+                       // quarter notes) from note-on, Sync on the song's grid of
+                       // Repeat. The ranges, defaults and the chooser's order
+                       // are readings still to take.
+                       {"amp_loop", "Amp env loop", "", 0, 4, 0, 5},
+                       {"amp_loop_time", "Amp env loop time", "ms", .1, 20000, 100, 0},
+                       {"amp_repeat", "Amp env repeat", "quarter notes", .0625, 16, 1, 0}};
 // SC-482: Spread at 100 % detunes its two voices this far apart in cents, half
 // up and half down, and pans them hard left and right (ADI's span and law:
 // Live's are a reading still to take). Each voice plays at half the level, so
@@ -224,6 +236,8 @@ std::string OneShot::paramText(const std::string &id, double n) const {
                 return std::array{"Clean", "OSR"}[k];
             if (i == GlideMode)
                 return std::array{"Off", "Glide", "Portamento"}[k];
+            if (i == AmpLoopMode)
+                return std::array{"None", "Trigger", "Loop", "Beat", "Sync"}[k];
             if (specs[i].steps == 2)
                 return value > 0 ? "On" : "Off";
             return std::to_string(value) + " " + specs[i].unit;
@@ -619,6 +633,11 @@ void OneShot::noteOn(const engine::Event &e, const Sample &s,
     // started before); off, at the free-running LFO's phase.
     v.phase = p[LfoRetrigger] > 0 ? p[LfoOffset] / 360. : lfoClock_;
     v.phase -= std::floor(v.phase);
+    // SC-482: the amp envelope loop's count starts here (read only by Beat
+    // and Sync; the song position is the block's moved to this note's frame).
+    v.loopSong0 = songQuarters_ + static_cast<double>(e.frame) * quarterStep_;
+    v.loopBeatStep = quarterStep_;
+    v.loopNext = std::numeric_limits<double>::quiet_NaN();
     if (!std::isnan(from)) {
         v.glide = from - e.dim;
         v.glideStep = v.glide / glideSamples;
@@ -665,8 +684,13 @@ void OneShot::rememberMidiControl(MidiChannels &channels, const engine::Event &e
 void OneShot::releaseVoice(Voice &v, const std::array<double, Count> &p) noexcept {
     v.held = false;
     v.sustained = false;
-    v.stage = 3;
-    v.releaseStep = v.env / std::max(1., rate_ * (p[Mode] == 0 ? p[Release] : p[FadeOut]) * .001);
+    // SC-482: a Classic amp envelope in Trigger plays on through note-off:
+    // it releases by itself when its decay ends.
+    if (p[Mode] != 0 || static_cast<int>(p[AmpLoopMode]) != LoopTrigger || v.stage == 3) {
+        v.stage = 3;
+        v.releaseStep =
+            v.env / std::max(1., rate_ * (p[Mode] == 0 ? p[Release] : p[FadeOut]) * .001);
+    }
     // SC-482: the filter and pitch envelopes release with the note, each in
     // its own time, whatever the mode's amp release is.
     v.filterEnv.release(rate_ * p[FilterEnvRelease] * .001);
@@ -750,6 +774,27 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
         p[static_cast<std::size_t>(i)] =
             real(i, values_[static_cast<std::size_t>(i)].load(std::memory_order_relaxed) +
                         modulation_[static_cast<std::size_t>(i)]);
+    // SC-482: the song's position at this block's frame 0, for the amp
+    // envelope's Sync (a note latches it at its own frame), and the tempo's
+    // quarter notes a sample. The device clock is this segment's own; the
+    // block's transport is its first sample's (constant meter assumed).
+    {
+        double bpm = io.transport ? io.transport->bpm : 120.;
+        songQuarters_ = std::numeric_limits<double>::quiet_NaN();
+        if (const auto *t = io.deviceTransport; t && t->playing) {
+            bpm = t->bpm;
+            songQuarters_ = t->quarterNotes;
+        } else if (const auto *b = io.transport; b && b->playing) {
+            const double beatQuarters = 4. / std::max(1, b->timeSigDenominator);
+            songQuarters_ = static_cast<double>(b->bar - 1) * b->timeSigNumerator * beatQuarters +
+                            static_cast<double>(b->beat - 1) * beatQuarters +
+                            static_cast<double>(b->ticksInQuarter) /
+                                static_cast<double>(textproj::kPPQ);
+        }
+        quarterStep_ = std::isfinite(bpm) && bpm > 0 ? bpm / 60. / rate_ : 2. / rate_;
+        if (io.deviceTransport && io.deviceTransport->playing)
+            songQuarters_ -= io.blockOffset * quarterStep_;
+    }
     int next = 0;
     // Silent and no note to come this block: the events still apply, in
     // order, and the block is silence (a voice's filter is its own, so an
@@ -807,6 +852,9 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
     // SC-482: Spread's amount, 0..1 (its voices' pan), and each voice's detune
     // in semitones; 0 plays the one voice the note always played.
     double spreadAmount = 0, spreadSt = 0;
+    // SC-482: the amp envelope's Loop mode, Loop time in samples, Repeat.
+    int ampLoop = LoopNone;
+    double ampLoopSamples = 1, ampRepeat = 1;
     // The cutoff moved by `octaves`: 0 is the knob's own cutoff (exp2(0) is 1).
     const auto coefficients = [&](double octaves, double &g, double &q) {
         const double hz = std::clamp(p[Cutoff] * std::exp2(octaves), 5., rate_ * .45);
@@ -849,6 +897,9 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
         lfoKeyAmount = p[LfoKey] / 100.;
         spreadAmount = p[Spread] / 100.;
         spreadSt = spreadAmount * kSpreadCents / 200.;
+        ampLoop = static_cast<int>(p[AmpLoopMode]);
+        ampLoopSamples = std::max(1., rate_ * p[AmpLoopTime] * .001);
+        ampRepeat = std::max(1e-3, p[AmpRepeat]);
         feAttack = rate_ * p[FilterEnvAttack] * .001;
         feDecay = rate_ * p[FilterEnvDecay] * .001;
         feSustain = p[FilterEnvSustain] / 100.;
@@ -924,6 +975,21 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                             break;
                         }
                     } else if (classic) {
+                        // SC-482 Beat and Sync: a held note's envelope
+                        // restarts each time its count reaches the next
+                        // multiple of Repeat, through the return to 0.
+                        if (ampLoop >= LoopBeat) {
+                            const double beat =
+                                (ampLoop == LoopSync && !std::isnan(v.loopSong0) ? v.loopSong0 : 0.) +
+                                static_cast<double>(v.played) * v.loopBeatStep;
+                            if (std::isnan(v.loopNext))
+                                v.loopNext = (std::floor(beat / ampRepeat) + 1) * ampRepeat;
+                            if (beat >= v.loopNext) {
+                                v.loopNext = (std::floor(beat / ampRepeat) + 1) * ampRepeat;
+                                v.stage = 4;
+                                v.loopReturnStep = v.env / ampLoopSamples;
+                            }
+                        }
                         if (v.stage == 0) {
                             v.env =
                                 std::min(1., v.env + 1 / std::max(1., rate_ * p[Attack] * .001));
@@ -933,8 +999,22 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                             v.env = std::max(sustain,
                                              v.env - (1 - sustain) /
                                                          std::max(1., rate_ * p[Decay] * .001));
-                            if (v.env <= sustain)
+                            if (v.env <= sustain) {
                                 v.stage = 2;
+                                // SC-482: Trigger releases at the decay's end;
+                                // Loop returns to 0 and starts again.
+                                if (ampLoop == LoopTrigger) {
+                                    v.stage = 3;
+                                    v.releaseStep = v.env / std::max(1., rate_ * p[Release] * .001);
+                                } else if (ampLoop == LoopLoop) {
+                                    v.stage = 4;
+                                    v.loopReturnStep = v.env / ampLoopSamples;
+                                }
+                            }
+                        } else if (v.stage == 4) {
+                            v.env = std::max(0., v.env - v.loopReturnStep);
+                            if (v.env == 0)
+                                v.stage = 0;
                         } else
                             v.env = sustain;
                     } else

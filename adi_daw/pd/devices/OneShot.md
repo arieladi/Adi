@@ -58,6 +58,15 @@ the saved value of every type. On, Morph sweeps low-pass (0 %), band-pass
 (25 %), high-pass (50 %), notch (75 %) and back to low-pass (100 %), each stop
 exactly that type, the weights running straight between two stops (ADI's law;
 Live's is a reading); it takes the band-pass/notch circuit chooser and Drive.
+The amp envelope's Loop chooser, `Amp env loop` (Classic mode; None, the
+default, is the envelope as before): Trigger plays the attack and decay and
+then releases, whether the note is held or let go; Loop, when a held note's
+decay ends, returns to 0 over `Amp env loop time` and starts the attack again;
+Beat restarts a held note the same way every `Amp env repeat` quarter notes
+from note-on; Sync restarts it where the song's position crosses a multiple of
+Repeat (latched at note-on at the note's tempo; with the transport stopped it
+counts from note-on, as Beat). The chooser's order, the ranges and defaults and
+whether Beat and Sync jump to 0 or return over Loop time are readings.
 
 Since DEV-21 step 1 the ranges, units and defaults of the controls OneShot
 shares with Simpler are Live 12.4's own, read from the default Simpler preset

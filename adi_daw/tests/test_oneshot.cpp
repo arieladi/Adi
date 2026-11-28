@@ -6,6 +6,7 @@
 #include "adi/pd_builtins/oneshot_sample.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/store.hpp"
+#include "adi/textproj.hpp"
 #define ADI_TEST_COUNT_REPLACED_DELETE
 #include "replace_operator_new.hpp"
 #include "temp_directory.hpp"
@@ -1107,6 +1108,137 @@ void filterMorph() {
               opened.getParam("filter_morph_on").real == 0 && opened.getParam("filter_morph").real == 0,
           "a state saved before Morph opens with Morph off");
 }
+// SC-482: the amp envelope's Loop chooser. A 0.5 sample under a 10 ms attack
+// (480 samples), a 10 ms decay to -20 dB (0.1, so 0.05 out) and Loop time 5 ms
+// (240 samples): the output is half the envelope, so it shows each stage.
+// One note at frame 0, held unless `off` names a note-off frame; `transport`
+// is handed to every block (OneShot reads the song position at note-on only).
+std::vector<float> ampLoopNote(OneShot &d, int count, int off = -1,
+                               const engine::TransportInfo *transport = nullptr) {
+    d.release();
+    d.prepare(48000, 64);
+    std::vector<float> out(static_cast<std::size_t>(count));
+    std::array<float, 64> l{}, r{};
+    float *ptrs[]{l.data(), r.data()};
+    for (int at = 0; at < count; at += 64) {
+        engine::Event events[2]{};
+        int size = 0;
+        if (at == 0)
+            events[size++] = {0, engine::EventType::NoteOn, 0, 60, 1, 0, 1};
+        if (off >= at && off < at + 64)
+            events[size++] = {off - at, engine::EventType::NoteOff, 0, 60, 1, 0, 0};
+        engine::NodeIo io{};
+        io.out = ptrs;
+        io.channels = 2;
+        io.frames = std::min(64, count - at);
+        io.events = {events, size};
+        io.transport = transport;
+        allocations = 0;
+        audit = true;
+        d.process(io);
+        audit = false;
+        if (allocations) {
+            ++failures;
+            std::printf("FAIL process allocated %u\n", allocations);
+        }
+        std::copy_n(l.begin(), io.frames, out.begin() + at);
+    }
+    return out;
+}
+void ampEnvelopeLoop() {
+    OneShot d;
+    configure(d);
+    check(d.publishSample(std::vector<float>(32768, .5f), 1, 48000), "envelope-loop sample publishes");
+    set(d, OneShot::Attack, 10);
+    set(d, OneShot::Decay, 10);
+    set(d, OneShot::Sustain, -20);
+    set(d, OneShot::AmpLoopTime, 5);
+    set(d, OneShot::AmpRepeat, .25);  // 6,000 samples at 120 BPM
+    const auto lowest = [](const std::vector<float> &x, std::size_t a, std::size_t b) {
+        return *std::min_element(x.begin() + static_cast<std::ptrdiff_t>(a),
+                                 x.begin() + static_cast<std::ptrdiff_t>(b));
+    };
+    const auto highest = [](const std::vector<float> &x, std::size_t a, std::size_t b) {
+        return *std::max_element(x.begin() + static_cast<std::ptrdiff_t>(a),
+                                 x.begin() + static_cast<std::ptrdiff_t>(b));
+    };
+    const auto near = [](float x, double want) { return std::abs(x - want) < 1e-4; };
+    const auto none = ampLoopNote(d, 13000);
+    check(near(none[2000], .05) && near(none[12900], .05) && lowest(none, 1000, 13000) > .0499,
+          "None: a held note stays at the sustain level, as before");
+    check(ampLoopNote(d, 1000, 200)[600] == 0, "None: note-off releases it");
+
+    set(d, OneShot::AmpLoopMode, OneShot::LoopTrigger);
+    const auto trigger = ampLoopNote(d, 2000, 200);
+    check(trigger[600] > .05 && trigger[900] > .05,
+          "Trigger: a note let go in its attack plays on through attack and decay");
+    check(trigger[1100] == 0 && ampLoopNote(d, 2000)[1100] == 0 && !d.sounding(),
+          "Trigger: at the decay's end it releases, held or not, and the voice ends");
+
+    set(d, OneShot::AmpLoopMode, OneShot::LoopLoop);
+    const auto looped = ampLoopNote(d, 6000);
+    std::printf("METRIC Loop: %.4f at 1100, %.6f lowest 1150..1250, %.4f highest 1500..1800\n",
+                looped[1100], lowest(looped, 1150, 1250), highest(looped, 1500, 1800));
+    check(near(looped[900], none[900]) && looped[1100] < .05 && looped[1100] > 0,
+          "Loop: the same attack and decay, then the return to 0 over Loop time");
+    check(lowest(looped, 1150, 1250) < 2e-3 && highest(looped, 1500, 1800) > .499,
+          "Loop: from 0 the attack starts again, up to full level");
+    bool periodic = true;  // 240 + 480 + 480 samples a cycle
+    for (std::size_t i = 1300; i < 2500; i += 50)
+        periodic &= std::abs(looped[i] - looped[i + 1200]) < 3e-3;
+    check(periodic, "Loop: the cycle repeats while the note is held");
+    check(ampLoopNote(d, 1500, 600)[1300] == 0, "Loop: a released note does not loop");
+
+    set(d, OneShot::AmpLoopMode, OneShot::LoopBeat);
+    const auto beat = ampLoopNote(d, 13000);
+    std::printf("METRIC Beat: %.4f at 5990, %.6f lowest 6200..6260, %.4f highest 6600..6800\n",
+                beat[5990], lowest(beat, 6200, 6260), highest(beat, 6600, 6800));
+    check(near(beat[3230], .05) && near(beat[5990], .05), "Beat: the sustain holds until Repeat");
+    check(lowest(beat, 6200, 6260) < 2e-3 && highest(beat, 6600, 6800) > .499 &&
+              lowest(beat, 12200, 12260) < 2e-3,
+          "Beat: every Repeat from note-on the envelope returns to 0 and starts again");
+
+    // Sync: the song an eighth of a quarter note in, so the grid of a quarter
+    // of a quarter note is next crossed 3,000 samples after note-on.
+    engine::TransportInfo song;
+    song.playing = true;
+    song.bpm = 120;
+    song.ticksInQuarter = textproj::kPPQ / 8;
+    set(d, OneShot::AmpLoopMode, OneShot::LoopSync);
+    const auto synced = ampLoopNote(d, 13000, -1, &song);
+    check(lowest(synced, 3200, 3260) < 2e-3 && lowest(synced, 9200, 9260) < 2e-3 &&
+              near(synced[8990], .05),
+          "Sync: restarts on the song's grid of Repeat, not counted from note-on");
+    song.playing = false;
+    const auto stopped = ampLoopNote(d, 13000, -1, &song);
+    check(near(stopped[3230], .05) && lowest(stopped, 6200, 6260) < 2e-3,
+          "Sync with the transport stopped counts from note-on, as Beat");
+    set(d, OneShot::AmpLoopMode, OneShot::LoopNone);
+
+    // Outside Classic the chooser does nothing (One-Shot plays its fades).
+    set(d, OneShot::Mode, 1);
+    const auto oneShotPlain = ampLoopNote(d, 4000);
+    set(d, OneShot::AmpLoopMode, OneShot::LoopLoop);
+    check(ampLoopNote(d, 4000) == oneShotPlain, "the loop chooser is Classic's alone");
+    set(d, OneShot::Mode, 0);
+
+    // A state saved before these three controls existed (69 values) opens
+    // with None and plays as it did.
+    set(d, OneShot::AmpLoopMode, OneShot::LoopNone);
+    const auto saved = d.saveState("component");
+    auto j = nlohmann::json::from_cbor(saved);
+    for (int k = OneShot::AmpLoopMode; k < OneShot::Count; ++k)
+        j["params"].erase(j["params"].size() - 1);
+    OneShot opened;
+    set(opened, OneShot::AmpLoopMode, OneShot::LoopBeat);
+    set(opened, OneShot::AmpRepeat, 4);
+    check(opened.loadState("component", nlohmann::json::to_cbor(j)) &&
+              opened.getParam("amp_loop").real == 0 &&
+              std::abs(opened.getParam("amp_repeat").real - 1) < 1e-9 &&
+              std::abs(opened.getParam("amp_loop_time").real - 100) < 1e-9,
+          "a state saved before the amp envelope loop opens with None and the defaults");
+    check(ampLoopNote(opened, 13000) == none, "and plays what it played");
+}
 } // namespace
 int main() {
     sliceKeys();
@@ -1118,6 +1250,7 @@ int main() {
     pitchEnvelope();
     filterCircuits();
     filterMorph();
+    ampEnvelopeLoop();
     lfoControls();
     glideModes();
     panControls();
