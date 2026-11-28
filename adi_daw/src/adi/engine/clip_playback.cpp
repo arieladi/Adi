@@ -964,11 +964,19 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             const auto origin=row.timeBase==0?row.posTicks.value_or(0):warpClock.storedNanosecondsToTicks(beginNs);
             if(origin<0) throw std::runtime_error("negative musical time unsupported by TempoMap");
             const auto originSeconds = warpClock.ticksToSeconds(origin);
-            auto tickSpanSeconds=[&](std::int64_t ticks){
-                if(ticks<0 || origin>std::numeric_limits<std::int64_t>::max()-ticks) throw std::runtime_error("invalid tick duration");
-                return warpClock.ticksToSeconds(origin+ticks)-originSeconds;
+            const auto endForDuration = [&](std::int64_t ticks) {
+                if (ticks < 0 || origin > std::numeric_limits<std::int64_t>::max()-ticks)
+                    throw std::runtime_error("invalid tick duration");
+                return origin+ticks;
             };
-            auto duration=[&](std::int64_t ticks){return samples(tickSpanSeconds(ticks),rate);};
+            const auto durationSamples = [&](std::int64_t begin, std::int64_t end) {
+                if (begin == end) return std::int64_t{0};
+                const auto bpm = warpClock.fixedBpmForInterval(begin,end);
+                if (const auto held = projectFixedTempoFrame(end-begin,rate,bpm)) return held->rounded;
+                const auto beginSeconds = begin == origin ? originSeconds : warpClock.ticksToSeconds(begin);
+                return samples(warpClock.ticksToSeconds(end)-beginSeconds,rate);
+            };
+            const auto duration = [&](std::int64_t ticks) { return durationSamples(origin,endForDuration(ticks)); };
             if(row.contentOffsetTicks<0 && (a->warpEnabled || !row.contentOffsetNs))
                 throw std::runtime_error("negative clip content offset needs an unwarped source clock");
             const auto sourceOrigin=a->warpEnabled?origin-row.contentOffsetTicks:origin;
@@ -1104,7 +1112,8 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                         // the stored absolute endpoint, including sub-tick time.
                         end = clip->offset + (clip->end - clip->start);
                     } else {
-                        const auto absolute = edit::addTime(beginNs, edit::nanosFromSeconds(tickSpanSeconds(marker)));
+                        const auto spanSeconds = warpClock.ticksToSeconds(endForDuration(marker))-originSeconds;
+                        const auto absolute = edit::addTime(beginNs,edit::nanosFromSeconds(spanSeconds));
                         end = samplesAtNs(absolute, clip->rate) - clip->start;
                     }
                     if (!legacyLoopFallback && !a->warpEnabled && row.contentOffsetNs && end <= clip->offset)
@@ -1128,15 +1137,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     clip->fadeClock[i]=first;clip->fadeClock[i+1]=last;
                 }
             }
-            const auto fadeSamples = [&](std::int64_t begin, std::int64_t end) {
-                if (begin == end) return std::int64_t{0};
-                const auto bpm = warpClock.fixedBpmForInterval(begin,end);
-                if (const auto held = projectFixedTempoFrame(end-begin,rate,bpm)) return held->rounded;
-                return samples(warpClock.ticksToSeconds(end) - warpClock.ticksToSeconds(begin),rate);
-            };
-            if (row.fadeInTicks < 0 || origin > std::numeric_limits<std::int64_t>::max()-row.fadeInTicks)
-                throw std::runtime_error("invalid tick duration");
-            clip->fadeIn = fadeSamples(origin,origin+row.fadeInTicks);
+            clip->fadeIn = duration(row.fadeInTicks);
             if (row.fadeOutTicks < 0) throw std::runtime_error("invalid fade-out duration");
             // A fade-out covering the whole placement spans exactly the
             // rendered frames. A legacy resize can leave one wider, and
@@ -1145,7 +1146,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             const auto tickSpan = endTicks - origin;
             const auto frameSpan = clip->end - clip->start;
             clip->fadeOut = row.fadeOutTicks > 0 && row.fadeOutTicks >= tickSpan ? frameSpan : std::min(frameSpan,
-                fadeSamples(endTicks-row.fadeOutTicks,endTicks));
+                durationSamples(endTicks-row.fadeOutTicks,endTicks));
             clip->inCurve=row.fadeInCurve;clip->outCurve=row.fadeOutCurve;
             if((row.fadeInTension && (!std::isfinite(*row.fadeInTension) || std::abs(*row.fadeInTension)>1)) ||
                (row.fadeOutTension && (!std::isfinite(*row.fadeOutTension) || std::abs(*row.fadeOutTension)>1)))
