@@ -311,9 +311,10 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     const auto scheduledFadedEnd = scheduled && !looping && slot.fade && pages.player().isRePitch();
     const auto fadedEndRepeat = scheduledFadedEnd || (slot.fade && !scheduled && (!singleEnd || allowCarriedFade));
     const auto ordinaryWrapCandidate = scheduled && looping && wraps.count == 0;
+    const auto oneShotGap = scheduled && !looping && !slot.fade && wraps.count == 0 && pages.player().isRePitch();
     const auto sourceEnd = looping ? slot.loopEndTick : slot.endTick;
     if ((wraps.bounded && !singleEnd) ||
-        (scheduled && wraps.count != wraps.positions.size() && !ordinaryWrapCandidate && !scheduledFadedEnd) ||
+        (scheduled && wraps.count != wraps.positions.size() && !ordinaryWrapCandidate && !scheduledFadedEnd && !oneShotGap) ||
         !cue.repeat || (slot.fade && !fadedEndRepeat) ||
         (looping && slot.loopStartTick < 0) || fixedTempoBpm == 0 || rate == 0 || block.sampleRate != rate ||
         frames <= 0 || position.frame < 0 || position.frame > exactCueFrameLimit-frames ||
@@ -326,14 +327,14 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
         sourceEnd > exactCueTickLimit) return wraps;
     const auto untilFirst = restart.tick-position.anchorTick;
     const auto untilEnd = sourceEnd-position.anchorSourceTick;
-    if ((untilFirst > untilEnd) != ordinaryWrapCandidate) return wraps;
+    if ((untilFirst > untilEnd) != (ordinaryWrapCandidate || oneShotGap)) return wraps;
     const auto savedSpan = sourceEnd-restart.sourceTick;
     auto step = savedSpan;
     if (scheduled) {
         // Subdivision grids are anchored at zero and survive meter changes.
         if (restart.grid < LaunchQuantization::Half || restart.grid > LaunchQuantization::ThirtySecond ||
             restart.followingTick <= restart.tick || restart.followingTick >= exactCueTickLimit ||
-            restart.followingTick-restart.tick > step ||
+            ((restart.followingTick-restart.tick > step) != oneShotGap) ||
             launch_quantize::nextGridTick(position.anchorTick+1,restart.grid,block.meters) != restart.tick ||
             launch_quantize::nextGridTick(restart.tick+1,restart.grid,block.meters) != restart.followingTick)
             return wraps;
@@ -344,6 +345,8 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     }
 
     const auto [tickUnits,frameUnits] = cueTempoUnits(fixedTempoBpm,rate);
+    if (oneShotGap && (savedSpan % tickUnits != 0 || (untilFirst-untilEnd) % tickUnits != 0 ||
+                       !pages.player().sourceEndsAt(sourceEnd))) return wraps;
     const auto end = position.frame+frames;
     if (restart.tick % tickUnits != 0 || step % tickUnits != 0 || restart.sourceTick % tickUnits != 0 ||
         (looping && slot.loopStartTick % tickUnits != 0) ||
@@ -461,6 +464,16 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
             if (!pages.player().sourceEndsAt(sourceEnd) || inherited.endFrame != first || saved.endFrame != first+period ||
                 period < fadeFrames || (spills && !allowCarriedFade)) return wraps;
             if (spills) wraps.carryFadeAt = lastReset;
+        } else if (oneShotGap) {
+            const auto gapUnits = (untilFirst-untilEnd)/tickUnits;
+            if (gapUnits > (first-position.frame-1)/frameUnits) return wraps;
+            const auto oldEnd = first-gapUnits*frameUnits;
+            const auto savedEnd = first+savedSpan/tickUnits*frameUnits;
+            // The cropped reader covers only the audible range. Each grid
+            // reanchor can reuse it without claiming any of the silent gap.
+            if (inherited.endFrame != oldEnd || saved.endFrame != savedEnd ||
+                block.sampleAtTick(block.clock,position.anchorTick+untilEnd) != oldEnd ||
+                block.sampleAtTick(block.clock,restart.tick+savedSpan) != savedEnd) return wraps;
         } else if (inherited.endFrame < inheritedEnd ||
                    saved.endFrame < first+savedMinimumFrames) {
             // A non-tied grid still needs one sample beyond the saved span.
