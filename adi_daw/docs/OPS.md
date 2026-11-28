@@ -633,12 +633,13 @@ parents before children, including arranger sections and tuning bindings.
 Composite key_map_degrees targets encode id as {key_map_id,degree}; existing
 single-key packets keep their integer id. Every field of a composite FK is
 matched together. Replay uses captured values without evaluating defaults.
-Time edits include a saved-loop before/after pair when they move the brace.
-An active default brace has a null before-row, which Undo restores as an
-implicit brace. Delete Time keeps a positive brace when its full span is
-removed and switches Loop off in the same transaction outside Undo. Undo and
-Redo move only the brace. Delete Time preserves the old end context, full
-tuning children and both global automation curve domains.
+Time edits include a saved-loop before/after pair when they move the brace used
+by Loop or Punch. An active default brace has a null before-row, which Undo
+restores as an implicit brace. A new splice keeps the legacy `on` field as stored
+or uses `false` when creating the brace row. Delete Time keeps a positive brace
+when its full span is removed and switches Loop off in the same transaction
+outside Undo. Undo and Redo move only the brace. Delete Time preserves the old
+end context, full tuning children and both global automation curve domains.
 Whole-Set Copy Time captures a value without journaling. Cut/Paste/Duplicate
 Time use arranger.splice with source-relative timeline data remapped to captured
 native ids. Paste inserts the source tempo integral for linear objects, carries

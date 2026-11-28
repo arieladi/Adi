@@ -309,9 +309,15 @@ bool arrangerApply(OpContext& context,const Payload& payload,std::string& error)
             } else if (!after.is_null() || !expected.is_string() || !context.replay || !context.replay->asInverse) {
                 throw std::runtime_error("captured loop must retain its stored value");
             }
-            if (before != expected && !context.replay)
-                throw std::runtime_error("loop changed after edit preparation");
-            if (context.replay) loop = replayedLoop(before, expected, after, region);
+            if (context.replay) {
+                loop = replayedLoop(before, expected, after, region);
+            } else {
+                if (before != expected) throw std::runtime_error("loop changed after edit preparation");
+                const bool storedSwitch = before.is_string() &&
+                    Payload::parse(before.get_ref<const std::string&>()).at("on").get<bool>();
+                if (region.at("on").get<bool>() != storedSwitch)
+                    throw std::runtime_error("A time edit cannot change the Loop switch. Use transport.setLoopEnabled.");
+            }
             if (!loop && before == expected) loop = after;
         }
         if(!payload.at("changes").empty() && !edit::applyRows(context,payload,error))return false;

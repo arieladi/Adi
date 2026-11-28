@@ -652,6 +652,13 @@ void arrangementTimeLoop() {
     const auto hasBrace = [](Store &store) {
         return store.db().execAndGet("SELECT count(*) FROM session_state WHERE key='transport.loop'").getInt() != 0;
     };
+    const auto splice = [](Payload before, Payload after) {
+        OpRequest request;
+        request.opType = "arranger.splice";
+        request.payload = {{"id", 0}, {"changes", Payload::array()},
+                           {"loop", {{"before", std::move(before)}, {"after", std::move(after)}}}};
+        return request;
+    };
     {
         Project p;
         auto &store = *p.store;
@@ -689,6 +696,25 @@ void arrangementTimeLoop() {
         check(stale.ok && OpJournal(store).commit(legacy).ok && !clip_edit::commitPrepared(store, stale).ok &&
                   is(store, true, q, 3 * q),
               "a prepared insertion refuses a brace authored by a legacy caller after it captured absence");
+    }
+    {
+        Project p;
+        auto &store = *p.store;
+        store.db().exec("DELETE FROM clips");
+        OpRequest punch;
+        punch.opType = "transport.setPunch";
+        punch.payload = {{"in", false}, {"out", true}};
+        check(OpJournal(store).commit(punch).ok && !hasBrace(store) && is(store, false, 0, defaultEnd),
+              "Punch-Out alone uses the implicit default brace");
+        const auto insert = clip_edit::prepareInsertSilence(store, q, q, 48000);
+        History history(store);
+        check(insert.ok && clip_edit::commitPrepared(store, insert).ok && is(store, false, 0, defaultEnd + q) &&
+                  readTransportSettings(store).punchOut,
+              "Insert Silence moves the active Punch-Out position with Loop off");
+        check(history.undo().ok && !hasBrace(store) && is(store, false, 0, defaultEnd) &&
+                  readTransportSettings(store).punchOut && history.redo().ok &&
+                  is(store, false, 0, defaultEnd + q) && readTransportSettings(store).punchOut,
+              "Undo and Redo restore the Punch-Out position and keep the Punch and Loop switches");
     }
     for (const bool separateSwitch : {false, true}) {
         Project p;
@@ -730,17 +756,40 @@ void arrangementTimeLoop() {
     {
         Project p;
         auto &store = *p.store;
-        const auto before = Payload{{"on", true}, {"start", q}, {"end", 2 * q}}.dump();
+        OpJournal journal(store);
+        const auto head = journal.headSeq();
+        const auto legacyBefore = Payload{{"on", true}, {"start", q}, {"end", 2 * q}}.dump();
+        const auto before = Payload{{"on", false}, {"start", q}, {"end", 2 * q}}.dump();
         const auto after = Payload{{"on", false}, {"start", 0}, {"end", q}}.dump();
-        SQLite::Statement row(store.db(), "INSERT INTO session_state(key,value) VALUES('transport.loop',?)");
-        row.bind(1, before);
-        row.exec();
-        OpRequest old;
-        old.opType = "arranger.splice";
-        old.payload = {{"id", 0}, {"changes", Payload::array()}, {"loop", {{"before", before}, {"after", after}}}};
+        const auto forgedImplicit = journal.commit(splice(nullptr, legacyBefore));
+        check(!forgedImplicit.ok && forgedImplicit.error.find("cannot change the Loop switch") != std::string::npos &&
+                  journal.headSeq() == head && !hasBrace(store) && is(store, false, 0, defaultEnd),
+              "a raw splice cannot turn on Loop when the brace is absent");
+        const auto setLegacy = [&](const std::string &value) {
+            SQLite::Statement row(store.db(), "INSERT OR REPLACE INTO session_state(key,value) VALUES('transport.loop',?)");
+            row.bind(1, value);
+            row.exec();
+        };
+        setLegacy(legacyBefore);
+        const auto forgedAuthored = journal.commit(splice(legacyBefore, after));
+        check(!forgedAuthored.ok && forgedAuthored.error.find("cannot change the Loop switch") != std::string::npos &&
+                  journal.headSeq() == head && is(store, true, q, 2 * q),
+              "a raw splice cannot turn off the Loop switch in a legacy-only project");
+
+        setLegacy(before);
+        const auto committed = journal.commit(splice(before, after));
+        if (!committed.ok) throw std::runtime_error(committed.error);
+        // Reconstruct the pre-change operation and inverse on the recorded history row.
+        const auto historical = encodePayload(splice(legacyBefore, after).payload);
+        const auto inverse = encodePayload(splice(after, legacyBefore).payload);
+        SQLite::Statement replace(store.db(), "UPDATE ops SET payload=?,inverse=? WHERE seq=?");
+        replace.bind(1, historical.data(), static_cast<int>(historical.size()));
+        replace.bind(2, inverse.data(), static_cast<int>(inverse.size()));
+        replace.bind(3, committed.seqs.front());
+        replace.exec();
         History history(store);
-        check(OpJournal(store).commit(old).ok && is(store, false, 0, q) && history.undo().ok &&
-                  is(store, false, q, 2 * q) && history.redo().ok && is(store, false, 0, q),
+        check(is(store, false, 0, q) && history.undo().ok && is(store, false, q, 2 * q) &&
+                  history.redo().ok && is(store, false, 0, q),
               "a historical splice with a legacy switch change still undoes and redoes only its saved positions");
     }
 }

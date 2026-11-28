@@ -899,9 +899,9 @@ std::optional<TimeEditLoop> captureTimeEditLoop(Store &store) {
         return TimeEditLoop{std::move(stored), std::move(region), start, end};
     }
     const auto settings = readTransportSettings(store);
-    if (!settings.loopEnabled) return std::nullopt;
+    if (!settings.loopEnabled && !settings.punchIn && !settings.punchOut) return std::nullopt;
     const auto start = settings.loopStartTicks, end = settings.loopEndTicks;
-    // Moving the active default authors a brace. The independent key already holds the switch.
+    // Moving the active default authors a brace without changing the separate switches.
     return TimeEditLoop{nullptr, {{"on", false}, {"start", start}, {"end", end}}, start, end};
 }
 
