@@ -7,6 +7,12 @@ Codex took the library seat on 27 November 2026.
 - TM-MD-04, TM-WT-01 and TM-WT-05. Run the prepared workstation fixtures on Live 12.4 and record the remaining measurements. This execution environment has no Live 12.4 host.
 - TM-WT-01. Enable the candidate in production playback after the timing rollout decision. The candidate currently has an opt-in engine path and measured comparison.
 
+## Windows landing fix, 28 November
+
+| Item | Diagnosis | Handoff |
+|---|---|---|
+| `adi_sample_swap_tests` in PR #846 | The watchdog on `bd60f9a51` named `library ranking`. The MSVC 19.52 Debug reproducer preserved the fixture's lambda capture and reported `array iterators incompatible` during filename lookup, before `querySamples` started. The Debug CRT assertion dialog accounted for the apparent hang. Hashing and SQLite enumeration had already completed. [Watchdog job](https://github.com/arieladi/Adi/actions/runs/46168876509/job/141052556416) · [Hosted reproducer](https://github.com/arieladi/Adi/actions/runs/46174348822/job/141069567107) | `seats/library-sample-swap-win-ci` is based on `land/basics-1128d`. Commit `d13316333` keeps a single static filename array and sends MSVC Debug assertions to stderr. The patch changes only the test fixture. Full Linux headless and hosted Windows fixture runs are in progress. [Fix commit](https://github.com/arieladi/Adi/commit/d133163335c7ad46aa733912c4b50619970d524c) |
+
 The current chain is `5354d28b5`, with `origin/main` `6aeeed1b1` and `wincheck/seats/library-chain` `e5ec63eff` merged. The full Linux headless `ctest -LE performance` gate passed all 296 selected suites in 187.01 s. All six validators passed. The Windows checker passed both native builds and 294 headless suites at its prior repaired head. The current integration has Linux gate results. [Windows checker](https://github.com/arieladi/Adi/blob/basics/wincheck-log/adi_daw/collab/basics/wincheck.md) · [libc++ checker](https://github.com/arieladi/Adi/blob/basics/libcxx-log/adi_daw/collab/basics/libcxx.md)
 
 The first proof, at `5bb8fdd5e` on `origin/main` `17a688803`, passed all 288 headless suites in 261.50 s, including the real-time stress suite and both acceptance suites. It used GCC 14.2 Debug with warnings as errors, Pd and acceptance enabled. All five validators passed. The continuation below builds on the 27 November reservations from `6f96847b0`.
