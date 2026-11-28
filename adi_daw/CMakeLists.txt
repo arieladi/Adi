@@ -2348,6 +2348,12 @@ add_executable(adi_freeze_group_tests tests/test_freeze_group.cpp)
 target_link_libraries(adi_freeze_group_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_freeze_group_tests COMMAND adi_freeze_group_tests)
 
+# ADR-0269: Undo proved by stored state before, after Undo and after Redo, with
+# step-free controls and a reopen in between.
+add_executable(adi_undo_sequence_tests tests/test_undo_sequences.cpp)
+target_link_libraries(adi_undo_sequence_tests PRIVATE adi_core adi_warnings)
+add_test(NAME adi_undo_sequence_tests COMMAND adi_undo_sequence_tests)
+
 add_executable(adi_track_bounce_tests tests/test_track_bounce.cpp)
 target_link_libraries(adi_track_bounce_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_track_bounce_tests COMMAND adi_track_bounce_tests)
