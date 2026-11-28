@@ -819,7 +819,51 @@ void stampBackupImage(SQLite::Database& database, const BackupImageStamp& metada
     stamp.bind(5, std::to_string(metadata.collisionIndex.value_or(0)));
     stamp.exec();
     finish.commit();
-    verifyBackupImage(database);
+    // The integrity check runs in writeFileCopy, after the media paths are rebased (verifyBackupCopy).
+}
+
+// A backup is a database only: it refers to the song's audio files. Each one the project reaches must be
+// reached from the backup's folder too, or the backup would restore to silence.
+struct MediaLink {
+    std::string name;
+    fs::path relative, hint;
+};
+
+std::map<std::int64_t, MediaLink> mediaLinks(SQLite::Database& database) {
+    std::map<std::int64_t, MediaLink> links;
+    SQLite::Statement rows(database, "SELECT id,orig_name,rel_path,abs_path_hint FROM main.media_files WHERE embedded=0");
+    while (rows.executeStep()) {
+        MediaLink link{rows.getColumn(1).getString(), {}, {}};
+        if (!rows.getColumn(2).isNull()) link.relative = media::pathFromUtf8(rows.getColumn(2).getString());
+        if (!rows.getColumn(3).isNull()) link.hint = media::pathFromUtf8(rows.getColumn(3).getString());
+        links.emplace(rows.getColumn(0).getInt64(), std::move(link));
+    }
+    return links;
+}
+
+// The places rebasePaths accepts, without hashing: the relative path, the implicit audio/ fallback, the hint.
+bool mediaLinkReaches(const fs::path& folder, const MediaLink& link) {
+    std::error_code error;
+    if (!link.relative.empty() && !link.relative.is_absolute() && fs::is_regular_file(folder / link.relative, error))
+        return true;
+    if (!link.name.empty() && fs::is_regular_file(folder / "audio" / media::pathFromUtf8(link.name).filename(), error))
+        return true;
+    return !link.hint.empty() && link.hint.is_absolute() && fs::is_regular_file(link.hint, error);
+}
+
+// The last step of every backup before it is published: SQLite's integrity check of the copy, and every
+// media file the project reached at the snapshot reached from the copy's folder. A file the project itself
+// has lost is not the backup's fault: the copy stays true to the project, and nothing is said.
+void verifyBackupCopy(SQLite::Database& copy, const fs::path& sourceFolder, const fs::path& copyFolder,
+                      const std::map<std::int64_t, MediaLink>& atSnapshot) {
+    const auto copied = mediaLinks(copy);
+    for (const auto& [id, link] : atSnapshot) {
+        if (!mediaLinkReaches(sourceFolder, link)) continue;
+        const auto found = copied.find(id);
+        if (found == copied.end() || !mediaLinkReaches(copyFolder, found->second))
+            throw std::runtime_error("the backup cannot reach the audio file " + link.name);
+    }
+    verifyBackupImage(copy);
 }
 
 std::optional<BackupImageStamp> readBackupStamp(SQLite::Database& database) {
@@ -1185,6 +1229,18 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
                 SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
             auto& destination = *database;
             snapshot(destination);
+            // A timed backup (stamped by backup::prepare, or by Store::writeProjectBackup's snapshot) is
+            // checked whole before it takes its name: integrity, and every audio file it refers to.
+            const auto stampedAsBackup = [&destination] {
+                try {
+                    return readBackupStamp(destination).has_value();
+                } catch (const SQLite::Exception&) {
+                    return false; // not an ADI image this check knows, as before a migration
+                }
+            };
+            const bool backupImage = major == kSchemaMajor &&
+                (pending ? pending->data_->backup.has_value() : stampedAsBackup());
+            const auto linksAtSnapshot = backupImage ? mediaLinks(destination) : std::map<std::int64_t, MediaLink>{};
             if (kind == StoreSaveKind::sessionCopy) renewProjectUuid(destination);
             checkSaveCancellation(stop);
             if (progress) progress({StoreSavePhase::relocating});
@@ -1211,6 +1267,9 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
                     clearBackupMarkers(destination);
                 if (pending && pending->data_->recoveringBackup)
                     verifyBackupImage(destination);
+                if (backupImage)
+                    verifyBackupCopy(destination, sourceFolder, media::projectFolder(destination).parent_path(),
+                                     linksAtSnapshot);
             }
             if (copyPolicy == StoreCopyPolicy::share) {
                 Store stagedStore(std::move(database), staged, false, {});

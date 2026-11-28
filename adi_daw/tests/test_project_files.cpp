@@ -9,6 +9,7 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/applied_batches.hpp"
 #include "adi/engine/session.hpp"
+#include "adi/check.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
@@ -27,6 +28,7 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <map>
 
 namespace {
 using namespace adi;
@@ -347,6 +349,101 @@ void backupsAfterTheClockGoesBack() {
     check(synced.ok && expired.size() == 2 &&
               std::ranges::none_of(expired, [&](const ProjectBackup& item) { return item.createdUtc == behindAgain; }),
           "clock set back: the stamp just written is kept on the synced-project path too");
+}
+
+// ADR-0271 ("to check in the code first"): a timed backup of an open project must be a true copy. A plain
+// copy of the open file misses what is still in the write-ahead file. Each backup is taken while edits are
+// being written, restored, and checked: SQLite's integrity check, ADI's own check with every audio file
+// hashed, and a state the project really had (its name and its count of journal entries agree).
+void backupWhileEditsAreWritten() {
+    using namespace std::chrono_literals;
+    Fixture fixture;
+    auto& store = *fixture.store;
+    // About 400 pages, so a copy takes several of SQLite's backup steps (128 pages each) and edits can
+    // land between them. Well under the 1000 pages after which SQLite folds the write-ahead file.
+    store.db().exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<300) "
+                    "INSERT INTO session_state(key,value) SELECT 'test.ballast.'||i,hex(randomblob(1024)) FROM n");
+    std::map<std::string, int> journalAt;
+    const auto edit = [&](const std::string& name) {
+        OpRequest rename;
+        rename.opType = "project.setName";
+        rename.payload = {{"name", name}};
+        if (!OpJournal(store).commit(rename).ok) throw std::runtime_error("edit the project: " + name);
+        journalAt[name] = store.db().execAndGet("SELECT count(*) FROM ops").getInt();
+    };
+    edit("Before the backup");
+
+    // The premise: the edit is still only in the write-ahead file, so a plain copy of the file misses it.
+    {
+        const auto plain = fixture.target("plain-copy", "Plain.adi");
+        std::ifstream in(fixture.source, std::ios::binary);
+        std::ofstream(plain, std::ios::binary) << in.rdbuf();
+        SQLite::Database copy(media::pathUtf8(plain), SQLite::OPEN_READWRITE);
+        check(copy.execAndGet("SELECT name FROM project").getString() != "Before the backup",
+              "backup while editing: a plain copy of the open project's file misses the newest edit");
+    }
+
+    const auto restoredState = [&](const fs::path& backupFile, const char* what) -> std::string {
+        fs::path restored;
+        const auto result = Store::restoreProjectBackup(fixture.source, backupFile, restored);
+        StoreError error{};
+        auto project = result.ok ? Store::open(restored, error, true) : nullptr;
+        if (!project) {
+            std::printf("restore (%s): %s\n", what, result.error.c_str());
+            return {};
+        }
+        const auto integrity = project->db().execAndGet("PRAGMA integrity_check").getString();
+        const auto report = checkProject(*project, true);
+        const auto name = project->db().execAndGet("SELECT name FROM project").getString();
+        const auto journal = project->db().execAndGet("SELECT count(*) FROM ops").getInt();
+        const auto known = journalAt.find(name);
+        const bool consistent = known != journalAt.end() && known->second == journal;
+        if (integrity != "ok" || !report.clean() || !resolves(*project) || !consistent) {
+            std::printf("restore (%s): integrity %s, check %s, name '%s', %d journal entries\n", what,
+                        integrity.c_str(), report.clean() ? "clean" : report.findings.front().detail.c_str(),
+                        name.c_str(), journal);
+            return {};
+        }
+        return name;
+    };
+
+    // The local path: backup::prepare pins a snapshot on the owner, the worker copies it with SQLite's
+    // backup interface while the owner goes on writing edits.
+    constexpr std::int64_t stamp = 1795737600000000;
+    backup::Job job;
+    const auto prepared = backup::prepare(store, stamp, job);
+    check(prepared.ok, "backup while editing: prepare the timed backup");
+    if (!prepared.ok) return;
+    for (int number = 1; number <= 3; ++number) edit("After the pin " + std::to_string(number));
+    auto writing = std::async(std::launch::async, [&job] { return backup::write(job); });
+    for (int number = 1; number <= 200 && writing.wait_for(0ms) != std::future_status::ready; ++number)
+        edit("While copying " + std::to_string(number));
+    const auto written = writing.get();
+    check(written.file.ok, "backup while editing: the timed backup is written while edits are committed");
+    if (!written.file.ok) {
+        std::printf("backup: %s\n", written.file.error.c_str());
+        return;
+    }
+    check(restoredState(written.path, "local") == "Before the backup",
+          "backup while editing: the restored backup is whole, reaches its audio and holds exactly the pinned state");
+
+    // The synced-project path (Store::writeProjectBackup): no pinned snapshot, SQLite's backup restarts
+    // when the project is written between its steps. Edits are spaced as a person's are, then stop.
+    auto syncedWriting = std::async(std::launch::async, [&fixture] {
+        return Store::writeProjectBackup(fixture.source, stamp + 1);
+    });
+    for (int number = 1; number <= 20 && syncedWriting.wait_for(2ms) != std::future_status::ready; ++number)
+        edit("While the synced copy runs " + std::to_string(number));
+    const auto synced = syncedWriting.get();
+    check(synced.ok, "backup while editing: the synced-project backup is written while edits are committed");
+    if (!synced.ok) {
+        std::printf("synced backup: %s\n", synced.error.c_str());
+        return;
+    }
+    const auto listed = Store::projectBackups(fixture.source);
+    const auto found = std::ranges::find_if(listed, [&](const ProjectBackup& item) { return item.createdUtc == stamp + 1; });
+    check(found != listed.end() && !restoredState(found->path, "synced").empty(),
+          "backup while editing: the restored synced-project backup is whole and a state the project had");
 }
 
 void copiesAndSwitches() {
@@ -819,5 +916,5 @@ void stagedFileSaves() {
     check(closed.empty(), "worker folds the old writable project after releasing the writer gate");
 }
 }
-int main(){try{projectBackups();backupFolderSpelling();automaticProjectBackups();backupsAfterTheClockGoesBack();copiesAndSwitches();sessionCopies();sharedCopyPrivacy();namedSaveAsKeepsMediaReferences();refusalsAndMissingMedia();readOnlySource();writeProtectedSource();historyBranches();symlinkedDestination();checkpointRelocation();unknownMajorAndReaders();stagedFileSaves();}catch(const std::exception& e){check(false,e.what());}
+int main(){try{projectBackups();backupFolderSpelling();automaticProjectBackups();backupsAfterTheClockGoesBack();backupWhileEditsAreWritten();copiesAndSwitches();sessionCopies();sharedCopyPrivacy();namedSaveAsKeepsMediaReferences();refusalsAndMissingMedia();readOnlySource();writeProtectedSource();historyBranches();symlinkedDestination();checkpointRelocation();unknownMajorAndReaders();stagedFileSaves();}catch(const std::exception& e){check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}
