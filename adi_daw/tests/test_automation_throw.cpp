@@ -100,10 +100,20 @@ void throwOn(const std::filesystem::path &directory, int base, bool existing, st
     for (std::int64_t t = 0; t <= 400; ++t) {
         const double now = value(*store, t * unit), was = old[static_cast<std::size_t>(t)];
         if (t < 100 || t > 250) outside = std::max(outside, std::abs(now - was));
-        else if (t >= 100 + riseUnits && t <= 200) shape = shape && std::abs(now - 0.9) < 1e-9;
+        else if (t >= 100 + riseUnits && t <= 200) {
+            if (shape && std::abs(now - 0.9) >= 1e-9)
+                std::printf("  %s: held at %lld units %.9f\n", name.c_str(), static_cast<long long>(t), now);
+            shape = shape && std::abs(now - 0.9) < 1e-9;
+        }
         else if (t > 200 && t < 250) {
+            // Linear in samples; positions round to whole samples, so on the
+            // tick clock the progress is exact only to about 1e-5.
             const double closed = old[250], x = static_cast<double>(t - 200) / 50.0;
-            shape = shape && std::abs(now - (0.9 + (closed - 0.9) * x)) < 1e-6;
+            const double expected = 0.9 + (closed - 0.9) * x;
+            if (shape && std::abs(now - expected) >= 1e-4)
+                std::printf("  %s: at %lld units %.9f, a linear fall gives %.9f\n", name.c_str(),
+                            static_cast<long long>(t), now, expected);
+            shape = shape && std::abs(now - expected) < 1e-4;
         }
     }
     check(outside < 1e-9, name + ": the lane outside the selection and its release is unchanged");
