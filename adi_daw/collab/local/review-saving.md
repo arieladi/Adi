@@ -19,6 +19,8 @@ this repository, never pushed. The review's own log stays on `origin/basics/revi
 | `08c3775c6` | **The chain's head did not build** (N1 of `ADI-local/review-of-the-three-reviews.md`, confirmed by the first check below: C2248 at `project_files.cpp:1110`). `backup::write` read `StoreFileSave`'s private `data_` and is no friend of it. `backup::prepare`, which is a friend, now also keeps the stamp in a public field `backup::Job::writtenUtc`, and `write` reads that. Logic of finding 3 unchanged. |
 | `849773bed` | **The timed backup reaches every audio file it refers to, and is proved restorable while edits are written.** See below. |
 | `960802e07` | The backup's check runs on the file as it will be published (after the checkpoint and the change of journal mode), with `PRAGMA integrity_check(1)` instead of `quick_check`. |
+| `1cf654653` | **A timed backup follows edits, Undo and Redo, not a click or Play** (N3; the review's suspected "timed backups follow any write"). The schedule's revision was `sqlite3_total_changes64` plus `data_version`, which a selection, Play or Stop also move. New `backup::revisionOf` in `src/adi/ui/project_backup_schedule.hpp`: the journal's last entry that is not ephemeral, the current branch's head, and `data_version` (a write by another connection still counts). `src/juce/ui_main.cpp` (window seat's file) uses it. Test `projectBackupRevision` in `tests/test_ui_document.cpp` (a core-labelled suite): selection, Play and Stop leave the revision; an edit and an Undo change it; Redo returns to the edited one. By reading, the selection check fails on the old revision (the review's finding 2 test shows a selection writes on that connection). **Decided:** ephemeral transport settings (loop, metronome, punch) no longer start a backup by themselves; they are still in the next one. |
+| `73f55ebbc` | **A song kept in a folder named "Backup" gets its timed backups** (the review's suspected item). `requestProjectBackup` (`ui_main.cpp`) judged a backup by its folder's name; now by its stamp, `backup::isBackup`. In the application's file only; no headless test reaches it (the review's note: a test needs the predicate moved next to `backup::Schedule`). |
 
 ### The timed backup is a true copy (the mission's step 2)
 
@@ -80,15 +82,18 @@ output" (`tests/test_render_queue.cpp:334-361`), and "hash mismatch leaves no pa
 | When | Head | Mode | Result |
 |---|---|---|---|
 | 23:10 | `d0ec0adef` (merge only) | all | **both builds failed**: C2248 `StoreFileSave::data_` at `project_files.cpp:1110-1111` (N1). No tests ran. |
-| (running) | `08c3775c6` | all | see below |
+| 00:49 | `08c3775c6` (N1 fixed) | all | Both builds passed (warnings as errors). Window: 4 of 4 suites passed. Core: 286 of 291 passed (one skipped, `adi_loudness_ffmpeg_tests`), 5 failed, none in this chain's code: `adi_link_playback_tests` (tempo/seek repair lines), `adi_scan_cache_tests` ("reliable changed stamp still retires only the typed automatic block during refresh"), `adi_recording_commands_tests` ("recording did not finish"), `adi_ui_document_tests` ("the document timer lands the take after device loss without another audio callback", "a new Freeze publishes its cache and configured tail in one step"), `adi_library_tests` (timeout at 121 s). `adi_project_files_tests` passed (findings 1 and 3). The build PC was shared by eight sessions; the run waited 34 min for a build place and `adi_ui_document_tests` took 613 s. Rerun alone below. |
 
 ## Unfinished
 
 - The full check of the newest head (`960802e07` or later): owed, see "Checks".
 - From the review's "Suspected" list, still open: a writable file in a folder that refuses new files (POSIX);
   the first Ctrl+S and the name "Untitled" (N6); a cancelled repeat of finding 2 leaving a stale copy
-  without its media; a song in a folder named "Backup" never backed up; timed backups after a mere click or
-  Play (N3); macOS NFC/NFD path spellings.
+  without its media; macOS NFC/NFD path spellings. (Built tonight: N3 and the "Backup" folder name.)
+- N6, the first Ctrl+S and "Untitled": not touched. The fix decides what a first save onto the unnamed
+  song's own file means (keep the file and drop the "unnamed" state, with its private-folder cleanup), in
+  the window's untitled life cycle (`ui_main.cpp` `requestSaveAs`, `ui_shell.cpp` `songProjectFile`),
+  which no headless test reaches; it needs the decision moved into a pure function first.
 - The recovery copy is not checked for reaching its audio (`restoreProjectBackup` into another Projects
   folder rebases the paths). The same `verifyBackupCopy` could run there; it needs the snapshot's links
   passed in, since the restore's snapshot clears the backup marks.
