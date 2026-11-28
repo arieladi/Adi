@@ -20,6 +20,10 @@
 #include <stdexcept>
 #include <thread>
 
+#if defined(_MSC_VER) && defined(_DEBUG)
+#include <crtdbg.h>
+#endif
+
 namespace {
 using namespace adi;
 using namespace adi::library;
@@ -116,9 +120,12 @@ void swapInPlayingProject() {
         std::vector<SimilarSampleCandidate> candidates;
         std::vector<const SampleAnalysis *> measurements;
         for (const auto &entry : entries) {
+            stage("find an indexed filename");
             const auto name = std::ranges::find(names, entry.relativePath);
             if (entry.present && name != names.end()) {
+                stage("make the candidate path");
                 candidates.push_back({root / *name, entry.hash});
+                stage("subtract the candidate iterator");
                 measurements.push_back(&analysis[static_cast<std::size_t>(name - names.begin())]);
             }
         }
@@ -126,7 +133,9 @@ void swapInPlayingProject() {
         query.rank = SampleQueryRank::Similar;
         query.reference = &analysis[0];
         std::vector<SampleQueryMatch> matches;
+        stage("execute Similar query");
         querySamples(measurements, query, matches);
+        stage("collect Similar matches");
         std::vector<SimilarSampleCandidate> ranked;
         for (const auto &match : matches)
             ranked.push_back(candidates[match.row]);
@@ -264,6 +273,13 @@ void callbackRefusal() {
 } // namespace
 
 int main() {
+#if defined(_MSC_VER) && defined(_DEBUG)
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+    _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
     startWatchdog();
     try {
         stage("callback refusal");

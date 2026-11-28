@@ -1,0 +1,35 @@
+name: Sample swap Windows diagnostic
+on:
+  push:
+    branches: [diagnose/library-sample-swap-win-ci]
+permissions:
+  contents: read
+jobs:
+  rank:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile the ranking slice
+        run: |
+          cmake -S adi_daw/.sample-swap-ci -B rank-build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build rank-build --config Debug --parallel 2
+      - name: Run the ranking slice
+        timeout-minutes: 2
+        run: rank-build/Debug/sample_swap_diagnostic.exe
+  fixture:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the pinned dependencies
+        shell: bash
+        run: bash adi_daw/tools/fetch_external.sh --build-only
+      - name: Build the sample swap fixture
+        run: |
+          cmake -S adi_daw -B fixture-build -DCMAKE_BUILD_TYPE=Debug
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build fixture-build --config Debug --parallel 4 --target adi_sample_swap_tests
+      - name: Run the sample swap fixture
+        run: ctest --test-dir fixture-build -C Debug -R "^adi_sample_swap_tests$" -V --timeout 120
