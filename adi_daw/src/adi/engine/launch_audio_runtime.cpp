@@ -877,8 +877,7 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
             // A shared inverse preserves the captured run anchor even when the
             // authored event rounds down to this sample.
             const auto sampledTick = previous.tickAtSample(previous.clock,clockSample_);
-            if (sampledTick > tick || (nativeWithSavedStop && sampledTick != tick) ||
-                candidate.tickAtSample(candidate.clock,clockSample_) != sampledTick) {
+            if (sampledTick > tick || candidate.tickAtSample(candidate.clock,clockSample_) != sampledTick) {
                 finish();
                 return false;
             }

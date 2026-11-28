@@ -869,8 +869,9 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
                 "refusal leaves the old native run and phase active");
         if (stopped) {
             const auto& edge = playback.transitions[2];
+            const auto manualTick = back ? pcm.oldInverse : bar;
             require(edge.track == 2 && edge.oldRun == old[1].run && edge.newClip == 0 &&
-                    edge.sample == clock.cut && edge.tick == bar && edge.arrangement == back &&
+                    edge.sample == clock.cut && edge.tick == manualTick && edge.arrangement == back &&
                     after[1].clip == 0 && after[1].run == 0,
                     "the independent Stop or Back executes exactly once with the old clock");
         } else {
@@ -901,33 +902,48 @@ void exerciseNativeTimedCut() {
     }
 }
 
-void exerciseRoundedNativeTimedCut() {
+void exerciseRoundedNativeTimedCut(bool savedRawStop) {
+    const auto* rawAction = savedRawStop ? "Stop" : "Start";
     constexpr Clock down{89302,129,143,true};
-    const auto resident = renderNativeCut(NativeCut::Warm,true,false,down);
-    const auto paged = renderNativeCut(NativeCut::Warm,false,false,down);
+    const auto resident = renderNativeCut(NativeCut::Warm,true,savedRawStop,down);
+    const auto paged = renderNativeCut(NativeCut::Warm,false,savedRawStop,down);
     require(paged.oldInverse < bar && paged.selectedInverse == paged.oldInverse &&
             paged.nativeCue == paged.oldCue && paged.nativeCue == resident.nativeCue &&
             paged.left == resident.left && paged.right == resident.right,
             "rounded-down native placement preserves the captured source phase and exact resident PCM");
-    const auto oldDown = renderNativeCut(NativeCut::ColdNative,true,false,down);
-    const auto coldDown = renderNativeCut(NativeCut::ColdNative,false,false,down);
+    const auto oldDown = renderNativeCut(NativeCut::ColdNative,true,savedRawStop,down);
+    const auto coldDown = renderNativeCut(NativeCut::ColdNative,false,savedRawStop,down);
     require(coldDown.left == oldDown.left && coldDown.right == oldDown.right,
             "a genuinely cold rounded-down cue preserves both old runs and PCM");
-    std::printf("Rounded-down mixed native cue %lld ticks, shared inverse offset %lld ticks, exact stereo PCM\n",
-                static_cast<long long>(paged.nativeCue),static_cast<long long>(paged.oldInverse - bar));
+    std::printf("Rounded-down native plus raw %s: cue %lld ticks, shared inverse %lld ticks, exact stereo PCM\n",
+                rawAction,static_cast<long long>(paged.nativeCue),static_cast<long long>(paged.oldInverse - bar));
+    if (savedRawStop) {
+        const auto oldIdle = renderNativeCut(NativeCut::IdleRaw,true,true,down);
+        const auto idle = renderNativeCut(NativeCut::IdleRaw,false,true,down);
+        require(idle.left == oldIdle.left && idle.right == oldIdle.right,
+                "an idle raw track keeps its exact old-clock state and PCM");
+        for (const auto mode : {NativeCut::TiedStop,NativeCut::TiedBack}) {
+            const auto oldManual = renderNativeCut(mode,true,true,down);
+            const auto manual = renderNativeCut(mode,false,true,down);
+            require(manual.left == oldManual.left && manual.right == oldManual.right,
+                    "the tied manual command preserves the exact old-clock PCM");
+            std::printf("Rounded-down native plus saved raw Stop, tied %s: exact old-clock stereo PCM\n",
+                        mode == NativeCut::TiedBack ? "Back" : "Stop");
+        }
+    }
 
     constexpr Clock up{90709,127,143,true};
-    const auto independent = renderNativeCut(NativeCut::Warm,true,false,up);
+    const auto independent = renderNativeCut(NativeCut::Warm,true,savedRawStop,up);
     require(independent.oldInverse > bar && independent.selectedInverse != independent.oldInverse &&
             independent.nativeCue != independent.oldCue,
             "rounded-up resident preparation observes a different source cue from the captured old run");
-    const auto oldUp = renderNativeCut(NativeCut::RoundedUpGuard,true,false,up);
-    const auto heldUp = renderNativeCut(NativeCut::RoundedUpGuard,false,false,up);
+    const auto oldUp = renderNativeCut(NativeCut::RoundedUpGuard,true,savedRawStop,up);
+    const auto heldUp = renderNativeCut(NativeCut::RoundedUpGuard,false,savedRawStop,up);
     require(heldUp.left == oldUp.left && heldUp.right == oldUp.right,
             "divergent rounded-up clocks preserve both old runs and exact stereo PCM");
     const auto delta = independent.nativeCue - independent.oldCue;
-    std::printf("Rounded-up mixed native cue differs by %lld ticks (%.6f raw frames); kept at old clock\n",
-                static_cast<long long>(delta),
+    std::printf("Rounded-up native plus raw %s: cue differs by %lld ticks (%.6f raw frames); kept at old clock\n",
+                rawAction,static_cast<long long>(delta),
                 static_cast<double>(delta) * (rate/2) / static_cast<double>(textproj::kPPQ));
 }
 
@@ -942,6 +958,7 @@ void runTimedRawSceneTests() {
     exerciseIdleSavedStart();
     exerciseExpiredRenderHandle();
     exerciseNativeTimedCut();
-    exerciseRoundedNativeTimedCut();
+    exerciseRoundedNativeTimedCut(false);
+    exerciseRoundedNativeTimedCut(true);
 }
 } // namespace adi::test
