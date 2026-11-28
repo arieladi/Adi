@@ -245,10 +245,8 @@ void launchQuantizeOnPerformedRamp() {
         require(OpJournal(*fixture.store).commit(press).ok,"queue the clip before the performed clock exists");
         Render render{session};
         render.block();
-        {
-            auto clock = session.beginRender();
-            require(render.size == 0 && clock.sampleAtTick(2*quarter) == oldDue,"the original ramp leaves an outstanding launch");
-        }
+        const auto originalDeadline = session.beginRender().sampleAtTick(2*quarter);
+        require(render.size == 0 && originalDeadline == oldDue,"the original ramp leaves an outstanding launch");
         if (!session.setExternalTempoAt(*fixture.store,tempo,3*quarter/2))
             throw std::runtime_error(session.error());
         for (auto at = start+blockSize; at <= due; at += blockSize) {
