@@ -2009,6 +2009,7 @@ class AdiApplication final : public juce::JUCEApplication,
             if (ok) {
                 deviceClipboard_.clear();
                 deviceClipboard_.push_back(std::move(copy));
+                deviceClipboardGeneration_ = commands_->claimClipboard();
             }
             if (root_)
                 root_->say(ok ? std::string{} : document_->error());
@@ -2021,11 +2022,13 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         root->devices.copySelection = [this](std::span<const DevicePanelData> selection, bool cut) {
             const bool ok = document_->copyDevices(selection, deviceClipboard_, cut);
+            if (ok)
+                deviceClipboardGeneration_ = commands_->claimClipboard();
             if (root_) root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
         root->devices.paste = [this](std::int64_t track, std::optional<std::int64_t> before) {
-            const bool copied = !deviceClipboard_.empty();
+            const bool copied = !deviceClipboard_.empty() && deviceClipboardGeneration_ == commands_->clipboardGeneration();
             const bool ok = copied && document_->pasteDevices(deviceClipboard_, track, before);
             if (!ok && root_)
                 root_->say(copied ? document_->error() : std::string("Copy a device first."));
@@ -2045,7 +2048,9 @@ class AdiApplication final : public juce::JUCEApplication,
             if (root_) root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
-        root->devices.holdsCopy = [this] { return !deviceClipboard_.empty(); };
+        root->devices.holdsCopy = [this] {
+            return !deviceClipboard_.empty() && deviceClipboardGeneration_ == commands_->clipboardGeneration();
+        };
         // SC-325: a plug-in's expression route chosen from its menu is remembered for that plug-in in the
         // application's registry (ADR-0134 d7), the default its next instance starts with.
         root->devices.rememberRoute = [this](const DevicePanelData &target, engine::RouteChoice route) {
@@ -3831,6 +3836,7 @@ class AdiApplication final : public juce::JUCEApplication,
     // Live's device clipboard (manual 23.2.1): the app's, so a copy outlives the document it came
     // from; the engine refuses a paste into another project and says so.
     std::vector<adi::DeviceCopy> deviceClipboard_;
+    std::uint64_t deviceClipboardGeneration_ = 0;
     struct SwapTarget {
         DevicePanelData expected;
         std::optional<std::int32_t> slot;

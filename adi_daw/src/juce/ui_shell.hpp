@@ -331,6 +331,10 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         }
     };
     ClipClipboard &clipClipboard() noexcept { return clipClipboard_; }
+    void putClipCopy(decltype(ClipClipboard::held) copy);
+    // A new copy replaces the last one. The note and device editors check this generation on Paste.
+    std::uint64_t claimClipboard();
+    std::uint64_t clipboardGeneration() const noexcept { return clipboardGeneration_; }
     // Each window's interface zoom, kept per window and per display in `window.zoom` (N4;
     // ADR-0129 d3, ADR-0203 d11): what was kept for that window on that display, if anything;
     // and keeping a window's zoom there, saved at once.
@@ -365,6 +369,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     bool linkLoop_ = false;
     bool splitAll_ = true;
     ClipClipboard clipClipboard_;
+    std::uint64_t clipboardGeneration_ = 0;
 };
 // WIN-04: the Settings window's Shortcuts page, in place of the shortcuts.overrides row: JUCE's key
 // mapping editor on the application's commands, under Live's menus, in the theme's colours. Each change

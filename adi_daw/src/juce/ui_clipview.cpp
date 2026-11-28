@@ -626,6 +626,12 @@ bool NoteEditor::fitToRange() {
     }));
 }
 bool NoteEditor::copySelected() {
+    return copyOrCutSelected(false);
+}
+bool NoteEditor::cutSelected() {
+    return copyOrCutSelected(true);
+}
+bool NoteEditor::copyOrCutSelected(bool cut) {
     const auto *clip = panel.details();
     if (clip == nullptr || !anySelected())
         return false;
@@ -656,23 +662,30 @@ bool NoteEditor::copySelected() {
         first = std::min(first, n.startTicks);
     for (auto &n : copied)
         n.startTicks -= first;
+    auto shown = panel.shownClips();
+    const auto edited = clip->id;
+    if (cut) {
+        auto edit = across([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            return deleteNotes(of, ids);
+        });
+        for (auto &op : edit.ops)
+            op.label = edit.ops.size() == 1 ? "Cut Note" : "Cut Notes";
+        if (!commit(std::move(edit)))
+            return false;
+    }
     panel.noteClipboard = std::move(copied);
     panel.noteClipboardClips = std::move(from);
-    panel.noteClipboardShown = panel.shownClips();
-    panel.noteClipboardEdited = clip->id;
+    panel.noteClipboardShown = std::move(shown);
+    panel.noteClipboardEdited = edited;
+    panel.noteClipboardGeneration = panel.root.commands().claimClipboard();
     return true;
 }
-bool NoteEditor::cutSelected() {
-    if (!copySelected())
-        return false;
-    auto cut = across([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) { return deleteNotes(of, ids); });
-    for (auto &o : cut.ops)
-        o.label = cut.ops.size() == 1 ? "Cut Note" : "Cut Notes";
-    return commit(std::move(cut));
+bool NoteEditor::hasNoteCopy() const {
+    return !panel.noteClipboard.empty() && panel.noteClipboardGeneration == panel.root.commands().clipboardGeneration();
 }
 bool NoteEditor::paste() {
     const auto *clip = panel.details();
-    if (clip == nullptr || panel.noteClipboard.empty())
+    if (clip == nullptr || !hasNoteCopy())
         return false;
     // At the insert marker or the time selection's start, else at the clip's start; into the clip being edited.
     const auto window = ClipWindow::of(*clip);
@@ -1704,7 +1717,7 @@ NoteEditor::ContextEntry NoteEditor::contextEntry(int item) const {
     case kCopy:
         return {"Copy", notes};
     case kPaste:
-        return {"Paste", !panel.noteClipboard.empty()};
+        return {"Paste", hasNoteCopy()};
     case kDuplicate:
         return {"Duplicate", !selected_.empty()};
     case kDelete:
