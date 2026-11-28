@@ -140,13 +140,15 @@ void retainedLoopRange() {
         const auto result = OpJournal(*source.store).commit(request);
         if (!result.ok)
             throw std::runtime_error(result.error);
+        return result.seqs.front();
     };
-    move(960, 2880);
+    const auto first = move(960, 2880);
     move(3840, 7680);
     UndoRetentionPolicy policy;
     policy.maxTransactions = 1;
     const auto compacted = History(*source.store).setUndoRetentionPolicy(policy);
-    check(compacted.ok && compacted.removedOps == 1, "position fixture compacts its oldest step");
+    check(compacted.ok && compacted.baseSeq == first && compacted.transactions == 1,
+          "position fixture keeps its oldest range as a checkpoint and one step for replay");
     target.store->db().exec("INSERT INTO session_state(key,value) VALUES('transport.loopEnabled','true')");
     const auto restored = History::restoreReplayBase(*source.store, *target.store);
     const auto initial = readTransportSettings(*target.store);
