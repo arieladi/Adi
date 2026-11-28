@@ -1644,13 +1644,15 @@ static bool hasWholeAbsoluteSource(const rows::Clip& clip, const rows::AudioClip
     return rate && samplesAtNs(*clip.lengthNs,*rate) == audio.srcLenFrames;
 }
 
-static std::optional<std::uint64_t> boundedAbsoluteAttachmentFileFrames(const rows::Clip& clip,
-    const rows::AudioClip& audio, std::span<const rows::Media> allMedia, std::uint32_t rate) {
-    // Only infer pins for a native window that the paged reader can prime
-    // completely. Preparation verifies the actual opened source afterward.
+static std::optional<std::uint64_t> absoluteAttachmentFileFrames(const rows::Clip& clip,
+    const rows::AudioClip& audio, std::span<const rows::Media> allMedia, std::uint32_t rate,
+    bool allowLongLegato) {
+    // Short windows prime completely. A long Legato destination primes at
+    // Start and requires the existing lease before entering another phase.
+    // Preparation verifies the actual opened source in either case.
     if (!hasUntrimmedAbsoluteRegion(clip) || clip.aliasOf || clip.loopBeginNs || clip.loopEndNs || audio.reverse ||
         audio.transposeSemis != 0 || audio.srcStartFrames < 0 || audio.srcLenFrames <= 0 ||
-        audio.srcLenFrames > 3 * ClipPlayback::readAheadFrames(rate)) return {};
+        (!allowLongLegato && audio.srcLenFrames > 3 * ClipPlayback::readAheadFrames(rate))) return {};
     const auto media = std::ranges::find(allMedia,audio.mediaId,&rows::Media::id);
     if (media == allMedia.end() || media->sampleRate != rate || !media->frames || *media->frames <= audio.srcLenFrames ||
         audio.srcStartFrames > *media->frames || audio.srcLenFrames > *media->frames - audio.srcStartFrames ||
@@ -1941,7 +1943,8 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
             auto sourceEndNs = clip->sourceEndNs;
             const auto attachedFileFrames = usePins && audioRow != original.rows.audioClips.end() &&
                 !setting.ramMode && !slot.fade && slot.mode == LaunchMode::Trigger
-                ? boundedAbsoluteAttachmentFileFrames(*clip,*audioRow,original.rows.media,rate) : std::nullopt;
+                ? absoluteAttachmentFileFrames(*clip,*audioRow,original.rows.media,rate,
+                                               slot.legato && !setting.follow.enabled) : std::nullopt;
             if (usePins && audioRow != original.rows.audioClips.end() &&
                 (attachedFileFrames || hasWholeAbsoluteSource(*clip,*audioRow,original.rows.media))) {
                 sourceStartNs = 0;
