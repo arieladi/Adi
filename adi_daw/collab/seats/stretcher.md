@@ -13,7 +13,7 @@ The Windows checker built both configurations at primary `e53968a5a` and passed 
 
 The post-main companion at `459e49c61` passed all 311 Windows headless suites and the JUCE job. Its full CI run reported a separate Apple Clang error in the Session capture frame comparison. The local fix is `5c3a3124e`. [Companion CI](https://github.com/arieladi/Adi/actions/runs/46059712374)
 
-The complete Linux `ctest -LE performance` gate at primary `c99b1ac10` passed all 296 suites in 606.55 seconds. All five validators passed. The next whole primary at `e3e6506bb` passed all 296 suites in 680.42 seconds and all five validators. The newer primary is building for another complete gate.
+The complete Linux `ctest -LE performance` gate at primary `c99b1ac10` passed all 296 suites in 606.55 seconds. All five validators passed. The next whole primary at `e3e6506bb` passed all 296 suites in 680.42 seconds and all five validators. The exact `b5eeac9b6` whole run passed 295 of 296 suites in 500.10 seconds. AAC import reported `decode.no_space` while the workspace cache volume was below its 2 GiB default free-space floor. A fresh full run remains due.
 
 The whole Linux gate at companion `db22b1318` passed 320 of 321 suites in 689.18 seconds. Its sole failure was the same TransportInfo oracle. The corrected exact companion `d924fdf38` passed all 321 suites in 691.12 seconds and all five validators. The newer companion is building for another complete gate.
 
@@ -214,6 +214,8 @@ The exact primary `b365d79bc` passed all 165 checks in the real two-peer Link pr
 The first slice touched `src/adi/engine/clip_playback.cpp` for source demand, page publication, physical delay and clip diagnostics. `CMakeLists.txt` registers the engines and tests. `docs/ENGINE-WARP.md` records the playback contract. The Warp work requires no format, operation or register reservation.
 
 `c3f023f8f` passed all 281 CTest suites and all five validators under GCC 14.2 Debug with `ADI_WERROR=ON`. Test binaries were linked with debug symbols stripped to fit the workspace disk. The first full run caught a source-phase change after nanosecond placement splits. The follow-up commit restores the canonical musical origin, and all 445 placement checks pass, including sample-exact Redo. In the Session latency proof the dry track received exactly 2,048 frames of delay. Complex was 22 frames (0.458 ms) from the dry landmark during the ramp and after stop/seek. The silent middle second measured zero RMS.
+
+| TM-WT-04 paged lease audit on a live lease | Read the worker claim flags while the loop cue lease is held. Release it after taking the observation. | The focused control keeps both mandatory PCM pages exact through an unrelated read. Once released, the same worker can reclaim the page. The previous fixture could sample that legitimate post-release claim. The complete focused persisted launch target passed with the test correction and the long-attachment candidate. | `e57dcc5fd` on the companion. Exact whole gate queued. |
 
 ## For win and remaining integration
 
