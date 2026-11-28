@@ -93,10 +93,12 @@ public:
         return player->linearRePitchExtent();
     }
 
-    [[nodiscard]] std::optional<double> fixedSourcePhase(Placement placement, std::int64_t frame) const noexcept {
-        if (framesPerTick_ == 0 || !placement || frame < placement.firstFrame || frame >= placement.endFrame) return {};
+    [[nodiscard]] std::optional<double> sourcePhaseAt(Placement placement, std::int64_t frame) const noexcept {
+        if (loopLength_ != 0 || reverseEndTick_ != 0 || !placement ||
+            frame < placement.firstFrame || frame >= placement.endFrame) return {};
         const auto view = clockView(placement,0);
-        return static_cast<double>(view.processorFrame(frame)) / framesPerTick_;
+        const auto clock = view.clock();
+        return clock.tickAtFrame(clock.context,static_cast<double>(view.processorFrame(frame)));
     }
 
     [[nodiscard]] Placement launchAtFrame(std::int64_t frame, double sourceTick, std::int64_t logicalEnd) const noexcept {
@@ -104,7 +106,7 @@ public:
             logicalEnd <= 0 || static_cast<double>(logicalEnd) > endTick_) return {};
         const auto project = tempo_.tickAtFrame(static_cast<double>(frame));
         auto placement = launchAt(project,sourceTick);
-        if (!placement || placement.firstFrame != frame || project-placement.sourceOrigin != sourceTick) return {};
+        if (!placement || placement.firstFrame != frame || sourcePhaseAt(placement,frame) != sourceTick) return {};
         const auto end = tempo_.frameAtTick(placement.sourceOrigin+static_cast<double>(logicalEnd));
         if (!std::isfinite(end) || end >= 0x1p50 || end < static_cast<double>(frame)) return {};
         placement.endFrame = std::min(placement.endFrame,static_cast<std::int64_t>(std::llround(end)));

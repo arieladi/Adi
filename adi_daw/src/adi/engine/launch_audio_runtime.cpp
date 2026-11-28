@@ -1169,7 +1169,7 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
                 const auto oldGeometry = oldPlayer->linearRePitchExtent(before->endTick);
                 const auto newGeometry = native->player().linearRePitchExtent(after->endTick);
                 const auto oldPlacement = oldPlayer->launchAt(static_cast<double>(anchor->first),static_cast<double>(anchor->second));
-                const auto phase = oldPlayer->fixedSourcePhase(oldPlacement,clockSample_);
+                const auto phase = oldPlayer->sourcePhaseAt(oldPlacement,clockSample_);
                 if (!oldGeometry || oldGeometry != newGeometry || !phase ||
                     *phase < static_cast<double>(after->startTick) || *phase >= static_cast<double>(after->endTick)) {
                     finish();
