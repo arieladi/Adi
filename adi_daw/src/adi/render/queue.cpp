@@ -530,10 +530,13 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
                 const auto idOfParent = *parent->parentId;
                 parent = std::find_if(tracks.begin(), tracks.end(), [idOfParent](const auto& t) {return t.id==idOfParent;});
             }
-            const engine::WarpArrangementClock tempo(model.tempo,job.session.sampleRate);
-            if (job.regionId) resolveRegion(job, model, tempo, names);
-            names.bpm = textproj::renderF64(tempo.bpmAt(tempo.secondsToTicks(
-                static_cast<double>(job.beginSample) / job.session.sampleRate)));
+            if (job.regionId) {
+                const engine::WarpArrangementClock tempo(model.tempo,job.session.sampleRate);
+                resolveRegion(job, model, tempo, names);
+            }
+            const auto bpm = session.offlineTempoAtSample(job.beginSample);
+            if (!bpm) throw std::runtime_error("export has no prepared tempo at its range start");
+            names.bpm = textproj::renderF64(*bpm);
             result.snapshot = RenderSnapshot{journalHead, job.source, job.beginSample, job.endSample,
                 job.session.sampleRate, job.regionId, names};
             snapshot.commit();

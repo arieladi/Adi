@@ -457,6 +457,9 @@ public:
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
 
+    /// Owner-only read of the isolated offline graph's tempo at a physical frame.
+    [[nodiscard]] std::optional<double> offlineTempoAtSample(std::int64_t sample) const noexcept;
+
     /// Resolve a direct wet stem endpoint on an isolated offline session.
     /// PostFader is before the parent's console encoder; PreFader is after
     /// this track's effects (not dry). No graph mutation or extra DSP node.

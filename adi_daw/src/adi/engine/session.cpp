@@ -1079,6 +1079,12 @@ Node* Session::tapFor(std::int64_t trackId, Tap tap) {
     return strip;
 }
 
+std::optional<double> Session::offlineTempoAtSample(std::int64_t sample) const noexcept {
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    if (!timing || timing->spec.performanceState || sample < 0) return std::nullopt;
+    return timing->tempoClock.bpmAt(timing->scheduledTickAt(sample));
+}
+
 std::optional<OfflineOutput> Session::offlineOutput(std::int64_t trackId, OfflineTap point) {
     if (point != OfflineTap::PreFader && point != OfflineTap::PostFader)
         return std::nullopt;
