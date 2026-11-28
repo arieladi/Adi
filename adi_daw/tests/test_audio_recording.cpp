@@ -880,12 +880,14 @@ void freeSpaceBeforeAndDuring() {
           result->frames>=8 && result->frames<offered.size(),
           "a nearly full disk stops the take and offers what was recorded");
     if(result) {
-        std::vector<float> heard(static_cast<std::size_t>(result->frames));
-        audio::WavReader reader(result->tracks.at(0).file);
-        check(reader.frames()==result->frames &&
-              reader.read(heard.data(),static_cast<std::uint32_t>(heard.size()))==result->frames &&
-              std::equal(heard.begin(),heard.end(),offered.begin()),
-              "every frame the stopped take accepted is in its file");
+        {
+            std::vector<float> heard(static_cast<std::size_t>(result->frames));
+            audio::WavReader reader(result->tracks.at(0).file);
+            check(reader.frames()==result->frames &&
+                  reader.read(heard.data(),static_cast<std::uint32_t>(heard.size()))==result->frames &&
+                  std::equal(heard.begin(),heard.end(),offered.begin()),
+                  "every frame the stopped take accepted is in its file");
+        }
         result->discard();
     }
 }
