@@ -347,18 +347,22 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     const auto explicitLimit = scheduled && !ordinaryWrapCandidate
         ? static_cast<std::int64_t>(wraps.positions.size()) : 1;
     if (resets <= explicitLimit || resets > (exactCueTickLimit-restart.tick)/step) return wraps;
+    const auto gridAtEnd = scheduled && looping && savedSpan == step;
+    const auto firstGridAtEnd = scheduled && looping && untilEnd == untilFirst;
+    const auto savedMinimumFrames = period + (gridAtEnd ? 0 : 1);
+    if ((gridAtEnd || firstGridAtEnd) && !pages.player().sourceEndAtLeast(sourceEnd)) return wraps;
     std::array<LaunchWarpPosition,kMaximumLaunchWarpCueWraps-2> ordinaryWraps;
     std::size_t ordinaryCount = 0;
     auto demandStartTick = restart.tick;
     auto demandStartFrame = first;
     std::optional<LaunchWarpPosition> lastOrdinary;
     if (scheduled && looping) {
-        // Leave a full sample between grid and Loop End even when source
-        // ticks fall between samples. Keep two placements for saved Start
-        // and prove each earlier Loop Begin placement separately.
+        // A held grid owns an exact End tie. Otherwise leave a full
+        // sample between the grid and Loop End, including fractional
+        // source ticks. Prove each earlier Loop Begin separately.
         const auto sampleTicks = (tickUnits+frameUnits-1)/frameUnits;
         const auto lastResetTick = restart.tick+(resets-1)*step;
-        if (savedSpan-step < sampleTicks ||
+        if ((!gridAtEnd && savedSpan-step < sampleTicks) ||
             untilEnd > exactCueTickLimit-position.anchorTick || savedSpan > exactCueTickLimit-lastResetTick)
             return wraps;
         if (ordinaryWrapCandidate) {
@@ -396,7 +400,7 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
                     block.sampleAtTick(block.clock,lastWrapTick) != lastWrapFrame) return wraps;
                 lastOrdinary = LaunchWarpPosition{lastWrapFrame,lastWrapTick,slot.loopStartTick};
             }
-        } else if (untilEnd-untilFirst < sampleTicks) {
+        } else if (!firstGridAtEnd && untilEnd-untilFirst < sampleTicks) {
             return wraps;
         }
     }
@@ -420,8 +424,9 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
             if (!pages.player().sourceEndsAt(sourceEnd) || inherited.endFrame != first || saved.endFrame != first+period ||
                 period < fadeFrames || (spills && !allowCarriedFade)) return wraps;
             if (spills) wraps.carryFadeAt = lastReset;
-        } else if (inherited.endFrame < inheritedEnd || saved.endFrame <= first+period) {
-            // Leave a sample past each scheduled span for independent End rounding.
+        } else if (inherited.endFrame < inheritedEnd ||
+                   saved.endFrame < first+savedMinimumFrames) {
+            // A non-tied grid still needs one sample beyond the saved span.
             return wraps;
         }
     }
@@ -438,7 +443,8 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
                                                                 static_cast<double>(restart.sourceTick));
             const auto partial = pages.player().launchAt(static_cast<double>(lastOrdinary->anchorTick),
                                                          static_cast<double>(lastOrdinary->anchorSourceTick));
-            if (!representative || representative.endFrame <= demandStartFrame+period || !partial || partial.endFrame < first)
+            if (!representative || representative.endFrame < demandStartFrame+savedMinimumFrames ||
+                !partial || partial.endFrame < first)
                 return wraps;
         }
     }
