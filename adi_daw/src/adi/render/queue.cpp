@@ -406,8 +406,12 @@ std::uint64_t detail::backgroundPcmBytes(std::uint64_t frames, std::int32_t chan
 }
 
 std::uint64_t detail::backgroundImageBytes(const Store& store) {
-    const auto pages = store.db().execAndGet("PRAGMA main.page_count").getInt64();
-    const auto pageSize = store.db().execAndGet("PRAGMA main.page_size").getInt64();
+    SQLite::Statement count(store.db(), "PRAGMA main.page_count");
+    SQLite::Statement size(store.db(), "PRAGMA main.page_size");
+    if (!count.executeStep() || !size.executeStep())
+        throw BackgroundDiskRefusal("The background render could not measure its project image.");
+    const auto pages = count.getColumn(0).getInt64();
+    const auto pageSize = size.getColumn(0).getInt64();
     // Allow for the private SQLite image and its rollback/WAL data while rebasing media hints.
     return 3u * static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(pageSize);
 }
