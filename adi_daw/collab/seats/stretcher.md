@@ -243,6 +243,8 @@ The first slice touched `src/adi/engine/clip_playback.cpp` for source demand, pa
 
 | TM-TT-01 pending clip launch through an external tempo splice | Queue a Quarter clip on the stored linear ramp before applying either faster or slower performed tempo within the unfinished interval. | The focused 48 kHz test keeps the authored tick at quarter two. Its pre-edit deadline 54,925 moves to 53,217 at 150 BPM or 64,189 at 70 BPM. There is exactly one stereo transition at the new sample, every prelaunch frame stays silent, and both stored tempo rows keep their original values. Zero callback allocations and file I/O. | Local `6549bc502`. Exact whole gate and publishing pending. |
 
+| TM-WT-04 shared stereo phase at shifted R3 tile seams | Audit both real padded tile tails and compare one common lag chosen by the lower channel correlation. | Scratch parity improves from three to seven of twelve local level cases, preserves all six zero-shift hashes, and keeps exact polarity on four inverted stereo controls. A 44.1 kHz Complex seam still measures 1.869 dB at the best shared lag, with individual channel optima 50.5 samples apart. The independent 48 kHz dip and both onset misses remain. | Scratch evidence. The selector stays outside the chain. |
+
 ## For win and remaining integration
 
 - TM-TT-01 is stacked on this chain from `engine/tm-tt01-tempo-ramps-current` at `7c37df259`. Land the dependency ahead of or with this chain. `src/adi/engine/tempo_map.cpp` shares its ramp integral with the Warp index. `src/adi/render/queue.cpp` propagates named clip failures.
