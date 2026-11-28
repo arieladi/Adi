@@ -1323,12 +1323,13 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
                 allocated.reserve("clips",pass.clip);
             }
             sources.push_back({wanted.passes.front().clip,wanted.media,{},wanted.trackName});trackIds.push_back(trackId);
-            SQLite::Statement existing(store.db(),"SELECT id FROM lanes WHERE track_id=? AND kind='take' ORDER BY ord,id");
+            SQLite::Statement existing(store.db(),"SELECT id,muted FROM lanes WHERE track_id=? AND kind='take' ORDER BY ord,id");
             existing.bind(1,trackId);
             while(existing.executeStep()) {
                 const auto id=existing.getColumn(0).getInt64();
                 laneOrders[track].push_back(id);
-                reusable[track].push_back(inspectReusableLane(store.db(),id,trackId));
+                if (existing.getColumn(1).getInt() == 0)
+                    reusable[track].push_back(inspectReusableLane(store.db(),id,trackId));
             }
         }
         // Legacy direct recorder callers use the playback convention even
@@ -1337,6 +1338,7 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
         if(loop->tempo && loop->tempo->events!=authoredTempo.events)
             throw std::runtime_error("the project tempo changed after the loop recording started");
         const auto& tempo=loop->tempo ? *loop->tempo : authoredTempo;
+        const edit::TimeMap placementClock(tempo);
         for(const auto& pass:passes) {
             (void)tickAt(tempo,pass.timelineStartSample,recorded.sampleRate);
             (void)tickAt(tempo,pass.timelineEndSample,recorded.sampleRate);
@@ -1352,6 +1354,7 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
             const auto groupStart=pass==0?std::size_t{0}:result.requests.size();
             const auto& captured=passes[pass];earliest=std::min(earliest,captured.timelineStartSample);latest=std::max(latest,captured.timelineEndSample);
             edit_plan::detail::PlacementBatch batch;
+            batch.compEdgeFades = true;
             const auto first=tickAt(tempo,earliest,recorded.sampleRate),last=tickAt(tempo,latest,recorded.sampleRate);
             auto scope=edit_plan::materialScope(trackIds,edit_plan::PlacementClock::Ticks,{first,last});
             scope.domains=edit_plan::Domains::Clips;
@@ -1382,7 +1385,7 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
                 for(const auto& piece:main[track])batch.incoming.push_back(recordedImage(store,tempo,piece,trackId,sourceEdits[track].mediaId,recorded.sampleRate));
                 batch.clear.push_back({{trackId,std::nullopt},{first,last}});
             }
-            auto prepared=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),placement,allocated,"Record");
+            auto prepared=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),placement,allocated,"Record",&placementClock);
             if(!prepared.ok)throw std::runtime_error(prepared.error);
             Payload cumulative=Payload::array();
             for(const auto& request:prepared.requests) {

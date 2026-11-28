@@ -3070,6 +3070,7 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
         return;
     constexpr int blockFrames = 64, loopFrames = 16000, partialFrames = 640;
     constexpr auto loopEnd = textproj::kPPQ / 2;
+    constexpr auto defaultFadeTicks = textproj::kPPQ * 3 / 500; // 4 ms at 90 BPM
     // The playback clock uses 90 BPM before the first stored tempo event too.
     std::vector<OpRequest> setup(4);
     setup[0].opType = "project.removeTempoEvent";
@@ -3160,7 +3161,7 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
         check(allPasses && warped, "SC-248: every pass admits Beats Warp on the frozen 90 BPM render clock");
     }
     if (landed && landed->ok && landed->clips.size() == 1) {
-        SQLite::Statement selected(db, "SELECT a.src_start_frames, a.src_len_frames, m.rel_path "
+        SQLite::Statement selected(db, "SELECT a.src_start_frames, a.src_len_frames, m.rel_path, c.fade_in_ticks, c.fade_out_ticks "
                                        "FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
                                        "JOIN media_files m ON m.id=a.media_id WHERE c.id=? AND c.lane_id IS NULL");
         selected.bind(1, landed->clips.front());
@@ -3169,6 +3170,9 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
                   selected.getColumn(1).getInt() == partialFrames,
               "SC-27: the visible main clip selected is the final pass");
         if (hasMain) {
+            check(std::abs(selected.getColumn(3).getInt64() - defaultFadeTicks) <= 1 &&
+                      std::abs(selected.getColumn(4).getInt64() - defaultFadeTicks) <= 1,
+                  "CT-05: loop Stop installs 4 ms fades using the recorded pass clock");
             const auto relative = selected.getColumn(2).getString();
             check(relative == "Samples/Recorded/3 Audio 0001.wav" && std::filesystem::is_empty(workFolder),
                   "SC-27: the shared WAV uses the displayed track name and the private capture is cleaned");
@@ -3181,6 +3185,59 @@ void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = fal
                 exact = wav.read(sample.data(), 1) == 1 && sample.front() == static_cast<float>(pass + 1) / 8.0f;
             }
             check(exact, "SC-27: the shared WAV holds all three passes in capture order");
+        }
+    }
+    if (takeLanes() == 3) {
+        const auto firstPass = db.execAndGet(
+            "SELECT c.id FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+            "WHERE c.track_id=4 AND c.lane_id IS NOT NULL AND a.src_start_frames=0").getInt64();
+        SQLite::Statement secondTake(db,
+            "SELECT c.lane_id FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+            "WHERE c.track_id=4 AND c.lane_id IS NOT NULL AND a.src_start_frames=?");
+        secondTake.bind(1, loopFrames);
+        if (!secondTake.executeStep())
+            throw std::runtime_error("second recorded take is absent from its lane");
+        const auto secondLane = secondTake.getColumn(0).getInt64();
+        secondTake.reset();
+        const auto apply = [&](clip_edit::PreparedEdit edit) {
+            const auto result = doc->ops().commitPrepared(std::move(edit), clip_edit::commitPrepared);
+            if (!result.ok)
+                std::printf("comp edit: %s\n", result.error.c_str());
+            return result.ok && doc->synchronise();
+        };
+        const auto wholeFirstPass = [&] {
+            SQLite::Statement whole(db, "SELECT c.fade_in_ticks,c.fade_out_ticks FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                                        "WHERE c.track_id=4 AND c.lane_id IS NULL AND c.pos_ticks=0 AND c.length_ticks=? "
+                                        "AND a.src_start_frames=0 AND a.src_len_frames=? AND a.warp_enabled=1");
+            whole.bind(1, loopEnd);
+            whole.bind(2, loopFrames);
+            return whole.executeStep() && std::abs(whole.getColumn(0).getInt64() - defaultFadeTicks) <= 1 &&
+                   std::abs(whole.getColumn(1).getInt64() - defaultFadeTicks) <= 1 && !whole.executeStep();
+        };
+        const auto recordedHead = History(doc->store()).head();
+        const bool chose = apply(clip_edit::prepareChooseTake(doc->store(), firstPass, 48000));
+        check(chose && wholeFirstPass() && takeLanes() == 3,
+              "CT-04: choose a whole recorded pass through the document's captured edit path");
+        if (chose) {
+            const auto chosenHead = History(doc->store()).head();
+            const bool swiped = apply(clip_edit::prepareTakeToMain(doc->store(), 4, secondLane,
+                                                                  {0, loopEnd * 3 / 4}, {0, loopEnd / 4}, 48000));
+            SQLite::Statement copied(db, "SELECT c.fade_in_ticks,c.fade_out_ticks FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                                         "WHERE c.track_id=4 AND c.lane_id IS NULL AND c.pos_ticks=? AND c.length_ticks=? "
+                                         "AND a.src_start_frames=? AND a.warp_enabled=1 AND c.content_offset_ticks=?");
+            copied.bind(1, loopEnd / 4);
+            copied.bind(2, loopEnd / 2);
+            copied.bind(3, loopFrames);
+            copied.bind(4, loopEnd / 4);
+            check(swiped && copied.executeStep() && std::abs(copied.getColumn(0).getInt64() - defaultFadeTicks) <= 1 &&
+                      std::abs(copied.getColumn(1).getInt64() - defaultFadeTicks) <= 1 && !copied.executeStep() && takeLanes() == 3,
+                  "CT-04/05: a reverse swipe composes recorded Warp audio with two default fades");
+            copied.reset();
+            if (swiped)
+                check(doc->ops().undo().ok && doc->synchronise() && History(doc->store()).head() == chosenHead &&
+                          wholeFirstPass(), "CT-04: one Undo restores the whole-pass choice");
+            check(doc->ops().undo().ok && doc->synchronise() && History(doc->store()).head() == recordedHead,
+                  "CT-04: one more Undo restores the recorder's initial comp");
         }
     }
     for (int remaining = 2; remaining >= 0; --remaining) {

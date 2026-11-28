@@ -198,12 +198,13 @@ private:
 /// files no longer needed by history. Empty means there is no cleanup warning.
 [[nodiscard]] std::string cleanupStagedTake(RecordingEdit&);
 /// Complete pass log to eligible existing or new take lanes and main-lane copies.
-/// A pre-existing same-track take lane is eligible when every clip provably ends
+/// An unmuted, pre-existing same-track take lane is eligible when every clip provably ends
 /// at/before this pass's start. First visible (ord,id) wins; each is used once.
 /// Unknown extents refuse reuse, not the recording. New fallback lanes form a
 /// chronological group above existing lanes, whose relative order is retained. The
 /// last partial pass replaces only its captured interval; earlier audible
-/// material outside that interval survives. One source is imported per unique
+/// material outside that interval survives. The main comp uses default fades
+/// at its new edges. Raw take lanes keep their original playback. One source is imported per unique
 /// captured content, and all passes commit atomically with one Undo per pass.
 /// Does not write project rows during preparation. Existing lane identities,
 /// properties and clips are retained; only the new take is added to a reused lane.
