@@ -1208,14 +1208,15 @@ void ramModes(Fixture& fixture) {
         static_cast<unsigned long long>(resident->bytes()),
         static_cast<unsigned long long>(paged->pageReader()->pageBytesCeiling()));
 }
-enum class NativeFollowCase { Warm, Cold, Manual, Stop, ProjectionChanged };
+enum class NativeFollowCase { Warm, Cold, Manual, Stop, ProjectionChanged, ForecastOrder };
 enum class NativeFollowSource { Physical, Native, AlignedR3 };
-enum class NativeLegatoTrigger { Linked, Press };
+enum class NativeLegatoTrigger { Linked, Press, ScheduledPress };
 
 void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount = -1,
                         std::int32_t dueFrames = blockSize, NativeFollowSource outgoing = NativeFollowSource::Physical,
                         NativeLegatoTrigger trigger = NativeLegatoTrigger::Linked) {
-    const auto directPress = trigger == NativeLegatoTrigger::Press;
+    const auto directPress = trigger != NativeLegatoTrigger::Linked;
+    const auto scheduledPress = trigger == NativeLegatoTrigger::ScheduledPress;
     constexpr std::uint32_t rate = 48000;
     constexpr std::uint64_t incarnation = 93;
     const auto physical = outgoing == NativeFollowSource::Physical;
@@ -1225,15 +1226,18 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
     const std::int64_t loopEnd = physical ? 134400 : 39937;
     const auto firstEnd = loopEnd-rawStart, period = loopEnd-loopHead;
     constexpr std::int64_t seam = 18*8192-280;
-    constexpr std::int64_t denseFrame = 60110, firstMultiHead = 48*8192+1800;
+    constexpr std::int64_t denseFrame = 60110;
+    const auto forecastOrder = testCase == NativeFollowCase::ForecastOrder;
+    const auto firstMultiHead = 48*8192+(forecastOrder ? 2600 : 1800);
+    const auto denseStride = forecastOrder ? 20 : 32;
     const auto looping = wrapCount >= 0;
     const auto multipleWraps = wrapCount > 1;
     const auto manyWraps = wrapCount > 4;
-    const auto firstWrap = manyWraps ? (wrapCount == 5 ? 40 : 20) : wrapCount == 0 ? 400 : 37;
-    const auto lapFrames = !physical && wrapCount == 4 ? 65 :
+    const auto firstWrap = forecastOrder ? 4 : manyWraps ? (wrapCount == 5 ? 40 : 20) : wrapCount == 0 ? 400 : 37;
+    const auto lapFrames = forecastOrder ? 44 : !physical && wrapCount == 4 ? 65 :
         multipleWraps ? std::array{135,90,64,44,40}[static_cast<std::size_t>(wrapCount-2)] : seam+firstWrap-90000;
     const auto headFrame = seam+firstWrap-lapFrames;
-    const auto sourceShift = multipleWraps ? firstMultiHead+4+12*32-(headFrame+16) : wrapCount == 1 ? 239000 : 0;
+    const auto sourceShift = multipleWraps ? firstMultiHead+4+12*denseStride-(headFrame+16) : wrapCount == 1 ? 239000 : 0;
     const auto nativeColdPage = multipleWraps ? firstMultiHead/8192-1 : wrapCount == 1 ? (headFrame+sourceShift)/8192 : 18;
     const std::uint32_t sourceFrames = wrapCount > 0 ? 420000 : 180000;
     const auto timelineFrames = sourceFrames - sourceShift;
@@ -1241,7 +1245,7 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
     const auto cold = testCase == NativeFollowCase::Cold;
     const auto manual = testCase == NativeFollowCase::Manual;
     const auto stop = testCase == NativeFollowCase::Stop;
-    const auto warm = testCase == NativeFollowCase::Warm;
+    const auto warm = testCase == NativeFollowCase::Warm || forecastOrder;
     const auto projectionChanged = testCase == NativeFollowCase::ProjectionChanged;
     const auto nsAt = [](std::int64_t frame) { return (frame*1'000'000'000+rate/2)/rate; };
     TempoMap clock;
@@ -1257,8 +1261,8 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
     const auto firstEndTick = rawEndTick-rawStartTick;
     const auto dueTick = noGrid ? (physical ? tickAt(firstEnd) : firstEndTick) : (physical ? 7 : 2)*ppq;
     const auto due = sampleAt(dueTick);
-    require(noGrid ? due == firstEnd : (due > firstEnd && tickAt(due) != dueTick),
-            "the saved End and fractional grid project onto their authored sample");
+    require(noGrid ? due == firstEnd : due > firstEnd && (scheduledPress ? tickAt(due) == dueTick : tickAt(due) != dueTick),
+            "the saved End or Quarter grid projects onto its authored sample");
     const auto elapsed = (due-firstEnd)%period;
     const auto inherited = rawHeadTick-rawStartTick + (physical ? static_cast<std::int64_t>(
         static_cast<long double>(elapsed)*static_cast<long double>(rawEndTick-rawHeadTick)/static_cast<long double>(period))
@@ -1339,12 +1343,19 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
             markersToSave.push_back({300000,tickAt(61000)});
         }
         if (multipleWraps) {
-            // A 32x region inside the lap requires the preceding PCM page
+            // The faster region inside the lap requires the preceding PCM page
             // for sinc lookbehind, while its slow head and inherited cue
             // fit in the next page.
             markersToSave.push_back({firstMultiHead,tickAt(headFrame)});
             markersToSave.push_back({firstMultiHead+4,tickAt(headFrame+4)});
-            markersToSave.push_back({firstMultiHead+4+12*32,tickAt(headFrame+16)});
+            markersToSave.push_back({firstMultiHead+4+12*denseStride,tickAt(headFrame+16)});
+        }
+        if (forecastOrder) {
+            // The linear tail crosses into another raw page after the saved
+            // Loop End. The rendered repeating windows never reach it.
+            const auto end = firstMultiHead+4+12*denseStride+(lapFrames-16)*denseStride;
+            markersToSave.push_back({end,tickAt(seam+firstWrap)});
+            markersToSave.push_back({end+(blockSize-firstWrap)*denseStride,tickAt(seam+blockSize)});
         }
         markersToSave.push_back({sourceFrames,tickAt(timelineFrames)});
         const auto markers = audio::writeWarpMap(markersToSave,sourceFrames);
@@ -1404,7 +1415,7 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
                         gate.evicting.store(true,std::memory_order_release);
                 }};
         }
-    } nativeGate{cold ? nativeColdPage : manyWraps ? 41 : -1}, manualGate{manual && !noGrid ? manualCue/8192 : -1};
+    } nativeGate{cold ? nativeColdPage : forecastOrder ? firstMultiHead/8192+1 : manyWraps ? 41 : -1}, manualGate{manual && !noGrid ? manualCue/8192 : -1};
     const auto nativeProbe = nativeGate.probe(), manualProbe = manualGate.probe();
     const auto resident = warm ? prepare(true) : nullptr;
     const auto bank = prepare(false);
@@ -1514,20 +1525,24 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
                 return true;
             }),"warm the outgoing aligned loop independently of the incoming native pages");
     }
-    if (cold && wrapCount > 0) {
+    if ((cold || forecastOrder) && wrapCount > 0) {
         const auto dense = tickAt(denseFrame);
         {
             const audio::CallbackScope scope;
             target->prefetchWarp({sampleAt(dense),dense,dense});
         }
         require(wait([&]{ return nativeGate.evicted.load(std::memory_order_acquire); }),
-                "the dense Warp window evicts the primed head before Linked Follow is armed");
+                "the dense Warp window evicts the selected page before the next launch is armed");
+        if (forecastOrder)
+            require(wait([&] { return !readyAt(wraps.front(),static_cast<std::int32_t>(lapFrames)); }) &&
+                    !nativeGate.blocked.load(std::memory_order_acquire),
+                    "the representative lap is cold before the Quarter press");
     }
-    if (directPress && cold) {
+    if (directPress && !scheduledPress && cold) {
         const audio::CallbackScope scope;
         target->prefetchWarp(placement);
     }
-    if (manyWraps && warm) {
+    if (manyWraps && warm && !forecastOrder) {
         require(wait([&] { return nativeReady(); }),"prime the exact inherited prefix and repeat lap");
         const auto unused = tickAt(100000);
         {
@@ -1544,9 +1559,18 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
     require(driver.readStatus(rows,status) && rows[0].clip == 101 && rows[0].queued.action == LaunchQueuedAction::None,
             "the private Linked Follow never appears as an armed user operation");
     const auto oldRun = rows[0].run;
+    if (scheduledPress) {
+        through(due-blockSize);
+        require(driver.post(std::array{LaunchRequest{LaunchRequestKind::SlotPress,1,20,102,incarnation}}),
+                "post the ordinary quantized Legato press");
+        through(due-17);
+        require(driver.readStatus(rows,status) && rows[0].queued.action == LaunchQueuedAction::Start &&
+                rows[0].queued.tick == dueTick && rows[0].queued.legatoSourceTick == nativePhase,
+                "the queued Quarter press forecasts the exact inherited phase");
+    }
     if (cold) {
         require(wait([&] { return nativeGate.blocked.load(std::memory_order_acquire); }) && !nativeReady(),
-                directPress ? "hold a required raw page before the ReadyOnly press"
+                (directPress && !scheduledPress) ? "hold a required raw page before the ReadyOnly press"
                             : "the private forecast hits the worker gate on a required cold page");
         if (multipleWraps) {
             require(readyAt(placement,firstWrap) && readyAt(wraps.front(),1) && !readyAt(wraps.front(),20),
@@ -1557,7 +1581,10 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
                                : "the private forecast warms the cue head while its adjacent page stays cold");
         }
     } else {
-        require(wait([&] { return nativeReady(); }),"the inherited native cue window is warm before launch");
+        if (forecastOrder)
+            require(wait([&] { return nativeGate.blocked.load(std::memory_order_acquire); }) && nativeReady(),
+                    "the Quarter forecast warms the representative lap before the held unused unrolled page");
+        else require(wait([&] { return nativeReady(); }),"the inherited native cue window is warm before launch");
     }
     if (manual || stop) {
         through(noGrid ? due : due-blockSize);
@@ -1572,7 +1599,7 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
     }
     through(due);
     if (changedClock) driverClock = &*changedClock;
-    if (directPress)
+    if (directPress && !scheduledPress)
         require(driver.post(std::array{LaunchRequest{LaunchRequestKind::SlotPress,1,20,102,incarnation}}),
                 "post a ReadyOnly Legato press at the saved outgoing loop edge");
     through(due+dueFrames);
@@ -1618,6 +1645,7 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
         }
         require(output.count == 1 && rows[0].run == oldRun && oldPcm,
                 projectionChanged ? "an unbounded projection keeps every sample of the outgoing run"
+                    : scheduledPress ? "a cold Quarter press keeps every sample of the outgoing run"
                     : directPress ? "a cold ReadyOnly press keeps every sample of the outgoing run"
                                   : "a cold Follow or tied cold manual keeps every sample of the outgoing run");
     }
@@ -1630,7 +1658,7 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
             (!manualPages || manualPages->underrunSamples() == 0) && allocations == 0 && audio::callbackFileIo == 0,
             "the consumed action never replays and native page admission keeps the callback clean");
     std::printf("PASS -- native %s %s source %d case %d, wraps %d, due slice %d, cut %lld, anchor %lld, phase %lld, delay %d\n",
-        directPress ? "ReadyOnly" : "Linked",noGrid ? "None" : "Quarter",static_cast<int>(outgoing),static_cast<int>(testCase),wrapCount,dueFrames,
+        scheduledPress ? "Scheduled" : directPress ? "ReadyOnly" : "Linked",noGrid ? "None" : "Quarter",static_cast<int>(outgoing),static_cast<int>(testCase),wrapCount,dueFrames,
         static_cast<long long>(due),static_cast<long long>(dueTick),static_cast<long long>(nativePhase),delay);
 }
 
@@ -1638,6 +1666,10 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
 
 int main() {
     try {
+        for (const auto wraps : {5,6})
+            nativeLegatoHandoff(false,NativeFollowCase::Warm,wraps,blockSize,NativeFollowSource::Physical,NativeLegatoTrigger::ScheduledPress);
+        for (const auto testCase : {NativeFollowCase::Cold,NativeFollowCase::Stop,NativeFollowCase::ForecastOrder})
+            nativeLegatoHandoff(false,testCase,6,blockSize,NativeFollowSource::Physical,NativeLegatoTrigger::ScheduledPress);
         for (const auto wraps : {5,6})
             nativeLegatoHandoff(true,NativeFollowCase::Warm,wraps,blockSize,NativeFollowSource::Physical,NativeLegatoTrigger::Press);
         nativeLegatoHandoff(true,NativeFollowCase::Cold,6,blockSize,NativeFollowSource::Physical,NativeLegatoTrigger::Press);

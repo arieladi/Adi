@@ -165,8 +165,8 @@ NativeCueWraps nativeCueWrapsWithIntegralLap(const LaunchBlock& block, const Lau
                                  std::uint32_t fixedTempoBpm, std::uint32_t rate,
                                  LaunchCueAdmission admission) noexcept {
     auto wraps = nativeCueWraps(block,slot,cue,frames);
-    if ((admission != LaunchCueAdmission::Linked && admission != LaunchCueAdmission::ReadyOnly) ||
-        wraps.bounded || wraps.count != wraps.positions.size() ||
+    if ((admission != LaunchCueAdmission::Linked && admission != LaunchCueAdmission::ReadyOnly &&
+         admission != LaunchCueAdmission::Scheduled) || wraps.bounded || wraps.count != wraps.positions.size() ||
         !pages.player().matchesUnrolledClock(fixedTempoBpm,rate))
         return wraps;
     const auto integral = constantCueLoop(block,slot,cue,frames,fixedTempoBpm,rate);
@@ -1079,9 +1079,13 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             if (nativePages && !nativePages->wholeSourceFitsPageCache() && slot != slots.end() &&
                 slot->clip == track.queued.clip && slot->mode != LaunchMode::Repeat &&
                 nativeCueClockStable(call.block,call.follow,call.driver.performedSceneToken(),slot->clip)) {
-                wraps = nativeCueWraps(call.block,*slot,cue,call.runtime.maxFrames_);
+                const auto stableClock = !call.runtime.beforeClock_ && !call.arrangementLoop &&
+                    slot->track == track.track && slot->scene == track.queued.scene;
+                wraps = stableClock ? nativeCueWrapsWithIntegralLap(call.block,*slot,cue,call.runtime.maxFrames_,
+                    *nativePages,call.fixedTempoBpm,clip->rate(),LaunchCueAdmission::Scheduled)
+                    : nativeCueWraps(call.block,*slot,cue,call.runtime.maxFrames_);
             }
-            clip->prefetchWarp(cue,wraps.bounded ? wraps.span() : std::span<const LaunchWarpPosition>{});
+            clip->prefetchWarp(cue,wraps.bounded ? wraps.span() : std::span<const LaunchWarpPosition>{},wraps.demandFrames);
         } else if (clip && clip->pageReader()) {
             const auto* rendered = call.runtime.trackRanges(track.track);
             if (rendered && rendered->cuePages == clip->pageReader() && rendered->cueClip == clip->clip()) return;
@@ -1170,8 +1174,9 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             // a different union of source pages.
             const auto linkedLoop = nativeLinked && target.loopEndTick > target.loopStartTick;
             const auto cueFrames = linkedLoop ? call.runtime.maxFrames_ : remaining;
+            const auto fixedScheduled = scheduled && !call.runtime.beforeClock_ && !call.arrangementLoop;
             const auto wraps = nativeRepeat ? nativeCueRepeat(call.block,target,position,cueFrames,cue,scheduled)
-                : (linkedLoop || nativeImmediate) ? nativeCueWrapsWithIntegralLap(call.block,target,position,cueFrames,*nativePages,
+                : (linkedLoop || nativeImmediate || fixedScheduled) ? nativeCueWrapsWithIntegralLap(call.block,target,position,cueFrames,*nativePages,
                                                  call.fixedTempoBpm,pcm->rate(),cueAdmission)
                              : nativeCueWraps(call.block,target,position,cueFrames);
             if (!wraps.bounded) return !(musicalLinked && linkedLoop);
