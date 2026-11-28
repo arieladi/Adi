@@ -67,6 +67,7 @@ struct Clock {
     std::int32_t before = 120, after = 140;
     bool opensAtCut = false;
     std::int32_t rampEnd = 0;
+    std::int64_t rampEndTick = bar;
     [[nodiscard]] std::int64_t prepareAt() const noexcept { return cut - prepareLead; }
     [[nodiscard]] std::int64_t crossingStart() const noexcept { return opensAtCut ? cut : prepareAt() + blockFrames; }
     [[nodiscard]] std::int32_t oldBpmAtCut() const noexcept { return rampEnd ? rampEnd : before; }
@@ -165,7 +166,7 @@ std::unique_ptr<Store> persistedProject(const test::TempDirectory& folder, Clock
         tempo.bind(1,0); tempo.bind(2,clock.before); tempo.bind(3,clock.rampEnd ? 1 : 0); tempo.exec();
         if (clock.rampEnd) {
             tempo.reset();
-            tempo.bind(1,bar); tempo.bind(2,clock.rampEnd); tempo.bind(3,0); tempo.exec();
+            tempo.bind(1,clock.rampEndTick); tempo.bind(2,clock.rampEnd); tempo.bind(3,0); tempo.exec();
         }
     }
     if (delay != 0) {
@@ -752,19 +753,41 @@ enum class FractionalProbe { None, NaturalEnd, ExplicitStop, ReplaceAndStop, Tie
 
 constexpr std::int64_t fractionalEnd = 250052;
 constexpr std::int64_t retainedStop = 171268, replacementStart = 191408;
-constexpr std::int64_t rampFractionalEnd = 248243;
+constexpr std::int64_t rampFractionalEnd = 248243, completedRampFractionalEnd = 247394;
+
+double rampEndFrame(Clock clock) {
+    const auto rise = static_cast<double>(clock.rampEnd-clock.before);
+    const auto quarters = static_cast<double>(clock.rampEndTick)/textproj::kPPQ;
+    return quarters*60*rate*std::log1p(rise/clock.before)/rise;
+}
 
 double rampBarFrame(Clock clock) {
-    const auto rise = static_cast<double>(clock.rampEnd-clock.before);
-    return 4.0*60*rate*std::log1p(rise/clock.before)/rise;
+    return rampEndFrame(clock)+static_cast<double>(bar-clock.rampEndTick)*60*rate/
+        (clock.rampEnd*static_cast<double>(textproj::kPPQ));
 }
 
 double rampOldTickAt(Clock clock, double frame) {
-    const auto barFrame = rampBarFrame(clock);
-    if (frame >= barFrame) return static_cast<double>(bar) +
-        (frame-barFrame)*clock.rampEnd*textproj::kPPQ/(60.0*rate);
+    const auto endFrame = rampEndFrame(clock);
+    const auto endTick = static_cast<double>(clock.rampEndTick);
+    if (frame >= endFrame) return endTick+(frame-endFrame)*clock.rampEnd*textproj::kPPQ/(60.0*rate);
     const auto rise = static_cast<double>(clock.rampEnd-clock.before);
-    return static_cast<double>(bar)*clock.before/rise*std::expm1(rise*frame/(4.0*60*rate));
+    const auto quarters = endTick/textproj::kPPQ;
+    return endTick*clock.before/rise*std::expm1(rise*frame/(quarters*60*rate));
+}
+
+double rampOldFrameAt(Clock clock, double tick) {
+    const auto endTick = static_cast<double>(clock.rampEndTick);
+    if (tick >= endTick) return rampEndFrame(clock)+(tick-endTick)*60*rate/
+        (clock.rampEnd*static_cast<double>(textproj::kPPQ));
+    const auto rise = static_cast<double>(clock.rampEnd-clock.before);
+    const auto quarters = endTick/textproj::kPPQ;
+    return quarters*60*rate*std::log1p(rise*tick/(clock.before*endTick))/rise;
+}
+
+double rampPerformedFrameAt(Clock clock, double tick) {
+    if (tick < static_cast<double>(bar)) return rampOldFrameAt(clock,tick);
+    return rampBarFrame(clock)+(tick-static_cast<double>(bar))*60*rate/
+        (clock.after*static_cast<double>(textproj::kPPQ));
 }
 
 struct NativeCutPcm {
@@ -780,7 +803,11 @@ void verifyNativeCutWindow(const Store& store, Clock clock, std::int64_t savedSt
     if (clock.rampEnd) {
         auto& prefix = clockMap.events.front();
         prefix.curve = 1;
-        prefix.rampSpan = TempoRampSpan{0,bar,static_cast<double>(clock.before),static_cast<double>(clock.rampEnd)};
+        if (clock.rampEndTick == bar)
+            prefix.rampSpan = TempoRampSpan{0,bar,static_cast<double>(clock.before),static_cast<double>(clock.rampEnd)};
+        else
+            clockMap.events.insert(clockMap.events.begin()+1,
+                {clock.rampEndTick,static_cast<double>(clock.rampEnd),0});
     }
     const auto project = readClipProject(store,rows::readModel(store),true);
     std::vector<std::string> problems;
@@ -844,9 +871,13 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
     const auto delay = mixerCompensated ? savedDelay : 0;
     constexpr auto impulseFrame = starts[1] + 8000 - 39;
     const auto end = clock.cut + delay + 3 * blockFrames;
-    const auto naturalEnd = clock.rampEnd ? rampFractionalEnd : fractionalEnd;
+    const bool completedRamp = clock.rampEnd && clock.rampEndTick < bar;
+    const auto naturalEnd = completedRamp ? completedRampFractionalEnd : clock.rampEnd ? rampFractionalEnd : fractionalEnd;
+    const auto stopSample = clock.rampEnd ? std::llround(rampPerformedFrameAt(clock,2.0*bar)) : retainedStop;
+    const auto replacementSample = clock.rampEnd ?
+        std::llround(rampPerformedFrameAt(clock,2.0*bar+textproj::kPPQ)) : replacementStart;
     const auto final = fractionalRun && changesClock
-        ? (replacePath ? replacementStart : explicitStop ? retainedStop : naturalEnd)+blockFrames : end;
+        ? (replacePath ? replacementSample : explicitStop ? stopSample : naturalEnd)+blockFrames : end;
     const auto warmNativeStart = clock.cut - 2000;
     const auto offerScene = !reference || changesClock;
     test::TempDirectory folder{"mixed_exact_native_cut",reference ? "reference" : "paged"};
@@ -954,7 +985,8 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
     if (offerScene) {
         const auto admitted = session.prepareSceneLaunch(*store,20,bar);
         if (guard) {
-            require(!admitted && session.error().find("warm source pages") != std::string::npos,
+            const auto reason = completedRamp ? "fixed-tempo source audio" : "warm source pages";
+            require(!admitted && session.error().find(reason) != std::string::npos,
                     "ordinary mixed Scene rejects a native cue without its complete warm window");
         } else if (!admitted) {
             throw std::runtime_error(std::string(reference ? "resident oracle refused by owner: "
@@ -1121,7 +1153,7 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
                 const auto view = session.beginRender();
                 return std::pair{view.sampleAtTick(2*bar),view.sampleAtTick(2*bar+textproj::kPPQ)};
             }();
-            require(stopFrame == retainedStop && nextQuarter == replacementStart,
+            require(stopFrame == stopSample && nextQuarter == replacementSample,
                     "the refreshed graph retains the performed clock for Stop and next Start");
             LaunchRequest stop;
             stop.kind = LaunchRequestKind::StopTrack;
@@ -1129,7 +1161,7 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
             stop.incarnation = session.launchIncarnation();
             require(session.postLaunchGesture({&stop,1}),"queue explicit Stop for the retained native run");
         }
-        const auto runEnd = explicitStop ? retainedStop : naturalEnd;
+        const auto runEnd = explicitStop ? stopSample : naturalEnd;
         playback.through(runEnd-(warpEdit ? 2 : 1));
         const auto beforeEnd = readRoles(session);
         require(beforeEnd[0].clip == clips[2] && beforeEnd[0].run == after[0].run &&
@@ -1169,10 +1201,13 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
             require(session.postLaunchGesture({&restart,1}),"a fresh saved slot launch uses the current prepared bank");
             playback.through(final);
             const auto& startAgain = playback.transitions[started+3];
-            const auto at = static_cast<std::size_t>(replacementStart+100);
+            const auto at = static_cast<std::size_t>(replacementSample+100);
+            const auto rawAt = starts[3]+replacementSample+100-(clock.cut-8000);
+            const auto nativeLeft = pcm.left[at]-(savedRawStop ? 0.f : signal(3,rawAt));
+            const auto nativeRight = pcm.right[at]-(savedRawStop ? 0.f : rightSignal(3,rawAt));
             require(playback.transitionCount == started+4 && playback.sceneCount == 1 &&
-                    startAgain.sample == replacementStart && startAgain.newClip == clips[2] &&
-                    startAgain.newRun != after[0].run && pcm.left[at] > .3f && pcm.right[at] < -.2f,
+                    startAgain.sample == replacementSample && startAgain.newClip == clips[2] &&
+                    startAgain.newRun != after[0].run && nativeLeft > .3f && nativeRight < -.2f,
                     "the new run reads the same-path replacement while the old run heard its originally open WAV");
         }
     }
@@ -1341,11 +1376,14 @@ void exerciseFractionalNativeRun(bool savedRawStop, FractionalProbe probe = Frac
     }
 }
 
-void exerciseRampedFractionalNativeRun() {
-    constexpr Clock clock{88969,127,143,true,132};
+void exerciseRampedFractionalNativeRun(Clock clock, std::int64_t endSample) {
+    const bool completedRamp = clock.rampEndTick < bar;
     const auto exactBarFrame = rampBarFrame(clock);
     require(exactBarFrame > static_cast<double>(clock.cut)-0.5 && exactBarFrame < static_cast<double>(clock.cut),
             "the integrated authored ramp places its Bar strictly in the rounded-up sample");
+    if (completedRamp)
+        require(rampEndFrame(clock) < static_cast<double>(clock.cut-8000),
+                "the authored ramp ended before either outgoing run started");
     const auto actual = renderNativeCut(NativeCut::Warm,false,false,clock,{},false,FractionalProbe::NaturalEnd);
     const auto phase = rampOldTickAt(clock,static_cast<double>(clock.cut))-static_cast<double>(actual.oldNativeLaunchTick);
     const auto newFramesPerTick = 60.0*rate/(clock.after*static_cast<double>(textproj::kPPQ));
@@ -1353,7 +1391,7 @@ void exerciseRampedFractionalNativeRun() {
     const auto expectedEnd = std::llround(exactBarFrame+(newOrigin+static_cast<double>(bar))*newFramesPerTick);
     require(actual.oldNativeStart == clock.cut-2000 && actual.oldInverse > bar &&
             actual.selectedInverse != actual.oldInverse && phase != std::floor(phase) &&
-            actual.nativeStop == expectedEnd && expectedEnd == rampFractionalEnd,
+            actual.nativeStop == expectedEnd && expectedEnd == endSample,
             "the performed rounded-up ramp cut preserves a fractional source phase and exact exclusive End");
 
     struct Projection { Clock clock; double origin; bool performed; };
@@ -1368,13 +1406,7 @@ void exerciseRampedFractionalNativeRun() {
         },[](const void* opaque,double sourceTick) noexcept {
             const auto& view = *static_cast<const Projection*>(opaque);
             const auto tick = sourceTick+view.origin;
-            if (tick >= static_cast<double>(bar)) {
-                const auto bpm = view.performed ? view.clock.after : view.clock.rampEnd;
-                return rampBarFrame(view.clock)+(tick-static_cast<double>(bar))*60*rate/
-                    (bpm*static_cast<double>(textproj::kPPQ));
-            }
-            const auto rise = static_cast<double>(view.clock.rampEnd-view.clock.before);
-            return 4.0*60*rate*std::log1p(rise*tick/(view.clock.before*static_cast<double>(bar)))/rise;
+            return view.performed ? rampPerformedFrameAt(view.clock,tick) : rampOldFrameAt(view.clock,tick);
         }};
     };
     const Projection oldClock{clock,static_cast<double>(actual.oldNativeLaunchTick),false};
@@ -1389,32 +1421,51 @@ void exerciseRampedFractionalNativeRun() {
         const auto clip = *static_cast<const std::size_t*>(opaque);
         return channel == 0 ? signal(clip,frame) : rightSignal(clip,frame);
     }};
-    const auto verify = [&](std::int64_t first, std::int64_t end) {
+    const auto verify = [&](const NativeCutPcm& rendered, std::int64_t first, std::int64_t end) {
         for (auto frame = first; frame < end; ++frame) {
             const auto before = frame < clock.cut;
             nativeClip = before ? 0u : 2u;
             const auto rawClip = before ? 1u : 3u;
             std::array<float,2> expected{};
-            if (frame >= actual.oldNativeStart && frame < expectedEnd)
+            if (frame >= rendered.oldNativeStart && frame < rendered.nativeStop)
                 require(kernel.renderFrame(frame,input,warpClock(before ? oldClock : newClock),expected),
                         "the independent analytic Re-Pitch stride is in range");
             const auto rawFrame = starts[rawClip]+frame-(clock.cut-8000);
             expected[0] += signal(rawClip,rawFrame);
             expected[1] += rightSignal(rawClip,rawFrame);
             const auto index = static_cast<std::size_t>(frame);
-            if (actual.left[index] != expected[0] || actual.right[index] != expected[1]) {
+            if (rendered.left[index] != expected[0] || rendered.right[index] != expected[1]) {
                 std::printf("Ramp oracle mismatch at %lld: real %.12g/%.12g, expected %.12g/%.12g\n",
-                    static_cast<long long>(frame),static_cast<double>(actual.left[index]),
-                    static_cast<double>(actual.right[index]),static_cast<double>(expected[0]),static_cast<double>(expected[1]));
+                    static_cast<long long>(frame),static_cast<double>(rendered.left[index]),
+                    static_cast<double>(rendered.right[index]),static_cast<double>(expected[0]),static_cast<double>(expected[1]));
                 require(false,"the ramp prefix, phase-rebased native suffix and inherited raw stereo must match");
             }
         }
     };
-    verify(clock.cut-8000,clock.cut+4*blockFrames);
-    verify(clock.cut+47500,clock.cut+47512);
-    verify(expectedEnd-2,expectedEnd+2);
-    std::printf("Rounded-up active native ramp: sample %lld, phase %.12f, exact stereo through End %lld\n",
-        static_cast<long long>(clock.cut),phase,static_cast<long long>(expectedEnd));
+    verify(actual,clock.cut-8000,clock.cut+4*blockFrames);
+    verify(actual,clock.cut+47500,clock.cut+47512);
+    verify(actual,expectedEnd-2,expectedEnd+2);
+    std::printf("Rounded-up native after %s ramp: sample %lld, phase %.12f, exact stereo through End %lld\n",
+        completedRamp ? "completed" : "active",static_cast<long long>(clock.cut),phase,
+        static_cast<long long>(expectedEnd));
+
+    if (completedRamp) {
+        const auto mode = NativeCut::FullWindowGuard;
+        for (const auto savedRawStop : {false,true}) {
+            const auto reference = renderNativeCut(mode,true,savedRawStop,clock);
+            const auto held = renderNativeCut(mode,false,savedRawStop,clock);
+            require(held.left == reference.left && held.right == reference.right,
+                    "other source shapes still refuse the authored tempo history and retain old stereo");
+        }
+#if defined(__linux__)
+        const auto replaced = renderNativeCut(NativeCut::Warm,false,false,clock,{},false,FractionalProbe::ReplaceAndStop);
+        require(replaced.oldNativeStart == actual.oldNativeStart && replaced.oldNativeLaunchTick == actual.oldNativeLaunchTick,
+                "the same-path refresh uses the same old native phase");
+        verify(replaced,clock.cut-2,clock.cut+2);
+        verify(replaced,clock.cut+47500,clock.cut+47512);
+        verify(replaced,replaced.nativeStop-2,replaced.nativeStop+2);
+#endif
+    }
 
     for (const auto mode : {NativeCut::ColdNative,NativeCut::TiedStop,NativeCut::TiedBack}) {
         const auto reference = renderNativeCut(mode,true,false,clock,{},false,FractionalProbe::NaturalEnd);
@@ -1903,7 +1954,8 @@ void runTimedRawSceneTests() {
     exerciseRoundedNativeTimedCut(false);
     exerciseRoundedNativeTimedCut(true);
     exerciseFractionalNativeRun(false);
-    exerciseRampedFractionalNativeRun();
+    exerciseRampedFractionalNativeRun({88969,127,143,true,132},rampFractionalEnd);
+    exerciseRampedFractionalNativeRun({88121,127,143,false,132,2*textproj::kPPQ},completedRampFractionalEnd);
     exerciseFractionalNativeRun(true);
     exerciseFractionalNativeRun(true,FractionalProbe::ExplicitStop);
     exerciseFractionalNativeRun(true,FractionalProbe::WarpEdit);

@@ -3118,10 +3118,25 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
                     return false;
                 };
                 const auto since = sceneTempoBanks_ ? sceneTempoBanks_->tick : 0;
+                const auto crossesPriorTempo = std::ranges::any_of(timing->tempo.events, [&](const TempoEvent& event) {
+                    return event.posTicks > since && event.posTicks < tick && event.bpm != before->bpm();
+                });
+                // A pinned raw Start requires timed admission even if the
+                // candidate shape changes while preparing its new bank.
+                const auto exactNativeHistory = crossesPriorTempo && nativeTarget && audible == timing &&
+                    !sceneTempoBanks_ && performedTempo_.empty() && !timing->spec.externalTempoBpm &&
+                    beforeLatency.origin == TimedSceneLatency::Origin::None &&
+                    !timing->tempoClock.rampTickAtFrame(static_cast<double>(sample)) &&
+                    std::ranges::any_of(view.slots,[&](const LaunchSlot& slot) {
+                        return pinnedLegatoTarget(slot,scene);
+                    }) && std::ranges::all_of(view.slots,[&](const LaunchSlot& slot) {
+                        const auto* pcm = before->clip(slot.clip);
+                        if (!pcm || !pcm->followsTempo()) return true;
+                        const auto* player = pcm->warpPlayer();
+                        return player && player->linearRePitchExtent(slot.endTick).has_value();
+                    });
                 if (!before->stored() || (since && origin.sample < timing->sampleForTick(since)) ||
-                    std::ranges::any_of(timing->tempo.events, [&](const TempoEvent& event) {
-                        return event.posTicks > since && event.posTicks < tick && event.bpm != before->bpm();
-                    }) || std::ranges::any_of(model_.slotClips, needsRestart)) {
+                    (crossesPriorTempo && !exactNativeHistory) || std::ranges::any_of(model_.slotClips, needsRestart)) {
                     error_ = missingWorkerLegato ? legatoReadinessError :
                         "a tempo scene needs fixed-tempo source audio and a Stop or non-legato clip on each audio track";
                     return false;
