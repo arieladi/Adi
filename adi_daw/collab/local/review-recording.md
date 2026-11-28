@@ -30,11 +30,27 @@ block, fixed in the chain at `379ed46fc`, and a cycle the driver skips, which AD
 | `847a29f04` test, `69c5c573d` fix | **N5: a recovery note that could not be written lost the whole take.** `recording_recovery::writeStart` threw inside the writer's `try`, counted as a write failure (`Io`, not attachable). Now the writer catches it and keeps it as the take's recovery warning ("This take could not be made recoverable after a crash (…)"); the audio is written in full. File: `src/adi/engine/audio_recording.cpp`. | `adi_recording_commands_tests`: `unwritableRecoveryNoteKeepsTheTake` (take.json damaged before the first block; the take lands with all 300 samples and a warning). |
 | `690e265be` test, `cb04359ac` fix | **N8: a refused device block read as "a locate, a loop or a device change".** When the song stays put but the device's clock moved on, the recorder counts the skipped frames (`AudioRecordingResult::skippedInputFrames`, with Discontinuity). The Status Bar reads "the audio device skipped 11 ms of input, so the take was stopped there". Short lengths are said in milliseconds. Files: `audio_recording.cpp`, `.hpp`, `project_document.cpp`. | `adi_ui_document_tests`: `refusedDeviceBlockEndsTheTake` checks the sentence. |
 | `cc56d92c9` test, `998c0ff37` fix | **N7: a stalled owner with a controller in every block still ended a MIDI take** (about 2560 blocks of 64 frames, 2.7 s). The held span now grows across the events held after it, not only when it is the last packet; the capture keeps the newest span's ring index, and a failed open slice restores the span it grew by that index. Published packets are never touched, so with the owner keeping up the packet layout is unchanged. Files: `src/adi/engine/midi_input_capture.cpp`, `.hpp`. | `adi_midi_clips_tests`: `midiControllerStreamOutlastsAStalledOwner` (3000 blocks, one CC each, no drain: still Recording; every CC at its sample, inside the span read before it; spans contiguous). With a CC in *every* block the limit is now the ring's 4096 events (about 4.4 s of 64-frame blocks). |
+| `6568c9b5e` | **From the full check.** (1) The writer published the live waveform only when it wrote, at most every 50 ms, so the last input of a burst was not drawn until more came; it now also publishes, at the same interval, while idle. (2) WTS01's harness driver waits while more than a second of input is queued for the writer (new `AudioInputRecorder::queuedFrames`), as a device cannot run ahead of real time. Files: `audio_recording.cpp`, `.hpp`, `tests/acceptance/wts01_harness.hpp`. | `loopRecordWithDeviceLatency`'s SC-20 check and WTS01 2a, in the next full check. |
+| `3baf5a30d` | `freeSpaceBeforeAndDuring` closes its WAV reader before discarding the take (Windows keeps an open file). | same check |
 
 ## Checks
 
-- Merge `8681358a3` (base of this round), mode all, slot 2: started 22:57, core build OK 23:10; result
-  below.
+- Merge `8681358a3` (the chain with main, none of this round's work), mode all, slot 2, 22:57 to 23:47:
+  core 286 of 291 passed, 5 failed; ui 3 of 4 passed, 1 failed. The failures:
+  - `adi_ui_document_tests` "SC-20: the live waveform of the loop take was published", in both runs:
+    **real, in this area** (the writer did not publish its waveform while idle, so the last frames of a
+    take were not shown until more input came). Fixed in `6568c9b5e`.
+  - `adi_acceptance_wts01` step 2a: the take ended with "the input came faster than it could be
+    written" (281344 of 384000 frames): the harness driver outran the writer on the loaded disk.
+    **The test's driver was wrong** (about twenty times real time); it now waits for the writer
+    (`6568c9b5e`). This is the overflow the mission names, seen live: with `341607fa6` such a take would
+    now go on with a counted gap instead of ending.
+  - `adi_ui_document_tests` "opening yields to the owner between slow plug-in loads": the same failure the
+    earlier log saw on slots 6 and 10 for other branches; timing under load, not this stream's.
+  - `adi_link_playback_tests` (four checks): failed on the base alone before this stream (earlier log).
+  - `adi_scan_cache_tests` (crash/timeout strikes), `adi_agent_log_tests` (competing child writers):
+    timing and process tests far from recording; to be run alone (see the next lines).
+- Head `6568c9b5e`, mode all, slot 2: started 23:58.
 
 ## Unfinished
 
