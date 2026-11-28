@@ -1002,8 +1002,15 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
                 action.cue.physicalFrame < 0) return false;
         }
     }
-    if (latency.origin == TimedSceneLatency::Origin::MixerThreeTracks &&
-        (actions.size() != 3 || inherited != 3 || driver.tailCount_ != 0)) return false;
+    if (latency.origin == TimedSceneLatency::Origin::MixerThreeTracks) {
+        if (actions.size() != 3 || startCount < 2 || inherited != startCount || driver.tailCount_ != 0)
+            return false;
+        // A live saved Stop leaves its already queued PCM on the same dry ring.
+        if (startCount == 2 && std::ranges::none_of(actions,[&](const auto& action) {
+                return action.kind == TimedSceneActionKind::Stop && action.outgoingClip > 0 &&
+                    action.outgoingRun != 0 && action.track != latency.track;
+            })) return false;
+    }
     const bool nativeWithSavedStop = actions.size() == 2 && startCount == 1 && inherited == 1 &&
         std::ranges::any_of(actions,[](const auto& action) {
             return action.kind == TimedSceneActionKind::Stop && action.outgoingRun != 0 && action.outgoingClip > 0;

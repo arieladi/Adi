@@ -821,21 +821,27 @@ void verifyThreeMixerGraph(const RealizedGraph& realized, std::int64_t earlyTrac
     require(midi == 1,"there is exactly one silent compensated line");
 }
 
-void exerciseThreeMixer(std::string_view mode) {
+void exerciseThreeMixer(std::string_view mode, bool savedStop = false) {
     const bool moved = mode == "moved-delay";
     const bool warm = mode == "warm";
     const bool cold = mode == "cold";
     const bool stop = mode == "stop";
+    const bool back = mode == "back";
+    const bool manual = stop || back;
+    const auto manualTrack = back ? 2u : 1u;
+    const auto stopsAtCut = [&](std::size_t index) {
+        return (warm && savedStop && index == 2) || (manual && index == manualTrack);
+    };
     constexpr auto end = cut + delay + 3 * blockFrames;
     auto startedAt = nearStarts;
-    if (cold) startedAt[2] = blockFrames;
+    if (cold) startedAt[savedStop ? 1u : 2u] = blockFrames;
     constexpr std::array pulseAt{cut-61,cut-29};
     const std::array pulses{
         RawPulse{1,starts[1]+pulseAt[0]-startedAt[1],0.5f},
         RawPulse{2,starts[2]+pulseAt[1]-startedAt[2],-0.375f}
     };
     test::TempDirectory folder{"three_mixer_timed_scene",mode.data()};
-    auto store = prepareProject(folder,ThirdCell::Start,false,0,delay,pulses);
+    auto store = prepareProject(folder,savedStop ? ThirdCell::Stop : ThirdCell::Start,false,0,delay,pulses);
     Session session;
     session.graph().setFadeFrames(0);
     if (!session.load(*store,{}, {2,rate,blockFrames})) throw std::runtime_error(session.error());
@@ -855,10 +861,9 @@ void exerciseThreeMixer(std::string_view mode) {
         request.clip=clips[index];
         require(session.postLaunchGesture({&request,1}),"start a saved raw track");
     };
-    if (cold) start(2);
-    start(0);
-    start(1);
-    if (!cold) start(2);
+    std::array<std::size_t,3> startOrder{0,1,2};
+    std::ranges::sort(startOrder,{},[&](auto index) { return startedAt[index]; });
+    for (const auto index : startOrder) start(index);
     playback.through(prepareAt);
     const auto old = readTracks(session);
     for (std::size_t i=0; i<old.size(); ++i)
@@ -873,8 +878,14 @@ void exerciseThreeMixer(std::string_view mode) {
     // have the delayed routes in that graph. The adopted graph delays B and C.
     verifyThreeMixerGraph(*session.graph().current(),moved ? 2 : 1);
     require(session.graph().adoptedTransportState()==adopted,"before the cut the old graph is still adopted");
-    if (stop) {
-        playback.through(cut);
+    if (manual) playback.through(cut);
+    if (back) {
+        LaunchRequest command;
+        command.kind = LaunchRequestKind::BackToArrangement;
+        command.incarnation = session.launchIncarnation();
+        command.track = static_cast<std::int64_t>(manualTrack+1);
+        require(session.postLaunchGesture({&command,1}),"queue an independent Back for delayed track C at the cut");
+    } else if (stop) {
         OpRequest command;
         command.opType="session.stopTrack";
         command.payload={{"track",2},{"incarnation",session.launchIncarnation()}};
@@ -888,21 +899,24 @@ void exerciseThreeMixer(std::string_view mode) {
                        "an unaccepted offer keeps the adopted graph and its original tap identities");
     require(playback.crossedOnOldClock && session.graph().renderedLatency()==delay &&
             bpm==(warm ? 140 : 120) && playback.sceneCount==(warm ? 1u : 0u) &&
-            playback.edgeCount==(warm ? 6u : stop ? 4u : 3u) && transferred==(warm ? 3 : 0),
+            playback.edgeCount==(warm ? 6u : manual ? 4u : 3u) && transferred==(warm ? 3 : 0),
             "select only the complete Scene and retain the same graph on refusal and Stop");
     if (warm) require(playback.scene.sample==cut && playback.scene.tick==bar,"the Scene receipt is exact");
     for (std::size_t i=0; i<old.size(); ++i) {
         if (warm) {
             const auto& edge=playback.edges[3+i];
-            require(edge.track==static_cast<std::int64_t>(i+1) && edge.sample==cut &&
+            const auto target = stopsAtCut(i) ? 0 : clips[3+i];
+            require(edge.track==static_cast<std::int64_t>(i+1) && edge.sample==cut && edge.tick==bar &&
                     edge.oldClip==old[i].clip && edge.oldRun==old[i].run &&
-                    edge.newClip==clips[3+i] && after[i].clip==edge.newClip && after[i].run!=old[i].run,
-                    "each actual inherited target starts on the exact shared sample");
-        } else if (stop && i==1) {
+                    edge.newClip==target && after[i].clip==target && after[i].run==edge.newRun &&
+                    (target ? edge.newRun!=0 && edge.newRun!=old[i].run : edge.newRun==0 && !edge.arrangement),
+                    "each inherited Start and any saved Stop execute on the exact shared sample");
+        } else if (manual && i==manualTrack) {
             const auto& edge=playback.edges[3];
-            require(edge.track==2 && edge.sample==cut && edge.tick==bar && edge.oldRun==old[i].run &&
-                    edge.newClip==0 && after[i].clip==0 && after[i].run==0,
-                    "the independent Stop executes once under 120 and leaves its already queued PCM");
+            require(edge.track==static_cast<std::int64_t>(i+1) && edge.sample==cut && edge.tick==bar &&
+                    edge.oldRun==old[i].run && edge.arrangement==back && edge.newClip==0 &&
+                    after[i].clip==0 && after[i].run==0,
+                    "the independent command executes alone under 120 and leaves its already queued PCM");
         } else {
             require(after[i].clip==old[i].clip && after[i].run==old[i].run,
                     "the original raw runs stay exact");
@@ -915,7 +929,9 @@ void exerciseThreeMixer(std::string_view mode) {
         auto expected=0.0f, impulse=0.0f;
         for (std::size_t i=0; i<startedAt.size(); ++i) {
             const auto logical=sample-(i==0 ? 0 : delay);
-            if (logical<startedAt[i] || (stop && i==1 && logical>=cut)) continue;
+            // A logical Stop leaves the compensated route's queued prefix
+            // audible. Its contribution ceases exactly one delay later.
+            if (logical<startedAt[i] || (stopsAtCut(i) && logical>=cut)) continue;
             const auto slot=i+(warm && logical>=cut ? 3u : 0u);
             expected+=signal(slot,starts[slot]+logical-startedAt[i]);
             if (i>0 && logical==pulseAt[i-1]) impulse+=pulses[i-1].amplitude;
@@ -928,9 +944,10 @@ void exerciseThreeMixer(std::string_view mode) {
             ++mismatches;
         }
     }
-    std::printf("Three mixer PCM %.*s: %.0f BPM, %zu receipts, carry %lld, B@%lld %.6f, C@%lld %.6f, "
+    std::printf("Three mixer PCM%s %.*s: %.0f BPM, %zu receipts, carry %lld, B@%lld %.6f, C@%lld %.6f, "
                 "mismatches %lld first %lld, alloc %u I/O %u\n",
-        static_cast<int>(mode.size()),mode.data(),bpm,playback.sceneCount,static_cast<long long>(transferred),
+        savedStop ? " with saved Stop" : "",static_cast<int>(mode.size()),mode.data(),bpm,playback.sceneCount,
+        static_cast<long long>(transferred),
         static_cast<long long>(pulseAt[0]+delay),heard[0],static_cast<long long>(pulseAt[1]+delay),heard[1],
         static_cast<long long>(mismatches),static_cast<long long>(firstMismatch),
         test::sceneClockCallbackAllocations()-allocations,audio::callbackFileIo.load()-fileIo);
@@ -945,6 +962,7 @@ void exerciseThreeMixer(std::string_view mode) {
 namespace adi::test {
 void runThreeTrackTimedRawSceneTests() {
     for (const auto mode : {"warm","cold","stop","moved-delay"}) exerciseThreeMixer(mode);
+    for (const auto mode : {"warm","cold","stop","back"}) exerciseThreeMixer(mode,true);
     exerciseWideContinue(WideContinueCase::Idle);
     for (const auto scenario : {WideContinueCase::Idle,WideContinueCase::Ended,WideContinueCase::ColdEnded,
                                 WideContinueCase::BackEnded})
