@@ -21,6 +21,7 @@ using ManualTrackArms = std::map<std::int64_t, ManualTrackArm>;
 [[nodiscard]] std::string manualTrackArmKey(std::int64_t track);
 [[nodiscard]] ManualTrackArms readManualTrackArms(SQLite::Database &);
 [[nodiscard]] bool resolveTrackArm(const ManualTrackArms &, std::int64_t track, bool authoredArm) noexcept;
+void discardManualTrackArms(SQLite::Database &);
 
 struct TrackRecordingOptions {
     bool recordEnabled=true,playEnabled=false,keepMonitoringLatency=true;

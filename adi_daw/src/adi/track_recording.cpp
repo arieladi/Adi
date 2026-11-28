@@ -187,6 +187,11 @@ bool resolveTrackArm(const ManualTrackArms &arms, std::int64_t track, bool autho
     const auto found = arms.find(track);
     return found != arms.end() && found->second.authoredArm == authoredArm ? found->second.armed : authoredArm;
 }
+void discardManualTrackArms(SQLite::Database &db) {
+    SQLite::Statement erase(db, "DELETE FROM session_state WHERE key GLOB ?");
+    erase.bind(1, std::string(manualArmPrefix) + "*");
+    erase.exec();
+}
 std::int64_t trackRecordingGridTicks(std::string_view grid) noexcept {
     constexpr std::array<std::string_view, 4> grids{"1/4", "1/8", "1/16", "1/32"};
     for (std::size_t index = 0; index < grids.size(); ++index)

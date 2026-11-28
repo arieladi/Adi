@@ -5,6 +5,7 @@
 #include "adi/history_roots.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
+#include "adi/track_recording.hpp"
 #include "adi/transport_settings.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -259,6 +260,9 @@ void installCheckpoint(Store &target, const Payload &state, bool preserveContent
     SQLite::Statement foreignKeys(target.db(), "PRAGMA foreign_key_check");
     if (foreignKeys.executeStep())
         throw std::runtime_error("checkpoint has dangling foreign keys");
+    // A checkpoint can replace a track with a different allocation of the
+    // same ID. Only the captured authored arm bits belong to the restored rows.
+    discardManualTrackArms(target.db());
 }
 void copyCheckpointPools(const Store &source, Store &target) {
     auto &db = const_cast<SQLite::Database &>(source.db());

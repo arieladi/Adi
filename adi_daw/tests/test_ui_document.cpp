@@ -259,17 +259,33 @@ void keptRedoReload(const std::filesystem::path &path) {
     const auto name = [&] {
         return document->store().db().execAndGet("SELECT name FROM project WHERE id=1").getString();
     };
-    const auto rename = [&](const char *value) {
-        OpRequest request;
-        request.opType = "project.setName";
-        request.payload = {{"name", value}};
-        return document->ops().submit(request).ok && document->synchronise();
+    constexpr std::int64_t reusedTrack = 20;
+    const auto editBranch = [&](const char *projectName, const char *trackName, const char *kind) {
+        std::vector<OpRequest> requests(2);
+        requests[0].opType = "project.setName";
+        requests[0].payload = {{"name", projectName}};
+        requests[1].opType = "track.create";
+        requests[1].payload = {{"id", reusedTrack}, {"name", trackName}, {"kind", kind}};
+        return document->ops().submit(std::move(requests)).ok && document->synchronise();
     };
-    if (!rename("Base") || !rename("Kept") || !document->ops().undo().ok || !rename("Current")) {
+    if (!editBranch("Kept", "Older MIDI Track", "midi") || !document->ops().undo().ok ||
+        !editBranch("Current", "Newer Audio Track", "audio")) {
         check(false, "ADR-0269 d11: create an abandoned Redo line");
         return;
     }
     const auto head = History(document->store()).head();
+    OpRequest arm;
+    arm.opType = "session.setTrackArm";
+    arm.payload = {{"id", reusedTrack}, {"armed", true}};
+    const auto trackState = [&](std::string_view trackName, bool armed) {
+        const auto snapshot = document->view().current();
+        const auto *track = snapshot->findTrack(reusedTrack);
+        return track && track->name == trackName && track->recordArmed == armed &&
+               document->recordStates().at(reusedTrack).armed == armed;
+    };
+    check(document->ops().submit(arm).ok && document->synchronise() && trackState("Newer Audio Track", true) &&
+              History(document->store()).head() == head,
+          "ADR-0269 d13: a manually armed track reuses the numeric ID of a different track on the kept line");
     const auto branches = History(document->store()).branches();
     const auto kept = std::find_if(branches.begin(), branches.end(), [](const auto &branch) {
         return branch.keptRedoStateHash.has_value();
@@ -286,6 +302,8 @@ void keptRedoReload(const std::filesystem::path &path) {
     const auto restore = History(document->store()).nextUndo();
     check(name() == "Kept" && restore && restore->opCount == 1 && restore->sessionReloadRequired,
           "ADR-0269 d11: reopening loads the recorded state and names one new Undo step");
+    check(trackState("Older MIDI Track", false),
+          "ADR-0269 d13: the restored MIDI track does not inherit the unrelated audio track's manual Arm");
     if (!restore)
         return;
     const auto stale = document->reopenAtStoredHistory(ui::HistoryStepTarget{ui::HistoryDirection::Undo, 0}, 200);
@@ -298,6 +316,8 @@ void keptRedoReload(const std::filesystem::path &path) {
     document = std::move(undo.document);
     check(name() == "Current" && History(document->store()).head() == head,
           "ADR-0269 d11: one Undo restores the state from before the kept line was restored");
+    check(trackState("Newer Audio Track", false),
+          "ADR-0269 d13: undoing a wholesale restore keeps the authored arm state");
     auto redo = document->reopenAtStoredHistory(ui::HistoryStepTarget{ui::HistoryDirection::Redo, restore->txnId}, 400);
     if (redo.document)
         document = std::move(redo.document);
