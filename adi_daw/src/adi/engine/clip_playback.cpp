@@ -2028,8 +2028,8 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
                         // aperture can remain wider than the new logical End.
                         // An extension outside that aperture is never reused.
                         if (!preparedBpm && adoptedRawBank.source && adoptedRawBank.bank &&
-                            !physicalLoop && !clip->loopEnabled && !clip->aliasOf && !setting.legato &&
-                            !setting.clipFade && setting.mode == LaunchMode::Trigger && !setting.follow.enabled &&
+                            !clip->aliasOf && !setting.legato && !setting.clipFade && setting.mode == LaunchMode::Trigger &&
+                            (!setting.follow.enabled || (physicalLoop && setting.follow.linked)) &&
                             audioRow != original.rows.audioClips.end() && !audioRow->reverse &&
                             wholeRawSourceRate(*audioRow,original.rows.media) == rate &&
                             endFrame <= audioRow->srcLenFrames && sameStoredAudioBacking(*adoptedRawBank.source,original,clip->id)) {
@@ -2038,11 +2038,15 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
                             const auto slots = adoptedRawBank.bank->view().slots;
                             const auto old = std::ranges::find(slots,clip->id,&LaunchSlot::clip);
                             const auto* previousAudio = adoptedRawBank.bank->clip(clip->id);
-                            if (oldRow != oldRows.end() && oldRow->sourceEndNs && old != slots.end() && previousAudio &&
+                            const bool unchangedLoopSettings = !physicalLoop || (adoptedRawBank.source->session &&
+                                adoptedRawBank.source->session->settings(clip->id).value_or(launch::ClipLaunchSettings{}) == setting);
+                            if (unchangedLoopSettings && oldRow != oldRows.end() && oldRow->sourceEndNs && old != slots.end() && previousAudio &&
                                 old->track == prepared.track && old->scene == prepared.scene &&
-                                old->physicalStartFrame == startFrame && old->physicalFrames > 3 * ClipPlayback::readAheadFrames(rate) &&
-                                prepared.physicalFrames > 3 * ClipPlayback::readAheadFrames(rate) &&
-                                !old->physicalLoopBeginFrame && !old->physicalLoopEndFrame && !old->legato &&
+                                old->physicalStartFrame == startFrame &&
+                                (physicalLoop || (old->physicalFrames > 3 * ClipPlayback::readAheadFrames(rate) &&
+                                    prepared.physicalFrames > 3 * ClipPlayback::readAheadFrames(rate))) &&
+                                old->physicalLoopBeginFrame == prepared.physicalLoopBeginFrame &&
+                                old->physicalLoopEndFrame == prepared.physicalLoopEndFrame && !old->legato &&
                                 !old->fade && old->mode == LaunchMode::Trigger && previousAudio->pageReader() &&
                                 previousAudio->latencySamples() == 0 && !previousAudio->legacyRaw() &&
                                 previousAudio->pageReader()->matchesFormat(rate,channels,maxFrames) &&

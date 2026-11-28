@@ -3873,7 +3873,7 @@ bool Session::TimingView::readyToAdopt(const GraphTransportState* before) const 
             position,protectExternal,protectPinned,protectResident);
     if (dropped && (playing || preparedPinnedRestart || samePausedTempo(*previous))) return false;
     if (protectPinned && !preparedScene && previous->launchAudio && launchSource && driver &&
-        driver->blocksPinnedOneShotEdit(*previous->launchAudio,launchAudio.get(),*launchSource,position,
+        driver->blocksPinnedExtentEdit(*previous->launchAudio,launchAudio.get(),*launchSource,position,
                                         !playing && !preparedPinnedRestart && !samePausedTempo(*previous) &&
                                         previous->spec.precision == spec.precision &&
                                         previous->spec.delayCompensation == spec.delayCompensation)) return false;
@@ -3891,7 +3891,7 @@ bool Session::TimingView::readyToAdopt(const GraphTransportState* before) const 
         // A prepared Scene already owns its outgoing bank through the cut.
         // Only an ordinary handover needs a separate lease for the running pager.
         if (compatibleFormat && previous->launchAudio && launchAudio && (dropped || !preparedScene))
-            driver->retainPinnedRuns(*previous->launchAudio,*launchAudio,position,dropped);
+            driver->retainPinnedRuns(*previous->launchAudio,*launchAudio,session->transport_,dropped);
     }
     return true;
 }

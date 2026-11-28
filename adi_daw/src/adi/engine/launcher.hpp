@@ -66,6 +66,8 @@ struct LaunchBlock {
     bool preparedScenePinned = false; // an absent token then revokes the old published scene
     // Preserve the fractional position separately for note-relative AEXP.
     MidiNotePosition (*notePositionAtSample)(const void*, std::int64_t) noexcept = nullptr;
+    // Present for the unlooped Arrangement transport during a driver render.
+    std::optional<std::uint64_t> transportRevision{};
 };
 
 struct LaunchSection {
@@ -237,7 +239,9 @@ public:
     /// Returns false before publication, on contention or on short storage.
     [[nodiscard]] bool readStatus(std::span<LaunchTrackStatus>, LaunchStatusHeader&) const noexcept;
     /// Driver only, at a graph boundary before consuming the next gestures.
-    [[nodiscard]] bool plainPinnedRun(std::int64_t track,std::uint64_t run) const noexcept;
+    [[nodiscard]] bool canKeepPinnedEndRun(std::int64_t track,std::uint64_t run,bool loop) const noexcept;
+    void carryPinnedLoopFollow(std::int64_t track,std::uint64_t run,std::int64_t sample,
+                               std::uint64_t resumeRevision) noexcept;
     [[nodiscard]] bool anyRunningClip(const void*,
         bool (*matches)(const void*, std::int64_t track, std::int64_t clip, std::uint64_t run) noexcept) const noexcept;
 
@@ -274,6 +278,8 @@ private:
         std::int64_t legacyRawAnchorFrame = -1;
         double legacyRawFixedBpm = 0;
         double legacyRawFrameRate = 0;
+        std::int64_t carryPhysicalFollowAt = -1;
+        std::uint64_t carryPhysicalFollowRevision = 0;
     };
     struct RegionRequest {
         LaunchClipRegionEdit edit;

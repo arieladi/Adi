@@ -100,11 +100,11 @@ public:
     [[nodiscard]] bool dropsRunningProtectedAudio(const LaunchAudioRuntime& before, const LaunchAudioRuntime* after,
                                               std::int64_t sample, bool externalTempo, bool pinnedPages,
                                               bool residentRaw) const noexcept;
-    [[nodiscard]] bool blocksPinnedOneShotEdit(const LaunchAudioRuntime& before,const LaunchAudioRuntime* after,
+    [[nodiscard]] bool blocksPinnedExtentEdit(const LaunchAudioRuntime& before,const LaunchAudioRuntime* after,
                                               const ClipProject&,std::int64_t sample,bool pausedClockChange) const noexcept;
     void suspend() noexcept;
     void retainPinnedRuns(const LaunchAudioRuntime& before, const LaunchAudioRuntime& after,
-                          std::int64_t sample, bool preserveExisting) noexcept;
+                          const Transport&, bool preserveExisting) noexcept;
     void discardIncompatiblePinnedRuns(const LaunchAudioRuntime*, std::int64_t sample) noexcept;
     void collectPinnedSourceOwners() noexcept; // owner only
     // Driver only. A selected clock is irreversible once its graph has

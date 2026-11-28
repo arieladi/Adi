@@ -1975,6 +1975,163 @@ void pausedSupersessionReturnsToSameClock(bool nonconstant) {
             "equal clock across superseded B preserves old PCM and prepares a correct new start");
 }
 
+void pausedPinnedLoopEnd() {
+    enum class Edit {Covered, LoopAnchor, Unavailable, NoPhysicalLoop, LocateBefore, LocateAfter, ArrangementLoop,
+                     TiedStop, TiedBack, TiedRetrigger};
+    constexpr auto fileFrames = 240000;
+    constexpr auto start = 2400, loopBegin = 6000, loopEnd = 144000;
+    constexpr auto initialEnd = 194400, newEnd = 168000, cursor = 102400;
+    constexpr auto firstLap = loopEnd - start, period = loopEnd - loopBegin;
+    constexpr auto elapsed = firstLap + cursor - loopBegin, followStop = firstLap + 3 * period;
+    constexpr auto clockTick = quarter;
+    constexpr auto ns = [](std::int64_t frame) { return (frame * 1000000000 + rate / 2) / rate; };
+    std::vector<float> source(fileFrames);
+    for (std::size_t index = 0; index < source.size(); ++index)
+        source[index] = .25f + static_cast<float>(index % 349) * .0005f;
+    const auto physicalAt = [&](std::int64_t frame) {
+        return frame < firstLap ? start + frame : loopBegin + (frame - firstLap) % period;
+    };
+    bool all = true;
+    for (const auto edit : {Edit::Covered, Edit::LoopAnchor, Edit::Unavailable, Edit::NoPhysicalLoop,
+                            Edit::LocateBefore, Edit::LocateAfter, Edit::ArrangementLoop, Edit::TiedStop, Edit::TiedBack, Edit::TiedRetrigger}) {
+        const bool adopts = edit != Edit::LoopAnchor && edit != Edit::Unavailable && edit != Edit::NoPhysicalLoop;
+        const bool abandonsFollow = edit == Edit::LocateBefore || edit == Edit::LocateAfter || edit == Edit::ArrangementLoop;
+        const auto* label = std::array{"covered", "loop-anchor", "unavailable", "missing-physical-loop",
+            "locate-before", "locate-after", "arrangement-loop", "tied-stop", "tied-back", "tied-retrigger"}[static_cast<std::size_t>(edit)];
+        test::TempDirectory folder{"paused-pinned-loop-end",label};
+        auto store = residentLegacyRawSlot(folder,source,false,false);
+        pinUnwarpedOneShot(*store, ns(start), ns(initialEnd - start));
+        {
+            auto& projectDb = store->db();
+            projectDb.exec("UPDATE clips SET loop_enabled=1,loop_start_ticks=1441440,loop_len_ticks=33153120 WHERE id=101;"
+                           "UPDATE clip_launch SET follow_enabled=1,follow_linked=1,follow_loop_count=4,follow_a=1 WHERE clip_id=101");
+            SQLite::Statement loopPins(projectDb,"UPDATE clip_playback_details SET loop_begin_ns=?,loop_end_ns=? WHERE clip_id=101");
+            loopPins.bind(1,ns(loopBegin));
+            loopPins.bind(2,ns(loopEnd));
+            loopPins.exec();
+            if (edit == Edit::ArrangementLoop) {
+                SQLite::Statement brace(projectDb,"INSERT INTO session_state(key,value) VALUES('transport.loop',?)");
+                brace.bind(1,Payload{{"on",true},{"start",0},{"end",32*quarter}}.dump());
+                brace.exec();
+            }
+        }
+        store.reset();
+        StoreError error{};
+        store = Store::open(folder.path() / "song.adi",error);
+        require(static_cast<bool>(store),"reopen independent saved source End and physical Loop pins");
+
+        Session session;
+        session.graph().setFadeFrames(0);
+        require(session.load(*store,{}, {2,rate,blockFrames}),"load the native pinned paged loop");
+        require(session.problems().empty(),"the original pinned loop has PCM");
+        std::vector<float> heard(followStop + blockFrames);
+        Playback playback{session,heard};
+        playback.paged = true;
+        scene(*store,session,10);
+        playback.through(elapsed);
+        const auto before = trackState(session);
+        const auto oldSwaps = session.graph().stats().swaps;
+        require(edit != Edit::ArrangementLoop || session.transport().looping(),
+                "activate the saved Arrangement brace around the held playhead");
+        require(before.clip == 101 && before.run > 0 && before.completedLoops == 1 &&
+                session.transport().position() == elapsed && heard[elapsed - 1] == source[cursor - 1],
+                "the adopted loop is held after a wrap at a validated late source position");
+
+        auto& db = store->db();
+        SQLite::Statement endPin(db,"UPDATE clip_playback_details SET source_end_ns=? WHERE clip_id=101");
+        endPin.bind(1,ns(newEnd));
+        endPin.exec();
+        if (edit == Edit::LoopAnchor) {
+            SQLite::Statement changed(db,"UPDATE clip_playback_details SET loop_end_ns=? WHERE clip_id=101");
+            changed.bind(1,ns(loopEnd + 1200));
+            changed.exec();
+        }
+        if (edit == Edit::Unavailable)
+            db.exec("UPDATE media_files SET rel_path='missing-loop.wav' WHERE id=101");
+        if (edit == Edit::NoPhysicalLoop)
+            db.exec("UPDATE clip_playback_details SET loop_begin_ns=NULL,loop_end_ns=NULL WHERE clip_id=101");
+        SQLite::Statement clock(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,150)");
+        clock.bind(1,clockTick);
+        clock.exec();
+        require(session.refresh(*store),"ready the saved source End and the edited authored clock");
+        require(session.beginRender().bpmAtTick(clockTick) == 120 && session.graph().stats().swaps == oldSwaps,
+                "the rolling publication cannot replace the adopted pager");
+        const auto locateRoundTrip = [&] {
+            session.transport().locate(elapsed + 379);
+            session.transport().locate(elapsed);
+        };
+        session.transport().play(false);
+        if (edit == Edit::LocateBefore) locateRoundTrip();
+        playback.through(elapsed + 1);
+        const auto paused = trackState(session);
+        const auto adoptedClock = session.beginRender().bpmAtTick(clockTick);
+        (void)session.graph().collect();
+        const bool correctHandover = session.transport().position() == elapsed && paused.run == before.run &&
+            paused.completedLoops == before.completedLoops && paused.sourceTick == before.sourceTick &&
+            (adopts ? (adoptedClock == 150 && session.graph().stats().swaps > oldSwaps)
+                    : (adoptedClock == 120 && session.graph().stats().swaps == oldSwaps));
+
+        if (edit == Edit::LocateAfter) locateRoundTrip();
+        session.transport().play();
+        const auto heardFirst = playback.first;
+        const auto lastSample = adopts ? followStop : elapsed + 64;
+        const auto outputAtEnd = heardFirst + lastSample - elapsed;
+        playback.through(outputAtEnd);
+        if (edit == Edit::TiedStop || edit == Edit::TiedBack || edit == Edit::TiedRetrigger) {
+            require(session.transport().position() == followStop && trackState(session).run == before.run,
+                    "queue user intent at the pending physical Follow sample");
+            OpRequest user;
+            user.opType = edit == Edit::TiedStop ? "session.stopTrack" :
+                edit == Edit::TiedBack ? "session.backToArrangement" : "session.launchClip";
+            user.payload = {{"track",1},{"incarnation",session.launchIncarnation()}};
+            if (edit == Edit::TiedRetrigger) {
+                user.payload["clip"] = 101;
+                user.payload["scene"] = 10;
+            }
+            require(OpJournal(*store).commit(user).ok,"submit tied user intent to the real Session");
+        }
+        playback.through(outputAtEnd + 1);
+        std::int64_t different = 0;
+        for (auto position = elapsed; position < lastSample; ++position) {
+            if (heard[static_cast<std::size_t>(heardFirst + position - elapsed)] !=
+                source[static_cast<std::size_t>(physicalAt(position))]) ++different;
+        }
+        const auto endState = trackState(session);
+        const auto endFrame = heard[static_cast<std::size_t>(outputAtEnd)];
+        const bool endEdge = playback.count == 2 && playback.edges[1].sample == followStop;
+        bool validEnd = endState.clip == 101 && endState.run == before.run && endState.completedLoops == 1;
+        if (abandonsFollow)
+            validEnd = endState.clip == 101 && endState.run == before.run && endState.completedLoops == 4 &&
+                playback.count == 1 && endFrame == source[loopBegin];
+        else if (edit == Edit::TiedRetrigger)
+            validEnd = endEdge && playback.edges[1].newClip == 101 && endState.clip == 101 &&
+                endState.run != before.run && endState.completedLoops == 0 && endFrame == source[start];
+        else if (adopts)
+            validEnd = endEdge && playback.edges[1].newClip == 0 && endState.clip == 0 && endFrame == 0 &&
+                endState.source == (edit == Edit::TiedBack ? LaunchTrackSource::Arrangement : LaunchTrackSource::Silence);
+
+        bool validStop = true;
+        if (!adopts) {
+            OpRequest stop;
+            stop.opType = "session.stopTrack";
+            stop.payload = {{"track",1},{"incarnation",session.launchIncarnation()}};
+            require(OpJournal(*store).commit(stop).ok,"explicitly Stop the protected outdated loop");
+            playback.through(playback.first + 2);
+            validStop = trackState(session).clip == 0 &&
+                session.beginRender().bpmAtTick(clockTick) == 150;
+        }
+        const bool exact = correctHandover && different == 0 && validEnd && validStop &&
+            callbackAllocations == 0 && audio::callbackFileIo.load() == 0;
+        std::printf("Paused pinned Loop End %s old %d new %d cursor %d clock %.0f, "
+                    "lap %llu, differing PCM %lld, transition sample %lld, valid decision %d, exact %d\n",
+                    label,initialEnd,newEnd,cursor,adoptedClock,
+                    static_cast<unsigned long long>(paused.completedLoops), static_cast<long long>(different),
+                    static_cast<long long>(playback.count > 1 ? playback.edges[1].sample : -1),validEnd && validStop,exact);
+        all = all && exact;
+    }
+    require(all,"paused pinned Loop source End edits keep the same native reader and linked Follow boundary");
+}
+
 void pausedPinnedEnd() {
     enum class Edit {Shorten, Tie, Behind, Regrow, Extend, ChangedStart, ChangedGain, DifferentHeldReader,
                      MissingPins, InvalidEnd, Muted};
@@ -4894,6 +5051,7 @@ int main(int argc, char** argv) {
         retainPagedOneShotOnSlotRefresh();
         relaunchEditedPinnedOneShot();
         pausedPinnedEnd();
+        pausedPinnedLoopEnd();
         pausedSupersessionReturnsToSameClock(false);
         pausedSupersessionReturnsToSameClock(true);
         pausedSupersessionAdoptsChangedClock(1.0f,false);

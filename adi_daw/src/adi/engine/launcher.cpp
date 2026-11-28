@@ -1216,7 +1216,11 @@ bool Launcher::process(const LaunchBlock& block, const LaunchView& view, LaunchS
     if (followPass_ != block.followPass) {
         for (auto& track : active) {
             track.followOrdinal = 0;
-            track.follow.reset();
+            // A covered paused End handover preserves an existing linked
+            // Stop only on the ordinary resume at the held playhead.
+            if (track.run.carryPhysicalFollowAt != block.sample ||
+                track.run.carryPhysicalFollowRevision != block.transportRevision) track.follow.reset();
+            track.run.carryPhysicalFollowAt = -1;
         }
         sceneOrdinal_ = 0;
         cancelSceneFollow();
@@ -1516,16 +1520,26 @@ void Launcher::suspendStatus() noexcept {
     finishStatusBuffer(index);
 }
 
-bool Launcher::plainPinnedRun(std::int64_t id,std::uint64_t run) const noexcept {
+bool Launcher::canKeepPinnedEndRun(std::int64_t id,std::uint64_t run,bool loop) const noexcept {
     if (trackCount_ == 0) return false;
     const auto* begin = activeTracks_;
     const auto* end = begin + trackCount_;
     const auto* track = std::lower_bound(begin,end,id,
         [](const Track& item,std::int64_t target) { return item.id < target; });
     return track != end && track->id == id && track->run.serial == run &&
-        track->run.completedLoops == 0 && track->run.physicalCueFrame < 0 &&
-        !track->run.region && !track->run.physicalRegion && !track->regionEdit &&
-        !track->repeat && !track->follow;
+        (loop || track->run.completedLoops == 0) && track->run.physicalCueFrame < 0 &&
+        !track->run.region && !track->run.physicalRegion && !track->regionEdit && !track->repeat &&
+        (!track->follow || (loop && track->follow->action == Action::Stop && track->follow->physicalLaps > 0));
+}
+
+void Launcher::carryPinnedLoopFollow(std::int64_t id,std::uint64_t run,std::int64_t sample,
+                                    std::uint64_t resumeRevision) noexcept {
+    auto* track = findTrack(id);
+    if (track && track->run.serial == run && track->follow && track->follow->action == Action::Stop &&
+        track->follow->physicalLaps > 0) {
+        track->run.carryPhysicalFollowAt = sample;
+        track->run.carryPhysicalFollowRevision = resumeRevision;
+    }
 }
 
 bool Launcher::anyRunningClip(const void* context,
