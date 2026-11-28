@@ -227,6 +227,44 @@ void drawnCurveIsHeard() {
     }
 }
 
+// Every stage on, then a pool edit that leaves no point: the curves are
+// rebuilt and every band is updated again, and not one sample may change.
+void emptyPoolChangesNothing() {
+    auto edited = std::make_unique<Shaper>(), plain = std::make_unique<Shaper>();
+    for (auto* rack : {edited.get(), plain.get()}) {
+        rack->prepare(48000);
+        rack->tempo(128);
+        for (const auto on : {Shaper::FilterOn, Shaper::SweepOn, Shaper::DriveOn, Shaper::CrushOn, Shaper::TimeOn,
+                              Shaper::NoiseOn, Shaper::ReverbOn})
+            rack->set(on, 1);
+        rack->set(Shaper::bandParam(Stage::Pan, Band::Mid, Shaper::Point3), 60);
+        rack->set(Shaper::bandParam(Stage::Volume, Band::Mid, Shaper::Point5), 40);
+        rack->sync(3.25, true);
+    }
+    const auto touch = [&] {
+        const Points one{{.3f, .7f, 0.f, Shape::Line}};
+        writeCurve(*edited, Shaper::waveCurve(Stage::Filter, Band::Mid, 1), one);
+        writeCurve(*edited, Shaper::waveCurve(Stage::Filter, Band::Mid, 1), Points{});
+    };
+    touch();
+    std::uint32_t seed = 12345;
+    bool equal = true;
+    for (int b = 0; b < 32; ++b) {
+        if (b == 9) touch();
+        std::array<float, 128> l{}, r{};
+        for (std::size_t i = 0; i < l.size(); ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            l[i] = static_cast<float>(seed >> 8) * 0x1p-24f - .5f;
+            r[i] = -.5f * l[i];
+        }
+        auto l2 = l, r2 = r;
+        edited->process(l.data(), r.data(), l.data(), r.data(), l.size());
+        plain->process(l2.data(), r2.data(), l2.data(), r2.data(), l2.size());
+        equal = equal && l == l2 && r == r2;
+    }
+    check(equal && draw::readCurve(edited->waveWords(), 0).empty(), "a pool edit that leaves no point changes no sample");
+}
+
 void heldShapesSwitchByNote() {
     auto rack = std::make_unique<Shaper>();
     rack->prepare(48000);
@@ -342,6 +380,7 @@ int main() {
     repeatAndFlip();
     poolWords();
     drawnCurveIsHeard();
+    emptyPoolChangesNothing();
     heldShapesSwitchByNote();
     restartByNote();
     syncIsBlockSizeFree();
