@@ -144,8 +144,9 @@ Round 2 worked in another worktree while the round-1 worktree still held the loc
 For whoever merges the chain: `src/adi/clip_edit_ops.cpp` is also changed on the stretcher seat's
 branches (`seats/stretcher-session-integration`, "exact clip history"). My change is inside
 `arrangerApply` and one new function above it, `replayedLoop`. I touched the engine seat's file
-(`clip_edit_ops.cpp`) and three test files (`tests/test_clip_edit.cpp`, `tests/test_recording_commands.cpp`,
-`tests/test_material_commands.cpp`).
+(`clip_edit_ops.cpp`) and six test files (`tests/test_clip_edit.cpp`, `tests/test_recording_commands.cpp`,
+`tests/test_material_commands.cpp`, `tests/test_clip_playback.cpp`, `tests/test_warp_actions.cpp`,
+`tests/test_midi_capture.cpp`). Round 2 changed test files only.
 
 Not done, in the order I would take them:
 
