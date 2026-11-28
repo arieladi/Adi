@@ -15,6 +15,7 @@
 #include "adi/store.hpp"
 #include "adi/ui/session_view_commands.hpp"
 #include "adi/ui/session_view_edits.hpp"
+#include "adi/ui/session_view_layout.hpp"
 #include "adi/ui/session_view_model.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -1111,8 +1112,98 @@ void copiesOnProject() {
 
 } // namespace
 
+// The view's layout against the agreed sheet (ADR-0269 d1, session-1.html): the Session area there is
+// 1576 by 702, the mixer part below the Track Status row 342 high.
+constexpr int sheetWidth = 1576, sheetHeight = 702, sheetMixer = 342;
+
+bool boxIs(const Box& b, int x, int y, int w, int h) { return b == Box{x, y, w, h}; }
+
+void sheetLayout() {
+    const auto m = built();
+    Layout l;
+    l.place(m, sheetWidth, sheetHeight, sheetMixer, 0, 0);
+    check(l.rowsFitting() == 12 && l.rowsShown() == 4 && l.mixerTop() == 360 && l.mixerHeight() == sheetMixer,
+          "the sheet's twelve rows fit above the mixer part; four scenes show");
+    check(boxIs(l.title(cG), 6, 40, 102, 24) && boxIs(l.title(cA), 110, 40, 102, 24) &&
+              boxIs(l.title(cD), 422, 40, 102, 24),
+          "tracks are columns from the left, 104 apart, their titles 24 high");
+    check(boxIs(l.slot(cA, 0), 110, 66, 102, 20) && boxIs(l.slot(cA, 3), 110, 132, 102, 20) &&
+              boxIs(l.launchBlock(cA, 0), 110, 66, 19, 20) && boxIs(l.slotStop(cA, 1), 116, 94, 7, 7),
+          "slots 22 apart, each 20 high with its 19 px launch block and the Stop square in it");
+    check(l.slot(cA, 4).empty() && l.slot(cR, 0).empty() && boxIs(l.returnBody(cR), 1308, 66, 102, 262),
+          "no slot past the last scene, and a return has one body and no slots");
+    check(boxIs(l.title(cR), 1308, 40, 102, 24) && boxIs(l.mainTitle(), 1412, 40, 158, 24),
+          "the returns and Main stand at the right; Main is 158 wide");
+    check(boxIs(l.scene(0), 1412, 66, 158, 20) && boxIs(l.sceneLaunch(2), 1412, 110, 19, 20) && l.scene(4).empty(),
+          "the scenes are Main's rows, level with the slots");
+    check(boxIs(l.status(cA), 110, 330, 102, 20) && boxIs(l.statusStop(cA), 195, 336, 8, 8) &&
+              boxIs(l.mainStatus(), 1412, 330, 158, 20) && boxIs(l.stopAll(), 1420, 336, 8, 8) &&
+              boxIs(l.backToArrangement(), 1544, 330, 20, 20) && l.statusStop(cR).empty(),
+          "the Track Status row under the twelve rows, its Clip Stop buttons, Stop All and Back to Arrangement");
+    check(boxIs(l.viewSwitch(), 1512, 5, 58, 20) && boxIs(l.switchHalf(MainView::Session), 1514, 7, 27, 16) &&
+              boxIs(l.switchHalf(MainView::Arrangement), 1541, 7, 27, 16),
+          "the two-button switch at the top right: the Session half at its left (ADR-0269 d2)");
+    check(boxIs(l.launchChooser(), 56, 7, 64, 16) && boxIs(l.followSwitch(), 216, 9, 26, 12),
+          "the strip's Launch chooser and Follow Actions switch, as the sheet places them");
+    check(boxIs(l.dropArea(), 526, 40, 782, 310), "Drop Files and Devices Here: from the last track to the returns");
+    const auto& bars = l.groupBars();
+    check(bars.size() == 1 && bars[0].column == cG && bars[0].depth == 0 && boxIs(bars[0].box, 6, 33, 310, 3),
+          "a group's bar runs over its own title and those it holds");
+
+    const auto at = [&](int x, int y) { return l.hit(x, y); };
+    check(at(115, 70) == Hit{Part::SlotLaunch, cA, 0} && at(150, 70) == Hit{Part::Slot, cA, 0} &&
+              at(150, 140) == Hit{Part::Slot, cA, 3} && at(150, 160) == Hit{Part::Grid, cA, 0},
+          "a point on a slot is its launch block or its body; below the last scene, the ground");
+    check(at(150, 50) == Hit{Part::Title, cA, 0} && at(196, 337) == Hit{Part::StatusStop, cA, 0} &&
+              at(150, 337) == Hit{Part::Status, cA, 0} && at(1310, 70) == Hit{Part::Grid, cR, 0},
+          "titles, Track Status and its Clip Stop; a return's body is no slot");
+    check(at(1415, 70) == Hit{Part::SceneLaunch, 0, 0} && at(1450, 92) == Hit{Part::Scene, 0, 1} &&
+              at(1421, 337) == Hit{Part::StopAll} && at(1550, 335) == Hit{Part::BackToArrangement} &&
+              at(1450, 50) == Hit{Part::MainTitle},
+          "a scene's launch block and name, Stop All Clips and Back to Arrangement");
+    check(at(1520, 10) == Hit{Part::SwitchSession} && at(1550, 10) == Hit{Part::SwitchArrangement} &&
+              at(60, 12) == Hit{Part::LaunchQuantization} && at(220, 14) == Hit{Part::FollowActions} &&
+              at(600, 100) == Hit{Part::DropArea} && at(800, 12) == Hit{},
+          "the strip's controls and the drop area");
+
+    // Without the mixer part the Track Status row sits at the foot of the view.
+    l.place(m, sheetWidth, 400, 0, 0, 0);
+    check(boxIs(l.status(cA), 110, 374, 102, 20) && l.rowsFitting() == 14 && l.mixerTop() == 400,
+          "with the mixer hidden the slot area runs to the view's foot");
+}
+
+void layoutScrolls() {
+    ModelInput in;
+    for (std::int64_t t = 1; t <= 20; ++t)
+        in.tracks.push_back({t, ColumnKind::Clips, 0, "T", {}, false, false});
+    for (std::int64_t s = 1; s <= 30; ++s) {
+        engine::launch::Scene scene;
+        scene.id = 100 + s;
+        scene.order = s - 1;
+        in.scenes.push_back(scene);
+    }
+    Model m;
+    m.rebuild(std::move(in));
+    Layout l;
+    l.place(m, sheetWidth, sheetHeight, sheetMixer, 0, 0);
+    check(l.maxScrollX() == 20 * 104 - (1412 - 6) && l.maxFirstRow() == 18 && l.dropArea().w == 0,
+          "twenty tracks and thirty scenes scroll; no room is left to drop beside the tracks");
+    check(l.scrollXToShow(19) == 672 && l.scrollXToShow(0) == 0 && l.firstRowToShow(20) == 9 && l.firstRowToShow(5) == 0,
+          "the scroll that brings a column and a scene into view");
+    l.place(m, sheetWidth, sheetHeight, sheetMixer, 672, 9);
+    check(l.columnVisible(19) && !l.columnVisible(0) && l.title(19).x == 1310 && l.scene(20).y == 66 + 11 * 22 &&
+              l.scene(8).empty() && l.slot(19, 20).y == l.scene(20).y,
+          "scrolled, the last track and the twentieth scene are shown and the first are not");
+    check(l.hit(10, 70).part == Part::Slot && l.hit(10, 70).column == 6 && l.hit(10, 70).row == 9,
+          "a point hits the scrolled column under it");
+    l.place(m, sheetWidth, sheetHeight, sheetMixer, 5000, 500);
+    check(l.scrollX() == l.maxScrollX() && l.firstRow() == 18 && l.rowsShown() == 12, "a scroll is clamped to the grid");
+}
+
 int main() {
     try {
+        sheetLayout();
+        layoutScrolls();
         layout();
         slotStates();
         allocationFree();

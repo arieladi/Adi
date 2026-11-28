@@ -2003,7 +2003,7 @@ target_link_libraries(adi_session_scene_clock_tests PRIVATE adi_core adi_warning
 add_test(NAME adi_session_scene_clock_tests COMMAND adi_session_scene_clock_tests)
 # The Session View's window side, free of drawing (TM-SV-05): its model and its commands.
 target_sources(adi_core PRIVATE src/adi/ui/session_view_model.cpp src/adi/ui/session_view_commands.cpp
-    src/adi/ui/session_view_edits.cpp)
+    src/adi/ui/session_view_edits.cpp src/adi/ui/session_view_layout.cpp)
 add_executable(adi_session_view_tests tests/test_session_view.cpp)
 target_link_libraries(adi_session_view_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_session_view_tests COMMAND adi_session_view_tests)
