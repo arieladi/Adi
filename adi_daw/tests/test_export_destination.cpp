@@ -70,7 +70,14 @@ template <typename F> bool refused(F action) {
     return false;
 }
 
-void cancelledReplacement() {
+std::stop_source* cancelOnDirectorySync = nullptr;
+
+std::error_code cancelAtDelivery(const fs::path&) {
+    cancelOnDirectorySync->request_stop();
+    return {};
+}
+
+void cancelledReplacement(bool duringDelivery) {
     adi::test::TempDirectory tmp("export_destination", "cancel");
     const auto target = tmp.path() / "Song.wav";
     const auto trash = tmp.path() / "trash.wav";
@@ -86,9 +93,17 @@ void cancelledReplacement() {
           "the former output goes to Trash before rendering");
     auto files = std::vector{staged(jobs.front(), "Song.wav", "private and cancelled")};
     std::stop_source stop;
-    stop.request_stop();
-    check(refused([&] { (void)delivery.publish(files, stop.get_token()); }),
-          "a cancelled render cannot publish a staged result");
+    adi::media::PublishHooks hooks;
+    if (duringDelivery) {
+        cancelOnDirectorySync = &stop;
+        hooks.syncDirectory = cancelAtDelivery;
+    } else {
+        stop.request_stop();
+    }
+    check(refused([&] { (void)delivery.publish(files, stop.get_token(), hooks); }),
+          duringDelivery ? "cancel during the last delivery rolls back before completion"
+                         : "a cancelled render cannot publish a staged result");
+    cancelOnDirectorySync = nullptr;
     const auto warning = delivery.rollback();
     check(warning.find("could not be restored") == warning.npos && !hasStage(tmp.path()),
           "cancellation removes private partial output");
@@ -258,7 +273,8 @@ void batch() {
 }
 
 int main() {
-    cancelledReplacement();
+    cancelledReplacement(false);
+    cancelledReplacement(true);
     successfulReplacement();
     changedDestination();
     occupiedDuringRender();

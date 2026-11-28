@@ -167,6 +167,7 @@ std::string ExportDestinationTransaction::publish(std::vector<render::Entry>& en
         entry.job.directory = directory_;
     }
 
+    checkCancellation(stop);
     settled_ = true;
     cleanStage(stage_, warnings);
     return warnings;
