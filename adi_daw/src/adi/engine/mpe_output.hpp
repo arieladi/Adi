@@ -45,6 +45,7 @@
 #include <string_view>
 #include <array>
 #include <cstdint>
+#include <optional>
 
 namespace adi::engine {
 
@@ -52,6 +53,26 @@ enum class ExpressionRoute : std::uint8_t {
     NoteExpression = 0,
     MpeMidi        = 1,
     Plain          = 2,
+};
+
+/// One MPE 1.0 zone. Channels returned by this value use the graph's 0-based convention.
+struct MpeOutputZone {
+    bool upper = false;
+    std::uint8_t memberCount = 15;
+
+    [[nodiscard]] constexpr bool valid() const noexcept { return memberCount >= 1 && memberCount <= 15; }
+    [[nodiscard]] constexpr std::uint8_t masterChannel() const noexcept { return upper ? 15 : 0; }
+    [[nodiscard]] constexpr std::uint8_t memberChannel(int index) const noexcept {
+        return static_cast<std::uint8_t>(upper ? 14 - index : 1 + index);
+    }
+    [[nodiscard]] constexpr std::uint8_t packed() const noexcept {
+        return static_cast<std::uint8_t>(memberCount | (upper ? 0x10 : 0));
+    }
+    [[nodiscard]] static constexpr MpeOutputZone fromPacked(std::uint8_t value) noexcept {
+        const MpeOutputZone zone{(value & 0x10) != 0, static_cast<std::uint8_t>(value & 0x0f)};
+        return (value & 0xe0) == 0 && zone.valid() ? zone : MpeOutputZone{};
+    }
+    bool operator==(const MpeOutputZone&) const = default;
 };
 
 /// What the user asked for. `Auto` resolves against what the plugin declared.
@@ -236,7 +257,12 @@ struct MpeOut {
     /// round-trip a double through a scale it never needed (ADR-0099).
     std::uint16_t dim = 0;
     double plain = 0.0;
+    /// A deferred release or zone teardown still belongs to the old MIDI dialect.
+    bool previousMpeWire = false;
 };
+
+/// Write a MIDI 1.0 channel message. Returns its byte count or zero for a native-only event.
+std::uint8_t encodeMpeMidi1(const MpeOut&, std::array<std::uint8_t, 3>&) noexcept;
 
 /// A fixed-capacity list over storage someone else owns. Overflow is COUNTED,
 /// for EventList's reason.
@@ -301,6 +327,7 @@ public:
     /// Before prepare, on the message thread. Forgets every note.
     void configure(ExpressionRoute route, const ExpressionCaps& caps,
                    int memberChannels = 15) noexcept;
+    void configure(ExpressionRoute route, const ExpressionCaps& caps, MpeOutputZone zone) noexcept;
 
     /// At prepare: forget every note, and send MpeMidi's Configuration
     /// Message again -- a re-activated plugin has forgotten it.
@@ -310,6 +337,7 @@ public:
     /// channel it was started on: a note begun on member channel 5 and ended
     /// on channel 0 under the new route is a note that never ends.
     void switchTo(ExpressionRoute route, std::int32_t frame, MpeOutList& out) noexcept;
+    void switchTo(ExpressionRoute route, MpeOutputZone zone, std::int32_t frame, MpeOutList& out) noexcept;
 
     /// Translate `n` events, sorted by frame, of the segment starting at
     /// `segmentStart` (block-relative). Appends to `out`.
@@ -317,6 +345,7 @@ public:
                MpeOutList& out) noexcept;
 
     [[nodiscard]] ExpressionRoute current() const noexcept { return route_; }
+    [[nodiscard]] MpeOutputZone zone() const noexcept { return zone_; }
     [[nodiscard]] int liveNotes() const noexcept;
     /// Note-offs that could not fit in the output list and will be sent first
     /// on the next `route()` or `switchTo()`.
@@ -355,26 +384,37 @@ private:
         std::int16_t key = 0;
         std::uint64_t id = 0;
         double velocity = 0.0;
+        bool previousMpeWire = false;
     };
 
     void resetLiveState() noexcept;
-    void enqueuePendingOff(const Note& nt, double velocity) noexcept;
+    void switchRoute(ExpressionRoute, MpeOutputZone, std::int32_t frame, MpeOutList&, bool explicitZone) noexcept;
+    void enqueuePendingOff(const Note& nt, double velocity, bool previousMpeWire = false) noexcept;
     void drainPendingOffs(std::int32_t frame, MpeOutList& out) noexcept;
+    void drainPendingPedals(std::int32_t frame, MpeOutList& out) noexcept;
+    void drainZoneTeardown(std::int32_t frame, MpeOutList& out) noexcept;
     void noteOn(const Event* events, std::int32_t n, std::int32_t i, MpeOutList& out) noexcept;
     void noteOff(const Event& e, MpeOutList& out) noexcept;
     void expression(const Event& e, MpeOutList& out) noexcept;
     void sendMcm(std::int32_t frame, MpeOutList& out) noexcept;
+    void sendZoneCount(std::uint8_t master, std::uint8_t count, std::int32_t frame,
+                       MpeOutList&, bool previousMpeWire = false) noexcept;
     void control(std::uint8_t chan, std::uint16_t ctrl, double unit, std::int32_t frame,
                  std::uint64_t noteId, MpeOutList& out, bool fromControllerEvent = false,
-                 double bendRange = kMpeOutBendSemitones) noexcept;
+                 double bendRange = kMpeOutBendSemitones, bool previousMpeWire = false) noexcept;
     int allocate() noexcept;
     Note* find(std::uint64_t id) noexcept;
     [[nodiscard]] const Note* find(std::uint64_t id) const noexcept;
 
     ExpressionRoute route_ = ExpressionRoute::NoteExpression;
     ExpressionCaps caps_{};
-    int members_ = 15;
+    MpeOutputZone zone_;
     bool mcmPending_ = false;
+    bool manageReceiverZone_ = false;
+    std::optional<MpeOutputZone> configuredZone_;
+    std::uint8_t pendingZoneOffs_ = 0; // one bit per manager channel
+    std::uint8_t heldPedals_ = 0;
+    std::array<std::uint8_t, 2> pendingPedals_{}; // lower and upper manager channels
 
     std::array<Note, kMaxNotes> notes_{};
     std::array<PendingNoteOff, kMaxNotes> pendingOffs_{};

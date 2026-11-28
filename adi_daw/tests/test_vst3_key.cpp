@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 using namespace adi;
@@ -279,7 +280,8 @@ void mpeWire(device::Vst3Host& host, const juce::PluginDescription& unmapped,
     };
 
     const auto run = [&](const juce::PluginDescription& desc, engine::RouteChoice choice,
-                         engine::ExpressionRoute route, engine::EventSpan events) {
+                         engine::ExpressionRoute route, engine::EventSpan events,
+                         std::optional<engine::MpeOutputZone> zone = std::nullopt) {
         std::string error;
         auto instance = host.instantiate(desc, rate, frames, error);
         if (!instance)
@@ -287,6 +289,9 @@ void mpeWire(device::Vst3Host& host, const juce::PluginDescription& unmapped,
         device::Vst3Device vst(std::move(instance), device::identityOf(desc));
         vst.prepare(rate, frames);
         check(vst.usingRawProcessor() && vst.setExpressionRoute(choice), "wire test uses the raw VST3 host");
+        if (zone)
+            check(vst.setMpeOutputZone(*zone) && vst.mpeOutputZone() == zone,
+                  "the VST3 device uses the per-instance zone request");
         std::array<float, frames> left{}, right{};
         float* output[]{left.data(), right.data()};
         engine::NodeIo io;
@@ -320,6 +325,28 @@ void mpeWire(device::Vst3Host& host, const juce::PluginDescription& unmapped,
     check(legacy.legacyCount == wireRows && legacy.wire == expected,
           "unmapped MpeMidi reaches the plug-in with exact MCM and member bend bytes and offsets");
     check(legacy.unsupported == 0, "delivered MpeMidi controls are not counted as unsupported");
+
+    const auto upper = run(unmapped, engine::RouteChoice::MpeMidi, engine::ExpressionRoute::MpeMidi,
+                           notes, engine::MpeOutputZone{true, 2});
+    constexpr std::array expectedUpper{
+        0, 0, 15, 101, 0, 0,
+        0, 0, 15, 100, 6, 0,
+        0, 0, 15, 6, 2, 0,
+        0, 0, 14, static_cast<int>(engine::kCtrlPitchBend), 0, 64,
+        0, 0, 14, 74, 64, 0,
+        0, 0, 14, static_cast<int>(engine::kCtrlAfterTouch), 0, 0,
+        0, 5, 14, static_cast<int>(engine::kCtrlPitchBend), 85, 72,
+    };
+    check(upper.legacyCount == wireRows && upper.wire == expectedUpper,
+          "VST3 receives the upper master configuration and expression on its first member");
+
+    auto manager = cc;
+    manager.channel = 0;
+    const auto upperManager = run(unmapped, engine::RouteChoice::MpeMidi, engine::ExpressionRoute::MpeMidi,
+                                  {&manager, 1}, engine::MpeOutputZone{true, 2});
+    check(upperManager.unsupported == 0 && upperManager.legacyCount == 4 &&
+              upperManager.wire[20] == 15 && upperManager.wire[21] == 11 && upperManager.wire[22] == 102,
+          "an unmapped controller reaches the explicit upper zone's master channel");
 
     const auto parameters = run(mapped, engine::RouteChoice::MpeMidi,
                                 engine::ExpressionRoute::MpeMidi, notes);

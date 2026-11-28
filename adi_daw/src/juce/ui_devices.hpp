@@ -441,6 +441,8 @@ class DeviceChainStrip final : public juce::Component,
     // A plug-in's expression route chosen from its menu, after the project took it (SC-325): the app
     // remembers it for that plug-in, the default of its next instance.
     std::function<void(const DevicePanelData&, engine::RouteChoice)> rememberRoute;
+    std::function<std::optional<engine::MpeOutputZone>(const DevicePanelData &)> readMpeOutputZone;
+    std::function<void(const DevicePanelData &, engine::MpeOutputZone)> setMpeOutputZone;
     std::function<mix::Availability(mix::Function)> functionAvailability;
     std::function<bool(mix::Function, std::int64_t track)> addFunction;
     std::function<bool(const DevicePanelData &, std::int64_t track,

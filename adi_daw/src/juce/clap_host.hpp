@@ -409,10 +409,13 @@ public:
     // --- ADR-0099: note dialects -------------------------------------------
 
     /// Ask for a dialect. Any thread; applied at the start of the next process
-    /// call, after every sounding note is ended in the dialect it began in.
+    /// callback, after every sounding note is ended in the dialect it began in.
     void setNoteDialect(ClapDialectChoice c) noexcept {
         requestedDialect_.store(static_cast<std::uint8_t>(c), std::memory_order_release);
     }
+    bool setExpressionRoute(engine::RouteChoice choice) noexcept override;
+    [[nodiscard]] std::optional<engine::MpeOutputZone> mpeOutputZone() const noexcept override;
+    bool setMpeOutputZone(engine::MpeOutputZone zone) noexcept override;
     /// The dialect in use now. Any thread.
     [[nodiscard]] ClapDialect noteDialect() const noexcept {
         return static_cast<ClapDialect>(dialectInUse_.load(std::memory_order_acquire));
@@ -547,6 +550,8 @@ private:
     std::atomic<std::uint8_t> requestedDialect_{0};  ///< ClapDialectChoice
     std::uint8_t appliedDialect_ = 0;                ///< audio thread, and prepare
     std::atomic<std::uint8_t> dialectInUse_{0};      ///< ClapDialect
+    std::atomic<std::uint8_t> requestedMpeZone_{engine::MpeOutputZone{}.packed()};
+    std::uint64_t expressionConfigBlock_ = 0;       ///< audio thread, and prepare
     engine::MpeRouter router_;
     std::vector<engine::MpeOut> routedStore_;
     engine::MpeOutList routed_;

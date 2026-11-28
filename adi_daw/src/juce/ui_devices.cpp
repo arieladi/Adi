@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_devices.hpp"
+#include "ui_mpe_menu.hpp"
 #include "ui_shell.hpp"
 #include "ui_browser.hpp"
 #include "ui_value_entry.hpp"
@@ -2272,6 +2273,19 @@ juce::PopupMenu DevicePanelView::commands() {
                     safe->strip.rememberRoute(expected, choice);
             };
             routes.addItem(std::move(item));
+        }
+        if (strip.readMpeOutputZone && strip.setMpeOutputZone) {
+            const auto zone = strip.readMpeOutputZone(expected);
+            if (zone) {
+                routes.addSeparator();
+                routes.addSubMenu("Output Zone", mpeOutputZoneMenu(zone, [safe, epoch, expected](auto selected) {
+                    if (!safe || safe->menuEpoch_ != epoch)
+                        return;
+                    safe->endInteraction(Interaction::Menu);
+                    if (safe && safe->validTarget() && safe->strip.validExpected(expected) && safe->strip.setMpeOutputZone)
+                        safe->strip.setMpeOutputZone(expected, selected);
+                }));
+            }
         }
         m.addSeparator();
         m.addSubMenu("MPE", routes);
