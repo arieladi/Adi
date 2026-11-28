@@ -21358,7 +21358,15 @@ will not harm".
 5. **It is accepted on proof.** Each stop is a test. The fourth is measured: a heavy project playing while
    a job renders, late audio callbacks counted with the job and without it. If that cannot be met, jobs
    render only while the transport is stopped, and nothing else of this entry changes.
-6. **Memory.** The second engine loads its own copies of the plug-ins, so a large sampler is in memory
+6. **Freeze and the bounces may run while the song plays, on the same proof.** His word the same day:
+   "if freeze (also sort of export) and export in place or export to new channel - should also allow to
+   export while playback and project still running if this is possible and healthy". Freeze, Bounce Track
+   in Place and Bounce to New Track are background jobs under the seven stops, with one difference: the
+   user asked for the result, so it is applied when it is ready, as one step of Undo, and is not held as a
+   proposal. If the track changed while it rendered, nothing is applied and the user is told. A playing
+   track changes over to its frozen sound only at a point where nothing is heard of it. Should the proof
+   of d5 fail, they run with the transport stopped, as Live's do.
+7. **Memory.** The second engine loads its own copies of the plug-ins, so a large sampler is in memory
    twice while it runs. Releasing the playing engine's plug-ins for an export is not built now; it is
    weighed when a real project shows the need.
 
