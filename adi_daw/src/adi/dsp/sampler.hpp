@@ -132,6 +132,12 @@ class Sampler final : public DeviceInstance {
     /// SC-483: the zone fades' law for every slot (Live's one switch), after
     /// the envelopes: on, constant power, as each zone's was by default.
     static constexpr std::size_t kZoneFadePower = 51;
+    /// SC-483, Live's Round Robin reset (row 19): the grid the cycle restarts
+    /// on, item by item of parameter 53, in quarter notes (0 Off; then 1/16,
+    /// 1/8, 1/4, 1/2 of a whole note; then 1, 2 and 4 bars, given as
+    /// negative bar counts). The items are ADI's; Live's list is a reading owed.
+    static constexpr std::size_t kRoundRobinReset = 52;
+    static constexpr std::array<double, 8> kRobinResetQuarters{0, .25, .5, 1, 2, -1, -2, -4};
     /// Room for every parameter the Sampler has (51) and will have; a block's
     /// values are an array of this size, on the stack.
     static constexpr std::size_t kParamCapacity = 128;
@@ -159,6 +165,13 @@ class Sampler final : public DeviceInstance {
     bool roundRobin_ = false;           // this call's
     std::uint32_t robinCount_ = 0, robinSeed_ = 1;
     std::int8_t robinLast_ = kNoLayer;
+    /// SC-483, Round Robin reset: the grid step of the last note-on while the
+    /// song played (kNoStep when stopped, so starting the song restarts the cycle).
+    static constexpr std::int64_t kNoStep = std::numeric_limits<std::int64_t>::min();
+    std::int64_t robinStep_ = kNoStep;
+    /// The step of the reset grid (in quarters; a negative grid counts bars)
+    /// that a note `frames` after the block's start falls in.
+    std::int64_t robinStep(const engine::TransportInfo &, double grid, std::int32_t frames) const noexcept;
     void rememberEvents(engine::EventSpan) noexcept;
     std::array<std::unique_ptr<OneShot>, kSlots> slotEngines_{};
     engine::SnapshotPublisher<SlotZones> slotZones_;

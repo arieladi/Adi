@@ -231,6 +231,9 @@ void Sampler::initialise() {
     // SC-483: Live's one switch for the zone fades' law (the Zone tab's
     // Lin/Pow), constant power as every zone's was by default.
     toggle("zone_fade_power", "Zone fade: constant power", 1);
+    // SC-483: Live's Round Robin reset: the cycle starts again from its first
+    // layer at each step of this grid while the song plays. Off, as before.
+    menu("round_robin_reset", "Round Robin reset", static_cast<int>(kRobinResetQuarters.size()), 0);
     for (std::size_t i = 0; i < params_.size(); ++i)
         values_[i].store(params_[i].defaultValue.normalized);
 }
@@ -495,6 +498,7 @@ void Sampler::prepare(double rate, std::int32_t frames) {
     robinCount_ = 0;
     robinSeed_ = 1;
     robinLast_ = kNoLayer;
+    robinStep_ = kNoStep;
     modulation_.fill(0);
     midiChannels_ = {};
     if (messageBank_)
@@ -523,6 +527,16 @@ void Sampler::chooseLayers(const engine::NodeIo &io,
         real(params_[kRoundRobinMode], initial[kRoundRobinMode] + modulation_[kRoundRobinMode]));
     double select = initial[kSelect], selectMod = modulation_[kSelect];
     const double shift = real(params_[kZoneShift], initial[kZoneShift] + modulation_[kZoneShift]);
+    // SC-483, Round Robin reset: while the song plays, the first note in each
+    // step of the grid starts the cycle again (Forward: the first layer).
+    const auto item = std::clamp(
+        static_cast<int>(real(params_[kRoundRobinReset], initial[kRoundRobinReset] + modulation_[kRoundRobinReset])), 0,
+        static_cast<int>(kRobinResetQuarters.size()) - 1);
+    const double grid = kRobinResetQuarters[static_cast<std::size_t>(item)];
+    const bool playing = io.transport != nullptr && io.transport->playing;
+    if (!playing) {
+        robinStep_ = kNoStep;
+    }
     std::size_t note = 0;
     for (const auto &e : io.events) {
         if ((e.type == engine::EventType::ParamValue || e.type == engine::EventType::ParamMod) &&
@@ -540,6 +554,14 @@ void Sampler::chooseLayers(const engine::NodeIo &io,
         }
         if (note == chosen_.size()) {
             break;
+        }
+        if (grid != 0 && playing) {
+            const auto step = robinStep(*io.transport, grid, e.frame);
+            if (step != robinStep_) {
+                robinCount_ = 0;
+                robinLast_ = kNoLayer;
+                robinStep_ = step;
+            }
         }
         std::array<std::int8_t, kSlots> matching{};
         std::size_t count = 0;
@@ -587,6 +609,28 @@ void Sampler::chooseLayers(const engine::NodeIo &io,
         }
         chosen_[note++] = pick;
     }
+}
+std::int64_t Sampler::robinStep(const engine::TransportInfo &t, double grid, std::int32_t frames) const noexcept {
+    // The block starts at bar t.bar (one-based), beat t.beat (one-based, in the
+    // signature's unit), t.ticksInQuarter ticks into its quarter note.
+    constexpr double ppq = 5765760.;  // ADI_PPQ, SPEC 4.2
+    const double beat = 4. / std::max(1, t.timeSigDenominator);  // quarters
+    const double bar = std::max(1, t.timeSigNumerator) * beat;
+    const double quarter = static_cast<double>(t.ticksInQuarter) / ppq;
+    // Within its beat: exact for beats of a quarter or shorter. For a half or
+    // whole note beat the transport gives only the quarter's remainder, so a
+    // block is taken as in the beat's first quarter (2/2, 3/2: steps finer
+    // than the beat may come a quarter early).
+    const double inBeat = beat <= 1 ? std::fmod(quarter, beat) : quarter;
+    const double at = static_cast<double>(std::max<std::int64_t>(1, t.beat) - 1) * beat + inBeat +
+                      static_cast<double>(std::max(0, frames)) * t.bpm / 60. / rate_;
+    const double barsOn = std::floor(at / bar + 1e-9);
+    const std::int64_t barIndex = std::max<std::int64_t>(1, t.bar) - 1 + static_cast<std::int64_t>(barsOn);
+    if (grid < 0) {
+        return barIndex / static_cast<std::int64_t>(-grid);
+    }
+    const double inBar = std::max(0., at - barsOn * bar);
+    return barIndex * 4096 + static_cast<std::int64_t>(std::floor(inBar / grid + 1e-9));
 }
 OneShot::Envelope Sampler::envelopeAt(const Values &initial, std::size_t first) const noexcept {
     const auto at = [&](std::size_t k) {

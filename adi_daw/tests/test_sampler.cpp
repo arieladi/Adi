@@ -97,7 +97,10 @@ double bin(const std::vector<float> &a, int k) {
 using SlotArray = std::array<device::Sampler::SlotSample, device::Sampler::kSlots>;
 std::vector<float> renderSlots(device::Sampler &d, int count, std::span<const engine::Event> input,
                                const std::function<void(int, SlotArray &)> &slotsAt,
-                               std::vector<float> *right = nullptr) {
+                               std::vector<float> *right = nullptr, int framesPerQuarter = 0) {
+    // framesPerQuarter > 0: the song plays from bar 1 in 4/4 at the tempo that
+    // makes a quarter note that many frames, and each block is told where it is.
+    engine::TransportInfo transport{};
     d.release();
     d.prepare(48000, 64);
     std::vector<float> output(static_cast<std::size_t>(count));
@@ -122,6 +125,15 @@ std::vector<float> renderSlots(device::Sampler &d, int count, std::span<const en
         io.channels = 2;
         io.frames = std::min(64, count - at);
         io.events = {events.data(), n};
+        if (framesPerQuarter > 0) {
+            const double quarters = static_cast<double>(at) / framesPerQuarter;
+            transport.playing = true;
+            transport.bpm = 60. * 48000 / framesPerQuarter;
+            transport.bar = static_cast<std::int64_t>(std::floor(quarters / 4)) + 1;
+            transport.beat = static_cast<std::int64_t>(std::floor(std::fmod(quarters, 4.))) + 1;
+            transport.ticksInQuarter = std::llround(std::fmod(quarters, 1.) * 5765760.);
+            io.transport = &transport;
+        }
         allocations = 0;
         audit = true;
         d.processSlots(io, slots);
@@ -929,6 +941,35 @@ void slotRoundRobin() {
               "a layer the note does not match takes no turn");
     }
     {
+        // SC-483, Round Robin reset (row 19): a note on every quarter note (the
+        // song at the tempo that makes a quarter 256 frames).
+        const auto onBeats = [&](S &d, int count, bool playing) {
+            const auto events = notes(count, 60);
+            const auto out = renderSlots(d, count * 256, events, fill, nullptr, playing ? 256 : 0);
+            std::vector<int> heard;
+            for (int i = 0; i < count; ++i) {
+                heard.push_back(static_cast<int>(std::lround(static_cast<double>(out[static_cast<std::size_t>(i * 256 + 64)]) * 10)));
+            }
+            return heard;
+        };
+        const auto d = plainSlots();
+        set(*d, "round_robin", 1);
+        check(onBeats(*d, 8, true) == std::vector<int>{1, 2, 4, 1, 2, 4, 1, 2}, "reset Off: the cycle runs on across bars");
+        set(*d, "round_robin_reset", 5);
+        check(onBeats(*d, 8, true) == std::vector<int>{1, 2, 4, 1, 1, 2, 4, 1},
+              "reset every bar: the first note of bar 2 plays the first layer again");
+        check(onBeats(*d, 8, false) == std::vector<int>{1, 2, 4, 1, 2, 4, 1, 2}, "with the song stopped there is no grid: no reset");
+        set(*d, "round_robin_reset", 4);
+        check(onBeats(*d, 6, true) == std::vector<int>{1, 2, 1, 2, 1, 2}, "reset every half note: two notes a step");
+        set(*d, "round_robin_reset", 3);
+        check(onBeats(*d, 4, true) == std::vector<int>{1, 1, 1, 1}, "reset every quarter: each note starts the cycle");
+        set(*d, "round_robin_reset", 6);
+        check(onBeats(*d, 12, true) == std::vector<int>{1, 2, 4, 1, 2, 4, 1, 2, 1, 2, 4, 1}, "reset every two bars: bar 3 starts again");
+        set(*d, "round_robin_mode", 1);
+        set(*d, "round_robin_reset", 5);
+        check(onBeats(*d, 8, true) == std::vector<int>{4, 2, 1, 4, 4, 2, 1, 4}, "Backward with a reset every bar starts from the last layer");
+    }
+    {
         // Two layers. Other never plays the layer it played last; Random may.
         const auto two = [&](int, SlotArray &slots) {
             slots[1] = {first.get(), 1};
@@ -958,32 +999,32 @@ void slotRoundRobin() {
 void declarations() {
     const auto parsed = device::parsePdDeclarations(device::samplerDeclarations);
     device::Sampler d(device::Sampler::slotBacked);
-    check(parsed.problems.empty() && parsed.arrays.empty() && parsed.params.size() == 52 &&
+    check(parsed.problems.empty() && parsed.arrays.empty() && parsed.params.size() == 53 &&
               static_cast<int>(parsed.params.size()) == d.paramCount(),
-          "the Sampler's declarations parse: 52 parameters");
+          "the Sampler's declarations parse: 53 parameters");
     // SC-483: ids are fixed. The 24 of 28 November keep their places; what was
     // added since follows them.
-    check(parsed.params.size() == 52 && parsed.params[0].name == "Volume" && parsed.params[23].name == "Sample select" &&
+    check(parsed.params.size() == 53 && parsed.params[0].name == "Volume" && parsed.params[23].name == "Sample select" &&
               parsed.params[24].name == "Reverse" && parsed.params[24].def == 0 && parsed.params[25].def == 1,
           "Volume is still 1 and Sample select 24; Reverse is 25, off; the loop fades' law 26, constant power");
-    check(parsed.params.size() == 52 && parsed.params[26].name == "Round robin" && parsed.params[26].def == 0 &&
+    check(parsed.params.size() == 53 && parsed.params[26].name == "Round robin" && parsed.params[26].def == 0 &&
               parsed.params[27].items == std::vector<std::string>{"Forward", "Backward", "Random", "Other"} &&
               parsed.params[27].def == 0,
           "Round Robin is 27, off; its mode 28: Forward, Backward, Random, Other");
-    check(parsed.params.size() == 52 && parsed.params[28].name == "Interpolation" &&
+    check(parsed.params.size() == 53 && parsed.params[28].name == "Interpolation" &&
               parsed.params[28].items == std::vector<std::string>{"None", "Normal", "Good"} && parsed.params[28].def == 1 &&
               parsed.params[29].name == "Snap" && parsed.params[29].def == 0,
           "Interpolation is 29, Normal; Snap 30, off");
-    check(parsed.params.size() == 52 && parsed.params[30].name == "Detune" && parsed.params[31].name == "Spread" &&
+    check(parsed.params.size() == 53 && parsed.params[30].name == "Detune" && parsed.params[31].name == "Spread" &&
               parsed.params[32].name == "Zone shift" && parsed.params[30].def == 0 && parsed.params[31].def == 0 &&
               parsed.params[32].def == 0,
           "Detune is 31, Spread 32, Zone shift 33, each at 0");
-    check(parsed.params.size() == 52 && parsed.params[33].name == "Pitch env" && parsed.params[33].def == 0 &&
+    check(parsed.params.size() == 53 && parsed.params[33].name == "Pitch env" && parsed.params[33].def == 0 &&
               parsed.params[34].name == "Pitch env amount" && parsed.params[41].name == "Pitch env end" &&
               parsed.params[42].name == "Filter env" && parsed.params[42].def == 0 &&
               parsed.params[43].max == 72 && parsed.params[50].name == "Filter env end",
           "the pitch envelope is 34 to 42, the filter envelope 43 to 51, both off");
-    check(parsed.params.size() == 52 && parsed.params[51].name == "Zone fade: constant power" && parsed.params[51].def == 1,
+    check(parsed.params.size() == 53 && parsed.params[51].name == "Zone fade: constant power" && parsed.params[51].def == 1,
           "the zone fades' law is 52, constant power, as every zone's was");
     bool same = true;
     for (std::size_t i = 0; i < parsed.params.size(); ++i) {
