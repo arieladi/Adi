@@ -681,6 +681,36 @@ void numberedRecordingFiles() {
           "identical recorded content keeps the existing owned WAV and its first name");
 }
 
+
+void recordedTakeUsesSavedLeadIn() {
+    Fixture fixture;
+    fixture.store->db().exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(5765760,90)");
+    fixture.store.reset();
+    StoreError error{};
+    fixture.store = Store::open(fixture.temporary.path()/"song.adi",error);
+    if (!fixture.store) throw std::runtime_error("reopen the old project before recording");
+    auto recorded = fixture.capture(false,Precision::Float32,false,200,{},131);
+    const std::array<recording::ClipIds,1> ids{{{7,8,"Lead-in recording"}}};
+    auto prepared = recording::prepareCommit(*fixture.store,recorded,ids,31);
+    if (!prepared.ok || !recording::commit(*fixture.store,prepared).ok)
+        throw std::runtime_error("publish the compensated recording under the late first tempo");
+    const auto snapshot = SnapshotBuilder::fromStore(*fixture.store);
+    const auto& clip = *snapshot->findTrack(21)->clips.front();
+    check(clip.posTicks == 18018 && clip.lengthTicks == 36036 && clip.audio &&
+          clip.audio->warpMarkers && clip.audio->sourceLengthFrames == 200,
+          "the saved recorded Start and span use the same 90 BPM lead-in as the driver");
+    const auto heard = fixture.play(Precision::Float32);
+    bool exact = true;
+    for (std::size_t frame = 0; frame < heard.size(); ++frame) {
+        const auto expected = frame >= 100 && frame < 300 ? Fixture::sample(frame-100) : 0.f;
+        exact = exact && heard[frame] == expected;
+    }
+    if (!exact)
+        std::printf("recorded lead-in ticks: begin %lld, length %lld\n",
+                    static_cast<long long>(clip.posTicks),static_cast<long long>(clip.lengthTicks));
+    check(exact,"the recorded PCM lands at the compensated sample positions before the first tempo point");
+}
+
 void recordedTakeFollowsTempo() {
     Fixture f;
     constexpr std::int64_t changeTick = 48048;
@@ -1764,6 +1794,7 @@ int main(int argc,char** argv){try{
     }
     latencyCompensatedPlacement();
     recordedTakeFollowsTempo();
+    recordedTakeUsesSavedLeadIn();
     latencyCompensationKeepsPunchProtection();
     midiLinearTakes();midiOverdub();midiControllerOnlyTake();mixedLinearTake();
     midiLoopTakes();

@@ -266,7 +266,7 @@ fs::path reservePublication(const fs::path& parent) {
     }
     throw std::runtime_error("cannot reserve recording publication staging");
 }
-engine::TempoMap tempoOf(Store& store, bool addDefaultLeadIn = true) {
+engine::TempoMap tempoOf(Store& store) {
     std::vector<rows::TempoEvent> events;
     SQLite::Statement points(store.db(),"SELECT pos_ticks,bpm,curve,tension FROM tempo_map ORDER BY pos_ticks,id");
     while(points.executeStep()) {
@@ -274,8 +274,6 @@ engine::TempoMap tempoOf(Store& store, bool addDefaultLeadIn = true) {
         if(at<0 || !std::isfinite(bpm) || bpm<=0 || bpm>=1000)throw std::runtime_error("recording placement needs a valid tempo map");
         events.push_back({at,bpm,points.getColumn(2).getInt(),points.getColumn(3).getDouble()});
     }
-    if(addDefaultLeadIn && !events.empty() && events.front().posTicks!=0)
-        events.insert(events.begin(),{0,120,0,0});
     return engine::TempoMap::fromRows(events);
 }
 std::int64_t tickAt(const engine::TempoMap& tempo,std::int64_t sample,std::uint32_t rate) {
@@ -1004,7 +1002,7 @@ RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioReco
             if (recorded.loopSpec())
                 throw std::runtime_error("loop recording needs take-pass publication; linear attachment is not permitted");
             const auto& punch = recorded.punchWindow();
-            const auto tempo = tempoOf(store, !punch.active());
+            const auto tempo = tempoOf(store);
             constexpr auto ceiling = std::numeric_limits<std::int64_t>::max();
             if (recorded.frames > static_cast<std::uint64_t>(ceiling) || recorded.startSample < 0 ||
                 recorded.frames > static_cast<std::uint64_t>(ceiling - recorded.startSample) ||
@@ -1279,7 +1277,7 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
         }
         // Legacy direct recorder callers use the playback convention even
         // when the first authored tempo event occurs after song start.
-        const auto authoredTempo=tempoOf(store, false);
+        const auto authoredTempo=tempoOf(store);
         if(loop->tempo && loop->tempo->events!=authoredTempo.events)
             throw std::runtime_error("the project tempo changed after the loop recording started");
         const auto& tempo=loop->tempo ? *loop->tempo : authoredTempo;
