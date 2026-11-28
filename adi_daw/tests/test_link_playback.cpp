@@ -746,9 +746,16 @@ void captureTimeAdmission() {
     // the fixture's external clock. Positive physical latency must not make
     // its owner packet appear to have been captured in the future.
     const LinkBuffer timing{link->clockMicros(), 100000, 4};
+    auto supplied = captured(timing.callbackMicros + timing.outputLatencyMicros, false);
+    supplied.enabled = false;
+    supplied.capturedMicros = timing.callbackMicros;
+    const auto previous = render(playback, buffer, supplied);
     LinkPlayback::Result result;
     { audio::CallbackScope callback; result = playback.process(buffer.io, timing); }
     const auto now = link->clockMicros();
+    check(previous.preparation && result.preparation && previous.preparation.serial != result.preparation.serial &&
+          !playback.prepare(*project.store, previous.preparation, now),
+          "an SDK capture supersedes a supplied-clock packet with matching time and intent");
     check(result.valid && result.preparation && result.frame.capturedMicros &&
           *result.frame.capturedMicros == timing.callbackMicros &&
           result.preparation.capturedMicros == timing.callbackMicros &&
@@ -758,17 +765,36 @@ void captureTimeAdmission() {
           "immediate owner preparation with the real clock accepts positive-output-latency SDK capture");
 }
 
+void sdkCaptureExpiry() {
+    Project project(Precision::Float32);
+    auto link = participant();
+    LinkPlayback playback(project.session, *link);
+    Buffer buffer(Precision::Float32);
+    const LinkBuffer timing{link->clockMicros() - 2'100'000, 0, 4};
+    LinkPlayback::Result expired;
+    { audio::CallbackScope callback; expired = playback.process(buffer.io, timing); }
+    const auto* graph = project.session.graph().currentGraph();
+    check(expired.valid && expired.preparation &&
+          !playback.prepare(*project.store, expired.preparation, timing.callbackMicros) &&
+          project.session.graph().currentGraph() == graph && project.session.spec().externalTempoBpm == 120,
+          "an SDK packet expires on the Link clock even when the caller timestamp still matches the capture");
+}
+
 void slowOwnerAndLoops() {
     {
         Project project(Precision::Float32);
         auto link = participant();
         LinkPlayback playback(project.session, *link);
         Buffer buffer(Precision::Float32);
-        constexpr std::int64_t origin = 10000000;
+        // Deliberately place the supplied clock near the Link clock's current
+        // value so numeric proximity cannot be used to infer its source.
+        const auto origin = link->clockMicros() + 1'900'000;
         auto frame = captured(origin);
+        frame.capturedMicros = origin;
         (void)render(playback, buffer, frame);
         const auto held = project.instrument->active;
         frame.audibleMicros = origin + microsForFrames(64);
+        frame.capturedMicros = frame.audibleMicros;
         frame.beat = 72 * 120. / (60 * rate);
         const auto first = render(playback, buffer, frame);
         check(static_cast<bool>(first.preparation), "drift starts one owner preparation before the owner is serviced");
@@ -776,6 +802,7 @@ void slowOwnerAndLoops() {
         Audit audit;
         for (int callback = 2; callback <= 12; ++callback) {
             frame.audibleMicros = origin + microsForFrames(callback * 64);
+            frame.capturedMicros = frame.audibleMicros;
             frame.beat = (callback * 64 + 8 + .25 * callback) * 120 / (60 * rate);
             const auto next = render(playback, buffer, frame);
             samePacket = samePacket && next.valid && next.preparation &&
@@ -788,6 +815,7 @@ void slowOwnerAndLoops() {
               "the original slow-owner drift packet remains eligible after twelve callbacks");
         project.prime();
         frame.audibleMicros += microsForFrames(64); frame.beat += 64 * 120. / (60 * rate);
+        frame.capturedMicros = frame.audibleMicros;
         const auto after = render(playback, buffer, frame);
         check(after.valid && project.instrument->active == held &&
               project.instrument->ons() == 1 && project.instrument->offs() == 0 && project.unchanged(),
@@ -1284,7 +1312,7 @@ int main(int argc, char** argv) {
         launchStop(); preparation(); latencyBoundary(); continuity(); warpedLoopFollowsPeerTempo("re-pitch");
         warpedLoopFollowsPeerTempo("complex"); optOutAndValidation(); drift();
         pendingLaunchUpdates(); restartClearsPerformedHistory(); cancelPendingIntent();
-        captureTimeAdmission(); slowOwnerAndLoops(); repeatedLocalPlay(); localPlayCancelsPendingPeerStop();
+        captureTimeAdmission(); sdkCaptureExpiry(); slowOwnerAndLoops(); repeatedLocalPlay(); localPlayCancelsPendingPeerStop();
         distantLaunchReadiness();
         performedHistoryLoopRepair(); backwardSeekRepair(); fractionalPerformedRepair();
         if (argc == 2 && std::string_view(argv[1]) == "--peers") peers();

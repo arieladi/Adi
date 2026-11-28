@@ -57,14 +57,15 @@ LinkPlayback::Result LinkPlayback::process(const AudioIo& io,const LinkBuffer& i
     if(buffer.outputLatencyMicros<0 || buffer.outputLatencyMicros>10000000-graphLatency){silence(io);return {};}
     buffer.outputLatencyMicros+=graphLatency;
     buffer.queryLaunch=true;buffer.launchBeat=static_cast<double>(launchTick_)/ppq;
-    return consume(block,io,link_.process(buffer,command),buffer.quantum,command);
+    return consume(block,io,link_.process(buffer,command),buffer.quantum,command,CaptureClock::Link);
 }
 LinkPlayback::Result LinkPlayback::processCaptured(const AudioIo& io,const LinkFrame& frame,
                                                   double quantum,const LinkCommand& command)noexcept {
-    auto block=session_.beginRender();return consume(block,io,frame,quantum,command);
+    auto block=session_.beginRender();return consume(block,io,frame,quantum,command,CaptureClock::Supplied);
 }
 LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const AudioIo& io,
-                                          const LinkFrame& frame,double quantum,const LinkCommand& command)noexcept {
+                                          const LinkFrame& frame,double quantum,const LinkCommand& command,
+                                          CaptureClock captureClock)noexcept {
     Result result;result.frame=frame;
     AudioIoSlice whole(io,0,io.frames);
     if(!block.valid() || !whole.valid() || io.frames<=0 || io.frames>block.maxFrames() ||
@@ -72,6 +73,9 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
     result.valid=true;
     const double rate=block.sampleRate();
     auto& transport=session_.transport();
+    if(pending_ && pending_.captureClock!=captureClock) {
+        requested_.fetch_add(1,std::memory_order_acq_rel);pending_={};
+    }
     const bool continuous=haveEnd_ && expectedSample_==transport.position() && expectedRevision_==transport.revision();
     if(!continuous) {
         performedBeat_=block.beatAtSample(transport.sampleAt(0));
@@ -110,7 +114,7 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
                 boundary=static_cast<std::int64_t>(std::llround(projected));
             }
             pending_={requested_.fetch_add(1,std::memory_order_acq_rel)+1,block.generation(),
-                      captured,boundary,tempo,reset};
+                      captured,boundary,tempo,reset,captureClock};
             pendingLinkTempo_=frame.tempo;
         }
         result.preparation=pending_;result.waiting=true;
@@ -234,14 +238,11 @@ bool LinkPlayback::prepare(const Store& store,const Preparation& packet,std::int
        packet.capturedMicros<-clockLimit || packet.capturedMicros>clockLimit || nowMicros<packet.capturedMicros ||
        nowMicros-packet.capturedMicros>maximumAge || requested_.load(std::memory_order_acquire)!=packet.serial ||
        prepared_.load(std::memory_order_acquire)==packet.serial)return false;
-    const auto prepareStarted=link_.clockMicros();
-    const bool realClock=std::abs(nowMicros-prepareStarted)<maximumAge;
     const auto guard=[&] {
+        if(requested_.load(std::memory_order_acquire)!=packet.serial)return false;
+        if(packet.captureClock!=CaptureClock::Link)return true;
         const auto now=link_.clockMicros();
-        // Controlled captures may use a synthetic clock. The explicit caller
-        // timestamp always bounds admission; real captures also age while building.
-        return requested_.load(std::memory_order_acquire)==packet.serial &&
-            (!realClock || (now>=packet.capturedMicros && now-packet.capturedMicros<=maximumAge));
+        return now>=packet.capturedMicros && now-packet.capturedMicros<=maximumAge;
     };
     const bool ok=packet.reset?session_.setExternalTempo(store,packet.tempo,guard,packet.boundaryTick):
         session_.setExternalTempoAt(store,packet.tempo,packet.boundaryTick,guard);
