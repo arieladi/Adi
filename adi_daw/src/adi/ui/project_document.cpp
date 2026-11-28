@@ -1344,11 +1344,18 @@ bool ProjectDocument::captureExportState() {
     } permission{store_->exportCaptureActive_};
     permission.active = true;
     try {
-        return capturePluginStateImpl({}, true);
+        if (capturePluginStateImpl({}, true))
+            return true;
     } catch (const std::exception &failure) {
         error_ = failure.what();
-        return false;
     }
+    // A detached or unavailable live device can prevent a fresh capture.
+    // The native project still supplies the last stored state for offline load.
+    auto warning = std::string("Used stored plug-in state for the export.");
+    appendWarning(warning, error_);
+    appendWarning(pluginStateWarning_, warning);
+    error_.clear();
+    return true;
 }
 void ProjectDocument::endExport() noexcept {
     store_->exportInProgress_ = false;

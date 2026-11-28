@@ -1149,13 +1149,14 @@ void backgroundDiskAdmission() {
           refused.framesWritten == 0 && loads == 0 && fs::is_empty(huge.directory),
           "background normalization counts its float64 capture before loading a device or staging a file");
 
-    huge.container = PcmContainer::Aiff;
-    const auto aiff = renderWav(huge, stopBeforeWriting, background);
+    auto converted = f.job("oversized-background-aiff");
+    converted.endSample = 48000LL * 60 * 100; // One PCM file fits; WAV and AIFF together do not.
+    converted.container = PcmContainer::Aiff;
+    const auto aiff = renderWav(converted, stopBeforeWriting, background);
     check(aiff.state == JobState::Failed && aiff.error.find("staging limit") != std::string::npos &&
           loads == 0 && fs::is_empty(huge.directory),
           "background AIFF accounts for both capture and converted file before load");
 
-    huge.container = PcmContainer::Wav;
     huge.normalization.mode = NormalizeMode::Off;
     huge.niStems = NiStems{{{{1, OfflineTap::PostFader}, "Audio", ""}}, 256000};
     const auto ni = renderNiStems(huge, stopBeforeWriting, background);

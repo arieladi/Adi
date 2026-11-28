@@ -4989,6 +4989,9 @@ void exportDocumentGate(const std::filesystem::path &dir) {
         doc->stopRecording();
         doc->release();
         check(doc->settleRecording(), "export gate: settle the recording fixture");
+        check(doc->beginExport() && doc->exportReady() && doc->captureExportState(),
+              "export gate: a released device can export from stored plug-in state");
+        doc->endExport();
     } else {
         check(false, "export gate: start a recording before export admission");
         doc->release();
