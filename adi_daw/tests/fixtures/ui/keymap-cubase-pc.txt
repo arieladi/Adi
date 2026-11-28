@@ -158,3 +158,4 @@
 29085 Show or Hide Clip Volume Curve: Alt+Shift+V
 29086 Previous Locator: 
 29087 Next Locator: 
+29088 Chase MIDI Notes: 

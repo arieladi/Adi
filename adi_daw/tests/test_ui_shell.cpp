@@ -3878,6 +3878,27 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             root.applyDelayCompensation = nullptr;
             root.say({});
         }
+        {
+            // SC-232: Options > Chase MIDI Notes, on by default: the setting, then the session, no undo step.
+            std::vector<bool> told;
+            root.applyChaseMidiNotes = [&](bool on) { told.push_back(on); };
+            const auto chaseStepBefore = submitter.nextUndo() ? submitter.nextUndo()->txnId : 0;
+            const auto ticked = [&commands] {
+                juce::ApplicationCommandInfo info(AppCommands::ChaseMidiNotes);
+                commands.getCommandInfo(AppCommands::ChaseMidiNotes, info);
+                return (info.flags & juce::ApplicationCommandInfo::isTicked) != 0 && info.shortName == "Chase MIDI Notes";
+            };
+            check(commands.chaseMidiNotes() && ticked() && commands.settings().get("midi.chaseNotes") == settings::Value(true),
+                  "SC-232: Chase MIDI Notes is on by default and ticked");
+            check(root.command(AppCommands::ChaseMidiNotes) && !commands.chaseMidiNotes() && !ticked() &&
+                      commands.settings().get("midi.chaseNotes") == settings::Value(false) && told == std::vector<bool>{false} &&
+                      (submitter.nextUndo() ? submitter.nextUndo()->txnId : 0) == chaseStepBefore,
+                  "SC-232: chosen, it is off, saved, the session told, and no undo step");
+            check(root.command(AppCommands::ChaseMidiNotes) && commands.chaseMidiNotes() && ticked() &&
+                      told == std::vector<bool>{false, true},
+                  "SC-232: chosen again, it is on");
+            root.applyChaseMidiNotes = nullptr;
+        }
         if (column != nullptr) {
             // The box's own grid is a hundredth: 10.004 snaps to the 10.00 it holds and nothing
             // is committed.
@@ -35766,9 +35787,9 @@ int main(int argc, char **argv) {
               "the Mac's menu bar: File, Edit, Create, View, Options, Navigate, Help");
         check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
-                                                   C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, 0, C::SoloSwitches,
+                                                   C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
                                                    C::CueSwitches, C::SoloInPlace},
-              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, then "
+              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, Chase MIDI Notes, then "
               "Solo in Place (§18.6)");
         check(items("File") == std::vector<int>{C::NewProject, C::OpenProject, C::OpenBackup, 0, 0, C::TakeSnapshot, C::SaveAs,
                                                 C::SaveCopy, C::CollectAllAndSave, C::CollectAndExport, C::ManageProjectFiles, 0, C::ExportAudio,
@@ -35785,10 +35806,10 @@ int main(int argc, char **argv) {
               "Collect and Export after them, then audio/video and MIDI clip export. It ends with Quit [P:export#1]");
         check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
-                                                   C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, 0, C::SoloSwitches,
+                                                   C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
                                                    C::CueSwitches, C::SoloInPlace, 0,
                                                    C::Settings},
-              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, Solo in "
+              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, Chase MIDI Notes, Solo in "
               "Place (§18.6), then Settings off the Mac "
               "(§2.3)");
 #endif
@@ -35898,7 +35919,8 @@ int main(int argc, char **argv) {
                       C::ConsolidateMidi == C::OpenBackup + 1 && C::AudioEngine == C::ConsolidateMidi + 1 &&
                       C::BrowserBack == C::AudioEngine + 1 && C::BrowserForward == C::BrowserBack + 1 && C::ToggleClipVolumeCurve == C::BrowserForward + 1 &&
                       C::PreviousLocator == C::ToggleClipVolumeCurve + 1 && C::NextLocator == C::PreviousLocator + 1 &&
-                      C::LastId == C::NextLocator,
+                      C::ChaseMidiNotes == C::NextLocator + 1 &&
+                      C::LastId == C::ChaseMidiNotes,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -35908,7 +35930,7 @@ int main(int argc, char **argv) {
                   "Computer MIDI Keyboard, MIDI import and export, About, Audio Import, Browser Preview controls, "
                   "Hot-Swap, Manage Project Files, the Favorite and Collection commands, Reverse Clip(s), Lock Envelopes, "
                   "Open Backup, Consolidate, Audio Engine, Browser Back and Forward, Clip Volume Curve visibility, "
-                  "and Previous and Next Locator");
+                  "Previous and Next Locator, and Chase MIDI Notes");
             // The Note Editor's commands, the last ids: named in the table's order, each on the editor's key.
             {
                 const auto named = [&](int id) {
