@@ -318,12 +318,8 @@ void SessionViewPanel::paintSlot(juce::Graphics &g, std::size_t c, std::size_t r
             drawTriangle(g, block, blinkOn_ ? look::play : look::ink, false);
         else
             drawTriangle(g, block, playing ? look::play : look::ink, false);
-        if (facts.follow && !group) {
-            // Follow Actions on: Live marks the launch button (manual 16); the mark is a reading owed,
-            // drawn here as a short rule under the triangle.
-            g.setColour(look::ink.withAlpha(0.8f));
-            g.fillRect(block.x + 5, block.bottom() - 4, 9, 1);
-        }
+        // Follow Actions on: Live marks the launch button (manual 16). The sheet draws no mark, so
+        // none is drawn until its look is agreed (session window log, "For the director").
     }
     if (selected) {
         g.setColour(selectionLine());
