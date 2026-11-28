@@ -459,7 +459,7 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
             const auto lastReset = next-period;
             const auto spills = end-lastReset < fadeFrames;
             if (!pages.player().sourceEndsAt(sourceEnd) || inherited.endFrame != first || saved.endFrame != first+period ||
-                period < fadeFrames || (spills && (scheduledFadedEnd || !allowCarriedFade))) return wraps;
+                period < fadeFrames || (spills && !allowCarriedFade)) return wraps;
             if (spills) wraps.carryFadeAt = lastReset;
         } else if (inherited.endFrame < inheritedEnd ||
                    saved.endFrame < first+savedMinimumFrames) {
@@ -1679,7 +1679,10 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             const auto cueFrames = linkedLoop ? call.runtime.maxFrames_ : remaining;
             const auto stableClock = !call.runtime.beforeClock_ && !call.arrangementLoop;
             const auto fixedScheduled = scheduled && stableClock;
-            const auto canCarryFade = cueAdmission == LaunchCueAdmission::HeldRepeat && target.fade &&
+            const auto scheduledOneShotFade = target.fade && nativeRepeat && fixedScheduled &&
+                target.loopEndTick <= target.loopStartTick && call.media->stored() &&
+                call.runtime.tracks_.size() == 1 && nativePages->player().isRePitch();
+            const auto canCarryFade = target.fade && (cueAdmission == LaunchCueAdmission::HeldRepeat || scheduledOneShotFade) &&
                 pcm->stereoOutput() && stableClock && call.offset == 0 && call.block.frames == call.frames &&
                 call.runtime.hasCarriedFadeCapacity(call.driver,*rendered);
             const auto wraps = nativeRepeat
