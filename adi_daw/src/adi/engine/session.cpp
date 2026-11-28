@@ -124,7 +124,7 @@ bool timedRawScene(const LaunchAudioProject& before, std::int64_t scene, TimedSc
     if (latency.origin == TimedSceneLatency::Origin::MixerThreeTracks)
         return view.tracks.size() == 3 && targets >= 2 && targets + stops + noStops == 3 && !emptyOnEarlyStrip;
     if (latency.origin == TimedSceneLatency::Origin::MixerFourTracks)
-        return view.tracks.size() == 4 && targets >= 3 && targets + stops == 4 && noStops == 0 && !emptyOnEarlyStrip;
+        return view.tracks.size() == 4 && targets >= 3 && targets + stops + noStops == 4 && !emptyOnEarlyStrip;
     return targets >= 2 && targets + stops + noStops == view.tracks.size();
 }
 

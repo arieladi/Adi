@@ -60,10 +60,10 @@ float signal(std::size_t index, std::int64_t frame) {
     return levels[index] + static_cast<float>((frame % (239 + 2 * static_cast<std::int64_t>(index))) - 119) / 8192.f;
 }
 
-enum class ThirdCell { Start, Stop, NoStop };
+enum class SceneCell { Start, Stop, NoStop };
 struct RawPulse { std::size_t clip; std::int64_t frame; float amplitude; };
 
-std::unique_ptr<Store> prepareProject(const test::TempDirectory& folder, ThirdCell thirdCell, bool pagedThird,
+std::unique_ptr<Store> prepareProject(const test::TempDirectory& folder, SceneCell thirdCell, bool pagedThird,
                                       std::int64_t thirdEnd = 0, std::int32_t delay = 0,
                                       std::span<const RawPulse> pulses = {}) {
     StoreError error{};
@@ -82,9 +82,9 @@ std::unique_ptr<Store> prepareProject(const test::TempDirectory& folder, ThirdCe
         strip.bind(1,-delay); strip.exec();
     }
     for (std::size_t index = 0; index < clips.size(); ++index) {
-        if (index == clips.size() - 1 && thirdCell != ThirdCell::Start) {
+        if (index == clips.size() - 1 && thirdCell != SceneCell::Start) {
             SQLite::Statement slot(db,"INSERT INTO clip_slots(track_id,scene_id,clip_id,has_stop) VALUES(3,20,NULL,?)");
-            slot.bind(1,thirdCell == ThirdCell::Stop ? 1 : 0); slot.exec();
+            slot.bind(1,thirdCell == SceneCell::Stop ? 1 : 0); slot.exec();
             continue;
         }
         const auto id = clips[index];
@@ -231,8 +231,8 @@ void exercise(Outcome outcome) {
     constexpr auto end = cut + 3 * blockFrames;
     constexpr auto gainAt = cut - 1000;
     test::TempDirectory folder{"three_raw_timed_scene",mode};
-    auto store = prepareProject(folder,savedStop ? ThirdCell::Stop :
-        continues || residentNoStop ? ThirdCell::NoStop : ThirdCell::Start,continues,shortContinue ? naturalEnd : 0);
+    auto store = prepareProject(folder,savedStop ? SceneCell::Stop :
+        continues || residentNoStop ? SceneCell::NoStop : SceneCell::Start,continues,shortContinue ? naturalEnd : 0);
     Session session;
     session.graph().setFadeFrames(0);
     if (!session.load(*store,{}, {2,rate,blockFrames})) throw std::runtime_error(session.error());
@@ -389,7 +389,7 @@ std::unique_ptr<Store> prepareManyTrackProject(const test::TempDirectory& folder
                                                std::span<const std::size_t> savedStops,
                                                std::optional<std::size_t> shortOutgoing = {},
                                                std::int32_t mixerDelay = 0, std::span<const RawPulse> pulses = {}) {
-    auto store = prepareProject(folder,ThirdCell::Start,false,0,mixerDelay,pulses);
+    auto store = prepareProject(folder,SceneCell::Start,false,0,mixerDelay,pulses);
     auto& db = store->db();
     {
         SQLite::Statement order(db,"UPDATE tracks SET index_in_parent=? WHERE id=9");
@@ -824,9 +824,9 @@ void verifyMixerGraph(const RealizedGraph& realized, std::int64_t earlyTrack = 1
     require(midi == 1,"there is exactly one silent compensated line");
 }
 
-void exerciseThreeMixer(std::string_view mode, ThirdCell cell = ThirdCell::Start) {
-    const bool savedStop = cell == ThirdCell::Stop;
-    const bool continues = cell == ThirdCell::NoStop;
+void exerciseThreeMixer(std::string_view mode, SceneCell cell = SceneCell::Start) {
+    const bool savedStop = cell == SceneCell::Stop;
+    const bool continues = cell == SceneCell::NoStop;
     const bool moved = mode == "moved-delay";
     const bool warm = mode == "warm";
     const bool cold = mode == "cold";
@@ -843,7 +843,7 @@ void exerciseThreeMixer(std::string_view mode, ThirdCell cell = ThirdCell::Start
     auto startedAt = nearStarts;
     // The continued run has advanced beyond the candidate's initial raw pages.
     if (continues) startedAt[2] = 0;
-    if (cold) startedAt[cell == ThirdCell::Start ? 2u : 1u] = blockFrames;
+    if (cold) startedAt[cell == SceneCell::Start ? 2u : 1u] = blockFrames;
     static_assert(starts[2]+cut > 3*ClipPlayback::readAheadFrames(rate));
     constexpr std::array pulseAt{cut-61,cut-29};
     const std::array pulses{
@@ -983,31 +983,49 @@ void exerciseThreeMixer(std::string_view mode, ThirdCell cell = ThirdCell::Start
             "callbacks do no heap allocation or file I/O");
 }
 
-void exerciseFourMixer(std::string_view mode, bool savedStop = false) {
+void exerciseFourMixer(std::string_view mode, SceneCell cell = SceneCell::Start) {
     constexpr auto tracks = std::size_t{4};
     constexpr auto last = tracks - 1;
     constexpr auto end = cut + delay + 3 * blockFrames;
-    constexpr std::array pulseAt{cut-61,cut-29,cut-11};
+    constexpr auto gainAt = cut - 1000;
+    constexpr std::array pulseAt{cut-61,cut-29,cut-11,cut+83};
+    const bool savedStop = cell == SceneCell::Stop;
+    const bool continues = cell == SceneCell::NoStop;
     const bool warm = mode == "warm";
     const bool cold = mode == "cold";
     const bool stop = mode == "stop";
     const bool back = mode == "back";
     const bool manual = stop || back;
     const bool moved = mode == "moved-delay";
-    const bool earlyStop = mode == "early-stop";
+    const bool earlyCell = mode == "early-stop" || mode == "early-continue";
+    const bool idle = mode == "idle";
+    const auto continuedTrack = earlyCell ? std::size_t{0} : last;
     const auto stopsAtCut = [&](std::size_t index) { return index == last && ((warm && savedStop) || manual); };
     std::array<std::int64_t,tracks> startedAt{nearStarts[0],nearStarts[1],nearStarts[2],93'000};
-    // With D stopped by the Scene, C is the last required cue lease.
-    if (cold) startedAt[savedStop ? last - 1 : last] = blockFrames;
+    // D's continuation crosses beyond the candidate's initial cached pages.
+    if (continues) startedAt[continuedTrack] = 0;
+    // With an empty cell on D, C is the last required replacement lease.
+    if (cold) startedAt[cell == SceneCell::Start ? last : last - 1] = blockFrames;
     static_assert(starts[3]+cut-blockFrames > 3*ClipPlayback::readAheadFrames(rate));
+    static_assert(starts[0]+cut > 3*ClipPlayback::readAheadFrames(rate));
     const std::array pulses{
         RawPulse{1,starts[1]+pulseAt[0]-startedAt[1],0.5f},
         RawPulse{2,starts[2]+pulseAt[1]-startedAt[2],-0.375f},
-        RawPulse{0,starts[0]+pulseAt[2]-startedAt[last],0.25f}
+        RawPulse{0,starts[0]+pulseAt[2]-startedAt[last],0.25f},
+        RawPulse{0,starts[0]+pulseAt[3]-startedAt[last],0.375f}
     };
+    const auto pulseSource = std::span(pulses).first(continues && !earlyCell && !idle ? 4u : 3u);
     test::TempDirectory folder{"four_mixer_timed_scene",mode.data()};
-    const std::array stopped{earlyStop ? std::size_t{0} : last};
-    auto store = prepareManyTrackProject(folder,tracks,std::span(stopped).first(savedStop ? 1u : 0u),{},delay,pulses);
+    const std::array stopped{earlyCell ? std::size_t{0} : last};
+    auto store = prepareManyTrackProject(folder,tracks,std::span(stopped).first(cell == SceneCell::Start ? 0u : 1u),
+                                         {},delay,pulseSource);
+    if (continues) {
+        const auto track = static_cast<std::int64_t>(continuedTrack+1);
+        SQLite::Statement noStop(store->db(),"UPDATE clip_slots SET has_stop=0 WHERE track_id=? AND scene_id=20");
+        noStop.bind(1,track); noStop.exec();
+        SQLite::Statement paged(store->db(),"UPDATE clip_launch SET ram_mode=0 WHERE clip_id=?");
+        paged.bind(1,manyClip(continuedTrack,false)); paged.exec();
+    }
     Session session;
     session.graph().setFadeFrames(0);
     if (!session.load(*store,{}, {2,rate,blockFrames})) throw std::runtime_error(session.error());
@@ -1015,11 +1033,19 @@ void exerciseFourMixer(std::string_view mode, bool savedStop = false) {
     session.transport().play();
     std::vector<float> pcm(static_cast<std::size_t>(end));
     Playback playback{session,pcm};
+    playback.pacePaged = continues && !idle;
     const auto allocations = test::sceneClockCallbackAllocations();
     const auto fileIo = audio::callbackFileIo.load();
+    const auto read = [&] {
+        std::array<LaunchTrackStatus,tracks> rows{};
+        LaunchStatusHeader header;
+        require(session.readLaunchStatus(rows,header) && header.trackCount == tracks,"read the four raw mixer tracks");
+        return rows;
+    };
     std::array<std::size_t,tracks> order{0,1,2,3};
     std::ranges::sort(order,{},[&](auto index) { return startedAt[index]; });
     for (const auto index : order) {
+        if (idle && index == continuedTrack) continue;
         playback.through(startedAt[index]);
         LaunchRequest request;
         request.kind = LaunchRequestKind::SlotPress;
@@ -1029,23 +1055,28 @@ void exerciseFourMixer(std::string_view mode, bool savedStop = false) {
         request.clip = manyClip(index,false);
         require(session.postLaunchGesture({&request,1}),"launch each of the four saved outgoing slots");
     }
+    if (continues && !idle) {
+        playback.through(gainAt);
+        const auto source = read()[continuedTrack];
+        require(source.run && session.postLaunchClipGainEdit({static_cast<std::int64_t>(continuedTrack+1),
+                source.clip,session.launchIncarnation(),source.run,0.5f,ClipUpdateRate::None}),
+                "apply half gain to the live paged run before staging the Scene");
+    }
     playback.through(prepareAt);
-    const auto read = [&] {
-        std::array<LaunchTrackStatus,tracks> rows{};
-        LaunchStatusHeader header;
-        require(session.readLaunchStatus(rows,header) && header.trackCount == tracks,"read the four raw mixer tracks");
-        return rows;
-    };
     const auto old = read();
-    for (std::size_t i = 0; i < tracks; ++i)
-        require(old[i].clip == manyClip(i,false) && old[i].run,"each original run is live before the cut");
-    require(playback.edgeCount == tracks && playback.sceneCount == 0,"only the outgoing Starts have run");
+    for (std::size_t i = 0; i < tracks; ++i) {
+        if (idle && i == continuedTrack)
+            require(old[i].clip == 0 && old[i].run == 0,"the saved No Stop track is idle before the cut");
+        else require(old[i].clip == manyClip(i,false) && old[i].run,"each requested original run is live before the cut");
+    }
+    const auto initialEdges = tracks - (idle ? 1u : 0u);
+    require(playback.edgeCount == initialEdges && playback.sceneCount == 0,"only the outgoing Starts have run");
     verifyMixerGraph(*session.graph().current(),1,tracks);
     const auto* adopted = session.graph().adoptedTransportState();
     const auto carried = session.graph().stats().historyCarried;
     if (moved) store->db().exec("UPDATE mixer_strip SET track_id=2 WHERE track_id=1");
     const bool staged = session.prepareSceneLaunch(*store,20,bar);
-    if (earlyStop) require(!staged,"an empty saved Stop cell on the early strip cannot stage the Scene");
+    if (earlyCell) require(!staged,"an empty cell on the early strip cannot stage the Scene");
     else if (!staged) throw std::runtime_error(session.error());
     verifyMixerGraph(*session.graph().current(),moved ? 2 : 1,tracks);
     require(session.graph().adoptedTransportState() == adopted,"before the cut the old graph is still adopted");
@@ -1066,15 +1097,16 @@ void exerciseFourMixer(std::string_view mode, bool savedStop = false) {
     const auto after = read();
     const auto bpm = session.beginRender().bpmAtTick(bar);
     const auto transferred = session.graph().stats().historyCarried - carried;
+    const auto newEdges = warm ? tracks - (continues ? 1u : 0u) : manual ? 1u : 0u;
     require(playback.crossedOnOldClock && session.graph().renderedLatency() == delay && bpm == (warm ? 140 : 120) &&
-            playback.sceneCount == (warm ? 1u : 0u) && playback.edgeCount == tracks + (warm ? tracks : manual ? 1u : 0u) &&
+            playback.sceneCount == (warm ? 1u : 0u) && playback.edgeCount == initialEdges + newEdges &&
             transferred == (warm ? 4 : 0) && (session.graph().adoptedTransportState() != adopted) == warm,
             "adopt the complete four-track Scene with four histories or keep the old graph");
     if (warm) require(playback.scene.sample == cut && playback.scene.tick == bar && playback.scene.tempoBpm == 140,
                       "one Scene receipt marks the exact performed cut");
     for (std::size_t i = 0; i < tracks; ++i) {
-        if (warm || stopsAtCut(i)) {
-            const auto& edge = playback.edges[tracks + (warm ? i : 0u)];
+        if ((warm && !(continues && i == continuedTrack)) || stopsAtCut(i)) {
+            const auto& edge = playback.edges[initialEdges + (warm ? i : 0u)];
             const auto next = stopsAtCut(i) ? 0 : manyClip(i,true);
             require(edge.track == static_cast<std::int64_t>(i+1) && edge.sample == cut && edge.tick == bar &&
                     edge.oldClip == old[i].clip && edge.oldRun == old[i].run && edge.newClip == next &&
@@ -1085,34 +1117,39 @@ void exerciseFourMixer(std::string_view mode, bool savedStop = false) {
             require(after[i].clip == old[i].clip && after[i].run == old[i].run,"untouched tracks keep the same live runs");
         }
     }
-    std::array<float,3> heard{};
+    std::array<float,4> heard{};
     for (auto sample = std::int64_t{0}; sample < end; ++sample) {
         auto expected = 0.f;
         auto impulse = 0.f;
         for (std::size_t index = 0; index < tracks; ++index) {
             const auto logical = sample - (index == 0 ? 0 : delay);
+            const bool continued = continues && index == continuedTrack;
             // Stop removes this voice from the first physically compensated
             // sample at cut + delay, after its queued prefix has drained.
-            if (logical < startedAt[index] || (stopsAtCut(index) && logical >= cut)) continue;
-            const auto slot = index % 3 + (warm && logical >= cut ? 3u : 0u);
+            if ((continued && idle) || logical < startedAt[index] || (stopsAtCut(index) && logical >= cut)) continue;
+            const auto slot = index % 3 + (warm && logical >= cut && !continued ? 3u : 0u);
             const auto frame = starts[slot] + logical - startedAt[index];
-            expected += signal(slot,frame);
-            for (const auto& pulse : pulses)
-                if (pulse.clip == slot && pulse.frame == frame) impulse += pulse.amplitude;
+            const auto gain = continued && logical >= gainAt ? 0.5f : 1.0f;
+            expected += gain * signal(slot,frame);
+            for (const auto& pulse : pulseSource)
+                if (pulse.clip == slot && pulse.frame == frame) impulse += gain * pulse.amplitude;
         }
         const auto actual = pcm[static_cast<std::size_t>(sample)];
         for (std::size_t i = 0; i < pulseAt.size(); ++i)
             if (sample == pulseAt[i]+delay) heard[i] = actual-expected;
         require(actual == expected+impulse,"all four raw stereo voices match the compensated sample reference");
     }
-    for (std::size_t i = 0; i < pulses.size(); ++i)
-        require(heard[i] == pulses[i].amplitude,"each independent delayed pulse emerges after the logical cut");
+    require(heard[0] == pulses[0].amplitude && heard[1] == pulses[1].amplitude &&
+            heard[2] == (idle ? 0.0f : pulses[2].amplitude * (continues && !earlyCell ? 0.5f : 1.0f)) &&
+            heard[3] == (continues && !earlyCell && !idle && !manual ? 0.5f * pulses[3].amplitude : 0.0f),
+            "all delayed prefix pulses and the continuing run's delayed suffix pulse match exactly");
     require(test::sceneClockCallbackAllocations() == allocations && audio::callbackFileIo.load() == fileIo,
             "four-track mixer admission and rendering perform no callback allocation or file reads");
-    std::printf("Four mixer PCM%s %.*s: %.0f BPM, %zu receipts, carry %lld, B %.6f C %.6f D %.6f, exact stereo\n",
-                savedStop ? " with saved Stop" : "",static_cast<int>(mode.size()),mode.data(),bpm,
+    const auto* cellLabel = savedStop ? " with saved Stop" : continues ? " with active No Stop" : "";
+    std::printf("Four mixer PCM%s %.*s: %.0f BPM, %zu receipts, carry %lld, B %.6f C %.6f D %.6f/%.6f, exact stereo\n",
+                cellLabel,static_cast<int>(mode.size()),mode.data(),bpm,
                 playback.sceneCount,static_cast<long long>(transferred),
-                heard[0],heard[1],heard[2]);
+                heard[0],heard[1],heard[2],heard[3]);
 }
 
 } // namespace
@@ -1120,10 +1157,11 @@ void exerciseFourMixer(std::string_view mode, bool savedStop = false) {
 namespace adi::test {
 void runThreeTrackTimedRawSceneTests() {
     for (const auto mode : {"warm","cold","stop","moved-delay"}) exerciseFourMixer(mode);
-    for (const auto mode : {"warm","cold","stop","back","early-stop"}) exerciseFourMixer(mode,true);
+    for (const auto mode : {"warm","cold","stop","back","early-stop"}) exerciseFourMixer(mode,SceneCell::Stop);
+    for (const auto mode : {"warm","cold","stop","back","idle","early-continue"}) exerciseFourMixer(mode,SceneCell::NoStop);
     for (const auto mode : {"warm","cold","stop","moved-delay"}) exerciseThreeMixer(mode);
-    for (const auto mode : {"warm","cold","stop","back"}) exerciseThreeMixer(mode,ThirdCell::Stop);
-    for (const auto mode : {"warm","cold","stop","back"}) exerciseThreeMixer(mode,ThirdCell::NoStop);
+    for (const auto mode : {"warm","cold","stop","back"}) exerciseThreeMixer(mode,SceneCell::Stop);
+    for (const auto mode : {"warm","cold","stop","back"}) exerciseThreeMixer(mode,SceneCell::NoStop);
     exerciseWideContinue(WideContinueCase::Idle);
     for (const auto scenario : {WideContinueCase::Idle,WideContinueCase::Ended,WideContinueCase::ColdEnded,
                                 WideContinueCase::BackEnded})

@@ -1080,11 +1080,10 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
         const auto tracks = threeMixer ? 3u : 4u;
         if (actions.size() != tracks || startCount < tracks - 1 || inherited != startCount || driver.tailCount_ != 0)
             return false;
-        // A saved Stop only drains the due PCM on a compensated route. The
-        // three-track shape also supports a leased continuation on that route.
+        // A compensated route can drain a saved Stop or continue on the
+        // adopted reader through the lease check below.
         if (startCount != tracks && std::ranges::none_of(actions,[&](const auto& action) {
-                return (action.kind == TimedSceneActionKind::Stop ||
-                        (threeMixer && action.kind == TimedSceneActionKind::Continue)) &&
+                return (action.kind == TimedSceneActionKind::Stop || action.kind == TimedSceneActionKind::Continue) &&
                     action.outgoingClip > 0 && action.outgoingRun != 0 && action.track != latency.track;
             })) return false;
     }
