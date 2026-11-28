@@ -14468,6 +14468,34 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
         check(auditions.size() == calls + 1 && auditions.back() == std::pair<std::int64_t, std::int64_t>{1, lane},
               "SC-339/253: the shifted take header auditions the lane below automation");
     }
+
+    const auto deleteY = takeY + ArrangementGeometry::takeLaneHeight;
+    const auto deleteHit = geo.takeLaneAt(root.reader(), deleteY);
+    check(deleteHit && deleteHit->lane->id == 31, "SC-253: locate the first recorded take header");
+    if (!deleteHit || deleteHit->lane->id != 31)
+        return;
+    geo.selection.clip = 11;
+    geo.selection.start = 0;
+    geo.selection.end = bar;
+    click(headers, 7, deleteY);
+    check(headers.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+          "SC-253: Delete on a selected take header takes the lane");
+    root.frame();
+    const auto *remaining = root.reader().findTrack(1);
+    check(remaining && remaining->clips.size() == 1 && remaining->clips.front()->id == 11 &&
+              remaining->takeLanes.size() == 2 && remaining->takeClips.size() == 1 &&
+              remaining->takeClips.front()->id == 13,
+          "SC-253: Delete leaves the owning track, selected Main clip and other take intact");
+
+    geo.selection.clip = 0;
+    geo.selection.start = geo.selection.end;
+    check(!root.command(AppCommands::DeleteTrack) && root.current()->findTrack(1),
+          "SC-253: repeated Delete from the old take header cannot delete the track");
+    check(root.command(AppCommands::Undo), "SC-253: the take lane deletion is Undoable");
+    root.frame();
+    const auto *restored = root.reader().findTrack(1);
+    check(restored && restored->takeLanes.size() == 3 && restored->takeClips.size() == 2,
+          "SC-253: one Undo restores the deleted lane and its take");
 }
 
 void trackRenderMenu(AppCommands &commands, const std::filesystem::path &dir) {

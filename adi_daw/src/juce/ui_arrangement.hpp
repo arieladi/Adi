@@ -177,6 +177,7 @@ class TrackHeaderList final : public juce::Component,
     void filesDropped(const juce::StringArray &, int, int) override;
 
     bool keyPressed(const juce::KeyPress &) override;
+    void focusLost(FocusChangeType) override;
     // Main and the Returns at the foot grow upwards. Other rows resize at their bottom edge.
     static constexpr int kSplitLine = 5;
     static constexpr bool onResizeEdge(int y, int height, bool anchored) noexcept {
@@ -756,6 +757,12 @@ class ArrangementView final : public juce::Component {
     };
     std::optional<TakeSelection> takeSelection;
     bool copyTakeSelectionToMain();
+    struct TakeHeaderTarget {
+        std::int64_t track, lane; // lane 0 remembers a focused header whose lane disappeared
+    };
+    std::optional<TakeHeaderTarget> takeHeaderTarget;
+    bool canDeleteTakeHeader() const;
+    bool deleteTakeHeader();
 
     // The colour chooser's pick: the colour at `index` of Live's palette on every selected track, one
     // undo step ("Recolour Track").

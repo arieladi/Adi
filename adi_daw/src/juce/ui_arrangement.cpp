@@ -1504,6 +1504,9 @@ void ArrangementView::frame(bool modelChanged) noexcept {
         std::erase_if(auditionedTakes, [&](const auto &entry) { return !hasLane(entry.first, entry.second, true); });
         if (takeSelection && !hasLane(takeSelection->track, takeSelection->lane, false))
             takeSelection.reset();
+        if (takeHeaderTarget && takeHeaderTarget->lane != 0 &&
+            !hasLane(takeHeaderTarget->track, takeHeaderTarget->lane, false))
+            takeHeaderTarget->lane = 0;
         canvas.realiseAccessible();
         overview.repaint();
         canvas.repaint();
@@ -1812,6 +1815,8 @@ bool ArrangementView::toggleTakeLanes(std::int64_t track) {
     } else {
         if (takeSelection && takeSelection->track == track)
             takeSelection.reset();
+        if (takeHeaderTarget && takeHeaderTarget->track == track)
+            takeHeaderTarget.reset();
         const auto audition = auditionedTakes.find(track);
         if (audition != auditionedTakes.end())
             toggleTakeAudition(track, audition->second);
@@ -1867,6 +1872,28 @@ bool ArrangementView::copyTakeSelectionToMain() {
         return false;
     if (const auto active = auditionedTakes.find(selected.track); active != auditionedTakes.end())
         toggleTakeAudition(selected.track, active->second);
+    return true;
+}
+bool ArrangementView::canDeleteTakeHeader() const {
+    if (!takeHeaderTarget || takeHeaderTarget->lane <= 0)
+        return false;
+    const auto snapshot = root.current();
+    const auto *track = snapshot ? snapshot->findTrack(takeHeaderTarget->track) : nullptr;
+    return supportsTakeLanes(track) && !track->frozen && track->frozenByGroup == 0 &&
+           std::ranges::any_of(track->takeLanes, [lane = takeHeaderTarget->lane](const auto &candidate) {
+               return candidate.id == lane;
+           });
+}
+bool ArrangementView::deleteTakeHeader() {
+    if (!canDeleteTakeHeader())
+        return false;
+    const auto lane = takeHeaderTarget->lane;
+    if (!root.submitEdit("lane.delete", {{"id", lane}}, "Delete Take Lane"))
+        return false;
+    if (takeHeaderTarget && takeHeaderTarget->lane == lane)
+        takeHeaderTarget->lane = 0; // Repeating Delete must not fall through to the owning track.
+    geometry.scrollY = std::min(geometry.scrollY, geometry.maxScroll(reader()));
+    changed();
     return true;
 }
 juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
@@ -2687,6 +2714,10 @@ void TrackHeaderList::paint(juce::Graphics &g) {
             auto box = juce::Rectangle<int>{x + 7, y, std::max(0, getWidth() - x - 12), laneHeight - 2};
             g.drawText(action, box.removeFromRight(std::min(68, box.getWidth() / 2)), juce::Justification::centredRight);
             g.drawFittedText(name, box, juce::Justification::centredLeft, 1);
+            if (view.takeHeaderTarget && view.takeHeaderTarget->track == t->id && view.takeHeaderTarget->lane == take.id) {
+                g.setColour(look::focus);
+                g.drawRect(x, y, getWidth() - x, laneHeight - 2);
+            }
             g.setColour(look::separator);
             g.fillRect(x, y + laneHeight - 2, getWidth() - x, 2);
             y += laneHeight;
@@ -2882,6 +2913,8 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
     automationLaneButtonPressed_ = false;
     if (const auto take = view.geometry.takeLaneAt(view.reader(), e.y)) {
         focusIfShowing(*this);
+        view.takeHeaderTarget = ArrangementView::TakeHeaderTarget{take->track->id, take->lane->id};
+        repaint();
         foldPressed_ = true;
         resizeId = moveId_ = 0;
         if (e.mods.isPopupMenu()) {
@@ -2899,6 +2932,7 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
         }
         return;
     }
+    view.takeHeaderTarget.reset();
     view.takeSelection.reset();
     view.canvas.clearAutomationSelection();
     if (view.loopSelected || view.selectedLocator != 0) {
@@ -3256,6 +3290,12 @@ void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
 }
 void TrackHeaderList::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
     view.wheel(e, w);
+}
+void TrackHeaderList::focusLost(FocusChangeType) {
+    if (view.takeHeaderTarget) {
+        view.takeHeaderTarget.reset();
+        repaint();
+    }
 }
 bool TrackHeaderList::keyPressed(const juce::KeyPress &key) {
     if (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey)
@@ -5857,6 +5897,7 @@ void ArrangementCanvas::paintGroupLane(juce::Graphics &g, std::size_t at, int y,
 }
 void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     focusIfShowing(*this);
+    view.takeHeaderTarget.reset();
     if (view.loopSelected || view.selectedLocator != 0) {
         view.loopSelected = false; // a click in the lanes lets the brace and a locator go
         view.selectedLocator = 0;
