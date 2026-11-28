@@ -1557,7 +1557,29 @@ void hostedStateStepBeforeRemoveAndCopy(const std::filesystem::path &dir) {
     const auto id = row->id;
     const auto knobs = [&] { return dynamic_cast<SilentStateKnobs *>(doc->session().instanceFor(id)); };
     const auto head = [&] { return History(doc->store()).head(); };
-    const auto rowsNow = [&] { return digestProject(doc->store()).text; };
+    // Every stored row but the content store of plug-in states: a captured
+    // state stays there as content after its Undo (ADR-0038), like media.
+    const auto rowsNow = [&] {
+        const auto text = digestProject(doc->store()).text;
+        std::string kept;
+        bool blobs = false;
+        std::size_t at = 0;
+        while (at < text.size()) {
+            const auto end = text.find('\n', at);
+            const auto line = text.substr(at, end == std::string::npos ? std::string::npos : end - at + 1);
+            at = end == std::string::npos ? text.size() : end + 1;
+            if (!line.empty() && line.front() == '[')
+                blobs = line.rfind("[state_blobs]", 0) == 0;
+            if (!blobs)
+                kept += line;
+        }
+        return kept;
+    };
+    const auto present = [&] {
+        SQLite::Statement count(doc->store().db(), "SELECT COUNT(*) FROM devices WHERE id=?");
+        count.bind(1, id);
+        return count.executeStep() && count.getColumn(0).getInt() == 1;
+    };
     const auto undo = [&] {
         const bool ok = doc->ops().undo().ok && doc->synchronise();
         doc->tick(1);
@@ -1603,15 +1625,15 @@ void hostedStateStepBeforeRemoveAndCopy(const std::filesystem::path &dir) {
     if (!knobs())
         return;
     knobs()->patch = 7;
-    check(doc->deviceAction("device.remove", {{"id", id}}) && doc->session().instanceFor(id) == nullptr,
-          "state step: Remove of a plug-in whose state moved");
+    const bool removed = doc->deviceAction("device.remove", {{"id", id}});
+    check(removed && !present(), ("state step: Remove of a plug-in whose state moved: " + doc->error()).c_str());
     const auto removedRows = rowsNow();
     check(undo() && knobs() && knobs()->patch == 7 && head() != afterCopy,
           "state step: proved, the first Undo after Remove brings the device back with its latest state, "
           "and one more step is left before the Remove");
     check(undo() && head() == afterCopy && rowsNow() == afterCopyRows,
           "state step: the second Undo restores every stored row as before the change");
-    check(redo() && redo() && doc->session().instanceFor(id) == nullptr && rowsNow() == removedRows,
+    check(redo() && redo() && !present() && rowsNow() == removedRows,
           "state step: two Redos remove it again, row for row");
 }
 
