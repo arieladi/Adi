@@ -20,13 +20,12 @@ double warpClockFrame(const auto& secondsAt,double originSeconds,std::int64_t or
     if(!std::isfinite(value) || value<0 || value>0x1p50)throw std::runtime_error("warp source clock exceeds sample precision");
     return value;
 }
-}
-std::int64_t warpSourceSamples(const TempoMap& tempo,std::int64_t origin,std::int64_t tick,double rate) {
+std::int64_t sourceSamples(const auto& tempo,std::int64_t origin,std::int64_t tick,double rate) {
     const auto secondsAt = [&](std::int64_t position) { return seconds(tempo,position); };
     return static_cast<std::int64_t>(std::llround(warpClockFrame(secondsAt,secondsAt(origin),origin,tick,rate)));
 }
-std::vector<audio::WarpAnchor> projectWarpAnchors(std::span<const WarpMarker> markers,const TempoMap& tempo,
-                                                std::int64_t origin,double rate) {
+std::vector<audio::WarpAnchor> projectAnchors(std::span<const WarpMarker> markers,const TempoMap& tempo,
+                                            const WarpArrangementClock* sharedClock,std::int64_t origin,double rate) {
     if(markers.size()<2 || markers.front()!=WarpMarker{0,0})throw std::runtime_error("warp needs a complete canonical marker map");
     if(markers.size()>1000000)throw std::runtime_error("warp marker count exceeds its reader bound");
     for(std::size_t index=1;index<markers.size();++index)
@@ -53,9 +52,12 @@ std::vector<audio::WarpAnchor> projectWarpAnchors(std::span<const WarpMarker> ma
     // A directly constructed empty TempoMap retains its existing seconds
     // projection. Normal stored maps share the prepared exact tempo index.
     std::optional<WarpArrangementClock> clock;
-    if (!tempo.events.empty()) clock.emplace(tempo,rate);
+    if (!sharedClock && !tempo.events.empty()) {
+        clock.emplace(tempo,rate);
+        sharedClock = &*clock;
+    }
     const auto secondsAt = [&](std::int64_t tick) {
-        return clock ? seconds(*clock,tick) : seconds(tempo,tick);
+        return sharedClock ? seconds(*sharedClock,tick) : seconds(tempo,tick);
     };
     const auto originSeconds = secondsAt(origin);
     const auto frameAt = [&](std::int64_t tick) {
@@ -104,5 +106,20 @@ std::vector<audio::WarpAnchor> projectWarpAnchors(std::span<const WarpMarker> ma
         previous = next;
     }
     return result;
+}
+}
+std::int64_t warpSourceSamples(const TempoMap& tempo,std::int64_t origin,std::int64_t tick,double rate) {
+    return sourceSamples(tempo,origin,tick,rate);
+}
+std::int64_t warpSourceSamples(const WarpArrangementClock& tempo,std::int64_t origin,std::int64_t tick,double rate) {
+    return sourceSamples(tempo,origin,tick,rate);
+}
+std::vector<audio::WarpAnchor> projectWarpAnchors(std::span<const WarpMarker> markers,const TempoMap& tempo,
+                                                std::int64_t origin,double rate) {
+    return projectAnchors(markers,tempo,nullptr,origin,rate);
+}
+std::vector<audio::WarpAnchor> projectWarpAnchors(std::span<const WarpMarker> markers,const TempoMap& tempo,
+                                                const WarpArrangementClock& index,std::int64_t origin,double rate) {
+    return projectAnchors(markers,tempo,&index,origin,rate);
 }
 }

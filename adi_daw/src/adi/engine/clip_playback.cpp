@@ -1005,7 +1005,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             if (stream && !r3)
                 clip->pageFrames=static_cast<std::int64_t>(std::ceil(8192.0*clip->sourceRate/48000.0));
             auto sourceDuration=[&](std::int64_t ticks) {
-                return a->warpEnabled?warpSourceSamples(tempo,sourceOrigin,ticks,rate):duration(ticks);
+                return a->warpEnabled?warpSourceSamples(warpClock,sourceOrigin,ticks,rate):duration(ticks);
             };
             if(a->warpEnabled) {
                 if (clip->reverse) {
@@ -1020,7 +1020,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     clip->length=sourceDuration(map.markers.back().tick);
                 } else {
                     spec.workFolder=fs::temp_directory_path()/"adi-warp";
-                    spec.anchors=projectWarpAnchors(map.markers,tempo,sourceOrigin,rate);
+                    spec.anchors=projectWarpAnchors(map.markers,tempo,warpClock,sourceOrigin,rate);
                     if (clip->reverse) {
                         // The prepared renderer still reads the forward file.
                         // Its result is reversed when read into playback pages.

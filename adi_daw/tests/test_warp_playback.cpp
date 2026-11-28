@@ -6,6 +6,7 @@
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/engine/session.hpp"
+#include "adi/engine/warp_arrangement_clock.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
@@ -311,6 +312,20 @@ void rampProjection() {
               projected.back() == audio::WarpAnchor{12000,20335} &&
               std::find(projected.begin(), projected.end(), audio::WarpAnchor{6000,12260}) != projected.end(),
           "warp projection retains its endpoints and anchors the ramp midpoint to the integrated sample");
+    // Arrangement uses its existing prepared index for both the streamed
+    // source windows and the anchors used by the prepared renderer.
+    for (const double rate : {44100., 48000., 96000.}) {
+        const TempoMap mixed{{{0,90,0},{q/4,90,2,0.8},{q,210,1},{2*q,75,0}}};
+        const WarpArrangementClock clock(mixed,rate);
+        for (const auto origin : {-q/8, q/2, 3*q/2}) {
+            const auto expected = projectWarpAnchors(markers,mixed,origin,rate);
+            check(projectWarpAnchors(markers,mixed,clock,origin,rate) == expected,
+                  "the shared indexed Warp projection preserves the prepared anchor list");
+            check(warpSourceSamples(clock,origin,q/3,rate) == warpSourceSamples(mixed,origin,q/3,rate) &&
+                      warpSourceSamples(clock,origin,q,rate) == static_cast<std::int64_t>(expected.back().outputFrame),
+                  "the shared indexed Warp source window keeps the exact source-relative sample rounding");
+        }
+    }
     for (const auto width : {Precision::Float32, Precision::Float64}) {
         Fixture f;
         f.store->db().exec("UPDATE audio_clips SET warp_mode='re-pitch'; DELETE FROM tempo_map;"
