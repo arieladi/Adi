@@ -630,17 +630,14 @@ void prepareExpression(Occurrence& note,const ExpressionCurves& curves,std::vect
                        const WarpArrangementClock& tempo,double rate,double originSeconds,const SecondsAt& secondsAt,
                        std::int64_t sourceStart,std::int64_t visibleStart) {
     constexpr auto tickLimit=std::int64_t{1}<<50;
-    constexpr double ppq=5765760.0;
     const auto step=static_cast<std::int64_t>(std::floor(rate/500.0));
     const auto sampleAt=[&](std::int64_t tick) {
         const double time=secondsAt(sourceStart+tick);
         return checkedSample(std::max(0.0,time),rate);
     };
     const auto noteTickAt=[&](std::int64_t sample) {
-        const double seconds=static_cast<double>(sample)/rate-originSeconds;
-        const auto tick=tempo.secondsToTicks(seconds);
-        const auto fraction=(seconds-tempo.ticksToSeconds(tick))*tempo.bpmAt(tick)*ppq/60.0;
-        return static_cast<double>(tick-sourceStart)+fraction;
+        const auto tempoFrame=std::fma(-originSeconds,rate,static_cast<double>(sample));
+        return tempo.tickAtFrame(tempoFrame)-static_cast<double>(sourceStart);
     };
     std::uint64_t identity=14695981039346656037ULL,timing=identity;
     for(std::size_t dimension=0;dimension<expressionDimensions;++dimension) {

@@ -2452,6 +2452,60 @@ void expressionKnotFollowsNoteClock() {
                     static_cast<long long>(chased),static_cast<long long>(chasedValue));
 }
 
+
+void expressionSamplesFollowTempoIntegral() {
+    constexpr double rate = 48000;
+    constexpr double tickFrames = 8.5;
+    constexpr auto quarter = static_cast<double>(textproj::kPPQ);
+    constexpr auto bpm = rate * 60 / (quarter * tickFrames);
+    constexpr auto grid = std::int64_t{96};
+    // The one-tick ramp begins at 93.5 frames and spans the 500 Hz grid point.
+    // The Bézier inverse independently solves 2 atan(s) - log(1+s*s) = 2.5/8.5.
+    const auto linearTick = std::expm1((grid - 11*tickFrames) / tickFrames);
+    constexpr double bezierTick = 0.2965387300653816;
+    for (const auto& [curve, fraction] : std::array{std::pair{1,linearTick},std::pair{2,bezierTick}}) {
+        Fixture f(rate);
+        f.clip(1,10,10,40);
+        {
+            SQLite::Statement tempo(f.store->db(),
+                "INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,?,0,0),(11,?,?,1),(12,?,0,0)");
+            tempo.bind(1,bpm);
+            tempo.bind(2,bpm);
+            tempo.bind(3,curve);
+            tempo.bind(4,2*bpm);
+            tempo.exec();
+            ExpressionPoint first{};
+            first.value = .25f;
+            first.curve = 1;
+            auto last = first;
+            last.time_ticks = 4;
+            last.value = .75f;
+            const auto values = writeStream<ExpressionPoint>(FourCC::Expression,std::vector{first,last});
+            SQLite::Statement envelope(f.store->db(),
+                "INSERT INTO note_expression(clip_id,note_id,dimension,data) VALUES(1,42,2,?)");
+            envelope.bind(1,values.data(),static_cast<int>(values.size()));
+            envelope.exec();
+        }
+        f.store.reset();
+        StoreError error{};
+        f.store = Store::open(f.dir.path()/"session.adi",error);
+        if (!f.store) throw std::runtime_error("reopen the MIDI expression ramp");
+        f.load();
+        f.render();
+        const auto events = std::span(f.instrument->heard).first(f.instrument->count);
+        const auto sample = std::ranges::find_if(events,[](const Heard& event) {
+            return event.clock == grid && event.e.type == EventType::NoteExpression &&
+                event.e.dim == static_cast<std::uint16_t>(ExpressionDim::Timbre);
+        });
+        const double expected = .25 + .5 * (1 + fraction) / 4;
+        const double value = sample == events.end() ? -1.0 : sample->e.value;
+        std::printf("expression integral curve %d at %lld: %.12f expected %.12f\n",
+                    curve,static_cast<long long>(grid),value,expected);
+        check(std::abs(value-expected) < 1e-9,
+              "the off-knot expression sample uses the integrated fractional tempo position");
+    }
+}
+
 } // namespace
 
 int main(int argc,char** argv){
@@ -2505,6 +2559,8 @@ int main(int argc,char** argv){
     catch (const std::exception& e) { check(false, e.what()); }
     try{if(only=="all"||only=="split")twoPointSplits();if(only=="all"||only=="controllers")sessionControllers();if(only=="all"||only=="active")activeFlag();if(only=="all"||only=="markers")sourceMarkers();if(only=="all"||only=="placement")placement();if(only=="all"||only=="cleanup")cleanup();if(only=="all"||only=="musical")musical();if(only=="all"||only=="pending")pendingRelease();if(only=="all"||only=="concurrent")concurrentPublication();if(only=="all"||only=="capacity")capacity();if(only=="all"||only=="overflow")overflowRelease();if(only=="all"||only=="ns"){nanosecondEnd();trimSourcePrefix();}if(only=="all"||only=="maximum")maximumLocate();if(only=="all"||only=="entry")loopEntry();if(only=="all"||only=="held")heldNote();}catch(const std::exception& e){check(false,e.what());}
     try { if (only == "all" || only == "knot-clock") expressionKnotFollowsNoteClock(); }
+    catch (const std::exception& e) { check(false,e.what()); }
+    try { if (only == "all" || only == "expression-ramp") expressionSamplesFollowTempoIntegral(); }
     catch (const std::exception& e) { check(false,e.what()); }
     try { if (only=="all" || only=="stored") storedSplitClock(); }
     catch(const std::exception& e) { check(false,e.what()); }
