@@ -28375,6 +28375,12 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Automation Mode demand)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--routing-choosers-only") {
+        routingChooserMenus(commands, temp.path());
+        selectedAudioOutputs(commands, temp.path());
+        std::printf("%d checks, %d failures (routing choosers)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--mixview-only") {
         // Deliberately before every UiPeerRoot/addToDesktop/reference() branch below.
         // Fake plug-ins and UiFakePeer only; no native window, desktop input/capture or audio device.
