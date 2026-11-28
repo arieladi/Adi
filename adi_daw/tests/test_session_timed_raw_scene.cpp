@@ -82,10 +82,11 @@ struct TimedSceneOverlayTestAccess {
         std::int64_t sceneSample, cutTick, endSample;
         std::shared_ptr<const LaunchAudioProject> adoptedBank;
     };
-    static Pending pending(const Session& session,std::int64_t sample,std::int64_t endTick) {
+    static Pending pending(const Session& session,std::int64_t sample,std::int64_t endTick,
+                           TimedSceneLatency::Origin origin = TimedSceneLatency::Origin::LaunchOverlay) {
         const auto* state = dynamic_cast<const Session::TimingView*>(session.graph_.currentTransportState());
         if (!state || !state->launchAudio || !state->preparedScene || state->timedCutSample != sample ||
-            state->timedCutLatency.origin != TimedSceneLatency::Origin::LaunchOverlay) return {};
+            state->timedCutLatency.origin != origin) return {};
         const auto* adopted = dynamic_cast<const Session::TimingView*>(session.graph_.adoptedTransportState());
         return {state->launchAudio->mediaAt(sample),state->sampleForTick(state->preparedScene->tick),
                 state->tempoClock.secondsToTicks(static_cast<double>(sample)/state->sampleRate),
@@ -2532,6 +2533,236 @@ void exerciseComplexContinuation(std::string_view mode) {
         idle ? 0.0 : changedCell ? 1.0 : 0.5,static_cast<long long>(idle ? -1 : bStop+savedDelay),playback.sceneCount);
 }
 
+void exerciseFractionalNativeContinuation(std::string_view mode) {
+    constexpr Clock clock{90709,127,143,true};
+    const bool warm = mode == "warm";
+    const bool cold = mode == "cold";
+    const bool stop = mode == "stop";
+    const bool back = mode == "back";
+    const bool idle = mode == "idle";
+    const bool atEnd = mode == "end-at-cut";
+    constexpr auto cut = clock.cut;
+    constexpr auto startB = cut-8000;
+    constexpr auto gainAt = startB+blockFrames;
+    constexpr auto pulse = cut-39;
+    constexpr auto pulseFrame = starts[1]+pulse-startB;
+    const auto startA = cut-(cold ? 7500 : 2000);
+    const auto endB = cut+(atEnd ? 0 : 2*blockFrames);
+    const auto phase = cold ? 1906905 : 508508;
+    const auto placementEnd = cold ? 245167 : fractionalEnd;
+    const auto finish = warm ? fractionalEnd+blockFrames : (cold ? 2*cut : cut)+3*blockFrames;
+    constexpr auto extent = 8 * textproj::kPPQ;
+    constexpr std::array markers{WarpMarker{0,0},WarpMarker{mediaFrames,10*textproj::kPPQ}};
+    test::TempDirectory folder{"timed_fractional_native_no_stop",mode.data()};
+    auto store = persistedProject(folder,clock,true,0,pulseFrame,false,-1,RawScenePeer::NoStop);
+    {
+        auto& db = store->db();
+        SQLite::Transaction write(db);
+        db.exec("DELETE FROM clip_playback_details WHERE clip_id IN (101,102);"
+                "UPDATE clip_launch SET ram_mode=0 WHERE clip_id=201;");
+        SQLite::Statement length(db,"UPDATE clips SET time_base=0,pos_ns=NULL,length_ns=NULL,pos_ticks=0,"
+                                    "length_ticks=? WHERE id IN (101,102)");
+        length.bind(1,extent);
+        length.exec();
+        const auto map = audio::writeWarpMap(markers,mediaFrames);
+        require(static_cast<bool>(map),"encode the known linear Re-Pitch mapping");
+        SQLite::Statement warp(db,"UPDATE audio_clips SET warp_enabled=1,warp_mode='re-pitch',warp_markers=?"
+                                  " WHERE clip_id IN (101,102)");
+        warp.bind(1,map.bytes.data(),static_cast<int>(map.bytes.size()));
+        warp.exec();
+        const auto duration = (endB-startB)*1'000'000'000/rate;
+        SQLite::Statement rawLength(db,"UPDATE clips SET length_ns=? WHERE id=201");
+        rawLength.bind(1,duration);
+        rawLength.exec();
+        SQLite::Statement rawEnd(db,"UPDATE clip_playback_details SET source_end_ns=content_offset_ns+? WHERE clip_id=201");
+        rawEnd.bind(1,duration);
+        rawEnd.exec();
+        write.commit();
+    }
+    store.reset();
+    StoreError error{};
+    store = Store::open(folder.path()/"song.adi",error);
+    require(static_cast<bool>(store),"reopen the bounded native target and saved raw No Stop");
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*store,{},SessionSpec{2,rate,blockFrames})) throw std::runtime_error(session.error());
+    require(session.problems().empty() && session.graph().currentGraph()->latencySamples()==0,
+            "the admitted native fixture has zero compensation");
+    session.transport().play();
+    std::vector<float> left(static_cast<std::size_t>(finish)),right(left.size());
+    Playback playback{session,left,clock,right};
+    const auto allocations = test::sceneClockCallbackAllocations();
+    const auto reads = audio::callbackFileIo.load();
+    if (!idle) {
+        playback.through(startB);
+        startSource(*store,session,1);
+        playback.pacePaged = true;
+        playback.through(gainAt);
+        const auto run = trackStates(session)[1].run;
+        require(run && session.postLaunchClipGainEdit({2,clips[1],session.launchIncarnation(),run,0.5f,ClipUpdateRate::None}),
+                "apply half gain to the active raw run before the Scene");
+    }
+    playback.through(startA);
+    startSource(*store,session,0);
+    playback.through(clock.prepareAt());
+    const auto old = trackStates(session);
+    const auto* adopted = session.graph().adoptedTransportState();
+    const auto priorEdges = idle ? 1u : 2u;
+    require(old[0].clip==clips[0] && old[0].run && old[1].clip==(idle ? 0 : clips[1]) && (old[1].run==0)==idle &&
+            playback.transitionCount==priorEdges && playback.transitions[priorEdges-1].sample==startA,
+            "the driver owns the independent raw state and the known native origin");
+    {
+        const auto before = session.beginRender();
+        require(before.sampleAtTick(bar)==cut && before.tickAtSample(cut)==bar+86,
+                "the old clock places the authored Scene on the exact rounded sample");
+    }
+    if (!session.prepareSceneLaunch(*store,20,bar)) throw std::runtime_error("native No Stop owner admission: "+session.error());
+    const auto pending = TimedSceneOverlayTestAccess::pending(session,cut,bar+extent-phase,TimedSceneLatency::Origin::None);
+    require(pending.bank && pending.adoptedBank && pending.sceneSample==cut && pending.cutTick==bar+96 &&
+            session.graph().adoptedTransportState()==adopted,"the candidate retains the exact old and new forward clocks");
+    const auto* target = pending.bank->clip(clips[2]);
+    const auto* beforeB = pending.adoptedBank->clip(clips[1]);
+    const auto* afterB = pending.bank->clip(clips[1]);
+    require(target && target->warpPageReader() && !target->warpPageReader()->wholeSourceFitsPageCache() &&
+            beforeB && afterB && beforeB->pageReader() && beforeB->pageReader()==afterB->pageReader(),
+            "the actual pending banks declare the bounded native pager and same raw reader");
+    auto& native = *target->warpPageReader();
+    auto& raw = *afterB->pageReader();
+    const auto placement = native.player().launchAtFrame(cut,static_cast<double>(phase),extent);
+    require(placement && placement.firstFrame==cut && placement.endFrame==placementEnd &&
+            native.player().sourcePhaseAt(placement,cut)==phase,
+            "the actual reader places the independently derived phase and exclusive End");
+    const auto readyNative = [&](std::int32_t frames) {
+        const audio::CallbackScope callback;
+        if (!native.reserveCue({placement,cut},frames,{})) return false;
+        native.releaseCue();
+        return true;
+    };
+    require(readyNative(1) && readyNative(blockFrames)==!cold,
+            "only the required next page of the real candidate is cold in that control");
+    if (!idle && !atEnd) {
+        const audio::CallbackScope callback;
+        require(raw.reserveCue(clips[1],starts[1]+8000,blockFrames,false,false),"lease the exact live B suffix");
+        raw.releaseCue(clips[1]);
+    }
+    playback.through(cut);
+    if (stop) {
+        OpRequest request;
+        request.opType="session.stopTrack";
+        request.payload={{"track",2},{"incarnation",session.launchIncarnation()}};
+        require(OpJournal(*store).commit(request).ok,"post the tied old-clock raw Stop");
+    } else if (back) {
+        LaunchRequest request;
+        request.kind=LaunchRequestKind::BackToArrangement;
+        request.incarnation=session.launchIncarnation();
+        request.track=1;
+        require(session.postLaunchGesture({&request,1}),"post tied native Back before the claim");
+    }
+    playback.through(cut+blockFrames);
+    const auto after = trackStates(session);
+    const bool edgeAtCut = warm || stop || back || atEnd;
+    require(playback.crossed && playback.openCrossingBpm==clock.before && playback.sceneCount==(warm ? 1u : 0u) &&
+            playback.transitionCount==priorEdges+edgeAtCut &&
+            session.beginRender().bpmAtTick(bar)==(warm ? clock.after : clock.before),
+            "only the complete two-reader transaction performs the timed Scene");
+    if (edgeAtCut) {
+        const auto& edge = playback.transitions[priorEdges];
+        const auto track = warm || back ? 1 : 2;
+        require(edge.track==track && edge.oldRun==old[static_cast<std::size_t>(track-1)].run &&
+                edge.newClip==(warm ? clips[2] : 0) && edge.sample==cut && edge.arrangement==back,
+                "the inherited Start or independent old-clock edge occurs exactly once at the cut");
+    }
+    if (warm) {
+        const auto& scene = playback.scenes[0];
+        require(scene.sample==cut && scene.tick==bar && scene.tempoBpm==clock.after &&
+                playback.transitions[priorEdges].sourceTick==phase &&
+                TimedSceneOverlayTestAccess::leasedNative(session,1,clips[2],after[0].run)==&native,
+                "the sole Start owns the actual fractional page reader and authored Scene receipt");
+    } else {
+        require(session.graph().adoptedTransportState()==adopted && (back ? after[0].run==0 : after[0].run==old[0].run),
+                "no declined offer publishes a new native run");
+    }
+    require(after[1].clip==((stop || atEnd) ? 0 : old[1].clip) &&
+            after[1].run==((stop || atEnd) ? 0 : old[1].run),"B keeps its exact clip and run through the decision");
+    if (cold) {
+        require(!readyNative(blockFrames),"the candidate still misses its actual suffix");
+        {
+            const audio::CallbackScope callback;
+            native.prefetch({placement,cut},{},blockFrames);
+        }
+        const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        while (!readyNative(blockFrames)) {
+            require(std::chrono::steady_clock::now()<deadline,"warm the same refused candidate after rejection");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    if (!warm) require(session.refresh(*store),"reconcile the refused native ticket");
+    playback.through(finish);
+    if (!idle && !stop && !atEnd) {
+        const auto& edge = playback.transitions[priorEdges+(warm || back)];
+        require(edge.track==2 && edge.oldRun==old[1].run && edge.newClip==0 && edge.sample==endB,
+                "B's old run reaches its exact physical End");
+    }
+    if (warm) {
+        const auto& edge = playback.transitions[priorEdges+2];
+        require(edge.track==1 && edge.oldRun==after[0].run && edge.newClip==0 && edge.sample==fractionalEnd &&
+                !TimedSceneOverlayTestAccess::leasedNative(session,1,clips[2],after[0].run),
+                "the native lease ends with the exact exclusive physical End");
+    }
+    require(playback.transitionCount==priorEdges+(!idle)+static_cast<unsigned>(back)+2u*warm &&
+            playback.sceneCount==(warm ? 1u : 0u) && native.underrunSamples()==0 && raw.underrunSamples()==0 &&
+            test::sceneClockCallbackAllocations()==allocations && audio::callbackFileIo.load()==reads,
+            "no replay, extra track action, underrun, callback allocation or callback read");
+
+    audio::WarpRenderPlan plan;
+    plan.mode=audio::WarpMode::RePitch;
+    plan.sourceFrames=mediaFrames;
+    const audio::StreamingWarp reference(plan,markers,rate,2);
+    struct FixedClock { double origin, step; };
+    constexpr FixedClock beforeClock{0,127.0*textproj::kPPQ/(60.0*rate)};
+    constexpr FixedClock afterClock{508508,143.0*textproj::kPPQ/(60.0*rate)};
+    std::size_t nativeClip = 0;
+    const audio::WarpStreamInput input{&nativeClip,[](void* opaque,std::int64_t source,std::uint16_t channel) noexcept {
+        const auto clip = *static_cast<const std::size_t*>(opaque);
+        return channel==0 ? signal(clip,source) : rightSignal(clip,source);
+    }};
+    const auto verify = [&](std::int64_t first,std::int64_t last) {
+        for (auto frame=first;frame<last;++frame) {
+            const bool switched = warm && frame>=cut;
+            nativeClip = switched ? 2u : 0u;
+            const audio::WarpStreamClock warpClock{switched ? &afterClock : &beforeClock,
+                [](const void* data,double output) noexcept {
+                    const auto& projection = *static_cast<const FixedClock*>(data);
+                    return projection.origin+output*projection.step;
+                },[](const void* data,double tick) noexcept {
+                    const auto& projection = *static_cast<const FixedClock*>(data);
+                    return (tick-projection.origin)/projection.step;
+                }};
+            std::array<float,2> expected{};
+            if (frame>=startA && !(back && frame>=cut) && (!warm || frame<fractionalEnd))
+                require(reference.renderFrame(frame-(switched ? cut : startA),input,warpClock,expected),
+                        "independently render the exact source phase");
+            if (!idle && frame>=startB && frame<(stop ? cut : endB)) {
+                const auto source = starts[1]+frame-startB;
+                const auto gain = frame>=gainAt ? 0.5f : 1.0f;
+                expected[0]+=(signal(1,source)+(frame==pulse ? dryImpulse[0] : 0.0f))*gain;
+                expected[1]+=(rightSignal(1,source)+(frame==pulse ? dryImpulse[1] : 0.0f))*gain;
+            }
+            const auto index = static_cast<std::size_t>(frame);
+            require(left[index]==expected[0] && right[index]==expected[1],
+                    "independent stereo agrees at the cut, physical raw End and native End");
+        }
+    };
+    verify(startB,cut+3*blockFrames);
+    if (warm) {
+        verify(cut+47500,cut+47512);
+        verify(fractionalEnd-2,finish);
+    } else if (cold) verify(finish-blockFrames,finish);
+    std::printf("Fractional native plus paged No Stop %.*s: exact phase %d, End %lld, B run %llu, %zu Scene receipts, exact stereo\n",
+        static_cast<int>(mode.size()),mode.data(),phase,static_cast<long long>(placementEnd),
+        static_cast<unsigned long long>(old[1].run),playback.sceneCount);
+}
+
 }  // namespace
 
 namespace adi::test {
@@ -2551,6 +2782,7 @@ void runTimedRawSceneTests() {
     for (auto mode : {"warm","cold","stop","back"}) exerciseComplexTarget(mode);
     for (auto mode : {"warm","cold","stop","back"}) exerciseComplexTarget(mode,{},true);
     for (auto mode : {"warm","cold","stop","back","idle","end-at-cut","changed-cell"}) exerciseComplexContinuation(mode);
+    for (auto mode : {"warm","cold","stop","back","idle","end-at-cut"}) exerciseFractionalNativeContinuation(mode);
     for (const auto mode : {"warm","opening","cold","stop","cancel","supersede","locate","alternate",
                             "round-up","round-down","cold-up","cold-down","fade","structural","reuse"})
         exercise(mode);

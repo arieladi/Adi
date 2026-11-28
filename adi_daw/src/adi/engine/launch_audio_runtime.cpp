@@ -1166,7 +1166,19 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
             const auto* pcm = action.kind == TimedSceneActionKind::Start ? project_->clip(action.clip) : nullptr;
             return pcm && pcm->warpPageReader();
         });
-    if (!nativeWithSavedStop && !workerWithPairedRaw && startCount != actions.size()) {
+    const bool nativeWithRawContinuation = latency.origin == TimedSceneLatency::Origin::None &&
+        actions.size() == 2 && startCount == 1 && inherited == 1 && driver.tailCount_ == 0 &&
+        std::ranges::any_of(actions,[&](const auto& action) {
+            if (action.kind != TimedSceneActionKind::Start || !action.outgoingRun || action.outgoingClip <= 0) return false;
+            const auto* old = beforeClock_->clip(action.outgoingClip);
+            const auto* next = project_->clip(action.clip);
+            const auto* pages = next ? next->warpPageReader() : nullptr;
+            return old && old->warpPlayer() && pages && !pages->wholeSourceFitsPageCache();
+        }) && std::ranges::any_of(actions,[](const auto& action) {
+            return action.kind == TimedSceneActionKind::Continue && action.clip == action.outgoingClip &&
+                action.clip > 0 && action.outgoingRun != 0 && action.cue.physicalFrame >= 0;
+        });
+    if (!nativeWithSavedStop && !nativeWithRawContinuation && !workerWithPairedRaw && startCount != actions.size()) {
         if (startCount < 2 || inherited != startCount) return false;
         const auto stopCount = static_cast<std::size_t>(
             std::ranges::count(actions,TimedSceneActionKind::Stop,&TimedSceneAction::kind));
@@ -1231,7 +1243,7 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
             // mixer-compensated cut with the other track's raw inherited Start.
             if (actions.size() != 2 || action.kind != TimedSceneActionKind::Start ||
                 (latency.origin == TimedSceneLatency::Origin::Mixer && !idleNative) ||
-                (!nativeWithSavedStop && (startCount != 2 || inherited != (idleNative ? 1u : 2u) ||
+                (!nativeWithSavedStop && !nativeWithRawContinuation && (startCount != 2 || inherited != (idleNative ? 1u : 2u) ||
                                           actions[1 - index].cue.physicalFrame < 0)) ||
                 action.cue.physicalFrame >= 0 || ranges.cuePages || ranges.warpCuePages ||
                 !previous.tickAtSample || !previous.sampleAtTick || !candidate.tickAtSample ||
@@ -1242,6 +1254,10 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
             const auto sampledTick = previous.tickAtSample(previous.clock,clockSample_);
             const auto newSampledTick = candidate.tickAtSample(candidate.clock,clockSample_);
             const auto roundedUp = sampledTick > tick && newSampledTick != sampledTick;
+            if (nativeWithRawContinuation && !roundedUp) {
+                finish();
+                return false;
+            }
             auto placement = native->player().launchAt(static_cast<double>(tick),static_cast<double>(action.cue.tick));
             const Candidate* nativeOwner = nullptr;
             if (roundedUp && !idleNative) {
@@ -1313,8 +1329,8 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
             const auto elapsed = action.cue.physicalFrame - before->slot.physicalStartFrame;
             const auto remaining = before->slot.physicalFrames - elapsed;
             if (remaining == 0) {
-                // The paired overlay requires an active continuation.
-                if (!workerWithPairedRaw) continue;
+                // A paired cut with a sole Start requires an active continuation.
+                if (!workerWithPairedRaw && !nativeWithRawContinuation) continue;
                 finish();
                 return false;
             }
