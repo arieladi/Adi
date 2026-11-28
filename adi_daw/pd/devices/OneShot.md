@@ -72,6 +72,10 @@ the loop crossfade's curve; off, it is linear (Simpler's context menu offers
 both). `Start in region` is Classic's Start inside the flags: a note starts
 that far into the region between the Start and End flags and Length counts
 from there, stopping at the End flag at most; 0 % is the Start flag, as before.
+The filter and pitch envelopes have their own Loop choosers (`Filter env loop`,
+`Pitch env loop`, each with its Loop time and Repeat), the amp envelope's laws
+on their own levels, in every mode (both envelopes run in every mode); in
+Trigger an envelope plays on through note-off and releases at its decay's end.
 
 Since DEV-21 step 1 the ranges, units and defaults of the controls OneShot
 shares with Simpler are Live 12.4's own, read from the default Simpler preset

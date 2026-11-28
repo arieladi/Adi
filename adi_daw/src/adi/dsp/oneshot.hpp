@@ -121,6 +121,14 @@ class OneShot final : public DeviceInstance {
         // between the Start and End flags (0, the default: at the Start flag).
         LoopFadePower,
         RegionStart,
+        // SC-482: the filter and pitch envelopes' own Loop choosers, each as
+        // the amp envelope's (None, the default, is the envelope as before).
+        FilterEnvLoopMode,
+        FilterEnvLoopTime,
+        FilterEnvRepeat,
+        PitchEnvLoopMode,
+        PitchEnvLoopTime,
+        PitchEnvRepeat,
         Count
     };
     /// SC-482: the filter circuits, as Live's two choosers name them. Low- and
@@ -232,8 +240,17 @@ class OneShot final : public DeviceInstance {
     struct Envelope {
         double value = 0, releaseStep = 0;
         int stage = 0;
+        // SC-482 Loop: stage 4 returns to 0 by returnStep a sample; `next` is
+        // Beat and Sync's next restart in quarter notes (NaN: not yet placed).
+        double returnStep = 0, next = std::numeric_limits<double>::quiet_NaN();
         void run(double attackSamples, double decaySamples, double sustain) noexcept;
         void release(double releaseSamples) noexcept;
+        /// run() under a Loop mode other than None: `fromNote` and `fromSong`
+        /// are this sample's quarter notes counted from note-on and on the
+        /// song's grid (Beat reads the one, Sync the other).
+        void runLooped(double attackSamples, double decaySamples, double sustain, int mode,
+                       double loopSamples, double releaseSamples, double repeat, double fromNote,
+                       double fromSong) noexcept;
     };
     struct Voice {
         bool active = false, held = false, sustained = false;

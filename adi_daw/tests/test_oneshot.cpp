@@ -1251,6 +1251,105 @@ void ampEnvelopeLoop() {
           "a state saved before the amp envelope loop opens with None and the defaults");
     check(ampLoopNote(opened, 13000) == none, "and plays what it played");
 }
+// SC-482: the filter and pitch envelopes' own Loop choosers. The pitch
+// envelope (+12 st at full level, 10 ms attack and decay to 50 %, Loop time
+// 5 ms) read on a ramp: the output's slope is the read increment, 2^level.
+void modEnvelopeLoops() {
+    std::vector<float> ramp(65536);
+    for (std::size_t i = 0; i < ramp.size(); ++i)
+        ramp[i] = static_cast<float>(i) / 65536.f;
+    OneShot d;
+    configure(d);
+    check(d.publishSample(ramp, 1, 48000), "envelope-loop ramp publishes");
+    set(d, OneShot::PitchEnvOn, 1);
+    set(d, OneShot::PitchEnvAmount, 12);
+    set(d, OneShot::PitchEnvAttack, 10);
+    set(d, OneShot::PitchEnvDecay, 10);
+    set(d, OneShot::PitchEnvSustain, 50);
+    set(d, OneShot::PitchEnvLoopTime, 5);
+    set(d, OneShot::PitchEnvRepeat, .25);
+    const auto slope = [](const std::vector<float> &x, std::size_t i) {
+        return (static_cast<double>(x[i + 1]) - x[i]) * 65536.;
+    };
+    const auto lowest = [&](const std::vector<float> &x, std::size_t a, std::size_t b) {
+        double low = 1e9;
+        for (std::size_t i = a; i < b; ++i)
+            low = std::min(low, slope(x, i));
+        return low;
+    };
+    const auto highest = [&](const std::vector<float> &x, std::size_t a, std::size_t b) {
+        double high = -1e9;
+        for (std::size_t i = a; i < b; ++i)
+            high = std::max(high, slope(x, i));
+        return high;
+    };
+    const auto none = ampLoopNote(d, 7000);
+    check(std::abs(slope(none, 2000) - std::sqrt(2.)) < 1e-2 && std::abs(slope(none, 6500) - std::sqrt(2.)) < 1e-2,
+          "None: the held pitch envelope stays at its sustain, as before");
+    set(d, OneShot::PitchEnvLoopMode, OneShot::LoopLoop);
+    const auto looped = ampLoopNote(d, 7000);
+    std::printf("METRIC pitch env Loop: slope %.4f lowest 1150..1250, %.4f highest 1550..1800\n",
+                lowest(looped, 1150, 1250), highest(looped, 1550, 1800));
+    check(std::abs(slope(looped, 900) - slope(none, 900)) < 1e-2 && lowest(looped, 1150, 1250) < 1.01 &&
+              highest(looped, 1550, 1800) > 1.99,
+          "Loop: at the decay's end the pitch envelope returns to 0 and rises again");
+    set(d, OneShot::PitchEnvLoopMode, OneShot::LoopTrigger);
+    const auto trigger = ampLoopNote(d, 7000);
+    check(std::abs(slope(trigger, 900) - slope(none, 900)) < 1e-2 && std::abs(slope(trigger, 4000) - 1) < 1e-2,
+          "Trigger: the held pitch envelope releases (50 ms) by itself at its decay's end");
+    set(d, OneShot::PitchEnvLoopMode, OneShot::LoopBeat);
+    const auto beat = ampLoopNote(d, 7000);
+    check(std::abs(slope(beat, 5900) - std::sqrt(2.)) < 1e-2 && lowest(beat, 6200, 6260) < 1.01 &&
+              highest(beat, 6600, 6800) > 1.99,
+          "Beat: every Repeat from note-on the pitch envelope restarts");
+    engine::TransportInfo song;
+    song.playing = true;
+    song.bpm = 120;
+    song.ticksInQuarter = textproj::kPPQ / 8;
+    set(d, OneShot::PitchEnvLoopMode, OneShot::LoopSync);
+    const auto synced = ampLoopNote(d, 7000, -1, &song);
+    check(lowest(synced, 3200, 3260) < 1.01 && std::abs(slope(synced, 5900) - std::sqrt(2.)) < 1e-2,
+          "Sync: the pitch envelope restarts on the song's grid");
+    set(d, OneShot::PitchEnvLoopMode, OneShot::LoopNone);
+    check(ampLoopNote(d, 7000) == none, "back to None, the same render");
+
+    // The filter envelope's chooser moves the cutoff the same way: a 750 Hz
+    // tone under a 200 Hz low-pass opened 48 st by the envelope: the same
+    // until its decay ends, then Loop's return closes it.
+    OneShot f;
+    configure(f);
+    check(f.publishSample(tone(8192), 1, 48000), "filter-loop tone publishes");
+    set(f, OneShot::FilterOn, 1);
+    set(f, OneShot::Cutoff, 200);
+    set(f, OneShot::FilterEnvAmount, 48);
+    set(f, OneShot::FilterEnvAttack, 10);
+    set(f, OneShot::FilterEnvDecay, 10);
+    set(f, OneShot::FilterEnvSustain, 50);
+    set(f, OneShot::FilterEnvLoopTime, 5);
+    const auto open = render(f, 64, 4096);
+    set(f, OneShot::FilterEnvLoopMode, OneShot::LoopLoop);
+    const auto cycling = render(f, 64, 4096);
+    const std::vector<float> openHead(open.begin(), open.begin() + 950),
+        cyclingHead(cycling.begin(), cycling.begin() + 950);
+    const std::vector<float> openTail(open.begin() + 1100, open.begin() + 1250),
+        cyclingTail(cycling.begin() + 1100, cycling.begin() + 1250);
+    const double steadyOpen = energy(openTail), steadyCycling = energy(cyclingTail);
+    std::printf("METRIC filter env Loop: energy 1100..1250 %.6f open, %.6f looped\n", steadyOpen, steadyCycling);
+    check(openHead == cyclingHead && steadyCycling < steadyOpen * .5,
+          "the filter envelope's Loop: the same attack and decay, then the cutoff closes as it returns");
+
+    // A state saved before these six controls (74 values) opens with None.
+    auto j = nlohmann::json::from_cbor(d.saveState("component"));
+    for (int k = OneShot::FilterEnvLoopMode; k < OneShot::Count; ++k)
+        j["params"].erase(j["params"].size() - 1);
+    OneShot opened;
+    set(opened, OneShot::PitchEnvLoopMode, OneShot::LoopLoop);
+    set(opened, OneShot::FilterEnvLoopMode, OneShot::LoopBeat);
+    check(opened.loadState("component", nlohmann::json::to_cbor(j)) &&
+              opened.getParam("pe_loop").real == 0 && opened.getParam("fe_loop").real == 0 &&
+              ampLoopNote(opened, 7000) == none,
+          "a state saved before the envelope loops opens with None and plays the same");
+}
 // SC-482: the loop crossfade's curve and Classic's Start inside the region.
 void loopFadeAndRegionStart() {
     OneShot d;
@@ -1433,6 +1532,7 @@ int main() {
     ampEnvelopeLoop();
     loopFadeAndRegionStart();
     soundControls();
+    modEnvelopeLoops();
     lfoControls();
     glideModes();
     panControls();

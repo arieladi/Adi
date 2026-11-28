@@ -144,7 +144,17 @@ constexpr Spec specs[]{{"mode", "Mode", "", 0, 2, 0, 3},
                        // has the flags and, within them, Start and Length): the
                        // note starts this far into the region and Length
                        // counts from there, ending at the End flag at most.
-                       {"region_start", "Start in region", "%", 0, 100, 0, 0}};
+                       {"region_start", "Start in region", "%", 0, 100, 0, 0},
+                       // SC-482: the filter and pitch envelopes' Loop choosers,
+                       // the amp envelope's laws on their own levels (their
+                       // initial value is 0, as at note-on); in every mode, as
+                       // the two envelopes run in every mode.
+                       {"fe_loop", "Filter env loop", "", 0, 4, 0, 5},
+                       {"fe_loop_time", "Filter env loop time", "ms", .1, 20000, 100, 0},
+                       {"fe_repeat", "Filter env repeat", "quarter notes", .0625, 16, 1, 0},
+                       {"pe_loop", "Pitch env loop", "", 0, 4, 0, 5},
+                       {"pe_loop_time", "Pitch env loop time", "ms", .1, 20000, 100, 0},
+                       {"pe_repeat", "Pitch env repeat", "quarter notes", .0625, 16, 1, 0}};
 // SC-482: Spread at 100 % detunes its two voices this far apart in cents, half
 // up and half down, and pans them hard left and right (ADI's span and law:
 // Live's are a reading still to take). Each voice plays at half the level, so
@@ -245,7 +255,7 @@ std::string OneShot::paramText(const std::string &id, double n) const {
                 return std::array{"Clean", "OSR"}[k];
             if (i == GlideMode)
                 return std::array{"Off", "Glide", "Portamento"}[k];
-            if (i == AmpLoopMode)
+            if (i == AmpLoopMode || i == FilterEnvLoopMode || i == PitchEnvLoopMode)
                 return std::array{"None", "Trigger", "Loop", "Beat", "Sync"}[k];
             if (specs[i].steps == 2)
                 return value > 0 ? "On" : "Off";
@@ -706,9 +716,12 @@ void OneShot::releaseVoice(Voice &v, const std::array<double, Count> &p) noexcep
             v.env / std::max(1., rate_ * (p[Mode] == 0 ? p[Release] : p[FadeOut]) * .001);
     }
     // SC-482: the filter and pitch envelopes release with the note, each in
-    // its own time, whatever the mode's amp release is.
-    v.filterEnv.release(rate_ * p[FilterEnvRelease] * .001);
-    v.pitchEnv.release(rate_ * p[PitchEnvRelease] * .001);
+    // its own time, whatever the mode's amp release is; one in Trigger plays
+    // on and releases by itself at its decay's end (SC-482).
+    if (static_cast<int>(p[FilterEnvLoopMode]) != LoopTrigger || v.filterEnv.stage == 3)
+        v.filterEnv.release(rate_ * p[FilterEnvRelease] * .001);
+    if (static_cast<int>(p[PitchEnvLoopMode]) != LoopTrigger || v.pitchEnv.stage == 3)
+        v.pitchEnv.release(rate_ * p[PitchEnvRelease] * .001);
 }
 void OneShot::Envelope::run(double attackSamples, double decaySamples, double sustain) noexcept {
     // The amp envelope's arithmetic: a step, then the value is the sample's.
@@ -729,6 +742,37 @@ void OneShot::Envelope::run(double attackSamples, double decaySamples, double su
 void OneShot::Envelope::release(double releaseSamples) noexcept {
     stage = 3;
     releaseStep = value / std::max(1., releaseSamples);
+}
+void OneShot::Envelope::runLooped(double attackSamples, double decaySamples, double sustain,
+                                  int mode, double loopSamples, double releaseSamples,
+                                  double repeat, double fromNote, double fromSong) noexcept {
+    // The amp envelope's Loop laws (processSample), on this envelope's level.
+    if (stage != 3 && (mode == LoopBeat || mode == LoopSync)) {
+        const double beat = mode == LoopSync ? fromSong : fromNote;
+        if (std::isnan(next))
+            next = (std::floor(beat / repeat) + 1) * repeat;
+        if (beat >= next) {
+            next = (std::floor(beat / repeat) + 1) * repeat;
+            stage = 4;
+            returnStep = value / loopSamples;
+        }
+    }
+    if (stage == 4) {
+        value = std::max(0., value - returnStep);
+        if (value == 0)
+            stage = 0;
+        return;
+    }
+    const int before = stage;
+    run(attackSamples, decaySamples, sustain);
+    if (before == 1 && stage == 2) {
+        if (mode == LoopTrigger) {
+            release(releaseSamples);
+        } else if (mode == LoopLoop) {
+            stage = 4;
+            returnStep = value / loopSamples;
+        }
+    }
 }
 void OneShot::event(const engine::Event &e, const Sample *s,
                     std::array<double, Count> &p) noexcept {
@@ -871,6 +915,11 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
     double ampLoopSamples = 1, ampRepeat = 1;
     // SC-482: the loop crossfade's curve, linear when Constant-power is off.
     bool linearFade = false;
+    // SC-482: the filter and pitch envelopes' Loop modes, Loop times and
+    // releases in samples, and Repeats.
+    int feLoop = LoopNone, peLoop = LoopNone;
+    double feLoopSamples = 1, peLoopSamples = 1, feRelease = 1, peRelease = 1, feRepeat = 1,
+           peRepeat = 1;
     // The cutoff moved by `octaves`: 0 is the knob's own cutoff (exp2(0) is 1).
     const auto coefficients = [&](double octaves, double &g, double &q) {
         const double hz = std::clamp(p[Cutoff] * std::exp2(octaves), 5., rate_ * .45);
@@ -917,6 +966,14 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
         ampLoopSamples = std::max(1., rate_ * p[AmpLoopTime] * .001);
         ampRepeat = std::max(1e-3, p[AmpRepeat]);
         linearFade = p[LoopFadePower] == 0;
+        feLoop = static_cast<int>(p[FilterEnvLoopMode]);
+        peLoop = static_cast<int>(p[PitchEnvLoopMode]);
+        feLoopSamples = std::max(1., rate_ * p[FilterEnvLoopTime] * .001);
+        peLoopSamples = std::max(1., rate_ * p[PitchEnvLoopTime] * .001);
+        feRelease = rate_ * p[FilterEnvRelease] * .001;
+        peRelease = rate_ * p[PitchEnvRelease] * .001;
+        feRepeat = std::max(1e-3, p[FilterEnvRepeat]);
+        peRepeat = std::max(1e-3, p[PitchEnvRepeat]);
         feAttack = rate_ * p[FilterEnvAttack] * .001;
         feDecay = rate_ * p[FilterEnvDecay] * .001;
         feSustain = p[FilterEnvSustain] / 100.;
@@ -1039,8 +1096,26 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                                                  std::max(1., rate_ * p[FadeIn] * .001));
                     // SC-482: they run whether heard or not, so an amount
                     // raised mid-note finds the envelope where it would be.
-                    v.filterEnv.run(feAttack, feDecay, feSustain);
-                    v.pitchEnv.run(peAttack, peDecay, peSustain);
+                    if (feLoop == LoopNone && peLoop == LoopNone) {
+                        v.filterEnv.run(feAttack, feDecay, feSustain);
+                        v.pitchEnv.run(peAttack, peDecay, peSustain);
+                    } else {
+                        // SC-482: their Loop choosers; Beat counts from
+                        // note-on, Sync on the song's grid (as Beat when the
+                        // transport was stopped at note-on).
+                        const double fromNote = static_cast<double>(v.played) * v.loopBeatStep;
+                        const double fromSong = (std::isnan(v.loopSong0) ? 0. : v.loopSong0) + fromNote;
+                        if (feLoop == LoopNone)
+                            v.filterEnv.run(feAttack, feDecay, feSustain);
+                        else
+                            v.filterEnv.runLooped(feAttack, feDecay, feSustain, feLoop, feLoopSamples,
+                                                  feRelease, feRepeat, fromNote, fromSong);
+                        if (peLoop == LoopNone)
+                            v.pitchEnv.run(peAttack, peDecay, peSustain);
+                        else
+                            v.pitchEnv.runLooped(peAttack, peDecay, peSustain, peLoop, peLoopSamples,
+                                                 peRelease, peRepeat, fromNote, fromSong);
+                    }
                     double lfo = 0;
                     if (p[LfoOn] > 0) {
                         const int shape = static_cast<int>(p[LfoShape]);
