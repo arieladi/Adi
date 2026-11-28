@@ -1005,10 +1005,11 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
     if (latency.origin == TimedSceneLatency::Origin::MixerThreeTracks) {
         if (actions.size() != 3 || startCount < 2 || inherited != startCount || driver.tailCount_ != 0)
             return false;
-        // A live saved Stop leaves its already queued PCM on the same dry ring.
+        // The third action can stop or continue a live source on a compensated
+        // dry ring. Continuation still reserves the suffix on the adopted reader.
         if (startCount == 2 && std::ranges::none_of(actions,[&](const auto& action) {
-                return action.kind == TimedSceneActionKind::Stop && action.outgoingClip > 0 &&
-                    action.outgoingRun != 0 && action.track != latency.track;
+                return (action.kind == TimedSceneActionKind::Stop || action.kind == TimedSceneActionKind::Continue) &&
+                    action.outgoingClip > 0 && action.outgoingRun != 0 && action.track != latency.track;
             })) return false;
     }
     const bool nativeWithSavedStop = actions.size() == 2 && startCount == 1 && inherited == 1 &&

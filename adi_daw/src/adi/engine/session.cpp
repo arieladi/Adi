@@ -90,13 +90,13 @@ bool timedRawScene(const LaunchAudioProject& before, std::int64_t scene, TimedSc
     auto targets = std::size_t{0};
     auto stops = std::size_t{0};
     auto noStops = std::size_t{0};
-    auto stopsEarlyStrip = false;
+    auto emptyOnEarlyStrip = false;
     for (const auto& slot : view.slots) {
         if (slot.clip == 0) {
             if (slot.scene != scene) continue;
+            emptyOnEarlyStrip = emptyOnEarlyStrip || slot.track == latency.track;
             if (slot.hasStop) {
                 ++stops;
-                stopsEarlyStrip = stopsEarlyStrip || slot.track == latency.track;
             } else {
                 const auto trackSlots = std::ranges::equal_range(view.slots,slot.track,{},&LaunchSlot::track);
                 if (std::ranges::none_of(trackSlots,[&](const LaunchSlot& source) {
@@ -122,7 +122,7 @@ bool timedRawScene(const LaunchAudioProject& before, std::int64_t scene, TimedSc
     }
     if (overlay) return targets == 2 && stops == 0 && noStops == 0 && view.tracks.size() == 2;
     if (latency.origin == TimedSceneLatency::Origin::MixerThreeTracks)
-        return view.tracks.size() == 3 && targets + stops == 3 && stops <= 1 && noStops == 0 && !stopsEarlyStrip;
+        return view.tracks.size() == 3 && targets >= 2 && targets + stops + noStops == 3 && !emptyOnEarlyStrip;
     return targets >= 2 && targets + stops + noStops == view.tracks.size();
 }
 
