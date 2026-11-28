@@ -2,6 +2,7 @@
 #include "app_midi_ports.hpp"
 #include "adi/engine/midi_input_route.hpp"
 #include <algorithm>
+#include <array>
 #include <bitset>
 #include <chrono>
 #include <map>
@@ -55,12 +56,56 @@ struct MidiPortHost::Output {
     // One failed release per endpoint, wire channel and controller or note.
     // Kept even when the connection is retired. The original bytes survive retry.
     std::map<std::uint32_t, std::uint32_t> releaseDebt;
+
+    struct ZoneBinding {
+        MidiOutputFeed::ZoneConfiguration zone;
+        bool configured = false;
+    };
+    std::map<std::int64_t, ZoneBinding> zones{};
+    std::bitset<2> zoneReleaseDebt{}; // one transaction per MPE manager on this exact endpoint
     static constexpr std::array<std::uint32_t, 3> pedals{64, 66, 69};
 
     void oweRelease(std::uint32_t word) {
         const bool controller = ((word >> 20) & 0x0fu) == 11;
         const auto address = (word >> 8) & 0x0f7fu; // channel and note or controller number
         releaseDebt.try_emplace(address | (controller ? 0u : 0x1000u), word);
+    }
+
+    bool hasReleaseDebt() const noexcept { return !releaseDebt.empty() || zoneReleaseDebt.any(); }
+
+    bool needsRetry() const {
+        return hasReleaseDebt() || std::ranges::any_of(zones, [](const auto& entry) { return !entry.second.configured; });
+    }
+
+    bool sendZoneRpn(bool upper, std::uint8_t memberCount) {
+        const auto manager = 0x20b00000u | (upper ? 15u << 16 : 0u);
+        const std::array words{0x6500u, 0x6406u, 0x0600u | memberCount, 0x657fu, 0x647fu};
+        return connection.send && std::ranges::all_of(words, [&](auto word) { return connection.send(manager | word); });
+    }
+
+    bool setupZone(ZoneBinding& binding) {
+        if (binding.configured || hasReleaseDebt())
+            return false;
+        const auto zone = binding.zone;
+        if (!sendZoneRpn(zone.upper, zone.memberCount)) {
+            // A partial setup may have written Data Entry or selected the RPN.
+            // Complete an off and null before trying setup again.
+            zoneReleaseDebt.set(zone.upper);
+            return false;
+        }
+        binding.configured = true;
+        return true;
+    }
+
+    bool configureZone(std::int64_t track, MidiOutputFeed::ZoneConfiguration zone) {
+        if (const auto found = zones.find(track); found != zones.end() && found->second.zone != zone)
+            release(track);
+        return setupZone(zones.try_emplace(track, ZoneBinding{zone}).first->second);
+    }
+
+    void retryZoneSetups() {
+        for (auto& entry : zones)
+            setupZone(entry.second);
     }
 
     void retryReleases() {
@@ -70,6 +115,15 @@ struct MidiPortHost::Output {
                 return;
             releaseDebt.erase(next);
         }
+        for (const bool upper : {false, true}) {
+            if (!zoneReleaseDebt.test(upper))
+                continue;
+            // Retry from RPN selection after a partial failure. The individual
+            // controller addresses cannot represent this ordered transaction.
+            if (!sendZoneRpn(upper, 0))
+                return;
+            zoneReleaseDebt.reset(upper);
+        }
     }
 
     bool send(std::int64_t track, std::uint32_t word) {
@@ -77,7 +131,8 @@ struct MidiPortHost::Output {
             release(track);
             return false;
         }
-        const bool sent = releaseDebt.empty() && connection.send(word);
+        const auto zone = zones.find(track);
+        const bool sent = !hasReleaseDebt() && (zone == zones.end() || zone->second.configured) && connection.send(word);
         const auto status = (word >> 20) & 0x0fu;
         const auto channel = (word >> 16) & 0x0fu;
         const auto data = (word >> 8) & 0x7fu;
@@ -122,6 +177,13 @@ struct MidiPortHost::Output {
                     oweRelease(0x20800000u | channel | (note << 8));
             it = channels.erase(it);
         }
+        std::erase_if(zones, [&](const auto& entry) {
+            if (track && entry.first != *track)
+                return false;
+            if (entry.second.configured)
+                zoneReleaseDebt.set(entry.second.zone.upper);
+            return true;
+        });
         retryReleases();
     }
 };
@@ -209,7 +271,7 @@ bool MidiPortHost::refreshOutputs(std::vector<Port>& listed, const OpenOutput& o
     };
     std::erase_if(outputs_, [&](const auto& output) {
         if (!output->connection.send)
-            return output->releaseDebt.empty();
+            return !output->hasReleaseDebt();
         const auto found = std::find_if(listed.begin(), listed.end(),
             [&](const Port& port) { return port.output && port.id == output->id; });
         if (found != listed.end() && found->switches.track && onePortWithKey(output->key) &&
@@ -217,7 +279,7 @@ bool MidiPortHost::refreshOutputs(std::vector<Port>& listed, const OpenOutput& o
         output->release();
         output->connection = {};
         changed = true;
-        return output->releaseDebt.empty();
+        return !output->hasReleaseDebt();
     });
     for (auto& port : listed) {
         if (!port.output || !port.switches.track || !open) continue;
@@ -274,18 +336,26 @@ void MidiPortHost::runOutput(std::stop_token stop) {
             for (auto& output : outputs_) {
                 if (!output->connection.send) continue;
                 if (reset) output->release();
-                else if (retry) output->retryReleases();
+                else if (retry) {
+                    output->retryReleases();
+                    if (revision == outputFeed_->revision())
+                        output->retryZoneSetups();
+                }
             }
             for (auto packet = pending.begin(); packet != due; ++packet) {
                 if (revision != outputFeed_->revision()) break;
                 const auto port = std::find_if(outputs_.begin(), outputs_.end(), [key = packet->port](const auto& output) {
                     return output->connection.send && output->key == key;
                 });
-                if (port != outputs_.end() && (*port)->send(packet->track, packet->word))
+                if (port == outputs_.end())
+                    continue;
+                const bool sent = packet->zone ? (*port)->configureZone(packet->track, *packet->zone)
+                                               : (*port)->send(packet->track, packet->word);
+                if (sent)
                     outputActivity_.fetch_add(1, std::memory_order_relaxed);
             }
             retry = std::any_of(outputs_.begin(), outputs_.end(), [](const auto& output) {
-                return output->connection.send && !output->releaseDebt.empty();
+                return output->connection.send && output->needsRetry();
             });
         }
         pending.erase(pending.begin(), due);
