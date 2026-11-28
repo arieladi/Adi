@@ -248,7 +248,7 @@ private:
             cursor.span = next == curve.spans.begin() ? 0 : static_cast<std::size_t>(next-curve.spans.begin()-1);
             const auto& points = curve.spans[cursor.span].controls;
             auto point = [&](std::uint16_t id) -> AdiShaperCornerSpan::XY {
-                const auto& n = curve.nodes[id % slots];
+                const auto& n = curve.nodes[static_cast<std::size_t>(id % slots)];
                 return {cornerX(n)+(static_cast<int>(id)/slots-1)*8192., n.y};
             };
             curve.polynomial = AdiShaperCornerSpan::make(point(points[0]),point(points[1]),
@@ -341,7 +341,7 @@ private:
             return static_cast<std::uint16_t>(sequence[static_cast<std::size_t>(i-cycle*count)] + slots*(cycle+1));
         };
         auto x = [&](std::uint16_t encoded) {
-            return cornerX(nodes[encoded % slots]) + (static_cast<int>(encoded)/slots-1)*8192.;
+            return cornerX(nodes[static_cast<std::size_t>(encoded % slots)]) + (static_cast<int>(encoded)/slots-1)*8192.;
         };
         std::size_t used = 0;
         auto p = id(-1), q = id(0), r = id(1);
