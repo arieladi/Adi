@@ -116,6 +116,11 @@ class OneShot final : public DeviceInstance {
         AmpLoopMode,
         AmpLoopTime,
         AmpRepeat,
+        // SC-482: the loop crossfade's curve (on, the default: constant power,
+        // as before; off: linear), and Classic's Start inside the region
+        // between the Start and End flags (0, the default: at the Start flag).
+        LoopFadePower,
+        RegionStart,
         Count
     };
     /// SC-482: the filter circuits, as Live's two choosers name them. Low- and

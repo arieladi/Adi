@@ -1183,9 +1183,21 @@ void ampEnvelopeLoop() {
           "Loop: the same attack and decay, then the return to 0 over Loop time");
     check(lowest(looped, 1150, 1250) < 2e-3 && highest(looped, 1500, 1800) > .499,
           "Loop: from 0 the attack starts again, up to full level");
-    bool periodic = true;  // 240 + 480 + 480 samples a cycle
-    for (std::size_t i = 1300; i < 2500; i += 50)
-        periodic &= std::abs(looped[i] - looped[i + 1200]) < 3e-3;
+    // Each cycle is the same arithmetic, so the samples where the return
+    // reaches 0 are equally spaced: 240 + 480 + 480 samples, give or take the
+    // one each segment's last step may add.
+    std::vector<std::size_t> zeros;
+    for (std::size_t i = 1000; i < looped.size(); ++i)
+        if (looped[i] == 0 && looped[i - 1] != 0)
+            zeros.push_back(i);
+    std::printf("METRIC Loop zeros:");
+    for (auto z : zeros)
+        std::printf(" %zu", z);
+    std::printf("\n");
+    bool periodic = zeros.size() == 4;
+    for (std::size_t k = 1; periodic && k < zeros.size(); ++k)
+        periodic = zeros[k] - zeros[k - 1] == zeros[1] - zeros[0] && zeros[k] - zeros[k - 1] >= 1200 &&
+                   zeros[k] - zeros[k - 1] <= 1204;
     check(periodic, "Loop: the cycle repeats while the note is held");
     check(ampLoopNote(d, 1500, 600)[1300] == 0, "Loop: a released note does not loop");
 
@@ -1239,6 +1251,49 @@ void ampEnvelopeLoop() {
           "a state saved before the amp envelope loop opens with None and the defaults");
     check(ampLoopNote(opened, 13000) == none, "and plays what it played");
 }
+// SC-482: the loop crossfade's curve and Classic's Start inside the region.
+void loopFadeAndRegionStart() {
+    OneShot d;
+    configure(d);
+    // A constant 0.5 looped whole with Fade 100 %: the crossfade runs over the
+    // second half (frames 512..1024) and is half-way at 768, where the two
+    // weights sum to sqrt 2 under constant power and to 1 when linear.
+    check(d.publishSample(std::vector<float>(1024, .5f), 1, 48000), "loop-fade sample publishes");
+    set(d, OneShot::LoopOn, 1);
+    set(d, OneShot::Fade, 100);
+    const auto power = render(d, 64, 1024);
+    set(d, OneShot::LoopFadePower, 0);
+    const auto linear = render(d, 64, 1024);
+    std::printf("METRIC loop fade mid-point: constant power %.6f, linear %.6f\n", power[768], linear[768]);
+    check(std::abs(power[768] - .5 * std::sqrt(2.)) < 1e-4 && std::abs(linear[768] - .5) < 1e-6 &&
+              power[300] == linear[300],
+          "the loop crossfade is constant power (the default) or linear, and only the fade differs");
+    set(d, OneShot::LoopFadePower, 1);
+    set(d, OneShot::Fade, 0);
+    set(d, OneShot::LoopOn, 0);
+    // Start in region: a 1,000-frame ramp (frame i holds i / 1000), the flags
+    // at frames 100 and 900; Start in region 25 % and Length 50 % play frames
+    // 300 to 700 of it.
+    std::vector<float> ramp(1000);
+    for (std::size_t i = 0; i < ramp.size(); ++i)
+        ramp[i] = static_cast<float>(i) / 1000.f;
+    check(d.publishSample(ramp, 1, 48000), "region ramp publishes");
+    set(d, OneShot::Start, 10);
+    set(d, OneShot::End, 90);
+    const auto flags = render(d, 64, 1024);
+    check(std::abs(flags[10] - .11) < 1e-6 && flags[801] == 0,
+          "at 0 % a note plays the flagged region, as before");
+    set(d, OneShot::RegionStart, 25);
+    set(d, OneShot::Length, 50);
+    const auto inside = render(d, 64, 1024);
+    check(std::abs(inside[10] - .31) < 1e-6 && std::abs(inside[399] - .699) < 1e-6 && inside[401] == 0,
+          "Start in region and Length play frames 300 to 700 of the flagged 100 to 900");
+    set(d, OneShot::Length, 100);
+    const auto toEnd = render(d, 64, 1024);
+    check(std::abs(toEnd[599] - .899) < 1e-6 && toEnd[601] == 0, "Length past the End flag stops at it");
+    set(d, OneShot::Mode, 1);
+    check(std::abs(render(d, 64, 1024)[10] - .11) < 1e-6, "Start in region is Classic's alone");
+}
 } // namespace
 int main() {
     sliceKeys();
@@ -1251,6 +1306,7 @@ int main() {
     filterCircuits();
     filterMorph();
     ampEnvelopeLoop();
+    loopFadeAndRegionStart();
     lfoControls();
     glideModes();
     panControls();

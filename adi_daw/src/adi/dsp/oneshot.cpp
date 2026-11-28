@@ -135,7 +135,16 @@ constexpr Spec specs[]{{"mode", "Mode", "", 0, 2, 0, 3},
                        // are readings still to take.
                        {"amp_loop", "Amp env loop", "", 0, 4, 0, 5},
                        {"amp_loop_time", "Amp env loop time", "ms", .1, 20000, 100, 0},
-                       {"amp_repeat", "Amp env repeat", "quarter notes", .0625, 16, 1, 0}};
+                       {"amp_repeat", "Amp env repeat", "quarter notes", .0625, 16, 1, 0},
+                       // SC-482: Simpler's choice of loop crossfade curve (its
+                       // context menu): constant power, the default and what
+                       // OneShot always played, or linear.
+                       {"loop_fade_power", "Constant-power loop fade", "", 0, 1, 1, 2},
+                       // SC-482: Classic's Start inside the flagged region (Live
+                       // has the flags and, within them, Start and Length): the
+                       // note starts this far into the region and Length
+                       // counts from there, ending at the End flag at most.
+                       {"region_start", "Start in region", "%", 0, 100, 0, 0}};
 // SC-482: Spread at 100 % detunes its two voices this far apart in cents, half
 // up and half down, and pans them hard left and right (ADI's span and law:
 // Live's are a reading still to take). Each voice plays at half the level, so
@@ -557,7 +566,12 @@ void OneShot::noteOn(const engine::Event &e, const Sample &s,
     const double frames = static_cast<double>(s.frames());
     double begin = std::min(frames - 1, frames * p[Start] / 100.);
     double end = std::max(begin + 1, frames * p[End] / 100.);
-    if (mode == 0)
+    if (mode == 0 && p[RegionStart] > 0) {
+        // SC-482: Start in region, then Length from there, within the flags.
+        const double flagEnd = end, span = end - begin;
+        begin = std::min(flagEnd - 1, begin + span * p[RegionStart] / 100.);
+        end = std::min(flagEnd, begin + span * p[Length] / 100.);
+    } else if (mode == 0)
         end = begin + (end - begin) * p[Length] / 100.;
     if (mode == 2 && !slice(e.dim - 36, s, p, begin, end)) {
         // The per-note gain queued for this note is its own: take it, so the
@@ -855,6 +869,8 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
     // SC-482: the amp envelope's Loop mode, Loop time in samples, Repeat.
     int ampLoop = LoopNone;
     double ampLoopSamples = 1, ampRepeat = 1;
+    // SC-482: the loop crossfade's curve, linear when Constant-power is off.
+    bool linearFade = false;
     // The cutoff moved by `octaves`: 0 is the knob's own cutoff (exp2(0) is 1).
     const auto coefficients = [&](double octaves, double &g, double &q) {
         const double hz = std::clamp(p[Cutoff] * std::exp2(octaves), 5., rate_ * .45);
@@ -900,6 +916,7 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
         ampLoop = static_cast<int>(p[AmpLoopMode]);
         ampLoopSamples = std::max(1., rate_ * p[AmpLoopTime] * .001);
         ampRepeat = std::max(1e-3, p[AmpRepeat]);
+        linearFade = p[LoopFadePower] == 0;
         feAttack = rate_ * p[FilterEnvAttack] * .001;
         feDecay = rate_ * p[FilterEnvDecay] * .001;
         feSustain = p[FilterEnvSustain] / 100.;
@@ -1078,10 +1095,12 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                         readBoth(*s, position, x);
                         if (fade > 0 && position > v.end - fade) {
                             const auto t = (position - (v.end - fade)) / fade;
+                            // SC-482: constant power (cos, sin) or linear.
+                            const double out = linearFade ? 1 - t : std::cos(t * pi * .5),
+                                         in = linearFade ? t : std::sin(t * pi * .5);
                             for (int c = 0; c < 2; ++c)
-                                x[c] = x[c] * std::cos(t * pi * .5) +
-                                       read(*s, v.loop + position - (v.end - fade), c) *
-                                           std::sin(t * pi * .5);
+                                x[c] = x[c] * out +
+                                       read(*s, v.loop + position - (v.end - fade), c) * in;
                         }
                     };
                     // The filter's coefficients: the block's, or this voice's

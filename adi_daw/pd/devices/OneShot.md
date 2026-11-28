@@ -67,6 +67,11 @@ from note-on; Sync restarts it where the song's position crosses a multiple of
 Repeat (latched at note-on at the note's tempo; with the transport stopped it
 counts from note-on, as Beat). The chooser's order, the ranges and defaults and
 whether Beat and Sync jump to 0 or return over Loop time are readings.
+`Constant-power loop fade` (on, the default, as OneShot always played) chooses
+the loop crossfade's curve; off, it is linear (Simpler's context menu offers
+both). `Start in region` is Classic's Start inside the flags: a note starts
+that far into the region between the Start and End flags and Length counts
+from there, stopping at the End flag at most; 0 % is the Start flag, as before.
 
 Since DEV-21 step 1 the ranges, units and defaults of the controls OneShot
 shares with Simpler are Live 12.4's own, read from the default Simpler preset

@@ -161,6 +161,10 @@
 #X msg 2830 238 p 70 \$1;
 #X obj 2830 290 adi.param \$0 72 .0625 16 1 quarter\ notes lin Amp_env_repeat;
 #X msg 2830 328 p 71 \$1;
+#X obj 2830 380 adi.param \$0 73 0 1 1 - int Constant-power_loop_fade;
+#X msg 2830 418 p 72 \$1;
+#X obj 2830 470 adi.param \$0 74 0 100 0 % lin Start_in_region;
+#X msg 2830 508 p 73 \$1;
 #X connect 0 0 1 0;
 #X connect 0 1 1 1;
 #X connect 2 0 3 0;
@@ -322,3 +326,7 @@
 #X connect 159 0 0 0;
 #X connect 160 0 161 0;
 #X connect 161 0 0 0;
+#X connect 162 0 163 0;
+#X connect 163 0 0 0;
+#X connect 164 0 165 0;
+#X connect 165 0 0 0;
