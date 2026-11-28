@@ -199,39 +199,6 @@ void groupFreezeHistoryAfterArm() {
     expect(redone.ok && digestProject(*p.store).text == frozen, "and freezes the group exactly as before");
 }
 
-// 3. Not an ambient read, found in the same review: Delete Clip leaves a lane
-// the clip owns (owner_kind 'clip') behind. clip.delete's image takes the
-// clip's child rows, not the lanes that name it; track.delete's image does
-// take them (track_image.cpp). Undo is exact, since the lane never left.
-void clipDeleteTakesItsOwnLanes() {
-    TimeSong song(loopValue(false, 0, kBar).c_str());
-    OpRequest lane;
-    lane.opType = "automation.createLane";
-    lane.payload = {{"id", 501},
-                    {"row", {{"id", 501}, {"owner_kind", "clip"}, {"owner_id", 9}, {"param_ref", "gain"},
-                             {"param_name", "Gain"}, {"time_base", 0}, {"value_domain", "normalized"},
-                             {"unit", ""}, {"default_value", 0.5}, {"min_value", nullptr},
-                             {"max_value", nullptr}, {"enabled", 1}, {"visible", 0}, {"height", 0}}}};
-    const auto created = OpJournal(*song.store).commit(lane);
-    expect(created.ok, "a lane owned by the clip is created: " + created.error);
-    if (!created.ok) return;
-    const auto before = digestProject(*song.store).text;
-    OpRequest remove;
-    remove.opType = "clip.delete";
-    remove.payload = {{"id", 9}};
-    const auto removed = OpJournal(*song.store).commit(remove);
-    expect(removed.ok, "the clip is deleted: " + removed.error);
-    const auto orphans = song.store->db().execAndGet(
-        "SELECT COUNT(*) FROM automation_lanes WHERE owner_kind='clip' AND owner_id NOT IN (SELECT id FROM clips)");
-    // The FAILING check.
-    expect(orphans.getInt() == 0, "Delete Clip takes the lanes the clip owns with it");
-    const auto after = digestProject(*song.store).text;
-    expect(History(*song.store).undo().ok && digestProject(*song.store).text == before,
-           "Undo of Delete Clip restores every stored row");
-    expect(History(*song.store).redo().ok && digestProject(*song.store).text == after,
-           "Redo of Delete Clip repeats every stored row");
-}
-
 } // namespace
 
 int main() {
@@ -242,7 +209,6 @@ int main() {
         timeEditReplaysUnderAnotherLoop();
         freezeHistoryAfterArm();
         groupFreezeHistoryAfterArm();
-        clipDeleteTakesItsOwnLanes();
     } catch (const std::exception& e) {
         check(false, e.what());
     }

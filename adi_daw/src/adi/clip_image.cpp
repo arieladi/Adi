@@ -13,6 +13,31 @@ constexpr std::array<ChildTable,8> children={{
     {"event_streams","id"},{"note_expression","id"},{"audio_clips","clip_id"},
     {"automation_data","id"},{"automation_segment_ranges","id"},{"clip_properties","clip_id"},{"clip_playback_details","clip_id"},{"clip_warp_fade_domains","clip_id"}
 }};
+// Lanes the clip itself owns (owner_kind 'clip') name it through a polymorphic
+// owner, which no foreign key removes. A deleted clip takes them, with their
+// streams and segment ranges not already among its children, in this order of
+// creation. The image carries them only when there are some, so every other
+// image stays as it was.
+constexpr std::array<const char*,3> ownedTables={"automation_lanes","automation_data","automation_segment_ranges"};
+void ownedRows(SQLite::Database& db,std::int64_t id,Payload& image) {
+    Payload lanes=Payload::array(),data=Payload::array(),ranges=Payload::array();
+    SQLite::Statement owned(db,"SELECT id FROM automation_lanes WHERE owner_kind='clip' AND owner_id=? ORDER BY id");
+    owned.bind(1,id);
+    while(owned.executeStep()) {
+        const auto lane=owned.getColumn(0).getInt64();
+        lanes.push_back(*detail::captureRow(db,"automation_lanes","id",lane));
+        SQLite::Statement streams(db,"SELECT id FROM automation_data WHERE lane_id=? AND (clip_id IS NULL OR clip_id<>?) ORDER BY id");
+        streams.bind(1,lane);streams.bind(2,id);
+        while(streams.executeStep()) {
+            const auto stream=streams.getColumn(0).getInt64();
+            data.push_back(*detail::captureRow(db,"automation_data","id",stream));
+            SQLite::Statement trims(db,"SELECT id FROM automation_segment_ranges WHERE data_id=? AND (clip_id IS NULL OR clip_id<>?) ORDER BY id");
+            trims.bind(1,stream);trims.bind(2,id);
+            while(trims.executeStep())ranges.push_back(*detail::captureRow(db,"automation_segment_ranges","id",trims.getColumn(0).getInt64()));
+        }
+    }
+    if(!lanes.empty())image["owned_lanes"]={{"automation_lanes",lanes},{"automation_data",data},{"automation_segment_ranges",ranges}};
+}
 }
 std::span<const ChildTable> childTables(){return children;}
 bool tablePresent(SQLite::Database& db,const std::string& table) {
@@ -34,6 +59,13 @@ void createImage(edit::RowEdits& plan,const Payload& image) {
             plan.set(child.table,key,row);
         }
     }
+    if(image.contains("owned_lanes"))
+        for(const auto* table:ownedTables)
+            for(const auto& row:image.at("owned_lanes").at(table)) {
+                const auto key=detail::signedInteger(row.at("id"));
+                if(plan.current(table,key))throw std::runtime_error("the clip's own lane id is occupied");
+                plan.set(table,key,row);
+            }
     if(image.contains("alias_links"))
         for(const auto& link:image.at("alias_links")) {
             auto alias=plan.current("clips",detail::signedInteger(link));
@@ -50,6 +82,10 @@ void deleteImage(edit::RowEdits& plan,const Payload& image) {
         for(const auto& row:image.at("children").at(child.table))
             plan.set(child.table,detail::signedInteger(row.at(child.key)),std::nullopt);
     }
+    if(image.contains("owned_lanes"))
+        for(const auto* table:ownedTables)
+            for(const auto& row:image.at("owned_lanes").at(table))
+                plan.set(table,detail::signedInteger(row.at("id")),std::nullopt);
     if(image.contains("alias_links"))
         for(const auto& link:image.at("alias_links")) {
             const auto key=detail::signedInteger(link);if(key==id)continue;
@@ -71,6 +107,7 @@ Payload captureImage(OpContext& context,std::int64_t id) {
     }
     SQLite::Statement aliases(context.db,"SELECT id FROM clips WHERE alias_of=? ORDER BY id");aliases.bind(1,id);
     while(aliases.executeStep())result["alias_links"].push_back(aliases.getColumn(0).getInt64());
+    ownedRows(context.db,id,result);
     return result;
 }
 Payload captureDeleted(OpContext& context,std::int64_t id) {
@@ -96,6 +133,7 @@ Payload cloneImage(const Payload& source,std::int64_t id,CopyIds& ids) {
     if(id==detail::signedInteger(source.at("id")))throw std::runtime_error("a copy needs a new clip identity");
     ids.reserve("clips",id);
     auto result=source;result["id"]=id;result["row"]["id"]=id;result["alias_links"]=Payload::array();
+    result.erase("owned_lanes"); // the lanes stay with the clip that owns them
     std::map<std::int64_t,std::int64_t> automationIds;
     for(const auto& child:children) {
         if(!result.at("children").contains(child.table))continue;

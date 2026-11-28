@@ -584,6 +584,14 @@ bool clipCreateInverse(OpContext&, const Payload& p, Payload& inv, std::string& 
 bool clipDeleteApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         auto image=clip_edit::captureDeleted(c,detail::signedInteger(p.at("id")));
+        // Redo deletes what its recorded Undo puts back. A clip.delete logged
+        // before a clip's own lanes were captured has an inverse without
+        // them; its Redo leaves them, or the next Undo could not restore them.
+        if(c.replay && !c.replay->asInverse && c.replay->hasInverse && image.contains("owned_lanes")) {
+            std::string decodeError;const auto recorded=decodeFromLog(c.replay->inverse,decodeError);
+            if(!recorded)throw std::runtime_error("cannot decode the recorded clip deletion: "+decodeError);
+            if(!recorded->contains("owned_lanes"))image.erase("owned_lanes");
+        }
         edit::RowEdits deletion(c.db);clip_edit::deleteImage(deletion,image);
         return edit::applyRows(c,{{"changes",deletion.changes()}},err);
     } catch (const std::exception& e) { err = e.what(); return false; }
