@@ -110,6 +110,7 @@ struct LaunchFollowRequest {
     std::int64_t physicalLaps = 0;
     bool linked = false;
     std::int64_t minimumMusicalLapTicks = 0;
+    bool recheckNativeLoopCue = false;
 };
 
 struct LaunchSceneTransition {
@@ -189,6 +190,7 @@ struct LaunchSink {
     // Driver-only forecast. Linked follows stay out of the user-queued status.
     void (*prefetchLinkedLegato)(void*, const LaunchSlot&, const LaunchLegatoForecast&) noexcept = nullptr;
     std::int64_t (*legacyRawAnchor)(void*, std::int64_t clip, std::int64_t tick) noexcept = nullptr;
+    bool (*supportsNativeLoopCue)(void*, const LaunchSlot&) noexcept = nullptr;
 };
 
 enum class TimedSceneActionKind { Start, Stop, Continue, KeepIdle };
@@ -254,7 +256,9 @@ private:
         bool prepared = false;
         LaunchCueAdmission linkedAdmission = LaunchCueAdmission::None;
         std::int64_t physicalLaps = 0, minimumMusicalLapTicks = 0;
+        bool recheckNativeLoopCue = false;
     };
+    [[nodiscard]] static bool supportsNativeLoopCue(const Pending&, const LaunchSlot*, LaunchSink) noexcept;
     struct Run {
         std::int64_t scene = 0, clip = 0, sourceTick = 0, frames = 0;
         float velocity = 1.0f;

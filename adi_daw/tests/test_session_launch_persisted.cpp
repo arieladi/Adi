@@ -1208,7 +1208,7 @@ void ramModes(Fixture& fixture) {
         static_cast<unsigned long long>(resident->bytes()),
         static_cast<unsigned long long>(paged->pageReader()->pageBytesCeiling()));
 }
-enum class NativeFollowCase { Warm, Cold, Manual, Stop };
+enum class NativeFollowCase { Warm, Cold, Manual, Stop, ProjectionChanged };
 enum class NativeFollowSource { Physical, Native, AlignedR3 };
 
 void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = -1,
@@ -1227,7 +1227,8 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
     const auto multipleWraps = wrapCount > 1;
     const auto manyWraps = wrapCount > 4;
     const auto firstWrap = manyWraps ? (wrapCount == 5 ? 40 : 20) : wrapCount == 0 ? 400 : 37;
-    const auto lapFrames = multipleWraps ? std::array{135,90,64,44,40}[static_cast<std::size_t>(wrapCount-2)] : seam+firstWrap-90000;
+    const auto lapFrames = !physical && wrapCount == 4 ? 65 :
+        multipleWraps ? std::array{135,90,64,44,40}[static_cast<std::size_t>(wrapCount-2)] : seam+firstWrap-90000;
     const auto headFrame = seam+firstWrap-lapFrames;
     const auto sourceShift = multipleWraps ? firstMultiHead+4+12*32-(headFrame+16) : wrapCount == 1 ? 239000 : 0;
     const auto nativeColdPage = multipleWraps ? firstMultiHead/8192-1 : wrapCount == 1 ? (headFrame+sourceShift)/8192 : 18;
@@ -1238,6 +1239,7 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
     const auto manual = testCase == NativeFollowCase::Manual;
     const auto stop = testCase == NativeFollowCase::Stop;
     const auto warm = testCase == NativeFollowCase::Warm;
+    const auto projectionChanged = testCase == NativeFollowCase::ProjectionChanged;
     const auto nsAt = [](std::int64_t frame) { return (frame*1'000'000'000+rate/2)/rate; };
     TempoMap clock;
     const auto bpm = manyWraps ? 125.0 : 137.3;
@@ -1277,6 +1279,15 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
     require(!looping || sampleAt(headTick) >= due+blockSize,
             "the next ordinary wrap falls outside the saved callback");
     const std::span<const LaunchWarpPosition> wraps(wrapPlacements.data(),static_cast<std::size_t>(std::max(0,wrapCount)));
+    std::optional<TempoMap> changedClock;
+    const auto* driverClock = &clock;
+    if (projectionChanged) {
+        changedClock = clock;
+        changedClock->events.push_back({dueTick,3*bpm,0});
+        const auto fifth = dueTick + tickAt(firstWrap) + 4*nativeLoopLength;
+        require(std::llround(changedClock->ticksToSeconds(fifth)*rate) < due+dueFrames,
+                "the replacement driver projection puts a fifth wrap inside the due callback");
+    }
 
     Fixture fixture;
     {
@@ -1440,7 +1451,7 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
             LaunchBlock block;
             block.frames = static_cast<std::int32_t>(std::min<std::int64_t>(blockSize,end-transport.position()));
             block.global = stop ? (noGrid ? LaunchQuantization::None : LaunchQuantization::Quarter) : LaunchQuantization::Bar;
-            block.clock = &clock;
+            block.clock = driverClock;
             block.tickAtSample = [](const void* state,std::int64_t sample) noexcept {
                 return static_cast<const TempoMap*>(state)->secondsToTicks(static_cast<double>(sample)/rate);
             };
@@ -1551,11 +1562,13 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
         }
     }
     through(due);
+    if (changedClock) driverClock = &*changedClock;
+    through(due+dueFrames);
+    require(driver.readStatus(rows,status) && rows[0].queued.action == LaunchQueuedAction::None,
+            "no gesture remains queued after the due callback");
     const auto heard = due+delay;
     through(heard);
     through(heard+dueFrames);
-    require(driver.readStatus(rows,status) && rows[0].queued.action == LaunchQueuedAction::None,
-            "no gesture remains queued after the due callback");
     if (warm) {
         std::array<float,blockSize> left{}, right{};
         float* outputs[]{left.data(),right.data()};
@@ -1592,13 +1605,14 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
                 std::ranges::equal(left,previousPages->channel(0)) && std::ranges::equal(right,previousPages->channel(1));
         }
         require(output.count == 1 && rows[0].run == oldRun && oldPcm,
-                "a cold Follow or tied cold manual keeps every sample of the outgoing run");
+                projectionChanged ? "an unbounded projection keeps every sample of the outgoing run"
+                                  : "a cold Follow or tied cold manual keeps every sample of the outgoing run");
     }
     nativeGate.resume.store(true,std::memory_order_release);
     manualGate.resume.store(true,std::memory_order_release);
     if (cold) require(wait([&]{ return nativeReady(); }),"the missed cue warms without replaying");
     through(heard+2*blockSize);
-    require(output.count == (cold || manual ? 1u : 2u) && pages.underrunSamples() == 0 &&
+    require(output.count == (cold || manual || projectionChanged ? 1u : 2u) && pages.underrunSamples() == 0 &&
             (!previousPages || previousPages->underrunSamples() == 0) &&
             (!manualPages || manualPages->underrunSamples() == 0) && allocations == 0 && audio::callbackFileIo == 0,
             "the consumed action never replays and native page admission keeps the callback clean");
@@ -1611,6 +1625,11 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
 
 int main() {
     try {
+        for (const auto outgoing : {NativeFollowSource::Native,NativeFollowSource::AlignedR3})
+            for (const auto noGrid : {false,true})
+                for (const auto testCase : {NativeFollowCase::Warm,NativeFollowCase::Cold})
+                    nativeLinkedLegato(noGrid,testCase,noGrid ? 4 : 2,blockSize,outgoing);
+        nativeLinkedLegato(false,NativeFollowCase::ProjectionChanged,2,blockSize,NativeFollowSource::Native);
         nativeLinkedLegato(true,NativeFollowCase::Warm,5);
         nativeLinkedLegato(true,NativeFollowCase::Warm,6);
         nativeLinkedLegato(true,NativeFollowCase::Cold,6);

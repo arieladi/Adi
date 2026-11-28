@@ -550,6 +550,7 @@ void Launcher::applyFollow(const LaunchFollowRequest& follow, const LaunchBlock&
         else if (follow.linked && follow.minimumMusicalLapTicks > 0 && slot.legato && slot.clip != track.run.clip) {
             track.follow->linkedAdmission = LaunchCueAdmission::MusicalLinked;
             track.follow->minimumMusicalLapTicks = follow.minimumMusicalLapTicks;
+            track.follow->recheckNativeLoopCue = follow.recheckNativeLoopCue;
         }
     }
     if (request.kind == LaunchRequestKind::StopTrack) {
@@ -883,7 +884,9 @@ void Launcher::render(Track& track, const LaunchBlock& block, const LaunchView& 
                 edgeTick = target;
             }
             if (pending.linkedAdmission == LaunchCueAdmission::MusicalLinked &&
-                !hasMusicalLap(slot,pending.minimumMusicalLapTicks))
+                (!hasMusicalLap(slot,pending.minimumMusicalLapTicks) ||
+                 (pending.recheckNativeLoopCue &&
+                  !supportsNativeLoopCue(pending,findSlot(view,track.id,pending.scene),sink))))
                 pending.linkedAdmission = LaunchCueAdmission::None;
             if (next == &track.follow && pending.linkedAdmission != LaunchCueAdmission::None && refusedUserStartAtCursor) {
                 // A due manual Start owns its sample even when its cue is cold.
@@ -1437,6 +1440,11 @@ LaunchTrackStatus Launcher::trackStatus(const Track& track, const LaunchBlock& b
     return status;
 }
 
+bool Launcher::supportsNativeLoopCue(const Pending& pending, const LaunchSlot* target, LaunchSink sink) noexcept {
+    return occupied(target) && target->clip == pending.clip && target->legato &&
+        sink.supportsNativeLoopCue && sink.supportsNativeLoopCue(sink.context,*target);
+}
+
 void Launcher::prefetchLinkedLegato(const Track& track, const LaunchView& view, const LaunchBlock& block,
                                     LaunchSink sink, std::int64_t endSample) const noexcept {
     if (!track.follow || track.follow->linkedAdmission == LaunchCueAdmission::None || !track.run.clip) return;
@@ -1449,7 +1457,8 @@ void Launcher::prefetchLinkedLegato(const Track& track, const LaunchView& view, 
     LaunchSlot region;
     current = effectiveSlot(current,track.run.region,track.run.physicalRegion,region);
     if (pending.linkedAdmission == LaunchCueAdmission::MusicalLinked &&
-        !hasMusicalLap(current,pending.minimumMusicalLapTicks)) return;
+        (!hasMusicalLap(current,pending.minimumMusicalLapTicks) ||
+         (pending.recheckNativeLoopCue && !supportsNativeLoopCue(pending,target,sink)))) return;
     const auto forecast = queuedLegatoSourceCue(track,pending,*target,current,block,endSample);
     if (forecast) sink.prefetchLinkedLegato(sink.context,*target,*forecast);
 }
