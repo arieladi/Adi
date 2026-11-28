@@ -295,9 +295,12 @@ void LiveMidiInput::render(const GraphHost::RenderBlock& block, const AudioIo& i
             if (followClips) {
                 const auto sample = transport.sampleAt(frame);
                 auto remaining = transport.contiguousFrames(frame, io.frames - frame);
-                const auto range = std::upper_bound(route.blockedRanges.begin(), route.blockedRanges.end(), sample,
+                // MSVC Debug vector iterators can acquire a lock on the audio thread.
+                const auto* const firstRange = route.blockedRanges.data();
+                const auto* const endRange = firstRange + route.blockedRanges.size();
+                const auto* const range = std::upper_bound(firstRange, endRange, sample,
                     [](std::int64_t at, const MidiMonitorRange& span) { return at < span.end; });
-                if (range != route.blockedRanges.end()) {
+                if (range != endRange) {
                     blocked = sample >= range->start;
                     remaining = std::min(remaining, (blocked ? range->end : range->start) - sample);
                 }
