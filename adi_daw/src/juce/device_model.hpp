@@ -33,6 +33,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -415,9 +416,13 @@ public:
 
     /// ADR-0146, ADR-0149: play per-note expression on this route. Message
     /// thread; the format applies it where it is safe. False: this device
-    /// cannot take a chosen route (a CLAP's dialect follows its note ports,
-    /// ADR-0099), and the session reports that, keeping the project's row.
+    /// cannot take a chosen route, and the session reports that, keeping the project's row.
     virtual bool setExpressionRoute(engine::RouteChoice) { return false; }
+
+    /// Message thread. The requested zone is used only when the active dialect is MIDI-MPE.
+    /// nullopt means this instance has no MIDI-MPE output configuration.
+    [[nodiscard]] virtual std::optional<engine::MpeOutputZone> mpeOutputZone() const noexcept { return std::nullopt; }
+    virtual bool setMpeOutputZone(engine::MpeOutputZone) noexcept { return false; }
 
     // --- parameters --------------------------------------------------------
 

@@ -332,6 +332,9 @@ Vst3Device::Vst3Device(std::unique_ptr<juce::AudioPluginInstance> inst, DeviceId
         // Here and only here: the description allocates, and eventFlow() is
         // on the audio thread (ADR-0091).
         instrument_ = inst_->getPluginDescription().isInstrument;
+        if (const auto* client = inst_->getVST3Client())
+            if (auto* component = client->getIComponentPtr())
+                acceptsMpeOutput_ = component->getBusCount(SV::kEvent, SV::kInput) > 0;
         readParameters();
         // ADR-0097: once, here, on the message thread -- IMidiMapping and the
         // note-expression interfaces belong to the controller, which is not
@@ -353,6 +356,17 @@ Vst3Device::Vst3Device(std::unique_ptr<juce::AudioPluginInstance> inst, DeviceId
     tail_.store(readTail(), std::memory_order_release);
     router_.configure(engine::resolveRoute(engine::RouteChoice::Auto, caps_), caps_);
     routeInUse_.store(static_cast<std::uint8_t>(router_.current()), std::memory_order_release);
+}
+
+std::optional<engine::MpeOutputZone> Vst3Device::mpeOutputZone() const noexcept {
+    if (!acceptsMpeOutput_) return std::nullopt;
+    return engine::MpeOutputZone::fromPacked(requestedMpeZone_.load(std::memory_order_acquire));
+}
+
+bool Vst3Device::setMpeOutputZone(engine::MpeOutputZone zone) noexcept {
+    if (!acceptsMpeOutput_ || !zone.valid()) return false;
+    requestedMpeZone_.store(zone.packed(), std::memory_order_release);
+    return true;
 }
 
 void Vst3Device::readInputBusRoles() {
@@ -826,6 +840,7 @@ void Vst3Device::prepare(double sampleRate, std::int32_t maxFrames) {
     routedStore_.assign(static_cast<std::size_t>(routedCap), engine::MpeOut{});
     routed_ = engine::MpeOutList(routedStore_.data(), routedCap);
     router_.reset();
+    expressionConfigBlock_ = 0;
     injected_.assign(static_cast<std::size_t>(eventCapacity),
                      engine::Event{});
     injectedUsed_ = 0;
@@ -903,13 +918,16 @@ void Vst3Device::process(const engine::NodeIo& io) noexcept {
         // ADR-0097: a route change asked for since the last call. Every
         // sounding note ends on its own channel before the new route starts.
         routed_.clear();
-        const auto want = requestedRoute_.load(std::memory_order_acquire);
-        if (want != appliedRoute_) {
-            router_.switchTo(engine::resolveRoute(static_cast<engine::RouteChoice>(want), caps_),
-                             off, routed_);
-            appliedRoute_ = want;
-            routeInUse_.store(static_cast<std::uint8_t>(router_.current()),
-                              std::memory_order_release);
+        if (io.renderBlock == 0 || io.renderBlock != expressionConfigBlock_) {
+            expressionConfigBlock_ = io.renderBlock;
+            const auto want = requestedRoute_.load(std::memory_order_acquire);
+            const auto zone = requestedMpeZone_.load(std::memory_order_acquire);
+            if (want != appliedRoute_ || zone != router_.zone().packed()) {
+                router_.switchTo(engine::resolveRoute(static_cast<engine::RouteChoice>(want), caps_),
+                                 engine::MpeOutputZone::fromPacked(zone), off, routed_);
+                appliedRoute_ = want;
+                routeInUse_.store(static_cast<std::uint8_t>(router_.current()), std::memory_order_release);
+            }
         }
 
         // The route decides what the plugin receives: channel 0 and note
@@ -925,15 +943,19 @@ void Vst3Device::process(const engine::NodeIo& io) noexcept {
         // mapped to a parameter rides IParameterChanges in this same call
         // (ADR-0073); everything else is an event.
         // ADR-0097: a synth with a hidden controller can still take MPE over
-        // the legacy wire. Unmapped ordinary Controller events keep their
-        // unsupported diagnostic on every route.
+        // the legacy wire. A configured zone also sends its manager controls
+        // there if IMidiMapping cannot name them.
+        const auto zone = router_.zone();
         const bool legacyMpe = router_.current() == engine::ExpressionRoute::MpeMidi;
+        const bool legacyManager = legacyMpe && zone != engine::MpeOutputZone{};
         for (const engine::MpeOut& o : routed_) {
+            const bool unsupportedController = o.fromControllerEvent && (!legacyManager || o.channel != zone.masterChannel());
             if (o.kind == engine::MpeOut::Kind::Control && o.paramId != engine::kNoParam) {
                 const std::int32_t t = o.frame - off;
                 if (t < 0 || t >= n) { ++routedOutOfRange_; continue; }
                 paramChanges_.set(o.paramId, o.value, t);
-            } else if (o.kind == engine::MpeOut::Kind::Control && (!legacyMpe || o.fromControllerEvent)) {
+            } else if (o.kind == engine::MpeOut::Kind::Control && !o.previousMpeWire &&
+                       (!legacyMpe || unsupportedController)) {
                 unsupportedControllers_.fetch_add(1, std::memory_order_relaxed);
             } else {
                 events_.addOut(o, off, n);

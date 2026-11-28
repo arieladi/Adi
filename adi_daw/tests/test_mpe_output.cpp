@@ -625,6 +625,139 @@ void testSwitchingRoutesEndsNotesWhereTheyStarted() {
     check(o6.list.size() == 3, "and so does a reset: a re-activated plugin has forgotten it");
 }
 
+void testConfiguredZonesAndMidiWire() {
+    section("SC-406 -- both MPE configurations allocate a contiguous member range and encode its wire bytes");
+    for (const bool upper : {false, true}) {
+        for (const std::uint8_t count : {std::uint8_t{1}, std::uint8_t{3}, std::uint8_t{15}}) {
+            const MpeOutputZone zone{upper, count};
+            const auto manager = static_cast<std::uint8_t>(upper ? 15 : 0);
+            const auto withManager = static_cast<std::uint8_t>(0xb0 | manager);
+            check(zone.valid() && MpeOutputZone::fromPacked(zone.packed()) == zone && zone.masterChannel() == manager,
+                  "message-thread and driver zone values round-trip");
+            MpeRouter r;
+            r.configure(ExpressionRoute::MpeMidi, ExpressionCaps{}, zone);
+            std::vector<Event> attacks;
+            for (int index = 0; index <= count; ++index)
+                attacks.push_back(on(index + 1, static_cast<std::uint64_t>(index + 1), 48 + index));
+            Out out(128);
+            route(r, attacks, out);
+            const auto emitted = out.all();
+            const std::array<std::array<std::uint8_t, 3>, 3> configuration{{
+                {withManager, 101, 0}, {withManager, 100, 6}, {withManager, 6, count}}};
+            bool configured = emitted.size() >= configuration.size();
+            for (std::size_t i = 0; configured && i < configuration.size(); ++i) {
+                std::array<std::uint8_t, 3> bytes{};
+                configured = encodeMpeMidi1(emitted[i], bytes) == 3 && bytes == configuration[i];
+            }
+            check(configured, "RPN 6 encodes the selected count on its manager before note messages");
+            bool allocated = r.liveNotes() == count + 1 && r.sharedChannels() == 1;
+            for (int index = 0; index < count; ++index) {
+                const int channel = upper ? 14 - index : index + 1;
+                allocated = allocated && r.channelOf(static_cast<std::uint64_t>(index + 1)) == channel;
+            }
+            check(allocated && r.channelOf(static_cast<std::uint64_t>(count + 1)) == (upper ? 14 : 1),
+                  "allocation never uses the manager and saturation shares the oldest member");
+        }
+    }
+    check(!MpeOutputZone{true, 0}.valid() && !MpeOutputZone{false, 16}.valid() &&
+          MpeOutputZone::fromPacked(0xff) == MpeOutputZone{}, "invalid packed zones restore the legacy default");
+
+    ExpressionCaps caps;
+    caps.controllerParam[15][101] = 501;
+    caps.controllerParam[15][100] = 502;
+    caps.controllerParam[15][6] = 503;
+    caps.controllerParam[15][64] = 504;
+    caps.bendParam[0] = 506;
+    caps.bendParam[15] = 507;
+    MpeRouter upper;
+    upper.configure(ExpressionRoute::MpeMidi, caps, MpeOutputZone{true, 3});
+    Out out;
+    const Event pedal{7, EventType::Controller, 0, 0, 0, 64, 1.0};
+    route(upper, {on(1, 7, 60), expr(5, 7, ExpressionDim::Pitch, 12.0),
+                  expr(6, 0, ExpressionDim::Pitch, 1.0), pedal,
+                  expr(8, 0, ExpressionDim::Pressure, 0.5)}, out);
+    const auto v = out.all();
+    const auto bend = controls(v, 15, kCtrlPitchBend);
+    const auto pressure = controls(v, 15, kCtrlAfterTouch);
+    const auto sustain = controls(v, 15, 64);
+    std::array<std::uint8_t, 3> bytes{};
+    check(v.size() >= 3 && v[0].paramId == 501 && v[1].paramId == 502 && v[2].paramId == 503 &&
+          sustain.size() == 1 && sustain[0].paramId == 504 &&
+          bend.size() == 1 && bend[0].paramId == 507 && bend[0].word == 12288,
+          "an upper-zone receiver's CC map receives its configuration, sustain and global bend");
+    check(pressure.size() == 1 && encodeMpeMidi1(pressure[0], bytes) == 2 &&
+          bytes == std::array<std::uint8_t, 3>{0xdf, 64, 0}, "upper manager pressure has two bytes and a clean pad");
+    const auto memberBend = controls(v, 14, kCtrlPitchBend);
+    check(memberBend.size() == 2 && memberBend[1].word == 10240,
+          "per-note expression stays on its allocated upper member channel");
+
+    Out automated;
+    const Event authoredBend{9, EventType::Controller, 0, 0, 0, kCtrlPitchBend, 0.75};
+    route(upper, {authoredBend}, automated);
+    const auto authored = controls(automated.all(), 15, kCtrlPitchBend);
+    check(authored.size() == 1 && authored[0].paramId == 507 &&
+          authored[0].word == std::lround(controllers::pitchBendWordExact(authoredBend.value)),
+          "an authored pitch-wheel envelope uses the configured upper manager and preserves its 14-bit value");
+
+    MpeRouter plain;
+    plain.configure(ExpressionRoute::Plain, caps, MpeOutputZone{true, 3});
+    Out ordinary;
+    route(plain, {on(1, 1, 60), pedal}, ordinary);
+    check(ordinary.list.size() == 2 && ordinary.list.at(0).channel == 0 && ordinary.list.at(1).channel == 0,
+          "configuring a saved zone does not change the ordinary route");
+}
+
+void testChangingAnActiveZoneReleasesBeforeConfiguration() {
+    section("SC-406 -- active zone changes complete old releases before starting new members");
+    MpeRouter r;
+    r.configure(ExpressionRoute::MpeMidi, ExpressionCaps{}, MpeOutputZone{false, 2});
+    Out initial;
+    route(r, {on(0, 1, 60), on(0, 2, 64), {1, EventType::Controller, 0, 0, 0, 64, 1.0}}, initial);
+    Out partial(1);
+    r.switchTo(ExpressionRoute::MpeMidi, MpeOutputZone{true, 1}, 10, partial.list);
+    check(partial.list.size() == 1 && partial.list.at(0).kind == MpeOut::Kind::NoteOff &&
+          partial.list.at(0).channel == 1 && partial.list.at(0).previousMpeWire && r.pendingNoteOffs() == 1,
+          "a partial switch starts releasing on the old zone and retains the rest");
+    Out next;
+    route(r, {on(20, 3, 70)}, next, 20);
+    const auto v = next.all();
+    std::array<std::uint8_t, 3> bytes{};
+    check(v.size() == 14 && v[0].kind == MpeOut::Kind::NoteOff && v[0].channel == 2 && v[0].previousMpeWire &&
+          v[1].kind == MpeOut::Kind::Control && v[1].channel == 0 && v[1].ctrl == 64 && v[1].word == 0 &&
+          v[2].channel == 0 && v[2].ctrl == 101 && v[2].word == 0 && v[2].previousMpeWire &&
+          v[3].ctrl == 100 && v[3].word == 6 && v[4].ctrl == 6 && v[4].word == 0 &&
+          v[5].ctrl == 101 && v[5].word == 127 && v[6].ctrl == 100 && v[6].word == 127 &&
+          v[7].channel == 15 && v[7].ctrl == 101 && !v[7].previousMpeWire && v[9].ctrl == 6 && v[9].word == 1 &&
+          r.channelOf(3) == 14 && encodeMpeMidi1(v[13], bytes) == 3 && bytes[0] == 0x9e,
+          "old note and pedal releases and the old manager's RPN zero precede the new MCM and attack");
+    Out unchanged;
+    r.switchTo(ExpressionRoute::MpeMidi, MpeOutputZone{true, 1}, 21, unchanged.list);
+    check(unchanged.list.size() == 0 && r.channelOf(3) == 14, "reapplying the same zone preserves held notes");
+
+    Out holdPedal;
+    route(r, {{22, EventType::Controller, 0, 0, 0, 64, 1.0}}, holdPedal, 22);
+    Out leave(1);
+    r.switchTo(ExpressionRoute::Plain, MpeOutputZone{true, 1}, 24, leave.list);
+    check(leave.list.size() == 1 && leave.list.at(0).kind == MpeOut::Kind::NoteOff &&
+          leave.list.at(0).channel == 14 && leave.list.at(0).previousMpeWire,
+          "leaving explicit MPE starts with an old-channel note release");
+    Out notEnough(4);
+    route(r, {on(26, 4, 74)}, notEnough, 26);
+    check(notEnough.list.size() == 1 && notEnough.list.at(0).channel == 15 &&
+          notEnough.list.at(0).ctrl == 64 && notEnough.list.at(0).word == 0 &&
+          notEnough.list.at(0).previousMpeWire && r.liveNotes() == 0,
+          "a short callback ends the old manager pedal and defers the complete RPN and any Plain attack");
+    Out plain;
+    route(r, {on(28, 5, 74)}, plain, 28);
+    const auto exited = plain.all();
+    bool oldWire = exited.size() == 11;
+    for (std::size_t i = 0; oldWire && i < 10; ++i)
+        oldWire = exited[i].previousMpeWire && exited[i].channel == (i < 5 ? 0 : 15);
+    check(oldWire && exited[2].ctrl == 6 && exited[2].word == 0 && exited[7].ctrl == 6 && exited[7].word == 0 &&
+          exited[10].kind == MpeOut::Kind::NoteOn && exited[10].channel == 0 && !exited[10].previousMpeWire,
+          "both managers deactivate and deselect RPN in their old dialect before the first Plain note");
+}
+
 void testUnassignedIdsAndCapacity() {
     section("ADR-0097 -- unassigned note ids, and every limit counted");
 
@@ -959,6 +1092,8 @@ int main() {
     testChannelWideExpressionIsAChannelMessage();
     testChannelPitchWheel();
     testSwitchingRoutesEndsNotesWhereTheyStarted();
+    testConfiguredZonesAndMidiWire();
+    testChangingAnActiveZoneReleasesBeforeConfiguration();
     testUnassignedIdsAndCapacity();
     testFullOutputListPreservesState();
     std::printf("\n%s -- %d checks, %d failure(s)\n",

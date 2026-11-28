@@ -272,13 +272,15 @@ public:
 
     // --- ADR-0097: which way per-note expression reaches this plugin -------
 
-    /// Ask for a route. Any thread; the audio thread applies it at the start
-    /// of the next process call, ending every sounding note on the channel it
+    /// Ask for a route. Any thread; the audio thread applies it on the next
+    /// physical callback, ending every sounding note on the channel it
     /// began on first. `Auto` resolves against `expressionCaps()`.
     bool setExpressionRoute(engine::RouteChoice c) noexcept override {
         requestedRoute_.store(static_cast<std::uint8_t>(c), std::memory_order_release);
         return true;
     }
+    [[nodiscard]] std::optional<engine::MpeOutputZone> mpeOutputZone() const noexcept override;
+    bool setMpeOutputZone(engine::MpeOutputZone zone) noexcept override;
 
     /// The route in use now. Any thread.
     [[nodiscard]] engine::ExpressionRoute expressionRoute() const noexcept {
@@ -387,6 +389,9 @@ private:
     std::atomic<std::uint8_t> requestedRoute_{0};    ///< engine::RouteChoice
     std::uint8_t appliedRoute_ = 0;                  ///< audio thread only
     std::atomic<std::uint8_t> routeInUse_{0};        ///< engine::ExpressionRoute
+    bool acceptsMpeOutput_ = false;                  ///< probed at construction
+    std::atomic<std::uint8_t> requestedMpeZone_{engine::MpeOutputZone{}.packed()};
+    std::uint64_t expressionConfigBlock_ = 0;        ///< audio thread, and prepare
 
     Vst3ParamChanges paramChanges_;
     Vst3ParamChanges outParams_;
