@@ -149,14 +149,19 @@ long double interpolateSecondsPosition(long double seconds, const auto& ticksAtS
     if (finish <= start) return static_cast<long double>(anchor);
     return static_cast<long double>(anchor) + std::clamp((seconds - start) / (finish - start), 0.0L, 1.0L);
 }
+using FixedTempoRatio = std::pair<std::int64_t,std::int64_t>;
+std::optional<FixedTempoRatio> fixedTempoRatio(double rate, double bpm) noexcept {
+    if (!(rate >= 1 && rate <= 768000 && rate == std::trunc(rate)) ||
+        !(bpm >= 1 && bpm < 1000 && bpm == std::trunc(bpm))) return std::nullopt;
+    return FixedTempoRatio{static_cast<std::int64_t>(rate)*60,textproj::kPPQ*static_cast<std::int64_t>(bpm)};
+}
 }  // namespace
 
 std::optional<TempoFrameProjection> projectFixedTempoFrame(std::int64_t ticks, double rate, double bpm) noexcept {
-    if (ticks < 0 || !(rate >= 1 && rate <= 768000 && rate == std::trunc(rate)) ||
-        !(bpm >= 1 && bpm < 1000 && bpm == std::trunc(bpm))) return std::nullopt;
+    const auto ratio = fixedTempoRatio(rate,bpm);
+    if (ticks < 0 || !ratio) return std::nullopt;
     constexpr std::int64_t limit = std::int64_t{1} << 50;
-    const auto numerator = static_cast<std::int64_t>(rate) * 60;
-    const auto denominator = textproj::kPPQ * static_cast<std::int64_t>(bpm);
+    const auto [numerator,denominator] = *ratio;
     // Bound the integer quotient before multiplying. The remainder product
     // fits for every admitted rate and BPM.
     const auto whole = ticks / denominator;
@@ -361,7 +366,22 @@ long double WarpArrangementClock::positionAtSeconds(long double seconds) const n
 }
 
 std::optional<std::int64_t> WarpArrangementClock::exactPrefixSample(std::int64_t tick) const noexcept {
-    if (const auto frame = projectFixedTempoFrame(tick,sampleRate_,fixedBpmForInterval(0,tick)))
+    if (tick < 0) return std::nullopt;
+    const auto* first = segments_.data();
+    const auto* right = segments_.size() == 1 ? nullptr : &first->right;
+    const auto bpm = tick > 0 && first->left.posTicks == 0
+        ? fixedBpmBefore(first->left,right,tick) : fixedBpmForInterval(0,tick);
+    const auto ratio = fixedTempoRatio(sampleRate_,bpm);
+    if (!ratio) return std::nullopt;
+    const auto [numerator,denominator] = *ratio;
+    const auto half = denominator/2;
+    constexpr auto maximum = std::numeric_limits<std::int64_t>::max();
+    // The single-division form uses a bounded intermediate. Its quotient is
+    // below the PCM precision limit for the minimum supported denominator.
+    static_assert(maximum/textproj::kPPQ < (std::int64_t{1} << 50));
+    if (tick <= (maximum-half)/numerator)
+        return (tick*numerator+half)/denominator;
+    if (const auto frame = projectFixedTempoFrame(tick,sampleRate_,bpm))
         return frame->rounded;
     return std::nullopt;
 }
