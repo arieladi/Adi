@@ -225,23 +225,25 @@ void loopBoundariesAfterBezierRamps() {
 }
 
 void tempoRampPreservesPrefixTies() {
-    // These tick positions land mathematically halfway between two samples.
-    // Read the established rounded boundary through the original TempoMap
-    // conversion because the widened sample product differs by platform.
-    double rates[]{44100.0,48000.0};
-    std::int64_t ticks[]{4576,3003};
+    // The held 120 BPM prefix takes exactly half a second per quarter.
+    // Its two exact ties both belong to the later device sample.
+    constexpr std::array<std::int64_t,2> rates{44'100,48'000};
+    constexpr std::array<std::int64_t,2> ties{4'576,3'003};
+    static_assert(ties[0]*rates[0]==35*Q && ties[1]*rates[1]==25*Q);
     bool matches = true;
     allocations = 0;
     for (std::size_t i = 0; i < std::size(rates); ++i) {
-        auto m = model(false,true);
-        m.tempo = {{0,120,0,0},{Q,120,2,0.5},{2*Q,80,0,0}};
-        m.clips.push_back(clip(10,0,2*Q));
-        data(m,10,{pt(0,0.125,0),pt(ticks[i],0.875,0)});
-        const auto canonical = TempoMap::fromRows(m.tempo);
-        const auto expectedSeconds = canonical.secondsAtPosition(static_cast<long double>(ticks[i]));
-        const auto at = static_cast<std::int64_t>(std::llround(expectedSeconds * static_cast<long double>(rates[i])));
-        const auto program = compileAutomation(m,rates[i]);
-        matches &= program->problems().empty() && matchesDeviceBoundary(program,rates[i],at,0.125,0.875);
+        for (const int delta : {-1,0,1}) {
+            auto m = model(false,true);
+            m.tempo = {{0,120,0,0},{Q,120,2,0.5},{2*Q,80,0,0}};
+            m.clips.push_back(clip(10,0,2*Q));
+            const auto tick = ties[i]+delta;
+            data(m,10,{pt(0,0.125,0),pt(tick,0.875,0)});
+            const auto at = (tick*rates[i]+Q)/(2*Q);
+            const auto rate = static_cast<double>(rates[i]);
+            const auto program = compileAutomation(m,rate);
+            matches &= program->problems().empty() && matchesDeviceBoundary(program,rate,at,0.125,0.875);
+        }
     }
     check(matches && allocations == 0,"a later ramp preserves the canonical prefix's exact device boundary at a half-sample tie");
 }
