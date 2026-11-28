@@ -1266,7 +1266,15 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     clip->fadeClock[i]=first;clip->fadeClock[i+1]=last;
                 }
             }
-            clip->fadeIn = duration(row.fadeInTicks);
+            const auto fadeSamples = [&](std::int64_t begin, std::int64_t end) {
+                if (begin == end) return std::int64_t{0};
+                const auto bpm = warpClock.fixedBpmForInterval(begin,end);
+                if (const auto held = projectFixedTempoFrame(end-begin,rate,bpm)) return held->rounded;
+                return samples(warpClock.ticksToSeconds(end) - warpClock.ticksToSeconds(begin),rate);
+            };
+            if (row.fadeInTicks < 0 || origin > std::numeric_limits<std::int64_t>::max()-row.fadeInTicks)
+                throw std::runtime_error("invalid tick duration");
+            clip->fadeIn = fadeSamples(origin,origin+row.fadeInTicks);
             if (row.fadeOutTicks < 0) throw std::runtime_error("invalid fade-out duration");
             // A fade-out covering the whole placement spans exactly the
             // rendered frames. A legacy resize can leave one wider, and
@@ -1275,7 +1283,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             const auto tickSpan = endTicks - origin;
             const auto frameSpan = clip->end - clip->start;
             clip->fadeOut = row.fadeOutTicks > 0 && row.fadeOutTicks >= tickSpan ? frameSpan : std::min(frameSpan,
-                samples(warpClock.ticksToSeconds(endTicks) - warpClock.ticksToSeconds(endTicks - row.fadeOutTicks), rate));
+                fadeSamples(endTicks-row.fadeOutTicks,endTicks));
             clip->inCurve=row.fadeInCurve;clip->outCurve=row.fadeOutCurve;
             if((row.fadeInTension && (!std::isfinite(*row.fadeInTension) || std::abs(*row.fadeInTension)>1)) ||
                (row.fadeOutTension && (!std::isfinite(*row.fadeOutTension) || std::abs(*row.fadeOutTension)>1)))
