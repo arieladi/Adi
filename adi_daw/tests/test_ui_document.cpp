@@ -322,7 +322,10 @@ void keptRedoReload(const std::filesystem::path &path) {
     if (redo.document)
         document = std::move(redo.document);
     check(redo.error.empty() && name() == "Kept", "ADR-0269 d11: Redo restores the same recorded state");
-    if (rename("Later edit")) {
+    OpRequest laterEdit;
+    laterEdit.opType = "project.setName";
+    laterEdit.payload = {{"name", "Later edit"}};
+    if (document->ops().submit(laterEdit).ok && document->synchronise()) {
         const auto later = History(document->store()).head();
         const auto pending = document->ops().restoreHistoryHead(head, 500);
         check(!pending.ok && pending.sessionReloadRequired && name() == "Later edit" &&
