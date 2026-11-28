@@ -190,6 +190,17 @@ TempoMap TempoMap::fromRows(std::span<const rows::TempoEvent> rows) {
     return result;
 }
 
+std::int64_t heldTempoPrefixEnd(const TempoMap& tempo) noexcept {
+    const auto bpm = tempo.events.empty() ? 120.0 : tempo.events.front().bpm;
+    auto left = TempoEvent{0,bpm};
+    for (const auto& right : tempo.events) {
+        if (right.posTicks > left.posTicks && (left.bpm != bpm || isRamp(left,right)))
+            return left.posTicks;
+        left = right;
+    }
+    return left.bpm == bpm ? highestTick : left.posTicks;
+}
+
 double TempoMap::bpmAt(std::int64_t ticks) const noexcept {
     if (events.empty()) return 120.0;
     auto left = TempoEvent{0, events.front().bpm, 0, 0};
@@ -281,7 +292,8 @@ WarpArrangementClock::WarpArrangementClock(std::span<const rows::TempoEvent> row
 
 WarpArrangementClock::WarpArrangementClock(const TempoMap& tempo, double sampleRate)
     : sampleRate_(sampleRate), leadInBpm_(tempo.events.empty() ? 120.0 : tempo.events.front().bpm),
-      minimumBpm_(tempo.bpmAt(0)), maximumBpm_(minimumBpm_) {
+      minimumBpm_(tempo.bpmAt(0)), maximumBpm_(minimumBpm_),
+      heldPrefixEnd_(heldTempoPrefixEnd(tempo)) {
     segments_.reserve(tempo.events.size() + 1);
     auto left = TempoEvent{0, leadInBpm_, 0, 0};
     double seconds = 0;
@@ -376,11 +388,8 @@ long double WarpArrangementClock::positionAtSeconds(long double seconds) const n
 }
 
 std::optional<std::int64_t> WarpArrangementClock::exactPrefixSample(std::int64_t tick) const noexcept {
-    if (tick < 0) return std::nullopt;
-    const auto* first = segments_.data();
-    const auto* right = segments_.size() == 1 ? nullptr : &first->right;
-    const auto bpm = tick > 0 && first->left.posTicks == 0
-        ? fixedBpmBefore(first->left,right,tick) : fixedBpmForInterval(0,tick);
+    if (tick < 0 || tick > heldPrefixEnd_) return std::nullopt;
+    const auto bpm = tick == 0 ? bpmAt(0) : leadInBpm_;
     const auto ratio = fixedTempoRatio(sampleRate_,bpm);
     if (!ratio) return std::nullopt;
     const auto [numerator,denominator] = *ratio;
