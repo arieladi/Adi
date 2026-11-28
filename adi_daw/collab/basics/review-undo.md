@@ -44,6 +44,9 @@ Base of the chain: `origin/land/basics-1128c` until it is in main, then `origin/
   `adi_material_commands_tests|adi_recording_commands_tests|adi_midi_capture_tests`: 6 of 6 passed
   (28 Nov 20:25). The run before it, at `691597682`, did not build: `commitMaterial` takes the
   prepared edit by non-const reference, fixed in `6245622ae`.
+- **Last run of round 2:** slot 11, core, the whole suite, at `6245622ae`, started 28 Nov about 20:30 and
+  not waited for. Read its result with `bash /d/adibuild-tools/slot.sh status 11` before you start the
+  slot again, and write it here.
 - The warm-up of slot 11 on another branch, before my first check: 1 of 291 failed,
   `adi_link_playback_tests` (eight FAIL lines about the Link tempo clock, 60 s). Not from this chain:
   the chain had not been built yet. A timing test under a loaded build PC is my guess; I did not look.
