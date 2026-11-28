@@ -184,10 +184,12 @@ std::optional<std::int64_t> tipOf(SQLite::Database& db, std::optional<std::int64
     return tip;
 }
 
-void keepBranchTip(Store& store, std::int64_t tip, const std::string& name,
+void keepBranchTip(Store& store, std::optional<std::int64_t> from, std::int64_t tip, const std::string& name,
                    std::int64_t nowUtc) {
     auto& db = store.db();
-    if (history_detail::hasPendingRedoTip(db, tip)) {
+    // From an undone position even an older project can sometimes recover its
+    // Redo before-image. Probe while the material still belongs to this line.
+    if (from != tip || history_detail::hasPendingRedoTip(db, tip)) {
         (void)history_detail::keepRedoState(store, tip, name, nowUtc);
         return;
     }
@@ -670,7 +672,7 @@ History::Result History::moveTo(std::optional<std::int64_t> target, std::int64_t
         // An unheld childless root still needs a branch when its head moves.
         if (tip && tip != targetTip &&
             (tip != here || !namedSnapshotHoldsRoot(db, *tip)))
-            keepBranchTip(store_, *tip, "before history move", nowUtc);
+            keepBranchTip(store_, here, *tip, "before history move", nowUtc);
         std::string error;
         if (!moveBetween(ctx, here, target, r.opsApplied, error, reset ? nullptr : &applied))
             throw std::runtime_error(error);
@@ -743,7 +745,7 @@ History::Result History::switchToBranch(std::int64_t branchId, StoredRestore acc
         if (tip && tip != here && tip != targetTip) {
             using namespace std::chrono;
             const auto nowUtc = duration_cast<microseconds>(system_clock::now().time_since_epoch());
-            keepBranchTip(store_, *tip, "before branch switch", nowUtc.count());
+            keepBranchTip(store_, here, *tip, "before branch switch", nowUtc.count());
         }
         detail::AppliedBatchBuilder applied(
             store_, (reset ? AppliedBatchKind::ReplayBaseReset : AppliedBatchKind::BranchSwitch),
@@ -1010,7 +1012,7 @@ History::Result History::revertToSnapshot(std::int64_t snapshotId, std::int64_t 
         const auto pending = history_detail::capturePendingRedoTip(
             store_, here == tip && tip == targetTip ? here : std::nullopt);
         if (tip && tip != targetTip)
-            keepBranchTip(store_, *tip, "before revert to '" + name + "'", nowUtc);
+            keepBranchTip(store_, here, *tip, "before revert to '" + name + "'", nowUtc);
 
         std::string err;
         if (!moveBetween(ctx, here, target, r.opsApplied, err, reset ? nullptr : &applied)) {

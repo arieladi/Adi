@@ -17,6 +17,7 @@
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
 #include "adi/take_lane_ops.hpp"
+#include "adi/track_recording.hpp"
 #include "adi/transport_settings.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -331,6 +332,84 @@ void testPendingRedoCaptureAndLegacyFallback() {
                   "the history move captured the actual tip before reverting it");
         }
     }
+}
+
+void testLegacyRedoDepartingForSnapshot() {
+    section("a legacy Redo tail is recoverable before reverting to a different snapshot");
+    Scratch sc("redo_legacy_departure");
+    const auto path = sc / "p.adi";
+    auto s = project(path);
+    if (!s) return;
+    const auto request = [](std::string type, Payload payload) {
+        OpRequest op;
+        op.opType = std::move(type);
+        op.payload = std::move(payload);
+        return op;
+    };
+    std::int64_t snapshotId = 0;
+    std::optional<std::int64_t> pendingTip;
+    std::string recorded;
+    {
+        OpJournal journal(*s);
+        History history(*s);
+        // Simulate the old build's ordinary Undo and branch pointers without
+        // d11's stored state for either fork.
+        s->db().exec("CREATE TRIGGER legacy_no_checkpoint BEFORE INSERT ON history_state_rows "
+                     "BEGIN SELECT RAISE(ABORT,'legacy history has no pending checkpoint'); END");
+        const auto rename = [&](const char* name) {
+            return journal.commit(request("project.setName", {{"name", name}})).ok;
+        };
+        const bool started = journal.commit(mkTrack(1, "MIDI")).ok && rename("Common") && rename("Snapshot Version");
+        const auto snapshot = history.takeSnapshot("Other line", 1, 0);
+        snapshotId = snapshot.id;
+        const std::array tail{request("project.setName", {{"name", "Recover Me"}}),
+                              request("arranger.setLoopRange", {{"start", 480}, {"end", 960}})};
+        const bool legacyLines = started && snapshot.ok && history.undo().ok && rename("Current Line") &&
+                                 journal.commit(tail).ok;
+        check(legacyLines, "create two legacy lines, with a named snapshot on the other one");
+        if (!legacyLines) return;
+        pendingTip = history.head();
+        recorded = digestProject(*s).text;
+        const bool undone = history.undo().ok;
+        s->db().exec("DROP TRIGGER legacy_no_checkpoint");
+        const auto branches = history.branches();
+        check(undone && history.canRedo() && std::none_of(branches.begin(), branches.end(), [&](const auto &branch) {
+                  return branch.headSeq == pendingTip || branch.keptRedoStateHash.has_value();
+              }), "the saved legacy file is undone with neither a branch row nor a checkpoint for its pending tip");
+        if (!undone) return;
+    }
+    s.reset();
+    StoreError openError{};
+    s = Store::open(path, openError);
+    check(s != nullptr, "reopen the legacy project while it is undone");
+    if (!s) return;
+    OpJournal journal(*s);
+    History history(*s);
+    const auto projectName = [&] { return s->db().execAndGet("SELECT name FROM project").getString(); };
+    check(journal.commit(request("session.setTrackArm", {{"id", 1}, {"armed", true}})).ok &&
+              journal.commit(request("transport.setLoopEnabled", {{"on", true}})).ok &&
+              journal.commit(request("transport.setPunch", {{"in", false}, {"out", true}})).ok,
+          "manual Arm, Loop and Punch can change while the legacy project is undone");
+    const auto moved = history.revertToSnapshot(snapshotId, 2);
+    const auto afterMove = readTransportSettings(*s);
+    check(moved.ok && projectName() == "Snapshot Version" && afterMove.loopStartTicks == 0 &&
+              afterMove.loopEnabled && afterMove.punchOut && resolveTrackArm(readManualTrackArms(s->db()), 1, false),
+          "the isolated Redo probe leaves its Loop range and manual overrides out of the selected snapshot");
+    const auto branches = history.branches();
+    const auto kept = std::find_if(branches.begin(), branches.end(), [&](const auto &branch) {
+        return branch.headSeq == pendingTip;
+    });
+    check(kept != branches.end() && kept->keptRedoStateHash && !kept->isCurrent,
+          "leaving the safely recoverable legacy Redo tail records an actionable branch");
+    if (!moved.ok || kept == branches.end() || !kept->keptRedoStateHash) return;
+    constexpr auto prepared = History::StoredRestore::SessionReloadPrepared;
+    const auto restored = history.restoreKeptRedo(kept->id, prepared);
+    const auto transport = readTransportSettings(*s);
+    const auto step = history.nextUndo();
+    check(restored.ok && restored.opsApplied == 1 && step && step->label.starts_with("Restore Redo Line") &&
+              digestProject(*s).text == recorded && transport.loopStartTicks == 480 && transport.loopEndTicks == 960 &&
+              transport.loopEnabled && transport.punchOut && readManualTrackArms(s->db()).empty(),
+          "one named restore recovers the authored legacy tip, keeps transport switches, and clears old runtime Arm");
 }
 
 void testLoopPassUndoGroups() {
@@ -830,6 +909,7 @@ int runAll() {
     testTransactionUndoesAsOne();
     testKeptRedoRestoresRecordedState();
     testPendingRedoCaptureAndLegacyFallback();
+    testLegacyRedoDepartingForSnapshot();
     testLoopPassUndoGroups();
     testSurvivesRestart();
     testForkPreservesTheAbandonedLine();
