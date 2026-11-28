@@ -3,6 +3,8 @@
 #include "adi/engine/snapshot.hpp"
 namespace SQLite {class Database;}
 namespace adi::edit {
+/// Read the authored playback clock on the Store owner under its read transaction.
+[[nodiscard]] engine::TempoMap readTempoMap(SQLite::Database&);
 /// The renderer's tempo map, with checked integer conversions for edits.
 /// Construct on the Store owner thread, under the edit's read transaction.
 class TimeMap {

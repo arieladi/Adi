@@ -2,7 +2,7 @@
 #include "adi/media/separated_stems.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
-#include "adi/engine/snapshot.hpp"
+#include "adi/edit_time.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
@@ -171,7 +171,7 @@ PreparedSeparation prepareSeparatedStems(Store& store,const SeparationResult& re
         tick(options);
         SQLite::Transaction capture(store.db(),SQLite::TransactionBehavior::DEFERRED);
         require(store.clientId()==data->client && OpJournal(store).headSeq()==data->head,"project changed while capturing stem results");
-        const auto snapshot=engine::SnapshotBuilder::fromStore(store);const auto& tempo=*snapshot->tempo;
+        const auto tempo=edit::readTempoMap(store.db());
         const auto start=tempo.ticksToSeconds(options.positionTicks);const auto endSeconds=start+static_cast<double>(result.frames)/static_cast<double>(rate);
         require(std::isfinite(start) && start>=0 && std::isfinite(endSeconds) && endSeconds>start && endSeconds<0x1p40 &&
             tempo.secondsToTicks(start)==options.positionTicks,"stem placement clock cannot represent this source span");

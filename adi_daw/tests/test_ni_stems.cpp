@@ -8,6 +8,7 @@
 #include "adi/media/stem_import.hpp"
 #include "adi/render/queue.hpp"
 #include "adi/store.hpp"
+#include "adi/textproj.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -311,6 +312,57 @@ void deliveryMediaVerification() {
           "unchanged inputs complete the same checked exclusive delivery path");
 }
 
+void importOnFastLeadIn(const fs::path& folder, const fs::path& container,
+                        const std::vector<float>& source) {
+    constexpr auto quarter = textproj::kPPQ;
+    constexpr std::int64_t start = 12000; // one quarter at 240 BPM and 48 kHz
+    const auto frames = static_cast<std::int64_t>(source.size()/2);
+    for (const bool savedAtZero : {false,true}) {
+        const auto dir = folder/(savedAtZero ? "fast-at-zero" : "fast-late");
+        fs::create_directory(dir);
+        const auto path = dir/"target.adi";
+        auto store = target(path);
+        store->db().exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(23063040,240)");
+        if (savedAtZero) store->db().exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,240)");
+        auto options = allocation();
+        options.positionTicks = quarter;
+        auto prepared = media::prepareStemImport(*store,container,options);
+        if (!prepared.ready()) throw std::runtime_error(prepared.error());
+        const auto committed = media::commitStemImport(*store,prepared,42);
+        if (!committed.ok) throw std::runtime_error(committed.error);
+        if (!store->close()) throw std::runtime_error("close NI stem timeline");
+        store.reset();
+        StoreError error{};
+        store = Store::open(path,error);
+        if (!store) throw std::runtime_error("reopen NI stem timeline");
+        const auto length = store->db().execAndGet("SELECT length_ticks FROM clips WHERE id=201").getInt64();
+        check(length == frames*quarter/start &&
+              store->db().execAndGet("SELECT pos_ticks FROM clips WHERE id=201").getInt64() == quarter,
+              "NI stems save the complete decoded sample extent on the fast clock");
+        render::Job job;
+        job.project = path;
+        job.directory = dir;
+        job.nameTemplate = "NI extent";
+        job.source = {options.stems[0].track,engine::OfflineTap::PreFader};
+        job.beginSample = start - 1;
+        job.endSample = start + frames + 1;
+        job.session = {2,48000,64};
+        job.encoding.format = audio::WavFormat::Float32;
+        const auto played = render::renderWav(job,{});
+        if (played.state != render::JobState::Completed) throw std::runtime_error(played.error);
+        audio::WavReader wav(played.output);
+        std::vector<float> actual(source.size()+4,1);
+        const auto requested = static_cast<std::uint32_t>(frames+2);
+        const bool complete = wav.frames() == requested && wav.read(actual.data(),requested) == requested;
+        std::printf("NI stem at zero %d: %lld ticks, last right %.6f/%.6f\n",
+                    savedAtZero,static_cast<long long>(length),static_cast<double>(actual[actual.size()-3]),
+                    static_cast<double>(source.back()));
+        check(complete && actual[0]==0 && actual[1]==0 &&
+              actual[actual.size()-2]==0 && actual.back()==0 &&
+              std::equal(source.begin(),source.end(),actual.begin()+2),
+              "reopened NI stem outputs the exact decoded stereo samples and surrounding silence");
+    }
+}
 void integration() {
     if (!audio::aacCodecAvailable()) {
         std::puts("NI Stems native codec unavailable; metadata tests still run");
@@ -429,6 +481,7 @@ void integration() {
     std::vector<float> a(21752), b(21752);
     master.read(a.data(), 10876);
     stem.read(b.data(), 10876);
+    importOnFastLeadIn(dir.path(),result.output,b);
     double energy = 0, difference = 0;
     for (std::size_t i = 0; i < a.size(); ++i) {
         energy += a[i] * a[i];
