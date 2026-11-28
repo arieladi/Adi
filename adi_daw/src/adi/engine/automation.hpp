@@ -53,6 +53,7 @@ struct ClipEnvelope {
     long double originWithOffsetSeconds = 0;
     bool nanos = false, loop = false;
     std::vector<AutomationPoint> points; // original clip-relative units/curves
+    std::vector<std::int64_t> musicalSamples; // one per point in a nonlooping musical envelope
     std::vector<long double> nanosLoopTicks; // one per point for nanosecond loops
 };
 struct ClipAutomationRegion {

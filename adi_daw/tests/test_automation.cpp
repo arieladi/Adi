@@ -437,6 +437,67 @@ void clipClockBeforeLateTempo() {
 
 // --- concurrency: an immutable program read from many threads ---------------------------
 
+void clipEnvelopeHeldHalfFrame() {
+    constexpr std::int64_t tie = 37180, exact = 228;
+    constexpr auto rate = 44100;
+    static_assert(2 * tie * 60 * rate == (2 * exact - 1) * kQuarter * 75);
+    for (const auto neighbor : {-1,0,1}) {
+        const test::TempDirectory scratch("automation","clip-held-half-frame");
+        const auto path = scratch.path()/"half-clip.adi";
+        StoreError error{};
+        auto store = Store::createEmpty(path,error);
+        if (!store) throw std::runtime_error("create saved clip-envelope project");
+        auto& db = store->db();
+        db.exec("DELETE FROM tempo_map;"
+                "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,75,0),(11531520,75,1),(23063040,150,0);"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'midi','Knot',0),"
+                  "(2,'midi','Start',1),(3,'midi','End',2);"
+                "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain,default_value)"
+                  " VALUES(1,'track',1,'volume',0,'real',0),(2,'track',2,'volume',0,'real',0),"
+                   "(3,'track',3,'volume',0,'real',0);");
+        const auto tick = tie+neighbor;
+        const auto expected = exact-(neighbor<0 ? 1 : 0);
+        {
+            SQLite::Statement clip(db,"INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks)"
+                                       " VALUES(?,?,'midi',0,?,?)");
+            const auto addClip = [&](int id, std::int64_t begin, std::int64_t length) {
+                clip.bind(1,id); clip.bind(2,id); clip.bind(3,begin); clip.bind(4,length); clip.exec(); clip.reset();
+            };
+            addClip(1,0,kQuarter);
+            addClip(2,tick,kQuarter);
+            addClip(3,0,tick);
+        }
+        const auto flat = stream({pt(0,-6.0,0)},false);
+        if (!store->putAutomationData(1,1,stream({pt(0,0,0),pt(tick,-6.0,0)},false)) ||
+            !store->putAutomationData(2,2,flat) || !store->putAutomationData(3,3,flat))
+            throw std::runtime_error("write the three saved envelope boundaries");
+        if (!store->close()) throw std::runtime_error("close the saved clip envelopes");
+        store.reset();
+        store=Store::open(path,error);
+        if (!store) throw std::runtime_error("reopen the saved clip envelopes");
+        const auto program = compileAutomation(rows::readModel(*store),rate);
+        const auto* knot = program->lane(1);
+        const auto* start = program->lane(2);
+        const auto* end = program->lane(3);
+        if (!knot || !start || !end || !program->problems().empty())
+            throw std::runtime_error("compile the reopened clip envelopes");
+        const auto before = expected-1;
+        std::printf("Clip envelope held tick %lld: knot %lld, start %lld, end %lld, expected %lld\n",
+                    static_cast<long long>(tick),static_cast<long long>(automationBoundaryAfter(*knot,0)),
+                    static_cast<long long>(automationBoundaryAfter(*start,0)),
+                    static_cast<long long>(automationBoundaryAfter(*end,0)),static_cast<long long>(expected));
+        check(automationBoundaryAfter(*knot,0)==expected &&
+              valueAt(*knot,before)==0 && valueAt(*knot,expected)==-6,
+              "a saved nonloop musical envelope knot uses the exact held sample");
+        check(automationBoundaryAfter(*start,0)==expected &&
+              valueAt(*start,before)==0 && valueAt(*start,expected)==-6,
+              "a saved clip envelope begins on the same held sample as its clip");
+        check(automationBoundaryAfter(*end,0)==expected &&
+              valueAt(*end,before)==-6 && valueAt(*end,expected)==0,
+              "a saved clip envelope gives up the exclusive held End sample");
+    }
+}
+
 void clipEnvelopeFractionalTempoLoop() {
     constexpr double rate=48000.0, firstBpm=.005, lastBpm=.025, delta=lastBpm-firstBpm;
     constexpr double timePerTick=60.0/static_cast<double>(kQuarter);
@@ -583,6 +644,7 @@ int main() {
         notPlayedYet();
         throughTheStore();
         clipClockBeforeLateTempo();
+        clipEnvelopeHeldHalfFrame();
         clipEnvelopeFractionalTempoLoop();
         concurrent();
     } catch (const std::exception& ex) {

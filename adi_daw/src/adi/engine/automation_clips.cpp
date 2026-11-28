@@ -150,7 +150,7 @@ std::int64_t pointSample(const AutomationPoint& p,const ClipEnvelope& e,const Au
     if(e.loop)return loopPointSample(p,e,clock,cycle*e.loopLength-e.offsetTicks);
     if(e.nanos)return e.offsetTicks==0 ? unshiftedPointSample(p,e,clock.rate)
                                       : roundedSample(absolutePointSeconds(p,e),clock.rate);
-    return roundedSample(clock.secondsAt(e.originTick+static_cast<long double>(p.time)-e.offsetTicks),clock.rate);
+    return e.musicalSamples.data()[&p-e.points.data()];
 }
 long double storedTickAt(const AutomationClock& clock,long double seconds) noexcept {
     return clock.rampClock ? clock.rampClock->positionAtSeconds(seconds) : clock.ticksAt(seconds);
@@ -179,7 +179,7 @@ void changesFor(const ClipEnvelope& e,const AutomationClock& clock,std::vector<s
         }
         const auto tick=pointTick(p,e);
         if(!e.loop) {
-            if(tick>=e.offsetTicks)add(clock.secondsAt(e.originTick+tick-e.offsetTicks));
+            if(tick>=e.offsetTicks)addSample(pointSample(p,e,clock,0));
             continue;
         }
         if(e.offsetTicks<e.loopStart && tick>=e.offsetTicks && tick<loopEnd)
@@ -264,7 +264,10 @@ void compileClipEnvelopes(AutomationLaneProgram& lane,const rows::AutomationLane
                     *c->posTicks>INT64_MAX-*c->lengthTicks)throw std::runtime_error("invalid musical placement");
                 e.originTick=static_cast<long double>(*c->posTicks);e.originSeconds=clock.secondsAt(e.originTick);
                 if(*c->posTicks==0)e.originNanos=0;
-                e.begin=sampleAt(e.originSeconds,rate);e.end=sampleAt(clock.secondsAt(e.originTick+static_cast<long double>(*c->lengthTicks)),rate);
+                const auto heldBegin=tempo->exactPrefixSample(*c->posTicks);
+                const auto heldEnd=tempo->exactPrefixSample(*c->posTicks+*c->lengthTicks);
+                e.begin=heldBegin ? *heldBegin : sampleAt(e.originSeconds,rate);
+                e.end=heldEnd ? *heldEnd : sampleAt(clock.secondsAt(e.originTick+static_cast<long double>(*c->lengthTicks)),rate);
             } else if(c->timeBase==1) {
                 if(!c->posNs || !c->lengthNs || *c->posNs<0 || *c->lengthNs<=0 || *c->posNs>INT64_MAX-*c->lengthNs)
                     throw std::runtime_error("invalid linear placement");
@@ -294,6 +297,7 @@ void compileClipEnvelopes(AutomationLaneProgram& lane,const rows::AutomationLane
             if(!reader.ok() || reader.count()>budget-compiledPoints || (reader.header().flags&~(StreamFlags::SortedByTime|StreamFlags::TimeIsNanos))!=0 ||
                 (((reader.header().flags&StreamFlags::TimeIsNanos)!=0)!=e.nanos))throw std::runtime_error("invalid stream or time unit");
             if(e.nanos && e.loop)e.nanosLoopTicks.reserve(reader.count());
+            if(!e.nanos && !e.loop)e.musicalSamples.reserve(reader.count());
             for(std::uint32_t n=0;n<reader.count();++n) {
                 const auto p=reader.at(n);
                 if(!p || p->time<0 || p->reserved || p->curve>kMaxCurve || !std::isfinite(p->value) || !std::isfinite(p->tension) ||
@@ -303,6 +307,12 @@ void compileClipEnvelopes(AutomationLaneProgram& lane,const rows::AutomationLane
                 if(e.nanos && e.loop) {
                     const auto at = e.originSeconds + static_cast<long double>(p->time)*1e-9L;
                     e.nanosLoopTicks.push_back(clock.ticksAt(at)-e.originTick);
+                }
+                if(!e.nanos && !e.loop) {
+                    const auto tick=e.originTick+static_cast<long double>(p->time)-e.offsetTicks;
+                    const auto held=tick>=0 && tick<0x1p53L && tick==std::trunc(tick) ?
+                        tempo->exactPrefixSample(static_cast<std::int64_t>(tick)) : std::nullopt;
+                    e.musicalSamples.push_back(held ? *held : roundedSample(clock.secondsAt(tick),rate));
                 }
             }
             if(e.points.empty())continue; // empty clips do not mask arrangement automation
