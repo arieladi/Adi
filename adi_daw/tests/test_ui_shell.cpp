@@ -12986,6 +12986,73 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         ed.select({});
     }
 
+    // SC-188: changing editing context cannot bring back an older copy.
+    {
+        const auto count = details().notes.size();
+        const auto clipSelection = geo.selection;
+        const auto copyClip = [&] {
+            ed.contextOverride = false;
+            const juce::Point<float> title{static_cast<float>(geo.x(bar)) + 8.f,
+                                           static_cast<float>(laneTop(root, 1) + 5)};
+            canvas.mouseDown(pressAt(canvas, title));
+            canvas.mouseUp(pressAt(canvas, title));
+            root.frame();
+            check(geo.selection.clip == 11 && root.keyPressed(key('c', command)) &&
+                      root.canClipClipboard(AdiRootComponent::ClipCommand::Paste),
+                  "SC-188: Ctrl/Cmd+C in the Arrangement copies the clip");
+        };
+        copyClip();
+        ed.contextOverride = true;
+        ed.select({2});
+        check(root.keyPressed(key('c', command)) && ed.contextEntry(NoteEditor::kPaste).enabled,
+              "SC-188: Ctrl/Cmd+C in the Note Editor copies the note");
+        ed.contextOverride = false;
+        const bool clipPasteAvailable = root.canClipClipboard(AdiRootComponent::ClipCommand::Paste);
+        const bool pastedOldClip = root.command(AppCommands::Paste);
+        check(!clipPasteAvailable && !pastedOldClip, "SC-188: copying a note makes the old clip copy unavailable");
+        if (pastedOldClip)
+            check(undo(), "SC-188: restore the clip after the unexpected Paste");
+
+        ed.contextOverride = true;
+        ed.selectTime(song(4 * beat), song(4 * beat));
+        check(root.keyPressed(key('v', command)) && details().notes.size() == count + 1 &&
+                  ed.selected().size() == 1 && note(ed.selected().front()).key == 62,
+              "SC-188: the latest note copy still pastes in the Note Editor");
+        if (details().notes.size() != count)
+            check(undo(), "SC-188: undo the note paste");
+
+        copyClip();
+        ed.contextOverride = true;
+        ed.selectTime(song(4 * beat), song(4 * beat));
+        const bool notePasteAvailable = ed.contextEntry(NoteEditor::kPaste).enabled;
+        const bool pastedOldNote = root.command(AppCommands::Paste);
+        check(!notePasteAvailable && !pastedOldNote && details().notes.size() == count,
+              "SC-188: copying a clip makes the old note copy unavailable");
+        if (pastedOldNote)
+            check(undo(), "SC-188: restore the notes after the unexpected Paste");
+
+        ed.select({1});
+        check(ed.copySelected(), "SC-188: keep a prior note copy in the editor");
+        copyClip();
+        ed.contextOverride = true;
+        ed.select({2});
+        const auto headBeforeCut = OpJournal(*store).headSeq();
+        store->db().exec("PRAGMA query_only=ON");
+        const bool cut = ed.cutSelected();
+        store->db().exec("PRAGMA query_only=OFF");
+        ed.contextOverride = false;
+        check(!cut && OpJournal(*store).headSeq() == headBeforeCut && details().notes.size() == count &&
+                  note(2).id == 2 && panel.noteClipboard.size() == 1 && panel.noteClipboard[0].id == 1 &&
+                  root.canClipClipboard(AdiRootComponent::ClipCommand::Paste),
+              "SC-188: a failed note Cut preserves the contents and the current clipboard");
+        ed.contextOverride.reset();
+        ed.keyPressed(key(juce::KeyPress::escapeKey));
+        ed.select({});
+        geo.selection = clipSelection;
+        root.publishSelection();
+        commands.clipClipboard().held = std::monostate{};
+    }
+
     // The editor's other commands in the window's Edit, View and Options menus (manual 10.5 and on).
     {
         using C = AppCommands;
