@@ -11,9 +11,16 @@
 
 ## Where it stands
 
-Round 1 (28 November): step 1 (the survey) done. Step 2 (the chain) done: all seven stack tops merged,
-the cut point is 578c95198. Step 3: core passes on the whole chain (318/318); the `all` check
-(core and the window suites with the app) is running in slot 14.
+Round 1 (28 November), ended with all four steps done:
+- Step 1, the survey: below. Seven stack tops hold the lane's 40 unlanded branches.
+- Step 2, the chain: all seven merged, four collisions resolved, both sides kept. The cut point (what
+  is recommended to land) is 578c95198; the head, with main merged, is 916dd7858.
+- Step 3, the proof: the whole chain builds as one program, core and the window with the app (MSVC
+  Debug, /WX). Core passed 318/318 on 086864eee. Three timing tests of other seats fail under the
+  shared PC's load in later runs (see step 3); nothing of the chain failed.
+- Step 4, the account: below, with the director's three choices (A, B, C) above.
+- **Next session:** merge the newest BASE (origin/main) into the chain, rerun core and all, and run the
+  two timing suites on main as step 3 says. Keep the chain merged up until the director answers A.
 
 ## For the director
 
@@ -144,6 +151,16 @@ win.md), with no conflict; the validators pass; the chain's head is that merge, 
 |---|---|---|
 | core | 578c95198 (the cut point) | build OK (validators, MSVC Debug /WX); CTest 314/318. The four failures are none of the lane's: `adi_agent_log_tests` (three child writers), `adi_library_tests` (timeout, 120 s), `adi_link_playback_tests` (owner preparation), `adi_ui_document_tests` ("opening yields to the owner between slow plug-in loads"). All four pass in the next row, on a superset of this tree, so they are the shared PC's load, not the merge. |
 | core | 086864eee (the whole chain) | **build OK; CTest 318/318.** |
+| all | 086864eee | core build OK, CTest 315/318 (the same three: agent_log, library timeout, ui_document); **ui build OK (the app and the four window suites), 3 of 4 window suites pass**; `adi_ui_document_tests` fails its one wall-clock check, "opening yields to the owner between slow plug-in loads" (`longestTurn < wall / 3`, `tests/test_ui_document.cpp:512`). |
+| core, the three suites only | 916dd7858 (main merged) | `adi_ui_document_tests` **passes**; `adi_agent_log_tests` (three child processes writing one log) and `adi_library_tests` (120 s timeout) fail again. |
+
+**The three that fail are the shared build PC's, not the chain's.** All three passed on 086864eee at
+16:47 (318/318), and the chain changes no file of the agent log, the library or the document opener
+(`git diff --name-only origin/main...held/devices-chain` names none of them). They time processes or
+the wall clock while about twenty sessions build on the same PC. **For the next session:** run
+`slot.sh run 14 origin/main core "^(adi_agent_log_tests|adi_library_tests)$"` when the PC is quiet; if
+main fails them too, they belong to their owners (the engine-win seat's library, the agent log's), not
+here.
 
 ## Step 4 — the account
 
