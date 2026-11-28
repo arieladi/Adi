@@ -42,6 +42,8 @@ std::string storeCheckpointContent(SQLite::Database& db,const Payload& state) {
     if(state.at("format")!=1)throw std::runtime_error("unsupported checkpoint content format");
     Payload manifest={{"format",1},{"schema_major",state.at("schema_major")},
         {"schema_minor",state.at("schema_minor")},{"tables",Payload::array()}};
+    if (const auto range = state.find("loop_range"); range != state.end())
+        manifest["loop_range"] = *range;
     for(const auto& table:state.at("tables")){
         std::vector<std::string> hashes;
         for(const auto& row:table.at("rows")){
@@ -59,6 +61,8 @@ Payload readCheckpointContent(SQLite::Database& db,const std::string& hash) {
     if(manifest.at("format")!=1)throw std::runtime_error("unsupported checkpoint manifest format");
     Payload result={{"format",1},{"schema_major",manifest.at("schema_major")},
         {"schema_minor",manifest.at("schema_minor")},{"tables",Payload::array()}};
+    if (const auto range = manifest.find("loop_range"); range != manifest.end())
+        result["loop_range"] = *range;
     for(const auto& table:manifest.at("tables")){
         Payload rows=Payload::array();
         for(const auto& rowHash:table.at("row_hashes")){
