@@ -247,6 +247,13 @@ private:
         LaunchPagedAudio* cuePages = nullptr;
         LaunchWarpSource* warpCuePages = nullptr;
         std::int64_t cueClip = 0;
+        bool workerFollowCue = false;
+        LaunchPagedAudio* secondWorkerFollowPages = nullptr;
+        std::int64_t secondWorkerFollowClip = 0;
+        [[nodiscard]] bool holdsPagedCue(const LaunchPagedAudio* pages, std::int64_t clip) const noexcept {
+            return (cuePages == pages && cueClip == clip) ||
+                   (secondWorkerFollowPages == pages && secondWorkerFollowClip == clip);
+        }
         std::int64_t timedCueFrame = -1, timedWarpCueTick = -1;
         std::uint64_t timedWarpOutgoingRun = 0;
         LaunchPcmPlacement timedWarpPlacement{};

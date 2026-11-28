@@ -1249,10 +1249,224 @@ void linkedWorkerLegato(bool noGrid, WorkerFollowCase testCase,
             "the exact private worker cue obeys the physical lap and manual precedence with no callback faults");
 }
 
+enum class WorkerChainCase { WarmTogether, WarmSplit, ColdTogether, ColdSplit, ReuseOutgoing };
+
+void linkedWorkerOneShotChain(WorkerChainCase testCase) {
+    const auto split = testCase == WorkerChainCase::WarmSplit || testCase == WorkerChainCase::ColdSplit;
+    const auto cold = testCase == WorkerChainCase::ColdTogether || testCase == WorkerChainCase::ColdSplit;
+    const auto reuseOutgoing = testCase == WorkerChainCase::ReuseOutgoing;
+    constexpr int savedStart = 2400, firstEnd = 30300, middleFrames = 91;
+    constexpr int firstCue = 18*8192-1, finalCue = 21*8192-1;
+    constexpr int middleStart = firstCue-firstEnd, middleEnd = firstCue+middleFrames;
+    constexpr int finalStart = finalCue-(middleEnd-middleStart), finalDue = firstEnd+middleFrames;
+    constexpr int prefix = 17, witness = 200;
+    constexpr int samplesPerQuarter = static_cast<int>(rate/2);
+    constexpr std::uint64_t incarnation = 114;
+    constexpr auto extent = 10*quarter;
+    constexpr auto tick = [](int frame) {
+        return static_cast<std::int64_t>(std::llround(static_cast<double>(frame)*quarter/samplesPerQuarter));
+    };
+    test::TempDirectory folder{"linked_r3_one_shots",split ? "split" : "together"};
+    StoreError error{};
+    auto store = Store::createEmpty(folder.path()/"song.adi",error);
+    require(static_cast<bool>(store),"create a saved sequence of aligned R3 one-shots");
+    test::applySessionSchema(store->db());
+    auto& db = store->db();
+    db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Linked R3 one-shots',48000);"
+            "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120);"
+            "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Slots',0),(9,'master','Main',1);"
+            "INSERT INTO scenes(id,ord) VALUES(10,0),(20,1),(30,2)");
+    addSlot(*store,101,10,.65f,extent,savedStart+firstEnd-41,reuseOutgoing);
+    addSlot(*store,102,20,-.8f,extent,firstCue+67,true);
+    addSlot(*store,103,30,.74f,extent,finalCue+57,true);
+    db.exec("UPDATE clips SET loop_enabled=0,loop_len_ticks=NULL;"
+            "UPDATE clip_launch SET launch_quant=1;"
+            "UPDATE clip_launch SET follow_enabled=1,follow_linked=1,follow_loop_count=1,follow_a=4 WHERE clip_id IN (101,102)");
+    if (reuseOutgoing) db.exec("UPDATE clip_launch SET follow_a=3 WHERE clip_id=102");
+    {
+        const auto trim = [&](int id,int first,int length) {
+            SQLite::Statement binding(db,"UPDATE clips SET content_offset_ticks=?,length_ticks=? WHERE id=?");
+            binding.bind(1,tick(first)); binding.bind(2,tick(first+length)-tick(first)); binding.bind(3,id); binding.exec();
+        };
+        trim(101,savedStart,firstEnd);
+        trim(102,middleStart,middleEnd-middleStart);
+        trim(103,finalStart,10*samplesPerQuarter-finalStart);
+    }
+    store.reset();
+    store = Store::open(folder.path()/"song.adi",error);
+    require(static_cast<bool>(store),"reopen the three real WAV slots and linked natural Ends");
+    const auto project = readClipProject(*store,rows::readModel(*store),true);
+    TempoMap clock;
+    clock.events.push_back({0,120,0});
+    const auto prepare = [&] {
+        std::vector<std::string> problems;
+        auto bank = prepareStoredLaunchProject(*project,clock,rate,2,blockFrames,incarnation,problems);
+        require(bank && problems.empty(),"prepare the saved aligned R3 bank");
+        for (auto id : {101,102,103}) {
+            const auto* clip = bank->clip(id);
+            require(clip && clip->pageReader() && clip->latencySamples() == 2048 && !clip->allWorkerPhasesPrimed(),
+                    "each slot uses a separately paged aligned R3 source");
+        }
+        return bank;
+    };
+    const auto wait = [](auto ready) {
+        const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        do {
+            if (ready()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    };
+    const auto demand = [](LaunchPagedAudio& pages,int id,int frame) {
+        const audio::CallbackScope callback;
+        pages.prefetch(id,frame);
+    };
+    const auto ready = [](LaunchPagedAudio& pages,int id,int frame,int count) {
+        const audio::CallbackScope callback;
+        if (!pages.reserveWorkerCue(id,frame,count,false)) return false;
+        pages.releaseCue(id);
+        return true;
+    };
+    const auto expected = [&] {
+        const auto control = prepare();
+        const auto one = [&](int id,int frame,int count) {
+            auto& pages = *control->clip(id)->pageReader();
+            demand(pages,id,frame);
+            require(wait([&] { return ready(pages,id,frame,count); }),"warm the independent aligned PCM reference");
+            const audio::CallbackScope callback;
+            require(pages.read(id,frame,count,false),"read the independent source reference");
+            std::array<float,witness> pcm{};
+            std::ranges::copy(pages.channel(0),pcm.begin());
+            return pcm;
+        };
+        return std::array{one(101,savedStart+firstEnd-witness,witness),one(102,firstCue,middleFrames),
+                          one(103,finalCue,witness)};
+    }();
+    require(*std::max_element(expected[0].begin(),expected[0].end()) > .5f &&
+            *std::min_element(expected[1].begin(),expected[1].end()) < -.5f &&
+            *std::max_element(expected[2].begin(),expected[2].end()) > .5f,
+            "all three independent controls contain audible source landmarks");
+    struct Gate { bool cold; std::atomic<bool> entered{false}, resume{false}; } gate{cold};
+    const ClipPlayback::RequestSnapshotProbeForTest probe{.context=&gate,
+        .beforePageClaim=[](void* opaque,std::int64_t,std::int64_t number) noexcept {
+            auto& state = *static_cast<Gate*>(opaque);
+            if (!state.cold || number != 21) return;
+            state.entered.store(true,std::memory_order_release);
+            while (!state.resume.load(std::memory_order_acquire)) std::this_thread::yield();
+        }};
+    const auto bank = prepare();
+    auto& outgoing = *bank->clip(101)->pageReader();
+    auto& middle = *bank->clip(102)->pageReader();
+    auto& destination = *bank->clip(103)->pageReader();
+    demand(outgoing,101,24576);
+    for (const auto frame : {savedStart,8192,16384,24576})
+        require(wait([&] { return ready(outgoing,101,frame,blockFrames); }),"cover all four outgoing pages including its End");
+    demand(middle,102,firstCue);
+    require(wait([&] { return ready(middle,102,firstCue,middleFrames); }),"warm the first inherited cue");
+    destination.setRequestSnapshotProbeForTest(&probe);
+    struct ResumeOnExit {
+        Gate& gate;
+        LaunchPagedAudio& pages;
+        ~ResumeOnExit() {
+            gate.resume.store(true,std::memory_order_release);
+            pages.setRequestSnapshotProbeForTest(nullptr);
+        }
+    } resume{gate,destination};
+    demand(destination,103,finalCue);
+    if (cold) {
+        require(wait([&] { return gate.entered.load(std::memory_order_acquire); }) &&
+                ready(destination,103,finalCue,1) && !ready(destination,103,finalCue,blockFrames),
+                "hold the required second final page after its first sample is already readable");
+    } else {
+        require(wait([&] { return ready(destination,103,finalCue,blockFrames); }),"warm both pages of the disjoint final cue");
+    }
+    auto runtime = std::make_shared<LaunchAudioRuntime>(bank,std::vector<std::int64_t>{1},blockFrames);
+    LaunchAudioDriver driver(1);
+    Transport transport;
+    ClipPlayback track(project,transport,rate,2,blockFrames);
+    track.attachLaunchAudio(1,runtime);
+    auto* source = track.sourcesFor(1).front();
+    const auto delay = source->latencySamples();
+    require(delay == 2048,"the real launch overlay uses the declared R3 compensation");
+    transport.play();
+    require(driver.post(std::array{LaunchRequest{LaunchRequestKind::SlotPress,1,10,101,incarnation}}),"start the old one-shot");
+    struct Trace { std::array<LaunchTransition,5> edges{}; std::size_t count=0; } trace;
+    const auto finish = (cold ? 4*samplesPerQuarter : finalDue)+delay+2*witness;
+    std::vector<float> pcm(static_cast<std::size_t>(finish));
+    const auto through = [&](int end) {
+        while (transport.position() < end) {
+            LaunchBlock block;
+            block.frames = static_cast<std::int32_t>(std::min<std::int64_t>(blockFrames,end-transport.position()));
+            block.global = LaunchQuantization::Bar;
+            block.clock = &clock;
+            block.tickAtSample = [](const void* raw,std::int64_t frame) noexcept {
+                return static_cast<const TempoMap*>(raw)->secondsToTicks(static_cast<double>(frame)/rate);
+            };
+            block.sampleAtTick = [](const void* raw,std::int64_t at) noexcept -> std::int64_t {
+                return std::llround(static_cast<const TempoMap*>(raw)->ticksToSeconds(at)*rate);
+            };
+            std::array<float,blockFrames> right{};
+            float* channels[]{pcm.data()+transport.position(),right.data()};
+            NodeIo io;
+            io.out = channels;
+            io.channels = 2;
+            io.frames = block.frames;
+            io.sampleRate = rate;
+            {
+                const audio::CallbackScope callback;
+                runtime->begin(driver,block,transport,transport.position(),&trace,
+                    [](void* opaque,const LaunchTransition& edge,std::int64_t) noexcept {
+                        auto& result = *static_cast<Trace*>(opaque);
+                        if (result.count < result.edges.size()) result.edges[result.count++] = edge;
+                    },nullptr,nullptr,nullptr,120);
+                source->process(io);
+                runtime->finish();
+            }
+            transport.advance(block.frames);
+        }
+    };
+    through(firstEnd-prefix);
+    require(ready(middle,102,firstCue,middleFrames) && (cold || ready(destination,103,finalCue,blockFrames)),
+            "measure both independent ready apertures immediately before the due callback");
+    if (split) through(firstEnd+31);
+    through(firstEnd+blockFrames-prefix);
+    gate.resume.store(true,std::memory_order_release);
+    if (cold) {
+        demand(destination,103,finalCue);
+        require(wait([&] { return ready(destination,103,finalCue,blockFrames); }),"warm the cold cue after the consumed Follow");
+    }
+    through(finish);
+    require(trace.count == 3 && trace.edges[0].newClip == 101 && trace.edges[0].sample == 0 &&
+            trace.edges[1].newClip == 102 && trace.edges[1].sample == firstEnd &&
+            trace.edges[2].oldClip == 102 && trace.edges[2].oldRun == trace.edges[1].newRun && trace.edges[2].sample == finalDue,
+            "the old and intermediate natural Ends each settle once at the exact sample");
+    require(std::equal(expected[0].begin(),expected[0].end(),pcm.begin()+firstEnd+delay-witness) &&
+            std::equal(expected[1].begin(),expected[1].begin()+middleFrames,pcm.begin()+firstEnd+delay),
+            "the entire first End witness and all intermediate PCM survive the two close edges");
+    const auto actual = trace.edges[2].newClip;
+    std::printf("Chained R3 natural Ends, case %d: %d and %d, final clip %lld, delay %d, misses %u\n",
+        static_cast<int>(testCase),firstEnd,finalDue,static_cast<long long>(actual),delay,destination.underrunSamples());
+    if (cold || reuseOutgoing) {
+        require(actual == 0 && std::all_of(pcm.begin()+finalDue+delay,pcm.end(),[](float sample) { return sample == 0; }),
+                "a cold or already used reader closes the intermediate run and cannot replay later");
+    } else {
+        const auto phase = tick(finalStart)+tick(middleEnd)-tick(middleStart);
+        require(actual == 103 && trace.edges[2].sourceTick == phase && LaunchAudioClip::frameForTick(phase,120,rate) == finalCue &&
+                std::equal(expected[2].begin(),expected[2].end(),pcm.begin()+finalDue+delay),
+                "the warm second Follow matches the independent compensated head in either callback partition");
+    }
+    require(ready(middle,102,firstCue,1) && ready(destination,103,finalCue,1),"finishing the callback releases both cue reservations");
+    require(outgoing.underrunSamples() == 0 && middle.underrunSamples() == 0 && destination.underrunSamples() == 0 &&
+            allocations == 0 && audio::callbackFileIo == 0,"all chain controls run without a missing page, allocation or file call");
+}
+
 } // namespace
 
 int main() {
     try {
+        for (const auto testCase : {WorkerChainCase::WarmSplit,WorkerChainCase::WarmTogether,WorkerChainCase::ColdTogether,
+                                    WorkerChainCase::ColdSplit,WorkerChainCase::ReuseOutgoing})
+            linkedWorkerOneShotChain(testCase);
         workerLegato(WorkerCueCase::ShortFiveWraps);
         workerLegato(WorkerCueCase::ShortSixWraps);
         workerLegato(WorkerCueCase::ColdShortSixWraps);

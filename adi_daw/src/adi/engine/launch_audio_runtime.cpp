@@ -1247,6 +1247,11 @@ void LaunchAudioRuntime::finish() noexcept {
             ranges.cuePages = nullptr;
             ranges.timedCueFrame = -1;
         }
+        if (ranges.secondWorkerFollowPages) {
+            ranges.secondWorkerFollowPages->releaseCue(ranges.secondWorkerFollowClip);
+            ranges.secondWorkerFollowPages = nullptr;
+        }
+        ranges.workerFollowCue = false;
         if (ranges.warpCuePages) {
             ranges.warpCuePages->releaseCue();
             ranges.warpCuePages = nullptr;
@@ -1400,7 +1405,7 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             clip->prefetchWarp(cue,wraps.bounded ? wraps.span() : std::span<const LaunchWarpPosition>{},wraps.demandFrames);
         } else if (clip && clip->pageReader()) {
             const auto* rendered = call.runtime.trackRanges(track.track);
-            if (rendered && rendered->cuePages == clip->pageReader() && rendered->cueClip == clip->clip()) return;
+            if (rendered && rendered->holdsPagedCue(clip->pageReader(),clip->clip())) return;
             const auto frame = track.queued.legatoSourceFrame ? *track.queued.legatoSourceFrame
                 : clip->frameForTick(*track.queued.legatoSourceTick,media.bpm());
             clip->pageReader()->prefetch(clip->clip(),frame);
@@ -1507,7 +1512,17 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
         const auto frame = physical ? cue.physicalFrame : pcm->frameForTick(cue.tick,call.media->bpm());
         if (cueAdmission == LaunchCueAdmission::None || (physical && musicalLinked) || frame < 0) return false;
         auto* rendered = call.runtime.trackRanges(target.track);
-        if (!rendered || rendered->cuePages || rendered->warpCuePages) return false;
+        if (!rendered || rendered->warpCuePages || rendered->holdsPagedCue(pages,target.clip)) return false;
+        // A short inherited one-shot can reach its own natural End before
+        // this callback renders either range. Distinct aligned sources can
+        // retain one more Follow cue under the same fixed clock.
+        const bool workerFollow = musicalLinked && !physical && !target.fade && !cue.repeat &&
+            target.mode == LaunchMode::Trigger && target.loopEndTick <= target.loopStartTick &&
+            !call.runtime.beforeClock_ && !call.arrangementLoop && call.offset == 0 &&
+            call.block.frames == call.frames && call.fixedTempoBpm == call.media->bpm() &&
+            (!call.block.preparedScene || call.block.preparedScene->token <= call.driver.performedSceneToken());
+        if (rendered->cuePages && (!rendered->workerFollowCue || !workerFollow || rendered->secondWorkerFollowPages))
+            return false;
         // An earlier range on this source could trim the new reservation
         // before the due range reads it. Admit only an idle reader here.
         const auto sameReader = [pages,clip=target.clip](const Range& range) noexcept {
@@ -1584,8 +1599,14 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             if (!pages->reserveWorkerCue(target.clip,frame,remaining,wrap,restart,restartInBlock,loopCue,repeatCue))
                 return false;
         }
-        rendered->cuePages = pages;
-        rendered->cueClip = target.clip;
+        if (rendered->cuePages) {
+            rendered->secondWorkerFollowPages = pages;
+            rendered->secondWorkerFollowClip = target.clip;
+        } else {
+            rendered->cuePages = pages;
+            rendered->cueClip = target.clip;
+            rendered->workerFollowCue = workerFollow;
+        }
         return true;
     }, [](void* state, const LaunchSlot& target, const LaunchLegatoForecast& forecast) noexcept {
         const auto& call = *static_cast<const Context*>(state);
@@ -1609,7 +1630,7 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
         if (physical ? !needsCueLease(target,clip->rate())
                      : !needsWorkerCueLease(*clip)) return;
         const auto* rendered = call.runtime.trackRanges(target.track);
-        if (rendered && rendered->cuePages == clip->pageReader() && rendered->cueClip == target.clip) return;
+        if (rendered && rendered->holdsPagedCue(clip->pageReader(),target.clip)) return;
         const auto frame = physical ? cue.physicalFrame : clip->frameForTick(cue.tick,call.media->bpm());
         clip->pageReader()->prefetch(target.clip,frame);
     }, [](void* state, std::int64_t clip, std::int64_t tick) noexcept {
