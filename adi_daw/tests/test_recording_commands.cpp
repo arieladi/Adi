@@ -1581,6 +1581,66 @@ void discardOwnedTake() {
           "discard closes the take owner and removes the complete private directory");
     if(discarded)std::printf("discard: %s\n",discarded.message().c_str());
 }
+// A recovery note that cannot be written makes the take unrecoverable after a crash; it must
+// not lose the take itself, whose audio was writable (the second reading of the reviews, N5).
+void unwritableRecoveryNoteKeepsTheTake() {
+    namespace fs=std::filesystem;
+    Fixture fixture;
+    Session session;
+    SessionSpec format{2,48000,128};
+    session.graph().setFadeFrames(0);
+    if(!session.load(*fixture.store,{},format))throw std::runtime_error(session.error());
+    const auto folder=fixture.temporary.path()/"unwritable-note";
+    fs::create_directories(folder);
+    AudioRecordingSpec request;
+    request.workFolder=folder;
+    request.sampleRate=48000;
+    request.maxFrames=128;
+    request.ringFrames=4096;
+    request.targets={{21,{0}}};
+    std::string error;
+    if(!recording::configureRecovery(*fixture.store,request,error) || !session.startRecording(request,error))
+        throw std::runtime_error(error);
+    // Damage the plan before the first block: the writer's note of the take's start refuses it.
+    bool damaged=false;
+    for(const auto& entry:fs::directory_iterator(folder)) {
+        if(!fs::is_regular_file(entry.path()/"take.json"))continue;
+        std::ofstream(entry.path()/"take.json",std::ios::binary|std::ios::trunc)<<"not a plan";
+        damaged=true;
+    }
+    check(damaged,"the recoverable take wrote its plan before the first block");
+    session.transport().locate(512);
+    session.transport().play();
+    std::array<float,128> source{};
+    const float* inputs[]={source.data()};
+    std::array<float,256> out{};
+    float* outputs[]={out.data(),out.data()+128};
+    constexpr std::uint32_t total=300;
+    for(std::uint32_t stream=0;stream<total;) {
+        const auto count=std::min<std::uint32_t>(128,total-stream);
+        for(std::uint32_t frame=0;frame<count;++frame)
+            source[frame]=Fixture::sample(static_cast<std::size_t>(stream)+frame);
+        AudioIo io;io.in=inputs;io.numIn=1;io.out=outputs;io.numOut=2;io.frames=static_cast<int>(count);io.streamTimeSamples=stream;
+        session.process(io);
+        stream+=count;
+    }
+    session.recording().stop();
+    AudioIo idle;idle.frames=1;idle.out=outputs;idle.numOut=2;
+    session.process(idle);
+    auto recorded=finish(session.recording());
+    check(recorded.failure==RecordingFailure::None && recorded.hasAttachableAudio() && recorded.frames==total,
+          "a refused recovery note keeps the take");
+    check(!recorded.recoveryWarning().empty(),"the take says it cannot be recovered after a crash");
+    if(recorded.hasAttachableAudio()) {
+        std::vector<float> heard(total);
+        audio::WavReader reader(recorded.tracks.at(0).file);
+        bool same=reader.read(heard.data(),total)==total;
+        for(std::size_t frame=0;frame<heard.size();++frame)
+            same=same && heard[frame]==Fixture::sample(frame);
+        check(same,"every recorded sample is in the kept take");
+    }
+    (void)recorded.discard();
+}
 void recoverRf64() {
     namespace fs=std::filesystem;
     Fixture fixture;
@@ -1817,7 +1877,7 @@ int main(int argc,char** argv){try{
     unwarpedRecordingTempoChanges();
     loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopSinglePassBoundaries();loopAtomicRefusalAndDedup();
     loopReusesOrderedLanes();loopMixedReuseAndFallback();loopReuseRefusesUnprovedExtents();
-    recoverInterruptedLoop();recoverPcm24AndReportDeletedTrack();discardOwnedTake();recoverRf64();refuseReboundRecoveryFile();
+    recoverInterruptedLoop();recoverPcm24AndReportDeletedTrack();discardOwnedTake();unwritableRecoveryNoteKeepsTheTake();recoverRf64();refuseReboundRecoveryFile();
     ordinaryStopUsesTheSameRecordingReceipt();
     stagedStopUsesTheSameRecordingReceipt();
     recoverAfterProcessExit(media::pathFromUtf8(argv[0]));
