@@ -21,6 +21,9 @@
 #include <sqlite3.h>
 #include <exception>
 #include <array>
+#include <atomic>
+#include <optional>
+#include <span>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -1641,6 +1644,100 @@ void unwritableRecoveryNoteKeepsTheTake() {
     }
     (void)recorded.discard();
 }
+// ADR-0271 d13/d14: a take recovered after a crash still says where the disk could not keep
+// up. The writer notes its gaps beside the take; a damaged note costs only its words.
+void recoveredTakeKeepsItsGaps() {
+    namespace fs=std::filesystem;
+    Fixture fixture;
+    // The writer's free-space check stands in for a slow disk: after the start's own check it
+    // holds the writer until released, so the small ring fills and later input becomes a gap.
+    // Declared before the Session, so that the writer never outlives them.
+    std::atomic<unsigned> spaceChecks{0};
+    std::atomic<bool> holdWriter{true};
+    Session session;
+    struct Release {
+        std::atomic<bool>& hold;
+        ~Release(){hold.store(false);}
+    } release{holdWriter};
+    SessionSpec format{2,48000,128};
+    session.graph().setFadeFrames(0);
+    if(!session.load(*fixture.store,{},format))throw std::runtime_error(session.error());
+    const auto root=fixture.temporary.path()/"gap-notes";
+    fs::create_directories(root);
+    AudioRecordingSpec request;
+    request.workFolder=root;
+    request.sampleRate=48000;
+    request.maxFrames=128;
+    request.ringFrames=256;
+    request.targets={{21,{0}}};
+    request.freeSpace=[&](const fs::path&)->std::optional<std::uintmax_t> {
+        if(spaceChecks.fetch_add(1)>0)
+            while(holdWriter.load())std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return std::uintmax_t{1}<<40;
+    };
+    std::string error;
+    if(!recording::configureRecovery(*fixture.store,request,error) || !session.startRecording(request,error))
+        throw std::runtime_error(error);
+    session.transport().locate(512);
+    session.transport().play();
+    std::array<float,128> source{};
+    const float* inputs[]={source.data()};
+    std::array<float,256> out{};
+    float* outputs[]={out.data(),out.data()+128};
+    std::uint32_t stream=0;
+    const auto block=[&] {
+        for(std::uint32_t frame=0;frame<128;++frame)
+            source[frame]=Fixture::sample(static_cast<std::size_t>(stream)+frame);
+        AudioIo io;io.in=inputs;io.numIn=1;io.out=outputs;io.numOut=2;io.frames=128;io.streamTimeSamples=stream;
+        session.process(io);
+        stream+=128;
+    };
+    // Two blocks fill the ring; the next three find no room: one gap of 384 frames at 768.
+    for(int count=0;count<5;++count)block();
+    holdWriter.store(false);
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while(session.recording().queuedFrames()!=0 && std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(session.recording().queuedFrames()==0,"the released writer catches up");
+    for(int count=0;count<2;++count)block();
+    session.recording().stop();
+    AudioIo idle;idle.frames=1;idle.out=outputs;idle.numOut=2;
+    session.process(idle);
+    constexpr std::uint64_t total=7*128;
+    const auto sameGap=[](std::span<const RecordedGap> gaps) {
+        return gaps.size()==1 && gaps[0].sourceStartFrame==256 && gaps[0].frames==384 &&
+               gaps[0].timelineStartSample==512+256;
+    };
+    fs::path directory;
+    {
+        auto recorded=finish(session.recording());
+        directory=recorded.directory();
+        check(recorded.failure==RecordingFailure::None && recorded.frames==total && sameGap(recorded.gaps()),
+              "the slow disk left one gap in the take, which goes on");
+        check(fs::is_regular_file(directory/"gaps.json"),"the writer noted the gap beside the take");
+    } // The take stays on disk, unplaced, as a crash leaves it.
+    auto recovered=recording::recoverInterrupted(*fixture.store,root,directory);
+    check(recovered.status==recording::RecoveryStatus::Ready,
+          recovered.error.empty()?"recover the take with a gap":recovered.error.c_str());
+    if(recovered.status==recording::RecoveryStatus::Ready) {
+        check(recovered.capture.frames==total && sameGap(recovered.capture.gaps()) &&
+              recovered.capture.recoveryWarning().empty(),
+              "a take recovered after a crash still knows where the disk could not keep up");
+        std::vector<float> heard(total);
+        audio::WavReader reader(recovered.capture.tracks.at(0).file);
+        bool same=reader.read(heard.data(),static_cast<std::uint32_t>(total))==total;
+        for(std::size_t frame=0;frame<heard.size();++frame)
+            same=same && heard[frame]==(frame>=256 && frame<640 ? 0.f : Fixture::sample(frame));
+        check(same,"the recovered audio holds the input before and after the gap at its time, and silence in it");
+    }
+    recovered=recording::RecoveryTake{};
+    std::ofstream(directory/"gaps.json",std::ios::binary|std::ios::trunc)<<"not a note";
+    auto again=recording::recoverInterrupted(*fixture.store,root,directory);
+    check(again.status==recording::RecoveryStatus::Ready && again.capture.frames==total &&
+              again.capture.gaps().empty() &&
+              again.capture.recoveryWarning().find("is not known")!=std::string::npos,
+          "a damaged gaps note does not stop the recovery, and the recovery says what it does not know");
+}
 void recoverRf64() {
     namespace fs=std::filesystem;
     Fixture fixture;
@@ -1877,7 +1974,7 @@ int main(int argc,char** argv){try{
     unwarpedRecordingTempoChanges();
     loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopSinglePassBoundaries();loopAtomicRefusalAndDedup();
     loopReusesOrderedLanes();loopMixedReuseAndFallback();loopReuseRefusesUnprovedExtents();
-    recoverInterruptedLoop();recoverPcm24AndReportDeletedTrack();discardOwnedTake();unwritableRecoveryNoteKeepsTheTake();recoverRf64();refuseReboundRecoveryFile();
+    recoverInterruptedLoop();recoverPcm24AndReportDeletedTrack();discardOwnedTake();unwritableRecoveryNoteKeepsTheTake();recoveredTakeKeepsItsGaps();recoverRf64();refuseReboundRecoveryFile();
     ordinaryStopUsesTheSameRecordingReceipt();
     stagedStopUsesTheSameRecordingReceipt();
     recoverAfterProcessExit(media::pathFromUtf8(argv[0]));

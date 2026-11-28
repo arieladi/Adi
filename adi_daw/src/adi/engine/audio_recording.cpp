@@ -333,6 +333,40 @@ struct Job {
             // An unreadable free space refuses nothing (ADR-0271 d7).
         }
     }
+    // The gaps noted for a recovery after a crash (writer only): what the note says,
+    // and when it may be replaced again. One failed note ends the noting.
+    std::size_t notedGaps=0;
+    std::uint64_t notedLastGapFrames=0;
+    Clock::time_point nextGapNote=Clock::time_point::min();
+    bool gapNoteFailed=false;
+    void noteGaps(Clock::time_point now,bool last) noexcept {
+        if(!recovery || gapNoteFailed || (!last && now<nextGapNote))return;
+        const auto count=gapCount.load(std::memory_order_acquire);
+        if(count==0)return;
+        const auto lastFrames=gaps[count-1].frames.load(std::memory_order_relaxed);
+        if(count==notedGaps && lastFrames==notedLastGapFrames)return;
+        nextGapNote=now+std::chrono::milliseconds(250);
+        try {
+            if(count>recording_recovery::maxNotedGaps)
+                throw std::runtime_error("more gaps than a note holds");
+            std::vector<RecordedGap> list;
+            list.reserve(count);
+            for(std::size_t index=0;index<count;++index)
+                list.push_back({gaps[index].start.load(std::memory_order_relaxed),
+                                index+1==count?lastFrames:gaps[index].frames.load(std::memory_order_relaxed),
+                                gaps[index].timeline.load(std::memory_order_relaxed)});
+            recording_recovery::writeGaps(directory,recovery->plan.recordingId,list);
+            notedGaps=count;
+            notedLastGapFrames=lastFrames;
+        } catch(const std::exception& refused) {
+            gapNoteFailed=true;
+            if(recoveryWarning.empty())
+                recoveryWarning=std::string("If ADI stops before this take lands, its recovery will not say where "
+                                            "the disk could not keep up (")+refused.what()+").";
+        } catch(...) {
+            gapNoteFailed=true;
+        }
+    }
     void fail(RecordingFailure value)noexcept{auto expected=RecordingFailure::None;failure.compare_exchange_strong(expected,value,std::memory_order_relaxed);}
     ~Job() {
         stopWriter.store(true,std::memory_order_release);
@@ -465,6 +499,7 @@ struct Job {
                         if(const auto now=Clock::now();
                            accumulatingPreview.peaks.frames!=publishedPreviewFrames && now>=nextPreview)
                             publishPreview(now);
+                        noteGaps(Clock::now(),false);
                         std::this_thread::sleep_for(std::chrono::milliseconds(1));
                         continue;
                     }
@@ -507,12 +542,15 @@ struct Job {
                     writers[target]->write(std::span<const float>(values.data(),static_cast<std::size_t>(frames)*mapping.size()),frames);
                 }
                 appendPreview(frames);
+                noteGaps(Clock::now(),false);
             }
             drained=true;
         } catch(...) {
             noteWriterError();
         }
         closeWriters();
+        // The last length of a gap that grew until the take ended.
+        noteGaps(Clock::now(),true);
         // A kept prefix needs the whole write loop and every close to succeed.
         finalized=drained && !writerError;
         publishPreview(Clock::now());
@@ -681,6 +719,20 @@ AudioRecordingResult AudioRecordingResult::fromInterrupted(recording_recovery::O
        frames>static_cast<std::uint64_t>((std::int64_t{1}<<50)-result.startSample))
         throw std::runtime_error("No complete, representable recording to recover");
     result.frames=frames;
+    // The gaps a slow disk left (ADR-0271 d13), as far as the recovered audio reaches. The
+    // silence is in the files either way; a note that cannot be read costs only its words.
+    try {
+        for(auto gap:recording_recovery::readGaps(directory,plan.recordingId)) {
+            if(gap.sourceStartFrame>=frames)break;
+            gap.frames=std::min(gap.frames,frames-gap.sourceStartFrame);
+            result.gaps_.push_back(gap);
+        }
+    } catch(const std::exception& unreadable) {
+        result.gaps_.clear();
+        const auto warning=std::string("Where the disk could not keep up in this take is not known (")+
+                           unreadable.what()+").";
+        result.recoveryWarning_=result.recoveryWarning_.empty()?warning:result.recoveryWarning_+" "+warning;
+    }
     if(plan.loop) {
         auto timeline=result.startSample;
         for(std::uint64_t offset=0;offset<frames;) {

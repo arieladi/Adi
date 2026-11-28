@@ -117,7 +117,7 @@ void shape(const fs::path& directory, std::size_t targets, bool prepared) {
         const auto name = entry.path().filename();
         if (expected.erase(name) != 0)
             continue;
-        if (prepared && name == fs::path("start.json"))
+        if (prepared && (name == fs::path("start.json") || name == fs::path("gaps.json")))
             continue;
         // A killed atomic metadata publication can leave a private stage. It
         // is never read as a plan or deleted by inspection. Refuse all others.
@@ -650,6 +650,54 @@ std::string writeStart(const fs::path& directory, std::string_view recordingId, 
     return publish(owned, "start.json", {{"schema", 2},
         {"recordingId", std::string(recordingId)}, {"startSample", startSample},
         {"punchIn", boundary(punch.in)}, {"punchOut", boundary(punch.out)}});
+}
+void writeGaps(const fs::path& directory, std::string_view recordingId, std::span<const RecordedGap> gaps) {
+    const auto owned = checkedDirectory(directory);
+    if (!hexId(recordingId) || gaps.size() > maxNotedGaps)
+        refuse("invalid recording gaps");
+    auto list = Json::array();
+    for (const auto& gap : gaps) {
+        if (gap.frames == 0 || gap.timelineStartSample < 0)
+            refuse("invalid recording gap");
+        list.push_back(Json::array({gap.sourceStartFrame, gap.frames, gap.timelineStartSample}));
+    }
+    const auto text = Json{{"schema", 1}, {"recordingId", std::string(recordingId)}, {"gaps", std::move(list)}}.dump();
+    if (text.size() > maxJsonBytes)
+        refuse("metadata exceeds its byte limit");
+    // A replaced note is never authoritative (the silence is in the audio), so the
+    // cache file's atomic replacement is enough. A failed stage is left as evidence.
+    const auto stage = owned / (std::string(stagePrefix) + newId() + ".tmp");
+    writeExclusive(stage, text);
+    if (const auto error = media::replaceCacheFile(stage, owned / "gaps.json"))
+        refuse("cannot replace the gaps note: " + error.message());
+}
+std::vector<RecordedGap> readGaps(const fs::path& directory, std::string_view recordingId) {
+    const auto owned = checkedDirectory(directory);
+    if (absent(owned / "gaps.json"))
+        return {};
+    const auto value = parse(readText(owned / "gaps.json"));
+    fields(value, {"schema", "recordingId", "gaps"});
+    if (unsignedInteger(value.at("schema")) != 1 || !hexId(recordingId) ||
+        textField(value.at("recordingId")) != recordingId)
+        refuse("gaps note does not belong to this recording");
+    const auto& list = value.at("gaps");
+    if (!list.is_array() || list.size() > maxNotedGaps)
+        refuse("invalid gaps note");
+    std::vector<RecordedGap> result;
+    result.reserve(list.size());
+    std::uint64_t end = 0;
+    for (const auto& item : list) {
+        if (!item.is_array() || item.size() != 3)
+            refuse("invalid gap in the gaps note");
+        const RecordedGap gap{unsignedInteger(item.at(0)), unsignedInteger(item.at(1)), sampleInteger(item.at(2))};
+        // In file order, apart, and representable.
+        if (gap.frames == 0 || gap.sourceStartFrame < end ||
+            gap.frames > std::numeric_limits<std::uint64_t>::max() - gap.sourceStartFrame)
+            refuse("gaps in the gaps note overlap or are empty");
+        end = gap.sourceStartFrame + gap.frames;
+        result.push_back(gap);
+    }
+    return result;
 }
 OwnedPlan openInactive(const fs::path& directory) {
     const auto owned = checkedDirectory(directory);
