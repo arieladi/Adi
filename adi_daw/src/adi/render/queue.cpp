@@ -927,6 +927,15 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
                 job.session.sampleRate, job.regionId, names, static_cast<double>(graphRate)};
             snapshot.commit();
         }
+        if (job.container == PcmContainer::Aiff) {
+            // Before any destination is named: an AIFF that cannot hold the range (with its tail) writes nothing.
+            const auto aiffRate = static_cast<std::int64_t>(job.session.sampleRate);
+            const auto aiffTail = job.tail.mode != TailMode::Off ?
+                nsSample(static_cast<std::int64_t>(job.tail.maxMilliseconds) * 1000000, aiffRate) : 0;
+            audio::validateAiffSize(static_cast<std::uint64_t>(addLatency(job.endSample - job.beginSample, aiffTail)),
+                                    static_cast<std::uint16_t>(deliveryChannels(job, job.encoding.channelFold)),
+                                    job.encoding.format);
+        }
         std::vector<Result> preparedFiles;
         if (!job.analysisOnly) {
             if (job.deliveries.empty()) {
@@ -998,8 +1007,6 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
         const auto fold = job.deliveries.empty() ? job.encoding.channelFold : job.deliveries.front().encoding.channelFold;
         const auto outputChannels = deliveryChannels(job, fold);
         const bool foldStereo = static_cast<std::size_t>(outputChannels) < channels;
-        if (job.container == PcmContainer::Aiff)
-            audio::validateAiffSize(total, static_cast<std::uint16_t>(outputChannels), job.encoding.format);
         const auto block = static_cast<std::size_t>(job.session.maxFrames);
         std::vector<float> narrow(channels * block);
         std::vector<double> interleaved(channels * block);
