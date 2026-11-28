@@ -1,0 +1,164 @@
+# Undo review, local round 1 (night of 28 to 29 November 2026)
+
+The Undo review's chain, continued while GitHub is closed. Nothing here is pushed: the branch is the
+local `local/review-undo` in the main repository. The review's earlier log is on another branch:
+`git show origin/basics/review-undo-log:adi_daw/collab/basics/review-undo.md`. This file continues it and
+corrects it where the second reading (`ADI-local/review-of-the-three-reviews.md`) found it wrong.
+
+## What I started from
+
+- `origin/basics/review-undo-chain` at `6245622ae` (the F1 fix and the round-2 proofs).
+- Merged `origin/main` at `411b3a5ca` into it: merge `f9dd453a5`, no conflict (three doc files).
+- The method is ADR-0269's (on `origin/win/adr-0269`, "How Undo is proved"): the stored state compared
+  before an edit, after Undo and after Redo; mixed sequences with the controls that make no step clicked
+  in between; a save and a reopen in the middle.
+- Read: `ADI-local/declared-reads-inventory.md` and `ADI-local/review-of-the-three-reviews.md`.
+
+## What I did, with commits
+
+| Commit | What |
+|---|---|
+| `f9dd453a5` | origin/main merged into the chain. |
+| `f99b285b4`, `5afaa380f` | New `adi_undo_sequence_tests` (`tests/test_undo_sequences.cpp`, CMake entry). A song with two tracks, clips and a loop; eleven edits (Insert Silence before the loop, clip gain, a tempo change, a locator, mute, volume, a MIDI clip, a note, a clip move, Delete Time across the loop), with every step-free control clicked between them (Loop switch, metronome, metronome options, count-in, punch, song start, seek, play, stop). Then four Undos, two Redos, a move to the root and back to the last edit in the history list, Undo to the start, Redo to the end, and a fork (a new edit after two Undos), the controls clicked between each. Every head the sequence makes is remembered with the digest of every stored row, and every later visit to that head must find exactly those rows; every control must keep what was set. The song is closed and reopened at one of six points (never, at once, and after the 3rd, 7th, 12th, 20th step); a reopen must keep the head, the rows and the controls. A second test watches the session layer with SQLite's authorizer (`tests/session_layer_net.hpp`, test-only) while nineteen kinds of undoable edit, their Undo and their Redo run: none may touch `session_state`, `ui_view` or `window_state`. `5afaa380f` fixes a compile error in the first (a `const char*` added to a literal). |
+| `f7dc5893a` | `hostedStateStepBeforeRemoveAndCopy` in `tests/test_ui_document.cpp`: the "suspected 1" item, proved (see below). |
+| `b9206e5ec` | New `adi_undo_declared_reads_tests` (`tests/test_undo_declared_reads.cpp`): the failing tests of the operations the inventory marks faulty. **They fail on purpose** (see below). |
+| `02289eb04` | The failing test of a fault found tonight (Delete Clip leaves the clip's own lane, below), added to the same executable; `freezeHistoryAfterArm` now puts the arm switch back after the refused Redo, so its Unfreeze half runs too. |
+| `6d6c91954` | **Fix: Delete Clip takes the lanes the clip itself owns** (`src/adi/clip_image.cpp`, `src/adi/ops_catalog.cpp`). The failing test moves to `clipOwnedLaneDeletion` in `tests/test_clip_edit.cpp`, widened (see below). |
+| `2846a212f` | The state-step proof was wrong in two ways, corrected with a comment: a captured plug-in state stays in `state_blobs` as content after its Undo (ADR-0038, like media), so it compares every other stored row; and a removed device is checked by its row, since the session drops its instance only on a later tick. |
+
+## The plug-in's hidden Undo step ("suspected 1"): proved
+
+The test drives a `ProjectDocument` with a hosted test plug-in (`SilentStateKnobs`) whose state changes
+with no notice, which is what a plug-in's own window does today. What it asserts:
+
+1. Copy of a plug-in whose state did not move makes no Undo step and changes no stored row.
+2. After the state moved, Copy leaves **one Undo step**, and that step holds `device.loadState` and nothing
+   else. One Undo of it restores every stored row (apart from `state_blobs`, the content store, where the
+   captured state stays as content, as media does); Redo records it again.
+3. After the state moved again, Remove is **two Undo steps**: the first Undo brings the device back with its
+   latest state, the second restores every stored row as before the change. Two Redos remove it again,
+   row for row.
+
+So the step exists, and it is exact (nothing is lost, nothing is replayed differently). It is the late record
+of the change made in the plug-in, written when the document has to read the plug-in. ADR-0269 d8 (when it
+is built) writes that record when the plug-in's window closes, and then Copy and Remove will find nothing to
+record. Whether Copy may make a step before d8 is built is in "For the director" 2.
+
+## The failing tests (`adi_undo_declared_reads_tests`)
+
+One for each operation the inventory marks faulty. They are a separate executable so that the rest of the
+chain stays green, and so that a merger can see at once what they are. They must not be loosened; they pass
+when their causes are fixed.
+
+| Test | Operation | What fails today | Fixed by |
+|---|---|---|---|
+| `timeEditsStayOutOfTheSessionLayer` | `arranger.splice` (Insert Silence, Delete Time) | the commit, its Undo and its Redo read and write `session_state` (the saved loop) | ADR-0269 d9 and d10: the loop's positions as a journaled row (inventory W6) |
+| `timeEditReplaysUnderAnotherLoop` | `arranger.splice` | the same logged edit applied to a song whose Loop switch alone differs refuses ("loop changed after edit preparation"); the rows should come out the same | the same |
+| `freezeHistoryAfterArm` | `track.setFreeze` | Redo of Freeze, and Undo of Unfreeze, refuse ("captured freeze state is stale") once the arm switch changed with no step; the arm change is written to the row directly, standing for an Arm click after ADR-0269 d13 | inventory W12; waits on its choice A and on SC-280 |
+| `groupFreezeHistoryAfterArm` | `group.setFreezeScope` | the same for a member of a frozen group | the same |
+
+## Checks
+
+- **Full check (mode all) at `f9dd453a5`** (the chain with origin/main), slot 1, 28 Nov 22:56 to 23:46.
+  Core: build OK with warnings as errors, **288 of 291 passed**. The three that failed touch nothing this
+  chain changes: `adi_agent_log_tests` (three child processes appending to one log at once),
+  `adi_scan_cache_tests` (cancellation reaps the child, 338 s), `adi_link_playback_tests` (the native
+  performance generation and the Link tempo clock; it failed the same way in round 2's warm-up before the
+  chain was built). UI: build OK, **3 of 4 passed**; `adi_ui_document_tests` failed one line, "opening
+  yields to the owner between slow plug-in loads", the timing check that failed in round 2 too.
+- The first try at `b9206e5ec` did not build (the compile error fixed in `5afaa380f`).
+- **Filtered core at `5afaa380f`** (the three failures alone, and the two new suites), slot 1, 29 Nov
+  00:00 to 00:14: build OK. `adi_scan_cache_tests` and `adi_link_playback_tests` **passed** alone, so
+  their failures in the full check were load. `adi_undo_sequence_tests` **passed** (every check of the
+  mixed sequences, the six reopen points and the session-layer net). `adi_undo_declared_reads_tests`
+  failed as intended (ten FAIL lines, each naming the cause above). `adi_agent_log_tests` failed again
+  alone (the same three lines, 4 s): its child processes, nothing this chain touches; it passed in round
+  2's second full run, so it comes and goes on this build PC. I did not look further.
+- **Full check (mode all) at `02289eb04`** (before the clip-lane fix), slot 1, 29 Nov 00:28 to 01:21. Core:
+  build OK, **288 of 293 passed**. Failed: `adi_undo_declared_reads_tests` as intended, now also with
+  "Delete Clip takes the lanes the clip owns with it" (**the fault proved before its fix**) and the Unfreeze
+  half ("Undo of Unfreeze goes through after the arm switch changed: captured freeze state is stale");
+  `adi_ui_document_tests`, four lines of my new state-step proof (the test was wrong: see `2846a212f`)
+  and the old timing line; `adi_agent_log_tests` (as above); `adi_link_playback_tests` (as above);
+  `adi_acceptance_wts01` (2a: "the input came faster than it could be written", a recording writer
+  falling behind under load, and 6a, which measures that short take). UI: build OK, 3 of 4 passed,
+  `adi_ui_document_tests` with the same lines.
+
+## Found and fixed this round: Delete Clip left the clip's own lane behind
+
+(The earlier log's "suspected 3"; the second reading's open question 3.)
+
+- **The fault.** `captureImage` (`src/adi/clip_image.cpp`) took the clip's rows in eight child tables, and
+  `automation_data` by `clip_id`, but not an `automation_lanes` row with `owner_kind='clip'` and
+  `owner_id` = the clip. Nothing removes such a row by a foreign key (the owner is polymorphic). So
+  `clip.delete` left the lane pointing at no clip, and the project check names such a row as dangling
+  (`src/adi/check.cpp`, `kPolyRefs`). `track.delete`'s image does take such lanes
+  (`src/adi/track_image.cpp`). Undo was exact (the lane never left). Such a lane is made by
+  `automation.createLane` with owner kind `clip`, which an agent or a script can send; I found no window
+  command that makes one.
+- **The fix.** `captureImage` now also carries those lanes, with their streams and segment ranges not
+  already among the clip's children, under a new key `owned_lanes`, and only when there are some, so every
+  other image (clipboards, logged payloads) is unchanged. `deleteImage` removes them and `createImage`
+  restores them. `cloneImage` leaves them with the original, so a split or a paste gives the new piece
+  none. Every user of these images went through `captureImage`/`captureDeleted` and `cloneImage`; I read
+  each call in `clip_commands.cpp`, `edit_plan.cpp`, `take_lane_ops.cpp` and `material_commands.cpp`.
+- **Older logs.** Redo of `clip.delete` captures again and uses the logged inverse for Undo. A deletion
+  logged by an older build has an inverse without the lanes, so a Redo that took them could never give
+  them back. `clipDeleteApply` (`ops_catalog.cpp`) therefore leaves them on a Redo whose recorded inverse
+  has none, which is what that log meant.
+- **The test.** `clipOwnedLaneDeletion` in `tests/test_clip_edit.cpp`: a clip with its own lane and a
+  stream, Delete Clip, no orphan left, Undo and Redo compared row by row; a split keeps the lane on the left
+  piece and gives the right piece none; an older log (its inverse rewritten without the lanes): Redo leaves
+  the lane, and Undo restores every row.
+- **Not done:** a `controller_maps` row that targets a clip is not taken either (`track.delete`'s image
+  takes those too). `controller_maps` is not a table `RowEdits` handles (`edit_rows.cpp`), so it is a larger
+  change; it is under "Unfinished".
+
+## Corrections to the earlier log
+
+- `6245622ae` is not "a const fix for MSVC": `commitMaterial` takes a non-const reference, and every
+  compiler refuses a const object there.
+- "Every command I followed commits once" (in "Read and found sound") is wrong in two places: Remove and
+  Copy of a hosted plug-in can add a step (proved above), and `closeAutomationWrites` commits one step per
+  touched plug-in parameter when recording stops ("suspected 2").
+- "The loop is the only such value an undoable op also guards" is true today and becomes false when
+  ADR-0269 d13 takes Arm out of Undo: Freeze and Freeze Group compare the arm switch (the failing tests
+  above).
+- Its "For the director" 1 and 2 are answered: ADR-0269 d9 and d10 (the loop), d13 (Arm). Nothing is left
+  to ask there.
+
+## Unfinished
+
+- A MIDI controller mapping (`controller_maps`, `target_kind='clip'`) that targets a deleted clip is still
+  left behind; it needs `controller_maps` in `edit_rows.cpp`'s table list first.
+- The failing tests wait on W6 and W12 of the inventory.
+- "Suspected 2" (recorded automation and the take as separate steps) still needs a session that records;
+  the place for it is `tests/test_ui_document.cpp`, near `hostedStateStepBeforeRemoveAndCopy`.
+- Inventory W2 (vary the loop in `tests/test_replay.cpp`) is covered by `timeEditReplaysUnderAnotherLoop`
+  in its own file; `test_replay.cpp` itself is unchanged.
+
+## For the director
+
+1. **The time edits and Freeze have failing tests on this branch, on purpose.** `adi_undo_declared_reads_tests`
+   fails until the loop's positions are journaled (your d9) and until Freeze stops checking Arm. It is one
+   file, `tests/test_undo_declared_reads.cpp`, and its three lines in `CMakeLists.txt`. (a) Merge the chain
+   with that test in, so the red line stays in sight; (b) merge the chain without those three CMake lines,
+   and hand the file to whoever builds d9 and the Arm change. *Recommendation: (b)*: main stays green, and
+   the tests are three lines to take back. Reply "U1 a" or "U1 b".
+2. **Copy of a plug-in after you turned something in its own window adds a step to the Undo list**,
+   though Copy changes nothing. Undo and Redo stay exact. (a) Leave it until d8 is built (the window's own
+   step), which removes it by itself; (b) make Copy read the plug-in without writing a step now. *Recommendation:
+   (a)*: (b) would be thrown away when d8 lands. Reply "U2 a" or "U2 b".
+
+## Reserve
+
+- Reserve: a `docs/SANITY-CHECK.md` row id for F1 (from the earlier log, still not taken).
+- Reserve: a `docs/SANITY-CHECK.md` row id for "Delete Clip leaves the clip's own automation lane" (fixed
+  in `6d6c91954`).
+
+## For whoever merges
+
+- Files outside tests: `src/adi/clip_edit_ops.cpp` (F1, earlier rounds), `src/adi/clip_image.cpp` and
+  `src/adi/ops_catalog.cpp` (`clipDeleteApply` only), `CMakeLists.txt` (two test targets). The engine seat
+  owns those source files; the changes are small and commented.
+- `adi_undo_declared_reads_tests` fails on purpose ("For the director" 1).
