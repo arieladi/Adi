@@ -318,6 +318,8 @@ TrackBounce prepareBounceInPlace(Store &store, const InPlaceBounceOptions &optio
                 add(devicesAfterBounce, "mixer.setInputGain", {{"id", options.sourceTrack}, {"db", 0.0}});
             if (track.getColumn(4).getInt() != 0)
                 add(devicesAfterBounce, "track.setArm", {{"id", options.sourceTrack}, {"armed", false}});
+            add(devicesAfterBounce, "session.clearTrackArmOverrides",
+                {{"id", options.sourceTrack}, {"armed", false}});
             capture.commit();
         }
         BounceOptions bounce;

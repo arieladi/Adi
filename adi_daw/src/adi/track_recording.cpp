@@ -5,6 +5,7 @@
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
@@ -110,14 +111,54 @@ bool manualArm(OpContext &context, const Payload &payload, std::string &error) {
         return false;
     }
 }
+bool clearTrackArmOverrides(OpContext &context, const Payload &payload, std::string &error) {
+    try {
+        const auto track = trackId(payload);
+        const bool armed = payload.at("armed").get<bool>();
+        const bool exclusive = payload.value("exclusive", false);
+        auto overrides = readManualTrackArms(context.db);
+        std::erase_if(overrides, [&](const auto &entry) {
+            const auto &[id, arm] = entry;
+            return (id != track && !exclusive) || arm.armed == (id == track && armed);
+        });
+        if (overrides.empty()) return true;
+
+        const auto groups = freeze::groups(context.db);
+        SQLite::Statement current(context.db,
+                                  "SELECT record_armed FROM tracks WHERE id=? AND frozen=0 "
+                                  "AND kind IN ('audio','midi','instrument')");
+        SQLite::Statement erase(context.db, "DELETE FROM session_state WHERE key=?");
+        for (const auto &[id, arm] : overrides) {
+            current.bind(1, id);
+            const bool active = current.executeStep() && (current.getColumn(0).getInt() != 0) == arm.authoredArm;
+            current.reset();
+            if (!active || std::ranges::any_of(groups, [id](const auto &group) {
+                    return std::ranges::any_of(group.second, [id](const auto &member) { return member.id == id; });
+                }))
+                continue;
+            // Keep dormant preferences so Undo of the structural change can reveal them again.
+            erase.bind(1, manualTrackArmKey(id));
+            erase.exec();
+            erase.reset();
+        }
+        return true;
+    } catch (const std::exception &exception) {
+        error = exception.what();
+        return false;
+    }
+}
 constexpr std::array<Field,3> recordFields={{{"id",FieldType::Int},{"on",FieldType::Bool},{"grid",FieldType::Text,false}}};
 constexpr std::array<Field,4> playFields={{{"id",FieldType::Int},{"on",FieldType::Bool},{"grid",FieldType::Text,false},{"forgivenessMs",FieldType::Real,false}}};
 constexpr std::array<Field,2> monitorFields={{{"id",FieldType::Int},{"on",FieldType::Bool}}};
 constexpr std::array<Field,2> restoreFields={{{"id",FieldType::Int},{"row",FieldType::Object,false}}};
 constexpr std::array<Field, 2> armFields{{{"id", FieldType::Int}, {"armed", FieldType::Bool}}};
-const std::array<OpDescriptor,5> ops={{
+constexpr std::array<Field, 3> clearArmFields{{{"id", FieldType::Int}, {"armed", FieldType::Bool},
+                                                {"exclusive", FieldType::Bool, false}}};
+const std::array<OpDescriptor,6> ops={{
  {"session.setTrackArm", "Set a track's manual Arm switch", Scope::Session, EngineImpact::GraphRebuild,
   armFields, false, true, manualArm, nullptr, {}},
+ {"session.clearTrackArmOverrides", "Clear active Arm overrides after a structural edit", Scope::Session,
+  EngineImpact::GraphRebuild, clearArmFields, false, true, clearTrackArmOverrides, nullptr, {}},
  {"track.setRecordQuantize","Set a track's record quantization",Scope::Edit,EngineImpact::Snapshot,recordFields,false,false,record,inverse,"track.restoreRecording"},
  {"track.setPlayQuantize","Set a track's live quantization",Scope::Edit,EngineImpact::Snapshot,playFields,false,false,play,inverse,"track.restoreRecording"},
  {"track.setKeepMonitoringLatency","Keep monitoring latency in this track's recording",Scope::Edit,EngineImpact::Snapshot,monitorFields,false,false,monitor,inverse,"track.restoreRecording"},

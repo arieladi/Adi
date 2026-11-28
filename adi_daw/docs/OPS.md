@@ -2270,7 +2270,16 @@ Two §7 points specific to remarks:
 | `session.backToArrangement` | s | N | — | P2 |
 | `session.setFollowActionsEnabled` | s | S | — | P2 |
 | `session.setTrackArm` | s | G | — | P0 |
+| `session.clearTrackArmOverrides` | s | G | — | P0 |
 | `capture.sessionPerformance` | e | G | cap | P2 |
+
+`session.setTrackArm {id, armed}` saves a manual Arm switch outside Undo.
+First-instrument Exclusive Arm and Bounce in Place include
+`session.clearTrackArmOverrides {id, armed, exclusive?}` in the same transaction
+as their authored edits. This clears active manual settings that oppose the
+intended authored Arm state. Exclusive mode also clears opposing manual arms
+on the other tracks. Undo and Redo replay the authored changes and leave later
+manual choices in place.
 
 - `scene.create {id, ord, name?, color?}` inserts at an explicit order.
   `scene.delete {id}` removes the scene and its slots.
