@@ -1295,7 +1295,10 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
         for(auto& source:sourceEdits)
             if(source.mediaEdit)result.requests.push_back(std::move(*source.mediaEdit));
         std::vector<std::vector<RecordedPiece>> main(ids.size());Payload previous=Payload::array();
-        std::optional<std::int64_t> earliest,latest;
+        // Plain values, not optionals: GCC's -Wmaybe-uninitialized misreads a dereferenced
+        // optional filled in a loop, and the CI legs build with warnings as errors.
+        std::int64_t earliest=0,latest=0;
+        bool anyHeard=false;
         edit_plan::Options placement{static_cast<double>(recorded.sampleRate),{}};
         placement.policy.automationFollowsClips=false; // Audio recording does not rewrite authored automation.
         bool firstGroup=true;
@@ -1306,14 +1309,16 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
                 const auto offset=recorded.tracks[track].placementOffsetSamples.value_or(recorded.placementOffsetSamples);
                 heard[track]=engine::loopPassPlacement(passes[pass],recorded.frames,offset);
                 if(!heard[track])continue;
-                earliest=std::min(earliest.value_or(heard[track]->timelineStartSample),heard[track]->timelineStartSample);
-                latest=std::max(latest.value_or(heard[track]->timelineEndSample),heard[track]->timelineEndSample);
+                const auto heardStart=heard[track]->timelineStartSample,heardEnd=heard[track]->timelineEndSample;
+                earliest=anyHeard?std::min(earliest,heardStart):heardStart;
+                latest=anyHeard?std::max(latest,heardEnd):heardEnd;
+                anyHeard=true;
             }
             // A last pass shorter than the correction holds nothing that was heard in it.
             if(std::none_of(heard.begin(),heard.end(),[](const auto& item){return item.has_value();}))continue;
             const auto groupStart=firstGroup?std::size_t{0}:result.requests.size();firstGroup=false;
             edit_plan::detail::PlacementBatch batch;
-            const auto first=tickAt(tempo,*earliest,recorded.sampleRate),last=tickAt(tempo,*latest,recorded.sampleRate);
+            const auto first=tickAt(tempo,earliest,recorded.sampleRate),last=tickAt(tempo,latest,recorded.sampleRate);
             auto scope=edit_plan::materialScope(trackIds,edit_plan::PlacementClock::Ticks,{first,last});
             scope.domains=edit_plan::Domains::Clips;
             for(std::size_t track=0;track<ids.size();++track) {
