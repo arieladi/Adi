@@ -2630,7 +2630,7 @@ const OpDescriptor kHandWritten[] = {
     {"clip.setTimeSignature","Set or inherit the clip signature",Scope::Edit,EngineImpact::Snapshot,kFClipSignature,false,false,clip_properties::signature,clip_properties::inverse,""},
     {"clip.setScale","Set or inherit the clip scale",Scope::Edit,EngineImpact::Snapshot,kFClipScale,false,false,clip_properties::scale,clip_properties::inverse,""},
 
-    {"transport.setLoopRange", "Set Arrangement loop and punch positions", Scope::Edit, EngineImpact::Snapshot,
+    {"arranger.setLoopRange", "Set Arrangement loop and punch positions", Scope::Edit, EngineImpact::Snapshot,
      kFTransportLoopRange, false, false, transportLoopRange, transportLoopRangeInverse, ""},
 
     // Ephemeral: performance, not editing. No inverse, and undo skips them.

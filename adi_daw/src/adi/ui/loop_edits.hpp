@@ -57,7 +57,7 @@ inline LoopEdit setLoop(const TransportSettings &t, bool on, LoopRange range) {
         return edit;
     }
     if (loopOf(t) != range)
-        edit.ops.push_back(track_edits_detail::op("transport.setLoopRange",
+        edit.ops.push_back(track_edits_detail::op("arranger.setLoopRange",
                                                   {{"start", range.start}, {"end", range.end}}, "Set Loop Brace"));
     if (t.loopEnabled != on)
         edit.ops.push_back(track_edits_detail::op("transport.setLoopEnabled", {{"on", on}}, "Loop"));

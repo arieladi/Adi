@@ -2104,7 +2104,7 @@ commands do not invent schema migrations or rewrite historical op payloads.
 | `transport.stop` | t | N | — | P0 |
 | `transport.seek` | t | N | — | P0 |
 | `transport.setLoop` | t | S | — | P0 |
-| `transport.setLoopRange` | e | S | cap | P0 |
+| `arranger.setLoopRange` | e | S | cap | P0 |
 | `transport.setLoopEnabled` | t | S | — | P0 |
 | `transport.setRecord` | t | G | — | P0 |
 | `transport.setMetronome` | t | S | — | P1 |
@@ -2140,7 +2140,7 @@ permanently excluded project reference, once that format field exists (N38).
 Offline `performanceState=false` ignores Cue/selection/swap but retains native
 project-role exclusion and normal stored solo/mute behavior.
 
-`transport.setLoopRange {start, end}` sets the Arrangement loop and punch positions
+`arranger.setLoopRange {start, end}` sets the Arrangement loop and punch positions
 in one Undo step (ADR-0269 d9). Bounds are musical ticks with `0 <= start < end`.
 `transport.setLoopEnabled {on}` and `transport.setPunch {in, out}` save switches
 independently of those positions and stay outside Undo. The default brace spans

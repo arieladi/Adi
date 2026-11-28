@@ -97,13 +97,13 @@ void arrangementBraceHistory() {
               f.op("transport.setLoopEnabled", {{"on", true}}).ok && history.head() == initialHead &&
               stored().punchIn && stored().loopEnabled && stored().loopEndTicks == 4 * textproj::kWhole && braceRow() == 0,
           "enabling Loop and Punch-In uses the default brace without authoring a range or undo step");
-    check(f.op("transport.setLoopRange", {{"start", start}, {"end", end}}).ok &&
+    check(f.op("arranger.setLoopRange", {{"start", start}, {"end", end}}).ok &&
               stored().loopStartTicks == start && stored().loopEndTicks == end && history.head() != initialHead,
           "editing the shared arrangement brace writes a history step");
     const auto editedHead = history.head();
-    check(!f.op("transport.setLoopRange", {{"start", end}, {"end", end}}).ok &&
-              !f.op("transport.setLoopRange", {{"start", -1}, {"end", end}}).ok &&
-              !f.op("transport.setLoopRange", {{"start", start}}).ok &&
+    check(!f.op("arranger.setLoopRange", {{"start", end}, {"end", end}}).ok &&
+              !f.op("arranger.setLoopRange", {{"start", -1}, {"end", end}}).ok &&
+              !f.op("arranger.setLoopRange", {{"start", start}}).ok &&
               !f.op("transport.setLoopEnabled", {{"on", 1}}).ok && history.head() == editedHead,
           "invalid positions and a non-boolean switch are rejected");
     check(f.op("transport.setLoopEnabled", {{"on", false}}).ok &&
@@ -123,7 +123,7 @@ void arrangementBraceHistory() {
                             "'{\"on\":true,\"start\":100,\"end\":200}')");
     const auto legacyStored = [&] { return readTransportSettings(*legacy.store); };
     check(legacyStored().loopEnabled && legacyStored().loopStartTicks == 100 &&
-              legacy.op("transport.setLoopRange", {{"start", start}, {"end", end}}).ok &&
+              legacy.op("arranger.setLoopRange", {{"start", start}, {"end", end}}).ok &&
               legacy.op("transport.setLoop", {{"on", false}}).ok && History(*legacy.store).undo().ok &&
               !legacyStored().loopEnabled && legacyStored().loopStartTicks == 100 && legacyStored().loopEndTicks == 200,
           "older projects and legacy switch callers keep their latest switch when restoring prior geometry");

@@ -135,7 +135,7 @@ void retainedLoopRange() {
     Project target;
     const auto move = [&](int start, int end) {
         OpRequest request;
-        request.opType = "transport.setLoopRange";
+        request.opType = "arranger.setLoopRange";
         request.payload = {{"start", start}, {"end", end}};
         const auto result = OpJournal(*source.store).commit(request);
         if (!result.ok)
