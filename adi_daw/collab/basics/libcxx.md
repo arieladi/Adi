@@ -6,6 +6,14 @@ Dependencies were verified using `adi_daw/tools/fetch_external.sh --build-only`.
 
 ## Results
 
+### 28 November 2026, 20:32 IST — seats/stretcher-chain `b0de0fe6af640eefabe9042ad8cda33c3ec06510`
+
+Headless Debug built with Clang 20, libc++, Pd and the strict warning flags. All 295 registered non-performance CTest suites passed with `ctest -LE performance`.
+
+JUCE Debug also built and linked libc++ and libc++abi. The three offscreen window suites passed.
+
+The exact `ops_catalog.cpp`, `recording_commands.cpp`, `test_clip_playback.cpp` and `test_recording_commands.cpp` passed strict Clang 20 Apple Silicon syntax checks using macOS 26.1 SDK headers and their CMake target flags.
+
 ### 28 November 2026, 20:20 IST — seats/stretcher-chain `e3e6506bbcba3cde743e8416e2583702f6cbcf4d`
 
 Headless Debug built with Clang 20, libc++, Pd and the strict warning flags. All 295 registered non-performance CTest suites passed with `ctest -LE performance`.
