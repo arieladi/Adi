@@ -109,6 +109,111 @@ void preservesLateFirstTempo() {
     check(project.recorder->last.timelineSample == 128000 && project.recorder->last.bpm == 140,
           "the tempo change is heard at the original 90 BPM bar boundary");
 }
+// Independent integral of the 90->180 ramp that an authored successor
+// gives to the saved curve. The terminal control instead holds 90 BPM.
+long double terminalPrefixSeconds(long double into, int curve, bool hasSuccessor) {
+    if (!hasSuccessor) return .5L + into * 60 / 90;
+    const auto secondsPerQuarter = [curve](long double quarters) {
+        const auto x = quarters / 3;
+        constexpr long double tension = .65L;
+        if (curve == 1) return 60 / (90 + 90 * x);
+        // Invert the quadratic Bézier's horizontal curve by bisection.
+        long double lo = 0, hi = 1;
+        for (int i = 0; i < 56; ++i) {
+            const auto s = (lo + hi) * .5L;
+            if (s + tension * s * (1 - s) < x) lo = s;
+            else hi = s;
+        }
+        const auto s = (lo + hi) * .5L;
+        return 60 / (90 + 90 * (s - tension * s * (1 - s)));
+    };
+    constexpr int intervals = 128;
+    const auto step = into / intervals;
+    auto sum = secondsPerQuarter(0) + secondsPerQuarter(into);
+    for (int i = 1; i < intervals; ++i)
+        sum += (i % 2 == 0 ? 2 : 4) * secondsPerQuarter(i * step);
+    return .5L + sum * step / 3;
+}
+
+void preservesTerminalTempoCurve() {
+    for (const double rate : {44100.,48000.,96000.}) {
+        for (const int curve : {1,2}) {
+            for (const bool hasSuccessor : {false,true}) {
+                Project project;
+                auto& db = project.store->db();
+                db.exec("DELETE FROM clips WHERE id=7");
+                {
+                    SQLite::Statement tail(db, "UPDATE tempo_map SET bpm=90,curve=?,tension=.65 WHERE pos_ticks=?");
+                    tail.bind(1, curve);
+                    tail.bind(2, q);
+                    tail.exec();
+                    if (hasSuccessor) {
+                        SQLite::Statement next(db, "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(?,180,0)");
+                        next.bind(1, 4*q);
+                        next.exec();
+                    }
+                }
+                if (!project.store->close()) throw std::runtime_error("close saved tempo fixture");
+                project.store.reset();
+                StoreError openError{};
+                project.store = Store::open(project.temp.path()/"song.adi", openError);
+                if (!project.store) throw std::runtime_error("reopen saved tempo fixture");
+                const auto original = digestProject(*project.store).text;
+                const auto changes = sqlite3_total_changes(project.store->db().getHandle());
+                Session session;
+                constexpr auto width = Precision::Float32;
+                load(project,session,{2,rate,256});
+                const auto frame = [&](long double quarters) {
+                    return static_cast<std::int64_t>(
+                        std::llround(terminalPrefixSeconds(quarters,curve,hasSuccessor) * rate));
+                };
+                const auto on = frame(.25L), off = frame(.75L), cut = frame(1);
+                {
+                    auto block = session.beginRender();
+                    check(block.sampleAtTick(2*q) == cut && block.sampleAtTick(q+q/4) == on,
+                          "the reopened authored clock agrees with the independent prefix");
+                }
+                (void)render(project,session,rate,width,1);
+                check(session.setExternalTempoAt(*project.store,140,2*q),
+                      "prepare a private performed event across the saved curve");
+                std::int64_t projected = 0;
+                {
+                    auto block = session.beginRender();
+                    projected = block.sampleAtTick(2*q);
+                    const auto next = std::llround((terminalPrefixSeconds(1,curve,hasSuccessor) + 60.L/140) * rate);
+                    check(projected == cut && block.sampleAtTick(3*q) == next &&
+                          block.sampleAtTick(q+q/4) == on && block.sampleAtTick(q+3*q/4) == off,
+                          "performed tempo preserves the exact prefix and starts at the original cut");
+                    check(block.bpmAtTick(2*q) == 140 && hasSuccessor == (block.bpmAtTick(q+q/4) > 90),
+                          "the effective map keeps genuine ramps and holds a terminal curve");
+                }
+                const auto first = std::llround(rate*.5);
+                session.transport().locate(first);
+                (void)render(project,session,rate,width,static_cast<std::size_t>(cut-first-1));
+                (void)render(project,session,rate,width,1);
+                const auto& recorder = *project.recorder;
+                const auto previous = recorder.last;
+                (void)render(project,session,rate,width,1);
+                check(previous.timelineSample == cut-1 && previous.bpm < 140 &&
+                      recorder.last.timelineSample == cut && recorder.last.bpm == 140,
+                      "the native device first hears the performed tempo on the exact cut");
+                const auto heardOn = first + recorder.heard[0].sample;
+                const auto heardOff = first + recorder.heard[1].sample;
+                std::printf("Saved tempo %.0f Hz curve %d successor %d: cut %lld/%lld MIDI %lld/%lld expected %lld/%lld\n",
+                            rate,curve,hasSuccessor,static_cast<long long>(projected),static_cast<long long>(cut),
+                            static_cast<long long>(heardOn),static_cast<long long>(heardOff),
+                            static_cast<long long>(on),static_cast<long long>(off));
+                check(recorder.count == 2 && recorder.heard[0].type == EventType::NoteOn &&
+                      recorder.heard[1].type == EventType::NoteOff && heardOn == on && heardOff == off,
+                      "the native device hears the original note-on and note-off samples");
+                check(digestProject(*project.store).text == original &&
+                      sqlite3_total_changes(project.store->db().getHandle()) == changes,
+                      "private performance keeps the saved curve, successor and journal intact");
+            }
+        }
+    }
+}
+
 void coherent() {
     for(double rate:{44100.,48000.})for(auto width:{Precision::Float32,Precision::Float64}){
         Project project,reference;reference.store->db().exec("DELETE FROM tempo_map;INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,60,0)");const auto original=digestProject(*project.store).text;const auto changes=sqlite3_total_changes(project.store->db().getHandle());
@@ -140,4 +245,4 @@ void frozen() {
     const auto original=digestProject(*project.store).text;Session candidate;SessionSpec external;external.externalTempoBpm=60;check(!candidate.load(*project.store,project.loader(),external) && candidate.error().find("unfreeze")!=std::string::npos && digestProject(*project.store).text==original,"external tempo refuses existing absolute-time frozen material without silently changing its timing or source");
 }
 }
-int main(){try{coherent();preservesLateFirstTempo();refusal();frozen();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{coherent();preservesLateFirstTempo();preservesTerminalTempoCurve();refusal();frozen();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
