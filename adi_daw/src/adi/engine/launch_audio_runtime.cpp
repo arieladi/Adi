@@ -160,12 +160,13 @@ std::optional<IntegralCueLoop> constantCueLoop(
     return IntegralCueLoop{first - cue.frame,lapFrames,integralSourceHead};
 }
 
-NativeCueWraps linkedWarpCueWraps(const LaunchBlock& block, const LaunchSlot& slot, LaunchWarpPosition cue,
+NativeCueWraps nativeCueWrapsWithIntegralLap(const LaunchBlock& block, const LaunchSlot& slot, LaunchWarpPosition cue,
                                  std::int32_t frames, const LaunchWarpSource& pages,
                                  std::uint32_t fixedTempoBpm, std::uint32_t rate,
                                  LaunchCueAdmission admission) noexcept {
     auto wraps = nativeCueWraps(block,slot,cue,frames);
-    if (admission != LaunchCueAdmission::Linked || wraps.bounded || wraps.count != wraps.positions.size() ||
+    if ((admission != LaunchCueAdmission::Linked && admission != LaunchCueAdmission::ReadyOnly) ||
+        wraps.bounded || wraps.count != wraps.positions.size() ||
         !pages.player().matchesUnrolledClock(fixedTempoBpm,rate))
         return wraps;
     const auto integral = constantCueLoop(block,slot,cue,frames,fixedTempoBpm,rate);
@@ -1171,7 +1172,7 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             const auto linkedLoop = nativeLinked && target.loopEndTick > target.loopStartTick;
             const auto cueFrames = linkedLoop ? call.runtime.maxFrames_ : remaining;
             const auto wraps = nativeRepeat ? nativeCueRepeat(call.block,target,position,cueFrames,cue,scheduled)
-                : linkedLoop ? linkedWarpCueWraps(call.block,target,position,cueFrames,*nativePages,
+                : (linkedLoop || nativeImmediate) ? nativeCueWrapsWithIntegralLap(call.block,target,position,cueFrames,*nativePages,
                                                  call.fixedTempoBpm,pcm->rate(),cueAdmission)
                              : nativeCueWraps(call.block,target,position,cueFrames);
             if (!wraps.bounded) return !(musicalLinked && linkedLoop);
@@ -1276,7 +1277,7 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
                 nativeLinkedTarget(target,*native,forecast.admission,call.runtime.maxFrames_) && !native->wholeSourceFitsPageCache() &&
                 nativeCueClockStable(call.block,call.follow,call.driver.performedSceneToken(),target.clip)) {
                 const LaunchWarpPosition position{forecast.sample,forecast.tick,forecast.cue.tick};
-                const auto wraps = linkedWarpCueWraps(call.block,target,position,call.runtime.maxFrames_,*native,
+                const auto wraps = nativeCueWrapsWithIntegralLap(call.block,target,position,call.runtime.maxFrames_,*native,
                                                      call.fixedTempoBpm,clip->rate(),forecast.admission);
                 if (wraps.bounded) clip->prefetchWarp(position,wraps.span(),wraps.demandFrames);
             }

@@ -1210,9 +1210,12 @@ void ramModes(Fixture& fixture) {
 }
 enum class NativeFollowCase { Warm, Cold, Manual, Stop, ProjectionChanged };
 enum class NativeFollowSource { Physical, Native, AlignedR3 };
+enum class NativeLegatoTrigger { Linked, Press };
 
-void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = -1,
-                        std::int32_t dueFrames = blockSize, NativeFollowSource outgoing = NativeFollowSource::Physical) {
+void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount = -1,
+                        std::int32_t dueFrames = blockSize, NativeFollowSource outgoing = NativeFollowSource::Physical,
+                        NativeLegatoTrigger trigger = NativeLegatoTrigger::Linked) {
+    const auto directPress = trigger == NativeLegatoTrigger::Press;
     constexpr std::uint32_t rate = 48000;
     constexpr std::uint64_t incarnation = 93;
     const auto physical = outgoing == NativeFollowSource::Physical;
@@ -1308,6 +1311,7 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
             "UPDATE media_files SET rel_path='linked-native.wav' WHERE id=2;"
             "UPDATE clip_launch SET legato=1,clip_fade=0 WHERE clip_id=102");
     if (manyWraps) db.exec("UPDATE tempo_map SET bpm=125; UPDATE scenes SET tempo_bpm=125 WHERE id=40");
+    if (directPress) db.exec("UPDATE clip_launch SET follow_enabled=0 WHERE clip_id=101");
     {
         SQLite::Statement oldGeometry(db,"UPDATE clips SET loop_start_ticks=?,loop_len_ticks=? WHERE id=101");
         oldGeometry.bind(1,rawHeadTick); oldGeometry.bind(2,rawEndTick-rawHeadTick); oldGeometry.exec();
@@ -1519,6 +1523,10 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
         require(wait([&]{ return nativeGate.evicted.load(std::memory_order_acquire); }),
                 "the dense Warp window evicts the primed head before Linked Follow is armed");
     }
+    if (directPress && cold) {
+        const audio::CallbackScope scope;
+        target->prefetchWarp(placement);
+    }
     if (manyWraps && warm) {
         require(wait([&] { return nativeReady(); }),"prime the exact inherited prefix and repeat lap");
         const auto unused = tickAt(100000);
@@ -1538,7 +1546,8 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
     const auto oldRun = rows[0].run;
     if (cold) {
         require(wait([&] { return nativeGate.blocked.load(std::memory_order_acquire); }) && !nativeReady(),
-                "the private forecast hits the worker gate on a required cold page");
+                directPress ? "hold a required raw page before the ReadyOnly press"
+                            : "the private forecast hits the worker gate on a required cold page");
         if (multipleWraps) {
             require(readyAt(placement,firstWrap) && readyAt(wraps.front(),1) && !readyAt(wraps.front(),20),
                     "the inherited cue and loop head are warm while the sinc window inside the lap is cold");
@@ -1548,7 +1557,7 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
                                : "the private forecast warms the cue head while its adjacent page stays cold");
         }
     } else {
-        require(wait([&] { return nativeReady(); }),"the private forecast fills the native cue window");
+        require(wait([&] { return nativeReady(); }),"the inherited native cue window is warm before launch");
     }
     if (manual || stop) {
         through(noGrid ? due : due-blockSize);
@@ -1563,6 +1572,9 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
     }
     through(due);
     if (changedClock) driverClock = &*changedClock;
+    if (directPress)
+        require(driver.post(std::array{LaunchRequest{LaunchRequestKind::SlotPress,1,20,102,incarnation}}),
+                "post a ReadyOnly Legato press at the saved outgoing loop edge");
     through(due+dueFrames);
     require(driver.readStatus(rows,status) && rows[0].queued.action == LaunchQueuedAction::None,
             "no gesture remains queued after the due callback");
@@ -1606,6 +1618,7 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
         }
         require(output.count == 1 && rows[0].run == oldRun && oldPcm,
                 projectionChanged ? "an unbounded projection keeps every sample of the outgoing run"
+                    : directPress ? "a cold ReadyOnly press keeps every sample of the outgoing run"
                                   : "a cold Follow or tied cold manual keeps every sample of the outgoing run");
     }
     nativeGate.resume.store(true,std::memory_order_release);
@@ -1616,8 +1629,8 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
             (!previousPages || previousPages->underrunSamples() == 0) &&
             (!manualPages || manualPages->underrunSamples() == 0) && allocations == 0 && audio::callbackFileIo == 0,
             "the consumed action never replays and native page admission keeps the callback clean");
-    std::printf("PASS -- native Linked %s source %d case %d, wraps %d, due slice %d, cut %lld, anchor %lld, phase %lld, delay %d\n",
-        noGrid ? "None" : "Quarter",static_cast<int>(outgoing),static_cast<int>(testCase),wrapCount,dueFrames,
+    std::printf("PASS -- native %s %s source %d case %d, wraps %d, due slice %d, cut %lld, anchor %lld, phase %lld, delay %d\n",
+        directPress ? "ReadyOnly" : "Linked",noGrid ? "None" : "Quarter",static_cast<int>(outgoing),static_cast<int>(testCase),wrapCount,dueFrames,
         static_cast<long long>(due),static_cast<long long>(dueTick),static_cast<long long>(nativePhase),delay);
 }
 
@@ -1625,26 +1638,29 @@ void nativeLinkedLegato(bool noGrid, NativeFollowCase testCase, int wrapCount = 
 
 int main() {
     try {
+        for (const auto wraps : {5,6})
+            nativeLegatoHandoff(true,NativeFollowCase::Warm,wraps,blockSize,NativeFollowSource::Physical,NativeLegatoTrigger::Press);
+        nativeLegatoHandoff(true,NativeFollowCase::Cold,6,blockSize,NativeFollowSource::Physical,NativeLegatoTrigger::Press);
         for (const auto outgoing : {NativeFollowSource::Native,NativeFollowSource::AlignedR3})
             for (const auto noGrid : {false,true})
                 for (const auto testCase : {NativeFollowCase::Warm,NativeFollowCase::Cold})
-                    nativeLinkedLegato(noGrid,testCase,noGrid ? 4 : 2,blockSize,outgoing);
-        nativeLinkedLegato(false,NativeFollowCase::ProjectionChanged,2,blockSize,NativeFollowSource::Native);
-        nativeLinkedLegato(true,NativeFollowCase::Warm,5);
-        nativeLinkedLegato(true,NativeFollowCase::Warm,6);
-        nativeLinkedLegato(true,NativeFollowCase::Cold,6);
+                    nativeLegatoHandoff(noGrid,testCase,noGrid ? 4 : 2,blockSize,outgoing);
+        nativeLegatoHandoff(false,NativeFollowCase::ProjectionChanged,2,blockSize,NativeFollowSource::Native);
+        nativeLegatoHandoff(true,NativeFollowCase::Warm,5);
+        nativeLegatoHandoff(true,NativeFollowCase::Warm,6);
+        nativeLegatoHandoff(true,NativeFollowCase::Cold,6);
         for (const auto noGrid : {false,true})
             for (const auto testCase : {NativeFollowCase::Warm,NativeFollowCase::Cold,NativeFollowCase::Manual,NativeFollowCase::Stop})
-                nativeLinkedLegato(noGrid,testCase);
+                nativeLegatoHandoff(noGrid,testCase);
         for (const auto noGrid : {false,true})
             for (const auto wrapCount : {0,1,2,3,4})
                 for (const auto testCase : {NativeFollowCase::Warm,NativeFollowCase::Cold})
-                    nativeLinkedLegato(noGrid,testCase,wrapCount);
-        nativeLinkedLegato(false,NativeFollowCase::Cold,4,38);
+                    nativeLegatoHandoff(noGrid,testCase,wrapCount);
+        nativeLegatoHandoff(false,NativeFollowCase::Cold,4,38);
         for (const auto outgoing : {NativeFollowSource::Native,NativeFollowSource::AlignedR3})
             for (const auto noGrid : {false,true})
                 for (const auto testCase : {NativeFollowCase::Warm,NativeFollowCase::Cold})
-                    nativeLinkedLegato(noGrid,testCase,-1,blockSize,outgoing);
+                    nativeLegatoHandoff(noGrid,testCase,-1,blockSize,outgoing);
         Fixture fixture;
         persisted(fixture);
         ramModes(fixture);
