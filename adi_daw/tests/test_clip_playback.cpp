@@ -644,6 +644,89 @@ void takeLanePlayback() {
           std::ranges::all_of(takeOnly, [](float sample) { return sample == 0; }),
           "refresh with only a stored take delivers silence");
 }
+void exactHeldFadeDurations() {
+    constexpr std::int64_t quarter=textproj::kPPQ, tie=3003, stepOffset=1201;
+    constexpr std::int64_t start=24000;
+    static_assert(tie*24000*2==25*quarter);
+    struct Case { std::int64_t span, in, out, end; bool step; };
+    const std::array cases{
+        Case{tie-1,12,12,48000,false},Case{tie,13,13,48000,false},Case{tie+1,13,13,48000,false},
+        Case{tie,(stepOffset*24000+(tie-stepOffset)*12000+quarter/2)/quarter,
+             (tie*12000+quarter/2)/quarter,
+             start+(stepOffset*24000+(quarter-stepOffset)*12000+quarter/2)/quarter,true}};
+    for (const auto& c : cases) {
+        for (const auto precision : {Precision::Float32,Precision::Float64}) {
+            Fixture f(48000,2,30000);
+            for (std::size_t i=1;i<f.media.size();i+=2) f.media[i]=-f.media[i];
+            {
+                audio::WavWriter writer(f.dir.path()/"audio.wav",48000,2,audio::WavFormat::Float32);
+                writer.write(f.media.data(),30000);
+                writer.close();
+            }
+            constexpr std::int64_t sourceOffset=17;
+            f.add(1,0,24000,sourceOffset,29000);
+            {
+                auto& db=f.store->db();
+                db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+                SQLite::Statement saved(db,
+                    "UPDATE clips SET time_base=0,pos_ns=NULL,length_ns=NULL,pos_ticks=?,length_ticks=?,"
+                    "fade_in_ticks=?,fade_out_ticks=?,fade_in_curve=1,fade_out_curve=1 WHERE id=1");
+                saved.bind(1,quarter);saved.bind(2,quarter);saved.bind(3,c.span);saved.bind(4,c.span);saved.exec();
+                if (c.step) {
+                    SQLite::Statement step(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,240)");
+                    step.bind(1,quarter+stepOffset);
+                    step.exec();
+                }
+            }
+            StoreError error{};
+            f.store.reset();
+            f.store=Store::open(f.dir.path()/"session.adi",error);
+            if (!f.store) throw std::runtime_error(toString(error));
+            SessionSpec spec{2,48000,64};
+            spec.precision=precision;
+            f.session.graph().setFadeFrames(0);
+            if (!f.session.load(*f.store,{},spec)) throw std::runtime_error(f.session.error());
+            f.session.transport().play();
+            const auto render = [&](std::int64_t at, bool incoming) {
+                constexpr std::int32_t frames=16;
+                std::array<float,2*frames> narrow{};
+                std::array<double,2*frames> wide{};
+                float* outputs[]{narrow.data(),narrow.data()+frames};
+                double* outputs64[]{wide.data(),wide.data()+frames};
+                AudioIo io;
+                io.numOut=2;io.frames=frames;
+                if (precision==Precision::Float64) io.out64=outputs64;
+                else io.out=outputs;
+                f.session.transport().locate(at);
+                if (!f.session.clips()->prime(std::chrono::seconds(5))) throw std::runtime_error("prime the musical fade");
+                f.session.process(io);
+                bool exact=true;
+                const auto width=incoming ? c.in : c.out;
+                for (std::size_t channel=0;channel<2;++channel) {
+                    for (std::int32_t i=0;i<frames;++i) {
+                        const auto sample=at+i;
+                        double want=0;
+                        if (sample>=start && sample<c.end) {
+                            const auto progress=incoming ? sample-start : c.end-1-sample;
+                            const auto scale=std::min(1.,static_cast<double>(progress)/static_cast<double>(width));
+                            const auto source=static_cast<std::size_t>(sourceOffset+sample-start)*2+channel;
+                            want=static_cast<double>(f.media[source])*scale;
+                        }
+                        const auto index=channel*frames+static_cast<std::size_t>(i);
+                        const auto actual=precision==Precision::Float64 ? wide[index] : static_cast<double>(narrow[index]);
+                        exact=exact && std::abs(actual-want)<(precision==Precision::Float64 ? 1e-12 : 1e-7);
+                    }
+                }
+                return exact;
+            };
+            const bool attack=render(start,true), tail=render(c.end-14,false);
+            std::printf("Held Arrangement clip fade span %lld, step %d, expected %lld/%lld, attack %d tail %d\n",
+                        static_cast<long long>(c.span),c.step,static_cast<long long>(c.in),static_cast<long long>(c.out),attack,tail);
+            check(attack && tail && f.session.problems().empty() && f.session.clips()->underrunSamples()==0,
+                  "saved musical fade widths and boundaries match signed linear PCM in device samples");
+        }
+    }
+}
 void properties() {
     Fixture f;f.add(1,0,500,10,1000);f.add(2,0,500,10,1000);f.add(3,0,500,10,1000);
     f.store->db().exec("UPDATE clips SET gain_db=-6.020599913279624 WHERE id=1; UPDATE clips SET muted=1 WHERE id=3; UPDATE audio_clips SET channel_mode=2 WHERE clip_id=2");
@@ -2231,6 +2314,7 @@ int main(int argc,char** argv) {
         if(only=="all" || only=="properties"){properties();legacyUnwarpedLoopPastSource();legacyUnwarpedLoopRetainsEnd();}
         if(only=="all" || only=="fades"){editedFades();shortenedFade();resizeClampsFades();}
         if(only=="all" || only=="fade-lead")editedFadesUseSavedTempoLeadIn();
+        if(only=="all" || only=="fade-held")exactHeldFadeDurations();
         if(only=="all" || only=="split"){splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
         if(only=="all" || only=="seeks")seeksAndStalls();
         if(only=="all" || only=="conversion"){conversion();stereoConversionMatchesSinc();}
