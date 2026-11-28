@@ -311,6 +311,15 @@ long double WarpArrangementClock::secondsAtPosition(long double ticks) const noe
     return interpolateTickSeconds(ticks,[this](std::int64_t tick) { return ticksToSeconds(tick); });
 }
 
+long double WarpArrangementClock::integratedSecondsAtPosition(long double ticks) const noexcept {
+    if (ticks < 0 || !std::isfinite(ticks) || ticks >= static_cast<long double>(highestTick))
+        return secondsAtPosition(ticks);
+    const auto whole = static_cast<std::int64_t>(ticks);
+    if (ticks == static_cast<long double>(whole)) return ticksToSeconds(whole);
+    const auto& segment = segmentAtExactTick(whole);
+    return static_cast<long double>(segment.startSeconds) + segment.secondsAtTick(ticks);
+}
+
 long double WarpArrangementClock::positionAtSeconds(long double seconds) const noexcept {
     if (seconds < 0) return seconds * (ticksPerQuarter * bpmAt(0)) / 60;
     return interpolateSecondsPosition(seconds,[this](double value) { return secondsToTicks(value); },

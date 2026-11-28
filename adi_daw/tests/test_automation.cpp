@@ -12,6 +12,7 @@
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -22,6 +23,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 // Allocation counter: fill and valueAt must not allocate.
@@ -348,6 +350,117 @@ void clipClockBeforeLateTempo() {
 
 // --- concurrency: an immutable program read from many threads ---------------------------
 
+void clipEnvelopeFractionalTempoLoop() {
+    constexpr double rate=48000.0, firstBpm=.005, lastBpm=.025, delta=lastBpm-firstBpm;
+    constexpr double timePerTick=60.0/static_cast<double>(kQuarter);
+    constexpr double finalTickFrames=rate*timePerTick/lastBpm;
+    for (const auto& [curve,tension,knot,label] :
+         {std::tuple{1,0.,std::int64_t{291667},"linear"},
+          std::tuple{1,0.,std::int64_t{281250},"linear half-sample"},
+          std::tuple{2,.75,std::int64_t{281250},"Bézier half-sample"}}) {
+        const test::TempDirectory directory("automation","fractional-tempo-loop");
+        const auto path=directory.path()/"automation.adi";
+        StoreError error=StoreError::Ok;
+        auto store=Store::createEmpty(path,error);
+        check(store!=nullptr,std::string(label)+" creates a saved project");
+        if (!store) return;
+        {
+            auto& db=store->db();
+            db.exec("INSERT INTO tracks(id,kind,name) VALUES (1,'audio','Envelope'),(2,'audio','Control');"
+                "DELETE FROM tempo_map;"
+                "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(1,0.025);"
+                "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain,default_value) "
+                "VALUES(1,'track',1,'volume',1,'real',-6),(2,'track',1,'pan',1,'real',-6),"
+                "(3,'track',2,'volume',0,'real',-6);"
+                "INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks,loop_enabled,loop_len_ticks) "
+                "VALUES(11,1,'midi',0,0,8,1,4),(13,2,'midi',0,0,8,1,4);"
+                "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) "
+                "VALUES(12,1,'midi',1,156250,1000000);");
+            SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,0.005,?,?)");
+            tempo.bind(1,curve);
+            tempo.bind(2,tension);
+            tempo.exec();
+            check(store->putAutomationData(1,11,stream({pt(0,-12.),pt(knot,-3.,0)},true)) &&
+                store->putAutomationData(2,12,stream({pt(0,-12.,0),pt(125000,-3.,0)},true)) &&
+                store->putAutomationData(3,13,stream({pt(0,-12.,0),pt(1,-3.,0)},false)),
+                std::string(label)+" persists loop and alignment controls");
+        }
+        store.reset();
+        store=Store::open(path,error);
+        check(store!=nullptr,std::string(label)+" reopens the untouched saved envelope");
+        if (!store) return;
+        const auto compiled=compileAutomation(rows::readModel(*store),rate);
+        const auto* loop=compiled->lane(1);
+        const auto* absolute=compiled->lane(2);
+        const auto* musical=compiled->lane(3);
+        check(loop && absolute && musical && compiled->problems().empty(),std::string(label)+" compiles the three lanes");
+        if (!loop || !absolute || !musical) continue;
+
+        // Independent Bézier clock oracle: integrate dt/ds numerically in
+        // curve-parameter space. The straight ramp uses its analytic inverse.
+        const auto xAt=[tension](double s) { return (1+tension)*s-tension*s*s; };
+        const auto integrate=[&](double end) {
+            constexpr int steps=1024;
+            const auto ds=end/steps;
+            double sum=0;
+            for (int i=0; i<=steps; ++i) {
+                const auto s=static_cast<double>(i)*ds;
+                const auto bpm=firstBpm+delta*((1-tension)*s+tension*s*s);
+                const auto weight=i==0 || i==steps ? 1 : i%2==0 ? 2 : 4;
+                sum+=weight*(1+tension-2*tension*s)/bpm;
+            }
+            return sum*ds*timePerTick/3;
+        };
+        const auto invert=[](const auto& function,double value) {
+            double lo=0, hi=1;
+            for (int i=0; i<46; ++i) {
+                const auto mid=(lo+hi)/2;
+                if (function(mid)<value) lo=mid; else hi=mid;
+            }
+            return (lo+hi)/2;
+        };
+        const auto timeAtTick=[&](double tick) {
+            return curve==1 ? timePerTick*std::log1p(delta*tick/firstBpm)/delta
+                            : integrate(invert(xAt,tick));
+        };
+        const auto storedSeconds=static_cast<double>(knot)/1e9;
+        const auto phase=curve==1 ? firstBpm/delta*std::expm1(delta*storedSeconds/timePerTick)
+                                  : xAt(invert(integrate,storedSeconds));
+        const auto rampFrames=timeAtTick(1)*rate;
+        const auto first=(knot*48000+500000000)/1000000000;
+        const auto wrap=std::llround(rampFrames+3*finalTickFrames);
+        const auto second=std::llround(rampFrames+(3+phase)*finalTickFrames);
+        const auto interior=wrap+1;
+        const auto tickAtInterior=(static_cast<double>(interior)-rampFrames)/finalTickFrames-3;
+        const auto wanted=-12.+9.*timeAtTick(tickAtInterior)/storedSeconds;
+        const auto got=valueAt(*loop,interior);
+        auto actualSecond=wrap;
+        while (actualSecond<wrap+20 && heldValueAt(*loop,actualSecond,-6.)==-12.) ++actualSecond;
+        auto actualFirst=first-1;
+        while (actualFirst<first+3 && heldValueAt(*loop,actualFirst,-6.)==-12.) ++actualFirst;
+        const auto absoluteBefore=heldValueAt(*absolute,13,-6.);
+        const auto absoluteFirst=heldValueAt(*absolute,14,-6.);
+        std::printf("Fractional envelope %s: first %lld/%lld, wrap %lld, second %lld/%lld, source shape %.9f/%.9f, absolute 13/14 %.1f/%.1f\n",
+            label,static_cast<long long>(actualFirst),static_cast<long long>(first),wrap,actualSecond,second,got,wanted,absoluteBefore,absoluteFirst);
+        check(heldValueAt(*loop,first-1,-6.)==-12. && heldValueAt(*loop,first,-6.)==-3. &&
+            heldValueAt(*loop,wrap,-6.)==-12.,std::string(label)+" keeps the stored first knot and the tick-loop wrap");
+        check(actualSecond==second && std::binary_search(loop->changes.begin(),loop->changes.end(),second),
+            std::string(label)+" maps the second held knot and owner boundary through the integrated ramp");
+        check(interior<second && std::abs(got-wanted)<1e-6,
+            std::string(label)+" projects the continuous intra-lap source time through the integrated ramp");
+        const auto firstFraction=static_cast<double>((7.L/48000*1e9L)/static_cast<long double>(knot));
+        check(valueAt(*loop,7)==curveValue(-12.,-3.,firstFraction,1,0.),
+            std::string(label)+" keeps literal first-lap nanosecond interpolation at zero source offset");
+        check(absoluteBefore==-12. && absoluteFirst==-3. &&
+            std::binary_search(absolute->changes.begin(),absolute->changes.end(),14) &&
+            valueAt(*absolute,55)==-3. && valueAt(*absolute,56)==-6.,
+            std::string(label)+" preserves zero-offset linear placement and both half-sample ties");
+        const auto musicalKnot=std::llround(rampFrames+4*finalTickFrames);
+        check(heldValueAt(*musical,musicalKnot-1,-6.)==-12. && heldValueAt(*musical,musicalKnot,-6.)==-3.,
+            std::string(label)+" preserves the integer-tick knot on the second lap");
+    }
+}
+
 void concurrent() {
     rows::Model m;
     std::vector<AutomationPoint> points;
@@ -382,6 +495,7 @@ int main() {
         notPlayedYet();
         throughTheStore();
         clipClockBeforeLateTempo();
+        clipEnvelopeFractionalTempoLoop();
         concurrent();
     } catch (const std::exception& ex) {
         check(false, std::string("unexpected exception: ") + ex.what());
