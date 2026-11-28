@@ -108,10 +108,15 @@ void jobReadSet() {
               "a stem job captures the registered source before inference");
         if (!queued) return;
         const auto head = OpJournal(*f.store).headSeq();
-        wave(f.project.parent_path() / "source.wav", f.rate, f.frames, 0.125f);
-        const auto finished = finishStemJob(jobs, queued->id, *f.store, f.result, f.options, Actor::Agent);
         const auto target = f.project.parent_path() / "audio" /
                             ("separated-" + f.result.stems.front().hash + ".wav");
+        const auto proposal = finishStemJob(jobs, queued->id, *f.store, f.result);
+        check(proposal && proposal->job().state == JobState::AwaitingReview &&
+                  OpJournal(*f.store).headSeq() == head && !fs::exists(target),
+              "finishing a stem job offers it for review without writing to the project");
+        if (!proposal) return;
+        wave(f.project.parent_path() / "source.wav", f.rate, f.frames, 0.125f);
+        const auto finished = acceptStemJob(jobs, "owner", *f.store, *proposal, f.options, Actor::Agent);
         check(finished && finished->state == JobState::Failed && finished->conflict &&
                   OpJournal(*f.store).headSeq() == head && !fs::exists(target),
               "changed source bytes cause a conflict before the gateway can publish a stem");
@@ -129,9 +134,21 @@ void jobReadSet() {
         unrelated.opType = "track.create";
         unrelated.payload = {{"id", 99}, {"kind", "audio"}, {"name", "Other track"}, {"index", 0}};
         check(OpJournal(*f.store).commit(unrelated).ok, "an unrelated edit moves the project head");
-        const auto finished = finishStemJob(jobs, queued->id, *f.store, f.result, f.options, Actor::Agent);
+        const auto before = digestProject(*f.store).text;
+        const auto proposal = finishStemJob(jobs, queued->id, *f.store, f.result);
+        check(proposal && proposal->job().state == JobState::AwaitingReview &&
+                  digestProject(*f.store).text == before && count(*f.store, "agent_requests") == 0,
+              "an unrelated edit permits offering a result, leaving the live project intact");
+        if (!proposal) return;
+        const auto finished = acceptStemJob(jobs, "owner", *f.store, *proposal, f.options, Actor::Agent);
         check(finished && finished->state == JobState::Completed && count(*f.store, "agent_requests") == 1,
-              "the unchanged read set allows the real stem gateway commit after an unrelated edit");
+              "explicit acceptance commits the native stem result after an unrelated edit");
+        History history(*f.store);
+        const auto step = history.nextUndo();
+        check(step && step->label == "Separate stems" && history.undo().ok && digestProject(*f.store).text == before,
+              "one Undo rolls back the accepted stem group and preserves the unrelated edit");
+        check(!acceptStemJob(jobs, "owner", *f.store, *proposal, f.options, Actor::Agent),
+              "the accepted worker result cannot be published a second time");
     }
 }
 

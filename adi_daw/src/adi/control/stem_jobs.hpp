@@ -11,10 +11,26 @@ namespace adi::control {
 [[nodiscard]] std::optional<std::stop_token> startStemJob(JobBook&, std::string_view id, Store&,
                                                           const media::SeparationResult& source);
 
-/// On the owner, verify the same source window and use the existing stem
-/// gateway. A conflict does not stage or publish any stem file.
-[[nodiscard]] std::optional<JobInfo> finishStemJob(JobBook&, std::string_view id, Store&,
-                                                   const media::SeparationResult&,
+class StemJobProposal {
+public:
+    [[nodiscard]] const JobInfo& job() const noexcept { return job_; }
+    [[nodiscard]] const media::SeparationResult& result() const noexcept { return result_; }
+private:
+    StemJobProposal(JobInfo, media::SeparationResult);
+    JobInfo job_;
+    media::SeparationResult result_;
+    friend std::optional<StemJobProposal> finishStemJob(JobBook&, std::string_view, Store&, media::SeparationResult);
+};
+
+/// Check the finished result on the owner, then make it available for review.
+/// Changes to the source refuse the job without publishing any project files.
+[[nodiscard]] std::optional<StemJobProposal> finishStemJob(JobBook&, std::string_view id, Store&,
+                                                           media::SeparationResult);
+
+/// Call only from the owner's explicit Apply action. A fresh read-set check
+/// and the native stem gateway protect one undoable transaction.
+[[nodiscard]] std::optional<JobInfo> acceptStemJob(JobBook&, std::string_view owner, Store&,
+                                                   const StemJobProposal&,
                                                    const media::SeparationImportOptions&, Actor);
 
 }  // namespace adi::control

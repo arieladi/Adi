@@ -3,6 +3,8 @@
 #include "adi/audio/stem_manifest.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/render/background_budget.hpp"
+#include "adi/render/heavy_job.hpp"
 #include "adi/render/queue.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/Backup.h>
@@ -112,6 +114,12 @@ void validateNiStems(const Job &job) {
 Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobId id, std::uint64_t counter) {
     Result result;
     try {
+        const bool background = control.offlineAdmission == OfflineAdmission::Background;
+        BackgroundBudget budget;
+        const auto service = [&] {
+            tick(control);
+            if (background) budget.yieldIfNeeded();
+        };
         if (!job.niStems)
             throw std::invalid_argument("NI Stems options are required");
         // Apply the ordinary queue's complete job validation as well.
@@ -122,10 +130,10 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
         if (!audio::aacCodecAvailable())
             throw std::runtime_error("NI Stems AAC codec is unavailable or cannot verify sample alignment on this system");
         Stage stage(job.directory, result);
-        const auto project = captureProject(job, stage);
+        if (!control.pinnedProject)
+            job.project = captureProject(job, stage);
         const auto ni = *job.niStems;
         const auto collision = job.collision;
-        job.project = project;
         job.directory = stage.path;
         job.niStems.reset();
         job.collision = Collision::Fail; // private intermediates never inherit delivery renumbering
@@ -133,6 +141,7 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
         job.encoding.dither = audio::WavDither::None;
         Control renderControl = control;
         renderControl.publicationHooks = {}; // internal WAVs are private staging outputs
+        renderControl.revisionCurrent = {};
         renderControl.wavProgress = {};
         renderControl.progress = [&](JobId current, std::uint64_t done, std::uint64_t total) {
             if (total > 999990ULL * 1024)
@@ -159,9 +168,9 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
         std::vector<audio::AacTrack> tracks;
         std::vector<audio::StemLabel> labels;
         auto encode = [&](const fs::path &wave, unsigned ordinal) {
-            tick(control);
+            service();
             tracks.push_back(audio::encodeAac(wave, stage.path / ("aac-" + std::to_string(ordinal)),
-                                              ni.bitRate, [&] { tick(control); }));
+                                              ni.bitRate, service));
             if (control.progress)
                 control.progress(id, (ordinal + 1) * result.framesWritten, 5 * result.framesWritten);
         };
@@ -200,7 +209,7 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
                                          audio::WavFormat::Float32);
                 std::array<float, 8192> zeros{};
                 for (std::uint64_t done = 0; done < result.framesWritten;) {
-                    tick(control);
+                    service();
                     const auto n = static_cast<std::uint32_t>(
                         (std::min)(result.framesWritten - done, std::uint64_t{4096}));
                     silence.write(zeros.data(), n);
@@ -212,10 +221,11 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
             encode(wave, index + 1);
         }
         const auto output = stage.path / "final.stem.mp4";
-        tick(control);
-        audio::writeAacMovie(output, tracks, audio::makeStemManifest(labels), [&] { tick(control); });
-        tick(control);
-        detail::publishVerifiedOutput(output, result, control, "NI Stems destination already exists");
+        if (control.heavyJob) control.heavyJob->setStage(HeavyJobPhase::finalizing);
+        service();
+        audio::writeAacMovie(output, tracks, audio::makeStemManifest(labels), service);
+        service();
+        detail::publishVerifiedOutput(output, result, control, "NI Stems destination already exists", id);
     } catch (const Cancelled &) {
         result.state = JobState::Cancelled;
     } catch (const std::exception &error) {

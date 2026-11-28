@@ -9,11 +9,13 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <vector>
 
 namespace adi::render {
+class HeavyJobLease;
 using JobId = std::uint64_t;
 enum class JobState { Pending, Running, Completed, Failed, Cancelled };
 // Single-delivery policies. Replace binds the requested ordinary file at
@@ -30,6 +32,11 @@ struct Source {
     std::int64_t trackId = 0; // zero selects the project's master at render start
     engine::OfflineTap tap = engine::OfflineTap::PostFader;
 };
+enum class OfflineAdmission { Foreground, Background };
+// Describe live hardware dependencies in the requested output paths. A background
+// request also refuses input monitoring, since it cannot capture the live inputs.
+[[nodiscard]] std::string offlineAdmissionError(const rows::Model&, std::span<const Source>,
+                                                 OfflineAdmission = OfflineAdmission::Foreground);
 struct Encoding {
     audio::WavFormat format = audio::WavFormat::Pcm24;
     audio::WavDither dither = audio::WavDither::Triangular;
@@ -173,6 +180,9 @@ struct Result {
     // Present only for explicit Replace, including an absent preflight target.
     // This is a run-local observation, not a reservation or reusable permission.
     std::optional<ReplacementBinding> replacement{};
+    // A foreground render can play past a device that was already unavailable.
+    std::vector<std::string> warnings{};
+    bool projectStale = false;
 };
 struct Entry { JobId id = 0; Job job; Result result; };
 struct RunMember {
@@ -218,6 +228,16 @@ struct Control {
     // WAV work fraction, including preroll and normalization. 1.0 means the
     // delivery has been published. The written-frame callback above is separate.
     std::function<void(JobId, double)> wavProgress{};
+    // An already pinned batch source. The Job keeps its authored project path.
+    std::shared_ptr<const PinnedProject> pinnedProject{};
+    OfflineAdmission offlineAdmission = OfflineAdmission::Foreground;
+    // Called on the render worker before it starts PCM for a delivery.
+    std::function<void(const std::string&)> onWarning{};
+    // Optional application admission held through worker and owner completion.
+    // The caller passes its cancellation token in stop or bridges the tokens.
+    std::shared_ptr<HeavyJobLease> heavyJob{};
+    // Optional background result admission before the final file publication.
+    std::function<bool(JobId, const RenderSnapshot&)> revisionCurrent{};
 };
 [[nodiscard]] Result renderMasterWav(Job, engine::DeviceLoader,
                                     Control = {}, JobId = 0,
@@ -231,6 +251,10 @@ struct Control {
 void validateNiStems(const Job&);
 namespace detail {
 struct Cancelled {};
+// The caller pins the read-only store through every owner turn. The model
+// hook runs after rows are read and before loading any SDK instances.
+void loadOfflineSession(engine::Session&, const Store&, engine::DeviceLoader, engine::SessionSpec,
+                        const Control&, const std::function<void(const engine::Session&)>& afterModel = {});
 // NI binds its final delivery after Main metadata/name resolution, before any
 // Main audio is processed. Ordinary callers use renderWav without this hook.
 Result renderWavPrepared(Job, engine::DeviceLoader, Control, JobId, std::uint64_t,
@@ -238,7 +262,7 @@ Result renderWavPrepared(Job, engine::DeviceLoader, Control, JobId, std::uint64_
 void discardStage(std::filesystem::path&&, std::optional<StageCleanupFailure>&) noexcept;
 void retainIntermediateMedia(Result& delivery, Result& intermediate);
 void publishVerifiedOutput(const std::filesystem::path& stage, Result&, const Control&,
-                           const char* collisionMessage);
+                           const char* collisionMessage, JobId = 0);
 // Select once before rendering/encoding the final delivery. Increment inserts
 // " (2)", " (3)", ... before the complete suffix. Never renumbers at publication.
 // Compare complete filenames with pinned Unicode composition/case folding,
@@ -253,7 +277,7 @@ void prepareOutput(Result&, Collision, const char* suffix, const char* collision
 // folded-name reservation is claimed; see ENGINE-EXPORT-QUEUE.md.
 // nothing after successful publication can throw and turn it into Failed.
 void publishOutput(const std::filesystem::path& stage, Result&, media::PublishHooks,
-                   const char* collisionMessage);
+                   const char* collisionMessage, const std::function<void()>& beforePublish = {});
 }
 
 // Single-owner synchronous queue. The caller chooses its execution thread;
@@ -266,6 +290,8 @@ struct QueueObserver {
     // The renderer has settled and any successful publication already happened.
     // Observers run on the queue owner and may not mutate the queue.
     std::function<void(JobId, const Result&)> finished;
+    // Resolve an already captured batch snapshot, or fail this member.
+    std::function<std::shared_ptr<const PinnedProject>(JobId)> pinnedProject{};
 };
 
 class Queue {

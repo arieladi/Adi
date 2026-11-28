@@ -175,14 +175,17 @@ class TransportMailbox {
     // Record (MX-09) starts playback as a recording start: the saved song start or the insert marker
     // (`sample` holds the insert marker's tick), after the saved Count-In.
     enum class Command { Play, Continue, Stop, Locate, LocateMarker, Record };
+    // Only the UI producer reads or changes this gate. An already queued Stop
+    // remains visible to the driver and its acknowledgement can be awaited.
+    void holdForExport(bool hold) noexcept { exportHold_ = hold; }
     bool hasRoom(std::size_t count = 1) const noexcept {
-        return count <= queue_.size() &&
+        return !exportHold_ && count <= queue_.size() &&
                write_.load(std::memory_order_relaxed) - read_.load(std::memory_order_acquire) <=
                    queue_.size() - count;
     }
     bool post(Command c, std::int64_t sample = 0) noexcept {
         auto w = write_.load(std::memory_order_relaxed);
-        if (w - read_.load(std::memory_order_acquire) >= queue_.size())
+        if (exportHold_ || w - read_.load(std::memory_order_acquire) >= queue_.size())
             return false;
         queue_[w % queue_.size()] = {c, sample};
         write_.store(w + 1, std::memory_order_release);
@@ -258,9 +261,12 @@ class TransportMailbox {
     // Only the UI producer calls this. The read index acknowledges the
     // applied Locate, including its revision, before a capture can use it.
     [[nodiscard]] std::optional<std::uint64_t> settledLocateRevision() const noexcept {
-        if (write_.load(std::memory_order_relaxed) != read_.load(std::memory_order_acquire))
+        if (!settled())
             return std::nullopt;
         return locateRevision_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] bool settled() const noexcept {
+        return write_.load(std::memory_order_relaxed) == read_.load(std::memory_order_acquire);
     }
     // UI producer sees the last queued intent until the driver acknowledges it.
     bool desiredPlaying() const noexcept {
@@ -292,6 +298,7 @@ class TransportMailbox {
         std::int64_t sample = 0;
     };
     std::array<Item, 16> queue_{};
+    bool exportHold_ = false;
     std::atomic<std::size_t> write_{0}, read_{0};
     std::atomic<bool> playing_{false};
     std::atomic<double> sampleRate_{0};

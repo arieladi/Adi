@@ -2,7 +2,18 @@
 
 #include "adi/control/render_jobs.hpp"
 
+#include "adi/audio/io_audit.hpp"
+#include "adi/media/publish_file.hpp"
+#include "adi/render/background_budget.hpp"
+#include "adi/render/heavy_job.hpp"
+#include "adi/store.hpp"
+
+#include <SQLiteCpp/SQLiteCpp.h>
+
 #include <algorithm>
+#include <exception>
+#include <map>
+#include <stdexcept>
 #include <utility>
 
 namespace adi::control {
@@ -17,6 +28,7 @@ TrackedRenderQueue::~TrackedRenderQueue() {
 
 std::optional<JobInfo> TrackedRenderQueue::enqueue(std::string owner, std::string project, render::Job job,
                                                     JobOwnership ownership) {
+    if (audio::onAudioThread) return std::nullopt;
     const auto id = queue_.add(std::move(job));
     try {
         auto member = members_.emplace(id, Member{{}, std::move(owner)}).first;
@@ -37,6 +49,64 @@ std::optional<JobInfo> TrackedRenderQueue::enqueue(std::string owner, std::strin
 }
 
 void TrackedRenderQueue::run(engine::DeviceLoader loader, render::Control control) {
+    if (audio::onAudioThread) return;
+    if (!render::backgroundWorkerPriorityLowered())
+        throw std::logic_error("tracked renders require a dedicated background-priority worker");
+    if (running_) throw std::logic_error("tracked render queue is already running");
+    running_ = true;
+    struct Reset { bool& running; ~Reset() { running = false; } } reset{running_};
+    if (!control.heavyJob) control.heavyJob = render::tryStartHeavyJob("Background render");
+    if (!control.heavyJob) {
+        const auto active = render::currentHeavyJob();
+        throw std::runtime_error(active ? active->label + " is already running" : "another render is already running");
+    }
+    const auto lease = control.heavyJob;
+    std::stop_callback stop(control.stop, [lease] { (void)lease->requestStop(); });
+    control.stop = lease->stopToken();
+    control.offlineAdmission = render::OfflineAdmission::Background;
+
+    struct Capture {
+        std::shared_ptr<const render::PinnedProject> project;
+        std::exception_ptr failure;
+        std::optional<media::FileIdentity> identity;
+    };
+    struct MemberCapture {
+        const Capture* capture;
+        std::filesystem::path sourcePath;
+    };
+    std::map<std::filesystem::path, Capture> captures;
+    std::unordered_map<render::JobId, MemberCapture> pinned;
+    for (const auto& entry : queue_.snapshot()) {
+        if (control.stop.stop_requested()) break;
+        if (entry.result.state != render::JobState::Pending) continue;
+        const auto member = members_.find(entry.id);
+        if (member == members_.end()) continue;
+        const auto status = book_.get(member->second.owner, member->second.id);
+        if (!status || status->state != JobState::Pending) continue;
+        // The absolute path includes the folder used for relative media.
+        // Different projects in the same scheduler retain separate snapshots.
+        std::error_code pathError;
+        auto sourcePath = std::filesystem::absolute(entry.job.project, pathError);
+        if (pathError) sourcePath = entry.job.project;
+        auto path = std::filesystem::weakly_canonical(sourcePath, pathError);
+        if (pathError) path = sourcePath;
+        auto [at, inserted] = captures.try_emplace(path);
+        if (inserted) {
+            try {
+                StoreError error{};
+                auto& capture = at->second;
+                capture.identity = media::readFileIdentity(sourcePath, pathError);
+                if (!capture.identity) throw std::runtime_error("cannot identify the background render project");
+                auto source = Store::open(sourcePath, error, true);
+                if (!source || error != StoreError::Ok)
+                    throw std::runtime_error(std::string("open background render project: ") + toString(error));
+                capture.project = render::PinnedProject::capture(*source);
+                if (media::readFileIdentity(sourcePath, pathError) != capture.identity)
+                    throw std::runtime_error("the background render project was replaced during capture");
+            } catch (...) { at->second.failure = std::current_exception(); }
+        }
+        pinned.emplace(entry.id, MemberCapture{&at->second, std::move(sourcePath)});
+    }
     const render::QueueObserver observe{
         [this](render::JobId id) -> std::optional<std::stop_token> {
             const auto member = members_.find(id);
@@ -53,10 +123,33 @@ void TrackedRenderQueue::run(engine::DeviceLoader loader, render::Control contro
             if (result.state == render::JobState::Cancelled) terminal = JobState::Cancelled;
             // Full render errors remain in the trusted queue. They may name
             // local files, so the client job receipt carries a fixed error.
-            (void)book_.workerFinished(member->second.id, terminal,
-                                       terminal == JobState::Failed ? "render failed" : "");
+            const auto* error = result.projectStale ? "the project changed during the render" :
+                terminal == JobState::Failed ? "render failed" : "";
+            (void)book_.workerFinished(member->second.id, terminal, error, result.projectStale);
             members_.erase(member);
+        },
+        [&pinned](render::JobId id) {
+            const auto at = pinned.find(id);
+            if (at == pinned.end()) throw std::logic_error("missing background render snapshot");
+            const auto& capture = *at->second.capture;
+            if (capture.failure) std::rethrow_exception(capture.failure);
+            return capture.project;
         }};
+    control.revisionCurrent = [&pinned, check = std::move(control.revisionCurrent)](
+        render::JobId id, const render::RenderSnapshot& rendered) {
+        if (check && !check(id, rendered)) return false;
+        const auto at = pinned.find(id);
+        if (at == pinned.end()) return false;
+        const auto& [capture, path] = at->second;
+        std::error_code identityError;
+        if (media::readFileIdentity(path, identityError) != capture->identity) return false;
+        StoreError openError{};
+        auto live = Store::open(path, openError, true);
+        if (!live || openError != StoreError::Ok) return false;
+        SQLite::Statement head(live->db(), "SELECT IFNULL(head_seq,0) FROM op_branches WHERE is_current=1");
+        return head.executeStep() && head.getColumn(0).getInt64() == rendered.journalHead &&
+            media::readFileIdentity(path, identityError) == capture->identity;
+    };
     control.progress = [this, progress = std::move(control.progress)](
         render::JobId id, std::uint64_t written, std::uint64_t total) {
         if (const auto member = members_.find(id); member != members_.end() && total != 0) {

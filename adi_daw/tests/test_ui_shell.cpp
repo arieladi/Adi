@@ -22021,6 +22021,15 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
           "outside the application it says where it runs");
     std::optional<ExportChoices> asked;
     root.exportAudio = [&](const ExportChoices &c) { asked = c; };
+    const juce::KeyPress exportKey('r', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0);
+    root.setEnabled(false); // ownership temporarily belongs to the render progress window
+    const auto transportBefore = document->mailbox().desiredPlaying();
+    const bool directExport = root.command(AppCommands::ExportAudio);
+    const bool directPlay = root.command(AppCommands::PlayStop);
+    commands.key(exportKey, root); // command keys also enter from detached windows
+    check(!directExport && !directPlay && !asked && document->mailbox().desiredPlaying() == transportBefore,
+          "audio export ownership blocks commands and shortcuts from the disabled project window");
+    root.setEnabled(true);
     // R36: leave the loop off and place the insert marker beyond a song longer than its brace.
     const auto songLength = 11 * textproj::kWhole;
     OpRequest clip;
@@ -22196,7 +22205,9 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
     progress.wavProgress = [&](render::JobId, double fraction) {
         page.showProgress(fraction);
         sawWork = sawWork || (fraction > 0 && fraction < 1);
-        disabledWhileRendering = disabledWhileRendering && !page.exportButton.isEnabled();
+        disabledWhileRendering = disabledWhileRendering && !page.exportButton.isEnabled() &&
+                                 !page.renderedTrack.isEnabled() && !page.length.isEnabled() &&
+                                 !page.sampleRate.isEnabled() && page.cancelButton.isEnabled();
     };
     const auto result = render::renderWav(job, {}, progress);
     if (result.state != render::JobState::Completed)
@@ -22204,9 +22215,17 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
     check(result.state == render::JobState::Completed && result.output == dir / "Song {mix}.wav" &&
               std::filesystem::exists(result.output) && result.framesWritten == static_cast<std::uint64_t>(expected),
           "the renderer writes the chosen file, the whole range [P:export#3]");
+    int cancelRequests = 0;
+    page.onCancel = [&] { ++cancelRequests; page.showCancelling(); };
+    page.cancelButton.onClick();
+    page.showProgress(0.9); // one last report can already be queued when Cancel is pressed
+    page.cancelButton.onClick();
+    check(cancelRequests == 1 && !page.cancelButton.isEnabled() && !page.exportButton.isEnabled(),
+          "Cancel locks the page until the in-flight render has actually finished");
     page.showDone("Exported.");
-    check(sawWork && disabledWhileRendering && page.exportButton.isEnabled(),
-          "render work updates the Export page and completion enables Export again");
+    check(sawWork && disabledWhileRendering && page.exportButton.isEnabled() && page.length.isEnabled() &&
+              page.cancelButton.isEnabled(),
+          "render work locks the Export choices but keeps Cancel active until completion");
     {
         ExportInterruption interruption;
         int proceeded = 0;
@@ -22260,6 +22279,52 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
               "export progress remains in the main window alongside other status messages");
         root.status.setExportProgress(std::nullopt);
         check(root.status.exportProgressText().isEmpty(), "a finished or cancelled export clears the progress");
+
+        std::filesystem::path revealed;
+        root.status.revealExportedFile = [&](const std::filesystem::path &path) { revealed = path; };
+        std::vector<render::Entry> entries(1);
+        entries.front().result = result;
+        const auto complete = exportCompletion(entries, false);
+        root.status.finishExport(complete.message, complete.output);
+        root.frame();
+        auto &show = root.status.showExportedFile;
+        check(show.isVisible() && root.status.messageField().contains(show.getBounds()) &&
+                  root.status.messageText() == "Exported Song {mix}.wav.",
+              "the Status Bar names the delivered file and offers Show File");
+        show.onClick();
+        check(revealed == result.output, "Show File reveals the delivered path");
+        root.status.setExportProgress(0);
+        entries.front().result.state = render::JobState::Cancelled;
+        const auto cancel = exportCompletion(entries, true);
+        root.status.finishExport(cancel.message, cancel.output);
+        check(!show.isVisible() && root.status.messageText() == "The export was cancelled.",
+              "cancellation clears the completed file action");
+
+        root.status.setTrackRenderProgress("Freeze Track · Rendering 50%", true);
+        check(root.status.cancelTrackRender.isVisible() && root.status.cancelTrackRender.isEnabled() && root.isEnabled(),
+              "background Freeze offers Cancel while the project window remains usable");
+        root.status.setTrackRenderProgress("Freeze Track · Cancelling…", false);
+        check(root.status.cancelTrackRender.isVisible() && !root.status.cancelTrackRender.isEnabled(),
+              "a background Cancel retains progress until its worker finishes");
+        root.status.setTrackRenderProgress({}, false);
+        check(!root.status.cancelTrackRender.isVisible(), "background completion clears Cancel");
+
+        auto modalPage = std::make_unique<ExportPage>(page.choices(), std::vector<ExportTrack>{{0, "Main"}},
+                                                      root.reader().meters());
+        auto &progressPage = *modalPage;
+        AudioExportWindow progressWindow(std::move(modalPage), &root, false);
+        int closeRequests = 0;
+        progressWindow.onClose = [&] { ++closeRequests; progressPage.showCancelling(); };
+        progressWindow.setVisible(true);
+        progressPage.showProgress(0.3);
+        progressWindow.enterModalState(false);
+        check(root.isCurrentlyBlockedByAnotherModalComponent() && progressWindow.isCurrentlyModal(),
+              "the foreground export window owns input across the project window");
+        check(progressWindow.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && closeRequests == 1 &&
+                  progressWindow.isVisible() && !progressPage.cancelButton.isEnabled(),
+              "Escape requests cancellation and leaves progress visible during cleanup");
+        progressWindow.exitModalState(0);
+        check(!root.isCurrentlyBlockedByAnotherModalComponent(), "cleanup returns input to the project window");
     }
     document->release();
 }
@@ -29170,6 +29235,11 @@ int main(int argc, char **argv) {
         fixture();
         std::fprintf(stderr, "[shell] end %s\n", name);
     };
+    if (argc == 2 && std::string(argv[1]) == "--audio-export-ui-only") {
+        exportPage(commands, temp.path());
+        std::printf("%d checks, %d failures (audio export UI)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--appearance-settings-only") {
         appearanceSettingsView(settings, commands, temp.path());
         settingsInfoView(temp.path());

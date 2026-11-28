@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "temp_directory.hpp"
 #include "adi/render/queue.hpp"
+#include "adi/render/heavy_job.hpp"
 #include "adi/render/host_dispatch.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/decode.hpp"
@@ -378,17 +379,39 @@ void missingSources() {
           "missing clip media renders silence while the remaining source is verified");
 
     f.effect();
-    f.store->db().exec("INSERT INTO plugin_params(device_id,param_id,name,normalized_value) VALUES(1,'7','Mix',0.5);"
+    f.store->db().exec("UPDATE devices SET name='' WHERE id=1;"
+        "INSERT INTO plugin_params(device_id,param_id,name,normalized_value) VALUES(1,'7','Mix',0.5);"
         "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain) "
         "VALUES(1,'device',1,'7',1,'normalized');");
-    const auto missingPlugin=renderWav(f.job("missing-file-and-plugin"),{});
+    Control foreground;
+    std::vector<std::string> notices;
+    bool wroteBeforeNotice = false;
+    foreground.onWarning = [&](const std::string& warning) { notices.push_back(warning); };
+    foreground.progress = [&](JobId, std::uint64_t written, std::uint64_t) {
+        wroteBeforeNotice |= written != 0 && notices.empty();
+    };
+    const auto missingPlugin=renderWav(f.job("missing-file-and-plugin"),{},foreground);
     check(matches(read(missingPlugin,866),137) && f.noStage(),
           "an unavailable audio effect with automation is bypassed as it is during playback");
+    check(missingPlugin.warnings.size() == 1 && missingPlugin.warnings.front().find("Delay") != std::string::npos,
+          "foreground export uses the plugin name when a bypassed device has no row name");
+    check(notices == missingPlugin.warnings && !wroteBeforeNotice,
+          "foreground export names a bypassed device before writing PCM");
+    Control background;
+    background.offlineAdmission = OfflineAdmission::Background;
+    const auto blocked = renderWav(f.job("missing-in-background"), {}, background);
+    check(blocked.state == JobState::Failed && blocked.error.find("Delay") != std::string::npos &&
+          blocked.framesWritten == 0 && f.noStage(),
+          "background rendering refuses an initially unavailable participating effect by name");
 
     auto stem=f.job("missing-file-stem"); stem.source.trackId=2;
     const auto samples=read(renderWav(stem,{}),866);
     check(!samples.empty() && std::all_of(samples.begin(),samples.end(),[](float value){return value==0;}),
           "a stem whose only clip lost its file contains silence");
+    stem.nameTemplate = "unrelated-missing-in-background";
+    const auto unrelated = renderWav(stem, {}, background);
+    check(unrelated.state == JobState::Completed && unrelated.warnings.empty(),
+          "a missing effect on a different track does not block or warn about the requested stem");
 
     const auto oldMedia = f.dir.path() / "original-location" / "lost.wav";
     {
@@ -412,6 +435,74 @@ void missingSources() {
     check(unsupported.state==JobState::Failed && unsupported.error.find("unwarped formant shift unsupported")!=std::string::npos &&
           !fs::exists(unsupported.output) && f.noStage(),
           "an unsupported setting on a clip with available media still stops export");
+}
+void offlineRouteAdmission() {
+    Fixture f;
+    f.effect();
+    f.store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent,monitor_mode,input_ref) VALUES"
+                      "(4,'midi','Outboard Synth',4,0,NULL),(6,'audio','Hardware Return',6,1,'ext:mono:1'),"
+                      "(7,'return','Focused Return',7,0,NULL);"
+                      "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db,enabled)"
+                      "VALUES(42,'track',6,'track',7,'send',0,0);");
+    const std::array edits{
+        request("clip.create", {{"id",4},{"track",4},{"kind","midi"},{"pos",0},{"length",5765760}}),
+        request("note.insert", {{"clip",4},{"note",1},{"start",0},{"dur",2882880},{"key",60}}),
+        request("routing.connect", {{"id",41},{"srcKind","track"},{"src",4},{"dstKind","hw_out"},
+                                    {"dst",0},{"kind","main"},{"midiPort","out:hardware"},{"midiChannel",1}})};
+    (void)commit(*f.store, edits);
+    int loads = 0;
+    const DeviceLoader loader = [&](const DeviceRequest&, std::string&) { ++loads; return std::make_unique<Delay>(); };
+    const std::array mainSource{Source{}};
+    const auto foreground = offlineAdmissionError(rows::readModel(*f.store), mainSource);
+    check(foreground.find("Outboard Synth") != std::string::npos && foreground.find("Hardware Return") == std::string::npos,
+          "foreground admission names routed hardware MIDI before the export starts");
+    const auto refused = renderWav(f.job("hardware-main"), loader);
+    check(refused.state == JobState::Failed && refused.error.find("Outboard Synth") != std::string::npos &&
+          refused.framesWritten == 0 && loads == 0 && f.noStage(),
+          "Main hardware MIDI is refused before loading any export plug-in or staging a file");
+    auto cleanStem = f.job("hardware-elsewhere");
+    cleanStem.source.trackId = 1;
+    check(renderWav(cleanStem, loader).state == JobState::Completed,
+          "hardware MIDI elsewhere does not refuse an independent stem");
+
+    f.store->db().exec("UPDATE routing SET enabled=0 WHERE id=41");
+    check(renderWav(f.job("foreground-monitor"), loader).state == JobState::Completed,
+          "foreground export retains authored playback when the MIDI route is off and live monitoring is set");
+    Control background;
+    background.offlineAdmission = OfflineAdmission::Background;
+    const auto main = renderWav(f.job("background-monitor"), loader, background);
+    check(main.state == JobState::Failed && main.error.find("Hardware Return") != std::string::npos &&
+          main.error.find("Outboard Synth") == std::string::npos && f.noStage(),
+          "background Main refuses its live input and ignores a disabled MIDI route");
+    auto send = f.job("monitor-send-off");
+    send.source.trackId = 7;
+    check(renderWav(send, loader, background).state == JobState::Completed,
+          "a disabled send does not make a selected return depend on monitored input");
+    f.store->db().exec("UPDATE routing SET enabled=1 WHERE id=42");
+    send.nameTemplate = "monitor-send-on";
+    const auto returns = renderWav(send, loader, background);
+    check(returns.state == JobState::Failed && returns.error.find("Hardware Return") != std::string::npos,
+          "a selected return refuses monitored input coming through an enabled send");
+
+    f.store->db().exec("UPDATE tracks SET muted=1 WHERE id=6");
+    auto monitor = f.job("monitor-muted-post");
+    monitor.source.trackId = 6;
+    check(renderWav(monitor, loader, background).state == JobState::Completed,
+          "a muted post-fader path does not capture live input");
+    monitor.source.tap = OfflineTap::PreFader;
+    monitor.nameTemplate = "monitor-muted-pre";
+    const auto pre = renderWav(monitor, loader, background);
+    check(pre.state == JobState::Failed && pre.error.find("Hardware Return") != std::string::npos,
+          "a pre-fader tap still depends on that muted track's input");
+    f.store->db().exec("UPDATE tracks SET monitor_mode=2,record_armed=0 WHERE id=6");
+    monitor.nameTemplate = "monitor-auto-unarmed";
+    check(renderWav(monitor, loader, background).state == JobState::Completed,
+          "Auto monitoring on an unarmed track remains eligible");
+    f.store->db().exec("UPDATE tracks SET record_armed=1 WHERE id=6");
+    monitor.nameTemplate = "monitor-auto-armed";
+    const auto armed = renderWav(monitor, loader, background);
+    check(armed.state == JobState::Failed && armed.error.find("Hardware Return") != std::string::npos,
+          "armed Auto contributes live input to a background tap");
 }
 void queueEdits() {
     Fixture f;
@@ -865,6 +956,103 @@ void hostOwnerLifecycle() {
             check(matches(read(result,866),137,0.5),"the worker renders the saved plug-in state into the WAV");
         }
     }
+}
+void stagedOfflineDevices() {
+    using Clock = std::chrono::steady_clock;
+    constexpr int devices = 20, cancelAfter = 4;
+    Fixture f;
+    f.effect();
+    f.store->db().exec("WITH RECURSIVE n(id) AS (VALUES(2) UNION ALL SELECT id+1 FROM n WHERE id<20) "
+                       "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) SELECT id,1,id-1,1,'Stand-in' FROM n");
+    for (const bool cancel : {false, true}) {
+        struct Trace {
+            std::thread::id owner = std::this_thread::get_id();
+            int created = 0, destroyed = 0, maxDevicesPerTurn = 0, turns = 0;
+            double longestLoadTurn = 0;
+            bool onOwner = true, visibleProgress = true;
+        } trace;
+        class Device final : public device::DeviceInstance {
+          public:
+            explicit Device(Trace& events) : trace_(events) {}
+            ~Device() override {
+                trace_.onOwner = trace_.onOwner && std::this_thread::get_id() == trace_.owner;
+                ++trace_.destroyed;
+            }
+            bool loaded() const noexcept override { return true; }
+            const device::DeviceIdentity& identity() const noexcept override { return identity_; }
+            void process(const NodeIo& io) noexcept override { device::passThrough(io); }
+          private:
+            Trace& trace_;
+            device::DeviceIdentity identity_;
+        };
+        HostDispatch host;
+        auto admitted = tryStartHeavyJob("Foreground export");
+        if (!admitted) throw std::runtime_error("admit the staged export fixture");
+        Control control;
+        control.stop = admitted->stopToken();
+        control.heavyJob = admitted;
+        control.onHost = [&](std::function<void()> action) {
+            host.invoke([&] {
+                const auto start = Clock::now();
+                const auto status = admitted->status();
+                const auto before = trace.created;
+                action();
+                const int loaded = trace.created - before;
+                if (loaded != 0) {
+                    trace.visibleProgress = trace.visibleProgress && status.phase == HeavyJobPhase::loadingDevices &&
+                        status.completedDevices == static_cast<std::size_t>(before) && status.totalDevices == devices &&
+                        !status.device.empty();
+                    ++trace.turns;
+                    trace.maxDevicesPerTurn = std::max(trace.maxDevicesPerTurn, loaded);
+                    trace.longestLoadTurn = std::max(trace.longestLoadTurn,
+                        std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+                    if (cancel && trace.created >= cancelAfter) admitted->requestStop();
+                }
+            });
+        };
+        std::packaged_task<Result()> task([&] {
+            return renderWav(f.job(cancel ? "staged-cancel" : "staged-complete"),
+                [&](const DeviceRequest&, std::string&) {
+                    trace.onOwner = trace.onOwner && std::this_thread::get_id() == trace.owner;
+                    ++trace.created;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                    return std::make_unique<Device>(trace);
+                }, control);
+        });
+        auto done = task.get_future();
+        std::jthread worker(std::move(task));
+        host.wait(done);
+        const auto result = done.get();
+        std::printf("Offline devices (%s): %d loaded in %d owner turns, %d most per turn, %.2f ms longest load turn\n",
+                    cancel ? "cancel" : "complete", trace.created, trace.turns, trace.maxDevicesPerTurn, trace.longestLoadTurn);
+        check(trace.onOwner && trace.created == trace.destroyed, "offline construction and teardown stay on the host owner");
+        check(trace.maxDevicesPerTurn == 1 && trace.turns == trace.created,
+              "each offline device load yields to the owner before the next device");
+        check(trace.visibleProgress, "each load publishes the device name and completed count before invoking its SDK");
+        if (cancel) {
+            check(trace.created == cancelAfter && result.state == JobState::Cancelled && !fs::exists(result.output) && f.noStage(),
+                  "cancelling an offline load leaves the unstarted steps untouched and publishes no file");
+        } else {
+            check(trace.created == devices && result.state == JobState::Completed && matches(read(result, 866), 137),
+                  "staged offline load retains the exact PCM from the completed render");
+        }
+    }
+}
+void sharedHeavyJobAdmission() {
+    auto active = tryStartHeavyJob("Export Audio");
+    if (!active) throw std::runtime_error("admit the first heavy job");
+    auto busy = std::async(std::launch::async, [] { return tryStartHeavyJob("Freeze Track"); });
+    const auto running = currentHeavyJob();
+    check(!busy.get() && running && running->label == "Export Audio", "another thread sees the job that holds admission");
+    const auto token = active->stopToken();
+    active->requestStop();
+    const auto cancelling = currentHeavyJob();
+    check(token.stop_requested() && cancelling && cancelling->cancelling && !tryStartHeavyJob("Bounce in Place"),
+          "cancelling keeps the slot reserved until the job has finished tearing down");
+    active.reset();
+    const auto next = tryStartHeavyJob("Bounce to New Track");
+    const auto started = currentHeavyJob();
+    check(next && started && started->label == "Bounce to New Track", "the next job can start after the last owner releases");
 }
 void exportWorkProgress() {
     Fixture f;
@@ -1780,7 +1968,13 @@ void mediaIdentities() {
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--export-speed-only") largeSongExportSpeed();
-        else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); queueEdits(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); normalizedRenders(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
+        else if (argc == 2 && std::string_view(argv[1]) == "--staged-offline-devices-only") {
+            stagedOfflineDevices();
+            sharedHeavyJobAdmission();
+        } else if (argc == 2 && std::string_view(argv[1]) == "--offline-admission-only") {
+            missingSources();
+            offlineRouteAdmission();
+        } else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); queueEdits(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
     }
     catch(const std::exception& e) {check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures ? "FAIL" : "PASS",checks,failures);

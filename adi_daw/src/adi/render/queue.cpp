@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/render/queue.hpp"
+#include "adi/render/background_budget.hpp"
+#include "adi/render/heavy_job.hpp"
 #include "adi/audio/aiff_file.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/device_param_ref.hpp"
+#include "adi/engine/mixer.hpp"
+#include "adi/engine/plan.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/media/blake3.hpp"
@@ -31,6 +36,101 @@ namespace fs = std::filesystem;
 static_assert(std::is_nothrow_move_assignable_v<Result>);
 static_assert(std::is_nothrow_move_assignable_v<std::string>);
 namespace {
+bool automates(const rows::Model& model, std::string_view kind, std::int64_t id, std::string_view parameter) {
+    return std::any_of(model.automationLanes.begin(), model.automationLanes.end(), [&](const auto& lane) {
+        return lane.enabled && lane.ownerKind == kind && lane.ownerId == id && lane.paramRef == parameter;
+    });
+}
+
+bool canUnmute(const rows::Model& model, const rows::Track& track) {
+    return !track.muted || automates(model, "track", track.id, "mute");
+}
+
+// Walk the same topology as live playback. The bool records whether the
+// selected signal includes this track's audio effects, for device reporting.
+std::map<std::int64_t, bool> offlineTracks(const rows::Model& model, std::span<const Source> sources) {
+    const auto plan = engine::planGraph(model);
+    struct TapUse { std::size_t track; bool afterEffects; bool throughMute; };
+    std::vector<TapUse> pending;
+    for (const auto& source : sources) {
+        const auto index = source.trackId ? plan.indexOf(source.trackId) : plan.output;
+        if (index) pending.push_back({*index, true, source.tap == engine::OfflineTap::PostFader});
+    }
+    std::map<std::int64_t, const rows::Track*> byId;
+    for (const auto& track : model.tracks) byId.emplace(track.id, &track);
+    std::map<std::int64_t, const rows::Routing*> sends;
+    for (const auto& route : model.routing)
+        if (route.kind == "send") sends.emplace(route.id, &route);
+    std::vector<std::vector<const engine::PlannedEdge*>> inputs(plan.nodes.size());
+    for (const auto& edge : plan.edges)
+        if (!edge.feedback) inputs[edge.to].push_back(&edge);
+    std::map<std::int64_t, bool> tracks;
+    while (!pending.empty()) {
+        const auto use = pending.back();
+        pending.pop_back();
+        const auto& track = *byId.at(plan.nodes[use.track].trackId);
+        if (use.throughMute && !canUnmute(model, track)) continue;
+        auto parent = &track;
+        for (std::size_t depth = 0; parent->parentId && depth < byId.size(); ++depth) {
+            const auto found = byId.find(*parent->parentId);
+            if (found == byId.end()) break;
+            parent = found->second;
+            if (parent->kind == "group" && parent->frozen) break;
+        }
+        if (parent != &track && parent->kind == "group" && parent->frozen) continue;
+        const auto [at, inserted] = tracks.try_emplace(track.id, use.afterEffects);
+        if (!inserted && (at->second || !use.afterEffects)) continue;
+        at->second = use.afterEffects;
+        if (track.kind == "group" && track.frozen) continue; // ingress is baked into its cache
+        for (const auto* edge : inputs[use.track]) {
+            const auto send = sends.find(edge->routingId);
+            const bool isSend = edge->kind == "send" && send != sends.end();
+            if (isSend && (!send->second->enabled ||
+                (!(send->second->gainDb > engine::kSilenceDb) && !automates(model, "routing", edge->routingId, "gain_db"))))
+                continue;
+            const bool strip = edge->tap == engine::Tap::Tail || edge->tap == engine::Tap::PostFader ||
+                               edge->tap == engine::Tap::PostMixer;
+            pending.push_back({edge->from, edge->tap != engine::Tap::PreFx,
+                               strip || (isSend && edge->tap == engine::Tap::PostFx)});
+        }
+    }
+    return tracks;
+}
+
+bool inputMonitor(const rows::Track& track) {
+    return (track.monitorMode == 1 || (track.monitorMode == 2 && track.recordArmed)) && !track.frozen &&
+        ((track.kind == "audio" && (!track.inputRef || track.inputRef->starts_with("ext:"))) ||
+         track.kind == "midi" || track.kind == "instrument");
+}
+
+void unavailableDevices(const engine::Session& session, const Job& job, OfflineAdmission admission,
+                        std::vector<std::string>& blocking, std::vector<std::string>& warnings) {
+    if (!session.stats().placeholders) return;
+    const auto& model = session.model();
+    const auto tracks = offlineTracks(model, std::span(&job.source, 1));
+    auto& messages = admission == OfflineAdmission::Background ? blocking : warnings;
+    for (std::size_t i = 0; i < session.entryCount(); ++i) {
+        const auto& entry = session.entryAt(i);
+        if (!entry.placeholder || entry.retired || entry.parked ||
+            std::find(job.playingDevices.begin(), job.playingDevices.end(), entry.deviceId) != job.playingDevices.end())
+            continue;
+        const auto track = tracks.find(entry.trackId);
+        if (track == tracks.end()) continue;
+        const auto device = std::find_if(model.devices.begin(), model.devices.end(),
+                                         [&](const auto& row) { return row.id == entry.deviceId; });
+        if (device != model.devices.end() && !device->enabled &&
+            !automates(model, "device", entry.deviceId, kDeviceActivatorParamRef)) continue;
+        if (!track->second && entry.resolvedPluginRef) {
+            const auto ref = std::find_if(model.pluginRefs.begin(), model.pluginRefs.end(),
+                [&](const auto& row) { return row.id == *entry.resolvedPluginRef; });
+            if (ref != model.pluginRefs.end() && ref->subtype == "effect") continue;
+        }
+        const auto status = admission == OfflineAdmission::Background ? " could not be loaded for the render"
+                                                                      : " was bypassed in the export because it is unavailable";
+        messages.push_back(entry.name + status + (entry.error.empty() ? "." : ". " + entry.error));
+    }
+}
+
 // Match the library's pinned STABLE + COMPOSE + CASEFOLD policy. The key is
 // only for comparison: neither normalization nor fold expansion renames files.
 std::string foldedFilename(const fs::path& path) {
@@ -283,6 +383,32 @@ void verifyMedia(MediaVerification& report,const Control& control) {
 }
 } // namespace
 
+std::string offlineAdmissionError(const rows::Model& model, std::span<const Source> sources, OfflineAdmission admission) {
+    std::set<std::int64_t> hardwareMidi;
+    for (const auto& route : model.routing)
+        if (route.enabled && route.midiOutput) hardwareMidi.insert(route.srcId);
+    const bool background = admission == OfflineAdmission::Background;
+    if (hardwareMidi.empty() && (!background || std::none_of(model.tracks.begin(), model.tracks.end(), inputMonitor)))
+        return {};
+    const auto tracks = offlineTracks(model, sources);
+    std::string error;
+    for (const auto& track : model.tracks) {
+        if (track.frozen || !tracks.contains(track.id)) continue;
+        const bool midi = track.kind == "midi" || track.kind == "instrument";
+        const bool hardware = midi && hardwareMidi.contains(track.id) && canUnmute(model, track);
+        const bool monitoring = background && inputMonitor(track);
+        if (!hardware && !monitoring) continue;
+        if (!error.empty()) error.push_back('\n');
+        error += track.name.empty() ? "Track #" + std::to_string(track.id) : track.name;
+        if (hardware) error += " sends MIDI to hardware and needs real-time rendering.";
+        if (monitoring) {
+            if (hardware) error += " It also";
+            error += midi ? " monitors live MIDI input." : " monitors live audio input.";
+        }
+    }
+    return error;
+}
+
 const char* pcmSuffix(PcmContainer container) {
     switch (container) {
     case PcmContainer::Wav: return ".wav";
@@ -396,6 +522,9 @@ void detail::retainIntermediateMedia(Result& delivery, Result& intermediate) {
     if (!intermediate.mediaVerification || !intermediate.mediaVerification->startComplete ||
         !intermediate.mediaVerification->publicationVerified)
         throw std::runtime_error("NI intermediate render has no complete media verification");
+    for (auto& warning : intermediate.warnings)
+        if (std::find(delivery.warnings.begin(), delivery.warnings.end(), warning) == delivery.warnings.end())
+            delivery.warnings.push_back(std::move(warning));
     auto& observed = *intermediate.mediaVerification;
     if (!delivery.mediaVerification) {
         auto& baseline = delivery.mediaVerification.emplace(std::move(observed));
@@ -415,15 +544,25 @@ void detail::retainIntermediateMedia(Result& delivery, Result& intermediate) {
 }
 
 void detail::publishVerifiedOutput(const fs::path& stage, Result& result, const Control& control,
-                                   const char* collisionMessage) {
+                                   const char* collisionMessage, JobId id) {
     if (!result.mediaVerification || !result.mediaVerification->startComplete)
         throw std::runtime_error("export has no complete input media capture");
     verifyMedia(*result.mediaVerification, control);
-    publishOutput(stage, result, control.publicationHooks, collisionMessage);
+    std::function<void()> checkRevision;
+    if (control.revisionCurrent)
+        checkRevision = [&] {
+            const bool current = result.snapshot && control.revisionCurrent(id, *result.snapshot);
+            cancellation(control);
+            if (!current) {
+                result.projectStale = true;
+                throw std::runtime_error("the project changed during the render");
+            }
+        };
+    publishOutput(stage, result, control.publicationHooks, collisionMessage, checkRevision);
 }
 
 void detail::publishOutput(const fs::path& stage, Result& result, media::PublishHooks hooks,
-                          const char* collisionMessage) {
+                          const char* collisionMessage, const std::function<void()>& beforePublish) {
     // The chosen spelling is frozen. This is a fresh folded check, not an
     // atomic cross-process folded reservation; native no-clobber still follows.
     const bool replacing=result.replacement && result.replacement->existing.has_value();
@@ -436,15 +575,25 @@ void detail::publishOutput(const fs::path& stage, Result& result, media::Publish
     if(replacing) {
         replaceHooks.rename=hooks.rename;replaceHooks.syncDirectory=hooks.syncDirectory;
         replaceHooks.expectedTarget=result.replacement->existing;
-        replaceHooks.validateTarget=[&result](const fs::path&) {
-            verifyReplacement(result);return std::error_code{};
+        replaceHooks.validateTarget=[&](const fs::path&) {
+            verifyReplacement(result);
+            if (beforePublish) beforePublish();
+            return std::error_code{};
         };
     }
+    if (!replacing && beforePublish) beforePublish();
     // Reserve the fallback message before the irreversible commit point.
     result.publication.emplace(PublicationReport{false, false,
         "file published; durability could not be confirmed"});
-    auto published = replacing ? media::replaceFile(stage,result.output,std::move(replaceHooks)) :
-        media::publishFile(stage, result.output, hooks, media::PublishPolicy::AtomicOnly);
+    auto published = [&] {
+        try {
+            return replacing ? media::replaceFile(stage, result.output, std::move(replaceHooks)) :
+                media::publishFile(stage, result.output, hooks, media::PublishPolicy::AtomicOnly);
+        } catch (...) {
+            result.publication.reset();
+            throw;
+        }
+    }();
     if (published.status != media::PublishStatus::published) {
         result.publication.reset();
         throw std::runtime_error(published.status == media::PublishStatus::exists
@@ -456,6 +605,43 @@ void detail::publishOutput(const fs::path& stage, Result& result, media::Publish
     report.usedFallback = published.usedFallback;
     if (!published.warning.empty()) report.warning = std::move(published.warning);
     else if (report.durabilityConfirmed) report.warning.clear();
+}
+
+void detail::loadOfflineSession(engine::Session& session, const Store& store, engine::DeviceLoader loader,
+                                engine::SessionSpec spec, const Control& control,
+                                const std::function<void(const engine::Session&)>& afterModel) {
+    const auto hostStep = [&](auto&& step) {
+        cancellation(control);
+        const auto run = [&] {
+            cancellation(control);
+            if (!step()) throw std::runtime_error(session.error());
+        };
+        if (control.onHost) control.onHost(run);
+        else run();
+        cancellation(control);
+    };
+    if (control.heavyJob) control.heavyJob->setStage(HeavyJobPhase::preparing);
+    engine::Session::LoadProgress progress;
+    hostStep([&] {
+        if (!session.beginLoadFromSnapshot(store, std::move(loader), spec)) return false;
+        progress = session.loadProgress();
+        return true;
+    });
+    if (afterModel) afterModel(session);
+    while (progress.completedDevices < progress.totalDevices) {
+        if (control.heavyJob)
+            control.heavyJob->setStage(HeavyJobPhase::loadingDevices, progress.completedDevices,
+                                       progress.totalDevices, progress.nextDevice);
+        hostStep([&] {
+            if (!session.loadNextDevice(store)) return false;
+            progress = session.loadProgress();
+            return true;
+        });
+    }
+    if (control.heavyJob)
+        control.heavyJob->setStage(HeavyJobPhase::buildingGraph, progress.completedDevices, progress.totalDevices);
+    hostStep([&] { return session.finishLoad(store); });
+    if (control.heavyJob) control.heavyJob->setStage(HeavyJobPhase::rendering);
 }
 
 Result renderWav(Job job, engine::DeviceLoader loader, Control control,
@@ -470,7 +656,8 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
         validate(job);
         if (job.niStems) throw std::invalid_argument("renderWav requires a WAV job; use renderNiStems for NI Stems");
         StoreError error = StoreError::Ok;
-        auto store = Store::open(job.project, error, true);
+        const auto& sourceProject = control.pinnedProject ? control.pinnedProject->path() : job.project;
+        auto store = Store::open(sourceProject, error, true);
         if (!store || error != StoreError::Ok) throw std::runtime_error(std::string("open export project: ") + toString(error));
         const auto onHost = [&](std::function<void()> action) {
             if (control.onHost) control.onHost(std::move(action));
@@ -504,10 +691,11 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
             renderSpec.performanceState=false;
             renderSpec.exporting=true;
             renderSpec.synchronousClipReads=true;
-            onHost([&] {
-                if (!session.load(*store, std::move(loader), renderSpec))
-                    throw std::runtime_error(session.error());
-            });
+            detail::loadOfflineSession(session, *store, std::move(loader), renderSpec, control,
+                [&](const engine::Session& candidate) {
+                    auto why = offlineAdmissionError(candidate.model(), std::span(&job.source, 1), control.offlineAdmission);
+                    if (!why.empty()) throw std::runtime_error(std::move(why));
+                });
             auto blockingProblems = session.exportBlockingProblems();
             // SC-479: what plays must be in the file. A plug-in the playing
             // engine holds that refused a second instance (one instance per
@@ -519,6 +707,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
                         " plays in the song but could not be loaded a second time for the export" +
                         (entry->error.empty() ? std::string() : ": " + entry->error));
             }
+            unavailableDevices(session, job, control.offlineAdmission, blockingProblems, result.warnings);
             if (session.stats().skipped || !blockingProblems.empty()) {
                 std::string why = "Some parts of this song cannot be exported";
                 for (const auto& problem : blockingProblems) why += "\n" + problem;
@@ -547,6 +736,11 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
                 job.session.sampleRate, job.regionId, names};
             snapshot.commit();
         }
+        if (control.onWarning)
+            for (const auto& warning : result.warnings) {
+                cancellation(control);
+                control.onWarning(warning);
+            }
         const auto* suffix = pcmSuffix(job.container);
         if (job.container == PcmContainer::Aiff)
             audio::validateAiffSize(static_cast<std::uint64_t>(job.endSample - job.beginSample),
@@ -600,12 +794,17 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
         const double totalWork = static_cast<double>(leadingSilence) +
                                  static_cast<double>((std::max)(std::int64_t{0}, rawEnd)) +
                                  2.0 * static_cast<double>(total) * passes; // encode and measure each pass
+        const bool background = control.offlineAdmission == OfflineAdmission::Background;
+        BackgroundBudget budget;
         double workDone = 0;
         auto advanceWork = [&](std::uint32_t frames) {
-            if (!control.wavProgress) return;
+            if (background) budget.yieldIfNeeded();
+            if (!control.wavProgress && !control.heavyJob) return;
             workDone += frames;
             // Keep the last percentage for verification and publication.
-            control.wavProgress(id, (std::min)(workDone / totalWork, 0.99));
+            const auto fraction = (std::min)(workDone / totalWork, 0.99);
+            if (control.heavyJob) control.heavyJob->setProgress(fraction);
+            if (control.wavProgress) control.wavProgress(id, fraction);
             cancellation(control);
         };
         auto progress = [&](std::uint32_t frames) {
@@ -691,12 +890,16 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
         },advanceWork);
         else writer->close();
         cancellation(control);
+        if (control.heavyJob) control.heavyJob->setStage(HeavyJobPhase::finalizing);
         auto delivery = staged;
         if (job.container == PcmContainer::Aiff) {
             delivery = stage.path / "render.aiff";
-            audio::writeAiffFromWav(staged, delivery, [&] { cancellation(control); });
+            audio::writeAiffFromWav(staged, delivery, [&] {
+                cancellation(control);
+                if (background) budget.yieldIfNeeded();
+            });
         }
-        detail::publishVerifiedOutput(delivery, result, control, "export destination already exists");
+        detail::publishVerifiedOutput(delivery, result, control, "export destination already exists", id);
         if (control.wavProgress) {
             // A display update cannot change the state of the published file.
             try { control.wavProgress(id, 1.0); } catch (...) {}
@@ -903,6 +1106,7 @@ std::string serializeRunManifest(const RunReport& run) {
                 {"error", result.error}, {"publication", nullptr}, {"stage_cleanup", nullptr},
                 {"normalization", nullptr},
                 {"resolved_snapshot", nullptr}, {"ni_stem_snapshots", Json::array()}, {"media_verification", nullptr}};
+            if (result.projectStale) value["project_stale"] = true;
             if(result.replacement) {
                 const auto& binding=*result.replacement;
                 value["replacement_preflight"]={{"target",media::pathUtf8(binding.target)},
@@ -1008,6 +1212,7 @@ void Queue::run(engine::DeviceLoader loader, Control control, const QueueObserve
         Result result;
         try {
             Control active = control;
+            if (observer.pinnedProject) active.pinnedProject = observer.pinnedProject(id);
             // A global stop ends the run. A member stop affects only this
             // invocation of the renderer, including its file publication.
             std::stop_source either{std::nostopstate};

@@ -5,8 +5,9 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
 
-#include <algorithm>
 #include <exception>
+#include <stdexcept>
+#include <utility>
 
 namespace adi::control {
 namespace {
@@ -31,10 +32,19 @@ std::optional<JobReadSet> stemReads(Store& store, const media::SeparationResult&
     }
 }
 
+bool stemReadsMatch(Store& store, const media::SeparationResult& source, const JobReadSet& expected) {
+    const auto current = stemReads(store, source);
+    return current && *current == expected;
+}
+
 }  // namespace
 
 std::optional<std::stop_token> startStemJob(JobBook& jobs, std::string_view id, Store& store,
                                             const media::SeparationResult& source) {
+    if (store.readOnly()) {
+        (void)jobs.fail(id, "the stem project is read-only");
+        return std::nullopt;
+    }
     auto reads = stemReads(store, source);
     if (!reads) {
         (void)jobs.fail(id, "the stem source is unavailable");
@@ -43,19 +53,28 @@ std::optional<std::stop_token> startStemJob(JobBook& jobs, std::string_view id, 
     return jobs.start(id, std::move(*reads));
 }
 
-std::optional<JobInfo> finishStemJob(JobBook& jobs, std::string_view id, Store& store,
-                                     const media::SeparationResult& result,
+StemJobProposal::StemJobProposal(JobInfo job, media::SeparationResult result)
+    : job_(std::move(job)), result_(std::move(result)) {}
+
+std::optional<StemJobProposal> finishStemJob(JobBook& jobs, std::string_view id, Store& store,
+                                            media::SeparationResult result) {
+    auto offered = jobs.offer(id, [&](const JobReadSet& expected) { return stemReadsMatch(store, result, expected); });
+    if (!offered || offered->state != JobState::AwaitingReview) return std::nullopt;
+    return StemJobProposal(std::move(*offered), std::move(result));
+}
+
+std::optional<JobInfo> acceptStemJob(JobBook& jobs, std::string_view owner, Store& store,
+                                     const StemJobProposal& proposal,
                                      const media::SeparationImportOptions& options, Actor actor) {
-    return jobs.complete(id, [&](const JobReadSet& expected) {
-        const auto current = stemReads(store, result);
-        return current && std::equal(current->begin(), current->end(), expected.begin(), expected.end(),
-                                    [](const JobRead& a, const JobRead& b) {
-            return a.key == b.key && a.version == b.version;
-        });
+    const auto& result = proposal.result();
+    media::PreparedSeparation prepared;
+    return jobs.accept(owner, proposal.job().id, [&](const JobReadSet& expected) {
+        if (!stemReadsMatch(store, result, expected)) return false;
+        prepared = media::prepareSeparatedStems(store, result, options);
+        if (!prepared.ready()) throw std::runtime_error(prepared.error());
+        return stemReadsMatch(store, result, expected);
     }, [&] {
-        auto prepared = media::prepareSeparatedStems(store, result, options);
-        return prepared.ready() &&
-               media::commitSeparatedStems(store, prepared, options.documentGeneration, actor).ok;
+        return media::commitSeparatedStems(store, prepared, options.documentGeneration, actor).ok;
     });
 }
 

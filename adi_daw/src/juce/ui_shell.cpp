@@ -1290,8 +1290,12 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     if (active_ && (active_->mixViewPanel.stack.hasToolbarFocus() || active_->mixViewPanel.hasAnalyzerControlFocus() ||
                     active_->mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
         info.setActive(false);
+    if (active_ && !active_->isEnabled())
+        info.setActive(false);
 }
 bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, bool allowComputerMidi) {
+    if (!root.isEnabled())
+        return true;
     activate(root);
     const auto *mappings = manager.getKeyMappings();
     if (root.browser.list.hasKeyboardFocus(true)) {
@@ -1414,6 +1418,23 @@ StatusBar::StatusBar(AdiRootComponent &root) : root_(root) {
         else
             root_.showPlaybackProblems();
     };
+    addChildComponent(showExportedFile);
+    showExportedFile.setTitle("Show Exported File");
+    showExportedFile.onClick = [this] {
+        if (exportedFile_.empty())
+            return;
+        const juce::File file(juce::String::fromUTF8(media::pathUtf8(exportedFile_).c_str()));
+        if (!file.existsAsFile()) {
+            finishExport("The exported file is no longer on disk.");
+            return;
+        }
+        if (revealExportedFile)
+            revealExportedFile(exportedFile_);
+        else
+            file.revealToUser();
+    };
+    addChildComponent(cancelTrackRender);
+    cancelTrackRender.setTitle("Cancel Track Render");
 }
 void StatusBar::setAudioDeviceProblem(juce::String problem) {
     audioDeviceProblem_ = std::move(problem);
@@ -1472,6 +1493,14 @@ void StatusBar::resized() {
     mixerToggle.setBounds(w - 86, 11, 36, 16);
     mixerOptions.setBounds(w - 49, 11, 8, 16);
     auto actions = messageField().withY(11).withHeight(16).reduced(4, 0);
+    if (showExportedFile.isVisible()) {
+        showExportedFile.setBounds(actions.removeFromRight(64));
+        actions.removeFromRight(4);
+    }
+    if (cancelTrackRender.isVisible()) {
+        cancelTrackRender.setBounds(actions.removeFromRight(64));
+        actions.removeFromRight(4);
+    }
     const bool showAudio = audioSettings.isVisible(), showIssues = playbackIssues.isVisible();
     if (showAudio) {
         const int availableWidth = showIssues ? actions.getWidth() / 2 : actions.getWidth();
@@ -1526,10 +1555,42 @@ juce::Rectangle<float> StatusBar::clipViewFrame() const {
             std::max(2.f, inner.getWidth() * static_cast<float>(to - from)), inner.getHeight() + 2.f};
 }
 void StatusBar::setExportProgress(std::optional<int> percent) {
+    if (percent)
+        setExportedFile({});
     if (exportPercent_ == percent)
         return;
     exportPercent_ = percent;
     exportProgressText_ = percent ? "Exporting " + juce::String(*percent) + "%" : juce::String{};
+    repaint();
+}
+void StatusBar::finishExport(std::string message, std::filesystem::path output) {
+    setExportProgress(std::nullopt);
+    setExportedFile(std::move(output));
+    root_.say(std::move(message));
+}
+void StatusBar::setTrackRenderProgress(juce::String text, bool canCancel) {
+    if (trackRenderProgress_ == text && cancelTrackRender.isEnabled() == canCancel)
+        return;
+    const bool relayout = trackRenderProgress_.isEmpty() != text.isEmpty();
+    trackRenderProgress_ = std::move(text);
+    cancelTrackRender.setVisible(trackRenderProgress_.isNotEmpty());
+    cancelTrackRender.setEnabled(canCancel);
+    if (relayout)
+        resized();
+    repaint();
+}
+void StatusBar::setExportedFile(std::filesystem::path output) {
+    if (!output.is_absolute())
+        output.clear();
+    if (output == exportedFile_)
+        return;
+    exportedFile_ = std::move(output);
+    showExportedFile.setVisible(!exportedFile_.empty());
+    if (showExportedFile.isVisible()) {
+        const auto filename = juce::String::fromUTF8(media::pathUtf8(exportedFile_.filename()).c_str());
+        showExportedFile.setTooltip("Show " + filename + " in its folder.");
+    }
+    resized();
     repaint();
 }
 void StatusBar::paint(juce::Graphics &g) {
@@ -1596,10 +1657,15 @@ void StatusBar::paint(juce::Graphics &g) {
     g.setColour(look::text);
     g.setFont(look::font(look::fontHeading));
     const auto actionWidth = (audioSettings.isVisible() ? audioSettings.getWidth() + 4 : 0) +
-                             (playbackIssues.isVisible() ? playbackIssues.getWidth() + 4 : 0);
+                             (playbackIssues.isVisible() ? playbackIssues.getWidth() + 4 : 0) +
+                             (showExportedFile.isVisible() ? showExportedFile.getWidth() + 4 : 0) +
+                             (cancelTrackRender.isVisible() ? cancelTrackRender.getWidth() + 4 : 0);
     auto textArea = message.reduced(8, 0).withTrimmedRight(actionWidth);
     if (exportProgressText_.isNotEmpty())
         g.drawText(exportProgressText_, textArea.removeFromLeft(128), juce::Justification::centredLeft);
+    if (trackRenderProgress_.isNotEmpty())
+        g.drawText(trackRenderProgress_, textArea.removeFromLeft(std::max(250, textArea.getWidth() / 2)),
+                   juce::Justification::centredLeft);
     g.drawText(messageText(), textArea, juce::Justification::centredLeft);
     // The selected track's name, as Live shows it at the right.
     const auto rows = root_.arrangement.geometry.rows(root_.reader());
@@ -2414,6 +2480,8 @@ void AdiRootComponent::paintOverChildren(juce::Graphics &g) {
     }
 }
 bool AdiRootComponent::keyPressed(const juce::KeyPress &key) {
+    if (!isEnabled())
+        return true;
     // With Use Tab Key to Move Focus off, Shift+Tab switches the Detail View.
     // Tab's Arrangement/Session switch waits for Session View.
     const auto mods = key.getModifiers();
@@ -6315,6 +6383,8 @@ juce::File AdiRootComponent::writeKeyboardReference() const {
     return file.replaceWithText(html, false, false, "\n") ? file : juce::File();
 }
 bool AdiRootComponent::command(int id) {
+    if (!isEnabled())
+        return false;
     if ((mixViewPanel.stack.hasToolbarFocus() || mixViewPanel.hasAnalyzerControlFocus() ||
          mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
         return false;
@@ -7308,6 +7378,8 @@ void followTooltips(juce::Component &window, const AppCommands &commands,
     }
 }
 bool AdiWindow::keyPressed(const juce::KeyPress &key, juce::Component *) {
+    if (!root_->isEnabled())
+        return true;
 #if !JUCE_MAC
     // Alt and a menu's first letter opens it (§42.28); JUCE's menus then take the arrows,
     // to move through a menu and on to its neighbours, and Enter.

@@ -158,6 +158,13 @@ class ProjectDocument final : public engine::BlockProcessor {
     // mark it stale. A hard storage failure is reported separately in error().
     bool capturePluginState(std::optional<std::int64_t> deviceId = {});
     const std::string &pluginStateWarning() const noexcept { return pluginStateWarning_; }
+    // Stopped export holds the owner gate while awaiting Stop. Wait for the
+    // driver's acknowledgement before capturing the device state and pinning.
+    bool beginExport();
+    bool exportReady() const noexcept;
+    bool captureExportState();
+    void endExport() noexcept;
+    bool exporting() const noexcept { return store_->exportInProgress(); }
     // Structural edits require the device's live state before they proceed.
     bool requirePluginState();
     bool synchronise();
@@ -310,6 +317,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool bounceTrackToNewTrack(std::int64_t track);
     bool bounceTrackInPlace(std::int64_t track);
     bool trackRenderRunning() const noexcept { return trackRender_ != nullptr; }
+    bool trackRenderWaitingForStop() const noexcept;
+    void cancelTrackRender() noexcept;
     std::optional<std::string> takeTrackRenderStatus();
     // A device edit from the strip (enable, remove, panel), as one op.
     bool deviceAction(const std::string &op, Payload payload);
@@ -442,6 +451,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool startTrackRender(TrackRenderKind, std::int64_t track);
     void pollTrackRender();
     void stopTrackRender();
+    bool refuseDuringExport();
     enum class PresetLoad { Insert, InPlace, Default };
     std::optional<preset::Preset> captureDevicePreset(const DevicePanelData &);
     bool finishInsert(PreparedBuiltinInsert, const preset::Identity &);

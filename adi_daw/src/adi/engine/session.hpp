@@ -212,6 +212,9 @@ public:
     /// device steps or destroy the candidate to cancel. It becomes playable
     /// only after finishLoad publishes its first graph.
     bool beginLoad(const Store&, DeviceLoader, SessionSpec);
+    /// Offline staging against a read-only Store in a transaction owned by
+    /// the caller. Hold that exact transaction through finishLoad.
+    bool beginLoadFromSnapshot(const Store&, DeviceLoader, SessionSpec);
     [[nodiscard]] LoadProgress loadProgress() const noexcept;
     bool loadNextDevice(const Store&);
     bool finishLoad(const Store&);
@@ -577,7 +580,8 @@ private:
     friend class gesture::EnginePresentation;
     struct TimingView;
     struct PendingLoad;
-    bool prepareLoad(const Store&, DeviceLoader, SessionSpec, bool staged);
+    enum class LoadMode { synchronous, current, borrowedSnapshot };
+    bool prepareLoad(const Store&, DeviceLoader, SessionSpec, LoadMode);
     bool checkLoadRevision(const Store&);
     SourceFn playbackSources(ClipPlayback*, MidiClips*, std::shared_ptr<const TimingView>);
     struct InputMonitors;

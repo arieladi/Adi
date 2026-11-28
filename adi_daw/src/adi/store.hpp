@@ -36,6 +36,7 @@ class Database;
 namespace adi {
 namespace media { struct FileIdentity; class ProjectFileLease; }
 class Store;
+namespace ui { class ProjectDocument; }
 namespace control { [[nodiscard]] std::string projectFileConsentBinding(const Store&); }
 namespace freeze {bool validated(Store&) noexcept;void remember(Store&) noexcept;}
 namespace detail {struct AppliedDomain; struct AppliedSourceAccess;}
@@ -43,6 +44,7 @@ namespace gesture::detail {struct Domain; struct DomainAccess; class NavigationP
 
 // SPEC §2. 0x41444931 == 'ADI1'.
 inline constexpr std::int32_t kApplicationId = 1094994225;
+inline constexpr char kExportEditRefusal[] = "Wait for the export to finish before changing the project.";
 inline constexpr int kSchemaMajor = 1;
 inline constexpr int kSchemaMinor = 23;   // 1.1: ADR-0136; 1.2: remarks (ADR-0131); 1.3: history snapshots (ADR-0128); 1.4: routes, agent requests (ADR-0146); 1.5: the plug-in panel (ADR-0154); 1.6: op clients and clocks (ADR-0161); 1.7: group summing (ADR-0174); 1.8: tuning systems (ADR-0178); 1.9: 44.1 kHz project default (ADR-0203 d18); 1.10: marker notes/prompts (N25); 1.11: split stereo pan (N12); 1.13: retained musical Warp fade domains; 1.14: track recording options; 1.15: return send taps (ADR-0203 d3); 1.16: local clip properties (N33); 1.18: whole-group freeze scope; 1.19: undo checkpoint (ADR-0203 d13); 1.20: content-addressed checkpoint rows (HI-02); 1.21: stored history baselines (HI-02); 1.22: device key taps (DEV-05/MX-24); 1.23: individual send taps (ADR-0245 d10)
 inline constexpr int kUserVersion = kSchemaMajor * 1000 + kSchemaMinor;
@@ -236,6 +238,9 @@ public:
     [[nodiscard]] StoreFileResult collectAndExport(const std::filesystem::path&, bool keepUndoHistory = false) const;
 
     [[nodiscard]] bool readOnly() const { return readOnly_; }
+    /// The live owner guards its durable edits while a stopped export owns this document.
+    [[nodiscard]] bool exportInProgress() const noexcept { return exportInProgress_; }
+    [[nodiscard]] bool exportCaptureActive() const noexcept { return exportCaptureActive_; }
     /// Stable across Save As and copies using the preserve policy. Empty on
     /// an unassigned read-only legacy project or a schema without an identity.
     [[nodiscard]] std::string projectUuid() const;
@@ -327,6 +332,9 @@ private:
     static std::filesystem::path copyBeforeMigration(SQLite::Database&, int fromMinor, std::int64_t now,
                                                       const std::shared_ptr<media::ProjectFileLease>&);
     friend class StoreFileSave;
+    friend class ui::ProjectDocument;
+    bool exportInProgress_ = false;
+    bool exportCaptureActive_ = false;
     CopyState saveCopyImpl(const std::filesystem::path&, StoreFileCollision, StoreCopyPolicy,
                            std::stop_token, StoreSaveKind = StoreSaveKind::copy) const;
     static void renewProjectUuid(SQLite::Database&);

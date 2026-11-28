@@ -406,6 +406,8 @@ add_library(adi_core STATIC
     src/adi/engine/clip_details.cpp
     src/adi/engine/scale_context.cpp
     src/adi/tuning_ops.cpp
+    src/adi/render/heavy_job.cpp
+    src/adi/render/background_budget.cpp
     src/adi/render/queue.cpp
     src/adi/render/freeze_capture.cpp
     src/adi/freeze_fingerprint.cpp
@@ -2234,10 +2236,19 @@ add_executable(adi_render_queue_tests tests/test_render_queue.cpp)
 target_link_libraries(adi_render_queue_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_render_queue_tests COMMAND adi_render_queue_tests)
 
+target_sources(adi_core PRIVATE src/adi/ui/export_destination.cpp)
+add_executable(adi_export_destination_tests tests/test_export_destination.cpp)
+target_link_libraries(adi_export_destination_tests PRIVATE adi_core adi_warnings)
+add_test(NAME adi_export_destination_tests COMMAND adi_export_destination_tests)
+
 # SC-479: exporting while the song plays harms neither the export nor the playback.
 add_executable(adi_export_while_playing_tests tests/test_export_while_playing.cpp)
 target_link_libraries(adi_export_while_playing_tests PRIVATE adi_core adi_warnings Threads::Threads)
 add_test(NAME adi_export_while_playing_tests COMMAND adi_export_while_playing_tests)
+add_executable(adi_background_render_budget_tests tests/test_background_render_budget.cpp)
+target_link_libraries(adi_background_render_budget_tests PRIVATE adi_core adi_warnings Threads::Threads)
+add_test(NAME adi_background_render_budget_tests COMMAND adi_background_render_budget_tests)
+set_tests_properties(adi_background_render_budget_tests PROPERTIES LABELS performance RUN_SERIAL TRUE TIMEOUT 180)
 
 add_executable(adi_normalization_tests tests/test_normalization.cpp)
 target_link_libraries(adi_normalization_tests PRIVATE adi_core adi_warnings)
