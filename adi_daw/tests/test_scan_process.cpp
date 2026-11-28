@@ -405,12 +405,15 @@ void streamedContract(const fs::path& self) {
     DWORD handlesBefore=0;GetProcessHandleCount(GetCurrentProcess(),&handlesBefore);
 #endif
     bool failuresContained=true;
-    std::array<fs::path,3> markers;
+    // The tree fixtures take main's (marker, release) pair: each grandchild is released only after its
+    // runner returned, so a marker means it escaped (see markWhenReleased).
+    std::array<fs::path,3> markers,releases;
     for(unsigned mode=0;mode<markers.size();++mode) {
         markers[mode]=temp.path()/("consumer failure "+std::to_string(mode));
+        releases[mode]=temp.path()/("consumer failure release "+std::to_string(mode));
         unsigned invoked=0;
         const auto start=std::chrono::steady_clock::now();
-        const auto result=runProcessStream(self,{"--fixture","tree",utf8(markers[mode])},[&](std::span<const std::byte>) -> bool {
+        const auto result=runProcessStream(self,{"--fixture","tree",utf8(markers[mode]),utf8(releases[mode])},[&](std::span<const std::byte>) -> bool {
             ++invoked;
             if(mode==1)throw std::runtime_error("owned consumer failure");
             if(mode==2)throw 7;
@@ -419,6 +422,7 @@ void streamedContract(const fs::path& self) {
         failuresContained=failuresContained && result.status==ProcessStatus::ConsumerFailed &&
             result.bytesDelivered==0 && invoked==1 && std::chrono::steady_clock::now()-start<2s;
     }
+    for(const auto& release:releases)std::ofstream(release)<<"go";
     std::this_thread::sleep_for(600ms);
     for(const auto& marker:markers)failuresContained=failuresContained && !fs::exists(marker);
     check(failuresContained,"refusal and standard/nonstandard consumer exceptions kill/wait child and contain descendants");
@@ -447,11 +451,12 @@ void streamedContract(const fs::path& self) {
     const auto slow=runProcessStream(self,{"--fixture","binary"},[](std::span<const std::byte>) {std::this_thread::sleep_for(150ms);return true;},options);
     check(slow.status==ProcessStatus::TimedOut,"stream deadline is checked after cooperative consumer returns");
     options.timeout=30s;
-    const auto exitMarker=temp.path()/"stream exit marker";
+    const auto exitMarker=temp.path()/"stream exit marker",exitRelease=temp.path()/"stream exit release";
     fragments.clear();
-    const auto exitTree=runProcessStream(self,{"--fixture","exit-tree",utf8(exitMarker)},[&](std::span<const std::byte> chunk) {
+    const auto exitTree=runProcessStream(self,{"--fixture","exit-tree",utf8(exitMarker),utf8(exitRelease)},[&](std::span<const std::byte> chunk) {
         fragments.append(reinterpret_cast<const char*>(chunk.data()),chunk.size());return true;
     },options);
+    std::ofstream(exitRelease)<<"go";
     std::this_thread::sleep_for(600ms);
     check(exitTree.succeeded() && fragments=="ready" && !fs::exists(exitMarker),"stream normal exit drains output then contains descendants holding inherited stdout");
     const auto allocated=allocations.load(),io=adi::audio::callbackFileIo.load();calls=0;
