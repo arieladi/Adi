@@ -57,7 +57,9 @@ No stream takes a number by itself: a schema minor, an op name or a register id 
 
 **The Session View's sheet 1** (`win/session-sheet-1`, `proposals/session-1`): his word, "session view looking good as far as i can tell from picture". Open: where the switch between Session and Arrangement sits (drawn as Live's, at the top right of the tracks, with Tab).
 
-**Next free:** ADR-0269; schema minor 1.29; DF-W67, DF-R4, DF-C10, DF-E93; SC-486.
+**His rulings of the evening** are ADR-0269 (the Session View's sheet and switch, the Mix View's place in a chain, take lanes brought forward, Undo), ADR-0270 (an export stops the song; rendering in the background for jobs, Freeze and the bounces, on proof) and ADR-0271 (a song's audio files), all on `win/adr-0269` for the next stack. Three ideas of his panel are parked as DF-E93 to DF-E95.
+
+**Next free:** ADR-0272; schema minor 1.29; DF-W67, DF-R4, DF-C10, DF-E96; SC-486.
 
 ---
 
