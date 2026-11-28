@@ -383,7 +383,8 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     // The explicit planner handles just one grid reset after an ordinary wrap.
     const auto explicitLimit = scheduled && !ordinaryWrapCandidate
         ? static_cast<std::int64_t>(wraps.positions.size()) : 1;
-    if (resets <= explicitLimit || resets > (exactCueTickLimit-restart.tick)/step) return wraps;
+    const auto singleGridGap = oneShotGap && savedSpan > step && resets == 1;
+    if ((!singleGridGap && resets <= explicitLimit) || resets > (exactCueTickLimit-restart.tick)/step) return wraps;
     const auto gridAtEnd = scheduled && savedSpan == step && (looping || untilFirst == untilEnd);
     if (scheduledFadedEnd && !gridAtEnd) return wraps;
     const auto firstGridAtEnd = scheduled && looping && untilEnd == untilFirst;
@@ -506,8 +507,14 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     std::copy_n(ordinaryWraps.data(),ordinaryCount,wraps.positions.data());
     wraps.count = ordinaryCount;
     wraps.positions.data()[wraps.count++] = {demandStartFrame,demandStartTick,restart.sourceTick};
-    wraps.positions.data()[wraps.count++] = {demandStartFrame+period,demandStartTick+step,restart.sourceTick};
-    wraps.demandFrames = static_cast<std::int32_t>(demandStartFrame+period+1-position.frame);
+    if (singleGridGap) {
+        // The inherited reader ends at its crop. The one saved Start only
+        // needs its actual prefix through this callback's exclusive End.
+        wraps.demandFrames = frames;
+    } else {
+        wraps.positions.data()[wraps.count++] = {demandStartFrame+period,demandStartTick+step,restart.sourceTick};
+        wraps.demandFrames = static_cast<std::int32_t>(demandStartFrame+period+1-position.frame);
+    }
     wraps.bounded = true;
     return wraps;
 }
