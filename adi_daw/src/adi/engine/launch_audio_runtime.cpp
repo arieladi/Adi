@@ -77,6 +77,7 @@ struct NativeCueWraps {
     bool bounded = true;
     bool endAtFirstWrap = false;
     std::int32_t demandFrames = 0;
+    std::int64_t carryFadeAt = -1;
 
     [[nodiscard]] std::span<const LaunchWarpPosition> span() const noexcept {
         return {positions.data(),count};
@@ -272,7 +273,8 @@ NativeCueWraps nativeCueRepeat(const LaunchBlock& block, const LaunchSlot& slot,
 
 NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const LaunchSlot& slot,
     LaunchWarpPosition position, std::int32_t frames, const LaunchSourceCue& cue, bool scheduled,
-    const LaunchWarpSource& pages, std::uint32_t fixedTempoBpm, std::uint32_t rate) noexcept {
+    const LaunchWarpSource& pages, std::uint32_t fixedTempoBpm, std::uint32_t rate,
+    bool allowCarriedFade = false) noexcept {
     auto wraps = nativeCueRepeat(block,slot,position,frames,cue,scheduled);
     const auto singleEnd = !scheduled && wraps.bounded && wraps.count == 1;
     const auto looping = slot.loopEndTick > slot.loopStartTick;
@@ -396,11 +398,13 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
         const auto inheritedEnd = ordinaryCount == 0 ? first : ordinaryWraps.data()[0].frame;
         if (fadedEndRepeat) {
             // At an exact natural End the tail repeats End-1. Both endpoint
-            // samples are already in the admitted ranges. Keep each tail
-            // inside the callback that owns the reservation.
+            // samples are already in the admitted ranges.
             const auto fadeFrames = launchFadeFrames(rate);
+            const auto lastReset = next-period;
+            const auto spills = end-lastReset < fadeFrames;
             if (!pages.player().sourceEndsAt(sourceEnd) || inherited.endFrame != first || saved.endFrame != first+period ||
-                period < fadeFrames || end-(next-period) < fadeFrames) return wraps;
+                period < fadeFrames || (spills && !allowCarriedFade)) return wraps;
+            if (spills) wraps.carryFadeAt = lastReset;
         } else if (inherited.endFrame < inheritedEnd || saved.endFrame <= first+period) {
             // Leave a sample past each scheduled span for independent End rounding.
             return wraps;
@@ -1318,6 +1322,8 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
         auto& ranges = ranges_.data()[index];
         ranges.size = 0;
         ranges.tailCount = 0;
+        ranges.carriedFade.reset();
+        ranges.carryFadeAt = -1;
     }
     const auto frames = block.frames;
     active_ = frames > 0 && frames <= maxFrames_ && transport.playing();
@@ -1540,9 +1546,12 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             const auto cueFrames = linkedLoop ? call.runtime.maxFrames_ : remaining;
             const auto stableClock = !call.runtime.beforeClock_ && !call.arrangementLoop;
             const auto fixedScheduled = scheduled && stableClock;
+            const auto canCarryFade = cueAdmission == LaunchCueAdmission::HeldRepeat && target.fade &&
+                pcm->stereoOutput() && call.runtime.tracks_.size() == 1 && !call.driver.tails_.empty() &&
+                rendered->tailCount == 0 && call.driver.tailCount_ == 0 && call.offset == 0 && call.block.frames == call.frames;
             const auto wraps = nativeRepeat
                 ? stableClock ? nativeCueRepeatWithIntegralPeriod(call.block,target,position,cueFrames,cue,
-                    scheduled,*nativePages,call.fixedTempoBpm,pcm->rate())
+                    scheduled,*nativePages,call.fixedTempoBpm,pcm->rate(),canCarryFade)
                     : nativeCueRepeat(call.block,target,position,cueFrames,cue,scheduled)
                 : (linkedLoop || nativeImmediate || fixedScheduled) ? nativeCueWrapsWithIntegralLap(call.block,target,position,cueFrames,*nativePages,
                                                  call.fixedTempoBpm,pcm->rate(),cueAdmission)
@@ -1551,6 +1560,7 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             const auto demandFrames = wraps.demandFrames > 0 ? wraps.demandFrames : cueFrames;
             if (!pcm->reserveWarpCue(position,demandFrames,wraps.span(),wraps.endAtFirstWrap)) return false;
             rendered->warpCuePages = nativePages;
+            rendered->carryFadeAt = wraps.carryFadeAt;
             return true;
         }
         if (!pcm) return !physical;
@@ -1767,6 +1777,10 @@ bool LaunchAudioRuntime::addTail(LaunchAudioDriver::Tail& tail, std::int32_t off
     const auto length = static_cast<std::int32_t>(std::min<std::int64_t>(frames, duration - tail.elapsed));
     auto warp = tail.warp;
     warp.frame += std::min(tail.elapsed, std::numeric_limits<std::int64_t>::max()-warp.frame);
+    // The driver compacts its tail vector before overlay. Keep this callback's
+    // sample value with the render index, independent of the driver's slots.
+    if (tail.heldEndpoint && !ranges.carriedFade)
+        ranges.carriedFade = TrackRanges::CarriedFade{ranges.tailCount,*tail.heldEndpoint};
     ranges.tails.data()[ranges.tailCount++] = {
         {offset, length, pcm, source, tail.velocity, tail.elapsed, warp, tail.sourceEndFrame}, tail.fadeInAtExit};
     tail.elapsed += length;
@@ -1802,6 +1816,24 @@ void LaunchAudioRuntime::fadeOut(LaunchAudioDriver& driver, const LaunchAudioPro
         media.pcmRevision(), {edge.sample,edge.oldClockAnchorTick,edge.oldClockAnchorSourceTick}, pinned, sourceEnd};
     if (addTail(tail, offset, frames - offset) && driver.tailCount_ < driver.tails_.size()) {
         if (pinned) pinned->leases.fetch_add(1,std::memory_order_relaxed);
+        const auto* ranges = trackRanges(edge.track);
+        auto* pages = pcm->warpPageReader();
+        if (ranges && pages && ranges->warpCuePages == pages && ranges->carryFadeAt == edge.sample &&
+            edge.oldClip == edge.newClip && edge.oldRun != edge.newRun) {
+            const auto placement = pages->player().launchAt(static_cast<double>(tail.warp.anchorTick),
+                                                           static_cast<double>(tail.warp.anchorSourceTick));
+            if (placement && placement.endFrame == edge.sample) {
+                std::array<float,2> endpoint{};
+                float* channels[]{endpoint.data(),endpoint.data()+1};
+                const AudioIo output{channels,nullptr,2,0,1,0};
+                auto position = tail.warp;
+                position.frame = edge.sample-1;
+                const auto previousUnderruns = pages->underrunSamples();
+                if (pcm->renderWarp(output,0,1,position,1.0,-1) && !pages->readErrors() &&
+                    pages->underrunSamples() == previousUnderruns)
+                    tail.heldEndpoint = endpoint;
+            }
+        }
         driver.tails_.data()[driver.tailCount_++] = tail;
     }
 }
@@ -1943,9 +1975,11 @@ void LaunchAudioRuntime::overlay(std::int64_t track, const NodeIo& node, std::sp
             std::numeric_limits<std::int64_t>::max() - std::max<std::int64_t>(0, tail.range.sourceFrame));
         auto warp = tail.range.warp;
         warp.frame += std::min<std::int64_t>(advance,std::numeric_limits<std::int64_t>::max()-warp.frame);
+        const auto* endpoint = ranges.carriedFade && ranges.carriedFade->rangeIndex == index
+            ? &ranges.carriedFade->endpoint : nullptr;
         mixLaunchAudioTail(io, start, finish - start, *tail.range.pcm, source,
                            tail.range.velocity, tail.range.fadeElapsed + advance, tail.fadeInAtExit, warp,
-                           tail.range.sourceEndFrame);
+                           tail.range.sourceEndFrame,endpoint);
     }
 }
 

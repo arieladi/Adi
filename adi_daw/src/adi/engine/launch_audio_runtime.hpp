@@ -126,6 +126,7 @@ private:
         LaunchWarpPosition warp;
         LaunchPinnedSource* pinned = nullptr;
         std::int64_t sourceEndFrame = -1;
+        std::optional<std::array<float,2>> heldEndpoint{};
     };
     struct Retained {
         std::int64_t track = 0, clip = 0;
@@ -218,6 +219,7 @@ public:
 
 private:
     friend class LaunchAudioDriver;
+    friend struct LaunchAudioCarryTestAccess;
     struct Candidate {
         LaunchSlot slot;
         std::shared_ptr<LaunchPinnedSource> source;
@@ -242,6 +244,12 @@ private:
             std::int64_t fadeInAtExit;
         };
         std::vector<TailRange> tails;
+        struct CarriedFade {
+            std::size_t rangeIndex;
+            std::array<float,2> endpoint;
+        };
+        std::optional<CarriedFade> carriedFade;
+        std::int64_t carryFadeAt = -1;
         std::size_t size = 0;
         std::size_t tailCount = 0;
         LaunchPagedAudio* cuePages = nullptr;

@@ -5,6 +5,7 @@
 #include "adi/audio/warp_map.hpp"
 #include "adi/engine/process.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -65,6 +66,7 @@ public:
 
     [[nodiscard]] std::int64_t clip() const noexcept { return clip_; }
     [[nodiscard]] std::uint32_t rate() const noexcept { return rate_; }
+    [[nodiscard]] bool stereoOutput() const noexcept { return channels_ == 2; }
     [[nodiscard]] bool legacyRaw() const noexcept { return legacyRaw_; }
     [[nodiscard]] std::uint64_t frames() const noexcept {
         return pages_ || followsTempo() ? renderedFrames_ : residentSamples().size() / channels_;
@@ -159,6 +161,7 @@ void renderLaunchAudio(const AudioIo&, std::int32_t offset, std::int32_t frames,
 void mixLaunchAudioTail(const AudioIo&, std::int32_t offset, std::int32_t frames,
                         const LaunchAudioClip&, std::int64_t firstFrame, float velocity,
                         std::int64_t fadeElapsedFrames, std::int64_t fadeInFramesAtStop = -1,
-                        LaunchWarpPosition = {}, std::int64_t sourceEndFrame = -1) noexcept;
+                        LaunchWarpPosition = {}, std::int64_t sourceEndFrame = -1,
+                        const std::array<float,2>* heldEndpoint = nullptr) noexcept;
 
 } // namespace adi::engine

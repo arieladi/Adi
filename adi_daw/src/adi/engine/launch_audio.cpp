@@ -333,7 +333,8 @@ void renderLaunchAudio(const AudioIo& io, std::int32_t offset, std::int32_t fram
 void mixLaunchAudioTail(const AudioIo& io, std::int32_t offset, std::int32_t frames,
                         const LaunchAudioClip& clip, std::int64_t firstFrame, float velocity,
                         std::int64_t fadeElapsedFrames, std::int64_t fadeInFramesAtStop,
-                        LaunchWarpPosition warp, std::int64_t sourceEndFrame) noexcept {
+                        LaunchWarpPosition warp, std::int64_t sourceEndFrame,
+                        const std::array<float,2>* heldEndpoint) noexcept {
     const auto fadeLength = launchFadeFrames(clip.rate());
     const auto end = sourceEndFrame >= 0 ? sourceEndFrame : static_cast<std::int64_t>(clip.frames());
     if (offset < 0 || offset >= io.frames || frames <= 0 || end <= 0 ||
@@ -345,6 +346,23 @@ void mixLaunchAudioTail(const AudioIo& io, std::int32_t offset, std::int32_t fra
     auto stopGain = static_cast<double>(velocity);
     if (fadeInFramesAtStop >= 0 && fadeInFramesAtStop < fadeLength)
         stopGain *= launchFadeGain(fadeInFramesAtStop, fadeLength);
+    if (heldEndpoint && io.numOut <= static_cast<std::int32_t>(heldEndpoint->size())) {
+        for (std::int64_t frame = 0; frame < count; ++frame) {
+            const auto gain = stopGain * (1.0-launchFadeGain(fadeElapsedFrames+frame,fadeLength));
+            for (std::int32_t channel = 0; channel < io.numOut; ++channel) {
+                const auto value = heldEndpoint->data()[channel];
+                if (io.out && io.out[channel]) {
+                    const auto mixed = value*static_cast<float>(gain);
+                    io.out[channel][offset+frame] += mixed;
+                }
+                if (io.out64 && io.out64[channel]) {
+                    const auto mixed = static_cast<double>(value)*gain;
+                    io.out64[channel][offset+frame] += mixed;
+                }
+            }
+        }
+        return;
+    }
     if (clip.renderWarp(io,offset,static_cast<std::int32_t>(count),warp,stopGain,fadeElapsedFrames,true)) return;
     auto* pages = clip.pageReader();
     const auto pageFrames = start >= lastSource - (count - 1) ? lastSource - start + 1 : count;
