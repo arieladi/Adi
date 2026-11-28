@@ -506,7 +506,6 @@ void MpeRouter::route(const Event* events, std::int32_t n, std::int32_t segmentS
                     }
                     control(channel, static_cast<std::uint16_t>(event.paramId), event.value,
                             event.frame, event.noteId, out, true);
-                            events[i].frame, events[i].noteId, out, true);
                 }
                 break;
             }
