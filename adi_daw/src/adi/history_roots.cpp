@@ -1,16 +1,41 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/history_roots.hpp"
 #include "adi/history_compaction.hpp"
+#include "adi/history_content.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <limits>
 #include <stdexcept>
 namespace adi {
+namespace {
+bool installRedoState(OpContext& context, const Payload& payload, std::string& error) {
+    try {
+        history_detail::installCheckpoint(context.store,
+            history_detail::readCheckpointContent(context.db, payload.at("state_hash").get<std::string>()), true);
+        return true;
+    } catch (const std::exception& exception) {
+        error = exception.what();
+        return false;
+    }
+}
+bool captureRedoInverse(OpContext& context, const Payload&, Payload& inverse, std::string& error) {
+    try {
+        inverse = {{"state_hash", history_detail::storeCheckpointContent(
+            context.db, history_detail::checkpointState(context.store))}};
+        return true;
+    } catch (const std::exception& exception) {
+        error = exception.what();
+        return false;
+    }
+}
+} // namespace
 std::span<const OpDescriptor> historyRootOps() {
     static constexpr Field fields[] = {{"state_hash", FieldType::Text, true}};
     static constexpr OpDescriptor descriptors[] = {
         {"history.root", "Stored history baseline (internal metadata)", Scope::Read,
-         EngineImpact::None, fields, false, false, nullptr, nullptr, ""}};
+         EngineImpact::None, fields, false, false, nullptr, nullptr, ""},
+        {history_detail::kRestoreRedoOp, "Restore the recorded state of a kept Redo line", Scope::Edit,
+         EngineImpact::RequiresPause, fields, false, false, installRedoState, captureRedoInverse, ""}};
     return descriptors;
 }
 namespace history_detail {

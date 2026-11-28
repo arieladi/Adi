@@ -11,11 +11,13 @@
 
 #include "adi/applied_batches.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/digest.hpp"
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
 #include "adi/take_lane_ops.hpp"
+#include "adi/transport_settings.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
@@ -141,6 +143,145 @@ void testTransactionUndoesAsOne() {
 
     check(h.redo().ok, "one redo brings them all back");
     check(trackCount(*s) == 3, "three again");
+}
+
+void testKeptRedoRestoresRecordedState() {
+    section("ADR-0269 d11: restore the recorded state of a kept Redo line");
+    Scratch sc("kept_redo");
+    const auto path = sc / "p.adi";
+    auto s = project(path);
+    if (!s) return;
+    const auto request = [](std::string type, Payload payload) {
+        OpRequest op;
+        op.opType = std::move(type);
+        op.payload = std::move(payload);
+        return op;
+    };
+    const auto sample = sc / "kept.wav";
+    {
+        std::array<float, 64> silence{};
+        audio::WavWriter writer(sample, 48000, 1, audio::WavFormat::Float32);
+        writer.write(silence.data(), static_cast<std::uint32_t>(silence.size()));
+        writer.close();
+    }
+    OpJournal journal(*s);
+    History history(*s);
+    check(journal.commit(mkTrack(1, "Base")).ok, "the common ancestor commits");
+    OpRequest mediaRequest;
+    if (!media::prepareImport(*s, sample, 7, 0, mediaRequest).ok) {
+        check(false, "the future Redo line references a collected WAV");
+        return;
+    }
+    auto audioTrack = mkTrack(2, "Original audio track");
+    audioTrack.payload["kind"] = "audio";
+    const std::array recorded{audioTrack, std::move(mediaRequest),
+        request("clip.create", {{"id", 8}, {"track", 2}, {"kind", "audio"}, {"name", "Recorded"},
+                                 {"pos", 0}, {"length", 960}}),
+        request("clip.attachAudio", {{"id", 8}, {"media", 7}, {"frames", 64}})};
+    const auto oldLine = journal.commit(recorded);
+    check(oldLine.ok, "the future Redo line and its media commit together: " + oldLine.error);
+    if (!oldLine.ok) return;
+    const auto original = digestProject(*s).text;
+    const auto oldTip = history.head();
+    check(history.undo().ok && history.canRedo(), "Undo leaves the original line available as Redo");
+    const auto forkPoint = history.head();
+    const auto refusedEdit = mkTrack(2, "Refused fork");
+    CommitOptions refuse;
+    refuse.beforeCommit = [](SQLite::Database&, std::int64_t, std::string&) { return false; };
+    const auto rejected = journal.commit({&refusedEdit, 1}, refuse);
+    check(!rejected.ok && !rejected.keptRedoBranch && history.head() == forkPoint &&
+          history.branches().size() == 1 && history.canRedo(),
+          "failed edit rolls back its kept-line metadata and cannot divert Redo");
+    const auto fork = journal.commit(mkTrack(2, "Different track with the same ID"));
+    check(fork.ok && fork.keptRedoBranch && !history.canRedo(),
+          "a divergent edit returns the lasting kept line: " + fork.error);
+    if (!fork.ok || !fork.keptRedoBranch) return;
+    check(journal.commit(request("track.rename", {{"id", 1}, {"name", "Later name"}})).ok,
+          "a later edit changes the shared ancestor's track");
+    check(journal.commit(request("transport.setMetronome", {{"on", true}})).ok,
+          "an outside-Undo setting changes after the fork");
+    const auto diverged = digestProject(*s).text;
+    const auto divergedHead = history.head();
+    const auto active = journal.currentBranchId();
+    const auto reopen = [&] {
+        s.reset();
+        StoreError error;
+        s = Store::open(path, error);
+        check(s != nullptr, "the project reopens");
+        return s != nullptr;
+    };
+    if (!reopen()) return;
+
+    const auto branchId = *fork.keptRedoBranch;
+    const auto branches = History(*s).branches();
+    const auto kept = std::find_if(branches.begin(), branches.end(), [&](const auto& branch) {
+        return branch.id == branchId;
+    });
+    check(kept != branches.end() && kept->headSeq == oldTip && kept->keptRedoStateHash && !kept->isCurrent,
+          "the inactive line and its immutable state survive reopening");
+    const auto unprepared = History(*s).restoreKeptRedo(branchId);
+    check(!unprepared.ok && unprepared.sessionReloadRequired && History(*s).head() == divergedHead &&
+          digestProject(*s).text == diverged, "restore preflight refuses before any project or head change");
+    struct Recorder final : AppliedObserver {
+        bool reset = false;
+        void committed(std::shared_ptr<const AppliedBatch> batch) override {
+            reset = batch->kind() == AppliedBatchKind::ReplayBaseReset && batch->operations().empty();
+        }
+        void sourceInvalidated(const AppliedSource&, AppliedSourceInvalidation) override {}
+    };
+    const auto observer = std::make_shared<Recorder>();
+    const auto subscription = appliedSource(*s).observe(observer);
+    constexpr auto prepared = History::StoredRestore::SessionReloadPrepared;
+    const auto restored = History(*s).restoreKeptRedo(branchId, prepared);
+    const auto step = History(*s).nextUndo();
+    const auto restoreHead = History(*s).head();
+    check(restored.ok && restored.opsApplied == 1 && restored.sessionReloadRequired &&
+          step && step->opCount == 1 && step->sessionReloadRequired &&
+          step->label.starts_with("Restore Redo Line") && OpJournal(*s).currentBranchId() == active &&
+          OpJournal(*s).recent(1).front().parentSeq == divergedHead,
+          "restore appends one named step on the current branch: " + restored.error);
+    check(subscription.ok && observer->reset, "the committed restore publishes one whole-runtime reset");
+    check(digestProject(*s).text == original && readTransportSettings(*s).metronome,
+          "restore takes the recorded project including clip and media, and keeps the metronome switch");
+    if (!restored.ok || !reopen()) return;
+    const auto refusedUndo = History(*s).undo();
+    const auto refusedMove = History(*s).moveTo(divergedHead);
+    check(!refusedUndo.ok && refusedUndo.sessionReloadRequired && !refusedMove.ok &&
+          refusedMove.sessionReloadRequired && History(*s).head() == restoreHead,
+          "Undo and a history-list move both fence the restore step before mutating");
+    const auto undone = History(*s).undo(prepared);
+    check(undone.ok && undone.sessionReloadRequired && undone.opsApplied == 1 && History(*s).head() == divergedHead &&
+          digestProject(*s).text == diverged && readTransportSettings(*s).metronome,
+          "one Undo after reopening restores the divergent project exactly: " + undone.error);
+    if (!reopen()) return;
+    const auto refusedRedo = History(*s).redo();
+    check(!refusedRedo.ok && refusedRedo.sessionReloadRequired && History(*s).head() == divergedHead,
+          "Redo also requires a prepared reload before changing the project");
+    const auto redone = History(*s).redo(prepared);
+    check(redone.ok && redone.sessionReloadRequired && redone.opsApplied == 1 && History(*s).head() == restoreHead &&
+          digestProject(*s).text == original && readTransportSettings(*s).metronome,
+          "one Redo after reopening restores the recorded state exactly: " + redone.error);
+
+    auto replay = project(sc / "replay.adi");
+    if (!replay) return;
+    const auto base = [&] {
+        SQLite::Transaction sourceRead(s->db());
+        const auto result = History::restoreReplayBase(*s, *replay);
+        sourceRead.commit();
+        return result;
+    }();
+    const auto logs = OpJournal(*s).recent();
+    CommitOptions replayOptions;
+    replayOptions.storedHistoryReloadPrepared = true;
+    bool replayed = base.ok && !base.retainedSeqs.empty();
+    for (const auto seq : base.retainedSeqs) {
+        const auto op = std::find_if(logs.begin(), logs.end(), [&](const auto& row) { return row.seq == seq; });
+        if (op == logs.end()) { replayed = false; break; }
+        const auto edit = request(op->opType, op->payload);
+        if (!OpJournal(*replay).commit({&edit, 1}, replayOptions).ok) { replayed = false; break; }
+    }
+    check(replayed && digestProject(*replay).text == original,
+          "replay copies the immutable state required by the recorded restore step");
 }
 
 void testLoopPassUndoGroups() {
@@ -638,6 +779,7 @@ int runAll() {
     std::printf("adi_history_tests -- SPEC 8.2, ADR-0003/0021/0030\n\n");
     testUndoRedoRoundTrip();
     testTransactionUndoesAsOne();
+    testKeptRedoRestoresRecordedState();
     testLoopPassUndoGroups();
     testSurvivesRestart();
     testForkPreservesTheAbandonedLine();

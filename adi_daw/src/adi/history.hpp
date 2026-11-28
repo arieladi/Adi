@@ -49,6 +49,7 @@ public:
         std::string label;     // what the undo menu shows
         std::string actor;     // 'user', 'agent', ...
         std::string actorDetail;
+        bool sessionReloadRequired = false;
     };
 
     [[nodiscard]] bool canUndo() const { return nextUndo().has_value(); }
@@ -68,8 +69,8 @@ public:
         bool sessionReloadRequired = false;
     };
 
-    Result undo();
-    Result redo();
+    Result undo(StoredRestore = StoredRestore::Refuse);
+    Result redo(StoredRestore = StoredRestore::Refuse);
 
     /// NULL means the branch is at its root: nothing done, nothing to undo.
     [[nodiscard]] std::optional<std::int64_t> head() const;
@@ -81,6 +82,7 @@ public:
         bool isCurrent = false;
         std::int64_t createdUtc = 0;
         std::optional<std::string> storedStateHash = std::nullopt;
+        std::optional<std::string> keptRedoStateHash = std::nullopt;
     };
     [[nodiscard]] std::vector<Branch> branches() const;
 
@@ -100,6 +102,10 @@ public:
     /// replaying forward. The departing branch keeps its head, and an unheld
     /// redo tip gets its own system branch if the destination leaves it behind.
     Result switchToBranch(std::int64_t branchId, StoredRestore = StoredRestore::Refuse);
+
+    /// Append one Undo step using the immutable state recorded at a Redo fork.
+    /// The active branch stays active and the kept branch remains available.
+    Result restoreKeptRedo(std::int64_t branchId, StoredRestore = StoredRestore::Refuse);
 
     // Caps are project metadata. Setting a policy also compacts atomically.
     UndoCompactionResult setUndoRetentionPolicy(const UndoRetentionPolicy &);

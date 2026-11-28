@@ -4,6 +4,7 @@
 #include "adi/applied_batches_detail.hpp"
 #include "adi/gesture_navigation_detail.hpp"
 #include "adi/history.hpp"
+#include "adi/history_content.hpp"
 #include "adi/history_roots.hpp"
 
 #include "adi/store.hpp"
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <set>
 #include <stdexcept>
 
 namespace adi {
@@ -49,6 +51,12 @@ struct ChainOp {
     std::vector<std::byte> inverse;
     bool hasInverse = false;
 };
+
+bool hasStoredRedoRestore(const std::vector<ChainOp>& ops) {
+    return std::any_of(ops.begin(), ops.end(), [](const ChainOp& op) {
+        return op.opType == history_detail::kRestoreRedoOp;
+    });
+}
 
 std::vector<std::byte> blobOf(const SQLite::Column& c) {
     if (c.isNull()) return {};
@@ -198,6 +206,31 @@ bool namedSnapshotHoldsRoot(SQLite::Database& db, std::int64_t seq) {
     return held.executeStep();
 }
 
+bool requiresReloadBetween(SQLite::Database& db, std::optional<std::int64_t> from,
+                           std::optional<std::int64_t> to) {
+    if (from == to) return false;
+    if (history_detail::rootForPoint(db, from) != history_detail::rootForPoint(db, to))
+        return true;
+    // A recorded restore is only executed when it is on exactly one side of
+    // the common ancestor. A restore in the shared ancestry is not traversed.
+    SQLite::Statement query(db, R"sql(
+        WITH RECURSIVE
+        departing(seq, parent) AS (
+            SELECT seq,parent_seq FROM ops WHERE seq=?1
+            UNION SELECT o.seq,o.parent_seq FROM ops o JOIN departing d ON o.seq=d.parent),
+        arriving(seq, parent) AS (
+            SELECT seq,parent_seq FROM ops WHERE seq=?2
+            UNION SELECT o.seq,o.parent_seq FROM ops o JOIN arriving a ON o.seq=a.parent)
+        SELECT 1 FROM ops WHERE op_type=?3 AND
+            (seq IN (SELECT seq FROM departing)) <> (seq IN (SELECT seq FROM arriving))
+        LIMIT 1
+    )sql");
+    if (from) query.bind(1, *from); else query.bind(1);
+    if (to) query.bind(2, *to); else query.bind(2);
+    query.bind(3, std::string(history_detail::kRestoreRedoOp));
+    return query.executeStep();
+}
+
 /// Rewinds from `from` to the common ancestor with `to`, then replays forward
 /// to `to`. The caller holds the transaction and moves the head afterwards.
 ///
@@ -316,6 +349,7 @@ std::optional<History::Step> History::nextUndo() const {
         s.firstSeq = ops.front().seq;
         s.lastSeq = ops.back().seq;
         s.opCount = static_cast<int>(ops.size());
+        s.sessionReloadRequired = hasStoredRedoRestore(ops);
         // The label users see is the transaction's, which is the first op's.
         SQLite::Statement lb(db, "SELECT label FROM ops WHERE seq = ?");
         lb.bind(1, s.firstSeq);
@@ -348,13 +382,14 @@ std::optional<History::Step> History::nextRedo() const {
         s.firstSeq = ops.front().seq;
         s.lastSeq = ops.back().seq;
         s.opCount = static_cast<int>(ops.size());
+        s.sessionReloadRequired = hasStoredRedoRestore(ops);
         return s;
     } catch (const std::exception&) {
         return std::nullopt;
     }
 }
 
-History::Result History::undo() {
+History::Result History::undo(StoredRestore access) {
     Result r;
     if (!mutationAllowed(store_, r.error)) return r;
     auto navigation = gesture::detail::beginNavigation(store_);
@@ -363,6 +398,11 @@ History::Result History::undo() {
 
     const auto step = nextUndo();
     if (!step) { r.error = "nothing to undo"; return r; }
+    r.sessionReloadRequired = step->sessionReloadRequired;
+    if (r.sessionReloadRequired && access != StoredRestore::SessionReloadPrepared) {
+        r.error = "this Undo step requires a prepared document reload";
+        return r;
+    }
 
     auto& db = store_.db();
     OpContext ctx{store_, db};
@@ -371,7 +411,8 @@ History::Result History::undo() {
         // them would leave the project changed and the head disagreeing, and
         // the next undo would then act on the wrong transaction.
         SQLite::Transaction txn(db);
-        detail::AppliedBatchBuilder applied(store_, AppliedBatchKind::Undo, head());
+        detail::AppliedBatchBuilder applied(store_, r.sessionReloadRequired ? AppliedBatchKind::ReplayBaseReset
+                                                                            : AppliedBatchKind::Undo, head());
 
         const auto ops = txnOps(db, step->txnId);
 
@@ -385,7 +426,7 @@ History::Result History::undo() {
                 return r;   // rolls back
             }
             std::string err;
-            if (!applyOne(ctx, *it, /*asInverse=*/true, err, &applied)) {
+            if (!applyOne(ctx, *it, /*asInverse=*/true, err, r.sessionReloadRequired ? nullptr : &applied)) {
                 r.error = "undoing " + it->opType + ": " + err;
                 return r;
             }
@@ -421,7 +462,7 @@ History::Result History::undo() {
     }
 }
 
-History::Result History::redo() {
+History::Result History::redo(StoredRestore access) {
     Result r;
     if (!mutationAllowed(store_, r.error)) return r;
     auto navigation = gesture::detail::beginNavigation(store_);
@@ -430,19 +471,25 @@ History::Result History::redo() {
 
     const auto step = nextRedo();
     if (!step) { r.error = "nothing to redo"; return r; }
+    r.sessionReloadRequired = step->sessionReloadRequired;
+    if (r.sessionReloadRequired && access != StoredRestore::SessionReloadPrepared) {
+        r.error = "this Redo step requires a prepared document reload";
+        return r;
+    }
 
     auto& db = store_.db();
     OpContext ctx{store_, db};
     try {
         SQLite::Transaction txn(db);
-        detail::AppliedBatchBuilder applied(store_, AppliedBatchKind::Redo, head());
+        detail::AppliedBatchBuilder applied(store_, r.sessionReloadRequired ? AppliedBatchKind::ReplayBaseReset
+                                                                            : AppliedBatchKind::Redo, head());
 
         const auto ops = txnOps(db, step->txnId);
         // Forward order, forward payloads -- redo replays what was originally
         // done, it does not invert anything.
         for (const auto& o : ops) {
             std::string err;
-            if (!applyOne(ctx, o, /*asInverse=*/false, err, &applied)) {
+            if (!applyOne(ctx, o, /*asInverse=*/false, err, r.sessionReloadRequired ? nullptr : &applied)) {
                 r.error = "redoing " + o.opType + ": " + err;
                 return r;
             }
@@ -484,11 +531,56 @@ std::vector<History::Branch> History::branches() const {
             b.createdUtc = st.getColumn(4).getInt64();
             if (b.headSeq)
                 b.storedStateHash = history_detail::storedRootHash(store_.db(), *b.headSeq);
+            b.keptRedoStateHash = history_detail::keptRedoStateHash(store_.db(), b.id);
             out.push_back(std::move(b));
         }
     } catch (const std::exception&) {
     }
     return out;
+}
+
+History::Result History::restoreKeptRedo(std::int64_t branchId, StoredRestore access) {
+    Result result;
+    if (!mutationAllowed(store_, result.error)) return result;
+    if (store_.readOnly()) { result.error = "project is open read-only"; return result; }
+    try {
+        auto& db = store_.db();
+        SQLite::Statement branch(db, "SELECT name FROM op_branches WHERE id=?");
+        branch.bind(1, branchId);
+        if (!branch.executeStep()) {
+            result.error = "That Redo line is no longer in this project.";
+            return result;
+        }
+        const auto name = branch.getColumn(0).getString();
+        branch.reset();
+        const auto hash = history_detail::keptRedoStateHash(db, branchId);
+        if (!hash) {
+            result.error = "That branch has no recorded Redo state.";
+            return result;
+        }
+        result.sessionReloadRequired = true;
+        if (access != StoredRestore::SessionReloadPrepared) {
+            result.error = "recorded Redo restore requires a prepared document reload";
+            return result;
+        }
+        OpRequest edit;
+        edit.opType = history_detail::kRestoreRedoOp;
+        edit.targetKind = "history_branch";
+        edit.targetId = branchId;
+        edit.payload = {{"state_hash", *hash}};
+        edit.label = "Restore Redo Line" + (name.empty() ? std::string{} : " (" + name + ")");
+        CommitOptions options;
+        options.expectHead = head();
+        options.storedHistoryReloadPrepared = true;
+        const auto commit = journal_.commit({&edit, 1}, options);
+        result.ok = commit.ok;
+        result.error = commit.error;
+        result.txnId = commit.txnId;
+        result.opsApplied = commit.ok ? 1 : 0;
+    } catch (const std::exception& error) {
+        result.error = error.what();
+    }
+    return result;
 }
 
 History::Result History::moveTo(std::optional<std::int64_t> target, std::int64_t nowUtc,
@@ -541,8 +633,7 @@ History::Result History::moveTo(std::optional<std::int64_t> target, std::int64_t
         const auto here = head();
         boundary(here);
         boundary(target);
-        const bool reset =
-            history_detail::rootForPoint(db, here) != history_detail::rootForPoint(db, target);
+        const bool reset = requiresReloadBetween(db, here, target);
         r.sessionReloadRequired = reset;
         if (reset && access != StoredRestore::SessionReloadPrepared) {
             r.error = "stored history point requires a prepared document reload";
@@ -566,7 +657,7 @@ History::Result History::moveTo(std::optional<std::int64_t> target, std::int64_t
             (tip != here || !namedSnapshotHoldsRoot(db, *tip)))
             keepBranchTip(db, *tip, "before history move", nowUtc);
         std::string error;
-        if (!moveBetween(ctx, here, target, r.opsApplied, error, &applied))
+        if (!moveBetween(ctx, here, target, r.opsApplied, error, reset ? nullptr : &applied))
             throw std::runtime_error(error);
         if (!journal_.writeHeadSeq(target))
             throw std::runtime_error("could not move the undo head");
@@ -600,8 +691,7 @@ History::Result History::switchToBranch(std::int64_t branchId, StoredRestore acc
         if (!look.getColumn(0).isNull()) target = look.getColumn(0).getInt64();
 
         const auto here = head();
-        const bool reset =
-            history_detail::rootForPoint(db, here) != history_detail::rootForPoint(db, target);
+        const bool reset = requiresReloadBetween(db, here, target);
         r.sessionReloadRequired = reset;
         if (reset && access != StoredRestore::SessionReloadPrepared) {
             r.error = "stored history point requires a prepared document reload";
@@ -637,7 +727,7 @@ History::Result History::switchToBranch(std::int64_t branchId, StoredRestore acc
             store_, (reset ? AppliedBatchKind::ReplayBaseReset : AppliedBatchKind::BranchSwitch),
             here);
         std::string err;
-        if (!moveBetween(ctx, here, target, r.opsApplied, err, &applied)) {
+        if (!moveBetween(ctx, here, target, r.opsApplied, err, reset ? nullptr : &applied)) {
             r.error = err;
             r.opsApplied = 0;
             return r;   // rolls back
@@ -807,8 +897,7 @@ History::Result History::revertToSnapshot(std::int64_t snapshotId, std::int64_t 
         if (!look.getColumn(1).isNull()) target = look.getColumn(1).getInt64();
 
         const auto here = head();
-        const bool reset =
-            history_detail::rootForPoint(db, here) != history_detail::rootForPoint(db, target);
+        const bool reset = requiresReloadBetween(db, here, target);
         r.sessionReloadRequired = reset;
         if (reset && access != StoredRestore::SessionReloadPrepared) {
             r.error = "stored history point requires a prepared document reload";
@@ -833,7 +922,7 @@ History::Result History::revertToSnapshot(std::int64_t snapshotId, std::int64_t 
             keepBranchTip(db, *tip, "before revert to '" + name + "'", nowUtc);
 
         std::string err;
-        if (!moveBetween(ctx, here, target, r.opsApplied, err, &applied)) {
+        if (!moveBetween(ctx, here, target, r.opsApplied, err, reset ? nullptr : &applied)) {
             r.error = err;
             r.opsApplied = 0;
             return r;   // rolls back, the preserved branch row included
@@ -990,12 +1079,22 @@ History::ReplayBaseResult restoreReplayPoint(const Store &source, Store &target,
         }
         if (state && !point)
             throw std::runtime_error("snapshot precedes the available replay baseline");
+        std::set<std::string> restoreHashes;
         for (std::size_t i = line.size(); i-- > 0;)
             if (line[i].seq != result.baseSeq) {
                 if (line[i].opType == "history.root")
                     throw std::runtime_error("unexpected replay baseline");
+                if (line[i].opType == history_detail::kRestoreRedoOp) {
+                    std::string error;
+                    const auto payload = decodeFromLog(line[i].payload, error);
+                    if (!payload)
+                        throw std::runtime_error("invalid recorded restore state: " + error);
+                    restoreHashes.insert(payload->at("state_hash").get<std::string>());
+                }
                 result.retainedSeqs.push_back(line[i].seq);
             }
+        for (const auto& hash : restoreHashes)
+            history_detail::copyHistoryRestoreState(sourceDb, target.db(), hash);
         if (state) {
             history_detail::copyCheckpointPools(source, target);
             history_detail::installCheckpoint(target, *state, true);

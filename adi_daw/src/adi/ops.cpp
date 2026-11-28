@@ -10,6 +10,7 @@
 
 #include "adi/history_compaction.hpp"
 #include "adi/history_roots.hpp"
+#include "adi/history_content.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
 
@@ -536,6 +537,13 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
     if (!appliedSource(store_).alive()) { r.error = "project is closed"; return r; }
     if (reqs.empty() && !expectedSource) { r.ok = true; return r; }
     if (store_.readOnly()) { r.error = "project is open read-only"; return r; }
+    const bool reset = std::any_of(reqs.begin(), reqs.end(), [](const OpRequest& req) {
+        return req.opType == history_detail::kRestoreRedoOp;
+    });
+    if (reset && (!options.storedHistoryReloadPrepared || reqs.size() != 1 || expectedSource)) {
+        r.error = "recorded Redo restore requires a standalone commit and prepared document reload";
+        return r;
+    }
 
     const bool frozenWasValid = freeze::validated(store_);
     const auto& reg = OpRegistry::instance();
@@ -614,7 +622,8 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
         const std::int64_t ts = nowUtcMicros();
 
         // Where we are in the tree. New ops hang off this.
-        detail::AppliedBatchBuilder applied(store_, AppliedBatchKind::Commit, head);
+        detail::AppliedBatchBuilder applied(store_, reset ? AppliedBatchKind::ReplayBaseReset : AppliedBatchKind::Commit,
+                                            head);
 
         // ADR-0161: this Store's client, and the clock its ops continue from.
         // One more than every clock in the file, and than every seq, because
@@ -640,6 +649,7 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
         // An edit at a head that already has an undoable child diverts redo.
         // Preserve the abandoned line before writing. Performance-only batches
         // add audit rows outside the tree, so the redo line stays reachable.
+        std::optional<std::int64_t> keptRedoBranch;
         if (std::any_of(descs.begin(), descs.end(), [](const OpDescriptor* d) { return !d->ephemeral; })) {
             SQLite::Statement kids(db,
                 "SELECT seq FROM ops WHERE tags <> 'ephemeral' AND op_type<>'history.root' AND "
@@ -660,15 +670,8 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
                     if (!nxt.executeStep()) break;
                     tip = nxt.getColumn(0).getInt64();
                 }
-                SQLite::Statement mk(db,
-                    "INSERT INTO op_branches(name, head_seq, created_utc, is_current, "
-                    "created_by) SELECT ?,?,?,0,'system' "
-                    "WHERE NOT EXISTS (SELECT 1 FROM op_branches WHERE is_current=0 AND head_seq=?)");
-                mk.bind(1, "forked at " + std::to_string(head.value_or(0)));
-                mk.bind(2, tip);
-                mk.bind(3, ts);
-                mk.bind(4, tip);
-                mk.exec();
+                keptRedoBranch = history_detail::keepRedoState(
+                    store_, tip, "forked at " + std::to_string(head.value_or(0)), ts);
             }
         }
 
@@ -756,7 +759,7 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
             clock.bind(2, store_.clientId());
             clock.bind(3, ++lamport);
             clock.exec();
-            if (!applied.append(store_, q.opType, d->name, payload, seq, txnId, false, err, q.runtimeProof)) {
+            if (!reset && !applied.append(store_, q.opType, d->name, payload, seq, txnId, false, err, q.runtimeProof)) {
                 r.error = "cannot capture applied operation: " + err;
                 return r;
             }
@@ -818,6 +821,7 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
         r.txnId = firstTxn;
         r.seqs = std::move(seqs);
         r.groupTxnIds = std::move(groupTxnIds);
+        r.keptRedoBranch = keptRedoBranch;
         r.ok = true;
         if (!reqs.empty()) CapturedTransactionAccess::durable(reqs.front().capturedTransaction, r.txnId);
         delivery->publish(); // noexcept; observer failure cannot falsify SQL success
