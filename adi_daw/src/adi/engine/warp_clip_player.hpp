@@ -61,6 +61,9 @@ public:
     [[nodiscard]] bool ready() const noexcept { return get() != nullptr; }
     [[nodiscard]] bool hasConstantClock() const noexcept { return framesPerTick_ != 0; }
     [[nodiscard]] double constantFramesPerTick() const noexcept { return framesPerTick_; }
+    [[nodiscard]] bool sourceEndAtLeast(std::int64_t tick) const noexcept {
+        return endTick_ >= static_cast<double>(tick);
+    }
 
     [[nodiscard]] bool matchesUnrolledClock(std::uint32_t bpm, std::uint32_t rate) const noexcept {
         return reverseEndTick_ == 0 && loopLength_ == 0 && tempo_.matchesFixedTempo(bpm,rate);

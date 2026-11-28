@@ -819,7 +819,8 @@ void repeatedBeatsLegato() {
 
 enum class NativeLegatoGesture {
     Immediate, HeldImmediate, HeldQuantized, HeldQuantizedAfterWrap, HeldDeferred, HeldImmediateDeferred,
-    HeldTwoGridResets, HeldThreeGridResets, HeldFourGridResets, HeldFiveGridResets, HeldSixGridResets
+    HeldTwoGridResets, HeldThreeGridResets, HeldFourGridResets, HeldFiveGridResets, HeldSixGridResets,
+    HeldFiveEndResets, HeldSixEndResets
 };
 
 void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = NativeLegatoGesture::Immediate) {
@@ -828,36 +829,42 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     const bool deferred = gesture == NativeLegatoGesture::HeldDeferred;
     const bool immediateDeferred = gesture == NativeLegatoGesture::HeldImmediateDeferred;
     const bool laterRepeat = deferred || immediateDeferred;
-    const auto gridResets = gesture == NativeLegatoGesture::HeldSixGridResets ? 6u :
-        gesture == NativeLegatoGesture::HeldFiveGridResets ? 5u : gesture == NativeLegatoGesture::HeldFourGridResets ? 4u :
+    const auto endDriven = gesture == NativeLegatoGesture::HeldFiveEndResets || gesture == NativeLegatoGesture::HeldSixEndResets;
+    const auto expectedResets = gesture == NativeLegatoGesture::HeldSixGridResets || gesture == NativeLegatoGesture::HeldSixEndResets ? 6u :
+        gesture == NativeLegatoGesture::HeldFiveGridResets || gesture == NativeLegatoGesture::HeldFiveEndResets ? 5u :
+        gesture == NativeLegatoGesture::HeldFourGridResets ? 4u :
         gesture == NativeLegatoGesture::HeldThreeGridResets ? 3u : gesture == NativeLegatoGesture::HeldTwoGridResets ? 2u : 0u;
-    const auto nonloopRapid = gridResets > kMaximumLaunchWarpCueWraps;
-    const bool quantized = gesture == NativeLegatoGesture::HeldQuantized || afterWrap || deferred || gridResets != 0;
+    const auto nonloopRapid = expectedResets > kMaximumLaunchWarpCueWraps;
+    const bool quantized = gesture == NativeLegatoGesture::HeldQuantized || afterWrap || deferred ||
+        (expectedResets != 0 && !endDriven);
     constexpr std::int32_t maxFrames = 4096;
-    const auto framesPerBlock = quantized ? maxFrames : blockSize;
+    const auto framesPerBlock = quantized || endDriven ? maxFrames : blockSize;
     constexpr std::uint32_t rate = 48'000;
     constexpr std::int64_t targetId = 106, targetScene = 60;
     constexpr std::uint64_t incarnation = 91;
     constexpr auto ppq = textproj::kPPQ;
-    const std::int64_t framesPerBeat = gridResets == 6 ? 4800 : gridResets == 5 ? 5760 :
-        gridResets == 4 ? 7200 : gridResets == 3 ? 9000 : gridResets == 2 ? 12000 : 24000;
+    const std::int64_t framesPerBeat = endDriven ? 5760 : expectedResets == 6 ? 4800 : expectedResets == 5 ? 5760 :
+        expectedResets == 4 ? 7200 : expectedResets == 3 ? 9000 : expectedResets == 2 ? 12000 : 24000;
+    const auto endPeriod = expectedResets == 5 ? 900 : 720;
     const auto bpm = rate * 60.0 / static_cast<double>(framesPerBeat);
     const auto ticksForFrames = [framesPerBeat](std::int64_t frames) {
         return (frames * ppq + framesPerBeat / 2) / framesPerBeat;
     };
     const auto start = ticksForFrames(2'000);
-    const auto loopEnd = nonloopRapid ? start + 7*ppq :
+    const auto loopEnd = endDriven ? start+ticksForFrames(endPeriod) : nonloopRapid ? start+7*ppq :
         ticksForFrames(deferred ? 51'000 : immediateDeferred ? 15'000 : afterWrap ? 16'000 : quantized ? 17'000 : 14'000);
     const auto loopBegin = repeat ? ticksForFrames(deferred ? 10'000 : immediateDeferred ? 4'000 : afterWrap ? 14'500 : quantized ? 15'000 : 10'000)
                                   : start;
     constexpr std::int64_t cueAge = 11'952;
-    const std::int32_t restartOffset = gridResets != 0 ? static_cast<std::int32_t>(framesPerBeat / 8) :
+    const std::int32_t restartOffset = endDriven ? 40 : expectedResets != 0 ? static_cast<std::int32_t>(framesPerBeat/8) :
         deferred ? 6000 : immediateDeferred ? 1048 : quantized ? 3000 : 48;
-    constexpr std::int64_t coldPage = 1, startPage = 0;
+    const auto repeatPeriod = endDriven ? endPeriod : restartOffset;
+    constexpr std::int64_t coldPage = 1;
+    const std::int64_t startPage = endDriven ? 1 : 0;
     Fixture fixture;
     {
         const std::uint32_t frames = repeat ? 431'000 : 192'000;
-        const std::uint16_t channels = afterWrap || immediateDeferred || gridResets != 0 ? 2 : 1;
+        const std::uint16_t channels = afterWrap || immediateDeferred || expectedResets != 0 ? 2 : 1;
         std::vector<float> waveform(static_cast<std::size_t>(frames)*channels);
         for (std::size_t frame = 0; frame < frames; ++frame) {
             const auto at = static_cast<float>(frame) / 20'000.f;
@@ -868,13 +875,17 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         wave.write(waveform.data(),frames);
         wave.close();
         std::vector<WarpMarker> geometry{{0,0}};
+        if (endDriven) {
+            geometry.push_back({16'300,start});
+            geometry.push_back({16'300+4*endPeriod,loopEnd});
+        }
         if (repeat) {
             // A dense span away from both phases lets the existing worker
             // displace the initially warmed saved Start without test-only eviction.
             for (std::int64_t frame = 60'000; frame <= 61'000; frame += 20)
                 geometry.push_back({60'000 + 240*(frame-60'000),ticksForFrames(frame)});
         }
-        geometry.push_back({frames,gridResets > 2 ? ticksForFrames(96'000) : 8 * ppq});
+        geometry.push_back({frames,expectedResets > 2 ? ticksForFrames(96'000) : 8 * ppq});
         const auto markers = audio::writeWarpMap(geometry,frames);
         require(static_cast<bool>(markers),"encode the immediate native Warp map");
         auto& db = fixture.store->db();
@@ -885,7 +896,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                 "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,60,106);"
                 "INSERT INTO clip_launch(clip_id,legato,ram_mode) VALUES(106,1,0)");
         if (repeat) db.exec("UPDATE clip_launch SET launch_mode=3 WHERE clip_id=106");
-        if (gridResets != 0) {
+        if (expectedResets != 0) {
             SQLite::Statement tempo(db,"UPDATE tempo_map SET bpm=? WHERE pos_ticks=0");
             tempo.bind(1,bpm);
             tempo.exec();
@@ -893,6 +904,11 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         if (deferred) db.exec("UPDATE clip_launch SET launch_quant=12 WHERE clip_id=106");
         else if (quantized) db.exec("UPDATE clip_launch SET launch_quant=14 WHERE clip_id=106");
         if (nonloopRapid) db.exec("UPDATE clip_launch SET clip_fade=0 WHERE clip_id=106");
+        if (endDriven) {
+            SQLite::Statement duration(db,"UPDATE clips SET length_ticks=? WHERE id=106");
+            duration.bind(1,loopEnd-start);
+            duration.exec();
+        }
         SQLite::Statement clip(db,nonloopRapid ? "UPDATE clips SET content_offset_ticks=? WHERE id=106"
             : "UPDATE clips SET content_offset_ticks=?,loop_enabled=1,loop_start_ticks=?,loop_len_ticks=? WHERE id=106");
         clip.bind(1,static_cast<std::int64_t>(start));
@@ -932,7 +948,13 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return ready();
     };
-    const auto run = [&](bool cold, bool stopAfterBurst = false, bool forecastOrder = false) {
+    const auto run = [&](bool cold, bool stopAfterBurst = false, bool forecastOrder = false, bool cropReader = false) {
+        if (cropReader) {
+            SQLite::Statement end(fixture.store->db(),"INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(106,?) "
+                "ON CONFLICT(clip_id) DO UPDATE SET end_marker_ticks=excluded.end_marker_ticks");
+            end.bind(1,loopEnd);
+            end.exec();
+        }
         struct Probe {
             const bool repeat;
             const std::int64_t heldPage, evictedPage;
@@ -979,6 +1001,9 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         const auto* target = bank->clip(targetId);
         require(target && target->warpPageReader(),"prepare the RAM-off native source");
         auto& pages = *target->warpPageReader();
+        if (cropReader)
+            require(pages.player().launchAt(0,0).endFrame == sampleAt(loopEnd),
+                    "the prepared reader itself ends at the exact saved End");
         if (nonloopRapid) {
             const auto view = bank->view();
             const auto saved = std::ranges::find(view.slots,targetId,&LaunchSlot::clip);
@@ -993,8 +1018,8 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         ClipPlayback::setWarpRequestSnapshotProbeForTest(pages,&probe);
 
         const auto dryStart = cold ? std::int64_t{0} : blockSize;
-        const auto due = gridResets != 0 ? 12'000 - 12'000 % restartOffset :
-            deferred ? 48'000 : quantized ? 12'000 : dryStart + cueAge;
+        const auto due = endDriven ? dryStart+repeatPeriod-restartOffset : expectedResets != 0 ? 12'000-12'000%restartOffset :
+            deferred ? 48'000 : quantized ? 12'000 : dryStart+cueAge;
         const auto sourceTick = start + tickAt(due) - tickAt(dryStart);
         const LaunchWarpPosition cue{due,tickAt(due),sourceTick};
         const auto ordinaryEnd = cue.anchorTick + loopEnd-sourceTick;
@@ -1002,12 +1027,12 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         const std::array starts{LaunchWarpPosition{sampleAt(ordinaryEnd),ordinaryEnd,loopBegin},
                                 LaunchWarpPosition{sampleAt(headTick),headTick,start}};
         std::array<LaunchWarpPosition,6> gridStarts;
-        const auto gridPlacements = std::span(gridStarts).first(gridResets);
+        const auto gridPlacements = std::span(gridStarts).first(expectedResets);
         for (std::size_t index = 0; index < gridPlacements.size(); ++index) {
-            const auto gridTick = tickAt(due + (static_cast<std::int64_t>(index) + 1) * restartOffset);
+            const auto gridTick = tickAt(due+restartOffset+static_cast<std::int64_t>(index)*repeatPeriod);
             gridPlacements[index] = {sampleAt(gridTick),gridTick,start};
         }
-        const std::span<const LaunchWarpPosition> wraps = gridResets != 0 ? gridPlacements :
+        const std::span<const LaunchWarpPosition> wraps = expectedResets != 0 ? gridPlacements :
             deferred ? std::span(starts).first(1) : std::span(starts).last(immediateDeferred ? 0 : afterWrap ? 2 : 1);
         require(starts.back().frame-due == restartOffset &&
                 (laterRepeat ? restartOffset > framesPerBlock : restartOffset < framesPerBlock),
@@ -1021,13 +1046,14 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
             require(wraps.front().frame == firstWrap && firstWrap < wraps.back().frame &&
                     sampleAt(ordinaryEnd+loopEnd-loopBegin) > wraps.back().frame,
                     "exactly one ordinary wrap precedes the frozen saved-Start retrigger");
-        } else if (gridResets != 0) {
-            const auto lastReset = due + static_cast<std::int64_t>(gridResets) * restartOffset;
-            const auto nextReset = sampleAt(tickAt(lastReset + restartOffset));
+        } else if (expectedResets != 0) {
+            const auto lastReset = due+restartOffset+static_cast<std::int64_t>(expectedResets-1)*repeatPeriod;
+            const auto nextReset = sampleAt(tickAt(lastReset+repeatPeriod));
+            const auto savedEnd = sampleAt(headTick+loopEnd-start);
             require(starts.back().frame <= sampleAt(ordinaryEnd) && gridPlacements.back().frame == lastReset &&
-                    lastReset < due + framesPerBlock && nextReset == lastReset + restartOffset &&
-                    due + framesPerBlock < nextReset && sampleAt(headTick + loopEnd - start) >= due + framesPerBlock,
-                    "all expected saved Start resets fit and the next grid reset and ordinary wraps are later");
+                    lastReset < due+framesPerBlock && nextReset == lastReset+repeatPeriod && due+framesPerBlock < nextReset &&
+                    (endDriven ? savedEnd == starts.back().frame+repeatPeriod : savedEnd >= due+framesPerBlock),
+                    "all saved-Start resets fit, and the next reset lies outside the callback");
         } else if (quantized) {
             require(cold ? sampleAt(ordinaryEnd) == wraps.back().frame : sampleAt(ordinaryEnd) > wraps.back().frame,
                     "the frozen Repeat grid lands exactly at End when cold and before it when warm");
@@ -1040,7 +1066,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
             return true;
         };
         const auto ready = [&] {
-            return nonloopRapid ? windowReady(cue,restartOffset) && windowReady(wraps.front(),restartOffset)
+            return nonloopRapid ? windowReady(cue,restartOffset) && windowReady(wraps.front(),repeatPeriod)
                                 : windowReady(cue,framesPerBlock,wraps);
         };
         if (!repeat || immediateDeferred)
@@ -1152,7 +1178,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         } else if (cold && repeat && !immediateDeferred) {
             require(wait([&] { return state.held.load(std::memory_order_acquire); }),
                     "leave saved Start cold after filling the inherited Repeat cue");
-            const auto beforeRepeats = wraps.first(wraps.size() - (gridResets != 0 ? gridResets : 1u));
+            const auto beforeRepeats = wraps.first(wraps.size() - (expectedResets != 0 ? expectedResets : 1u));
             require(windowReady(cue,nonloopRapid ? restartOffset : framesPerBlock,beforeRepeats) && !ready(),
                     "the disjoint Repeat Start is the only cold required phase");
         } else if (deferred) {
@@ -1186,7 +1212,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                     rows[0].queued.action == LaunchQueuedAction::None && output.count == 1,
                     "the original run remains selected with no queued retry or late edge");
         } else {
-            const auto expectedEdges = gridResets != 0 ? 3u + gridResets : repeat && !laterRepeat ? 4u : 3u;
+            const auto expectedEdges = expectedResets != 0 ? 3u + expectedResets : repeat && !laterRepeat ? 4u : 3u;
             require(output.count == expectedEdges && output.edges[2].newClip == targetId &&
                     output.edges[2].sample == due && output.edges[2].sourceTick == sourceTick && output.edges[2].offset == 0,
                     "the warm native Legato switches at the exact sample and inherited tick");
@@ -1227,13 +1253,14 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                 const auto before = output.count;
                 const auto last = gridPlacements.back();
                 const auto sample = transport.position();
-                const auto nextReset = last.frame + restartOffset;
+                const auto nextReset = last.frame+repeatPeriod;
                 if (stopAfterBurst) {
-                    global = LaunchQuantization::ThirtySecond;
+                    if (endDriven) through(nextReset);
+                    else global = LaunchQuantization::ThirtySecond;
+                    const auto stopOffset = static_cast<std::size_t>(nextReset-transport.position());
                     const std::array stop{LaunchRequest{LaunchRequestKind::StopTrack,1,{},{},incarnation}};
-                    require(driver.post(stop),"queue a track Stop for the next Repeat grid");
+                    require(driver.post(stop),"queue a track Stop at the next Repeat deadline");
                     render(framesPerBlock);
-                    const auto stopOffset = static_cast<std::size_t>(nextReset-sample);
                     const auto silent = [](float value) { return value == 0.0f; };
                     require(output.count == before+1 && output.edges[before].newClip == 0 &&
                             output.edges[before].sample == nextReset &&
@@ -1251,10 +1278,13 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                     std::ranges::fill(expectedLeft,0);
                     std::ranges::fill(expectedRight,0);
                     const LaunchWarpPosition held{sample,last.anchorTick,last.anchorSourceTick};
-                    renderLaunchAudio(oracle,0,framesPerBlock,reference,0,1.0f,-1,held);
-                    require(output.count == before && std::ranges::equal(active(output.left),active(expectedLeft)) &&
+                    const auto expectedFrames = endDriven ? static_cast<std::int32_t>(nextReset-sample) : framesPerBlock;
+                    renderLaunchAudio(oracle,0,expectedFrames,reference,0,1.0f,-1,held);
+                    const auto closed = endDriven ? output.count == before+1 && output.edges[before].newClip == 0 &&
+                        output.edges[before].sample == nextReset : output.count == before;
+                    require(closed && std::ranges::equal(active(output.left),active(expectedLeft)) &&
                             std::ranges::equal(active(output.right),active(expectedRight)) && pages.underrunSamples() == 0,
-                            "Release cancels later resets and the final saved-Start run continues naturally");
+                            "Release cancels later resets and the final saved-Start run continues to its natural End");
                 }
             }
             if (laterRepeat) {
@@ -1277,11 +1307,12 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     };
     run(false);
     run(true);
-    if (gridResets == 5) run(false,false,true);
-    if (gridResets == 6) run(false,true);
+    if (expectedResets == 5 && !endDriven) run(false,false,true);
+    if (expectedResets == 6) run(false,true,false,endDriven);
     std::printf("PASS -- %s native %.*s %s reused warm pages and a refused cue never replayed\n",
-                gridResets == 6 ? "six-grid quantized" : gridResets == 5 ? "five-grid quantized" : gridResets == 4 ? "four-grid quantized" : gridResets == 3 ? "three-grid quantized" :
-                gridResets == 2 ? "two-grid quantized" : deferred ? "deferred quantized" : immediateDeferred ? "deferred immediate" :
+                endDriven ? (expectedResets == 5 ? "five End-driven repeats" : "six End-driven repeats") :
+                expectedResets == 6 ? "six-grid quantized" : expectedResets == 5 ? "five-grid quantized" : expectedResets == 4 ? "four-grid quantized" : expectedResets == 3 ? "three-grid quantized" :
+                expectedResets == 2 ? "two-grid quantized" : deferred ? "deferred quantized" : immediateDeferred ? "deferred immediate" :
                 afterWrap ? "quantized after wrap" : quantized ? "quantized" : "immediate",
                 static_cast<int>(mode.size()),mode.data(),
                 repeat ? "held Repeat" : "Legato");
@@ -1799,6 +1830,8 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
 
 int main() {
     try {
+        nativeManualLegato("re-pitch",NativeLegatoGesture::HeldFiveEndResets);
+        nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixEndResets);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldFiveGridResets);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixGridResets);
         for (const auto wraps : {5,6})
