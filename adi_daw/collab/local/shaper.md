@@ -23,7 +23,9 @@ Round 1 of this branch (28-29 November, unattended). Head: see the last row of "
    rack, the drawing operations as plain functions, nine shapes held ready and switched by notes, restart by
    note for every stage with tempo sync that stays locked. All of it is **built to the manual, not yet measured
    against the model.**
-3. A full check of the new head was started; its result is in "Checks".
+3. Full check (`all`) of the new code at `0498e529c`: 296 of 297 core tests pass, 4 of 4 window suites pass; the
+   one failure, `adi_agent_log_tests`, fails on `origin/main` too. Every existing shaper test passes unchanged,
+   so the existing settings sound as before.
 
 Next, in this order: the director's answers below (the Pd declarations of the pool, saving the held shapes,
 the notes into the device); then the rows the score still shows (`basics/shaper.md` step 3 and
@@ -89,7 +91,7 @@ Built to the manual, not yet measured against the model.
 | `294d2d1ae` (main merged) | `all` | Core build OK; 290/295 passed. Failed: `adi_project_files_tests` (a busy external writer), `adi_agent_log_tests` (three child writers), `adi_scan_cache_tests` (two crash strikes), `adi_link_playback_tests` (tempo publish and repair), `adi_ui_document_tests` (yield between slow loads). Window: build OK, 4/4 passed. |
 | `257229435` | `core`, `shaper\|` + the five | Build OK (warnings as errors). 16/18 passed: every shaper suite, the new `adi_shaper_wave_tests` and `adi_shaper_draw_tests` included; `adi_project_files_tests`, `adi_scan_cache_tests`, `adi_ui_document_tests` passed this time. Failed again: `adi_agent_log_tests`, `adi_link_playback_tests`. |
 | `411b3a5ca` (`origin/main`, checked out alone for this) | `core`, those two | Both fail on main too, with the same checks. They are the build PC's tonight (process spawning; Link tempo timing under eight sessions' load), not this branch's. |
-| FULLHEAD | `all` | FULLRESULT |
+| `0498e529c` (this round's code) | `all` | **Core build OK; 296/297 passed**: all 14 shaper suites, `adi_shaper_wave_tests` and `adi_shaper_draw_tests` among them. The one failure is `adi_agent_log_tests` (three child writers), which fails on `origin/main` too. `adi_link_playback_tests` passed this time. Window: build OK, 4/4 passed. |
 
 Five validators pass at every head above.
 
