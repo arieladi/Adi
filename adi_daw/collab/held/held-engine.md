@@ -23,9 +23,11 @@ Round 2 (28 November, evening): `land/basics-1128c` is on main now, so **BASE is
 into the chain (`cd7eb8bb`). The round-1 failures in clap and MIDI capture were read: main's tests
 written while a CLAP wire carried the engine's source note ID and the parser's IDs were 1, 2, 3; DEV-17
 assigns per-instance wire IDs and per-source prefixes. The checks now compare against the note's own
-wire ID or the source's own full identity (`7f09d582`). **DEV-06 (racks and macros) is ported and merged** (`6e115393`); how, under
-step 2. Not yet built: the slot queue held the first round-2 check ("waiting for a build place") for
-over two hours.
+wire ID or the source's own full identity (`7f09d582`). **Step 2 is complete**: DEV-06 racks and
+macros (`6e115393`), AU-02/AU-03 (`2b321529`) and PD-14 templates (`a4e20cf7`) are ported and merged;
+AU-08 Copy/Paste and TM-FC-01 turned out to be on main by another route (step 2). **Chain head
+`a4e20cf7`.** Not yet built: the slot queue held the first round-2 check ("waiting for a build
+place") for over three hours, so none of the round-2 work has compiled yet.
 
 **The next session starts here:** step 3's list (round 2). Merge the base into the chain first
 (`git fetch`, then the BASE rule of the mission). The local branch names `held/engine-chain` and
@@ -215,18 +217,19 @@ start, then the ones that need hand work. Merge order does not change what the c
 | 23 | origin/main (BASE from round 2) | cd7eb8bb | clean (main had only documents beyond the round-1 base) |
 | 24 | engine/dev06-rack-macros 0a2e3eb9 (DEV-01, DEV-03, DEV-06; round 2) | 6e115393 | 17 files, 46 hunks against the chain. **Session**: the rack layout (`deviceLayout_`) is read with the rows in main's `readPlayback`, which load and refresh both use now; the staged load (`PendingLoad`) captures the rack-control basis in `finishLoad`; `resolveOne` keeps main's preloaded instance (SC-318) with the branch's layout check. **MIDI hardware output** (main): `graphTrackChain(track, timing, layout*)` and `trackEventPath(track, layout, toHardware)`; a track's notes reach its output before the first top-level stage that stops them, a rack expanded. **Live MIDI input and Memory preview** play every instrument the track's notes reach, inside racks too (main took only the first instrument of a flat chain; for a flat chain this is the same). **Device automation**: one `bindDeviceAutomation(…, steps, activatorAvailable, model, resolve)`; main's `bindResolvedDeviceAutomation` binds macros too, resolving targets through main's stricter `resolvedAutomationDevice`; the branch's `bindPlaybackDevices` is gone; a stepped lane keeps main's hold-and-snap, a macro lane the branch's sum; a parameter a macro maps is not played by its own lane (the Device Activator lane excepted). **Graph**: one latency declaration per node through `Slot::latencyReport()` (main's fixed latency counts as known); main's `fixedDirectFeed` kept. **Realize**: every node a rack places is the track's (`add(node, track)`, DEV-24). **Device paste**: one `preparePaste(copies, requestedIds, …)` holds main's block paste (roles, one instrument, native functions once per channel, one sealed packet) and the branch's rack paste (fragment remap, remark guard); empty `requestedIds` allocates (the branch's `…WithFreshId`); a fragment never takes another pasted root's ID; a staged chain skips every fragment chain ID; a rack's inner native functions join the once-per-channel check. **device.insert with contents**: the branch's placement check, then main's VCA refusal (DF-E55 a) on the restored chain. Tests: both sides' everywhere; the automation test probe answers the test's own declarations first, then the branch's two mapped parameters |
 
-### Not merged yet (the next session's work)
+| 25 | engine/au08-simplify-envelope be846d1b (AU-02, AU-03 x3, AU-08 Simplify; round 2) | 2b321529 | **AU-08 Simplify: already on main** (SC-351 adapted this fitter and its test on 27 November; main's `simplifiedEnvelopes` holds every check of the branch's, over two curves and with selection margins). Main's implementation and test kept; the branch's copies not added twice. **AU-02/AU-03 taken whole** (Latch capture, splits at a loop wrap or locate, thinning of recorded passes, guarded shape insertion). Their `EnvelopeSpliceRequest` (data address, label, actor detail; selection added) and `subSample` report ride on main's staged splice as a second `prepareEnvelopeSplice(…, budget, EnvelopeSpliceRequest)` overload; a request's bounds must be ordered and wider than one sample; a named data ID must match the lane's stream or be free. Main's `(…, label, selection)` overload unchanged |
+| 26 | engine/pd14-project-templates ca5cd357 (PD-14; round 2) | a4e20cf7 | Ported onto main's Save a Copy: a template is main's shared copy (`StoreCopyPolicy::share`: a fresh identity and Undo baseline via `seedShareBaseline`, no history, session lock and remote hosts cleared) with the `project_template` mark; a Set from a template is the same copy without the mark and never replaces a destination; agent requests dropped (when the table exists), dates and writer new. The branch's own history reset and `initializeStoredOrigin` not taken (main's shared copy does that work). Its tests `templates` and `olderTemplate` kept |
 
-Each of these collides with code the base rewrote after 22 November. Each needs a port of the branch's
-behaviour onto the new code, with both sides' tests, not a choice between hunks. Tried and aborted in
-round 1; nothing of them is on the chain.
-
-| Stack top | Conflicts on the base | What the port is |
-|---|---|---|
-| engine/au08-simplify-envelope be846d1b (AU-02, AU-03 x3, AU-08 Simplify) | 3 files, `automation_splice_store.cpp` 9 hunks | Main's splice store gained row guards, a selection and a label argument (SC-351 adapted this branch's Simplify fitter on 27 November, so AU-08 Simplify itself is on the base by another route; its tests here should still be kept beside main's). Port AU-02/AU-03's `EnvelopeSpliceRequest` (data id, label, actor detail, sub-sample flag) onto main's `prepareEnvelopeSplice(…, label, selection)`; merge AU-03 by its top `engine/au03-guarded-arrangement-passes` if Simplify's own hunks are dropped as carried |
-| engine/au08-envelope-clipboard 9ad32e5e (AU-08 Copy/Paste) | 5 files | Stacked on AU-02: after the port above |
-| engine/tm-fc01-bounce-mixer 8bc053ca (TM-FC-01) | 6 files, `bounce_commands.cpp` 14 hunks | Main's bounce commands were reworked by the basics sessions; port range mute, insert removal and the editable sibling's mixer onto them |
-| engine/pd14-project-templates ca5cd357 (PD-14) | 4 files | Main's Save a Copy gained `StoreCopyPolicy` (share, with a fresh Undo baseline and identity), session copies and managed backups. A template is close to a shared copy: port `saveTemplate`/`createFromTemplate` onto `saveCopyImpl(path, collision, policy, stop, kind)` with a template kind, and `initializeStoredOrigin` onto main's `seedShareBaseline` |
+**Not taken in round 2, already on main by another route** (read, merge tried and aborted):
+- `engine/au08-envelope-clipboard` 9ad32e5e (AU-08 Copy/Paste): main's `automation_clipboard`
+  (`copyAutomationRange`, `preparePasteAutomationRange`) and the window's "Duplicate Automation Range"
+  do the same; the branch adds a second API (`copyEnvelopeRange`, `preparePasteEnvelopeRange`,
+  `prepareDuplicateEnvelopeRange`). One way, main's.
+- `engine/tm-fc01-bounce-mixer` 8bc053ca (TM-FC-01, three commits): main's `bounce_commands`
+  already has the three features: `copyMixerSettings` (post-FX render, the source's mixer and sends
+  reapplied, an editable sibling), the range mute of only the rendered clips, and `replaceDevices`
+  (Bounce in Place removes the baked chain). The branch's API (`prepareMuteRange`,
+  `captureBouncedTrack`) is a second way; its tests test that API. Main's own tests cover the behaviour.
 
 ## Step 3 — the proof
 
@@ -285,7 +288,11 @@ engine half, waiting for a window binding before a user can reach them):
 - Exact time conversion and SMPTE timecode, drop-frame included (TM-IC-01); OpenTimelineIO read and write of a linear timeline, and the file container AAF needs (TM-IC-04, the codec half).
 - Measurement tools for the latency rig: loopback latency, offline nulls, sync spikes (MX-33, MX-09); a test plug-in that records the track name and color a host sends (MX-32).
 
-**What it leaves out, and why:** the five ports under step 2 (racks and macros, the AU-02/AU-03
-automation passes and AU-08 Copy/Paste, Bounce's editable sibling, project templates); TM-SV-01/03/04
-and TM-TT-01 (another seat carries them); DF-E17 (a) (win finishes it to your ruling); the superseded
-and already-landed branches of the survey.
+Added in round 2:
+- Racks: Instrument, Drum and Audio Effect Racks play their chains in parallel, with chain mute and solo answered at once, and their sixteen macros and Chain Select move mapped parameters, inside and across nested racks; copy, paste, group into a rack and ungroup keep a rack's whole contents (DEV-01, DEV-03, DEV-06; the window binding is separate).
+- Automation recording: Latch as well as Touch; a pass splits cleanly at a loop wrap or a locate; recorded passes are thinned within a tolerance and say how many points went (AU-02, AU-03).
+- Project templates: save the Set as a template, and start a new Set from one with a fresh identity and an empty Undo (PD-14, the engine half; the Templates picker is the window's).
+
+**What it leaves out, and why:** TM-SV-01/03/04 and TM-TT-01 (another seat carries them); DF-E17 (a)
+(win finishes it to your ruling); AU-08 Simplify, AU-08 Copy/Paste and TM-FC-01 (on main by another
+route, step 2); the superseded and already-landed branches of the survey.
