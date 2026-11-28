@@ -20262,6 +20262,38 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     document->release();
 }
 
+void midiOutputBlockEpoch() {
+    constexpr std::uint32_t first = 0x20903c7fu, retired = 0x2090407fu, fresh = 0x2090437fu;
+    MidiOutputFeed feed;
+    const auto send = [](MidiOutputFeed::Block &block, std::uint32_t word) {
+        block.sink.send(block.sink.context, 1, 2, 0, word);
+    };
+    const auto oldEpoch = feed.revision();
+    {
+        MidiOutputFeed::Block block(feed, 0, 0, 48000);
+        send(block, first);
+        feed.reset();
+        send(block, retired);
+        block.sink.reset(block.sink.context);
+        send(block, retired);
+    }
+    MidiOutputFeed::Packet packet;
+    check(feed.pop(packet) && packet.word == first && packet.epoch == oldEpoch && packet.epoch != feed.revision(),
+          "SC-404: the worker can discard the queued prefix of an externally retired output callback");
+    check(!feed.pop(packet), "SC-404: an externally retired callback cannot enqueue a tail or claim a fresh epoch");
+    const auto nextEpoch = feed.revision();
+    {
+        MidiOutputFeed::Block block(feed, 0, 0, 48000);
+        send(block, first);
+        block.sink.reset(block.sink.context);
+        send(block, fresh);
+    }
+    check(feed.pop(packet) && packet.word == first && packet.epoch == nextEpoch && packet.epoch != feed.revision(),
+          "SC-404: an in-callback routing reset invalidates its earlier packets");
+    check(feed.pop(packet) && packet.word == fresh && packet.epoch == feed.revision() && !feed.pop(packet),
+          "SC-404: the same callback queues packets after its own routing reset");
+}
+
 void midiOutputReleaseDebt() {
     constexpr std::uint32_t firstNote = 0x20963c5du, firstOff = 0x20863c2fu;
     constexpr std::uint32_t sustain = 0x20b6407fu, sustainUp = 0x20b64015u;
@@ -32215,6 +32247,7 @@ int main(int argc, char **argv) {
     trace("automationArm", [&] { automationArm(commands, temp.path()); });
     trace("armFollowsSelection", [&] { armFollowsSelection(commands, temp.path()); });
     trace("routingChooserMenus", [&] { routingChooserMenus(commands, temp.path()); });
+    trace("midiOutputBlockEpoch", [&] { midiOutputBlockEpoch(); });
     trace("midiOutputReleaseDebt", [&] { midiOutputReleaseDebt(); });
     trace("externalAudioInputMenus", [&] { externalAudioInputMenus(commands, temp.path()); });
     trace("selectionArmsTrack", [&] { selectionArmsTrack(commands, temp.path()); });
