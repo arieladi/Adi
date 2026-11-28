@@ -344,6 +344,41 @@ void mixedLinearTake() {
           "one Redo restores both audio and MIDI, their surviving fragments and their archived takes");
 }
 
+void linearTakeOverwritesSourceAndAlias() {
+    Fixture fixture;
+    auto& store = *fixture.store;
+    auto& db = store.db();
+    const auto earlier = fixture.capture(true, Precision::Float32, false, 128, {}, 512);
+    const std::array<recording::ClipIds, 2> earlierIds{{{7, 8, "Source take"}, {9, 10, "Aliased take"}}};
+    auto previous = recording::prepareCommit(store, earlier, earlierIds);
+    if (!previous.ok || !recording::commit(store, previous).ok)
+        throw std::runtime_error("could not create the original takes");
+    db.exec("UPDATE clips SET alias_of=7 WHERE id=9");
+    const auto before = digestProject(store).text;
+
+    const auto replacement = fixture.capture(true, Precision::Float32, false, 192, {}, 480);
+    const std::array<recording::ClipIds, 2> newIds{{{17, 18, "New source"}, {19, 20, "New alias track"}}};
+    auto prepared = recording::prepareCommit(store, replacement, newIds);
+    const auto committed = recording::commit(store, prepared);
+    if (!committed.ok)
+        throw std::runtime_error(committed.error);
+    const auto count = [&](const char* sql) { return db.execAndGet(sql).getInt(); };
+    check(count("SELECT count(*) FROM clips WHERE id IN (7,9)") == 0 &&
+              count("SELECT count(*) FROM clips WHERE id IN (17,19) AND lane_id IS NULL") == 2,
+          "the multi-track recording replaces both linked originals on Main");
+    check(count("SELECT count(*) FROM clips c JOIN lanes l ON l.id=c.lane_id AND l.track_id=c.track_id "
+                "JOIN audio_clips a ON a.clip_id=c.id WHERE l.kind='take' AND c.alias_of IS NULL AND a.media_id=8 "
+                "AND a.src_len_frames=128 AND c.name IN ('Source take','Aliased take')") == 2,
+          "both originals remain as independent take-lane clips with their existing audio");
+    const auto after = digestProject(store).text;
+    History history(store);
+    check(history.undo().ok && digestProject(store).text == before &&
+              count("SELECT count(*) FROM clips WHERE id=9 AND alias_of=7") == 1,
+          "one Undo restores the original alias link as well as both original tracks");
+    check(history.redo().ok && digestProject(store).text == after,
+          "Redo restores both independent archives");
+}
+
 void midiLoopTakes() {
     constexpr std::int64_t width=5765760;
     Fixture f;
@@ -1735,7 +1770,7 @@ int main(int argc,char** argv){try{
     latencyCompensatedPlacement();
     recordedTakeFollowsTempo();
     latencyCompensationKeepsPunchProtection();
-    midiLinearTakes();midiOverdub();midiControllerOnlyTake();mixedLinearTake();
+    midiLinearTakes();midiOverdub();midiControllerOnlyTake();mixedLinearTake();linearTakeOverwritesSourceAndAlias();
     midiLoopTakes();
     if(argc!=1 && (argc!=3 || std::string(argv[1])!="--cross-volume-work-folder"))throw std::runtime_error("usage: recording tests [--cross-volume-work-folder PATH]");
     publicationStagingOwnership();forcedCrossDevicePublication();heardPlacementAndHistory();numberedRecordingFiles();linearTakeReplacesWhatItCovers();rollbackNeverDeletesLaterWriter();lateSqlAndOwnedReuse();existingMediaAndHistoryPaths();groupDedupAndGuards();loopPublicationRefusesFlattening();
