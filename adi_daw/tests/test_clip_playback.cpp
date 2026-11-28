@@ -395,6 +395,62 @@ void unwarpedBezierTempoEdit() {
     verify(flatFrame,flatLength,"Redo restores the exact flat-clock rows and stereo PCM");
 }
 
+
+void unwarpedTempoEditLeadIn() {
+    constexpr std::int64_t start = 2 * textproj::kPPQ;
+    constexpr int audible = 600;
+    Fixture fixture(48000,2,800);
+    fixture.add(1,0,audible,0,800);
+    auto& db = fixture.store->db();
+    db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(23063040,90)");
+    {
+        SQLite::Statement clip(db,"UPDATE clips SET time_base=0,pos_ticks=?,length_ticks=108108,"
+                                  "pos_ns=NULL,length_ns=NULL WHERE id=1");
+        clip.bind(1,start);
+        clip.exec();
+    }
+    fixture.store.reset();
+    StoreError error{};
+    fixture.store = Store::open(fixture.dir.path()/"session.adi",error);
+    if (!fixture.store) throw std::runtime_error("reopen the old project with a late first tempo");
+    fixture.load(1024);
+    const auto verify = [&](std::int64_t first,std::int64_t length,const char* message) {
+        const auto snap = SnapshotBuilder::fromStore(*fixture.store);
+        const auto& clip = *snap->findTrack(1)->clips.front();
+        fixture.session.transport().locate(first-1);
+        const auto samples = fixture.render(1024);
+        bool exact = clip.posTicks == start && clip.lengthTicks == length;
+        for (std::size_t channel = 0; channel < 2; ++channel) {
+            for (std::size_t frame = 0; frame < 1024; ++frame) {
+                const auto expected = frame > 0 && frame <= audible ? fixture.media[(frame-1)*2+channel] : 0.f;
+                exact = exact && samples[channel*1024+frame] == expected;
+            }
+        }
+        if (!exact) std::printf("tempo lead-in frame %lld: stored %lld ticks expected %lld\n",
+                               static_cast<long long>(first),static_cast<long long>(clip.lengthTicks),
+                               static_cast<long long>(length));
+        check(exact,message);
+    };
+    verify(64000,108108,"the reopened old project plays the full trim at its first saved BPM");
+    OpRequest insert;
+    insert.opType = "project.insertTempoEvent";
+    insert.payload = {{"pos",textproj::kPPQ},{"bpm",100}};
+    if (!OpJournal(*fixture.store).commit(insert).ok || !fixture.session.refresh(*fixture.store))
+        throw std::runtime_error("publish an earlier saved tempo");
+    verify(57600,120120,"an earlier saved tempo keeps the full raw trim on the new lead-in");
+    History history(*fixture.store);
+    if (!history.undo().ok || !fixture.session.refresh(*fixture.store)) throw std::runtime_error("undo the lead-in");
+    verify(64000,108108,"Undo restores the original first BPM and exact raw PCM");
+    if (!history.redo().ok || !fixture.session.refresh(*fixture.store)) throw std::runtime_error("redo the lead-in");
+    verify(57600,120120,"Redo restores the earlier BPM and exact raw PCM");
+    OpRequest remove;
+    remove.opType = "project.removeTempoEvent";
+    remove.payload = {{"pos",textproj::kPPQ}};
+    if (!OpJournal(*fixture.store).commit(remove).ok || !fixture.session.refresh(*fixture.store))
+        throw std::runtime_error("remove the earlier saved tempo");
+    verify(64000,108108,"removing the earlier event preserves the raw trim at the original lead-in");
+}
+
 void reversedSource() {
     constexpr int start=73, source=37, length=21001, block=317;
     const auto addReversed = [](Fixture& fixture) {
@@ -2130,6 +2186,7 @@ int main(int argc,char** argv) {
         if(only=="all" || only=="placement")placement();
         if(only=="all" || only=="unwarped-tempo")unwarpedTempoChanges();
         if(only=="all" || only=="unwarped-bezier-tempo")unwarpedBezierTempoEdit();
+        if(only=="all" || only=="unwarped-tempo-lead")unwarpedTempoEditLeadIn();
         if(only=="all" || only=="reverse"){reversedSource();reverseSelectedRange();reverseSelectedRepeats();}
         if(only=="all" || only=="monitor-input")liveInputMonitoring();
         if(only=="all" || only=="take-lanes")takeLanePlayback();
