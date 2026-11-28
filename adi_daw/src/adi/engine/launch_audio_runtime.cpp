@@ -265,20 +265,22 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     const LaunchWarpSource& pages, std::uint32_t fixedTempoBpm, std::uint32_t rate) noexcept {
     auto wraps = nativeCueRepeat(block,slot,position,frames,cue,scheduled);
     const auto singleEnd = !scheduled && wraps.bounded && wraps.count == 1;
+    const auto looping = slot.loopEndTick > slot.loopStartTick;
+    const auto sourceEnd = looping ? slot.loopEndTick : slot.endTick;
     if ((wraps.bounded && !singleEnd) || (scheduled && wraps.count != wraps.positions.size()) || !cue.repeat || slot.fade ||
-        slot.loopEndTick > slot.loopStartTick || fixedTempoBpm == 0 || rate == 0 || block.sampleRate != rate ||
+        (looping && (scheduled || slot.loopStartTick < 0)) || fixedTempoBpm == 0 || rate == 0 || block.sampleRate != rate ||
         frames <= 0 || position.frame < 0 || position.frame > exactCueFrameLimit-frames ||
-        position.anchorTick < 0 || position.anchorSourceTick < 0 || position.anchorSourceTick >= slot.endTick ||
+        position.anchorTick < 0 || position.anchorSourceTick < 0 || position.anchorSourceTick >= sourceEnd ||
         !pages.player().matchesUnrolledClock(fixedTempoBpm,rate)) return wraps;
 
     const auto& restart = *cue.repeat;
     if (restart.tick <= position.anchorTick || restart.tick >= exactCueTickLimit ||
-        restart.sourceTick != slot.startTick || restart.sourceTick < 0 || restart.sourceTick >= slot.endTick ||
-        slot.endTick > exactCueTickLimit) return wraps;
+        restart.sourceTick != slot.startTick || restart.sourceTick < 0 || restart.sourceTick >= sourceEnd ||
+        sourceEnd > exactCueTickLimit) return wraps;
     const auto untilFirst = restart.tick-position.anchorTick;
-    const auto untilEnd = slot.endTick-position.anchorSourceTick;
+    const auto untilEnd = sourceEnd-position.anchorSourceTick;
     if (untilFirst > untilEnd) return wraps;
-    auto step = slot.endTick-restart.sourceTick;
+    auto step = sourceEnd-restart.sourceTick;
     if (scheduled) {
         // Subdivision grids are anchored at zero and survive meter changes.
         if (restart.grid < LaunchQuantization::Half || restart.grid > LaunchQuantization::ThirtySecond ||
@@ -289,13 +291,14 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
             return wraps;
         step = restart.followingTick-restart.tick;
     } else if (restart.grid != LaunchQuantization::None || untilFirst != untilEnd ||
-               !pages.player().sourceEndAtLeast(slot.endTick)) {
+               !pages.player().sourceEndAtLeast(sourceEnd)) {
         return wraps;
     }
 
     const auto [tickUnits,frameUnits] = cueTempoUnits(fixedTempoBpm,rate);
     const auto end = position.frame+frames;
     if (restart.tick % tickUnits != 0 || step % tickUnits != 0 || restart.sourceTick % tickUnits != 0 ||
+        (looping && slot.loopStartTick % tickUnits != 0) ||
         restart.tick/tickUnits > (end-1)/frameUnits || restart.sourceTick/tickUnits > exactCueFrameLimit/frameUnits)
         return wraps;
     const auto first = restart.tick/tickUnits*frameUnits;
@@ -324,8 +327,8 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
         // independent End rounding cannot truncate a later representative lap.
         if (!inherited || !saved || inherited.endFrame < first || saved.endFrame <= first+period) return wraps;
     }
-    // An End-driven period reaches an exact integral End at every reanchor.
-    // The second position splits the first saved-Start span at its true End.
+    // A held End reset owns the End sample, including a saved Loop End.
+    // Each saved-Start interval ends at that same relative sample.
     wraps.positions.data()[0] = {first,restart.tick,restart.sourceTick};
     wraps.positions.data()[1] = {first+period,restart.tick+step,restart.sourceTick};
     wraps.count = 2;
