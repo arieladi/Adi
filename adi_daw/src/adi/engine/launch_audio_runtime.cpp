@@ -1050,9 +1050,22 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
     previous.followPass = candidate.followPass = driver.pass_;
     auto candidateView = project_->view();
     candidateView.tracks = tracks_;
+    const LaunchSlot* workerSlot = nullptr;
+    if (latency.origin == TimedSceneLatency::Origin::LaunchOverlay) {
+        const auto key = std::pair{latency.track,candidate.preparedScene->scene};
+        const auto slot = std::ranges::lower_bound(candidateView.slots,key,{},[](const LaunchSlot& cell) {
+            return std::pair{cell.track,cell.scene};
+        });
+        if (slot != candidateView.slots.end() && slot->track == key.first && slot->scene == key.second &&
+            slot->clip == latency.dormantClip) workerSlot = &*slot;
+    }
+    const auto workerTarget = workerSlot ? workerSlot->clip : 0;
+    if (workerTarget && (!previous.tickAtSample || !candidate.tickAtSample ||
+        previous.tickAtSample(previous.clock,clockSample_) != candidate.preparedScene->tick ||
+        candidate.tickAtSample(candidate.clock,clockSample_) != candidate.preparedScene->tick)) return false;
     if (!driver.launcher_.freezeTimedScenePrefix(previous,candidate.preparedScene->token)) return false;
     const std::span actions(timedRawPlan_.data(),timedRawPlan_.size());
-    const auto count = driver.launcher_.planTimedSceneActions(candidate,candidateView,*candidate.preparedScene,actions);
+    const auto count = driver.launcher_.planTimedSceneActions(candidate,candidateView,*candidate.preparedScene,actions,workerTarget);
     if (!count || *count != actions.size()) return false;
     const auto startCount = static_cast<std::size_t>(
         std::ranges::count(actions,TimedSceneActionKind::Start,&TimedSceneAction::kind));
@@ -1070,9 +1083,12 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
         for (const auto& action : actions) {
             const auto* from = beforeClock_->clip(action.outgoingClip);
             const auto* to = project_->clip(action.clip);
-            if (!from || !to || from->latencySamples() != 0 || to->latencySamples() != 0 ||
-                from->followsTempo() || to->followsTempo() || !to->pageReader() ||
-                action.cue.physicalFrame < 0) return false;
+            if (!from || !to || from->latencySamples() != 0 || from->followsTempo() || to->followsTempo() ||
+                !to->pageReader()) return false;
+            if (workerTarget && action.clip == workerTarget) {
+                if (action.track != latency.track || to != newDormant || action.cue.physicalFrame >= 0 ||
+                    newDormant->pageReader() == oldDormant->pageReader()) return false;
+            } else if (to->latencySamples() != 0 || action.cue.physicalFrame < 0) return false;
         }
     }
     const bool threeMixer = latency.origin == TimedSceneLatency::Origin::MixerThreeTracks;
@@ -1127,6 +1143,32 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
         }
         if (action.kind == TimedSceneActionKind::Stop || action.kind == TimedSceneActionKind::KeepIdle)
             continue;
+        if (workerSlot && action.clip == workerTarget) {
+            const auto frame = pcm->frameForTick(action.cue.tick,project_->bpm());
+            const auto duration = workerSlot->endTick - action.cue.tick;
+            const auto tick = candidate.preparedScene->tick;
+            auto* reader = pcm->pageReader();
+            // Reserve the logical suffix now; the shared output ring plays it later.
+            if (ranges.cuePages || ranges.warpCuePages || frame < 0 || action.cue.tick <= workerSlot->startTick ||
+                duration <= 0 || tick > std::numeric_limits<std::int64_t>::max() - duration ||
+                static_cast<std::uint64_t>(frame) >= pcm->frames() ||
+                pcm->frames() - static_cast<std::uint64_t>(frame) < static_cast<std::uint64_t>(candidate.frames)) {
+                finish();
+                return false;
+            }
+            const auto end = candidate.sampleAtTick(candidate.clock,tick + duration);
+            if (end < clockSample_ + candidate.frames ||
+                static_cast<std::uint64_t>(end - clockSample_) != pcm->frames() - static_cast<std::uint64_t>(frame) ||
+                !reader->reserveWorkerCue(action.clip,frame,candidate.frames,false)) {
+                finish();
+                return false;
+            }
+            ranges.cuePages = reader;
+            ranges.cueClip = action.clip;
+            ranges.timedCueFrame = frame;
+            ranges.timedWarpCueTick = action.cue.tick;
+            continue;
+        }
         if (native) {
             const auto tick = candidate.preparedScene->tick;
             // Only a saved Start on a truly idle native track can share a
@@ -1246,6 +1288,7 @@ void LaunchAudioRuntime::finish() noexcept {
             ranges.cuePages->releaseCue(ranges.cueClip);
             ranges.cuePages = nullptr;
             ranges.timedCueFrame = -1;
+            ranges.timedWarpCueTick = -1;
         }
         if (ranges.secondWorkerFollowPages) {
             ranges.secondWorkerFollowPages->releaseCue(ranges.secondWorkerFollowClip);
@@ -1450,6 +1493,10 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
                 if (native)
                     return staged->warpCuePages == native && staged->cueClip == target.clip &&
                         staged->timedWarpCueTick == cue.tick && call.block.preparedScene->tick == tick;
+                if (pcm && pcm->latencySamples() > 0 && pcm->pageReader())
+                    return staged->cuePages == pcm->pageReader() && staged->cueClip == target.clip &&
+                        staged->timedWarpCueTick == cue.tick && call.block.preparedScene->tick == tick &&
+                        staged->timedCueFrame == pcm->frameForTick(cue.tick,call.media->bpm());
             }
         }
         const auto scheduled = cueAdmission == LaunchCueAdmission::Scheduled;

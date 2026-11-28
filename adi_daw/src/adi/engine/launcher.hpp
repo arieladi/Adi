@@ -239,7 +239,7 @@ public:
     bool freezeTimedScenePrefix(const LaunchBlock&, std::uint64_t token) noexcept;
     void abandonSelectedScene(std::uint64_t token) noexcept;
     [[nodiscard]] std::optional<std::size_t> planTimedSceneActions(const LaunchBlock&, const LaunchView&,
-        const PreparedSceneLaunch&, std::span<TimedSceneAction>) const noexcept;
+        const PreparedSceneLaunch&, std::span<TimedSceneAction>, std::int64_t workerTarget = 0) const noexcept;
     bool process(const LaunchBlock&, const LaunchView&, LaunchSink = {},
                  std::span<const LaunchFollowRequest> = {}) noexcept;
     /// Driver only. Drain a stopped block's valid gestures. A surviving fresh

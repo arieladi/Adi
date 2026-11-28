@@ -82,6 +82,7 @@ public:
     static void keepSourceStartWarm(Node&, std::int64_t firstFrame) noexcept;
     /// Owner-side R3 delay for a private source bank whose PCM is aligned.
     [[nodiscard]] std::int32_t warpLatencyFor(std::int64_t trackId) const noexcept;
+    [[nodiscard]] bool workerSourceRateMatches(std::int64_t trackId) const noexcept;
     using SampleRange = std::pair<std::int64_t, std::int64_t>;
     /// Owner-side half-open Arrangement extents from the prepared clip clock.
     [[nodiscard]] std::vector<SampleRange> arrangementRanges(std::int64_t track) const;

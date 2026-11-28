@@ -122,6 +122,11 @@ bool LaunchPagedAudio::allWorkerPhasesPrimed(std::int64_t clip) const noexcept {
     return source && source->primesAllPhases;
 }
 
+bool LaunchPagedAudio::workerSourceRateMatches(std::int64_t clip) const noexcept {
+    const auto* source = find(clip);
+    return source && pages_.workerSourceRateMatches(source->source.sourceTrack);
+}
+
 bool LaunchPagedAudio::allPhysicalPhasesPrimed(std::int64_t clip) const noexcept {
     const auto* source = find(clip);
     return source && source->source.warmPhysicalWindow;

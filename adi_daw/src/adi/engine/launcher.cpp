@@ -1157,7 +1157,7 @@ void Launcher::abandonSelectedScene(std::uint64_t token) noexcept {
 }
 
 std::optional<std::size_t> Launcher::planTimedSceneActions(const LaunchBlock& block, const LaunchView& candidate,
-        const PreparedSceneLaunch& scene, std::span<TimedSceneAction> result) const noexcept {
+        const PreparedSceneLaunch& scene, std::span<TimedSceneAction> result, std::int64_t workerTarget) const noexcept {
     if (!timedPrefix_ || !block.sampleAtTick || timedPrefix_->sample != block.sample ||
         timedPrefix_->incarnation != block.incarnation || timedPrefix_->followPass != block.followPass ||
         timedPrefix_->token != scene.token || scene.token <= lastPreparedScene_ ||
@@ -1217,7 +1217,13 @@ std::optional<std::size_t> Launcher::planTimedSceneActions(const LaunchBlock& bl
             if (endTick != lastTick && block.sampleAtTick(block.clock,endTick) <= block.sample)
                 sourceTick = sourceEnd(*previous);
         }
-        if (target.physicalFrames <= 0) {
+        const auto elapsed = run.frames-run.pcmAnchorFrame;
+        if (workerTarget && target.clip == workerTarget) {
+            if (!target.legato || target.physicalFrames > 0 || target.fade || loops(target) ||
+                target.mode != LaunchMode::Trigger || !previous || !run.serial || previous->clip == target.clip ||
+                previous->fade || previous->mode != LaunchMode::Trigger || lap.startFrame < 0 ||
+                previous->physicalLoopEndFrame || loops(*previous) || elapsed < 0 || elapsed >= lap.length()) return {};
+        } else if (target.physicalFrames <= 0) {
             if (!target.legato || loops(target) || !block.tickAtSample) return {};
             if (idle) {
                 if (!clearIdle) return {};
@@ -1226,7 +1232,7 @@ std::optional<std::size_t> Launcher::planTimedSceneActions(const LaunchBlock& bl
                 return {};
             }
         }
-        auto cue = cueFromPrevious(target,previous,lap,run.frames-run.pcmAnchorFrame,sourceTick);
+        auto cue = cueFromPrevious(target,previous,lap,elapsed,sourceTick);
         // An idle track opens its first physical lap at saved Start. Keep
         // that exact aperture in the plan even when no phase was inherited.
         if (idle && target.physicalFrames > 0)

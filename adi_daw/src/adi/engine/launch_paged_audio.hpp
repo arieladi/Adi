@@ -44,6 +44,8 @@ public:
     [[nodiscard]] std::int32_t latencySamples(std::int64_t clip) const noexcept;
     /// Owner query after prime for a newly published worker-backed bank.
     [[nodiscard]] bool allWorkerPhasesPrimed(std::int64_t clip) const noexcept;
+    /// Owner-side check against the opened worker source, including decoded media.
+    [[nodiscard]] bool workerSourceRateMatches(std::int64_t clip) const noexcept;
     /// A published raw slot that admitted its entire physical window.
     [[nodiscard]] bool allPhysicalPhasesPrimed(std::int64_t clip) const noexcept;
     /// Driver only. Queue an idle clip's upcoming source phase while keeping

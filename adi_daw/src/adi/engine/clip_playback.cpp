@@ -2388,6 +2388,11 @@ std::int32_t ClipPlayback::warpLatencyFor(std::int64_t id) const noexcept {
         if (clip->track == id && clip->r3Warp) delay = std::max(delay,clip->r3Warp->latencySamples());
     return delay;
 }
+bool ClipPlayback::workerSourceRateMatches(std::int64_t id) const noexcept {
+    return std::ranges::any_of(impl_->clips,[&](const auto& clip) {
+        return clip->track == id && clip->r3Warp && clip->sourceRate == clip->rate;
+    });
+}
 std::vector<ClipPlayback::SampleRange> ClipPlayback::arrangementRanges(std::int64_t id) const {
     std::vector<SampleRange> ranges;
     for (const auto& clip : impl_->clips)

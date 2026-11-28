@@ -632,6 +632,7 @@ private:
     void observeLaunchAudits(bool readOnly);
     bool cancelPreparedScene(const Store&, std::int64_t);
     friend struct GestureRuntime;
+    friend struct TimedSceneOverlayTestAccess;
     friend std::shared_ptr<const GestureControls> nativeGestureControls(Session&);
     friend class gesture::EnginePresentation;
     struct TimingView;

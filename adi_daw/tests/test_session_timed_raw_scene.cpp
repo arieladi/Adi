@@ -50,6 +50,12 @@ struct TimedSceneOverlayTestAccess {
     static bool reuse(ClipPlayback& pending, const Node& donor) noexcept {
         return pending.reuseLaunchOverlay(donor);
     }
+    static std::shared_ptr<const LaunchAudioProject> pendingBank(const Session& session,std::int64_t sample) {
+        const auto* state = dynamic_cast<const Session::TimingView*>(session.graph_.currentTransportState());
+        if (!state || !state->launchAudio || !state->preparedScene || state->timedCutSample != sample ||
+            state->timedCutLatency.origin != TimedSceneLatency::Origin::LaunchOverlay) return {};
+        return state->launchAudio->mediaAt(sample);
+    }
 };
 }
 
@@ -1938,10 +1944,200 @@ void exerciseBufferedComplexHistory() {
     }
 }
 
+constexpr auto complexTarget = std::int64_t{102};
+constexpr auto savedComplexStart = std::int64_t{280280};
+constexpr auto complexEnd = 10 * textproj::kPPQ;
+
+void persistComplexTarget(Store& store) {
+    auto& db = store.db();
+    SQLite::Statement exact(db,"UPDATE clips SET time_base=0,pos_ticks=0,pos_ns=NULL,length_ns=NULL,"
+                              "content_offset_ticks=?,length_ticks=? WHERE id=102");
+    exact.bind(1,savedComplexStart);
+    exact.bind(2,complexEnd-savedComplexStart);
+    exact.exec();
+    db.exec("DELETE FROM clip_playback_details WHERE clip_id=102");
+    const auto warp = audio::writeWarpMap(std::array<WarpMarker,2>{{{0,0},{mediaFrames,complexEnd}}},mediaFrames);
+    require(static_cast<bool>(warp),"encode the long two-point Complex target");
+    SQLite::Statement sound(db,"UPDATE audio_clips SET warp_enabled=1,warp_mode='complex',warp_markers=? WHERE clip_id=102");
+    sound.bind(1,warp.bytes.data(),static_cast<int>(warp.bytes.size()));
+    sound.exec();
+}
+
+bool readyComplex(LaunchPagedAudio& reader,std::int64_t frame,std::int32_t frames) {
+    const audio::CallbackScope callback;
+    if (!reader.reserveWorkerCue(complexTarget,frame,frames,false)) return false;
+    reader.releaseCue(complexTarget);
+    return true;
+}
+
+std::array<std::vector<float>,2> complexReference(const Store& store,std::int64_t frame,std::int32_t count) {
+    TempoMap clock;
+    clock.events.push_back({0,120,0});
+    const auto project = readClipProject(store,rows::readModel(store),true);
+    std::vector<std::string> diagnostics;
+    const auto bank = prepareStoredLaunchProject(*project,clock,rate,2,blockFrames,123,diagnostics,kSessionResidentPcmBudget,140);
+    const auto* clip = bank ? bank->clip(complexTarget) : nullptr;
+    require(clip && clip->pageReader() && clip->latencySamples() == savedDelay && diagnostics.empty(),
+            "make a separate 140 BPM Complex PCM control");
+    auto& reader = *clip->pageReader();
+    std::array<std::vector<float>,2> result;
+    for (auto& channel : result) channel.resize(static_cast<std::size_t>(count));
+    for (std::int32_t offset=0;offset<count;) {
+        const auto frames = std::min(blockFrames,count-offset);
+        const audio::CallbackScope callback;
+        require(reader.read(complexTarget,frame+offset,frames,false),"copy the independent retimed worker PCM");
+        for (std::size_t channel=0;channel<result.size();++channel)
+            std::ranges::copy(reader.channel(static_cast<std::int32_t>(channel)),result[channel].begin()+offset);
+        offset+=frames;
+    }
+    require(reader.underrunSamples()==0 && std::ranges::any_of(result[0],[](float sample) {return std::abs(sample)>.05f;}),
+            "the independent control contains audible continuous PCM without misses");
+    return result;
+}
+
+void exerciseComplexTarget(std::string_view mode) {
+    const bool cold = mode == "cold";
+    const bool stop = mode == "stop";
+    const bool back = mode == "back";
+    const bool commits = !cold && !stop && !back;
+    const Clock clock{.opensAtCut=back};
+    const auto startA = clock.cut - (cold ? 27504 : 17947);
+    const auto startB = clock.cut - 6000;
+    const auto cue = std::int64_t{cold ? 24575 : 16383};
+    const auto cueTick = savedComplexStart + (clock.cut-startA)*textproj::kPPQ/(rate/2);
+    const auto aImpulse = clock.cut - 39, bImpulse = clock.cut - 17;
+    const auto finish = (cold ? 2*clock.cut : clock.cut) + savedDelay + 3*blockFrames;
+    test::TempDirectory folder{"timed_new_complex",mode.data()};
+    auto store = persistedProject(folder,clock,true,0,bImpulse-startB+starts[1],false,aImpulse-startA+starts[0]);
+    persistComplexTarget(*store);
+    store.reset();
+    StoreError error{};
+    store = Store::open(folder.path()/"song.adi",error);
+    require(static_cast<bool>(store),"reopen the new Complex destination and both real raw sources");
+    const auto control = commits ? complexReference(*store,cue,3*blockFrames) : std::array<std::vector<float>,2>{};
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*store,{},SessionSpec{2,rate,blockFrames})) throw std::runtime_error(session.error());
+    require(session.problems().empty(),"the stored Complex overlay selects a worker before the cut");
+    verifyDormantCompensation(*session.graph().current());
+    session.transport().play();
+    std::vector<float> left(static_cast<std::size_t>(finish)),right(left.size());
+    Playback playback{session,left,clock,right};
+    const auto allocations = test::sceneClockCallbackAllocations();
+    const auto reads = audio::callbackFileIo.load();
+    playback.through(startA);
+    startSource(*store,session,0);
+    playback.through(startB);
+    startSource(*store,session,1);
+    playback.through(clock.prepareAt());
+    const auto old = trackStates(session);
+    require(old[0].clip==clips[0] && old[1].clip==clips[1] && old[0].run && old[1].run,
+            "both outgoing raw runs are actually adopted before preparing the scene");
+    const auto* adopted = session.graph().adoptedTransportState();
+    const auto history = session.graph().stats().historyCarried;
+    if (!session.prepareSceneLaunch(*store,20,bar)) throw std::runtime_error("owner admission: "+session.error());
+    const auto candidate = TimedSceneOverlayTestAccess::pendingBank(session,clock.cut);
+    require(candidate && candidate->bpm()==140 && session.graph().adoptedTransportState()==adopted,
+            "the actual new 140 BPM bank is published pending a driver transaction");
+    const auto* target = candidate->clip(complexTarget);
+    require(target && target->pageReader() && !target->allWorkerPhasesPrimed() && target->latencySamples()==savedDelay &&
+            target->frameForTick(savedComplexStart,140)==1000 && target->frameForTick(cueTick,140)==cue,
+            "the actual published long worker has only a bounded aperture and the independently computed cue");
+    auto& targetPages = *target->pageReader();
+    const auto suffix = blockFrames-static_cast<std::int32_t>(clock.cut-clock.crossingStart());
+    const auto firstReady = readyComplex(targetPages,cue,1);
+    const auto completeReady = readyComplex(targetPages,cue,suffix);
+    require(firstReady && completeReady==!cold,
+            "the actual candidate first page is ready, with precisely the mandatory next page cold when requested");
+    verifyDormantCompensation(*session.graph().current());
+    if (stop || back) {
+        playback.through(clock.crossingStart());
+        if (back) {
+            LaunchRequest request;
+            request.kind=LaunchRequestKind::BackToArrangement;
+            request.incarnation=session.launchIncarnation();
+            request.track=2;
+            require(session.postLaunchGesture({&request,1}),"post an exact-cut Back before the driver claims the scene");
+        } else {
+            OpRequest request;
+            request.opType="session.stopTrack";
+            request.payload={{"track",2},{"incarnation",session.launchIncarnation()}};
+            require(OpJournal(*store).commit(request).ok,"post Stop on the old clock's exact Bar");
+        }
+    } else playback.through(clock.crossingStart());
+    playback.through(clock.crossingStart()+blockFrames);
+    require(playback.crossed && playback.openCrossingBpm==120 && playback.sceneCount==(commits ? 1u : 0u) &&
+            session.beginRender().bpmAtTick(bar)==(commits ? 140 : 120),
+            "the complete old-clock callback opens before the atomic driver decision");
+    if (commits) {
+        const auto& scene = playback.scenes[0];
+        const auto& worker = playback.transitions[2];
+        const auto& raw = playback.transitions[3];
+        require(scene.sample==clock.cut && scene.tick==bar && scene.tempoBpm==140 &&
+                playback.transitionCount==4 && worker.oldRun==old[0].run && worker.newClip==complexTarget &&
+                worker.sample==clock.cut && worker.sourceTick==cueTick && raw.oldRun==old[1].run &&
+                raw.newClip==clips[3] && raw.sample==clock.cut,
+                "the receipt and both target starts consume the exact leased cue in the same callback");
+    } else if (stop || back) {
+        const auto& edge = playback.transitions[2];
+        require(playback.transitionCount==3 && edge.track==2 && edge.oldRun==old[1].run && edge.newClip==0 &&
+                edge.sample==clock.cut && edge.arrangement==back,
+                "the independently posted command settles once under the original clock");
+    } else {
+        const auto now = trackStates(session);
+        require(playback.transitionCount==2 && now[0].run==old[0].run && now[1].run==old[1].run &&
+                session.graph().adoptedTransportState()==adopted,"second-page refusal leaves both raw runs owned and adopted");
+    }
+    require(session.graph().renderedLatency()==savedDelay &&
+            session.graph().stats().historyCarried-history==(commits ? 3u : 0u),
+            "the old shared ring and the three checked graph paths carry delay only with the commit");
+    if (cold) {
+        require(!readyComplex(targetPages,cue,suffix),"the required page is still cold after the denied transaction");
+        {
+            const audio::CallbackScope callback;
+            targetPages.prefetch(complexTarget,cue);
+        }
+        const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        while (!readyComplex(targetPages,cue,suffix)) {
+            require(std::chrono::steady_clock::now()<deadline,"the consumed candidate cue can become fully ready");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    if (!commits) require(session.refresh(*store),"reconcile the rejected offer against its actual old adopted graph");
+    playback.through(finish);
+    require(playback.sceneCount==(commits ? 1u : 0u) && targetPages.underrunSamples()==0 &&
+            test::sceneClockCallbackAllocations()==allocations && audio::callbackFileIo.load()==reads,
+            "no late Scene, worker miss, callback allocation or file read");
+    for (std::int64_t frame=0;frame<finish;++frame) {
+        const auto logical=frame-savedDelay;
+        for (std::size_t channel=0;channel<2;++channel) {
+            const auto raw = [&](std::size_t source,std::int64_t start) {
+                const auto position=logical-start+starts[source];
+                return logical<start ? 0.0f : channel==0 ? signal(source,position) : rightSignal(source,position);
+            };
+            auto a = commits && logical>=clock.cut ? control[channel][static_cast<std::size_t>(logical-clock.cut)] : raw(0,startA);
+            auto b = commits && logical>=clock.cut ? raw(3,startB) : (stop || back) && logical>=clock.cut ? 0.0f : raw(1,startB);
+            if (logical==aImpulse) a+=overlayImpulse[channel];
+            if (logical==bImpulse) b+=dryImpulse[channel];
+            const auto got=(channel==0 ? left : right)[static_cast<std::size_t>(frame)];
+            if (got!=a+b) {
+                std::fprintf(stderr,"PCM %.*s differs at physical %lld ch %zu: %.9g vs %.9g\n",
+                    static_cast<int>(mode.size()),mode.data(),static_cast<long long>(frame),channel,
+                    static_cast<double>(got),static_cast<double>(a+b));
+                throw std::runtime_error("same-copy exact compensated stereo oracle");
+            }
+        }
+    }
+    std::printf("Timed new Complex %.*s: logical cut %lld, cue %lld / %lld, first/suffix %d/%d, delay %d, receipt %zu, exact stereo\n",
+        static_cast<int>(mode.size()),mode.data(),static_cast<long long>(clock.cut),static_cast<long long>(cue),
+        static_cast<long long>(cueTick),firstReady ? 1 : 0,completeReady ? 1 : 0,savedDelay,playback.sceneCount);
+}
+
 }  // namespace
 
 namespace adi::test {
 void runTimedRawSceneTests() {
+    for (auto mode : {"warm","cold","stop","back"}) exerciseComplexTarget(mode);
     for (const auto mode : {"warm","opening","cold","stop","cancel","supersede","locate","alternate",
                             "round-up","round-down","cold-up","cold-down","fade","structural","reuse"})
         exercise(mode);
