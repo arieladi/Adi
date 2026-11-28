@@ -800,7 +800,7 @@ LaunchAudioRuntime::TrackRanges* LaunchAudioRuntime::trackRanges(std::int64_t tr
 }
 
 bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const LaunchAudioRuntime& outgoing,
-        LaunchBlock previous, LaunchBlock candidate, const Transport& transport) noexcept {
+        LaunchBlock previous, LaunchBlock candidate, const Transport& transport, bool mixerCompensated) noexcept {
     if (active_ || outgoing.active_ || !beforeClock_ || !project_->stored() ||
         !supportsTimedRawSceneTrackCount(timedRawPlan_.size()) ||
         candidate.frames <= 0 || candidate.frames > maxFrames_ ||
@@ -868,7 +868,10 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
             continue;
         if (native) {
             const auto tick = candidate.preparedScene->tick;
+            // Only a saved Start on a truly idle native track can share a
+            // mixer-compensated cut with the other track's raw inherited Start.
             if (actions.size() != 2 || action.kind != TimedSceneActionKind::Start ||
+                (mixerCompensated && !idleNative) ||
                 (!nativeWithSavedStop && (startCount != 2 || inherited != (idleNative ? 1u : 2u) ||
                                           actions[1 - index].cue.physicalFrame < 0)) ||
                 action.cue.physicalFrame >= 0 || ranges.cuePages || ranges.warpCuePages ||

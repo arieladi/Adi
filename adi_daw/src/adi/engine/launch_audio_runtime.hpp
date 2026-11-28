@@ -187,7 +187,7 @@ public:
                LaunchCaptureBuffer* capture = nullptr,
                std::uint32_t fixedTempoBpm = 0) noexcept;
     [[nodiscard]] bool reserveTimedRawScene(LaunchAudioDriver&, const LaunchAudioRuntime& outgoing,
-        LaunchBlock previous, LaunchBlock candidate, const Transport&) noexcept;
+        LaunchBlock previous, LaunchBlock candidate, const Transport&, bool mixerCompensated) noexcept;
     void finish() noexcept;
     void finish(LaunchAudioDriver& driver) noexcept { finish(); driver.finishRanges(); }
     void overlay(std::int64_t track, const NodeIo&, std::span<std::uint8_t> replaces = {}) const noexcept;

@@ -138,7 +138,8 @@ bool sameNativeWarpWindow(const LaunchAudioClip* beforeAudio, const LaunchSlot& 
 
 // The mixed cut leases the native Legato cue and settles the paired raw Start or Stop.
 // The catalog proves the before/after source geometry for both tracks.
-std::int64_t timedNativeLegatoTarget(const LaunchAudioProject& before, std::int64_t scene) noexcept {
+std::int64_t timedNativeLegatoTarget(const LaunchAudioProject& before, std::int64_t scene,
+                                      bool allowSavedStop) noexcept {
     const auto view = before.view();
     if (!before.stored() || view.tracks.size() != 2 ||
         std::ranges::any_of(view.tracks,[&](auto track) { return before.isMidiTrack(track); })) return 0;
@@ -155,7 +156,7 @@ std::int64_t timedNativeLegatoTarget(const LaunchAudioProject& before, std::int6
     for (const auto& slot : view.slots) {
         if (!slot.clip) {
             if (slot.scene != scene) continue;
-            if (slot.track == target->track || !slot.hasStop) return 0;
+            if (!allowSavedStop || slot.track == target->track || !slot.hasStop) return 0;
             ++cells;
             continue;
         }
@@ -1220,8 +1221,8 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
             preparedScene_->signatureNumerator == 0 && adoptedCompatible &&
             adopted->mapsTimedCut(preparedScene_->tick,clockSample) &&
             timing.mapsTimedCut(preparedScene_->tick,clockSample);
-        const auto timedNative = timedEligible && graph_.renderedLatency() == 0
-            ? timedNativeLegatoTarget(*beforeClock,preparedScene_->scene) : 0;
+        const auto timedNative = timedEligible
+            ? timedNativeLegatoTarget(*beforeClock,preparedScene_->scene,graph_.renderedLatency() == 0) : 0;
         const bool pinnedLegato = timedNative || (preparedHandover &&
             std::ranges::any_of(beforeClock->view().slots,[&](const LaunchSlot& slot) {
                 return pinnedLegatoTarget(slot,preparedScene_->scene) ||
@@ -2981,6 +2982,7 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
     std::optional<std::int64_t> missingPin;
     std::optional<std::int64_t> changedPin;
     if (bpm && tick > 0) {
+        const bool allowNativeWithStop = graph_.renderedLatency() == 0;
         const auto* audible = dynamic_cast<const TimingView*>(graph_.adoptedTransportState());
         const auto* outgoing = timing;
         // A retry in the same owner call can supersede its restoration graph
@@ -2993,7 +2995,7 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
             audible->tempo.events == timing->tempo.events && audible->mapsTimedCut(tick,sample) &&
             sameStoredLaunchSources(*audible->launchSource,*timing->launchSource) &&
             (timedRawScene(*audible->launchAudio->mediaAt(sample - 1),scene) ||
-             timedNativeLegatoTarget(*audible->launchAudio->mediaAt(sample - 1),scene)))
+             timedNativeLegatoTarget(*audible->launchAudio->mediaAt(sample - 1),scene,allowNativeWithStop)))
             outgoing = audible;
         const auto& before = outgoing->launchAudio->mediaAt(sample - 1);
         if ((*bpm != before->bpm() || *bpm != timing->tempo.bpmAt(tick)) &&
@@ -3008,8 +3010,8 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
                 const auto view = before->view();
                 const auto timedEligible = !signature && canPrepareTimedRawScene(*timing,model_) &&
                     timing->mapsTimedCut(tick,sample);
-                const auto nativeTarget = timedEligible && graph_.renderedLatency() == 0
-                    ? timedNativeLegatoTarget(*before,scene) : 0;
+                const auto nativeTarget = timedEligible
+                    ? timedNativeLegatoTarget(*before,scene,allowNativeWithStop) : 0;
                 const auto timedRaw = timedEligible && (nativeTarget || timedRawScene(*before,scene));
                 const auto continuesWarp = [&](std::int64_t id) {
                     const auto* source = before->clip(id);
@@ -4192,7 +4194,8 @@ bool Session::RenderBlock::processSlice(const AudioIo& io, bool captureRecording
                 const auto tailFrames = suffix.io().frames;
                 if (!capturing() && after->readyForTimedCut(*timing) &&
                     incoming->reserveTimedRawScene(*launchDriver,*launchAudio,
-                        timing->launchBlock(tailFrames),after->launchBlock(tailFrames),transport)) {
+                        timing->launchBlock(tailFrames),after->launchBlock(tailFrames),transport,
+                        after->timedCutMixerDelay > 0)) {
                     if (!capturing() && graph_.commitTimedCut(*offer,transport.position(),after->timedCutMixerDelay)) {
                         const auto token = after->preparedScene->token;
                         const auto rendered = processSlice(suffix.io(),captureRecording,false);
