@@ -481,8 +481,8 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
             root_.setMeterAtPlay((juce::String(num) + "/" + juce::String(den)).toStdString());
         return juce::String(num) + " / " + juce::String(den);
     };
-    // The metronome and the Arrangement Loop (manual 19.4.1, 6.6; #383, N19): outside undo, saved
-    // with the project, lit from the snapshot.
+    // The saved metronome, loop, and punch switches light from the snapshot.
+    // The loop start and length fields edit the shared brace in Undo (ADR-0269 d9).
     metronome.onClick = [this] { root_.command(AppCommands::Metronome); };
     metronome.onDropdown = [this] {
         metronomeMenu().showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(&metronome));

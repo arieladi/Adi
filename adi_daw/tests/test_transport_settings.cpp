@@ -80,8 +80,53 @@ void storage() {
     StoreError error{};f.store=Store::open(path,error,true);
     check(f.store && readTransportSettings(*f.store)==retained,"saved performance state survives reopen read-only");
     f.store->close();f.store.reset();f.store=Store::open(path,error);
-    f.store->db().exec("UPDATE session_state SET value='broken' WHERE key='transport.loop'");
-    check(!readTransportSettings(*f.store).hasLoop,"malformed session metadata falls back without trusting a bad loop");
+    f.store->db().exec("DELETE FROM session_state WHERE key='transport.loopEnabled';"
+                       "UPDATE session_state SET value='broken' WHERE key='transport.loop'");
+    check(!readTransportSettings(*f.store).hasLoop,"malformed legacy metadata falls back without trusting a bad loop");
+}
+void arrangementBraceHistory() {
+    Fixture f;
+    History history(*f.store);
+    const auto initialHead = history.head();
+    const auto stored = [&] { return readTransportSettings(*f.store); };
+    const auto braceRow = [&] {
+        return f.store->db().execAndGet("SELECT count(*) FROM session_state WHERE key='transport.loop'").getInt();
+    };
+    constexpr auto start = textproj::kPPQ, end = 2 * start;
+    check(f.op("transport.setPunch", {{"in", true}, {"out", false}}).ok &&
+              f.op("transport.setLoopEnabled", {{"on", true}}).ok && history.head() == initialHead &&
+              stored().punchIn && stored().loopEnabled && stored().loopEndTicks == 4 * textproj::kWhole && braceRow() == 0,
+          "enabling Loop and Punch-In uses the default brace without authoring a range or undo step");
+    check(f.op("transport.setLoopRange", {{"start", start}, {"end", end}}).ok &&
+              stored().loopStartTicks == start && stored().loopEndTicks == end && history.head() != initialHead,
+          "editing the shared arrangement brace writes a history step");
+    const auto editedHead = history.head();
+    check(!f.op("transport.setLoopRange", {{"start", end}, {"end", end}}).ok &&
+              !f.op("transport.setLoopRange", {{"start", -1}, {"end", end}}).ok &&
+              !f.op("transport.setLoopRange", {{"start", start}}).ok &&
+              !f.op("transport.setLoopEnabled", {{"on", 1}}).ok && history.head() == editedHead,
+          "invalid positions and a non-boolean switch are rejected");
+    check(f.op("transport.setLoopEnabled", {{"on", false}}).ok &&
+              f.op("transport.setPunch", {{"in", false}, {"out", true}}).ok && history.head() == editedHead,
+          "switching after an edit leaves its undo position untouched");
+    check(history.undo().ok && history.head() == initialHead && braceRow() == 0 &&
+              !stored().loopEnabled && !stored().punchIn && stored().punchOut &&
+              stored().loopStartTicks == 0 && stored().loopEndTicks == 4 * textproj::kWhole,
+          "undo restores the absent authored brace and leaves later switch choices alone");
+    check(f.op("transport.setLoopEnabled", {{"on", true}}).ok && history.redo().ok && history.head() == editedHead &&
+              stored().loopEnabled && !stored().punchIn && stored().punchOut &&
+              stored().loopStartTicks == start && stored().loopEndTicks == end,
+          "redo restores the brace and leaves a Loop switch made while undone alone");
+
+    Fixture legacy;
+    legacy.store->db().exec("INSERT INTO session_state(key,value) VALUES('transport.loop',"
+                            "'{\"on\":true,\"start\":100,\"end\":200}')");
+    const auto legacyStored = [&] { return readTransportSettings(*legacy.store); };
+    check(legacyStored().loopEnabled && legacyStored().loopStartTicks == 100 &&
+              legacy.op("transport.setLoopRange", {{"start", start}, {"end", end}}).ok &&
+              legacy.op("transport.setLoop", {{"on", false}}).ok && History(*legacy.store).undo().ok &&
+              !legacyStored().loopEnabled && legacyStored().loopStartTicks == 100 && legacyStored().loopEndTicks == 200,
+          "older projects and legacy switch callers keep their latest switch when restoring prior geometry");
 }
 void globalLaunchQuantization() {
     Fixture f;
@@ -833,6 +878,7 @@ void countInRecording() {
 int main() {
     try {
         storage();
+        arrangementBraceHistory();
         globalLaunchQuantization();
         globalFollowActions();
         playback();

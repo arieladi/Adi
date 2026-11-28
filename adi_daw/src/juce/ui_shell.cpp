@@ -5965,6 +5965,7 @@ bool AdiRootComponent::submitTransport(LoopEdit edit) {
         return fail(result.error);
     if (afterEdit)
         afterEdit();
+    commands_.manager.commandStatusChanged();
     error_.clear();
     dirty_.mark(DirtySet::All);
     return true;

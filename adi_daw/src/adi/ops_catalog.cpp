@@ -1189,12 +1189,20 @@ bool remarkResolveInverse(OpContext& c, const Payload& p, Payload& inv, std::str
 // --- transport: the first real ephemeral ops ----------------------------------
 //
 // Play/stop/seek/record remain driver commands, with no undo (ADR-0027).
-// Loop and click now materialise saved performance state in session_state. They still go through the registry -- same
+// Transport switches and click materialise saved performance state in session_state. They still go through the registry -- same
 // validation, same scopes, same attribution -- and still get a log row tagged
 // `ephemeral`, so "what did the agent do at 14:32" stays answerable while Ctrl-Z
 // lands on the last real edit.
 
 bool transportNoop(OpContext&, const Payload&, std::string&) { return true; }
+
+void writeTransportState(SQLite::Database &db, const char *key, const std::string &value) {
+    SQLite::Statement set(db, "INSERT INTO session_state(key,value) VALUES(?,?) "
+                              "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
+    set.bind(1, key);
+    set.bind(2, value);
+    set.exec();
+}
 
 bool transportSetting(OpContext& c,const Payload& p,std::string& error,bool loop) {
     try {
@@ -1204,10 +1212,65 @@ bool transportSetting(OpContext& c,const Payload& p,std::string& error,bool loop
             const auto start=p.value("start",previous.loopStartTicks),end=p.value("end",previous.loopEndTicks);
             if(start<0 || end<=start){error="loop requires nonnegative start and end after start";return false;}
             value={{"on",p.at("on")},{"start",start},{"end",end}};
+            // Legacy callers still control the switch, now independently of restoring the brace row.
+            writeTransportState(c.db, "transport.loopEnabled", p.at("on").dump());
         }else value=p.at("on");
-        SQLite::Statement set(c.db,"INSERT INTO session_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value");
-        set.bind(1,loop?"transport.loop":"transport.metronome");set.bind(2,value.dump());set.exec();return true;
+        writeTransportState(c.db, loop ? "transport.loop" : "transport.metronome", value.dump());
+        return true;
     }catch(const std::exception& e){error=e.what();return false;}
+}
+bool transportLoopEnabled(OpContext &c, const Payload &p, std::string &error) {
+    try {
+        writeTransportState(c.db, "transport.loopEnabled", p.at("on").dump());
+        return true;
+    } catch (const std::exception &e) {
+        error = e.what();
+        return false;
+    }
+}
+std::optional<std::string> storedLoopRange(SQLite::Database &db) {
+    SQLite::Statement read(db, "SELECT value FROM session_state WHERE key='transport.loop'");
+    if (read.executeStep()) return read.getColumn(0).getString();
+    return std::nullopt;
+}
+bool transportLoopRange(OpContext &c, const Payload &p, std::string &error) {
+    try {
+        if (c.replay && c.replay->asInverse) {
+            const auto &row = p.at("row");
+            if (row.is_null())
+                c.db.exec("DELETE FROM session_state WHERE key='transport.loop'");
+            else
+                writeTransportState(c.db, "transport.loop", row.get<std::string>());
+            return true;
+        }
+        const auto start = detail::signedInteger(p.at("start")), end = detail::signedInteger(p.at("end"));
+        if (start < 0 || end <= start) {
+            error = "loop requires nonnegative start and end after start";
+            return false;
+        }
+        const auto row = storedLoopRange(c.db);
+        auto value = row ? Payload::parse(*row, nullptr, false) : Payload{};
+        if (!value.is_object()) value = Payload::object();
+        // Splice and older projects understand this legacy flag; the independent switch always wins.
+        if (const auto on = value.find("on"); on == value.end() || !on->is_boolean()) value["on"] = false;
+        value["start"] = start;
+        value["end"] = end;
+        writeTransportState(c.db, "transport.loop", value.dump());
+        return true;
+    } catch (const std::exception &e) {
+        error = e.what();
+        return false;
+    }
+}
+bool transportLoopRangeInverse(OpContext &c, const Payload &, Payload &inverse, std::string &error) {
+    try {
+        const auto row = storedLoopRange(c.db);
+        inverse = {{"row", row ? Payload(*row) : Payload{}}};
+        return true;
+    } catch (const std::exception &e) {
+        error = e.what();
+        return false;
+    }
 }
 bool transportMetronomeOptions(OpContext &c, const Payload &p, std::string &error) {
     if (p.empty()) {
@@ -1465,6 +1528,7 @@ constexpr Field kFTransportSongStart[] = {{"on", FieldType::Bool, true},
 constexpr Field kFTransportLoop[] = {{"on", FieldType::Bool, true},
                                      {"start", FieldType::Int, false},
                                      {"end", FieldType::Int, false}};
+constexpr Field kFTransportLoopRange[] = {{"start", FieldType::Int, true}, {"end", FieldType::Int, true}};
 
 constexpr Field kFMarkerCreate[]={{"id",FieldType::Int,true},{"pos",FieldType::Int,true},{"time_base",FieldType::Int,false},
     {"name",FieldType::Text,false},{"kind",FieldType::Text,false},{"length",FieldType::Int,false},{"color",FieldType::Int,false},
@@ -2566,6 +2630,9 @@ const OpDescriptor kHandWritten[] = {
     {"clip.setTimeSignature","Set or inherit the clip signature",Scope::Edit,EngineImpact::Snapshot,kFClipSignature,false,false,clip_properties::signature,clip_properties::inverse,""},
     {"clip.setScale","Set or inherit the clip scale",Scope::Edit,EngineImpact::Snapshot,kFClipScale,false,false,clip_properties::scale,clip_properties::inverse,""},
 
+    {"transport.setLoopRange", "Set Arrangement loop and punch positions", Scope::Edit, EngineImpact::Snapshot,
+     kFTransportLoopRange, false, false, transportLoopRange, transportLoopRangeInverse, ""},
+
     // Ephemeral: performance, not editing. No inverse, and undo skips them.
     {"transport.play", "Start playback", Scope::Transport, EngineImpact::None,
      {}, false, true, transportNoop, nullptr, ""},
@@ -2575,6 +2642,8 @@ const OpDescriptor kHandWritten[] = {
      kFTransportSeek, false, true, transportNoop, nullptr, ""},
     {"transport.setLoop", "Set the loop region", Scope::Transport, EngineImpact::Snapshot,
      kFTransportLoop, false, true, transportLoop, nullptr, ""},
+    {"transport.setLoopEnabled", "Switch the Arrangement loop on or off", Scope::Transport, EngineImpact::Snapshot,
+     kFTransportFlag, false, true, transportLoopEnabled, nullptr, ""},
     {"transport.setCountIn", "Set the recording count-in", Scope::Transport, EngineImpact::Snapshot,
      kFTransportCountIn, false, true, transportCountIn, nullptr, ""},
     {"transport.setLaunchQuantization", "Set Global Quantization", Scope::Transport, EngineImpact::Snapshot,

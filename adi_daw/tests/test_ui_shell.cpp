@@ -17084,11 +17084,13 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
           "onto the other locator: it stays, and the Status Bar says why");
 
     // Loop to Next Locator: from it to the next.
+    const auto beforeBrace = step();
     check(root.loopToNextLocator(first.id), "Loop to Next Locator");
     root.frame();
     check(root.reader().transport().loopEnabled && root.reader().transport().loopStartTicks == 2 * bar &&
-              root.reader().transport().loopEndTicks == 5 * bar,
-          "the loop on from the locator to the next, outside undo");
+              root.reader().transport().loopEndTicks == 5 * bar && step() != beforeBrace &&
+              root.undoTitle(false) == "Undo Set Loop Brace",
+          "the loop turns on and moving the brace between locators adds an undo step");
 
     // Ctrl+arrows (Option on the Mac) step to the locators as well as the selected track's clip edges.
     arrangement.selectedLocator = 0;
@@ -19610,8 +19612,8 @@ void relinkMissingSample(AppCommands &commands, const std::filesystem::path &dir
 }
 // Live's metronome and Arrangement Loop (C2, N19; Live 12 manual 6.6, 19.4.1, §42.8, §42.16,
 // §42.20): O and the control bar's switches, Loop Selection, the brace dragged and moved by its keys,
-// the Loop Start and Loop Length fields, and editing.linkLoopToSelection. Each writes the transport's
-// saved state (#383) outside undo, and the session re-reads the project after it.
+// the Loop Start and Loop Length fields, and editing.linkLoopToSelection. Brace changes are undoable.
+// Switches preserve the undo head, and the session re-reads both changes.
 void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "loop.adi", true, {}, error);
@@ -19633,6 +19635,7 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     auto &sel = lanes.selection;
     const auto q = textproj::kPPQ, barTicks = 4 * q;
     const auto stored = [&] { return readTransportSettings(document->store()); };
+    const auto head = [&] { return History(document->store()).head(); };
     const auto undoTitle = root.undoTitle(false);
     check(!bar.metronome.getToggleState() && !bar.loop.getToggleState() && bar.loopStart.text == "1.  1.  1" &&
               bar.loopLength.text == "4.  0.  0" && root.reader().transport().loopEndTicks == 4 * barTicks,
@@ -19762,13 +19765,14 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     root.frame();
     check(stored().loopEnabled && stored().loopStartTicks == 2 * barTicks && stored().loopEndTicks == 4 * barTicks &&
               bar.loop.getToggleState() && bar.loopStart.text == "3.  1.  1" && bar.loopLength.text == "2.  0.  0" &&
-              root.undoTitle(false) == undoTitle,
-          "Ctrl/Cmd+L over bars 3 to 5 writes transport.setLoop with the selection's start and end, the loop on and "
-          "its fields reading them; no undo step");
+              root.undoTitle(false) == "Undo Set Loop Brace",
+          "Ctrl/Cmd+L over bars 3 to 5 enables Loop and places its brace in one history edit");
+    const auto selectionHead = head();
     check(root.command(AppCommands::LoopSelection), "again, the brace already there");
     root.frame();
-    check(!stored().loopEnabled && !bar.loop.getToggleState() && stored().loopStartTicks == 2 * barTicks,
-          "toggles the loop off, the brace kept");
+    check(!stored().loopEnabled && !bar.loop.getToggleState() && stored().loopStartTicks == 2 * barTicks &&
+              head() == selectionHead,
+          "toggles the loop off while keeping the brace and undo head");
     bar.loop.onClick();
     root.frame();
     check(stored().loopEnabled && bar.loop.getToggleState(), "the Loop switch clicked: on again");
@@ -19813,8 +19817,9 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     scrub.mouseUp(dragAt(scrub, grab, onto));
     root.frame();
     check(stored().loopEndTicks == expected && stored().loopStartTicks == 2 * barTicks && stored().loopEnabled &&
-              !scrub.braceMoving() && sel.end == expected && root.undoTitle(false) == undoTitle,
-          "let go: the loop ends on that grid line, its start kept, the selection with it, no undo step");
+              !scrub.braceMoving() && sel.end == expected && head() != selectionHead &&
+              root.undoTitle(false) == "Undo Set Loop Brace",
+          "releasing the dragged edge moves the brace one undo step and updates the selection");
 
     // Its keys while it is selected (manual 6.6, §42.8).
     const auto length = expected - 2 * barTicks;
@@ -19840,13 +19845,14 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     root.frame();
     check(stored().loopEndTicks == lanes.nextGridLine(endBefore, false) && stored().loopStartTicks == nudged + length,
           "Ctrl/Cmd+left shortens it by the grid, its start kept");
+    const auto beforeNudge = head();
     check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::downKey)) && canvas.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)),
           "down, then left");
     root.frame();
     const auto shortened = lanes.nextGridLine(endBefore, false) - (nudged + length);
     check(stored().loopStartTicks == lanes.nextGridLine(nudged + length - shortened, false) &&
-              stored().loopEndTicks - stored().loopStartTicks == shortened && root.undoTitle(false) == undoTitle,
-          "down moves it back by its (shortened) length and left nudges it back a grid line; none an undo step");
+              stored().loopEndTicks - stored().loopStartTicks == shortened && head() != beforeNudge,
+          "down moves it back by its shortened length and left nudges it back a grid line in history");
 
     // The Loop Start and Loop Length fields typed (manual 6.6).
     bar.loopLength.onClick();
@@ -19900,24 +19906,25 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::rightKey, juce::ModifierKeys::shiftModifier, 0)), "again, off");
     root.frame();
     check(stored().loopEndTicks != sel.end, "off: the brace stays where it was");
-    check(root.undoTitle(false) == undoTitle, "after all of it, the undo stack is as it was");
 
     constexpr auto selectionKey = "transport.loopSwitchTakesSelection";
     const auto oldBrace = loopOf(stored());
+    const auto beforeToggle = head();
     sel.start = 14 * barTicks;
     sel.end = 15 * barTicks;
     bar.loop.onClick();
     root.frame();
     check(settingAvailable(selectionKey) && settings.get(selectionKey) == false &&
-              !stored().loopEnabled && loopOf(stored()) == oldBrace,
+              !stored().loopEnabled && loopOf(stored()) == oldBrace && head() == beforeToggle,
           "DF-W65: the default Loop switch ignores the time selection and toggles the current brace");
 
     check(settings.set(selectionKey, true, {}, refusal), "enable the Loop switch's time selection setting");
     const LoopRange chosen{sel.start, sel.end};
     bar.loop.onClick();
     root.frame();
-    check(stored().loopEnabled && loopOf(stored()) == chosen && bar.loop.getToggleState(),
-          "the Loop switch moves the brace to the time selection and enables it");
+    const auto placedHead = head();
+    check(stored().loopEnabled && loopOf(stored()) == chosen && bar.loop.getToggleState() && placedHead != beforeToggle,
+          "the optional Loop switch moves the brace to the time selection in one history edit and enables it");
     bar.loop.onClick();
     root.frame();
     check(!stored().loopEnabled && loopOf(stored()) == chosen,
@@ -19932,7 +19939,7 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     sel.end += barTicks;
     bar.loop.onClick();
     root.frame();
-    check(!stored().loopEnabled && loopOf(stored()) == chosen && root.undoTitle(false) == undoTitle,
+    check(!stored().loopEnabled && loopOf(stored()) == chosen && head() == placedHead,
           "a clip selection's span is not a time selection for the Loop switch");
     check(settings.set(selectionKey, false, {}, refusal), "restore the standard Loop switch setting");
 
@@ -19966,6 +19973,88 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
           "SC-256: the menu resumes the saved rhythm in 4/4");
     root.afterEdit = nullptr;
     document->release();
+}
+void arrangementBraceHistory(AppCommands &commands, const std::filesystem::path &dir) {
+    const auto path = dir / "arrangement-brace-history.adi";
+    constexpr auto q = textproj::kPPQ;
+    constexpr LoopRange defaultBrace{0, 4 * textproj::kWhole};
+    constexpr LoopRange placedBrace{0, 2 * textproj::kWhole};
+    std::string error;
+    std::int64_t locator = 0;
+    {
+        auto document = ProjectDocument::open(path, true, {}, error);
+        check(document != nullptr, "a project for the shared brace and locator history");
+        if (!document)
+            return;
+        AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                              document->sessionState(), "arrangement-brace-history");
+        root.afterEdit = [&] { document->synchronise(); };
+        root.setSize(1440, 900);
+        root.frame();
+
+        auto &bar = root.transport;
+        bar.punchIn.onClick();
+        root.frame();
+        const auto &initial = root.reader().transport();
+        check(initial.punchIn && loopOf(initial) == defaultBrace && !root.canUndo(false),
+              "Punch-In uses the default start and leaves the undo stack empty");
+        bar.loopLength.onClick();
+        bar.fieldEditor.setText("2.0.0", false);
+        bar.fieldEditor.onReturnKey();
+        root.frame();
+        check(loopOf(root.reader().transport()) == placedBrace && root.undoTitle(false) == "Undo Set Loop Brace",
+              "the Control Bar's typed length edits both the Loop and Punch positions in one step");
+        const auto braceHead = History(document->store()).head();
+        bar.loop.onClick();
+        bar.punchOut.onClick();
+        bar.punchIn.onClick();
+        root.frame();
+        check(root.reader().transport().loopEnabled && !root.reader().transport().punchIn &&
+                  root.reader().transport().punchOut && History(document->store()).head() == braceHead,
+              "changing all three switches after a brace edit adds no history");
+
+        check(root.addLocatorAt(q), "add a locator alongside the brace");
+        locator = root.arrangement.selectedLocator;
+        check(locator != 0 && root.moveLocator(locator, 2 * q) && root.undoTitle(false) == "Undo Move Locator",
+              "moving an existing locator is independently undoable");
+        check(root.command(AppCommands::Undo) && root.canUndo(true), "leave a locator redo pending before closing");
+    }
+
+    auto document = ProjectDocument::open(path, false, {}, error);
+    check(document != nullptr, "reopen the saved brace, switches, and locator history");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "arrangement-brace-history");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    root.frame();
+    const auto locatorPosition = [&]() -> std::optional<std::int64_t> {
+        const auto locators = locatorsOf(*document->view().current());
+        if (const auto *entry = locatorById(locators, locator))
+            return entry->pos;
+        return std::nullopt;
+    };
+    const auto hasSwitches = [&] {
+        const auto &t = root.reader().transport();
+        return t.loopEnabled && !t.punchIn && t.punchOut;
+    };
+    check(hasSwitches() && loopOf(root.reader().transport()) == placedBrace && locatorPosition() == q &&
+              root.undoTitle(true) == "Redo Move Locator",
+          "reopening restores the current brace, locator and live switch values with the redo still available");
+    check(root.command(AppCommands::Redo) && locatorPosition() == 2 * q, "redo restores the moved locator");
+    check(root.command(AppCommands::Undo) && locatorPosition() == q && root.command(AppCommands::Undo) &&
+              !locatorPosition() && root.command(AppCommands::Undo),
+          "undo walks back the locator move, locator creation, and then the brace edit");
+    root.frame();
+    check(hasSwitches() && loopOf(root.reader().transport()) == defaultBrace && !root.canUndo(false),
+          "undo restores the default brace while retaining the current Loop and Punch switches");
+    root.transport.loop.onClick();
+    check(root.command(AppCommands::Redo), "redo the brace after another switch change");
+    root.frame();
+    check(loopOf(root.reader().transport()) == placedBrace && !root.reader().transport().loopEnabled &&
+              !root.reader().transport().punchIn && root.reader().transport().punchOut,
+          "redo restores both brace positions and keeps the latest switch choices");
 }
 // A track's recording options (C6, N31; MR V.2 §9; Live 12 manual 18.8): a MIDI track's Rec-Q and
 // Play-Q on its header, Keep Monitoring Latency from a right-click on In or Auto, each one undo step,
@@ -34968,6 +35057,7 @@ int main(int argc, char **argv) {
     trace("showcase", [&] { showcase(commands, temp.path()); });
     trace("returnInGroup", [&] { returnInGroup(commands, temp.path()); });
     trace("loopMetronome", [&] { loopMetronome(commands, settings, temp.path()); });
+    trace("arrangementBraceHistory", [&] { arrangementBraceHistory(commands, temp.path()); });
     trace("insertMarkerRevealsPosition", [&] { insertMarkerRevealsPosition(commands, temp.path()); });
     trace("locators", [&] { locators(commands, temp.path()); });
     trace("windowPlaces", [&] { windowPlaces(temp.path()); });

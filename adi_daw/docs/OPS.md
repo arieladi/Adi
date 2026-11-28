@@ -2104,6 +2104,8 @@ commands do not invent schema migrations or rewrite historical op payloads.
 | `transport.stop` | t | N | — | P0 |
 | `transport.seek` | t | N | — | P0 |
 | `transport.setLoop` | t | S | — | P0 |
+| `transport.setLoopRange` | e | S | cap | P0 |
+| `transport.setLoopEnabled` | t | S | — | P0 |
 | `transport.setRecord` | t | G | — | P0 |
 | `transport.setMetronome` | t | S | — | P1 |
 | `transport.setCountIn` | t | S | — | P1 |
@@ -2138,14 +2140,15 @@ permanently excluded project reference, once that format field exists (N38).
 Offline `performanceState=false` ignores Cue/selection/swap but retains native
 project-role exclusion and normal stored solo/mute behavior.
 
-`transport.setLoop` stores `{on, start?, end?}` in the session layer. Bounds
-are musical ticks, nonnegative start and end strictly after start. Omitted bounds
-retain the last window (initially four 4/4 bars from zero). `transport.setMetronome`
-stores `{on}` there. Both remain ephemeral performance ops: journaled for audit,
-excluded from undo and musical digests. No inverse is built. A failed batch rolls
-back session metadata along with its ops. Their Snapshot impact asks the caller
-to refresh ProjectView and Session after commit. Snapshot `transport` carries the
-saved values; Session applies loop changes on the driver at the next callback,
+`transport.setLoopRange {start, end}` sets the Arrangement loop and punch positions
+in one Undo step (ADR-0269 d9). Bounds are musical ticks with `0 <= start < end`.
+`transport.setLoopEnabled {on}` and `transport.setPunch {in, out}` save switches
+independently of those positions and stay outside Undo. The default brace spans
+four 4/4 bars from zero. The legacy `transport.setLoop {on, start?, end?}` still
+accepts a combined change outside Undo. Omitted bounds keep the current brace.
+`transport.setMetronome {on}` also stays outside Undo. A failed batch rolls back
+session metadata along with its ops. The Snapshot impact refreshes ProjectView
+and Session. Session applies loop changes on the driver at the next callback
 and renders the metronome only while playing, aligned to the graph's actual
 compensated output latency, including loop wraps. Default output is the first stereo
 pair, outside Main's device/fader chain; N23 routes it through Cue Out/volume. Offline
