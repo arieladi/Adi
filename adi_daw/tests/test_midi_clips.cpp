@@ -8,6 +8,7 @@
 #include "adi/engine/midi_input_capture.hpp"
 #include "adi/engine/midi_hardware.hpp"
 #include "adi/engine/mpe_output.hpp"
+#include "adi/audio/wav_file.hpp"
 #include "adi/store.hpp"
 #include "adi/ops.hpp"
 #include "adi/history.hpp"
@@ -1227,6 +1228,69 @@ void roundedSessionMetadata() {
           "rounded Session metadata performs no driver allocation or file IO");
 }
 
+void heldHalfFramePlacement() {
+    struct Case { int rate, bpm; std::int64_t tick, frame; };
+    for (const auto arm : {Case{44100,120,4576,18},Case{44100,120,68640,263},
+                          Case{48000,120,3003,13},Case{96000,240,3003,13}}) {
+        check(2 * arm.tick * 60 * arm.rate == (2 * arm.frame - 1) * textproj::kPPQ * arm.bpm,
+              "test uses a mathematically exact half-frame under the held prefix");
+        for (const auto neighbor : {-1,0,1}) {
+            const auto tick = arm.tick + neighbor;
+            const auto expected = arm.frame - (neighbor < 0 ? 1 : 0);
+            Fixture f(arm.rate,512);
+            f.firstDeviceWantsClock = true;
+            f.clip(1,tick,textproj::kPPQ/8);
+            auto& db = f.store->db();
+            db.exec("DELETE FROM tempo_map; INSERT INTO tracks(id,kind,name,index_in_parent) "
+                    "VALUES(8,'audio','Pulse',2)");
+            {
+                SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,?)");
+                tempo.bind(1,0); tempo.bind(2,arm.bpm); tempo.exec(); tempo.reset();
+                tempo.bind(1,tick); tempo.bind(2,171); tempo.exec();
+                SQLite::Statement media(db,"INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames) "
+                                            "VALUES(1,'pulse','pulse.wav','wav',?,2,4096)");
+                media.bind(1,arm.rate); media.exec();
+                SQLite::Statement clip(db,"INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks) "
+                                           "VALUES(8,8,'audio',0,?,5765760)");
+                clip.bind(1,tick); clip.exec();
+                db.exec("INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(8,1,4096)");
+                std::array<float,8192> pulse{};
+                pulse[0] = pulse[1] = .5f;
+                audio::WavWriter writer(f.dir.path()/"pulse.wav",static_cast<std::uint32_t>(arm.rate),2,audio::WavFormat::Float32);
+                writer.write(pulse.data(),4096);
+                writer.close();
+            }
+            f.store.reset();
+            StoreError error{};
+            f.store = Store::open(f.dir.path()/"session.adi",error);
+            if (!f.store) throw std::runtime_error("reopen held half-frame clock");
+            f.load();
+            if (!f.session.problems().empty()) throw std::runtime_error(f.session.problems().front());
+            if (!f.session.clips()->prime(std::chrono::seconds(10))) throw std::runtime_error("prime the saved PCM");
+            const auto frame = f.session.beginRender().sampleAtTick(tick);
+            std::array<double,512> pcm{};
+            const auto allocationsBefore = allocations.load();
+            const auto ioBefore = audio::callbackFileIo.load();
+            f.render(512,pcm);
+            const auto audible = std::ranges::find_if(pcm,[](double sample) { return sample != 0; }) - pcm.begin();
+            const auto midi = f.instrument->count == 0 ? -1 : f.instrument->heard[0].clock;
+            const auto positions = std::span(f.instrument->positions).first(f.instrument->positionCount);
+            const auto changed = std::ranges::find(positions,171.0,&DeviceTransport::bpm);
+            const auto hosted = changed == positions.end() ? -1 : changed->sample;
+            std::printf("Held half-frame %d Hz at %lld: clock %lld, hosted %lld, MIDI %lld, PCM %lld, exact %lld\n",
+                        arm.rate,static_cast<long long>(tick),static_cast<long long>(frame),
+                        static_cast<long long>(hosted),static_cast<long long>(midi),static_cast<long long>(audible),
+                        static_cast<long long>(expected));
+            check(frame == expected && hosted == expected && midi == expected && audible == expected &&
+                  f.instrument->heard[0].e.type == EventType::NoteOn &&
+                  f.instrument->positions[0].bpm == arm.bpm &&
+                  f.instrument->positions[0].nextChange == expected,
+                  "held half-frame shares one rounded sample between the tempo edge and Arrangement MIDI and PCM");
+            check(allocations.load() == allocationsBefore && audio::callbackFileIo.load() == ioBefore,
+                  "held half-frame scheduling performs no callback allocations or file I/O");
+        }
+    }
+}
 void indexedSessionTransport() {
     constexpr auto quarter = textproj::kPPQ;
     constexpr int lead = 96;
@@ -2543,6 +2607,8 @@ int main(int argc,char** argv){
     try { if (only == "all" || only == "play-quantize-ramp") livePlayQuantizeRamp(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "rounded-metadata") roundedSessionMetadata(); }
+    catch (const std::exception& e) { check(false, e.what()); }
+    try { if (only == "all" || only == "held-half-frame") heldHalfFramePlacement(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "indexed-transport") indexedSessionTransport(); }
     catch (const std::exception& e) { check(false, e.what()); }

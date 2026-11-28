@@ -14,38 +14,17 @@ double seconds(const auto& tempo,std::int64_t ticks) noexcept {
     return ticks<0?static_cast<double>(ticks)/textproj::kPPQ*60/tempo.bpmAt(0):tempo.ticksToSeconds(ticks);
 }
 constexpr std::int64_t maxSourceFrames = std::int64_t{1} << 50;
-struct SourceFrame {
-    double unrounded;
-    std::int64_t rounded;
-};
-
-SourceFrame fixedSourceFrame(std::int64_t tick, std::int64_t rate, std::int64_t bpm) {
-    // Form the relative fraction before rounding. With the admitted integral
-    // rates and tempos, the remainder product fits in 64 bits.
-    const auto numerator = rate * 60;
-    const auto denominator = textproj::kPPQ * bpm;
-    const auto whole = tick / denominator;
-    if (whole > maxSourceFrames / numerator)
-        throw std::runtime_error("warp source clock exceeds sample precision");
-    const auto fraction = (tick % denominator) * numerator;
-    const auto floor = whole * numerator + fraction / denominator;
-    const auto remainder = fraction % denominator;
-    if (floor > maxSourceFrames || (floor == maxSourceFrames && remainder != 0))
-        throw std::runtime_error("warp source clock exceeds sample precision");
-    const auto unrounded = static_cast<double>(floor) +
-        static_cast<double>(remainder) / static_cast<double>(denominator);
-    return {unrounded, floor + (remainder >= denominator - remainder ? 1 : 0)};
-}
-
-SourceFrame warpClockFrame(const auto& tempo, std::int64_t origin, std::int64_t tick, double rate,
+TempoFrameProjection warpClockFrame(const auto& tempo, std::int64_t origin, std::int64_t tick, double rate,
                            const auto& fallbackFrame) {
     if(tick<0 || origin>std::numeric_limits<std::int64_t>::max()-tick || !std::isfinite(rate) || rate<=0)
         throw std::runtime_error("warp source clock is outside its supported range");
     const auto end = origin + tick;
     if (rate >= 1 && rate <= 768000 && rate == std::trunc(rate)) {
         const auto bpm = tempo.fixedBpmForInterval(origin, end);
-        if (bpm >= 1 && bpm < 1000 && bpm == std::trunc(bpm))
-            return fixedSourceFrame(tick, static_cast<std::int64_t>(rate), static_cast<std::int64_t>(bpm));
+        if (bpm >= 1 && bpm < 1000 && bpm == std::trunc(bpm)) {
+            if (const auto frame = projectFixedTempoFrame(tick,rate,bpm)) return *frame;
+            throw std::runtime_error("warp source clock exceeds sample precision");
+        }
     }
     const auto value = fallbackFrame(end);
     if(!std::isfinite(value) || value<0 || value>static_cast<double>(maxSourceFrames))
@@ -99,7 +78,7 @@ std::vector<audio::WarpAnchor> projectAnchors(std::span<const WarpMarker> marker
         return sharedClock ? warpClockFrame(*sharedClock,origin,tick,rate,fallbackFrame) :
                              warpClockFrame(tempo,origin,tick,rate,fallbackFrame);
     };
-    const auto append = [&](const WarpMarker& point, SourceFrame target) {
+    const auto append = [&](const WarpMarker& point, TempoFrameProjection target) {
         if(point.sourceFrame<0)throw std::runtime_error("warp source frame is negative");
         const auto frame=static_cast<std::uint64_t>(target.rounded);
         if(!result.empty() && (static_cast<std::uint64_t>(point.sourceFrame)<=result.back().sourceFrame || static_cast<std::uint64_t>(frame)<=result.back().outputFrame))
@@ -111,8 +90,8 @@ std::vector<audio::WarpAnchor> projectAnchors(std::span<const WarpMarker> marker
     // Between tempo boundaries its derivative is monotone, so the largest
     // chord error is at most twice the midpoint error. Keep the generated
     // approximation below half an output frame before rounding anchors.
-    const auto subdivide = [&](auto&& self, const WarpMarker& left, SourceFrame leftFrame,
-                              const WarpMarker& right, SourceFrame rightFrame) -> void {
+    const auto subdivide = [&](auto&& self, const WarpMarker& left, TempoFrameProjection leftFrame,
+                              const WarpMarker& right, TempoFrameProjection rightFrame) -> void {
         const auto source = std::midpoint(left.sourceFrame, right.sourceFrame);
         if (source > left.sourceFrame && source < right.sourceFrame) {
             const auto progress = static_cast<long double>(source - left.sourceFrame) /

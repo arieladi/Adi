@@ -874,7 +874,13 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
             const auto secondsAt = [&](std::int64_t tick) {
                 return startSeconds + tempo.ticksToSeconds(tick) - tempoAtOrigin;
             };
-            const auto at = [&](std::int64_t local) { return checkedSample(secondsAt(origin + local),rate); };
+            const auto at = [&](std::int64_t local) {
+                const auto tick = origin + local;
+                if (clip.timeBase == 0) {
+                    if (const auto held = tempo.exactPrefixSample(tick)) return *held;
+                }
+                return checkedSample(secondsAt(tick),rate);
+            };
             const auto clipEnd=clip.timeBase==0?at(length):checkedSample(endSeconds,rate);
             const auto clipStart = at(0);
             if (clipEnd > clipStart)
