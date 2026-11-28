@@ -381,60 +381,68 @@ void sourceRelativeHalfFrame() {
 }
 void nativeEndAtHeldHalfFrame() {
     constexpr std::uint32_t rate = 44100;
-    constexpr auto tie = std::int64_t{196768};
-    static_assert(tie * 60 * rate * 2 == 1505 * q * 120);
-    for (const bool cropped : {false,true}) {
-        const auto frames = std::uint32_t{cropped ? 900U : 753U};
-        for (const int delta : {-1,0,1}) {
-            const auto tick = tie + delta;
-            const auto end = (tick*60*rate + q*60) / (q*120);
-            Fixture f(rate);
-            std::vector<float> pcm(static_cast<std::size_t>(frames)*2);
-            for (std::size_t i=0;i<pcm.size();i+=2) {
-                pcm[i]=.40f;
-                pcm[i+1]=-.30f;
-            }
-            {
-                audio::WavWriter writer(f.temporary.path()/"source.wav",rate,2,audio::WavFormat::Float32);
-                writer.write(pcm.data(),frames);
-                writer.close();
-            }
-            {
-                auto& db=f.store->db();
-                db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
-                std::vector<WarpMarker> markers{{0,0},{753,tick}};
-                if (cropped) markers.push_back({frames,tick+q/8});
-                const auto map=audio::writeWarpMap(markers,frames);
-                if (!map) throw std::runtime_error("write fixed native Warp end");
-                SQLite::Statement row(db,"UPDATE audio_clips SET src_len_frames=?,warp_mode='re-pitch',warp_markers=?");
-                row.bind(1,frames);
-                row.bind(2,map.bytes.data(),static_cast<int>(map.bytes.size()));
-                row.exec();
-                if (cropped) {
-                    SQLite::Statement trim(db,"INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(7,?)");
-                    trim.bind(1,tick);
-                    trim.exec();
+    struct Case { std::int64_t bpm, tie; std::uint32_t sourceAtEnd; };
+    constexpr std::array cases{Case{120,196768,753},Case{55,6292,70}};
+    static_assert(cases[0].tie * 60 * rate * 2 == 1505 * q * cases[0].bpm);
+    static_assert(cases[1].tie * 60 * rate * 2 == 105 * q * cases[1].bpm);
+    for (const auto& [bpm,tie,sourceAtEnd] : cases) {
+        for (const bool cropped : {false,true}) {
+            const auto frames = sourceAtEnd + (cropped ? 147U : 0U);
+            for (const int delta : {-1,0,1}) {
+                const auto tick = tie + delta;
+                const auto end = (tick*60*rate + q*bpm/2) / (q*bpm);
+                Fixture f(rate);
+                std::vector<float> pcm(static_cast<std::size_t>(frames)*2);
+                for (std::size_t i=0;i<pcm.size();i+=2) {
+                    pcm[i]=.40f;
+                    pcm[i+1]=-.30f;
                 }
+                {
+                    audio::WavWriter writer(f.temporary.path()/"source.wav",rate,2,audio::WavFormat::Float32);
+                    writer.write(pcm.data(),frames);
+                    writer.close();
+                }
+                {
+                    auto& db=f.store->db();
+                    db.exec("DELETE FROM tempo_map");
+                    SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,?)");
+                    tempo.bind(1,bpm);
+                    tempo.exec();
+                    std::vector<WarpMarker> markers{{0,0},{sourceAtEnd,tick}};
+                    if (cropped) markers.push_back({frames,tick+q/8});
+                    const auto map=audio::writeWarpMap(markers,frames);
+                    if (!map) throw std::runtime_error("write fixed native Warp end");
+                    SQLite::Statement row(db,"UPDATE audio_clips SET src_len_frames=?,warp_mode='re-pitch',warp_markers=?");
+                    row.bind(1,frames);
+                    row.bind(2,map.bytes.data(),static_cast<int>(map.bytes.size()));
+                    row.exec();
+                    if (cropped) {
+                        SQLite::Statement trim(db,"INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(7,?)");
+                        trim.bind(1,tick);
+                        trim.exec();
+                    }
+                }
+                StoreError error{};
+                f.store.reset();
+                f.store=Store::open(f.temporary.path()/"song.adi",error);
+                if (!f.store) throw std::runtime_error(toString(error));
+                f.session.graph().setFadeFrames(0);
+                if (!f.session.load(*f.store,{}, {2,rate,64})) throw std::runtime_error(f.session.error());
+                {
+                    auto block=f.session.beginRender();
+                    check(block.sampleAtTick(tick)==end,"held clock places the authored Warp end on the independent sample");
+                }
+                f.session.transport().locate(end-4);
+                f.session.transport().play();
+                const auto heard=f.render(8,Precision::Float32);
+                std::printf("Held native Warp %lld BPM end %lld (delta %d, cropped %d): final %.6f/%.6f, next %.6f/%.6f\n",
+                            static_cast<long long>(bpm),static_cast<long long>(end),delta,cropped,
+                            heard[6],heard[7],heard[8],heard[9]);
+                check(f.session.problems().empty() && f.session.clips()->underrunSamples()==0 &&
+                      heard[6]>.15 && heard[7]<-.1 &&
+                      std::all_of(heard.begin()+8,heard.end(),[](double value) { return value==0; }),
+                      "reopened native Warp sounds the final signed stereo frame and stops at its exact end");
             }
-            StoreError error{};
-            f.store.reset();
-            f.store=Store::open(f.temporary.path()/"song.adi",error);
-            if (!f.store) throw std::runtime_error(toString(error));
-            f.session.graph().setFadeFrames(0);
-            if (!f.session.load(*f.store,{}, {2,rate,64})) throw std::runtime_error(f.session.error());
-            {
-                auto block=f.session.beginRender();
-                check(block.sampleAtTick(tick)==end,"held clock places the authored Warp end on the independent sample");
-            }
-            f.session.transport().locate(end-4);
-            f.session.transport().play();
-            const auto heard=f.render(8,Precision::Float32);
-            std::printf("Held native Warp end %lld (delta %d, cropped %d): final %.6f/%.6f, next %.6f/%.6f\n",
-                        static_cast<long long>(end),delta,cropped,heard[6],heard[7],heard[8],heard[9]);
-            check(f.session.problems().empty() && f.session.clips()->underrunSamples()==0 &&
-                  heard[6]>.15 && heard[7]<-.1 &&
-                  std::all_of(heard.begin()+8,heard.end(),[](double value) { return value==0; }),
-                  "reopened native Warp sounds the final signed stereo frame and stops at its exact end");
         }
     }
 }
