@@ -22300,10 +22300,10 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
         check(!show.isVisible() && root.status.messageText() == "The export was cancelled.",
               "cancellation clears the completed file action");
 
-        root.status.setTrackRenderProgress("Freeze Track · Rendering 50%", true);
+        root.status.setTrackRenderProgress(juce::String::fromUTF8("Freeze Track · Rendering 50%"), true);
         check(root.status.cancelTrackRender.isVisible() && root.status.cancelTrackRender.isEnabled() && root.isEnabled(),
               "background Freeze offers Cancel while the project window remains usable");
-        root.status.setTrackRenderProgress("Freeze Track · Cancelling…", false);
+        root.status.setTrackRenderProgress(juce::String::fromUTF8("Freeze Track · Cancelling…"), false);
         check(root.status.cancelTrackRender.isVisible() && !root.status.cancelTrackRender.isEnabled(),
               "a background Cancel retains progress until its worker finishes");
         root.status.setTrackRenderProgress({}, false);

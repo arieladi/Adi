@@ -271,7 +271,8 @@ AudioExportWindow::AudioExportWindow(std::unique_ptr<ExportPage> page, juce::Com
     }
     setResizable(false, false);
     setContentOwned(page.release(), true);
-    centreAroundComponent(owner, getWidth(), getHeight());
+    if (native)
+        centreAroundComponent(owner, getWidth(), getHeight());
 }
 void AudioExportWindow::closeButtonPressed() {
     if (onClose)
