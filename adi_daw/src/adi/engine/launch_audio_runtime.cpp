@@ -921,12 +921,14 @@ bool LaunchAudioDriver::matchesRetainedNative(const Retained& entry,const Launch
 
 bool LaunchAudioDriver::canRetainPausedMixerNative(const LaunchAudioRuntime& after,const Transport& transport,
                                                   std::int64_t track) noexcept {
-    if (track <= 0 || wasPlaying_ || tailCount_ != 0 || !pinnedResumeRevision(transport)) return false;
+    const auto sample = transport.position();
+    // The width may change on the first paused callback at the old render boundary.
+    if (track <= 0 || tailCount_ != 0 || !pinnedResumeRevision(transport) ||
+        (wasPlaying_ && nextTimelineSample_ != sample)) return false;
     const auto runs = std::span(retained_).first(retainedCount_);
     const auto entry = std::ranges::find(runs,track,&Retained::track);
     if (entry == runs.end() || entry->run == 0) return false;
     const auto placement = launcher_.nativePlacement(track,entry->clip,entry->run);
-    const auto sample = transport.position();
     return placement && sample >= placement.first && sample < placement.end && matchesRetainedNative(*entry,&after,sample);
 }
 
