@@ -168,10 +168,17 @@ AutomationProgram::AutomationProgram(const rows::Model& model, double sessionRat
             if (k > 0 && rec->time < previousTime) { refused = at + "time out of order"; break; }
             previousTime = rec->time;
 
-            const double seconds = row.timeBase == 0 ? tempo->ticksToSeconds(rec->time)
-                                                     : static_cast<double>(rec->time) * 1e-9;
             PlacedPoint placed;
-            if (!toSample(seconds, sessionRate, placed.sample)) { refused = at + "time outside the supported range"; break; }
+            const auto held = row.timeBase == 0 ? tempo->exactPrefixSample(rec->time) : std::nullopt;
+            if (held) placed.sample = *held;
+            else {
+                const double seconds = row.timeBase == 0 ? tempo->ticksToSeconds(rec->time)
+                                                         : static_cast<double>(rec->time) * 1e-9;
+                if (!toSample(seconds, sessionRate, placed.sample)) {
+                    refused = at + "time outside the supported range";
+                    break;
+                }
+            }
             placed.value = rec->value;
             placed.tension = static_cast<double>(rec->tension);
             placed.curve = rec->curve;
