@@ -56,6 +56,15 @@ as `origin/basics/review-saving-proof3` (= `0cbf0d5ae`): a core check filtered t
 must fail exactly "clock set back: the backup just written is not offered to the Recycle Bin" and "clock
 set back: the oldest of the other backups is offered instead". Step 1 now covers finding 3 too.
 
+**Step 2 done at 20:10** (it waited 2 h 43 min for a build place): `6b4ec213c`, mode all, core filter
+`adi_project_files_tests`. Both builds passed with warnings as errors. Failures, as expected:
+`adi_project_files_tests` "a write-protected project opens read-only instead of failing";
+`adi_ui_document_tests` "save in use: a click that moves the selection while the first save copies does
+not fail it" and "write-protected: the project opens". One more failed in the same suite, "opening yields
+to the owner between slow plug-in loads": not this chain's; the same line failed in slot 6 on another
+branch the same evening (a timing test under a loaded PC). So the tests of findings 1 and 2 fail without
+their fixes. **Step 1 started at 20:11** on `origin/basics/review-saving-chain` at `ff10e56e1`, mode all.
+
 ## Suspected, not proved
 
 - (Round 2: this one now has a test and a fix, finding 3.) **A clock set back sends the newest backup to the Recycle Bin.** `backup::expiredBackups` keeps the ten
