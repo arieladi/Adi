@@ -502,6 +502,74 @@ void nativeEndAtHeldHalfFrame() {
         }
     }
 }
+void reverseNativeEndAtHeldHalfFrame() {
+    constexpr std::uint32_t rate = 44100;
+    constexpr std::int64_t bpm = 55, tie = 6292;
+    constexpr std::uint32_t sourceInCue = 70, excess = 147;
+    static_assert(tie*60*rate*2==105*q*bpm);
+    for (const bool cropped : {false,true}) {
+        for (const int delta : {-1,0,1}) {
+            const auto tick = tie+delta;
+            const auto boundary = (tick*60*rate+q*bpm/2)/(q*bpm);
+            const auto frames = sourceInCue+(cropped ? excess : 0);
+            const auto hear = [&](bool reverse) {
+                Fixture f(rate);
+                std::vector<float> pcm(static_cast<std::size_t>(frames)*2);
+                for (std::uint32_t frame=0;frame<frames;++frame) {
+                    const auto source = reverse ? frame : frames-1-frame;
+                    const bool start = source>=(frames-sourceInCue/2);
+                    pcm[frame*2]=start ? .40f : -.37f;
+                    pcm[frame*2+1]=start ? -.26f : .31f;
+                }
+                {
+                    audio::WavWriter writer(f.temporary.path()/"source.wav",rate,2,audio::WavFormat::Float32);
+                    writer.write(pcm.data(),frames);
+                    writer.close();
+                }
+                {
+                    auto& db=f.store->db();
+                    db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,55)");
+                    std::vector<WarpMarker> markers{{0,0}};
+                    if (cropped) markers.push_back(reverse ? WarpMarker{excess,q/8} : WarpMarker{sourceInCue,tick});
+                    markers.push_back({frames,tick+(cropped ? q/8 : 0)});
+                    const auto map=audio::writeWarpMap(markers,frames);
+                    if (!map) throw std::runtime_error("write a reflected Re-Pitch map");
+                    SQLite::Statement audio(db,"UPDATE audio_clips SET src_len_frames=?,warp_mode='re-pitch',warp_markers=?,reverse=?");
+                    audio.bind(1,frames);
+                    audio.bind(2,map.bytes.data(),static_cast<int>(map.bytes.size()));
+                    audio.bind(3,reverse ? 1 : 0);
+                    audio.exec();
+                    if (cropped) {
+                        SQLite::Statement trim(db,"INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(7,?)");
+                        trim.bind(1,tick);
+                        trim.exec();
+                    }
+                }
+                StoreError error{};
+                f.store.reset();
+                f.store=Store::open(f.temporary.path()/"song.adi",error);
+                if (!f.store) throw std::runtime_error(toString(error));
+                f.session.graph().setFadeFrames(0);
+                if (!f.session.load(*f.store,{}, {2,rate,64})) throw std::runtime_error(f.session.error());
+                f.session.transport().play();
+                auto output = f.render(static_cast<std::size_t>(boundary+8),Precision::Float32);
+                check(f.session.problems().empty() && f.session.clips()->underrunSamples()==0,
+                      "reopened reflected and physical Re-Pitch readers have no source faults");
+                return output;
+            };
+            const auto physical = hear(false);
+            const auto reverse = hear(true);
+            const auto last = static_cast<std::size_t>(boundary-1)*2;
+            std::printf("Reflected native Re-Pitch delta %d, crop %d: final %.7f/%.7f, physical %.7f/%.7f\n",
+                        delta,cropped,reverse[last],reverse[last+1],physical[last],physical[last+1]);
+            check(physical.front()>.1 && physical[1]<-.1 && physical[last]<-.1 && physical[last+1]>.1 &&
+                      std::all_of(physical.begin()+static_cast<std::ptrdiff_t>(last+2),physical.end(),
+                                  [](double pcm) { return pcm==0; }),
+                  "the physically reversed reference includes the final signed stereo frame and exact silence");
+            check(reverse==physical,"reflected native Re-Pitch matches the physically reversed source through its exclusive End");
+        }
+    }
+}
 void nativeWrapAtHeldHalfFrame() {
     constexpr std::uint32_t rate=44100;
     constexpr std::array<std::int64_t,2> ties{196768,416416};
@@ -892,9 +960,10 @@ int main(int argc,char** argv) {
         if(argc==2 && std::string_view(argv[1])=="--long-warp-speed-only")longWarpResponse();
         else if(argc==2 && std::string_view(argv[1])=="--redundant-tempo-only")redundantTempoWarpBoundary();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-native-end-only")nativeEndAtHeldHalfFrame();
+        else if(argc==2 && std::string_view(argv[1])=="--fixed-reverse-end-only")reverseNativeEndAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-native-wrap-only")nativeWrapAtHeldHalfFrame();
         else {
-            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();redundantTempoWarpBoundary();sourceRelativeHalfFrame();nativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();rampProjection();modelAndRefusals();workerFailure();
+            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();redundantTempoWarpBoundary();sourceRelativeHalfFrame();nativeEndAtHeldHalfFrame();reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();rampProjection();modelAndRefusals();workerFailure();
             replacementSourceInvalidatesWarp();
             unwarpedPitch();compressedPitchAndRecordingWarp();
             trimmedMusicalOffset();trimAtWarpMarker();extendWarpWithStalePhysicalPin();warpedEditsKeepHeardFades();
