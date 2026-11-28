@@ -741,6 +741,12 @@ AudioInputRecorder::SliceResult AudioInputRecorder::captureAndRender(
     const auto slice = job.prepareCapture(io, transport, punch, window, clock, clockGeneration);
     if (!slice)
         return {render.process(render.context, {}, {}, nullptr), false};
+    for (const auto& source : job.trackTaps) {
+        if (render.copyTrackTap && render.hasTrackTap && render.hasTrackTap(render.context, source.input, source.receivers))
+            continue;
+        job.fail(RecordingFailure::MissingInput);
+        return {render.process(render.context, {}, {}, nullptr), false};
+    }
     // Physical buffers may alias the device's outputs. Stage them before render
     // but publish nothing until every source for this slice has been copied.
     job.copyInput(*slice, io.in, 0, 0, job.physicalChannels);
@@ -770,8 +776,7 @@ AudioInputRecorder::SliceResult AudioInputRecorder::captureAndRender(
     const std::array<const float*, 2> stereoTap{job.tapOutput[0], job.tapOutput[1]};
     for (std::size_t i = 0; i < job.trackTaps.size(); ++i) {
         const auto& source = job.trackTaps[i];
-        const std::span<const std::int64_t> receivers{source.receivers.data(), source.receivers.size()};
-        if (!render.copyTrackTap || !render.copyTrackTap(render.context, source.input, receivers, tap)) {
+        if (!render.copyTrackTap(render.context, source.input, source.receivers, tap)) {
             job.fail(RecordingFailure::MissingInput);
             return {true, false};
         }

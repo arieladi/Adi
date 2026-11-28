@@ -3298,10 +3298,15 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         const auto& call = *static_cast<RenderContext*>(raw);
         return call.driver.graph_.copyTrackRecordingTap(input, receivers, output);
     };
+    const auto hasTrackTap = [](void* raw, const rows::TrackAudioInput& input,
+                                std::span<const std::int64_t> receivers) noexcept {
+        const auto& call = *static_cast<RenderContext*>(raw);
+        return call.driver.graph_.hasTrackRecordingTap(input, receivers);
+    };
     const auto slice = captureRecording
         ? session_.recording_->captureAndRender(io, transport, punch, punchWindow,
                                                timing ? &timing->tempo : nullptr, graph_.generation(),
-                                               {&renderContext, render, copyTrackTap})
+                                               {&renderContext, render, copyTrackTap, hasTrackTap})
         : AudioInputRecorder::SliceResult{render(&renderContext, {}, {}, nullptr), false};
     // MIDI can still report Recording after a locate outside the punch. Only
     // a playing slice inside the punch can contribute to the capture gate.

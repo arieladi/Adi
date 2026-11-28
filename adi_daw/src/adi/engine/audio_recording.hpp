@@ -186,6 +186,9 @@ public:
                         std::span<const std::int64_t> resamplingTracks, const AudioIo* mainOutput) noexcept = nullptr;
         bool (*copyTrackTap)(void*, const rows::TrackAudioInput&,
                              std::span<const std::int64_t> receivers, const AudioIo&) noexcept = nullptr;
+        // Check the same pinned source before the render applies recording gates.
+        bool (*hasTrackTap)(void*, const rows::TrackAudioInput&,
+                            std::span<const std::int64_t> receivers) noexcept = nullptr;
     };
     struct SliceResult {
         bool rendered = false, captured = false;

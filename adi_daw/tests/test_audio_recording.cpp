@@ -124,8 +124,8 @@ void formatAndInputFailures() {
     check(recorder.start(request,error),"start an empty capture");recorder.stop();input(recorder,transport,io);auto empty=finish(recorder);check(empty.failure==RecordingFailure::NoFrames,"empty capture is never presented as a playable recording");empty.discard();
     check(recorder.start(request,error),"start a capture that is cancelled");recorder.stop(true);input(recorder,transport,io);auto cancelled=finish(recorder);check(cancelled.failure==RecordingFailure::Cancelled && cancelled.directory().empty(),"cancel waits for acknowledgment/finalization before deleting its owned work");
 }
-void mixedTrackTapCapture() {
-    test::TempDirectory directory{"audio_recording", "mixed-track-tap"};
+void mixedTrackTapCapture(bool missingBeforeRender) {
+    test::TempDirectory directory{"audio_recording", missingBeforeRender ? "missing-track-tap" : "mixed-track-tap"};
     AudioInputRecorder recorder;
     auto request = spec(directory.path());
     constexpr rows::TrackAudioInput tapSource{8, Tap::PreFx};
@@ -142,14 +142,24 @@ void mixedTrackTapCapture() {
     const float* input[]{shared.data()};
     struct Context {
         float* physical;
-        int tapCopies = 0;
-        bool hasBothReceivers = true;
+        int renders = 0, tapChecks = 0, tapCopies = 0;
+        bool suppressed = false;
+        bool tapAvailable = true;
+        bool copySucceeds = true;
+
+        bool matches(const rows::TrackAudioInput& source, std::span<const std::int64_t> receivers) const noexcept {
+            return source == rows::TrackAudioInput{8, Tap::PreFx} &&
+                   receivers.size() == 2 && receivers[0] == 22 && receivers[1] == 24;
+        }
     } context{shared.data()};
     const AudioInputRecorder::RenderSlice render{
         &context,
-        [](void* raw, std::span<const std::int64_t>, std::span<const std::int64_t>,
+        [](void* raw, std::span<const std::int64_t> recording, std::span<const std::int64_t> resampling,
            const AudioIo* main) noexcept {
-            std::fill_n(static_cast<Context*>(raw)->physical, 8, 0.0f); // the driver aliases in/out
+            auto& state = *static_cast<Context*>(raw);
+            ++state.renders;
+            state.suppressed = !recording.empty() || !resampling.empty() || main != nullptr;
+            std::fill_n(state.physical, 8, 0.0f); // the driver aliases in/out
             if (main) {
                 std::fill_n(main->out[0], main->frames, 0.5f);
                 std::fill_n(main->out[1], main->frames, -0.5f);
@@ -160,12 +170,16 @@ void mixedTrackTapCapture() {
            const AudioIo& tap) noexcept {
             auto& state = *static_cast<Context*>(raw);
             ++state.tapCopies;
-            if (!state.hasBothReceivers || source != rows::TrackAudioInput{8, Tap::PreFx} ||
-                receivers.size() != 2 || receivers[0] != 22 || receivers[1] != 24)
+            if (!state.copySucceeds || !state.matches(source, receivers))
                 return false;
             std::fill_n(tap.out[0], tap.frames, 0.25f);
             std::fill_n(tap.out[1], tap.frames, -0.25f);
             return true;
+        },
+        [](void* raw, const rows::TrackAudioInput& source, std::span<const std::int64_t> receivers) noexcept {
+            auto& state = *static_cast<Context*>(raw);
+            ++state.tapChecks;
+            return state.tapAvailable && state.matches(source, receivers);
         }
     };
     AudioIo io;
@@ -185,15 +199,23 @@ void mixedTrackTapCapture() {
         return result;
     };
     const auto oldGraph = process(1);
-    check(oldGraph.rendered && !oldGraph.captured && context.tapCopies == 0,
+    check(oldGraph.rendered && !oldGraph.captured && context.tapChecks == 0 && context.tapCopies == 0,
           "a callback with the older graph renders without trying the newly selected tap");
     const auto accepted = process(2);
-    check(accepted.rendered && accepted.captured && context.tapCopies == 1,
-          "each source tap is copied once for all its receivers in a mixed recording slice");
-    context.hasBothReceivers = false;
+    check(accepted.rendered && accepted.captured && context.tapChecks == 1 && context.tapCopies == 1,
+          "each source tap is checked and copied once for all its receivers in a mixed slice");
+    context.tapAvailable = !missingBeforeRender;
+    context.copySucceeds = missingBeforeRender;
     const auto rejected = process(3);
-    check(rejected.rendered && !rejected.captured && recorder.acceptedFrames() == 8,
-          "a missing tap leaves Main rendering and commits no part of the mixed slice");
+    check(rejected.rendered && !rejected.captured && recorder.acceptedFrames() == 8 &&
+              context.renders == 3 && context.tapChecks == 2,
+          "a failed tap renders once and commits no part of the mixed slice");
+    if (missingBeforeRender)
+        check(!context.suppressed && context.tapCopies == 1,
+              "the first slice with a missing pinned tap renders without recording or resampling suppression");
+    else
+        check(context.suppressed && context.tapCopies == 2,
+              "a post-render tap copy failure still preserves the rendered slice and rejects its capture");
 
     auto take = finish(recorder, true);
     const bool prefix = take.failure == RecordingFailure::MissingInput && take.hasAttachableAudio() &&
@@ -986,7 +1008,8 @@ void loopDiscontinuities() {
 }
 int main() {
     try {
-        actualFilesAndAcknowledgment();stopDrainsLastShortBlock();formatAndInputFailures();mixedTrackTapCapture();
+        actualFilesAndAcknowledgment();stopDrainsLastShortBlock();formatAndInputFailures();
+        mixedTrackTapCapture(false);mixedTrackTapCapture(true);
         boundedOverflow();actualQueueWraps();waveformPreviewUsesCapturedFrames();
         discontinuityAndWriterFailures();closeFailureAfterDiscontinuity();
         keepPrefixAfterPartialDiskFailure();cancelAfterPartialDiskFailure();

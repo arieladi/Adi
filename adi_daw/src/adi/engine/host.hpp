@@ -269,11 +269,15 @@ public:
         /// publication. A successful slice applies its clock exactly once.
         bool process(const AudioIo&, std::span<const std::int64_t> excludedTracks = {}) noexcept;
         bool copyMainOutput(const AudioIo&) const noexcept;
+        [[nodiscard]] bool hasTrackRecordingTap(const rows::TrackAudioInput&,
+                                                std::span<const std::int64_t> receivers) const noexcept;
         bool copyTrackRecordingTap(const rows::TrackAudioInput&, std::span<const std::int64_t> receivers,
                                   const AudioIo&) const noexcept;
     private:
         friend class GraphHost;
         explicit RenderBlock(GraphHost&) noexcept;
+        [[nodiscard]] NodeId trackRecordingTapNode(const rows::TrackAudioInput&,
+                                                   std::span<const std::int64_t> receivers) const noexcept;
         GraphHost& host_;
         const PublishedGraph* snapshot_ = nullptr;
         std::uint64_t serial_ = 0;
