@@ -1294,6 +1294,131 @@ void loopFadeAndRegionStart() {
     set(d, OneShot::Mode, 1);
     check(std::abs(render(d, 64, 1024)[10] - .11) < 1e-6, "Start in region is Classic's alone");
 }
+// SC-482, the parity list's tests for rows OneShot already plays: Sample gain
+// apart from Volume in every mode; Transpose and Detune as frequency ratios;
+// Retrigger on and off on one key; the voice limit stealing the oldest; Snap
+// reading the left channel's zero crossings for start, end and loop, in
+// Classic and in One-Shot.
+void soundControls() {
+    {
+        OneShot d;
+        configure(d);
+        check(d.publishSample(std::vector<float>(32768, .5f), 1, 48000), "gain sample publishes");
+        bool apart = true;
+        for (int mode = 0; mode < 3; ++mode) {
+            set(d, OneShot::Mode, mode);
+            const int key = mode == 2 ? 36 : 60;
+            const auto at = [&](double gain, double volume) {
+                set(d, OneShot::Gain, gain);
+                set(d, OneShot::Volume, volume);
+                return static_cast<double>(render(d, 64, 256, key)[100]);
+            };
+            const double unity = at(0, 0), gained = at(-6, 0), louder = at(0, 12), both = at(-6, 12);
+            apart &= std::abs(unity - .5) < 1e-6 && std::abs(gained / unity - std::pow(10., -6. / 20)) < 1e-5 &&
+                     std::abs(louder / unity - std::pow(10., 12. / 20)) < 1e-5 &&
+                     std::abs(both / unity - std::pow(10., 6. / 20)) < 1e-5;
+        }
+        check(apart, "Sample gain and Volume each scale the output by their own dB, in all three modes");
+    }
+    {
+        // On a ramp the output's slope is the read increment, 2^(cents / 1200).
+        std::vector<float> ramp(65536);
+        for (std::size_t i = 0; i < ramp.size(); ++i)
+            ramp[i] = static_cast<float>(i) / 65536.f;
+        OneShot d;
+        configure(d);
+        check(d.publishSample(ramp, 1, 48000), "pitch ramp publishes");
+        const auto increment = [&] {
+            const auto x = render(d, 64, 2048);
+            return (static_cast<double>(x[1500]) - x[500]) / 1000. * 65536.;
+        };
+        const auto ratio = [&](int index, double value) {
+            set(d, index, value);
+            const double got = increment();
+            set(d, index, 0);
+            return got;
+        };
+        const double down = ratio(OneShot::Transpose, -48), up = ratio(OneShot::Transpose, 12),
+                     top = ratio(OneShot::Transpose, 48), cents = ratio(OneShot::Detune, 50);
+        std::printf("METRIC Transpose -48 %.6f, +12 %.6f, +48 %.6f; Detune +50 %.6f\n", down, up, top, cents);
+        check(std::abs(down / (1. / 16) - 1) < 1e-3 && std::abs(up / 2 - 1) < 1e-4 && std::abs(top / 16 - 1) < 1e-4,
+              "Transpose -48, +12 and +48 semitones play at 1/16, 2 and 16 times the rate");
+        check(std::abs(cents / std::exp2(.5 / 12) - 1) < 1e-4, "Detune +50 cents plays a quarter-tone higher");
+
+        // The voice limit: C3, C4 and C5 (increments 1, 2 and 4) at 0, 500 and
+        // 1,000; with two voices the third note takes the oldest's.
+        const auto slope = [](const std::vector<float> &x, std::size_t i) {
+            return (static_cast<double>(x[i + 1]) - x[i]) * 65536.;
+        };
+        set(d, OneShot::Voices, 2);
+        const auto two = playNotes(d, 2048, {{0, 60}, {500, 72}, {1000, 84}});
+        set(d, OneShot::Voices, 3);
+        const auto three = playNotes(d, 2048, {{0, 60}, {500, 72}, {1000, 84}});
+        check(std::abs(slope(two, 800) - 3) < 1e-2 && std::abs(slope(two, 1500) - 6) < 1e-2 &&
+                  std::abs(slope(three, 1500) - 7) < 1e-2,
+              "past the voice limit a new note replaces the oldest; under it every note sounds");
+    }
+    {
+        // Retrigger: the same key twice on a 0.5 sample, two voices free.
+        OneShot d;
+        configure(d);
+        check(d.publishSample(std::vector<float>(32768, .5f), 1, 48000), "retrigger sample publishes");
+        const auto on = playNotes(d, 2048, {{0, 60}, {1000, 60}});
+        set(d, OneShot::Retrigger, 0);
+        const auto off = playNotes(d, 2048, {{0, 60}, {1000, 60}});
+        check(std::abs(on[1500] - .5) < 1e-6 && std::abs(off[1500] - 1) < 1e-6 && std::abs(off[900] - .5) < 1e-6,
+              "Retrigger on restarts a playing key; off, its repeats overlap");
+    }
+    {
+        // Snap: the left channel crosses zero at 300, 520 and 700 and its
+        // level names the frame (0.1 + frame / 2000); the right crosses at
+        // 200, 510 and 650, which Snap must not read.
+        std::vector<float> stereo(2000);
+        for (std::size_t i = 0; i < 1000; ++i) {
+            const bool up = (i >= 300 && i < 520) || i >= 700;
+            stereo[2 * i] = static_cast<float>((up ? 1 : -1) * (.1 + static_cast<double>(i) / 2000));
+            const bool rightUp = (i >= 200 && i < 510) || i >= 650;
+            stereo[2 * i + 1] = rightUp ? .3f : -.3f;
+        }
+        OneShot d;
+        configure(d);
+        check(d.publishSample(stereo, 2, 48000), "snap sample publishes");
+        set(d, OneShot::Snap, 1);
+        set(d, OneShot::Start, 25);  // frame 250, snapped to 300
+        set(d, OneShot::End, 60);    // frame 600, snapped to 700
+        const auto level = [](std::size_t frame, bool up) {
+            return (up ? 1 : -1) * (.1 + static_cast<double>(frame) / 2000);
+        };
+        const auto once = render(d, 64, 1024);
+        check(std::abs(once[10] - level(310, true)) < 1e-6 && std::abs(once[399] - level(699, false)) < 1e-6 &&
+                  once[400] == 0,
+              "Classic: Snap puts start and end on the left channel's zero crossings");
+        set(d, OneShot::LoopOn, 1);
+        set(d, OneShot::LoopLength, 50);  // frame 500, snapped to 520
+        const auto looped = render(d, 64, 1024);
+        check(std::abs(looped[400] - level(520, false)) < 1e-6 && std::abs(looped[401] - level(521, false)) < 1e-6,
+              "Classic: and the loop's start too");
+        set(d, OneShot::LoopOn, 0);
+        set(d, OneShot::Mode, 1);
+        const auto shot = render(d, 64, 1024);
+        check(std::abs(shot[10] - level(310, true)) < 1e-6 && std::abs(shot[399] - level(699, false)) < 1e-6 &&
+                  shot[400] == 0,
+              "One-Shot: both flags snap to the left channel's crossings");
+        set(d, OneShot::Snap, 0);
+        check(std::abs(render(d, 64, 1024)[10] - level(260, false)) < 1e-6, "Snap off plays from the flag itself");
+    }
+    {
+        // Slice by Transient finds at most 64 slices: 100 loud clicks 20 ms
+        // apart, at every Sensitivity that finds them all, stop at 64.
+        std::vector<float> clicks(100 * 960 + 960);
+        for (std::size_t k = 0; k < 100; ++k)
+            clicks[960 + k * 960] = .9f;
+        const auto prepared = OneShot::prepareSample(clicks, 1, 48000);
+        check(prepared && OneShot::transientSlices(*prepared, 100).size() == 64 &&
+                  OneShot::transientSlices(*prepared, 50).size() == 64,
+              "Slice by Transient stops at 64 slices");
+    }
+}
 } // namespace
 int main() {
     sliceKeys();
@@ -1307,6 +1432,7 @@ int main() {
     filterMorph();
     ampEnvelopeLoop();
     loopFadeAndRegionStart();
+    soundControls();
     lfoControls();
     glideModes();
     panControls();
