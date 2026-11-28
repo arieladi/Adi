@@ -244,6 +244,7 @@ bool LinkPlayback::prepare(const Store& store,const Preparation& packet,std::int
         const auto now=link_.clockMicros();
         return now>=packet.capturedMicros && now-packet.capturedMicros<=maximumAge;
     };
+    if(packet.captureClock==CaptureClock::Link && !guard())return false;
     const bool ok=packet.reset?session_.setExternalTempo(store,packet.tempo,guard,packet.boundaryTick):
         session_.setExternalTempoAt(store,packet.tempo,packet.boundaryTick,guard);
     if(ok)prepared_.store(packet.serial,std::memory_order_release);

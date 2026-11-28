@@ -786,10 +786,19 @@ void sdkCaptureExpiry() {
     LinkPlayback::Result expired;
     { audio::CallbackScope callback; expired = playback.process(buffer.io, timing); }
     const auto* graph = project.session.graph().currentGraph();
-    check(expired.valid && expired.preparation &&
-          !playback.prepare(*project.store, expired.preparation, timing.callbackMicros) &&
+    unsigned ownerQueries = 0;
+    auto* connection = project.store->db().getHandle();
+    sqlite3_trace_v2(connection,SQLITE_TRACE_STMT,[](unsigned,void* opaque,void*,void*) {
+        ++*static_cast<unsigned*>(opaque);
+        return 0;
+    },&ownerQueries);
+    const auto accepted = playback.prepare(*project.store,expired.preparation,timing.callbackMicros);
+    sqlite3_trace_v2(connection,0,nullptr,nullptr);
+    check(expired.valid && expired.preparation && !accepted &&
           project.session.graph().currentGraph() == graph && project.session.spec().externalTempoBpm == 120,
           "an SDK packet expires on the Link clock even when the caller timestamp still matches the capture");
+    std::printf("Already expired real SDK packet: %u owner SQL statements\n",ownerQueries);
+    check(ownerQueries==0,"an already expired SDK packet is refused before rebuilding or priming Session sources");
 }
 
 void slowOwnerAndLoops() {
