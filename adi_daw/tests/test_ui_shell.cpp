@@ -15230,7 +15230,7 @@ void rangeSelection(AppCommands &commands, const std::filesystem::path &dir) {
     mailbox.drain(driver);
     check(driver.playing() && driver.position() == sampleAt(3 * bar), "SC-182: point playback uses the marker");
 }
-void dragTimeSelection(AppCommands &commands, const std::filesystem::path &dir) {
+void dragTimeSelection(AppCommands &commands, settings::AppSettings &settings, const std::filesystem::path &dir) {
     StoreError err{};
     auto store = Store::createEmpty(dir / "drag-time-selection.adi", err);
     check(store != nullptr, "the time-selection drag project opens");
@@ -15313,9 +15313,22 @@ void dragTimeSelection(AppCommands &commands, const std::filesystem::path &dir) 
     check(geo.selection == beforeCancel && submitter.nextUndo()->txnId == before,
           "motion and release after Escape keep the original selection and commit no edit");
 
+    const auto brace = [&] { return loopOf(readTransportSettings(*store)); };
+    const auto initialBrace = brace();
+    const auto wasLinked = commands.linkLoopToSelection();
+    std::string refusal;
+    check(settings.set("editing.linkLoopToSelection", true, {}, refusal), "enable Link Loop to Selection");
+    commands.reload();
+    selectRange();
+    const auto beforeMove = submitter.nextUndo()->txnId;
+    const LoopRange selectedBrace{bar, 3 * bar};
+    check(brace() == selectedBrace && beforeMove != before && root.undoTitle(false) == "Undo Set Loop Brace",
+          "selecting time with the link on creates its own brace undo step");
+
     canvas.mouseDown(pressAt(canvas, title));
     canvas.mouseDrag(dragAt(canvas, title, drop));
-    check(submitter.nextUndo()->txnId == before && geo.selection.clip == 0 && geo.selection.toTrack == 3,
+    check(submitter.nextUndo()->txnId == beforeMove && geo.selection.clip == 0 && geo.selection.toTrack == 3 &&
+              brace() == selectedBrace,
           "dragging a title inside the range keeps the three-track selection and previews without an edit");
     canvas.mouseUp(dragAt(canvas, title, drop));
     root.frame();
@@ -15341,13 +15354,18 @@ void dragTimeSelection(AppCommands &commands, const std::filesystem::path &dir) 
     check(details.clip && details.clip->contentOffsetTicks == bar, "the moved fragment retains its source offset");
     check(geo.selection.clip == 0 && geo.selection.start == 5 * bar && geo.selection.end == 7 * bar &&
               geo.selection.insert == 5 * bar && geo.selectedTracks(root.reader()) == std::vector<std::int64_t>{1, 2, 3} &&
-              root.undoTitle(false) == "Undo Move Material",
-          "the selection follows the material as a single move");
+              brace() == LoopRange{5 * bar, 7 * bar} && root.undoTitle(false) == "Undo Move Material",
+          "the selection and linked brace follow the material as a single move");
     check(root.command(AppCommands::Undo), "undo the time-selection drag");
     root.frame();
     check(spans(1) == std::vector<Span>{{0, 4 * bar}} && spans(2) == std::vector<Span>{{bar, bar}} &&
-              spans(3) == std::vector<Span>{{2 * bar, bar}, {4 * bar, bar}} && submitter.nextUndo()->txnId == before,
-          "one undo restores all three tracks");
+              spans(3) == std::vector<Span>{{2 * bar, bar}, {4 * bar, bar}} && brace() == selectedBrace &&
+              submitter.nextUndo()->txnId == beforeMove,
+          "one undo restores all three tracks and the previous brace");
+    check(root.command(AppCommands::Undo) && brace() == initialBrace && submitter.nextUndo()->txnId == before,
+          "a separate undo restores the brace from before the original selection");
+    settings.set("editing.linkLoopToSelection", wasLinked, {}, refusal);
+    commands.reload();
 }
 // Live's foot (Live 12 manual 6.1, its demo arrangement): the returns and Main pinned at the
 // bottom of the lanes, below the drop area, whatever the scroll.
@@ -35011,7 +35029,7 @@ int main(int argc, char **argv) {
     trace("colorCabTile", [&] { colorCabTile(commands, temp.path()); });
     trace("oneShotTile", [&] { oneShotTile(commands, temp.path()); });
     trace("rangeSelection", [&] { rangeSelection(commands, temp.path()); });
-    trace("dragTimeSelection", [&] { dragTimeSelection(commands, temp.path()); });
+    trace("dragTimeSelection", [&] { dragTimeSelection(commands, settings, temp.path()); });
     trace("selectionDurationAcrossTempo", [&] { selectionDurationAcrossTempo(commands, temp.path()); });
     trace("clipToTrack", [&] { clipToTrack(commands, temp.path()); });
     trace("clipCopyDrag", [&] { clipCopyDrag(commands, temp.path()); });

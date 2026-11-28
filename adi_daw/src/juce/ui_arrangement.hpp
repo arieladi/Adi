@@ -588,7 +588,7 @@ class ArrangementCanvas final : public juce::Component,
     void extendTo(int x, int y, bool snapToGrid);
     // Delete or 0 on a time selection, on every selected track, as one undo step.
     bool rangeEdit(bool deactivate);
-    bool moveTimeSelection(std::int64_t target);
+    bool moveTimeSelection(std::int64_t target, bool linkBrace = false);
     struct RangeDrag {
         Selection from;
         std::int64_t to;
