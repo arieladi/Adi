@@ -14380,9 +14380,10 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
           "SC-253: the global Show Take Lanes shortcut exposes both passes before the next track");
     const auto firstLaneY = geo.rowTop(root.reader(), 1) + geo.heightFor(1) + 5;
     const auto secondLaneY = firstLaneY + ArrangementGeometry::takeLaneHeight;
-    const auto click = [](auto &component, int x, int y) {
+    const auto click = [](auto &component, int x, int y,
+                          juce::ModifierKeys mods = juce::ModifierKeys::leftButtonModifier) {
         const auto point = juce::Point<int>{x, y}.toFloat();
-        component.mouseDown(pressAt(component, point));
+        component.mouseDown(pressAt(component, point, mods));
         component.mouseUp(pressAt(component, point));
     };
     const int countX = headers.getWidth() - 14;
@@ -14394,11 +14395,22 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     check(geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(2),
           "SC-253: the lane count button reopens the take rows");
 
+    click(headers, 11, headerY);
+    check(geo.foldedTracks.contains(1) && !geo.takeLanesOpen(*root.reader().findTrack(1)),
+          "SC-253: folding the track hides its open take rows");
+    click(headers, countX, headerY);
+    check(!geo.foldedTracks.contains(1) && geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(2),
+          "SC-253: the count button unfolds and restores its take rows in a single press");
+
     const int insertY = geo.rowTop(root.reader(), 1) + geo.stackHeightFor(1) +
                         2 * ArrangementGeometry::takeLaneHeight + ArrangementGeometry::takeLaneFooterHeight / 2;
     const auto *footer = geo.takeLaneFooterAt(root.reader(), insertY);
     check(footer && footer->id == 1 && !geo.takeLaneAt(root.reader(), insertY),
           "SC-253: the Insert button occupies a separate row after the existing takes");
+    click(headers, 1, insertY);
+    click(headers, headers.getWidth() / 2, insertY, juce::ModifierKeys::middleButtonModifier);
+    root.frame();
+    check(root.reader().findTrack(1)->takeLanes.size() == 2, "SC-253: blank footer and middle presses leave the takes alone");
     click(headers, headers.getWidth() / 2, insertY);
     root.frame();
     check(root.reader().findTrack(1)->takeLanes.size() == 3 &&
@@ -14485,7 +14497,8 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
           "SC-339/253: show and author Pan in a separate lane above the takes");
     const auto followingWithoutTakes = geo.rowTop(root.reader(), 2);
     geo.selection.track = 1;
-    const bool takesReopened = headers.keyPressed(show);
+    click(headers, headers.getWidth() - 49, geo.rowTop(root.reader(), 1) + 8);
+    const bool takesReopened = geo.takeLanesOpen(*root.reader().findTrack(1));
     root.frame();
     const auto trackTop = geo.rowTop(root.reader(), 1);
     const auto automationHeight = geo.stackHeightFor(1) - geo.heightFor(1);

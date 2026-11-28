@@ -215,6 +215,7 @@ class TrackHeaderList final : public juce::Component,
     juce::Rectangle<int> automationLaneButtonBox(std::int64_t track, std::uint32_t depth, int top,
                                                  bool add) const noexcept;
     juce::Rectangle<int> takeLaneToggleBox(const engine::TrackNode &, std::uint32_t depth, int top) const noexcept;
+    juce::Rectangle<int> takeLaneInsertBox(std::uint32_t depth, int top) const noexcept;
     juce::Rectangle<int> automationLaneRemoveBox(std::uint32_t depth, int top, int height) const noexcept;
     // The bands drawn at most: deeper groups share the last one's place.
     static constexpr std::uint32_t kMaxBands = 16;

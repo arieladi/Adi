@@ -1807,10 +1807,11 @@ bool ArrangementView::supportsTakeLanes(const engine::TrackNode *track) {
 bool ArrangementView::toggleTakeLanes(std::int64_t track) {
     if (!supportsTakeLanes(reader().findTrack(track)))
         return false;
-    if (geometry.shownTakeLanes.erase(track) == 0) {
+    if (geometry.foldedTracks.contains(track) || !geometry.shownTakeLanes.contains(track)) {
         geometry.shownTakeLanes.insert(track);
         geometry.foldedTracks.erase(track);
     } else {
+        geometry.shownTakeLanes.erase(track);
         if (takeSelection && takeSelection->track == track)
             takeSelection.reset();
         if (takeHeaderTarget && takeHeaderTarget->track == track)
@@ -2731,9 +2732,10 @@ void TrackHeaderList::paint(juce::Graphics &g) {
             constexpr int height = ArrangementGeometry::takeLaneFooterHeight;
             g.setColour(look::panel);
             g.fillRect(x, y, getWidth() - x, height);
-            if (getWidth() - x > 8)
-                controls::button(g, juce::Rectangle<int>{x + 4, y + 3, getWidth() - x - 8, height - 6}.toFloat(),
-                                 controls::ButtonState::Rest, "+ Insert Take Lane", look::fontSmall);
+            const auto button = takeLaneInsertBox(row.place.depth, y);
+            if (!button.isEmpty())
+                controls::button(g, button.toFloat(), controls::ButtonState::Rest, "+ Insert Take Lane",
+                                 look::fontSmall);
             y += height;
         }
     }
@@ -2844,8 +2846,14 @@ juce::Rectangle<int> TrackHeaderList::takeLaneToggleBox(const engine::TrackNode 
     const auto add = automationLaneButtonBox(track.id, depth, top, true);
     const auto toggle = automationLaneButtonBox(track.id, depth, top, false);
     const int end = !toggle.isEmpty() ? toggle.getX() : !add.isEmpty() ? add.getX() : getWidth();
-    const int left = end - 26;
-    return left >= nameLeft(depth) + 46 ? juce::Rectangle<int>{left, top + 3, 22, 13} : juce::Rectangle<int>{};
+    const int badge = track.frozen ? 14 : 0;
+    const int width = std::min(22, end - nameLeft(depth) - 23 - badge - 10);
+    return width >= 12 ? juce::Rectangle<int>{end - width - 4, top + 3, width, 13} : juce::Rectangle<int>{};
+}
+juce::Rectangle<int> TrackHeaderList::takeLaneInsertBox(std::uint32_t depth, int top) const noexcept {
+    constexpr int height = ArrangementGeometry::takeLaneFooterHeight;
+    const int left = nameLeft(depth) + 4;
+    return {left, top + 3, std::max(0, getWidth() - left - 4), height - 6};
 }
 juce::Rectangle<int> TrackHeaderList::automationLaneRemoveBox(std::uint32_t depth, int top, int height) const noexcept {
     constexpr int size = 14, padding = 4;
@@ -2939,9 +2947,15 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
     if (const auto *track = view.geometry.takeLaneFooterAt(view.reader(), e.y)) {
         foldPressed_ = true;
         resizeId = moveId_ = 0;
-        if (!repeated && !e.mods.isPopupMenu()) {
-            laneButtonPressed_ = true;
-            view.insertTakeLane(track->id);
+        const auto rows = view.geometry.rows(view.reader());
+        const auto at = rows.find(track->id);
+        if (!repeated && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu() && at < rows.size()) {
+            const int top = view.geometry.rowTop(view.reader(), track->id) + view.geometry.rowHeight(*track) -
+                            ArrangementGeometry::takeLaneFooterHeight;
+            if (takeLaneInsertBox(rows[at].place.depth, top).contains(e.getPosition())) {
+                laneButtonPressed_ = true;
+                view.insertTakeLane(track->id);
+            }
         }
         return;
     }
@@ -3033,7 +3047,7 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
                 return;
             }
             if (takeLaneToggleBox(*row.track, depth, top).contains(position)) {
-                if (!repeated) {
+                if (!repeated && e.mods.isLeftButtonDown()) {
                     laneButtonPressed_ = true;
                     view.toggleTakeLanes(track);
                 }
