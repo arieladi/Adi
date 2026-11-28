@@ -121,11 +121,13 @@ void TrackedRenderQueue::run(engine::DeviceLoader loader, render::Control contro
             auto terminal = JobState::Failed;
             if (result.state == render::JobState::Completed) terminal = JobState::Completed;
             if (result.state == render::JobState::Cancelled) terminal = JobState::Cancelled;
-            // Full render errors remain in the trusted queue. They may name
-            // local files, so the client job receipt carries a fixed error.
-            const auto* error = result.projectStale ? "the project changed during the render" :
-                terminal == JobState::Failed ? "render failed" : "";
-            (void)book_.workerFinished(member->second.id, terminal, error, result.projectStale);
+            // Admission supplies authored names and fixed reasons. Other
+            // diagnostics can include local paths and stay in the trusted queue.
+            std::string error;
+            if (result.projectStale) error = "the project changed during the render";
+            else if (terminal == JobState::Failed)
+                error = result.admissionError.empty() ? "render failed" : result.admissionError;
+            (void)book_.workerFinished(member->second.id, terminal, std::move(error), result.projectStale);
             members_.erase(member);
         },
         [&pinned](render::JobId id) {

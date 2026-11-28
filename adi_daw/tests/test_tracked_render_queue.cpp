@@ -150,6 +150,27 @@ void run() {
     require(freshStatus && freshStatus->state == control::JobState::Completed && !freshStatus->conflict &&
             freshResult && freshResult->snapshot && freshResult->snapshot->names.project == "After start" &&
             std::filesystem::exists(output / "After start-fresh.wav"), "a fresh worker delivers the new revision");
+
+    store->db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'vst3','test.room','Tape Room','effect');"
+                     "INSERT INTO device_chains(id,track_id) VALUES(1,9);"
+                     "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'');");
+    const auto unavailable = queue.enqueue("bob", project, job("unavailable"), control::JobOwnership::Agent);
+    require(unavailable.has_value(), "queue a render with an unavailable effect on Main");
+    const auto privatePath = (temp.path() / "Private Plugins" / "Tape Room.vst3").string();
+    std::async(std::launch::async, [&] {
+        require(render::lowerCurrentWorkerPriority(), "lower priority for the named refusal fixture");
+        queue.run([&](const engine::DeviceRequest&, std::string& why) -> std::unique_ptr<device::DeviceInstance> {
+            why = "Could not load " + privatePath;
+            return {};
+        });
+    }).get();
+    const auto refused = book.get("bob", unavailable->id);
+    const auto& diagnostic = queue.lastRun().members.at(0).result;
+    require(refused && refused->state == control::JobState::Failed && !refused->conflict &&
+            refused->error.find("Tape Room") != std::string::npos && refused->error.find(privatePath) == std::string::npos &&
+            diagnostic && diagnostic->error.find(privatePath) != std::string::npos &&
+            !std::filesystem::exists(output / "unavailable.wav"),
+            "the tracked refusal names the unavailable plugin and keeps the loader path private");
     for (const auto& entry : std::filesystem::directory_iterator(temp.path()))
         require(!entry.path().filename().string().starts_with(".adi-export-"), "the worker releases the batch snapshot");
 }

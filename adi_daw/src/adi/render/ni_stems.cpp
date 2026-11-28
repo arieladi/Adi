@@ -158,8 +158,10 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
             });
         if (rendered.state == JobState::Cancelled)
             throw Cancelled{};
-        if (rendered.state != JobState::Completed)
+        if (rendered.state != JobState::Completed) {
+            result.admissionError = std::move(rendered.admissionError);
             throw std::runtime_error(rendered.error);
+        }
         if (!rendered.snapshot)
             throw std::runtime_error("NI Main render has no captured project snapshot");
         detail::retainIntermediateMedia(result, rendered);
@@ -187,8 +189,10 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
                 rendered = renderWav(job, loader, renderControl, id, counter);
                 if (rendered.state == JobState::Cancelled)
                     throw Cancelled{};
-                if (rendered.state != JobState::Completed)
+                if (rendered.state != JobState::Completed) {
+                    result.admissionError = std::move(rendered.admissionError);
                     throw std::runtime_error(rendered.error);
+                }
                 if (rendered.framesWritten != result.framesWritten)
                     throw std::runtime_error("NI Stems render ranges diverged");
                 if (!rendered.snapshot || rendered.snapshot->journalHead != result.snapshot->journalHead ||

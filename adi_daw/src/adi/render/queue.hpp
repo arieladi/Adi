@@ -183,6 +183,9 @@ struct Result {
     // A foreground render can play past a device that was already unavailable.
     std::vector<std::string> warnings{};
     bool projectStale = false;
+    // Public job receipt text from admission checks. Contains authored names
+    // and fixed messages only. Full diagnostics stay in error.
+    std::string admissionError{};
 };
 struct Entry { JobId id = 0; Job job; Result result; };
 struct RunMember {

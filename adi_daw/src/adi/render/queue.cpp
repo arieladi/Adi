@@ -103,12 +103,18 @@ bool inputMonitor(const rows::Track& track) {
          track.kind == "midi" || track.kind == "instrument");
 }
 
+void appendAdmissionError(Result& result, const std::string& message) {
+    if (!result.admissionError.empty()) result.admissionError.push_back('\n');
+    result.admissionError += message;
+}
+
 void unavailableDevices(const engine::Session& session, const Job& job, OfflineAdmission admission,
-                        std::vector<std::string>& blocking, std::vector<std::string>& warnings) {
+                        std::vector<std::string>& blocking, Result& result) {
     if (!session.stats().placeholders) return;
     const auto& model = session.model();
     const auto tracks = offlineTracks(model, std::span(&job.source, 1));
-    auto& messages = admission == OfflineAdmission::Background ? blocking : warnings;
+    const bool background = admission == OfflineAdmission::Background;
+    auto& messages = background ? blocking : result.warnings;
     for (std::size_t i = 0; i < session.entryCount(); ++i) {
         const auto& entry = session.entryAt(i);
         if (!entry.placeholder || entry.retired || entry.parked ||
@@ -125,9 +131,11 @@ void unavailableDevices(const engine::Session& session, const Job& job, OfflineA
                 [&](const auto& row) { return row.id == *entry.resolvedPluginRef; });
             if (ref != model.pluginRefs.end() && ref->subtype == "effect") continue;
         }
-        const auto status = admission == OfflineAdmission::Background ? " could not be loaded for the render"
-                                                                      : " was bypassed in the export because it is unavailable";
-        messages.push_back(entry.name + status + (entry.error.empty() ? "." : ". " + entry.error));
+        auto message = entry.name + (background ? " could not be loaded for the render."
+                                              : " was bypassed in the export because it is unavailable.");
+        if (background) appendAdmissionError(result, message);
+        if (!entry.error.empty()) message += " " + entry.error;
+        messages.push_back(std::move(message));
     }
 }
 
@@ -693,8 +701,9 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
             renderSpec.synchronousClipReads=true;
             detail::loadOfflineSession(session, *store, std::move(loader), renderSpec, control,
                 [&](const engine::Session& candidate) {
-                    auto why = offlineAdmissionError(candidate.model(), std::span(&job.source, 1), control.offlineAdmission);
-                    if (!why.empty()) throw std::runtime_error(std::move(why));
+                    result.admissionError = offlineAdmissionError(candidate.model(), std::span(&job.source, 1),
+                                                                  control.offlineAdmission);
+                    if (!result.admissionError.empty()) throw std::runtime_error(result.admissionError);
                 });
             auto blockingProblems = session.exportBlockingProblems();
             // SC-479: what plays must be in the file. A plug-in the playing
@@ -702,12 +711,14 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
             // computer, no memory left) is named, never silently left out.
             for (const auto device : job.playingDevices) {
                 const auto* entry = session.entryFor(device);
-                if (entry && entry->placeholder && !entry->retired)
-                    blockingProblems.push_back(entry->name +
-                        " plays in the song but could not be loaded a second time for the export" +
-                        (entry->error.empty() ? std::string() : ": " + entry->error));
+                if (entry && entry->placeholder && !entry->retired) {
+                    const auto message = entry->name +
+                        " plays in the song but could not be loaded a second time for the export";
+                    appendAdmissionError(result, message + ".");
+                    blockingProblems.push_back(message + (entry->error.empty() ? std::string() : ": " + entry->error));
+                }
             }
-            unavailableDevices(session, job, control.offlineAdmission, blockingProblems, result.warnings);
+            unavailableDevices(session, job, control.offlineAdmission, blockingProblems, result);
             if (session.stats().skipped || !blockingProblems.empty()) {
                 std::string why = "Some parts of this song cannot be exported";
                 for (const auto& problem : blockingProblems) why += "\n" + problem;
@@ -718,7 +729,11 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
             auto selected = tracks.end();
             for (auto it = tracks.begin(); it != tracks.end(); ++it)
                 if (job.source.trackId ? it->id == job.source.trackId : it->kind == "master") { selected=it; break; }
-            if (selected == tracks.end()) throw std::runtime_error("export source track is missing");
+            if (selected == tracks.end()) {
+                result.admissionError = job.source.trackId ? "The selected export track is missing."
+                                                          : "The project has no Main track to export.";
+                throw std::runtime_error("export source track is missing");
+            }
             job.source.trackId = selected->id;
             names.track = selected->name;
             auto parent = selected;
@@ -753,7 +768,11 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
         const auto* graph = session.graph().currentGraph();
         if (!graph) throw std::runtime_error("export has no master graph");
         const auto endpoint = session.offlineOutput(job.source.trackId, job.source.tap);
-        if (!endpoint) throw std::runtime_error("export source has no audio output at the selected tap");
+        if (!endpoint) {
+            const auto sourceName = names.track.empty() ? "Track #" + std::to_string(job.source.trackId) : names.track;
+            result.admissionError = sourceName + " has no audio output at the selected tap.";
+            throw std::runtime_error("export source has no audio output at the selected tap");
+        }
         result.mediaVerification.emplace();
         captureMedia(*session.clips(),*result.mediaVerification,control);
         const auto latency = endpoint->latency;
@@ -1212,7 +1231,13 @@ void Queue::run(engine::DeviceLoader loader, Control control, const QueueObserve
         Result result;
         try {
             Control active = control;
-            if (observer.pinnedProject) active.pinnedProject = observer.pinnedProject(id);
+            if (observer.pinnedProject) {
+                try { active.pinnedProject = observer.pinnedProject(id); }
+                catch (...) {
+                    result.admissionError = "The project could not be captured for the render.";
+                    throw;
+                }
+            }
             // A global stop ends the run. A member stop affects only this
             // invocation of the renderer, including its file publication.
             std::stop_source either{std::nostopstate};

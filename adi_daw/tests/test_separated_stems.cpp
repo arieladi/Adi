@@ -8,6 +8,7 @@
 #include "adi/digest.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/history.hpp"
+#include "adi/render/heavy_job.hpp"
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -15,13 +16,19 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <future>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <stdexcept>
+#include <thread>
+#include <utility>
 namespace {std::atomic<unsigned> allocations{0},frees{0};}
 namespace {
 // MSVC's STL with iterator debugging on (_ITERATOR_DEBUG_LEVEL 1 or 2; 2 is the
@@ -104,16 +111,17 @@ void jobReadSet() {
         JobBook jobs;
         const auto queued = jobs.enqueue("owner", {"stems", f.store->projectUuid(),
                                                   JobRevisionPolicy::StableUntilCompletion});
-        check(queued && startStemJob(jobs, queued->id, *f.store, f.result).has_value(),
+        auto running = queued ? startStemJob(jobs, queued->id, *f.store, f.result) : std::nullopt;
+        check(running.has_value(),
               "a stem job captures the registered source before inference");
-        if (!queued) return;
+        if (!running) return;
         const auto head = OpJournal(*f.store).headSeq();
         const auto target = f.project.parent_path() / "audio" /
                             ("separated-" + f.result.stems.front().hash + ".wav");
-        const auto proposal = finishStemJob(jobs, queued->id, *f.store, f.result);
+        const auto proposal = finishStemJob(std::move(*running), *f.store, f.result);
         check(proposal && proposal->job().state == JobState::AwaitingReview &&
-                  OpJournal(*f.store).headSeq() == head && !fs::exists(target),
-              "finishing a stem job offers it for review without writing to the project");
+                  OpJournal(*f.store).headSeq() == head && !fs::exists(target) && !render::currentHeavyJob(),
+              "finishing a stem job releases admission and offers review without writing to the project");
         if (!proposal) return;
         wave(f.project.parent_path() / "source.wav", f.rate, f.frames, 0.125f);
         const auto finished = acceptStemJob(jobs, "owner", *f.store, *proposal, f.options, Actor::Agent);
@@ -126,7 +134,8 @@ void jobReadSet() {
         JobBook jobs;
         const auto queued = jobs.enqueue("owner", {"stems", f.store->projectUuid(),
                                                   JobRevisionPolicy::StableUntilCompletion});
-        if (!queued || !startStemJob(jobs, queued->id, *f.store, f.result)) {
+        auto running = queued ? startStemJob(jobs, queued->id, *f.store, f.result) : std::nullopt;
+        if (!running) {
             check(false, "the unchanged source starts its job");
             return;
         }
@@ -135,7 +144,7 @@ void jobReadSet() {
         unrelated.payload = {{"id", 99}, {"kind", "audio"}, {"name", "Other track"}, {"index", 0}};
         check(OpJournal(*f.store).commit(unrelated).ok, "an unrelated edit moves the project head");
         const auto before = digestProject(*f.store).text;
-        const auto proposal = finishStemJob(jobs, queued->id, *f.store, f.result);
+        const auto proposal = finishStemJob(std::move(*running), *f.store, f.result);
         check(proposal && proposal->job().state == JobState::AwaitingReview &&
                   digestProject(*f.store).text == before && count(*f.store, "agent_requests") == 0,
               "an unrelated edit permits offering a result, leaving the live project intact");
@@ -150,6 +159,63 @@ void jobReadSet() {
         check(!acceptStemJob(jobs, "owner", *f.store, *proposal, f.options, Actor::Agent),
               "the accepted worker result cannot be published a second time");
     }
+}
+
+void stemJobAdmission() {
+    using namespace adi::control;
+    using namespace std::chrono_literals;
+    Fixture f(1);
+    JobBook jobs;
+    const JobSpec spec{"stems", f.store->projectUuid(), JobRevisionPolicy::StableUntilCompletion, JobOwnership::Agent};
+    const auto first = jobs.enqueue("owner", spec);
+    const auto next = jobs.enqueue("owner", spec);
+    if (!first || !next) throw std::runtime_error("queue stem admission fixtures");
+    auto exportLease = render::tryStartHeavyJob("Audio export");
+    check(exportLease && !startStemJob(jobs, first->id, *f.store, f.result),
+          "an active export prevents a stem worker from starting");
+    const auto delayed = jobs.get("owner", first->id);
+    check(delayed && delayed->state == JobState::Pending, "a busy slot leaves the stem job pending for retry");
+    exportLease.reset();
+
+    auto running = startStemJob(jobs, first->id, *f.store, f.result);
+    if (!running) throw std::runtime_error("start stem admission fixture");
+    const auto token = running->stopToken();
+    std::promise<bool> acknowledged;
+    auto observed = acknowledged.get_future();
+    std::promise<void> allowExit;
+    auto exit = allowExit.get_future();
+    std::jthread worker([&] {
+        std::mutex waitMutex;
+        std::condition_variable_any wait;
+        std::unique_lock lock(waitMutex);
+        wait.wait_for(lock, token, 5s, [] { return false; });
+        acknowledged.set_value(token.stop_requested());
+        (void)exit.wait_for(10s);
+    });
+    const auto status = render::currentHeavyJob();
+    check(status && status->label == "Stem separation" && !startStemJob(jobs, next->id, *f.store, f.result) &&
+              !render::tryStartHeavyJob("Freeze"), "a running stem job excludes both another stem and Freeze");
+    const auto cancel = jobs.cancel("owner", first->id);
+    check(cancel && cancel->cancelRequested && observed.wait_for(5s) == std::future_status::ready && observed.get(),
+          "cancelling through JobBook reaches the worker stop token");
+    const auto stopping = render::currentHeavyJob();
+    check(stopping && stopping->cancelling && !render::tryStartHeavyJob("Audio export"),
+          "the cancelling inference still owns the heavy slot until its worker exits");
+    allowExit.set_value();
+    worker.join();
+    const auto cancelled = finishStemJob(std::move(*running), *f.store, f.result);
+    const auto receipt = jobs.get("owner", first->id);
+    check(!cancelled && receipt && receipt->state == JobState::Cancelled && !render::currentHeavyJob(),
+          "a cancelled inference releases admission at completion and offers no proposal");
+
+    auto nextRun = startStemJob(jobs, next->id, *f.store, f.result);
+    if (!nextRun) throw std::runtime_error("the next stem job did not get the released slot");
+    nextRun->requestStop();
+    check(nextRun->stopToken().stop_requested(), "cancelling through the heavy run also signals the worker");
+    const auto stopped = finishStemJob(std::move(*nextRun), *f.store, f.result);
+    const auto secondReceipt = jobs.get("owner", next->id);
+    check(!stopped && secondReceipt && secondReceipt->state == JobState::Cancelled && !render::currentHeavyJob(),
+          "a heavy-slot cancellation settles JobBook after completion");
 }
 
 void nativeLifecycle() {
@@ -355,6 +421,6 @@ void boundaries() {
     if(!ec){linked.result.stems.front().file="linked.wav";check(!linked.prepare().ready(),"result file symlink refuses without following outside the result boundary");}
 }
 } // namespace
-int main(){try{jobReadSet();nativeLifecycle();failuresAndRetry();shapesAndValidation();cancellationAndCallbacks();boundaries();}
+int main(){try{jobReadSet();stemJobAdmission();nativeLifecycle();failuresAndRetry();shapesAndValidation();cancellationAndCallbacks();boundaries();}
     catch(const std::exception& error){++failures;std::printf("EXCEPTION: %s\n",error.what());}
     std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
