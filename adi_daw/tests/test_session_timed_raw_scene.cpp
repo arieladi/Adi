@@ -1398,6 +1398,124 @@ void exerciseDormantComplexCut(std::string_view mode) {
                 static_cast<int>(mode.size()),mode.data(),bpm,playback.sceneCount);
 }
 
+constexpr auto bufferedComplexStart = Clock{}.cut - 8000;
+constexpr auto bufferedRawStart = Clock{}.cut - 512;
+constexpr auto bufferedRenderEnd = Clock{}.cut + savedDelay + 3 * blockFrames;
+
+std::array<std::vector<float>,2> renderBufferedComplexHistory(bool cold, bool scene) {
+    constexpr Clock clock{};
+    const auto dryStart = cold ? blockFrames : clock.cut - 6000;
+    test::TempDirectory folder{"buffered_complex_scene",scene ? "offer" : "reference"};
+    auto store = persistedProject(folder,clock,true);
+    saveDormantComplex(*store,false);
+    store.reset();
+    StoreError error{};
+    store = Store::open(folder.path() / "song.adi",error);
+    require(static_cast<bool>(store),"reopen the saved Complex and raw slots");
+
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*store,{}, {2,rate,blockFrames})) throw std::runtime_error(session.error());
+    require(session.problems().empty(),"load the saved Complex bank");
+    session.transport().play();
+    std::array pcm{std::vector<float>(static_cast<std::size_t>(bufferedRenderEnd)),
+                   std::vector<float>(static_cast<std::size_t>(bufferedRenderEnd))};
+    Playback playback{session,pcm[0],clock,pcm[1]};
+    const auto allocated = test::sceneClockCallbackAllocations();
+    const auto reads = audio::callbackFileIo.load();
+    if (cold) {
+        playback.through(dryStart);
+        startSource(*store,session,1);
+    }
+    playback.through(bufferedComplexStart);
+    postDormantComplex(session);
+    if (!cold) {
+        playback.through(dryStart);
+        startSource(*store,session,1);
+    }
+    playback.through(bufferedRawStart);
+    require(trackStates(session)[0].clip == dormantClip,"the worker Complex clip plays before the raw replacement");
+    startSource(*store,session,0);
+    playback.through(clock.prepareAt());
+    const auto old = trackStates(session);
+    require(old[0].clip == clips[0] && old[1].clip == clips[1] && old[0].run && old[1].run &&
+            playback.transitionCount == 3 && playback.transitions[2].sample == bufferedRawStart &&
+            playback.transitions[2].oldClip == dormantClip && playback.transitions[2].newClip == clips[0],
+            "raw has already replaced Complex while its rendered history still fits in the delay");
+    verifyDormantCompensation(*session.graph().current());
+    const auto* adopted = session.graph().adoptedTransportState();
+    const auto carried = session.graph().stats().historyCarried;
+    if (scene) {
+        if (!session.prepareSceneLaunch(*store,20,bar)) throw std::runtime_error(session.error());
+        verifyDormantCompensation(*session.graph().current());
+        require(session.graph().adoptedTransportState() == adopted,"the Scene offer waits behind the actual prior ring");
+    }
+    playback.through(clock.crossingStart()+blockFrames);
+    if (scene && cold) {
+        require(session.graph().adoptedTransportState() == adopted && playback.sceneCount == 0,
+                "the cold target cannot select a different overlay owner");
+        require(session.refresh(*store),"reconcile the cold offer while delayed Complex is still audible");
+        verifyDormantCompensation(*session.graph().current());
+    }
+    playback.through(bufferedRenderEnd);
+    const auto after = trackStates(session);
+    const bool commits = scene && !cold;
+    const auto bpm = session.beginRender().bpmAtTick(bar);
+    require(playback.crossed && playback.openCrossingBpm == 120 && session.graph().renderedLatency() == savedDelay &&
+            playback.sceneCount == (commits ? 1u : 0u) && bpm == (commits ? 140 : 120),
+            "a cold raw target keeps the clock on the same adopted delayed history");
+    if (commits) {
+        require(playback.transitionCount == 5 && playback.scenes[0].sample == clock.cut &&
+                playback.transitions[3].sample == clock.cut && playback.transitions[4].sample == clock.cut &&
+                playback.transitions[3].oldRun == old[0].run && playback.transitions[4].oldRun == old[1].run &&
+                after[0].clip == clips[2] && after[1].clip == clips[3],
+                "the warm Scene inherits both raw runs while the old Complex PCM is still delayed");
+    } else {
+        require(playback.transitionCount == 3 && after[0].clip == old[0].clip && after[0].run == old[0].run &&
+                after[1].clip == old[1].clip && after[1].run == old[1].run,"retain both original raw runs");
+    }
+    require(session.graph().stats().historyCarried-carried == (scene ? 3 : 0) &&
+            test::sceneClockCallbackAllocations() == allocated && audio::callbackFileIo.load() == reads,
+            "the overlay stays owned and processing has no callback allocations or file I/O");
+    return pcm;
+}
+
+void exerciseBufferedComplexHistory() {
+    constexpr auto cut = Clock{}.cut;
+    constexpr auto newAudioAt = cut + savedDelay;
+    constexpr auto complexEnds = bufferedRawStart + savedDelay;
+    for (const bool cold : {false,true}) {
+        const auto reference = renderBufferedComplexHistory(cold,false);
+        const auto actual = renderBufferedComplexHistory(cold,true);
+        const auto dryStart = cold ? blockFrames : cut - 6000;
+        std::array<double,2> energy{};
+        for (std::size_t c = 0; c < energy.size(); ++c) {
+            const auto wave = [c](std::size_t clip, std::int64_t frame) {
+                return c == 0 ? signal(clip,frame) : rightSignal(clip,frame);
+            };
+            for (auto frame = std::int64_t{0}; frame < bufferedRenderEnd; ++frame) {
+                const auto logical = frame - savedDelay;
+                const auto index = static_cast<std::size_t>(frame);
+                const auto expected = cold || frame < newAudioAt ? reference[c][index]
+                    : wave(2,starts[2]+logical-bufferedRawStart)+wave(3,starts[3]+logical-dryStart);
+                require(actual[c][index] == expected,"retain exact old Complex and raw PCM through the delayed handover");
+                if (frame >= cut && frame < complexEnds) {
+                    // A has no Arrangement source and its raw start has
+                    // not reached this physical output. After subtracting B,
+                    // these samples can only be the old worker's PCM.
+                    const auto complex = static_cast<double>(actual[c][index]) -
+                        wave(1,starts[1]+logical-dryStart);
+                    energy[c] += complex * complex;
+                }
+            }
+            energy[c] = std::sqrt(energy[c] / static_cast<double>(complexEnds-cut));
+            require(energy[c] > 0.01,"the suffix audibly contains genuine prior Complex PCM in both channels");
+        }
+        std::printf("Buffered Complex timed raw Scene %s: %lld old R3 frames still audible, RMS %.6f/%.6f, exact stereo\n",
+                    cold ? "cold" : "warm",static_cast<long long>(complexEnds-cut),energy[0],energy[1]);
+    }
+}
+
 }  // namespace
 
 namespace adi::test {
@@ -1417,5 +1535,6 @@ void runTimedRawSceneTests() {
     exerciseMixerPdcNativeCut();
     for (const auto mode : {"warm", "cold", "different-owner", "restore", "active", "transition"})
         exerciseDormantComplexCut(mode);
+    exerciseBufferedComplexHistory();
 }
 } // namespace adi::test
