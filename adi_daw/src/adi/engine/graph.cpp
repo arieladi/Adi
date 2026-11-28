@@ -1219,7 +1219,7 @@ void Graph::prepareRenderState(RenderState& r) {
     std::size_t widest = 0;
     for (const Slot& s : slots_)
         widest = (std::max)(widest, (std::max)(s.inputs.size(), s.sidechains.size()));
-    r.asleep_.assign(widest, 0);
+    r.inputStates_.assign(widest, InputState::Active);
     r.stats=GraphStats{};
 }
 void Graph::collectRenderStats(const RenderState& r) noexcept {
@@ -1327,7 +1327,7 @@ T* Graph::scratch(RenderState& r) noexcept {
 template <typename Src, typename Acc>
 void Graph::accumulate(RenderState& r, std::vector<Acc*>& dst, const Slot& src, DelayLine& delay,
                        std::int32_t begin, std::int32_t frames, bool first,
-                       bool asleep) noexcept {
+                       InputState state) noexcept {
     const auto ch = static_cast<std::size_t>(channels_);
     Src* const* from = outputOf<Src>(src);
     const auto n = static_cast<std::size_t>(frames);
@@ -1339,8 +1339,8 @@ void Graph::accumulate(RenderState& r, std::vector<Acc*>& dst, const Slot& src, 
     // #60. This is the "active inputs" list, derived rather than kept: the
     // source ran before this consumer in topological order on this same
     // thread, so the flag is current, and no signalling, no second list and
-    // no lock can be more right than reading it. `asleep` is that reading,
-    // taken once by the caller (`idle`): the edge's half of it is the
+    // no lock can be more right than reading it. The caller takes that reading
+    // once (`inputState`): the edge's half of it is the
     // message thread's to move.
     //
     // Bytes: `first` writes the zeros it would have copied, identical. A
@@ -1350,12 +1350,21 @@ void Graph::accumulate(RenderState& r, std::vector<Acc*>& dst, const Slot& src, 
     // fact rather than a surprise. A source that is silent but NOT zeroed (a
     // generator emitting -0.0f, a node whose block was all zero but never
     // slept) is read as before.
-    if (asleep) {
+    if (state != InputState::Active) {
         // All-bits-zero is +0.0 in both widths.
         if (first)
             for (std::size_t c = 0; c < ch; ++c)
                 std::memset(dst[c] + begin, 0, n * sizeof(Acc));
-        delay.forget();   // its ring went unwritten
+        if (state == InputState::Excluded && (delay.busy() || delay.delay() != 0)) {
+            // Resampling can end in the next slice. Keep the delay and any
+            // retap moving while discarding this route's output.
+            const auto edge = delay.beginEdge();
+            for (std::size_t c = 0; c < ch; ++c)
+                delay.process(edge, static_cast<std::int32_t>(c), from[c] + begin, scratch<Src>(r), frames);
+            delay.endEdge(edge, src.silent);
+        } else {
+            delay.forget(); // its ring went unwritten
+        }
         ++r.stats.inputsSkipped;
         return;
     }
@@ -1433,9 +1442,12 @@ void Graph::accumulate(RenderState& r, std::vector<Acc*>& dst, const Slot& src, 
     delay.endEdge(edge, src.silent);
 }
 
-bool Graph::excludedTrack(const std::vector<std::int64_t>& trackIds, std::size_t edge) const noexcept {
-    return !excludedTracks_.empty() && !trackIds.empty() &&
-           std::binary_search(excludedTracks_.begin(), excludedTracks_.end(), trackIds[edge]);
+Graph::InputState Graph::inputState(const Slot& source, const DelayLine& delay,
+                                    const std::vector<std::int64_t>& trackIds, std::size_t edge) const noexcept {
+    if (!excludedTracks_.empty() && !trackIds.empty() &&
+        std::binary_search(excludedTracks_.begin(), excludedTracks_.end(), trackIds[edge]))
+        return InputState::Excluded;
+    return idle(source, delay) ? InputState::Asleep : InputState::Active;
 }
 
 bool Graph::mix(RenderState& r, const std::vector<NodeId>& inputs, std::vector<DelayLine>& delays,
@@ -1464,15 +1476,15 @@ bool Graph::mix(RenderState& r, const std::vector<NodeId>& inputs, std::vector<D
     // found, the scan for the last one below ran off the front of the list.
     std::size_t live = 0;
     for (std::size_t k = 0; k < inputs.size(); ++k) {
-        const bool a = excludedTrack(trackIds, k) || idle(slots_[static_cast<std::size_t>(inputs[k])], delays[k]);
-        r.asleep_[k] = a ? 1 : 0;
-        if (!a) ++live;
+        const auto state = inputState(slots_[static_cast<std::size_t>(inputs[k])], delays[k], trackIds, k);
+        r.inputStates_[k] = state;
+        if (state == InputState::Active) ++live;
     }
 
     if (live < 2) {
         for (std::size_t k = 0; k < inputs.size(); ++k)
             accumulate<float, float>(r, dst, slots_[static_cast<std::size_t>(inputs[k])], delays[k],
-                                     begin, frames, k == 0, r.asleep_[k] != 0);
+                                     begin, frames, k == 0, r.inputStates_[k]);
         return true;
     }
 
@@ -1486,12 +1498,12 @@ bool Graph::mix(RenderState& r, const std::vector<NodeId>& inputs, std::vector<D
     // Two live inputs mean it is never the first. Idle inputs after it add
     // nothing and are only counted as skipped.
     std::size_t last = inputs.size() - 1;
-    while (r.asleep_[last] != 0) --last;   // two are live: it stops at one of them
+    while (r.inputStates_[last] != InputState::Active) --last;   // two are live: it stops at one of them
     for (std::size_t k = 0; k < inputs.size(); ++k) {
         const Slot& src = slots_[static_cast<std::size_t>(inputs[k])];
         if (k == last) accumulateLast(r, dst, wide, src, delays[k], begin, frames);
         else accumulate<float, double>(r, wide, src, delays[k], begin, frames, k == 0,
-                                       r.asleep_[k] != 0);
+                                       r.inputStates_[k]);
     }
     ++r.stats.wideMixes;
     return true;
@@ -1535,9 +1547,9 @@ bool Graph::mixWide(RenderState& r, const std::vector<NodeId>& inputs, std::vect
     std::size_t live = 0;
     for (std::size_t k = 0; k < inputs.size(); ++k) {
         const Slot& src = slots_[static_cast<std::size_t>(inputs[k])];
-        const bool asleep = excludedTrack(trackIds, k) || idle(src, delays[k]);
-        if (!asleep) ++live;
-        accumulate<double, double>(r, wide, src, delays[k], begin, frames, k == 0, asleep);
+        const auto state = inputState(src, delays[k], trackIds, k);
+        if (state == InputState::Active) ++live;
+        accumulate<double, double>(r, wide, src, delays[k], begin, frames, k == 0, state);
     }
     if (live >= 2) ++r.stats.wideMixes;
     return true;
