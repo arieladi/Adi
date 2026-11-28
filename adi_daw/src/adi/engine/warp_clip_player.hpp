@@ -9,6 +9,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 
 namespace adi::engine {
@@ -26,14 +27,16 @@ public:
     WarpClipPlayer(const WarpArrangementClock& tempo, audio::WarpRenderPlan plan,
                    std::vector<WarpMarker> markers, std::uint32_t sourceRate,
                    std::uint16_t channels, double sourceOrigin, double endTick,
-                   double loopStart, double loopLength, bool reverseSynthesis = false)
+                   double loopStart, double loopLength, bool reverseSynthesis = false,
+                   std::optional<std::int64_t> fixedTerminalFrame = {})
         : tempo_(tempo), pendingPlan_(std::move(plan)), markers_(std::move(markers)),
           sourceRate_(sourceRate), channels_(channels), endTick_(endTick),
           loopStart_(loopStart), loopLength_(loopLength),
           arrangement_{sourceOrigin, std::numeric_limits<std::int64_t>::min(), endFrame(sourceOrigin)},
           framesPerTick_(tempo.constantFramesPerTick()),
           reverseEndTick_(reverseSynthesis && !markers_.empty() ? static_cast<double>(markers_.back().tick) : 0),
-          reverseTexture_(reverseSynthesis && pendingPlan_.mode == audio::WarpMode::Texture) {
+          reverseTexture_(reverseSynthesis && pendingPlan_.mode == audio::WarpMode::Texture),
+          fixedTerminalFrame_(fixedTerminalFrame) {
         if (pendingPlan_.mode == audio::WarpMode::Beats && pendingPlan_.transients.empty())
             onsetJob_ = requestWarpOnsets(pendingPlan_.source, pendingPlan_.sourceStart,
                                          pendingPlan_.sourceFrames);
@@ -51,7 +54,8 @@ public:
             pendingPlan_.transients = result->frames;
             onsetJob_.reset();
         }
-        player_ = std::make_unique<audio::StreamingWarp>(pendingPlan_, markers_, sourceRate_, channels_);
+        player_ = std::make_unique<audio::StreamingWarp>(pendingPlan_, markers_, sourceRate_, channels_,
+                                                        fixedTerminalFrame_);
         pendingPlan_ = {};
         std::vector<WarpMarker>().swap(markers_);
         compiled_.store(player_.get(), std::memory_order_release);
@@ -249,6 +253,7 @@ private:
     Placement arrangement_;
     double framesPerTick_, reverseEndTick_;
     bool reverseTexture_;
+    std::optional<std::int64_t> fixedTerminalFrame_;
     std::shared_ptr<const WarpOnsetJob> onsetJob_;
     std::unique_ptr<audio::StreamingWarp> player_;
     std::atomic<const audio::StreamingWarp*> compiled_{nullptr};

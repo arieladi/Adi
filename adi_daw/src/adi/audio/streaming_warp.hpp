@@ -6,6 +6,7 @@
 
 #include <array>
 #include <limits>
+#include <optional>
 #include <span>
 #include <utility>
 
@@ -62,9 +63,10 @@ struct WarpSourceRange {
 class StreamingWarp {
 public:
     /// Prepare away from the callback. For Beats, plan.transients contains
-    /// the inspected source onsets (source-window-relative).
+    /// the inspected source onsets (source-window-relative). A fixed terminal
+    /// frame is valid only for an invariant source-relative output clock.
     StreamingWarp(const WarpRenderPlan&, std::span<const WarpMarker>, std::uint32_t sourceRate,
-                  std::uint16_t channels);
+                  std::uint16_t channels, std::optional<std::int64_t> fixedTerminalFrame = {});
 
     /// Render one frame into source-channel order. Unavailable source frames
     /// are returned as zero by the reader. No callback allocation or I/O.
@@ -122,6 +124,7 @@ private:
     int sincHalfWidth_ = 0;
     double nativeCutoff_ = 0;
     std::int64_t sourceFrames_ = 0;
+    double fixedTerminalFrame_ = -1;
     std::int64_t grain_ = 0;
     std::int64_t grainHop_ = 0;
     double maxFramesPerTick_ = 0;

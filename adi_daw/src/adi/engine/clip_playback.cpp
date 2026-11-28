@@ -1153,9 +1153,14 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     clip->r3Warp=std::make_unique<WarpR3Pages>(spec,clip->sourceRate,clip->channels,
                         map.markers,warpClock,warpSourceOrigin,static_cast<double>(end),loopStart,loopLength,clip->end);
                 } else {
+                    std::optional<std::int64_t> fixedTerminalFrame;
+                    if (!row.loopEnabled && !clip->reverse && !reverseSynthesis && warpClock.constantFramesPerTick() > 0) {
+                        if (const auto exact = projectFixedTempoFrame(tail,rate,warpClock.bpmAt(0)))
+                            fixedTerminalFrame = exact->rounded;
+                    }
                     clip->streamingWarp=std::make_unique<WarpClipPlayer>(warpClock,std::move(spec),
                         std::move(map.markers),clip->sourceRate,clip->channels,warpSourceOrigin,
-                        static_cast<double>(end),loopStart,loopLength,reverseSynthesis);
+                        static_cast<double>(end),loopStart,loopLength,reverseSynthesis,fixedTerminalFrame);
                 }
             }
             if(!std::isfinite(row.gainDb) || std::abs(row.gainDb)>120) throw std::runtime_error("invalid clip gain");

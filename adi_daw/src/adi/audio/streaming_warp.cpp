@@ -85,7 +85,9 @@ float finiteSample(float value) noexcept {
 } // namespace
 
 StreamingWarp::StreamingWarp(const WarpRenderPlan& plan, std::span<const WarpMarker> markers,
-                             std::uint32_t sourceRate, std::uint16_t channels) {
+                             std::uint32_t sourceRate, std::uint16_t channels,
+                             std::optional<std::int64_t> fixedTerminalFrame)
+    : fixedTerminalFrame_(static_cast<double>(fixedTerminalFrame.value_or(-1))) {
     if (onAudioThread)
         throw std::runtime_error("streaming warp must be prepared away from the audio callback");
     if (sourceRate < 8000u || sourceRate > 768000u || plan.outputRate < 44100u || plan.outputRate > 768000u ||
@@ -397,7 +399,8 @@ bool StreamingWarp::renderFrame(std::int64_t outputFrame, WarpStreamInput input,
     output = output.first(std::min<std::size_t>(channels_, output.size()));
     const double frame = static_cast<double>(outputFrame);
     const auto tick = clock.tickAtFrame(clock.context, frame);
-    const auto endFrame = std::round(clock.frameAtTick(clock.context, static_cast<double>(markers_.back().tick)));
+    const auto endFrame = fixedTerminalFrame_ >= 0 ? fixedTerminalFrame_ :
+        std::round(clock.frameAtTick(clock.context, static_cast<double>(markers_.back().tick)));
     if (!std::isfinite(tick) || frame >= endFrame) return true;
     if (mode_ == WarpMode::Beats) {
         const auto slice = sliceAtFrame(frame, clock);
