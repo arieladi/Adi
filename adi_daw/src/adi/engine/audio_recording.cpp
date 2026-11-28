@@ -258,6 +258,7 @@ struct Job {
     // Callback-owned continuity state; observed only after its quiescence.
     bool begun=false;
     std::int64_t nextTimeline=0,nextStream=0;
+    std::uint64_t skippedInput=0;
     std::uint64_t transportRevision=0;
     std::optional<std::uint64_t> verifiedClockGeneration;
     std::vector<RecordedPass> passes; // sized before publication, never grown here
@@ -542,7 +543,13 @@ struct Job {
         }
         const auto position=spec.loop?transport.sampleAt(0):transport.position();
         if(position<0 || io.streamTimeSamples<0 || io.streamTimeSamples>std::numeric_limits<std::int64_t>::max()-frames ||
-           (begun && (position!=nextTimeline || io.streamTimeSamples!=nextStream))){fail(RecordingFailure::Discontinuity);return std::nullopt;}
+           (begun && (position!=nextTimeline || io.streamTimeSamples!=nextStream))) {
+            // The song went on where it was but the device's clock moved on: input was skipped.
+            if(begun && position==nextTimeline && io.streamTimeSamples>nextStream)
+                skippedInput=static_cast<std::uint64_t>(io.streamTimeSamples-nextStream);
+            fail(RecordingFailure::Discontinuity);
+            return std::nullopt;
+        }
         if(spec.loop) {
             if(!transport.looping() || transport.loopBegin()!=spec.loop->beginSample || transport.loopEnd()!=spec.loop->endSample ||
                (begun && transport.revision()!=transportRevision)){fail(RecordingFailure::Discontinuity);return std::nullopt;}
@@ -808,6 +815,7 @@ std::optional<AudioRecordingResult> AudioInputRecorder::poll(bool deviceStopped)
     AudioRecordingResult result;result.failure=job->failure.load(std::memory_order_acquire);result.sampleRate=job->spec.sampleRate;
     result.frames=job->written.load(std::memory_order_acquire);result.startSample=job->firstSample.load(std::memory_order_acquire);result.tracks=job->tracks;
     result.placementOffsetSamples=job->spec.placementOffsetSamples;
+    if(result.failure==RecordingFailure::Discontinuity)result.skippedInputFrames=job->skippedInput;
     result.finalizedPrefix_=job->finalized;
     result.sourceProject_=job->spec.sourceProject;
     result.loop_=job->spec.loop;

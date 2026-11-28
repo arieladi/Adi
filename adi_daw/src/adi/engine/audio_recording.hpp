@@ -126,6 +126,9 @@ public:
     std::uint64_t frames=0;
     std::int64_t startSample=0;
     std::int64_t placementOffsetSamples=0;
+    // With Discontinuity: input frames the device's clock passed over while the song did
+    // not move (a refused or skipped callback). Zero for a locate, a loop or a seek.
+    std::uint64_t skippedInputFrames=0;
     std::vector<RecordedTrack> tracks;
     std::shared_ptr<const AudioRecordingPreview> preview;
     [[nodiscard]] const std::filesystem::path& directory()const noexcept;

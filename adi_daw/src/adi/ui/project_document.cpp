@@ -3766,6 +3766,12 @@ std::string recordedTime(std::uint64_t frames, std::uint32_t sampleRate) {
         text += "0";
     return text + std::to_string(seconds % 60) + "." + std::to_string(tenths % 10);
 }
+// A length: milliseconds below ten seconds, else as recordedTime.
+std::string recordedLength(std::uint64_t frames, std::uint32_t sampleRate) {
+    if (sampleRate == 0 || frames >= 10ULL * sampleRate)
+        return recordedTime(frames, sampleRate);
+    return std::to_string((frames * 1000 + sampleRate / 2) / sampleRate) + " ms";
+}
 // ADR-0271 d13: a gap a slow disk left in the take is said when the take lands.
 std::string recordingGaps(const engine::AudioRecordingResult &r) {
     const auto gaps = r.gaps();
@@ -3776,7 +3782,7 @@ std::string recordingGaps(const engine::AudioRecordingResult &r) {
         silent += gap.frames;
     const auto at = static_cast<std::uint64_t>(std::max<std::int64_t>(0, gaps.front().timelineStartSample));
     const auto times = gaps.size() == 1 ? std::string("once") : std::to_string(gaps.size()) + " times";
-    return " The disk could not keep up " + times + ": " + recordedTime(silent, r.sampleRate) +
+    return " The disk could not keep up " + times + ": " + recordedLength(silent, r.sampleRate) +
            (gaps.size() == 1 ? " of input is silence in the take, at " : " of input in all is silence in the take, the first at ") +
            recordedTime(at, r.sampleRate) + " in the song.";
 }
@@ -3786,10 +3792,14 @@ std::string recordingFailure(const engine::AudioRecordingResult &r) {
     case F::None: return {};
     case F::Overflow: return "the input came faster than it could be written, and the take was stopped";
     case F::DiskFull:
-        return "the recording drive was nearly full, so recording stopped after " + recordedTime(r.frames, r.sampleRate);
+        return "the recording drive was nearly full, so recording stopped after " + recordedLength(r.frames, r.sampleRate);
     case F::MissingInput: return "the audio device did not deliver the input channels the track records from";
     case F::BlockSize: return "the audio device changed its block size while recording";
-    case F::Discontinuity: return "the audio stream jumped while recording (a locate, a loop or a device change)";
+    case F::Discontinuity:
+        if (r.skippedInputFrames != 0)
+            return "the audio device skipped " + recordedLength(r.skippedInputFrames, r.sampleRate) +
+                   " of input, so the take was stopped there";
+        return "the audio stream jumped while recording (a locate, a loop or a device change)";
     case F::Cancelled: return "the recording was cancelled";
     case F::Io: return "the take could not be written to disk" + (r.error.empty() ? std::string() : " (" + r.error + ")");
     case F::NoFrames: return "nothing was recorded";
