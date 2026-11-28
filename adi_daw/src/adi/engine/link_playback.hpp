@@ -15,11 +15,13 @@ namespace adi::engine {
 // process(). The caller transports copies through its normal driver mailbox.
 class LinkPlayback final {
 public:
+    enum class CaptureClock : std::uint8_t {Supplied,Link};
     struct Preparation {
         std::uint64_t serial=0, generation=0;
         std::int64_t capturedMicros=0, boundaryTick=0;
         std::optional<double> tempo;
         bool reset=false;
+        CaptureClock captureClock=CaptureClock::Supplied;
         [[nodiscard]] explicit operator bool()const noexcept{return serial!=0;}
     };
     struct Result {
@@ -35,16 +37,16 @@ public:
     // buffer.outputLatencyMicros is PHYSICAL driver latency only; this adapter
     // adds the actually pinned graph's compensation exactly once.
     [[nodiscard]] Result process(const AudioIo&,const LinkBuffer&,const LinkCommand& = {})noexcept;
-    // Deterministic native-consumer seam. Frame timestamps already include both
-    // latencies and come from one SDK capture. This still runs the real Session.
+    // Caller-supplied capture with both latencies already included. The
+    // preparation packet uses the supplied clock while rendering the real Session.
     [[nodiscard]] Result processCaptured(const AudioIo&,const LinkFrame&,double quantum=4,
                                         const LinkCommand& = {})noexcept;
-    // Serialized document owner; nowMicros uses the Link clock domain. Rejects
-    // replaced, already consumed and older-than-two-seconds preparation packets.
+    // Serialized document owner. nowMicros uses the packet's capture clock.
+    // SDK packets must also remain current on the Link clock through publication.
     [[nodiscard]] bool prepare(const Store&,const Preparation&,std::int64_t nowMicros);
 private:
     [[nodiscard]] Result consume(Session::RenderBlock&,const AudioIo&,const LinkFrame&,
-                                 double quantum,const LinkCommand&)noexcept;
+                                 double quantum,const LinkCommand&,CaptureClock)noexcept;
     Session& session_;
     LinkSession& link_;
     std::atomic<std::uint64_t> requested_{0},prepared_{0};
