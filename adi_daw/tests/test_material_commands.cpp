@@ -4,6 +4,7 @@
 #include "adi/material_commands.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/blob.hpp"
+#include "adi/digest.hpp"
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
@@ -150,7 +151,9 @@ void batchImports() {
           db.execAndGet("SELECT count(*) FROM tracks WHERE id=22").getInt() == 0 && !History(*p.store).head(),
           "SC-158: deferred SQL refusal retracts both new copied assets and all project rows");
     db.exec("DROP TRIGGER fail_batch;DROP TABLE batch_deferred");
+    const auto before = digestProject(*p.store).text;
     const auto landed = clip_edit::commitMaterial(*p.store, ready);
+    const auto after = digestProject(*p.store).text;
     check(landed.ok && db.execAndGet("SELECT count(*) FROM media_files").getInt() == 2 &&
           db.execAndGet("SELECT count(*) FROM audio_clips WHERE media_id=8").getInt() == 2 &&
           db.execAndGet("SELECT count(*) FROM clips WHERE track_id=22 AND fade_in_ticks>0 AND fade_out_ticks>0").getInt() == 3 &&
@@ -161,6 +164,51 @@ void batchImports() {
           db.execAndGet("SELECT count(*) FROM tracks WHERE id=22").getInt() == 0 && !History(*p.store).head() &&
           History(*p.store).redo().ok && db.execAndGet("SELECT count(*) FROM clips WHERE track_id=22").getInt() == 3,
           "SC-158: one Undo and one Redo cover the complete drop");
+    // Every stored row, the media pool included, not only the clips and the track.
+    check(History(*p.store).undo().ok && digestProject(*p.store).text == before,
+          "SC-158: Undo of the drop restores every project row, the media pool included");
+    check(History(*p.store).redo().ok && digestProject(*p.store).text == after,
+          "SC-158: Redo of the drop repeats every project row");
+}
+// SC-35: an audio file dropped on the Arrangement over a clip replaces what it
+// covers, in the same Undo step as its import (arrangementPlacement).
+void dropReplacesCovered() {
+    Project p;
+    auto &db = p.store->db();
+    auto earlier = p.options();
+    earlier.clipId = 5;
+    earlier.mediaId = 6;
+    auto seeded = clip_edit::prepareImportAudio(*p.store, earlier, 48000);
+    if (!seeded.edit.ok || !clip_edit::commitMaterial(*p.store, seeded).ok) {
+        check(false, "SC-35: seed the clip the drop covers");
+        return;
+    }
+    auto dropped = p.options();
+    dropped.source = p.temporary.path() / "dropped.wav";
+    {
+        std::vector<float> samples(2048, 0.2f);
+        audio::WavWriter writer(dropped.source, 48000, 2, audio::WavFormat::Float32);
+        writer.write(samples.data(), 1024);
+        writer.close();
+    }
+    dropped.at = {1, 10000000};
+    dropped.arrangementPlacement = edit_plan::EditPolicy{};
+    const auto before = digestProject(*p.store).text;
+    const auto head = History(*p.store).head();
+    auto prepared = clip_edit::prepareImportAudio(*p.store, dropped, 48000);
+    const auto landed = prepared.edit.ok ? clip_edit::commitMaterial(*p.store, prepared) : CommitResult{};
+    check(prepared.edit.ok && landed.ok, ("SC-35: the drop over a clip commits: " + prepared.edit.error + landed.error).c_str());
+    if (!landed.ok)
+        return;
+    check(db.execAndGet("SELECT count(*) FROM clips WHERE id=5 AND pos_ns=0 AND length_ns=10000000").getInt() == 1 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE id=7 AND pos_ns=10000000").getInt() == 1 &&
+              db.execAndGet("SELECT count(*) FROM media_files").getInt() == 2,
+          "SC-35: the dropped file is imported and the covered part of the clip is gone");
+    const auto after = digestProject(*p.store).text;
+    check(History(*p.store).undo().ok && History(*p.store).head() == head && digestProject(*p.store).text == before,
+          "SC-35: one Undo of the drop restores the covered clip, the media pool and every other row");
+    check(History(*p.store).redo().ok && digestProject(*p.store).text == after,
+          "SC-35: Redo of the drop repeats every project row");
 }
 void batchReplacement() {
     Project project;
@@ -312,4 +360,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{imports();refusalAndRollback();externalCopyOwnership();batchImports();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{imports();refusalAndRollback();externalCopyOwnership();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
