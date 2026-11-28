@@ -96,14 +96,14 @@ GainStageResult Session::autoGainStage(Store& store, const GainStageOptions& opt
     if (!offline.rebuild()) return fail(offline.error());
     std::int64_t end = options.endSample;
     if (end == 0) {
-        const auto snapshot = SnapshotBuilder::fromStore(store);
+        const auto tempo = TempoMap::fromRows(offline.playbackModel_.tempo);
         for (const auto& clip : timelineClips(offline.model_)) if (!clip.muted) {
             const auto position=clip.posTicks.value_or(0), length=clip.lengthTicks.value_or(0);
             if (length < 0 || position > std::numeric_limits<std::int64_t>::max()-length)
                 return fail("invalid gain-stage clip range");
             const double seconds = clip.timeBase == 1
                 ? (static_cast<double>(clip.posNs.value_or(0))+static_cast<double>(clip.lengthNs.value_or(0)))*1e-9
-                : snapshot->tempo->ticksToSeconds(clip.posTicks.value_or(0)+clip.lengthTicks.value_or(0));
+                : tempo.ticksToSeconds(position+length);
             if (!std::isfinite(seconds) || seconds > 86400) return fail("gain-stage range exceeds one day");
             end=std::max(end,static_cast<std::int64_t>(std::ceil(seconds*spec_.sampleRate)));
         }
