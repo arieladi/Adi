@@ -7,6 +7,7 @@
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/edit_rows.hpp"
+#include "adi/edit_time.hpp"
 #include "adi/engine/capture_scene.hpp"
 #include "adi/engine/clip_fade.hpp"
 #include "adi/engine/clip_playback.hpp"
@@ -2260,6 +2261,163 @@ void pausedPinnedStart(std::string_view filter = {}) {
         all = all && exact;
     }
     require(all,"a paused saved Start behind the cursor preserves the held native run and exact End");
+}
+
+void pausedPinnedStartChain() {
+    constexpr int fileFrames = 264000, originalStart = 2400, originalEnd = 194400, cursor = 122400;
+    constexpr int parkedAt = cursor-originalStart, secondStart = 3840, thirdStart = 6120, locatedStart = 7200;
+    constexpr int shorterEnd = 149917;
+    constexpr float liveGain = .625f;
+    constexpr auto ns = [](std::int64_t frame) { return (frame * 1000000000 + rate / 2) / rate; };
+    std::vector<float> source(fileFrames);
+    for (std::size_t index = 0; index < source.size(); ++index)
+        source[index] = .25f + static_cast<float>(index % 349) * .0005f;
+    bool all = true;
+    for (const std::string_view label : {"pin-end","public-end","public-end-changed-config","stop-at-end","locate"}) {
+        const bool locate = label == "locate";
+        const bool tiedStop = label == "stop-at-end";
+        const bool changedConfig = label == "public-end-changed-config";
+        const bool publicEnd = label == "public-end" || changedConfig;
+        const bool defers = locate || changedConfig;
+        const int seek = locate ? 237 : 0;
+        const int wantedEnd = locate ? originalEnd : tiedStop ? cursor : shorterEnd;
+        const int remainder = (defers ? originalEnd : wantedEnd)-cursor;
+        test::TempDirectory folder{"paused-pinned-start-chain",label.data()};
+        auto store = residentLegacyRawSlot(folder,source,false,false);
+        pinUnwarpedOneShot(*store,ns(originalStart),ns(originalEnd-originalStart));
+        store.reset();
+        StoreError error{};
+        store = Store::open(folder.path()/"song.adi",error);
+        require(static_cast<bool>(store),"reopen the saved native Start and End before launching");
+        auto& db = store->db();
+        const auto originalSavedEnd = db.execAndGet(
+            "SELECT source_end_ns FROM clip_playback_details WHERE clip_id=101").getInt64();
+        Session session;
+        session.graph().setFadeFrames(0);
+        require(session.load(*store,{}, {2,rate,blockFrames}) && session.problems().empty(),
+                "load and prime the real paged source");
+        std::vector<float> pcm(2*fileFrames+blockFrames);
+        Playback play{session,pcm};
+        play.paged = true;
+        scene(*store,session,10);
+        play.through(parkedAt-1);
+        const auto run = trackState(session).run;
+        require(run && session.postLaunchClipGainEdit({1,101,session.launchIncarnation(),run,liveGain,ClipUpdateRate::None}),
+                "put a live gain on the original run");
+        play.through(parkedAt);
+        require(play.count == 1 && pcm[parkedAt-1] == source[cursor-1]*liveGain &&
+                trackState(session).remainingSamples == originalEnd-cursor, "verify exact old held phase on the original reader");
+        session.transport().play(false);
+        const auto swaps = session.graph().stats().swaps;
+        const auto changeClock = [&](double bpm) {
+            SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,?) "
+                                      "ON CONFLICT(pos_ticks) DO UPDATE SET bpm=excluded.bpm");
+            tempo.bind(1,quarter);
+            tempo.bind(2,bpm);
+            tempo.exec();
+            require(session.refresh(*store),"publish saved geometry and a new ordinary clock");
+        };
+        const auto saveStart = [&](int frame,double clock) {
+            OpRequest marker;
+            marker.opType = "clip.setStartMarker";
+            marker.payload = {{"id",101},{"ticks",std::int64_t{frame}*quarter/(rate/2)}};
+            require(OpJournal(*store).commit(marker).ok,"persist Start through the normal marker operation");
+            changeClock(clock);
+        };
+        const auto clock = [&] { return session.beginRender().bpmAtTick(quarter); };
+        const auto advancePausedGraph = [&] {
+            play.through(play.first+1);
+            require(!session.transport().playing() && session.transport().position() == parkedAt &&
+                    trackState(session).run == run && play.count == 1,
+                    "the same run and physical playhead remain held while the clock offer settles");
+        };
+        saveStart(3000,145);
+        saveStart(secondStart,150);
+        require(session.graph().stats().swaps == swaps,"the first Start offer is superseded before driver observation");
+        advancePausedGraph();
+        require(clock() == 150 && session.graph().stats().swaps == swaps+1,"only the 150 BPM Start offer was adopted");
+        (void)session.graph().collect();
+        saveStart(thirdStart,155);
+        advancePausedGraph();
+        require(clock() == 155 && session.graph().stats().swaps == swaps+2 &&
+                db.execAndGet("SELECT source_end_ns FROM clip_playback_details WHERE clip_id=101").getInt64() == originalSavedEnd,
+                "the second actual Start adoption keeps the saved native End");
+        (void)session.graph().collect();
+
+        const auto oldStartNs = db.execAndGet("SELECT content_offset_ns FROM clip_playback_details WHERE clip_id=101").getInt64();
+        const auto oldEndTick = db.execAndGet("SELECT end_marker_ticks FROM clip_properties WHERE clip_id=101").getInt64();
+        if (locate) {
+            saveStart(locatedStart,160);
+            session.transport().locate(parkedAt+seek);
+            play.through(play.first+1);
+        } else {
+            if (publicEnd) {
+                OpRequest marker;
+                marker.opType = "clip.setEndMarker";
+                marker.payload = {{"id",101},{"ticks",edit::TimeMap(db).ticks(ns(wantedEnd))}};
+                require(OpJournal(*store).commit(marker).ok,"persist End through the normal marker operation");
+            } else {
+                SQLite::Statement pin(db,"UPDATE clip_playback_details SET source_end_ns=? WHERE clip_id=101");
+                pin.bind(1,ns(wantedEnd));
+                pin.exec();
+            }
+            const auto savedEnd = db.execAndGet("SELECT source_end_ns FROM clip_playback_details WHERE clip_id=101").getInt64();
+            require(std::llround(static_cast<double>(savedEnd)*rate/1e9) == wantedEnd &&
+                    db.execAndGet("SELECT content_offset_ns FROM clip_playback_details WHERE clip_id=101").getInt64() == oldStartNs,
+                    "the covered End operation preserves the exact Start pin");
+            if (publicEnd)
+                require(db.execAndGet("SELECT end_marker_ticks FROM clip_properties WHERE clip_id=101").getInt64() != oldEndTick,
+                        "the normal End operation also projects the new boundary to saved musical ticks");
+            if (changedConfig) {
+                OpRequest config;
+                config.opType = "session.setLaunchSettings";
+                config.payload = {{"clip",101},{"velocity",.25}};
+                require(OpJournal(*store).commit(config).ok,"also change saved launch velocity");
+            }
+            changeClock(160);
+            advancePausedGraph();
+        }
+        const auto finalClock = clock();
+        const auto finalSwaps = session.graph().stats().swaps;
+        (void)session.graph().collect();
+        if (tiedStop) {
+            std::array<OpRequest,2> commands;
+            commands[0].opType = "session.launchClip";
+            commands[0].payload = {{"track",1},{"clip",101},{"scene",10},{"incarnation",session.launchIncarnation()}};
+            commands[1].opType = "session.stopTrack";
+            commands[1].payload = {{"track",1},{"incarnation",session.launchIncarnation()}};
+            require(OpJournal(*store).commit(commands).ok,"queue a relaunch and Stop tied with the held End at resume");
+        }
+        const auto resume = play.first;
+        session.transport().play();
+        play.through(resume+1);
+        const auto resumed = trackState(session);
+        play.through(resume+originalEnd-cursor+1);
+        std::int64_t mismatch = -1;
+        for (int frame = 0; frame < remainder && mismatch < 0; ++frame)
+            if (pcm[static_cast<std::size_t>(resume+frame)] != source[static_cast<std::size_t>(cursor+frame)]*liveGain)
+                mismatch = frame;
+        const auto expectedStop = parkedAt+seek+remainder;
+        const auto stop = play.count == 2 && play.edges[1].newClip == 0 ? play.edges[1].sample : -1;
+        bool exact = finalClock == (defers ? 155 : 160) && finalSwaps == swaps+(defers ? 2u : 3u) &&
+            mismatch < 0 && stop == expectedStop && pcm[static_cast<std::size_t>(resume+remainder)] == 0 &&
+            trackState(session).clip == 0 &&
+            (tiedStop ? resumed.clip == 0 : resumed.run == run && resumed.remainingSamples == remainder-1);
+        const auto restart = play.first;
+        scene(*store,session,10);
+        play.through(restart+blockFrames);
+        const auto expected = source.begin()+(locate ? locatedStart : thirdStart);
+        const bool freshStart = std::equal(expected,expected+blockFrames,pcm.begin()+restart);
+        exact = exact && freshStart && callbackAllocations == 0 && audio::callbackFileIo.load() == 0;
+        std::printf("Pinned Start chain %.*s clock %.0f, swaps %llu/%llu, held %d, run %llu/%llu, "
+                    "mismatch %lld, Stop %lld/%d, restart %d, allocations %u, I/O %u, exact %d\n",
+            static_cast<int>(label.size()),label.data(),finalClock,static_cast<unsigned long long>(swaps),
+            static_cast<unsigned long long>(finalSwaps),cursor,static_cast<unsigned long long>(run),
+            static_cast<unsigned long long>(resumed.run),static_cast<long long>(mismatch),static_cast<long long>(stop),
+            expectedStop,freshStart,callbackAllocations,audio::callbackFileIo.load(),exact);
+        all = all && exact;
+    }
+    require(all,"each observed Start adjusts the held phase exactly once and a covered End keeps that run");
 }
 
 void pausedPinnedEnd() {
@@ -5240,6 +5398,7 @@ int main(int argc, char** argv) {
         relaunchEditedPinnedOneShot();
         pausedPinnedEnd();
         pausedPinnedStart();
+        pausedPinnedStartChain();
         pausedPinnedLoopEnd();
         pausedSupersessionReturnsToSameClock(false);
         pausedSupersessionReturnsToSameClock(true);

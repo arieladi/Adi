@@ -2054,9 +2054,16 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
                                 static_cast<std::uint64_t>(endFrame) <= previousAudio->frames() &&
                                 endFrame <= previousAudio->pageReader()->nativeRawEnd(clip->id)) {
                                 auto unchanged = *oldRow;
-                                if (old->physicalStartFrame == startFrame)
+                                if (old->physicalStartFrame == startFrame) {
+                                    if (!physicalLoop && unchangedSettings && oldRow->contentOffsetNs &&
+                                        oldRow->contentOffsetNs == clip->contentOffsetNs && clip->sourceEndNs &&
+                                        oldRow->sourceEndNs != clip->sourceEndNs) {
+                                        // The saved End operation also projects the physical pins to display ticks.
+                                        unchanged.contentOffsetTicks = clip->contentOffsetTicks;
+                                        unchanged.endMarkerTicks = clip->endMarkerTicks;
+                                    }
                                     unchanged.sourceEndNs = clip->sourceEndNs;
-                                else if (!physicalLoop && unchangedSettings && oldRow->contentOffsetNs &&
+                                } else if (!physicalLoop && unchangedSettings && oldRow->contentOffsetNs &&
                                          old->physicalStartFrame >= 0 && old->physicalStartFrame < startFrame &&
                                          old->physicalFrames - (startFrame-old->physicalStartFrame) == prepared.physicalFrames &&
                                          previousAudio->pageReader()->coversNativeStart(clip->id,startFrame)) {
