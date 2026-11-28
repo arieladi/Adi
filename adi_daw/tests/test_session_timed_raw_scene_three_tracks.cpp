@@ -578,7 +578,7 @@ void exerciseManyTracks(std::size_t count, Outcome outcome, std::size_t savedSto
                 count,savedStopCount,idleTrack ? "(one idle) " : "",mode,playback.edgeCount,playback.sceneCount);
 }
 
-enum class WideContinueCase { Warm, Cold, UserStop, Idle, StopSecond };
+enum class WideContinueCase { Warm, Cold, UserStop, Idle, StopSecond, Ended, ColdEnded, BackEnded };
 enum class WideSavedStop { None, Active, AfterEnd };
 
 void exerciseWideContinue(WideContinueCase scenario, bool twoContinuations = false,
@@ -590,21 +590,25 @@ void exerciseWideContinue(WideContinueCase scenario, bool twoContinuations = fal
     constexpr auto end = cut + 3 * blockFrames;
     constexpr std::array gainAt{cut - 1500,cut - 1000};
     constexpr std::array gains{0.5f,0.25f};
-    const bool warm = scenario == WideContinueCase::Warm;
-    const bool cold = scenario == WideContinueCase::Cold;
+    const bool initiallyIdle = scenario == WideContinueCase::Idle;
+    const bool back = scenario == WideContinueCase::BackEnded;
+    const bool cold = scenario == WideContinueCase::Cold || scenario == WideContinueCase::ColdEnded;
+    const bool endedNoStop = scenario == WideContinueCase::Ended || scenario == WideContinueCase::ColdEnded || back;
+    const bool warm = scenario == WideContinueCase::Warm || initiallyIdle || scenario == WideContinueCase::Ended;
     const bool userStop = scenario == WideContinueCase::UserStop || scenario == WideContinueCase::StopSecond;
     const auto stoppedByUser = scenario == WideContinueCase::StopSecond ? continued.back() : continued.front();
-    const bool idle = scenario == WideContinueCase::Idle;
+    const auto idleTrack = initiallyIdle || endedNoStop ? std::optional{continued.back()} : std::nullopt;
     const bool savedStop = stopCell != WideSavedStop::None;
     const bool stopAlreadyEnded = stopCell == WideSavedStop::AfterEnd;
-    constexpr std::array names{"warm","cold","user-stop-first","idle","user-stop-second"};
+    constexpr std::array names{"warm","cold","user-stop-first","idle","user-stop-second",
+                               "ended-no-stop","cold-ended-no-stop","back-on-ended-no-stop"};
     const auto* mode = names[static_cast<std::size_t>(scenario)];
     test::TempDirectory folder{"wide_raw_timed_continue",mode};
     constexpr std::array<std::size_t,1> stopped{1};
     const auto stoppedTrack = stopped.front();
+    const auto endedTrack = endedNoStop ? idleTrack : stopAlreadyEnded ? std::optional{stoppedTrack} : std::nullopt;
     auto store = prepareManyTrackProject(folder,count,
-        savedStop ? std::span<const std::size_t>(stopped) : std::span<const std::size_t>{},
-        stopAlreadyEnded ? std::optional{stoppedTrack} : std::nullopt);
+        savedStop ? std::span<const std::size_t>(stopped) : std::span<const std::size_t>{},endedTrack);
     {
         auto& db = store->db();
         SQLite::Transaction change(db);
@@ -630,7 +634,7 @@ void exerciseWideContinue(WideContinueCase scenario, bool twoContinuations = fal
     session.transport().play();
     std::vector<float> pcm(static_cast<std::size_t>(end));
     Playback playback{session,pcm};
-    playback.pacePaged = !idle;
+    playback.pacePaged = !initiallyIdle || twoContinuations;
     const auto allocations = test::sceneClockCallbackAllocations();
     const auto fileIo = audio::callbackFileIo.load();
     std::array<std::int64_t,count> startedAt{};
@@ -645,13 +649,13 @@ void exerciseWideContinue(WideContinueCase scenario, bool twoContinuations = fal
         request.clip = manyClip(index,false);
         require(session.postLaunchGesture({&request,1}),"launch the saved outgoing slot");
     };
-    if (!idle) start(continued.front(),0);
+    if (!initiallyIdle || idleTrack != continued.front()) start(continued.front(),0);
     if (cold) {
         require(starts[5] + cut - blockFrames > 3 * ClipPlayback::readAheadFrames(rate),
                 "the final inherited target is outside its initially primed window");
         start(count - 1,blockFrames);
     }
-    if (!idle && twoContinuations) start(continued.back(),6000);
+    if (twoContinuations && (!initiallyIdle || idleTrack != continued.back())) start(continued.back(),6000);
     for (std::size_t index = 0; index < count; ++index) {
         if (!continues(index) && !(cold && index == count - 1))
             start(index,cut - 8'000 + 1'000 * static_cast<std::int64_t>(index));
@@ -662,38 +666,45 @@ void exerciseWideContinue(WideContinueCase scenario, bool twoContinuations = fal
         require(session.readLaunchStatus(rows,header) && header.trackCount == count,"read the wider raw Scene tracks");
         return rows;
     };
-    if (!idle) {
-        for (std::size_t voice = 0; voice < continued.size(); ++voice) {
-            playback.through(gainAt[voice]);
-            const auto track = continued[voice];
-            require(session.postLaunchClipGainEdit({static_cast<std::int64_t>(track + 1),manyClip(track,false),
-                session.launchIncarnation(),read()[track].run,gains[voice],ClipUpdateRate::None}),
-                "apply separate live gains to the continuing paged runs");
-        }
+    for (std::size_t voice = 0; voice < continued.size(); ++voice) {
+        const auto track = continued[voice];
+        if (idleTrack == track) continue;
+        playback.through(gainAt[voice]);
+        require(session.postLaunchClipGainEdit({static_cast<std::int64_t>(track + 1),manyClip(track,false),
+            session.launchIncarnation(),read()[track].run,gains[voice],ClipUpdateRate::None}),
+            "apply separate live gains to the continuing paged runs");
     }
     playback.through(prepareAt);
     const auto old = read();
-    const auto naturalEnd = startedAt[stoppedTrack] + earlyStopFrames;
-    const auto initialEdges = count - (idle ? continued.size() : 0u) + (stopAlreadyEnded ? 1u : 0u);
+    const auto naturalEnd = endedTrack ? startedAt[*endedTrack] + earlyStopFrames : 0;
+    const auto initialEdges = count - (initiallyIdle ? 1u : 0u) + (endedTrack ? 1u : 0u);
     require(playback.edgeCount == initialEdges && playback.sceneCount == 0,
             "all requested outgoing slots are active before staging");
     for (std::size_t index = 0; index < count; ++index) {
-        if (stopAlreadyEnded && index == stoppedTrack) {
+        if (endedTrack == index) {
             require(old[index].clip == 0 && old[index].run == 0 && old[index].source == LaunchTrackSource::Silence,
-                    "the saved Stop track is already silent at staging");
+                    "the naturally ended track is already silent at staging");
             const auto beforeCut = std::span(playback.edges).first(initialEdges);
             require(std::ranges::any_of(beforeCut,[&](const auto& edge) {
                 return edge.track == static_cast<std::int64_t>(index + 1) && edge.oldClip == manyClip(index,false) &&
                     edge.oldRun != 0 && edge.newClip == 0 && edge.sample == naturalEnd;
-            }),"the old Stop track's physical End occurs exactly before the timed Scene");
-        } else if (idle && continues(index)) {
-            require(old[index].clip == 0 && old[index].run == 0,"the wider idle No Stop control has no run");
+            }),"the physical End occurs exactly before the timed Scene");
+        } else if (initiallyIdle && idleTrack == index) {
+            require(old[index].clip == 0 && old[index].run == 0 && old[index].source == LaunchTrackSource::Arrangement,
+                    "the initially idle No Stop has never started a run");
         } else {
             require(old[index].clip == manyClip(index,false) && old[index].run != 0,"each commanded old run is active");
         }
     }
     require(session.prepareSceneLaunch(*store,20,bar),"the owner stages a wider stored raw Scene for the performed-cut check");
-    if (userStop) {
+    if (back) {
+        playback.through(cut);
+        LaunchRequest request;
+        request.kind = LaunchRequestKind::BackToArrangement;
+        request.incarnation = session.launchIncarnation();
+        request.track = static_cast<std::int64_t>(*idleTrack + 1);
+        require(session.postLaunchGesture({&request,1}),"queue Back on the already ended No Stop track");
+    } else if (userStop) {
         playback.through(cut);
         OpRequest command;
         command.opType = "session.stopTrack";
@@ -706,23 +717,25 @@ void exerciseWideContinue(WideContinueCase scenario, bool twoContinuations = fal
     const auto sceneEdges = count - continued.size() - (stopAlreadyEnded ? 1u : 0u);
     require(playback.crossedOnOldClock && session.beginRender().bpmAtTick(bar) == (warm ? 140 : 120) &&
             playback.sceneCount == (warm ? 1u : 0u) &&
-            playback.edgeCount == initialEdges + (warm ? sceneEdges : userStop ? 1u : 0u),
+            playback.edgeCount == initialEdges + (warm ? sceneEdges : (back || userStop) ? 1u : 0u),
             "the clock, receipt, saved Stop and inherited Starts resolve in a single driver decision");
     if (warm) {
         require(playback.scene.sample == cut && playback.scene.tick == bar && playback.scene.tempoBpm == 140,
                 "the accepted wider Scene emits one receipt on the exact cut");
-    } else if (userStop) {
+    } else if (back || userStop) {
+        const auto track = back ? *idleTrack : stoppedByUser;
         const auto& edge = playback.edges[initialEdges];
-        require(edge.track == static_cast<std::int64_t>(stoppedByUser + 1) &&
-                edge.oldClip == old[stoppedByUser].clip && edge.oldRun == old[stoppedByUser].run && edge.newClip == 0 &&
-                edge.sample == cut && edge.tick == bar && after[stoppedByUser].run == 0,
-                "the independent Stop closes the paged run once on the old Bar");
+        require(edge.track == static_cast<std::int64_t>(track + 1) &&
+                edge.oldClip == old[track].clip && edge.oldRun == old[track].run && edge.newClip == 0 &&
+                edge.sample == cut && edge.tick == bar && after[track].run == 0 && edge.arrangement == back,
+                "only the manual action takes effect on the old Bar");
     }
     auto edgeIndex = initialEdges;
     for (std::size_t index = 0; index < count; ++index) {
-        if (stopAlreadyEnded && index == stoppedTrack) {
-            require(after[index].clip == 0 && after[index].run == 0 && after[index].source == LaunchTrackSource::Silence,
-                    "the already silent saved Stop emits no duplicate edge");
+        if (idleTrack == index || endedTrack == index) {
+            require(after[index].clip == 0 && after[index].run == 0 &&
+                    after[index].source == (back ? LaunchTrackSource::Arrangement : old[index].source),
+                    "the track without a run keeps its source unless tied Back wins");
         } else if (warm && !continues(index)) {
             const auto& edge = playback.edges[edgeIndex++];
             const auto nextClip = savedStop && index == stoppedTrack ? 0 : manyClip(index,true);
@@ -733,7 +746,7 @@ void exerciseWideContinue(WideContinueCase scenario, bool twoContinuations = fal
         } else if (!(userStop && index == stoppedByUser)) {
             require(after[index].clip == old[index].clip && after[index].run == old[index].run,
                     "each continued, idle, or refused track keeps its exact old run state");
-            if (!idle && continues(index)) {
+            if (continues(index)) {
                 const auto durationFrames = durationNs * rate / 1'000'000'000;
                 require(after[index].remainingSamples == durationFrames - (end - startedAt[index]) &&
                         after[index].completedLoops == 0,
@@ -744,10 +757,10 @@ void exerciseWideContinue(WideContinueCase scenario, bool twoContinuations = fal
     for (auto sample = std::int64_t{0}; sample < end; ++sample) {
         auto expected = 0.f;
         for (std::size_t index = 0; index < count; ++index) {
-            if (sample < startedAt[index] || (idle && continues(index)) ||
+            if (sample < startedAt[index] || (initiallyIdle && idleTrack == index) ||
+                (endedTrack == index && sample >= naturalEnd) ||
                 (userStop && index == stoppedByUser && sample >= cut) ||
-                (savedStop && index == stoppedTrack && ((warm && sample >= cut) ||
-                                                       (stopAlreadyEnded && sample >= naturalEnd)))) continue;
+                (savedStop && index == stoppedTrack && warm && sample >= cut)) continue;
             const auto prototype = index % 3 + (warm && !continues(index) && sample >= cut ? 3 : 0);
             auto gain = 1.0f;
             for (std::size_t voice = 0; voice < continued.size(); ++voice)
@@ -768,6 +781,10 @@ void exerciseWideContinue(WideContinueCase scenario, bool twoContinuations = fal
 
 namespace adi::test {
 void runThreeTrackTimedRawSceneTests() {
+    exerciseWideContinue(WideContinueCase::Idle);
+    for (const auto scenario : {WideContinueCase::Idle,WideContinueCase::Ended,WideContinueCase::ColdEnded,
+                                WideContinueCase::BackEnded})
+        exerciseWideContinue(scenario,true,WideSavedStop::Active);
     for (const auto scenario : {WideContinueCase::Warm,WideContinueCase::Cold,WideContinueCase::UserStop,
                                 WideContinueCase::Idle})
         exerciseWideContinue(scenario,false,WideSavedStop::Active);
@@ -791,8 +808,7 @@ void runThreeTrackTimedRawSceneTests() {
         exercise(outcome);
     for (const auto outcome : {Outcome::IdleNoStop,Outcome::ColdIdleNoStop,Outcome::BackIdleNoStop})
         exercise(outcome);
-    for (const auto scenario : {WideContinueCase::Warm,WideContinueCase::Cold,WideContinueCase::UserStop,
-                                WideContinueCase::Idle})
+    for (const auto scenario : {WideContinueCase::Warm,WideContinueCase::Cold,WideContinueCase::UserStop})
         exerciseWideContinue(scenario);
 }
 } // namespace adi::test

@@ -80,7 +80,7 @@ bool hasCompletePhysicalWindow(const LaunchAudioProject& bank, const LaunchSlot&
 }
 
 // Admit raw, non-looping audio tracks with long disk targets that need
-// exact cue-page leases. Saved Stops and live No Stop runs can accompany
+// exact cue-page leases. Saved Stop and No Stop cells can accompany
 // at least two inherited Starts.
 bool timedRawScene(const LaunchAudioProject& before, std::int64_t scene) noexcept {
     const auto view = before.view();

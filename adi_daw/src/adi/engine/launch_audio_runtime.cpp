@@ -805,11 +805,10 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
         const auto stopCount = static_cast<std::size_t>(
             std::ranges::count(actions,TimedSceneActionKind::Stop,&TimedSceneAction::kind));
         if (startCount + stopCount != actions.size()) {
-            const auto continuations = static_cast<std::size_t>(
-                std::ranges::count(actions,TimedSceneActionKind::Continue,&TimedSceneAction::kind));
-            const bool threeTrackIdle = actions.size() == 3 && startCount == 2 &&
-                std::ranges::find(actions,TimedSceneActionKind::KeepIdle,&TimedSceneAction::kind) != actions.end();
-            if (!threeTrackIdle && startCount + stopCount + continuations != actions.size()) return false;
+            const auto noStops = static_cast<std::size_t>(std::ranges::count_if(actions,[](const auto& action) {
+                return action.kind == TimedSceneActionKind::Continue || action.kind == TimedSceneActionKind::KeepIdle;
+            }));
+            if (startCount + stopCount + noStops != actions.size()) return false;
         }
     }
 
