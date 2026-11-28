@@ -32,7 +32,7 @@ int main() {
     std::printf("MSVC %d iterator debug level %d\n", _MSC_VER, _ITERATOR_DEBUG_LEVEL);
 #endif
     const auto root = fs::temp_directory_path() / "adi_sample_swap_ci" / "samples";
-    constexpr std::array names{"reference.wav", "similar.wav", "other.wav", "new.wav"};
+    static constexpr std::array names{"reference.wav", "similar.wav", "other.wav", "new.wav"};
     std::array<SampleAnalysis, names.size()> analysis{};
     constexpr std::array energy{1.f, 0.95f, 0.7f, 0.99f};
     for (std::size_t i = 0; i < analysis.size(); ++i) {

@@ -89,7 +89,9 @@ void swapInPlayingProject() {
     test::TempDirectory temp{"sample_swap", "project"};
     const auto root = temp.path() / "samples";
     fs::create_directory(root);
-    constexpr std::array names{"reference.wav", "similar.wav", "other.wav", "new.wav"};
+    // MSVC 19.52 Debug treats iterators from uses of a captured local
+    // constexpr array as incompatible. Static storage gives them one owner.
+    static constexpr std::array names{"reference.wav", "similar.wav", "other.wav", "new.wav"};
     wave(root / names[0], 0.15);
     wave(root / names[1], 0.45);
     wave(root / names[2], 0.65);
@@ -120,12 +122,9 @@ void swapInPlayingProject() {
         std::vector<SimilarSampleCandidate> candidates;
         std::vector<const SampleAnalysis *> measurements;
         for (const auto &entry : entries) {
-            stage("find an indexed filename");
             const auto name = std::ranges::find(names, entry.relativePath);
             if (entry.present && name != names.end()) {
-                stage("make the candidate path");
                 candidates.push_back({root / *name, entry.hash});
-                stage("subtract the candidate iterator");
                 measurements.push_back(&analysis[static_cast<std::size_t>(name - names.begin())]);
             }
         }
@@ -133,9 +132,7 @@ void swapInPlayingProject() {
         query.rank = SampleQueryRank::Similar;
         query.reference = &analysis[0];
         std::vector<SampleQueryMatch> matches;
-        stage("execute Similar query");
         querySamples(measurements, query, matches);
-        stage("collect Similar matches");
         std::vector<SimilarSampleCandidate> ranked;
         for (const auto &match : matches)
             ranked.push_back(candidates[match.row]);

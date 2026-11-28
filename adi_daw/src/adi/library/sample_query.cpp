@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdio>
 
 namespace adi::library {
 namespace {
@@ -70,12 +69,8 @@ double keyCompatibility(const std::optional<SampleKey> &a, const std::optional<S
 }
 
 double similar(const SampleAnalysis &a, const SampleAnalysis &b, double cutoff) {
-    std::fprintf(stderr, "rank diagnostic: similar descriptors\n");
-    std::fflush(stderr);
     const auto &first = a.similarityPrefix ? *a.similarityPrefix : a.descriptors;
     const auto &other = b.similarityPrefix ? *b.similarityPrefix : b.descriptors;
-    std::fprintf(stderr, "rank diagnostic: similar spectrum\n");
-    std::fflush(stderr);
     const double spectralDistance = kSimilaritySpectralWeight * energyDistance(first.spectralEnergy, other.spectralEnergy);
     const double highestPossibleScore = 1.0 - spectralDistance / kSimilarityMaximumWeight;
     // The remaining distances only lower this bound. The ranked heap ignores
@@ -93,8 +88,6 @@ double similar(const SampleAnalysis &a, const SampleAnalysis &b, double cutoff) 
     const double levelA = comparableLufs ? *a.integratedLufs : first.rmsDbfs;
     const double levelB = comparableLufs ? *b.integratedLufs : other.rmsDbfs;
     const double loudnessDistance = std::abs(levelA - levelB) / 60.0;
-    std::fprintf(stderr, "rank diagnostic: similar distance\n");
-    std::fflush(stderr);
     double distance = spectralDistance +
                       kSimilarityEnvelopeWeight * energyDistance(first.envelopeEnergy, other.envelopeEnergy) +
                       kSimilarityLengthWeight * ratioDistance(a.lengthSeconds, b.lengthSeconds, 4.0) +
@@ -109,8 +102,6 @@ double similar(const SampleAnalysis &a, const SampleAnalysis &b, double cutoff) 
         distance += kSimilarityKeyWeight * (1.0 - keyCompatibility(a.key, b.key));
         weights += kSimilarityKeyWeight;
     }
-    std::fprintf(stderr, "rank diagnostic: similar score\n");
-    std::fflush(stderr);
     return 1.0 - distance / weights;
 }
 
@@ -182,8 +173,6 @@ const SampleAnalysis *analysisOf(const std::shared_ptr<const SampleAnalysis> &an
 template <class Entry>
 void querySamplesImpl(std::span<const Entry> wordMatches, const SampleQuery &query,
                       std::vector<SampleQueryMatch> &results) {
-    std::fprintf(stderr, "rank diagnostic: query enter\n");
-    std::fflush(stderr);
     if (audio::onAudioThread)
         return;
     results.clear();
@@ -199,12 +188,8 @@ void querySamplesImpl(std::span<const Entry> wordMatches, const SampleQuery &que
 
     const auto capacity = std::min(query.limit, wordMatches.size());
     const bool boundedRank = ranked && capacity < wordMatches.size();
-    std::fprintf(stderr, "rank diagnostic: reserve results\n");
-    std::fflush(stderr);
     results.reserve(capacity);
     for (std::size_t i = 0; i < wordMatches.size(); ++i) {
-        std::fprintf(stderr, "rank diagnostic: get row\n");
-        std::fflush(stderr);
         const auto *analysis = analysisOf(wordMatches[i]);
         if (!accepts(query, analysis))
             continue;
@@ -214,12 +199,8 @@ void querySamplesImpl(std::span<const Entry> wordMatches, const SampleQuery &que
                 break;
         } else if (analysis != query.reference && isRankable(analysis, query.rank)) {
             const double cutoff = boundedRank && results.size() == capacity ? results.front().score : -1.0;
-            std::fprintf(stderr, "rank diagnostic: score row\n");
-            std::fflush(stderr);
             const double score = query.rank == SampleQueryRank::Similar ? similar(*query.reference, *analysis, cutoff)
                                                                        : fits(*query.reference, *analysis, profile);
-            std::fprintf(stderr, "rank diagnostic: check score\n");
-            std::fflush(stderr);
             if (!std::isfinite(score))
                 continue;
             const SampleQueryMatch match{i, score};
@@ -235,8 +216,6 @@ void querySamplesImpl(std::span<const Entry> wordMatches, const SampleQuery &que
             }
         }
     }
-    std::fprintf(stderr, "rank diagnostic: order results\n");
-    std::fflush(stderr);
     if (boundedRank)
         std::sort_heap(results.begin(), results.end(), betterMatch);
     else if (ranked)
@@ -248,15 +227,11 @@ void querySamplesImpl(std::span<const Entry> wordMatches, const SampleQuery &que
 void querySamples(std::span<const SampleAnalysis *const> wordMatches, const SampleQuery &query,
                   std::vector<SampleQueryMatch> &results) {
     querySamplesImpl(wordMatches, query, results);
-    std::fprintf(stderr, "rank diagnostic: query returned\n");
-    std::fflush(stderr);
 }
 
 void querySamples(std::span<const std::shared_ptr<const SampleAnalysis>> wordMatches, const SampleQuery &query,
                   std::vector<SampleQueryMatch> &results) {
     querySamplesImpl(wordMatches, query, results);
-    std::fprintf(stderr, "rank diagnostic: query returned\n");
-    std::fflush(stderr);
 }
 
 } // namespace adi::library
