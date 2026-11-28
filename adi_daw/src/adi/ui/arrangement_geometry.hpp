@@ -492,14 +492,23 @@ struct ArrangementGeometry {
         return i;
     }
     static constexpr int takeLaneHeight = 40;
+    static constexpr int takeLaneFooterHeight = 22;
     std::set<std::int64_t> shownTakeLanes;
+    static bool supportsTakeLanes(const engine::TrackNode &track) noexcept {
+        return track.kind == "audio" || track.kind == "midi" || track.kind == "instrument";
+    }
+    bool takeLanesOpen(const engine::TrackNode &track) const noexcept {
+        return shown(track.id) && shownTakeLanes.contains(track.id) && !foldedTracks.contains(track.id);
+    }
     std::span<const engine::TakeLaneNode> takeLanes(const engine::TrackNode &track) const noexcept {
-        if (shown(track.id) && shownTakeLanes.contains(track.id) && !foldedTracks.contains(track.id))
-            return track.takeLanes;
-        return {};
+        return takeLanesOpen(track) ? std::span{track.takeLanes} : std::span<const engine::TakeLaneNode>{};
+    }
+    bool hasTakeLaneFooter(const engine::TrackNode &track) const noexcept {
+        return supportsTakeLanes(track) && !track.frozen && takeLanesOpen(track);
     }
     int rowHeight(const engine::TrackNode &track) const noexcept {
-        return stackHeightFor(track.id) + takeLaneHeight * static_cast<int>(takeLanes(track).size());
+        return stackHeightFor(track.id) + takeLaneHeight * static_cast<int>(takeLanes(track).size()) +
+               (hasTakeLaneFooter(track) ? takeLaneFooterHeight : 0);
     }
     struct TakeLaneHit {
         const engine::TrackNode *track;
@@ -517,6 +526,18 @@ struct ArrangementGeometry {
         if (offset < 0 || static_cast<std::size_t>(offset / takeLaneHeight) >= visible.size())
             return {};
         return TakeLaneHit{track, &visible[static_cast<std::size_t>(offset / takeLaneHeight)]};
+    }
+    const engine::TrackNode *takeLaneFooterAt(const SnapshotReader &r, int y) const noexcept {
+        int top = 0;
+        const auto position = rowAt(r, y, &top);
+        const auto all = rows(r);
+        if (position >= all.size())
+            return nullptr;
+        const auto *track = all[position].track;
+        if (!hasTakeLaneFooter(*track))
+            return nullptr;
+        const int footer = top + rowHeight(*track) - takeLaneFooterHeight;
+        return y >= footer && y < footer + takeLaneFooterHeight ? track : nullptr;
     }
     // The foot's height, and the tracks' above it, as shown.
     int footHeight(const SnapshotReader &r) const noexcept {

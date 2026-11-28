@@ -1802,7 +1802,7 @@ bool ArrangementView::selectLoop() {
     return true;
 }
 bool ArrangementView::supportsTakeLanes(const engine::TrackNode *track) {
-    return track && (track->kind == "audio" || track->kind == "midi" || track->kind == "instrument");
+    return track && ArrangementGeometry::supportsTakeLanes(*track);
 }
 bool ArrangementView::toggleTakeLanes(std::int64_t track) {
     if (!supportsTakeLanes(reader().findTrack(track)))
@@ -2617,9 +2617,11 @@ void TrackHeaderList::paint(juce::Graphics &g) {
         }
         const auto addLane = automationLaneButtonBox(t->id, row.place.depth, y, true);
         const auto toggleLanes = automationLaneButtonBox(t->id, row.place.depth, y, false);
+        const auto toggleTakes = takeLaneToggleBox(*t, row.place.depth, y);
         if (t->id != renaming_) {
-            const int titleEnd = !toggleLanes.isEmpty() ? toggleLanes.getX()
-                               : !addLane.isEmpty()     ? addLane.getX() : getWidth();
+            const int titleEnd = !toggleTakes.isEmpty() ? toggleTakes.getX()
+                               : !toggleLanes.isEmpty() ? toggleLanes.getX()
+                               : !addLane.isEmpty()    ? addLane.getX() : getWidth();
             const int badgeSpace = t->frozen ? 14 : 0;
             g.setColour(look::ink);
             g.setFont(look::font(look::fontBody, true));
@@ -2627,6 +2629,11 @@ void TrackHeaderList::paint(juce::Graphics &g) {
                        std::max(0, titleEnd - x - 25 - badgeSpace), 15, juce::Justification::centredLeft);
             if (t->frozen)
                 controls::frozenTrackBadge(g, {static_cast<float>(titleEnd - 14), static_cast<float>(y + 3), 11, 11});
+        }
+        if (!toggleTakes.isEmpty()) {
+            const auto state = view.geometry.takeLanesOpen(*t) ? controls::ButtonState::On : controls::ButtonState::Rest;
+            controls::button(g, toggleTakes.toFloat(), state,
+                             juce::String(static_cast<int>(t->takeLanes.size())), look::fontSmall);
         }
         if (!addLane.isEmpty())
             controls::button(g, addLane.toFloat(), controls::ButtonState::Rest, "+", look::fontLabel);
@@ -2719,6 +2726,15 @@ void TrackHeaderList::paint(juce::Graphics &g) {
             g.setColour(look::separator);
             g.fillRect(x, y + laneHeight - 2, getWidth() - x, 2);
             y += laneHeight;
+        }
+        if (view.geometry.hasTakeLaneFooter(*t)) {
+            constexpr int height = ArrangementGeometry::takeLaneFooterHeight;
+            g.setColour(look::panel);
+            g.fillRect(x, y, getWidth() - x, height);
+            if (getWidth() - x > 8)
+                controls::button(g, juce::Rectangle<int>{x + 4, y + 3, getWidth() - x - 8, height - 6}.toFloat(),
+                                 controls::ButtonState::Rest, "+ Insert Take Lane", look::fontSmall);
+            y += height;
         }
     }
     // Where the dragged tracks would land: a line at their depth, or the group they would go into.
@@ -2820,6 +2836,17 @@ juce::Rectangle<int> TrackHeaderList::automationLaneButtonBox(std::int64_t track
     const int offset = add ? 0 : size + gap;
     return {getWidth() - padding - size - offset, top + 2, size, size};
 }
+juce::Rectangle<int> TrackHeaderList::takeLaneToggleBox(const engine::TrackNode &track, std::uint32_t depth,
+                                                       int top) const noexcept {
+    if (!ArrangementGeometry::supportsTakeLanes(track) ||
+        (track.takeLanes.empty() && !view.geometry.shownTakeLanes.contains(track.id)))
+        return {};
+    const auto add = automationLaneButtonBox(track.id, depth, top, true);
+    const auto toggle = automationLaneButtonBox(track.id, depth, top, false);
+    const int end = !toggle.isEmpty() ? toggle.getX() : !add.isEmpty() ? add.getX() : getWidth();
+    const int left = end - 26;
+    return left >= nameLeft(depth) + 46 ? juce::Rectangle<int>{left, top + 3, 22, 13} : juce::Rectangle<int>{};
+}
 juce::Rectangle<int> TrackHeaderList::automationLaneRemoveBox(std::uint32_t depth, int top, int height) const noexcept {
     constexpr int size = 14, padding = 4;
     return getWidth() - nameLeft(depth) > padding + size && height >= size
@@ -2906,9 +2933,18 @@ juce::PopupMenu TrackHeaderList::quantizeMenu(std::int64_t track, bool record) {
 void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
     // A lane action can change the row under a double-click before the second press arrives.
     const bool repeated = e.getNumberOfClicks() > 1;
-    if (repeated && automationLaneButtonPressed_)
+    if (repeated && laneButtonPressed_)
         return;
-    automationLaneButtonPressed_ = false;
+    laneButtonPressed_ = false;
+    if (const auto *track = view.geometry.takeLaneFooterAt(view.reader(), e.y)) {
+        foldPressed_ = true;
+        resizeId = moveId_ = 0;
+        if (!repeated && !e.mods.isPopupMenu()) {
+            laneButtonPressed_ = true;
+            view.insertTakeLane(track->id);
+        }
+        return;
+    }
     if (const auto take = view.geometry.takeLaneAt(view.reader(), e.y)) {
         focusIfShowing(*this);
         view.takeHeaderTarget = ArrangementView::TakeHeaderTarget{take->track->id, take->lane->id};
@@ -2979,7 +3015,7 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
                             menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(this)
                                                    .withTargetScreenArea({where.x, where.y, 1, 1}));
                     } else if (!repeated && automationLaneRemoveBox(depth, laneTop, laneHeight).contains(position)) {
-                        automationLaneButtonPressed_ = true;
+                        laneButtonPressed_ = true;
                         const auto target = lane.target;
                         view.root.removeAutomationLane(track, target);
                     }
@@ -2996,16 +3032,23 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
                 view.toggleFold(track);
                 return;
             }
+            if (takeLaneToggleBox(*row.track, depth, top).contains(position)) {
+                if (!repeated) {
+                    laneButtonPressed_ = true;
+                    view.toggleTakeLanes(track);
+                }
+                return;
+            }
             if (automationLaneButtonBox(track, depth, top, true).contains(position)) {
                 if (!repeated) {
-                    automationLaneButtonPressed_ = true;
+                    laneButtonPressed_ = true;
                     view.root.addAutomationLane(track, view.root.automationTarget(track));
                 }
                 return;
             }
             if (automationLaneButtonBox(track, depth, top, false).contains(position)) {
                 if (!repeated) {
-                    automationLaneButtonPressed_ = true;
+                    laneButtonPressed_ = true;
                     view.root.toggleAutomationLanes(track);
                 }
                 return;
@@ -3230,7 +3273,7 @@ TrackHeaderList::Drop TrackHeaderList::dropAt(int y) const {
 void TrackHeaderList::mouseDoubleClick(const juce::MouseEvent &e) {
     // Live 12 manual, Live Concepts: "Double-clicking a track's title bar brings up the Device View".
     // The first click selected the track; a double-click on a group's fold switch only folds it twice.
-    if (e.mods.isPopupMenu() || automationLaneButtonPressed_ || view.geometry.takeLaneAt(view.reader(), e.y))
+    if (e.mods.isPopupMenu() || laneButtonPressed_ || view.geometry.takeLaneAt(view.reader(), e.y))
         return;
     int top = 0;
     const auto rows = view.geometry.rows(view.reader());
@@ -3629,6 +3672,11 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
                     g.fillRect(0, takeTop + laneHeight - 2, getWidth(), 2);
                 }
                 takeTop += laneHeight;
+            }
+            if (geo.hasTakeLaneFooter(*t)) {
+                constexpr int height = ArrangementGeometry::takeLaneFooterHeight;
+                g.setColour(look::panel);
+                g.fillRect(0, takeTop, getWidth(), height);
             }
         };
         paintAdditional();
@@ -5932,6 +5980,10 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     contextMenuPress_ = e.mods.isPopupMenu();
     if (!contextMenuPress_)
         view.followPaused = false; // a primary press in the Arrangement starts Follow again (§6.2)
+    if (!panning && view.geometry.takeLaneFooterAt(view.reader(), e.y)) {
+        ignoringAutomationClick_ = true;
+        return;
+    }
     if (const auto take = view.geometry.takeLaneAt(view.reader(), e.y); take && !panning) {
         clearAutomationSelection();
         takeAnchor_ = view.geometry.tick(e.x);
@@ -6838,7 +6890,8 @@ void ArrangementCanvas::mouseDoubleClick(const juce::MouseEvent &e) {
     if (const auto bounds = automationTransformBounds(); bounds && automationTransformHandleAt(*bounds, e.position))
         return;
     // Live: a double-click on a clip opens it in the Clip View (manual 8).
-    if (e.mods.isPopupMenu() || view.geometry.takeLaneAt(view.reader(), e.y))
+    if (e.mods.isPopupMenu() || view.geometry.takeLaneAt(view.reader(), e.y) ||
+        view.geometry.takeLaneFooterAt(view.reader(), e.y))
         return;
     // A breakpoint's hit slop does not cover a clip title.
     std::int64_t titleTrack = 0;

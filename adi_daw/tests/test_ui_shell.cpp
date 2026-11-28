@@ -14352,6 +14352,7 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     ViewStateStore persistence(*store);
     SessionState session(*store);
     AdiRootComponent root(view, submitter, mailbox, commands, persistence, session, "arrangement-takes");
+    root.setAutomationMode(false);
     root.setBounds(0, 0, 1200, 740);
     root.frame();
     auto &arrangement = root.arrangement;
@@ -14370,9 +14371,12 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     constexpr auto command = juce::ModifierKeys::ctrlModifier;
 #endif
     const auto rowWithoutTakes = geo.rowTop(root.reader(), 2);
+    const auto takeRowsHeight = [](int count) {
+        return count * ArrangementGeometry::takeLaneHeight + ArrangementGeometry::takeLaneFooterHeight;
+    };
     const juce::KeyPress show('u', command | juce::ModifierKeys::altModifier, 0);
     check(root.keyPressed(show) && geo.rowTop(root.reader(), 2) ==
-              rowWithoutTakes + 2 * ArrangementGeometry::takeLaneHeight,
+              rowWithoutTakes + takeRowsHeight(2),
           "SC-253: the global Show Take Lanes shortcut exposes both passes before the next track");
     const auto firstLaneY = geo.rowTop(root.reader(), 1) + geo.heightFor(1) + 5;
     const auto secondLaneY = firstLaneY + ArrangementGeometry::takeLaneHeight;
@@ -14381,6 +14385,30 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
         component.mouseDown(pressAt(component, point));
         component.mouseUp(pressAt(component, point));
     };
+    const int countX = headers.getWidth() - 14;
+    const int headerY = geo.rowTop(root.reader(), 1) + 8;
+    click(headers, countX, headerY);
+    check(geo.rowTop(root.reader(), 2) == rowWithoutTakes,
+          "SC-253: the lane count button hides the take rows and Insert button");
+    click(headers, countX, headerY);
+    check(geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(2),
+          "SC-253: the lane count button reopens the take rows");
+
+    const int insertY = geo.rowTop(root.reader(), 1) + geo.stackHeightFor(1) +
+                        2 * ArrangementGeometry::takeLaneHeight + ArrangementGeometry::takeLaneFooterHeight / 2;
+    const auto *footer = geo.takeLaneFooterAt(root.reader(), insertY);
+    check(footer && footer->id == 1 && !geo.takeLaneAt(root.reader(), insertY),
+          "SC-253: the Insert button occupies a separate row after the existing takes");
+    click(headers, headers.getWidth() / 2, insertY);
+    root.frame();
+    check(root.reader().findTrack(1)->takeLanes.size() == 3 &&
+              geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(3),
+          "SC-253: the Insert button creates one take and keeps the next track below it");
+    check(root.command(AppCommands::Undo), "SC-253: pressing Insert Take Lane is one Undo step");
+    root.frame();
+    check(root.reader().findTrack(1)->takeLanes.size() == 2,
+          "SC-253: Undo the Insert button without removing earlier takes");
+
     click(headers, 7, firstLaneY);
     click(headers, 7, secondLaneY);
     check(auditions == std::vector<std::pair<std::int64_t, std::int64_t>>{{1, 31}, {1, 32}} &&
@@ -14435,14 +14463,14 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
         }
     root.frame();
     check(insert && root.reader().findTrack(1)->takeLanes.size() == 3 &&
-              geo.rowTop(root.reader(), 2) == rowWithoutTakes + 3 * ArrangementGeometry::takeLaneHeight,
+              geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(3),
           "SC-253: Insert Take Lane adds a visible empty row through the peerless header menu");
 
     const juce::KeyPress insertShortcut('t', juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier, 0);
     check(root.keyPressed(insertShortcut), "SC-253: Alt+Shift+T invokes the global Insert Take Lane command");
     root.frame();
     check(root.reader().findTrack(1)->takeLanes.size() == 4 &&
-              geo.rowTop(root.reader(), 2) == rowWithoutTakes + 4 * ArrangementGeometry::takeLaneHeight,
+              geo.rowTop(root.reader(), 2) == rowWithoutTakes + takeRowsHeight(4),
           "SC-253: the shortcut inserts another visible take lane through the landed edit");
     check(root.command(AppCommands::Undo), "SC-253: Undo the shortcut insertion in one step");
     root.frame();
@@ -14470,7 +14498,7 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
               shiftedTake && takeTrack && !takeTrack->takeLanes.empty() &&
               shiftedTake->track->id == 1 && shiftedTake->lane->id == takeTrack->takeLanes.front().id &&
               followingWithoutTakes == rowWithoutTakes + automationHeight &&
-              geo.rowTop(root.reader(), 2) == followingWithoutTakes + 3 * ArrangementGeometry::takeLaneHeight,
+              geo.rowTop(root.reader(), 2) == followingWithoutTakes + takeRowsHeight(3),
           "SC-339/253: separate automation shifts the takes and the following track without becoming a take hit");
     if (shiftedTake) {
         const auto lane = shiftedTake->lane->id;
@@ -28313,6 +28341,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--automation-demand-only") {
         automationParameterDemand(commands, temp.path());
         std::printf("%d checks, %d failures (Automation Mode demand)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--arrangement-take-lanes-only") {
+        arrangementTakeLanes(commands, temp.path());
+        std::printf("%d checks, %d failures (Arrangement take lanes)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--mixview-only") {

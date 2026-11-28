@@ -214,6 +214,7 @@ class TrackHeaderList final : public juce::Component,
     juce::PopupMenu automationChooserMenu(std::int64_t track, bool device);
     juce::Rectangle<int> automationLaneButtonBox(std::int64_t track, std::uint32_t depth, int top,
                                                  bool add) const noexcept;
+    juce::Rectangle<int> takeLaneToggleBox(const engine::TrackNode &, std::uint32_t depth, int top) const noexcept;
     juce::Rectangle<int> automationLaneRemoveBox(std::uint32_t depth, int top, int height) const noexcept;
     // The bands drawn at most: deeper groups share the last one's place.
     static constexpr std::uint32_t kMaxBands = 16;
@@ -234,7 +235,7 @@ class TrackHeaderList final : public juce::Component,
     // Whether the press was on a fold switch, which does all it does on the press: its release keeps
     // what the Status Bar says.
     bool foldPressed_ = false;
-    bool automationLaneButtonPressed_ = false;
+    bool laneButtonPressed_ = false;
     Drop drop_;
 };
 // What a screen reader finds for one clip on screen (UI-ARCHITECTURE §6). The
