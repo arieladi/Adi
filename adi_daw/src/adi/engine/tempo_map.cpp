@@ -336,11 +336,23 @@ double WarpArrangementClock::frameAtTick(double tick) const noexcept {
 double WarpArrangementClock::tickAtFrame(double frame) const noexcept {
     if (frame < 0) return frame / framesPerTickAt(0);
     const auto& segment = segmentAtFrame(frame);
+    if (isRamp(segment.left, segment.right)) return rampTickAtFrame(segment, frame);
+    const double elapsed = (frame - segment.startFrame) / sampleRate_;
+    return static_cast<double>(segment.left.posTicks) + elapsed * segment.left.bpm * ticksPerQuarter / 60;
+}
+
+std::optional<double> WarpArrangementClock::rampTickAtFrame(double frame) const noexcept {
+    if (frame < 0 || segments_.size() == 1) return std::nullopt;
+    const auto& segment = segmentAtFrame(frame);
+    if (!isRamp(segment.left, segment.right)) return std::nullopt;
+    return rampTickAtFrame(segment, frame);
+}
+
+double WarpArrangementClock::rampTickAtFrame(const Segment& segment, double frame) const noexcept {
     const auto& left = segment.left;
     const auto& right = segment.right;
     const double startTick = static_cast<double>(left.posTicks);
     const double elapsed = (frame - segment.startFrame) / sampleRate_;
-    if (!isRamp(left, right)) return startTick + elapsed * left.bpm * ticksPerQuarter / 60;
 
     const auto span = spanFor(left, right);
     const double tension = tensionOf(left);
