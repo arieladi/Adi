@@ -8,10 +8,12 @@
 #include "adi/engine/automation.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/engine/snapshot.hpp"
+#include "adi/engine/project_view.hpp"
 #include "adi/history.hpp"
 #include "adi/note_diff.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj_store.hpp"
+#include "adi/transport_settings.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <array>
@@ -581,9 +583,8 @@ void pureLoopAndCut() {
     }
 }
 
-// The Loop switch and the loop brace are transport commands: they write the
-// saved loop and leave no Undo step. A time edit that moved the brace must
-// still undo and redo after one of them.
+// Legacy callers can change both the switch and the brace outside Undo. A
+// time edit that moved the brace must still undo and redo after one of them.
 void loopSetAfterTimeEdit() {
     Project p;auto& db=p.store->db();
     db.exec("DELETE FROM clips WHERE id<>8;UPDATE clips SET length_ticks=1000 WHERE id=8");
@@ -633,6 +634,115 @@ void loopSetAfterTimeEdit() {
     check(stale.ok && setLoop({{"on",false}}) && !clip_edit::commitPrepared(*p.store,stale).ok &&
           digestProject(*p.store).text==rows && loopIs(false,4*bar,6*bar),
           "an edit prepared before the loop changed is refused whole");
+}
+
+void arrangementTimeLoop() {
+    constexpr auto q = textproj::kPPQ;
+    constexpr auto defaultEnd = 4 * textproj::kWhole;
+    const auto switchLoop = [](Store &store, bool on) {
+        OpRequest request;
+        request.opType = "transport.setLoopEnabled";
+        request.payload = {{"on", on}};
+        return OpJournal(store).commit(request).ok;
+    };
+    const auto is = [](Store &store, bool on, std::int64_t start, std::int64_t end) {
+        const auto t = readTransportSettings(store);
+        return t.loopEnabled == on && t.loopStartTicks == start && t.loopEndTicks == end;
+    };
+    const auto hasBrace = [](Store &store) {
+        return store.db().execAndGet("SELECT count(*) FROM session_state WHERE key='transport.loop'").getInt() != 0;
+    };
+    {
+        Project p;
+        auto &store = *p.store;
+        store.db().exec("DELETE FROM clips");
+        History history(store);
+        const auto insert = [&] { return clip_edit::prepareInsertSilence(store, q, q, 48000); };
+        const auto off = insert();
+        check(off.ok && off.requests.empty() && !hasBrace(store),
+              "time edits in an empty Set leave the inactive default brace implicit");
+        check(switchLoop(store, true) && !hasBrace(store), "turning on the default Loop still leaves the geometry implicit");
+        const auto active = insert();
+        check(active.ok && switchLoop(store, false) && clip_edit::commitPrepared(store, active).ok &&
+                  hasBrace(store) && is(store, false, 0, defaultEnd + q),
+              "Insert Silence captures the active default brace and moves it after an intervening switch");
+        check(switchLoop(store, true) && history.undo().ok && !hasBrace(store) && is(store, true, 0, defaultEnd),
+              "Undo restores the implicit default brace and leaves the latest Loop switch on");
+        check(switchLoop(store, false) && history.redo().ok && hasBrace(store) && is(store, false, 0, defaultEnd + q),
+              "Redo moves the captured brace without re-enabling Loop");
+
+        check(history.undo().ok && switchLoop(store, true), "return to the active implicit brace before time pasting");
+        const auto range = clip_edit::copyRange(store, {{21}, {0, 0}, {0, q}}, 48000);
+        const auto pasted = clip_edit::preparePasteRange(store, range, {21}, {0, q}, 48000, true);
+        check(pasted.ok && clip_edit::commitPrepared(store, pasted).ok && is(store, true, 0, defaultEnd + q) &&
+                  history.undo().ok && !hasBrace(store),
+              "inserting empty copied time still moves the brace as one undoable Paste Time");
+        const auto duplicate = clip_edit::prepareDuplicateTime(store, 0, q, 48000);
+        check(duplicate.ok && clip_edit::commitPrepared(store, duplicate).ok && is(store, true, 0, defaultEnd + q) &&
+                  history.undo().ok && !hasBrace(store),
+              "whole-Set Duplicate Time carries the same implicit brace through its merged splice packet");
+
+        const auto stale = insert();
+        OpRequest legacy;
+        legacy.opType = "transport.setLoop";
+        legacy.payload = {{"on", true}, {"start", q}, {"end", 3 * q}};
+        check(stale.ok && OpJournal(store).commit(legacy).ok && !clip_edit::commitPrepared(store, stale).ok &&
+                  is(store, true, q, 3 * q),
+              "a prepared insertion refuses a brace authored by a legacy caller after it captured absence");
+    }
+    for (const bool separateSwitch : {false, true}) {
+        Project p;
+        auto &store = *p.store;
+        auto &db = store.db();
+        db.exec("DELETE FROM clips");
+        SQLite::Statement row(db, "INSERT INTO session_state(key,value) VALUES('transport.loop',?)");
+        row.bind(1, Payload{{"on", !separateSwitch}, {"start", q}, {"end", 2 * q}}.dump());
+        row.exec();
+        check((!separateSwitch || switchLoop(store, true)) && is(store, true, q, 2 * q),
+              "a saved brace can be active with or without the independent switch key");
+        const auto removed = clip_edit::prepareDeleteTime(store, 0, 2 * q, 48000);
+        History history(store);
+        check(removed.ok && clip_edit::commitPrepared(store, removed).ok && is(store, false, 0, q) &&
+                  history.nextUndo() && history.nextUndo()->opCount == 1,
+              "Delete Time preserves a positive brace and disables Loop in the same accepted edit");
+        check(history.undo().ok && is(store, false, q, 2 * q),
+              "Undo restores a fully removed brace without reenabling Loop, including in an older Set");
+        check(switchLoop(store, true) && history.redo().ok && is(store, true, 0, q),
+              "Redo restores the brace and preserves a later manual Loop switch");
+    }
+    {
+        Project p;
+        auto &store = *p.store;
+        store.db().exec("DELETE FROM clips WHERE id<>8; UPDATE clips SET pos_ticks=11531520 WHERE id=8");
+        check(switchLoop(store, true), "enable the default brace above one musical MIDI clip");
+        ProjectView view;
+        view.refresh(store);
+        const auto edit = clip_edit::prepareInsertSilence(store, q, q, 48000);
+        check(edit.ok && edit.requests.size() == 1 && edit.requests.front().payload.contains("loop"),
+              "one splice captures the MIDI move and the brace move");
+        if (!edit.requests.empty()) {
+            auto clipOnly = edit.requests.front();
+            clipOnly.payload.erase("loop");
+            check(view.prepareLocalEdit(store, clipOnly) && !view.prepareLocalEdit(store, edit.requests.front()),
+                  "a splice changing the brace requires a full view refresh even with only one clip move");
+        }
+    }
+    {
+        Project p;
+        auto &store = *p.store;
+        const auto before = Payload{{"on", true}, {"start", q}, {"end", 2 * q}}.dump();
+        const auto after = Payload{{"on", false}, {"start", 0}, {"end", q}}.dump();
+        SQLite::Statement row(store.db(), "INSERT INTO session_state(key,value) VALUES('transport.loop',?)");
+        row.bind(1, before);
+        row.exec();
+        OpRequest old;
+        old.opType = "arranger.splice";
+        old.payload = {{"id", 0}, {"changes", Payload::array()}, {"loop", {{"before", before}, {"after", after}}}};
+        History history(store);
+        check(OpJournal(store).commit(old).ok && is(store, false, 0, q) && history.undo().ok &&
+                  is(store, false, q, 2 * q) && history.redo().ok && is(store, false, 0, q),
+              "a historical splice with a legacy switch change still undoes and redoes only its saved positions");
+    }
 }
 
 // SC-186: both repairs of a fragmentary bar are one time edit each. A 3/4 bar
@@ -1498,4 +1608,4 @@ void groupedSplits() {
 }
 } // namespace
 
-int main(){try{nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();clipboardAndSplits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();clipboardAndSplits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
