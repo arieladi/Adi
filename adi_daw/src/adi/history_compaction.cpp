@@ -289,7 +289,11 @@ UndoCompactionResult tryCompactUndo(Store& store) {
     bool active=false;
     try{
         db.exec("SAVEPOINT adi_optional_compaction");active=true;
-        result=compactUndo(store,undoPolicy(db));
+        const auto policy = undoPolicy(db);
+        if (undoDefinitelyWithinBudget(db, policy))
+            result.ok = true;
+        else
+            result = compactUndo(store, policy);
         if(!result.ok){db.exec("ROLLBACK TO adi_optional_compaction");}
         db.exec("RELEASE adi_optional_compaction");active=false;
     }catch(const std::exception& error){

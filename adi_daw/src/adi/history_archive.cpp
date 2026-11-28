@@ -13,18 +13,24 @@
 #include <stdexcept>
 namespace adi::history_detail {
 namespace {
+constexpr auto undoRowBytes =
+    "COALESCE(length(payload),0)+COALESCE(length(inverse),0)+COALESCE(length(sel_before),0)+"
+    "length(CAST(actor AS BLOB))+length(CAST(actor_detail AS BLOB))+length(CAST(op_type AS BLOB))+"
+    "length(CAST(target_kind AS BLOB))+length(CAST(label AS BLOB))+length(CAST(tags AS BLOB))+80";
+constexpr auto undoRowsFilter = " FROM ops WHERE tags<>'ephemeral' AND op_type<>'history.root' AND seq<>";
+constexpr auto protectedMetadataBytes =
+    "COALESCE((SELECT SUM(length(CAST(name AS BLOB))+40) FROM history_snapshots WHERE auto=0),0)+"
+    "COALESCE((SELECT SUM(length(CAST(name AS BLOB))+40) FROM op_branches b WHERE is_current=0 "
+    "AND NOT EXISTS(SELECT 1 FROM adi_meta WHERE key='history.dropped_branch.' || b.id)),0)";
+
 struct UndoRow {
     std::int64_t seq, txn, bytes;
     std::optional<std::int64_t> parent;
 };
 
 std::vector<UndoRow> undoRows(SQLite::Database &db, std::int64_t legacyBase) {
-    SQLite::Statement query(db,
-        "SELECT seq,txn_id,COALESCE(length(payload),0)+COALESCE(length(inverse),0)+"
-        "COALESCE(length(sel_before),0)+length(CAST(actor AS BLOB))+length(CAST(actor_detail AS BLOB))+"
-        "length(CAST(op_type AS BLOB))+length(CAST(target_kind AS BLOB))+length(CAST(label AS BLOB))+"
-        "length(CAST(tags AS BLOB))+80,parent_seq FROM ops WHERE tags<>'ephemeral' AND "
-        "op_type<>'history.root' AND seq<>? ORDER BY seq");
+    SQLite::Statement query(db, std::string("SELECT seq,txn_id,") + undoRowBytes + ",parent_seq" +
+                                undoRowsFilter + "? ORDER BY seq");
     query.bind(1, legacyBase);
     std::vector<UndoRow> rows;
     while (query.executeStep()) {
@@ -120,10 +126,7 @@ CheckpointBytes checkpointBytes(SQLite::Database &db, const std::set<std::int64_
             object.protectedState = object.protectedState || protectedStep;
         }
     }
-    const auto metadata = db.execAndGet("SELECT COALESCE((SELECT SUM(length(CAST(name AS BLOB))+40) "
-        "FROM history_snapshots WHERE auto=0),0)+COALESCE((SELECT SUM(length(CAST(name AS BLOB))+40) "
-        "FROM op_branches b WHERE is_current=0 AND NOT EXISTS(SELECT 1 FROM adi_meta WHERE "
-        "key='history.dropped_branch.' || b.id)),0)").getInt64();
+    const auto metadata = db.execAndGet(std::string("SELECT ") + protectedMetadataBytes).getInt64();
     result.all = result.protectedOnly = metadata;
     SQLite::Statement manifest(db, "SELECT data FROM history_state_manifests WHERE hash=?");
     for (auto &[hash, content] : result.manifests) {
@@ -231,6 +234,18 @@ std::string validatedContent(Store &store, const Payload &captured) {
     }
 }
 } // namespace
+bool undoDefinitelyWithinBudget(SQLite::Database &db, const UndoRetentionPolicy &policy) {
+    // Exact edit count and journal bytes, plus every stored object. Counting
+    // unreferenced objects can only send a commit to the full retention scan.
+    SQLite::Statement totals(db, std::string("SELECT COUNT(DISTINCT txn_id),COALESCE(SUM(") +
+        undoRowBytes + "),0)+" + protectedMetadataBytes +
+        "+COALESCE((SELECT SUM(length(data)) FROM history_state_manifests),0)"
+        "+COALESCE((SELECT SUM(length(data)) FROM history_state_rows),0)" +
+        undoRowsFilter + "COALESCE((SELECT base_seq FROM history_checkpoint WHERE id=1),0)");
+    return totals.executeStep() && totals.getColumn(0).getInt64() <= policy.maxTransactions &&
+           totals.getColumn(1).getInt64() <= policy.maxBytes;
+}
+
 UndoRetentionStatus undoRetentionStatus(SQLite::Database &db, std::int64_t baseSeq) {
     const auto protectedTxns = protectedGroups(db);
     auto result = budgetUsage(undoPolicy(db), undoRows(db, baseSeq), protectedTxns, checkpointBytes(db, protectedTxns));
