@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/edit_time.hpp"
+#include "adi/store_rows.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <cmath>
@@ -20,13 +21,15 @@ std::int64_t nanosFromSeconds(double seconds) {
     return static_cast<std::int64_t>(std::llround(value));
 }
 TimeMap::TimeMap(SQLite::Database& db) {
+    std::vector<rows::TempoEvent> events;
     SQLite::Statement st(db,"SELECT pos_ticks,bpm,curve,tension FROM tempo_map ORDER BY pos_ticks,id");
     while(st.executeStep()) {
         const auto position=st.getColumn(0).getInt64();const auto bpm=st.getColumn(1).getDouble();
         if(position<0 || !std::isfinite(bpm) || bpm<=0)throw std::runtime_error("edit needs a valid tempo map");
-        fastest_=std::max(fastest_,bpm);tempo_.events.push_back({position,bpm,st.getColumn(2).getInt(),st.getColumn(3).getDouble()});
+        fastest_=std::max(fastest_,bpm);
+        events.push_back({position,bpm,st.getColumn(2).getInt64(),st.getColumn(3).getDouble()});
     }
-    if(tempo_.events.empty() || tempo_.events.front().posTicks!=0)tempo_.events.insert(tempo_.events.begin(),{0,120,0});
+    tempo_=engine::TempoMap::fromRows(events);
 }
 TimeMap::TimeMap(engine::TempoMap tempo) : tempo_(std::move(tempo)) {
     std::int64_t previous = -1;
