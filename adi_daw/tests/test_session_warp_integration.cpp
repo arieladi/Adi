@@ -1978,7 +1978,7 @@ void pausedSupersessionReturnsToSameClock(bool nonconstant) {
 
 void pausedPinnedLoopEnd() {
     enum class Edit {Covered, LoopAnchor, Unavailable, NoPhysicalLoop, LocateBefore, LocateAfter, ArrangementLoop,
-                     TiedStop, TiedBack, TiedRetrigger};
+                     TiedStop, TiedBack, TiedRetrigger, PublicCovered, PublicBrace, PublicLoopCommand, PublicSettings};
     constexpr auto fileFrames = 240000;
     constexpr auto start = 2400, loopBegin = 6000, loopEnd = 144000;
     constexpr auto initialEnd = 194400, newEnd = 168000, cursor = 102400;
@@ -1994,11 +1994,17 @@ void pausedPinnedLoopEnd() {
     };
     bool all = true;
     for (const auto edit : {Edit::Covered, Edit::LoopAnchor, Edit::Unavailable, Edit::NoPhysicalLoop,
-                            Edit::LocateBefore, Edit::LocateAfter, Edit::ArrangementLoop, Edit::TiedStop, Edit::TiedBack, Edit::TiedRetrigger}) {
-        const bool adopts = edit != Edit::LoopAnchor && edit != Edit::Unavailable && edit != Edit::NoPhysicalLoop;
+                            Edit::LocateBefore, Edit::LocateAfter, Edit::ArrangementLoop, Edit::TiedStop, Edit::TiedBack,
+                            Edit::TiedRetrigger, Edit::PublicCovered, Edit::PublicBrace, Edit::PublicLoopCommand, Edit::PublicSettings}) {
+        const bool publicEnd = edit == Edit::PublicCovered || edit == Edit::PublicBrace ||
+            edit == Edit::PublicLoopCommand || edit == Edit::PublicSettings;
+        const bool adopts = edit != Edit::LoopAnchor && edit != Edit::Unavailable && edit != Edit::NoPhysicalLoop &&
+            (!publicEnd || edit == Edit::PublicCovered);
+        const auto liveGain = publicEnd ? .625f : 1.f;
         const bool abandonsFollow = edit == Edit::LocateBefore || edit == Edit::LocateAfter || edit == Edit::ArrangementLoop;
         const auto* label = std::array{"covered", "loop-anchor", "unavailable", "missing-physical-loop",
-            "locate-before", "locate-after", "arrangement-loop", "tied-stop", "tied-back", "tied-retrigger"}[static_cast<std::size_t>(edit)];
+            "locate-before", "locate-after", "arrangement-loop", "tied-stop", "tied-back", "tied-retrigger",
+            "public-covered", "public-brace", "public-loop-command", "public-settings"}[static_cast<std::size_t>(edit)];
         test::TempDirectory folder{"paused-pinned-loop-end",label};
         auto store = residentLegacyRawSlot(folder,source,false,false);
         pinUnwarpedOneShot(*store, ns(start), ns(initialEnd - start));
@@ -2029,23 +2035,55 @@ void pausedPinnedLoopEnd() {
         Playback playback{session,heard};
         playback.paged = true;
         scene(*store,session,10);
+        if (publicEnd) {
+            playback.through(elapsed-1);
+            const auto run = trackState(session).run;
+            require(run && session.postLaunchClipGainEdit({1,101,session.launchIncarnation(),run,liveGain,ClipUpdateRate::None}),
+                    "preserve live gain across the public loop End handover");
+        }
         playback.through(elapsed);
         const auto before = trackState(session);
         const auto oldSwaps = session.graph().stats().swaps;
         require(edit != Edit::ArrangementLoop || session.transport().looping(),
                 "activate the saved Arrangement brace around the held playhead");
         require(before.clip == 101 && before.run > 0 && before.completedLoops == 1 &&
-                session.transport().position() == elapsed && heard[elapsed - 1] == source[cursor - 1],
+                session.transport().position() == elapsed && heard[elapsed - 1] == source[cursor - 1]*liveGain,
                 "the adopted loop is held after a wrap at a validated late source position");
 
         auto& db = store->db();
-        SQLite::Statement endPin(db,"UPDATE clip_playback_details SET source_end_ns=? WHERE clip_id=101");
-        endPin.bind(1,ns(newEnd));
-        endPin.exec();
-        if (edit == Edit::LoopAnchor) {
+        if (publicEnd) {
+            const auto originalEndTick = db.execAndGet("SELECT end_marker_ticks FROM clip_properties WHERE clip_id=101").getInt64();
+            OpRequest marker;
+            marker.opType = "clip.setEndMarker";
+            marker.payload = {{"id",101},{"ticks",adi::edit::TimeMap(db).ticks(ns(newEnd))}};
+            require(OpJournal(*store).commit(marker).ok,"persist the independent End through the real marker command");
+            SQLite::Statement pins(db,"SELECT content_offset_ns,source_end_ns,loop_begin_ns,loop_end_ns "
+                                      "FROM clip_playback_details WHERE clip_id=101");
+            require(pins.executeStep() && pins.getColumn(0).getInt64() == ns(start) &&
+                    pins.getColumn(1).getInt64() == ns(newEnd) && pins.getColumn(2).getInt64() == ns(loopBegin) &&
+                    pins.getColumn(3).getInt64() == ns(loopEnd) &&
+                    db.execAndGet("SELECT end_marker_ticks FROM clip_properties WHERE clip_id=101").getInt64() != originalEndTick,
+                    "the public End command changes the End projection while keeping the exact Start and Loop pins");
+        } else {
+            SQLite::Statement endPin(db,"UPDATE clip_playback_details SET source_end_ns=? WHERE clip_id=101");
+            endPin.bind(1,ns(newEnd));
+            endPin.exec();
+        }
+        if (edit == Edit::LoopAnchor || edit == Edit::PublicBrace) {
             SQLite::Statement changed(db,"UPDATE clip_playback_details SET loop_end_ns=? WHERE clip_id=101");
             changed.bind(1,ns(loopEnd + 1200));
             changed.exec();
+        }
+        if (edit == Edit::PublicLoopCommand || edit == Edit::PublicSettings) {
+            OpRequest changed;
+            if (edit == Edit::PublicLoopCommand) {
+                changed.opType = "clip.setLoop";
+                changed.payload = {{"id",101},{"on",true},{"start",quarter},{"length",5*quarter}};
+            } else {
+                changed.opType = "session.setLaunchSettings";
+                changed.payload = {{"clip",101},{"velocity",.25}};
+            }
+            require(OpJournal(*store).commit(changed).ok,"alter the saved loop geometry or launch settings");
         }
         if (edit == Edit::Unavailable)
             db.exec("UPDATE media_files SET rel_path='missing-loop.wav' WHERE id=101");
@@ -2095,7 +2133,7 @@ void pausedPinnedLoopEnd() {
         std::int64_t different = 0;
         for (auto position = elapsed; position < lastSample; ++position) {
             if (heard[static_cast<std::size_t>(heardFirst + position - elapsed)] !=
-                source[static_cast<std::size_t>(physicalAt(position))]) ++different;
+                source[static_cast<std::size_t>(physicalAt(position))]*liveGain) ++different;
         }
         const auto endState = trackState(session);
         const auto endFrame = heard[static_cast<std::size_t>(outputAtEnd)];
@@ -2354,7 +2392,7 @@ void pausedPinnedStartChain() {
             if (publicEnd) {
                 OpRequest marker;
                 marker.opType = "clip.setEndMarker";
-                marker.payload = {{"id",101},{"ticks",edit::TimeMap(db).ticks(ns(wantedEnd))}};
+                marker.payload = {{"id",101},{"ticks",adi::edit::TimeMap(db).ticks(ns(wantedEnd))}};
                 require(OpJournal(*store).commit(marker).ok,"persist End through the normal marker operation");
             } else {
                 SQLite::Statement pin(db,"UPDATE clip_playback_details SET source_end_ns=? WHERE clip_id=101");

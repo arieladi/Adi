@@ -2055,7 +2055,7 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
                                 endFrame <= previousAudio->pageReader()->nativeRawEnd(clip->id)) {
                                 auto unchanged = *oldRow;
                                 if (old->physicalStartFrame == startFrame) {
-                                    if (!physicalLoop && unchangedSettings && oldRow->contentOffsetNs &&
+                                    if (unchangedSettings && oldRow->contentOffsetNs &&
                                         oldRow->contentOffsetNs == clip->contentOffsetNs && clip->sourceEndNs &&
                                         oldRow->sourceEndNs != clip->sourceEndNs) {
                                         // The saved End operation also projects the physical pins to display ticks.
