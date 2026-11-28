@@ -381,15 +381,17 @@ bool GraphHost::matchedTimedCompensation(const RealizedGraph& old, const Realize
                                          TimedSceneLatency latency) noexcept {
     const bool overlay = latency.origin == TimedSceneLatency::Origin::LaunchOverlay;
     const bool threeMixer = latency.origin == TimedSceneLatency::Origin::MixerThreeTracks;
-    const std::size_t routes = threeMixer ? 3 : 2;
+    const bool fourMixer = latency.origin == TimedSceneLatency::Origin::MixerFourTracks;
+    const std::size_t routes = fourMixer ? 4 : threeMixer ? 3 : 2;
     if (!old.loopReaders().empty() || !next.loopReaders().empty() ||
         old.planEdges().size() != routes || next.planEdges().size() != routes ||
         old.chainEdges().size() != next.chainEdges().size() ||
         (overlay && old.chainEdges().size() > Graph::kMaximumTimedOverlayChainEdges) ||
-        (threeMixer && old.chainEdges().size() > Graph::kMaximumTimedThreeMixerChainEdges)) return false;
+        (threeMixer && old.chainEdges().size() > Graph::kMaximumTimedThreeMixerChainEdges) ||
+        (fourMixer && old.chainEdges().size() > Graph::kMaximumTimedFourMixerChainEdges)) return false;
     const auto master = old.planEdges().data()[0].key.toTrack;
     const auto expectedDry = routes - 1;
-    std::array<const DelayLine*,2> oldDry{}, newDry{};
+    std::array<const DelayLine*,3> oldDry{}, newDry{};
     auto dryCount = std::size_t{0};
     for (std::size_t i = 0; i < old.planEdges().size(); ++i) {
         const auto& a = old.planEdges().data()[i];
@@ -399,7 +401,8 @@ bool GraphHost::matchedTimedCompensation(const RealizedGraph& old, const Realize
         const auto* oldLine = old.graph().edgeLine(a.from, a.to, a.bus);
         const auto* newLine = next.graph().edgeLine(b.from, b.to, b.bus);
         if (!oldLine || !newLine || oldLine->delay() != newLine->delay()) return false;
-        if ((overlay || threeMixer) && (a.key.fromTrack == latency.track) != (oldLine->delay() == 0)) return false;
+        if ((overlay || threeMixer || fourMixer) &&
+            (a.key.fromTrack == latency.track) != (oldLine->delay() == 0)) return false;
         if (oldLine->delay() == 0) continue;
         if (dryCount == expectedDry || oldLine->wide() != newLine->wide()) return false;
         oldDry[dryCount] = oldLine;

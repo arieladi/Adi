@@ -123,6 +123,8 @@ bool timedRawScene(const LaunchAudioProject& before, std::int64_t scene, TimedSc
     if (overlay) return targets == 2 && stops == 0 && noStops == 0 && view.tracks.size() == 2;
     if (latency.origin == TimedSceneLatency::Origin::MixerThreeTracks)
         return view.tracks.size() == 3 && targets >= 2 && targets + stops + noStops == 3 && !emptyOnEarlyStrip;
+    if (latency.origin == TimedSceneLatency::Origin::MixerFourTracks)
+        return view.tracks.size() == 4 && targets == 4 && stops == 0 && noStops == 0;
     return targets >= 2 && targets + stops + noStops == view.tracks.size();
 }
 
@@ -1151,13 +1153,13 @@ TimedSceneLatency Session::timedSceneLatency(const TimingView& timing, const row
     using Origin = TimedSceneLatency::Origin;
     const auto& spec = timing.spec;
     const auto audioTracks = std::ranges::count(model.tracks, "audio", &rows::Track::kind);
-    const bool threeMixer = audioTracks == 3;
+    const bool wideMixer = audioTracks == 3 || audioTracks == 4;
     // Default top-level audio routes. A single early mixer strip can account
-    // for two or three raw tracks; the launch-overlay shape has two.
+    // for two to four raw tracks. The launch-overlay shape has two.
     if (!spec.performanceState || spec.offline || spec.exporting || spec.channels != 2 ||
         !spec.delayCompensation || spec.launchAudio || sources_ || !model.clips.empty() ||
         !model.devices.empty() || !model.automationLanes.empty() || timing.settings.metronome ||
-        (audioTracks != 2 && !threeMixer) || model.tracks.size() != static_cast<std::size_t>(audioTracks + 1) ||
+        (audioTracks != 2 && !wideMixer) || model.tracks.size() != static_cast<std::size_t>(audioTracks + 1) ||
         !model.routing.empty() ||
         std::ranges::count(model.tracks, "master", &rows::Track::kind) != 1 ||
         std::ranges::any_of(model.tracks, [](const auto& track) {
@@ -1165,7 +1167,7 @@ TimedSceneLatency Session::timedSceneLatency(const TimingView& timing, const row
         })) return {};
     const auto hasDelay = [](const auto& strip) { return strip.delaySamples != 0; };
     const auto stripDelays = std::ranges::count_if(model.strips,hasDelay);
-    if (stripDelays == 0 && !threeMixer && bank && bank->stored()) {
+    if (stripDelays == 0 && !wideMixer && bank && bank->stored()) {
         const auto view = bank->view();
         if (view.tracks.size() != 2 || std::ranges::any_of(view.tracks,[&](auto track) {
                 return bank->isMidiTrack(track);
@@ -1193,8 +1195,8 @@ TimedSceneLatency Session::timedSceneLatency(const TimingView& timing, const row
         return overlay;
     }
     if (stripDelays != 1) return {};
-    if (threeMixer) {
-        if (!bank || !bank->stored() || bank->view().tracks.size() != 3) return {};
+    if (wideMixer) {
+        if (!bank || !bank->stored() || bank->view().tracks.size() != static_cast<std::size_t>(audioTracks)) return {};
         for (const auto& slot : bank->view().slots) {
             if (!slot.clip) continue;
             if (!hasReadyPhysicalSource(bank->clip(slot.clip),slot) || slot.fade ||
@@ -1207,8 +1209,10 @@ TimedSceneLatency Session::timedSceneLatency(const TimingView& timing, const row
             return track.kind == "audio" && track.id == strip.trackId;
         })) return {};
     const auto delay = StripNode::delayLatency(strip.delaySamples, model.project.sampleRate, timing.sampleRate);
+    auto origin = Origin::Mixer;
+    if (wideMixer) origin = audioTracks == 3 ? Origin::MixerThreeTracks : Origin::MixerFourTracks;
     return delay > 0 && delay <= GraphHost::kDefaultLatencyHeadroom && delay <= graph_.latencyHeadroom()
-        ? TimedSceneLatency{threeMixer ? Origin::MixerThreeTracks : Origin::Mixer,delay,threeMixer ? strip.trackId : 0} : TimedSceneLatency{};
+        ? TimedSceneLatency{origin,delay,wideMixer ? strip.trackId : 0} : TimedSceneLatency{};
 }
 
 bool Session::canPrepareTimedRawScene(const TimingView& timing, const rows::Model& model,
@@ -1273,8 +1277,8 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
             preparedScene_->signatureNumerator == 0 && adoptedCompatible &&
             adopted->mapsTimedCut(preparedScene_->tick,clockSample) &&
             timing.mapsTimedCut(preparedScene_->tick,clockSample);
-        const auto timedNative = timedEligible && beforeLatency.origin != TimedSceneLatency::Origin::LaunchOverlay &&
-            beforeLatency.origin != TimedSceneLatency::Origin::MixerThreeTracks
+        const auto timedNative = timedEligible && (beforeLatency.origin == TimedSceneLatency::Origin::None ||
+            beforeLatency.origin == TimedSceneLatency::Origin::Mixer)
             ? timedNativeLegatoTarget(*beforeClock,preparedScene_->scene,graph_.renderedLatency() == 0) : 0;
         const bool pinnedLegato = timedNative || (preparedHandover &&
             std::ranges::any_of(beforeClock->view().slots,[&](const LaunchSlot& slot) {
@@ -3072,8 +3076,8 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
                 const auto beforeLatency = timedSceneLatency(*timing,model_,before.get());
                 const auto timedEligible = !signature && canPrepareTimedRawScene(*timing,model_,beforeLatency) &&
                     timing->mapsTimedCut(tick,sample);
-                const auto nativeTarget = timedEligible && beforeLatency.origin != TimedSceneLatency::Origin::LaunchOverlay &&
-                    beforeLatency.origin != TimedSceneLatency::Origin::MixerThreeTracks
+                const auto nativeTarget = timedEligible && (beforeLatency.origin == TimedSceneLatency::Origin::None ||
+                    beforeLatency.origin == TimedSceneLatency::Origin::Mixer)
                     ? timedNativeLegatoTarget(*before,scene,allowNativeWithStop) : 0;
                 const auto timedRaw = timedEligible && (nativeTarget || timedRawScene(*before,scene,beforeLatency));
                 const auto continuesWarp = [&](std::int64_t id) {

@@ -57,7 +57,7 @@ class EventSource;
 class Transport;
 
 struct TimedSceneLatency {
-    enum class Origin : std::uint8_t { None, Mixer, LaunchOverlay, MixerThreeTracks };
+    enum class Origin : std::uint8_t { None, Mixer, LaunchOverlay, MixerThreeTracks, MixerFourTracks };
     Origin origin = Origin::None;
     std::int32_t frames = 0;
     std::int64_t track = 0;
@@ -1175,22 +1175,27 @@ private:
     static constexpr std::size_t kMaximumTimedOverlayChainEdges = 11;
     // Three audio tracks have four chain edges each, Main has three.
     static constexpr std::size_t kMaximumTimedThreeMixerChainEdges = 15;
+    static constexpr std::size_t kMaximumTimedFourMixerChainEdges = 19;
 
     // Driver only. Check the physically settled plan, including any graph
     // lines not represented by a track routing or source identity.
     [[nodiscard]] bool hasSettledTimedCompensation(std::span<const DelayLine* const> dry, const DelayLine* masterMidi,
                                                    const DelayLine* sourceMidi, std::int32_t frames,
                                                    bool requireHistory) const noexcept {
-        if (dry.empty() || dry.size() > 2 || !masterMidi || !prepared_ || !delayCompensation_ || channels_ != 2 ||
+        if (dry.empty() || dry.size() > 3 || !masterMidi || !prepared_ || !delayCompensation_ || channels_ != 2 ||
             (sourceMidi && pdcLines_.size() > kMaximumTimedOverlayChainEdges + 2) ||
-            (dry.size() == 2 && (dry[0] == dry[1] || pdcLines_.size() > kMaximumTimedThreeMixerChainEdges + 3)) ||
+            (dry.size() == 2 && pdcLines_.size() > kMaximumTimedThreeMixerChainEdges + 3) ||
+            (dry.size() == 3 && pdcLines_.size() > kMaximumTimedFourMixerChainEdges + 4) ||
             frames <= 0 || latencySamples() != frames ||
             pdcSequence_.load(std::memory_order_acquire) != pdcApplied_) return false;
+        const auto* dryEnd = dry.data() + dry.size();
+        for (auto tap = dry.data(); tap != dryEnd; ++tap)
+            if (std::find(dry.data(),tap,*tap) != tap) return false;
         auto matched = std::size_t{0};
         for (std::size_t i = 0; i < pdcLines_.size(); ++i) {
             const auto* line = pdcLines_.data()[i];
             if (!line || line->busy() || line->delay() != line->target()) return false;
-            const bool audible = line == dry[0] || (dry.size() == 2 && line == dry[1]);
+            const bool audible = std::find(dry.data(),dryEnd,line) != dryEnd;
             if (audible || line == masterMidi || line == sourceMidi) {
                 if (line->delay() != frames || line->capacity() < frames || line->channels_ != channels_ ||
                     (audible && requireHistory && line->filled_ < frames) ||
