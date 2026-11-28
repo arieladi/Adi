@@ -1713,6 +1713,14 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     };
     undoHistory.restoreOpening = [this] { return restoreHistoryHead(undoHistory.openingHead); };
     if (!submitter_.store().readOnly()) {
+        undoHistory.dropBranch = [this](std::int64_t id) {
+            const auto result = History(submitter_.store()).dropBranch(id);
+            if (!result.ok)
+                return fail(result.error);
+            say({});
+            commands_.manager.commandStatusChanged();
+            return true;
+        };
         undoHistory.restoreKeptRedo = [this](std::int64_t id) {
             return restoreHistory([this, id] {
                 return History(submitter_.store()).restoreKeptRedo(id);

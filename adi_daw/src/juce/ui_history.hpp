@@ -24,6 +24,8 @@ class UndoHistoryPanel final : public juce::Component, private juce::ListBoxMode
     std::function<bool(std::int64_t txnId)> restore;
     std::function<bool()> restoreOpening;
     std::function<bool(std::int64_t branchId)> restoreKeptRedo;
+    std::function<bool(std::int64_t branchId)> dropBranch;
+    std::function<void(juce::PopupMenu)> onDropBranchMenu;
     std::function<bool(std::int64_t snapshotId)> revertSnapshot, removeSnapshot;
     std::function<bool(std::int64_t snapshotId, const std::string &)> renameSnapshot;
     // The last row, as Live lists "Open Live Set" first in its history ("Creating or opening a Set is
@@ -56,6 +58,9 @@ class UndoHistoryPanel final : public juce::Component, private juce::ListBoxMode
     const std::vector<SnapshotRow> &snapshots() const noexcept { return snapshots_; }
     juce::ListBox list;
     juce::TextButton stepsTab{"Steps"}, snapshotsTab{"Snapshots"};
+    juce::TextButton dropBranchButton{juce::String::fromUTF8("Drop Branch\xe2\x80\xa6")};
+    juce::TextButton manageSnapshotsButton{juce::String::fromUTF8("Snapshots\xe2\x80\xa6")};
+    juce::TextButton allowGrowthButton{"Allow Growth"};
     juce::TextButton restoreKeptRedoButton{"Restore"};
     juce::TextButton revertButton{"Revert"}, renameButton{"Rename"}, removeButton{"Remove"}, cancelButton{"Cancel"};
     juce::TextEditor snapshotName;
@@ -63,6 +68,7 @@ class UndoHistoryPanel final : public juce::Component, private juce::ListBoxMode
 
   private:
     void showSnapshots(bool);
+    void showDropBranchMenu();
     void updateActions();
     const Row *stepRow(int index) const noexcept;
     const SnapshotRow *selectedSnapshot() const;
@@ -76,10 +82,16 @@ class UndoHistoryPanel final : public juce::Component, private juce::ListBoxMode
     void selectedRowsChanged(int) override;
     std::vector<Row> rows_;
     std::vector<SnapshotRow> snapshots_;
+    struct SavedBranch {
+        std::int64_t id;
+        juce::String label;
+    };
+    std::vector<SavedBranch> savedBranches_;
     std::string error_;
     juce::Label retentionText_;
     int currentStep_ = -1;
     bool showSnapshots_ = false;
+    bool protectedOverBudget_ = false, growthAllowed_ = false;
     std::optional<std::int64_t> renaming_;
 };
 } // namespace adi::ui

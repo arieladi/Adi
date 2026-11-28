@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_history.hpp"
 #include "ui_look.hpp"
+#include <algorithm>
 #include <map>
 namespace adi::ui {
 namespace {
@@ -45,11 +46,24 @@ UndoHistoryPanel::UndoHistoryPanel() {
         addAndMakeVisible(tab);
     for (auto *button : {&restoreKeptRedoButton, &revertButton, &renameButton, &removeButton, &cancelButton})
         addChildComponent(button);
+    for (auto *button : {&dropBranchButton, &manageSnapshotsButton, &allowGrowthButton})
+        addChildComponent(button);
     addChildComponent(snapshotName);
     snapshotName.setTitle("Snapshot name");
     restoreKeptRedoButton.setTitle("Restore Kept Redo");
     stepsTab.onClick = [this] { showSnapshots(false); };
     snapshotsTab.onClick = [this] { showSnapshots(true); };
+    dropBranchButton.onClick = [this] { showDropBranchMenu(); };
+    manageSnapshotsButton.onClick = [this] {
+        if (protectedOverBudget_ && !growthAllowed_ && removeSnapshot && !snapshots_.empty() && !showSnapshots_)
+            showSnapshots(true);
+    };
+    allowGrowthButton.onClick = [this] {
+        if (!protectedOverBudget_)
+            return;
+        growthAllowed_ = !growthAllowed_;
+        updateActions();
+    };
     restoreKeptRedoButton.onClick = [this] {
         const auto index = list.getSelectedRow();
         if (const auto *row = stepRow(index); !showSnapshots_ && row && row->keptRedoBranchId)
@@ -77,7 +91,9 @@ void UndoHistoryPanel::refresh() {
         selected = snapshot->id;
     rows_.clear();
     snapshots_.clear();
+    savedBranches_.clear();
     currentStep_ = -1;
+    protectedOverBudget_ = false;
     error_.clear();
     retentionText_.setText({}, juce::dontSendNotification);
     if (!read) {
@@ -93,9 +109,20 @@ void UndoHistoryPanel::refresh() {
         return;
     }
     retentionText_.setText(retentionSummaryFor(timeline), juce::dontSendNotification);
+    protectedOverBudget_ = timeline.retention.maxTransactions != 0 && timeline.retention.protectedOverBudget();
+    if (!protectedOverBudget_)
+        growthAllowed_ = false;
     std::map<std::int64_t, std::string> branchNames;
-    for (const auto &b : timeline.branches)
-        branchNames[b.id] = b.name;
+    for (const auto &branch : timeline.branches) {
+        branchNames[branch.id] = branch.name;
+        if (protectedOverBudget_ && !branch.isCurrent) {
+            auto label = juce::String::fromUTF8(branch.name.c_str());
+            if (label.isEmpty()) label = "Branch " + juce::String(branch.id);
+            const auto when = historyTime(branch.createdUtc);
+            if (when.isNotEmpty()) label += " (" + when + ")";
+            savedBranches_.push_back({branch.id, std::move(label)});
+        }
+    }
     int currentSnapshot = -1;
     for (const auto &snapshot : timeline.snapshots) {
         if (selected == snapshot.id)
@@ -197,6 +224,18 @@ void UndoHistoryPanel::resized() {
     const auto retention = retentionText_.getText();
     retentionText_.setBounds(area.removeFromTop(retention.isEmpty() ? 0 :
         17 * juce::StringArray::fromLines(retention).size()).reduced(4, 0));
+    if (allowGrowthButton.isVisible()) {
+        auto choices = area.removeFromTop(25);
+        if (dropBranchButton.isVisible()) {
+            const int width = choices.getWidth() / 3;
+            dropBranchButton.setBounds(choices.removeFromLeft(width).reduced(2, 0));
+            manageSnapshotsButton.setBounds(choices.removeFromLeft(width).reduced(2, 0));
+            allowGrowthButton.setBounds(choices.reduced(2, 0));
+        } else {
+            allowGrowthButton.setBounds(choices.removeFromLeft(104).reduced(2, 0));
+        }
+        area.removeFromTop(4);
+    }
     if (restoreKeptRedoButton.isVisible()) {
         auto actions = area.removeFromBottom(25);
         restoreKeptRedoButton.setBounds(actions.removeFromLeft(76).reduced(2, 0));
@@ -229,6 +268,33 @@ void UndoHistoryPanel::showSnapshots(bool shouldShow) {
     updateActions();
     list.repaint();
 }
+void UndoHistoryPanel::showDropBranchMenu() {
+    if (!protectedOverBudget_ || growthAllowed_ || !dropBranch || savedBranches_.empty())
+        return;
+    juce::PopupMenu menu;
+    const SafePointer<UndoHistoryPanel> alive(this);
+    std::map<juce::String, std::size_t> names;
+    for (const auto &branch : savedBranches_)
+        ++names[branch.label];
+    for (const auto &branch : savedBranches_) {
+        auto label = "Drop " + branch.label;
+        if (names.at(branch.label) > 1)
+            label += " #" + juce::String(branch.id);
+        menu.addItem(std::move(label), [alive, id = branch.id] {
+            if (!alive || !alive->protectedOverBudget_ || alive->growthAllowed_ || !alive->dropBranch ||
+                std::none_of(alive->savedBranches_.begin(), alive->savedBranches_.end(),
+                             [id](const auto &candidate) { return candidate.id == id; }))
+                return;
+            const auto drop = alive->dropBranch;
+            if (drop(id) && alive)
+                alive->refresh();
+        });
+    }
+    if (onDropBranchMenu)
+        onDropBranchMenu(std::move(menu));
+    else
+        menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(&dropBranchButton));
+}
 const UndoHistoryPanel::Row *UndoHistoryPanel::stepRow(int index) const noexcept {
     return index >= 0 && index < static_cast<int>(rows_.size()) ? &rows_[static_cast<std::size_t>(index)] : nullptr;
 }
@@ -238,6 +304,13 @@ const UndoHistoryPanel::SnapshotRow *UndoHistoryPanel::selectedSnapshot() const 
                &snapshots_[static_cast<std::size_t>(index)] : nullptr;
 }
 void UndoHistoryPanel::updateActions() {
+    const bool choosing = protectedOverBudget_ && !growthAllowed_;
+    dropBranchButton.setVisible(choosing);
+    dropBranchButton.setEnabled(choosing && dropBranch && !savedBranches_.empty());
+    manageSnapshotsButton.setVisible(choosing);
+    manageSnapshotsButton.setEnabled(choosing && removeSnapshot && !snapshots_.empty() && !showSnapshots_);
+    allowGrowthButton.setVisible(protectedOverBudget_);
+    allowGrowthButton.setButtonText(growthAllowed_ ? "Review Limits" : "Allow Growth");
     const auto *row = showSnapshots_ ? nullptr : stepRow(list.getSelectedRow());
     const bool keptRedoSelected = row && row->keptRedoBranchId.has_value();
     restoreKeptRedoButton.setVisible(keptRedoSelected);

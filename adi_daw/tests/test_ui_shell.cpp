@@ -16597,6 +16597,86 @@ void undoHistoryKeptRedo() {
     check(entered && restored == std::vector<std::int64_t>{3, 2} && !panel.restoreKeptRedoButton.isVisible(),
           "ADR-0269: Restore and Enter request the chosen branch and return to the current step");
 }
+void undoHistoryBudgetChoices() {
+    History::Timeline timeline;
+    timeline.retention.maxTransactions = 2;
+    timeline.retention.maxBytes = 1000000000;
+    timeline.retention.transactions = 2;
+    timeline.retention.protectedTransactions = 2;
+    timeline.branches = {{1, "Current Branch", 10, true}, {2, "Kept Redo Branch", 12}, {3, "Legacy Branch", 13}};
+    timeline.branches[1].keptRedoStateHash = std::string(64, 'a');
+    History::Snapshot snapshot;
+    snapshot.id = 83;
+    snapshot.name = "Named Snapshot";
+    timeline.snapshots.push_back(std::move(snapshot));
+
+    UndoHistoryPanel panel;
+    panel.setSize(320, 420);
+    panel.read = [&] { return timeline; };
+    std::vector<std::int64_t> dropped, removed;
+    panel.dropBranch = [&](std::int64_t id) {
+        dropped.push_back(id);
+        return std::erase_if(timeline.branches, [id](const auto &branch) { return branch.id == id; }) == 1;
+    };
+    panel.removeSnapshot = [&](std::int64_t id) {
+        removed.push_back(id);
+        timeline.retention.transactions = timeline.retention.protectedTransactions = 2;
+        return std::erase_if(timeline.snapshots, [id](const auto &stored) { return stored.id == id; }) == 1;
+    };
+    std::vector<juce::String> options;
+    std::function<void()> legacy;
+    panel.onDropBranchMenu = [&](juce::PopupMenu menu) {
+        options.clear();
+        legacy = {};
+        for (juce::PopupMenu::MenuItemIterator item(menu); item.next();) {
+            const auto &choice = item.getItem();
+            if (choice.isEnabled) options.push_back(choice.text);
+            if (choice.text == "Drop Legacy Branch") legacy = choice.action;
+        }
+    };
+
+    panel.refresh();
+    check(!panel.dropBranchButton.isVisible() && !panel.manageSnapshotsButton.isVisible() &&
+              !panel.allowGrowthButton.isVisible(),
+          "ADR-0269 d12: ordinary Undo History has no over-limit actions");
+    timeline.retention.transactions = timeline.retention.protectedTransactions = 4;
+    panel.refresh();
+    check(panel.dropBranchButton.isVisible() && panel.dropBranchButton.isEnabled() &&
+              panel.manageSnapshotsButton.isVisible() && panel.manageSnapshotsButton.isEnabled() &&
+              panel.allowGrowthButton.isVisible() && panel.retentionSummary().contains("Step limit"),
+          "ADR-0269 d12: protected history beyond the cap offers all three choices");
+    panel.dropBranchButton.onClick();
+    check(options == std::vector<juce::String>{"Drop Kept Redo Branch", "Drop Legacy Branch"} && legacy && dropped.empty(),
+          "ADR-0269 d12: a legacy branch and kept Redo can be chosen, while the current branch cannot be dropped");
+    panel.allowGrowthButton.onClick();
+    if (legacy) legacy();
+    panel.refresh();
+    check(!panel.dropBranchButton.isVisible() && !panel.manageSnapshotsButton.isVisible() &&
+              panel.allowGrowthButton.getButtonText() == "Review Limits" &&
+              panel.retentionSummary().contains("protected history") && dropped.empty() && removed.empty() &&
+              timeline.branches.size() == 3 && timeline.snapshots.size() == 1,
+          "ADR-0269 d12: allowing growth dismisses the choices, preserves all history and invalidates the open menu");
+
+    panel.allowGrowthButton.onClick();
+    panel.dropBranchButton.onClick();
+    if (legacy) legacy();
+    check(dropped == std::vector<std::int64_t>{3} && timeline.branches.size() == 2 && timeline.branches.front().isCurrent,
+          "ADR-0269 d12: selecting the legacy branch sends exactly its saved ID for removal");
+
+    panel.manageSnapshotsButton.onClick();
+    panel.list.selectRow(0);
+    check(panel.snapshotsTab.getToggleState() && panel.removeButton.isVisible() && panel.removeButton.isEnabled(),
+          "ADR-0269 d12: the snapshot choice leads to the existing Remove action");
+    panel.removeButton.onClick();
+    check(removed == std::vector<std::int64_t>{83} && !panel.dropBranchButton.isVisible() &&
+              !panel.allowGrowthButton.isVisible(),
+          "ADR-0269 d12: removing a snapshot refreshes the budget and hides choices when it is within the cap");
+    timeline.retention.bytes = timeline.retention.protectedBytes = timeline.retention.maxBytes + 1;
+    panel.refresh();
+    check(panel.dropBranchButton.isVisible() && panel.allowGrowthButton.getButtonText() == "Allow Growth" &&
+              panel.retentionSummary().contains("Byte limit"),
+          "ADR-0269 d12: a later protected byte overage offers a fresh choice");
+}
 void restoreReopenedProject(AppCommands &commands, const std::filesystem::path &dir) {
     const auto path = dir / "history-reopen.adi";
     std::string error;
@@ -35124,6 +35204,7 @@ int main(int argc, char **argv) {
     trace("settingsAvailabilityAndTestTone", [&] { settingsAvailabilityAndTestTone(temp.path()); });
     trace("undoHistoryWindow", [&] { undoHistoryWindow(commands, temp.path()); });
     trace("undoHistoryKeptRedo", undoHistoryKeptRedo);
+    trace("undoHistoryBudgetChoices", undoHistoryBudgetChoices);
     trace("restoreReopenedProject", [&] { restoreReopenedProject(commands, temp.path()); });
     trace("snapshotVersions", [&] { snapshotVersions(commands, temp.path()); });
     trace("undoHistoryReopenedProject", [&] { undoHistoryReopenedProject(commands, temp.path()); });
