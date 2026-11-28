@@ -80,8 +80,8 @@ bool hasCompletePhysicalWindow(const LaunchAudioProject& bank, const LaunchSlot&
 }
 
 // Admit raw, non-looping audio tracks with long disk targets that need
-// exact cue-page leases. Saved Stops can accompany at least two Starts.
-// Saved No Stop cells may accompany Starts when there are no saved Stops.
+// exact cue-page leases. Saved Stops and live No Stop runs can accompany
+// at least two inherited Starts.
 bool timedRawScene(const LaunchAudioProject& before, std::int64_t scene) noexcept {
     const auto view = before.view();
     if (!before.stored() || !supportsTimedRawSceneTrackCount(view.tracks.size()) ||
@@ -113,7 +113,7 @@ bool timedRawScene(const LaunchAudioProject& before, std::int64_t scene) noexcep
             return false;
         ++targets;
     }
-    return targets >= 2 && targets + stops + noStops == view.tracks.size() && (noStops == 0 || stops == 0);
+    return targets >= 2 && targets + stops + noStops == view.tracks.size();
 }
 
 bool samePhysicalWindow(const LaunchSlot& before, const LaunchSlot& after) noexcept {
