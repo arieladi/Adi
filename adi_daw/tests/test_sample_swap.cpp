@@ -20,6 +20,10 @@
 #include <stdexcept>
 #include <thread>
 
+#if defined(_MSC_VER) && defined(_DEBUG)
+#include <crtdbg.h>
+#endif
+
 namespace {
 using namespace adi;
 using namespace adi::library;
@@ -85,7 +89,9 @@ void swapInPlayingProject() {
     test::TempDirectory temp{"sample_swap", "project"};
     const auto root = temp.path() / "samples";
     fs::create_directory(root);
-    constexpr std::array names{"reference.wav", "similar.wav", "other.wav", "new.wav"};
+    // MSVC 19.52 Debug treats iterators from uses of a captured local
+    // constexpr array as incompatible. Static storage gives them one owner.
+    static constexpr std::array names{"reference.wav", "similar.wav", "other.wav", "new.wav"};
     wave(root / names[0], 0.15);
     wave(root / names[1], 0.45);
     wave(root / names[2], 0.65);
@@ -264,6 +270,13 @@ void callbackRefusal() {
 } // namespace
 
 int main() {
+#if defined(_MSC_VER) && defined(_DEBUG)
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+    _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
     startWatchdog();
     try {
         stage("callback refusal");
