@@ -23,7 +23,7 @@ struct AutomationClock {
         if(i!=first)--i;
         return i->seconds+(tick-i->tick)/i->ticksPerSecond;
     }
-    long double loopSecondsAt(long double tick) const noexcept {
+    long double integratedSecondsAt(long double tick) const noexcept {
         return rampClock ? rampClock->integratedSecondsAtPosition(tick) : secondsAt(tick);
     }
     long double ticksAt(long double seconds) const noexcept {
@@ -106,13 +106,13 @@ std::int64_t roundedSample(long double seconds,double rate) noexcept {
 long double cycleAt(const ClipEnvelope& e,const AutomationClock& clock,std::int64_t sample,long double tick) noexcept {
     if(!e.loop)return 0;
     auto cycle=tick>=e.loopStart?std::floor((tick-e.loopStart)/e.loopLength):0;
-    const auto next=clock.loopSecondsAt(e.originTick+e.loopStart+(cycle+1)*e.loopLength-e.offsetTicks);
+    const auto next=clock.integratedSecondsAt(e.originTick+e.loopStart+(cycle+1)*e.loopLength-e.offsetTicks);
     if(roundedSample(next,clock.rate)<=sample)++cycle;
-    else if(cycle>0 && roundedSample(clock.loopSecondsAt(e.originTick+e.loopStart+cycle*e.loopLength-e.offsetTicks),clock.rate)>sample)--cycle;
+    else if(cycle>0 && roundedSample(clock.integratedSecondsAt(e.originTick+e.loopStart+cycle*e.loopLength-e.offsetTicks),clock.rate)>sample)--cycle;
     return cycle;
 }
 bool wrapBoundary(const ClipEnvelope& e,const AutomationClock& clock,std::int64_t sample,long double cycle) noexcept {
-    return e.loop && cycle>0 && roundedSample(clock.loopSecondsAt(e.originTick+e.loopStart+cycle*e.loopLength-e.offsetTicks),clock.rate)==sample;
+    return e.loop && cycle>0 && roundedSample(clock.integratedSecondsAt(e.originTick+e.loopStart+cycle*e.loopLength-e.offsetTicks),clock.rate)==sample;
 }
 long double sourceTime(const ClipEnvelope& e,const AutomationClock& clock,std::int64_t sample,long double loopTick,
                        long double cycle,bool wrap) noexcept {
@@ -128,7 +128,7 @@ long double sourceTime(const ClipEnvelope& e,const AutomationClock& clock,std::i
     if(!e.nanos)return ticks;
     if(!wrap && cycle==0 && e.offsetTicks==0 && (sample==e.begin || ticks==loopTick))
         return (seconds-e.originSeconds)*1e9L;
-    return (clock.loopSecondsAt(e.originTick+ticks)-e.originSeconds)*1e9L;
+    return (clock.integratedSecondsAt(e.originTick+ticks)-e.originSeconds)*1e9L;
 }
 long double pointTick(const AutomationPoint& point,const ClipEnvelope& e) noexcept {
     return e.nanos ? e.nanosLoopTicks[static_cast<std::size_t>(&point-e.points.data())] : static_cast<long double>(point.time);
@@ -144,7 +144,7 @@ std::int64_t unshiftedPointSample(const AutomationPoint& p,const ClipEnvelope& e
 std::int64_t loopPointSample(const AutomationPoint& p,const ClipEnvelope& e,const AutomationClock& clock,long double shift) noexcept {
     // A zero source shift leaves the literal nanosecond knot untouched.
     if(e.nanos && shift==0)return unshiftedPointSample(p,e,clock.rate);
-    return roundedSample(clock.loopSecondsAt(e.originTick+pointTick(p,e)+shift),clock.rate);
+    return roundedSample(clock.integratedSecondsAt(e.originTick+pointTick(p,e)+shift),clock.rate);
 }
 std::int64_t pointSample(const AutomationPoint& p,const ClipEnvelope& e,const AutomationClock& clock,long double cycle) noexcept {
     if(e.loop)return loopPointSample(p,e,clock,cycle*e.loopLength-e.offsetTicks);
@@ -196,7 +196,7 @@ void changesFor(const ClipEnvelope& e,const AutomationClock& clock,std::vector<s
         const auto first=e.offsetTicks<e.loopStart?loopEnd-e.offsetTicks:
             e.loopLength-std::fmod(e.offsetTicks-e.loopStart,e.loopLength);
         for(auto local=first;local<elapsedEnd;local+=e.loopLength)
-            add(clock.loopSecondsAt(e.originTick+local));
+            add(clock.integratedSecondsAt(e.originTick+local));
     }
 }
 } // namespace
@@ -270,7 +270,8 @@ void compileClipEnvelopes(AutomationLaneProgram& lane,const rows::AutomationLane
                     throw std::runtime_error("invalid linear placement");
                 e.originNanos=*c->posNs;
                 e.originSeconds=static_cast<long double>(e.originNanos)*1e-9L;
-                e.originTick=e.loop ? clock.ticksAt(e.originSeconds) : storedTickAt(clock,e.originSeconds);
+                const bool projectsSourcePhase=e.loop || (e.nanos && c->contentOffsetTicks!=0);
+                e.originTick=projectsSourcePhase ? clock.ticksAt(e.originSeconds) : storedTickAt(clock,e.originSeconds);
                 e.begin=sampleAtNs(*c->posNs,rate);e.end=sampleAtNs(*c->posNs+*c->lengthNs,rate);
             } else throw std::runtime_error("unknown clip time base");
             if(e.end<=e.begin || static_cast<long double>(c->contentOffsetTicks)<-maxTime || c->loopStartTicks<0)throw std::runtime_error("invalid clip interval or offset");
@@ -279,8 +280,11 @@ void compileClipEnvelopes(AutomationLaneProgram& lane,const rows::AutomationLane
             if(e.offsetTicks>maxTime || e.loopStart>maxTime || e.loopLength>maxTime ||
                 (e.loop && (e.loopLength<=0 || c->loopStartTicks>INT64_MAX-c->loopLenTicks.value_or(0))))
                 throw std::runtime_error("invalid clip loop");
+            // Project the musical source shift once. The envelope then
+            // advances in its original nanosecond units.
             if(e.nanos && !e.loop)
-                e.originWithOffsetSeconds=e.offsetTicks==0 ? e.originSeconds : clock.secondsAt(e.originTick+e.offsetTicks);
+                e.originWithOffsetSeconds=e.offsetTicks==0 ? e.originSeconds
+                    : clock.integratedSecondsAt(e.originTick+e.offsetTicks);
             if(e.loop)for(const auto& knot:clock.knots)
                 if(e.loopLength/knot.ticksPerSecond*static_cast<long double>(rate)<1)
                     throw std::runtime_error("clip loop shorter than one session sample");

@@ -246,6 +246,120 @@ void tempoRampPreservesPrefixTies() {
     check(matches && allocations == 0,"a later ramp preserves the canonical prefix's exact device boundary at a half-sample tie");
 }
 
+void absoluteEnvelopeSourceOffset() {
+    constexpr double rate=48000;
+    constexpr long double firstBpm=.005L;
+    constexpr long double tickScale=60.L/Q;
+    struct Case {
+        const char* name;
+        std::int64_t rampStart, offset, origin, knot;
+        int curve;
+        double tension, lastBpm;
+    };
+    for (const auto& probe : {Case{"linear origin",0,4,291667,2500000,1,0,.025},
+                             Case{"Bézier origin",0,4,281250,2500000,2,.75,.025},
+                             Case{"linear destination",4,1,6770833,2500000,1,0,.025},
+                             Case{"Bézier destination",4,1,6770833,2500000,2,.75,.025},
+                             Case{"signed prefix",0,-1,291667,416667,1,0,.025},
+                             Case{"steady",0,1,291667,2500000,0,0,.005},
+                             Case{"step",0,4,291667,3500000,0,0,.025}}) {
+        test::TempDirectory temp("automation","absolute_source_offset");
+        const auto path=temp.path()/"offset.adi";
+        StoreError error=StoreError::Ok;
+        auto store=Store::createEmpty(path,error);
+        if(!store)throw std::runtime_error("create absolute offset fixture");
+        {
+            auto& db=store->db();
+            db.exec("DELETE FROM tempo_map;"
+                    "INSERT INTO project(id,name) VALUES(1,'Absolute envelope offset');"
+                    "INSERT INTO tracks(id,kind,name) VALUES(7,'audio','Track');"
+                    "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain,default_value) "
+                    "VALUES(1,'track',7,'volume',1,'real',0.25);");
+            if(probe.rampStart)db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,0.005)");
+            SQLite::Statement first(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(?,0.005,?,?)");
+            first.bind(1,probe.rampStart);
+            first.bind(2,probe.curve);
+            first.bind(3,probe.tension);
+            first.exec();
+            SQLite::Statement last(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,?)");
+            last.bind(1,probe.rampStart+1);
+            last.bind(2,probe.lastBpm);
+            last.exec();
+            SQLite::Statement clipRow(db,"INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns,content_offset_ticks) "
+                                         "VALUES(10,7,'midi',1,?,5000000,?)");
+            clipRow.bind(1,probe.origin);
+            clipRow.bind(2,probe.offset);
+            clipRow.exec();
+        }
+        const auto points=Payload::array({
+            {{"id",1},{"time",0},{"value",0.125},{"curve",1},{"tension",0}},
+            {{"id",2},{"time",probe.knot},{"value",0.875},{"curve",0},{"tension",0}}});
+        check(OpJournal(*store).commit(automation::writePoints(3,1,10,points)).ok,
+              "persist absolute clip offset and source nanosecond points via the native op");
+        store.reset();
+        store=Store::open(path,error);
+        if(!store)throw std::runtime_error("reopen absolute offset fixture");
+        const auto model=rows::readModel(*store);
+        const auto program=compileAutomation(model,rate);
+        const auto& envelope=lane(*program);
+        check(program->problems().empty() && envelope.clipRegions.size()==1,"compile a saved nonloop absolute envelope");
+
+        const auto beforeRamp=static_cast<long double>(probe.rampStart)*tickScale/firstBpm;
+        const auto lastBpm=static_cast<long double>(probe.lastBpm);
+        const auto rise=lastBpm-firstBpm;
+        const rows::TempoEvent left{probe.rampStart,static_cast<double>(firstBpm),probe.curve,probe.tension};
+        const rows::TempoEvent right{probe.rampStart+1,probe.lastBpm,0,0};
+        const auto rampTime=[&](long double phase) {
+            if(probe.curve==0)return phase*tickScale/firstBpm;
+            if(probe.curve==1)return tickScale*std::log1p(rise*phase/firstBpm)/rise;
+            return bezierQuarterSeconds(left,right,phase)/Q;
+        };
+        const auto rampEnd=beforeRamp+rampTime(1);
+        const auto origin=static_cast<long double>(probe.origin)/1e9L;
+        const auto inverse=[&] {
+            if(origin<beforeRamp)return origin*firstBpm/tickScale;
+            if(origin>=rampEnd)
+                return static_cast<long double>(probe.rampStart+1)+(origin-rampEnd)*lastBpm/tickScale;
+            const auto delta=origin-beforeRamp;
+            long double phase=delta*firstBpm/tickScale;
+            if(probe.curve==1)phase=firstBpm/rise*std::expm1(rise*delta/tickScale);
+            if(probe.curve==2) {
+                long double lo=0, hi=1;
+                for(int step=0;step<48;++step) {
+                    const auto mid=(lo+hi)/2;
+                    if(rampTime(mid)<delta)lo=mid;else hi=mid;
+                }
+                phase=(lo+hi)/2;
+            }
+            return static_cast<long double>(probe.rampStart)+phase;
+        };
+        const auto secondsAt=[&](long double tick) {
+            const auto phase=tick-static_cast<long double>(probe.rampStart);
+            if(phase<0)return tick*tickScale/firstBpm;
+            if(phase>=1)return rampEnd+(phase-1)*tickScale/lastBpm;
+            return beforeRamp+rampTime(phase);
+        };
+        const auto offsetSeconds=secondsAt(inverse()+static_cast<long double>(probe.offset))-origin;
+        const auto knotSeconds=static_cast<long double>(probe.knot)/1e9L;
+        const auto edge=std::llround((origin+knotSeconds-offsetSeconds)*rate);
+        const auto begin=(probe.origin*48000+500000000)/1000000000;
+        const auto sample=edge-5;
+        const auto progress=(static_cast<long double>(sample)/rate-origin+offsetSeconds)/knotSeconds;
+        const auto expected=0.125+0.75*static_cast<double>(progress);
+        const auto observed=valueAt(envelope,sample);
+        auto actual=begin;
+        while(actual<edge+16 && heldValueAt(envelope,actual,.25)==.125) ++actual;
+        std::printf("Absolute offset %s: start %lld, shift %.6f frames, knot %lld/%lld, curve %.9f/%.9f\n",
+            probe.name,static_cast<long long>(begin),static_cast<double>(offsetSeconds*rate),
+            static_cast<long long>(actual),edge,observed,expected);
+        check(actual==edge && automationBoundaryAfter(envelope,edge-1)==edge &&
+              heldValueAt(envelope,edge-1,.25)==.125 && heldValueAt(envelope,edge,.25)==.875,
+              "the authored source shift puts the held knot and owner boundary on the integrated sample");
+        check(sample>begin && progress>0 && progress<1 && near(observed,expected,1e-6),
+              "the source envelope advances linearly in nanoseconds after the projected initial shift");
+    }
+}
+
 void rendersAndStore() {
     auto m=model();m.clips.push_back(clip(10,Q,2*Q));constexpr double db=-6.1234567890123;data(m,10,{pt(0,db)});
     const auto program=compileAutomation(m,48000);const auto binding=bindStripAutomation(program,{});
@@ -291,4 +405,4 @@ void refusals() {
     bad=m;bad.clips[0].loopEnabled=true;bad.clips[0].loopLenTicks=Q;bad.clips[0].lengthTicks=Q*1100000;AutomationProgram huge(bad,48000);check(problem(huge,"repeat budget"),"excessive loop expansion refuses without unbounded allocation");
 }
 } // namespace
-int main(){try{placement();signedPrefixAndNativeEnd();curvesAndTempo();loopsAndOverlap();boundariesAndRealtime();loopBoundariesAfterBezierRamps();tempoRampPreservesPrefixTies();rendersAndStore();refusals();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{placement();signedPrefixAndNativeEnd();curvesAndTempo();loopsAndOverlap();boundariesAndRealtime();loopBoundariesAfterBezierRamps();tempoRampPreservesPrefixTies();absoluteEnvelopeSourceOffset();rendersAndStore();refusals();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
