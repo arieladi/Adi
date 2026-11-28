@@ -19,16 +19,19 @@ std::int64_t nanosFromSeconds(double seconds) {
         throw std::runtime_error("edit time is outside nanosecond range");
     return static_cast<std::int64_t>(std::llround(value));
 }
-TimeMap::TimeMap(SQLite::Database& db) {
+engine::TempoMap readTempoMap(SQLite::Database& db) {
     std::vector<rows::TempoEvent> events;
     SQLite::Statement st(db,"SELECT pos_ticks,bpm,curve,tension FROM tempo_map ORDER BY pos_ticks,id");
     while(st.executeStep()) {
         const auto position=st.getColumn(0).getInt64();const auto bpm=st.getColumn(1).getDouble();
         if(position<0 || !std::isfinite(bpm) || bpm<=0)throw std::runtime_error("edit needs a valid tempo map");
-        fastest_=std::max(fastest_,bpm);
         events.push_back({position,bpm,st.getColumn(2).getInt64(),st.getColumn(3).getDouble()});
     }
-    tempo_=engine::TempoMap::fromRows(events);
+    return engine::TempoMap::fromRows(events);
+}
+TimeMap::TimeMap(SQLite::Database& db) : tempo_(readTempoMap(db)) {
+    for (const auto& event : tempo_.events)
+        fastest_=std::max(fastest_,event.bpm);
 }
 double TimeMap::seconds(std::int64_t ticks)const {
     if(ticks<0)throw std::runtime_error("edit ticks must be nonnegative");

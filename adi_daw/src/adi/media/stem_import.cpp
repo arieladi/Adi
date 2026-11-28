@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/media/stem_import.hpp"
 #include "adi/audio/aac_codec.hpp"
-#include "adi/engine/snapshot.hpp"
+#include "adi/edit_time.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
@@ -158,8 +158,7 @@ StemImport prepareStemImport(Store &store, const fs::path &input, const StemImpo
         if (identity(store) != data->identity || OpJournal(store).headSeq() != data->head)
             throw std::runtime_error("project changed during NI import; prepare again");
         SQLite::Transaction capture(store.db(), SQLite::TransactionBehavior::DEFERRED);
-        auto snapshot = engine::SnapshotBuilder::fromStore(store);
-        const auto &tempo = *snapshot->tempo;
+        const auto tempo = edit::readTempoMap(store.db());
         const auto begin = tempo.ticksToSeconds(options.positionTicks);
         const auto duration = static_cast<double>(movie.tracks[0].frames) / movie.tracks[0].sampleRate;
         const auto end = tempo.secondsToTicks(begin + duration);

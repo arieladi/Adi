@@ -8,6 +8,8 @@
 #include "adi/digest.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/history.hpp"
+#include "adi/render/queue.hpp"
+#include "adi/textproj.hpp"
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -197,6 +199,51 @@ void nativeLifecycle() {
     }
     check(OpJournal(*replay).commit(ops).ok && digestProject(*replay).text==after,"binary native payloads replay identically under different UI state without inference or source reads");
 }
+void musicalLengthOnFastLeadIn() {
+    constexpr auto quarter = textproj::kPPQ;
+    constexpr std::int64_t start = 12000; // one quarter at 240 BPM and 48 kHz
+    for (const bool savedAtZero : {false,true}) {
+        Fixture f(1,48000,6000);
+        auto& db = f.store->db();
+        db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(23063040,240)");
+        if (savedAtZero) db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,240)");
+        f.options.positionTicks = quarter;
+        auto staged = f.prepare();
+        if (!staged.ready()) throw std::runtime_error(staged.error());
+        const auto landed = commitSeparatedStems(*f.store,staged,7);
+        if (!landed.ok) throw std::runtime_error(landed.error);
+        if (!f.store->close()) throw std::runtime_error("close separated stem timeline");
+        f.store.reset();
+        StoreError error{};
+        f.store = Store::open(f.project,error);
+        if (!f.store) throw std::runtime_error("reopen separated stem timeline");
+        const auto length = f.store->db().execAndGet("SELECT length_ticks FROM clips WHERE id=1200").getInt64();
+        check(length == quarter/2 &&
+              f.store->db().execAndGet("SELECT pos_ticks FROM clips WHERE id=1200").getInt64() == quarter,
+              "separated stem saves a half-quarter for the full .125 seconds at 240 BPM");
+        render::Job job;
+        job.project = f.project;
+        job.directory = f.temp.path();
+        job.nameTemplate = "Separated extent";
+        job.source = {f.options.stems[0].track,engine::OfflineTap::PreFader};
+        job.beginSample = start - 1;
+        job.endSample = start + f.frames + 1;
+        job.session = {2,48000,64};
+        job.encoding.format = audio::WavFormat::Float32;
+        const auto played = render::renderWav(job,{});
+        if (played.state != render::JobState::Completed) throw std::runtime_error(played.error);
+        const auto actual = samples(played.output);
+        const auto wanted = samples(f.result.folder/f.result.stems[0].file);
+        const auto tail = actual[actual.size()-3];
+        std::printf("Separated stem at zero %d: %lld ticks, signed source tail %.6f/%.6f\n",
+                    savedAtZero,static_cast<long long>(length),static_cast<double>(tail),
+                    static_cast<double>(wanted.back()));
+        check(actual.size()==wanted.size()+4 && actual[0]==0 && actual[1]==0 &&
+              actual[actual.size()-2]==0 && actual.back()==0 &&
+              std::equal(wanted.begin(),wanted.end(),actual.begin()+2),
+              "reopened separated stem plays every source sample and exact surrounding silence");
+    }
+}
 void failuresAndRetry() {
     Fixture f;auto prepared=f.prepare();if(!prepared.ready())throw std::runtime_error(prepared.error());const auto original=digestProject(*f.store).text;
     check(!commitSeparatedStems(*f.store,prepared,8).ok && prepared.ready(),"wrong document generation refuses without consuming the result");
@@ -338,6 +385,6 @@ void boundaries() {
     if(!ec){linked.result.stems.front().file="linked.wav";check(!linked.prepare().ready(),"result file symlink refuses without following outside the result boundary");}
 }
 } // namespace
-int main(){try{jobReadSet();nativeLifecycle();failuresAndRetry();shapesAndValidation();cancellationAndCallbacks();boundaries();}
+int main(){try{jobReadSet();nativeLifecycle();musicalLengthOnFastLeadIn();failuresAndRetry();shapesAndValidation();cancellationAndCallbacks();boundaries();}
     catch(const std::exception& error){++failures;std::printf("EXCEPTION: %s\n",error.what());}
     std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
