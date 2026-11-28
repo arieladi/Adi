@@ -304,6 +304,81 @@ void sourceRatesAndTempoBoundary() {
     check(anchors==std::vector<audio::WarpAnchor>{{0,0},{6000,12000},{12000,36000}},"tempo projection inserts its exact interior anchor instead of flattening a bar");
     check(warpSourceSamples(tempo,-q,q,48000)==24000 && warpSourceSamples(tempo,-q,2*q,48000)==60000,"trimmed source clock extends the initial tempo before the project origin");
 }
+void sourceRelativeHalfFrame() {
+    struct Case { std::uint32_t rate; std::int64_t bpm,origin,tick,offset; };
+    const std::array cases{
+        Case{48000,120,233*2*q,46129083,0},
+        Case{44100,160,q,46144384,q}
+    };
+    for (const auto& c : cases) {
+        const auto bpm=static_cast<double>(c.bpm), rate=static_cast<double>(c.rate);
+        const auto denominator=q*c.bpm;
+        const auto round=[&](std::int64_t tick) {
+            return (tick*60*c.rate+denominator/2)/denominator;
+        };
+        check((c.tick*60*c.rate)%denominator==denominator/2,
+              "relative Warp fixture places the saved marker exactly on a half frame");
+        const TempoMap flat{{{0,bpm,0}}};
+        const auto interior=c.origin+11*q;
+        const TempoMap mixed{{{0,90,2,0.4},{10*q,bpm,0},{interior+c.tick+q,105,0}}};
+        for (const auto delta : {-1,0,1}) {
+            const auto tick=c.tick+delta;
+            const std::array markers{WarpMarker{0,0},WarpMarker{9000,tick}};
+            const auto project=[&](const TempoMap& tempo,std::int64_t origin) {
+                const WarpArrangementClock clock(tempo,rate);
+                return warpSourceSamples(tempo,origin,tick,rate)==round(tick) &&
+                       warpSourceSamples(clock,origin,tick,rate)==round(tick) &&
+                       projectWarpAnchors(markers,tempo,origin,rate).back().outputFrame==
+                           static_cast<std::uint64_t>(round(tick)) &&
+                       projectWarpAnchors(markers,tempo,clock,origin,rate).back().outputFrame==
+                           static_cast<std::uint64_t>(round(tick));
+            };
+            check(project(flat,c.origin) && project(flat,-q/2) &&
+                      project(flat,-2*c.tick) && project(mixed,interior),
+                  "Warp source windows and prepared anchors round relative ticks independently of placement");
+        }
+        const auto expectedEnd=round(c.origin+c.tick);
+        check(round(c.origin+c.offset)-round(c.offset)+round(c.tick)==expectedEnd,
+              "the fixture's rounded placement and relative source clocks agree at End");
+        for (const bool prepared : {false,true}) {
+            Fixture f(c.rate);
+            const auto sourceFrames=c.rate/4;
+            const std::vector<float> pcm(static_cast<std::size_t>(sourceFrames)*2,0.45f);
+            {
+                audio::WavWriter writer(f.temporary.path()/"source.wav",c.rate,2,audio::WavFormat::Float32);
+                writer.write(pcm.data(),sourceFrames);writer.close();
+            }
+            {
+                auto& db=f.store->db();
+                db.exec("DELETE FROM tempo_map;");
+                SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,?)");
+                tempo.bind(1,c.bpm);tempo.exec();
+                SQLite::Statement clip(db,"UPDATE clips SET pos_ticks=?,length_ticks=?,content_offset_ticks=?");
+                clip.bind(1,c.origin+c.offset);clip.bind(2,c.tick+q);clip.bind(3,c.offset);clip.exec();
+                const auto map=audio::writeWarpMap(std::vector<WarpMarker>{
+                    {0,0},{sourceFrames*3/4,c.tick},{sourceFrames,c.tick+2*q}},sourceFrames);
+                // A nonzero formant setting selects the prepared reader.
+                SQLite::Statement audio(db,"UPDATE audio_clips SET warp_mode='re-pitch',warp_markers=?,formant_shift=?");
+                audio.bind(1,map.bytes.data(),static_cast<int>(map.bytes.size()));
+                audio.bind(2,prepared?1:0);audio.exec();
+                SQLite::Statement end(db,"INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(7,?)");
+                end.bind(1,c.tick);end.exec();
+            }
+            StoreError error{};
+            f.store.reset();
+            f.store=Store::open(f.temporary.path()/"song.adi",error);
+            if(!f.store)throw std::runtime_error(toString(error));
+            const SessionSpec spec{2,rate,64};
+            f.session.graph().setFadeFrames(0);
+            if(!f.session.load(*f.store,{},spec))throw std::runtime_error(f.session.error());
+            f.session.transport().locate(expectedEnd-4);f.session.transport().play();
+            const auto heard=f.render(8,Precision::Float32);
+            check(std::abs(heard[6])>0.1 && heard[8]==0 && f.session.clips()->underrunSamples()==0,
+                  prepared ? "reopened prepared Warp plays the final frame before musical End"
+                           : "reopened native Warp plays the final frame before musical End");
+        }
+    }
+}
 void rampProjection() {
     const TempoMap tempo{{{0,90,1}, {q,210,0}}};
     const std::vector<WarpMarker> markers{{0,0},{12000,q}};
@@ -611,7 +686,7 @@ int main(int argc,char** argv) {
 #endif
         if(argc==2 && std::string_view(argv[1])=="--long-warp-speed-only")longWarpResponse();
         else {
-            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();rampProjection();modelAndRefusals();workerFailure();
+            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();sourceRelativeHalfFrame();rampProjection();modelAndRefusals();workerFailure();
             replacementSourceInvalidatesWarp();
             unwarpedPitch();compressedPitchAndRecordingWarp();
             trimmedMusicalOffset();trimAtWarpMarker();extendWarpWithStalePhysicalPin();warpedEditsKeepHeardFades();
