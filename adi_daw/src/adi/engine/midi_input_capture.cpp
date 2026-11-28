@@ -57,10 +57,11 @@ void MidiInputCapture::finish(MidiCaptureState state) noexcept {
     // Every complete slice is published before the terminal state, held ones included. A slice
     // still open publishes nothing: a span it grew goes back to its length before the slice.
     if (transport_ && extended_)
-        ring_[(sliceBegin_ - 1) % capacity].frames = heldFrames_;
+        ring_[grownSpan_ % capacity].frames = heldFrames_;
     written_.store(transport_ ? sliceBegin_ : cursor_, std::memory_order_release);
     cursor_ = transport_ ? sliceBegin_ : cursor_;
     extended_ = false;
+    hasLastSpan_ = false;
     active_ = false;
     transport_ = nullptr;
     state_.store(state, std::memory_order_release);
@@ -160,21 +161,28 @@ bool MidiInputCapture::nextSpan() noexcept {
     const auto stream = sliceStream_ + spanBegin_;
     const auto length = static_cast<std::int32_t>(frames);
     // Held slices are not yet visible to the owner, so their last span can grow in place
-    // instead of this span taking a packet of its own.
-    if (cursor_ != written_.load(std::memory_order_relaxed)) {
-        auto &last = ring_[(cursor_ - 1) % capacity];
+    // instead of this span taking a packet of its own, also across the events held after
+    // it: they lie inside its old length, and the owner reads the span before them.
+    if (hasLastSpan_ && lastSpan_ >= written_.load(std::memory_order_relaxed) && lastSpan_ < cursor_) {
+        auto &last = ring_[lastSpan_ % capacity];
         if (last.kind == MidiCapturePacket::Kind::Span && last.epoch == driverEpoch_ && last.pass == pass_ &&
             last.streamSample + last.frames == stream && last.timelineSample + last.frames == spanTimeline_ &&
             last.frames <= std::numeric_limits<std::int32_t>::max() - length) {
-            if (cursor_ == sliceBegin_ && !extended_) {
+            if (lastSpan_ < sliceBegin_ && !extended_) {
                 heldFrames_ = last.frames;
+                grownSpan_ = lastSpan_;
                 extended_ = true;
             }
             last.frames += length;
             return true;
         }
     }
-    return append({MidiCapturePacket::Kind::Span, driverEpoch_, pass_, stream, spanTimeline_, 0, length, {}});
+    const auto at = cursor_;
+    if (!append({MidiCapturePacket::Kind::Span, driverEpoch_, pass_, stream, spanTimeline_, 0, length, {}}))
+        return false;
+    lastSpan_ = at;
+    hasLastSpan_ = true;
+    return true;
 }
 void MidiInputCapture::record(std::int64_t scheduledSample, std::int64_t inputSample, const Event& event,
                               std::uint64_t port) noexcept {

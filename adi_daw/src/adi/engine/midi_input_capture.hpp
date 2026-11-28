@@ -94,6 +94,10 @@ private:
     std::size_t sliceBegin_ = 0;
     std::int32_t heldFrames_ = 0;
     bool extended_ = false;
+    // The newest span packet, which a later held span may grow across the events after it,
+    // and the one the open slice grew (restored with heldFrames_).
+    std::size_t lastSpan_ = 0, grownSpan_ = 0;
+    bool hasLastSpan_ = false;
 };
 
 }  // namespace adi::engine
