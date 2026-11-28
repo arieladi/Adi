@@ -2378,8 +2378,16 @@ bool Session::setExternalTempoAt(const Store& store, std::optional<double> bpm, 
     const auto split = std::lower_bound(playbackModel_.tempo.begin(), playbackModel_.tempo.end(), tick,
         [](const auto& event, auto at) { return event.posTicks < at; });
     std::vector<rows::TempoEvent> candidate(playbackModel_.tempo.begin(), split);
-    if (!candidate.empty() && split != playbackModel_.tempo.end() && candidate.back().curve != 0)
-        candidate.back().rampSpan = tempoSpan(candidate.back(), *split);
+    if (!candidate.empty() && candidate.back().curve != 0) {
+        auto& tail = candidate.back();
+        if (split != playbackModel_.tempo.end()) tail.rampSpan = tempoSpan(tail, *split);
+        else {
+            // The previous clock held its final BPM. A private performed point
+            // must not give the last saved row a new outgoing ramp.
+            tail.curve = 0;
+            tail.rampSpan.reset();
+        }
+    }
     if (candidate.empty() && tick > 0) {
         // Before the first stored point the shared clock holds its BPM.
         const auto firstBpm = TempoMap::fromRows(playbackModel_.tempo).bpmAt(0);
