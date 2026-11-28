@@ -43,6 +43,7 @@
 #include "adi/ui/automation_override.hpp"
 #include "knobs_device.hpp"
 #include "mix_seek_fixture.hpp"
+#include "session_view_window_fixture.hpp"
 #include "ui_picture_compare.hpp"
 #include "ui_test_hygiene.hpp"
 #include "temp_directory.hpp"
@@ -29176,6 +29177,12 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (appearance settings components)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--session-view-only") {
+        // The Session View's panel, painted in software with no native peer (TM-SV-05).
+        trace("sessionViewWindow", [&] { adi::uitest::sessionViewWindowChecks(check); });
+        std::printf("%d checks, %d failures (Session View)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--arrangement-components-only") {
         // These fixtures render components in software and do not create a native peer.
         trace("arrangementRulerAndGrid", [&] { arrangementRulerAndGrid(commands, temp.path()); });
@@ -33072,6 +33079,7 @@ int main(int argc, char **argv) {
                 juce::PNGImageFormat{}.writeImageToStream(linkImage, *stream);
         }
     }
+    trace("sessionViewWindow", [&] { adi::uitest::sessionViewWindowChecks(check); });
     trace("firstRunAudioInput", [&] { firstRunAudioInput(temp.path()); });
     trace("playbackProblemNotices", [&] { playbackProblemNotices(commands, temp.path()); });
     trace("arrangementRulerAndGrid", [&] { arrangementRulerAndGrid(commands, temp.path()); });

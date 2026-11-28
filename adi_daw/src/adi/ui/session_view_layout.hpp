@@ -19,6 +19,7 @@
 // - the mixer part (In/Out, Sends, Mixer) below, the existing mixer strips under the same columns.
 #pragma once
 
+#include "adi/ui/session_view_commands.hpp" // MainView
 #include "adi/ui/session_view_model.hpp"
 
 #include <cstddef>
