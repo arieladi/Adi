@@ -4355,19 +4355,28 @@ void linkedLongPagedLegato(bool ramp, LinkedPagedLegato action, bool noGrid = fa
             "Linked Follow prefetch and physical cue admission do no callback allocation or file IO");
 }
 
-void boundedAttachedRawFollow(std::string_view mode) {
-    constexpr std::int64_t fileFrames = 200000, sourceOffset = 64000, targetOffset = 145000;
-    constexpr std::int64_t lap = 8200, targetFrames = 16800;
+void attachedRawFollow(std::string_view mode) {
+    constexpr std::int64_t sourceOffset = 64000, targetOffset = 145000;
+    const bool longTarget = mode.starts_with("long-");
+    const bool noPriorBank = mode == "long-no-bank";
+    const bool coldManual = mode == "long-cold";
+    const bool nonLegato = mode == "long-no-legato";
     const bool steady = mode == "steady";
-    const bool performed = mode == "retime";
+    const bool performed = mode == "retime" || mode == "long-retime";
+    // Two quarters on the authored 120-to-140 ramp, or on a performed
+    // 120-to-140 step at half a quarter, rounded to the device sample.
+    const std::int64_t lap = longTarget ? (performed ? 42857 : 42769) : 8200;
+    const std::int64_t targetFrames = longTarget ? 131100 : 16800;
+    const std::int64_t fileFrames = longTarget ? 320000 : 200000;
     const bool badDuration = mode == "duration";
     const bool badWindow = mode == "window";
     const bool staleFrames = mode == "stale-frames";
     const bool shortData = mode == "short-wav";
     const bool staleRate = mode == "stale-rate";
     const bool wrongFileMetadata = staleFrames || shortData || staleRate;
-    const bool refuses = badDuration || badWindow || wrongFileMetadata;
-    const auto stopAt = refuses ? lap - 137 : mode == "stop" ? lap + 3137 : targetFrames;
+    const bool refuses = badDuration || badWindow || wrongFileMetadata || noPriorBank || nonLegato;
+    const bool needStop = mode == "stop" || mode == "long-ramp" || refuses || coldManual;
+    const auto stopAt = refuses || coldManual ? lap - 137 : needStop ? lap + 3137 : targetFrames;
     std::vector<float> source(static_cast<std::size_t>(fileFrames));
     for (std::size_t i = 0; i < source.size(); ++i)
         source[i] = (static_cast<float>(i) + 1.f) / 524288.f;
@@ -4426,11 +4435,17 @@ void boundedAttachedRawFollow(std::string_view mode) {
             absolute.bind(2,clip);
             absolute.exec();
         };
-        add(101,10,201,sourceOffset,lap,170833333,false);
+        const auto ns = [](std::int64_t frames) {
+            return std::llround(static_cast<long double>(frames) * 1000000000 / rate);
+        };
+        add(101,10,201,sourceOffset,lap,ns(lap),false);
         add(102,20,wrongFileMetadata ? 202 : 201,badWindow ? fileFrames - 4096 : targetOffset,targetFrames,
-            badDuration ? 350020833 : 350000000,true);
-        db.exec("UPDATE clip_launch SET follow_enabled=1,follow_linked=1,follow_a=4 WHERE clip_id=101;"
-                "UPDATE clip_launch SET launch_quant=1 WHERE clip_id=102");
+            ns(targetFrames + (badDuration ? 1 : 0)),!nonLegato);
+        if (!coldManual)
+            db.exec("UPDATE clip_launch SET follow_enabled=1,follow_linked=1,follow_a=4 WHERE clip_id=101");
+        SQLite::Statement targetGrid(db,"UPDATE clip_launch SET launch_quant=? WHERE clip_id=102");
+        targetGrid.bind(1,static_cast<int>(longTarget && !coldManual ? LaunchQuantization::Half : LaunchQuantization::None) + 1);
+        targetGrid.exec();
     }
     store.reset();
     StoreError error{};
@@ -4442,34 +4457,54 @@ void boundedAttachedRawFollow(std::string_view mode) {
     const auto project = readClipProject(*store,rows,true);
     auto clock = TempoMap::fromRows(rows.tempo);
     std::vector<std::string> problems;
-    const auto prepared = prepareStoredLaunchProject(*project,clock,rate,2,blockFrames,1,problems);
+    const auto prepared = prepareStoredLaunchProject(*project,clock,rate,2,blockFrames,1,problems,
+        kSessionResidentPcmBudget,{}, {},{},longTarget && !noPriorBank);
     const auto* exactSource = prepared ? prepared->clip(101) : nullptr;
     const auto* exactTarget = prepared ? prepared->clip(102) : nullptr;
     auto* sourceReader = exactSource ? exactSource->pageReader() : nullptr;
     auto* targetReader = exactTarget ? exactTarget->pageReader() : nullptr;
-    const bool sourceReady = sourceReader && exactSource->frames() == lap &&
+    const bool sourceReady = sourceReader && exactSource->frames() == static_cast<std::uint64_t>(lap) &&
         sourceReader->matchesFormat(rate,2,blockFrames) && sourceReader->allPhysicalPhasesPrimed(101);
-    const bool targetReady = targetReader && exactTarget->frames() == targetFrames &&
-        targetReader->matchesFormat(rate,2,blockFrames) && targetReader->allPhysicalPhasesPrimed(102);
-    bool exactCue = false, rejectsPastEnd = false;
+    const bool targetReady = targetReader && exactTarget->frames() == static_cast<std::uint64_t>(targetFrames) &&
+        targetReader->matchesFormat(rate,2,blockFrames) &&
+        targetReader->allPhysicalPhasesPrimed(102) == !longTarget;
+    bool exactCue = false, rejectsPastEnd = false, coldCue = false, warmStart = false;
     if (targetReady) {
         const audio::CallbackScope callback;
-        if (targetReader->reserveCue(102,lap,blockFrames,false) && targetReader->read(102,lap,blockFrames)) {
+        coldCue = !targetReader->reserveCue(102,lap,blockFrames,false);
+        if (!coldCue && targetReader->read(102,lap,blockFrames)) {
             const auto channel = targetReader->channel(0);
             exactCue = channel.size() == blockFrames && std::equal(channel.begin(),channel.end(),source.begin()+targetOffset+lap);
         }
         targetReader->releaseCue(102);
         rejectsPastEnd = !targetReader->reserveCue(102,targetFrames,blockFrames,false);
         targetReader->releaseCue(102);
+        if (longTarget && targetReader->reserveCue(102,0,blockFrames,false) && targetReader->read(102,0,blockFrames)) {
+            const auto channel = targetReader->channel(0);
+            warmStart = channel.size() == blockFrames && std::equal(channel.begin(),channel.end(),source.begin()+targetOffset);
+        }
+        targetReader->releaseCue(102);
     }
-    std::printf("Prepared %.*s: source %d, target %d, inherited cue exact %d, past End rejected %d, diagnostics %zu\n",
-        static_cast<int>(mode.size()),mode.data(),sourceReady,targetReady,exactCue,rejectsPastEnd,problems.size());
+    std::printf("Prepared %.*s: source %d, target %d, warm Start %d, inherited cue exact %d, cold %d, past End rejected %d, diagnostics %zu\n",
+        static_cast<int>(mode.size()),mode.data(),sourceReady,targetReady,warmStart,exactCue,coldCue,rejectsPastEnd,problems.size());
     if (refuses) {
         const std::string_view diagnostic = shortData ? "clips#102: source window outside audio; silent"
             : wrongFileMetadata ? "Session clips#102: opened PCM does not match its native attachment"
+            : noPriorBank ? "Session clips#102: Session unwarped source needs an identical running page bank"
             : "Session clips#102: Session audio requires a constant prepared tempo";
         require(sourceReady && !exactTarget && problems.size() == 1 && problems.front() == diagnostic,
                 "saved geometry and actual native PCM must both cover the complete attachment");
+    }
+    if (noPriorBank) return;
+    if (mode == "long-retime" && targetReady) {
+        auto stepClock = clock;
+        stepClock.events.push_back({quarter/2,140,0});
+        std::vector<std::string> retimeProblems;
+        const auto retimed = prepareStoredLaunchProject(*project,stepClock,rate,2,blockFrames,1,retimeProblems,
+            kSessionResidentPcmBudget,{}, {},{project.get(),prepared.get()},false);
+        const auto* reused = retimed ? retimed->clip(102) : nullptr;
+        require(reused && reused->pageReader() == targetReader && retimeProblems.empty(),
+                "a performed step keeps the original validated long page reader");
     }
 
     Session session;
@@ -4481,14 +4516,32 @@ void boundedAttachedRawFollow(std::string_view mode) {
     scene(*store,session,10);
     if (performed) {
         playback.through(1000);
-        require(session.setExternalTempoAt(*store,90,quarter/8),"slow the stable running raw slot with a performed step");
+        require(session.setExternalTempoAt(*store,longTarget ? 140 : 90,longTarget ? quarter/2 : quarter/8),
+                "retime the stable running raw slot with a performed step");
+    }
+    if (coldManual) {
+        const auto pressAt = lap - 2000;
+        playback.through(pressAt);
+        const auto old = trackState(session);
+        OpRequest press;
+        press.opType = "session.launchClip";
+        press.payload = {{"track",1},{"scene",20},{"clip",102},{"incarnation",session.launchIncarnation()}};
+        require(OpJournal(*store).commit(press).ok,"press the manual None target at a cold late cue");
+        playback.through(pressAt+64);
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        require(OpJournal(*store).commit(press).ok,"press again within the same cold source page");
+        playback.through(pressAt+128);
+        const auto after = trackState(session);
+        require(old.run != 0 && after.run == old.run && after.clip == 101 && playback.count == 1 &&
+                after.queued.action == LaunchQueuedAction::None,
+                "manual None refuses the cold cue without fetching it or scheduling a deferred launch");
     }
     playback.through(lap-257);
     const auto initial = trackState(session);
     const auto step = session.beginRender().bpmAtTick(quarter);
     playback.through(stopAt);
     const auto beforeStop = trackState(session);
-    if (mode == "stop" || refuses) {
+    if (needStop) {
         OpRequest stop;
         stop.opType = "session.stopTrack";
         stop.payload = {{"track",1},{"incarnation",session.launchIncarnation()}};
@@ -4504,21 +4557,24 @@ void boundedAttachedRawFollow(std::string_view mode) {
             break;
         }
     }
-    const auto count = refuses ? std::size_t{2} : std::size_t{3};
+    const auto count = refuses || coldManual ? std::size_t{2} : std::size_t{3};
     const auto oldStop = playback.count == count ? playback.edges[count-1].sample : -1;
     std::printf("Linked %.*s: launch edges %zu, next clip %lld at %lld, Stop %lld, first PCM mismatch %lld, alloc %u, IO %u\n",
         static_cast<int>(mode.size()),mode.data(),playback.count,
         static_cast<long long>(playback.edges[1].newClip),static_cast<long long>(playback.edges[1].sample),
         static_cast<long long>(oldStop),static_cast<long long>(mismatch),callbackAllocations,audio::callbackFileIo.load());
-    require(step == (steady ? 120 : performed ? 90 : 140) && (steady || sourceReady) &&
+    require(step == (steady ? 120 : performed && !longTarget ? 90 : 140) && (steady || sourceReady) &&
             initial.clip == 101 && initial.queued.action == LaunchQueuedAction::None &&
             mismatch == -1 && playback.count == count && playback.edges[0].sample == 0 &&
             oldStop == stopAt && trackState(session).clip == 0 && callbackAllocations == 0 && audio::callbackFileIo == 0,
             "the stored raw Session preserves exact output and physical Stop on the varying clock");
     if (!refuses) {
-        require((steady || (targetReady && exactCue && rejectsPastEnd)) && problems.empty() && session.problems().empty() && beforeStop.clip == 102 &&
-                playback.edges[1].newClip == 102 && playback.edges[1].sample == lap,
-                "private Linked Follow starts at the inherited local raw frame after the outgoing physical lap");
+        require((steady || (targetReady && (longTarget ? coldCue && warmStart : exactCue) && rejectsPastEnd)) &&
+                problems.empty() && session.problems().empty(),"prepare exactly the short window or saved long Start");
+        if (!coldManual) {
+            require(beforeStop.clip == 102 && playback.edges[1].newClip == 102 && playback.edges[1].sample == lap,
+                    "private Linked Follow leases its exact inherited frame on the physical lap and grid boundary");
+        }
     }
 }
 
@@ -5007,7 +5063,7 @@ void heldRepeatProtectsSavedStart() {
 
 int main(int argc, char** argv) {
     try {
-        if (argc > 1) { boundedAttachedRawFollow(argv[1]); return 0; }
+        if (argc > 1) { attachedRawFollow(argv[1]); return 0; }
         const auto resident = exercise();
         require(exercise(false, 7) == resident,
             "resident Re-Pitch follows the same ramp and Legato phase with a saved pitch edit");
@@ -5105,8 +5161,9 @@ int main(int argc, char** argv) {
             coldPhysicalPagedLegato(stop);
         }
         for (const auto* mode : {"steady", "natural", "stop", "retime", "duration", "window",
-                                "stale-frames", "short-wav", "stale-rate"})
-            boundedAttachedRawFollow(mode);
+                                "stale-frames", "short-wav", "stale-rate", "long-ramp", "long-retime",
+                                "long-cold", "long-no-bank", "long-no-legato"})
+            attachedRawFollow(mode);
         linkedLongPagedLegato(false,LinkedPagedLegato::Follow);
         linkedLongPagedLegato(true,LinkedPagedLegato::Follow);
         linkedLongPagedLegato(true,LinkedPagedLegato::EarlierUser);
