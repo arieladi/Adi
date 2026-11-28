@@ -241,6 +241,8 @@ The first slice touched `src/adi/engine/clip_playback.cpp` for source demand, pa
 
 | TM-WT-04 two through four native End-driven Repeat resets | Enter the same exact two-window proof whenever natural End repeats at least twice in the callback. Keep the scheduled subdivision threshold. | The focused saved cases reproduce 2,100-, 1,500-, and 1,100-frame intervals, exact natural Release endpoints and a cropped-reader tied Stop. Cold saved Start preserves the outgoing PCM. Restoring only the old count threshold reproduces the false switch. The complete focused persisted target and strict portable syntax passed. | Local `c5400fd7c`. Exact whole gate and publishing pending. |
 
+| TM-TT-01 pending clip launch through an external tempo splice | Queue a Quarter clip on the stored linear ramp before applying either faster or slower performed tempo within the unfinished interval. | The focused 48 kHz test keeps the authored tick at quarter two. Its pre-edit deadline 54,925 moves to 53,217 at 150 BPM or 64,189 at 70 BPM. There is exactly one stereo transition at the new sample, every prelaunch frame stays silent, and both stored tempo rows keep their original values. Zero callback allocations and file I/O. | Local `6549bc502`. Exact whole gate and publishing pending. |
+
 ## For win and remaining integration
 
 - TM-TT-01 is stacked on this chain from `engine/tm-tt01-tempo-ramps-current` at `7c37df259`. Land the dependency ahead of or with this chain. `src/adi/engine/tempo_map.cpp` shares its ramp integral with the Warp index. `src/adi/render/queue.cpp` propagates named clip failures.
