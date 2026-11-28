@@ -28,7 +28,9 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <span>
 #include <optional>
 #include <string>
 #include <utility>
@@ -1318,6 +1320,78 @@ void fragmentaryBarRepair() {
     }
 }
 
+// Delete Clip takes the lanes the clip itself owns (owner_kind 'clip'), which
+// no foreign key removes; Undo and Redo compare every stored row. A split
+// keeps the lane on the left piece. A clip.delete logged before such lanes were
+// captured keeps its recorded meaning: its Redo leaves them, so its Undo can
+// still restore everything.
+void clipOwnedLaneDeletion() {
+    const auto orphans=[](Store& store) {
+        return store.db().execAndGet("SELECT COUNT(*) FROM automation_lanes WHERE owner_kind='clip' AND "
+                                     "owner_id NOT IN (SELECT id FROM clips)").getInt();
+    };
+    const auto lane=[](std::int64_t id,std::int64_t clip) {
+        OpRequest request;request.opType="automation.createLane";
+        request.payload={{"id",id},{"row",{{"id",id},{"owner_kind","clip"},{"owner_id",clip},{"param_ref","gain"},
+            {"param_name","Gain"},{"time_base",0},{"value_domain","normalized"},{"unit",""},{"default_value",0.5},
+            {"min_value",nullptr},{"max_value",nullptr},{"enabled",1},{"visible",0},{"height",0}}}};
+        return request;
+    };
+    const auto deletion=[](std::int64_t clip) {
+        OpRequest request;request.opType="clip.delete";request.payload={{"id",clip}};return request;
+    };
+    {
+        Project p;
+        check(OpJournal(*p.store).commit(lane(501,8)).ok,"a lane owned by a clip is created");
+        p.store->db().exec("INSERT INTO automation_data(id,lane_id,clip_id,data) VALUES(601,501,NULL,X'00')");
+        const auto before=digestProject(*p.store).text;
+        check(OpJournal(*p.store).commit(deletion(8)).ok && orphans(*p.store)==0,
+              "Delete Clip takes the lanes the clip owns with it");
+        const auto after=digestProject(*p.store).text;
+        check(History(*p.store).undo().ok && digestProject(*p.store).text==before,
+              "Undo of Delete Clip brings back the clip and its own lane, row for row");
+        check(History(*p.store).redo().ok && digestProject(*p.store).text==after && orphans(*p.store)==0,
+              "Redo of Delete Clip takes them again, row for row");
+    }
+    {
+        Project p;
+        check(OpJournal(*p.store).commit(lane(502,7)).ok,"a lane owned by a clip is created");
+        const auto split=clip_edit::prepareSplit(*p.store,7,17,{0,2882880},48000);
+        check(split.ok && clip_edit::commitPrepared(*p.store,split).ok &&
+              p.store->db().execAndGet("SELECT owner_id FROM automation_lanes WHERE id=502").getInt64()==7 &&
+              p.store->db().execAndGet("SELECT COUNT(*) FROM automation_lanes").getInt()==1,
+              "a split keeps the clip's own lane on the left piece and gives the right piece none");
+    }
+    {
+        // A log written before: its recorded inverse has no lanes.
+        Project p;
+        check(OpJournal(*p.store).commit(lane(503,8)).ok,"a lane owned by a clip is created");
+        const auto before=digestProject(*p.store).text;
+        const auto removed=OpJournal(*p.store).commit(deletion(8));
+        check(removed.ok,"Delete Clip commits");
+        if(!removed.ok)return;
+        auto& db=p.store->db();
+        SQLite::Statement read(db,"SELECT inverse FROM ops WHERE seq=?");read.bind(1,removed.seqs.back());
+        check(read.executeStep(),"the deletion's inverse is logged");
+        const auto* bytes=static_cast<const std::byte*>(read.getColumn(0).getBlob());
+        std::string error;const std::span<const std::byte> logged(bytes,static_cast<std::size_t>(read.getColumn(0).getBytes()));
+        auto inverse=decodeFromLog(logged,error);
+        read.reset();
+        check(inverse && inverse->contains("owned_lanes"),"the inverse records the clip's own lane");
+        if(!inverse)return;
+        inverse->erase("owned_lanes");
+        // The deletion of an older build left the lane where it was.
+        check(History(*p.store).undo().ok,"Undo before writing the older log");
+        const auto legacy=encodePayload(*inverse);
+        SQLite::Statement replace(db,"UPDATE ops SET inverse=? WHERE seq=?");
+        replace.bind(1,legacy.data(),static_cast<int>(legacy.size()));replace.bind(2,removed.seqs.back());replace.exec();
+        check(History(*p.store).redo().ok && db.execAndGet("SELECT COUNT(*) FROM automation_lanes WHERE id=503").getInt()==1,
+              "Redo of an older Delete Clip leaves the lane its Undo cannot restore");
+        check(History(*p.store).undo().ok && digestProject(*p.store).text==before,
+              "and its Undo still restores every stored row");
+    }
+}
+
 void reusedMediaIds() {
     Project p;auto& db=p.store->db();const std::string original(64,'a'),replacement(64,'b');
     SQLite::Statement media(db,"INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(300,?,'original.wav','wav')");
@@ -2140,4 +2214,4 @@ void groupedSplits() {
 }
 } // namespace
 
-int main(){try{authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
