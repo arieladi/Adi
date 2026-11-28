@@ -249,6 +249,7 @@ struct Job {
     AudioRecordingPreview accumulatingPreview;
     bool previewDisabled=false;
     Clock::time_point nextPreview=Clock::time_point::min();
+    std::uint64_t publishedPreviewFrames=0; // writer only
     mutable std::mutex previewMutex;
     std::shared_ptr<const AudioRecordingPreview> publishedPreview;
     bool finalized=false; // written before publishing done
@@ -374,6 +375,7 @@ struct Job {
                 const std::lock_guard lock(previewMutex);
                 publishedPreview.swap(snapshot);
             }
+            publishedPreviewFrames = accumulatingPreview.peaks.frames;
         } catch (...) {
             // Preview publication is optional. A resource failure cannot stop recording.
         }
@@ -459,6 +461,10 @@ struct Job {
                 const auto tail=read.load(std::memory_order_relaxed);
                 if(head==tail) {
                     if(!stopWriter.load(std::memory_order_acquire)) {
+                        // With no new input the newest frames are still shown, one interval late at most.
+                        if(const auto now=Clock::now();
+                           accumulatingPreview.peaks.frames!=publishedPreviewFrames && now>=nextPreview)
+                            publishPreview(now);
                         std::this_thread::sleep_for(std::chrono::milliseconds(1));
                         continue;
                     }
@@ -716,6 +722,12 @@ AudioInputRecorder::AudioInputRecorder():impl_(std::make_unique<Impl>()){}
 AudioInputRecorder::~AudioInputRecorder()=default;
 bool AudioInputRecorder::pending()const noexcept{return static_cast<bool>(impl_->job);}
 std::uint64_t AudioInputRecorder::acceptedFrames()const noexcept{return impl_->job?impl_->job->written.load(std::memory_order_acquire):0;}
+std::uint64_t AudioInputRecorder::queuedFrames()const noexcept {
+    if(!impl_->job)return 0;
+    const auto taken=impl_->job->read.load(std::memory_order_acquire);
+    const auto accepted=impl_->job->written.load(std::memory_order_acquire);
+    return accepted>taken?accepted-taken:0;
+}
 std::shared_ptr<const AudioRecordingPreview> AudioInputRecorder::preview()const noexcept {
     return impl_->job ? impl_->job->latestPreview() : nullptr;
 }

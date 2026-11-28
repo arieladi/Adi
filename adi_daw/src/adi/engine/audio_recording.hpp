@@ -222,6 +222,8 @@ public:
     // Owner-thread status queries.
     [[nodiscard]] bool pending()const noexcept;
     [[nodiscard]] std::uint64_t acceptedFrames()const noexcept;
+    // Accepted frames the writer has not taken from the ring yet.
+    [[nodiscard]] std::uint64_t queuedFrames()const noexcept;
     // Writer-published peaks for the prefix written to every target so far.
     [[nodiscard]] std::shared_ptr<const AudioRecordingPreview> preview()const noexcept;
 private:
