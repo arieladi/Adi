@@ -42,5 +42,11 @@ struct PreparedSampleAssignment {
 // that rewrites the slot's state (its optional `slices` field) and nothing else.
 [[nodiscard]] PreparedSampleAssignment prepareSampleSlices(Store&, std::int64_t device,
     std::int32_t slot, std::span<const std::size_t> frames);
+// SC-482: Simpler's Normalize for OneShot's sample: Sample gain set so the
+// loudest sample of the file (every channel) reaches 0 dBFS, within Gain's
+// range. One Undo step, one device.setParam; the sample itself is untouched.
+// A silent sample refuses.
+[[nodiscard]] PreparedSampleAssignment prepareSampleNormalize(Store&, std::int64_t device,
+    std::int32_t slot);
 [[nodiscard]] CommitResult commitSampleAssignment(Store&,const PreparedSampleAssignment&,Actor=Actor::User);
 }

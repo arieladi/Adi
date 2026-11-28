@@ -264,6 +264,22 @@ void reverseAndCrop() {
     const std::array<std::size_t, 1> past{400};
     check(!prepareSampleSlices(*store, device, 1, past).ok, "a marker past the sample's end refuses");
     check(History(*store).undo().ok && playKey(37) == .5f, "Undo puts the deleted marker back");
+    // SC-482: Normalize. The ramp's loudest sample is 399/400 (either
+    // channel), so Sample gain (canvas id 17, -48..24 dB) rises to
+    // -20 log10(0.9975) dB; the sample and every other control stay.
+    const auto beforeNormalize = slotAudio(*store, device);
+    const auto normalized = prepareSampleNormalize(*store, device, 1);
+    if (!normalized.ok) std::printf("normalize: %s\n", normalized.error.c_str());
+    check(normalized.ok && commitSampleAssignment(*store, normalized).ok &&
+              History(*store).nextUndo()->label == "Normalize Sample Gain",
+          "Normalize is one Undo step");
+    const double want = (-20. * std::log10(static_cast<double>(399.f / 400.f)) + 48.) / 72.;
+    check(std::abs(storedParam(*store, device, "17") - want) < 1e-12 &&
+              slotAudio(*store, device) == beforeNormalize,
+          "Normalize raises Sample gain so the loudest sample reaches 0 dBFS, the sample untouched");
+    check(History(*store).undo().ok && std::abs(storedParam(*store, device, "17") - want) > 1e-6,
+          "Undo puts Sample gain back");
+    check(!prepareSampleNormalize(*store, 999, 1).ok, "Normalize on a missing device refuses");
 }
 #endif
 void callbackRefusal() {

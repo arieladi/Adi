@@ -300,6 +300,45 @@ PreparedSampleAssignment prepareSampleSlices(Store& store, std::int64_t deviceId
     }
     return result;
 }
+PreparedSampleAssignment prepareSampleNormalize(Store& store, std::int64_t deviceId, std::int32_t slot) {
+    PreparedSampleAssignment result;
+    result.deviceId = deviceId;
+    try {
+        if (audio::onAudioThread) throw std::runtime_error("normalizing belongs off the audio thread");
+        if (store.readOnly()) throw std::runtime_error("project is read-only");
+        auto& db = store.db();
+        std::optional<SQLite::Transaction> read;
+        if (sqlite3_get_autocommit(db.getHandle()) != 0) read.emplace(db, SQLite::TransactionBehavior::DEFERRED);
+        if (sampleDeviceUid(store, deviceId) != sampleInstrumentUid)
+            throw std::runtime_error("Normalize acts on OneShot's sample");
+        const auto state = currentSampleState(store, deviceId, slot);
+        if (device::inspectBuiltinSample(state).empty) throw std::runtime_error("the sample slot holds no sample");
+        const auto& bytes = state.at("source_f32le").get_binary();
+        if (bytes.empty() || bytes.size() % 4 != 0) throw std::runtime_error("the sample slot's audio is invalid");
+        // The loudest sample of the whole file, every channel (the region is
+        // not consulted: Live's choice is a reading still to take).
+        double peak = 0;
+        for (std::size_t i = 0; i + 3 < bytes.size(); i += 4) {
+            std::uint32_t bits = 0;
+            for (unsigned k = 0; k < 4; ++k) bits |= static_cast<std::uint32_t>(bytes[i + k]) << (8 * k);
+            const double x = std::abs(static_cast<double>(std::bit_cast<float>(bits)));
+            if (std::isfinite(x)) peak = std::max(peak, x);
+        }
+        if (!(peak > 0)) throw std::runtime_error("a silent sample cannot be normalized");
+        const auto declarations = device::parsePdDeclarations(builtinDeclarations(sampleInstrumentUid));
+        const auto& gain = declared(declarations, "Sample gain");
+        const double level = std::clamp(-20. * std::log10(peak), gain.min, gain.max);
+        result.requests.push_back(setParamRequest(deviceId, gain, (level - gain.min) / (gain.max - gain.min)));
+        result.sourceFile = media::pathUtf8(store.path());
+        result.options.expectHead.emplace(OpJournal(store).headSeq());
+        for (auto& request : result.requests) request.label = "Normalize Sample Gain";
+        result.ok = true;
+    } catch (const std::exception& error) {
+        result = {};
+        result.error = error.what();
+    }
+    return result;
+}
 CommitResult commitSampleAssignment(Store& store,const PreparedSampleAssignment& prepared,Actor actor) {
     CommitResult result;
     if(audio::onAudioThread){result.error="sample assignment belongs off the audio thread";return result;}
