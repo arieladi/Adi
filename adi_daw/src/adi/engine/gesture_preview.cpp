@@ -584,6 +584,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         timing->outputSlice64.resize(timing->outputSlice.size());
         owner->prepareSourceReadiness(*timing, *out->clips);
         auto sample=[&](std::int64_t tick){
+            if (const auto held = timing->tempoClock.exactPrefixSample(tick)) return *held;
             const long double value=static_cast<long double>(timing->tempoClock.ticksToSeconds(tick))*owner->spec_.sampleRate;
             if(!std::isfinite(value) || value<0 || value>static_cast<long double>(std::numeric_limits<std::int64_t>::max()))
                 throw std::runtime_error("preview transport time is unrepresentable");

@@ -151,6 +151,25 @@ long double interpolateSecondsPosition(long double seconds, const auto& ticksAtS
 }
 }  // namespace
 
+std::optional<TempoFrameProjection> projectFixedTempoFrame(std::int64_t ticks, double rate, double bpm) noexcept {
+    if (ticks < 0 || !(rate >= 1 && rate <= 768000 && rate == std::trunc(rate)) ||
+        !(bpm >= 1 && bpm < 1000 && bpm == std::trunc(bpm))) return std::nullopt;
+    constexpr std::int64_t limit = std::int64_t{1} << 50;
+    const auto numerator = static_cast<std::int64_t>(rate) * 60;
+    const auto denominator = textproj::kPPQ * static_cast<std::int64_t>(bpm);
+    // Bound the integer quotient before multiplying. The remainder product
+    // fits for every admitted rate and BPM.
+    const auto whole = ticks / denominator;
+    if (whole > limit / numerator) return std::nullopt;
+    const auto fraction = (ticks % denominator) * numerator;
+    const auto floor = whole * numerator + fraction / denominator;
+    const auto remainder = fraction % denominator;
+    if (floor > limit || (floor == limit && remainder != 0)) return std::nullopt;
+    const auto unrounded = static_cast<double>(floor) +
+        static_cast<double>(remainder) / static_cast<double>(denominator);
+    return TempoFrameProjection{unrounded, floor + (remainder >= denominator - remainder ? 1 : 0)};
+}
+
 TempoMap TempoMap::fromRows(std::span<const rows::TempoEvent> rows) {
     TempoMap result;
     result.events.reserve(rows.size() + 1);
@@ -339,6 +358,12 @@ long double WarpArrangementClock::positionAtSeconds(long double seconds) const n
     if (seconds < 0) return seconds * (ticksPerQuarter * bpmAt(0)) / 60;
     return interpolateSecondsPosition(seconds,[this](double value) { return secondsToTicks(value); },
         [this](std::int64_t tick) { return ticksToSeconds(tick); });
+}
+
+std::optional<std::int64_t> WarpArrangementClock::exactPrefixSample(std::int64_t tick) const noexcept {
+    if (const auto frame = projectFixedTempoFrame(tick,sampleRate_,fixedBpmForInterval(0,tick)))
+        return frame->rounded;
+    return std::nullopt;
 }
 
 double WarpArrangementClock::frameAtTick(double tick) const noexcept {

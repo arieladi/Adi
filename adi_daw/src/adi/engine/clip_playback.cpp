@@ -1110,8 +1110,12 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                 const auto ticks=row.lengthTicks.value_or(0);
                 if(ticks<0 || origin>std::numeric_limits<std::int64_t>::max()-ticks) throw std::runtime_error("invalid clip duration");
                 endTicks+=ticks;
-                clip->start=samples(originSeconds,rate);
-                clip->end=samples(warpClock.ticksToSeconds(endTicks),rate);
+                const auto sampleAtTick = [&](std::int64_t tick) {
+                    if (const auto held = warpClock.exactPrefixSample(tick)) return *held;
+                    return samples(warpClock.ticksToSeconds(tick),rate);
+                };
+                clip->start=sampleAtTick(origin);
+                clip->end=sampleAtTick(endTicks);
             } else {
                 const auto nanos=row.lengthNs.value_or(0);
                 if(beginNs<0 || nanos<0 || beginNs>std::numeric_limits<std::int64_t>::max()-nanos)
