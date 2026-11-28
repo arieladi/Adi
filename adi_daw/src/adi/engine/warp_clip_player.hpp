@@ -157,7 +157,13 @@ private:
 
     [[nodiscard]] std::int64_t endFrame(double origin) const noexcept {
         if (loopLength_ > 0) return std::numeric_limits<std::int64_t>::max();
-        return std::llround(std::clamp(tempo_.frameAtTick(origin + endTick_), -0x1p50, 0x1p50));
+        const auto tick = origin + endTick_;
+        // Compute an integral held-clock End on the same nearest-sample
+        // boundary as Arrangement placement. This runs at prepare or launch.
+        if (tick >= 0 && tick < 0x1p63 && tick == std::trunc(tick)) {
+            if (const auto held = tempo_.exactPrefixSample(static_cast<std::int64_t>(tick))) return *held;
+        }
+        return std::llround(std::clamp(tempo_.frameAtTick(tick), -0x1p50, 0x1p50));
     }
 
     [[nodiscard]] std::int64_t lapBoundary(Placement placement, double lap) const noexcept {
