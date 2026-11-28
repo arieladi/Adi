@@ -1801,10 +1801,8 @@ bool ArrangementView::selectLoop() {
     changed();
     return true;
 }
-namespace {
-bool supportsTakeLanes(const engine::TrackNode *track) {
+bool ArrangementView::supportsTakeLanes(const engine::TrackNode *track) {
     return track && (track->kind == "audio" || track->kind == "midi" || track->kind == "instrument");
-}
 }
 bool ArrangementView::toggleTakeLanes(std::int64_t track) {
     if (!supportsTakeLanes(reader().findTrack(track)))
@@ -7217,10 +7215,11 @@ bool ArrangementCanvas::automationKeyPressed(const juce::KeyPress &key) {
 }
 
 bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
+    const auto command = view.root.commands().manager.getKeyMappings()->findCommandForKeyPress(pressed);
+    if (command == AppCommands::ShowTakeLanes || command == AppCommands::InsertTakeLane)
+        return view.root.keyPressed(pressed);
     const auto takeKey = pressed.getKeyCode();
     const auto takeMods = pressed.getModifiers();
-    if ((takeKey == 'u' || takeKey == 'U') && takeMods.isCommandDown() && takeMods.isAltDown())
-        return view.toggleTakeLanes(view.geometry.selection.track);
     if (view.takeSelection && !takeMods.isAnyModifierKeyDown()) {
         if (takeKey == 't' || takeKey == 'T')
             return view.toggleTakeAudition(view.takeSelection->track, view.takeSelection->lane);

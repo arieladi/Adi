@@ -14371,9 +14371,9 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
 #endif
     const auto rowWithoutTakes = geo.rowTop(root.reader(), 2);
     const juce::KeyPress show('u', command | juce::ModifierKeys::altModifier, 0);
-    check(headers.keyPressed(show) && geo.rowTop(root.reader(), 2) ==
+    check(root.keyPressed(show) && geo.rowTop(root.reader(), 2) ==
               rowWithoutTakes + 2 * ArrangementGeometry::takeLaneHeight,
-          "SC-253: Show Take Lanes exposes both passes before the next track");
+          "SC-253: the global Show Take Lanes shortcut exposes both passes before the next track");
     const auto firstLaneY = geo.rowTop(root.reader(), 1) + geo.heightFor(1) + 5;
     const auto secondLaneY = firstLaneY + ArrangementGeometry::takeLaneHeight;
     const auto click = [](auto &component, int x, int y) {
@@ -14437,6 +14437,17 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     check(insert && root.reader().findTrack(1)->takeLanes.size() == 3 &&
               geo.rowTop(root.reader(), 2) == rowWithoutTakes + 3 * ArrangementGeometry::takeLaneHeight,
           "SC-253: Insert Take Lane adds a visible empty row through the peerless header menu");
+
+    const juce::KeyPress insertShortcut('t', juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier, 0);
+    check(root.keyPressed(insertShortcut), "SC-253: Alt+Shift+T invokes the global Insert Take Lane command");
+    root.frame();
+    check(root.reader().findTrack(1)->takeLanes.size() == 4 &&
+              geo.rowTop(root.reader(), 2) == rowWithoutTakes + 4 * ArrangementGeometry::takeLaneHeight,
+          "SC-253: the shortcut inserts another visible take lane through the landed edit");
+    check(root.command(AppCommands::Undo), "SC-253: Undo the shortcut insertion in one step");
+    root.frame();
+    check(root.reader().findTrack(1)->takeLanes.size() == 3,
+          "SC-253: Undo preserves the lanes that preceded the shortcut insertion");
     check(headers.keyPressed(show) && geo.rowTop(root.reader(), 2) == rowWithoutTakes,
           "SC-253: Hide Take Lanes restores the normal track layout");
 
@@ -29532,7 +29543,8 @@ int main(int argc, char **argv) {
                       C::ToggleCollectionRed == C::ToggleFavorite + 1 && C::ToggleCollectionGray == C::ToggleCollectionRed + 6 &&
                       C::ReverseAudio == C::ToggleCollectionGray + 1 &&
                       C::LockEnvelopes == C::ReverseAudio + 1 && C::OpenBackup == C::LockEnvelopes + 1 &&
-                      C::LastId == C::OpenBackup,
+                      C::ShowTakeLanes == C::OpenBackup + 1 && C::InsertTakeLane == C::ShowTakeLanes + 1 &&
+                      C::LastId == C::InsertTakeLane,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -29540,7 +29552,8 @@ int main(int argc, char **argv) {
                   "Arrangement Record, Delay Compensation, Delete Automation, Arm Selected Tracks, "
                   "Volume, Pan and Meters, Switch Clip and Device Views, Arrangement Record (Alternate Start), "
                   "Computer MIDI Keyboard, MIDI import and export, About, Audio Import, Browser Preview controls, "
-                  "Hot-Swap, Manage Project Files, the Favorite and Collection commands, Reverse Clip(s), Lock Envelopes, and Open Backup");
+                  "Hot-Swap, Manage Project Files, the Favorite and Collection commands, Reverse Clip(s), Lock Envelopes, "
+                  "Open Backup, Show Take Lanes and Insert Take Lane");
             // The Note Editor's commands, the last ids: named in the table's order, each on the editor's key.
             {
                 const auto named = [&](int id) {
@@ -29639,10 +29652,12 @@ int main(int argc, char **argv) {
                       view.current()->findTrack(victim) != nullptr,
                   "and undo brings the track back");
         }
-        check(items("Create") == std::vector<int>{C::InsertAudioTrack, C::InsertMidiTrack, C::InsertReturnTrack, 0,
-                                                  C::InsertMidiClip, C::ImportMidiFile, C::ImportAudioFile, 0, C::InsertTimeSignatureChange, 0, C::AddLocator,
-                                                  C::DeleteLocator, 0, C::CreateFade, C::DeleteFades},
-              "the Create menu inserts tracks, returns too (§18.4), then an empty MIDI clip, a MIDI file or an audio file, then a time signature "
+        check(items("Create") == std::vector<int>{C::InsertAudioTrack, C::InsertMidiTrack, C::InsertReturnTrack,
+                                                  C::InsertTakeLane, 0, C::InsertMidiClip, C::ImportMidiFile, C::ImportAudioFile,
+                                                  0, C::InsertTimeSignatureChange, 0, C::AddLocator, C::DeleteLocator, 0,
+                                                  C::CreateFade, C::DeleteFades},
+              "the Create menu inserts tracks, returns too (§18.4), then a take lane, an empty MIDI clip, a MIDI file "
+              "or an audio file, then a time signature "
               "change (§6.5), then Add and Delete Locator (§6.4), then Create Fade In/Out and Delete "
               "Fades/Crossfades (§6.8)");
         check(items("Navigate") == std::vector<int>{C::FocusControlBar, C::FocusArrangement, C::FocusClipView,

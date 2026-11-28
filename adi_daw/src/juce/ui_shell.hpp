@@ -213,7 +213,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         ReverseAudio,      // Reverse Clip(s) in the Arrangement, R (manual 6.9)
         LockEnvelopes,
         OpenBackup,
-        LastId = OpenBackup
+        ShowTakeLanes,
+        InsertTakeLane,
+        LastId = InsertTakeLane
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();

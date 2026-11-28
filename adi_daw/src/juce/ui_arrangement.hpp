@@ -748,6 +748,7 @@ class ArrangementView final : public juce::Component {
     // A track header's menu: Insert Audio and MIDI Track; with a track selected, Rename, Delete, Group
     // and Ungroup, then Live's clip colour assignment and colour chooser (manual 8.1.1.3, 18.3).
     juce::PopupMenu headerMenu(std::int64_t contextTrack = 0);
+    static bool supportsTakeLanes(const engine::TrackNode *track);
     bool toggleTakeLanes(std::int64_t track);
     bool insertTakeLane(std::int64_t track);
     bool toggleTakeAudition(std::int64_t track, std::int64_t lane);
