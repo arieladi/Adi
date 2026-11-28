@@ -84,7 +84,7 @@ struct Song {
         store.reset();
         StoreError error{};
         store = Store::open(path(), error);
-        if (!store) throw std::runtime_error("the song did not reopen: " + toString(error));
+        if (!store) throw std::runtime_error(std::string("the song did not reopen: ") + toString(error));
     }
 };
 
