@@ -5,6 +5,7 @@
 #include "adi/engine/clip_details.hpp"
 #include "adi/engine/launch_gestures.hpp"
 #include "adi/engine/project_view.hpp"
+#include "adi/engine/curves.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/engine/midi_input_capture.hpp"
 #include "adi/engine/midi_hardware.hpp"
@@ -2175,6 +2176,85 @@ void sessionControllerRamps() {
     }
 }
 
+void sessionControllerHeldPrefix() {
+    constexpr auto quarter = textproj::kPPQ;
+    constexpr auto tie = std::int64_t{37180};
+    constexpr auto rampStart = quarter / 8;
+    constexpr auto rampEnd = quarter / 4;
+    constexpr auto rampMiddle = (rampStart + rampEnd) / 2;
+    constexpr auto heldCadence = std::int64_t{192};
+    constexpr auto rampCadence = std::int64_t{4992};
+    constexpr auto absoluteCadence = std::int64_t{320};
+    constexpr double absoluteStartSample = 227.6001;
+    constexpr double sampleAtRampStart = 4410;
+    constexpr double exactTieSample = 227.5;
+    constexpr auto linear = static_cast<std::uint8_t>(CurveShape::Linear);
+    for (const bool ramp : {false,true}) {
+        Fixture f(44100,257);
+        f.clip(1,tie,quarter / 32,quarter / 2);
+        f.store->db().exec("INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) "
+                           "VALUES(2,1,'midi',1,5161000,10000000)");
+        f.store->db().exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,75,0)");
+        if (ramp)
+            f.store->db().exec("INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(720720,75,1),(1441440,150,0)");
+        const auto write = [&](int cc, std::span<const controllers::Point> points, int clip = 1) {
+            const auto prepared = controllers::prepareWrite(*f.store,clip,3,cc,points);
+            if (!prepared.ok || !controllers::commitPrepared(*f.store,prepared).ok)
+                throw std::runtime_error("held-prefix controller prepare/commit");
+        };
+        for (int index = 0; index < 3; ++index) {
+            const std::array points{controllers::Point{0,0,.25,0,linear},controllers::Point{0,tie+index-1,.75}};
+            write(17+index,points);
+        }
+        const std::array interior{controllers::Point{0,0,.25},controllers::Point{0,rampMiddle,.75}};
+        write(20,interior);
+        const std::array interpolated{controllers::Point{0,rampStart,.125,0,linear},controllers::Point{0,rampEnd,.875}};
+        write(21,interpolated);
+        const std::array absolute{controllers::Point{0,0,.25,0,linear},controllers::Point{0,tie,.75}};
+        write(22,absolute,2);
+        f.store.reset();
+        StoreError error{};
+        f.store = Store::open(f.dir.path()/"session.adi",error);
+        if (!f.store) throw std::runtime_error("reopen the persisted held-prefix project");
+        f.load();
+        const auto middle = std::llround(ramp ? sampleAtRampStart * (1 + std::log(1.5)) : 6615);
+        while (f.clock <= middle) f.render();
+        const auto heard = std::span(f.instrument->heard).first(f.instrument->count);
+        const auto value = [&](int cc, double target) {
+            return std::ranges::find_if(heard,[&](const Heard& item) {
+                const auto& event = item.e;
+                return event.type == EventType::Controller && event.channel == 3 &&
+                       event.paramId == static_cast<std::uint32_t>(cc) && event.value == target;
+            });
+        };
+        const auto checkCurve = [&](int cc, std::int64_t sample, double expected) {
+            return std::ranges::any_of(heard,[&](const Heard& item) {
+                const auto& event = item.e;
+                return item.clock == sample && event.type == EventType::Controller && event.channel == 3 &&
+                       event.paramId == static_cast<std::uint32_t>(cc) && std::abs(event.value-expected) < 1e-10;
+            });
+        };
+        const auto left = value(17,.75), at = value(18,.75), right = value(19,.75), during = value(20,.75);
+        const auto note = std::ranges::find_if(heard,[](const Heard& item) {return item.e.type == EventType::NoteOn;});
+        const auto position = [&](const auto& found) { return found == heard.end() ? -1LL : static_cast<long long>(found->clock); };
+        check(position(left) == 227 && position(at) == 228 && position(right) == 228,
+              "adjacent saved controller points round around the exact held-prefix half sample");
+        check(at != heard.end() && note != heard.end() && at < note && position(at) == position(note),
+              "the held-prefix controller reaches the instrument at the same sample before its note");
+        check(checkCurve(18,heldCadence,.25 + .5*heldCadence/exactTieSample),
+              "held-prefix control interpolation follows the fractional musical clock");
+        check(checkCurve(22,absoluteCadence,.25 + .5*(absoluteCadence-absoluteStartSample)/exactTieSample),
+              "absolute controller interpolation retains the unrounded musical origin");
+        check(position(during) == middle,"the later saved control reaches its independently integrated ramp sample");
+        const auto elapsed = (rampCadence-sampleAtRampStart)/sampleAtRampStart;
+        check(checkCurve(21,rampCadence,.125 + .75 * (ramp ? std::expm1(elapsed) : elapsed)),
+              "fractional control cadence follows the later tempo integral");
+        std::printf("Controller held prefix %s: adjacent %lld/%lld/%lld, note %lld, later control %lld (expected %lld)\n",
+                    ramp ? "later ramp" : "step only",position(left),position(at),position(right),position(note),
+                    position(during),static_cast<long long>(middle));
+    }
+}
+
 void sessionControllerStepLeadIn() {
     constexpr auto quarter = textproj::kPPQ;
     const std::array points{controllers::Point{0, 0, .25}, controllers::Point{0, quarter / 2, .75}};
@@ -2963,6 +3043,8 @@ int main(int argc,char** argv){
     try { if (only == "all" || only == "pitch-bend") livePitchBendOwnership(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "controller-ramps") sessionControllerRamps(); }
+    catch (const std::exception& e) { check(false, e.what()); }
+    try { if (only == "all" || only == "controller-held-prefix") sessionControllerHeldPrefix(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "controller-step-lead-in") sessionControllerStepLeadIn(); }
     catch (const std::exception& e) { check(false, e.what()); }

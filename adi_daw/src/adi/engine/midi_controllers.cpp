@@ -92,8 +92,12 @@ struct Clock {
         if (tick < 0)
             throw std::runtime_error("negative controller placement");
         const auto sample = [&] {
-            if (ramp)
+            if (ramp) {
+                const auto heldBpm = ramp->fixedBpmForInterval(0,tick);
+                if (const auto held = projectFixedTempoFrame(tick,rate,heldBpm))
+                    return held->unrounded;
                 return ramp->ticksToSeconds(tick) * rate;
+            }
             const auto found = std::upper_bound(steps.begin(), steps.end(), tick,
                 [](std::int64_t value, const Step &step) { return value < step.tick; });
             const auto &step = found == steps.begin() ? steps.front() : *(found - 1);
