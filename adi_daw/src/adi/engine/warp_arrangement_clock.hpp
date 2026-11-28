@@ -21,6 +21,9 @@ struct TempoFrameProjection {
 [[nodiscard]] std::optional<TempoFrameProjection> projectFixedTempoFrame(std::int64_t ticks, double rate,
                                                                       double bpm) noexcept;
 
+// Owner-side proof of the last tick reached by the initial held tempo.
+[[nodiscard]] std::int64_t heldTempoPrefixEnd(const TempoMap&) noexcept;
+
 // A prepared sample-clock index over the effective TempoMap. It shares tempo
 // curve math with TempoMap, with bounded per-frame lookup and inversion.
 class WarpArrangementClock {
@@ -64,6 +67,7 @@ private:
     double leadInBpm_;
     double minimumBpm_ = 0;
     double maximumBpm_ = 0;
+    std::int64_t heldPrefixEnd_;
     std::vector<Segment> segments_;
 };
 
