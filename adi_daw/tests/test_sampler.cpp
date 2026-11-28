@@ -485,6 +485,43 @@ void slotZoneState() {
         check(!bank.loadSlotZones(saved), "a bank-mode Sampler takes no slot table");
     }
 }
+// SC-483 (the zone model spec, its test 7): a new zone table before every
+// block, while all 32 layers take a note each block, allocates nothing on the
+// audio thread (renderSlots counts each block), and the tables published from
+// the message thread are freed there.
+void slotZoneSwaps() {
+    using S = device::Sampler;
+    std::vector<float> ramp(8192);
+    for (std::size_t i = 0; i < ramp.size(); ++i) {
+        ramp[i] = static_cast<float>(i) / 8192.f;
+    }
+    const auto sample = device::OneShot::prepareSample(ramp, 1, 48000);
+    std::array<S::Zone, S::kSlots> plain{}, shaped{};
+    for (std::size_t i = 0; i < S::kSlots; ++i) {
+        shaped[i].root = 48;
+        shaped[i].gainDb = -6;
+        shaped[i].key = {static_cast<double>(i), 127, 0, 0};
+        shaped[i].start = shaped[i].loopStart = .25;
+        shaped[i].loop = true;
+        shaped[i].release = 2;
+        shaped[i].releaseLoop = .5;
+    }
+    const auto d = plainSlots();
+    std::vector<engine::Event> notes;
+    for (int i = 0; i < 200; ++i) {
+        notes.push_back(on(i * 64, 40 + i % 40));
+    }
+    int published = 0;
+    (void)renderSlots(*d, 200 * 64, notes, [&](int at, SlotArray &slots) {
+        for (auto &slot : slots) {
+            slot = {sample.get(), 1};
+        }
+        published += d->publishSlotZones((at / 64) % 2 != 0 ? shaped : plain) ? 1 : 0;
+        d->pumpMainThread();
+    });
+    check(published == 200 && d->slotZones()[5].root == 48,
+          "200 zone tables, one before each block of 32 sounding layers, all take effect");
+}
 // SC-483: Live's Sustain Mode and Release Mode for one sample, the loop fades'
 // law, and Reverse. A ramp again: each frame names the position it read.
 void slotLoops() {
@@ -1059,6 +1096,7 @@ int main(int argc, char **argv) {
     }
     slotMode();
     slotZoneState();
+    slotZoneSwaps();
     slotLoops();
     slotQuality();
     slotPitch();
