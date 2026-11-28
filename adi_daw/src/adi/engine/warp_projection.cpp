@@ -13,16 +13,50 @@ namespace {
 double seconds(const auto& tempo,std::int64_t ticks) noexcept {
     return ticks<0?static_cast<double>(ticks)/textproj::kPPQ*60/tempo.bpmAt(0):tempo.ticksToSeconds(ticks);
 }
-double warpClockFrame(const auto& secondsAt,double originSeconds,std::int64_t origin,std::int64_t tick,double rate) {
+constexpr std::int64_t maxSourceFrames = std::int64_t{1} << 50;
+struct SourceFrame {
+    double unrounded;
+    std::int64_t rounded;
+};
+
+SourceFrame fixedSourceFrame(std::int64_t tick, std::int64_t rate, std::int64_t bpm) {
+    // Form the relative fraction before rounding. With the admitted integral
+    // rates and tempos, the remainder product fits in 64 bits.
+    const auto numerator = rate * 60;
+    const auto denominator = textproj::kPPQ * bpm;
+    const auto whole = tick / denominator;
+    if (whole > maxSourceFrames / numerator)
+        throw std::runtime_error("warp source clock exceeds sample precision");
+    const auto fraction = (tick % denominator) * numerator;
+    const auto floor = whole * numerator + fraction / denominator;
+    const auto remainder = fraction % denominator;
+    if (floor > maxSourceFrames || (floor == maxSourceFrames && remainder != 0))
+        throw std::runtime_error("warp source clock exceeds sample precision");
+    const auto unrounded = static_cast<double>(floor) +
+        static_cast<double>(remainder) / static_cast<double>(denominator);
+    return {unrounded, floor + (remainder >= denominator - remainder ? 1 : 0)};
+}
+
+SourceFrame warpClockFrame(const auto& tempo, std::int64_t origin, std::int64_t tick, double rate,
+                           const auto& fallbackFrame) {
     if(tick<0 || origin>std::numeric_limits<std::int64_t>::max()-tick || !std::isfinite(rate) || rate<=0)
         throw std::runtime_error("warp source clock is outside its supported range");
-    const double value=(secondsAt(origin+tick)-originSeconds)*rate;
-    if(!std::isfinite(value) || value<0 || value>0x1p50)throw std::runtime_error("warp source clock exceeds sample precision");
-    return value;
+    const auto end = origin + tick;
+    if (rate >= 1 && rate <= 768000 && rate == std::trunc(rate)) {
+        const auto bpm = tempo.fixedBpmForInterval(origin, end);
+        if (bpm >= 1 && bpm < 1000 && bpm == std::trunc(bpm))
+            return fixedSourceFrame(tick, static_cast<std::int64_t>(rate), static_cast<std::int64_t>(bpm));
+    }
+    const auto value = fallbackFrame(end);
+    if(!std::isfinite(value) || value<0 || value>static_cast<double>(maxSourceFrames))
+        throw std::runtime_error("warp source clock exceeds sample precision");
+    return {value, std::llround(value)};
 }
-std::int64_t sourceSamples(const auto& tempo,std::int64_t origin,std::int64_t tick,double rate) {
-    const auto secondsAt = [&](std::int64_t position) { return seconds(tempo,position); };
-    return static_cast<std::int64_t>(std::llround(warpClockFrame(secondsAt,secondsAt(origin),origin,tick,rate)));
+std::int64_t sourceSamples(const auto& tempo, std::int64_t origin, std::int64_t tick, double rate) {
+    const auto fallbackFrame = [&](std::int64_t end) {
+        return (seconds(tempo,end) - seconds(tempo,origin)) * rate;
+    };
+    return warpClockFrame(tempo,origin,tick,rate,fallbackFrame).rounded;
 }
 std::vector<audio::WarpAnchor> projectAnchors(std::span<const WarpMarker> markers,const TempoMap& tempo,
                                             const WarpArrangementClock* sharedClock,std::int64_t origin,double rate) {
@@ -60,12 +94,14 @@ std::vector<audio::WarpAnchor> projectAnchors(std::span<const WarpMarker> marker
         return sharedClock ? seconds(*sharedClock,tick) : seconds(tempo,tick);
     };
     const auto originSeconds = secondsAt(origin);
+    const auto fallbackFrame = [&](std::int64_t end) { return (secondsAt(end) - originSeconds) * rate; };
     const auto frameAt = [&](std::int64_t tick) {
-        return warpClockFrame(secondsAt,originSeconds,origin,tick,rate);
+        return sharedClock ? warpClockFrame(*sharedClock,origin,tick,rate,fallbackFrame) :
+                             warpClockFrame(tempo,origin,tick,rate,fallbackFrame);
     };
-    const auto append = [&](const WarpMarker& point, double exactFrame) {
+    const auto append = [&](const WarpMarker& point, SourceFrame target) {
         if(point.sourceFrame<0)throw std::runtime_error("warp source frame is negative");
-        const auto frame=static_cast<std::uint64_t>(std::llround(exactFrame));
+        const auto frame=static_cast<std::uint64_t>(target.rounded);
         if(!result.empty() && (static_cast<std::uint64_t>(point.sourceFrame)<=result.back().sourceFrame || static_cast<std::uint64_t>(frame)<=result.back().outputFrame))
             throw std::runtime_error("warp tempo boundary is below source or output sample precision");
         if (result.size() >= 1000000) throw std::runtime_error("warp tempo projection exceeds the anchor bound");
@@ -75,8 +111,8 @@ std::vector<audio::WarpAnchor> projectAnchors(std::span<const WarpMarker> marker
     // Between tempo boundaries its derivative is monotone, so the largest
     // chord error is at most twice the midpoint error. Keep the generated
     // approximation below half an output frame before rounding anchors.
-    const auto subdivide = [&](auto&& self, const WarpMarker& left, double leftFrame,
-                              const WarpMarker& right, double rightFrame) -> void {
+    const auto subdivide = [&](auto&& self, const WarpMarker& left, SourceFrame leftFrame,
+                              const WarpMarker& right, SourceFrame rightFrame) -> void {
         const auto source = std::midpoint(left.sourceFrame, right.sourceFrame);
         if (source > left.sourceFrame && source < right.sourceFrame) {
             const auto progress = static_cast<long double>(source - left.sourceFrame) /
@@ -84,9 +120,9 @@ std::vector<audio::WarpAnchor> projectAnchors(std::span<const WarpMarker> marker
             const auto tick = left.tick + std::llround(progress * static_cast<long double>(right.tick-left.tick));
             if (tick > left.tick && tick < right.tick) {
                 const auto midFrame = frameAt(tick);
-                const auto rounded = std::llround(midFrame);
-                if (rounded > std::llround(leftFrame) && rounded < std::llround(rightFrame) &&
-                    std::abs(midFrame - std::lerp(leftFrame, rightFrame, static_cast<double>(progress))) > 0.25) {
+                if (midFrame.rounded > leftFrame.rounded && midFrame.rounded < rightFrame.rounded &&
+                    std::abs(midFrame.unrounded - std::lerp(leftFrame.unrounded, rightFrame.unrounded,
+                                                       static_cast<double>(progress))) > 0.25) {
                     const WarpMarker middle{source,tick};
                     self(self,left,leftFrame,middle,midFrame);
                     self(self,middle,midFrame,right,rightFrame);
