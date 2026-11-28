@@ -820,7 +820,7 @@ void repeatedBeatsLegato() {
 enum class NativeLegatoGesture {
     Immediate, HeldImmediate, HeldQuantized, HeldQuantizedAfterWrap, HeldDeferred, HeldImmediateDeferred,
     HeldTwoGridResets, HeldThreeGridResets, HeldFourGridResets, HeldFiveGridResets, HeldSixGridResets,
-    HeldFiveEndResets, HeldSixEndResets
+    HeldTwoEndResets, HeldThreeEndResets, HeldFourEndResets, HeldFiveEndResets, HeldSixEndResets
 };
 
 void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = NativeLegatoGesture::Immediate) {
@@ -829,12 +829,12 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     const bool deferred = gesture == NativeLegatoGesture::HeldDeferred;
     const bool immediateDeferred = gesture == NativeLegatoGesture::HeldImmediateDeferred;
     const bool laterRepeat = deferred || immediateDeferred;
-    const auto endDriven = gesture == NativeLegatoGesture::HeldFiveEndResets || gesture == NativeLegatoGesture::HeldSixEndResets;
-    const auto expectedResets = gesture == NativeLegatoGesture::HeldSixGridResets || gesture == NativeLegatoGesture::HeldSixEndResets ? 6u :
-        gesture == NativeLegatoGesture::HeldFiveGridResets || gesture == NativeLegatoGesture::HeldFiveEndResets ? 5u :
-        gesture == NativeLegatoGesture::HeldFourGridResets ? 4u :
-        gesture == NativeLegatoGesture::HeldThreeGridResets ? 3u : gesture == NativeLegatoGesture::HeldTwoGridResets ? 2u : 0u;
-    const auto nonloopRapid = expectedResets > kMaximumLaunchWarpCueWraps;
+    const auto endDriven = gesture >= NativeLegatoGesture::HeldTwoEndResets && gesture <= NativeLegatoGesture::HeldSixEndResets;
+    const auto gridBurst = gesture >= NativeLegatoGesture::HeldTwoGridResets && gesture <= NativeLegatoGesture::HeldSixGridResets;
+    const auto expectedResets = endDriven
+        ? static_cast<unsigned>(gesture)-static_cast<unsigned>(NativeLegatoGesture::HeldTwoEndResets)+2
+        : gridBurst ? static_cast<unsigned>(gesture)-static_cast<unsigned>(NativeLegatoGesture::HeldTwoGridResets)+2 : 0u;
+    const auto nonloopRapid = endDriven || expectedResets > kMaximumLaunchWarpCueWraps;
     const bool quantized = gesture == NativeLegatoGesture::HeldQuantized || afterWrap || deferred ||
         (expectedResets != 0 && !endDriven);
     constexpr std::int32_t maxFrames = 4096;
@@ -845,7 +845,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     constexpr auto ppq = textproj::kPPQ;
     const std::int64_t framesPerBeat = endDriven ? 5760 : expectedResets == 6 ? 4800 : expectedResets == 5 ? 5760 :
         expectedResets == 4 ? 7200 : expectedResets == 3 ? 9000 : expectedResets == 2 ? 12000 : 24000;
-    const auto endPeriod = expectedResets == 5 ? 900 : 720;
+    const auto endPeriod = endDriven ? std::array{2100,1500,1100,900,720}[expectedResets-2] : 0;
     const auto bpm = rate * 60.0 / static_cast<double>(framesPerBeat);
     const auto ticksForFrames = [framesPerBeat](std::int64_t frames) {
         return (frames * ppq + framesPerBeat / 2) / framesPerBeat;
@@ -885,7 +885,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
             for (std::int64_t frame = 60'000; frame <= 61'000; frame += 20)
                 geometry.push_back({60'000 + 240*(frame-60'000),ticksForFrames(frame)});
         }
-        geometry.push_back({frames,expectedResets > 2 ? ticksForFrames(96'000) : 8 * ppq});
+        geometry.push_back({frames,endDriven || expectedResets > 2 ? ticksForFrames(96'000) : 8*ppq});
         const auto markers = audio::writeWarpMap(geometry,frames);
         require(static_cast<bool>(markers),"encode the immediate native Warp map");
         auto& db = fixture.store->db();
@@ -1308,9 +1308,10 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     run(false);
     run(true);
     if (expectedResets == 5 && !endDriven) run(false,false,true);
-    if (expectedResets == 6) run(false,true,false,endDriven);
+    if (expectedResets == 6 || (endDriven && expectedResets == 2)) run(false,true,false,endDriven);
     std::printf("PASS -- %s native %.*s %s reused warm pages and a refused cue never replayed\n",
-                endDriven ? (expectedResets == 5 ? "five End-driven repeats" : "six End-driven repeats") :
+                endDriven ? std::array{"two End-driven repeats","three End-driven repeats","four End-driven repeats",
+                                       "five End-driven repeats","six End-driven repeats"}[expectedResets-2] :
                 expectedResets == 6 ? "six-grid quantized" : expectedResets == 5 ? "five-grid quantized" : expectedResets == 4 ? "four-grid quantized" : expectedResets == 3 ? "three-grid quantized" :
                 expectedResets == 2 ? "two-grid quantized" : deferred ? "deferred quantized" : immediateDeferred ? "deferred immediate" :
                 afterWrap ? "quantized after wrap" : quantized ? "quantized" : "immediate",
@@ -1830,6 +1831,8 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
 
 int main() {
     try {
+        for (const auto gesture : {NativeLegatoGesture::HeldTwoEndResets,NativeLegatoGesture::HeldThreeEndResets,
+                                   NativeLegatoGesture::HeldFourEndResets}) nativeManualLegato("re-pitch",gesture);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldFiveEndResets);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixEndResets);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldFiveGridResets);

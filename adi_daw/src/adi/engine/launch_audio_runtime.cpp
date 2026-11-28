@@ -300,8 +300,8 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     const auto period = step/tickUnits*frameUnits;
     if (first <= position.frame || period <= 0) return wraps;
     const auto resets = 1 + (end-1-first)/period;
-    if (resets <= static_cast<std::int64_t>(wraps.positions.size()) ||
-        resets > (exactCueTickLimit-restart.tick)/step) return wraps;
+    const auto explicitLimit = scheduled ? static_cast<std::int64_t>(wraps.positions.size()) : 1;
+    if (resets <= explicitLimit || resets > (exactCueTickLimit-restart.tick)/step) return wraps;
     const auto next = first+resets*period;
     if (next > exactCueFrameLimit || block.sampleAtTick(block.clock,restart.tick) != first ||
         block.sampleAtTick(block.clock,restart.tick+step) != first+period ||
