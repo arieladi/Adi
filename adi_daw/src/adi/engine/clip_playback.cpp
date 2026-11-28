@@ -1292,7 +1292,9 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                         map.markers,warpClock,warpSourceOrigin,static_cast<double>(end),loopStart,loopLength,clip->end);
                 } else {
                     std::optional<std::int64_t> fixedTerminalFrame;
-                    if (!row.loopEnabled && !clip->reverse && !reverseSynthesis && warpClock.constantFramesPerTick() > 0) {
+                    // Re-Pitch reflects the map and PCM pages, then runs a forward processor clock.
+                    // Reverse Beats and Texture still read a reflected processor clock.
+                    if (!row.loopEnabled && !reverseSynthesis && warpClock.constantFramesPerTick() > 0) {
                         if (const auto exact = projectFixedTempoFrame(tail,rate,warpClock.bpmAt(0)))
                             fixedTerminalFrame = exact->rounded;
                     }
