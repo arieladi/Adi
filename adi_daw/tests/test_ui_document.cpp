@@ -4,6 +4,7 @@
 #include "adi/controller_lanes.hpp"
 #include "adi/blob.hpp"
 #include "adi/clip_commands.hpp"
+#include "adi/digest.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/library/index.hpp"
@@ -1521,6 +1522,97 @@ void hotSwapLiveState(const std::filesystem::path &dir) {
         check(undone && restored && restored->patch == 9,
               "Hot-Swap capture: one Undo restores the latest live opaque state");
     }
+}
+
+// The Undo review's "suspected 1": Remove and Copy of a hosted plug-in first
+// capture its live state, and a state that changed with no notice becomes an
+// Undo step of its own before the Remove, or after the Copy. This proves what
+// happens, row by row: the step exists only when the live state moved; it holds
+// that state and nothing else; one Undo of it restores every stored row; Remove
+// after such a change is two steps (the late record of the change, then the
+// Remove); and every Undo and Redo is exact. ADR-0269 d8 later moves the record
+// of an in-window change to the window's close (not built).
+void hostedStateStepBeforeRemoveAndCopy(const std::filesystem::path &dir) {
+    const auto loader = device::withBuiltinDevices(
+        [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            return request.ref && request.ref->uid == "test.state-step" ? std::make_unique<SilentStateKnobs>()
+                                                                         : nullptr;
+        });
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "state-step.adi", true, loader, error);
+    rows::PluginRef plugin;
+    plugin.format = "clap";
+    plugin.uid = "test.state-step";
+    plugin.name = "State step";
+    plugin.subtype = "effect";
+    const bool inserted = doc && doc->insertPlugin(plugin, 4) && doc->capturePluginState();
+    check(inserted, "state step: a hosted device with a stored baseline");
+    if (!inserted)
+        return;
+    const auto &devices = doc->session().model().devices;
+    const auto row = std::find_if(devices.begin(), devices.end(),
+                                  [&](const auto &entry) { return entry.name == plugin.name; });
+    if (row == devices.end())
+        return;
+    const auto id = row->id;
+    const auto knobs = [&] { return dynamic_cast<SilentStateKnobs *>(doc->session().instanceFor(id)); };
+    const auto head = [&] { return History(doc->store()).head(); };
+    const auto rowsNow = [&] { return digestProject(doc->store()).text; };
+    const auto undo = [&] {
+        const bool ok = doc->ops().undo().ok && doc->synchronise();
+        doc->tick(1);
+        return ok;
+    };
+    const auto redo = [&] {
+        const bool ok = doc->ops().redo().ok && doc->synchronise();
+        doc->tick(1);
+        return ok;
+    };
+    if (!knobs())
+        return;
+
+    // Untouched: Copy makes no step.
+    const auto untouchedHead = head();
+    const auto untouchedRows = rowsNow();
+    DeviceCopy copied;
+    check(doc->copyDevice(id, copied) && copied.ok && head() == untouchedHead && rowsNow() == untouchedRows,
+          "state step: Copy of a plug-in whose state did not move makes no Undo step and changes no row");
+
+    // Moved with no notice: Copy records the move as one step and changes nothing else.
+    knobs()->patch = 9;
+    const auto movedRows = rowsNow();
+    DeviceCopy tweaked;
+    check(doc->copyDevice(id, tweaked) && tweaked.ok, "state step: Copy of a plug-in whose state moved");
+    const auto copyStep = History(doc->store()).nextUndo();
+    check(head() != untouchedHead && copyStep,
+          "state step: proved, Copy after an unnoticed change of the plug-in's state leaves one Undo step");
+    SQLite::Statement stepOps(doc->store().db(),
+                              "SELECT COUNT(*),SUM(op_type='device.loadState') FROM ops WHERE txn_id="
+                              "(SELECT txn_id FROM ops WHERE seq=?)");
+    stepOps.bind(1, head().value_or(0));
+    check(stepOps.executeStep() && stepOps.getColumn(0).getInt() >= 1 &&
+              stepOps.getColumn(0).getInt() == stepOps.getColumn(1).getInt(),
+          "state step: that step stores the plug-in's state and nothing else");
+    check(undo() && head() == untouchedHead && rowsNow() == movedRows,
+          "state step: one Undo of it restores every stored row");
+    check(redo() && head() != untouchedHead, "state step: Redo records it again");
+    const auto afterCopy = head();
+    const auto afterCopyRows = rowsNow();
+
+    // Moved again, then Remove: two Undo steps.
+    if (!knobs())
+        return;
+    knobs()->patch = 7;
+    check(doc->deviceAction("device.remove", {{"id", id}}) && doc->session().instanceFor(id) == nullptr,
+          "state step: Remove of a plug-in whose state moved");
+    const auto removedRows = rowsNow();
+    check(undo() && knobs() && knobs()->patch == 7 && head() != afterCopy,
+          "state step: proved, the first Undo after Remove brings the device back with its latest state, "
+          "and one more step is left before the Remove");
+    check(undo() && head() == afterCopy && rowsNow() == afterCopyRows,
+          "state step: the second Undo restores every stored row as before the change");
+    check(redo() && redo() && doc->session().instanceFor(id) == nullptr && rowsNow() == removedRows,
+          "state step: two Redos remove it again, row for row");
 }
 
 void devicePresetRoundTrip(const std::filesystem::path &dir) {
@@ -6943,6 +7035,10 @@ int main(int argc, char **argv) {
     {
         test::TempDirectory hotSwapStateDir("ui_document", "hot-swap-state");
         hotSwapLiveState(hotSwapStateDir.path());
+    }
+    {
+        test::TempDirectory stateStepDir("ui_document", "state-step");
+        hostedStateStepBeforeRemoveAndCopy(stateStepDir.path());
     }
     deviceDefaultPresets(temp.path());
     mixSurfacePublication(temp.path() / "mix-surface.adi");
