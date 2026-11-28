@@ -1442,7 +1442,7 @@ void MixerStrip::showRoutingMenu(RoutingChooser chooser) {
                 const auto current = track && track->audioOutput ? *track->audioOutput : track ? track->parent : 0;
                 const bool selected = current == id || (current == 0 && destination->kind == "master");
                 menu.addItem(label, true, selected, [safe, source = track_, id] {
-                    if (safe)
+                    if (safe && safe->track_ == source)
                         safe->panel_.root.setTrackAudioOutput(source, id);
                 });
                 hasChoice = true;

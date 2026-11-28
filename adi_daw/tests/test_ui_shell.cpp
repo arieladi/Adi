@@ -20281,6 +20281,84 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
           "SC-404: turning Track off releases sounding notes and closes the output");
     document->release();
 }
+void selectedAudioOutputs(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "selected-audio-outputs.adi", true, {}, error);
+    check(document != nullptr, "SC-261: a project for selected Audio To tracks");
+    if (!document)
+        return;
+    auto &db = document->store().db();
+    db.exec("INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,enabled) "
+            "VALUES (300,'track',4,'hw_out',2,'main',0)");
+    std::vector<OpRequest> setup;
+    const auto add = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        setup.push_back(std::move(request));
+    };
+    add("track.create", {{"id", 8}, {"kind", "group"}, {"name", "Group"}, {"index", 8}});
+    add("track.setParent", {{"id", 4}, {"parent", 8}});
+    add("track.setParent", {{"id", 5}, {"parent", 8}});
+    add("track.create", {{"id", 9}, {"kind", "return"}, {"name", "Group Return"}, {"parent", 8}, {"index", 6}});
+    add("track.create", {{"id", 10}, {"kind", "audio"}, {"name", "Feeder"}, {"index", 10}});
+    add("routing.connect", {{"id", 201}, {"srcKind", "track"}, {"src", 5}, {"dstKind", "track"},
+                            {"dst", 1}, {"kind", "main"}});
+    add("routing.connect", {{"id", 202}, {"srcKind", "track"}, {"src", 10}, {"dstKind", "track"},
+                            {"dst", 5}, {"kind", "main"}});
+    const bool setupOk = document->ops().submit(std::move(setup)).ok && document->synchronise();
+    check(setupOk, "SC-261: prepare a group, its return, and a route that feeds only the selected peer");
+    if (!setupOk)
+        return;
+    document->prepare(48000, 64);
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "selected-audio-outputs");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.validateAudioRouting = [&](const rows::Model &model, std::string &why) {
+        return document->session().validateRouting(model, why);
+    };
+    root.setSize(1440, 1200);
+    root.frame();
+    auto &geometry = root.arrangement.geometry;
+    geometry.selection.track = 4;
+    const auto singleChoices = root.audioOutputChoices(4);
+    check(std::ranges::find(singleChoices, 10) != singleChoices.end(),
+          "SC-261: the feeder is a valid destination for the clicked track alone");
+    geometry.selection.picked = {2, 5, 9};
+    root.publishSelection();
+    const auto selected = geometry.selectedTracks(root.reader());
+    check(std::ranges::find(selected, 9) != selected.end() && std::ranges::find(selected, 5) != selected.end(),
+          "SC-261: both audio tracks and the grouped return belong to the choice");
+    const auto output = [&](std::int64_t track) {
+        const auto snapshot = root.current();
+        const auto *node = snapshot->findTrack(track);
+        return node ? node->audioOutput : std::nullopt;
+    };
+    const auto choices = root.audioOutputChoices(4);
+    const auto historyBefore = document->ops().nextUndo();
+    check(std::ranges::find(choices, 10) == choices.end() && !root.setTrackAudioOutput(4, 10) &&
+              !output(4) && output(5) == 1 && historyBefore && document->ops().nextUndo() &&
+              document->ops().nextUndo()->txnId == historyBefore->txnId,
+          "SC-261: feedback through a selected peer is omitted and a stale action leaves the whole batch alone");
+    check(root.setTrackAudioOutput(5, 1) && output(4) == 1 && output(5) == 1 && !output(2) && !output(9) &&
+              db.execAndGet("SELECT count(*) FROM routing WHERE id=300 AND dst_kind='hw_out' AND enabled=0").getInt() == 1,
+          "SC-261: Main applies to the selection even when the clicked route already uses it");
+    check(root.setTrackAudioOutput(4, 8) && !output(4) && !output(5) && !output(9),
+          "SC-261: Group restores both audio tracks' default without changing the return");
+    check(root.command(AppCommands::Undo) && output(4) == 1 && output(5) == 1 &&
+              root.command(AppCommands::Redo) && !output(4) && !output(5),
+          "SC-261: one Undo and one Redo each apply to the whole Audio To selection");
+    check(root.setTrackAudioOutput(4, 1) && output(4) == 1 && output(5) == 1 &&
+              root.command(AppCommands::Undo) && !output(4) && !output(5),
+          "SC-261: creating two explicit routes gives each its own row and one Undo");
+    geometry.selection.track = 2;
+    geometry.selection.picked = {5};
+    root.publishSelection();
+    check(root.setTrackAudioOutput(4, 1) && output(4) == 1 && !output(5) &&
+              root.current()->findTrack(9)->parent == 8,
+          "SC-261: choosing an unselected track changes only that track and keeps the grouped return");
+    document->release();
+}
 // SC-257: deferred Arrangement Record is UI intent until playback begins.
 void recordWaitsForPlay(AppCommands &commands, settings::AppSettings &settings, const std::filesystem::path &dir) {
     std::string why;
@@ -32138,6 +32216,7 @@ int main(int argc, char **argv) {
     trace("automationArm", [&] { automationArm(commands, temp.path()); });
     trace("armFollowsSelection", [&] { armFollowsSelection(commands, temp.path()); });
     trace("routingChooserMenus", [&] { routingChooserMenus(commands, temp.path()); });
+    trace("selectedAudioOutputs", [&] { selectedAudioOutputs(commands, temp.path()); });
     trace("externalAudioInputMenus", [&] { externalAudioInputMenus(commands, temp.path()); });
     trace("selectionArmsTrack", [&] { selectionArmsTrack(commands, temp.path()); });
     trace("mixerMonitorControls", [&] { mixerMonitorControls(commands, temp.path()); });
