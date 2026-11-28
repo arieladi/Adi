@@ -710,16 +710,18 @@ void exerciseExpiredRenderHandle() {
                 "the next valid render preserves the selected tempo without another Scene receipt");
     }
 }
-enum class NativeCut { Warm, ColdNative, ColdRaw, TiedStop, FullWindowGuard };
+enum class NativeCut { Warm, ColdNative, ColdRaw, TiedStop, TiedBack, IdleRaw, FullWindowGuard };
 
 struct NativeCutPcm {
     std::vector<float> left, right;
 };
 
-NativeCutPcm renderNativeCut(NativeCut mode, bool reference) {
+NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop) {
     const bool coldNative = mode == NativeCut::ColdNative;
     const bool coldRaw = mode == NativeCut::ColdRaw;
-    const bool stopped = mode == NativeCut::TiedStop;
+    const bool back = mode == NativeCut::TiedBack;
+    const bool idleRaw = mode == NativeCut::IdleRaw;
+    const bool stopped = mode == NativeCut::TiedStop || back;
     const bool guard = mode == NativeCut::FullWindowGuard;
     const bool changesClock = mode == NativeCut::Warm;
     Clock clock;
@@ -731,6 +733,7 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference) {
     auto store = persistedProject(folder,clock,true);
     {
         auto& db = store->db();
+        SQLite::Transaction write(db);
         db.exec("DELETE FROM clip_playback_details WHERE clip_id IN (101,102)");
         const auto markers = audio::writeWarpMap(std::array<WarpMarker,2>{{{0,0},{mediaFrames,10 * textproj::kPPQ}}},
                                                   static_cast<std::uint32_t>(mediaFrames));
@@ -744,7 +747,14 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference) {
         warp.bind(1,markers.bytes.data(),static_cast<int>(markers.bytes.size()));
         warp.exec();
         if (reference && changesClock) db.exec("UPDATE clip_launch SET ram_mode=1 WHERE clip_id=102");
-        if ((reference && changesClock) || guard) db.exec("UPDATE clip_launch SET ram_mode=1 WHERE clip_id=202");
+        if (savedRawStop) {
+            db.exec("UPDATE clip_slots SET clip_id=NULL,has_stop=1 WHERE track_id=2 AND scene_id=20;"
+                    "DELETE FROM clips WHERE id=202;");
+            if (!reference || !changesClock) db.exec("UPDATE clip_launch SET ram_mode=0 WHERE clip_id=201");
+        } else if ((reference && changesClock) || guard) {
+            db.exec("UPDATE clip_launch SET ram_mode=1 WHERE clip_id=202");
+        }
+        write.commit();
     }
     store.reset();
     StoreError storeError{};
@@ -755,6 +765,7 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference) {
     session.graph().setFadeFrames(0);
     if (!session.load(*store,{}, {2,rate,blockFrames})) throw std::runtime_error(session.error());
     require(session.problems().empty(),"load both physical and native stored sources");
+    require(session.graph().currentGraph()->latencySamples() == 0,"both source roles start at zero graph latency");
     session.transport().play();
     NativeCutPcm pcm{std::vector<float>(static_cast<std::size_t>(end)),std::vector<float>(static_cast<std::size_t>(end))};
     Playback playback{session,pcm.left,clock,pcm.right};
@@ -765,7 +776,7 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference) {
         require(postOldSlot(session,coldNative ? 0u : 1u),
                 "start the cold target's outgoing run far beyond its initial raw window");
     }
-    if (!coldRaw) {
+    if (!coldRaw && !idleRaw) {
         playback.through(clock.cut - 8000);
         require(postOldSlot(session,1),"start the pinned raw run with a warm inherited cue");
     }
@@ -775,10 +786,12 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference) {
     }
     playback.through(clock.prepareAt());
     const auto old = trackStates(session);
-    require(old[0].clip == clips[0] && old[0].run != 0 && old[1].clip == clips[1] && old[1].run != 0,
-            "both saved outgoing runs are active before the Scene offer");
-    require(playback.transitionCount == 2 && playback.sceneCount == 0,
-            "only two manual starts occurred before preparing the mixed Scene");
+    require(old[0].clip == clips[0] && old[0].run != 0,"the outgoing native run is live at the offer");
+    require(idleRaw ? old[1].clip == 0 && old[1].run == 0 : old[1].clip == clips[1] && old[1].run != 0,
+            "the raw track has the expected driver-run identity");
+    const auto started = idleRaw ? 1u : 2u;
+    require(playback.transitionCount == started && playback.sceneCount == 0,
+            "only manual starts occurred before preparing the mixed Scene");
 
     if (offerScene) {
         const auto admitted = session.prepareSceneLaunch(*store,20,bar);
@@ -786,23 +799,33 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference) {
             require(!admitted && session.error().find("warm source pages") != std::string::npos,
                     "ordinary mixed Scene rejects a native cue without its complete warm window");
         } else if (!admitted) {
-            throw std::runtime_error("scoped mixed native cut refused by owner: " + session.error());
+            throw std::runtime_error(std::string(reference ? "resident oracle refused by owner: "
+                                                           : "scoped mixed native cut refused by owner: ") + session.error());
         }
     }
     if (stopped) {
         playback.through(clock.cut);
-        OpRequest stop;
-        stop.opType = "session.stopTrack";
-        stop.payload = {{"track",2},{"incarnation",session.launchIncarnation()}};
-        require(OpJournal(*store).commit(stop).ok,"queue the independent raw Stop on the exact old Bar");
+        if (back) {
+            LaunchRequest request;
+            request.kind = LaunchRequestKind::BackToArrangement;
+            request.incarnation = session.launchIncarnation();
+            request.track = 2;
+            require(session.postLaunchGesture({&request,1}),"queue independent Back on the exact old Bar");
+        } else {
+            OpRequest stop;
+            stop.opType = "session.stopTrack";
+            stop.payload = {{"track",2},{"incarnation",session.launchIncarnation()}};
+            require(OpJournal(*store).commit(stop).ok,"queue the independent raw Stop on the exact old Bar");
+        }
     }
     playback.through(end);
     const auto after = trackStates(session);
     require(playback.crossed && session.beginRender().bpmAtTick(bar) == (changesClock ? 140 : 120) &&
             playback.sceneCount == (changesClock ? 1u : 0u) &&
-            playback.transitionCount == (changesClock ? 4u : stopped ? 3u : 2u),
+            playback.transitionCount == started + (changesClock ? 2u : stopped ? 1u : 0u),
             "native PCM, raw action, scene receipt and tempo resolve in one driver decision");
     if (!reference) require(playback.openCrossingBpm == 120,"the outer callback opens on the old published clock");
+    require(session.graph().currentGraph()->latencySamples() == 0,"the performed clock keeps both routes unshifted");
     if (changesClock) {
         const auto& native = playback.transitions[2];
         const auto& raw = playback.transitions[3];
@@ -810,21 +833,30 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference) {
         require(playback.scenes[0].sample == clock.cut && playback.scenes[0].tick == bar &&
                 playback.scenes[0].tempoBpm == 140 && native.sample == clock.cut && raw.sample == clock.cut &&
                 native.oldRun == old[0].run && native.newClip == clips[2] && native.sourceTick == inheritedTick &&
-                raw.oldRun == old[1].run && raw.newClip == clips[3] &&
-                after[0].clip == clips[2] && after[0].run != old[0].run &&
-                after[1].clip == clips[3] && after[1].run != old[1].run,
-                "both replacements consume the exact inherited source placements on one cut");
+                raw.oldRun == old[1].run && raw.newClip == (savedRawStop ? 0 : clips[3]) &&
+                after[0].clip == clips[2] && after[0].run != old[0].run,
+                "both saved actions use the old run identities at the exact inherited cut");
+        if (savedRawStop) {
+            require(raw.track == 2 && raw.tick == bar && raw.oldClip == clips[1] && raw.newRun == 0 &&
+                    !raw.arrangement && raw.oldPhysicalSourceAnchorFrame == starts[1] && raw.oldFramesSinceSourceAnchor == 8000 &&
+                    after[1].clip == 0 && after[1].run == 0,
+                    "the saved Stop closes the original raw cursor without opening a new run");
+        } else {
+            require(after[1].clip == clips[3] && after[1].run != old[1].run,
+                    "the raw replacement starts a new run at the inherited phase");
+        }
     } else {
         require(after[0].clip == clips[0] && after[0].run == old[0].run,
                 "refusal leaves the old native run and phase active");
         if (stopped) {
             const auto& edge = playback.transitions[2];
             require(edge.track == 2 && edge.oldRun == old[1].run && edge.newClip == 0 &&
-                    edge.sample == clock.cut && edge.tick == bar && after[1].clip == 0,
-                    "the independent Stop executes exactly once with the old clock");
+                    edge.sample == clock.cut && edge.tick == bar && edge.arrangement == back &&
+                    after[1].clip == 0 && after[1].run == 0,
+                    "the independent Stop or Back executes exactly once with the old clock");
         } else {
-            require(after[1].clip == clips[1] && after[1].run == old[1].run,
-                    "a refused native cue keeps the pinned raw run active");
+            require(after[1].clip == old[1].clip && after[1].run == old[1].run,
+                    "a refused native cue preserves the raw track state");
         }
     }
     require(test::sceneClockCallbackAllocations() == initialAllocations && audio::callbackFileIo.load() == initialFileIo,
@@ -833,15 +865,20 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference) {
 }
 
 void exerciseNativeTimedCut() {
-    (void)renderNativeCut(NativeCut::FullWindowGuard,false);
-    constexpr std::array names{"warm","cold native","cold raw","tied Stop"};
-    for (const auto mode : {NativeCut::Warm,NativeCut::ColdNative,NativeCut::ColdRaw,NativeCut::TiedStop}) {
-        const auto reference = renderNativeCut(mode,true);
-        const auto actual = renderNativeCut(mode,false);
-        require(actual.left == reference.left && actual.right == reference.right,
-                "both channels match the exact resident reference or old-clock rollback");
-        std::printf("Mixed native/raw timed Scene %s: exact stereo PCM and exact clock/receipt\n",
-                    names[static_cast<std::size_t>(mode)]);
+    (void)renderNativeCut(NativeCut::FullWindowGuard,false,false);
+    constexpr std::array names{"warm","cold native","cold raw","tied Stop","tied Back","idle raw"};
+    constexpr std::array rawStarts{NativeCut::Warm,NativeCut::ColdNative,NativeCut::ColdRaw,NativeCut::TiedStop};
+    constexpr std::array rawStops{NativeCut::Warm,NativeCut::ColdNative,NativeCut::TiedStop,NativeCut::TiedBack,NativeCut::IdleRaw};
+    for (const bool savedRawStop : {false,true}) {
+        const auto cases = savedRawStop ? std::span<const NativeCut>(rawStops) : std::span<const NativeCut>(rawStarts);
+        for (const auto mode : cases) {
+            const auto reference = renderNativeCut(mode,true,savedRawStop);
+            const auto actual = renderNativeCut(mode,false,savedRawStop);
+            require(actual.left == reference.left && actual.right == reference.right,
+                    "both channels match the exact resident reference or old-clock rollback");
+            std::printf("Mixed native/raw timed Scene with raw %s, %s: exact stereo PCM and exact clock/receipt\n",
+                        savedRawStop ? "Stop" : "Start",names[static_cast<std::size_t>(mode)]);
+        }
     }
 }
 

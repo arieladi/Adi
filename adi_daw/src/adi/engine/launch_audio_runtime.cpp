@@ -765,7 +765,14 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
         return action.kind == TimedSceneActionKind::Start && action.outgoingRun != 0;
     }));
     if (inherited == 0) return false;
-    if (startCount != actions.size()) {
+    const bool nativeWithSavedStop = actions.size() == 2 && startCount == 1 && inherited == 1 &&
+        std::ranges::any_of(actions,[](const auto& action) {
+            return action.kind == TimedSceneActionKind::Stop && action.outgoingRun != 0 && action.outgoingClip > 0;
+        }) && std::ranges::any_of(actions,[&](const auto& action) {
+            const auto* pcm = action.kind == TimedSceneActionKind::Start ? project_->clip(action.clip) : nullptr;
+            return pcm && pcm->warpPageReader();
+        });
+    if (!nativeWithSavedStop && startCount != actions.size()) {
         if (startCount < 2 || inherited != startCount) return false;
         const auto stopCount = static_cast<std::size_t>(
             std::ranges::count(actions,TimedSceneActionKind::Stop,&TimedSceneAction::kind));
@@ -798,9 +805,10 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
         const auto* pcm = project_->clip(action.clip);
         if (auto* native = pcm ? pcm->warpPageReader() : nullptr) {
             const auto tick = candidate.preparedScene->tick;
-            if (actions.size() != 2 || startCount != 2 || inherited != 2 ||
-                action.kind != TimedSceneActionKind::Start || action.cue.physicalFrame >= 0 ||
-                actions[1 - index].cue.physicalFrame < 0 || ranges.cuePages || ranges.warpCuePages ||
+            if (actions.size() != 2 || action.kind != TimedSceneActionKind::Start ||
+                (!nativeWithSavedStop && (startCount != 2 || inherited != 2 ||
+                                          actions[1 - index].cue.physicalFrame < 0)) ||
+                action.cue.physicalFrame >= 0 || ranges.cuePages || ranges.warpCuePages ||
                 !previous.tickAtSample || previous.tickAtSample(previous.clock,clockSample_) != tick) {
                 finish();
                 return false;

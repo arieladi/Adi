@@ -136,8 +136,8 @@ bool sameNativeWarpWindow(const LaunchAudioClip* beforeAudio, const LaunchSlot& 
         sameLogicalWarpWindow(before,after);
 }
 
-// The mixed cut leases two distinct starts. Only the native target
-// bypasses whole-window priming, and all source rows keep one reader geometry.
+// The mixed cut leases the native Legato cue and settles the paired raw Start or Stop.
+// The catalog proves the before/after source geometry for both tracks.
 std::int64_t timedNativeLegatoTarget(const LaunchAudioProject& before, std::int64_t scene) noexcept {
     const auto view = before.view();
     if (!before.stored() || view.tracks.size() != 2 ||
@@ -149,11 +149,14 @@ std::int64_t timedNativeLegatoTarget(const LaunchAudioProject& before, std::int6
     });
     if (target == view.slots.end()) return 0;
 
-    auto starts = std::size_t{0};
+    auto cells = std::size_t{0};
     bool nativeSource = false;
+    bool rawSource = false;
     for (const auto& slot : view.slots) {
         if (!slot.clip) {
-            if (slot.scene == scene) return 0;
+            if (slot.scene != scene) continue;
+            if (slot.track == target->track || !slot.hasStop) return 0;
+            ++cells;
             continue;
         }
         const auto* pcm = before.clip(slot.clip);
@@ -165,12 +168,13 @@ std::int64_t timedNativeLegatoTarget(const LaunchAudioProject& before, std::int6
             if (slot.scene != scene) nativeSource = true;
         } else {
             if (!hasReadyPhysicalSource(pcm,slot) || slot.physicalLoopEndFrame != 0) return 0;
-            if (slot.scene == scene && (!pinnedLegatoTarget(slot,scene) || !pcm->pageReader() ||
-                                        hasCompletePhysicalWindow(before,slot))) return 0;
+            if (slot.scene != scene) rawSource = true;
+            else if (!pinnedLegatoTarget(slot,scene) || !pcm->pageReader() ||
+                     hasCompletePhysicalWindow(before,slot)) return 0;
         }
-        if (slot.scene == scene) ++starts;
+        if (slot.scene == scene) ++cells;
     }
-    return starts == 2 && nativeSource ? target->clip : 0;
+    return cells == 2 && nativeSource && rawSource ? target->clip : 0;
 }
 
 bool samePreparedWarpWindow(const LaunchAudioClip* beforeAudio, const LaunchSlot& before,
@@ -1183,17 +1187,19 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
         timing.protectCompatiblePinnedPages = priorCompatible || adoptedCompatible;
         sameBankSources = priorCompatible &&
             sameStoredLaunchSources(*prior->launchSource,*clipProject_);
-        const bool pinnedLegato = beforeClock && sceneClockPending() && preparedScene_->tempoBpm > 0 &&
-            sceneTempoBanks_->tick == preparedScene_->tick && std::ranges::any_of(beforeClock->view().slots,[&](const LaunchSlot& slot) {
-                return pinnedLegatoTarget(slot,preparedScene_->scene) ||
-                    retainedPinnedLegatoLoop(slot,beforeClock->view().slots,preparedScene_->scene);
-            });
-        const auto timedEligible = pinnedLegato && canPrepareTimedRawScene(timing,model) &&
+        const bool preparedHandover = beforeClock && sceneClockPending() && preparedScene_->tempoBpm > 0 &&
+            sceneTempoBanks_->tick == preparedScene_->tick;
+        const auto timedEligible = preparedHandover && canPrepareTimedRawScene(timing,model) &&
             preparedScene_->signatureNumerator == 0 && adoptedCompatible &&
             adopted->mapsTimedCut(preparedScene_->tick,clockSample) &&
             timing.mapsTimedCut(preparedScene_->tick,clockSample);
         const auto timedNative = timedEligible ? timedNativeLegatoTarget(*beforeClock,preparedScene_->scene) : 0;
-        timedRaw = timedEligible && (timedNative || timedRawScene(*beforeClock,preparedScene_->scene));
+        const bool pinnedLegato = timedNative || (preparedHandover &&
+            std::ranges::any_of(beforeClock->view().slots,[&](const LaunchSlot& slot) {
+                return pinnedLegatoTarget(slot,preparedScene_->scene) ||
+                    retainedPinnedLegatoLoop(slot,beforeClock->view().slots,preparedScene_->scene);
+            }));
+        timedRaw = timedEligible && pinnedLegato && (timedNative || timedRawScene(*beforeClock,preparedScene_->scene));
         if (timedRaw) timedRawPreviousGeneration = adopted->gestureGeneration;
         // The driver may replace its outgoing run before the scene bar.
         // Each publication while the cut is pending must keep the same
