@@ -1713,6 +1713,13 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     };
     undoHistory.restoreOpening = [this] { return restoreHistoryHead(undoHistory.openingHead); };
     if (!submitter_.store().readOnly()) {
+        undoHistory.restoreKeptRedo = [this](std::int64_t id) {
+            return restoreHistory([this, id] {
+                return History(submitter_.store()).restoreKeptRedo(id);
+            }, [this, id] {
+                return restoreStoredHistory && restoreStoredHistory(HistoryKeptRedoTarget{id});
+            });
+        };
         undoHistory.revertSnapshot = [this](std::int64_t id) {
             return restoreHistory([this, id] {
                 return submitter_.revertSnapshot(id, juce::Time::currentTimeMillis() * 1000);
@@ -6765,6 +6772,13 @@ bool AdiRootComponent::command(int id) {
         if (settleEdits && !settleEdits())
             return false;
         const auto result = id == AppCommands::Undo ? submitter_.undo() : submitter_.redo();
+        if (result.sessionReloadRequired && restoreStoredHistory) {
+            const bool undo = id == AppCommands::Undo;
+            const auto step = undo ? submitter_.nextUndo() : submitter_.nextRedo();
+            const auto direction = undo ? HistoryDirection::Undo : HistoryDirection::Redo;
+            if (step && restoreStoredHistory(HistoryStepTarget{direction, step->txnId}))
+                return true;
+        }
         if (!result.ok)
             return fail(result.error);
         commands_.manager.commandStatusChanged();

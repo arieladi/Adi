@@ -250,6 +250,60 @@ class SilentStateKnobs final : public SurfaceKnobs {
     std::uint64_t epoch_ = 0;
 };
 
+void keptRedoReload(const std::filesystem::path &path) {
+    std::string error;
+    auto document = ui::ProjectDocument::open(path, true, {}, error);
+    check(document != nullptr, "ADR-0269 d11: open a project for the kept Redo reload");
+    if (!document)
+        return;
+    const auto name = [&] {
+        return document->store().db().execAndGet("SELECT name FROM project WHERE id=1").getString();
+    };
+    const auto rename = [&](const char *value) {
+        OpRequest request;
+        request.opType = "project.setName";
+        request.payload = {{"name", value}};
+        return document->ops().submit(request).ok && document->synchronise();
+    };
+    if (!rename("Base") || !rename("Kept") || !document->ops().undo().ok || !rename("Current")) {
+        check(false, "ADR-0269 d11: create an abandoned Redo line");
+        return;
+    }
+    const auto head = History(document->store()).head();
+    const auto branches = History(document->store()).branches();
+    const auto kept = std::find_if(branches.begin(), branches.end(), [](const auto &branch) {
+        return branch.keptRedoStateHash.has_value();
+    });
+    check(kept != branches.end(), "ADR-0269 d11: the history exposes the lasting Redo entry");
+    if (kept == branches.end())
+        return;
+
+    auto reload = document->reopenAtStoredHistory(ui::HistoryKeptRedoTarget{kept->id}, 100);
+    check(reload.document && reload.error.empty(), "ADR-0269 d11: restore the kept line and reload its Session");
+    if (!reload.document)
+        return;
+    document = std::move(reload.document);
+    const auto restore = History(document->store()).nextUndo();
+    check(name() == "Kept" && restore && restore->opCount == 1 && restore->sessionReloadRequired,
+          "ADR-0269 d11: reopening loads the recorded state and names one new Undo step");
+    if (!restore)
+        return;
+    const auto stale = document->reopenAtStoredHistory(ui::HistoryStepTarget{ui::HistoryDirection::Undo, 0}, 200);
+    check(!stale.document && !stale.error.empty() && name() == "Kept",
+          "ADR-0269 d11: a stale queued history command leaves the recorded project untouched");
+    auto undo = document->reopenAtStoredHistory(ui::HistoryStepTarget{ui::HistoryDirection::Undo, restore->txnId}, 300);
+    check(undo.document && undo.error.empty(), "ADR-0269 d11: the restore itself can be undone through reload");
+    if (!undo.document)
+        return;
+    document = std::move(undo.document);
+    check(name() == "Current" && History(document->store()).head() == head,
+          "ADR-0269 d11: one Undo restores the state from before the kept line was restored");
+    auto redo = document->reopenAtStoredHistory(ui::HistoryStepTarget{ui::HistoryDirection::Redo, restore->txnId}, 400);
+    if (redo.document)
+        document = std::move(redo.document);
+    check(redo.error.empty() && name() == "Kept", "ADR-0269 d11: Redo restores the same recorded state");
+}
+
 void capturedPluginState(const std::filesystem::path &dir) {
     bool refuseAtOpen = false;
     const auto loader = [&](const engine::DeviceRequest &request, std::string &)
@@ -7039,6 +7093,7 @@ int main(int argc, char **argv) {
     deviceDefaultPresets(temp.path());
     mixSurfacePublication(temp.path() / "mix-surface.adi");
     capturedPluginState(temp.path());
+    keptRedoReload(temp.path() / "kept-redo-reload.adi");
     reportedDeviceLatency(temp.path());
     slowProjectOpen(temp.path());
     manyDeviceTickSpeed(temp.path());
