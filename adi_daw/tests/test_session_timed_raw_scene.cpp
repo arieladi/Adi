@@ -50,11 +50,17 @@ struct TimedSceneOverlayTestAccess {
     static bool reuse(ClipPlayback& pending, const Node& donor) noexcept {
         return pending.reuseLaunchOverlay(donor);
     }
-    static std::shared_ptr<const LaunchAudioProject> pendingBank(const Session& session,std::int64_t sample) {
+    struct Pending {
+        std::shared_ptr<const LaunchAudioProject> bank;
+        std::int64_t sceneSample, cutTick, endSample;
+    };
+    static Pending pending(const Session& session,std::int64_t sample,std::int64_t endTick) {
         const auto* state = dynamic_cast<const Session::TimingView*>(session.graph_.currentTransportState());
         if (!state || !state->launchAudio || !state->preparedScene || state->timedCutSample != sample ||
             state->timedCutLatency.origin != TimedSceneLatency::Origin::LaunchOverlay) return {};
-        return state->launchAudio->mediaAt(sample);
+        return {state->launchAudio->mediaAt(sample),state->sampleForTick(state->preparedScene->tick),
+                state->tempoClock.secondsToTicks(static_cast<double>(sample)/state->sampleRate),
+                state->sampleForTick(endTick)};
     }
 };
 }
@@ -1946,17 +1952,24 @@ void exerciseBufferedComplexHistory() {
 
 constexpr auto complexTarget = std::int64_t{102};
 constexpr auto savedComplexStart = std::int64_t{280280};
-constexpr auto complexEnd = 10 * textproj::kPPQ;
+constexpr auto complexMapEnd = 10 * textproj::kPPQ;
+constexpr auto roundedComplexStart = std::int64_t{286286};
+constexpr auto roundedComplexEnd = std::int64_t{7157150};
 
-void persistComplexTarget(Store& store) {
+struct RoundedComplexCut {
+    Clock clock;
+    std::int64_t elapsed, frame, tick, logicalEnd, pcmEnd, oldInverse, newInverse;
+};
+
+void persistComplexTarget(Store& store,std::int64_t start,std::int64_t end) {
     auto& db = store.db();
     SQLite::Statement exact(db,"UPDATE clips SET time_base=0,pos_ticks=0,pos_ns=NULL,length_ns=NULL,"
                               "content_offset_ticks=?,length_ticks=? WHERE id=102");
-    exact.bind(1,savedComplexStart);
-    exact.bind(2,complexEnd-savedComplexStart);
+    exact.bind(1,start);
+    exact.bind(2,end-start);
     exact.exec();
     db.exec("DELETE FROM clip_playback_details WHERE clip_id=102");
-    const auto warp = audio::writeWarpMap(std::array<WarpMarker,2>{{{0,0},{mediaFrames,complexEnd}}},mediaFrames);
+    const auto warp = audio::writeWarpMap(std::array<WarpMarker,2>{{{0,0},{mediaFrames,complexMapEnd}}},mediaFrames);
     require(static_cast<bool>(warp),"encode the long two-point Complex target");
     SQLite::Statement sound(db,"UPDATE audio_clips SET warp_enabled=1,warp_mode='complex',warp_markers=? WHERE clip_id=102");
     sound.bind(1,warp.bytes.data(),static_cast<int>(warp.bytes.size()));
@@ -1970,16 +1983,30 @@ bool readyComplex(LaunchPagedAudio& reader,std::int64_t frame,std::int32_t frame
     return true;
 }
 
-std::array<std::vector<float>,2> complexReference(const Store& store,std::int64_t frame,std::int32_t count) {
+void primeComplex(LaunchPagedAudio& reader,std::int64_t frame,std::int32_t frames) {
+    {
+        const audio::CallbackScope callback;
+        reader.prefetch(complexTarget,frame);
+    }
+    const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    while (!readyComplex(reader,frame,frames)) {
+        require(std::chrono::steady_clock::now()<deadline,"wait for the independently requested worker page");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+std::array<std::vector<float>,2> complexReference(const Store& store,Clock tempo,std::int64_t frame,std::int32_t count) {
     TempoMap clock;
-    clock.events.push_back({0,120,0});
+    clock.events.push_back({0,static_cast<double>(tempo.before),0});
     const auto project = readClipProject(store,rows::readModel(store),true);
     std::vector<std::string> diagnostics;
-    const auto bank = prepareStoredLaunchProject(*project,clock,rate,2,blockFrames,123,diagnostics,kSessionResidentPcmBudget,140);
+    const auto bank = prepareStoredLaunchProject(*project,clock,rate,2,blockFrames,123,diagnostics,
+                                                  kSessionResidentPcmBudget,tempo.after);
     const auto* clip = bank ? bank->clip(complexTarget) : nullptr;
     require(clip && clip->pageReader() && clip->latencySamples() == savedDelay && diagnostics.empty(),
-            "make a separate 140 BPM Complex PCM control");
+            "make a separate retimed Complex PCM control");
     auto& reader = *clip->pageReader();
+    if (!readyComplex(reader,frame+count-1,1)) primeComplex(reader,frame+count-1,1);
     std::array<std::vector<float>,2> result;
     for (auto& channel : result) channel.resize(static_cast<std::size_t>(count));
     for (std::int32_t offset=0;offset<count;) {
@@ -1995,26 +2022,33 @@ std::array<std::vector<float>,2> complexReference(const Store& store,std::int64_
     return result;
 }
 
-void exerciseComplexTarget(std::string_view mode) {
+void exerciseComplexTarget(std::string_view mode,std::optional<RoundedComplexCut> rounded = {}) {
     const bool cold = mode == "cold";
     const bool stop = mode == "stop";
     const bool back = mode == "back";
-    const bool commits = !cold && !stop && !back;
-    const Clock clock{.opensAtCut=back};
-    const auto startA = clock.cut - (cold ? 27504 : 17947);
+    const bool wrongEnd = mode == "wrong-end";
+    const bool commits = !cold && !stop && !back && !wrongEnd;
+    auto clock = rounded ? rounded->clock : Clock{};
+    clock.opensAtCut = back;
+    const auto startA = clock.cut - (rounded ? rounded->elapsed : cold ? 27504 : 17947);
     const auto startB = clock.cut - 6000;
-    const auto cue = std::int64_t{cold ? 24575 : 16383};
-    const auto cueTick = savedComplexStart + (clock.cut-startA)*textproj::kPPQ/(rate/2);
+    const auto savedStart = rounded ? roundedComplexStart : savedComplexStart;
+    const auto savedEnd = rounded ? roundedComplexEnd : complexMapEnd;
+    const auto cue = rounded ? rounded->frame : std::int64_t{cold ? 24575 : 16383};
+    const auto cueTick = rounded ? rounded->tick : savedComplexStart + (clock.cut-startA)*textproj::kPPQ/(rate/2);
     const auto aImpulse = clock.cut - 39, bImpulse = clock.cut - 17;
-    const auto finish = (cold ? 2*clock.cut : clock.cut) + savedDelay + 3*blockFrames;
+    const auto checkEnd = rounded && commits;
+    const auto finish = checkEnd ? rounded->logicalEnd + savedDelay + blockFrames
+                                 : (cold ? 2*clock.cut : clock.cut) + savedDelay + 3*blockFrames;
     test::TempDirectory folder{"timed_new_complex",mode.data()};
     auto store = persistedProject(folder,clock,true,0,bImpulse-startB+starts[1],false,aImpulse-startA+starts[0]);
-    persistComplexTarget(*store);
+    persistComplexTarget(*store,savedStart,savedEnd);
     store.reset();
     StoreError error{};
     store = Store::open(folder.path()/"song.adi",error);
     require(static_cast<bool>(store),"reopen the new Complex destination and both real raw sources");
-    const auto control = commits ? complexReference(*store,cue,3*blockFrames) : std::array<std::vector<float>,2>{};
+    const auto controlFrames = checkEnd ? static_cast<std::int32_t>(rounded->pcmEnd - clock.cut) : 3*blockFrames;
+    const auto control = commits ? complexReference(*store,clock,cue,controlFrames) : std::array<std::vector<float>,2>{};
     Session session;
     session.graph().setFadeFrames(0);
     if (!session.load(*store,{},SessionSpec{2,rate,blockFrames})) throw std::runtime_error(session.error());
@@ -2035,14 +2069,27 @@ void exerciseComplexTarget(std::string_view mode) {
             "both outgoing raw runs are actually adopted before preparing the scene");
     const auto* adopted = session.graph().adoptedTransportState();
     const auto history = session.graph().stats().historyCarried;
+    if (rounded) {
+        const auto before = session.beginRender();
+        require(before.sampleAtTick(bar)==clock.cut && before.tickAtSample(clock.cut)==rounded->oldInverse,
+                "the outgoing clock projects the authored tick onto the measured rounded sample");
+    }
     if (!session.prepareSceneLaunch(*store,20,bar)) throw std::runtime_error("owner admission: "+session.error());
-    const auto candidate = TimedSceneOverlayTestAccess::pendingBank(session,clock.cut);
-    require(candidate && candidate->bpm()==140 && session.graph().adoptedTransportState()==adopted,
-            "the actual new 140 BPM bank is published pending a driver transaction");
+    const auto pending = TimedSceneOverlayTestAccess::pending(session,clock.cut,bar+savedEnd-cueTick);
+    const auto& candidate = pending.bank;
+    require(candidate && candidate->bpm()==clock.after && pending.sceneSample==clock.cut &&
+            session.graph().adoptedTransportState()==adopted,
+            "the new bank is published at the authored cut pending a driver transaction");
     const auto* target = candidate->clip(complexTarget);
     require(target && target->pageReader() && !target->allWorkerPhasesPrimed() && target->latencySamples()==savedDelay &&
-            target->frameForTick(savedComplexStart,140)==1000 && target->frameForTick(cueTick,140)==cue,
+            target->frameForTick(savedStart,clock.after)==1000 && target->frameForTick(cueTick,clock.after)==cue,
             "the actual published long worker has only a bounded aperture and the independently computed cue");
+    if (rounded) {
+        const auto pcmEnd = clock.cut + static_cast<std::int64_t>(target->frames()) - cue;
+        require(pending.cutTick==rounded->newInverse && pending.endSample==rounded->logicalEnd &&
+                pcmEnd==rounded->pcmEnd && (pending.endSample!=pcmEnd)==wrongEnd,
+                "both the actual candidate clock End and independent PCM End match the rounded case");
+    }
     auto& targetPages = *target->pageReader();
     const auto suffix = blockFrames-static_cast<std::int32_t>(clock.cut-clock.crossingStart());
     const auto firstReady = readyComplex(targetPages,cue,1);
@@ -2066,14 +2113,14 @@ void exerciseComplexTarget(std::string_view mode) {
         }
     } else playback.through(clock.crossingStart());
     playback.through(clock.crossingStart()+blockFrames);
-    require(playback.crossed && playback.openCrossingBpm==120 && playback.sceneCount==(commits ? 1u : 0u) &&
-            session.beginRender().bpmAtTick(bar)==(commits ? 140 : 120),
+    require(playback.crossed && playback.openCrossingBpm==clock.before && playback.sceneCount==(commits ? 1u : 0u) &&
+            session.beginRender().bpmAtTick(bar)==(commits ? clock.after : clock.before),
             "the complete old-clock callback opens before the atomic driver decision");
     if (commits) {
         const auto& scene = playback.scenes[0];
         const auto& worker = playback.transitions[2];
         const auto& raw = playback.transitions[3];
-        require(scene.sample==clock.cut && scene.tick==bar && scene.tempoBpm==140 &&
+        require(scene.sample==clock.cut && scene.tick==bar && scene.tempoBpm==clock.after &&
                 playback.transitionCount==4 && worker.oldRun==old[0].run && worker.newClip==complexTarget &&
                 worker.sample==clock.cut && worker.sourceTick==cueTick && raw.oldRun==old[1].run &&
                 raw.newClip==clips[3] && raw.sample==clock.cut,
@@ -2086,25 +2133,24 @@ void exerciseComplexTarget(std::string_view mode) {
     } else {
         const auto now = trackStates(session);
         require(playback.transitionCount==2 && now[0].run==old[0].run && now[1].run==old[1].run &&
-                session.graph().adoptedTransportState()==adopted,"second-page refusal leaves both raw runs owned and adopted");
+                session.graph().adoptedTransportState()==adopted,"the refused cue leaves both raw runs owned and adopted");
     }
     require(session.graph().renderedLatency()==savedDelay &&
             session.graph().stats().historyCarried-history==(commits ? 3u : 0u),
             "the old shared ring and the three checked graph paths carry delay only with the commit");
     if (cold) {
         require(!readyComplex(targetPages,cue,suffix),"the required page is still cold after the denied transaction");
-        {
-            const audio::CallbackScope callback;
-            targetPages.prefetch(complexTarget,cue);
-        }
-        const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(5);
-        while (!readyComplex(targetPages,cue,suffix)) {
-            require(std::chrono::steady_clock::now()<deadline,"the consumed candidate cue can become fully ready");
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+        primeComplex(targetPages,cue,suffix);
     }
+    if (checkEnd) primeComplex(targetPages,cue+controlFrames-1,1);
     if (!commits) require(session.refresh(*store),"reconcile the rejected offer against its actual old adopted graph");
     playback.through(finish);
+    if (checkEnd) {
+        const auto& end = playback.transitions[4];
+        require(playback.transitionCount==5 && end.track==1 && end.oldClip==complexTarget && end.newClip==0 &&
+                end.sample==rounded->logicalEnd && end.oldRun==playback.transitions[2].newRun,
+                "the selected worker stops at its measured exclusive End before compensation");
+    }
     require(playback.sceneCount==(commits ? 1u : 0u) && targetPages.underrunSamples()==0 &&
             test::sceneClockCallbackAllocations()==allocations && audio::callbackFileIo.load()==reads,
             "no late Scene, worker miss, callback allocation or file read");
@@ -2115,7 +2161,11 @@ void exerciseComplexTarget(std::string_view mode) {
                 const auto position=logical-start+starts[source];
                 return logical<start ? 0.0f : channel==0 ? signal(source,position) : rightSignal(source,position);
             };
-            auto a = commits && logical>=clock.cut ? control[channel][static_cast<std::size_t>(logical-clock.cut)] : raw(0,startA);
+            auto a = raw(0,startA);
+            if (commits && logical>=clock.cut) {
+                const auto sourceOffset = static_cast<std::size_t>(logical-clock.cut);
+                a = sourceOffset < control[channel].size() ? control[channel][sourceOffset] : 0.0f;
+            }
             auto b = commits && logical>=clock.cut ? raw(3,startB) : (stop || back) && logical>=clock.cut ? 0.0f : raw(1,startB);
             if (logical==aImpulse) a+=overlayImpulse[channel];
             if (logical==bImpulse) b+=dryImpulse[channel];
@@ -2131,12 +2181,27 @@ void exerciseComplexTarget(std::string_view mode) {
     std::printf("Timed new Complex %.*s: logical cut %lld, cue %lld / %lld, first/suffix %d/%d, delay %d, receipt %zu, exact stereo\n",
         static_cast<int>(mode.size()),mode.data(),static_cast<long long>(clock.cut),static_cast<long long>(cue),
         static_cast<long long>(cueTick),firstReady ? 1 : 0,completeReady ? 1 : 0,savedDelay,playback.sceneCount);
+    if (rounded) std::printf("Rounded Complex %d→%d raw inverses %lld/%lld, exclusive End projected/PCM %lld/%lld\n",
+        clock.before,clock.after,static_cast<long long>(rounded->oldInverse),static_cast<long long>(rounded->newInverse),
+        static_cast<long long>(rounded->logicalEnd),static_cast<long long>(rounded->pcmEnd));
 }
 
 }  // namespace
 
 namespace adi::test {
 void runTimedRawSceneTests() {
+    // These exact witnesses round the old four-second raw window to the
+    // inherited tick and compare the independent clock and worker Ends.
+    constexpr RoundedComplexCut upWarm{{90709,127,143},17321,16383,4690219,99326,99326,23063126,23063136};
+    constexpr RoundedComplexCut downWarm{{89302,129,143},17053,16383,4690359,97919,97919,23062955,23062955};
+    exerciseComplexTarget("warm",upWarm);
+    exerciseComplexTarget("warm",downWarm);
+    exerciseComplexTarget("cold",RoundedComplexCut{{90709,127,143},26545,24575,7035458,91134,91134,23063126,23063136});
+    exerciseComplexTarget("cold",RoundedComplexCut{{89302,129,143},26134,24575,7035600,89727,89727,23062955,23062955});
+    exerciseComplexTarget("wrong-end",RoundedComplexCut{{90709,127,143},17319,16381,4689711,99327,99328,23063126,23063136});
+    exerciseComplexTarget("wrong-end",RoundedComplexCut{{89302,129,143},17052,16383,4690101,97920,97919,23062955,23062955});
+    exerciseComplexTarget("stop",upWarm);
+    exerciseComplexTarget("back",downWarm);
     for (auto mode : {"warm","cold","stop","back"}) exerciseComplexTarget(mode);
     for (const auto mode : {"warm","opening","cold","stop","cancel","supersede","locate","alternate",
                             "round-up","round-down","cold-up","cold-down","fade","structural","reuse"})

@@ -1079,9 +1079,10 @@ bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const L
             slot->clip == latency.dormantClip) workerSlot = &*slot;
     }
     const auto workerTarget = workerSlot ? workerSlot->clip : 0;
-    if (workerTarget && (!previous.tickAtSample || !candidate.tickAtSample ||
-        previous.tickAtSample(previous.clock,clockSample_) != candidate.preparedScene->tick ||
-        candidate.tickAtSample(candidate.clock,clockSample_) != candidate.preparedScene->tick)) return false;
+    // The worker inherits an elapsed raw frame at the cut. Both clocks
+    // place the authored Scene tick on that sample, including rounded cuts.
+    if (workerTarget && (!previous.sampleAtTick || !candidate.tickAtSample ||
+        previous.sampleAtTick(previous.clock,candidate.preparedScene->tick) != clockSample_)) return false;
     if (!driver.launcher_.freezeTimedScenePrefix(previous,candidate.preparedScene->token)) return false;
     const std::span actions(timedRawPlan_.data(),timedRawPlan_.size());
     const auto count = driver.launcher_.planTimedSceneActions(candidate,candidateView,*candidate.preparedScene,actions,workerTarget);
