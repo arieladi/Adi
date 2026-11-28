@@ -1077,8 +1077,10 @@ class AdiApplication final : public juce::JUCEApplication,
     // Discovery may finish during those turns and wake newly available placeholders after install.
     void requestProjectBackup() {
         const auto now = backup::Schedule::Clock::now();
+        // A backup is known by its stamp, not by its folder's name: a song kept in a folder named "Backup"
+        // (an external drive's, say) is backed up like any other.
         const bool enabled = !testLaunch() && document_ && !document_->store().readOnly() && root_ &&
-            !root_->needsFirstSave && document_->store().path().parent_path().filename() != "Backup";
+            !root_->needsFirstSave && !backup::isBackup(document_->store());
         backupSchedule_.arm(now, enabled);
         backupScheduleSource_ = enabled ? appliedSource(document_->store()) : AppliedSource{};
         if (enabled)
