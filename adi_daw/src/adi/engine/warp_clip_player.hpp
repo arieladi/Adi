@@ -36,6 +36,8 @@ public:
           framesPerTick_(tempo.constantFramesPerTick()),
           reverseEndTick_(reverseSynthesis && !markers_.empty() ? static_cast<double>(markers_.back().tick) : 0),
           reverseTexture_(reverseSynthesis && pendingPlan_.mode == audio::WarpMode::Texture),
+          heldArrangementLoop_(framesPerTick_ != 0 && loopLength_ > 0 && reverseEndTick_ == 0 &&
+              heldSampleAt(sourceOrigin + loopStart_ + loopLength_).has_value()),
           fixedTerminalFrame_(fixedTerminalFrame) {
         if (pendingPlan_.mode == audio::WarpMode::Beats && pendingPlan_.transients.empty())
             onsetJob_ = requestWarpOnsets(pendingPlan_.source, pendingPlan_.sourceStart,
@@ -119,37 +121,49 @@ public:
 
     bool renderFrame(std::int64_t frame, audio::WarpStreamInput input,
                      std::span<float> output) const noexcept {
-        return renderFrame(arrangement_, frame, input, output);
+        return renderPlacedFrame(arrangement_,frame,input,output,heldArrangementLoop_);
     }
 
     bool renderFrame(Placement placement, std::int64_t frame, audio::WarpStreamInput input,
                      std::span<float> output) const noexcept {
+        return renderPlacedFrame(placement,frame,input,output,false);
+    }
+
+    template<class Add>
+    void sourceRanges(std::int64_t first, std::int64_t last, Add&& add) const noexcept {
+        placedSourceRanges(arrangement_,first,last,add,heldArrangementLoop_);
+    }
+
+    template<class Add>
+    void sourceRanges(Placement placement, std::int64_t first, std::int64_t last, Add&& add) const noexcept {
+        placedSourceRanges(placement,first,last,add,false);
+    }
+
+private:
+    bool renderPlacedFrame(Placement placement, std::int64_t frame, audio::WarpStreamInput input,
+                           std::span<float> output, bool exactLoop) const noexcept {
         const auto* player = get();
         if (!player || frame < placement.firstFrame || frame >= placement.endFrame) {
             std::fill_n(output.data(), output.size(), 0.0f);
             return true;
         }
-        const auto view = clockView(placement, lapAt(placement, frame));
+        const auto view = clockView(placement,lapAt(placement,frame,exactLoop),exactLoop);
         return player->renderFrame(view.processorFrame(frame), input, view.clock(), output);
     }
 
     template<class Add>
-    void sourceRanges(std::int64_t first, std::int64_t last, Add&& add) const noexcept {
-        sourceRanges(arrangement_, first, last, add);
-    }
-
-    template<class Add>
-    void sourceRanges(Placement placement, std::int64_t first, std::int64_t last, Add&& add) const noexcept {
+    void placedSourceRanges(Placement placement, std::int64_t first, std::int64_t last, Add& add,
+                            bool exactLoop) const noexcept {
         const auto* player = get();
         if (!placement) return;
         first = std::max(first, placement.firstFrame);
         last = std::min(last, placement.endFrame - 1);
         if (!player || first > last) return;
-        const auto firstLap = lapAt(placement, first);
-        const auto lastLap = lapAt(placement, last);
+        const auto firstLap = lapAt(placement,first,exactLoop);
+        const auto lastLap = lapAt(placement,last,exactLoop);
         const auto range = [&](std::int64_t from, std::int64_t to, double lap) {
             if (from > to) return;
-            const auto view = clockView(placement, lap);
+            const auto view = clockView(placement,lap,exactLoop);
             const auto fromFrame = view.processorFrame(from), toFrame = view.processorFrame(to);
             const auto [begin, end] = std::minmax(fromFrame,toFrame);
             add(player->sourceRange(begin, end, view.clock()));
@@ -161,13 +175,12 @@ public:
 
         // Every full lap traverses the same source interval. The middle
         // lookup is bounded even if the requested block wraps many times.
-        range(first, lapBoundary(placement, firstLap+1)-1, firstLap);
-        range(lapBoundary(placement, lastLap), last, lastLap);
+        range(first,lapBoundary(placement,firstLap+1,exactLoop)-1,firstLap);
+        range(lapBoundary(placement,lastLap,exactLoop),last,lastLap);
         if (lastLap > firstLap+1)
-            range(lapBoundary(placement, firstLap+1), lapBoundary(placement, firstLap+2)-1, firstLap+1);
+            range(lapBoundary(placement,firstLap+1,exactLoop),lapBoundary(placement,firstLap+2,exactLoop)-1,firstLap+1);
     }
 
-private:
     struct ClockView {
         const WarpArrangementClock* tempo;
         double originTick;
@@ -201,34 +214,43 @@ private:
         }
     };
 
+    [[nodiscard]] std::optional<std::int64_t> heldSampleAt(double tick) const noexcept {
+        if (tick >= 0 && tick < 0x1p63 && tick == std::trunc(tick))
+            return tempo_.exactPrefixSample(static_cast<std::int64_t>(tick));
+        return std::nullopt;
+    }
+
     [[nodiscard]] std::int64_t endFrame(double origin) const noexcept {
         if (loopLength_ > 0) return std::numeric_limits<std::int64_t>::max();
         const auto tick = origin + endTick_;
         // Compute an integral held-clock End on the same nearest-sample
         // boundary as Arrangement placement. This runs at prepare or launch.
-        if (tick >= 0 && tick < 0x1p63 && tick == std::trunc(tick)) {
-            if (const auto held = tempo_.exactPrefixSample(static_cast<std::int64_t>(tick))) return *held;
-        }
+        if (const auto held = heldSampleAt(tick)) return *held;
         return std::llround(std::clamp(tempo_.frameAtTick(tick), -0x1p50, 0x1p50));
     }
 
-    [[nodiscard]] std::int64_t lapBoundary(Placement placement, double lap) const noexcept {
-        return std::llround(tempo_.frameAtTick(placement.sourceOrigin + loopStart_ + lap*loopLength_));
+    [[nodiscard]] std::int64_t lapBoundary(Placement placement, double lap, bool exactLoop) const noexcept {
+        const auto tick = placement.sourceOrigin + loopStart_ + lap*loopLength_;
+        if (exactLoop) {
+            if (const auto held = heldSampleAt(tick)) return *held;
+        }
+        return std::llround(tempo_.frameAtTick(tick));
     }
 
-    [[nodiscard]] double lapAt(Placement placement, std::int64_t frame) const noexcept {
+    [[nodiscard]] double lapAt(Placement placement, std::int64_t frame, bool exactLoop) const noexcept {
         if (loopLength_ <= 0) return 0;
         const auto tick = tempo_.tickAtFrame(static_cast<double>(frame) + 0.5) - placement.sourceOrigin;
         const auto lap = std::max(0.0, std::floor((tick-loopStart_)/loopLength_));
         // At a half-frame tie the rounded boundary, rather than a floating
         // point comparison in tick space, owns the first sample of a lap.
-        return lap > 0 && lapBoundary(placement, lap) > frame ? lap-1 : lap;
+        return lap > 0 && lapBoundary(placement,lap,exactLoop) > frame ? lap-1 : lap;
     }
 
-    [[nodiscard]] ClockView clockView(Placement placement, double lap) const noexcept {
+    [[nodiscard]] ClockView clockView(Placement placement, double lap, bool exactLoop = false) const noexcept {
         const auto tick = placement.sourceOrigin + lap*loopLength_;
-        const auto frame = tempo_.frameAtTick(tick);
-        const auto rounded = std::llround(frame);
+        const auto held = exactLoop ? heldSampleAt(tick) : std::nullopt;
+        const auto frame = held ? static_cast<double>(*held) : tempo_.frameAtTick(tick);
+        const auto rounded = held ? *held : std::llround(frame);
         if (reverseEndTick_ == 0)
             return {&tempo_, tick, static_cast<double>(rounded), rounded, framesPerTick_, 0, 0, 0, false};
         // Keep the forward slice boundaries and envelopes. Reflect the
@@ -251,7 +273,7 @@ private:
 
 public:
     /// Arrangement render scratch for one clip in one callback slice.
-    /// Tempo and grain state are owned by that consumer until the slice ends.
+    /// The held lap and reversed grain state belong to that consumer until the slice ends.
     class RenderCursor {
         friend class WarpClipPlayer;
         const WarpClipPlayer* owner_ = nullptr;
@@ -262,20 +284,23 @@ public:
 
     bool renderFrame(RenderCursor& cursor, std::int64_t frame, audio::WarpStreamInput input,
                      std::span<float> output) const noexcept {
-        if (!reverseTexture_ || framesPerTick_ != 0) return renderFrame(frame, input, output);
+        if (!heldArrangementLoop_ && (!reverseTexture_ || framesPerTick_ != 0))
+            return renderFrame(frame,input,output);
         const auto* player = get();
         if (!player || frame < arrangement_.firstFrame || frame >= arrangement_.endFrame) {
             std::fill_n(output.data(), output.size(), 0.0f);
             return true;
         }
         if (cursor.owner_ != this || frame != cursor.next_ || frame >= cursor.end_) {
-            const auto lap = lapAt(arrangement_, frame);
-            cursor.end_ = loopLength_ > 0 ? lapBoundary(arrangement_, lap + 1) : arrangement_.endFrame;
-            cursor.view_ = clockView(arrangement_, lap);
-            cursor.texture_ = {};
+            const auto lap = lapAt(arrangement_,frame,heldArrangementLoop_);
+            cursor.end_ = loopLength_ > 0 ? lapBoundary(arrangement_,lap + 1,heldArrangementLoop_) : arrangement_.endFrame;
+            cursor.view_ = clockView(arrangement_,lap,heldArrangementLoop_);
+            if (!heldArrangementLoop_) cursor.texture_ = {};
             cursor.owner_ = this;
         }
         cursor.next_ = frame + 1;
+        if (heldArrangementLoop_)
+            return player->renderFrame(cursor.view_.processorFrame(frame),input,cursor.view_.clock(),output);
         player->renderReversedTexture(cursor.view_.processorFrame(frame), input, cursor.view_.clock(),
                                       cursor.texture_, output);
         return true;
@@ -294,7 +319,7 @@ private:
     double endTick_, loopStart_, loopLength_;
     Placement arrangement_;
     double framesPerTick_, reverseEndTick_;
-    bool reverseTexture_;
+    bool reverseTexture_, heldArrangementLoop_;
     std::optional<std::int64_t> fixedTerminalFrame_;
     std::shared_ptr<const WarpOnsetJob> onsetJob_;
     std::unique_ptr<audio::StreamingWarp> player_;

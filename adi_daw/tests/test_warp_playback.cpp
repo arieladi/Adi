@@ -446,6 +446,88 @@ void nativeEndAtHeldHalfFrame() {
         }
     }
 }
+void nativeWrapAtHeldHalfFrame() {
+    constexpr std::uint32_t rate=44100;
+    constexpr std::array<std::int64_t,2> ties{196768,416416};
+    static_assert(ties[0]*60*rate*2==1505*q*120 && ties[1]*60*rate*2==3185*q*120);
+    for (const auto tie : ties) {
+        const auto sourceFrames=(tie*60*rate+q*60)/(q*120);
+        const auto frames=static_cast<std::uint32_t>(2*sourceFrames);
+        for (const int delta : {-1,0,1}) {
+            const auto loop=tie+delta;
+            const auto wrap=[&](std::int64_t lap){return (lap*loop*60*rate+q*60)/(q*120);};
+            Fixture f(rate);
+            std::vector<float> pcm(static_cast<std::size_t>(frames)*2);
+            for (std::size_t frame=0;frame<frames;++frame) {
+                pcm[frame*2]=frame<300 ? .4f : -.32f;
+                pcm[frame*2+1]=frame<300 ? -.2f : .27f;
+            }
+            pcm[0]=.55f;pcm[1]=-.37f;pcm[2]=-.15f;pcm[3]=.17f;
+            {
+                audio::WavWriter writer(f.temporary.path()/"source.wav",rate,2,audio::WavFormat::Float32);
+                writer.write(pcm.data(),frames);
+                writer.close();
+            }
+            {
+                auto& db=f.store->db();
+                db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+                SQLite::Statement row(db,"UPDATE clips SET length_ticks=?,loop_enabled=1,loop_start_ticks=0,loop_len_ticks=?");
+                row.bind(1,loop*3);
+                row.bind(2,loop);
+                row.exec();
+                const auto map=audio::writeWarpMap(std::array{WarpMarker{0,0},WarpMarker{sourceFrames,loop},WarpMarker{frames,loop*2}},frames);
+                if (!map) throw std::runtime_error("write fixed native Warp loop");
+                SQLite::Statement sound(db,"UPDATE audio_clips SET src_len_frames=?,warp_mode='re-pitch',warp_markers=?");
+                sound.bind(1,frames);
+                sound.bind(2,map.bytes.data(),static_cast<int>(map.bytes.size()));
+                sound.exec();
+            }
+            StoreError error{};
+            f.store.reset();
+            f.store=Store::open(f.temporary.path()/"song.adi",error);
+            if (!f.store) throw std::runtime_error(toString(error));
+            const auto load=[&](Session& session) {
+                session.graph().setFadeFrames(0);
+                if (!session.load(*f.store,{}, {2,rate,1024})) throw std::runtime_error(session.error());
+            };
+            load(f.session);
+            f.session.transport().play();
+            const auto heard=f.render(static_cast<std::size_t>(wrap(2)+8),Precision::Float32);
+            check(heard[0]>.3 && heard[1]<-.2 && heard[2]<.15 && heard[3]>-.1,
+                  "the source's first two stereo frames distinguish the start of each lap");
+            for (const auto lap : {1,2}) {
+                const auto at=wrap(lap);
+                const auto i=static_cast<std::size_t>(at)*2;
+                const auto begin=heard.begin()+static_cast<std::ptrdiff_t>(i);
+                std::printf("Held native Warp wrap (tie %lld, delta %d, lap %d) %lld: before %.6f/%.6f, head %.6f/%.6f, next %.6f/%.6f\n",
+                            static_cast<long long>(tie),delta,lap,static_cast<long long>(at),heard[i-2],heard[i-1],heard[i],heard[i+1],heard[i+2],heard[i+3]);
+                check(heard[i-2]<-.2 && heard[i-1]>.18 && std::equal(heard.begin(),heard.begin()+8,begin),
+                      "the nearest sample owns the first source frame after the complete signed previous lap");
+            }
+            bool coldMatches=true;
+            for (const int offset : {-1,0,1}) {
+                const auto at=wrap(1)+offset;
+                Session cold;
+                load(cold);
+                cold.transport().locate(at);
+                cold.transport().play();
+                if (!cold.clips()->prime(std::chrono::seconds(5))) throw std::runtime_error("prime the cold native Warp loop");
+                std::array<float,8> left{},right{};
+                float* outputs[]{left.data(),right.data()};
+                AudioIo io;
+                io.frames=8;io.numOut=2;io.out=outputs;
+                {audio::CallbackScope scope;cold.process(io);}
+                for (std::size_t sample=0;sample<left.size();++sample) {
+                    const auto warm=(static_cast<std::size_t>(at)+sample)*2;
+                    coldMatches=coldMatches && left[sample]==heard[warm] && right[sample]==heard[warm+1];
+                }
+                coldMatches=coldMatches && cold.problems().empty() && cold.clips()->underrunSamples()==0;
+            }
+            check(coldMatches && f.session.problems().empty() && f.session.clips()->underrunSamples()==0,
+                  "cold native Warp seeks around the exact wrap match rolling stereo without source faults");
+        }
+    }
+}
 void rampProjection() {
     const TempoMap tempo{{{0,90,1}, {q,210,0}}};
     const std::vector<WarpMarker> markers{{0,0},{12000,q}};
@@ -753,8 +835,9 @@ int main(int argc,char** argv) {
 #endif
         if(argc==2 && std::string_view(argv[1])=="--long-warp-speed-only")longWarpResponse();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-native-end-only")nativeEndAtHeldHalfFrame();
+        else if(argc==2 && std::string_view(argv[1])=="--fixed-native-wrap-only")nativeWrapAtHeldHalfFrame();
         else {
-            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();sourceRelativeHalfFrame();nativeEndAtHeldHalfFrame();rampProjection();modelAndRefusals();workerFailure();
+            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();sourceRelativeHalfFrame();nativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();rampProjection();modelAndRefusals();workerFailure();
             replacementSourceInvalidatesWarp();
             unwarpedPitch();compressedPitchAndRecordingWarp();
             trimmedMusicalOffset();trimAtWarpMarker();extendWarpWithStalePhysicalPin();warpedEditsKeepHeardFades();
