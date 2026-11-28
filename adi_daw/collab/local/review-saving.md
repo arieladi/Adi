@@ -1,0 +1,100 @@
+# Review of saving, night of 28 November: local log
+
+The saving review's chain, continued with GitHub closed. Everything is local: branch `local/review-saving` in
+this repository, never pushed. The review's own log stays on `origin/basics/review-saving-log`
+(`adi_daw/collab/basics/review-saving.md`); this file is what this night added.
+
+- Started from `origin/basics/review-saving-chain` at `ff10e56e1` (findings 1 to 3 of the review).
+- Checks: the build tools' `slot.sh local 3 <mode>` on the build PC, slot 3 (MSVC Debug, warnings as
+  errors). GCC, Clang and macOS run later in CI.
+- No schema minor, ADR number, register id or op name was taken.
+
+## Round 1
+
+### What was done
+
+| Commit | What |
+|---|---|
+| `d0ec0adef` | Merged `origin/main` (`411b3a5ca`) into the chain. Three files, docs only (RESERVATIONS, win.md, DEFERRED). |
+| `08c3775c6` | **The chain's head did not build** (N1 of `ADI-local/review-of-the-three-reviews.md`, confirmed by the first check below: C2248 at `project_files.cpp:1110`). `backup::write` read `StoreFileSave`'s private `data_` and is no friend of it. `backup::prepare`, which is a friend, now also keeps the stamp in a public field `backup::Job::writtenUtc`, and `write` reads that. Logic of finding 3 unchanged. |
+| `849773bed` | **The timed backup reaches every audio file it refers to, and is proved restorable while edits are written.** See below. |
+| `960802e07` | The backup's check runs on the file as it will be published (after the checkpoint and the change of journal mode), with `PRAGMA integrity_check(1)` instead of `quick_check`. |
+
+### The timed backup is a true copy (the mission's step 2)
+
+Read in the code, and now tested: neither backup path copies the open file as bytes.
+- Local songs: `backup::prepare` pins a snapshot on the owner (a private read-only connection,
+  `BEGIN DEFERRED` and a read of the schema, `Store::prepareFileSave`); the worker copies that snapshot with
+  SQLite's backup interface (`StoreFileSave::write`). Edits after the pin are not in it; edits before it are,
+  write-ahead part included.
+- Synced or network songs: `Store::writeProjectBackup` copies through `backUpDatabase`, step by step; SQLite
+  restarts the copy when the song is written between steps, so the copy is always one committed state.
+
+What was missing, now built in `Store::writeFileCopy` (`src/adi/project_files.cpp`, engine seat's file) for
+any preserved image stamped as a backup (`backup::prepare`'s or `writeProjectBackup`'s), before it takes its
+name:
+1. `verifyBackupCopy`: every audio file the project reached at the snapshot (relative path, the implicit
+   `audio/` fallback, or the absolute hint: the places `rebasePaths` accepts; existence only, no hashing)
+   must be reached from the backup's folder after the rebase. Otherwise the backup fails: "the backup cannot
+   reach the audio file NAME". **Decided:** a file the project itself has already lost is not the backup's
+   fault; the copy stays true to the project and nothing is said (a warning would also stop the retention
+   of old backups, `backup::write` skips it on any warning, so a song with one missing sample would collect
+   backups for ever).
+2. The integrity check moved after the rebase, the checkpoint and the journal change, so it reads what is
+   published (on the synced path it used to run before the rebase), and is now the full
+   `integrity_check(1)`. **Decided:** the full check, because a backup is written once in ten minutes on a
+   worker and is what a damaged song is restored from; `quick_check` does not compare indexes with their
+   tables. The recovery copy (`restoreProjectBackup`, `backup::recover`) keeps `quick_check`.
+
+Test `backupWhileEditsAreWritten` in `tests/test_project_files.cpp` (core, `adi_project_files_tests`):
+- the premise: a plain byte copy of the open song's file misses the newest edit (it is still in the WAL);
+- the local path: prepare, three edits after the pin, then the worker writes while the owner keeps
+  committing edits (up to 200); the backup is restored with `Store::restoreProjectBackup` and must pass
+  `integrity_check`, `checkProject(..., true)` (every audio file hashed), reach its audio, and hold exactly
+  the pinned state (name "Before the backup" and the journal count at that edit);
+- the synced path: `writeProjectBackup` on a worker while the owner commits up to 20 edits 2 ms apart;
+  restored, it must pass the same checks and be a state the song really had (its name and its journal count
+  agree with what was recorded at that edit).
+About 400 pages of ballast in `session_state` make the copy take several backup steps so edits land between
+them; that stays under SQLite's 1000-page automatic checkpoint, so the premise holds.
+
+Not built: a test that the media check *refuses* a backup. I found no real path by which the rebase loses a
+link (it handles relative, fallback and hint), so the check is a guard with no failing case to reproduce;
+a negative test would need a test-only seam in `writeFileCopy`. Left as it is.
+
+### The export under a temporary name (ADR-0271 d12, the mission's step 3)
+
+**Already so; no change.** Read in the code: the render exports (WAV, AIFF, the AAC/NI Stems container) are
+written in a stage folder and published with `media::publishFile(..., AtomicOnly)` or an atomic
+`replaceFile` (`render/queue.cpp:423-457`, `:685-687`; `ni_stems.cpp:218`); Collect and Export's ZIP is
+built in a stage and published atomically (`media/collect_export.cpp:169-182`); freezes and recordings use
+staged publication (`freeze_commands.cpp:267`, `recording_commands.cpp`); Export MIDI Clip uses JUCE's
+`File::replaceWithData`, which writes a temporary file and renames it over the target
+(`src/juce/ui_main.cpp:3185`). Existing tests already prove it for the render queue: "cancellation before,
+during and before publication leaves no file or stage" and "callback failure produces no partial published
+output" (`tests/test_render_queue.cpp:334-361`), and "hash mismatch leaves no partial zip"
+(`tests/test_collect_export.cpp`). The audio-files gap list reached the same verdict (its d12).
+
+### Checks
+
+| When | Head | Mode | Result |
+|---|---|---|---|
+| 23:10 | `d0ec0adef` (merge only) | all | **both builds failed**: C2248 `StoreFileSave::data_` at `project_files.cpp:1110-1111` (N1). No tests ran. |
+| (running) | `08c3775c6` | all | see below |
+
+## Unfinished
+
+- The full check of the newest head (`960802e07` or later): owed, see "Checks".
+- From the review's "Suspected" list, still open: a writable file in a folder that refuses new files (POSIX);
+  the first Ctrl+S and the name "Untitled" (N6); a cancelled repeat of finding 2 leaving a stale copy
+  without its media; a song in a folder named "Backup" never backed up; timed backups after a mere click or
+  Play (N3); macOS NFC/NFD path spellings.
+- The recovery copy is not checked for reaching its audio (`restoreProjectBackup` into another Projects
+  folder rebases the paths). The same `verifyBackupCopy` could run there; it needs the snapshot's links
+  passed in, since the restore's snapshot clears the backup marks.
+
+## For the director
+
+Nothing new needs you tonight. The review's own three questions stand (its log, "For the director": the
+sentence for a write-protected song; what a save does when you keep working; backups and a clock set back,
+"3b" or "3c").
