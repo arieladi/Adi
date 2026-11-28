@@ -2354,6 +2354,12 @@ add_executable(adi_undo_sequence_tests tests/test_undo_sequences.cpp)
 target_link_libraries(adi_undo_sequence_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_undo_sequence_tests COMMAND adi_undo_sequence_tests)
 
+# ADR-0269 d10: the failing tests of the operations that read outside the
+# journal (the time edits, Freeze with arm). They fail until their causes are fixed.
+add_executable(adi_undo_declared_reads_tests tests/test_undo_declared_reads.cpp)
+target_link_libraries(adi_undo_declared_reads_tests PRIVATE adi_core adi_warnings)
+add_test(NAME adi_undo_declared_reads_tests COMMAND adi_undo_declared_reads_tests)
+
 add_executable(adi_track_bounce_tests tests/test_track_bounce.cpp)
 target_link_libraries(adi_track_bounce_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_track_bounce_tests COMMAND adi_track_bounce_tests)
