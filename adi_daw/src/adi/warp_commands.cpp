@@ -402,12 +402,7 @@ PreparedEdit prepareWarpMapEdit(Store& store,std::int64_t clipId,double referenc
         edit::RowEdits plan(store.db());
         transform(map.markers,source,image,plan);
         source["warp_markers"]=capturedWarpMap(map.markers,static_cast<std::uint64_t>(frames));
-        engine::TempoMap tempo;
-        SQLite::Statement points(store.db(),"SELECT pos_ticks,bpm,curve,tension FROM tempo_map ORDER BY pos_ticks,id");
-        while(points.executeStep())
-            tempo.events.push_back({points.getColumn(0).getInt64(),points.getColumn(1).getDouble(),
-                                   points.getColumn(2).getInt(),points.getColumn(3).getDouble()});
-        if(tempo.events.empty() || tempo.events.front().posTicks!=0)tempo.events.insert(tempo.events.begin(),{0,120,0});
+        const auto tempo=edit::readTempoMap(store.db());
         const auto origin=integer(root,"time_base")==0?integer(root,"pos_ticks"):
             tempo.storedNanosecondsToTicks(integer(root,"pos_ns"));
         const auto offset=integer(root,"content_offset_ticks");
