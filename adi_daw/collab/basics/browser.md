@@ -413,6 +413,14 @@ A third session continued the stream at 17:40. `origin/land/basics-1128c` is now
 
 **Next.** A slot check of the chain head in mode all, as soon as slot 1 takes one, and the fixes it asks for. Six items wait for it: SC-146, SC-145, SC-147, SC-139, SC-138, SC-142. After that the browser queue holds only the rows under "Not now".
 
+## Round 2 of 28 November, night
+
+A fourth session took the stream at 20:27 (the PC's clock). BASE is `origin/main` (`origin/land/basics-1128c` is its ancestor) and the chain already holds it: merging `origin/main` changed nothing, so the head stays `f3b8691a0`. This session works on the local branch `bchain2` and pushes to `basics/browser-chain`.
+
+**The build PC.** Slot 1 still shows the warm-up check of `origin/land/basics-1128c` (mode ui) as RUNNING with its last line at 15:31:41 (`UI CTEST 0`): five hours with no new line. `slot.sh run 1 origin/basics/browser-chain all` answered BUSY at 20:28. Slots 3 and 5 were in their core tests and slots 2, 4, 6, 7 and 8 waited for a build place, so the PC itself runs; only slot 1's check has not ended. The session watched slot 1 while it read the six items' code again for what Linux and macOS warn about (narrowing, shadowing, braced temporaries kept as views, json and path comparisons) and found nothing to change.
+
+**Next.** Unchanged: the full check of the chain head as soon as slot 1 takes one, and the fixes it asks for.
+
 ## For the director
 
 This session owns the Browser queue.
