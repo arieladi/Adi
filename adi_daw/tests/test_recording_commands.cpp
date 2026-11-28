@@ -939,6 +939,72 @@ void latencyCompensationKeepsPunchProtection() {
               "Undo and Redo replay the captured clip edit without replacing its WAV");
     }
 }
+void punchEdgesOnHeldHalfFrames() {
+    constexpr auto quarter=textproj::kPPQ;
+    constexpr auto inTie=std::int64_t{3003}, outTie=std::int64_t{63063};
+    constexpr auto round=[](std::int64_t ticks){return (ticks*24000+quarter/2)/quarter;};
+    static_assert(inTie*24000*2==25*quarter && outTie*24000*2==525*quarter);
+    for (const int offset : {-1,0,1}) {
+        const auto inTick=inTie+offset, outTick=outTie+offset;
+        const auto in=round(inTick),out=round(outTick);
+        Fixture f;
+        f.store->db().exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+        OpRequest brace;
+        brace.opType="transport.setLoop";
+        brace.payload={{"on",false},{"start",inTick},{"end",outTick}};
+        OpRequest punch;
+        punch.opType="transport.setPunch";
+        punch.payload={{"in",true},{"out",true}};
+        if (!OpJournal(*f.store).commit(brace).ok || !OpJournal(*f.store).commit(punch).ok)
+            throw std::runtime_error("set the held half-frame punch brace");
+        const auto before=digestProject(*f.store).text;
+        auto take=f.capture(false,Precision::Float32,false,320,{},0);
+        const RecordingPunchWindow bounds{RecordingPunchWindow::Boundary{in,inTick},
+                                          RecordingPunchWindow::Boundary{out,outTick}};
+        check(take.startSample==in && take.frames==static_cast<std::uint64_t>(out-in) &&
+                  take.punchWindow()==bounds,
+              "the native driver records both authored punch edges on exact physical samples");
+        const std::array<recording::ClipIds,1> ids{{{17,18,"Held punch"}}};
+        if (offset==0) {
+            f.store->db().exec("UPDATE tempo_map SET bpm=121");
+            const auto stale=recording::prepareCommit(*f.store,take,ids);
+            check(!stale.ok && stale.error.find("clock changed")!=std::string::npos &&
+                      std::filesystem::is_regular_file(take.tracks.front().file),
+                  "a genuinely different clock refuses to move the captured punch");
+            f.store->db().exec("UPDATE tempo_map SET bpm=120");
+        }
+        auto prepared=recording::prepareCommit(*f.store,take,ids);
+        const auto result=recording::commit(*f.store,prepared);
+        if (!result.ok) std::printf("Held punch offset %d, expected %lld-%lld: %s\n",offset,
+                                    static_cast<long long>(in),static_cast<long long>(out),result.error.c_str());
+        check(result.ok,"land a freshly captured punch at its exact held tempo boundary");
+        if (!result.ok) continue;
+        const auto project=f.store->path();
+        f.store.reset();
+        StoreError error{};
+        f.store=Store::open(project,error);
+        if (!f.store) throw std::runtime_error(toString(error));
+        {
+            SQLite::Statement clip(f.store->db(),"SELECT c.pos_ticks,c.length_ticks,a.src_start_frames,a.src_len_frames "
+                                                "FROM clips c JOIN audio_clips a ON a.clip_id=c.id WHERE c.id=17");
+            check(clip.executeStep() && clip.getColumn(0).getInt64()==inTick &&
+                      clip.getColumn(1).getInt64()==outTick-inTick && clip.getColumn(2).getInt64()==0 &&
+                      clip.getColumn(3).getInt64()==out-in,
+                  "the reopened take preserves the authored in and out ticks and full source length");
+        }
+        const auto heard=f.play(Precision::Float32);
+        bool exact=true;
+        for (std::size_t frame=0;frame<heard.size();++frame) {
+            const auto at=static_cast<std::int64_t>(frame);
+            const auto expected=at>=in && at<out ? Fixture::sample(frame) : 0.0f;
+            exact=exact && heard[frame]==expected;
+        }
+        std::printf("Held punch offset %d, samples %lld-%lld: PCM %s\n",offset,
+                    static_cast<long long>(in),static_cast<long long>(out),exact?"exact":"different");
+        check(exact && History(*f.store).undo().ok && digestProject(*f.store).text==before,
+              "the reopened take replays exact PCM and one Undo restores the unchanged project");
+    }
+}
 void existingMediaAndHistoryPaths() {
     for(const bool sourceAlreadyInPool:{false,true}) {
         Fixture f;auto recorded=f.capture();const auto external=f.temporary.path()/"external.wav";
@@ -1792,10 +1858,16 @@ int main(int argc,char** argv){try{
         std::printf("%d checks, %d failures\n",checks,failures);
         return failures?1:0;
     }
+    if(argc==2 && std::string_view(argv[1])=="--held-punch-only") {
+        punchEdgesOnHeldHalfFrames();
+        std::printf("%d checks, %d failures\n",checks,failures);
+        return failures?1:0;
+    }
     latencyCompensatedPlacement();
     recordedTakeFollowsTempo();
     recordedTakeUsesSavedLeadIn();
     latencyCompensationKeepsPunchProtection();
+    punchEdgesOnHeldHalfFrames();
     midiLinearTakes();midiOverdub();midiControllerOnlyTake();mixedLinearTake();
     midiLoopTakes();
     if(argc!=1 && (argc!=3 || std::string(argv[1])!="--cross-volume-work-folder"))throw std::runtime_error("usage: recording tests [--cross-volume-work-folder PATH]");
