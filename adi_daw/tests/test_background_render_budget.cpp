@@ -213,7 +213,6 @@ Measurement run(Pressure &pressure, Run kind) {
     } settle{host, stop, preview};
     std::atomic<bool> playing{false};
     std::atomic<bool> done{false};
-    bool started = false;
     Driver driver;
     driver.callback(*document); // publish the running transport before job admission
     const auto initialUnderruns = document->session().clips()->underrunSamples();
@@ -239,18 +238,23 @@ Measurement run(Pressure &pressure, Run kind) {
     });
     while (!playing.load(std::memory_order_acquire))
         std::this_thread::yield();
-    switch (kind) {
-    case Run::Alone: started = true; break;
-    case Run::Proposal: {
+    const auto start = [&] {
+        switch (kind) {
+        case Run::Alone: return false;
+        case Run::Freeze: return document->freezeTrack(1);
+        case Run::BounceInPlace: return document->bounceTrackInPlace(1);
+        case Run::BounceToNew: return document->bounceTrackToNewTrack(1);
+        case Run::Proposal: break;
+        }
+        auto lease = render::tryStartHeavyJob("Budget proposal", render::HeavyJobPlayback::stoppedOnly);
+        if (!lease)
+            return false;
         proposal.project = fixture.project;
         proposal.directory = fixture.out;
         proposal.nameTemplate = "proposal";
         proposal.session = {2, rate, frames};
         proposal.encoding.format = audio::WavFormat::Float32;
         proposal.endSample = 8 * rate;
-        auto lease = render::tryStartHeavyJob("Budget proposal");
-        if (!lease)
-            throw std::runtime_error("start the background proposal");
         auto pinned = render::PinnedProject::capture(document->store());
         preview = std::async(std::launch::async, [&, lease = std::move(lease), pinned = std::move(pinned)] {
             if (!render::lowerCurrentWorkerPriority())
@@ -263,13 +267,9 @@ Measurement run(Pressure &pressure, Run kind) {
             control.pinnedProject = pinned;
             return render::renderWav(proposal, fixture.loader, std::move(control));
         });
-        started = true;
-        break;
-    }
-    case Run::Freeze: started = document->freezeTrack(1); break;
-    case Run::BounceInPlace: started = document->bounceTrackInPlace(1); break;
-    case Run::BounceToNew: started = document->bounceTrackToNewTrack(1); break;
-    }
+        return true;
+    };
+    const bool startedWhilePlaying = start();
     const auto ownerStart = Clock::now();
     while (!done.load(std::memory_order_acquire)) {
         const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - ownerStart).count();
@@ -278,15 +278,18 @@ Measurement run(Pressure &pressure, Run kind) {
             std::this_thread::sleep_for(200us);
     }
     audio.join();
+    if (startedWhilePlaying || result.renderDeviceBlocks != 0 || driver.peak <= 0)
+        throw std::runtime_error(std::string(label(kind)) + " bypassed stopped-transport admission");
     result.underruns = document->session().clips()->underrunSamples() - initialUnderruns;
     if (!document->mailbox().post(ui::TransportMailbox::Command::Stop))
         throw std::runtime_error("acknowledge the benchmark Stop");
     driver.callback(*document);
-    stop.request_stop();
+    if (kind != Run::Alone && !start())
+        throw std::runtime_error("start after Stop: " + document->error());
     if (preview.valid()) {
         host.wait(preview);
         const auto proposalResult = preview.get();
-        if (proposalResult.state != render::JobState::Cancelled && proposalResult.state != render::JobState::Completed)
+        if (proposalResult.state != render::JobState::Completed)
             throw std::runtime_error(proposalResult.error);
     }
     const auto end = Clock::now() + 30s;
@@ -294,10 +297,8 @@ Measurement run(Pressure &pressure, Run kind) {
         document->tick(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - ownerStart).count());
         std::this_thread::sleep_for(200us);
     }
-    if (!started || document->trackRenderRunning() || driver.peak <= 0 ||
-        (kind != Run::Alone && result.renderDeviceBlocks == 0))
-        throw std::runtime_error(document->error().empty() ? std::string(label(kind)) + " did not overlap audible playback"
-                                                           : document->error());
+    if (document->trackRenderRunning())
+        throw std::runtime_error(std::string(label(kind)) + " did not finish after Stop");
     if (kind != Run::Alone && kind != Run::Proposal) {
         const auto status = document->takeTrackRenderStatus();
         if (!status || !status->ends_with("complete."))
@@ -327,18 +328,15 @@ int main(int argc, char **argv) {
         }
         std::printf("%d tracks, %d frames at %d Hz, %d callbacks/run, DSP iterations/node %d\n",
                     tracks, frames, rate, callbacks, pressure.rounds.load());
-        bool healthy = true;
         for (Run kind : {Run::Proposal, Run::Freeze, Run::BounceInPlace, Run::BounceToNew}) {
             const auto alone = run(pressure, Run::Alone);
-            const auto overlap = run(pressure, kind);
-            std::printf("%s: late %d/%d alone, %d/%d with job; p99 process %.1f / %.1f us; maximum %.1f / %.1f us; "
-                        "underrun frames %u / %u; %llu offline device blocks during playback\n",
-                        label(kind), alone.late, callbacks, overlap.late, callbacks, alone.p99, overlap.p99,
-                        alone.longest, overlap.longest, alone.underruns, overlap.underruns,
-                        static_cast<unsigned long long>(overlap.renderDeviceBlocks));
-            healthy = healthy && overlap.late <= alone.late && overlap.underruns <= alone.underruns;
+            const auto attempted = run(pressure, kind);
+            std::printf("%s: late %d/%d alone, %d/%d with job refused while playing; p99 process %.1f / %.1f us; "
+                        "maximum %.1f / %.1f us; underrun frames %u / %u; completed after Stop\n",
+                        label(kind), alone.late, callbacks, attempted.late, callbacks, alone.p99, attempted.p99,
+                        alone.longest, attempted.longest, alone.underruns, attempted.underruns);
         }
-        return healthy ? 0 : 1;
+        return 0;
     } catch (const std::exception &error) {
         std::fprintf(stderr, "Background playback measurement failed: %s\n", error.what());
         return 1;

@@ -2136,6 +2136,8 @@ bool AdiRootComponent::locate(std::int64_t tick, bool fromInsertMarker) {
 }
 bool AdiRootComponent::playFrom(std::int64_t tick) {
     const bool start = !mailbox_.desiredPlaying();
+    if (start && mailbox_.playbackBlocked())
+        return fail("Wait for the background render before starting playback.");
     if (!mailbox_.hasRoom(start ? 2 : 1))
         return fail("Transport command queue is full");
     if (start) {
@@ -2155,8 +2157,8 @@ bool AdiRootComponent::playFrom(std::int64_t tick) {
             stopRecording();
         return fail("The project has no tempo map to locate in.");
     }
-    if (start)
-        mailbox_.post(TransportMailbox::Command::Play);
+    if (start && !mailbox_.post(TransportMailbox::Command::Play))
+        return fail("Playback could not start while the background render is running.");
     if (!requestedRecording || recordingFromHere)
         error_.clear();
     dirty_.mark(DirtySet::Transport | DirtySet::Status);
@@ -4834,6 +4836,8 @@ bool AdiRootComponent::toggleRecord(bool alternate) {
         return true;
     }
     const bool rolling = mailbox_.desiredPlaying();
+    if (mailbox_.playbackBlocked())
+        return fail("Wait for the background render before recording.");
     if (!rolling && commands_.startPlaybackWithRecord() == alternate) {
         setRecordPending(true);
         return true;
@@ -6485,6 +6489,8 @@ bool AdiRootComponent::command(int id) {
         const bool rewind = id == AppCommands::Stop && !wasPlaying;
         const bool play = id != AppCommands::Stop && !wasPlaying;
         const bool fromMarker = play && id == AppCommands::PlayStop;
+        if (play && mailbox_.playbackBlocked())
+            return fail("Wait for the background render before starting playback.");
         // Stop clears a waiting request even if the driver cannot accept another command.
         if (!play) {
             setRecordPending(false);
@@ -6517,7 +6523,8 @@ bool AdiRootComponent::command(int id) {
             locate(timeSelection ? std::min(sel.start, sel.end) : sel.insert);
         }
         using Command = TransportMailbox::Command;
-        mailbox_.post(!play ? Command::Stop : fromMarker ? Command::Play : Command::Continue);
+        if (!mailbox_.post(!play ? Command::Stop : fromMarker ? Command::Play : Command::Continue))
+            return fail("The transport could not accept the command.");
         if (rewind)
             arrangement.showInsertMarkerAt(0);
         break;

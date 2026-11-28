@@ -10,6 +10,7 @@
 
 namespace adi::render {
 enum class HeavyJobPhase { preparing, loadingDevices, buildingGraph, rendering, finalizing };
+enum class HeavyJobPlayback { unrestricted, stoppedOnly };
 
 struct HeavyJobStatus {
     std::string label;
@@ -24,6 +25,8 @@ struct HeavyJobStatus {
 // admits one managed job at a time. A Cancel request does not release it.
 class HeavyJobLease {
 public:
+    ~HeavyJobLease();
+    [[nodiscard]] bool blocksPlayback() const noexcept { return stoppedOnly_; }
     [[nodiscard]] std::stop_token stopToken() const noexcept { return stop_.get_token(); }
     void requestStop() noexcept { stop_.request_stop(); }
     [[nodiscard]] HeavyJobStatus status() const;
@@ -32,15 +35,35 @@ public:
     void setProgress(double fraction);
 
 private:
-    friend std::shared_ptr<HeavyJobLease> tryStartHeavyJob(std::string);
+    friend std::shared_ptr<HeavyJobLease> tryStartHeavyJob(std::string, HeavyJobPlayback);
     explicit HeavyJobLease(std::string label);
 
     mutable std::mutex mutex_;
     HeavyJobStatus status_;
     std::stop_source stop_;
+    bool stoppedOnly_ = false;
 };
 
-[[nodiscard]] std::shared_ptr<HeavyJobLease> tryStartHeavyJob(std::string label);
+[[nodiscard]] std::shared_ptr<HeavyJobLease> tryStartHeavyJob(
+    std::string label, HeavyJobPlayback playback = HeavyJobPlayback::unrestricted);
+[[nodiscard]] bool heavyJobBlocksPlayback() noexcept;
+
+// Kept by a live document from Play/Count-In admission until Stop. Only the
+// driver calls these methods while it runs. An owner can release or destroy it
+// after its driver has stopped. Offline Sessions do not reserve playback.
+class LivePlaybackReservation {
+public:
+    LivePlaybackReservation() = default;
+    ~LivePlaybackReservation();
+    LivePlaybackReservation(const LivePlaybackReservation&) = delete;
+    LivePlaybackReservation& operator=(const LivePlaybackReservation&) = delete;
+
+    [[nodiscard]] bool tryAcquire() noexcept;
+    void release() noexcept;
+
+private:
+    bool active_ = false;
+};
 // Observers can cancel the job they displayed without retaining admission.
 [[nodiscard]] std::weak_ptr<HeavyJobLease> currentHeavyJobLease();
 [[nodiscard]] std::optional<HeavyJobStatus> currentHeavyJob();

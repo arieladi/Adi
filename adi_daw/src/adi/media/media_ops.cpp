@@ -320,7 +320,8 @@ MediaResult prepareImport(Store& store, const fs::path& path, std::int64_t id, s
     if(audio::onAudioThread)return {};
     request = {};
     try {
-        if (store.readOnly()) return {false, "project is read-only"};
+        // Capture only reads the media rows. The eventual journal commit
+        // still requires a writable Store.
         const auto source = path.is_absolute() ? path : projectFolder(store) / path;
         if(stop.stop_requested())throw std::runtime_error("media import cancelled");
         const auto hash = blake3File(source,stop);
@@ -352,6 +353,8 @@ MediaResult prepareImport(Store& store, const fs::path& path, std::int64_t id, s
     } catch (const std::exception& e) { return {false, e.what()}; }
 }
 MediaResult importMedia(Store& store, const fs::path& path, std::int64_t id, std::int64_t time, Actor actor) {
+    if (audio::onAudioThread) return {};
+    if (store.readOnly()) return {false, "project is read-only"};
     OpRequest request;
     auto prepared=prepareImport(store,path,id,time,request);
     if (!prepared.ok || request.opType.empty()) return prepared;

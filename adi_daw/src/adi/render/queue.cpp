@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/render/queue.hpp"
 #include "adi/render/background_budget.hpp"
+#include "adi/render/disk_admission.hpp"
 #include "adi/render/heavy_job.hpp"
 #include "adi/audio/aiff_file.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -391,6 +392,81 @@ void verifyMedia(MediaVerification& report,const Control& control) {
 }
 } // namespace
 
+void detail::checkBackgroundTimeline(std::int64_t endSample, double sampleRate) {
+    // The engine renders from zero to preserve instruments, effects and automation, even for a late slice.
+    constexpr std::int64_t hours = 2;
+    if (endSample > hours * 3600 * static_cast<std::int64_t>(sampleRate))
+        throw BackgroundDiskRefusal("The render exceeds the background render timeline limit of two hours.");
+}
+
+std::uint64_t detail::backgroundPcmBytes(std::uint64_t frames, std::int32_t channels, audio::WavFormat format) {
+    // Ranges are bounded before multiplying. The fixed allowance covers PCM headers and filesystem rounding.
+    const auto width = format == audio::WavFormat::Pcm16 ? 2u : format == audio::WavFormat::Pcm24 ? 3u : 4u;
+    return frames * static_cast<std::uint64_t>(channels) * width + 64u * 1024u;
+}
+
+std::uint64_t detail::backgroundImageBytes(const Store& store) {
+    const auto pages = store.db().execAndGet("PRAGMA main.page_count").getInt64();
+    const auto pageSize = store.db().execAndGet("PRAGMA main.page_size").getInt64();
+    // Allow for the private SQLite image and its rollback/WAL data while rebasing media hints.
+    return 3u * static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(pageSize);
+}
+
+void detail::checkBackgroundDisk(const fs::path& directory, std::uint64_t peakBytes, std::uint64_t workBytes,
+                                std::uint64_t alreadyStaged) {
+    constexpr std::uint64_t gib = std::uint64_t{1} << 30;
+    constexpr auto headroom = gib / 2;
+    if (peakBytes > 4 * gib)
+        throw BackgroundDiskRefusal("The render exceeds the background render staging limit of 4 GiB.");
+    if (workBytes > 16 * gib)
+        throw BackgroundDiskRefusal("The render exceeds the background render disk work limit of 16 GiB.");
+    std::error_code error;
+    const auto available = fs::space(directory, error).available;
+    if (error || available == std::numeric_limits<std::uintmax_t>::max())
+        throw BackgroundDiskRefusal("Free space could not be checked for the background render.");
+    const auto remaining = peakBytes - (std::min)(peakBytes, alreadyStaged);
+    if (available < headroom || remaining > available - headroom)
+        throw BackgroundDiskRefusal("The background render cannot leave 512 MiB free on the destination disk.");
+}
+
+void detail::checkBackgroundOutput(const Job& job, const rows::Model* model, std::uint64_t privateBytes) {
+    auto begin = job.beginSample;
+    auto end = job.endSample;
+    if (job.regionId) {
+        if (!model) return; // The job runner checks again under its pinned SQLite read transaction.
+        engine::TempoMap tempo;
+        for (const auto& event : model->tempo)
+            tempo.events.push_back({event.posTicks, event.bpm, static_cast<int>(event.curve)});
+        if (tempo.events.empty() || tempo.events.front().posTicks != 0)
+            tempo.events.insert(tempo.events.begin(), {0, 120.0, 0});
+        Job resolved = job;
+        NameContext names;
+        resolveRegion(resolved, *model, tempo, names);
+        begin = resolved.beginSample;
+        end = resolved.endSample;
+    }
+    checkBackgroundTimeline(end, job.session.sampleRate);
+    const auto frames = static_cast<std::uint64_t>(end - begin);
+    if (job.niStems) {
+        // Keep five stereo WAVs, the five AAC intermediates, and the final mux at once.
+        // Budget a full ADTS-size AAC packet plus index bytes per LC block, including encoder padding.
+        const auto pcm = 5u * backgroundPcmBytes(frames, 2, audio::WavFormat::Float32);
+        const auto packets = (frames + 1023u) / 1024u + 8u;
+        const auto aac = 10u * packets * (8192u + 16u) + (std::uint64_t{1} << 20);
+        checkBackgroundDisk(job.directory, privateBytes + pcm + aac, privateBytes + 2u * pcm + aac);
+        return;
+    }
+    const auto wav = backgroundPcmBytes(frames, job.session.channels, job.encoding.format);
+    const auto aiff = job.container == PcmContainer::Aiff ? wav : 0;
+    const auto spool = job.normalization.mode == NormalizeMode::Off ? 0 :
+        frames * static_cast<std::uint64_t>(job.session.channels) * sizeof(double);
+    const auto passes = job.normalization.mode == NormalizeMode::Loudness ? maxLoudnessEncodingPasses : 1u;
+    // Every normalization pass rereads the spool, encodes the same WAV, then measures it.
+    const auto work = spool ? spool + passes * (spool + 2u * wav) : wav;
+    checkBackgroundDisk(job.directory, privateBytes + spool + wav + aiff,
+                        privateBytes + work + (aiff ? wav + aiff : 0));
+}
+
 std::string offlineAdmissionError(const rows::Model& model, std::span<const Source> sources, OfflineAdmission admission) {
     std::set<std::int64_t> hardwareMidi;
     for (const auto& route : model.routing)
@@ -663,6 +739,8 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
         cancellation(control);
         validate(job);
         if (job.niStems) throw std::invalid_argument("renderWav requires a WAV job; use renderNiStems for NI Stems");
+        const bool background = control.offlineAdmission == OfflineAdmission::Background;
+        if (background) detail::checkBackgroundOutput(job);
         StoreError error = StoreError::Ok;
         const auto& sourceProject = control.pinnedProject ? control.pinnedProject->path() : job.project;
         auto store = Store::open(sourceProject, error, true);
@@ -701,6 +779,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
             renderSpec.synchronousClipReads=true;
             detail::loadOfflineSession(session, *store, std::move(loader), renderSpec, control,
                 [&](const engine::Session& candidate) {
+                    if (background && job.regionId) detail::checkBackgroundOutput(job, &candidate.model());
                     result.admissionError = offlineAdmissionError(candidate.model(), std::span(&job.source, 1),
                                                                   control.offlineAdmission);
                     if (!result.admissionError.empty()) throw std::runtime_error(result.admissionError);
@@ -813,7 +892,6 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
         const double totalWork = static_cast<double>(leadingSilence) +
                                  static_cast<double>((std::max)(std::int64_t{0}, rawEnd)) +
                                  2.0 * static_cast<double>(total) * passes; // encode and measure each pass
-        const bool background = control.offlineAdmission == OfflineAdmission::Background;
         BackgroundBudget budget;
         double workDone = 0;
         auto advanceWork = [&](std::uint32_t frames) {
@@ -925,6 +1003,9 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
         }
     } catch (const Cancelled&) {
         result.state = JobState::Cancelled;
+    } catch (const detail::BackgroundDiskRefusal& e) {
+        result.state = JobState::Failed;
+        result.error = result.admissionError = e.what();
     } catch (const std::exception& e) {
         result.state = JobState::Failed; result.error = e.what();
     } catch (...) {

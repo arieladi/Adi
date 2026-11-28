@@ -967,9 +967,7 @@ class AdiApplication final : public juce::JUCEApplication,
             backgroundRender_ = render::currentHeavyJobLease();
             if (const auto lease = backgroundRender_.lock()) {
                 const auto status = lease->status();
-                const auto message = document_ && document_->trackRenderWaitingForStop() && !status.cancelling
-                                         ? std::string("Freeze ready. Stop playback to apply it.")
-                                         : status.label + " · " + renderStage(status);
+                const auto message = status.label + " · " + renderStage(status);
                 root_->status.setTrackRenderProgress(juce::String::fromUTF8(message.c_str()), !status.cancelling);
                 return;
             }

@@ -55,10 +55,13 @@ void TrackedRenderQueue::run(engine::DeviceLoader loader, render::Control contro
     if (running_) throw std::logic_error("tracked render queue is already running");
     running_ = true;
     struct Reset { bool& running; ~Reset() { running = false; } } reset{running_};
-    if (!control.heavyJob) control.heavyJob = render::tryStartHeavyJob("Background render");
+    if (control.heavyJob && !control.heavyJob->blocksPlayback())
+        throw std::logic_error("tracked renders require stopped-transport admission");
+    if (!control.heavyJob)
+        control.heavyJob = render::tryStartHeavyJob("Background render", render::HeavyJobPlayback::stoppedOnly);
     if (!control.heavyJob) {
         const auto active = render::currentHeavyJob();
-        throw std::runtime_error(active ? active->label + " is already running" : "another render is already running");
+        throw std::runtime_error(active ? active->label + " is already running" : "stop playback and recording before rendering");
     }
     const auto lease = control.heavyJob;
     std::stop_callback stop(control.stop, [lease] { (void)lease->requestStop(); });

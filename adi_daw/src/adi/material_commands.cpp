@@ -119,7 +119,6 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
     MaterialEdit result;
     if(audio::onAudioThread)return result;
     try {
-        if(store.readOnly())throw std::runtime_error("project is read-only");
         if(options.stop.stop_requested())throw std::runtime_error("import cancelled");
         if(!std::isfinite(referenceRate) || referenceRate<=0 || referenceRate>768000)
             throw std::runtime_error("invalid reference render rate");
@@ -378,7 +377,6 @@ MaterialEdit prepareImportAudioBatch(Store& store, const ImportBatch& batch, dou
 MaterialEdit prepareBounce(Store& store,const BounceOptions& options,engine::DeviceLoader loader,render::Control control) {
     MaterialEdit result;
     try {
-        if(store.readOnly())throw std::runtime_error("project is read-only");
         const auto expected=OpJournal(store).headSeq();
         auto files=stage(media::projectFolder(store));
         auto job=options.job;

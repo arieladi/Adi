@@ -82,7 +82,7 @@ std::optional<StemJobRun> startStemJob(JobBook& jobs, std::string_view id, Store
         (void)jobs.fail(id, "the stem project is read-only");
         return std::nullopt;
     }
-    auto lease = render::tryStartHeavyJob("Stem separation");
+    auto lease = render::tryStartHeavyJob("Stem separation", render::HeavyJobPlayback::stoppedOnly);
     if (!lease) return std::nullopt;
     auto reads = stemReads(store, source);
     if (!reads) {

@@ -5065,6 +5065,34 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return hostRequested.load(std::memory_order_acquire);
     };
+    const auto preDragHead = OpJournal(doc->store()).headSeq();
+    const gesture::RelativeScalarSelection fader{gesture::ScalarKind::TrackVolume, 2, {}, {-70, 6, -150}};
+    const bool dragging = doc->beginMixerDrag(fader, -12, "Change Track Volume");
+    const auto dragPreview = doc->view().current();
+    check(dragging && doc->mixerDragging() && dragPreview->findTrack(2)->volumeDb == -12,
+          "track render admission: a stopped source has an active fader preview");
+    if (dragging) {
+        for (auto startRender : {&ui::ProjectDocument::freezeTrack, &ui::ProjectDocument::bounceTrackInPlace,
+                                 &ui::ProjectDocument::bounceTrackToNewTrack}) {
+            const bool admitted = ((*doc).*startRender)(2);
+            check(!admitted && doc->error().find("Finish") != std::string::npos &&
+                      doc->error().find("edit") != std::string::npos && doc->mixerDragging() &&
+                      doc->view().current() == dragPreview && OpJournal(doc->store()).headSeq() == preDragHead &&
+                      db.execAndGet("SELECT volume_db FROM mixer_strip WHERE track_id=2").getDouble() == 0 &&
+                      !render::currentHeavyJob(),
+                  "track render admission: finish-edit refusal keeps the held fader preview and Undo head");
+            if (admitted) {
+                doc->cancelTrackRender();
+                finish();
+                return;
+            }
+        }
+        check(doc->mixerDrag(-15) && doc->view().current()->findTrack(2)->volumeDb == -15,
+              "track render admission: the held fader still moves after the refusal");
+        doc->cancelMixerDrag();
+        check(OpJournal(doc->store()).headSeq() == preDragHead && doc->view().current()->findTrack(2)->volumeDb == 0,
+              "track render admission: cancelling the editor restores the original committed fader");
+    }
     if (!doc->freezeTrack(2)) {
         check(false, ("start asynchronous Freeze: " + doc->error()).c_str());
         return;
@@ -5137,28 +5165,42 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     check(doc->mailbox().playing() && audible(), "the source track is audible in the real driver callback");
-    const auto freezeHead = OpJournal(doc->store()).headSeq();
+    struct TrackAction {
+        bool (ui::ProjectDocument::*start)(std::int64_t);
+        const char *name;
+    };
+    const auto before = OpJournal(doc->store()).headSeq();
+    for (const auto &action : {TrackAction{&ui::ProjectDocument::freezeTrack, "Freeze"},
+                               TrackAction{&ui::ProjectDocument::bounceTrackInPlace, "Bounce Track in Place"},
+                               TrackAction{&ui::ProjectDocument::bounceTrackToNewTrack, "Bounce to New Track"}}) {
+        const bool admitted = ((*doc).*action.start)(2);
+        check(!admitted && doc->error().find("playback") != std::string::npos &&
+                  !doc->trackRenderRunning() && !render::currentHeavyJob() &&
+                  OpJournal(doc->store()).headSeq() == before,
+              (std::string("stopped-only render: refuse ") + action.name + " while the source is sounding").c_str());
+        if (admitted) {
+            doc->cancelTrackRender();
+            finish();
+        }
+    }
+    check(doc->mailbox().playing() && doc->mailbox().desiredPlaying(),
+          "stopped-only render: a refusal leaves playback running");
+    check(command(ui::TransportMailbox::Command::Stop, "transport.stop"),
+          "stopped-only render: request a real Stop");
+    const bool beforeAck = doc->freezeTrack(2);
+    check(!beforeAck && !doc->trackRenderRunning(),
+          "stopped-only render: a queued Stop does not yet permit rendering");
+    if (beforeAck) {
+        doc->cancelTrackRender();
+        finish();
+    }
+    drive();
+    check(!doc->mailbox().playing() && doc->mailbox().settled(),
+          "stopped-only render: the driver acknowledged Stop");
     if (!doc->freezeTrack(2)) {
         check(false, ("start the new Freeze: " + doc->error()).c_str());
         return;
     }
-    const auto renderedDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (doc->trackRenderRunning() && !doc->trackRenderWaitingForStop() &&
-           std::chrono::steady_clock::now() < renderedDeadline) {
-        doc->tick(++now);
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    const auto waiting = doc->takeTrackRenderStatus();
-    check(doc->trackRenderWaitingForStop() && waiting && waiting->find("Stop playback") != std::string::npos &&
-              OpJournal(doc->store()).headSeq() == freezeHead && db.execAndGet("SELECT frozen FROM tracks WHERE id=2").getInt() == 0,
-          "a ready Freeze leaves the audible track and its Undo history intact while playing");
-    drive();
-    check(audible(), "the live track still sounds while the finished Freeze waits");
-    check(command(ui::TransportMailbox::Command::Stop, "transport.stop"), "queue Stop while Freeze waits");
-    doc->tick(++now);
-    check(doc->trackRenderWaitingForStop() && OpJournal(doc->store()).headSeq() == freezeHead,
-          "an enqueued Stop alone cannot make the Freeze apply");
-    drive();
     const auto frozen = finish();
     if (!frozen || *frozen != "Freeze Track complete.")
         std::printf("Freeze completion: %s\n", frozen ? frozen->c_str() : "timed out");
@@ -5193,13 +5235,69 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
         mute.payload["muted"] = false;
         check(doc->ops().submit(mute).ok && doc->synchronise(), "restore the source after stale Bounce");
     }
+    hostRequested.store(false, std::memory_order_release);
+    const auto rawEditHead = OpJournal(doc->store()).headSeq();
+    if (doc->bounceTrackToNewTrack(2)) {
+        check(hostPending(), "the Bounce holds its pin before an external SQL edit");
+        SQLite::Database external(media::pathUtf8(project), SQLite::OPEN_READWRITE);
+        external.exec("UPDATE clips SET muted=1 WHERE track_id=2");
+        check(OpJournal(doc->store()).headSeq() == rawEditHead,
+              "an external raw edit changes the source without advancing its Undo head");
+        const auto rejected = finish();
+        check(rejected && rejected->find("project changed") != std::string::npos &&
+                  OpJournal(doc->store()).headSeq() == rawEditHead &&
+                  db.execAndGet("SELECT count(*) FROM tracks WHERE name='Source (Bounce)'").getInt() == 0,
+              "a raw source edit from another connection invalidates the pinned Bounce");
+        external.exec("UPDATE clips SET muted=0 WHERE track_id=2");
+        check(doc->synchronise(), "restore the source after the external SQL edit");
+    } else {
+        check(false, ("start the raw edit test: " + doc->error()).c_str());
+    }
+    OpRequest arm;
+    arm.opType = "track.setArm";
+    arm.payload = {{"id", 2}, {"armed", true}};
+    check(doc->ops().submit(arm).ok && doc->synchronise(), "stopped-only render: arm a valid recording target");
     const auto beforeBounce = OpJournal(doc->store()).headSeq();
+    hostRequested.store(false, std::memory_order_release);
     check(doc->bounceTrackToNewTrack(2), "start Bounce to New Track in the background");
+    const auto commandsRefused = [&] {
+        using Command = ui::TransportMailbox::Command;
+        const bool play = doc->mailbox().post(Command::Play);
+        const bool resume = doc->mailbox().post(Command::Continue);
+        const bool record = doc->startRecording(0, 1, false);
+        const bool recordCommand = doc->mailbox().post(Command::Record);
+        check(!play && !resume && !recordCommand && !doc->mailbox().desiredPlaying() && doc->mailbox().settled(),
+              "stopped-only render: Play, Continue and the Record mailbox command do not enqueue");
+        check(!record && !doc->recording() && !doc->landingTake() && doc->error().find("render") != std::string::npos,
+              "stopped-only render: Record is refused before opening a take");
+        if (record)
+            doc->stopRecording();
+    };
+    check(hostPending() && doc->trackRenderRunning() && render::currentHeavyJob(),
+          "stopped-only render: the Bounce waits for actual owner host work");
+    commandsRefused();
+    drive();
+    check(!doc->mailbox().playing(), "stopped-only render: playback stays stopped with a held render");
     doc->cancelTrackRender();
+    check(doc->trackRenderRunning() && render::currentHeavyJob(),
+          "stopped-only render: a Cancel request keeps the gate during worker cleanup");
+    commandsRefused();
     const auto cancelled = finish();
     check(cancelled && cancelled->find("cancelled") != std::string::npos &&
               OpJournal(doc->store()).headSeq() == beforeBounce && !render::currentHeavyJob(),
           "cancelling the Bounce leaves the project unchanged and releases the heavy-job slot");
+    drive();
+    check(!doc->mailbox().playing() && !doc->mailbox().desiredPlaying() && !doc->recording(),
+          "stopped-only render: cancellation does not replay a rejected transport command");
+    arm.payload["armed"] = false;
+    check(doc->ops().submit(arm).ok && doc->synchronise(), "stopped-only render: disarm the recording target");
+    check(command(ui::TransportMailbox::Command::Continue, "transport.play"),
+          "stopped-only render: submit a fresh Continue after cleanup");
+    drive();
+    check(doc->mailbox().playing(), "stopped-only render: the new Continue reaches the driver");
+    check(command(ui::TransportMailbox::Command::Stop, "transport.stop"),
+          "stopped-only render: stop again before successful Bounce checks");
+    drive();
     if (doc->bounceTrackToNewTrack(2)) {
         const auto bounced = finish();
         check(bounced && *bounced == "Bounce to New Track complete." &&

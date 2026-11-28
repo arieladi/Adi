@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/render/freeze_capture.hpp"
 #include "adi/render/background_budget.hpp"
+#include "adi/render/disk_admission.hpp"
 #include "adi/render/heavy_job.hpp"
 #include "adi/engine/timeline_clips.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -64,7 +65,8 @@ std::string identity(Store &store) {
     throw std::runtime_error("freeze capture needs a file-backed project");
 }
 void backup(Store &source, const fs::path &path, const std::set<std::int64_t> &selected,
-            bool wholeGroups, std::stop_token stop) {
+            bool wholeGroups, std::stop_token stop, std::uint64_t outputBytes = 0,
+            std::uint64_t imageBytes = 0) {
     SQLite::Database copy(media::pathUtf8(path), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
     {
         SQLite::Backup capture(copy, source.db());
@@ -149,6 +151,8 @@ void backup(Store &source, const fs::path &path, const std::set<std::int64_t> &s
         while (cached.executeStep())
             assets.insert(cached.getColumn(0).getInt64());
     }
+    std::uint64_t inputBytes = 0;
+    const auto imageOnDisk = outputBytes ? fs::file_size(path) : 0;
     for (const auto id : assets) {
         const auto row = media::mediaRow(copy, id);
         std::string error;
@@ -157,6 +161,14 @@ void backup(Store &source, const fs::path &path, const std::set<std::int64_t> &s
             throw std::runtime_error("freeze media: " + error);
         auto destination = path.parent_path() / ("asset-" + std::to_string(id));
         destination += sourcePath.extension();
+        if (outputBytes) {
+            const auto bytes = fs::file_size(sourcePath);
+            const auto prior = outputBytes + imageBytes + inputBytes;
+            const auto total = bytes > std::numeric_limits<std::uint64_t>::max() - prior ?
+                std::numeric_limits<std::uint64_t>::max() : prior + bytes;
+            detail::checkBackgroundDisk(path.parent_path(), total, total, imageOnDisk + inputBytes);
+            inputBytes += bytes;
+        }
         detail::copyPrivate(sourcePath, destination, stop);
         const auto hash = media::blake3File(destination, stop);
         if (!hash || hash.hex != row.at("hash_blake3").get<std::string>())
@@ -235,8 +247,14 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
         data->sourceFile = identity(store);
         data->generation = spec.documentGeneration;
         data->stop = control.stop;
-        data->directory = reserve(media::projectFolder(store));
-        const auto captured = data->directory / "snapshot.adi";
+        const bool background = control.offlineAdmission == OfflineAdmission::Background;
+        const auto folder = media::projectFolder(store);
+        std::uint64_t outputBytes = 0;
+        if (background) {
+            detail::checkBackgroundTimeline(spec.endSample, rate);
+            outputBytes = 2u * spec.tracks.size() * detail::backgroundPcmBytes(
+                static_cast<std::uint64_t>(spec.endSample), spec.session.channels, spec.format);
+        }
         StoreError error{};
         std::unique_ptr<Store> commandPin;
         if (control.pinnedProject) {
@@ -245,10 +263,15 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
                 throw std::runtime_error("cannot open the project's pinned freeze revision");
         }
         auto &source = commandPin ? *commandPin : store;
+        fs::path captured;
         {
             SQLite::Transaction read(source.db(), SQLite::TransactionBehavior::DEFERRED);
             data->head = OpJournal(source).headSeq();
-            backup(source, captured, selected, spec.wholeGroups, control.stop);
+            const auto imageBytes = background ? detail::backgroundImageBytes(source) : 0;
+            if (background) detail::checkBackgroundDisk(folder, outputBytes + imageBytes, outputBytes + imageBytes);
+            data->directory = reserve(folder);
+            captured = data->directory / "snapshot.adi";
+            backup(source, captured, selected, spec.wholeGroups, control.stop, outputBytes, imageBytes);
             read.commit();
         }
         auto snapshot = Store::open(captured, error, true);
@@ -283,7 +306,6 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
         auto offlineSpec = spec.session;
         offlineSpec.offline = true;
         offlineSpec.performanceState = false;
-        const bool background = control.offlineAdmission == OfflineAdmission::Background;
         if (background) offlineSpec.synchronousClipReads = true;
         std::vector<Source> sources;
         if (background)

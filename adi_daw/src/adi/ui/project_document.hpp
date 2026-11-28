@@ -317,7 +317,6 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool bounceTrackToNewTrack(std::int64_t track);
     bool bounceTrackInPlace(std::int64_t track);
     bool trackRenderRunning() const noexcept { return trackRender_ != nullptr; }
-    bool trackRenderWaitingForStop() const noexcept;
     void cancelTrackRender() noexcept;
     std::optional<std::string> takeTrackRenderStatus();
     // A device edit from the strip (enable, remove, panel), as one op.
@@ -587,6 +586,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::map<engine::ScopeSource, AnalysisSource> analysisSources_;
     std::shared_ptr<SharedAnalysis> analysis_;
     TransportMailbox mailbox_;
+    render::LivePlaybackReservation playbackActivity_;
+    render::LivePlaybackReservation recordingActivity_;
     std::uint64_t realisedGeneration_ = 0;
     std::string error_, warning_, pluginStateWarning_;
     // Last, so its worker stops before anything else goes; it touches nothing of the above.

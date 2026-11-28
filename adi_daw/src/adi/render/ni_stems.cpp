@@ -4,6 +4,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/render/background_budget.hpp"
+#include "adi/render/disk_admission.hpp"
 #include "adi/render/heavy_job.hpp"
 #include "adi/render/queue.hpp"
 #include "adi/store.hpp"
@@ -50,19 +51,12 @@ struct Stage {
     Stage(const Stage&) = delete;
     Stage& operator=(const Stage&) = delete;
 };
-fs::path captureProject(const Job &job, const Stage &stage) {
+fs::path captureProject(Store& source, const Stage &stage) {
     StoreError error{};
-    auto source = Store::open(job.project, error, true);
-    if (!source || source->readOnly() == false)
-        throw std::runtime_error("cannot read NI Stems project");
-    SQLite::Transaction read(source->db(), SQLite::TransactionBehavior::DEFERRED);
-    // Force a read snapshot before Backup; WAL edits after this revision cannot
-    // change the database state between separately rendered stem sources.
-    (void)source->db().execAndGet("SELECT COUNT(*) FROM project").getInt64();
     const auto path = stage.path / "snapshot.adi";
     {
         SQLite::Database copy(media::pathUtf8(path), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
-        SQLite::Backup backup(copy, source->db());
+        SQLite::Backup backup(copy, source.db());
         if (backup.executeStep() != SQLITE_DONE)
             throw std::runtime_error("NI project snapshot is busy or incomplete");
     }
@@ -77,7 +71,7 @@ fs::path captureProject(const Job &job, const Stage &stage) {
         const auto id = rows.getColumn(0).getInt64();
         std::string why;
         const auto resolved =
-            media::resolveMedia(media::projectFolder(*source), media::mediaRow(source->db(), id), why);
+            media::resolveMedia(media::projectFolder(source), media::mediaRow(source.db(), id), why);
         if (resolved.empty())
             throw std::runtime_error("NI snapshot media: " + why);
         SQLite::Statement set(copy->db(), "UPDATE media_files SET rel_path=NULL,abs_path_hint=? WHERE id=?");
@@ -86,7 +80,6 @@ fs::path captureProject(const Job &job, const Stage &stage) {
         set.exec();
     }
     rewrite.commit();
-    read.commit();
     return path;
 }
 } // namespace
@@ -126,12 +119,34 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
         Queue validation;
         (void)validation.add(job);
         validateNiStems(job);
+        if (background) detail::checkBackgroundOutput(job);
         tick(control);
         if (!audio::aacCodecAvailable())
             throw std::runtime_error("NI Stems AAC codec is unavailable or cannot verify sample alignment on this system");
+        std::unique_ptr<Store> source;
+        std::optional<SQLite::Transaction> revision;
+        if (!control.pinnedProject || (background && job.regionId)) {
+            StoreError error{};
+            source = Store::open(control.pinnedProject ? control.pinnedProject->path() : job.project, error, true);
+            if (!source || !source->readOnly()) throw std::runtime_error("cannot read NI Stems project");
+            // Hold the same revision for region admission and the private backup.
+            revision.emplace(source->db(), SQLite::TransactionBehavior::DEFERRED);
+            (void)source->db().execAndGet("SELECT COUNT(*) FROM project").getInt64();
+            if (background) {
+                const auto privateBytes = control.pinnedProject ? 0 : detail::backgroundImageBytes(*source);
+                if (job.regionId) {
+                    const auto model = rows::readModel(*source);
+                    detail::checkBackgroundOutput(job, &model, privateBytes);
+                } else {
+                    detail::checkBackgroundOutput(job, nullptr, privateBytes);
+                }
+            }
+        }
         Stage stage(job.directory, result);
-        if (!control.pinnedProject)
-            job.project = captureProject(job, stage);
+        if (!control.pinnedProject) job.project = captureProject(*source, stage);
+        if (revision) revision->commit();
+        revision.reset();
+        source.reset();
         const auto ni = *job.niStems;
         const auto collision = job.collision;
         job.directory = stage.path;
@@ -232,6 +247,9 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
         detail::publishVerifiedOutput(output, result, control, "NI Stems destination already exists", id);
     } catch (const Cancelled &) {
         result.state = JobState::Cancelled;
+    } catch (const detail::BackgroundDiskRefusal& error) {
+        result.state = JobState::Failed;
+        result.error = result.admissionError = error.what();
     } catch (const std::exception &error) {
         result.state = JobState::Failed;
         result.error = error.what();

@@ -171,6 +171,21 @@ void run() {
             diagnostic && diagnostic->error.find(privatePath) != std::string::npos &&
             !std::filesystem::exists(output / "unavailable.wav"),
             "the tracked refusal names the unavailable plugin and keeps the loader path private");
+
+    const auto proposal = queue.enqueue("bob", project, job("stopped-proposal"));
+    const auto foundry = queue.enqueue("bob", project, job("stopped-foundry"), control::JobOwnership::Foundry);
+    const auto ordinary = queue.enqueue("alice", project, job("ordinary"), control::JobOwnership::Ordinary);
+    require(proposal && foundry && ordinary, "queue default, Foundry and explicitly ordinary renders");
+    require(book.stopAgentJobs() == 2, "Stop Agent includes a tracked render with default ownership");
+    const auto proposalStopped = book.get("bob", proposal->id);
+    const auto foundryStopped = book.get("bob", foundry->id);
+    const auto ordinaryPending = book.get("alice", ordinary->id);
+    require(proposalStopped && proposalStopped->state == control::JobState::Cancelled &&
+            foundryStopped && foundryStopped->state == control::JobState::Cancelled &&
+            ordinaryPending && ordinaryPending->state == control::JobState::Pending &&
+            !queue.enqueue("bob", project, job("while-stopped")),
+            "Stop Agent cancels the background proposals, refuses fresh ones and preserves ordinary work");
+
     for (const auto& entry : std::filesystem::directory_iterator(temp.path()))
         require(!entry.path().filename().string().starts_with(".adi-export-"), "the worker releases the batch snapshot");
 }

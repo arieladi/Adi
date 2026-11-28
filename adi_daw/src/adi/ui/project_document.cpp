@@ -343,7 +343,6 @@ struct ProjectDocument::TrackRenderWork {
     std::shared_ptr<render::HostDispatch> host = std::make_shared<render::HostDispatch>();
     std::future<Result> completion;
     std::optional<Result> ready;
-    bool waitingForStop = false;
     bool cancelledForSaveAs = false;
     std::jthread worker;
 };
@@ -1651,11 +1650,17 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
             throw std::runtime_error("The project is read-only.");
         if (recording_ || landing_)
             throw std::runtime_error("Stop recording before rendering a track.");
+        if (mixerDrag_ || !mixerWrites_.empty() || !parameterWrites_.empty() || !nativeWrites_.empty())
+            throw std::runtime_error("Finish the current edit before rendering a track.");
+        if (!deviceStopped_.load(std::memory_order_acquire) && (mailbox_.playing() || mailbox_.desiredPlaying()))
+            throw std::runtime_error("Stop playback before rendering a track.");
         const char *label = kind == TrackRenderKind::Freeze ? "Freeze Track"
                             : kind == TrackRenderKind::BounceToNew ? "Bounce to New Track" : "Bounce Track in Place";
-        auto lease = render::tryStartHeavyJob(label);
+        auto lease = render::tryStartHeavyJob(label, render::HeavyJobPlayback::stoppedOnly);
         if (!lease)
-            throw std::runtime_error("Wait for the running render to finish before starting another.");
+            throw std::runtime_error(render::currentHeavyJob()
+                ? "Wait for the running render to finish before starting another."
+                : "Stop playback and recording before rendering a track.");
         if (!requirePluginState())
             return false;
         const auto snapshot = view_.committed();
@@ -1732,8 +1737,10 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
                 if (!render::lowerCurrentWorkerPriority())
                     return "Could not lower the background render's priority.";
                 StoreError problem{};
-                auto reader = Store::open(path, problem, false);
-                if (!reader || reader->readOnly())
+                // A writable Store checkpoints on close, changing the owner's
+                // data_version even though render preparation only reads rows.
+                auto reader = Store::open(path, problem, true);
+                if (!reader || problem != StoreError::Ok)
                     return "The project could not be opened for rendering: " + std::string(toString(problem));
                 if (OpJournal(*reader).headSeq() != head)
                     return "The project changed before rendering could start.";
@@ -1804,16 +1811,6 @@ void ProjectDocument::pollTrackRender() {
             return;
         }
         auto *freezeEdit = std::get_if<freeze::FreezeEdit>(&prepared);
-        if (freezeEdit && freezeEdit->ready() && !deviceStopped_.load(std::memory_order_acquire) &&
-            (!mailbox_.settled() || mailbox_.playing() || mailbox_.desiredPlaying())) {
-            // The preceding block's meter cannot prove the next block is quiet.
-            // Keep the completed render until the driver acknowledges Stop.
-            if (!work.waitingForStop) {
-                work.waitingForStop = true;
-                trackRenderStatus_ = "Freeze ready. Stop playback to apply it.";
-            }
-            return;
-        }
         work.lease->setStage(render::HeavyJobPhase::finalizing);
         std::string failure;
         if (freezeEdit) {
@@ -1846,10 +1843,6 @@ void ProjectDocument::cancelTrackRender() noexcept {
         trackRender_->worker.request_stop();
     }
 }
-bool ProjectDocument::trackRenderWaitingForStop() const noexcept {
-    return trackRender_ && trackRender_->waitingForStop;
-}
-
 void ProjectDocument::stopTrackRender() {
     if (trackRender_) {
         cancelTrackRender();
@@ -3237,6 +3230,7 @@ void ProjectDocument::release() {
     session_.release(); // stops a running capture; the timer lands what it holds
     externalInputMeter_->clear();
     mailbox_.publish(session_.transport(), {});
+    playbackActivity_.release();
     deviceStopped_.store(true, std::memory_order_release);
 }
 bool ProjectDocument::landTakeHere() {
@@ -3610,16 +3604,23 @@ void ProjectDocument::process(const engine::AudioIo &io) noexcept {
     // One render handle for the callback, so a Record start (`startPlayback`, which applies the saved
     // song start and Count-In) and the block it starts in read the same graph.
     auto block = session_.beginRender();
-    mailbox_.drain(session_.transport(), [&block, this](std::int64_t insertTick) noexcept {
+    auto &transport = session_.transport();
+    const auto rolling = [&transport] { return transport.playing() || transport.countInRemaining() > 0; };
+    const auto admit = [this]() noexcept { return playbackActivity_.tryAcquire(); };
+    if (rolling() && !admit())
+        transport.play(false);
+    mailbox_.drain(transport, [&block, &transport](std::int64_t insertTick) noexcept {
         if (!block.startPlayback(insertTick, true))
-            session_.transport().play(true);
+            transport.play(true);
     }, [&block, &io](std::int64_t sample) noexcept {
         // Keep the first audible block at the held playhead. A source that
         // has already failed is silent and cannot hold otherwise valid clips.
         return block.sourcesReadyAt(sample, io.frames, true);
-    });
+    }, admit);
     (void)block.process(io, captureReady_.load(std::memory_order_acquire));
-    mailbox_.publish(session_.transport(), block.countInPosition());
+    mailbox_.publish(transport, block.countInPosition());
+    if (!rolling())
+        playbackActivity_.release();
 }
 RecordStates ProjectDocument::recordStates() const {
     RecordStates out;
@@ -3635,6 +3636,14 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         error_ = recording_ ? "Recording is already running." : "The last take is still being saved.";
         return false;
     }
+    if (!recordingActivity_.tryAcquire()) {
+        error_ = "Wait for the background render before recording.";
+        return false;
+    }
+    struct ReleaseUnused {
+        ProjectDocument &doc;
+        ~ReleaseUnused() { if (!doc.recording_ && !doc.landing_) doc.recordingActivity_.release(); }
+    } releaseUnused{*this};
     const auto current = view_.current();
     if (!current) {
         error_ = "Recording needs an open project.";
@@ -3803,6 +3812,8 @@ void ProjectDocument::stopRecording() {
         session_.midiInputCapture().stop();
     landing_ = recordingAudio_ || static_cast<bool>(midiRecording_);
     recording_ = false;
+    if (!landing_)
+        recordingActivity_.release();
     session_.setAutomationWriteState(automationArmed(), false);
     session_.setRecordingForDevices(false);
 }
@@ -3818,6 +3829,10 @@ bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::Launch
     if (refuseDuringExport()) return false;
     if (recording_ || landing_ || store_->readOnly()) {
         error_ = store_->readOnly() ? "Project is read-only." : "Finish the current recording first.";
+        return false;
+    }
+    if (!recordingActivity_.tryAcquire()) {
+        error_ = "Wait for the background render before recovering a recording.";
         return false;
     }
     const auto project = store_->path();
@@ -3836,11 +3851,16 @@ bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::Launch
         error_.clear();
         return true;
     } catch (const std::exception &failure) {
+        recordingActivity_.release();
         error_ = failure.what();
         return false;
     }
 }
 void ProjectDocument::pollRecording(bool deviceStopped) {
+    struct ReleaseSettled {
+        ProjectDocument &doc;
+        ~ReleaseSettled() { if (!doc.recording_ && !doc.landing_) doc.recordingActivity_.release(); }
+    } releaseSettled{*this};
     if (!recording_ && !landing_)
         return;
     if (takePublication_) {

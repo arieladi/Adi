@@ -25,9 +25,10 @@ public:
     TrackedRenderQueue(const TrackedRenderQueue&) = delete;
     TrackedRenderQueue& operator=(const TrackedRenderQueue&) = delete;
 
+    // Background proposals obey Stop Agent unless the caller explicitly owns ordinary work.
     [[nodiscard]] std::optional<JobInfo> enqueue(std::string owner, std::string project,
                                                   render::Job job,
-                                                  JobOwnership ownership = JobOwnership::Ordinary);
+                                                  JobOwnership ownership = JobOwnership::Agent);
     void run(engine::DeviceLoader = {}, render::Control = {});
     [[nodiscard]] std::vector<render::Entry> snapshot() const { return queue_.snapshot(); }
     [[nodiscard]] const render::RunReport& lastRun() const noexcept { return queue_.lastRun(); }

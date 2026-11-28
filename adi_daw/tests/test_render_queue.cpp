@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "temp_directory.hpp"
 #include "adi/render/queue.hpp"
+#include "adi/render/freeze_capture.hpp"
 #include "adi/render/heavy_job.hpp"
 #include "adi/render/host_dispatch.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -1130,6 +1131,83 @@ void normalizedRenders() {
     queue.run();check(queue.snapshot()[0].result.state==JobState::Completed && queue.snapshot()[0].result.normalization.has_value(),"a queued normalization choice produces a report on its completed job");
 }
 
+void backgroundDiskAdmission() {
+    Fixture f;
+    f.effect();
+    Control background;
+    background.offlineAdmission = OfflineAdmission::Background;
+    int loads = 0;
+    const DeviceLoader stopBeforeWriting = [&](const DeviceRequest&, std::string&) -> std::unique_ptr<device::DeviceInstance> {
+        ++loads;
+        throw std::runtime_error("fixture stopped at device loading");
+    };
+    auto huge = f.job("oversized-background");
+    huge.endSample = 48000LL * 60 * 75; // PCM alone fits; stereo float64 capture does not.
+    huge.normalization.mode = NormalizeMode::Peak;
+    const auto refused = renderWav(huge, stopBeforeWriting, background);
+    check(refused.state == JobState::Failed && refused.error.find("staging limit") != std::string::npos &&
+          refused.framesWritten == 0 && loads == 0 && fs::is_empty(huge.directory),
+          "background normalization counts its float64 capture before loading a device or staging a file");
+
+    huge.container = PcmContainer::Aiff;
+    const auto aiff = renderWav(huge, stopBeforeWriting, background);
+    check(aiff.state == JobState::Failed && aiff.error.find("staging limit") != std::string::npos &&
+          loads == 0 && fs::is_empty(huge.directory),
+          "background AIFF accounts for both capture and converted file before load");
+
+    huge.container = PcmContainer::Wav;
+    huge.normalization.mode = NormalizeMode::Off;
+    huge.niStems = NiStems{{{{1, OfflineTap::PostFader}, "Audio", ""}}, 256000};
+    const auto ni = renderNiStems(huge, stopBeforeWriting, background);
+    check(ni.state == JobState::Failed && ni.error.find("staging limit") != std::string::npos &&
+          loads == 0 && fs::is_empty(huge.directory),
+          "background NI Stems accounts for retained intermediate streams before staging or codec creation");
+
+    auto multiplePasses = f.job("oversized-background-passes");
+    multiplePasses.endSample = 48000LL * 3600; // Fits the concurrent stage; four encodes and measurements do not.
+    multiplePasses.normalization.mode = NormalizeMode::Loudness;
+    const auto work = renderWav(multiplePasses, stopBeforeWriting, background);
+    check(work.state == JobState::Failed && work.error.find("disk work limit") != std::string::npos && loads == 0,
+          "background Loudness accounts for every bounded normalization pass");
+
+    f.store->db().exec("INSERT INTO markers(id,time_base,pos_ns,length_ns,name,kind) "
+                       "VALUES(1,1,0,4500000000000,'Long cycle','cycle');");
+    auto region = f.job("oversized-background-cycle");
+    region.regionId = 1;
+    region.normalization.mode = NormalizeMode::Peak;
+    const auto cycle = renderWav(region, stopBeforeWriting, background);
+    check(cycle.state == JobState::Failed && cycle.error.find("staging limit") != std::string::npos && loads == 0,
+          "region admission uses the pinned cycle instead of its short provisional range");
+
+    FreezeCaptureSpec freeze;
+    freeze.tracks = {1};
+    freeze.endSample = 48000LL * 60 * 100;
+    const auto frozen = captureFreezeAudio(*f.store, freeze, stopBeforeWriting, background);
+    check(!frozen.ready() && frozen.error().find("staging limit") != std::string::npos && loads == 0 &&
+          std::none_of(fs::directory_iterator(f.dir.path()), fs::directory_iterator(), [](const auto& entry) {
+              return entry.path().filename().string().starts_with(".adi-freeze-");
+          }), "background Freeze budgets its pre/post WAVs before making the private stage");
+
+    auto late = f.job("background-late-slice");
+    late.beginSample = 48000LL * 3600 * 3;
+    late.endSample = late.beginSample + 64;
+    const auto preroll = renderWav(late, stopBeforeWriting, background);
+    check(preroll.state == JobState::Failed && preroll.error.find("timeline limit") != std::string::npos && loads == 0,
+          "the background timeline limit includes the preroll of a short late slice");
+
+    auto small = f.job("allowed-background");
+    small.normalization.mode = NormalizeMode::Peak;
+    const DeviceLoader loader = [&](const DeviceRequest&, std::string&) { ++loads; return std::make_unique<Delay>(); };
+    const auto allowed = renderWav(small, loader, background);
+    check(allowed.state == JobState::Completed && allowed.normalization && allowed.framesWritten == 866 &&
+          loads == 1 && fs::exists(allowed.output) && f.noStage(),
+          "an ordinary background render still loads once, normalizes and publishes the complete range");
+
+    const auto foreground = renderWav(multiplePasses, stopBeforeWriting);
+    check(foreground.state == JobState::Failed && foreground.error.find("fixture stopped at device loading") !=
+          std::string::npos && loads == 2, "ordinary user Export is not subject to the background disk limit");
+}
+
 void namesAndValidation() {
     NameContext c{"../A{track}","B/C","G","90",3};
     check(resolveName("{project}-{track}-{group}-{bpm}-{counter}",c)==".._A{track}-B_C-G-90-3","metadata cannot inject paths or more placeholders");
@@ -1972,7 +2050,9 @@ int main(int argc, char** argv) {
         } else if (argc == 2 && std::string_view(argv[1]) == "--offline-admission-only") {
             missingSources();
             offlineRouteAdmission();
-        } else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); queueEdits(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
+        } else if (argc == 2 && std::string_view(argv[1]) == "--background-disk-only") {
+            backgroundDiskAdmission();
+        } else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); queueEdits(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
     }
     catch(const std::exception& e) {check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures ? "FAIL" : "PASS",checks,failures);

@@ -74,8 +74,8 @@ FreezeEdit prepareFreeze(Store &store, render::FreezeAudioCapture capture, std::
                          std::int64_t nextId, std::int64_t utc) {
     FreezeEdit result;
     try {
-        if (audio::onAudioThread || store.readOnly())
-            throw std::runtime_error("freeze preparation requires the writable document owner");
+        if (audio::onAudioThread)
+            throw std::runtime_error("freeze preparation requires the document owner or worker");
         if (!capture.ready() || capture.streams().empty())
             throw std::runtime_error("freeze capture is incomplete");
         if (capture.sourceGeneration() != generation || capture.sourceFile() != identity(store) ||

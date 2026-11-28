@@ -2240,8 +2240,11 @@ target_sources(adi_core PRIVATE src/adi/ui/export_destination.cpp)
 add_executable(adi_export_destination_tests tests/test_export_destination.cpp)
 target_link_libraries(adi_export_destination_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_export_destination_tests COMMAND adi_export_destination_tests)
+add_executable(adi_heavy_job_playback_tests tests/test_heavy_job_playback.cpp)
+target_link_libraries(adi_heavy_job_playback_tests PRIVATE adi_core adi_warnings Threads::Threads)
+add_test(NAME adi_heavy_job_playback_tests COMMAND adi_heavy_job_playback_tests)
 
-# SC-479: exporting while the song plays harms neither the export nor the playback.
+# SC-479 tested the immutable render snapshot and a second plug-in load.
 add_executable(adi_export_while_playing_tests tests/test_export_while_playing.cpp)
 target_link_libraries(adi_export_while_playing_tests PRIVATE adi_core adi_warnings Threads::Threads)
 add_test(NAME adi_export_while_playing_tests COMMAND adi_export_while_playing_tests)
