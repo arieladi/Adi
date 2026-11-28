@@ -441,6 +441,134 @@ void prepareMidiProbe(Project& project, float tuningCents) {
             "store a native note crossing the capture exit");
 }
 
+void roundedPrefixSceneCapture() {
+    Project project;
+    prepareMidiProbe(project,0.0f);
+    constexpr std::uint32_t rate = 44'100;
+    constexpr auto boundary = 5*textproj::kPPQ/4;
+    constexpr std::int64_t cut = 59'063, savedStep = 2*textproj::kPPQ, savedFrame = 94'500;
+    constexpr std::int64_t endTick = 3*textproj::kPPQ, endFrame = 118'125;
+    project.db().exec(
+        "UPDATE project SET sample_rate=44100;"
+        "UPDATE tempo_map SET bpm=56 WHERE id=1;"
+        "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(2,11531520,112);"
+        "DELETE FROM time_signature_map;"
+        "INSERT INTO time_signature_map(id,pos_ticks,numerator,denominator) VALUES(1,0,5,16);"
+        "UPDATE scenes SET signature_enabled=1,signature_numerator=7,signature_denominator=8 WHERE id=1;");
+    OpRequest grid;
+    grid.opType = "transport.setLaunchQuantization";
+    grid.payload = {{"code",static_cast<std::int64_t>(LaunchQuantization::Bar)}};
+    require(OpJournal(*project.store).commit(grid).ok,"use the real 5/16 Bar grid for the meter Scene");
+
+    NoteRecord note{};
+    note.note_id = 176;
+    note.start_ticks = textproj::kPPQ/90;
+    note.dur_ticks = textproj::kPPQ/90;
+    note.key = 64;
+    note.vel_on = 99;
+    note.vel_off = 33;
+    note.probability = 10000;
+    require(project.store->putEventStream(51,"notes",writeStream<NoteRecord>(FourCC::Notes,std::array{note})),
+            "store a note bracketed at whole frames relative to the half-frame Scene origin");
+
+    struct MeterReceipt {
+        LaunchSceneTransition edge{};
+        unsigned count = 0;
+    } receipt;
+    const auto render = [&](LaunchCaptureBuffer* tape) {
+        Session session;
+        session.graph().setFadeFrames(0);
+        NoteProbe* probe = nullptr;
+        constexpr std::int32_t width = 256;
+        SessionSpec spec{2,rate,width};
+        spec.performanceState = tape != nullptr;
+        spec.offline = !spec.performanceState;
+        if (!session.load(*project.store,[&probe](const DeviceRequest&,std::string&) {
+            auto device = std::make_unique<NoteProbe>();
+            probe = device.get();
+            return device;
+        },spec)) throw std::runtime_error(session.error());
+        require(probe && session.problems().empty(),"load the real MIDI Session or reopened Arrangement");
+        session.transport().play();
+        std::array<float,2*width> pcm{};
+        std::array output{pcm.data(),pcm.data()+width};
+        for (std::int64_t at = 0; at < endFrame; at += width) {
+            if (tape && at == width && !session.prepareSceneLaunch(*project.store,1,boundary,1.0f))
+                throw std::runtime_error(session.error());
+            AudioIo io;
+            io.out = output.data();
+            io.numOut = 2;
+            io.frames = static_cast<std::int32_t>(std::min<std::int64_t>(width,endFrame-at));
+            io.streamTimeSamples = at;
+            probe->sample = at;
+            auto block = session.beginRender();
+            if (tape) {
+                block.observeLaunchCapture(*tape);
+                block.observeSceneLaunches(&receipt,[](void* context,const LaunchSceneTransition& edge,std::int64_t) noexcept {
+                    auto& result = *static_cast<MeterReceipt*>(context);
+                    result.edge = edge;
+                    ++result.count;
+                });
+            }
+            if (at == 0 || at+io.frames == endFrame) {
+                require(block.sampleAtTick(boundary-1) == cut-1 && block.sampleAtTick(boundary) == cut &&
+                        block.sampleAtTick(boundary+1) == cut && block.sampleAtTick(boundary+123) == cut+1,
+                        "the driver owns the exact half-frame and both surrounding samples");
+                require(block.sampleAtTick(savedStep) == savedFrame && block.sampleAtTick(endTick) == endFrame &&
+                        block.bpmAtTick(savedStep-1) == 56 && block.bpmAtTick(savedStep) == 112,
+                        "the following authored step positions the later capture end");
+            }
+            require(block.process(io),"render the native Scene capture through the later saved clock");
+        }
+        return std::vector(probe->notes.begin(),probe->notes.begin()+static_cast<std::ptrdiff_t>(probe->count));
+    };
+
+    const auto before = digestProject(*project.store).text;
+    const auto source = project.freeze();
+    std::array<LaunchTransition,16> edges{};
+    LaunchCaptureBuffer tape(edges);
+    const auto heard = render(&tape);
+    require(receipt.count == 1 && receipt.edge.preparedToken != 0 && receipt.edge.tick == boundary &&
+            receipt.edge.sample == cut && receipt.edge.tempoBpm == 0 &&
+            receipt.edge.signatureNumerator == 7 && receipt.edge.signatureDenominator == 8,
+            "observe a real prepared meter receipt at the exact rounded cut");
+    require(heard.size() == 2 && heard[0].sample == cut+525 && heard[0].type == EventType::NoteOn &&
+            heard[1].sample == cut+1050 && heard[1].type == EventType::NoteOff,
+            "the performed note starts and ends at the advertised sample offsets");
+    const auto plan = planLaunchCapture(tape,{0,0},{endFrame,endTick},{});
+    const auto performed = std::ranges::find(plan.spans,51,&LaunchCapturedSpan::clip);
+    require(plan.error == LaunchCaptureError::None && performed != plan.spans.end() &&
+            performed->begin.sample == cut && performed->begin.tick == boundary,
+            "the real clip launch enters its captured span at the rounded Scene cut");
+    const SessionPerformanceClock clock{{0,0},{endFrame,endTick},56,std::span(&receipt.edge,1)};
+    const auto prepared = prepareSessionPerformance(*project.store,source,plan,rate,clock);
+    if (!prepared.ok) throw std::runtime_error(prepared.error);
+    auto neighbor = receipt.edge;
+    auto wrongClock = clock;
+    wrongClock.sceneEdges = std::span(&neighbor,1);
+    for (const auto sample : {cut-1,cut+1}) {
+        neighbor.sample = sample;
+        const auto misplaced = prepareSessionPerformance(*project.store,source,plan,rate,wrongClock);
+        require(!misplaced.ok && misplaced.error.find("performed scene receipt disagrees") != std::string::npos,
+                "either adjoining sample remains an invalid performed receipt");
+    }
+    const auto committed = clip_edit::commitPrepared(*project.store,prepared);
+    if (!committed.ok) throw std::runtime_error(committed.error);
+    require(project.count("SELECT count(*) FROM tempo_map") == 2 &&
+            project.count("SELECT count(*) FROM tempo_map WHERE id=2 AND pos_ticks=11531520 AND bpm=112") == 1 &&
+            project.count("SELECT count(*) FROM time_signature_map WHERE pos_ticks=7207200 AND numerator=7 AND denominator=8") == 1,
+            "commit the actual meter cut and preserve the following authored BPM");
+    const auto after = digestProject(*project.store).text;
+    project.store.reset();
+    StoreError error{};
+    project.store = Store::open(project.path,error,false);
+    require(project.store && digestProject(*project.store).text == after && render(nullptr) == heard &&
+            History(*project.store).undo().ok && digestProject(*project.store).text == before &&
+            History(*project.store).redo().ok && digestProject(*project.store).text == after,
+            "reopen matches the performed MIDI and retains exact capture Undo and Redo");
+    std::puts("PASS -- captured a real half-frame Scene at 59063 and preserved the following tempo step");
+}
+
 void expressionCapture(Curve shape) {
     Project project;
     prepareMidiProbe(project, 31.25f);
@@ -626,6 +754,7 @@ void multipleHeldControllersCapture() {
 
 int main() {
     try {
+        roundedPrefixSceneCapture();
         captureAndReopen();
         refusals();
         sourceMediaChanged();

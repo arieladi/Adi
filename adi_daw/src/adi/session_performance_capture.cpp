@@ -14,6 +14,7 @@
 #include "adi/engine/midi_controllers.hpp"
 #include "adi/engine/process.hpp"
 #include "adi/engine/snapshot.hpp"
+#include "adi/engine/warp_arrangement_clock.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
@@ -131,10 +132,11 @@ bool validMeter(Meter meter, std::int64_t maxNumerator, std::int64_t maxDenomina
 std::int64_t sampleAt(const engine::TempoMap& clock, std::int64_t tick, std::uint32_t rate) {
     if (tick < 0 || tick > clockLimit)
         throw std::runtime_error("Session capture exceeds musical clock precision");
-    const auto sample = clock.ticksToSeconds(tick) * rate;
+    const auto held = engine::projectFixedTempoFrame(tick,rate,clock.fixedBpmForInterval(0,tick));
+    const auto sample = held ? held->unrounded : clock.ticksToSeconds(tick) * rate;
     if (!std::isfinite(sample) || sample < 0 || sample > static_cast<double>(clockLimit))
         throw std::runtime_error("Session capture exceeds sample clock precision");
-    return std::llround(sample);
+    return held ? held->rounded : std::llround(sample);
 }
 
 struct ClockPlan {
