@@ -86,6 +86,7 @@ public:
         return sourceRange(outputFrame, outputFrame, clock);
     }
 
+    [[nodiscard]] WarpMode mode() const noexcept { return mode_; }
     [[nodiscard]] double sourceAtTick(double tick) const noexcept;
     [[nodiscard]] double tickAtSource(double frame) const noexcept;
 

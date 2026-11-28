@@ -175,13 +175,23 @@ NativeCueWraps nativeCueWrapsWithIntegralLap(const LaunchBlock& block, const Lau
                                  std::uint32_t fixedTempoBpm, std::uint32_t rate,
                                  LaunchCueAdmission admission) noexcept {
     auto wraps = nativeCueWraps(block,slot,cue,frames);
-    if ((admission != LaunchCueAdmission::Linked && admission != LaunchCueAdmission::ReadyOnly &&
-         admission != LaunchCueAdmission::Scheduled) || wraps.bounded || wraps.count != wraps.positions.size() ||
-        !pages.player().matchesUnrolledClock(fixedTempoBpm,rate))
+    const bool direct = admission == LaunchCueAdmission::ReadyOnly || admission == LaunchCueAdmission::Scheduled;
+    const bool fadedDirect = direct && slot.fade && slot.mode == LaunchMode::Trigger &&
+        wraps.count == 1 && pages.player().isRePitch();
+    if ((!direct && admission != LaunchCueAdmission::Linked) || wraps.bounded ||
+        (wraps.count != wraps.positions.size() && !fadedDirect) || !pages.player().matchesUnrolledClock(fixedTempoBpm,rate))
         return wraps;
     const auto integral = constantCueLoop(block,slot,cue,frames,fixedTempoBpm,rate);
-    if (integral && integral->integralSourceHead && wraps.positions.data()[0].frame-cue.frame == integral->firstWrap &&
-        wraps.positions.data()[1].frame-wraps.positions.data()[0].frame == integral->lapFrames) {
+    if (integral && integral->integralSourceHead && wraps.positions.data()[0].frame-cue.frame == integral->firstWrap) {
+        const auto& first = wraps.positions.data()[0];
+        const auto second = first.frame+integral->lapFrames;
+        if (fadedDirect) {
+            // A direct Trigger has one gain ramp across the whole run.
+            // Its ordinary wraps only reanchor the voice.
+            const auto tick = first.anchorTick+(slot.loopEndTick-slot.loopStartTick);
+            if (block.sampleAtTick(block.clock,tick) != second) return wraps;
+            wraps.positions.data()[1] = {second,tick,slot.loopStartTick};
+        } else if (wraps.positions.data()[1].frame != second) return wraps;
         // Every exact reanchor repeats the same processor frames. Bound
         // demand at the first sample of the second reanchor so both the
         // inherited prefix and the complete first lap have exact ends.

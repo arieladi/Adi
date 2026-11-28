@@ -1541,9 +1541,12 @@ enum class NativeLegatoTrigger { Linked, Press, ScheduledPress };
 
 void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount = -1,
                         std::int32_t dueFrames = blockSize, NativeFollowSource outgoing = NativeFollowSource::Physical,
-                        NativeLegatoTrigger trigger = NativeLegatoTrigger::Linked) {
+                        NativeLegatoTrigger trigger = NativeLegatoTrigger::Linked,
+                        bool targetFade = false, bool outgoingFade = false) {
     const auto directPress = trigger != NativeLegatoTrigger::Linked;
     const auto scheduledPress = trigger == NativeLegatoTrigger::ScheduledPress;
+    const auto prefix = targetFade && scheduledPress ? 17 : 0;
+    const auto nativeFrames = dueFrames-prefix;
     constexpr std::uint32_t rate = 48000;
     constexpr std::uint64_t incarnation = 93;
     const auto physical = outgoing == NativeFollowSource::Physical;
@@ -1560,6 +1563,8 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
     const auto looping = wrapCount >= 0;
     const auto multipleWraps = wrapCount > 1;
     const auto manyWraps = wrapCount > 4;
+    require(!targetFade || (manyWraps && physical && directPress), "exercise exact direct compact Fade");
+    require(!outgoingFade || (targetFade && scheduledPress), "exercise a distinct outgoing Fade at an interior cut");
     const auto firstWrap = forecastOrder ? 4 : manyWraps ? (wrapCount == 5 ? 40 : 20) : wrapCount == 0 ? 400 : 37;
     const auto lapFrames = forecastOrder ? 44 : !physical && wrapCount == 4 ? 65 :
         multipleWraps ? std::array{135,90,64,44,40}[static_cast<std::size_t>(wrapCount-2)] : seam+firstWrap-90000;
@@ -1643,6 +1648,8 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
             "UPDATE clip_launch SET legato=1,clip_fade=0 WHERE clip_id=102");
     if (manyWraps) db.exec("UPDATE tempo_map SET bpm=125; UPDATE scenes SET tempo_bpm=125 WHERE id=40");
     if (directPress) db.exec("UPDATE clip_launch SET follow_enabled=0 WHERE clip_id=101");
+    if (targetFade) db.exec("UPDATE clip_launch SET clip_fade=1 WHERE clip_id=102");
+    if (outgoingFade) db.exec("UPDATE clip_launch SET clip_fade=1 WHERE clip_id=101");
     {
         SQLite::Statement oldGeometry(db,"UPDATE clips SET loop_start_ticks=?,loop_len_ticks=? WHERE id=101");
         oldGeometry.bind(1,rawHeadTick); oldGeometry.bind(2,rawEndTick-rawHeadTick); oldGeometry.exec();
@@ -1744,7 +1751,7 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
         }
     } nativeGate{cold ? nativeColdPage : forecastOrder ? firstMultiHead/8192+1 : manyWraps ? 41 : -1}, manualGate{manual && !noGrid ? manualCue/8192 : -1};
     const auto nativeProbe = nativeGate.probe(), manualProbe = manualGate.probe();
-    const auto resident = warm ? prepare(true) : nullptr;
+    const auto resident = warm || outgoingFade ? prepare(true) : nullptr;
     const auto bank = prepare(false);
     const auto* target = bank->clip(102);
     const auto* previousClip = bank->clip(101);
@@ -1908,10 +1915,14 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
                                : "the private forecast warms the cue head while its adjacent page stays cold");
         }
     } else {
-        if (forecastOrder)
-            require(wait([&] { return nativeGate.blocked.load(std::memory_order_acquire); }) && nativeReady(),
-                    "the Quarter forecast warms the representative lap before the held unused unrolled page");
-        else require(wait([&] { return nativeReady(); }),"the inherited native cue window is warm before launch");
+        if (forecastOrder) {
+            const bool blocked = wait([&] { return nativeGate.blocked.load(std::memory_order_acquire); });
+            const bool ready = nativeReady();
+            if (targetFade)
+                std::printf("Faded compact forecast held unused page %lld, blocked %d, exact windows ready %d\n",
+                            static_cast<long long>(nativeGate.page),blocked,ready);
+            require(blocked && ready,"the Quarter forecast warms the representative lap before the held unused unrolled page");
+        } else require(wait([&] { return nativeReady(); }),"the inherited native cue window is warm before launch");
     }
     if (manual || stop) {
         through(noGrid ? due : due-blockSize);
@@ -1924,39 +1935,76 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
                                 "the coincident manual source is cold");
         }
     }
-    through(due);
+    through(due-prefix);
     if (changedClock) driverClock = &*changedClock;
     if (directPress && !scheduledPress)
         require(driver.post(std::array{LaunchRequest{LaunchRequestKind::SlotPress,1,20,102,incarnation}}),
                 "post a ReadyOnly Legato press at the saved outgoing loop edge");
-    through(due+dueFrames);
+    through(due+nativeFrames);
     require(driver.readStatus(rows,status) && rows[0].queued.action == LaunchQueuedAction::None,
             "no gesture remains queued after the due callback");
-    const auto heard = due+delay;
+    const auto heard = due+delay-prefix;
     through(heard);
     through(heard+dueFrames);
+    const auto outgoingAt = [&](std::int64_t sample) {
+        return sample < firstEnd ? rawStart+sample : loopHead+(sample-firstEnd)%period;
+    };
+    const auto oraclePrefix = [&](const AudioIo& io) {
+        if (prefix > 0) renderLaunchAudio(io,0,prefix,resident->clip(101),outgoingAt(due-prefix),1,-1,{});
+    };
+    const auto oracleTail = [&](const AudioIo& io) {
+        if (outgoingFade) mixLaunchAudioTail(io,prefix,nativeFrames,*resident->clip(101),outgoingAt(due),1,0,due,{});
+    };
+    if (targetFade)
+        std::printf("Faded direct %s case %d wraps %d, target clip %lld, edges %zu, offset %d, "
+                    "required/unused gate page %lld, underruns %u\n",scheduledPress ? "Quarter" : "None",
+                    static_cast<int>(testCase),wrapCount,static_cast<long long>(rows[0].clip),output.count,
+                    output.count > 1 ? output.edges[1].offset : -1,static_cast<long long>(nativeGate.page),pages.underrunSamples());
     if (warm) {
         std::array<float,blockSize> left{}, right{};
         float* outputs[]{left.data(),right.data()};
-        AudioIo io{outputs,nullptr,2,0,dueFrames,due};
+        AudioIo io{outputs,nullptr,2,0,dueFrames,due-prefix};
+        oraclePrefix(io);
         auto previous = placement;
         std::uint32_t renderedWraps = 0;
         for (const auto wrap : wraps) {
-            if (wrap.frame >= due+dueFrames) break;
-            renderLaunchAudio(io,static_cast<std::int32_t>(previous.frame-due),
-                static_cast<std::int32_t>(wrap.frame-previous.frame),resident->clip(102),0,1,-1,previous);
+            if (wrap.frame >= due+nativeFrames) break;
+            renderLaunchAudio(io,prefix+static_cast<std::int32_t>(previous.frame-due),
+                static_cast<std::int32_t>(wrap.frame-previous.frame),resident->clip(102),0,1,
+                targetFade ? previous.frame-due : -1,previous);
             previous = wrap;
             ++renderedWraps;
         }
-        const auto finalOffset = static_cast<std::int32_t>(previous.frame-due);
-        renderLaunchAudio(io,finalOffset,dueFrames-finalOffset,resident->clip(102),0,1,-1,previous);
+        const auto finalOffset = prefix+static_cast<std::int32_t>(previous.frame-due);
+        renderLaunchAudio(io,finalOffset,dueFrames-finalOffset,resident->clip(102),0,1,
+                          targetFade ? previous.frame-due : -1,previous);
+        oracleTail(io);
+        const auto fadeDone = static_cast<std::size_t>(prefix+launchFadeFrames(rate));
+        const bool audible = targetFade ? left[fadeDone] < -.1f && right[fadeDone] > .1f
+                                        : left.front() < -.1f && right.front() > .1f;
+        if (targetFade)
+            std::printf("Faded due channels exact %d/%d, prefix %d, first %a/%a, after Fade %a/%a, wraps %u, old tail %d\n",
+                        output.left == left,output.right == right,prefix,
+                        static_cast<double>(output.left[static_cast<std::size_t>(prefix)]),
+                        static_cast<double>(output.right[static_cast<std::size_t>(prefix)]),
+                        static_cast<double>(output.left[fadeDone]),static_cast<double>(output.right[fadeDone]),
+                        renderedWraps,outgoingFade);
         require(rows[0].completedLoops == renderedWraps,"the accepted Link crosses each independently projected wrap");
         require(output.count == 2 && output.edges[1].newClip == 102 && output.edges[1].sample == due &&
                 output.edges[1].tick == dueTick && output.edges[1].sourceTick == nativePhase &&
-                output.left == left && output.right == right && left.front() < -.1f && right.front() > .1f,
+                output.edges[1].offset == prefix && output.left == left && output.right == right && audible,
                 "the warmed native Follow exactly matches the two independent resident channels");
     } else if (stop) {
-        require(output.count == 2 && output.edges[1].newClip == 0 && output.edges[1].sample == due &&
+        if (outgoingFade) {
+            std::array<float,blockSize> left{}, right{};
+            float* outputs[]{left.data(),right.data()};
+            AudioIo io{outputs,nullptr,2,0,dueFrames,due-prefix};
+            oraclePrefix(io);
+            oracleTail(io);
+            require(output.count == 2 && output.edges[1].newClip == 0 && output.edges[1].sample == due &&
+                    output.edges[1].offset == prefix && output.left == left && output.right == right &&
+                    pages.underrunSamples() == 0,"the tied Stop wins and renders only the independent outgoing tail");
+        } else require(output.count == 2 && output.edges[1].newClip == 0 && output.edges[1].sample == due &&
                 std::ranges::all_of(output.left,[](float x) { return x == 0; }),
                 "the same-sample stop wins and clears every output sample");
     } else {
@@ -2006,6 +2054,18 @@ int main() {
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixEndResets);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldFiveGridResets);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixGridResets);
+        for (const auto wraps : {5,6}) {
+            nativeLegatoHandoff(false,NativeFollowCase::Warm,wraps,blockSize,NativeFollowSource::Physical,
+                                NativeLegatoTrigger::ScheduledPress,true,wraps == 5);
+            nativeLegatoHandoff(true,NativeFollowCase::Warm,wraps,blockSize,NativeFollowSource::Physical,
+                                NativeLegatoTrigger::Press,true);
+        }
+        for (const auto testCase : {NativeFollowCase::Cold,NativeFollowCase::ForecastOrder,NativeFollowCase::Stop})
+            nativeLegatoHandoff(false,testCase,6,blockSize,NativeFollowSource::Physical,
+                                NativeLegatoTrigger::ScheduledPress,true,testCase == NativeFollowCase::Stop);
+        nativeLegatoHandoff(true,NativeFollowCase::Cold,6,blockSize,NativeFollowSource::Physical,
+                            NativeLegatoTrigger::Press,true);
+
         for (const auto wraps : {5,6})
             nativeLegatoHandoff(false,NativeFollowCase::Warm,wraps,blockSize,NativeFollowSource::Physical,NativeLegatoTrigger::ScheduledPress);
         for (const auto testCase : {NativeFollowCase::Cold,NativeFollowCase::Stop,NativeFollowCase::ForecastOrder})

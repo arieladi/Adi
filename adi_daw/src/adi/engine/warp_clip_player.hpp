@@ -59,6 +59,10 @@ public:
     }
 
     [[nodiscard]] bool ready() const noexcept { return get() != nullptr; }
+    [[nodiscard]] bool isRePitch() const noexcept {
+        const auto* player = get();
+        return player && player->mode() == audio::WarpMode::RePitch;
+    }
     [[nodiscard]] bool hasConstantClock() const noexcept { return framesPerTick_ != 0; }
     [[nodiscard]] double constantFramesPerTick() const noexcept { return framesPerTick_; }
     [[nodiscard]] bool sourceEndAtLeast(std::int64_t tick) const noexcept {
