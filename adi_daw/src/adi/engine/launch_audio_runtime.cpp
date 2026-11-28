@@ -329,25 +329,33 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     const auto explicitLimit = scheduled && !ordinaryWrapCandidate
         ? static_cast<std::int64_t>(wraps.positions.size()) : 1;
     if (resets <= explicitLimit || resets > (exactCueTickLimit-restart.tick)/step) return wraps;
-    std::optional<LaunchWarpPosition> ordinaryWrap;
+    std::array<LaunchWarpPosition,kMaximumLaunchWarpCueWraps-2> ordinaryWraps;
+    std::size_t ordinaryCount = 0;
     if (scheduled && looping) {
         // Leave a full sample between grid and Loop End even when source
-        // ticks fall between samples. A single ordinary wrap may precede
-        // the grid burst if its own projection and reader are exact.
+        // ticks fall between samples. Keep two placements for saved Start
+        // and prove each earlier Loop Begin placement separately.
         const auto sampleTicks = (tickUnits+frameUnits-1)/frameUnits;
         const auto lastResetTick = restart.tick+(resets-1)*step;
         if (savedSpan-step < sampleTicks ||
             untilEnd > exactCueTickLimit-position.anchorTick || savedSpan > exactCueTickLimit-lastResetTick)
             return wraps;
         if (ordinaryWrapCandidate) {
-            const auto wrapTick = position.anchorTick+untilEnd;
-            const auto untilGrid = restart.tick-wrapTick;
+            const auto firstWrapTick = position.anchorTick+untilEnd;
+            const auto untilGrid = restart.tick-firstWrapTick;
             const auto lapSpan = sourceEnd-slot.loopStartTick;
-            if (wrapTick % tickUnits != 0 || untilGrid < sampleTicks || lapSpan-untilGrid < sampleTicks ||
-                lapSpan > exactCueTickLimit-wrapTick) return wraps;
-            const auto wrapFrame = wrapTick/tickUnits*frameUnits;
-            if (wrapFrame <= position.frame || block.sampleAtTick(block.clock,wrapTick) != wrapFrame) return wraps;
-            ordinaryWrap = LaunchWarpPosition{wrapFrame,wrapTick,slot.loopStartTick};
+            const auto laps = untilGrid/lapSpan;
+            const auto sinceWrap = untilGrid%lapSpan;
+            const auto nextWrap = lapSpan-sinceWrap;
+            if (laps >= static_cast<std::int64_t>(ordinaryWraps.size()) || sinceWrap < sampleTicks ||
+                nextWrap < sampleTicks || nextWrap > exactCueTickLimit-restart.tick) return wraps;
+            for (std::int64_t index = 0; index <= laps; ++index) {
+                const auto wrapTick = firstWrapTick+index*lapSpan;
+                if (wrapTick % tickUnits != 0) return wraps;
+                const auto wrapFrame = wrapTick/tickUnits*frameUnits;
+                if (wrapFrame <= position.frame || block.sampleAtTick(block.clock,wrapTick) != wrapFrame) return wraps;
+                ordinaryWraps.data()[ordinaryCount++] = {wrapFrame,wrapTick,slot.loopStartTick};
+            }
         } else if (untilEnd-untilFirst < sampleTicks) {
             return wraps;
         }
@@ -363,18 +371,20 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
         const auto saved = pages.player().launchAt(static_cast<double>(restart.tick),static_cast<double>(restart.sourceTick));
         // Leave a sample past the repeated span in the unrolled reader so an
         // independent End rounding cannot truncate a later representative lap.
-        const auto inheritedEnd = ordinaryWrap ? ordinaryWrap->frame : first;
+        const auto inheritedEnd = ordinaryCount == 0 ? first : ordinaryWraps.data()[0].frame;
         if (!inherited || !saved || inherited.endFrame < inheritedEnd || saved.endFrame <= first+period) return wraps;
-        if (ordinaryWrap) {
-            const auto head = pages.player().launchAt(static_cast<double>(ordinaryWrap->anchorTick),
-                                                      static_cast<double>(ordinaryWrap->anchorSourceTick));
-            if (!head || head.endFrame < first) return wraps;
+        for (std::size_t index = 0; index < ordinaryCount; ++index) {
+            const auto& wrap = ordinaryWraps.data()[index];
+            const auto head = pages.player().launchAt(static_cast<double>(wrap.anchorTick),
+                                                      static_cast<double>(wrap.anchorSourceTick));
+            const auto headEnd = index+1 == ordinaryCount ? first : ordinaryWraps.data()[index+1].frame;
+            if (!head || head.endFrame < headEnd) return wraps;
         }
     }
     // A held End reset owns the End sample, including a saved Loop End.
     // Each saved-Start interval ends at that same relative sample.
-    wraps.count = 0;
-    if (ordinaryWrap) wraps.positions.data()[wraps.count++] = *ordinaryWrap;
+    std::copy_n(ordinaryWraps.data(),ordinaryCount,wraps.positions.data());
+    wraps.count = ordinaryCount;
     wraps.positions.data()[wraps.count++] = {first,restart.tick,restart.sourceTick};
     wraps.positions.data()[wraps.count++] = {first+period,restart.tick+step,restart.sourceTick};
     wraps.demandFrames = static_cast<std::int32_t>(first+period+1-position.frame);
