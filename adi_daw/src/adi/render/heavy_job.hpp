@@ -41,5 +41,7 @@ private:
 };
 
 [[nodiscard]] std::shared_ptr<HeavyJobLease> tryStartHeavyJob(std::string label);
+// Observers can cancel the job they displayed without retaining admission.
+[[nodiscard]] std::weak_ptr<HeavyJobLease> currentHeavyJobLease();
 [[nodiscard]] std::optional<HeavyJobStatus> currentHeavyJob();
 } // namespace adi::render

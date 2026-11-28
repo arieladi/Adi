@@ -959,6 +959,23 @@ class AdiApplication final : public juce::JUCEApplication,
         if (exportPage_)
             exportPage_->showCancelling();
     }
+    void pollBackgroundRender() {
+        backgroundRender_.reset();
+        if (!root_)
+            return;
+        if (!audioExport_) {
+            backgroundRender_ = render::currentHeavyJobLease();
+            if (const auto lease = backgroundRender_.lock()) {
+                const auto status = lease->status();
+                const auto message = document_ && document_->trackRenderWaitingForStop() && !status.cancelling
+                                         ? std::string("Freeze ready. Stop playback to apply it.")
+                                         : status.label + " · " + renderStage(status);
+                root_->status.setTrackRenderProgress(juce::String::fromUTF8(message.c_str()), !status.cancelling);
+                return;
+            }
+        }
+        root_->status.setTrackRenderProgress({}, false);
+    }
     void pollAudioExport() {
         if (!audioExport_ || !audioExport_->documentLocked)
             return;
@@ -2063,8 +2080,8 @@ class AdiApplication final : public juce::JUCEApplication,
             root->onStatusMessage = [this](const std::string &message) { diagnosticLog_->write("Status Bar", message); };
         root->attachTrackRendering(*document_);
         root->status.cancelTrackRender.onClick = [this] {
-            if (document_)
-                document_->cancelTrackRender();
+            if (const auto lease = backgroundRender_.lock())
+                lease->requestStop();
         };
         document_->configureTrackRenderDispatch([](std::function<void()> action) {
             juce::MessageManager::callAsync(std::move(action));
@@ -3892,6 +3909,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (std::exchange(quitAfterHistoryReload_, false))
             systemRequestedQuit();
         if (!document_) {
+            pollBackgroundRender();
             pollCollectAndExport();
             return;
         }
@@ -3925,15 +3943,8 @@ class AdiApplication final : public juce::JUCEApplication,
             }
             if (auto rendered = document_->takeTrackRenderStatus())
                 root_->say(std::move(*rendered));
-            if (const auto status = document_->trackRenderRunning() ? render::currentHeavyJob() : std::nullopt) {
-                const auto message = document_->trackRenderWaitingForStop() && !status->cancelling
-                                         ? std::string("Freeze ready. Stop playback to apply it.")
-                                         : status->label + " · " + renderStage(*status);
-                root_->status.setTrackRenderProgress(juce::String::fromUTF8(message.c_str()), !status->cancelling);
-            } else {
-                root_->status.setTrackRenderProgress({}, false);
-            }
         }
+        pollBackgroundRender();
         updateProjectSave();
         if (midiPorts_ && root_) {
             // The ports' events go to the session from the device callback (N60); a message arriving
@@ -4112,6 +4123,7 @@ class AdiApplication final : public juce::JUCEApplication,
     ExportPage *exportPage_ = nullptr;
     ExportPreferences exportPreferences_;
     std::optional<AudioExport> audioExport_;
+    std::weak_ptr<render::HeavyJobLease> backgroundRender_;
     std::optional<juce::ScopedMessageBox> exportReplacementPrompt_;
     ExportInterruption exportInterruption_;
     juce::ScopedMessageBox exportInterruptionPrompt_;

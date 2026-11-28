@@ -48,13 +48,14 @@ std::shared_ptr<HeavyJobLease> tryStartHeavyJob(std::string label) {
     return admitted;
 }
 
-std::optional<HeavyJobStatus> currentHeavyJob() {
+std::weak_ptr<HeavyJobLease> currentHeavyJobLease() {
     auto& jobs = registry();
-    std::shared_ptr<HeavyJobLease> active;
-    {
-        const std::lock_guard lock(jobs.mutex);
-        active = jobs.active.lock();
-    }
+    const std::lock_guard lock(jobs.mutex);
+    return jobs.active;
+}
+
+std::optional<HeavyJobStatus> currentHeavyJob() {
+    const auto active = currentHeavyJobLease().lock();
     return active ? std::optional{active->status()} : std::nullopt;
 }
 } // namespace adi::render
