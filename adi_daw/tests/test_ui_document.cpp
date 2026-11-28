@@ -3640,6 +3640,10 @@ void refusedDeviceBlockEndsTheTake(const std::filesystem::path &dir) {
     check(landed && landed->ok && landed->clips.size() == 1 &&
               landed->message.find("Kept the audio recorded before the interruption") != std::string::npos,
           "refused block: the take keeps what came before the gap and says it was interrupted");
+    // The cause is the device, not a locate or a loop (the second reading of the reviews, N8).
+    check(landed && landed->message.find("the audio device skipped 11 ms of input") != std::string::npos &&
+              landed->message.find("a locate") == std::string::npos,
+          "refused block: the message names the skipped input, not a locate");
     if (!landed || landed->clips.size() != 1)
         return;
     SQLite::Statement take(doc->store().db(),
