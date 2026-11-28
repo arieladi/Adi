@@ -50,7 +50,26 @@ block, fixed in the chain at `379ed46fc`, and a cycle the driver skips, which AD
   - `adi_link_playback_tests` (four checks): failed on the base alone before this stream (earlier log).
   - `adi_scan_cache_tests` (crash/timeout strikes), `adi_agent_log_tests` (competing child writers):
     timing and process tests far from recording; to be run alone (see the next lines).
-- Head `6568c9b5e`, mode all, slot 2: started 23:58.
+- Head `6568c9b5e` (all of this round's code), mode all, slot 2, 00:09 to 01:09 (MSVC, warnings as
+  errors: both builds OK): core 285 of 291 passed, 6 failed; **ui 4 of 4 passed**. Every recording suite
+  passed (`adi_audio_recording_tests`, `adi_recording_commands_tests`, `adi_midi_clips_tests`, WTS01, and
+  in `adi_ui_document_tests` the SC-20 and refused-block checks). The six failures are none of this
+  stream's files: `adi_agent_log_tests` (competing child writers), `adi_scan_cache_tests` (one strike
+  check), `adi_link_playback_tests` (one drift check; failed on the base before this stream),
+  `adi_warp_playback_tests` ("prime warped project"), `adi_library_tests` (timeout at 121 s), and
+  `adi_ui_document_tests` "opening yields to the owner between slow plug-in loads" (the known one). The
+  first five are being run alone (next line).
+- The five alone, core with filter, slot 2, 01:10 to 01:23 (head `a48321e82`, the same code): 3 of 5
+  passed (`adi_agent_log_tests`, `adi_scan_cache_tests`, `adi_warp_playback_tests`: load, as suspected).
+  Still failing: `adi_link_playback_tests` (five tempo/drift checks; it failed on the base alone before
+  this stream, earlier log) and `adi_library_tests`, a timeout at 122 s of its 120. `test_library.cpp`
+  uses no recording code; its index worker runs at Windows background priority (CPU and I/O), which the
+  CMake comment says starves beside busy suites; tonight eight sessions build on that disk. Neither is
+  this stream's. Not settled: whether `adi_library_tests` passes on a quiet machine at this head (it
+  passed under load at `8681358a3`).
+
+**State:** every failure left at this head is outside recording and named above with its reason. The
+recording suites and the window suites pass on MSVC. GCC, Clang and macOS have not built it.
 
 ## Unfinished
 
