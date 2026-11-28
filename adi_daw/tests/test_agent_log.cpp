@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cinttypes>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
@@ -13,11 +15,14 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace {
 
 using namespace adi::control;
 namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
+using Milliseconds = std::chrono::duration<double, std::milli>;
 constexpr std::string_view kProject = "shared-project-id";
 int checks = 0;
 int failures = 0;
@@ -92,17 +97,44 @@ int appendAsChild(const fs::path& directory, std::string_view child) {
     AgentLog log(directory);
     for (int number = 0; number < 8; ++number) {
         const auto id = std::string(child) + "-" + std::to_string(number);
-        if (!log.append(kProject, {AgentLogKind::Request, id, "concurrent write"})) return 3;
+        const auto started = Clock::now();
+        if (!log.append(kProject, {AgentLogKind::Request, id, "concurrent write"})) {
+            std::printf("append failed index=%d elapsed=%.3f ms\n", number,
+                        Milliseconds(Clock::now() - started).count());
+            return 3;
+        }
     }
     return 0;
+}
+
+const char* childStatus(adi::scan::ProcessStatus status) noexcept {
+    using adi::scan::ProcessStatus;
+    switch (status) {
+        case ProcessStatus::Invalid: return "Invalid";
+        case ProcessStatus::CallbackRefused: return "CallbackRefused";
+        case ProcessStatus::LaunchFailed: return "LaunchFailed";
+        case ProcessStatus::Exited: return "Exited";
+        case ProcessStatus::Crashed: return "Crashed";
+        case ProcessStatus::TimedOut: return "TimedOut";
+        case ProcessStatus::Cancelled: return "Cancelled";
+        case ProcessStatus::OutputLimit: return "OutputLimit";
+        case ProcessStatus::IoFailed: return "IoFailed";
+    }
+    return "Unknown";
 }
 
 void testConcurrentProcesses(const fs::path& executable) {
     std::puts("[separate processes share one ordered timeline]");
     adi::test::TempDirectory temp("agent_log", "concurrent");
     const auto directory = temp.path() / "agent-log";
+    struct ChildRun {
+        adi::scan::ProcessResult process;
+        Milliseconds elapsed;
+    };
     const auto worker = [&](std::string id) {
-        return adi::scan::runProcess(executable, {"--append-log", pathUtf8(directory), std::move(id)});
+        const auto started = Clock::now();
+        auto process = adi::scan::runProcess(executable, {"--append-log", pathUtf8(directory), std::move(id)});
+        return ChildRun{std::move(process), Clock::now() - started};
     };
     auto first = std::async(std::launch::async, worker, "first");
     auto second = std::async(std::launch::async, worker, "second");
@@ -110,7 +142,23 @@ void testConcurrentProcesses(const fs::path& executable) {
     const auto a = first.get();
     const auto b = second.get();
     const auto c = third.get();
-    check(a.succeeded() && b.succeeded() && c.succeeded(), "all three child writers append successfully");
+    const bool succeeded = a.process.succeeded() && b.process.succeeded() && c.process.succeeded();
+    check(succeeded, "all three child writers append successfully");
+    if (!succeeded) {
+        const auto report = [](const char* id, const ChildRun& child) {
+            const auto& result = child.process;
+            std::printf("    child=%s status=%s exit=%" PRId64 " os_error=%" PRIu32 " elapsed=%.3f ms\n",
+                        id, childStatus(result.status), result.exitCode, result.osError, child.elapsed.count());
+            if (!result.succeeded() && !result.output.empty()) {
+                std::printf("    %s stdout\n", id);
+                std::fwrite(result.output.data(), 1, result.output.size(), stdout);
+                if (result.output.back() != '\n') std::putchar('\n');
+            }
+        };
+        report("first", a);
+        report("second", b);
+        report("third", c);
+    }
     const auto rows = AgentLog(directory).read(kProject);
     check(rows && rows->size() == 24, "competing processes lose no entries");
     if (!rows) return;
