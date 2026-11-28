@@ -48,6 +48,26 @@ bool usedByOther(int addressWord, int curve) noexcept {
     return k >= 0 && k < Bank::curves && k != curve;
 }
 
+bool wholeWave(double lo, double hi) noexcept { return lo <= 0.0 && hi >= 1.0; }
+
+// The points in range of a sorted list: one run, [first, last).
+struct Run {
+    std::size_t first = 0, last = 0;
+};
+Run selection(const Points& points, double lo, double hi) noexcept {
+    Run run;
+    while (run.first < points.size() && !within(points[run.first], lo, hi)) ++run.first;
+    run.last = run.first;
+    while (run.last < points.size() && within(points[run.last], lo, hi)) ++run.last;
+    return run;
+}
+
+// The positions the selection may not pass: the points beside it, or the cycle's ends.
+std::pair<double, double> room(const Points& points, Run run) noexcept {
+    return {run.first > 0 ? static_cast<double>(points[run.first - 1].x) : 0.0,
+            run.last < points.size() ? static_cast<double>(points[run.last].x) : 1.0};
+}
+
 } // namespace
 
 void sortPoints(Points& points) {
@@ -181,6 +201,197 @@ void flipVertical(Points& points, double x0, double x1) {
     const auto [lo, hi] = ordered(x0, x1);
     for (auto& p : points)
         if (within(p, lo, hi)) p.y = unit(1.0 - p.y);
+}
+
+double gridStep(int divisions, bool triplet) noexcept {
+    if (divisions < 1) return 0.0;
+    return 1.0 / (triplet ? std::round(divisions * 1.5) : static_cast<double>(divisions));
+}
+
+void flipHorizontal(Points& points, double x0, double x1) {
+    const auto [lo, hi] = ordered(x0, x1);
+    sortPoints(points);
+    const bool whole = wholeWave(lo, hi);
+    const Run run = selection(points, lo, hi);
+    const std::size_t m = run.last - run.first, n = points.size();
+    if (m == 0) return;
+    if (m == 1) {
+        if (whole) points[run.first].x = unit(1.0 - points[run.first].x);
+        return;
+    }
+    const Points q(points.begin() + static_cast<std::ptrdiff_t>(run.first),
+                   points.begin() + static_cast<std::ptrdiff_t>(run.last));
+    // x' = mirror - x: the cycle's middle for the whole wave, else the middle of the selected points.
+    const double mirror = whole ? 1.0 : static_cast<double>(q.front().x) + q.back().x;
+
+    // A mirrored segment: where it starts, the point that starts it, and the
+    // height it arrives at.
+    struct Mirrored {
+        Point start;
+        double to;
+    };
+    const auto mirrored = [&](std::size_t j) {
+        const Point& from = q[j];
+        const Point& end = q[(j + 1) % m];
+        const double startHeight = from.shape == Shape::Hold ? from.y : end.y;
+        Mirrored s{{unit(mirror - end.x), unit(startHeight), from.bend, from.shape}, from.y};
+        if (end.shape == Shape::SourceCorner) {
+            // A rounded corner is a point's own: it stays a corner at its new place.
+            s.start.y = end.y;
+            s.start.shape = Shape::SourceCorner;
+            s.start.bend = end.bend;
+        } else if (from.shape == Shape::SourceCorner) {
+            // A line that ends at a rounded corner joins the corner's spline.
+            s.start.shape = Shape::Line;
+            s.start.bend = 0.f;
+        } else if (from.shape == Shape::Bend) {
+            s.start.bend = -from.bend; // a slow start becomes a slow end
+        }
+        return s;
+    };
+    // The segments in the order they now play: the whole wave's last one is the
+    // one that turns the cycle.
+    std::vector<std::size_t> order;
+    for (std::size_t j = m - 1; j-- > 0;) order.push_back(j);
+    if (whole) order.push_back(m - 1);
+
+    bool held = false;
+    double arriving = 0.0;
+    if (whole) {
+        const auto last = mirrored(order.back());
+        held = last.start.shape == Shape::Hold;
+        arriving = last.to;
+    } else {
+        // The curve before the selection arrives at its first point as it did.
+        held = points[(run.first + n - 1) % n].shape == Shape::Hold;
+        arriving = q.front().y;
+    }
+    Points out;
+    out.reserve(2 * m + 2);
+    const auto arrive = [&](float x, double height) {
+        if (!held && unit(arriving) != unit(height)) out.push_back({x, unit(arriving), 0.f, Shape::Line});
+    };
+    for (const auto j : order) {
+        const auto s = mirrored(j);
+        arrive(s.start.x, s.start.y);
+        out.push_back(s.start);
+        held = s.start.shape == Shape::Hold;
+        arriving = s.to;
+    }
+    if (!whole) {
+        // The curve after the selection leaves its last point as it did.
+        const Point& leave = q.back();
+        arrive(leave.x, leave.y);
+        out.push_back(leave);
+    }
+    points.erase(points.begin() + static_cast<std::ptrdiff_t>(run.first),
+                 points.begin() + static_cast<std::ptrdiff_t>(run.last));
+    points.insert(points.begin() + static_cast<std::ptrdiff_t>(run.first), out.begin(), out.end());
+}
+
+void nudge(Points& points, double x0, double x1, double dx) {
+    const auto [lo, hi] = ordered(x0, x1);
+    if (!wholeWave(lo, hi)) {
+        moveSelection(points, lo, hi, dx, 0.0);
+        return;
+    }
+    const double turn = dx - std::floor(dx);
+    if (points.empty() || turn <= 0.0 || turn >= 1.0) return;
+    sortPoints(points);
+    // A point at the cycle's end is where it starts, before the points there.
+    const auto ends = std::stable_partition(points.begin(), points.end(), [](const Point& p) { return p.x >= 1.f; });
+    for (auto it = points.begin(); it != ends; ++it) it->x = 0.f;
+    const auto wraps = std::find_if(points.begin(), points.end(),
+                                    [turn](const Point& p) { return static_cast<double>(p.x) + turn >= 1.0; });
+    for (auto it = points.begin(); it != points.end(); ++it) {
+        const double x = static_cast<double>(it->x) + turn;
+        it->x = unit(it < wraps ? x : x - 1.0);
+    }
+    std::rotate(points.begin(), wraps, points.end());
+}
+
+void moveSelection(Points& points, double x0, double x1, double dx, double dy) {
+    const auto [lo, hi] = ordered(x0, x1);
+    sortPoints(points);
+    const Run run = selection(points, lo, hi);
+    if (run.first == run.last) return;
+    const auto [left, right] = room(points, run);
+    const double d = std::clamp(dx, left - points[run.first].x, right - points[run.last - 1].x);
+    for (std::size_t i = run.first; i < run.last; ++i) {
+        points[i].x = unit(points[i].x + d);
+        points[i].y = unit(points[i].y + dy);
+    }
+}
+
+void scaleSelection(Points& points, double x0, double x1, double sx, double sy, double anchorX, double anchorY) {
+    const auto [lo, hi] = ordered(x0, x1);
+    sortPoints(points);
+    const Run run = selection(points, lo, hi);
+    const auto [left, right] = room(points, run);
+    const double kx = std::max(0.0, sx), ky = std::max(0.0, sy);
+    for (std::size_t i = run.first; i < run.last; ++i) {
+        auto& p = points[i];
+        p.x = unit(std::clamp(anchorX + kx * (p.x - anchorX), left, right));
+        p.y = unit(anchorY + ky * (p.y - anchorY));
+    }
+}
+
+void skewSelection(Points& points, double x0, double x1, double amount) {
+    const auto [lo, hi] = ordered(x0, x1);
+    sortPoints(points);
+    const Run run = selection(points, lo, hi);
+    if (run.first == run.last) return;
+    const double a = points[run.first].x, width = points[run.last - 1].x - a;
+    for (std::size_t i = run.first; i < run.last; ++i) {
+        const double t = width > 0.0 ? (points[i].x - a) / width : .5;
+        points[i].y = unit(points[i].y + amount * (t - .5));
+    }
+}
+
+void shiftVertical(Points& points, double x0, double x1, double amount) {
+    const auto [lo, hi] = ordered(x0, x1);
+    const double a = std::clamp(amount, -1.0, 1.0);
+    for (auto& p : points)
+        if (within(p, lo, hi)) p.y = unit(p.y + a);
+}
+
+void matchHeight(Points& points, const Points& reference) {
+    if (points.empty() || reference.empty()) return;
+    const auto heights = [](const Points& list) {
+        const auto [lowest, highest] = std::minmax_element(list.begin(), list.end(),
+                                                           [](const Point& a, const Point& b) { return a.y < b.y; });
+        return std::pair{static_cast<double>(lowest->y), static_cast<double>(highest->y)};
+    };
+    const auto [low, high] = heights(points);
+    const auto [targetLow, targetHigh] = heights(reference);
+    for (auto& p : points)
+        p.y = unit(high > low ? targetLow + (p.y - low) * (targetHigh - targetLow) / (high - low)
+                              : .5 * (targetLow + targetHigh));
+}
+
+Clip copyRange(const Points& points, double x0, double x1) {
+    const auto [lo, hi] = ordered(x0, x1);
+    Points sorted = points;
+    sortPoints(sorted);
+    Clip clip;
+    const double width = hi - lo;
+    for (auto p : sorted) {
+        if (!within(p, lo, hi)) continue;
+        p.x = width > 0.0 ? unit((p.x - lo) / width) : 0.f;
+        clip.points.push_back(p);
+    }
+    return clip;
+}
+
+void pasteRange(Points& points, const Clip& clip, double x0, double x1, double heightScale, double heightOffset) {
+    const auto [lo, hi] = ordered(x0, x1);
+    erase(points, lo, hi);
+    for (auto p : clip.points) {
+        p.x = unit(lo + (hi - lo) * p.x);
+        p.y = unit(heightOffset + heightScale * p.y);
+        points.push_back(p);
+    }
+    sortPoints(points);
 }
 
 double heightAt(const Points& points, double x) {

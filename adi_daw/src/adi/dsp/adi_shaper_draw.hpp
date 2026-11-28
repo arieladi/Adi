@@ -54,6 +54,54 @@ void repeat(Points& points, int times);
 // Flip the heights in range upside down.
 void flipVertical(Points& points, double x0, double x1);
 
+// The editor's further operations. For flipHorizontal and nudge a range of
+// 0..1 means the whole wave; any other range selects the points in it.
+
+// One grid step: a grid of `divisions` per cycle (a triplet grid has one and a
+// half times as many cells). 0 when there is no grid.
+[[nodiscard]] double gridStep(int divisions, bool triplet = false) noexcept;
+// The smallest step the pool keeps: one of its 8,191 positions in a cycle.
+inline constexpr double fineStep = 1.0 / 8191.0;
+
+// Flip left to right. The whole wave mirrors about the middle of the cycle,
+// the turn of the cycle included; a selection mirrors about the middle of its
+// own points, and the curve outside them stays as it was. Lines, bends and
+// held steps mirror exactly (a held step gains a point where it must end);
+// rounded corners keep their weights and the spline runs through them.
+void flipHorizontal(Points& points, double x0, double x1);
+// Nudge horizontally by dx (a grid step, fineStep, or any part of a cycle).
+// The whole wave turns around the cycle; a selection moves, never past the
+// points on either side of it, nor past the cycle's ends.
+void nudge(Points& points, double x0, double x1, double dx);
+// Move the selection by dx and dy (heights stop at 0 and 1; positions as nudge).
+void moveSelection(Points& points, double x0, double x1, double dx, double dy);
+// Scale the selection about (anchorX, anchorY) by sx and sy (0 or more):
+// positions stay between the points on either side, heights within 0..1.
+void scaleSelection(Points& points, double x0, double x1, double sx, double sy, double anchorX, double anchorY);
+// Skew the selection: its heights lean across it, by `amount` at its ends
+// (the left end lowered by half, the right end raised by half, for a positive amount).
+void skewSelection(Points& points, double x0, double x1, double amount);
+// Shift every height in range by `amount` (-1..1). The shape is kept until a
+// point meets 0 or 1; such a point stays there.
+void shiftVertical(Points& points, double x0, double x1, double amount);
+// Height-match: scale and move the heights so that their lowest and highest
+// equal those of `reference` (a flat curve takes the middle of that range).
+// Heights are the points' own; a rounded corner may pass beyond them.
+void matchHeight(Points& points, const Points& reference);
+
+// A copied part of a wave, positions 0..1 across the part it was copied from.
+struct Clip {
+    Points points;
+};
+// Copy the points from x0 to x1 (the whole wave for 0..1).
+[[nodiscard]] Clip copyRange(const Points& points, double x0, double x1);
+// Paste a clip in place of the points from x0 to x1, stretched or squeezed to
+// fill them; heights scale by `heightScale` and move by `heightOffset`, and
+// stop at 0 and 1. The same clip goes to any band, stage or instance: copy
+// from one list and paste into another.
+void pasteRange(Points& points, const Clip& clip, double x0, double x1, double heightScale = 1.0,
+                double heightOffset = 0.0);
+
 // The height the pool plays at x (0..1), for this list alone.
 [[nodiscard]] double heightAt(const Points& points, double x);
 

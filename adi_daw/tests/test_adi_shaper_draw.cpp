@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
 #include <memory>
 #include <tuple>
 #include <vector>
@@ -143,6 +144,170 @@ void repeatAndFlip() {
     check(three.size() == 6 && near(draw::heightAt(three, 1. / 6.), 1.), "triple time");
     draw::flipVertical(p, 0., 1.);
     check(near(p[0].y, 1., 1e-6) && near(p[1].y, 0., 1e-6), "flipping turns heights over");
+}
+
+// A curve with a line, two bends and a held step. Samples (i + .5) / 97 come
+// no nearer than 1/400 of a cycle to any of its points or their mirrors.
+Points mixedCurve() {
+    return {{0.f, .1f, 0.f, Shape::Line}, {.2f, .9f, .7f, Shape::Bend}, {.45f, .3f, 0.f, Shape::Hold},
+            {.6f, .8f, 0.f, Shape::Line}, {.8f, .5f, -.4f, Shape::Bend}};
+}
+double sampleAt(int i) { return (i + .5) / 97.; }
+// Does `edited` play at x what `original` plays at where(x), over the samples in (a, b)?
+template <class Where>
+bool playsAs(const Points& edited, const Points& original, double a, double b, Where where, double tolerance = 2e-3) {
+    bool ok = true;
+    for (int i = 0; i < 97; ++i) {
+        const double x = sampleAt(i);
+        if (x <= a || x >= b) continue;
+        ok = ok && near(draw::heightAt(edited, x), draw::heightAt(original, where(x)), tolerance);
+    }
+    return ok;
+}
+
+void horizontalFlip() {
+    const Points p = mixedCurve();
+    Points f = p;
+    draw::flipHorizontal(f, 0., 1.);
+    check(playsAs(f, p, 0., 1., [](double x) { return 1. - x; }), "the whole wave flips left to right");
+    check(f.size() == p.size() + 1, "a held step gains one point where it must end");
+    draw::flipHorizontal(f, 0., 1.);
+    check(playsAs(f, p, 0., 1., [](double x) { return x; }), "flipping twice plays the wave as it was");
+
+    Points s;
+    draw::steps(s, 0., 1., 4, 0., .75);
+    draw::flipHorizontal(s, .2, 1.);
+    check(near(draw::heightAt(s, .1), 0.) && near(draw::heightAt(s, .3), .5) && near(draw::heightAt(s, .6), .25)
+              && near(draw::heightAt(s, .9), .75),
+          "a selection of steps mirrors about its own points; the steps outside stay");
+
+    const Points l{{0.f, 0.f, 0.f, Shape::Line}, {.25f, 1.f, 0.f, Shape::Line}, {.5f, 0.f, 0.f, Shape::Line},
+                   {.75f, .5f, 0.f, Shape::Line}};
+    Points g = l;
+    draw::flipHorizontal(g, .2, .8);
+    check(playsAs(g, l, .25, .75, [](double x) { return 1. - x; }), "the selected lines mirror exactly");
+    check(playsAs(g, l, 0., .25, [](double x) { return x; }) && playsAs(g, l, .75, 1., [](double x) { return x; }),
+          "the curve outside the selection plays as before");
+
+    Points c{{0.f, .2f, 1.f, Shape::SourceCorner}, {.3f, .9f, 1.f, Shape::SourceCorner},
+             {.55f, .4f, 1.f, Shape::SourceCorner}, {.7f, .6f, 1.f, Shape::SourceCorner}};
+    const Points c0 = c;
+    draw::flipHorizontal(c, 0., 1.);
+    bool corners = c.size() == c0.size();
+    for (const auto& q : c) corners = corners && q.shape == Shape::SourceCorner && q.bend == 1.f;
+    check(corners && playsAs(c, c0, 0., 1., [](double x) { return 1. - x; }, .05),
+          "rounded corners keep their weights, and the spline about them mirrors");
+
+    Points one{{.3f, .6f, 0.f, Shape::Line}};
+    draw::flipHorizontal(one, 0., 1.);
+    check(near(one[0].x, .7, 1e-6) && near(one[0].y, .6, 1e-6), "one point flips to its mirror");
+}
+
+void nudging() {
+    check(draw::gridStep(4) == .25 && near(draw::gridStep(4, true), 1. / 6., 1e-12) && draw::gridStep(0) == 0.,
+          "grid steps");
+    const Points p = mixedCurve();
+    for (const double dx : {300 * draw::fineStep, 2000 * draw::fineStep, -1500 * draw::fineStep}) {
+        Points n = p;
+        draw::nudge(n, 0., 1., dx);
+        check(n.size() == p.size() && playsAs(n, p, 0., 1., [dx](double x) { return x - dx; }),
+              "the whole wave turns around the cycle by the nudge");
+    }
+    Points g = p;
+    draw::nudge(g, 0., 1., draw::gridStep(16));
+    check(playsAs(g, p, 0., 1., [](double x) { return x - 1. / 16.; }, 4e-3), "a grid-step nudge");
+
+    Points r;
+    draw::ramps(r, 0., 1., 2, 0., 1.);
+    draw::nudge(r, 0., 1., .25);
+    check(draw::heightAt(r, .249) > .95 && draw::heightAt(r, .252) < .05 && near(draw::heightAt(r, .35), .2)
+              && near(draw::heightAt(r, .2), .9),
+          "the hard step at the cycle's turn stays a hard step after the nudge");
+
+    Points s;
+    draw::steps(s, 0., 1., 4, 0., .75);
+    draw::nudge(s, .2, .3, .1);
+    check(near(draw::heightAt(s, .3), 0.) && near(draw::heightAt(s, .4), .25), "a nudged selection moves");
+    draw::nudge(s, .3, .4, .5);
+    check(s.size() == 4 && near(s[1].x, .5, 1e-6) && s[1].y == .25f && near(draw::heightAt(s, .6), .5),
+          "a nudged selection stops at the next point and never passes it");
+    draw::nudge(s, .7, .8, .5);
+    check(near(s[3].x, 1., 1e-6), "nor past the cycle's end");
+}
+
+void movingScalingSkewing() {
+    Points s;
+    draw::steps(s, 0., 1., 4, 0., .75);
+    draw::moveSelection(s, .4, .6, 0., .2);
+    check(near(s[2].y, .7, 1e-6) && near(s[2].x, .5, 1e-6), "moving raises the selection");
+    draw::moveSelection(s, .4, .6, 0., .5);
+    check(s[2].y == 1.f, "and stops it at the top");
+
+    Points a;
+    draw::steps(a, 0., 1., 4, 0., .75);
+    Points b = a;
+    draw::scaleSelection(a, .2, .8, .5, 2., .5, .5);
+    check(near(a[1].x, .375, 1e-6) && near(a[2].x, .5, 1e-6) && near(a[3].x, .625, 1e-6) && near(a[1].y, 0., 1e-6)
+              && near(a[2].y, .5, 1e-6) && near(a[3].y, 1., 1e-6) && near(a[0].x, 0., 1e-6),
+          "scaling about an anchor");
+    draw::scaleSelection(b, .2, .6, 3., 1., .5, .5);
+    check(near(b[1].x, 0., 1e-6) && near(b[2].x, .5, 1e-6) && near(b[3].x, .75, 1e-6),
+          "a scaled selection stays between the points beside it");
+
+    Points k;
+    draw::steps(k, 0., 1., 4, 0., .75);
+    draw::skewSelection(k, .2, .8, .4);
+    check(near(k[1].y, .05, 1e-6) && near(k[2].y, .5, 1e-6) && near(k[3].y, .95, 1e-6) && k[0].y == 0.f,
+          "skewing leans the selection's heights across it");
+}
+
+void shiftingAndMatching() {
+    const Points p{{0.f, .2f, 0.f, Shape::Line}, {.5f, .6f, .5f, Shape::Bend}};
+    Points up = p;
+    draw::shiftVertical(up, 0., 1., .3);
+    check(near(draw::heightAt(up, .25), draw::heightAt(p, .25) + .3, 1e-4)
+              && near(draw::heightAt(up, .8), draw::heightAt(p, .8) + .3, 1e-4),
+          "the whole curve shifts up and keeps its shape");
+    draw::shiftVertical(up, 0., 1., .2);
+    check(up[0].y == .7f && up[1].y == 1.f, "a point that meets the top stays there");
+
+    Points loaded{{0.f, .4f, 0.f, Shape::Line}, {.5f, .6f, 0.f, Shape::Line}, {.75f, .5f, 0.f, Shape::Line}};
+    const Points shape{{0.f, 0.f, 0.f, Shape::Line}, {.5f, 1.f, 0.f, Shape::Line}};
+    draw::matchHeight(loaded, shape);
+    check(near(loaded[0].y, 0., 1e-6) && near(loaded[1].y, 1., 1e-6) && near(loaded[2].y, .5, 1e-6),
+          "a loaded wave is height-matched to the current shape");
+    Points flat{{0.f, .3f, 0.f, Shape::Hold}};
+    draw::matchHeight(flat, Points{{0.f, .2f, 0.f, Shape::Line}, {.5f, .8f, 0.f, Shape::Line}});
+    check(near(flat[0].y, .5, 1e-6), "a flat wave takes the middle of the range");
+}
+
+void copyAndPaste() {
+    // From one band's curve to another stage's, through the pool's words.
+    std::array<int, 2 * Bank::slots> words{};
+    const Points p = mixedCurve();
+    check(draw::replaceCurve(words, 3, p), "the source curve");
+    const auto clip = draw::copyRange(draw::readCurve(words, 3), 0., 1.);
+    Points pasted;
+    draw::pasteRange(pasted, clip, 0., 1.);
+    check(draw::replaceCurve(words, 40, pasted) && playsAs(draw::readCurve(words, 40), p, 0., 1., [](double x) { return x; }),
+          "a whole wave copied to another curve plays the same");
+    Points scaled;
+    draw::pasteRange(scaled, clip, 0., 1., .5, .25);
+    bool heights = true;
+    for (int i = 0; i < 97; ++i)
+        heights = heights && near(draw::heightAt(scaled, sampleAt(i)), .25 + .5 * draw::heightAt(p, sampleAt(i)));
+    check(heights, "a paste can scale the heights");
+
+    // A part pasted into a wider place is stretched to fill it.
+    const auto part = draw::copyRange(p, .2, .45);
+    Points other{{0.f, 0.f, 0.f, Shape::Line}, {.6f, .5f, 0.f, Shape::Line}};
+    draw::pasteRange(other, part, .5, 1.);
+    bool stretched = part.points.size() == 2 && other.size() == 3;
+    for (int k = 0; k < 10; ++k) {
+        const double t = (k + .5) / 10.;
+        stretched = stretched && near(draw::heightAt(other, .5 + .5 * t), draw::heightAt(p, .2 + .25 * t));
+    }
+    check(stretched, "a copied part fills the place it is pasted into, and the points there make way");
 }
 
 void poolWords() {
@@ -378,6 +543,11 @@ int main() {
     snapping();
     randomising();
     repeatAndFlip();
+    horizontalFlip();
+    nudging();
+    movingScalingSkewing();
+    shiftingAndMatching();
+    copyAndPaste();
     poolWords();
     drawnCurveIsHeard();
     emptyPoolChangesNothing();
