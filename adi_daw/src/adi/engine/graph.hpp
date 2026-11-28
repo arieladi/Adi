@@ -1154,6 +1154,27 @@ public:
         return graphLatency_.load(std::memory_order_acquire);
     }
 
+    // Driver-only check of the actual pinned plan. A raw Session has one
+    // compensated dry track and a silent MIDI source into the master.
+    [[nodiscard]] bool hasStableTimedMixerDelay(const DelayLine* dry, const DelayLine* midi,
+                                                 std::int32_t frames, bool requireHistory) const noexcept {
+        if (!dry || !midi || dry == midi || !prepared_ || !delayCompensation_ || channels_ != 2 ||
+            frames <= 0 || latencySamples() != frames ||
+            pdcSequence_.load(std::memory_order_acquire) != pdcApplied_) return false;
+        auto matched = 0;
+        for (std::size_t i = 0; i < pdcLines_.size(); ++i) {
+            const auto* line = pdcLines_.data()[i];
+            if (!line || line->busy() || line->delay() != line->target()) return false;
+            if (line == dry || line == midi) {
+                if (line->delay() != frames || line->capacity() < frames || line->channels_ != channels_ ||
+                    (line == dry && requireHistory && line->filled_ < frames) ||
+                    (line == midi && line->due())) return false;
+                ++matched;
+            } else if (line->delay() != 0) return false;
+        }
+        return matched == 2;
+    }
+
     /// Samples of compensation inserted on the edge `from -> to`, or -1 when
     /// there is no such edge. Exposed so the arithmetic is testable directly
     /// rather than only through its audible effect.

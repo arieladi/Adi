@@ -207,6 +207,7 @@ public:
     /// scales with it: `channels * (delay + headroom) * 4` bytes per edge (`* 8`
     /// in a graph at 64, ADR-0207 d2), so
     /// 512 KiB of headroom per stereo edge at 384 kHz.
+    static constexpr std::int32_t kDefaultLatencyHeadroom = 8192;
     void setLatencyHeadroom(std::int32_t n) noexcept {
         const auto value = n > 0 ? n : 0;
         if (headroom_ != value) ++configuration_;
@@ -293,7 +294,8 @@ public:
         [[nodiscard]] std::optional<TimedCut> pendingTimedCut() const noexcept;
         void rejectTimedCut(const TimedCut&) noexcept;
         // The caller has validated eligibility and pinned every source needed by the suffix.
-        [[nodiscard]] bool commitTimedCut(const TimedCut&, std::int64_t sample) noexcept;
+        [[nodiscard]] bool commitTimedCut(const TimedCut&, std::int64_t sample,
+                                          std::int32_t timedMixerDelay = 0) noexcept;
         // Close the selected ticket even if a later render handle expired this
         // handle. Only the callback that won the ticket may complete it.
         [[nodiscard]] bool completeTimedCut(const TimedCut&) noexcept;
@@ -328,7 +330,8 @@ private:
     using Pub = SnapshotPublisher<PublishedGraph>;
 
     const PublishedGraph* acquireRender() noexcept;
-    const PublishedGraph* selectRenderGraph(const PublishedGraph*, bool timed = false) noexcept;
+    const PublishedGraph* selectRenderGraph(const PublishedGraph*, bool timed = false,
+                                            bool carryTimedHistory = false) noexcept;
     [[nodiscard]] const PublishedGraph* currentTimedCut(const RenderBlock::TimedCut&) const noexcept;
 
     void fadeIn(const AudioIo& io) noexcept;
@@ -352,7 +355,7 @@ private:
     } stats_;
     std::string error_;
     std::vector<std::string> problems_;
-    std::int32_t headroom_ = 8192;
+    std::int32_t headroom_ = kDefaultLatencyHeadroom;
     std::atomic<std::int32_t> fadeFrames_{0};
     Precision precision_ = Precision::Float32;
     bool delayCompensation_ = true;

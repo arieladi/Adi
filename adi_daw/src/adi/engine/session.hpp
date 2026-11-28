@@ -754,6 +754,8 @@ private:
         std::uint64_t timedCutRevision = 0;
         std::uint64_t timedCutPreviousGeneration = 0;
         std::uint64_t timedCutRollbackGeneration = 0;
+        // Positive only for the saved, mixer-only shape of this generation.
+        std::int32_t timedCutMixerDelay = 0;
         [[nodiscard]] std::uint64_t restoredTimedGeneration() const noexcept override { return timedCutRollbackGeneration; }
         [[nodiscard]] std::int64_t timedAdoptionSample() const noexcept override { return timedCutSample; }
         [[nodiscard]] bool mayPublishTimedAdoption() const noexcept override;
@@ -807,6 +809,7 @@ private:
         std::optional<std::int64_t> authoredResume;
     };
     std::optional<SceneClockRollback> sceneClockRollback_;
+    [[nodiscard]] std::int32_t timedRawMixerDelay(const TimingView&, const rows::Model&) const noexcept;
     [[nodiscard]] bool canPrepareTimedRawScene(const TimingView&, const rows::Model&) const noexcept;
     [[nodiscard]] std::optional<bool> reconcileTimedSceneOwner(const Store&, bool supersede);
     [[nodiscard]] const TimingView* launchTimingForOwner() const noexcept;

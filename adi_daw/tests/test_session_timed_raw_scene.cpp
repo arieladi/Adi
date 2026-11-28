@@ -79,7 +79,11 @@ float rightSignal(std::size_t clip, std::int64_t frame) {
     return -0.5f * signal(clip,frame) + 0.03125f;
 }
 
-void persistSlot(Store& store, const std::filesystem::path& directory, std::size_t index, bool stereo) {
+constexpr std::int32_t savedDelay = 2048;
+constexpr std::array<float,2> dryImpulse{0.5f,-0.1875f};
+
+void persistSlot(Store& store, const std::filesystem::path& directory, std::size_t index, bool stereo,
+                 std::int64_t impulseFrame = -1) {
     const auto id = clips[index];
     const bool legato = index >= 2;
     const auto track = static_cast<std::int64_t>(index % 2 + 1);
@@ -91,6 +95,10 @@ void persistSlot(Store& store, const std::filesystem::path& directory, std::size
     for (std::size_t frame = 0; frame < mediaFrames; ++frame) {
         source[frame * channels] = signal(index,static_cast<std::int64_t>(frame));
         if (stereo) source[frame * channels + 1] = rightSignal(index,static_cast<std::int64_t>(frame));
+        if (index == 1 && static_cast<std::int64_t>(frame) == impulseFrame) {
+            source[frame * channels] += dryImpulse[0];
+            if (stereo) source[frame * channels + 1] += dryImpulse[1];
+        }
     }
     {
         audio::WavWriter file(path,rate,channels,audio::WavFormat::Float32);
@@ -120,7 +128,8 @@ void persistSlot(Store& store, const std::filesystem::path& directory, std::size
     launch.bind(4,legato ? 8 : 1); launch.exec();
 }
 
-std::unique_ptr<Store> persistedProject(const test::TempDirectory& folder, Clock clock, bool stereo = false) {
+std::unique_ptr<Store> persistedProject(const test::TempDirectory& folder, Clock clock, bool stereo = false,
+                                       std::int32_t delay = 0, std::int64_t impulseFrame = -1) {
     StoreError error{};
     const auto project = folder.path() / "song.adi";
     auto store = Store::createEmpty(project,error);
@@ -136,8 +145,12 @@ std::unique_ptr<Store> persistedProject(const test::TempDirectory& folder, Clock
         SQLite::Statement tempo(store->db(),"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,?)");
         tempo.bind(1,clock.before); tempo.exec();
     }
+    if (delay != 0) {
+        SQLite::Statement early(store->db(),"INSERT INTO mixer_strip(track_id,delay_samples) VALUES(1,?)");
+        early.bind(1,-delay); early.exec();
+    }
     for (std::size_t index = 0; index < clips.size(); ++index)
-        persistSlot(*store,folder.path(),index,stereo);
+        persistSlot(*store,folder.path(),index,stereo,impulseFrame);
     store.reset();
     store = Store::open(project,error);
     require(static_cast<bool>(store),"reopen the saved Session scenes and sources");
@@ -947,6 +960,138 @@ void exerciseRoundedNativeTimedCut(bool savedRawStop) {
                 static_cast<double>(delta) * (rate/2) / static_cast<double>(textproj::kPPQ));
 }
 
+std::int64_t compensatedTrack(const RealizedGraph& realized) {
+    auto track = std::int64_t{0};
+    require(realized.planEdges().size()==2,"the persisted graph has two ordinary routes to Main");
+    for (const auto& edge : realized.planEdges()) {
+        const auto* line = realized.graph().edgeLine(edge.from,edge.to,edge.bus);
+        require(line && edge.bus==Bus::Main && edge.key.toTrack==9,"each planned route has its Main edge");
+        if (line->delay()==0) continue;
+        require(track==0 && line->delay()==savedDelay,"only one ordinary edge has positive compensation");
+        track=edge.key.fromTrack;
+    }
+    return track;
+}
+
+void exerciseMixerPdc(std::string_view mode) {
+    constexpr Clock clock{};
+    constexpr auto cut = clock.cut;
+    constexpr auto startA = cut - 8000;
+    const bool warm = mode == "warm";
+    const bool cold = mode == "cold";
+    const bool cancel = mode == "cancel";
+    const bool disableHistory = mode == "disable-history";
+    const bool otherTap = mode == "other-tap";
+    const auto startB = cold ? blockFrames : cut - 6000;
+    constexpr auto impulseAt = cut - 39;
+    constexpr auto heardAt = impulseAt + savedDelay;
+    constexpr auto renderEnd = cut + savedDelay + 3 * blockFrames;
+    const auto pulseFrame = impulseAt - startB + starts[1];
+    test::TempDirectory folder{"persisted_track_delay_scene",mode.data()};
+    auto store = persistedProject(folder,clock,true,savedDelay,pulseFrame);
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*store,{}, {2,rate,blockFrames})) throw std::runtime_error(session.error());
+    require(session.problems().empty(),"load a persisted two-track raw Scene with only saved track delay");
+    session.transport().play();
+    std::vector<float> left(static_cast<std::size_t>(renderEnd)), right(left.size());
+    Playback playback{session,left,clock,right};
+    const auto allocations = test::sceneClockCallbackAllocations();
+    const auto fileIo = audio::callbackFileIo.load();
+    if (cold) {
+        playback.through(startB);
+        startSource(*store,session,1);
+    }
+    playback.through(startA);
+    startSource(*store,session,0);
+    if (!cold) {
+        playback.through(startB);
+        startSource(*store,session,1);
+    }
+    playback.through(clock.prepareAt());
+    const auto before = trackStates(session);
+    require(playback.transitionCount==2 && before[0].run && before[1].run &&
+            session.graph().renderedLatency()==savedDelay,"both raw voices run with exactly the saved graph PDC");
+    const auto* adopted = session.graph().adoptedTransportState();
+    require(compensatedTrack(*session.graph().current())==2,"the old adopted mixer delays raw B");
+    const auto history = session.graph().stats().historyCarried;
+    if (otherTap) store->db().exec("UPDATE mixer_strip SET track_id=2 WHERE track_id=1");
+    const auto staged = session.prepareSceneLaunch(*store,20,bar);
+    std::printf("Persisted mixer PDC %.*s: old latency %d, staged %d%s%s\n",
+        static_cast<int>(mode.size()), mode.data(), session.graph().renderedLatency(), staged,
+        staged ? "" : ", ", staged ? "" : session.error().c_str());
+    const auto commits = warm && staged;
+    require(compensatedTrack(*session.graph().current())==(staged && otherTap ? 1 : 2),
+            "the candidate's delayed edge is identified separately from scalar graph latency");
+    require(session.graph().currentGraph()->latencySamples()==savedDelay &&
+            session.graph().adoptedTransportState()==adopted,"candidate and actually adopted graph report equal PDC");
+    if (cancel && staged) {
+        playback.through(cut-10);
+        LaunchRequest request;
+        request.kind=LaunchRequestKind::CancelScene;
+        request.incarnation=session.launchIncarnation();
+        request.scene=20;
+        require(session.submitLaunchGesture({&request,1}),"owner cancels the Scene after the impulse is in the old ring");
+    }
+    if (disableHistory) session.graph().setKeepHistory(false);
+    playback.through(renderEnd);
+    const auto after = trackStates(session);
+    const auto latency = session.graph().renderedLatency();
+    const auto carried = session.graph().stats().historyCarried - history;
+    const auto selectedClock = session.beginRender().bpmAtTick(bar);
+    require(latency==savedDelay,"the selected graph keeps exactly the original compensation delay");
+    if (commits) {
+        require(playback.crossed && playback.openCrossingBpm==120 && playback.transitionCount==4 &&
+                playback.transitions[2].sample==cut && playback.transitions[3].sample==cut &&
+                playback.sceneCount==1 && playback.scenes[0].sample==cut &&
+                selectedClock==140 && after[0].clip==clips[2] && after[1].clip==clips[3] &&
+                after[0].run!=before[0].run && after[1].run!=before[1].run,
+                "both raw starts, Scene receipt and tempo share one interior performed cut");
+    } else {
+        require(playback.transitionCount==2 && playback.sceneCount==0 && selectedClock==120 &&
+                after[0].clip==before[0].clip && after[1].clip==before[1].clip &&
+                after[0].run==before[0].run && after[1].run==before[1].run,
+                "a canceled or rejected cut keeps both old runs and the clock");
+    }
+    auto mismatches = std::int64_t{0};
+    auto firstMismatch = std::int64_t{-1};
+    std::array<float,2> heard{};
+    for (auto frame=std::int64_t{0};frame<renderEnd;++frame) {
+        const auto delayed = frame-savedDelay;
+        const auto aClip = commits && frame>=cut ? 2u : 0u;
+        const auto bClip = commits && delayed>=cut ? 3u : 1u;
+        const auto channel = [&](std::size_t c, std::size_t clip, std::int64_t source) {
+            return c==0 ? signal(clip,source) : rightSignal(clip,source);
+        };
+        for (auto c=std::size_t{0};c<2;++c) {
+            auto want = frame>=startA ? channel(c,aClip,frame-startA+starts[aClip]) : 0.0f;
+            if (delayed>=startB) {
+                auto dry = channel(c,bClip,delayed-startB+starts[bClip]);
+                if (delayed==impulseAt) {
+                    heard[c]=(c==0 ? left : right)[static_cast<std::size_t>(frame)]-(want+dry);
+                    dry+=dryImpulse[c];
+                }
+                want+=dry;
+            }
+            if ((c==0 ? left : right)[static_cast<std::size_t>(frame)]!=want) {
+                if (firstMismatch<0) firstMismatch=frame;
+                ++mismatches;
+            }
+        }
+    }
+    std::printf("Mixer PDC stereo %.*s: cut %lld, L %d, carried %lld, dry impulse %lld %.6f/%.6f, mismatches %lld first %lld; alloc %u I/O %u\n",
+        static_cast<int>(mode.size()),mode.data(),static_cast<long long>(cut),latency,static_cast<long long>(carried),
+        static_cast<long long>(heardAt),heard[0],heard[1],static_cast<long long>(mismatches),
+        static_cast<long long>(firstMismatch),test::sceneClockCallbackAllocations()-allocations,
+        audio::callbackFileIo.load()-fileIo);
+    require(mismatches==0 && heard==dryImpulse,"sample-exact stereo includes the complete old dry ring and impulse");
+    require(carried == (commits || (cancel && staged) ? 2 : 0),
+            "only the dry and silent MIDI compensation histories can be carried");
+    require(test::sceneClockCallbackAllocations()==allocations && audio::callbackFileIo.load()==fileIo,
+            "timed PDC callbacks allocate nothing and do no file I/O");
+    require(staged,"persisted mixer-delay Scene was not staged");
+}
+
 }  // namespace
 
 namespace adi::test {
@@ -957,6 +1102,8 @@ void runTimedRawSceneTests() {
     exerciseTicketBeforeReceipt();
     exerciseIdleSavedStart();
     exerciseExpiredRenderHandle();
+    for (const auto mode : {"warm", "cold", "cancel", "disable-history", "other-tap"})
+        exerciseMixerPdc(mode);
     exerciseNativeTimedCut();
     exerciseRoundedNativeTimedCut(false);
     exerciseRoundedNativeTimedCut(true);

@@ -257,7 +257,8 @@ const PublishedGraph* GraphHost::acquireRender() noexcept {
     return selectRenderGraph(pub_.peek());
 }
 
-const PublishedGraph* GraphHost::selectRenderGraph(const PublishedGraph* snap, bool timed) noexcept {
+const PublishedGraph* GraphHost::selectRenderGraph(const PublishedGraph* snap, bool timed,
+                                                  bool carryTimedHistory) noexcept {
     if (!snap) return nullptr;
     const auto cut = snap->cut.load(std::memory_order_acquire);
     if (cut != PublishedGraph::Cut::Ordinary && cut != PublishedGraph::Cut::Committed &&
@@ -275,7 +276,7 @@ const PublishedGraph* GraphHost::selectRenderGraph(const PublishedGraph* snap, b
         // retire even when ring-history carry has deliberately been disabled.
         if (previous != nullptr)
             (void)snap->graph().graph().adoptEventHistory(previous->graph().graph());
-        if (previous != nullptr && keepHistory())
+        if (previous != nullptr && (carryTimedHistory || keepHistory()))
             stats_.historyCarried.fetch_add(handover(*previous, *snap), std::memory_order_relaxed);
 
         // ADR-0203 d3: a feedback loop in play again after time out of it
@@ -358,14 +359,67 @@ void GraphHost::RenderBlock::rejectTimedCut(const TimedCut& offer) noexcept {
     }
 }
 
-bool GraphHost::RenderBlock::commitTimedCut(const TimedCut& offer, std::int64_t sample) noexcept {
+namespace {
+bool sameSettledMixerDelay(const RealizedGraph& old, const RealizedGraph& next, std::int32_t frames) noexcept {
+    if (!old.loopReaders().empty() || !next.loopReaders().empty() ||
+        old.planEdges().size() != 2 || next.planEdges().size() != 2 ||
+        old.chainEdges().size() != next.chainEdges().size()) return false;
+    const auto master = old.planEdges().data()[0].key.toTrack;
+    const DelayLine* oldDry = nullptr;
+    const DelayLine* newDry = nullptr;
+    for (std::size_t i = 0; i < old.planEdges().size(); ++i) {
+        const auto& a = old.planEdges().data()[i];
+        const auto& b = next.planEdges().data()[i];
+        if (a.key < b.key || b.key < a.key || a.key.toTrack != master || a.bus != Bus::Main || b.bus != Bus::Main)
+            return false;
+        const auto* oldLine = old.graph().edgeLine(a.from, a.to, a.bus);
+        const auto* nextLine = next.graph().edgeLine(b.from, b.to, b.bus);
+        if (!oldLine || !nextLine || oldLine->delay() != nextLine->delay()) return false;
+        if (oldLine->delay() != 0) {
+            if (oldDry || oldLine->wide() != nextLine->wide()) return false;
+            oldDry = oldLine;
+            newDry = nextLine;
+        }
+    }
+
+    const DelayLine* oldMidi = nullptr;
+    const DelayLine* newMidi = nullptr;
+    for (std::size_t i = 0; i < old.chainEdges().size(); ++i) {
+        const auto& a = old.chainEdges().data()[i];
+        const auto& b = next.chainEdges().data()[i];
+        if (a.key < b.key || b.key < a.key || a.bus != Bus::Main || b.bus != Bus::Main) return false;
+        const auto* oldLine = old.graph().edgeLine(a.from, a.to, a.bus);
+        const auto* nextLine = next.graph().edgeLine(b.from, b.to, b.bus);
+        if (!oldLine || !nextLine || oldLine->delay() != nextLine->delay()) return false;
+        if (oldLine->delay() != 0) {
+            // MidiClips' event-only source is history name 2 and writes zeros.
+            if (oldMidi || a.key.track != master || a.key.leg != RealizedGraph::ChainKey::Leg::Into ||
+                a.key.from || a.key.name != 2 || oldLine->wide() != nextLine->wide()) return false;
+            oldMidi = oldLine;
+            newMidi = nextLine;
+        }
+    }
+    return old.graph().hasStableTimedMixerDelay(oldDry,oldMidi,frames,true) &&
+        next.graph().hasStableTimedMixerDelay(newDry,newMidi,frames,false);
+}
+
+} // namespace
+
+bool GraphHost::RenderBlock::commitTimedCut(const TimedCut& offer, std::int64_t sample,
+                                           std::int32_t timedMixerDelay) noexcept {
     if (!valid() || offer.renderSerial != serial_ || sample != offer.sample || offer.generation <= snapshot_->seq) return false;
     const auto* next = host_.currentTimedCut(offer);
-    if (!next || host_.fadeFrames() != 0 || latencySamples() != 0 || next->graph().graph().latencySamples() != 0)
-        return false;
+    if (!next || host_.fadeFrames() != 0) return false;
+    if (timedMixerDelay > 0) {
+        if (timedMixerDelay > GraphHost::kDefaultLatencyHeadroom || !host_.keepHistory()) return false;
+        // Pin the candidate's complete plan for this physical callback before
+        // checking it. Publication still waits for the timed ticket CAS.
+        next->graph().graph().pinPhysicalPdc(serial_);
+        if (!sameSettledMixerDelay(snapshot_->graph(),next->graph(),timedMixerDelay)) return false;
+    } else if (latencySamples() != 0 || next->graph().graph().latencySamples() != 0) return false;
     auto pending = PublishedGraph::Cut::Pending;
     if (!next->cut.compare_exchange_strong(pending, PublishedGraph::Cut::Committing)) return false;
-    snapshot_ = host_.selectRenderGraph(next, true);
+    snapshot_ = host_.selectRenderGraph(next,true,timedMixerDelay > 0);
     snapshot_->graph().graph().pinPhysicalPdc(serial_);
     return true;
 }
