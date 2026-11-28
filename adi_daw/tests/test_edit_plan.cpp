@@ -619,7 +619,8 @@ void takeCompEdits() {
     auto& store=*project.store;
     auto& db=store.db();
     db.exec("INSERT INTO lanes(id,track_id,kind) VALUES(301,21,'take'),(302,21,'take'),(303,21,'take'),(304,23,'take');"
-            "INSERT INTO media_files(id,orig_name,format) VALUES(41,'First.wav','wav'),(42,'Second.wav','wav');"
+            "INSERT INTO media_files(id,hash_blake3,orig_name,format) VALUES"
+            "(41,printf('%064x',41),'First.wav','wav'),(42,printf('%064x',42),'Second.wav','wav');"
             "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref) VALUES(91,'track',21,'pan')");
     addClip(store,7,21,0,0,8*q,"audio");
     addClip(store,8,21,0,q,4*q,"audio");
@@ -786,7 +787,7 @@ void compRetainsSplitFade() {
     auto& store=*project.store;
     auto& db=store.db();
     db.exec("INSERT INTO lanes(id,track_id,kind) VALUES(301,21,'take');"
-            "INSERT INTO media_files(id,orig_name,format) VALUES(41,'Fade.wav','wav')");
+            "INSERT INTO media_files(id,hash_blake3,orig_name,format) VALUES(41,printf('%064x',41),'Fade.wav','wav')");
     addClip(store,7,21,0,0,6*q,"audio");
     addClip(store,8,21,0,0,2*q,"audio");
     db.exec("UPDATE clips SET fade_in_ticks=28828800,fade_in_curve=2 WHERE id=7;"

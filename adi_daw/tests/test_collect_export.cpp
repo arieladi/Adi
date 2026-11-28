@@ -274,8 +274,10 @@ void collectTakeLaneMedia() {
     check(archive.extract(extracted), "CT-01: extract collected take lane");
     StoreError error;
     const auto copy = Store::open(extracted / "song.adi", error, true);
-    check(copy && copy->db().execAndGet("SELECT count(*) FROM ops").getInt() == 0 &&
-          copy->db().execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+    check(copy && !History(*copy).canUndo() && !History(*copy).canRedo() &&
+          copy->db().execAndGet("SELECT count(*) FROM ops WHERE op_type <> 'history.root'").getInt() == 0,
+          "CT-04: the collected project has a fresh baseline with no editable history");
+    check(copy && copy->db().execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
                                 "WHERE c.lane_id=2 AND a.media_id=1").getInt() == 1 && resolves(*copy, 1),
           "CT-01: project data and bytes for the take lane survive collection without its journal");
     check(copy && copy->db().execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
