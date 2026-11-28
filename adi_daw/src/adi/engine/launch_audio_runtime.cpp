@@ -365,7 +365,10 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
                 // On the fixed reader clock each ordinary lap reuses the same
                 // source interval. Put the saved-Start demand after one full
                 // lap. Only the reader demand uses this earlier placement.
-                if (lapSpan % tickUnits != 0 || slot.loopStartTick/tickUnits > exactCueFrameLimit/frameUnits) return wraps;
+                // An exact authored End is enough. Check source ticks before
+                // frame rounding so a shorter reader cannot cover this lap.
+                if (lapSpan % tickUnits != 0 || slot.loopStartTick/tickUnits > exactCueFrameLimit/frameUnits ||
+                    !pages.player().sourceEndAtLeast(sourceEnd)) return wraps;
                 demandStartTick = firstWrapTick+lapSpan;
                 demandStartFrame = demandStartTick/tickUnits*frameUnits;
                 const auto lastWrapTick = firstWrapTick+laps*lapSpan;
@@ -397,9 +400,7 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
             const auto head = pages.player().launchAt(static_cast<double>(wrap.anchorTick),
                                                       static_cast<double>(wrap.anchorSourceTick));
             const auto headEnd = index+1 == ordinaryCount ? demandStartFrame : ordinaryWraps.data()[index+1].frame;
-            // Leave one sample after the full representative lap for the
-            // same independent reader End rounding as for saved Start.
-            if (!head || head.endFrame < headEnd + static_cast<int>(lastOrdinary.has_value())) return wraps;
+            if (!head || head.endFrame < headEnd) return wraps;
         }
         if (lastOrdinary) {
             const auto representative = pages.player().launchAt(static_cast<double>(demandStartTick),
