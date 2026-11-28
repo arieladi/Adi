@@ -190,6 +190,17 @@ public:
     [[nodiscard]] StoreFileResult saveCopy(const std::filesystem::path&, StoreFileCollision=StoreFileCollision::Fail,
                                           StoreCopyPolicy=StoreCopyPolicy::share,
                                           std::stop_token={}) const;
+    /// PD-14: save the committed project state as a template. The caller
+    /// chooses a path in the User Library's Templates folder. The file is a
+    /// shared copy (a fresh identity and Undo baseline) marked as a template;
+    /// referenced media stays in place.
+    [[nodiscard]] StoreFileResult saveTemplate(const std::filesystem::path&,
+                                              StoreFileCollision=StoreFileCollision::Fail) const;
+    /// Create a new Set from this template, never replacing a destination: the
+    /// same shared copy without the template mark. The template may be open
+    /// read-only.
+    [[nodiscard]] StoreFileResult createFromTemplate(const std::filesystem::path&) const;
+    [[nodiscard]] bool isTemplate() const;
     /// A session works on its own project. Give the staged copy a fresh
     /// identity before publishing it and refuse an existing destination.
     [[nodiscard]] StoreFileResult saveSessionCopy(const std::filesystem::path&) const;
@@ -329,6 +340,7 @@ private:
     friend class StoreFileSave;
     CopyState saveCopyImpl(const std::filesystem::path&, StoreFileCollision, StoreCopyPolicy,
                            std::stop_token, StoreSaveKind = StoreSaveKind::copy) const;
+    CopyState templateCopyImpl(const std::filesystem::path&, StoreFileCollision, bool writingTemplate) const;
     static void renewProjectUuid(SQLite::Database&);
     static CopyState writeFileCopy(const std::filesystem::path&, const std::filesystem::path&,
         const std::shared_ptr<media::ProjectFileLease>&, int, StoreFileCollision, StoreSaveKind,

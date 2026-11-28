@@ -6,6 +6,7 @@
 #include "adi/gesture_capture_detail.hpp"
 #include "adi/applied_batches_detail.hpp"
 #include "adi/ops.hpp"
+#include "adi/version.hpp"
 #include "adi/history_content.hpp"
 #include "adi/history_roots.hpp"
 #include "adi/media/media_ops.hpp"
@@ -1124,6 +1125,67 @@ Store::CopyState Store::saveCopyImpl(const std::filesystem::path& output, StoreF
             }, stop, {}, nullptr, copyPolicy);
     } catch (const SaveCancelled&) { return {false, "save cancelled", {}}; }
     catch (const std::exception& e) { return {false, e.what(), {}}; }
+}
+
+namespace {
+// PD-14: Live's templates. A template and a Set made from one are both
+// shared copies (a fresh identity, no history, a fresh Undo baseline); the
+// mark is the only difference, and the Set's own dates and writer are new.
+bool templateFlag(SQLite::Database &db) {
+    return db.execAndGet("SELECT EXISTS(SELECT 1 FROM adi_meta WHERE "
+                         "key='project_template' AND value='1')").getInt() != 0;
+}
+void markTemplate(SQLite::Database &db, bool writingTemplate) {
+    if (db.execAndGet("SELECT EXISTS(SELECT 1 FROM project WHERE id=1)").getInt() == 0)
+        throw std::runtime_error("template requires project state");
+    SQLite::Transaction transaction(db);
+    // Before the shared copy's upgrade: a 1.0-1.3 project has no agent requests.
+    if (db.tableExists("agent_requests")) db.exec("DELETE FROM agent_requests;");
+    if (writingTemplate)
+        db.exec("INSERT INTO adi_meta(key,value) VALUES('project_template','1') "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
+    else
+        db.exec("DELETE FROM adi_meta WHERE key='project_template'");
+    const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    SQLite::Statement times(db, "UPDATE adi_meta SET value=? WHERE key IN ('created_utc','modified_utc')");
+    times.bind(1, std::to_string(now));
+    times.exec();
+    SQLite::Statement writer(db, "UPDATE adi_meta SET value=? WHERE key IN ('created_by','modified_by')");
+    writer.bind(1, std::string("adi_tool ") + kVersion);
+    writer.exec();
+    transaction.commit();
+}
+} // namespace
+
+StoreFileResult Store::saveTemplate(const std::filesystem::path &output, StoreFileCollision collision) const {
+    auto result = templateCopyImpl(output, collision, true);
+    return {result.ok, std::move(result.error), std::move(result.warning)};
+}
+StoreFileResult Store::createFromTemplate(const std::filesystem::path &output) const {
+    auto result = templateCopyImpl(output, StoreFileCollision::Fail, false);
+    return {result.ok, std::move(result.error), std::move(result.warning)};
+}
+bool Store::isTemplate() const {
+    return !audio::onAudioThread && !closed_ && db_ && major_ == kSchemaMajor && templateFlag(*db_);
+}
+Store::CopyState Store::templateCopyImpl(const std::filesystem::path &output, StoreFileCollision collision,
+                                         bool writingTemplate) const {
+    if (audio::onAudioThread) return {false, {}, {}};
+    try {
+        if (closed_ || !db_) return {false, "project is closed", {}};
+        if (major_ != kSchemaMajor || minor_ > kSchemaMinor)
+            return {false, "templates require a supported project schema version", {}};
+        if (!sqlite3_get_autocommit(db_->getHandle()))
+            return {false, "finish the current transaction before saving a copy", {}};
+        if (!writingTemplate && !templateFlag(*db_)) return {false, "source project is not a template", {}};
+        return writeFileCopy(output, media::projectFolder(*this), fileLease_, major_, collision, StoreSaveKind::copy,
+            [&](SQLite::Database &destination) {
+                backUpDatabase(destination, *db_, {});
+                markTemplate(destination, writingTemplate);
+            }, {}, {}, nullptr, StoreCopyPolicy::share);
+    } catch (const SaveCancelled &) { return {false, "save cancelled", {}}; }
+    catch (const std::exception &e) { return {false, e.what(), {}}; }
 }
 
 Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& sourceFolder,
