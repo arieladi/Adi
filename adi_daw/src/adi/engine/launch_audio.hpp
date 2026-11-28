@@ -102,7 +102,8 @@ public:
     void prefetchWarp(LaunchWarpPosition, std::span<const LaunchWarpPosition> wraps = {},
                       std::int32_t demandFrames = 0) const noexcept;
     [[nodiscard]] bool reserveWarpCue(LaunchWarpPosition, std::int32_t frames,
-                                      std::span<const LaunchWarpPosition> wraps = {}) const noexcept;
+                                      std::span<const LaunchWarpPosition> wraps = {},
+                                      bool endAtFirstWrap = false) const noexcept;
     // Returns false for a regular PCM backend and lets the fixed render proceed.
     bool renderWarp(const AudioIo&, std::int32_t offset, std::int32_t frames,
                     LaunchWarpPosition, double gain, std::int64_t fadeElapsed,

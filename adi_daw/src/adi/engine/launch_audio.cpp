@@ -198,14 +198,17 @@ void LaunchAudioClip::prefetchWarp(LaunchWarpPosition position, std::span<const 
 }
 
 bool LaunchAudioClip::reserveWarpCue(LaunchWarpPosition position, std::int32_t frames,
-                                   std::span<const LaunchWarpPosition> wraps) const noexcept {
+                                   std::span<const LaunchWarpPosition> wraps, bool endAtFirstWrap) const noexcept {
     auto* pages = pagedWarp_.get();
     if (!pages || wraps.size() > kMaximumLaunchWarpCueWraps) return false;
     const auto& player = pages->player();
     std::array<LaunchWarpSource::Window,kMaximumLaunchWarpCueWraps> windows;
     for (std::size_t index = 0; index < wraps.size(); ++index)
         windows[index] = warpWindow(player,wraps[index]);
-    return pages->reserveCue(warpWindow(player,position),frames,{windows.data(),wraps.size()});
+    auto cue = warpWindow(player,position);
+    if (endAtFirstWrap && !wraps.empty())
+        cue.placement.endFrame = std::min(cue.placement.endFrame,wraps.front().frame);
+    return pages->reserveCue(cue,frames,{windows.data(),wraps.size()});
 }
 
 bool LaunchAudioClip::renderWarp(const AudioIo& io, std::int32_t offset, std::int32_t count,

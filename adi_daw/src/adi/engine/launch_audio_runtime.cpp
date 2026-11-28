@@ -75,6 +75,7 @@ struct NativeCueWraps {
     std::array<LaunchWarpPosition,kMaximumLaunchWarpCueWraps> positions;
     std::size_t count = 0;
     bool bounded = true;
+    bool endAtFirstWrap = false;
     std::int32_t demandFrames = 0;
 
     [[nodiscard]] std::span<const LaunchWarpPosition> span() const noexcept {
@@ -263,7 +264,8 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     LaunchWarpPosition position, std::int32_t frames, const LaunchSourceCue& cue, bool scheduled,
     const LaunchWarpSource& pages, std::uint32_t fixedTempoBpm, std::uint32_t rate) noexcept {
     auto wraps = nativeCueRepeat(block,slot,position,frames,cue,scheduled);
-    if (wraps.bounded || (scheduled && wraps.count != wraps.positions.size()) || !cue.repeat || slot.fade ||
+    const auto singleEnd = !scheduled && wraps.bounded && wraps.count == 1;
+    if ((wraps.bounded && !singleEnd) || (scheduled && wraps.count != wraps.positions.size()) || !cue.repeat || slot.fade ||
         slot.loopEndTick > slot.loopStartTick || fixedTempoBpm == 0 || rate == 0 || block.sampleRate != rate ||
         frames <= 0 || position.frame < 0 || position.frame > exactCueFrameLimit-frames ||
         position.anchorTick < 0 || position.anchorSourceTick < 0 || position.anchorSourceTick >= slot.endTick ||
@@ -294,9 +296,16 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     const auto [tickUnits,frameUnits] = cueTempoUnits(fixedTempoBpm,rate);
     const auto end = position.frame+frames;
     if (restart.tick % tickUnits != 0 || step % tickUnits != 0 || restart.sourceTick % tickUnits != 0 ||
-        restart.tick/tickUnits > (end-1)/frameUnits || step/tickUnits > frames/frameUnits ||
-        restart.sourceTick/tickUnits > exactCueFrameLimit/frameUnits) return wraps;
+        restart.tick/tickUnits > (end-1)/frameUnits || restart.sourceTick/tickUnits > exactCueFrameLimit/frameUnits)
+        return wraps;
     const auto first = restart.tick/tickUnits*frameUnits;
+    if (singleEnd) {
+        // The private reader can continue beyond the stored End. Lease only
+        // the inherited samples before the exact unfaded saved-Start reset.
+        wraps.endAtFirstWrap = first > position.frame && wraps.positions.data()->frame == first;
+        return wraps;
+    }
+    if (step/tickUnits > frames/frameUnits) return wraps;
     const auto period = step/tickUnits*frameUnits;
     if (first <= position.frame || period <= 0) return wraps;
     const auto resets = 1 + (end-1-first)/period;
@@ -1292,7 +1301,7 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
                              : nativeCueWraps(call.block,target,position,cueFrames);
             if (!wraps.bounded) return !(musicalLinked && linkedLoop);
             const auto demandFrames = wraps.demandFrames > 0 ? wraps.demandFrames : cueFrames;
-            if (!pcm->reserveWarpCue(position,demandFrames,wraps.span())) return false;
+            if (!pcm->reserveWarpCue(position,demandFrames,wraps.span(),wraps.endAtFirstWrap)) return false;
             rendered->warpCuePages = nativePages;
             return true;
         }
