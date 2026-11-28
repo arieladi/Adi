@@ -65,6 +65,8 @@ GraphPlan planGraph(const rows::Model& m) {
         n.name = t->name;
         byId[t->id] = plan.nodes.size();
         plan.nodes.push_back(std::move(n));
+        if (t->audioInput)
+            plan.trackInputs.emplace_back(t->id, *t->audioInput);
     }
 
     // The master is the graph's output. First by id when there are several,

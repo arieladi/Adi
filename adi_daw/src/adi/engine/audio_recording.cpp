@@ -2,6 +2,7 @@
 #include "adi/engine/audio_recording.hpp"
 #include "adi/engine/audio_memory.hpp"
 #include "adi/engine/publisher.hpp"
+#include "adi/engine/plan.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/engine/recording_recovery_plan.hpp"
 #include "adi/engine/recording_recovery_wave.hpp"
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <exception>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -132,6 +134,7 @@ std::error_code AudioRecordingResult::discard() {
 }
 namespace {
 constexpr std::uint32_t kMainChannelBase = 64;
+constexpr std::uint32_t kTrackTapChannelBase = kMainChannelBase + 2;
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free && std::atomic<std::int64_t>::is_always_lock_free);
 static_assert(std::atomic<RecordingFailure>::is_always_lock_free);
 class WaveSink final:public AudioRecordingSink {
@@ -164,6 +167,13 @@ struct Job {
     std::size_t physicalChannels = 0;
     std::vector<float> mainBuffer;
     std::array<float*, 2> mainOutput{};
+    struct TrackTap {
+        rows::TrackAudioInput input;
+        std::vector<std::int64_t> receivers;
+    };
+    std::vector<TrackTap> trackTaps;
+    std::vector<float> tapBuffer;
+    std::array<float*, 2> tapOutput{};
     std::vector<std::vector<std::size_t>> mappings;
     std::vector<std::unique_ptr<AudioRecordingSink>> writers;
     std::vector<std::vector<float>> output;
@@ -559,29 +569,57 @@ bool AudioInputRecorder::start(const AudioRecordingSpec& spec,std::string& error
         if(spec.loop && (spec.loop->beginSample<0 || spec.loop->endSample<=spec.loop->beginSample || spec.loop->maxPasses==0 || spec.loop->maxPasses>65536))
             throw std::runtime_error("invalid recording loop bounds or pass capacity");
         auto job=std::make_shared<Job>();job->spec=spec;std::set<std::int64_t> targetIds;std::set<std::uint32_t> channels;
+        std::map<std::pair<std::int64_t, Tap>, std::size_t> tapIndices;
+        std::vector<std::uint32_t> channelBases;
+        channelBases.reserve(spec.targets.size());
         if(spec.loop)job->passes.resize(spec.loop->maxPasses);
         for(const auto& target:spec.targets) {
             if(target.trackId<=0 || !targetIds.insert(target.trackId).second || target.channels.empty() || target.channels.size()>64)throw std::runtime_error("invalid or duplicate recording track");
             std::set<std::uint32_t> unique;
             for(const auto channel:target.channels)if(channel>=64 || !unique.insert(channel).second)throw std::runtime_error("invalid or duplicate input channel");
-            if (target.source == RecordingSource::MainMix) {
+            if ((target.source == RecordingSource::TrackTap) != target.trackTap.has_value())
+                throw std::runtime_error("A track recording needs a source track and tap");
+            std::uint32_t base = 0;
+            if (target.source != RecordingSource::PhysicalInput) {
                 if (target.channels.size() != 2 || target.channels[0] != 0 || target.channels[1] != 1)
-                    throw std::runtime_error("Resampling needs the stereo Main mix");
-                job->resamplingTracks.push_back(target.trackId);
-                channels.insert(kMainChannelBase);
-                channels.insert(kMainChannelBase + 1);
-            } else
-                channels.insert(target.channels.begin(),target.channels.end());
+                    throw std::runtime_error(target.source == RecordingSource::MainMix
+                        ? "Resampling needs the stereo Main mix" : "A track recording needs both stereo tap channels");
+                if (target.source == RecordingSource::MainMix) {
+                    base = kMainChannelBase;
+                    job->resamplingTracks.push_back(target.trackId);
+                } else if (target.trackTap) {
+                    const auto& input = *target.trackTap;
+                    if (input.sourceTrack <= 0 || input.sourceTrack == target.trackId ||
+                        (input.tap != Tap::PreFx && input.tap != Tap::PostFx && input.tap != Tap::PostMixer))
+                        throw std::runtime_error("Invalid source track or tap for recording");
+                    const auto [where, inserted] =
+                        tapIndices.emplace(std::pair{input.sourceTrack, input.tap}, job->trackTaps.size());
+                    if (inserted)
+                        job->trackTaps.push_back({input, {}});
+                    job->trackTaps[where->second].receivers.push_back(target.trackId);
+                    base = kTrackTapChannelBase + 2 * static_cast<std::uint32_t>(where->second);
+                } else {
+                    throw std::runtime_error("Unknown recording source");
+                }
+            }
+            channelBases.push_back(base);
+            for (const auto channel : target.channels)
+                channels.insert(base + channel);
         }
         if(static_cast<std::uint64_t>(spec.ringFrames)*channels.size()*sizeof(float)>256ULL*1024*1024)throw std::runtime_error("recording ring exceeds memory bound");
         job->trackIds.assign(targetIds.begin(),targetIds.end());
         job->inputChannels.assign(channels.begin(),channels.end());job->ring.resize(static_cast<std::size_t>(spec.ringFrames)*channels.size());job->readBuffer.resize(4096*channels.size());
-        job->physicalChannels = channels.size();
+        job->physicalChannels = static_cast<std::size_t>(
+            std::lower_bound(job->inputChannels.begin(), job->inputChannels.end(), kMainChannelBase) -
+            job->inputChannels.begin());
         if (!job->resamplingTracks.empty()) {
             std::sort(job->resamplingTracks.begin(), job->resamplingTracks.end());
-            job->physicalChannels -= 2;
             job->mainBuffer.resize(static_cast<std::size_t>(spec.maxFrames) * 2);
             job->mainOutput = {job->mainBuffer.data(), job->mainBuffer.data() + spec.maxFrames};
+        }
+        if (!job->trackTaps.empty()) {
+            job->tapBuffer.resize(static_cast<std::size_t>(spec.maxFrames) * 2);
+            job->tapOutput = {job->tapBuffer.data(), job->tapBuffer.data() + spec.maxFrames};
         }
         owned=reserve(spec.workFolder);
         if(!spec.recoveryProjectUuid.empty())owned=fs::canonical(owned);
@@ -591,7 +629,7 @@ bool AudioInputRecorder::start(const AudioRecordingSpec& spec,std::string& error
             const auto width=static_cast<std::uint16_t>(target.channels.size());
             job->tracks.push_back({target.trackId,width,file,spec.loop ? std::nullopt : target.placementOffsetSamples});
             std::vector<std::size_t> mapping;
-            const auto base = target.source == RecordingSource::MainMix ? kMainChannelBase : 0U;
+            const auto base = channelBases[index];
             for(const auto channel:target.channels)mapping.push_back(static_cast<std::size_t>(std::lower_bound(job->inputChannels.begin(),job->inputChannels.end(),channel + base)-job->inputChannels.begin()));
             job->mappings.push_back(std::move(mapping));job->output.emplace_back(4096*target.channels.size());
             auto writer=factory?factory(file,spec.sampleRate,width,spec.format):std::make_unique<WaveSink>(file,spec.sampleRate,width,spec.format);
@@ -678,7 +716,7 @@ std::span<const std::int64_t> AudioInputRecorder::capture(const AudioIo& io,cons
     if (!state.valid() || !state->job)
         return {};
     auto& job = *state->job;
-    if (!job.resamplingTracks.empty()) {
+    if (!job.resamplingTracks.empty() || !job.trackTaps.empty()) {
         job.fail(RecordingFailure::MissingInput);
         return {};
     }
@@ -698,13 +736,16 @@ AudioInputRecorder::SliceResult AudioInputRecorder::captureAndRender(
     if (!state.valid() || !state->job)
         return {render.process(render.context, {}, {}, nullptr), false};
     auto& job = *state->job;
+    if (clockGeneration < job.spec.firstGraphGeneration)
+        return {render.process(render.context, {}, {}, nullptr), false};
     const auto slice = job.prepareCapture(io, transport, punch, window, clock, clockGeneration);
     if (!slice)
         return {render.process(render.context, {}, {}, nullptr), false};
     // Physical buffers may alias the device's outputs. Stage them before render
     // but publish nothing until every source for this slice has been copied.
     job.copyInput(*slice, io.in, 0, 0, job.physicalChannels);
-    if (job.resamplingTracks.empty()) {
+    const bool mainRequested = !job.resamplingTracks.empty();
+    if (!mainRequested && job.trackTaps.empty()) {
         job.publishCapture(*slice, io, transport, window);
         return {render.process(render.context, job.trackIds, {}, nullptr), true};
     }
@@ -712,12 +753,32 @@ AudioInputRecorder::SliceResult AudioInputRecorder::captureAndRender(
     main.out = job.mainOutput.data();
     main.numOut = 2;
     main.frames = io.frames;
-    if (!render.process(render.context, job.trackIds, job.resamplingTracks, &main)) {
+    if (!render.process(render.context, job.trackIds, job.resamplingTracks, mainRequested ? &main : nullptr)) {
         job.fail(RecordingFailure::MissingInput);
         return {false, false};
     }
-    const std::array<const float*, 2> stereo{job.mainOutput[0], job.mainOutput[1]};
-    job.copyInput(*slice, stereo.data(), kMainChannelBase, job.physicalChannels, job.inputChannels.size());
+    auto nextChannel = job.physicalChannels;
+    if (mainRequested) {
+        const std::array<const float*, 2> stereo{job.mainOutput[0], job.mainOutput[1]};
+        job.copyInput(*slice, stereo.data(), kMainChannelBase, nextChannel, nextChannel + 2);
+        nextChannel += 2;
+    }
+    AudioIo tap;
+    tap.out = job.tapOutput.data();
+    tap.numOut = 2;
+    tap.frames = io.frames;
+    const std::array<const float*, 2> stereoTap{job.tapOutput[0], job.tapOutput[1]};
+    for (std::size_t i = 0; i < job.trackTaps.size(); ++i) {
+        const auto& source = job.trackTaps[i];
+        const std::span<const std::int64_t> receivers{source.receivers.data(), source.receivers.size()};
+        if (!render.copyTrackTap || !render.copyTrackTap(render.context, source.input, receivers, tap)) {
+            job.fail(RecordingFailure::MissingInput);
+            return {true, false};
+        }
+        job.copyInput(*slice, stereoTap.data(), kTrackTapChannelBase + 2 * static_cast<std::uint32_t>(i),
+                      nextChannel, nextChannel + 2);
+        nextChannel += 2;
+    }
     job.publishCapture(*slice, io, transport, window);
     return {true, true};
 }

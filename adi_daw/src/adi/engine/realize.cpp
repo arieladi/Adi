@@ -104,6 +104,11 @@ NodeId RealizedGraph::outputFor(std::int64_t trackId) const noexcept {
     return (it == chains_.end()) ? kInvalidNode : it->second.tail;
 }
 
+NodeId RealizedGraph::recordingTapFor(std::int64_t receiver, const rows::TrackAudioInput& input) const noexcept {
+    const auto found = recordingTaps_.find(receiver);
+    return found != recordingTaps_.end() && found->second.input == input ? found->second.node : kInvalidNode;
+}
+
 bool RealizedGraph::has(std::int64_t trackId) const noexcept {
     return chains_.find(trackId) != chains_.end();
 }
@@ -226,6 +231,17 @@ std::unique_ptr<RealizedGraph> realize(const GraphPlan& plan,
 
     // --- the plan's edges, between chains ----------------------------------
     //
+    for (const auto& [receiver, input] : plan.trackInputs) {
+        if (!opts.keyTapFor || !r->has(receiver) || !r->has(input.sourceTrack))
+            continue;
+        const auto endpoint = opts.keyTapFor(input.sourceTrack, input.tap);
+        if (!endpoint)
+            continue;
+        const auto node = *endpoint ? r->graph_.find(**endpoint) : r->inputFor(input.sourceTrack);
+        if (node != kInvalidNode)
+            r->recordingTaps_.emplace(receiver, RealizedGraph::RecordingTap{input, node});
+    }
+
     // An edge in the plan joins two TRACKS. Here it joins the TAIL of one chain
     // to the HEAD of another, so a plugin on the source is upstream of the
     // destination and a plugin on the destination is downstream of the sum.

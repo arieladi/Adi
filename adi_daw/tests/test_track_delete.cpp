@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "temp_directory.hpp"
 #include "adi/digest.hpp"
+#include "adi/engine/plan.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
+#include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "adi/track_image.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <fstream>
@@ -238,5 +241,95 @@ void outputModeFollowsTrackLifecycle() {
     check(store && History(*store).redo().ok && mode(1).empty() && mode(copyId) == "sends_only",
           "Redo cascades only the original mode again");
 }
+void audioInputFollowsReceiverLifecycle() {
+    test::TempDirectory directory{"track_delete", "audio-input"};
+    const auto path = directory.path() / "song.adi";
+    StoreError error{};
+    auto store = Store::createEmpty(path, error);
+    check(store != nullptr, "create project for Audio From lifecycle");
+    if (!store) return;
+    store->db().exec(
+        "INSERT INTO tracks(id,kind,name,parent_id) VALUES"
+        "(10,'group','Group',NULL),(11,'audio','Source',10),(12,'audio','Receiver',10),"
+        "(13,'audio','External Source Receiver',10),(20,'audio','Outside Receiver',NULL),"
+        "(21,'audio','Outside Source',NULL),(22,'midi','MIDI',NULL),(90,'master','Main',NULL)");
+    using engine::Tap;
+    using rows::TrackAudioInput;
+    const TrackAudioInput internal{11, Tap::PostFx}, externalSource{21, Tap::PreFx},
+        externalReceiver{11, Tap::PostMixer};
+    const auto write = [&](std::int64_t receiver, std::optional<TrackAudioInput> input) {
+        return OpJournal(*store).commit(setTrackAudioInput(receiver, input)).ok;
+    };
+    check(!hasTrackAudioInputStorage(*store) && !write(12, internal),
+          "a canonical project without the staged table refuses the staged edit");
+
+    std::ifstream schema(ADI_TRACK_AUDIO_INPUT_SCHEMA, std::ios::binary);
+    check(static_cast<bool>(schema), "open staged track audio input schema");
+    if (!schema) return;
+    store->db().exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
+    check(hasTrackAudioInputStorage(*store) && !write(12, {TrackAudioInput{12, Tap::PreFx}}) &&
+              !write(12, {TrackAudioInput{90, Tap::PreFx}}) && !write(22, internal),
+          "the audio route rejects self-routing, Main as a source, and a MIDI receiver");
+    const bool saved = write(12, internal) && write(13, externalSource) && write(20, externalReceiver);
+    check(saved, "store pre-FX, post-FX and post-mixer Audio From routes");
+    if (!saved) return;
+
+    const auto input = [&](std::int64_t receiver) -> std::optional<TrackAudioInput> {
+        const auto model = rows::readModel(*store);
+        const auto track = std::ranges::find(model.tracks, receiver, &rows::Track::id);
+        return track == model.tracks.end() ? std::nullopt : track->audioInput;
+    };
+    check(input(12) == internal && input(13) == externalSource && input(20) == externalReceiver,
+          "project the saved source IDs and all three audio taps");
+    check(write(12, std::nullopt) && !input(12) && History(*store).undo().ok && input(12) == internal,
+          "one Undo restores the cleared audio input and its tap");
+
+    const auto duplicate = [&](std::int64_t track, std::string_view kind) -> std::int64_t {
+        const auto capture = detail::captureTrackForCopy(store->db(), track);
+        const auto copy = detail::copyTrackContents(store->db(), capture, 0, 4);
+        const auto id = copy.at("root").get<std::int64_t>();
+        const auto created = OpJournal(*store).commit(
+            op("track.create", {{"id", id}, {"kind", kind}, {"contents", copy}}));
+        check(created.ok, "duplicate the audio input fixture track: " + created.error);
+        return created.ok ? id : 0;
+    };
+    const auto sourceCopy = duplicate(11, "audio");
+    check(sourceCopy != 0 && !input(sourceCopy) &&
+              store->db().execAndGet("SELECT count(*) FROM track_inputs").getInt() == 3 &&
+              input(20) == externalReceiver,
+          "duplicating a source leaves every original receiver and route intact");
+    const auto receiverCopy = duplicate(12, "audio");
+    check(receiverCopy != 0 && input(receiverCopy) == internal,
+          "duplicating a receiver keeps its existing external source and tap");
+
+    const auto groupCopy = duplicate(10, "group");
+    if (groupCopy == 0 || receiverCopy == 0) return;
+    const auto copiedChild = [&](const char* name) -> std::int64_t {
+        SQLite::Statement row(store->db(), "SELECT id FROM tracks WHERE parent_id=? AND name=?");
+        row.bind(1, groupCopy);
+        row.bind(2, name);
+        return row.executeStep() ? row.getColumn(0).getInt64() : 0;
+    };
+    const auto copiedSource = copiedChild("Source");
+    const auto copiedReceiver = copiedChild("Receiver");
+    const auto copiedExternal = copiedChild("External Source Receiver");
+    check(copiedSource != 0 && input(copiedReceiver) == TrackAudioInput{copiedSource, Tap::PostFx} &&
+              input(copiedExternal) == externalSource && input(20) == externalReceiver,
+          "group copy remaps its internal source but preserves genuinely external routing");
+
+    check(OpJournal(*store).commit(op("track.delete", {{"id", 11}})).ok &&
+              !input(12) && !input(20) && !input(receiverCopy) &&
+              input(copiedReceiver) == TrackAudioInput{copiedSource, Tap::PostFx},
+          "deleting the source clears all and only the audio inputs that listened to it");
+    store.reset();
+    store = Store::open(path, error);
+    check(store && History(*store).undo().ok && input(12) == internal &&
+              input(20) == externalReceiver && input(receiverCopy) == internal,
+          "reopen and Undo restore original and outside receivers with their exact taps");
+    check(store && History(*store).redo().ok && !input(12) && !input(20) && !input(receiverCopy) &&
+              input(copiedReceiver) == TrackAudioInput{copiedSource, Tap::PostFx},
+          "Redo clears the restored source references without changing the copied group");
 }
-int main(){try{fullInverse();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();outputModeFollowsTrackLifecycle();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+
+}
+int main(){try{fullInverse();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();outputModeFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

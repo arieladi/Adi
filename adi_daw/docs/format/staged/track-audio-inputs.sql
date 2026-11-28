@@ -1,0 +1,11 @@
+-- SC-277 staged Audio From storage. The canonical schema and migration
+-- version are assigned together when this is accepted.
+
+CREATE TABLE track_inputs (
+    track_id        INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+    source_track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    tap             TEXT NOT NULL CHECK (tap IN ('pre_fx','post_fx','post_mixer')),
+    CHECK (track_id <> source_track_id)
+) STRICT;
+
+CREATE INDEX track_inputs_source ON track_inputs(source_track_id);

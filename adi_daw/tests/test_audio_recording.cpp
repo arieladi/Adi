@@ -124,6 +124,97 @@ void formatAndInputFailures() {
     check(recorder.start(request,error),"start an empty capture");recorder.stop();input(recorder,transport,io);auto empty=finish(recorder);check(empty.failure==RecordingFailure::NoFrames,"empty capture is never presented as a playable recording");empty.discard();
     check(recorder.start(request,error),"start a capture that is cancelled");recorder.stop(true);input(recorder,transport,io);auto cancelled=finish(recorder);check(cancelled.failure==RecordingFailure::Cancelled && cancelled.directory().empty(),"cancel waits for acknowledgment/finalization before deleting its owned work");
 }
+void mixedTrackTapCapture() {
+    test::TempDirectory directory{"audio_recording", "mixed-track-tap"};
+    AudioInputRecorder recorder;
+    auto request = spec(directory.path());
+    constexpr rows::TrackAudioInput tapSource{8, Tap::PreFx};
+    request.targets = {{21, {0}},
+                       {22, {0, 1}, 0, RecordingSource::TrackTap, tapSource},
+                       {23, {0, 1}, 0, RecordingSource::MainMix},
+                       {24, {0, 1}, 0, RecordingSource::TrackTap, tapSource}};
+    request.firstGraphGeneration = 2;
+    std::string error;
+    if (!recorder.start(request, error))
+        throw std::runtime_error(error);
+
+    std::array<float, 8> shared{};
+    const float* input[]{shared.data()};
+    struct Context {
+        float* physical;
+        int tapCopies = 0;
+        bool hasBothReceivers = true;
+    } context{shared.data()};
+    const AudioInputRecorder::RenderSlice render{
+        &context,
+        [](void* raw, std::span<const std::int64_t>, std::span<const std::int64_t>,
+           const AudioIo* main) noexcept {
+            std::fill_n(static_cast<Context*>(raw)->physical, 8, 0.0f); // the driver aliases in/out
+            if (main) {
+                std::fill_n(main->out[0], main->frames, 0.5f);
+                std::fill_n(main->out[1], main->frames, -0.5f);
+            }
+            return true;
+        },
+        [](void* raw, const rows::TrackAudioInput& source, std::span<const std::int64_t> receivers,
+           const AudioIo& tap) noexcept {
+            auto& state = *static_cast<Context*>(raw);
+            ++state.tapCopies;
+            if (!state.hasBothReceivers || source != rows::TrackAudioInput{8, Tap::PreFx} ||
+                receivers.size() != 2 || receivers[0] != 22 || receivers[1] != 24)
+                return false;
+            std::fill_n(tap.out[0], tap.frames, 0.25f);
+            std::fill_n(tap.out[1], tap.frames, -0.25f);
+            return true;
+        }
+    };
+    AudioIo io;
+    io.in = input;
+    io.numIn = 1;
+    io.frames = 8;
+    Transport transport;
+    transport.play();
+    const auto process = [&](std::uint64_t generation) {
+        shared.fill(0.75f);
+        const auto result = [&] {
+            const audio::CallbackScope callback;
+            return recorder.captureAndRender(io, transport, RecordingPunch::Within, {}, nullptr, generation, render);
+        }();
+        transport.advance(io.frames);
+        io.streamTimeSamples += io.frames;
+        return result;
+    };
+    const auto oldGraph = process(1);
+    check(oldGraph.rendered && !oldGraph.captured && context.tapCopies == 0,
+          "a callback with the older graph renders without trying the newly selected tap");
+    const auto accepted = process(2);
+    check(accepted.rendered && accepted.captured && context.tapCopies == 1,
+          "each source tap is copied once for all its receivers in a mixed recording slice");
+    context.hasBothReceivers = false;
+    const auto rejected = process(3);
+    check(rejected.rendered && !rejected.captured && recorder.acceptedFrames() == 8,
+          "a missing tap leaves Main rendering and commits no part of the mixed slice");
+
+    auto take = finish(recorder, true);
+    const bool prefix = take.failure == RecordingFailure::MissingInput && take.hasAttachableAudio() &&
+                        take.frames == 8 && take.startSample == 8 && take.tracks.size() == 4;
+    check(prefix, "the accepted common prefix is still a playable take on all tracks");
+    if (prefix) {
+        const auto verify = [&](std::size_t index, std::uint16_t width, float value) {
+            audio::WavReader wav(take.tracks[index].file);
+            std::array<float, 16> samples{};
+            if (wav.channels() != width || wav.read(samples.data(), 8) != 8)
+                return false;
+            for (std::size_t frame = 0; frame < 8; ++frame)
+                if (samples[frame * width] != value || (width == 2 && samples[frame * width + 1] != -value))
+                    return false;
+            return true;
+        };
+        check(verify(0, 1, 0.75f) && verify(1, 2, 0.25f) && verify(2, 2, 0.5f) && verify(3, 2, 0.25f),
+              "hardware is staged before render, Main and the shared tap afterwards, for the same frames");
+    }
+    take.discard();
+}
 struct Blocked {std::mutex mutex;std::condition_variable condition;bool entered=false,release=false;};
 class BlockingSink final:public AudioRecordingSink {
     std::shared_ptr<Blocked> blocked_;
@@ -895,7 +986,7 @@ void loopDiscontinuities() {
 }
 int main() {
     try {
-        actualFilesAndAcknowledgment();stopDrainsLastShortBlock();formatAndInputFailures();
+        actualFilesAndAcknowledgment();stopDrainsLastShortBlock();formatAndInputFailures();mixedTrackTapCapture();
         boundedOverflow();actualQueueWraps();waveformPreviewUsesCapturedFrames();
         discontinuityAndWriterFailures();closeFailureAfterDiscontinuity();
         keepPrefixAfterPartialDiskFailure();cancelAfterPartialDiskFailure();

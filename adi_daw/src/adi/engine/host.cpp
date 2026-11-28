@@ -320,6 +320,20 @@ bool GraphHost::RenderBlock::process(const AudioIo& io, std::span<const std::int
 bool GraphHost::RenderBlock::copyMainOutput(const AudioIo& io) const noexcept {
     return valid() && snapshot_->graph().graph().copyMainOutput(io);
 }
+bool GraphHost::RenderBlock::copyTrackRecordingTap(const rows::TrackAudioInput& input,
+                                                 std::span<const std::int64_t> receivers,
+                                                 const AudioIo& io) const noexcept {
+    if (!valid() || receivers.empty())
+        return false;
+    const auto& realized = snapshot_->graph();
+    const auto node = realized.recordingTapFor(receivers.front(), input);
+    if (node == kInvalidNode)
+        return false;
+    for (std::size_t i = 1; i < receivers.size(); ++i)
+        if (realized.recordingTapFor(receivers[i], input) != node)
+            return false;
+    return realized.graph().copyNodeOutput(node, io);
+}
 void GraphHost::process(const AudioIo& io) noexcept {
     auto block = beginRender();
     (void)block.process(io);

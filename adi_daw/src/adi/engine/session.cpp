@@ -377,6 +377,7 @@ bool Session::startRecording(const AudioRecordingSpec& options,std::string& erro
     if(options.sampleRate!=spec_.sampleRate || options.maxFrames!=static_cast<std::uint32_t>(spec_.maxFrames)) {
         error="Recording format must match the active audio device";return false;
     }
+    bool hasTrackTap = false;
     for(const auto& target:options.targets) {
         const auto track=std::find_if(model_.tracks.begin(),model_.tracks.end(),[&](const auto& row){return row.id==target.trackId;});
         if(track==model_.tracks.end() || !recordArmed(*track) || (track->kind!="audio" && track->kind!="midi")) {
@@ -386,12 +387,25 @@ bool Session::startRecording(const AudioRecordingSpec& options,std::string& erro
             error = "Resampling needs Main stereo and an armed audio track";
             return false;
         }
+        if (target.source == RecordingSource::TrackTap || track->audioInput) {
+            const auto* graph = graph_.current();
+            if (target.source != RecordingSource::TrackTap || track->kind != "audio" ||
+                track->frozen || frozenGroupChildren_.contains(track->id) ||
+                !spec_.performanceState || spec_.offline || spec_.exporting || spec_.channels < 2 ||
+                !target.trackTap || !graph ||
+                graph->recordingTapFor(track->id, *target.trackTap) == kInvalidNode) {
+                error = "The track's selected audio source and stereo tap must be available to record";
+                return false;
+            }
+            hasTrackTap = true;
+        }
     }
     if(!options.recoveryProjectUuid.empty() && options.sourceProject!=recordingProject_) {
         error="Recording recovery was configured for a different project";
         return false;
     }
     auto captured=options;captured.sourceProject=recordingProject_;
+    captured.firstGraphGeneration = hasTrackTap ? graph_.currentGeneration() : 0;
     return recording_->start(captured,error);
 }
 
@@ -1003,7 +1017,7 @@ void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model,
         const bool armedOff = track.monitorMode == 0 && armed;
         if (armedAuto || (armedOff && kMonitorOffMutesPreviousTake))
             clips.muteWhileRecording(track.id, recordingAudioTracks_);
-        if (!inputOnly && !armedAuto) continue;
+        if (track.audioInput || (!inputOnly && !armedAuto)) continue;
         const auto binding = monitorInputs_.find(track.id);
         if (binding == monitorInputs_.end()) continue;
         if (!timing.inputMonitors) timing.inputMonitors = std::make_shared<InputMonitors>();
@@ -3279,10 +3293,15 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         }
         return rendered && (!mainOutput || call.driver.graph_.copyMainOutput(*mainOutput));
     };
+    const auto copyTrackTap = [](void* raw, const rows::TrackAudioInput& input,
+                                 std::span<const std::int64_t> receivers, const AudioIo& output) noexcept {
+        const auto& call = *static_cast<RenderContext*>(raw);
+        return call.driver.graph_.copyTrackRecordingTap(input, receivers, output);
+    };
     const auto slice = captureRecording
         ? session_.recording_->captureAndRender(io, transport, punch, punchWindow,
                                                timing ? &timing->tempo : nullptr, graph_.generation(),
-                                               {&renderContext, render})
+                                               {&renderContext, render, copyTrackTap})
         : AudioInputRecorder::SliceResult{render(&renderContext, {}, {}, nullptr), false};
     // MIDI can still report Recording after a locate outside the punch. Only
     // a playing slice inside the punch can contribute to the capture gate.
