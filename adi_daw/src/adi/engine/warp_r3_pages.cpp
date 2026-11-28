@@ -98,9 +98,15 @@ WarpR3Pages::WarpR3Pages(const audio::WarpRenderPlan& plan, std::uint32_t source
             throw std::invalid_argument("R3 Warp source clocks must increase");
     }
 
-    const auto exactOriginFrame = tempo_.frameAtTick(originTick_);
-    firstOutputFrame_ = checkedFrame(exactOriginFrame);
-    originRounding_ = exactOriginFrame - static_cast<double>(firstOutputFrame_);
+    const auto originFrame = tempo_.frameAtTick(originTick_);
+    firstOutputFrame_ = checkedFrame(originFrame);
+    // Keep the worker tile origin aligned with the Arrangement placement.
+    // The continuous phase is still needed by the variable-tempo reader.
+    if (originTick_ >= 0 && originTick_ < 0x1p63 && originTick_ == std::trunc(originTick_)) {
+        if (const auto held = tempo_.exactPrefixSample(static_cast<std::int64_t>(originTick_)))
+            firstOutputFrame_ = checkedFrame(static_cast<double>(*held));
+    }
+    originRounding_ = originFrame - static_cast<double>(firstOutputFrame_);
     endOutputFrame_ = checkedFrame(tempo_.frameAtTick(originTick_ + endTick) - originRounding_);
     endFileFrame_ = static_cast<double>(plan.sourceFrames);
     if (steadyFramesPerTick_ == 0) endFileFrame_ = std::min(endFileFrame_, sourceAtTick(endTick));

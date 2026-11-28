@@ -652,6 +652,49 @@ void nativeWrapAtHeldHalfFrame() {
         }
     }
 }
+void steadyR3OriginAtHeldHalfFrame() {
+    constexpr std::uint32_t rate=44100;
+    constexpr std::int64_t tie=196768;
+    static_assert(tie*60*rate*2==1505*q*120);
+    const auto render = [&](std::int64_t tick,bool rolling) {
+        const auto start=(tick*60*rate+q*60)/(q*120);
+        Fixture f(rate);
+        {
+            auto& db=f.store->db();
+            db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+            SQLite::Statement clip(db,"UPDATE clips SET pos_ticks=? WHERE id=7");
+            clip.bind(1,tick);clip.exec();
+        }
+        StoreError error{};
+        f.store.reset();
+        f.store=Store::open(f.temporary.path()/"song.adi",error);
+        if (!f.store) throw std::runtime_error(toString(error));
+        f.session.graph().setFadeFrames(0);
+        if (!f.session.load(*f.store,{}, {2,rate,1024})) throw std::runtime_error(f.session.error());
+        f.session.transport().locate(rolling ? 0 : start);
+        f.session.transport().play();
+        constexpr std::size_t suffix=320;
+        const auto prefix=rolling ? static_cast<std::size_t>(start) : 0;
+        const auto pcm=f.render(prefix+suffix,Precision::Float32);
+        check(f.session.graph().renderedLatency()==2048 && !f.session.clips()->underrunSamples() &&
+                  f.session.problems().empty(),"the reopened steady Complex clip uses the compensated R3 page reader");
+        check(std::all_of(pcm.begin(),pcm.begin()+static_cast<std::ptrdiff_t>(prefix*2),
+                          [](double value){return value==0;}),"the rendered clip has no output before the exact authored Start");
+        return std::vector<double>(pcm.begin()+static_cast<std::ptrdiff_t>(prefix*2),pcm.end());
+    };
+    const auto reference=render(0,true);
+    check(std::any_of(reference.begin(),reference.end(),[](double value){return value>.08;}) &&
+              std::any_of(reference.begin(),reference.end(),[](double value){return value<-.08;}),
+          "the independent zero-origin R3 reference has signed stereo PCM");
+    for (const int delta : {-1,0,1}) {
+        const auto rolling=render(tie+delta,true);
+        const auto cold=render(tie+delta,false);
+        check(rolling==cold,"a cold R3 seek to the authored clip Start matches rolling PCM bit for bit");
+        const auto mismatch=std::mismatch(rolling.begin(),rolling.end(),reference.begin());
+        std::printf("Held R3 origin delta %d, mismatched offset %td\n",delta,mismatch.first-rolling.begin());
+        check(rolling==reference,"the authored half-sample R3 placement starts at the reference source frame zero");
+    }
+}
 void rampProjection() {
     const TempoMap tempo{{{0,90,1}, {q,210,0}}};
     const std::vector<WarpMarker> markers{{0,0},{12000,q}};
@@ -962,8 +1005,9 @@ int main(int argc,char** argv) {
         else if(argc==2 && std::string_view(argv[1])=="--fixed-native-end-only")nativeEndAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-reverse-end-only")reverseNativeEndAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-native-wrap-only")nativeWrapAtHeldHalfFrame();
+        else if(argc==2 && std::string_view(argv[1])=="--fixed-r3-origin-only")steadyR3OriginAtHeldHalfFrame();
         else {
-            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();redundantTempoWarpBoundary();sourceRelativeHalfFrame();nativeEndAtHeldHalfFrame();reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();rampProjection();modelAndRefusals();workerFailure();
+            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();redundantTempoWarpBoundary();sourceRelativeHalfFrame();nativeEndAtHeldHalfFrame();reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();steadyR3OriginAtHeldHalfFrame();rampProjection();modelAndRefusals();workerFailure();
             replacementSourceInvalidatesWarp();
             unwarpedPitch();compressedPitchAndRecordingWarp();
             trimmedMusicalOffset();trimAtWarpMarker();extendWarpWithStalePhysicalPin();warpedEditsKeepHeardFades();
