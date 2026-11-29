@@ -46,6 +46,7 @@ inline bool settingAvailable(std::string_view key) noexcept {
         "files.renderFolder",
         "files.sampleEditor",
         "files.sampleEditorOpens",
+        "files.startTemplate",
         "library.backgroundIndexing",
         "library.contentFolders",
         "library.userLibrary",

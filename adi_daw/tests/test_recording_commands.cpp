@@ -1696,6 +1696,7 @@ void recoverAfterProcessExit(const std::filesystem::path& executable) {
     const auto known=fs::canonical(directory);
     // Exercise both directory scans with a name outside the usual Windows code pages.
     const auto sessions=appdata::pathsFor(appdata::App::Daw).data/"recording-sessions";
+    check(recording_recovery::hasLaunchRegistry(), "a recording registry gates launch recovery after capture");
     const fs::path stray(u8"0\u05D0\u4E2D\U0001F3B5.txt");
     std::vector<fs::path> strays;
     for(const auto& session:fs::directory_iterator(sessions))
@@ -1757,6 +1758,7 @@ int main(int argc,char** argv){try{
     if (setenv("ADI_HOME", recoveryHome.path().c_str(), 1) != 0)
 #endif
         throw std::runtime_error("could not set the recording fixture's application directory");
+    check(!recording_recovery::hasLaunchRegistry(), "a fresh home opens directly without a recovery sweep");
     if(argc==2 && std::string_view(argv[1])=="--save-as-recovery-contract") {
         saveAsRecoveryContract();
         std::printf("%d checks, %d failures\n",checks,failures);

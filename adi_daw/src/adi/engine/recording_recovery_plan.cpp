@@ -531,6 +531,13 @@ void forgetLaunchTake(std::string_view id) noexcept {
         // A stale registration cannot restore a missing take.
     }
 }
+bool hasLaunchRegistry() {
+    const auto root = sessionRoot();
+    if (root.empty())
+        return false;
+    std::error_code error;
+    return fs::exists(root, error) || static_cast<bool>(error);
+}
 std::vector<LaunchTake> findLaunchTakes() {
     ownerOnly();
     std::vector<LaunchTake> result;

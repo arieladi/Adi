@@ -514,7 +514,13 @@ bool discardUntouchedProject(const fs::path& path, const media::FileIdentity& ex
         {
             // An edit followed by Undo still leaves an op. Performance-only gestures do not count.
             SQLite::Database db(media::pathUtf8(lease->path()), SQLite::OPEN_READONLY);
-            if (db.execAndGet("SELECT EXISTS(SELECT 1 FROM ops WHERE tags <> 'ephemeral') OR "
+            // A template starts with a synthetic history origin to hold its captured state.
+            std::string predicate = "o.tags <> 'ephemeral'";
+            if (db.tableExists("history_origin_root"))
+                predicate += " AND NOT (o.tags='history-root' AND o.op_type='history.root' AND o.ts_utc=0 AND "
+                             "o.actor_detail='stored baseline' AND "
+                             "EXISTS(SELECT 1 FROM history_origin_root r WHERE r.root_seq=o.seq))";
+            if (db.execAndGet("SELECT EXISTS(SELECT 1 FROM ops o WHERE " + predicate + ") OR "
                               "EXISTS(SELECT 1 FROM history_snapshots WHERE auto = 0)").getInt() != 0)
                 return false;
         }
@@ -719,6 +725,24 @@ StoreFileResult Store::saveSessionCopy(const std::filesystem::path& output) cons
     auto result = saveCopyImpl(output, StoreFileCollision::Fail, StoreCopyPolicy::preserve, {},
                                StoreSaveKind::sessionCopy);
     return {result.ok, std::move(result.error), std::move(result.warning)};
+}
+
+StoreFileResult Store::createFromTemplate(const std::filesystem::path& output,
+                                          std::unique_ptr<Store>& instance) const {
+    auto result = saveCopyImpl(output, StoreFileCollision::Fail, StoreCopyPolicy::share, {},
+                               StoreSaveKind::templateInstance);
+    if (!result.ok)
+        return {false, std::move(result.error), std::move(result.warning)};
+    if (!result.identity)
+        return {false, "could not verify the published project", std::move(result.warning)};
+    StoreError status{};
+    auto opened = openWithLease(output, status, false, false, &*result.identity);
+    if (!opened) {
+        (void)discardUntouchedProject(output, *result.identity);
+        return {false, toString(status), std::move(result.warning)};
+    }
+    instance = std::move(opened);
+    return {true, {}, std::move(result.warning)};
 }
 
 namespace {
@@ -1159,6 +1183,11 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
                     return static_cast<const std::stop_token*>(token)->stop_requested() ? 1 : 0;
                 }, &stop);
                 reportedLatency = prepareSharedCopy(destination, copyPolicy, stop);
+            }
+            if (kind == StoreSaveKind::templateInstance) {
+                if (destination.exec("UPDATE project SET name='Untitled' WHERE id=1") != 1)
+                    throw std::runtime_error("the template has no project state");
+                destination.exec("DELETE FROM adi_meta WHERE key='project_template'");
             }
             // Rebase between the folders as SQLite names them, the bases that
             // resolveMedia() joins rel_path onto (the stage sits inside the

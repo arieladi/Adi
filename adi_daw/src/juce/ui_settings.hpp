@@ -32,7 +32,7 @@ class SettingRow final : public juce::Component, public juce::SettableTooltipCli
   private:
     void commit(const settings::Value &);
     SettingsPanel &panel_;
-    std::unique_ptr<juce::TextButton> folderPicker_;
+    std::unique_ptr<juce::TextButton> pathPicker_;
     const bool available_;
     bool keyFocus_ = false;
 };
@@ -143,7 +143,7 @@ class SettingsPanel final : public juce::Component {
 
   private:
     friend class SettingRow;
-    void chooseLibraryFolder(const settings::Setting &);
+    void choosePath(const settings::Setting &);
     void layoutRows();
     std::vector<std::string> pageNames_;
     std::string page_;
@@ -155,7 +155,7 @@ class SettingsPanel final : public juce::Component {
     juce::Viewport scroll_;
     juce::Component content_;
     std::vector<std::unique_ptr<SettingRow>> rows_;
-    std::unique_ptr<juce::FileChooser> folderChooser_;
+    std::unique_ptr<juce::FileChooser> pathChooser_;
     std::vector<std::unique_ptr<SettingsHeading>> headings_;
     std::vector<juce::Component *> order_; // the page, top to bottom
     bool testTone_ = false;

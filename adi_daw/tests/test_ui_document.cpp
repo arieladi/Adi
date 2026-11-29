@@ -1387,12 +1387,6 @@ void dropSampleInstrument(const std::filesystem::path &dir) {
         writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
         writer.close();
     }
-    const auto *oneShot = findBuiltin("org.adidaw.builtin.oneshot");
-    if (oneShot == nullptr || !oneShot->available) {
-        check(!document->loadSampleInstrument(midiTrack, file, 7) && deviceOnTrack() == 0,
-              "SC-283: without the instrument backend, the drop leaves no device");
-        return;
-    }
     document->session().graph().setFadeFrames(0);
     document->prepare(48000, 64);
     std::vector<OpRequest> setup(2);
@@ -1400,9 +1394,48 @@ void dropSampleInstrument(const std::filesystem::path &dir) {
     setup[0].payload = {{"id", 1}, {"track", midiTrack}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
     setup[1].opType = "note.insert";
     setup[1].payload = {{"clip", 1}, {"note", 1}, {"start", 0}, {"dur", textproj::kPPQ}, {"key", 60}, {"vel", 127}};
-    const bool ready = document->ops().submit(std::move(setup)).ok && document->synchronise() &&
-                       document->insertBuiltin("org.adidaw.builtin.oneshot", midiTrack, {});
-    check(ready, "SC-283: a MIDI clip and an existing empty instrument");
+    const bool midiReady = document->ops().submit(std::move(setup)).ok && document->synchronise();
+    check(midiReady, "a note is ready to play on a fresh MIDI track");
+    if (!midiReady)
+        return;
+    std::int64_t stream = 0;
+    const auto play = [&] {
+        document->mailbox().post(ui::TransportMailbox::Command::Locate, 0);
+        document->mailbox().post(ui::TransportMailbox::Command::Play);
+        std::array<float, 64> left{}, right{};
+        float *out[]{left.data(), right.data()};
+        engine::AudioIo io;
+        io.out = out;
+        io.numOut = 2;
+        io.frames = 64;
+        float peak = 0.f;
+        for (int block = 0; block < 16; ++block) {
+            left.fill(1.f);
+            right.fill(1.f);
+            io.streamTimeSamples = stream;
+            document->process(io);
+            stream += io.frames;
+            for (const float value : left)
+                peak = std::max(peak, std::abs(value));
+            for (const float value : right)
+                peak = std::max(peak, std::abs(value));
+        }
+        document->mailbox().post(ui::TransportMailbox::Command::Stop);
+        io.streamTimeSamples = stream;
+        document->process(io);
+        stream += io.frames;
+        return peak;
+    };
+    check(deviceOnTrack() == 0 && play() == 0.f, "a fresh MIDI track plays its note silently without an instrument");
+    const auto *oneShot = findBuiltin("org.adidaw.builtin.oneshot");
+    if (oneShot == nullptr || !oneShot->available) {
+        check(!document->loadSampleInstrument(midiTrack, file, 7) && deviceOnTrack() == 0,
+              "SC-283: without the instrument backend, the drop leaves no device");
+        document->release();
+        return;
+    }
+    const bool ready = document->insertBuiltin("org.adidaw.builtin.oneshot", midiTrack, {});
+    check(ready, "SC-283: insert an empty instrument on the MIDI track");
     if (!ready)
         return;
     const auto original = deviceOnTrack();
@@ -1431,30 +1464,6 @@ void dropSampleInstrument(const std::filesystem::path &dir) {
           "SC-283: dropping one sample creates a filled OneShot on the MIDI track");
     if (!loaded)
         return;
-    std::int64_t stream = 0;
-    const auto play = [&] {
-        document->mailbox().post(ui::TransportMailbox::Command::Locate, 0);
-        document->mailbox().post(ui::TransportMailbox::Command::Play);
-        std::array<float, 64> left{}, right{};
-        float *out[]{left.data(), right.data()};
-        engine::AudioIo io;
-        io.out = out;
-        io.numOut = 2;
-        io.frames = 64;
-        float peak = 0.f;
-        for (int block = 0; block < 16; ++block) {
-            io.streamTimeSamples = stream;
-            document->process(io);
-            stream += io.frames;
-            for (const float value : left)
-                peak = std::max(peak, std::abs(value));
-        }
-        document->mailbox().post(ui::TransportMailbox::Command::Stop);
-        io.streamTimeSamples = stream;
-        document->process(io);
-        stream += io.frames;
-        return peak;
-    };
     check(play() > .05f, "SC-283: the MIDI clip's note plays the dropped sample through the live document");
     const auto step = document->ops().nextUndo();
     check(step && step->label == "Load Sample Instrument" && document->ops().undo().ok && document->synchronise() &&
@@ -5914,6 +5923,134 @@ void recordAfterSaveAs(const std::filesystem::path &dir) {
           "as one Record Audio step in the saved file, the file it was saved from untouched");
     doc->release();
 }
+void defaultProjectTemplate(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    const auto templateFolder = dir / "Templates";
+    const auto staging = dir / "Untitled";
+    const auto savedFolder = dir / "Arrangement";
+    fs::create_directory(templateFolder);
+    fs::create_directory(staging);
+    fs::create_directory(savedFolder);
+    const auto templatePath = templateFolder / "Default.adi";
+    const auto untitled = staging / "Untitled.adi";
+    const auto sample = templateFolder / "Template sample.wav";
+    {
+        std::array<float, 1024> samples{};
+        samples.fill(.125f);
+        audio::WavWriter writer(sample, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    constexpr std::int64_t audioTrack = 4;
+    const auto uuid = [](Store &store) {
+        return store.db().execAndGet("SELECT value FROM adi_meta WHERE key='project_uuid'").getString();
+    };
+    const auto projectName = [](Store &store) {
+        return store.db().execAndGet("SELECT name FROM project WHERE id=1").getString();
+    };
+    const auto resolvedSample = [&](Store &store) {
+        const auto id = store.db().execAndGet("SELECT media_id FROM audio_clips").getInt64();
+        std::string problem;
+        const auto resolved = media::resolveMedia(media::projectFolder(store), media::mediaRow(store.db(), id), problem);
+        return !resolved.empty() && fs::equivalent(resolved, sample);
+    };
+    const auto renameTrack = [audioTrack](ui::ProjectDocument &doc, const char *name) {
+        OpRequest rename;
+        rename.opType = "track.rename";
+        rename.payload = {{"id", audioTrack}, {"name", name}};
+        return doc.ops().submit(rename).ok && doc.synchronise();
+    };
+    const auto trackName = [](ui::ProjectDocument &doc) {
+        return doc.view().current()->findTrack(audioTrack)->name;
+    };
+    std::string problem;
+    auto source = ui::ProjectDocument::open(templatePath, true, {}, problem);
+    check(source != nullptr, "a saved project can be selected as the default template");
+    if (!source)
+        return;
+    OpRequest renameProject;
+    renameProject.opType = "project.setName";
+    renameProject.payload = {{"name", "My Template"}};
+    auto job = source->materialJob(media::pathUtf8(sample), audioTrack, 0, {}, 7);
+    auto prepared = ui::ProjectDocument::prepareMaterial(job);
+    const bool haveTemplate = source->commitMaterial(prepared, job) != 0 &&
+        source->ops().submit(renameProject).ok && renameTrack(*source, "Template audio");
+    check(haveTemplate, "the default template has its own track layout, imported media and Undo history");
+    if (!haveTemplate)
+        return;
+    const auto sourceUuid = uuid(source->store());
+    const auto sourceOps = OpJournal(source->store()).count();
+
+    auto doc = ui::ProjectDocument::open(untitled, true, {}, problem, nullptr, templatePath);
+    check(doc != nullptr, "New opens an independent song from the configured template");
+    if (!doc) {
+        std::printf("Template open: %s\n", problem.c_str());
+        return;
+    }
+    const auto untitledUuid = uuid(doc->store());
+    check(untitledUuid != sourceUuid && doc->name() == "Untitled" && projectName(doc->store()) == "Untitled" &&
+              trackName(*doc) == "Template audio" && resolvedSample(doc->store()) && !doc->ops().canUndo(),
+          "New keeps the template state and media but starts with a distinct identity and fresh Undo history");
+    check(renameTrack(*doc, "Arrangement audio") && doc->ops().undo().ok && doc->synchronise() &&
+              trackName(*doc) == "Template audio" && !doc->ops().canUndo(),
+          "Undo in the new song returns to the template state");
+
+    const auto saved = savedFolder / "Arrangement.adi";
+    const bool firstSave = doc->saveAs(saved, true);
+    check(firstSave && doc->name() == "Arrangement" && uuid(doc->store()) == untitledUuid &&
+              resolvedSample(doc->store()) && !fs::exists(untitled),
+          "First Save As names the new song, keeps its media linked and retires the provisional file");
+    check(projectName(source->store()) == "My Template" && uuid(source->store()) == sourceUuid &&
+              trackName(*source) == "Template audio" && resolvedSample(source->store()) &&
+              OpJournal(source->store()).count() == sourceOps && source->ops().canUndo(),
+          "opening and saving a new song leaves the template itself untouched");
+
+    fs::create_directory(staging);
+    auto untouched = ui::ProjectDocument::open(untitled, true, {}, problem, nullptr, templatePath);
+    std::error_code identityError;
+    const auto identity = untouched ? media::readFileIdentity(untitled, identityError) : std::nullopt;
+    untouched.reset();
+    check(identity && discardUntouchedProject(untitled, *identity),
+          "closing an untouched song made from a template can discard its provisional file");
+
+    auto fallback = ui::ProjectDocument::open(dir / "Fallback.adi", true, {}, problem, nullptr,
+                                               templateFolder / "Missing.adi");
+    check(fallback && problem.find("built-in layout") != std::string::npos &&
+              fallback->view().current()->tracks.size() == 5 && trackName(*fallback) == "# Audio",
+          "an unavailable default template opens the shipped layout with a notice");
+}
+
+void defaultTemplateGraphFailure(const std::filesystem::path &dir) {
+    const auto templatePath = dir / "Unusable.adi";
+    const auto untitled = dir / "Untitled.adi";
+    StoreError status{};
+    {
+        auto source = Store::createNewProject(templatePath, status);
+        check(source != nullptr, "a template file for a late graph failure");
+        if (!source)
+            return;
+        source->db().exec("UPDATE project SET sample_rate=32000 WHERE id=1;");
+    }
+    using Phase = ui::ProjectDocument::OpenJob::Phase;
+    auto job = ui::ProjectDocument::startOpen(untitled, true, {}, nullptr, templatePath);
+    job->advance();
+    check(job->phase() == Phase::buildingGraph && std::filesystem::exists(untitled),
+          "the default template copy succeeds before its audio graph is rejected");
+    job->advance();
+    check(job->phase() == Phase::preparing && !std::filesystem::exists(untitled),
+          "a failed template graph releases and removes the provisional copy before retrying New");
+    job->advance();
+    job->advance();
+    const auto recovered = job->takeDocument();
+    check(recovered && recovered->store().path() == untitled && recovered->view().current()->sampleRate == 44100 &&
+              recovered->view().current()->tracks.size() == 5 && !recovered->ops().canUndo() &&
+              job->error().find("built-in layout") != std::string::npos,
+          "the same New request opens the built-in song and explains the template failure");
+    const auto original = Store::open(templatePath, status, true);
+    check(original && original->db().execAndGet("SELECT sample_rate FROM project WHERE id=1").getInt() == 32000,
+          "late fallback leaves the source template in place");
+}
+
 void firstSaveMovesTheTake(const std::filesystem::path &dir, bool replace = false) {
     namespace fs = std::filesystem;
     auto staging = dir / "Untitled";
@@ -6351,6 +6488,10 @@ int main(int argc, char **argv) {
         saveAsKeepsTheTake(guardDir.path());
         test::TempDirectory afterDir("ui_document", "after-save-as");
         recordAfterSaveAs(afterDir.path());
+        test::TempDirectory templateDir("ui_document", "default-project-template");
+        defaultProjectTemplate(templateDir.path());
+        test::TempDirectory unusableTemplateDir("ui_document", "unusable-project-template");
+        defaultTemplateGraphFailure(unusableTemplateDir.path());
         test::TempDirectory firstSaveDir("ui_document", "first-save");
         firstSaveMovesTheTake(firstSaveDir.path());
         test::TempDirectory firstSaveReplacement("ui_document", "first-save-replacement");

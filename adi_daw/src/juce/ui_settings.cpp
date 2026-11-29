@@ -172,11 +172,11 @@ SettingRow::SettingRow(SettingsPanel &panel, const settings::Setting &s)
     control->setEnabled(s.scope == Scope::App && available_);
     control->setTitle(getTitle());
     addAndMakeVisible(*control);
-    if (s.key == "library.userLibrary" || s.key == "library.contentFolders") {
-        folderPicker_ = std::make_unique<juce::TextButton>(s.type == Type::PathList ? "Add Folder..." : "Browse...");
-        folderPicker_->setColour(juce::TextButton::buttonColourId, look::button);
-        folderPicker_->onClick = [this] { panel_.chooseLibraryFolder(setting); };
-        addAndMakeVisible(*folderPicker_);
+    if (s.key == "library.userLibrary" || s.key == "library.contentFolders" || s.key == "files.startTemplate") {
+        pathPicker_ = std::make_unique<juce::TextButton>(s.type == Type::PathList ? "Add Folder..." : "Browse...");
+        pathPicker_->setColour(juce::TextButton::buttonColourId, look::button);
+        pathPicker_->onClick = [this] { panel_.choosePath(setting); };
+        addAndMakeVisible(*pathPicker_);
     }
     addMouseListener(this, true);
     refresh();
@@ -229,8 +229,8 @@ void SettingRow::resized() {
     }
     width = std::min(width, std::max(40, getWidth() - kControlX - (available_ ? 8 : 152)));
     juce::Rectangle<int> field(kControlX, 3, width, kHeight - 6);
-    if (folderPicker_)
-        folderPicker_->setBounds(field.removeFromRight(std::min(88, width / 2)).withTrimmedLeft(4));
+    if (pathPicker_)
+        pathPicker_->setBounds(field.removeFromRight(std::min(88, width / 2)).withTrimmedLeft(4));
     control->setBounds(field);
 }
 void SettingRow::focusOfChildComponentChanged(FocusChangeType cause) {
@@ -599,32 +599,44 @@ void SettingsPanel::setHelp(const juce::String &text) {
     help_ = text;
     repaint(pageArea().withTrimmedTop(std::max(0, pageArea().getHeight() - kHelpHeight)));
 }
-void SettingsPanel::chooseLibraryFolder(const settings::Setting &setting) {
-    if (folderChooser_)
+void SettingsPanel::choosePath(const settings::Setting &setting) {
+    if (pathChooser_)
         return;
+    const bool choosingTemplate = setting.key == "files.startTemplate";
     const auto value = store.get(setting.key);
     const auto last = value.is_array() && !value.empty() ? value.back() : value;
     auto start = juce::File::getSpecialLocation(juce::File::userHomeDirectory);
     if (last.is_string() && !last.get_ref<const std::string &>().empty()) {
         const auto previous = juce::File::getCurrentWorkingDirectory().getChildFile(
             juce::String::fromUTF8(last.get_ref<const std::string &>().c_str()));
-        if (previous.isDirectory())
+        if (choosingTemplate ? previous.existsAsFile() : previous.isDirectory())
             start = previous;
     }
-    folderChooser_ = std::make_unique<juce::FileChooser>(
-        setting.type == Type::PathList ? "Add a sample folder" : "Choose the User Library", start);
+    const char *title = choosingTemplate ? "Choose the default project template"
+                      : setting.type == Type::PathList ? "Add a sample folder"
+                                                       : "Choose the User Library";
+    pathChooser_ = std::make_unique<juce::FileChooser>(title, start, choosingTemplate ? "*.adi" : "*");
     juce::Component::SafePointer<SettingsPanel> safe(this);
-    const int chooserFlags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories;
-    folderChooser_->launchAsync(chooserFlags, [safe, key = setting.key](const juce::FileChooser &chooser) {
+    const int chooserFlags = juce::FileBrowserComponent::openMode |
+        (choosingTemplate ? juce::FileBrowserComponent::canSelectFiles : juce::FileBrowserComponent::canSelectDirectories);
+    pathChooser_->launchAsync(chooserFlags, [safe, key = setting.key, choosingTemplate](const juce::FileChooser &chooser) {
         if (!safe)
             return;
-        if (const auto *chosen = settings::find(key); chosen && chooser.getResult() != juce::File{}) {
-            safe->acceptLibraryFolder(*chosen, chooser.getResult());
+        const auto selected = chooser.getResult();
+        if (const auto *chosen = settings::find(key); chosen && selected != juce::File{}) {
+            if (choosingTemplate) {
+                if (selected.existsAsFile())
+                    safe->change(*chosen, selected.getFullPathName().toStdString());
+                else
+                    safe->setHelp("Choose an existing project file.");
+            } else {
+                safe->acceptLibraryFolder(*chosen, selected);
+            }
             safe->refreshValues();
         }
         juce::MessageManager::callAsync([safe] {
             if (safe)
-                safe->folderChooser_.reset();
+                safe->pathChooser_.reset();
         });
     });
 }

@@ -2,9 +2,84 @@
 #include "app_audio_page.hpp"
 #include "ui_look.hpp"
 #include <algorithm>
+#include <cmath>
+#include <memory>
+#include <utility>
+#if JUCE_WINDOWS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <audioclient.h>
+#include <mmdeviceapi.h>
+#include <wrl/client.h>
+#endif
 namespace adi::ui {
 namespace {
 juce::String milliseconds(double seconds) { return juce::String(seconds * 1000, 2) + " ms"; }
+#if JUCE_WINDOWS
+using Microsoft::WRL::ComPtr;
+
+struct WasapiApartment {
+    HRESULT status = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    ~WasapiApartment() { if (SUCCEEDED(status)) CoUninitialize(); }
+};
+
+ComPtr<IMMDevice> wasapiRenderEndpoint(IMMDeviceEnumerator &enumerator, const juce::String &outputName) {
+    ComPtr<IMMDevice> endpoint;
+    if (outputName.isEmpty()) {
+        // The pinned JUCE WASAPI driver uses the multimedia endpoint for its default output.
+        if (FAILED(enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia, endpoint.GetAddressOf())))
+            return {};
+        return endpoint;
+    }
+    // PKEY_Device_FriendlyName, as used by JUCE's WASAPI enumeration.
+    constexpr PROPERTYKEY friendlyNameKey{
+        {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
+    ComPtr<IMMDeviceCollection> endpoints;
+    UINT count = 0;
+    if (FAILED(enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, endpoints.GetAddressOf())) ||
+        FAILED(endpoints->GetCount(&count)))
+        return {};
+    for (UINT i = 0; i < count; ++i) {
+        ComPtr<IMMDevice> candidate;
+        ComPtr<IPropertyStore> properties;
+        if (FAILED(endpoints->Item(i, candidate.GetAddressOf())) ||
+            FAILED(candidate->OpenPropertyStore(STGM_READ, properties.GetAddressOf())))
+            continue;
+        PROPVARIANT value{};
+        const bool named = SUCCEEDED(properties->GetValue(friendlyNameKey, &value)) && value.vt == VT_LPWSTR &&
+                           juce::String(value.pwszVal) == outputName;
+        (void)PropVariantClear(&value);
+        if (named) {
+            // JUCE appends suffixes to duplicate names. Leave an ambiguous choice to the driver.
+            if (endpoint)
+                return {};
+            endpoint = std::move(candidate);
+        }
+    }
+    return endpoint;
+}
+
+double wasapiRenderRate(const juce::String &outputName) {
+    const WasapiApartment apartment;
+    if (FAILED(apartment.status) && apartment.status != RPC_E_CHANGED_MODE)
+        return 0.;
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(enumerator.GetAddressOf()))))
+        return 0.;
+    const auto endpoint = wasapiRenderEndpoint(*enumerator.Get(), outputName);
+    ComPtr<IAudioClient> client;
+    if (!endpoint || FAILED(endpoint->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER, nullptr,
+                                             reinterpret_cast<void **>(client.GetAddressOf()))))
+        return 0.;
+    WAVEFORMATEX *format = nullptr;
+    const HRESULT status = client->GetMixFormat(&format);
+    const std::unique_ptr<WAVEFORMATEX, decltype(&CoTaskMemFree)> owned(format, &CoTaskMemFree);
+    return SUCCEEDED(status) && owned ? static_cast<double>(owned->nSamplesPerSec) : 0.;
+}
+#endif
 } // namespace
 juce::BigInteger channelBits(const std::set<int> &active, int count) {
     juce::BigInteger bits;
@@ -102,63 +177,177 @@ juce::String useChannelConfig(juce::AudioDeviceManager &manager, const settings:
     const auto in = channelConfigFor(store, setup.inputDeviceName.toStdString(), ins, outs);
     const auto out = channelConfigFor(store, setup.outputDeviceName.toStdString(), ins, outs);
     setup.useDefaultInputChannels = setup.useDefaultOutputChannels = false;
-    setup.inputChannels = channelBits(in.activeInputs(), ins);
-    setup.outputChannels = channelBits(out.activeOutputs(), outs);
+    setup.inputChannels = setup.inputDeviceName.isEmpty() ? juce::BigInteger{} : channelBits(in.activeInputs(), ins);
+    setup.outputChannels = setup.outputDeviceName.isEmpty() ? juce::BigInteger{} : channelBits(out.activeOutputs(), outs);
     if (setup == manager.getAudioDeviceSetup())
         return {};
     return manager.setAudioDeviceSetup(setup, true);
 }
+juce::AudioDeviceManager::AudioDeviceSetup audioStartupSetup(const settings::AppSettings &store) {
+    juce::AudioDeviceManager::AudioDeviceSetup setup;
+    setup.inputDeviceName = store.get("audio.inputDevice").get<std::string>();
+    setup.outputDeviceName = store.get("audio.outputDevice").get<std::string>();
+    // A zero rate tells JUCE to use the device's current rate. Keep a rate the user has already saved.
+    if (store.stored().contains("audio.sampleRate"))
+        setup.sampleRate = store.get("audio.sampleRate").get<double>();
+    setup.bufferSize = store.get("audio.bufferSize").get<int>();
+    return setup;
+}
+#if !JUCE_MAC
+AudioInputPermission audioInputPermission() {
+    constexpr auto recordAudio = juce::RuntimePermissions::recordAudio;
+    return juce::RuntimePermissions::isGranted(recordAudio) ? AudioInputPermission::granted
+                                                            : AudioInputPermission::notDetermined;
+}
+void requestAudioInputPermission(std::function<void(bool)> complete) {
+    juce::RuntimePermissions::request(juce::RuntimePermissions::recordAudio, std::move(complete));
+}
+#endif
+
 juce::String openAudioDevice(juce::AudioDeviceManager &manager, const juce::AudioDeviceManager::AudioDeviceSetup &setup,
-                             const settings::AppSettings &store) {
-    // JUCE names the type's default device for an empty name only on a side asked for channels. An empty
-    // input is not asked for (SC-381): arming a track opens it (openDefaultInput), as F9 needs (A16).
-    auto error = manager.initialise(setup.inputDeviceName.isEmpty() ? 0 : 2, 2, nullptr, true, {}, &setup);
-    // A default input that cannot open beside the output leaves the output to open alone, as before.
-    if (error.isNotEmpty() && setup.inputDeviceName.isEmpty())
-        if (const auto alone = manager.initialise(0, 2, nullptr, true, {}, &setup); alone.isEmpty())
-            error = {};
-    if (error.isEmpty())
+                             const settings::AppSettings &store, bool inputPermitted) {
+    auto requested = setup;
+    if (!inputPermitted || requested.inputDeviceName == kNoInputDevice)
+        requested.inputDeviceName.clear();
+    const auto openOutput = [&](const juce::AudioDeviceManager::AudioDeviceSetup &candidate) -> juce::String {
+        auto opening = candidate;
+#if JUCE_WINDOWS
+        // JUCE uses 44.1 kHz for automatic requests when the unopened WASAPI device reports zero.
+        // Read the endpoint's mix format to request its own rate.
+        if (opening.sampleRate == 0.) {
+            (void)manager.getAvailableDeviceTypes();
+            if (const auto *driver = manager.getCurrentDeviceTypeObject();
+                driver && driver->getTypeName().startsWith("Windows Audio"))
+                opening.sampleRate = wasapiRenderRate(opening.outputDeviceName);
+        }
+#endif
+        const auto error = manager.initialise(opening.inputDeviceName.isEmpty() ? 0 : 2, 2, nullptr, true, {}, &opening);
+        if (error.isNotEmpty())
+            return error;
+        auto *device = manager.getCurrentAudioDevice();
+        if (device == nullptr || !device->isOpen() || device->getActiveOutputChannels().isZero())
+            return "No usable audio output is available.";
+        if (candidate.sampleRate == 0.) {
+            const auto supportedRate = [](double rate) { return rate >= 44100. && rate <= 768000. && std::floor(rate) == rate; };
+            const auto supportedBuffer = [](int frames) { return frames > 0 && frames <= 4096; };
+            const auto actual = manager.getAudioDeviceSetup();
+            auto compatible = actual;
+            if (!supportedRate(actual.sampleRate)) {
+                // Prefer the native clock. Some devices also offer a usable rate above their native one.
+                const auto rates = device->getAvailableSampleRates();
+                const auto available = std::find_if(rates.begin(), rates.end(), supportedRate);
+                if (available != rates.end())
+                    compatible.sampleRate = *available;
+            }
+            if (!supportedBuffer(actual.bufferSize)) {
+                const int preferred = candidate.bufferSize > 0 ? std::min(candidate.bufferSize, 4096) : 512;
+                int closest = 0;
+                for (const int frames : device->getAvailableBufferSizes())
+                    if (supportedBuffer(frames) && (closest == 0 || std::abs(frames - preferred) < std::abs(closest - preferred)))
+                        closest = frames;
+                compatible.bufferSize = closest;
+            }
+            if (supportedRate(compatible.sampleRate) && supportedBuffer(compatible.bufferSize) && compatible != actual)
+                if (const auto why = manager.setAudioDeviceSetup(compatible, false); why.isNotEmpty())
+                    return why;
+            const auto granted = manager.getAudioDeviceSetup();
+            if (!supportedRate(granted.sampleRate) || !supportedBuffer(granted.bufferSize)) {
+                manager.closeAudioDevice();
+                return "The audio output could not run at a playable rate and buffer size.";
+            }
+        }
         return useChannelConfig(manager, store);
-    // SC-375, the walk's A35: the output would not open (unplugged, or held by another program). The box
-    // names the device and the cause, not the library's text alone, and a free input is not dropped with
-    // the output: it opens on its own, so recording and monitoring wait only for an output. The device
-    // chosen afterwards in Settings plays at once (the application's callback stays attached).
+    };
+    const auto error = openOutput(requested);
+    if (error.isEmpty())
+        return {};
+    if (requested.inputDeviceName.isNotEmpty()) {
+        auto outputOnly = requested;
+        outputOnly.inputDeviceName.clear();
+        if (openOutput(outputOnly).isEmpty())
+            return "The audio input \"" + requested.inputDeviceName + "\" could not be opened: " + error;
+    }
+    if (requested.outputDeviceName.isEmpty()) {
+        auto outputOnly = requested;
+        outputOnly.inputDeviceName.clear();
+        const auto tryOtherOutputs = [&](juce::AudioIODeviceType &driver) {
+            const auto names = driver.getDeviceNames(false);
+            const auto preferred = names[driver.getDefaultDeviceIndex(false)];
+            auto alternative = outputOnly;
+            for (const auto &name : names) {
+                if (name == preferred)
+                    continue;
+                alternative.outputDeviceName = name;
+                if (openOutput(alternative).isEmpty())
+                    return true;
+            }
+            return false;
+        };
+        auto *const initialDriver = manager.getCurrentDeviceTypeObject();
+        if (initialDriver && tryOtherOutputs(*initialDriver))
+            return {};
+        // The user has no driver preference. Try the remaining drivers without letting JUCE
+        // auto-open a device during the type switch. Each attempt below opens output only.
+        if (store.get("audio.driverType").get<std::string>().empty() && requested.inputDeviceName.isEmpty()) {
+            const juce::AudioDeviceManager::AudioDeviceSetup empty;
+            for (auto *driver : manager.getAvailableDeviceTypes()) {
+                if (driver == initialDriver || driver->getDeviceNames(false).isEmpty())
+                    continue;
+                (void)manager.initialise(0, 0, nullptr, false, {}, &empty);
+                manager.setCurrentAudioDeviceType(driver->getTypeName(), false);
+                if (openOutput(outputOnly).isEmpty() || tryOtherOutputs(*driver))
+                    return {};
+            }
+        }
+    }
+    // SC-375: keep an explicitly configured, permitted input if only the output is unavailable.
     const auto output = setup.outputDeviceName.isNotEmpty() ? "\"" + setup.outputDeviceName + "\""
                                                             : juce::String("the system's output");
-    auto inputOnly = setup;
-    inputOnly.outputDeviceName = {};
     juce::String input;
-    if (manager.initialise(2, 0, nullptr, true, {}, &inputOnly).isEmpty() && manager.getCurrentAudioDevice() != nullptr) {
-        input = manager.getAudioDeviceSetup().inputDeviceName;
-        (void)useChannelConfig(manager, store);
+    if (requested.inputDeviceName.isNotEmpty()) {
+        auto inputOnly = requested;
+        inputOnly.outputDeviceName.clear();
+        if (manager.initialise(2, 0, nullptr, true, {}, &inputOnly).isEmpty() && manager.getCurrentAudioDevice() != nullptr) {
+            input = manager.getAudioDeviceSetup().inputDeviceName;
+            (void)useChannelConfig(manager, store);
+        }
     }
     return "The audio output " + output + " could not be opened: " + error +
            (input.isNotEmpty() ? " The input \"" + input + "\" is open." : juce::String()) +
            " Choose an output in Settings > Audio.";
 }
-juce::String openDefaultInput(juce::AudioDeviceManager &manager, const settings::AppSettings &store, juce::String &opened) {
-    auto *device = manager.getCurrentAudioDevice();
-    auto *type = manager.getCurrentDeviceTypeObject();
-    if (device != nullptr && device->getActiveInputChannels().countNumberOfSetBits() > 0) {
-        opened = manager.getAudioDeviceSetup().inputDeviceName;
+juce::String openRecordingInput(juce::AudioDeviceManager &manager, const settings::AppSettings &store) {
+    const juce::String configured(store.get("audio.inputDevice").get<std::string>());
+    if (configured == kNoInputDevice)
+        return "Choose an audio input in Settings > Audio before recording.";
+    if (const auto *device = manager.getCurrentAudioDevice(); device != nullptr && !device->getActiveInputChannels().isZero() &&
+        (configured.isEmpty() || configured == manager.getAudioDeviceSetup().inputDeviceName))
         return {};
-    }
+    (void)manager.getAvailableDeviceTypes();
+    auto *type = manager.getCurrentDeviceTypeObject();
     if (type == nullptr)
         return "No audio driver is open.";
     const auto names = type->getDeviceNames(true);
     if (names.isEmpty())
         return "This computer has no audio input to record from.";
-    const auto chosen = names[juce::jmax(0, type->getDefaultDeviceIndex(true))];
+    const auto index = type->getDefaultDeviceIndex(true);
+    const auto chosen = configured.isNotEmpty() ? configured : names[juce::isPositiveAndBelow(index, names.size()) ? index : 0];
     auto setup = manager.getAudioDeviceSetup();
     const auto before = setup;
     setup.inputDeviceName = chosen;
-    setup.useDefaultInputChannels = true;
-    if (auto error = manager.setAudioDeviceSetup(setup, true); error.isNotEmpty()) {
+    setup.useDefaultInputChannels = false;
+    setup.inputChannels.clear();
+    setup.inputChannels.setRange(0, 2, true);
+    auto error = manager.setAudioDeviceSetup(setup, true);
+    if (error.isEmpty())
+        error = useChannelConfig(manager, store);
+    if (error.isNotEmpty()) {
         (void)manager.setAudioDeviceSetup(before, true);
         return "The input \"" + chosen + "\" could not be opened: " + error;
     }
-    opened = chosen;
-    return useChannelConfig(manager, store);
+    if (const auto *device = manager.getCurrentAudioDevice(); device == nullptr || device->getActiveInputChannels().isZero())
+        return "Enable an input channel in Settings > Audio before recording.";
+    return {};
 }
 AudioDevicePage::ChannelButtons::ChannelButtons() {
     setTitle("Channel Configuration");
@@ -209,6 +398,20 @@ AudioDevicePage::AudioDevicePage(juce::AudioDeviceManager &manager, settings::Ap
         // SC-383: No Device is kept as itself, apart from the empty name of the system's input.
         std::string why;
         const bool none = input_.getSelectedId() == 1;
+        const auto permission = audioInputPermission();
+        if (!none && permission != AudioInputPermission::granted) {
+            // Save the choice without opening the device or invoking an OS prompt from Settings.
+            if (!settings_.set("audio.inputDevice", input_.getText().toStdString(), {settings::Actor::User, {}, 0}, why) ||
+                !settings_.save(why)) {
+                error_ = juce::String::fromUTF8(why.c_str());
+            } else {
+                error_ = permission == AudioInputPermission::notDetermined
+                             ? "The input is saved. ADI will ask for microphone access when you record."
+                             : "The input is saved. Allow ADI to use the microphone in System Settings before recording.";
+            }
+            refresh();
+            return;
+        }
         if (none)
             (void)settings_.set("audio.inputDevice", std::string(kNoInputDevice), {settings::Actor::User, {}, 0}, why);
         apply([none, this](auto &setup) { setup.inputDeviceName = none ? juce::String() : input_.getText(); });
@@ -369,6 +572,8 @@ void AudioDevicePage::closeConfig() {
 void AudioDevicePage::apply(const std::function<void(juce::AudioDeviceManager::AudioDeviceSetup &)> &change) {
     auto setup = manager_.getAudioDeviceSetup();
     change(setup);
+    if (audioInputPermission() != AudioInputPermission::granted)
+        setup.inputDeviceName.clear();
     error_ = manager_.setAudioDeviceSetup(setup, true);
     // Another device opens with the channels its own record keeps in use (N20).
     if (error_.isEmpty())
@@ -388,7 +593,8 @@ void AudioDevicePage::refresh() {
         driver_.addItem(type->getTypeName(), id++);
     driver_.setText(manager_.getCurrentAudioDeviceType(), juce::dontSendNotification);
     const auto setup = manager_.getAudioDeviceSetup();
-    auto devices = [&setup](juce::ComboBox &box, juce::AudioIODeviceType *type, bool inputs) {
+    const juce::String keptInput(settings_.get("audio.inputDevice").get<std::string>());
+    auto devices = [&setup, &keptInput](juce::ComboBox &box, juce::AudioIODeviceType *type, bool inputs) {
         box.clear(juce::dontSendNotification);
         box.addItem("No Device", 1);
         if (type == nullptr)
@@ -396,8 +602,9 @@ void AudioDevicePage::refresh() {
         int item = 2;
         for (const auto &name : type->getDeviceNames(inputs))
             box.addItem(name, item++);
-        const auto &chosen = inputs ? setup.inputDeviceName : setup.outputDeviceName;
-        if (chosen.isEmpty())
+        const auto &chosen = inputs ? (setup.inputDeviceName.isEmpty() ? keptInput : setup.inputDeviceName)
+                                    : setup.outputDeviceName;
+        if (chosen.isEmpty() || (inputs && chosen == kNoInputDevice))
             box.setSelectedId(1, juce::dontSendNotification);
         else
             box.setText(chosen, juce::dontSendNotification);

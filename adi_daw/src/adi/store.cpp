@@ -610,7 +610,8 @@ std::unique_ptr<Store> Store::openForHeadlessApply(const std::filesystem::path& 
 }
 
 std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, StoreError& err,
-                                           bool readOnly, bool exclusive) {
+                                           bool readOnly, bool exclusive,
+                                           const media::FileIdentity* expectedPublished) {
     if(audio::onAudioThread){err=StoreError::CannotOpen;return nullptr;}
     std::shared_ptr<media::ProjectFileLease> lease;
     std::error_code leaseError;
@@ -622,6 +623,10 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
                 ? StoreError::ExclusiveAccessRequired : StoreError::CannotOpen;
             return nullptr;
         }
+    }
+    if (expectedPublished && (!lease || !lease->adoptPublished(*expectedPublished))) {
+        err = StoreError::CannotOpen;
+        return nullptr;
     }
     std::unique_ptr<SQLite::Database> db;
     try {

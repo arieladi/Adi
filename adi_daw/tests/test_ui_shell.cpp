@@ -5192,8 +5192,9 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             PluginCatalogueService ordinary(port);
             const auto startedFirst = started.size();
             ordinary.startup(false);
-            check(ordinary.running() && started.size() == startedFirst + 1 && started.back() == DiscoveryMode::Incremental,
-                  "without Alt the startup lists the catalogue, then runs an Incremental discovery");
+            check(ordinary.running() && ordinary.state().listing.plugins.size() == 2 &&
+                      started.size() == startedFirst + 1 && started.back() == DiscoveryMode::Incremental,
+                  "ordinary startup returns with the cached catalogue available while the background scan is running");
             finish(Outcome::Published);
             ordinary.poll();
             ordinary.stop();
@@ -22783,7 +22784,49 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
           "Arrangement Record is named as Live's and on F9 (manual 21.1) [P:recording#17]");
     auto &record = root.transport.record;
     check(record.getTitle() == "Arrangement Record" && !record.getToggleState(), "the Record switch, unlit");
+    bool inputGranted = false;
+    std::function<void(bool)> afterPermission;
+    root.prepareRecordingInput = [&](std::function<void(bool)> complete) {
+        if (inputGranted)
+            return AdiRootComponent::RecordingInput::ready;
+        afterPermission = std::move(complete);
+        return AdiRootComponent::RecordingInput::waiting;
+    };
+    root.say({});
     record.clicked({});
+    check(afterPermission && root.arrangementRecordEnabled() && !document->recording() && !document->mailbox().desiredPlaying(),
+          "the first Record waits for microphone permission before creating a take");
+    check(root.command(AppCommands::Stop), "Stop can cancel a Record waiting for permission");
+    if (auto resume = std::exchange(afterPermission, {})) {
+        inputGranted = true;
+        resume(true);
+    }
+    check(!root.arrangementRecordEnabled() && !document->recording(),
+          "a late microphone grant does not restart a recording cancelled with Stop");
+    inputGranted = false;
+    record.clicked({});
+    record.clicked({});
+    if (auto resume = std::exchange(afterPermission, {})) {
+        inputGranted = true;
+        resume(true);
+    }
+    check(!root.arrangementRecordEnabled() && !document->recording(),
+          "a second Record cancels the take before a late microphone grant");
+    inputGranted = false;
+    check(root.command(AppCommands::ArrangementRecordAlternate) && root.command(AppCommands::PlayStop) &&
+              afterPermission && !document->mailbox().desiredPlaying(),
+          "Play waits for microphone permission when starting an armed recording");
+    if (auto resume = std::exchange(afterPermission, {}))
+        resume(false);
+    check(!root.arrangementRecordEnabled() && !document->recording() && root.error() == "Microphone access was denied.",
+          "a microphone denial clears the pending recording and leaves the transport stopped");
+    root.say({});
+    record.clicked({});
+    if (auto resume = std::exchange(afterPermission, {})) {
+        inputGranted = true;
+        resume(true);
+    }
+    root.prepareRecordingInput = {};
     frame();
     check(document->recording() && record.getToggleState() && root.error() == "", "Record records; lit [P:recording#17]");
     std::array<float, 64> left{}, right{}, outL{}, outR{};
@@ -29794,6 +29837,17 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
               available("export.truePeakCeilingDb"), "the export defaults used by the Export page are editable");
     panel.showPage("File & Folder");
     check(available("files.renderFolder"), "the render folder used by Export is editable");
+    const auto *startTemplate = settings::find("files.startTemplate");
+    const auto templateFile = systemPathText(dir / "Default.adi");
+    const auto *templateRow = rowFor("files.startTemplate");
+    bool templateBrowse = false;
+    if (templateRow)
+        for (const auto *child : templateRow->getChildren())
+            if (const auto *button = dynamic_cast<const juce::TextButton *>(child))
+                templateBrowse = templateBrowse || (button->isEnabled() && button->getButtonText() == "Browse...");
+    check(startTemplate && available(startTemplate->key) && templateBrowse &&
+              panel.change(*startTemplate, templateFile) && settings.get(startTemplate->key) == templateFile,
+          "the default project template can be chosen in File & Folder Settings");
     const auto *recordFolder = settings::find("files.recordFolder");
     const auto recordPath = systemPathText(dir / "Recorded");
     check(recordFolder && available(recordFolder->key) && panel.change(*recordFolder, recordPath) &&
@@ -29811,6 +29865,8 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     panel.defaults.onClick();
     check(recordFolder && settings.get(recordFolder->key) == recordFolder->defaultValue,
           "File & Folder Restore Defaults resets the recording folder");
+    check(startTemplate && settings.get(startTemplate->key) == startTemplate->defaultValue,
+          "File & Folder Restore Defaults selects the shipped project layout again");
     check(sampleEditor && sampleEditorOpens && settings.get(sampleEditor->key) == sampleEditor->defaultValue &&
               settings.get(sampleEditorOpens->key) == "inPlace",
           "SC-213: File & Folder Restore Defaults clears the editor and restores opening in place");
@@ -30411,13 +30467,19 @@ void launchIsolation(AppCommands &commands) {
 // hardware is opened. A type that refuses inputs stands for a default input that cannot open.
 struct ListedAudioType final : juce::AudioIODeviceType {
     struct Device final : juce::AudioIODevice {
-        Device(const juce::String &out, const juce::String &in, bool refuseInput, bool outputHeld = false)
-            : AudioIODevice(out.isNotEmpty() ? out : in, "Listed"), ins(in.isNotEmpty() ? 2 : 0),
-              outs(out.isNotEmpty() ? 2 : 0),
+        Device(const juce::String &out, const juce::String &in, bool refuseInput, bool outputHeld = false,
+               double deviceRate = 48000., const juce::String &backend = "Listed Audio", bool reportsInputs = false,
+               bool largeBuffer = false)
+            : AudioIODevice(out.isNotEmpty() ? out : in, backend), ins(in.isNotEmpty() ? 2 : 0),
+              outs(out.isNotEmpty() ? 2 : 0), inclusiveInputs(reportsInputs), oversizedFirstGrant(largeBuffer), currentRate(deviceRate),
               error(refuseInput && in.isNotEmpty()   ? "The input will not open."
                     : outputHeld && out.isNotEmpty() ? "The device is in use by another program."
                                                      : "") {}
         int ins, outs;
+        bool inclusiveInputs, oversizedFirstGrant;
+        bool firstOpen = true;
+        double currentRate;
+        int currentBuffer = 256;
         juce::String error;
         juce::BigInteger activeIns, activeOuts;
         static juce::StringArray names(int count) {
@@ -30433,13 +30495,18 @@ struct ListedAudioType final : juce::AudioIODeviceType {
             return out;
         }
         juce::StringArray getOutputChannelNames() override { return names(outs); }
-        juce::StringArray getInputChannelNames() override { return names(ins); }
-        juce::Array<double> getAvailableSampleRates() override { return {44100., 48000.}; }
-        juce::Array<int> getAvailableBufferSizes() override { return {256, 512}; }
-        int getDefaultBufferSize() override { return 256; }
-        juce::String open(const juce::BigInteger &in, const juce::BigInteger &out, double, int) override {
+        juce::StringArray getInputChannelNames() override { return names(inclusiveInputs ? 2 : ins); }
+        juce::Array<double> getAvailableSampleRates() override { return {32000., 44100., 48000.}; }
+        juce::Array<int> getAvailableBufferSizes() override {
+            return oversizedFirstGrant ? juce::Array<int>{128, 384, 1024, 8192} : juce::Array<int>{256, 512};
+        }
+        int getDefaultBufferSize() override { return oversizedFirstGrant ? 8192 : 256; }
+        juce::String open(const juce::BigInteger &in, const juce::BigInteger &out, double rate, int buffer) override {
             activeIns = within(in, ins);
             activeOuts = within(out, outs);
+            currentRate = rate;
+            currentBuffer = oversizedFirstGrant && firstOpen ? 8192 : buffer;
+            firstOpen = false;
             return {};
         }
         void close() override {}
@@ -30448,18 +30515,23 @@ struct ListedAudioType final : juce::AudioIODeviceType {
         void stop() override {}
         bool isPlaying() override { return true; }
         juce::String getLastError() override { return error; }
-        int getCurrentBufferSizeSamples() override { return 256; }
-        double getCurrentSampleRate() override { return 48000.; }
+        int getCurrentBufferSizeSamples() override { return currentBuffer; }
+        double getCurrentSampleRate() override { return currentRate; }
         int getCurrentBitDepth() override { return 32; }
         juce::BigInteger getActiveOutputChannels() const override { return activeOuts; }
         juce::BigInteger getActiveInputChannels() const override { return activeIns; }
         int getOutputLatencyInSamples() override { return 0; }
         int getInputLatencyInSamples() override { return 0; }
     };
-    ListedAudioType(juce::StringArray inputs, int defaultInput, bool refuseInputs = false, bool holdOutputs = false)
-        : AudioIODeviceType("Listed Audio"), ins(std::move(inputs)), defaultIn(defaultInput), refused(refuseInputs),
+    ListedAudioType(juce::StringArray inputs, int defaultInput, bool refuseInputs = false, bool holdOutputs = false,
+                    const juce::String &backend = "Listed Audio")
+        : AudioIODeviceType(backend), ins(std::move(inputs)), defaultIn(defaultInput), refused(refuseInputs),
           held(holdOutputs) {}
     juce::StringArray ins, outs{"Speakers"};
+    juce::String unavailableOutput;
+    double nativeRate = 48000.;
+    bool reportsInactiveInputs = false, requireSafeBufferRetry = false;
+    int inputAttempts = 0;
     int defaultIn;
     bool refused, held; // held: every output is in use by another program (SC-375, the walk's A35)
     void scanForDevices() override {}
@@ -30470,20 +30542,21 @@ struct ListedAudioType final : juce::AudioIODeviceType {
     }
     bool hasSeparateInputsAndOutputs() const override { return true; }
     juce::AudioIODevice *createDevice(const juce::String &out, const juce::String &in) override {
-        return new Device(out, in, refused, held);
+        if (in.isNotEmpty())
+            ++inputAttempts;
+        return new Device(out, in, refused, held || (unavailableOutput.isNotEmpty() && out == unavailableOutput),
+                          nativeRate, getTypeName(), reportsInactiveInputs, requireSafeBufferRetry);
     }
 };
-// A16 (walk-A): a first run (no device kept) on a machine with an input opened no input, so F9 had
-// nothing to record. Live opens the system's input with its output, inputs 1/2 on (manual 17.2).
+// The first launch follows the device's rate and waits to open a microphone until recording needs it.
 void firstRunAudioInput(const std::filesystem::path &dir) {
     settings::AppSettings fresh(appdata::App::Daw, dir / "first-run-audio.json");
     auto open = [&fresh](std::unique_ptr<ListedAudioType> type, const juce::String &input, juce::String &why) {
         juce::AudioDeviceManager manager;
         manager.addAudioDeviceType(std::move(type));
-        juce::AudioDeviceManager::AudioDeviceSetup setup;
+        auto setup = audioStartupSetup(fresh);
         setup.inputDeviceName = input;
-        setup.outputDeviceName = fresh.get("audio.outputDevice").get<std::string>();
-        why = openAudioDevice(manager, setup, fresh);
+        why = openAudioDevice(manager, setup, fresh, true);
         const auto *device = manager.getCurrentAudioDevice();
         return std::make_tuple(manager.getAudioDeviceSetup().inputDeviceName,
                                device != nullptr ? device->getActiveInputChannels().countNumberOfSetBits() : -1,
@@ -30499,32 +30572,31 @@ void firstRunAudioInput(const std::filesystem::path &dir) {
            ", " + std::to_string(ins) + " in; " + why.toStdString())
               .c_str());
     {
-        // SC-381 with A16: an armed audio track opens the system's default input beside the output, 1/2 on.
+        // When recording needs an input, the default opens beside the output, inputs 1/2 on.
         juce::AudioDeviceManager manager;
         manager.addAudioDeviceType(std::make_unique<ListedAudioType>(juce::StringArray{"Microphone", "Cable Output"}, 1));
-        juce::AudioDeviceManager::AudioDeviceSetup setup;
-        setup.outputDeviceName = "Speakers";
-        (void)openAudioDevice(manager, setup, fresh);
-        juce::String opened;
-        const auto error = openDefaultInput(manager, fresh, opened);
+        const auto setup = audioStartupSetup(fresh);
+        check(setup.sampleRate == 0. && setup.bufferSize == 512 && openAudioDevice(manager, setup, fresh, false).isEmpty() &&
+                  manager.getAudioDeviceSetup().sampleRate == 48000. && manager.getAudioDeviceSetup().bufferSize == 512,
+              "first launch opens at the output's own 48 kHz with a supported 512-frame buffer");
+        const auto error = openRecordingInput(manager, fresh);
         const auto *device = manager.getCurrentAudioDevice();
-        check(error.isEmpty() && opened == "Cable Output" && device != nullptr &&
+        check(error.isEmpty() && manager.getAudioDeviceSetup().inputDeviceName == "Cable Output" && device != nullptr &&
                   device->getActiveInputChannels().countNumberOfSetBits() == 2 &&
                   manager.getAudioDeviceSetup().outputDeviceName == "Speakers",
-              ("arming opens the system's default input beside the output, inputs 1/2 on: " + error.toStdString()).c_str());
-        juce::String again;
-        check(openDefaultInput(manager, fresh, again).isEmpty() && again == "Cable Output", "an open input is left as it is");
+              ("recording opens the system's default input beside its output: " + error.toStdString()).c_str());
+        check(openRecordingInput(manager, fresh).isEmpty() && manager.getAudioDeviceSetup().inputDeviceName == "Cable Output",
+              "an open recording input is left as it is");
     }
     {
         juce::AudioDeviceManager manager;
         manager.addAudioDeviceType(std::make_unique<ListedAudioType>(juce::StringArray{}, 0));
         juce::AudioDeviceManager::AudioDeviceSetup setup;
         setup.outputDeviceName = "Speakers";
-        (void)openAudioDevice(manager, setup, fresh);
-        juce::String opened;
-        check(openDefaultInput(manager, fresh, opened).contains("no audio input") && opened.isEmpty() &&
+        (void)openAudioDevice(manager, setup, fresh, false);
+        check(openRecordingInput(manager, fresh).contains("no audio input") && manager.getAudioDeviceSetup().inputDeviceName.isEmpty() &&
                   manager.getCurrentAudioDevice() != nullptr,
-              "a machine with no input says so when a track is armed, and the output stays open");
+              "a machine with no input says so when recording is requested, and the output stays open");
     }
     const auto [chosen, chosenIns, chosenOut] =
         open(std::make_unique<ListedAudioType>(juce::StringArray{"Microphone", "Cable Output"}, 1), "Microphone", why);
@@ -30538,6 +30610,68 @@ void firstRunAudioInput(const std::filesystem::path &dir) {
     check(why.isEmpty() && stuck.isEmpty() && stuckIns == 0 && out == "Speakers",
           ("a default input that will not open leaves the output open, without an error: " + why.toStdString())
               .c_str());
+    {
+        auto type = std::make_unique<ListedAudioType>(juce::StringArray{"Microphone"}, 0);
+        type->unavailableOutput = "Speakers";
+        type->outs.add("Headphones");
+        juce::AudioDeviceManager manager;
+        manager.addAudioDeviceType(std::move(type));
+        const auto setup = audioStartupSetup(fresh);
+        check(openAudioDevice(manager, setup, fresh, true).isEmpty() &&
+                  manager.getAudioDeviceSetup().outputDeviceName == "Headphones" &&
+                  manager.getAudioDeviceSetup().inputDeviceName.isEmpty(),
+              "an unavailable system output tries another output without starting the microphone");
+    }
+    {
+        auto type = std::make_unique<ListedAudioType>(juce::StringArray{}, 0);
+        type->nativeRate = 32000.;
+        type->requireSafeBufferRetry = true;
+        juce::AudioDeviceManager manager;
+        manager.addAudioDeviceType(std::move(type));
+        const auto setup = audioStartupSetup(fresh);
+        check(openAudioDevice(manager, setup, fresh, false).isEmpty() && manager.getAudioDeviceSetup().sampleRate == 44100. &&
+                  manager.getAudioDeviceSetup().bufferSize == 384,
+              "an unsupported clock and oversized grant retry at a playable rate and the closest safe buffer");
+    }
+    {
+        juce::AudioDeviceManager manager;
+        auto preferred = std::make_unique<ListedAudioType>(juce::StringArray{"First microphone"}, 0, false, false,
+                                                           "Preferred driver");
+        auto backup = std::make_unique<ListedAudioType>(juce::StringArray{"Other microphone"}, 0, false, false,
+                                                        "Working driver");
+        auto *const first = preferred.get();
+        auto *const second = backup.get();
+        first->outs.clear();
+        second->reportsInactiveInputs = true;
+        manager.addAudioDeviceType(std::move(preferred));
+        manager.addAudioDeviceType(std::move(backup));
+        const auto setup = audioStartupSetup(fresh);
+        check(openAudioDevice(manager, setup, fresh, false).isEmpty() && manager.getCurrentAudioDeviceType() == "Working driver" &&
+                  manager.getAudioDeviceSetup().outputDeviceName == "Speakers" && first->inputAttempts == 0 &&
+                  second->inputAttempts == 0 && manager.getAudioDeviceSetup().inputDeviceName.isEmpty(),
+              "first launch finds an output on another driver without attempting either microphone");
+        first->outs.add("Line out");
+        manager.closeAudioDevice();
+        manager.setCurrentAudioDeviceType("Preferred driver", true);
+        check(manager.getAudioDeviceSetup().outputDeviceName == "Line out" && first->inputAttempts == 0,
+              "output-only channel configuration does not leave a default microphone request for another driver");
+    }
+    {
+        settings::AppSettings configured(appdata::App::Daw, dir / "saved-audio.json");
+        std::string error;
+        check(configured.set("audio.inputDevice", "Microphone", {}, error) &&
+                  configured.set("audio.sampleRate", 44100, {}, error) && configured.set("audio.bufferSize", 256, {}, error),
+              "save audio choices for a later launch");
+        juce::AudioDeviceManager manager;
+        manager.addAudioDeviceType(std::make_unique<ListedAudioType>(juce::StringArray{"Microphone", "Cable Output"}, 1));
+        const auto setup = audioStartupSetup(configured);
+        check(openAudioDevice(manager, setup, configured, false).isEmpty() &&
+                  manager.getAudioDeviceSetup().inputDeviceName.isEmpty() && configured.get("audio.inputDevice") == "Microphone" &&
+                  manager.getAudioDeviceSetup().sampleRate == 44100. && manager.getAudioDeviceSetup().bufferSize == 256,
+              "a saved input waits for permission while the saved output format is used");
+        check(openRecordingInput(manager, configured).isEmpty() && manager.getAudioDeviceSetup().inputDeviceName == "Microphone",
+              "recording after permission uses the saved microphone rather than the system default");
+    }
 }
 // SC-375 and the walk's A35: when the output cannot be opened at launch (unplugged, or held by another
 // program), the box names the device and the cause, and a free input is not dropped with it; a device
@@ -30586,7 +30720,11 @@ void heldOutputKeepsInput(const std::filesystem::path &dir) {
     manager.addAudioDeviceType(std::make_unique<ListedAudioType>(juce::StringArray{"Cable Output"}, 0, false, true));
     juce::AudioDeviceManager::AudioDeviceSetup setup;
     setup.outputDeviceName = "Speakers";
-    const auto why = openAudioDevice(manager, setup, fresh);
+    const auto noPermission = openAudioDevice(manager, setup, fresh, false);
+    check(noPermission.contains("Speakers") && manager.getCurrentAudioDevice() == nullptr,
+          "an unavailable output does not fall back to a microphone at launch");
+    setup.inputDeviceName = "Cable Output";
+    const auto why = openAudioDevice(manager, setup, fresh, true);
     std::printf("held output: \"%s\"\n", why.toRawUTF8());
     check(why.contains("Speakers") && why.contains("in use by another program"),
           "the box names the device that would not open and the cause");

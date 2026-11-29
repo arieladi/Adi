@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <system_error>
+namespace adi { class Store; }
 namespace adi::media {
 // Atomic replacement for optional app-owned cache data, same filesystem only.
 // The source is private and closed. No exclusive-copy fallback exposes partial
@@ -80,8 +81,11 @@ public:
     bool removeCreated(std::error_code&,
                        const std::function<std::error_code()>& validate = {}) noexcept;
 private:
+    friend class ::adi::Store;
     struct Impl;
     explicit ProjectFileLease(std::unique_ptr<Impl>);
+    // Adopt creation ownership only for a project just published by the Store.
+    bool adoptPublished(const FileIdentity&) noexcept;
     static std::shared_ptr<ProjectFileLease> open(const std::filesystem::path&, bool create,
                                                  bool exclusive, std::error_code&) noexcept;
     std::unique_ptr<Impl> impl_;
