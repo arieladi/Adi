@@ -104,7 +104,7 @@ The plan calls the material writes literal `clip.create`. The present `clip.crea
 
 ## Verification
 
-- `fefdb1ca8` passed all 369 suites in 272.78 s under GCC 14 Debug with Pd, WTS-01 and `ADI_WERROR=ON` using `ctest -LE performance`. All five validators passed. The run includes the occupied-slot clip ID regression and the Arrangement isolation proof. The exact-head Windows build is queued. [Windows run](https://github.com/arieladi/Adi/actions/runs/46264846212)
+- `fefdb1ca8` passed all 369 suites in 272.78 s under GCC 14 Debug with Pd, WTS-01 and `ADI_WERROR=ON` using `ctest -LE performance`. All five validators passed. The run includes the occupied-slot clip ID regression and the Arrangement isolation proof. The exact head also passed the native MSVC Debug `/WX` build with JUCE on and Pd off, the selected Windows software-render tests and the no-audio smoke test. [Windows job](https://github.com/arieladi/Adi/actions/runs/46264846212/job/141358619419)
 
 - `5ea7fdf86` passed all 369 headless suites in 273.91 s under GCC 14 Debug with Pd on, JUCE off, `ADI_WERROR=ON`, `ADI_ACCEPTANCE=ON` and `ctest -LE performance`. WTS-01 and all five repository validators passed. The rerun used the same code after reclaiming scratch disk space.
 - A new project through `ProjectDocument` recorded a 64-frame MIDI take into an authored slot with Arrangement Record off. The file reopened at 1.24 with the recorded clip. The Round 3 held window model and layout passed 238 checks against the production schema after removing the staged fixture install in a scratch copy.
