@@ -271,6 +271,8 @@ backlog; ADR-0064's six rules above apply to every item.
 
 ## MIDI and notes
 
+- Grooves and swing on clips are Live's Groove Pool: a pool in the song, a groove heard while it is on the clip, Commit Groove, a groove taken from a clip, one global amount, Live's groove files; it stays at P2 by the director's word. ADR-0277 d1, d2, ADR-0203 d7. State: planned (MI-05; SC-228, SC-240).
+- Beside the Groove Pool, later: a limit on how far a groove moves a note, a safe range near the grid, a timed stretch of selected notes with a speed-up or slow-down, and Strum. ADR-0277 d3. State: planned (MI-05 for the two groove settings); deferred (DF-W15 for the two note tools).
 - A MIDI track with no instrument is silent, as Live. ADR-0258 d17, ADR-0273 d12. State: built.
 - Every tuplet from 2 to 16 and every 128th note is stored exactly. ADR-0004 d1. State: built.
 - MPE and MPE+ at full resolution, end to end. ADR-0054 d1, d2. State: built.
