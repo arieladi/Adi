@@ -159,6 +159,7 @@ head. `origin/main` is still `411b3a5ca`, merged in round 1. `local/review-savin
 | Commit | What |
 |---|---|
 | `deb9d0db5` | `adi_agent_log_tests`: a failing child writer now prints which append failed and how long it took, and the parent prints each failing child's status, exit code and OS error. Diagnostics only, so the next failure on the build PC says whether it is the lock wait (`lockFile` in `src/adi/control/agent_log.cpp` gives up after 1 s) or the write itself. |
+| `cad72d79b` | On `local/review-saving-n3-proof` only (never to land): the old revision, to see `projectBackupRevision` fail. See "N3 proved". |
 | `69c310c69` | **Test fix:** "opening yields to the owner between slow plug-in loads" (`tests/test_ui_document.cpp`, core and window suites) compared the longest owner turn with a third of the wall time. In the full check at `6e24ab142` it printed "1220.17 ms wall, 473.95 ms longest owner turn, 22 turns, 20 loader calls": 22 turns for 20 loads, so every load had its own turn, and the longest turn was the opening or the graph (the turns that are not loads), which under the PC's load ran over 407 ms. The test was wrong in what it measured: the claim is that the owner gets its turn back between two loads. It now counts that: no turn makes more than one loader call. The times are still printed; a comment says why. |
 
 ### Checks
@@ -167,19 +168,47 @@ head. `origin/main` is still `411b3a5ca`, merged in round 1. `local/review-savin
 |---|---|---|---|
 | 07:33 to 08:11 | `6e24ab142` (round 2's end) | all | Validators passed; both builds passed. Core: **288 of 291 passed**, 3 failed: `adi_agent_log_tests` (the three child-writer lines, 2.76 s), `adi_ui_document_tests` (only "opening yields...", see `69c310c69`), `adi_warp_playback_tests` ("prime warped project"). Window: 3 of 4, `adi_ui_document_tests` failed only "opening yields...". |
 | 08:11 to 08:22 | `69c310c69` | core, filter the three failed suites | **3 of 3 passed** (`adi_warp_playback_tests` alone: load; `adi_agent_log_tests` passed in 0.74 s, so no diagnostics yet). |
+| 08:23 to 08:41 | `69c310c69` | all | **Clean.** A quiet PC (core tests in 9 min, against 24 min at 07:33). Validators passed; both builds passed (warnings as errors). Core: **291 of 291 passed** (the suite skipped in earlier rounds is counted by ctest as passed). Window: **4 of 4 passed**. `adi_agent_log_tests` and "opening yields..." passed together, as round 2 asked to see. |
+| 08:43 to 08:47 | `cad72d79b` (proof branch) | core, filter `adi_ui_document_tests` | **Failed as expected**, exactly the three lines that the old revision should fail: "a selection change is not an edit", "Play and Stop are not edits", "Redo comes back to the revision already backed up". The edit and Undo lines pass there too (the old revision also moved on them). See "N3 proved". |
+
+**N3 proved.** Branch `local/review-saving-n3-proof` (`cad72d79b`, proof only, never to land) is
+`69c310c69` with `backup::revisionOf` computing the revision as the window did before round 1's
+`1cf654653` (`sqlite3_total_changes64` and `PRAGMA data_version`). There `projectBackupRevision` fails the
+three lines above; with the fix the suite passes (the clean check at 08:41).
+
+**State of the proof at the end of round 3.** One full check (`all`) at `69c310c69` passed every suite:
+core 291 of 291, window 4 of 4. Each of this chain's fixes has a test that passes with it (the window's
+half of N6 and of the "Backup" name excepted, see below: the decisions they follow are tested), and N3 and N9
+each have a proof branch where their test fails without the fix. The chain is ready to land:
+`local/review-saving-r3` is a fast-forward of `origin/basics/review-saving-chain` (checked:
+`git merge-base --is-ancestor` holds) and does not contain either proof branch. Landing needs GitHub
+(push `local/review-saving-r3` onto `basics/review-saving-chain`, then its pull request), so it waits.
 
 ## Unfinished
 
-- One full check (`all`) on a quiet build PC, to see every suite pass in one run (see "State of the proof
-  at the end of round 2": `adi_agent_log_tests` and "opening yields..." remain, neither this chain's).
-- Next, if this chain goes on: look at why `adi_agent_log_tests`'s child writers fail on this PC (a
-  separate task, not saving's); or take this chain to land (it is a stack on
-  `origin/basics/review-saving-chain`: round 1's and round 2's commits on `local/review-saving-r2`).
-- The proof that `projectBackupRevision` fails without its fix was not run (the test needs
-  `backup::revisionOf`, which the fix adds); by reading, its first check fails on the old revision.
-- From the review's "Suspected" list, still open: a writable file in a folder that refuses new files (POSIX,
-  needs a POSIX host); macOS NFC/NFD path spellings (needs a Mac). Built: N3, the "Backup" folder name, N6,
-  N9.
+- **Land the chain** when GitHub opens: `local/review-saving-r3` (head after this log commit) onto
+  `basics/review-saving-chain`, fast-forward. Never land `local/review-saving-n9-proof` or
+  `local/review-saving-n3-proof`.
+- `adi_agent_log_tests`'s three child writers: failed in 7 of 9 full or filtered runs on this PC under load,
+  passed alone sometimes and in the quiet full check at 08:41. Not this chain's code. The test now says,
+  when it fails, which append failed and after how long (`deb9d0db5`). My reading, not yet proved: each
+  append holds the log's lock across a SQLite transaction with `synchronous=FULL`, and `lockFile` waits at
+  most 1 s, polling every 5 ms; with three processes taking turns on a loaded disk, one of them can lose
+  the lock to the other two for over a second, and its append fails. If the next failure prints a time
+  near 1000 ms, that is it; the fix would be in `src/adi/control/agent_log.cpp` (the control seat's file):
+  a longer wait, or a blocking lock with a deadline, which is fair to waiters. Not changed tonight without
+  that evidence.
+- From the review's "Suspected" list, still open: macOS NFC/NFD path spellings (needs a Mac), and **a
+  writable project in a folder that refuses new files**. Read tonight, not built: such a project opened for
+  writing fails at its first read when the file is in WAL mode (SQLite cannot make the `-wal` file; the
+  store reports it as `SchemaCorrupt`) or at the switch to WAL when it is not (`SqlError`). Opening it
+  read-only does not help by itself: SQLite reads a WAL file read-only only if its `-shm` and `-wal` exist
+  or can be made, or if it is opened as `immutable=1` (a URI the store does not use anywhere yet). A fix
+  is either (a) on a failed open for writing, check whether the folder takes a new file and if not reopen
+  read-only and immutable, with a notice like finding 1's, or (b) refuse with its own plain error ("the
+  project's folder does not accept new files"). I would take (b) first, it is small and true, and (a)
+  only if such folders turn out to be common. Can be tested on Windows too (a deny entry for adding files
+  on the folder's ACL). Built: N3, the "Backup" folder name, N6, N9.
 - `keepUnnamedProjectInPlace` (N6, the window's half) has no headless test: it is in `ui_main.cpp`'s
   application class. The decision it follows is tested.
 - No test makes the media check *refuse* a backup or a recovery: no real path loses a link in the rebase
@@ -190,7 +219,8 @@ head. `origin/main` is still `411b3a5ca`, merged in round 1. `local/review-savin
 Nothing new needs you tonight; what I decided is marked **Decided** above and is engineering (no warning for
 an audio file the song itself has lost; the full integrity check for backups and now recoveries; loop,
 metronome and punch settings alone no longer start a timed backup; the first save onto the unnamed song's
-own file keeps it there; a cancelled repeat of a first save leaves nothing rather than a silent copy).
+own file keeps it there; a cancelled repeat of a first save leaves nothing rather than a silent copy; in
+round 3, the opening test counts that each plug-in load has its own turn instead of timing the turns).
 Strike any of them. The review's own three questions stand (its log, "For the director": the
 sentence for a write-protected song; what a save does when you keep working; backups and a clock set back,
 "3b" or "3c").
