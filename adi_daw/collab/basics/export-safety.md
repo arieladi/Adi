@@ -89,3 +89,12 @@ The remote `gemini/log` ended at the 28 November entry when fetched. These check
 - The preset fixture reproduced two failures. Save Preset entered the plug-in SDK and wrote into the User Library while Export was locked. Save Preset and Save Default share the early refusal before state capture or file writes. The positive control saved a preset after Export.
 
 Item 1 is **PR requested** at `2b99a171c`. The Linux Debug build compiled with warnings as errors. Focused runs passed 10/10 hosted-editor checks, 8/8 app-admission checks, the document gate and preset fixture, and 19/19 project-file checks. The complete `ctest -LE performance` run was 383/384 with `DISPLAY` unset. The Link playback fixture hit three timing checks under parallel load and passed its isolated rerun on the same build.
+
+### Item 2 · Named refusals before the render writes audio
+
+- The renderer reproduced three failures in ten checks. Foreground Export now names a track with live Monitor In, armed Auto, or an enabled authored hardware audio output. The controls covered internal resampling, unarmed Auto, a disabled hardware route, and exact PCM for an unrelated stem.
+- The app probe reproduced seven failures in twenty checks. All and Selected preserve the tracks requested for admission. PCM jobs use only the audio stems. A hardware-only selection shows the track's name on the Export page. The final destination confirmation checks the same membership against current routing, including a route added while choosing the destination.
+- Direct foreground Freeze reproduced one failure in thirty-three checks. It now checks admission against the pinned project before creating render stages or loading devices. The independent Plain track still passes its exact PCM check.
+- The saved-state allocation fixture reproduced two failures in sixty checks. Export and Freeze now name the plug-in when allocating memory for restoreState or its saved blob fails. The fixture checks that the device never processes PCM and no output is published.
+
+Item 2 is **PR requested** at `e446bcd2a`. The five focused headless suites passed. The routing probe passed 10/10, batch admission 20/20, direct Freeze 33/33, and saved-state restore 60/60. The complete Linux Debug build compiled with warnings as errors. With `DISPLAY` unset, `ctest -LE performance` passed 385/385 in 435.36 seconds, including the window suites.
