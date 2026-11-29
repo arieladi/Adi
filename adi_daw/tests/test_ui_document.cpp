@@ -10,6 +10,8 @@
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/sampler_declarations.hpp"
+#include "adi/sampler_layers.hpp"
 #include "adi/settings/store.hpp"
 #include "adi/ui/playback_problems.hpp"
 #include "adi/ui/plugin_hold_off.hpp"
@@ -1823,6 +1825,158 @@ void devicePresetRoundTrip(const std::filesystem::path &dir) {
     check(markerUndo && recalledMarkers().frames == std::vector<std::size_t>{128},
           "SC-482: one Undo restores the previously authored preset marker role");
     recall->release();
+}
+
+constexpr std::int64_t samplerPresetTrack = 2;
+
+std::unique_ptr<ui::ProjectDocument> openSamplerPresetProject(const std::filesystem::path &path) {
+    std::string error;
+    auto document = ui::ProjectDocument::open(path, true, device::withBuiltinDevices(), error);
+    if (!document)
+        return {};
+    document->session().graph().setFadeFrames(0);
+    document->prepare(48000, 64);
+    std::vector<OpRequest> ops(3);
+    ops[0].opType = "clip.create";
+    ops[0].payload = {{"id", 1}, {"track", samplerPresetTrack}, {"kind", "midi"},
+                      {"pos", 0}, {"length", textproj::kWhole}};
+    ops[1].opType = "note.insert";
+    ops[1].payload = {{"clip", 1}, {"note", 1}, {"start", 0}, {"dur", textproj::kPPQ / 96},
+                      {"key", 60}, {"vel", 127}};
+    ops[2].opType = "note.insert";
+    ops[2].payload = {{"clip", 1}, {"note", 2}, {"start", textproj::kPPQ / 48}, {"dur", textproj::kPPQ / 96},
+                      {"key", 64}, {"vel", 127}};
+    if (!document->ops().submit(std::move(ops)).ok || !document->synchronise())
+        return {};
+    return document;
+}
+
+std::optional<ui::DevicePanelData> populateSamplerPreset(ui::ProjectDocument &document,
+                                                       const std::filesystem::path &dir) {
+    const std::string uid(device::samplerUid);
+    if (!document.insertBuiltin(uid, samplerPresetTrack, {}))
+        return {};
+    const auto deviceId = document.store().db().execAndGet("SELECT MAX(id) FROM devices").getInt64();
+    const auto loadLayer = [&](std::int32_t slot, float level) {
+        const auto path = dir / ("sampler-preset-layer-" + std::to_string(slot) + ".wav");
+        std::array<float, 256> samples{};
+        samples.fill(level);
+        {
+            audio::WavWriter writer(path, 48000, 1, audio::WavFormat::Float32);
+            writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        }
+        return document.assignSample(deviceId, slot, path, 17);
+    };
+    if (!loadLayer(1, .25f) || !loadLayer(2, -.5f))
+        return {};
+    auto zones = sampler::withLayer(sampler::freshTable(), {{"slot", 1}, {"key", {0, 61, 0, 61}}});
+    zones = sampler::withLayer(std::move(zones), {{"slot", 2}, {"key", {62, 127, 62, 127}}, {"root", 64}});
+    const auto edit = document.ops().commitPrepared(sampler::prepareZones(document.store(), deviceId, zones),
+        [](Store &store, PreparedSampleAssignment &prepared, Actor actor) {
+            return commitSampleAssignment(store, prepared, actor);
+        });
+    if (!edit.ok || !document.synchronise())
+        return {};
+    auto *runtime = document.session().instanceFor(deviceId);
+    constexpr auto volume = "1";
+    constexpr double setting = .5;
+    using engine::ParamEventKind;
+    if (!runtime ||
+        !document.parameterGesture(deviceId, volume, ParamEventKind::Begin, runtime->getParam(volume).normalized) ||
+        !document.parameterGesture(deviceId, volume, ParamEventKind::Value, setting) ||
+        !document.parameterGesture(deviceId, volume, ParamEventKind::End, setting))
+        return {};
+    document.setParameterDemand(&document, {deviceId});
+    document.tick(0);
+    const auto feed = document.parameterFeed().current();
+    if (!feed)
+        return {};
+    const auto chosen = std::find_if(feed->begin(), feed->end(),
+                                     [deviceId](const auto &entry) { return entry.id == deviceId; });
+    return chosen == feed->end() ? std::nullopt : std::optional{*chosen};
+}
+
+std::array<float, 1024> renderSamplerPreset(ui::ProjectDocument &document) {
+    std::array<float, 1024> rendered{};
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+    document.mailbox().post(ui::TransportMailbox::Command::Locate, 0);
+    document.mailbox().post(ui::TransportMailbox::Command::Play);
+    for (int block = 0; block < 16; ++block) {
+        io.streamTimeSamples = block * io.frames;
+        document.process(io);
+        std::copy(left.begin(), left.end(), rendered.begin() + block * io.frames);
+    }
+    document.mailbox().post(ui::TransportMailbox::Command::Stop);
+    io.streamTimeSamples += io.frames;
+    document.process(io);
+    return rendered;
+}
+
+void samplerPresetRoundTrip(const std::filesystem::path &dir) {
+    const auto *builtin = findBuiltin(device::samplerUid);
+    if (!builtin || !builtin->available)
+        return;
+    auto source = openSamplerPresetProject(dir / "sampler-preset-source.adi");
+    auto target = openSamplerPresetProject(dir / "sampler-preset-target.adi");
+    check(source && target, "SC-483: open source and destination Sampler preset projects");
+    if (!source || !target)
+        return;
+    const auto panel = populateSamplerPreset(*source, dir);
+    check(panel.has_value(), "SC-483: two embedded samples and their independent zones play from a loaded Sampler");
+    if (!panel)
+        return;
+    const auto expected = renderSamplerPreset(*source);
+    check(expected[100] > .1f && expected[600] < -.1f,
+          "SC-483: the lower and upper MIDI notes read different sample zones");
+    const auto library = dir / "Mapped Sampler Library";
+    std::filesystem::path saved;
+    const auto sourceHead = OpJournal(source->store()).headSeq();
+    const bool stored = source->saveDevicePreset(*panel, library, "Mapped Sampler", saved);
+    check(stored && OpJournal(source->store()).headSeq() == sourceHead,
+          "SC-483: saving a mapped Sampler preset makes no project edit");
+    if (!stored)
+        return;
+    const auto listing = preset::list(library);
+    const preset::Identity identity{"internal", std::string(device::samplerUid), {}};
+    const bool visible = listing.size() == 1 && listing.front().path == saved &&
+                         listing.front().deviceKey == preset::deviceKey(identity);
+    check(visible, "SC-483: the Browser's preset catalog lists the preset under Sampler");
+    if (!visible)
+        return;
+    auto contents = preset::read(listing.front().path);
+    check(contents.state.contains("sample:1") && contents.state.contains("sample:2") && contents.state.contains("zones") &&
+              contents.parameters.contains("1") && contents.parameters.at("1") == .5,
+          "SC-483: the preset contains both sample roles, the zone table and the edited Volume");
+    source->release();
+    source.reset();
+    check(std::filesystem::remove(dir / "sampler-preset-layer-1.wav") &&
+              std::filesystem::remove(dir / "sampler-preset-layer-2.wav"),
+          "SC-483: remove both original sources before recalling the embedded multisample");
+    const auto targetHead = OpJournal(target->store()).headSeq();
+    const auto recalled = target->loadDevicePreset(std::move(contents), samplerPresetTrack, {});
+    check(recalled != 0 && renderSamplerPreset(*target) == expected,
+          "SC-483: recalling the named preset recreates the source instrument's complete render");
+    if (recalled != 0) {
+        const auto snapshot = target->view().current();
+        const auto embedded = std::count_if(snapshot->sampleSlots.begin(), snapshot->sampleSlots.end(),
+            [recalled](const auto &slot) {
+                return slot && slot->deviceId == recalled && !slot->empty && !slot->missing &&
+                       !slot->mediaId && !slot->filePresent;
+            });
+        check(embedded == 2, "SC-483: the destination plays two embedded slots independent of source paths");
+        const bool undone = target->ops().undo().ok && target->synchronise();
+        check(undone && OpJournal(target->store()).headSeq() == targetHead,
+              "SC-483: one Undo restores the destination project history");
+        const auto afterUndo = renderSamplerPreset(*target);
+        check(std::all_of(afterUndo.begin(), afterUndo.end(), [](float sample) { return sample == 0; }),
+              "SC-483: the recalled Sampler is silent after Undo");
+    }
+    target->release();
 }
 
 void deviceDefaultPresets(const std::filesystem::path &dir) {
@@ -5865,6 +6019,11 @@ int main(int argc, char **argv) {
         largeSongResponse(speedDir.path());
         return failures != 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--sampler-preset-only") {
+        test::TempDirectory presetDir("ui_document", "sampler-preset");
+        samplerPresetRoundTrip(presetDir.path());
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--slow-open-only") {
         test::TempDirectory speedDir("ui_document", "slow-open");
         slowProjectOpen(speedDir.path());
@@ -7005,6 +7164,7 @@ int main(int argc, char **argv) {
     dropDeviceOnNewTrack(temp.path());
     dropSampleInstrument(temp.path());
     devicePresetRoundTrip(temp.path());
+    samplerPresetRoundTrip(temp.path());
     {
         test::TempDirectory hotSwapStateDir("ui_document", "hot-swap-state");
         hotSwapLiveState(hotSwapStateDir.path());
