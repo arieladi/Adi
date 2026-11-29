@@ -923,6 +923,10 @@ class AdiApplication final : public juce::JUCEApplication,
                           const std::optional<ConfirmedExportDestination> &target) {
         if (audioExport_ || !document_ || !root_ || !exportPage_)
             return;
+        if (root_->capturing()) {
+            reportAudioExport("Wait for the audio import to finish before exporting.");
+            return;
+        }
         try {
             if (const auto error = exportAdmissionError(c); !error.empty()) {
                 reportAudioExport(error);
@@ -950,7 +954,7 @@ class AdiApplication final : public juce::JUCEApplication,
             commands_->manager.commandStatusChanged();
             exportPage_->showPreparing("Stopping playback…");
             root_->status.setExportProgress(0);
-            exportWindow_->enterModalState();
+            exportWindow_->enterModalState(exportWindow_->getPeer() != nullptr);
         } catch (const std::exception &e) {
             finishAudioExport({std::string("The export could not start: ") + e.what(), {}});
         }
