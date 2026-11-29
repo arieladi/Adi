@@ -1269,10 +1269,11 @@ void steppedNativeOneShots() {
             nativeOneShotAfterIntegralTempoStep(cropped,reflected);
 }
 
-void steppedForwardNativeBeatsAndTexture(bool cropped = false) {
+void steppedNativeBeatsAndTexture(bool cropped, bool reverse = false) {
     constexpr std::uint32_t rate = 44100, frames = 6000;
     constexpr std::int64_t step = 137280, stepFrame = 525, tie = 6292, denominator = q*55;
-    constexpr auto headTick = 41*tie, sourceEnd = 40*tie;
+    const auto headTick = (reverse ? 61 : 41)*tie;
+    constexpr auto sourceEnd = 40*tie;
     const auto audibleEnd = cropped ? 24*tie : sourceEnd;
     static_assert(step*60*rate==stepFrame*q*120);
     static_assert(tie*60*rate*2==105*denominator);
@@ -1314,9 +1315,10 @@ void steppedForwardNativeBeatsAndTexture(bool cropped = false) {
                             WarpMarker{0,0},WarpMarker{3000,21*tie},WarpMarker{frames,sourceEnd}},frames);
                         if (!map) throw std::runtime_error("write the saved native Warp map");
                         SQLite::Statement media(db,"UPDATE audio_clips SET src_len_frames=?,warp_mode=?,"
-                                                   "warp_markers=? WHERE clip_id=7");
+                                                   "warp_markers=?,reverse=? WHERE clip_id=7");
                         media.bind(1,frames); media.bind(2,mode.data());
-                        media.bind(3,map.bytes.data(),static_cast<int>(map.bytes.size())); media.exec();
+                        media.bind(3,map.bytes.data(),static_cast<int>(map.bytes.size()));
+                        media.bind(4,reverse ? 1 : 0); media.exec();
                     }
                     StoreError error{};
                     f.store.reset();
@@ -1382,8 +1384,8 @@ void steppedForwardNativeBeatsAndTexture(bool cropped = false) {
                         std::all_of(pcm.begin(),from,[](double sample){return sample==0;}) &&
                         std::all_of(to,pcm.end(),[](double sample){return sample==0;});
                 };
-                std::printf("Native %s delta %d width %d [%lld,%lld): head %.8f/%.8f, held %.8f/%.8f; "
-                            "tail %.8f then %.8f, held %.8f then %.8f\n",mode.data(),delta,static_cast<int>(width),
+                std::printf("Native %s reverse %d crop %d delta %d width %d [%lld,%lld): head %.8f/%.8f, held %.8f/%.8f; "
+                            "tail %.8f then %.8f, held %.8f then %.8f\n",mode.data(),reverse,cropped,delta,static_cast<int>(width),
                             static_cast<long long>(stepFrame+start),static_cast<long long>(stepFrame+end),
                             actual[first],actual[first+1],reference[first],reference[first+1],
                             actual[exclusive-2],actual[exclusive],reference[exclusive-2],reference[exclusive]);
@@ -2385,8 +2387,12 @@ int main(int argc,char** argv) {
             }
         }
         else if(argc==2 && std::string_view(argv[1])=="--stepped-native-one-shot")steppedNativeOneShots();
-        else if(argc==2 && std::string_view(argv[1])=="--stepped-native-beats-texture")steppedForwardNativeBeatsAndTexture();
-        else if(argc==2 && std::string_view(argv[1])=="--stepped-cropped-beats-texture")steppedForwardNativeBeatsAndTexture(true);
+        else if(argc==2 && std::string_view(argv[1])=="--stepped-native-beats-texture")steppedNativeBeatsAndTexture(false);
+        else if(argc==2 && std::string_view(argv[1])=="--stepped-cropped-beats-texture")steppedNativeBeatsAndTexture(true);
+        else if(argc==2 && std::string_view(argv[1])=="--stepped-reverse-beats-texture") {
+            steppedNativeBeatsAndTexture(false,true);
+            steppedNativeBeatsAndTexture(true,true);
+        }
         else if(argc==2 && std::string_view(argv[1])=="--fixed-reverse-end-only")reverseNativeEndAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-native-wrap")steppedNativeWarpLoops();
         else if(argc==2 && std::string_view(argv[1])=="--cross-step-native-wrap") {
@@ -2412,8 +2418,10 @@ int main(int argc,char** argv) {
                 nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ForwardNaturalAcrossStep,precision);
             }
             steppedNativeOneShots();
-            steppedForwardNativeBeatsAndTexture();
-            steppedForwardNativeBeatsAndTexture(true);
+            steppedNativeBeatsAndTexture(false);
+            steppedNativeBeatsAndTexture(true);
+            steppedNativeBeatsAndTexture(false,true);
+            steppedNativeBeatsAndTexture(true,true);
             reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();
             steppedNativeWarpLoops();
             nativeWarpLoopCrossesStep(false);nativeWarpLoopCrossesStep(true);
