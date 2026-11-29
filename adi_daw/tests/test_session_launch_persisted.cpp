@@ -67,9 +67,13 @@ struct LaunchAudioCarryTestAccess {
     }
     static bool observedStop(const LaunchAudioRuntime& runtime,const LaunchAudioClip* clip,
                              const LaunchWarpSource& pages,std::uint64_t& run) noexcept {
-        const auto& endpoint=runtime.observedStopEndpoint_;
-        run=endpoint ? endpoint->run : 0;
-        return endpoint && endpoint->clip==clip && endpoint->reader==&pages;
+        for (const auto& endpoint : runtime.observedStopEndpoint_)
+            if (endpoint && endpoint->clip==clip && endpoint->reader==&pages) {
+                run=endpoint->run;
+                return true;
+            }
+        run=0;
+        return false;
     }
     static unsigned pairedCarry(const LaunchAudioRuntime& runtime,bool captured) noexcept {
         const auto bit = [captured](const auto& ranges) {
@@ -4453,11 +4457,17 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
         static_cast<long long>(due),static_cast<long long>(dueTick),static_cast<long long>(nativePhase),delay);
 }
 
-enum class PairedCarryCase { Exact, ExistingTail, ColdPeer };
+enum class PairedCarryCase {
+    Exact, ExistingTail, ColdPeer, ImmediateStops, SplitImmediateStops, DifferentEnds, OneExplicitStop
+};
 
 void pairedCarriedRePitch(PairedCarryCase testCase) {
     const auto older = testCase == PairedCarryCase::ExistingTail;
     const auto refused = testCase == PairedCarryCase::ColdPeer;
+    const auto splitImmediate = testCase == PairedCarryCase::SplitImmediateStops;
+    const auto differentEnds = testCase == PairedCarryCase::DifferentEnds;
+    const auto oneStop = testCase == PairedCarryCase::OneExplicitStop;
+    const auto immediate = testCase == PairedCarryCase::ImmediateStops || splitImmediate || differentEnds || oneStop;
     constexpr std::int64_t olderStarts = 2100, olderStops = 2336, queueAfterOlder = 2350;
     constexpr std::int64_t olderClip = 108, olderScene = 62;
     constexpr std::int64_t due = 2400, period = 600, nextCut = 6191, tiedStop = 6600;
@@ -4488,6 +4498,8 @@ void pairedCarriedRePitch(PairedCarryCase testCase) {
             "INSERT INTO clip_launch(clip_id,ram_mode) VALUES(103,1);"
             "INSERT INTO clip_launch(clip_id,legato,ram_mode,launch_mode,launch_quant,clip_fade) VALUES"
             "(106,1,0,3,14,1),(107,1,0,3,14,1)");
+    if (immediate)
+        db.exec("UPDATE clip_launch SET legato=0,launch_mode=0,launch_quant=1 WHERE clip_id IN (106,107)");
     if (older) {
         fixture.write("older-fade.wav",rate,24'000,.375f,-.3125f);
         db.exec("INSERT INTO scenes(id,ord,name) VALUES(62,11,'Older fade');"
@@ -4614,7 +4626,7 @@ void pairedCarriedRePitch(PairedCarryCase testCase) {
     LaunchAudioDriver driver(2);
     LaunchAudioRuntime runtime(bank,{1,2},dueFrames);
     Transport transport;
-    transport.locate(5);
+    if (!immediate) transport.locate(5);
     transport.play();
     LaunchQuantization global = LaunchQuantization::None;
     unsigned admission = 0, captured = 0;
@@ -4643,7 +4655,7 @@ void pairedCarriedRePitch(PairedCarryCase testCase) {
                 admission=LaunchAudioCarryTestAccess::pairedCarry(runtime,false);
                 olderTailAtDue=LaunchAudioCarryTestAccess::hasOlderPairTail(runtime);
             }
-            if (transport.position()==nextCut)
+            if (immediate || transport.position()==nextCut)
                 captured=LaunchAudioCarryTestAccess::pairedCarry(runtime,true);
             for (std::size_t i=0;i<tracks.size();++i) {
                 float* out[2]{};
@@ -4669,7 +4681,8 @@ void pairedCarriedRePitch(PairedCarryCase testCase) {
         const auto size=static_cast<std::size_t>(frames);
         unsigned mask=0;
         for (std::size_t i=0;i<tracks.size();++i) {
-            const auto matches = [size](const auto& a,const auto& b) {
+            const auto matches = [size,immediate](const auto& a,const auto& b) {
+                if (immediate) return std::memcmp(a.data(),b.data(),size*sizeof(a.front()))==0;
                 return std::equal(a.begin(),a.begin()+static_cast<std::ptrdiff_t>(size),b.begin());
             };
             if (matches(output[i].left,oracle[i].left) && matches(output[i].right,oracle[i].right) &&
@@ -4695,6 +4708,148 @@ void pairedCarriedRePitch(PairedCarryCase testCase) {
                          std::int32_t frames,LaunchWarpPosition at,std::int64_t age) {
         mixLaunchAudioTail(io,offset,frames,clip,0,1,age,period,at);
     };
+
+    if (immediate) {
+        constexpr auto stopAt = period;
+        const auto peerStarts = differentEnds ? 10 : 0;
+        const std::array<LaunchWarpPosition,2> launch{placement(0,0),placement(peerStarts,peerStarts)};
+        for (std::size_t i=0;i<tracks.size();++i) prefetch(i,launch[i],static_cast<std::int32_t>(period));
+        require(wait([&] {return reserve(0,launch[0],static_cast<std::int32_t>(period)) &&
+                                        reserve(1,launch[1],static_cast<std::int32_t>(period));}),
+                "ordinary launch worker warms both actual independent source windows");
+        if (peerStarts) {
+            require(driver.post(std::array{LaunchRequest{LaunchRequestKind::SlotPress,1,60,targetClips[0],incarnation}}),
+                    "start one real native run slightly earlier");
+            render(peerStarts);
+            require(driver.post(std::array{LaunchRequest{LaunchRequestKind::SlotPress,2,60,targetClips[1],incarnation}}),
+                    "start the same saved crop on the peer at its different physical clock");
+            render(536-peerStarts);
+        } else {
+            postPair(60,targetClips);
+            render(536);
+        }
+        std::array<LaunchTrackStatus,2> rows{};
+        LaunchStatusHeader status{};
+        require(driver.readStatus(rows,status) && ledger.counts==std::array<std::size_t,2>{1,1} &&
+                rows[0].clip==106 && rows[1].clip==107 && rows[0].run!=rows[1].run,
+                "both distinct live faded runs own their independent readers before Stop");
+        const std::array run{rows[0].run,rows[1].run};
+        std::array<LaunchWarpPosition,2> endWindow{};
+        for (std::size_t i=0;i<tracks.size();++i) {
+            const auto& edge=ledger.edges[i][0];
+            const auto endSample=stopAt+edge.sample;
+            require(edge.sample==(i==0 ? 0 : peerStarts) && edge.fade && edge.sourceTick==start,
+                    "every actual ordinary slot start has its own exact saved body");
+            endWindow[i]=placement(edge.sample,endSample-1);
+            const auto placed=pages[i]->player().launchAt(static_cast<double>(endWindow[i].anchorTick),
+                                                         static_cast<double>(endWindow[i].anchorSourceTick));
+            bool needsPage=false;
+            pages[i]->player().sourceRanges(placed,endWindow[i].frame,endWindow[i].frame,[&](audio::WarpSourceRange range) {
+                needsPage |= range.first < (pageIds[i]+1)*8192 && range.last>pageIds[i]*8192;
+            });
+            require(placed.endFrame==endSample && needsPage && reserve(i,endWindow[i],1),
+                    "both live placements prove their true End and separate endpoint dependencies");
+            float* narrow[2]{};
+            double* wide[2]{};
+            const auto io=oracle[i].io(64,narrow,wide);
+            auto body=launch[i];
+            body.frame=536;
+            renderLaunchAudio(io,0,64,resident[i],0,1.f,536-edge.sample,body);
+        }
+        render(64);
+        require(transport.position()==stopAt && compare(64)==3 && pages[0]->underrunSamples()==0 &&
+                pages[1]->underrunSamples()==0 && ledger.counts==std::array<std::size_t,2>{1,1},
+                "the actual preceding physical body produces both independent signed resident outputs");
+        require(output[0].left[63]>0 && output[0].right[63]<0 && output[1].left[63]<0 && output[1].right[63]>0,
+                "the two actual ordinary samples have opposite signed stereo, so one witness cannot stand for both");
+        gate.evicted.store(0,std::memory_order_relaxed);
+        for (std::size_t i=0;i<tracks.size();++i) prefetch(i,{500,ticks(500),ticks(500)},500);
+        require(wait([&] {return gate.evicted.load()==3 && !reserve(0,endWindow[0],1) &&
+                                         !reserve(1,endWindow[1],1);}),
+                "real worker traffic evicts both independent raw End pages");
+        gate.armed.store(true,std::memory_order_release);
+        for (std::size_t i=0;i<tracks.size();++i) prefetch(i,endWindow[i],1);
+        require(wait([&] {return gate.held.load()>=0;}) && !reserve(0,endWindow[0],1) &&
+                !reserve(1,endWindow[1],1),"park the worker while both real End pages are still cold");
+        if (oneStop)
+            require(driver.post(std::array{stop(0)}),"post only the first immediate Stop");
+        else
+            require(driver.post(std::array{stop(0),stop(1)}),"post both immediate Stops as one actual driver batch");
+
+        const auto expected = !differentEnds && !oneStop ? 3u : 0u;
+        constexpr std::int32_t stopFrames = fadeFrames+23;
+        const auto check = [&](std::int32_t count,std::int32_t elapsed) {
+            for (std::size_t i=0;i<tracks.size();++i) {
+                oracle[i]={};
+                float* narrow[2]{};
+                double* wide[2]{};
+                const auto io=oracle[i].io(count,narrow,wide);
+                auto position=launch[i];
+                position.frame=stopAt+elapsed;
+                mixLaunchAudioTail(io,0,count,*resident[i],0,1,elapsed,stopAt-launch[i].frame,position);
+            }
+            if (peerStarts && elapsed==0) {
+                Stereo held;
+                float* narrow[2]{};
+                double* wide[2]{};
+                const auto io=held.io(count,narrow,wide);
+                auto endpoint=endWindow[1];
+                endpoint.frame++;
+                mixLaunchAudioTail(io,0,count,*resident[1],0,1,0,stopAt-launch[1].frame,endpoint);
+                require(oracle[1].left[0]!=held.left[0] || oracle[1].right[0]!=held.right[0],
+                        "the earlier actual peer Stop needs advancing PCM distinct from a held End");
+            }
+            render(count);
+            const auto same=compare(count);
+            require(same==expected && captured==expected,
+                    "both exact witnesses commit together or both ordinary reads run");
+            bool sameSum=true;
+            for (std::int32_t frame=0;frame<count;++frame) {
+                const auto k=static_cast<std::size_t>(frame);
+                sameSum=sameSum &&
+                    output[0].left[k]+output[1].left[k]==oracle[0].left[k]+oracle[1].left[k] &&
+                    output[0].right[k]+output[1].right[k]==oracle[0].right[k]+oracle[1].right[k] &&
+                    output[0].wideLeft[k]+output[1].wideLeft[k]==oracle[0].wideLeft[k]+oracle[1].wideLeft[k] &&
+                    output[0].wideRight[k]+output[1].wideRight[k]==oracle[0].wideRight[k]+oracle[1].wideRight[k];
+                if (elapsed+frame>=fadeFrames)
+                    require(output[0].left[k]==0 && output[0].right[k]==0 && output[1].left[k]==0 && output[1].right[k]==0 &&
+                            output[0].wideLeft[k]==0 && output[0].wideRight[k]==0 &&
+                            output[1].wideLeft[k]==0 && output[1].wideRight[k]==0,
+                            "both tracks remain silent after their configured outgoing Fade");
+            }
+            require(sameSum==(expected==3),"the two actual carriers produce their independent signed sum");
+        };
+        if (splitImmediate) {
+            check(1,0);
+            check(73,1);
+            check(stopFrames-74,74);
+        } else check(stopFrames,0);
+        for (std::size_t i=0;i<tracks.size();++i) {
+            const auto& edge=ledger.edges[i][1];
+            require(ledger.counts[i]==2 && edge.newClip==0 && edge.oldRun==run[i] &&
+                    edge.sample==stopAt && edge.offset==0 && edge.oldFade &&
+                    edge.explicitImmediateStopTrack==(i==0 || !oneStop) &&
+                    pages[i]->underrunSamples()==((expected&(1u<<i)) ? 0u : static_cast<unsigned>(fadeFrames)),
+                    "ordinary Stop or natural End settles on the same physical deadline and original run");
+        }
+        require(driver.readStatus(rows,status) && rows[0].clip==0 && rows[1].clip==0 &&
+                rows[0].queued.action==LaunchQueuedAction::None && rows[1].queued.action==LaunchQueuedAction::None,
+                "neither old run or queue survives the two Stop settlements");
+        oracle={};
+        render(23);
+        require(compare(23)==3 && captured==0 && ledger.counts==std::array<std::size_t,2>{2,2} &&
+                !reserve(0,endWindow[0],1) && !reserve(1,endWindow[1],1) &&
+                allocations==0 && audio::callbackFileIo==0,
+                "later callbacks stay silent while both true endpoints are still cold");
+        gate.opened.store(true,std::memory_order_release);
+        require(wait([&] {return reserve(0,endWindow[0],1) && reserve(1,endWindow[1],1);}),
+                "both independent raw dependencies can refill after stopping");
+        render(stopFrames);
+        require(compare(stopFrames)==3 && ledger.counts==std::array<std::size_t,2>{2,2} &&
+                allocations==0 && audio::callbackFileIo==0,
+                "neither stopped run returns after refill and no callback allocation or file read occurs");
+        return;
+    }
 
     postPair(10,dryClips);
     render(1883);
@@ -4914,6 +5069,13 @@ void pairedCarriedRePitch(PairedCarryCase testCase) {
                      "PASS -- paired scheduled native End Fades survive both cold pages and stop exactly");
 }
 
+
+void exactImmediatePairStops() {
+    for (const auto test : {PairedCarryCase::ImmediateStops,PairedCarryCase::SplitImmediateStops,
+                           PairedCarryCase::DifferentEnds,PairedCarryCase::OneExplicitStop})
+        pairedCarriedRePitch(test);
+    std::puts("PASS -- immediate exact-End Stop pairs carry both independent Fades together");
+}
 
 void scheduledBeatsCarryRange() {
     constexpr auto endTie = NativeLegatoGesture::HeldSixFadedGridOneShotEndResetsAcrossCut;
@@ -5335,6 +5497,7 @@ int main() {
         explicitStoppedNativeEnd();
         settledGainStoppedNativeEnd();
         exactEndStopTwoTrack();
+        exactImmediatePairStops();
         pairedCarriedRePitch(PairedCarryCase::Exact);
         pairedCarriedRePitch(PairedCarryCase::ExistingTail);
         pairedCarriedRePitch(PairedCarryCase::ColdPeer);

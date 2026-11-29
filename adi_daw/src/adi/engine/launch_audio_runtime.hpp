@@ -291,6 +291,9 @@ private:
     [[nodiscard]] TrackRanges* trackRanges(std::int64_t track) noexcept;
     [[nodiscard]] bool hasCarriedFadeCapacity(LaunchAudioDriver&, const TrackRanges&) const noexcept;
     [[nodiscard]] std::int64_t stopCaptureTrack() const noexcept;
+    [[nodiscard]] bool stopCapturePair() const noexcept;
+    [[nodiscard]] std::size_t stopCaptureIndex(std::int64_t track) const noexcept;
+    void attachPairedStopEndpoints(LaunchAudioDriver&) noexcept;
     [[nodiscard]] bool addTail(LaunchAudioDriver::Tail&, std::int32_t offset,
                                std::int32_t frames) noexcept;
     void fadeOut(LaunchAudioDriver&, const LaunchAudioProject&, const LaunchTransition&, std::int32_t offset,
@@ -325,8 +328,8 @@ private:
         std::int64_t streamEnd;
         std::array<float,2> value{};
     };
-    std::optional<StopEndpoint> stopEndpointToObserve_;
-    mutable std::optional<StopEndpoint> observedStopEndpoint_;
+    std::array<std::optional<StopEndpoint>,2> stopEndpointToObserve_{};
+    mutable std::array<std::optional<StopEndpoint>,2> observedStopEndpoint_{};
     std::uint32_t stopCaptureBpm_ = 0;
     std::int32_t stopCaptureFrames_ = 0;
     std::uint64_t stopCaptureRevision_ = 0;

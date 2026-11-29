@@ -1282,6 +1282,50 @@ std::int64_t LaunchAudioRuntime::stopCaptureTrack() const noexcept {
     return savedFadeTracks_.front() ? tracks_.front() : tracks_.back();
 }
 
+bool LaunchAudioRuntime::stopCapturePair() const noexcept {
+    return tracks_.size() == 2 && twoTrackZeroSourceDelay_ && savedFadeTracks_.front() && savedFadeTracks_.back();
+}
+
+std::size_t LaunchAudioRuntime::stopCaptureIndex(std::int64_t track) const noexcept {
+    return tracks_.empty() || track == tracks_.front() ? 0u : 1u;
+}
+
+void LaunchAudioRuntime::attachPairedStopEndpoints(LaunchAudioDriver& driver) noexcept {
+    std::array<LaunchAudioDriver::Tail*,2> persistent{};
+    for (auto& tail : std::span(driver.tails_).first(driver.tailCount_)) {
+        const auto index = stopCaptureIndex(tail.track);
+        const auto& observed = *observedStopEndpoint_[index];
+        if (tail.track != tracks_[index] || persistent[index] || tail.pinned || tail.heldEndpoint ||
+            tail.media != project_->pcmRevision() || tail.clip != observed.clip->clip() ||
+            tail.warp.frame != observed.end.frame || tail.warp.anchorTick != observed.end.anchorTick ||
+            tail.warp.anchorSourceTick != observed.end.anchorSourceTick)
+            return;
+        persistent[index] = &tail;
+    }
+    for (std::size_t index=0;index<persistent.size();++index) {
+        const auto& ranges = ranges_[index];
+        if (ranges.tailCount != 1 || ranges.carriedFade) return;
+        const auto& tail = ranges.tails.front().range;
+        const auto& observed = *observedStopEndpoint_[index];
+        if (tail.pcm != observed.clip || tail.offset != 0 || tail.fadeElapsed != 0 || tail.frames <= 0 ||
+            tail.warp.frame != observed.end.frame || tail.warp.anchorTick != observed.end.anchorTick ||
+            tail.warp.anchorSourceTick != observed.end.anchorSourceTick)
+            return;
+        const auto fade = launchFadeFrames(tail.pcm->rate());
+        if ((persistent[index] != nullptr) != (tail.frames < fade) ||
+            (persistent[index] &&
+             (persistent[index]->elapsed != tail.frames || persistent[index]->velocity != tail.velocity)))
+            return;
+    }
+    // The ordinary Stop plans already exist. Publish the two whole
+    // endpoint witnesses together after both actual transitions agree.
+    for (std::size_t index=0;index<persistent.size();++index) {
+        const auto value = observedStopEndpoint_[index]->value;
+        ranges_[index].carriedFade = TrackRanges::CarriedFade{0,value};
+        if (persistent[index]) persistent[index]->heldEndpoint = value;
+    }
+}
+
 bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const LaunchAudioRuntime& outgoing,
         LaunchBlock previous, LaunchBlock candidate, const Transport& transport, const TimedSceneLatency& latency) noexcept {
     if (active_ || outgoing.active_ || !beforeClock_ || !project_->stored() ||
@@ -1609,22 +1653,24 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
     }
     const auto frames = block.frames;
     active_ = frames > 0 && frames <= maxFrames_ && transport.playing();
-    stopEndpointToObserve_.reset();
+    stopEndpointToObserve_.fill(std::nullopt);
+    const bool pairedStop = active_ && fixedTempoBpm && stopCapturePair() && driver.tails_.size() >= 2;
     const bool twoTrackStop = active_ && fixedTempoBpm && tracks_.size() == 2 && twoTrackZeroSourceDelay_ &&
         savedFadeTracks_.front() != savedFadeTracks_.back() &&
         !driver.launcher_.hasFadedRun(savedFadeTracks_.front() ? tracks_.back() : tracks_.front());
-    stopCaptureBpm_ = active_ && project_->stored() && (tracks_.size() == 1 || twoTrackStop) && !beforeClock_ &&
+    stopCaptureBpm_ = active_ && project_->stored() && (tracks_.size() == 1 || twoTrackStop || pairedStop) && !beforeClock_ &&
         !transport.looping() && !block.preparedScene && streamSample >= 0 &&
         streamSample <= std::numeric_limits<std::int64_t>::max()-frames ? fixedTempoBpm : 0;
     stopCaptureFrames_ = stopCaptureBpm_ ? frames : 0;
     stopCaptureRevision_ = transport.revision();
     stopCaptureStreamEnd_ = stopCaptureBpm_ ? streamSample+frames : -1;
-    if (observedStopEndpoint_ &&
-        (!stopCaptureBpm_ || observedStopEndpoint_->bpm != stopCaptureBpm_ || !driver.wasPlaying_ ||
-         observedStopEndpoint_->driver != &driver || observedStopEndpoint_->end.frame != transport.position() ||
-         observedStopEndpoint_->transportRevision != stopCaptureRevision_ || observedStopEndpoint_->streamEnd != streamSample ||
-         driver.nextTimelineSample_ != transport.position() || driver.transportRevision_ != transport.revision()))
-        observedStopEndpoint_.reset();
+    for (auto& observed : observedStopEndpoint_)
+        if (observed &&
+            (!stopCaptureBpm_ || observed->bpm != stopCaptureBpm_ || !driver.wasPlaying_ ||
+             observed->driver != &driver || observed->end.frame != transport.position() ||
+             observed->transportRevision != stopCaptureRevision_ || observed->streamEnd != streamSample ||
+             driver.nextTimelineSample_ != transport.position() || driver.transportRevision_ != transport.revision()))
+            observed.reset();
     if (!active_) {
         driver.suspend();
         return;
@@ -1680,6 +1726,8 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             bool admitted = false, emitted = false;
         };
         std::array<PairedCarry,2> paired{};
+        bool pairStops = false;
+        std::array<bool,2> exactStops{};
     };
     if (streamSample < 0 || streamSample > std::numeric_limits<std::int64_t>::max() - frames) {
         observer = nullptr;
@@ -1688,6 +1736,9 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
     Context context{*this, driver, project_.get(), {}, block, follow, block.incarnation,
         followPassSeed(project_->followSeed(), driver.pass_), streamSample, frames, observerContext, observer,
         sceneObserverContext, sceneObserver, capture, transport.looping(), fixedTempoBpm};
+    context.pairStops = pairedStop && observedStopEndpoint_.front() && observedStopEndpoint_.back() &&
+        observedStopEndpoint_.front()->reader != observedStopEndpoint_.back()->reader &&
+        driver.tailCount_ == 0 && ranges_.front().tailCount == 0 && ranges_.back().tailCount == 0;
     const LaunchSink sink{&context, [](void* state, const LaunchSection& section) noexcept {
         auto& call = *static_cast<Context*>(state);
         call.runtime.add(call.driver, *call.media, section, call.block, call.offset, call.capture);
@@ -1717,6 +1768,19 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
         }
         const auto oldCount = call.driver.tailCount_;
         call.runtime.fadeOut(call.driver, *outgoing, edge, call.offset + edge.offset, call.frames);
+        if (call.pairStops && edge.explicitImmediateStopTrack && edge.newClip == 0 && edge.oldFade &&
+            edge.oldFramesUntilMusicalEnd == 0 && edge.offset == 0 && call.offset == 0) {
+            const auto index = call.runtime.stopCaptureIndex(edge.track);
+            const auto& observed = *call.runtime.observedStopEndpoint_[index];
+            const auto& rendered = call.runtime.ranges_[index];
+            if (edge.track == call.runtime.tracks_[index] && observed.clip->clip() == edge.oldClip &&
+                observed.run == edge.oldRun && observed.end.frame == edge.sample && rendered.tailCount == 1 &&
+                rendered.tails.front().range.pcm == observed.clip && observed.reader == observed.clip->warpPageReader() &&
+                observed.end.anchorTick == edge.oldClockAnchorTick &&
+                observed.end.anchorSourceTick == edge.oldClockAnchorSourceTick &&
+                call.driver.gains_.hasSettledMultiplier(edge.track,edge.oldClip,edge.oldRun,observed.multiplier))
+                call.exactStops[index] = true;
+        }
         if (carriedReset && call.driver.tailCount_ == oldCount + 1) {
             const auto& tail = call.driver.tails_.data()[oldCount];
             planned->emitted = tail.track == edge.track && tail.clip == planned->launch.target->clip &&
@@ -2186,10 +2250,17 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
     }
     for (const auto& planned : context.paired)
         if (planned.reader && !planned.admitted) planned.reader->releaseCue();
-    if (stopEndpointToObserve_ && tracks_.size() == 2 &&
-        !hasCarriedFadeCapacity(driver,*trackRanges(stopCaptureTrack())))
-        stopEndpointToObserve_.reset();
-    observedStopEndpoint_.reset();
+    if (pairedStop) {
+        if (context.exactStops.front() && context.exactStops.back())
+            attachPairedStopEndpoints(driver);
+        if (driver.tailCount_ != 0 || ranges_.front().tailCount != 0 || ranges_.back().tailCount != 0)
+            stopEndpointToObserve_.fill(std::nullopt);
+    } else if (tracks_.size() == 2) {
+        const auto track = stopCaptureTrack();
+        auto& candidate = stopEndpointToObserve_[stopCaptureIndex(track)];
+        if (candidate && !hasCarriedFadeCapacity(driver,*trackRanges(track))) candidate.reset();
+    }
+    observedStopEndpoint_.fill(std::nullopt);
 }
 
 bool LaunchAudioRuntime::hasScene(std::int64_t scene) const noexcept {
@@ -2254,9 +2325,11 @@ void LaunchAudioRuntime::fadeOut(LaunchAudioDriver& driver, const LaunchAudioPro
     LaunchAudioDriver::Tail tail{edge.track, edge.oldClip, source, 0,
         edge.oldFramesSinceStart, edge.oldVelocity * driver.gains_.currentMultiplier(edge.track, edge.oldRun),
         media.pcmRevision(), {edge.sample,edge.oldClockAnchorTick,edge.oldClockAnchorSourceTick}, pinned, sourceEnd};
-    if (observedStopEndpoint_ && edge.explicitImmediateStopTrack && edge.newClip == 0 &&
-        edge.oldFramesUntilMusicalEnd == 0 && offset == 0 && !pinned && edge.track == stopCaptureTrack()) {
-        const auto& observed = *observedStopEndpoint_;
+    const auto& priorObservation = observedStopEndpoint_[stopCaptureIndex(edge.track)];
+    if (priorObservation && edge.explicitImmediateStopTrack && edge.newClip == 0 &&
+        edge.oldFramesUntilMusicalEnd == 0 && offset == 0 && !pinned &&
+        !stopCapturePair() && edge.track == stopCaptureTrack()) {
+        const auto& observed = *priorObservation;
         const auto* rendered = trackRanges(edge.track);
         if (rendered && observed.clip == pcm && observed.reader == pcm->warpPageReader() &&
             observed.run == edge.oldRun && observed.end.frame == edge.sample && observed.end.anchorTick == edge.oldClockAnchorTick &&
@@ -2338,7 +2411,7 @@ void LaunchAudioRuntime::add(LaunchAudioDriver& driver, const LaunchAudioProject
             velocity, fadeElapsed, warp, sourceEnd, exact};
         if (stopCaptureBpm_ && offset+frames == stopCaptureFrames_ && !exact && pcm && section.run &&
             fadeElapsed >= 0 && gain.before == gain.after && pcm->stereoOutput() && pcm->latencySamples() == 0 &&
-            section.track == stopCaptureTrack()) {
+            (stopCapturePair() || section.track == stopCaptureTrack())) {
             if (const auto* reader = pcm->warpPageReader(); reader &&
                 reader->player().sourceEndsAt(section.endSourceTick) &&
                 (reader->player().isRePitch() || reader->player().isBeats() || reader->player().isTexture()) &&
@@ -2350,7 +2423,7 @@ void LaunchAudioRuntime::add(LaunchAudioDriver& driver, const LaunchAudioProject
                                                                   static_cast<double>(warp.anchorSourceTick));
                 if (placement && first >= 0 && first <= placement.endFrame &&
                     placement.endFrame-first == frames)
-                    stopEndpointToObserve_ = StopEndpoint{&driver,pcm,reader,section.run,
+                    stopEndpointToObserve_[stopCaptureIndex(section.track)] = StopEndpoint{&driver,pcm,reader,section.run,
                         {placement.endFrame,warp.anchorTick,warp.anchorSourceTick},stopCaptureBpm_,multiplier,
                         stopCaptureRevision_, stopCaptureStreamEnd_};
             }
@@ -2418,10 +2491,12 @@ void LaunchAudioRuntime::overlay(std::int64_t track, const NodeIo& node, std::sp
     io.numOut = node.channels;
     io.out = node.out;
     io.out64 = node.out64;
-    const auto* stopCandidate = stopEndpointToObserve_ && track == stopCaptureTrack() && node.blockOffset == 0 && io.numOut == 2 &&
+    const auto stopIndex = stopCaptureIndex(track);
+    const auto& stopToObserve = stopEndpointToObserve_[stopIndex];
+    const auto* stopCandidate = stopToObserve && node.blockOffset == 0 && io.numOut == 2 &&
         io.frames == stopCaptureFrames_ && ranges.tailCount == 0 &&
         ((io.out && io.out[0] && io.out[1]) || (io.out64 && io.out64[0] && io.out64[1])) ?
-        &*stopEndpointToObserve_ : nullptr;
+        &*stopToObserve : nullptr;
     auto* replace = replaces.size() >= static_cast<std::size_t>(io.frames) ? replaces.data() : nullptr;
     const auto* stop = ranges.items.data() + ranges.size;
     const auto* range = std::upper_bound(ranges.items.data(), stop, node.blockOffset,
@@ -2446,12 +2521,13 @@ void LaunchAudioRuntime::overlay(std::int64_t track, const NodeIo& node, std::sp
             const auto* reader = stopCandidate->reader;
             const auto missedBefore = reader->underrunSamples();
             std::optional<std::array<float,2>> unweighted;
-            observedStopEndpoint_.reset();
+            auto& observed = observedStopEndpoint_[stopIndex];
+            observed.reset();
             if (range->pcm->renderWarp(io,start,finish-start,warp,range->velocity,fadeElapsed,false,nullptr,&unweighted)) {
                 if (unweighted && !reader->readErrors() && reader->underrunSamples() == missedBefore &&
                     std::isfinite((*unweighted)[0]) && std::isfinite((*unweighted)[1])) {
-                    observedStopEndpoint_ = stopEndpointToObserve_;
-                    observedStopEndpoint_->value = *unweighted;
+                    observed = stopToObserve;
+                    observed->value = *unweighted;
                 }
                 continue;
             }
