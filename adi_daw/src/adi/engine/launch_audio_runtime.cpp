@@ -399,7 +399,12 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     if (((!oneShotGap || slot.fade) && !repeatedFadedGaps && resets <= explicitLimit) ||
         resets > (exactCueTickLimit-restart.tick)/step) return wraps;
     const auto gridAtEnd = scheduled && savedSpan == step && (looping || oneShotGap || untilFirst == untilEnd);
-    const auto fadesBeforeSavedEnd = scheduledFadedEnd && oneShotGap && savedSpan > step;
+    const auto fadesBeforeSavedEnd = scheduledFadedEnd && savedSpan > step &&
+        (oneShotGap || (untilFirst < untilEnd && pages.player().isRePitch()));
+    if (fadesBeforeSavedEnd && !oneShotGap &&
+        (untilEnd % tickUnits != 0 || savedSpan % tickUnits != 0 ||
+         untilEnd > exactCueTickLimit-position.anchorTick || savedSpan > exactCueTickLimit-restart.tick))
+        return wraps;
     if (scheduledFadedEnd && !gridAtEnd && !repeatedFadedGaps && !fadesBeforeSavedEnd) return wraps;
     const auto firstGridAtEnd = scheduled && looping && untilEnd == untilFirst;
     const auto savedMinimumFrames = period + (gridAtEnd ? 0 : 1);
@@ -492,15 +497,18 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
             const auto lastReset = next-period;
             const auto lastFade = repeatedFadedGaps ? lastReset+(saved.endFrame-first) : lastReset;
             const auto spills = end-lastFade < fadeFrames;
-            const auto fitsInheritedFade = oneShotGap
-                ? first-inherited.endFrame > fadeFrames : inherited.endFrame == first;
+            const auto fitsInheritedFade = oneShotGap ? first-inherited.endFrame > fadeFrames :
+                fadesBeforeSavedEnd ? inherited.endFrame == first+fadeFrames : inherited.endFrame == first;
             const auto fitsSavedFade = repeatedFadedGaps ? first+period-saved.endFrame > fadeFrames :
                 fadesBeforeSavedEnd ? saved.endFrame >= first+period+fadeFrames : saved.endFrame == first+period;
             if (!pages.player().sourceEndsAt(sourceEnd) || !fitsInheritedFade || !fitsSavedFade ||
-                period < fadeFrames || (spills && (!allowCarriedFade || oneShotGap))) return wraps;
+                period < fadeFrames || (spills && (!allowCarriedFade || oneShotGap || fadesBeforeSavedEnd))) return wraps;
             if (fadesBeforeSavedEnd) {
-                // A reset before End reads the outgoing continuation. Each
-                // subsequent body and Fade reuse this same saved placement.
+                // Both regions are cropped. Inherited PCM can extend through
+                // the first Fade, and later resets reuse one saved placement.
+                if (!oneShotGap &&
+                    (block.sampleAtTick(block.clock,position.anchorTick+untilEnd) != inherited.endFrame ||
+                     block.sampleAtTick(block.clock,restart.tick+savedSpan) != saved.endFrame)) return wraps;
                 const auto fadeEnd = first+period+fadeFrames;
                 if (fadeEnd > end) return wraps;
                 savedFadeDemand = static_cast<std::int32_t>(fadeEnd-position.frame);
