@@ -23,7 +23,7 @@ repository) asks, where that is mine to decide.
 | 217c5598d | `origin/main` merged into the chain. | |
 | 827edf922 | The zone table as the zone model spec's 3.4 asks (its items 1 to 4; see below). Zone Scale. | 16, 46 |
 | edc65f6c4 | Round Robin reset, parameter 53. | 19 |
-| (next commit) | A test: a new zone table before every block while 32 layers play allocates nothing (the spec's test 7). This log. | |
+| b66b26316 | A test: a new zone table before every block while 32 layers play allocates nothing (the spec's test 7). This log. | |
 
 **827edf922, in detail.**
 
@@ -66,6 +66,18 @@ Stopped: no grid, and starting the song restarts the cycle.
 | 217c5598d (the merge, before any change of mine) | all | core: 285 of 291 passed, 6 failed: `adi_agent_log_tests`, `adi_scan_cache_tests`, `adi_recording_commands_tests`, `adi_warp_playback_tests`, `adi_link_playback_tests`, `adi_ui_document_tests` (the last two 89 s and 602 s: timeouts and timing under load). ui: 4 of 4 passed. None of the six touches the Sampler. |
 | 827edf922 | core, filter: the five Sampler suites, `adi_param_ops*`, `adi_param_live*` and five of the six above | 9 of 12 passed. All Sampler, built-in, OneShot, sample-slot and parameter-op suites passed. Failed again: `adi_agent_log_tests` (child processes), `adi_warp_playback_tests` ("prime warped project"), `adi_link_playback_tests` (tempo history): they failed the same way on the merge before my change. `adi_scan_cache_tests` and `adi_recording_commands_tests` passed this time. |
 | edc65f6c4 | core, filter: the five Sampler suites and `adi_warp_playback_tests` | 6 of 6 passed. `adi_warp_playback_tests` passes alone: its failures above were the load. |
+| b66b26316 | **all** | core: **288 of 291 passed**, 3 failed: `adi_agent_log_tests`, `adi_link_playback_tests`, `adi_library_tests` (timeout, 120 s). ui: **4 of 4 passed** (the four window suites and the app). |
+| b66b26316 | core, filter: the three that failed | all three fail again alone: `adi_agent_log_tests` (its three child-process checks), `adi_link_playback_tests` (tempo-history checks, different ones each run), `adi_library_tests` (timeout, twice alone). |
+
+**What remains, and why I believe none of it is this work's.** `adi_agent_log_tests` and
+`adi_link_playback_tests` failed the same way on the merge 217c5598d, before any change of
+mine. `adi_library_tests` passed on that merge's full run and times out now; it builds and
+scans a media library on disk with worker threads (`tests/test_library.cpp`: the library
+index, media ops and the store) and reaches none of the files this branch changed (the
+Sampler and OneShot cores, `ParamOps`' cleared-state branch, the built-in host, the
+`DeviceInstance` interface). Not proven: whoever continues should run
+`adi_library_tests` on 217c5598d and on this head on a quiet build PC; if it passes on the
+first and times out on the second, the cause is here after all.
 
 ### Decisions taken here, and why
 
@@ -122,7 +134,8 @@ Stopped: no grid, and starting the song restarts the cycle.
 
 ## Next (in the mission's order)
 
-1. A full check (`all`) of this branch's head.
+1. `adi_library_tests` on the merge and on this head, on a quiet build PC (see "Checks").
+   Not yet run anywhere: Linux GCC/Clang and macOS.
 2. Zones: the layer list's operations (rows 21, 22, 24, 25, 28, 29) as functions over the
    table, each one `device.loadState` of `zones`.
 3. Envelopes: the auxiliary envelope with two destinations (rows 90, 91); the envelopes'
