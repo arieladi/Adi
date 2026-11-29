@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-name: Held agent MSVC verification
+name: Held agent MSVC verification (2025)
 on:
   push:
-    branches: [verify/held-agent-msvc]
+    branches: [verify/held-agent-msvc-2025]
 permissions:
   contents: read
 jobs:
   window:
-    runs-on: windows-2022
+    runs-on: windows-latest
     timeout-minutes: 45
     env:
       CXXFLAGS: /bigobj
