@@ -13,6 +13,7 @@
 #include <exception>
 #include <algorithm>
 #include <atomic>
+#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -493,10 +494,14 @@ std::uint64_t affineReversePrefixLimit(std::uint64_t sourceFrames,std::uint64_t 
         // frames from the first two nonfinal 4,096-frame input blocks.
         return 5857;
     if (sourceFrames%5 == 0 && outputFrames == sourceFrames/5*7)
-        // At 7:5 the same two input blocks emit 1,012 and 5,610.
-        return 6622;
-    if (sourceFrames%5 == 0 && (outputFrames == sourceFrames/5*6 || outputFrames == sourceFrames/5*4))
-        return 2048;
+        // The widened 6:5 and 7:5 prefixes require the nearest R3 output hop.
+        return std::fegetround() == FE_TONEAREST ? 6622 : 2048;
+    if (sourceFrames%5 == 0 && outputFrames == sourceFrames/5*6)
+        // The two input blocks emit 512 and 4,864.
+        return std::fegetround() == FE_TONEAREST ? 5376 : 2048;
+    if (sourceFrames%5 == 0 && outputFrames == sourceFrames/5*4)
+        // The two input blocks emit no startup PCM and then 3,081.
+        return 3081;
     return 0;
 }
 }

@@ -30,6 +30,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -361,19 +362,37 @@ std::vector<ReverseStereo> renderReverseAudition(Session& session, std::int32_t 
 }
 
 void savedReverseAffineAudition() {
-    for (const auto rate : {44100u,48000u}) for (const auto ratio : {reverseSixToFive,reverseFourToFive,reverseSevenToFive}) {
+    struct PrefixCase { ReverseRatio ratio; std::uint64_t prefix; };
+    constexpr std::array prefixes{PrefixCase{reverseSixToFive,5376},PrefixCase{reverseFourToFive,3081},
+                                  PrefixCase{reverseSevenToFive,6622}};
+    for (const auto rate : {44100u,48000u}) for (const auto& [ratio,prefix] : prefixes) {
         audio::WarpRenderPlan plan;
         plan.outputRate = rate;
         plan.sourceFrames = 8195;
         plan.mode = audio::WarpMode::Complex;
         const auto end = plan.sourceFrames/ratio.source*ratio.output;
         plan.anchors = {{0,0},{plan.sourceFrames,end}};
-        const auto prefix = ratio.output == 7 ? std::uint64_t{6622} : std::uint64_t{2048};
         const auto accepts = [&](std::uint32_t sourceRate) {
             return audio::canRenderReversedAffineR3Prefix(plan,sourceRate,2,plan.anchors.back().outputFrame-prefix,prefix);
         };
         check(accepts(rate) && !accepts(rate==44100 ? 48000u : 44100u),
               "the smallest exact source is admissible only at matching input and output rates");
+        if (ratio.output != 4) {
+            const auto oldMode = std::fegetround();
+            const bool changed = std::fesetround(FE_DOWNWARD)==0;
+            unsigned rawReads = 0;
+            const audio::WarpPcmReader reader{&rawReads,[](void* context,std::uint64_t,float*,std::uint32_t) {
+                ++*static_cast<unsigned*>(context);
+            }};
+            std::array<float,2> untouched{.125f,-.875f};
+            const bool shortReady = audio::canRenderReversedAffineR3Prefix(plan,rate,2,end-2048,2048);
+            const bool wideReady = accepts(rate);
+            const bool wideRendered = audio::renderReversedAffineR3Prefix(plan,reader,rate,2,end-prefix,untouched);
+            const bool restored = std::fesetround(oldMode)==0;
+            check(changed && restored && shortReady && !wideReady && !wideRendered &&
+                  rawReads==0 && untouched==std::array<float,2>{.125f,-.875f},
+                  "directed rounding keeps short 6:5 and 7:5 admission and refuses the wider worker prefix before I/O");
+        }
         ++plan.anchors.back().outputFrame;
         check(!accepts(rate),"a saved endpoint one frame off an exact ratio is refused");
         plan.sourceFrames = 8196;
@@ -394,11 +413,14 @@ void savedReverseAffineAudition() {
                         Case{0,reverseOutputFrames,false},Case{40585,257,true,32768,44100},
                         Case{38912,2048,true,32768,44100},Case{31643,5857,true,30000,44100},
                         Case{32142,5858,false,30400,44100},
-                        Case{38908,2048,true,34130,44100,reverseSixToFive},
-                        Case{38908,2048,true,34130,48000,reverseSixToFive},
-                        Case{38752,2048,true,51000,44100,reverseFourToFive},
-                        Case{38752,2048,true,51000,48000,reverseFourToFive},
-                        Case{35951,2049,false,47500,44100,reverseFourToFive},
+                        Case{32256,5376,true,31360,44100,reverseSixToFive},
+                        Case{35580,5376,true,34130,48000,reverseSixToFive},
+                        Case{32621,5377,false,31665,44100,reverseSixToFive},
+                        Case{35903,5377,false,34400,48000,reverseSixToFive},
+                        Case{37719,3081,true,51000,44100,reverseFourToFive},
+                        Case{37719,3081,true,51000,48000,reverseFourToFive},
+                        Case{34918,3082,false,47500,44100,reverseFourToFive},
+                        Case{38118,3082,false,51500,48000,reverseFourToFive},
                         Case{31010,6622,true,26880,44100,reverseSevenToFive},
                         Case{34335,6622,true,29255,48000,reverseSevenToFive},
                         Case{31142,6623,false,26975,44100,reverseSevenToFive},
@@ -522,10 +544,10 @@ void savedReverseAffineSeam() {
                           Case{35952,2048,30400,0,44100},Case{35951,2049,30400,0,44100},
                           Case{32143,5857,30400,0,44100},
                           Case{37500,257,31665,0,44100,reverseSixToFive},
-                          Case{35950,2048,31665,0,44100,reverseSixToFive},
-                          Case{39232,2048,34400,0,48000,reverseSixToFive},
-                          Case{35952,2048,47500,0,44100,reverseFourToFive},
-                          Case{39152,2048,51500,0,48000,reverseFourToFive},
+                          Case{32622,5376,31665,0,44100,reverseSixToFive},
+                          Case{35904,5376,34400,0,48000,reverseSixToFive},
+                          Case{34919,3081,47500,0,44100,reverseFourToFive},
+                          Case{38119,3081,51500,0,48000,reverseFourToFive},
                           Case{31143,6622,26975,0,44100,reverseSevenToFive},
                           Case{34468,6622,29350,0,48000,reverseSevenToFive}}) {
         SavedReverseAudition fixture(c.offset,c.count,c.sourceFrames,c.channelMode,false,c.rate,c.ratio);
