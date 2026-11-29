@@ -147,17 +147,22 @@ PreparedSampleAssignment prepareSampleInstrument(Store& store, std::int64_t trac
 namespace {
 // SC-482: Reverse and Crop (Simpler's context menu), as changed copies.
 enum class SampleProcess { Reverse, Crop };
-Payload currentSampleState(Store& store, std::int64_t device, std::int32_t slot) {
+std::optional<Payload> currentDeviceState(Store& store, std::int64_t device, const std::string& role) {
     SQLite::Statement row(store.db(), "SELECT state_hash FROM plugin_state WHERE device_id=? AND stream_role=?");
     row.bind(1, device);
-    row.bind(2, "sample:" + std::to_string(slot));
-    if (!row.executeStep()) throw std::runtime_error("the sample slot holds no sample");
+    row.bind(2, role);
+    if (!row.executeStep()) return std::nullopt;
     const auto blob = store.getStateBlob(row.getColumn(0).getString());
-    if (!blob) throw std::runtime_error("the sample slot's state is missing");
+    if (!blob) throw std::runtime_error("the device's stored state is missing");
     std::vector<std::uint8_t> bytes(blob->size());
     std::transform(blob->begin(), blob->end(), bytes.begin(),
                    [](std::byte b) { return static_cast<std::uint8_t>(b); });
     return Payload::from_cbor(bytes);
+}
+Payload currentSampleState(Store& store, std::int64_t device, std::int32_t slot) {
+    auto state = currentDeviceState(store, device, "sample:" + std::to_string(slot));
+    if (!state) throw std::runtime_error("the sample slot holds no sample");
+    return std::move(*state);
 }
 // A declared parameter's stored value, normalized, or its default.
 double storedNormal(SQLite::Database& db, std::int64_t device, const device::PdParamDecl& decl) {
@@ -392,7 +397,7 @@ PreparedSampleAssignment prepareSampleCrop(Store& store, std::int64_t device, st
     return prepareProcessed(store, device, slot, SampleProcess::Crop, rate, utc);
 }
 PreparedSampleAssignment prepareSampleSlices(Store& store, std::int64_t deviceId, std::int32_t slot,
-                                             std::span<const std::size_t> frames) {
+                                             std::span<const std::size_t> frames, OneShotSliceMode mode) {
     PreparedSampleAssignment result;
     result.deviceId = deviceId;
     try {
@@ -412,15 +417,33 @@ PreparedSampleAssignment prepareSampleSlices(Store& store, std::int64_t deviceId
             bytes.size() % (4 * static_cast<std::size_t>(channels)) != 0)
             throw std::runtime_error("the sample slot's audio is invalid");
         const std::size_t sampleFrames = bytes.size() / (4 * static_cast<std::size_t>(channels));
-        std::vector<std::size_t> slices(frames.begin(), frames.end());
-        std::sort(slices.begin(), slices.end());
-        slices.erase(std::unique(slices.begin(), slices.end()), slices.end());
-        std::erase(slices, std::size_t{0});
-        if (slices.size() > 63) throw std::runtime_error("a sample holds at most 64 slices");
-        if (!slices.empty() && slices.back() >= sampleFrames) throw std::runtime_error("a slice lies past the sample's end");
+        const auto canonical=[sampleFrames](std::span<const std::size_t> positions) {
+            std::vector<std::size_t> markers(positions.begin(),positions.end());
+            std::sort(markers.begin(),markers.end());
+            markers.erase(std::unique(markers.begin(),markers.end()),markers.end());
+            std::erase(markers,std::size_t{0});
+            if (markers.size()>63) throw std::runtime_error("a sample holds at most 64 slices");
+            if (!markers.empty() && markers.back()>=sampleFrames)
+                throw std::runtime_error("a slice lies past the sample's end");
+            return markers;
+        };
+        device::OneShotSlices updated;
+        if (const auto previous = currentDeviceState(store, deviceId, device::kOneShotSlicesRole))
+            updated=device::readOneShotSlices(*previous);
+        if (updated.mediaHash!=info.mediaHash) {
+            updated={info.mediaHash,{}};
+            if (mode==OneShotSliceMode::Transient && state.contains("slices"))
+                updated.frames=canonical(state.at("slices").get<std::vector<std::size_t>>());
+        }
+        auto markers=canonical(frames);
+        if (mode==OneShotSliceMode::Transient) updated.transientFrames=std::move(markers);
+        else updated.frames=std::move(markers);
+        if ((!updated.frames.empty() && updated.frames.back()>=sampleFrames) ||
+            (!updated.transientFrames.empty() && updated.transientFrames.back()>=sampleFrames))
+            throw std::runtime_error("a stored slice lies past the sample's end");
         result.sourceFile = media::pathUtf8(store.path());
         result.options.expectHead.emplace(OpJournal(store).headSeq());
-        addDeviceState(result, device::writeOneShotSlices({info.mediaHash, std::move(slices)}),
+        addDeviceState(result, device::writeOneShotSlices(updated),
                        device::kOneShotSlicesRole, "adi.oneshot.slices.cbor.v1");
         for (auto& request : result.requests) request.label = "Edit Slices";
         result.ok = true;

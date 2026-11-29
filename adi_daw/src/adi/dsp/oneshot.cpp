@@ -285,10 +285,11 @@ void OneShot::prepare(double rate, std::int32_t frames) {
 void OneShot::pumpMainThread() { publisher_.collect(); }
 std::shared_ptr<const OneShot::PreparedSample> OneShot::prepareSample(
     std::span<const float> audio, int channels, double rate,
-    std::span<const std::size_t> manual) {
+    std::span<const std::size_t> manual, std::span<const std::size_t> transientOverrides) {
     if (channels < 1 || channels > 2 || !std::isfinite(rate) || rate < 1000 || rate > 768000 ||
         audio.empty() || audio.size() > 16 * 1024 * 1024 ||
-        audio.size() % static_cast<std::size_t>(channels) || manual.size() > 64)
+        audio.size() % static_cast<std::size_t>(channels) || manual.size() > 64 ||
+        transientOverrides.size() > 63)
         return {};
     for (float x : audio)
         if (!std::isfinite(x))
@@ -306,6 +307,12 @@ std::shared_ptr<const OneShot::PreparedSample> OneShot::prepareSample(
     std::sort(s->manual.begin(), s->manual.end());
     s->manual.erase(std::unique(s->manual.begin(), s->manual.end()), s->manual.end());
     if (s->manual.size() > 64)
+        return {};
+    std::vector<std::size_t> authored(transientOverrides.begin(), transientOverrides.end());
+    std::sort(authored.begin(), authored.end());
+    authored.erase(std::unique(authored.begin(), authored.end()), authored.end());
+    std::erase(authored, std::size_t{0});
+    if (!authored.empty() && authored.back() >= s->frames())
         return {};
     // SC-482: one detector a Sensitivity step, all in one pass over the same
     // envelope. Step k's threshold is the old law's (level above 0.05 and
@@ -340,6 +347,19 @@ std::shared_ptr<const OneShot::PreparedSample> OneShot::prepareSample(
         envelope = .995 * envelope + .005 * level;
         if (envelope < 1e-30) {
             envelope = 0;
+        }
+    }
+    if (!authored.empty()) {
+        // Each Sensitivity changes the detected points only. Keep every
+        // authored marker at the cap and count a coincident detector once.
+        const auto detectedLimit = 64 - authored.size();
+        for (auto& detected : s->transients) {
+            std::erase_if(detected, [&](std::size_t frame) {
+                return std::binary_search(authored.begin(), authored.end(), frame);
+            });
+            detected.resize(std::min(detected.size(), detectedLimit));
+            detected.insert(detected.end(), authored.begin(), authored.end());
+            std::sort(detected.begin(), detected.end());
         }
     }
     return s;

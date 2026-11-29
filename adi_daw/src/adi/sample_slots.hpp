@@ -41,13 +41,14 @@ struct PreparedSampleAssignment {
     std::int32_t slot, double engineRate, std::int64_t importedUtc);
 [[nodiscard]] PreparedSampleAssignment prepareSampleCrop(Store&, std::int64_t device,
     std::int32_t slot, double engineRate, std::int64_t importedUtc);
-// SC-482: Slice by Manual's markers for OneShot's sample, as frames of the
-// sample (0 is always a slice and need not be given; at most 63 more, each
-// before the last frame). Adding, moving and deleting a marker are each this
-// command with the changed list; an empty list removes them all. One Undo step
-// that writes the device's `slices` role. The sample slot is unchanged.
+// SC-482: OneShot's explicit markers in Manual or in Transient mode. Supply the
+// changed source-frame list (frame 0 is implied and up to 63 others are
+// allowed). In Transient mode these positions stay across Sensitivity changes.
+// One Undo step writes only this device's slices role.
+enum class OneShotSliceMode { Manual, Transient };
 [[nodiscard]] PreparedSampleAssignment prepareSampleSlices(Store&, std::int64_t device,
-    std::int32_t slot, std::span<const std::size_t> frames);
+    std::int32_t slot, std::span<const std::size_t> frames,
+    OneShotSliceMode mode=OneShotSliceMode::Manual);
 // SC-482: Simpler's Normalize for OneShot's sample: Sample gain set so the
 // loudest sample of the file (every channel) reaches 0 dBFS, within Gain's
 // range. One Undo step, one device.setParam; the sample itself is untouched.

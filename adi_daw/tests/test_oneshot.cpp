@@ -783,6 +783,59 @@ void sliceSensitivity() {
               OneShot::transientSlices(*prepared, 100).size() == 5,
           "the window can read the slices each Sensitivity plays");
 }
+void transientMarkerOverrides() {
+    std::vector<float> clicks(24000, 0.f);
+    clicks[4800] = .03f;
+    clicks[7200] = .01f;
+    clicks[9600] = .08f;
+    clicks[14400] = .3f;
+    clicks[19200] = .9f;
+    const std::array<std::size_t, 1> manualOnly{7200};
+    const std::array<std::size_t, 2> authored{4800, 14400};
+    const auto legacy = OneShot::prepareSample(clicks, 1, 48000, manualOnly);
+    const auto merged = OneShot::prepareSample(clicks, 1, 48000, manualOnly, authored);
+    check(legacy && merged, "both prior and new Transient sample states prepare");
+    if (!legacy || !merged) return;
+    const auto first = [](const OneShot::PreparedSample& sample, int sliceBy, double sensitivity, int key) {
+        OneShot voice;
+        configure(voice);
+        set(voice, OneShot::Mode, 2);
+        set(voice, OneShot::SliceBy, sliceBy);
+        set(voice, OneShot::SliceSensitivity, sensitivity);
+        voice.prepare(48000, 64);
+        std::array<float, 64> left{}, right{};
+        float* output[]{left.data(), right.data()};
+        const engine::Event note{0, engine::EventType::NoteOn, 0, static_cast<std::uint16_t>(key), 1, 0, 1};
+        engine::NodeIo io{};
+        io.out = output; io.channels = 2; io.frames = 64; io.events = {&note, 1};
+        allocations = 0; deallocations = 0; audit = true;
+        voice.processPrepared(io, &sample, 1);
+        audit = false;
+        check(allocations == 0 && deallocations == 0, "Transient marker playback remains allocation-free");
+        return left.front();
+    };
+    check(first(*legacy, 2, 100, 38) == .08f && first(*legacy, 2, 0, 37) == .3f,
+          "a preexisting Manual marker does not enter Transient playback");
+    check(first(*merged, 2, 0, 37) == .03f && first(*merged, 2, 100, 37) == .03f &&
+              first(*merged, 2, 0, 38) == .3f && first(*merged, 2, 100, 38) == .08f,
+          "an authored hit stays audible at both sensitivities while auto hits still change");
+    check(first(*merged, 3, 0, 37) == .01f,
+          "Manual retains its own positions when Transient markers are authored");
+    check(OneShot::transientSlices(*merged, 100) == std::vector<std::size_t>{0, 4800, 9600, 14400, 19200},
+          "the detected and authored positions coincide on a single slice");
+    const std::array<std::size_t, 1> returnToAuto{14400};
+    const auto toggled = OneShot::prepareSample(clicks, 1, 48000, manualOnly, returnToAuto);
+    check(toggled && first(*toggled, 2, 0, 37) == .3f && first(*toggled, 2, 100, 37) == .03f,
+          "returning a marker to automatic lets Sensitivity hide and recover it again");
+    std::vector<float> repeated(336001, 0.f);
+    for (std::size_t at = 4800; at < repeated.size(); at += 4800)
+        repeated[at] = .9f;
+    const std::array<std::size_t, 1> late{336000};
+    const auto capped = OneShot::prepareSample(repeated, 1, 48000, {}, late);
+    const auto maximum = capped ? OneShot::transientSlices(*capped, 100) : std::vector<std::size_t>{};
+    check(maximum.size() == 64 && maximum.back() == late.front(),
+          "an authored slice near the end takes precedence at the 64-slice cap");
+}
 // SC-482: Trigger and Gate for slices, and the fades measured against the
 // slice (Mono, Poly) or against the whole region from the slice on (Thru).
 // A DC sample of 1 in four regions of 1,024; Fade in and Fade out 2 ms (96
@@ -1039,12 +1092,12 @@ void filterCircuits() {
     const double loud = through(OneShot::Clean, .4), quiet = through(OneShot::Clean, .001);
     const char *circuits[] = {"Clean", "OSR", "MS2", "SMP", "PRD"};
     for (int c = OneShot::Osr; c <= OneShot::Prd; ++c) {
-        const double clipped = through(c, .4), small = through(c, .001);
+        const double clipped = through(c, .4), quietClipped = through(c, .001);
         std::printf("METRIC filter circuit %s at Q 10: peak %.4f (Clean %.4f); quiet %.6f (Clean %.6f)\n",
-                    circuits[c], clipped, loud, small, quiet);
+                    circuits[c], clipped, loud, quietClipped, quiet);
         check(std::isfinite(clipped) && clipped < loud * .9,
               (std::string(circuits[c]) + " clips a resonant, loud tone").c_str());
-        check(std::abs(small - quiet) < quiet * .02,
+        check(std::abs(quietClipped - quiet) < quiet * .02,
               (std::string(circuits[c]) + " leaves a quiet tone as Clean does").c_str());
     }
     // Drive: the input's gain into the circuit's saturation, so harmonics.
@@ -1235,9 +1288,9 @@ void ampEnvelopeLoop() {
         return *std::max_element(x.begin() + static_cast<std::ptrdiff_t>(a),
                                  x.begin() + static_cast<std::ptrdiff_t>(b));
     };
-    const auto near = [](float x, double want) { return std::abs(x - want) < 1e-4; };
+    const auto matchesLevel = [](float x, double want) { return std::abs(x - want) < 1e-4; };
     const auto none = ampLoopNote(d, 13000);
-    check(near(none[2000], .05) && near(none[12900], .05) && lowest(none, 1000, 13000) > .0499,
+    check(matchesLevel(none[2000], .05) && matchesLevel(none[12900], .05) && lowest(none, 1000, 13000) > .0499,
           "None: a held note stays at the sustain level, as before");
     check(ampLoopNote(d, 1000, 200)[600] == 0, "None: note-off releases it");
 
@@ -1252,7 +1305,7 @@ void ampEnvelopeLoop() {
     const auto looped = ampLoopNote(d, 6000);
     std::printf("METRIC Loop: %.4f at 1100, %.6f lowest 1150..1250, %.4f highest 1500..1800\n",
                 looped[1100], lowest(looped, 1150, 1250), highest(looped, 1500, 1800));
-    check(near(looped[900], none[900]) && looped[1100] < .05 && looped[1100] > 0,
+    check(matchesLevel(looped[900], none[900]) && looped[1100] < .05 && looped[1100] > 0,
           "Loop: the same attack and decay, then the return to 0 over Loop time");
     check(lowest(looped, 1150, 1250) < 2e-3 && highest(looped, 1500, 1800) > .499,
           "Loop: from 0 the attack starts again, up to full level");
@@ -1278,7 +1331,7 @@ void ampEnvelopeLoop() {
     const auto beat = ampLoopNote(d, 13000);
     std::printf("METRIC Beat: %.4f at 5990, %.6f lowest 6200..6260, %.4f highest 6600..6800\n",
                 beat[5990], lowest(beat, 6200, 6260), highest(beat, 6600, 6800));
-    check(near(beat[3230], .05) && near(beat[5990], .05), "Beat: the sustain holds until Repeat");
+    check(matchesLevel(beat[3230], .05) && matchesLevel(beat[5990], .05), "Beat: the sustain holds until Repeat");
     check(lowest(beat, 6200, 6260) < 2e-3 && highest(beat, 6600, 6800) > .499 &&
               lowest(beat, 12200, 12260) < 2e-3,
           "Beat: every Repeat from note-on the envelope returns to 0 and starts again");
@@ -1292,11 +1345,11 @@ void ampEnvelopeLoop() {
     set(d, OneShot::AmpLoopMode, OneShot::LoopSync);
     const auto synced = ampLoopNote(d, 13000, -1, &song);
     check(lowest(synced, 3200, 3260) < 2e-3 && lowest(synced, 9200, 9260) < 2e-3 &&
-              near(synced[8990], .05),
+              matchesLevel(synced[8990], .05),
           "Sync: restarts on the song's grid of Repeat, not counted from note-on");
     song.playing = false;
     const auto stopped = ampLoopNote(d, 13000, -1, &song);
-    check(near(stopped[3230], .05) && lowest(stopped, 6200, 6260) < 2e-3,
+    check(matchesLevel(stopped[3230], .05) && lowest(stopped, 6200, 6260) < 2e-3,
           "Sync with the transport stopped counts from note-on, as Beat");
     set(d, OneShot::AmpLoopMode, OneShot::LoopNone);
 
@@ -1883,6 +1936,7 @@ void lfoTargets() {
 int main() {
     sliceKeys();
     sliceSensitivity();
+    transientMarkerOverrides();
     sliceFades();
     liveDefaults();
     legacyState();

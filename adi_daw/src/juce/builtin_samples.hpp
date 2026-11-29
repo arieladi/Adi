@@ -24,6 +24,7 @@ struct BuiltinSampleInfo {
 struct OneShotSlices {
     std::string mediaHash;
     std::vector<std::size_t> frames;
+    std::vector<std::size_t> transientFrames{};
     bool operator==(const OneShotSlices&) const = default;
 };
 [[nodiscard]] Payload writeOneShotSlices(const OneShotSlices&);

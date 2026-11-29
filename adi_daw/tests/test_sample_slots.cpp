@@ -260,8 +260,10 @@ void reverseAndCrop() {
         countAllocations = false;
         return result;
     };
-    const auto playKey = [&](int key) {
+    const auto playKey = [&](int key, bool transients = false) {
         auto voice = markerPlayer();
+        if (transients)
+            check(voice->setParam("12", ParamValue::fromNormalized(2. / 3.)), "select Transient mode");
         const auto markers = storedBytes(kOneShotSlicesRole);
         // Session reads sample then slices on reopen. The opposite order is
         // covered below with the same persisted bytes.
@@ -284,6 +286,13 @@ void reverseAndCrop() {
     check(commitSampleAssignment(*store, legacy).ok && heard(playKey(37), .15f),
           "a project with embedded markers still plays its saved positions");
     const auto legacySampleHash = stateHash("sample:1");
+    const std::array<std::size_t, 1> firstTransient{200};
+    const auto firstOverride = prepareSampleSlices(*store, device, 1, firstTransient, OneShotSliceMode::Transient);
+    check(commitSampleAssignment(*store, firstOverride).ok && heard(playKey(37, true), .5f) &&
+              heard(playKey(37), .15f) && stateHash("sample:1") == legacySampleHash,
+          "the first Transient override retains legacy Manual positions without rewriting the sample");
+    check(History(*store).undo().ok && playKey(37, true) == 0.f && heard(playKey(37), .15f),
+          "undo removes Transient overrides but keeps the old Manual positions");
     auto live = markerPlayer();
     check(live->loadState("sample:1", storedBytes("sample:1")), "live player restores legacy sample");
     ParamOps markerReplay;
@@ -359,6 +368,17 @@ void reverseAndCrop() {
           "the hand-placed slices play from their markers after the project is opened again");
     check(stateHash("sample:1") == legacySampleHash && callbackAllocations == 0,
           "reopening keeps the old PCM blob and live marker playback allocates nothing");
+    const std::array<std::size_t, 1> reopenTransient{100};
+    const auto transient = prepareSampleSlices(*store, device, 1, reopenTransient, OneShotSliceMode::Transient);
+    check(commitSampleAssignment(*store, transient).ok &&
+              readOneShotSlices(Payload::from_cbor(storedBytes(kOneShotSlicesRole))).transientFrames ==
+                  std::vector<std::size_t>{100},
+          "Transient positions round-trip in their own list in the same small role");
+    store.reset();
+    store = Store::open(directory.path() / "song.adi", error);
+    if (!store) throw std::runtime_error(toString(error));
+    check(heard(playKey(37, true), .25f) && heard(playKey(37), .5f) && stateHash("sample:1") == legacySampleHash,
+          "reopening retains Transient and Manual playback independently");
     // SC-482: Normalize. The ramp's loudest sample is 399/400 (either
     // channel), so Sample gain (canvas id 17, -48..24 dB) rises to
     // -20 log10(0.9975) dB; the sample and every other control stay.

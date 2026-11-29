@@ -266,10 +266,10 @@ class OneShot final : public DeviceInstance {
                        std::span<const std::size_t> manualSlices = {});
     [[nodiscard]] static std::shared_ptr<const PreparedSample> prepareSample(
         std::span<const float> interleaved, int channels, double rate,
-        std::span<const std::size_t> manualSlices = {});
+        std::span<const std::size_t> manualSlices = {},
+        std::span<const std::size_t> transientOverrides = {});
     /// SC-482, message thread: the transient slices a prepared sample plays at
-    /// this Sensitivity (percent), frame 0 first, so the window can show them
-    /// and turn one into a slice placed by hand (prepareSampleSlices).
+    /// this Sensitivity (percent), including manually placed Transient markers.
     [[nodiscard]] static std::vector<std::size_t> transientSlices(const PreparedSample &,
                                                                   double sensitivity);
     // Sampler (DEV-21): set only before this voice engine is published by

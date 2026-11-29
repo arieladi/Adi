@@ -28,7 +28,10 @@ at another engine rate when the original file is absent. The derived profile
 is restored directly at its saved rate. Unknown CBOR fields survive a save.
 OneShot stores its hand-placed markers in the device's `slices` role (SC-482).
 The version 1 CBOR blob contains `kind=adi.oneshot.slices`, `mediaHash`, and
-`frames` (ascending source frames, frame 0 implied, at most 63 explicit markers).
+`frames` for Manual (ascending source frames, frame 0 implied, at most 63 explicit markers).
+The optional `transientFrames` list uses the same format for positions authored
+in Transient mode. They survive Sensitivity changes and take priority over
+detected hits at the 64-slice limit.
 An empty media hash denotes the default state. A matching hash with an empty
 frame list means all hand-placed markers were removed. When no matching marker
 state exists, OneShot reads the legacy `slices` field from the sample slot.

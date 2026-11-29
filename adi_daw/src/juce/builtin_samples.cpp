@@ -75,7 +75,9 @@ Payload emptyBuiltinSample(std::string_view uid,std::int32_t slot) {
     return {{"kind","adi.builtin.sample"},{"version",1},{"uid",uid},{"slot",slot},{"empty",true}};
 }
 Payload writeOneShotSlices(const OneShotSlices& slices) {
-    return {{"kind","adi.oneshot.slices"},{"version",1},{"mediaHash",slices.mediaHash},{"frames",slices.frames}};
+    Payload value={{"kind","adi.oneshot.slices"},{"version",1},{"mediaHash",slices.mediaHash},{"frames",slices.frames}};
+    if (!slices.transientFrames.empty()) value["transientFrames"]=slices.transientFrames;
+    return value;
 }
 OneShotSlices readOneShotSlices(const Payload& value) {
     const auto& kind=value.at("kind");
@@ -83,20 +85,28 @@ OneShotSlices readOneShotSlices(const Payload& value) {
         throw std::runtime_error("unsupported OneShot slice state");
     OneShotSlices slices;
     slices.mediaHash=value.at("mediaHash").get<std::string>();
-    const auto& frames=value.at("frames");
-    if (!frames.is_array() || frames.size()>63 ||
-        (slices.mediaHash.empty() ? !frames.empty() : !hashValid(slices.mediaHash)))
+    if (!slices.mediaHash.empty() && !hashValid(slices.mediaHash))
         throw std::runtime_error("invalid OneShot slice state");
-    std::size_t previous=0;
-    for (const auto& frame:frames) {
-        if (!frame.is_number_integer())
-            throw std::runtime_error("invalid OneShot slice frame");
-        const auto position=frame.get<std::uint64_t>();
-        if (position<=previous || position>=builtinSampleMaxFrames)
-            throw std::runtime_error("invalid OneShot slice frame");
-        previous=static_cast<std::size_t>(position);
-        slices.frames.push_back(previous);
-    }
+    const auto positions=[&](const Payload& encoded) {
+        if (!encoded.is_array() || encoded.size()>63 || (slices.mediaHash.empty() && !encoded.empty()))
+            throw std::runtime_error("invalid OneShot slice positions");
+        std::vector<std::size_t> frames;
+        frames.reserve(encoded.size());
+        std::size_t previous=0;
+        for (const auto& frame:encoded) {
+            if (!frame.is_number_integer())
+                throw std::runtime_error("invalid OneShot slice frame");
+            const auto position=frame.get<std::uint64_t>();
+            if (position<=previous || position>=builtinSampleMaxFrames)
+                throw std::runtime_error("invalid OneShot slice frame");
+            previous=static_cast<std::size_t>(position);
+            frames.push_back(previous);
+        }
+        return frames;
+    };
+    slices.frames=positions(value.at("frames"));
+    if (const auto transient=value.find("transientFrames"); transient!=value.end())
+        slices.transientFrames=positions(*transient);
     return slices;
 }
 BuiltinSampleInfo inspectBuiltinSample(const Payload& value) {
@@ -240,13 +250,15 @@ std::unique_ptr<PdSampleBuffer> restoreBuiltinSample(const Payload& value,double
         // only on its own source. An empty authored list is an override too.
         std::vector<std::size_t> legacySlices;
         std::span<const std::size_t> slices;
+        std::span<const std::size_t> transientOverrides;
         if (info.uid==oneShotUid && markers && markers->mediaHash==info.mediaHash) {
             slices=markers->frames;
+            transientOverrides=markers->transientFrames;
         } else if (value.contains("slices")) {
             legacySlices=value.at("slices").get<std::vector<std::size_t>>();
             slices=legacySlices;
         }
-        auto prepared=prepareOneShotSample(std::move(raw),slices);
+        auto prepared=prepareOneShotSample(std::move(raw),slices,transientOverrides);
         if(!prepared)throw std::runtime_error("OneShot sample preparation refused");
         return prepared;
     }
