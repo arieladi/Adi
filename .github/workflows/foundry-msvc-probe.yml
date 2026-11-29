@@ -14,7 +14,8 @@ jobs:
     timeout-minutes: 45
     env:
       FOUNDRY_SOURCE: 786c86ec7e18aeef5f71b40e879ac7d10177757f
-      MSYS2_ARG_CONV_EXCL: '-DCMAKE_CXX_FLAGS='
+      CXXFLAGS: /bigobj
+      MSYS2_ENV_CONV_EXCL: CXXFLAGS
     defaults:
       run:
         shell: bash
@@ -31,7 +32,14 @@ jobs:
           set -euo pipefail
           test "$(git -C s rev-parse HEAD)" = "$FOUNDRY_SOURCE"
           build="C:/b/fo-${GITHUB_RUN_ID}"
-          cmake -S s/adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_WERROR=ON -DADI_ACCEPTANCE=ON -DCMAKE_CXX_FLAGS=/bigobj
+          cmake -S s/adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_WERROR=ON -DADI_ACCEPTANCE=ON
+          configured=$(sed -n 's/^CMAKE_CXX_FLAGS:STRING=//p' "$build/CMakeCache.txt")
+          [[ "$configured" == *'/bigobj'* && "$configured" == *'/EHsc'* ]]
+          objects=()
+          for unit in session walk render wave recipe sound_record quality kit runner browser journal; do
+            objects+=("CMakeFiles/adi_foundry.dir/src/adi/foundry/$unit.cpp.obj")
+          done
+          cmake --build "$build" --parallel 3 --target "${objects[@]}"
           tests=(adi_foundry_session_tests adi_foundry_walk_tests adi_foundry_wave_tests adi_foundry_render_tests
                  adi_foundry_recipe_tests adi_foundry_quality_tests adi_foundry_kit_tests adi_foundry_run_tests
                  adi_foundry_browser_tests adi_foundry_journal_tests)
