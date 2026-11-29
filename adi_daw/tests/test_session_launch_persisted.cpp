@@ -912,6 +912,7 @@ enum class NativeLegatoGesture {
     HeldSixFadedGridOneShotInitialGapThenEndTies, HeldSixFadedGridOneShotInitialGapWithSpill,
     HeldSixFadedGridOneShotRestartsAfterEnd, HeldSixFadedGridOneShotGapsWithOverlap, HeldSixFadedGridOneShotGapsWithSpill,
     HeldOneFadedGridOneShotRestartsAfterEnd, HeldOneFadedGridOneShotGapsWithSpill,
+    HeldTwoFadedGridOneShotRestartsAfterEnd, HeldThreeFadedGridOneShotRestartsAfterEnd, HeldFourFadedGridOneShotRestartsAfterEnd,
     HeldTwoGridOneShotInitialGap, HeldThreeGridOneShotInitialGap, HeldFourGridOneShotInitialGap,
     HeldOneGridOneShotRestartsAfterEnd, HeldTwoGridOneShotRestartsAfterEnd,
     HeldThreeGridOneShotRestartsAfterEnd, HeldFourGridOneShotRestartsAfterEnd,
@@ -980,7 +981,9 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         gesture == NativeLegatoGesture::HeldOneFadedGridOneShotGapsWithSpill;
     const auto fadedBodyGapSpill = gesture == NativeLegatoGesture::HeldSixFadedGridOneShotGapsWithSpill ||
         gesture == NativeLegatoGesture::HeldOneFadedGridOneShotGapsWithSpill;
-    const auto fadedBodyGaps = singleFadedBodyGap || fadedBodyGapOverlap || fadedBodyGapSpill ||
+    const auto shortFadedGapBurst = gesture >= NativeLegatoGesture::HeldTwoFadedGridOneShotRestartsAfterEnd &&
+        gesture <= NativeLegatoGesture::HeldFourFadedGridOneShotRestartsAfterEnd;
+    const auto fadedBodyGaps = singleFadedBodyGap || shortFadedGapBurst || fadedBodyGapOverlap || fadedBodyGapSpill ||
         gesture == NativeLegatoGesture::HeldSixFadedGridOneShotRestartsAfterEnd;
     const auto fadedGridAtOneShotEnd = gridFadeSpills || fadedInitialGap || fadedBodyGaps ||
         gesture == NativeLegatoGesture::HeldSixFadedGridOneShotEndResets;
@@ -1019,7 +1022,9 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         (gesture >= NativeLegatoGesture::HeldOneEndReset && gesture <= NativeLegatoGesture::HeldSixEndResets);
     const auto singleEnd = gesture == NativeLegatoGesture::HeldOneEndReset || gesture == NativeLegatoGesture::HeldOneLoopEndReset;
     const auto gridBurst = gesture >= NativeLegatoGesture::HeldTwoGridResets && gesture <= NativeLegatoGesture::HeldSixGridResets;
-    const auto expectedResets = singleGridGap || singleFadedBodyGap ? 1u : shortGapBurst
+    const auto expectedResets = singleGridGap || singleFadedBodyGap ? 1u : shortFadedGapBurst
+        ? static_cast<unsigned>(gesture)-static_cast<unsigned>(NativeLegatoGesture::HeldTwoFadedGridOneShotRestartsAfterEnd)+2 :
+        shortGapBurst
         ? static_cast<unsigned>(gesture)-static_cast<unsigned>(NativeLegatoGesture::HeldTwoGridOneShotInitialGap)+2 :
         shortSilentGapBurst
         ? static_cast<unsigned>(gesture)-static_cast<unsigned>(NativeLegatoGesture::HeldOneGridOneShotRestartsAfterEnd)+1 :
@@ -2557,6 +2562,10 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         std::printf("PASS -- %u exact %.0f BPM native restarts across cropped one-shot silence\n",expectedResets,bpm);
         return;
     }
+    if (shortFadedGapBurst) {
+        std::printf("PASS -- %u exact %.0f BPM native restarts across complete one-shot Fades and silence\n",expectedResets,bpm);
+        return;
+    }
     std::printf("PASS -- %s native %.*s %s reused warm pages and a refused cue never replayed\n",
                 singleFadedBodyGap ? "one 120 BPM subdivision restart across complete one-shot Fades and silence" :
                 fadedBodyGaps ? "six subdivision restarts across complete one-shot Fades and silence" :
@@ -3281,6 +3290,10 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
 
 int main() {
     try {
+        for (const auto gesture : {NativeLegatoGesture::HeldTwoFadedGridOneShotRestartsAfterEnd,
+                                   NativeLegatoGesture::HeldThreeFadedGridOneShotRestartsAfterEnd,
+                                   NativeLegatoGesture::HeldFourFadedGridOneShotRestartsAfterEnd})
+            nativeManualLegato("re-pitch",gesture);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldOneFadedGridOneShotRestartsAfterEnd);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldOneFadedGridOneShotGapsWithSpill);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedGridOneShotRestartsAfterEnd);

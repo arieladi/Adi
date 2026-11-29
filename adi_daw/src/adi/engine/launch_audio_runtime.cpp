@@ -396,8 +396,7 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     // An inherited one-shot gap needs separate windows even when its resets
     // fit the explicit planner's array.
     const auto repeatedFadedGaps = scheduledFadedEnd && oneShotGap && savedSpan < step;
-    const auto singleFadedGap = repeatedFadedGaps && resets == 1;
-    if (((!oneShotGap || slot.fade) && !singleFadedGap && resets <= explicitLimit) ||
+    if (((!oneShotGap || slot.fade) && !repeatedFadedGaps && resets <= explicitLimit) ||
         resets > (exactCueTickLimit-restart.tick)/step) return wraps;
     const auto gridAtEnd = scheduled && savedSpan == step && (looping || oneShotGap || untilFirst == untilEnd);
     if (scheduledFadedEnd && !gridAtEnd && !repeatedFadedGaps) return wraps;
