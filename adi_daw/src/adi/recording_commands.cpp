@@ -286,12 +286,17 @@ std::int64_t tickAt(const engine::TempoMap& tempo,std::int64_t sample,std::uint3
         throw std::runtime_error("recording boundary cannot preserve its sample on this musical clock");
     return tick;
 }
+bool projectsRecordingSample(const engine::WarpArrangementClock& tempo, std::int64_t tick,
+                             std::int64_t sample, std::uint32_t rate) {
+    const auto held = tempo.exactPrefixSample(tick);
+    const auto projected = held ? static_cast<long double>(*held) :
+        static_cast<long double>(tempo.ticksToSeconds(tick)) * rate;
+    return std::isfinite(projected) && projected >= 0 && projected <= 0x1p50L && std::llround(projected) == sample;
+}
+
 void validatePunchBoundary(const engine::WarpArrangementClock& tempo,
                            const engine::RecordingPunchWindow::Boundary& boundary, std::uint32_t rate) {
-    const auto held = tempo.exactPrefixSample(boundary.tick);
-    const auto sample = held ? static_cast<long double>(*held) :
-        static_cast<long double>(tempo.ticksToSeconds(boundary.tick)) * rate;
-    if(!std::isfinite(sample) || sample < 0 || sample > 0x1p50L || std::llround(sample)!=boundary.sample)
+    if (!projectsRecordingSample(tempo,boundary.tick,boundary.sample,rate))
         throw std::runtime_error("the recording clock changed at a punch boundary");
 }
 
@@ -1336,9 +1341,35 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
         if(loop->tempo && loop->tempo->events!=authoredTempo.events)
             throw std::runtime_error("the project tempo changed after the loop recording started");
         const auto& tempo=loop->tempo ? *loop->tempo : authoredTempo;
-        for(const auto& pass:passes) {
-            (void)tickAt(tempo,pass.timelineStartSample,recorded.sampleRate);
-            (void)tickAt(tempo,pass.timelineEndSample,recorded.sampleRate);
+        const auto rate = recorded.sampleRate;
+        std::optional<engine::WarpArrangementClock> clock;
+        if (const auto& edges = loop->authoredEdges) {
+            clock.emplace(tempo,rate);
+            if (!edges->valid() || !projectsRecordingSample(*clock,edges->beginTick,loop->beginSample,rate) ||
+                !projectsRecordingSample(*clock,edges->endTick,loop->endSample,rate))
+                throw std::runtime_error("the recording clock changed at an authored loop edge");
+        }
+        const auto placementTick = [&](std::int64_t sample) {
+            if (!clock) return tickAt(tempo,sample,rate);
+            if (sample == loop->beginSample) return loop->authoredEdges->beginTick;
+            if (sample == loop->endSample) return loop->authoredEdges->endTick;
+            if (sample < 0 || sample > (std::int64_t{1} << 50))
+                throw std::runtime_error("recording exceeds supported timeline sample precision");
+            // A partial pass can land before its only matching tick on a slow clock.
+            const auto floor = clock->secondsToTicks(static_cast<double>(sample) / rate);
+            if (projectsRecordingSample(*clock,floor,sample,rate)) return floor;
+            if (floor < std::numeric_limits<std::int64_t>::max() &&
+                projectsRecordingSample(*clock,floor + 1,sample,rate)) return floor + 1;
+            throw std::runtime_error("recording boundary cannot preserve its sample on this musical clock");
+        };
+        const auto loopImage = [&](RecordedPiece piece, std::int64_t track, std::int64_t media,
+                                   std::optional<std::int64_t> lane = {}) {
+            piece.placementTicks = std::pair{placementTick(piece.begin), placementTick(piece.end)};
+            return recordedImage(store,tempo,piece,track,media,rate,lane);
+        };
+        for (const auto& pass : passes) {
+            (void)placementTick(pass.timelineStartSample);
+            (void)placementTick(pass.timelineEndSample);
         }
         auto sourceEdits=RecordingEdit::prepareSources(store,recorded,sources,result);
         for(auto& source:sourceEdits)
@@ -1351,10 +1382,10 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
             const auto groupStart=pass==0?std::size_t{0}:result.requests.size();
             const auto& captured=passes[pass];earliest=std::min(earliest,captured.timelineStartSample);latest=std::max(latest,captured.timelineEndSample);
             edit_plan::detail::PlacementBatch batch;
-            const auto first=tickAt(tempo,earliest,recorded.sampleRate),last=tickAt(tempo,latest,recorded.sampleRate);
+            const auto first=placementTick(earliest),last=placementTick(latest);
             auto scope=edit_plan::materialScope(trackIds,edit_plan::PlacementClock::Ticks,{first,last});
             scope.domains=edit_plan::Domains::Clips;
-            const auto startTick=tickAt(tempo,captured.timelineStartSample,recorded.sampleRate);
+            const auto startTick=placementTick(captured.timelineStartSample);
             const auto startNanos=captureStartNanos(captured.timelineStartSample,recorded.sampleRate);
             for(std::size_t track=0;track<ids.size();++track) {
                 const auto& wanted=ids[track].passes[pass];const auto trackId=recorded.tracks[track].trackId;
@@ -1374,11 +1405,11 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
                 }
                 RecordedPiece take{wanted.clip,captured.timelineStartSample,captured.timelineEndSample,captured.sourceStartFrame,name};
                 edit::RowEdits takeRows(store.db());
-                clip_edit::createImage(takeRows,recordedImage(store,tempo,take,trackId,sourceEdits[track].mediaId,recorded.sampleRate,laneId));
+                clip_edit::createImage(takeRows,loopImage(take,trackId,sourceEdits[track].mediaId,laneId));
                 OpRequest clip;clip.opType="clip.duplicate";clip.payload={{"id",wanted.clip},{"changes",takeRows.changes()}};
                 clip.targetKind="clip";clip.targetId=wanted.clip;result.requests.push_back(std::move(clip));
                 take.id=allocated.next("clips");replaceRecordedSpan(main[track],std::move(take),allocated);
-                for(const auto& piece:main[track])batch.incoming.push_back(recordedImage(store,tempo,piece,trackId,sourceEdits[track].mediaId,recorded.sampleRate));
+                for(const auto& piece:main[track])batch.incoming.push_back(loopImage(piece,trackId,sourceEdits[track].mediaId));
                 batch.clear.push_back({{trackId,std::nullopt},{first,last}});
             }
             auto prepared=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),placement,allocated,"Record");

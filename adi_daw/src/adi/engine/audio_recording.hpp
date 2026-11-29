@@ -36,6 +36,14 @@ struct AudioRecordingLoop {
     std::int64_t beginSample=0,endSample=0;
     std::uint32_t maxPasses=1024; // 1..65536; exhaustion refuses a whole callback
     std::shared_ptr<const TempoMap> tempo{}; // authored and playback clocks agreed at Arrangement admission
+    struct AuthoredEdges {
+        std::int64_t beginTick = 0, endTick = 0;
+        [[nodiscard]] constexpr bool valid() const noexcept { return beginTick >= 0 && endTick > beginTick; }
+        bool operator==(const AuthoredEdges&) const = default;
+    };
+    // Arrangement captures also own the saved musical splice, even when
+    // multiple ticks project to the same physical sample.
+    std::optional<AuthoredEdges> authoredEdges{};
 };
 struct RecordedPass {
     std::uint64_t sourceStartFrame=0,frames=0;

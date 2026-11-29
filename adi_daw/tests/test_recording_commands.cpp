@@ -1273,6 +1273,262 @@ std::vector<recording::LoopTrackIds> loopIds(const AudioRecordingResult& recorde
     }
     return result;
 }
+void setAudioRecordingBrace(Fixture& fixture,std::int64_t begin,std::int64_t end) {
+    OpRequest brace;
+    brace.opType = "transport.setLoop";
+    brace.payload = {{"on",true},{"start",begin},{"end",end}};
+    const auto result = OpJournal(*fixture.store).commit(brace);
+    if (!result.ok) throw std::runtime_error(result.error);
+}
+AudioRecordingResult captureArrangementLoop(Fixture& fixture,std::int64_t startTick,
+                                            std::int32_t frames,bool recoverable=false) {
+    constexpr std::uint32_t rate = 48000;
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*fixture.store,{},SessionSpec{2,static_cast<double>(rate),128}))
+        throw std::runtime_error(session.error());
+    AudioRecordingSpec request;
+    request.workFolder = fixture.temporary.path();
+    request.sampleRate = rate;
+    request.maxFrames = 128;
+    request.ringFrames = 4096;
+    request.targets = {{21,{0}}};
+    std::string error;
+    if (!session.configureArrangementLoopRecording(request,error) ||
+        (recoverable && !recording::configureRecovery(*fixture.store,request,error)) ||
+        !session.startRecording(request,error))
+        throw std::runtime_error(error);
+    {
+        auto block = session.beginRender();
+        if (!block.startPlayback(startTick,true)) throw std::runtime_error("start the authored loop");
+    }
+    std::array<float,128> source{};
+    for (std::size_t frame = 0; frame < source.size(); ++frame) source[frame] = Fixture::sample(frame+1);
+    const float* inputs[] = {source.data()};
+    std::array<float,256> out{};
+    float* outputs[] = {out.data(),out.data()+128};
+    AudioIo io;
+    io.in = inputs; io.numIn = 1; io.out = outputs; io.numOut = 2; io.frames = frames;
+    session.process(io);
+    session.recording().stop();
+    io.in = nullptr; io.numIn = 0; io.frames = 1; io.streamTimeSamples = frames;
+    session.process(io);
+    return finish(session.recording());
+}
+std::array<float,128> playRecordedSideOfBrace(Fixture& fixture,std::uint32_t rate) {
+    Session session;
+    session.graph().setFadeFrames(0);
+    SessionSpec format{2,static_cast<double>(rate),128};
+    format.performanceState = false;
+    if (!session.load(*fixture.store,{},format) || !session.problems().empty())
+        throw std::runtime_error("open the recorded brace for playback");
+    session.transport().play();
+    if (!session.clips()->prime(std::chrono::seconds(5)))
+        throw std::runtime_error("prime both sides of the recorded brace");
+    std::array<float,128> left{},right{};
+    float* outputs[] = {left.data(),right.data()};
+    AudioIo io;
+    io.out = outputs; io.numOut = 2; io.frames = static_cast<std::int32_t>(left.size());
+    session.process(io);
+    return left;
+}
+void loopBracePreservesNeighbor() {
+    constexpr auto quarter = textproj::kPPQ;
+    constexpr std::int64_t tie = 3003;
+    static_assert(tie * 24000 * 2 == 25 * quarter);
+    for (const int offset : {-1,0,1}) {
+        const auto endTick = tie + offset;
+        const auto end = (endTick * 24000 + quarter / 2) / quarter;
+        Fixture fixture;
+        auto& store = *fixture.store;
+        store.db().exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+        const std::array<recording::ClipIds,1> neighborIds{{{7,8,"Neighbor"}}};
+        auto neighborTake = fixture.capture(false,Precision::Float32,false,32,{},end);
+        auto neighbor = recording::prepareCommit(store,neighborTake,neighborIds);
+        if (!recording::commit(store,neighbor).ok)
+            throw std::runtime_error("place the neighboring audio clip");
+        constexpr auto neighborLength = (32 * quarter + 12000) / 24000;
+        {
+            SQLite::Statement move(store.db(),"UPDATE clips SET pos_ticks=?,length_ticks=? WHERE id=7");
+            move.bind(1,endTick);
+            move.bind(2,neighborLength);
+            move.exec();
+            store.db().exec("UPDATE audio_clips SET warp_enabled=0 WHERE clip_id=7");
+        }
+        const auto neighborAtDoubleRate = playRecordedSideOfBrace(fixture,96000);
+        setAudioRecordingBrace(fixture,0,endTick);
+        auto take = captureArrangementLoop(fixture,0,static_cast<std::int32_t>(2 * end));
+        const auto passes = take.passes();
+        const auto& loop = take.loopSpec();
+        check(take.failure == RecordingFailure::None && loop && loop->beginSample == 0 &&
+              loop->endSample == end && loop->authoredEdges == AudioRecordingLoop::AuthoredEdges{0,endTick} &&
+              take.frames == static_cast<std::uint64_t>(2 * end) && passes.size() == 2 &&
+              passes[0].timelineStartSample == 0 && passes[0].timelineEndSample == end &&
+              passes[1].timelineStartSample == 0 && passes[1].timelineEndSample == end &&
+              passes[1].sourceStartFrame == static_cast<std::uint64_t>(end),
+              "normal Arrangement recording freezes both authored edges and captures two whole physical passes");
+        const auto ids = loopIds(take);
+        if (offset == 0) {
+            store.db().exec("UPDATE tempo_map SET bpm=121");
+            const auto stale = recording::prepareLoopCommit(store,take,ids);
+            check(!stale.ok && stale.error.find("tempo changed") != std::string::npos &&
+                  std::filesystem::is_regular_file(take.tracks.front().file),
+                  "an actual authored-clock change refuses the capture without consuming its source");
+            store.db().exec("UPDATE tempo_map SET bpm=120");
+            setAudioRecordingBrace(fixture,0,endTick+1);
+        }
+        const auto before = digestProject(store).text;
+        auto prepared = recording::prepareLoopCommit(store,take,ids);
+        const auto committed = recording::commit(store,prepared);
+        check(committed.ok,committed.error.empty() ? "land both captured passes" : committed.error.c_str());
+        if (!committed.ok) continue;
+        const auto project = store.path();
+        fixture.store.reset();
+        StoreError openError{};
+        fixture.store = Store::open(project,openError);
+        if (!fixture.store) throw std::runtime_error(toString(openError));
+        {
+            SQLite::Statement clips(fixture.store->db(),"SELECT pos_ticks,length_ticks,src_start_frames,src_len_frames "
+                                    "FROM clips JOIN audio_clips ON clip_id=id WHERE id=7 OR lane_id IS NOT NULL ORDER BY id");
+            check(clips.executeStep() && clips.getColumn(0).getInt64() == endTick &&
+                  clips.getColumn(1).getInt64() == neighborLength && clips.getColumn(2).getInt64() == 0 &&
+                  clips.getColumn(3).getInt64() == 32,
+                  "landing leaves audio beginning at the frozen authored loop end untouched");
+            for (int pass = 0; pass < 2; ++pass)
+                check(clips.executeStep() && clips.getColumn(0).getInt64() == 0 &&
+                      clips.getColumn(1).getInt64() == endTick && clips.getColumn(2).getInt64() == pass * end &&
+                      clips.getColumn(3).getInt64() == end,
+                      "each reopened take keeps exactly the frozen brace extent and all recorded frames");
+        }
+        const auto heard = playRecordedSideOfBrace(fixture,48000);
+        bool exact = true;
+        for (std::int64_t frame = 0; frame < end + 32; ++frame) {
+            const auto sourceFrame = frame < end ? frame + end + 1 : frame - end;
+            exact = exact && heard[static_cast<std::size_t>(frame)] == Fixture::sample(static_cast<std::size_t>(sourceFrame));
+        }
+        check(exact,"reopened playback plays the last complete take and neighboring audio without losing a sample");
+        const auto heardAtDoubleRate = playRecordedSideOfBrace(fixture,96000);
+        check(neighborAtDoubleRate[25] != 0.0f &&
+              std::equal(neighborAtDoubleRate.begin()+25,neighborAtDoubleRate.end(),heardAtDoubleRate.begin()+25),
+              "changing the playback rate preserves the neighboring clip from its first audible frame");
+        History history(*fixture.store);
+        check(history.undo().ok && history.undo().ok && digestProject(*fixture.store).text == before,
+              "both pass undos restore the surrounding project and the later brace edit");
+    }
+}
+void loopRecordingAtSlowAuthoredTempo() {
+    Fixture fixture;
+    OpRequest tempo;
+    tempo.opType = "project.insertTempoEvent";
+    tempo.payload = {{"pos",0},{"bpm",0.16}};
+    const auto saved = OpJournal(*fixture.store).commit(tempo);
+    if (!saved.ok) throw std::runtime_error(saved.error);
+    setAudioRecordingBrace(fixture,0,4);
+    // Tick 4 projects to 12.4875 at 48 kHz. The continuous inverse at
+    // sample 12 lies before tick 4, so the floor is a different sample.
+    auto take = captureArrangementLoop(fixture,0,27);
+    const auto passes = take.passes();
+    check(take.failure == RecordingFailure::None && take.frames == 27 && passes.size() == 3 &&
+          passes[0].frames == 12 && passes[1].frames == 12 && passes[2].frames == 3,
+          "an authored slow brace captures two whole passes and a partial pass");
+    auto edit = recording::prepareLoopCommit(*fixture.store,take,loopIds(take));
+    const auto result = recording::commit(*fixture.store,edit);
+    check(result.ok,result.error.empty() ? "land the round-down slow brace and partial take" : result.error.c_str());
+    if (!result.ok) return;
+    auto& db = fixture.store->db();
+    check(db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NOT NULL AND pos_ticks=0 AND length_ticks=4").getInt() == 2 &&
+          db.execAndGet("SELECT length_ticks FROM clips WHERE id=202").getInt64() == 1 &&
+          db.execAndGet("SELECT src_len_frames FROM audio_clips WHERE clip_id=202").getInt64() == 3,
+          "the partial take uses the following tick when the continuous inverse floor cannot reproduce its last sample");
+}
+void recoverAuthoredAudioLoopBrace() {
+    Fixture fixture;
+    fixture.store->db().exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+    setAudioRecordingBrace(fixture,3003,9009);
+    std::filesystem::path original, source;
+    {
+        auto take = captureArrangementLoop(fixture,3003,50,true);
+        original = take.directory();
+        source = take.tracks.front().file;
+        const auto staged = recording::stageTake(take,media::projectFolder(*fixture.store));
+        check(!staged.ok && std::filesystem::is_regular_file(original/"take.json"),
+              "linear staging leaves loop takes and their private manifests to the per-pass owner");
+    }
+    const auto manifestPath = original/"take.json";
+    Payload manifest;
+    {
+        std::ifstream input(manifestPath);
+        input >> manifest;
+    }
+    const auto writeManifest = [&](const Payload& value) {
+        std::ofstream output(manifestPath,std::ios::binary | std::ios::trunc);
+        output << value.dump();
+        if (!output) throw std::runtime_error("update the test manifest");
+    };
+    const auto recover = [&] {
+        return recording::recoverInterrupted(*fixture.store,fixture.temporary.path(),original);
+    };
+    auto oneSided = manifest;
+    oneSided.at("loop").erase("endTick");
+    writeManifest(oneSided);
+    const auto missing = recover();
+    check(missing.status == recording::RecoveryStatus::Refused &&
+          missing.error.find("unknown or missing metadata field") != std::string::npos,
+          "a one-sided authored edge is an invalid recovery manifest");
+    auto reversed = manifest;
+    reversed.at("loop")["endTick"] = 3003;
+    writeManifest(reversed);
+    const auto unordered = recover();
+    check(unordered.status == recording::RecoveryStatus::Refused &&
+          unordered.error.find("invalid frozen loop") != std::string::npos,
+          "reversed authored edges are an invalid recovery manifest");
+    auto wrongSample = manifest;
+    wrongSample.at("loop")["endTick"] = 10000;
+    writeManifest(wrongSample);
+    {
+        auto recovered = recover();
+        check(recovered.status == recording::RecoveryStatus::Ready &&
+              !recording::prepareLoopCommit(*fixture.store,recovered.capture,loopIds(recovered.capture)).ok &&
+              std::filesystem::is_regular_file(source),
+              "an exact source with an inconsistent musical edge cannot be landed");
+        if (recovered.status == recording::RecoveryStatus::Ready) recovered.capture.discard();
+    }
+    for (int schema : {1,2}) {
+        auto legacy = manifest;
+        legacy["schema"] = schema;
+        legacy.at("loop").erase("beginTick");
+        legacy.at("loop").erase("endTick");
+        if (schema == 1) {
+            legacy.erase("placementOffsetSamples");
+            legacy.at("targets").at(0).erase("placementOffsetSamples");
+        }
+        writeManifest(legacy);
+        auto recovered = recover();
+        check(recovered.status == recording::RecoveryStatus::Ready && recovered.capture.loopSpec() &&
+              !recovered.capture.loopSpec()->authoredEdges &&
+              recording::prepareLoopCommit(*fixture.store,recovered.capture,loopIds(recovered.capture)).ok,
+              "old sample-only manifests retain their previous placement behavior");
+        if (recovered.status == recording::RecoveryStatus::Ready) recovered.capture.discard();
+    }
+    writeManifest(manifest);
+    setAudioRecordingBrace(fixture,3004,9010);
+    auto recovered = recover();
+    const auto& loop = recovered.capture.loopSpec();
+    if (recovered.status != recording::RecoveryStatus::Ready)
+        std::printf("Recover the authored brace: %s\n",recovered.error.c_str());
+    check(recovered.status == recording::RecoveryStatus::Ready && loop &&
+          loop->authoredEdges == AudioRecordingLoop::AuthoredEdges{3003,9009} &&
+          recovered.capture.frames == 50 && recovered.capture.passes().size() == 2,
+          "the new manifest recovers both original musical edges and exact physical passes");
+    auto edit = recording::prepareLoopCommit(*fixture.store,recovered.capture,loopIds(recovered.capture));
+    const auto result = recording::commit(*fixture.store,edit);
+    check(result.ok,result.error.empty() ? "write the recovered authored passes" : result.error.c_str());
+    if (result.ok)
+        check(fixture.store->db().execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NOT NULL "
+              "AND pos_ticks=3003 AND length_ticks=6006").getInt() == 2,
+              "the recovered takes keep both original ticks after an equal-sample brace edit");
+}
+
 std::vector<double> loopOracle(int frames,std::int64_t start,std::vector<double> initial=std::vector<double>(1024)) {
     auto at=start;
     for(int source=0;source<frames;++source) {
@@ -1874,6 +2130,9 @@ int main(int argc,char** argv){try{
     publicationStagingOwnership();forcedCrossDevicePublication();heardPlacementAndHistory();numberedRecordingFiles();linearTakeReplacesWhatItCovers();rollbackNeverDeletesLaterWriter();lateSqlAndOwnedReuse();existingMediaAndHistoryPaths();groupDedupAndGuards();loopPublicationRefusesFlattening();
     stagedPublicationAndRefresh();stagedPublicationRefusesChangedContent();
     unwarpedRecordingTempoChanges();
+    loopBracePreservesNeighbor();
+    loopRecordingAtSlowAuthoredTempo();
+    recoverAuthoredAudioLoopBrace();
     loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopSinglePassBoundaries();loopAtomicRefusalAndDedup();
     loopReusesOrderedLanes();loopMixedReuseAndFallback();loopReuseRefusesUnprovedExtents();
     recoverInterruptedLoop();recoverPcm24AndReportDeletedTrack();discardOwnedTake();recoverRf64();refuseReboundRecoveryFile();

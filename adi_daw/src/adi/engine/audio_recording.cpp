@@ -567,6 +567,8 @@ bool AudioInputRecorder::start(const AudioRecordingSpec& spec,std::string& error
         if(spec.format!=audio::WavFormat::Float32 && spec.format!=audio::WavFormat::Pcm16 && spec.format!=audio::WavFormat::Pcm24)throw std::runtime_error("invalid recording encoding");
         if(spec.loop && (spec.loop->beginSample<0 || spec.loop->endSample<=spec.loop->beginSample || spec.loop->maxPasses==0 || spec.loop->maxPasses>65536))
             throw std::runtime_error("invalid recording loop bounds or pass capacity");
+        if (spec.loop && spec.loop->authoredEdges && (!spec.loop->tempo || !spec.loop->authoredEdges->valid()))
+            throw std::runtime_error("invalid authored loop recording edges");
         auto job=std::make_shared<Job>();job->spec=spec;std::set<std::int64_t> targetIds;std::set<std::uint32_t> channels;
         if(spec.loop)job->passes.resize(spec.loop->maxPasses);
         for(const auto& target:spec.targets) {

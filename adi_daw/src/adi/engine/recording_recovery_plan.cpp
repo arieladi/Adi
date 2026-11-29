@@ -300,12 +300,14 @@ void validate(const TakePlan& plan) {
             refuse("invalid or aliased take file identities");
     }
     if (plan.loop && (plan.loop->beginSample < 0 || plan.loop->endSample <= plan.loop->beginSample ||
-        plan.loop->maxPasses == 0 || plan.loop->maxPasses > 65536))
+        plan.loop->maxPasses == 0 || plan.loop->maxPasses > 65536 ||
+        (plan.loop->authoredEdges && !plan.loop->authoredEdges->valid())))
         refuse("invalid frozen loop");
 }
 Json encode(const TakePlan& plan) {
     validate(plan);
-    Json value{{"schema", 2}, {"phase", "prepared"}, {"recordingId", plan.recordingId},
+    const bool anchored = plan.loop && plan.loop->authoredEdges;
+    Json value{{"schema", anchored ? 3 : 2}, {"phase", "prepared"}, {"recordingId", plan.recordingId},
         {"projectUuid", plan.projectUuid}, {"sourceProject", plan.sourceProject}, {"sampleRate", plan.sampleRate},
         {"format", formatName(plan.format)}, {"targets", Json::array()}, {"loop", nullptr},
         {"placementOffsetSamples", plan.placementOffsetSamples}};
@@ -317,14 +319,20 @@ Json encode(const TakePlan& plan) {
             {"volume", id.volume}, {"file", id.file}, {"fileHigh", id.fileHigh}}},
             {"placementOffsetSamples", target.placementOffsetSamples ? Json(*target.placementOffsetSamples) : Json(nullptr)}});
     }
-    if (plan.loop)
+    if (plan.loop) {
         value["loop"] = {{"beginSample", plan.loop->beginSample}, {"endSample", plan.loop->endSample},
                          {"maxPasses", plan.loop->maxPasses}};
+        if (plan.loop->authoredEdges) {
+            value["loop"]["beginTick"] = plan.loop->authoredEdges->beginTick;
+            value["loop"]["endTick"] = plan.loop->authoredEdges->endTick;
+        }
+    }
     return value;
 }
 TakePlan decode(const Json& value) {
     const auto schema = unsignedInteger(value.at("schema"));
-    const bool placed = schema == 2;
+    const bool anchored = schema == 3;
+    const bool placed = schema == 2 || anchored;
     if (schema == 1)
         fields(value, {"schema", "phase", "recordingId", "projectUuid", "sourceProject", "sampleRate", "format", "targets", "loop"});
     else if (placed)
@@ -390,12 +398,19 @@ TakePlan decode(const Json& value) {
     }
     const auto& loop = value.at("loop");
     if (!loop.is_null()) {
-        fields(loop, {"beginSample", "endSample", "maxPasses"});
+        if (anchored) fields(loop, {"beginSample", "endSample", "maxPasses", "beginTick", "endTick"});
+        else fields(loop, {"beginSample", "endSample", "maxPasses"});
         const auto passes = unsignedInteger(loop.at("maxPasses"));
         if (passes > 65536)
             refuse("invalid loop capacity");
         plan.loop = AudioRecordingLoop{sampleInteger(loop.at("beginSample")),
             sampleInteger(loop.at("endSample")), static_cast<std::uint32_t>(passes)};
+        if (anchored) {
+            plan.loop->authoredEdges = AudioRecordingLoop::AuthoredEdges{
+                sampleInteger(loop.at("beginTick")), sampleInteger(loop.at("endTick"))};
+        }
+    } else if (anchored) {
+        refuse("missing authored loop");
     }
     validate(plan);
     return plan;

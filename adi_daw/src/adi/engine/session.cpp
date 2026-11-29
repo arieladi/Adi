@@ -576,18 +576,16 @@ bool Session::configureArrangementLoopRecording(AudioRecordingSpec& options, std
 
     const auto begin = timing->loopBegin;
     const auto end = timing->loopEnd;
-    const auto representable = [&](std::int64_t sample) {
-        const auto tick = timing->tempoClock.secondsToTicks(static_cast<double>(sample) / timing->sampleRate);
-        return timing->sampleForTick(tick) == sample;
-    };
+    const AudioRecordingLoop::AuthoredEdges edges{timing->settings.loopStartTicks, timing->settings.loopEndTicks};
     if (begin < 0 || end <= begin || end > (std::int64_t{1} << 50) ||
-        end != timing->punchOutSample || !representable(begin) || !representable(end)) {
+        end != timing->punchOutSample || !edges.valid()) {
         error = "Set a loop brace with a duration that can be recorded at this sample rate.";
         return false;
     }
 
     AudioRecordingLoop loop{begin, end};
     loop.tempo = std::make_shared<const TempoMap>(std::move(authored));
+    loop.authoredEdges = edges;
     options.loop = std::move(loop);
     return true;
 }
