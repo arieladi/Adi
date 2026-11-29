@@ -130,13 +130,30 @@ printed "a copy at the destination, said 'A copy was saved...'"). With the fix t
 | 04:52 to 06:02 | `79061fb5f` | all | Both builds passed (`ui_main.cpp`'s N6 change compiles with warnings as errors). Window: **4 of 4 passed**. Core: 283 of 291 passed (one skipped), 7 failed. This round's suites passed: `adi_project_files_tests` (`recoveriesAreChecked`, `songInAFolderNamedBackup`), `adi_ui_window_state_tests` (`saveAsTargets`). `adi_ui_document_tests` failed one line, SC-430's 5 s loop (fixed in `ca2397304`); "first save names the active project" passed. The rest is load, as at `8845aaf79`: `adi_agent_log_tests`, `adi_scan_cache_tests` (crash/timeout strike lines), `adi_library_tests` (timeout), `adi_clip_playback_tests` ("recording writer did not finish"), `adi_link_playback_tests`, `adi_acceptance_wts01` (2a recording overflow, 6a). |
 | 06:03 | `8ea160983` (proof branch) | core, filter `adi_ui_document_tests` | **Failed as expected**: one line, the N9 line (see "N9 proved"). |
 | 06:21 | `ca2397304` | core, filter `adi_ui_document_tests\|adi_ui_window_state_tests\|adi_project_files_tests` | **3 of 3 passed.** |
-| 06:29 | `ca2397304` | all | started; result below. |
+| 06:29 to 07:14 | `ca2397304` | all | A quieter PC (no wait for a build place). Both builds passed. Core: **286 of 291 passed** (one skipped), 4 failed: `adi_scan_cache_tests` ("two deadline failures reap two children..."), `adi_warp_actions_tests` ("prime Warp action audio"), `adi_agent_log_tests` (the three child writers), `adi_ui_document_tests` ("a new Freeze publishes its cache and configured tail in one step", "opening yields to the owner between slow plug-in loads"). In that run the N9 test took the path it is for: "cancelled repeat: nothing at the destination, said ''". Window: 3 of 4; `adi_ui_document_tests` failed only "opening yields to the owner between slow plug-in loads". |
+| 07:15 | `bf7a7c5a0` (log only since `ca2397304`) | core, filter the four failed suites | `adi_warp_actions_tests` and `adi_scan_cache_tests` **passed alone** (load). Still failing: `adi_agent_log_tests` (same three lines) and `adi_ui_document_tests` (only "opening yields to the owner between slow plug-in loads"; the Freeze line passed). |
+
+**State of the proof at the end of round 2.** Every suite this chain touches passes, and every line this
+chain's code runs passes: `adi_project_files_tests`, `adi_ui_window_state_tests`, and every line of
+`adi_ui_document_tests` but one. Two lines are left failing, neither of them this chain's:
+- `adi_agent_log_tests` (three child processes appending to one SQLite log): it links `adi_control`, uses
+  no `Store` and no code this chain changed (`src/adi/control/agent_log.cpp`, `scan_process`). It has failed
+  in 6 of 7 runs tonight, on this chain and alone, so it is likely a fault of its own or of this PC (child
+  processes started while eight checks share it), not load alone. Not investigated: outside the mission.
+- "opening yields to the owner between slow plug-in loads" (`adi_ui_document_tests`, core and window): a
+  timing line about plug-in loads during opening, which this chain does not touch; the review's own log saw
+  it fail on a test-only commit and in another slot on another branch.
+Owed still: one `all` run where both pass, on an idle PC or in CI.
 
 Validators (schema, ops, pd, ci, parity) passed at `769f3566f`.
 
 ## Unfinished
 
-- One full check (`all`) on a quiet build PC, to see every suite pass in one run (see "State of the proof").
+- One full check (`all`) on a quiet build PC, to see every suite pass in one run (see "State of the proof
+  at the end of round 2": `adi_agent_log_tests` and "opening yields..." remain, neither this chain's).
+- Next, if this chain goes on: look at why `adi_agent_log_tests`'s child writers fail on this PC (a
+  separate task, not saving's); or take this chain to land (it is a stack on
+  `origin/basics/review-saving-chain`: round 1's and round 2's commits on `local/review-saving-r2`).
 - The proof that `projectBackupRevision` fails without its fix was not run (the test needs
   `backup::revisionOf`, which the fix adds); by reading, its first check fails on the old revision.
 - From the review's "Suspected" list, still open: a writable file in a folder that refuses new files (POSIX,
