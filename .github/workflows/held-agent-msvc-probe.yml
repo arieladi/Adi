@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+name: Held agent MSVC verification
+on:
+  push:
+    branches: [verify/held-agent-msvc]
+permissions:
+  contents: read
+jobs:
+  window:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      CXXFLAGS: /bigobj
+      MSYS2_ENV_CONV_EXCL: CXXFLAGS
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: s
+          ref: 8d6493137aff270152a2185b455bff2a89a9e4e5
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Fetch pinned dependencies
+        run: bash s/adi_daw/tools/fetch_external.sh --with-juce
+      - name: Build the app and window tests with MSVC warnings as errors
+        run: |
+          set -euo pipefail
+          test "$(git -C s rev-parse HEAD)" = "8d6493137aff270152a2185b455bff2a89a9e4e5"
+          build="C:/b/ha-${GITHUB_RUN_ID}"
+          cmake -S s/adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_WERROR=ON -DADI_ACCEPTANCE=ON
+          cmake --build "$build" --parallel 4 --target adi_app adi_ui_shell_tests adi_app_control_tests adi_control_mcp_tests adi_control_projection_tests
+          ctest --test-dir "$build" --output-on-failure --no-tests=error -R '^adi_(ui_shell|app_control|control_mcp|control_projection)_tests$'
