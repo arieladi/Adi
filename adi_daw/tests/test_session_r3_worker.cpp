@@ -31,6 +31,16 @@
 #include <thread>
 #include <vector>
 
+namespace adi::engine {
+struct TimedSceneOverlayTestAccess {
+    static std::shared_ptr<const LaunchAudioProject> rawBank(const Session& session,std::int64_t sample,bool adopted) {
+        const auto* timing=dynamic_cast<const Session::TimingView*>(adopted ? session.graph_.adoptedTransportState()
+                                                                         : session.graph_.currentTransportState());
+        return timing && timing->launchAudio ? timing->launchAudio->mediaAt(sample) : nullptr;
+    }
+};
+}
+
 namespace { unsigned allocations = 0; }
 void adi::test::countReplacedNew() noexcept { if (adi::audio::onAudioThread) ++allocations; }
 
@@ -110,6 +120,8 @@ struct Playback {
     std::int64_t first = 0, performedAt = -1;
     std::int64_t enteredPhase = -1, rawStoppedAt = -1;
     double performedBpm = 0;
+    std::size_t sceneReceipts = 0;
+    std::uint64_t enteredOldRun = 0, enteredNewRun = 0;
 
     void through(std::int64_t end) {
         std::array<float,blockFrames> left{}, right{};
@@ -125,7 +137,11 @@ struct Playback {
                 auto block = session.beginRender();
                 block.observeLaunchTransitions(this,[](void* context,const LaunchTransition& edge,std::int64_t) noexcept {
                     auto& playback = *static_cast<Playback*>(context);
-                    if (edge.newClip == 102) playback.enteredPhase = edge.sourceTick;
+                    if (edge.newClip == 102) {
+                        playback.enteredPhase = edge.sourceTick;
+                        playback.enteredOldRun = edge.oldRun;
+                        playback.enteredNewRun = edge.newRun;
+                    }
                     if (edge.oldClip == 102 && edge.newClip == 0) playback.rawStoppedAt = edge.sample;
                 });
                 block.observeSceneLaunches(this,[](void* context,const LaunchSceneTransition& scene,std::int64_t) noexcept {
@@ -133,6 +149,7 @@ struct Playback {
                     if (scene.scene == 20) {
                         playback.performedAt = scene.sample;
                         playback.performedBpm = scene.tempoBpm;
+                        ++playback.sceneReceipts;
                     }
                 });
                 rendered = block.process(io);
@@ -145,11 +162,225 @@ struct Playback {
     }
 };
 
-enum class SceneCase { Restart, Legato, LegatoColdAfterRetime };
+void retainedWorkerTempoScene(bool beyondRetained) {
+    constexpr auto cut=std::int64_t{96'000}, stop=std::int64_t{128'000}, delay=std::int64_t{2048};
+    constexpr auto firstWrap=std::int64_t{101'867}, secondWrap=std::int64_t{120'533};
+    constexpr auto oldLap=std::int64_t{14'400}, cue=std::int64_t{12'800};
+    constexpr auto inherited=2*quarter/5;
+    const auto extentTick=beyondRetained ? 33*quarter/16 : 7*quarter/12;
+    const auto oldFrames=beyondRetained ? 49'500 : 14'000;
+    const auto newFrames=beyondRetained ? 66'000 : 18'667;
+    const auto end=beyondRetained ? cut+delay+3*blockFrames : stop+delay+blockFrames;
+    test::TempDirectory folder{"retained_r3_scene_90","song"};
+    StoreError error{};
+    const auto path=folder.path()/"song.adi";
+    auto store=Store::createEmpty(path,error);
+    require(static_cast<bool>(store),"create the saved retained R3 Scene");
+    test::applySessionSchema(store->db());
+    {
+        auto& db=store->db();
+        db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Retained Complex Scene',48000);"
+                "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120);"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES"
+                "(1,'audio','Worker slots',0),(2,'audio','Dry calibration',1),(9,'master','Main',2);"
+                "INSERT INTO scenes(id,ord,tempo_bpm,tempo_enabled) VALUES(10,0,120,0),(20,1,90,1);"
+                "INSERT INTO clip_slots(track_id,scene_id,has_stop) VALUES(2,10,0),(2,20,0);"
+                "INSERT OR REPLACE INTO session_state(key,value) VALUES('transport.launchQuantization','7');");
+        addSlot(*store,101,10,.65f,3*quarter/5,toneOffset,false);
+        addSlot(*store,102,20,-.78f,extentTick,legatoOffset,true);
+        const auto putPcm=[&](int clip,std::span<const float> pcm) {
+            const auto wav=folder.path()/(std::to_string(clip)+".wav");
+            {
+                audio::WavWriter writer(wav,rate,2,audio::WavFormat::Float32);
+                writer.write(pcm.data(),static_cast<std::uint32_t>(pcm.size()/2));
+                writer.close();
+            }
+            const auto hash=media::blake3File(wav);
+            require(static_cast<bool>(hash),"hash the signed source after writing its real samples");
+            SQLite::Statement update(db,"UPDATE media_files SET hash_blake3=? WHERE id=?");
+            update.bind(1,hash.hex); update.bind(2,clip); update.exec();
+        };
+        for (const auto clip:{101,102}) {
+            const auto count=static_cast<std::size_t>(clip==101 ? oldLap : oldFrames);
+            const float direction=clip==101 ? 1.f : -1.f;
+            std::vector<float> pcm(count*2);
+            for (std::size_t frame=0;frame<count;++frame) {
+                pcm[2*frame]=direction*(.25f+static_cast<float>((frame*29)%251)/4096.f);
+                pcm[2*frame+1]=-direction*(.35f+static_cast<float>((frame*43)%257)/4096.f);
+            }
+            putPcm(clip,pcm);
+        }
+        constexpr std::uint32_t dryFrames=136'000;
+        writeSource(*store,103,dryFrames,1,std::array<Pulse,0>{});
+        std::vector<float> dry(static_cast<std::size_t>(dryFrames)*2);
+        for (const auto sample:{cut-2,cut+2,stop-2,stop+2}) dry[static_cast<std::size_t>(2*sample+1)]=.125f;
+        putPcm(103,dry);
+        db.exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(103,2,'audio',0,46126080);"
+                "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(103,103,136000);");
+    }
+    store.reset();
+    store=Store::open(path,error);
+    require(static_cast<bool>(store),"reopen the saved signed R3 Scene and dry calibration");
+    require(store->db().execAndGet("SELECT count(*) FROM clip_launch WHERE clip_id IN (101,102) AND ram_mode=0").getInt()==2,
+            "the two actual saved complex slots are RAM Off");
+
+    const auto checkTarget=[&](const LaunchAudioProject& bank,double bpm,int frames,bool retained) -> const LaunchAudioClip& {
+        const auto view=bank.view();
+        const auto slot=std::ranges::find(view.slots,std::int64_t{102},&LaunchSlot::clip);
+        const auto* clip=bank.clip(102);
+        require(bank.bpm()==bpm && slot!=view.slots.end() && slot->legato && !slot->fade && !slot->startTick &&
+                !slot->loopStartTick && slot->loopEndTick==extentTick && slot->endTick==extentTick &&
+                clip && clip->pageReader() && !clip->followsTempo() && clip->latencySamples()==delay &&
+                clip->rate()==rate && clip->stereoOutput() && clip->frames()==static_cast<std::uint64_t>(frames) &&
+                clip->pageReader()->workerSourceRateMatches(102) &&
+                clip->pageReader()->retainsRange(102,0,frames)==retained,
+                "inspect the full physical page ownership and authored loop in an actual R3 bank");
+        {
+            const audio::CallbackScope callback;
+            require(clip->pageReader()->reserveWorkerCue(102,0,1,false),"the first real target frame has a ready page");
+            clip->pageReader()->releaseCue(102);
+        }
+        std::printf("retained R3 bank %.0f: %d frames, retained %d, legacy readiness %d\n",
+                    bpm,frames,retained,clip->allWorkerPhasesPrimed());
+        return *clip;
+    };
+    const auto project=readClipProject(*store,rows::readModel(*store),true);
+    TempoMap clock;
+    clock.events.push_back({0,120,0});
+    const auto independentBank=[&](double bpm) {
+        std::vector<std::string> problems;
+        auto bank=prepareStoredLaunchProject(*project,clock,rate,2,blockFrames,117,problems,
+                                             kSessionResidentPcmBudget,bpm);
+        require(bank && problems.empty(),"prepare independent fixed-clock stereo page references");
+        return bank;
+    };
+    const auto oldReference=independentBank(120), selectedReference=independentBank(90);
+    (void)checkTarget(*oldReference,120,oldFrames,true);
+    const auto& newReference=checkTarget(*selectedReference,90,newFrames,!beyondRetained);
+    require(!newReference.allWorkerPhasesPrimed(),"the retimed case is above the historical first-prime threshold");
+    const auto copyPcm=[](const LaunchAudioClip& clip) {
+        std::array<std::vector<float>,2> pcm;
+        for (auto& channel:pcm) channel.resize(static_cast<std::size_t>(clip.frames()));
+        auto& pages=*clip.pageReader();
+        for (std::int64_t first=0;first<static_cast<std::int64_t>(clip.frames());) {
+            const auto count=static_cast<std::int32_t>(std::min<std::int64_t>(blockFrames,static_cast<std::int64_t>(clip.frames())-first));
+            const audio::CallbackScope callback;
+            require(pages.reserveWorkerCue(clip.clip(),first,count,false),"lease each independently rendered PCM range");
+            require(pages.read(clip.clip(),first,count,false),"copy independent unwrapped worker PCM");
+            for (std::size_t channel=0;channel<pcm.size();++channel)
+                std::ranges::copy(pages.channel(static_cast<std::int32_t>(channel)),pcm[channel].begin()+first);
+            pages.releaseCue(clip.clip());
+            first+=count;
+        }
+        require(pages.underrunSamples()==0,"the independent page oracle has no misses");
+        return pcm;
+    };
+    const auto oldPcm=copyPcm(*oldReference->clip(101));
+    const auto newPcm=beyondRetained ? std::array<std::vector<float>,2>{} : copyPcm(newReference);
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*store,{},SessionSpec{2,rate,blockFrames})) throw std::runtime_error(session.error());
+    require(session.graph().currentGraph()->latencySamples()==delay,"the actual saved Warp and dry graph declares 2048 frames");
+    Playback play{session,{std::vector<float>(static_cast<std::size_t>(end)),std::vector<float>(static_cast<std::size_t>(end))}};
+    const auto state=[&] {
+        std::array<LaunchTrackStatus,2> rows;
+        LaunchStatusHeader header;
+        require(session.readLaunchStatus(rows,header) && rows.front().track==1,"read the actual Complex source status");
+        return rows.front();
+    };
+    auto initial=session.transport();
+    initial.play();
+    require(session.clips()->primeAt(initial,std::chrono::seconds(5)),
+            "prime the dry Arrangement at the first auto-start callback's actual position");
+    require(launchScene(*store,session,10),"launch the saved outgoing Complex loop");
+    play.through(cut-512);
+    const auto old=state();
+    const auto prior=TimedSceneOverlayTestAccess::rawBank(session,cut-1,true);
+    const auto* before=session.graph().adoptedTransportState();
+    require(prior && old.clip==101 && old.run,"hold the audible original saved worker on the real driver");
+    (void)checkTarget(*prior,120,oldFrames,true);
+    require(session.clips()->underrunSamples()==0 && prior->clip(101)->pageReader()->underrunSamples()==0,
+            "the real outgoing PCM and dry calibration were ready from the first block");
+    const auto allocationCount=allocations;
+    const auto fileCalls=audio::callbackFileIo.load();
+    const auto ready=session.prepareSceneLaunch(*store,20,4*quarter);
+    std::printf("retained R3 90 preparation %d, beyond capacity %d, error %s\n",ready,beyondRetained,session.error().c_str());
+    require(ready!=beyondRetained,"admit only the two complete retained Scene banks");
+    if (beyondRetained) {
+        require(session.error().find("complete bounded playback window")!=std::string::npos &&
+                session.graph().currentTransportState()==before && session.graph().adoptedTransportState()==before,
+                "a missing complete new window leaves the old graph published and adopted");
+        play.through(end);
+        require(state().run==old.run && play.performedAt<0 && play.enteredPhase<0 &&
+                session.beginRender().bpmAtTick(4*quarter)==120 &&
+                TimedSceneOverlayTestAccess::rawBank(session,cut,true)==prior,
+                "no receipt or replacement source can follow the refused cut");
+    } else {
+        const auto now=TimedSceneOverlayTestAccess::rawBank(session,cut,false);
+        require(now && now!=prior && TimedSceneOverlayTestAccess::rawBank(session,cut-1,false)==prior,
+                "the exact published 90 bank follows the original immutable 120 bank");
+        const auto& selected=checkTarget(*now,90,newFrames,true);
+        require(selected.frameForTick(inherited,90)==cue,"the independent inherited tick addresses frame 12800");
+        play.through(firstWrap-7);
+        const auto started=state();
+        require(play.performedAt==cut && play.performedBpm==90 && play.sceneReceipts==1 && play.enteredPhase==inherited &&
+                play.enteredOldRun==old.run && play.enteredNewRun==started.run && started.run!=old.run &&
+                started.clip==102 && !started.completedLoops,"the elected clock launches exactly once at its inherited source tick");
+        play.through(firstWrap+31);
+        require(state().run==started.run && state().completedLoops==1,"cross the actual first authored wrap at frame 101867");
+        play.through(secondWrap+31);
+        require(state().run==started.run && state().completedLoops==2,"cross the actual second authored wrap at frame 120533");
+        OpRequest request;
+        request.opType="session.stopTrack";
+        request.payload={{"track",1},{"incarnation",session.launchIncarnation()}};
+        require(OpJournal(*store).commit(request).ok,"schedule the actual requested Stop on the selected Quarter grid");
+        play.through(secondWrap+31+blockFrames);
+        require(state().queued.action==LaunchQueuedAction::Stop && state().queued.tick==5*quarter,
+                "the old saved loop is stopped by the explicit new-grid command");
+        play.through(end);
+        require(state().clip==0 && state().run==0 && play.rawStoppedAt==stop && play.sceneReceipts==1 &&
+                selected.pageReader()->underrunSamples()==0,
+                "the exact requested Stop retires the new run and produces no late launch or read miss");
+    }
+    const auto renderedDelay=session.graph().renderedLatency();
+    const auto dryMisses=session.clips()->underrunSamples();
+    const auto oldMisses=prior->clip(101)->pageReader()->underrunSamples();
+    const auto allocationDelta=allocations-allocationCount;
+    const auto fileDelta=audio::callbackFileIo.load()-fileCalls;
+    std::printf("retained R3 physical audit: delay %d, dry/old misses %u/%u, callback allocations %u, file I/O %u\n",
+                renderedDelay,dryMisses,oldMisses,allocationDelta,fileDelta);
+    for (std::int64_t physical=0;physical<end;++physical) {
+        const auto logical=physical-delay;
+        for (std::size_t channel=0;channel<play.pcm.size();++channel) {
+            auto expected=0.F;
+            if (logical>=0) {
+                if (beyondRetained || logical<cut) expected=oldPcm[channel][static_cast<std::size_t>(logical%oldLap)];
+                else if (logical<firstWrap) expected=newPcm[channel][static_cast<std::size_t>(cue+logical-cut)];
+                else if (logical<secondWrap) expected=newPcm[channel][static_cast<std::size_t>(logical-firstWrap)];
+                else if (logical<stop) expected=newPcm[channel][static_cast<std::size_t>(logical-secondWrap)];
+                if (channel==1 && (logical==cut-2 || logical==cut+2 || logical==stop-2 || logical==stop+2)) expected+=.125f;
+            }
+            const auto got=play.pcm[channel][static_cast<std::size_t>(physical)];
+            if (got!=expected) {
+                std::fprintf(stderr,"retained 90 signed PCM mismatch at %lld/%lld channel %zu: %.9g expected %.9g\n",
+                             static_cast<long long>(physical),static_cast<long long>(logical),channel,got,expected);
+                throw std::runtime_error("the physical stereo matches the independent unwrapped pages across each clock and boundary");
+            }
+        }
+    }
+    require(store->db().execAndGet("SELECT bpm FROM tempo_map WHERE pos_ticks=0").getDouble()==120,
+            "the private performance leaves the authored project clock unchanged");
+    require(renderedDelay==delay && dryMisses==0 && oldMisses==0 && allocationDelta==0 && fileDelta==0,
+            "the real delayed graph uses no callback allocations, file I/O or empty source pages");
+    std::printf("retained R3 90 %s: exact signed stereo at 2048 delay, receipt %zu, wrap %lld/%lld, Stop %lld\n",
+                beyondRetained ? "beyond retained cap refused" : "selected",play.sceneReceipts,
+                static_cast<long long>(firstWrap),static_cast<long long>(secondWrap),static_cast<long long>(play.rawStoppedAt));
+}
+
+enum class SceneCase { Restart, Legato };
 
 void workerTempoScene(SceneCase variant) {
     const auto useLegato = variant != SceneCase::Restart;
-    const auto expectRefusal = variant == SceneCase::LegatoColdAfterRetime;
     test::TempDirectory folder{"session_r3_worker","tempo scene"};
     StoreError error{};
     auto store = Store::createEmpty(folder.path()/"r3_slot.adi",error);
@@ -163,7 +394,6 @@ void workerTempoScene(SceneCase variant) {
             "INSERT INTO scenes(id,ord) VALUES(10,0),(20,1);"
             "UPDATE scenes SET tempo_bpm=140,tempo_enabled=1 WHERE id=20;"
             "INSERT INTO clip_slots(track_id,scene_id,has_stop) VALUES(2,10,0),(2,20,0)");
-    if (expectRefusal) db.exec("UPDATE scenes SET tempo_bpm=90 WHERE id=20");
     addSlot(*store,101,10,0.65f,useLegato ? 3 * quarter / 5 : quarter / 2,toneOffset,false);
     addSlot(*store,102,20,-0.78f,useLegato ? 7 * quarter / 12 : quarter / 2,
             useLegato ? legatoOffset : toneOffset,useLegato);
@@ -188,20 +418,7 @@ void workerTempoScene(SceneCase variant) {
     Playback playback{session,{std::vector<float>(frames),std::vector<float>(frames)}};
     require(launchScene(*store,session,10),"launch initial persisted R3 scene");
     playback.through(blockFrames);
-    const auto admitted = expectRefusal ? session.prepareSceneLaunch(*store,20,4*quarter)
-                                        : launchScene(*store,session,20);
-    if (expectRefusal) {
-        // At 120 BPM the 14,000-frame target fits the window. At 90 BPM it
-        // needs 18,667 frames, so the new bank must refuse before publication.
-        require(!admitted && session.error().find("complete bounded playback window") != std::string::npos,
-                "the retimed cold Legato target is refused with its readiness reason");
-        playback.through(finish);
-        require(playback.performedAt < 0 && playback.enteredPhase < 0 &&
-                session.beginRender().bpmAtTick(4*quarter) == 120,
-                "refusing the cold candidate leaves the old running launch and tempo intact");
-        std::printf("Cold 90 BPM target needs 18667 frames; old 120 BPM scene kept playing\n");
-        return;
-    }
+    const auto admitted = launchScene(*store,session,20);
     if (!admitted) throw std::runtime_error("launch persisted tempo scene: " + session.error());
     playback.through(finish);
     require(playback.performedAt == sceneFrame && playback.performedBpm == 140,
@@ -1516,7 +1733,8 @@ int main() {
             workerLegato(testCase,true);
         workerTempoScene(SceneCase::Restart);
         workerTempoScene(SceneCase::Legato);
-        workerTempoScene(SceneCase::LegatoColdAfterRetime);
+        retainedWorkerTempoScene(false);
+        retainedWorkerTempoScene(true);
         preparedWarpToRawScene(false);
         preparedWarpToRawScene(true);
         workerExternalTempo(ExternalCase::Active);

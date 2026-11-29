@@ -137,6 +137,41 @@ std::int64_t timedOverlayWorkerTarget(const LaunchAudioProject& bank, std::int64
     return target->clip;
 }
 
+bool retainsPreparedSceneWorkerLoop(const LaunchAudioProject& bank,const LaunchSlot& slot,
+                                   const rows::Model& model) noexcept {
+    if (!bank.stored() || !slot.legato || slot.fade || slot.mode!=LaunchMode::Trigger ||
+        slot.physicalStartFrame>=0 || slot.startTick!=0 || slot.loopStartTick!=0 ||
+        slot.loopEndTick<=0 || slot.loopEndTick!=slot.endTick) return false;
+    const auto* follow=bank.followPlayer();
+    if (follow && follow->hasClipOrSceneActions(slot.clip)) return false;
+    const auto* pcm=bank.clip(slot.clip);
+    const auto* reader=pcm ? pcm->pageReader() : nullptr;
+    if (!reader || pcm->followsTempo() || !pcm->stereoOutput() || !pcm->latencySamples() || pcm->frames()==0 ||
+        pcm->frames()>static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+        !reader->workerSourceRateMatches(slot.clip)) return false;
+    const auto end=static_cast<std::int64_t>(pcm->frames());
+    if (reader->firstFrame(slot.clip)!=0 || pcm->frameForTick(slot.endTick,bank.bpm())!=end ||
+        !reader->retainsRange(slot.clip,0,end)) return false;
+    const auto saved=std::ranges::find(model.audioClips,slot.clip,&rows::AudioClip::clipId);
+    return saved!=model.audioClips.end() && saved->warpEnabled && !saved->reverse && saved->warpMode=="complex" &&
+        saved->transposeSemis==0 && saved->formantShift==0 && saved->channelMode==0;
+}
+
+bool keepsRetainedSceneWorkerDelays(const LaunchAudioRuntime& adopted,const LaunchAudioProject& before,
+                                  const LaunchAudioProject& after) noexcept {
+    const auto delayFor=[](const LaunchAudioProject& bank,std::int64_t track) {
+        const auto slots=bank.view().slots;
+        auto maximum=std::int32_t{0};
+        for (auto at=std::ranges::lower_bound(slots,track,{},&LaunchSlot::track);
+             at!=slots.end() && at->track==track;++at)
+            if (const auto* pcm=bank.clip(at->clip)) maximum=std::max(maximum,pcm->latencySamples());
+        return maximum;
+    };
+    return std::ranges::all_of(adopted.routedTracks(),[&](auto track) {
+        return adopted.latencyForTrack(track)==std::max(delayFor(before,track),delayFor(after,track));
+    });
+}
+
 // Admit raw, non-looping audio tracks with long disk targets that need
 // exact cue-page leases. A saved empty cell can accompany a sole Complex
 // Start on its adopted overlay.
@@ -3935,7 +3970,7 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
                     if (pinnedLegatoTarget(*cell,scene)) return !timedRaw && !hasCompletePhysicalWindow(*before,*cell);
                     const auto* target = before->clip(cell->clip);
                     if (!target || target->latencySamples() == 0) return true;
-                    if (!target->allWorkerPhasesPrimed()) {
+                    if (!target->allWorkerPhasesPrimed() && !retainsPreparedSceneWorkerLoop(*before,*cell,model_)) {
                         missingWorkerLegato = true;
                         return true;
                     }
@@ -4019,7 +4054,30 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
         if (keepStreamingBank && (!storedLaunchProject_ || !followsSceneTempo(*storedLaunchProject_))) return false;
         if (std::ranges::any_of(workerLegatoTargets,[&](const auto id) {
                 const auto* target = storedLaunchProject_ ? storedLaunchProject_->clip(id) : nullptr;
-                return !target || !target->allWorkerPhasesPrimed();
+                const auto* previous = mixedBefore ? mixedBefore->clip(id) : nullptr;
+                if (!target || !previous) return true;
+                if (previous->allWorkerPhasesPrimed() && target->allWorkerPhasesPrimed()) return false;
+                // The ordinary Scene has no per-callback lease. Certify the
+                // same saved loop with distinct, fully retained fixed banks.
+                const bool warpedArrangement=std::ranges::any_of(model_.audioClips,[&](const auto& clip) {
+                    return clip.warpEnabled && std::ranges::find(model_.clips,clip.clipId,&rows::Clip::id)!=model_.clips.end();
+                });
+                if (workerLegatoTargets.size()!=1 || signature || warpedArrangement || sources_ || !model_.devices.empty() ||
+                    !timing->spec.delayCompensation || !graph_.keepHistory() || graph_.fadeFrames()!=0 ||
+                    graph_.adoptedTransportState()!=timing || !timing->mapsTimedCut(tick,sample) ||
+                    !timing->launchSource || !storedLaunchSource_ ||
+                    !sameLaunchSource(*timing->launchSource,*storedLaunchSource_) || !launchFilesCurrent(*storedLaunchSource_) ||
+                    !keepsRetainedSceneWorkerDelays(*timing->launchAudio,*mixedBefore,*storedLaunchProject_))
+                    return true;
+                const auto oldSlots=mixedBefore->view().slots;
+                const auto newSlots=storedLaunchProject_->view().slots;
+                const auto oldSlot=std::ranges::find(oldSlots,id,&LaunchSlot::clip);
+                const auto newSlot=std::ranges::find(newSlots,id,&LaunchSlot::clip);
+                return oldSlot==oldSlots.end() || newSlot==newSlots.end() ||
+                    previous->pageReader()==target->pageReader() ||
+                    !samePreparedWarpWindow(previous,*oldSlot,target,*newSlot) ||
+                    !retainsPreparedSceneWorkerLoop(*mixedBefore,*oldSlot,model_) ||
+                    !retainsPreparedSceneWorkerLoop(*storedLaunchProject_,*newSlot,model_);
             })) {
             missingWorkerLegato = true;
             return false;
