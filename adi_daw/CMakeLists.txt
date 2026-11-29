@@ -955,6 +955,13 @@ if(ADI_WITH_PD)
     add_test(NAME adi_foundry_render_tests COMMAND adi_foundry_render_tests "${ADI_FOUNDRY_SAMPLE}")
 endif()
 
+target_sources(adi_foundry PRIVATE src/adi/foundry/recipe.cpp src/adi/foundry/sound_record.cpp)
+if(ADI_WITH_PD)
+    add_executable(adi_foundry_recipe_tests tests/test_foundry_recipe.cpp)
+    target_link_libraries(adi_foundry_recipe_tests PRIVATE adi_foundry adi_warnings)
+    add_test(NAME adi_foundry_recipe_tests COMMAND adi_foundry_recipe_tests "${ADI_FOUNDRY_SAMPLE}")
+endif()
+
 add_executable(adi_mcp tools/adi-mcp/main.cpp)
 target_link_libraries(adi_mcp PRIVATE adi_control adi_settings adi_changeset adi_core adi_warnings)
 set_target_properties(adi_mcp PROPERTIES OUTPUT_NAME adi-mcp)
