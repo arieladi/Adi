@@ -199,6 +199,58 @@ void measureExclusiveArrangementEnd() {
         }
     }
 }
+void measureExclusiveEndAfterTempoStep() {
+    constexpr std::uint32_t rate=44'100;
+    constexpr auto quarter=textproj::kPPQ;
+    constexpr std::int64_t after=70'928, last=22'593, begin=last-rate/2;
+    static_assert(after*rate*2==(2*last-rate-1)*quarter);
+    Fixture f(512,.1,false);
+    constexpr std::uint32_t frames=23'000;
+    std::vector<float> pcm(frames*2);
+    for (std::size_t sample=0;sample<frames;++sample) {
+        const auto amplitude=sample<static_cast<std::size_t>(begin)+rate/10 ? .375f : .125f;
+        pcm[sample*2]=amplitude;
+        pcm[sample*2+1]=-amplitude;
+    }
+    {
+        audio::WavWriter writer(f.dir.path()/"step-window.wav",rate,2,audio::WavFormat::Float32);
+        writer.write(pcm.data(),frames);
+        writer.close();
+    }
+    {
+        auto& db=f.store->db();
+        db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),(5765760,60);"
+                "UPDATE media_files SET rel_path='step-window.wav'; UPDATE audio_clips SET src_len_frames=23000");
+        SQLite::Statement row(db,"UPDATE clips SET time_base=0,pos_ns=NULL,length_ns=NULL,pos_ticks=0,length_ticks=?");
+        row.bind(1,quarter+after);
+        row.exec();
+    }
+    const auto path=f.store->path();
+    if (!f.store->close()) throw std::runtime_error("close the saved tempo-step gain project");
+    f.store.reset();
+    StoreError error{};
+    f.store=Store::open(path,error);
+    if (!f.store) throw std::runtime_error(toString(error));
+    Session session;
+    if (!session.load(*f.store,{}, {2,rate,512})) throw std::runtime_error(session.error());
+    GainStageOptions range;
+    range.beginSample=begin;
+    const auto automatic=session.autoGainStage(*f.store,range);
+    range.endSample=last;
+    const auto complete=session.autoGainStage(*f.store,range);
+    --range.endSample;
+    const auto shortWindow=session.autoGainStage(*f.store,range);
+    const auto level=[](const GainStageResult& result) {
+        if (!result.commit.ok || result.tracks.empty() || result.tracks.front().silent)
+            throw std::runtime_error("measure the reopened tempo-step gain fixture");
+        return result.tracks.front().measuredDb;
+    };
+    const auto full=level(complete), early=level(shortWindow), actual=level(automatic);
+    std::printf("Gain range mixed tempo End: automatic %.8f, exact %.8f, early %.8f dBFS\n",actual,full,early);
+    check(early>full+1,"the exact end includes the complete gate window after a real tempo step");
+    check(actual==full && automatic.tracks.front().peakDbTP==complete.tracks.front().peakDbTP,
+          "automatic gain and the independent exact mixed-step End measure the same signed stereo");
+}
 void firstBlockMeasurement() {
     for (const int block : {32,512}) {
         Fixture f(block);
@@ -336,7 +388,8 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout,nullptr,_IONBF,0);
     if(argc==2 && std::string(argv[1])=="--placement") placement();
     else if(argc==2 && std::string(argv[1])=="--exclusive-end") measureExclusiveArrangementEnd();
-    else { transaction(); modes(); measureOnLateTempoLeadIn(); measureExclusiveArrangementEnd(); firstBlockMeasurement(); placement(); stale(); }
+    else if(argc==2 && std::string(argv[1])=="--mixed-step-end") measureExclusiveEndAfterTempoStep();
+    else { transaction(); modes(); measureOnLateTempoLeadIn(); measureExclusiveArrangementEnd(); measureExclusiveEndAfterTempoStep(); firstBlockMeasurement(); placement(); stale(); }
     std::printf("%s -- %d checks, %d failures\n",failures?"FAIL":"PASS",checks,failures);
     return failures?1:0;
 }

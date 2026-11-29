@@ -115,7 +115,7 @@ GainStageResult Session::autoGainStage(Store& store, const GainStageOptions& opt
             }
             const auto seconds = timing->tempoClock.ticksToSeconds(clipEnd);
             if (!std::isfinite(seconds) || seconds > 86400) return fail("gain-stage range exceeds one day");
-            const auto held = timing->tempoClock.exactPrefixSample(clipEnd);
+            const auto held = timing->tempoClock.exactSampleAtTick(clipEnd);
             end = std::max(end,held ? *held : static_cast<std::int64_t>(std::llround(seconds*spec_.sampleRate)));
         }
     }
