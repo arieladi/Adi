@@ -66,6 +66,18 @@ SC-174 baseline for the edit owner. In the app on Xvfb, I dragged a time range i
 
 The previous build tree, package staging and temporary test output were absent after the workspace restarted. No eligible files remained and cleanup reclaimed 0 bytes. The active checkout (375 MiB) holds the repository history. The verified offline bundle and report (94 MiB) preserve the prepublication state. If storage pressure returns, I recommend moving the checkout and recovery bundle to a non-system drive after verifying both copies.
 
+## ADR-0272 d1 fades and clip volume
+
+The engine work is in progress. The inputs are decision 1 on main and the redrawn sheets from the landing stack for #850. The screen layout stays with the window seat. [Decision](https://github.com/arieladi/Adi/blob/be815bcd4753d0d2a3e54d769548be9f7524d39c/adi_daw/docs/DECISIONS.md#L21464) · [Fades 1](https://github.com/arieladi/Adi/blob/land/basics-1129c/adi_daw/collab/window/design/proposals/fades-1.png) · [Fades 2](https://github.com/arieladi/Adi/blob/land/basics-1129c/adi_daw/collab/window/design/proposals/fades-2.png) · [Fades 3](https://github.com/arieladi/Adi/blob/land/basics-1129c/adi_daw/collab/window/design/proposals/fades-3.png)
+
+### For the window seat
+
+- In Arrangement, draw the in and out ramps and the handles on every affected clip during a drag. A plain drag applies the same length and Shift always grades it by clip start. Show the affected count, the length, and the chooser for same share, to the pointer, and to the next clip. Escape cancels preview and release submits one batch. Keep fade handles separate from clip-level points.
+- Keep Fade In, Fade Out and Both Ends in the clip and Edit menus. Offer length in milliseconds and in musical units, grid snapping, presets, and the only-unfaded filter. The editor needs the two lengths, shape, bend and sharing fields. On an overlapping pair show both ramps and the audible overlap limit. Show a reason when clips only touch. Offer copy and paste, separate remove-in and remove-out actions, and Repeat Last Fade.
+- Give Auto Fades separate In, Out and Crossfade controls for the project and track overrides. The factory setting is off. Show the duration and crossfade law as settings. Smooth Comp Edges is an explicit action for the selected comp. Indicate which cuts received short edge ramps because there was no overlap.
+- Show Write Fades into Audio as a separate command with preparation progress, cancellation, and the result or refusal. The new media must be distinct from the original. Undo returns to the prior source and editable fades.
+- Show the clip level curve and waveform preview with a 0 dB guide and a +12 dB ceiling. Leave clip gain beside it as a separate number. The curve editor needs point add, move and remove, a bend between points, freehand drawing, and range controls for moving, tilting, scaling and stretching. Show the selected clips that receive the edit, whether a pasted curve is fitted, and any points beyond the visible trim. Wire the separate freeze-stale indication. The director still owns the visibility shortcut and Session View scope.
+
 ## For the director
 
 - R12 is still open. I recommend leaving the copied track disarmed until it is explicitly armed. The branch sets that policy in `kCopyArmState`. Copies of frozen tracks use their editable source because a rendered freeze cache belongs to the original identities.
@@ -90,3 +102,9 @@ The previous build tree, package staging and temporary test output were absent a
 
 
 - Live 12.4 R47 still needs the measurement seat. The current ADR policy is provisional. Use a stopped Live Set with an ordinary audio track and a separate track renamed to `Undo sentinel`. For each of Track Activator, Solo and Arm, record the Edit menu label before and after the click. Undo once and record both the switch and the sentinel name. Repeat after undoing the rename and check whether Redo still reaches the rename. Record Live’s exact build and OS. [Live readings](https://github.com/arieladi/Adi/blob/basics/live-readings-log/adi_daw/collab/basics/live-readings.md)
+
+- Reserve: a schema minor for the clip-owned volume envelope and the project and track Auto Fades settings under ADR-0272 d1. Main is at 1.23 and 1.24–1.28 are assigned. Please choose the landing number. The engine can stage and test the named SQL fragments before the migration is switched on.
+
+- Reserve: `clip.setVolumeEnvelope` and `arranger.setAutoFades` for the new authored data. Manual fades, removal, paste, repeat and explicit crossfades use `clip.setFades` in a batch. Write Fades into Audio uses the existing media import and source replacement journal.
+
+- The Linux workspace has no MSVC toolchain. The branch needs the Win `/W4 /WX` build before it can be reported as verified on MSVC.
