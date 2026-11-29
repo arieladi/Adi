@@ -52,6 +52,35 @@ void run() {
         sync(20);
         view.frame();
         require(std::abs(view.value(1) - initial) < .00001, "the window shows the value Undo put back");
+        // A graph-menu edit in the real window stores the same movable points that the sound uses;
+        // Undo brings back the original stored shape in one step.
+        auto* panel = dynamic_cast<Panel*>(view.getChildComponent(0));
+        require(panel != nullptr, "the factory window owns its curve editor");
+        ui::AdiShaperPanelSession waveEditor(*doc, id);
+        auto waveBinding = waveEditor.binding();
+        constexpr Panel::Key curveKey{0, 1, 0};
+        const std::array<Panel::Point, 2> gate{{{0, .25f, 0, Panel::Shape::Hold}, {.5f, 1.f, 0, Panel::Shape::Line}}};
+        require(waveBinding.editWave(curveKey, Phase::Begin, {}) && waveBinding.editWave(curveKey, Phase::End, gate),
+                "store a shape for the menu");
+        sync(22);
+        view.frame();
+        panel->select(curveKey);
+        const auto beforeFlip = waveBinding.wave(curveKey);
+        auto menu = panel->curveMenu();
+        std::function<void()> flip;
+        for (juce::PopupMenu::MenuItemIterator item(menu); item.next();)
+            if (item.getItem().text == "Flip vertically") flip = item.getItem().action;
+        require(static_cast<bool>(flip), "the registered window has the drawing command");
+        flip();
+        sync(24);
+        waveEditor.refresh();
+        const auto afterFlip = waveBinding.wave(curveKey);
+        require(afterFlip.size() == 2 && afterFlip[1].y == 0 && std::abs(afterFlip[0].y - .75f) < .00002f,
+                "the whole edit writes the inverted shape through the device");
+        require(doc->ops().undo().ok, "undo the drawing command");
+        sync(26);
+        waveEditor.refresh();
+        require(waveBinding.wave(curveKey) == beforeFlip, "one undo restores both points exactly");
         // A value no commit carries: the device's row in the feed changes, not the project.
         auto* device = doc->session().instanceFor(id);
         require(device && device->setParam("1", device::ParamValue::fromNormalized(.25)), "another writer moves a value");

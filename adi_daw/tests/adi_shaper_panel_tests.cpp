@@ -114,6 +114,50 @@ juce::MouseEvent event(Panel &p, float x, float y, int clicks = 1, bool alt = fa
             clicks,
             false};
 }
+std::function<void()> curveAction(Panel& panel, const char* name) {
+    auto menu = panel.curveMenu();
+    for (juce::PopupMenu::MenuItemIterator item(menu); item.next();)
+        if (item.getItem().text == name) return item.getItem().action;
+    return {};
+}
+void drawingCommands() {
+    Fixture f;
+    Panel panel;
+    panel.setSize(1000, 600);
+    const std::vector<Panel::Point> initial{{0, .25f, 0, Panel::Shape::Line}, {.21f, .7f, 0, Panel::Shape::Line},
+        {.4f, .1f, 0, Panel::Shape::Line}, {.7f, .8f, 0, Panel::Shape::Line}, {1, .25f, 0, Panel::Shape::Line}};
+    for (const char* label : {"Smooth", "Snap to grid", "Double time", "Triple time", "Flip horizontally", "Flip vertically"}) {
+        f.wave = initial;
+        panel.bind(f.binding(true));
+        auto command = curveAction(panel, label);
+        expect(static_cast<bool>(command), "the drawing operation is in the graph menu");
+        const int before = f.ends;
+        command();
+        expect(f.starts == before + 1 && f.changes == before + 1 && f.ends == before + 1 && f.wave != initial,
+               "each transform previews and commits one curve edit");
+    }
+    f.wave = initial;
+    panel.bind(f.binding(true));
+    const auto graph = panel.curveBounds();
+    const auto at = [&](float x, float y) {
+        return event(panel, graph.getX() + x * graph.getWidth(), graph.getBottom() - y * graph.getHeight());
+    };
+    // The marquee includes .21 and .7, skipping the point at .4 below it.
+    panel.mouseDown(at(.16f, .92f));
+    panel.mouseDrag(at(.75f, .6f));
+    panel.mouseUp(at(.75f, .6f));
+    auto repeat = curveAction(panel, "Triple time");
+    expect(static_cast<bool>(repeat), "the selected span offers triple time");
+    repeat();
+    expect(f.wave.front() == initial.front() && f.wave.back() == initial.back() &&
+           std::count(f.wave.begin(), f.wave.end(), initial[2]) == 1 && f.wave.size() == initial.size() + 4,
+           "selected time compression keeps neighbours and the unselected point inside its span");
+    auto stale = curveAction(panel, "Flip vertically");
+    const auto previous = f.wave;
+    panel.select({1, 1, 0});
+    stale();
+    expect(f.wave == previous, "an outstanding menu cannot edit another stage");
+}
 void stageDescriptorMapping() {
     Fixture f;
     Panel panel;
@@ -798,6 +842,7 @@ void capture(const char *program, const char *destination, bool time, const char
 int main(int argc, char **argv) try {
     juce::ScopedJuceInitialiser_GUI gui;
     gestures();
+    drawingCommands();
     stageDescriptorMapping();
     groupEdits();
     cornerLevel();
