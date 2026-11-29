@@ -106,8 +106,9 @@ public:
     void suspend() noexcept;
     void retainPinnedRuns(const LaunchAudioRuntime& before, const LaunchAudioRuntime& after,
                           const Transport&, bool preserveExisting) noexcept;
-    void discardIncompatiblePinnedRuns(const LaunchAudioRuntime*,std::int64_t sample,
-                                       bool compatibleNativeClock = false,std::int64_t mixerNativeTrack = 0) noexcept;
+    [[nodiscard]] bool adoptPinnedRuns(const LaunchAudioRuntime*,const Transport&,
+                                      bool compatibleNativeClock,std::int64_t mixerNativeTrack,
+                                      std::int32_t nativeReblockFrames) noexcept;
     [[nodiscard]] bool canRetainPausedMixerNative(const LaunchAudioRuntime&,const Transport&,
                                                  std::int64_t track) noexcept;
     void collectPinnedSourceOwners() noexcept; // owner only
@@ -173,6 +174,7 @@ private:
     std::uint64_t transportRevision_ = 0;
     static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
     std::atomic<std::uint64_t> resolvedScene_{0};
+    std::optional<std::uint64_t> nativeReblockResume_; // driver-only retry on the exact resume
 };
 
 /// Scratch belonging to one published graph. The driver fills the current

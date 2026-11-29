@@ -296,14 +296,16 @@ const PublishedGraph* GraphHost::selectRenderGraph(const PublishedGraph* snap, b
                 auto& after = snap->graph().graph();
                 bool zeroDelay = false;
                 std::int64_t mixerNativeTrack = 0;
-                if (before.precision() != after.precision() &&
+                const bool widthChange = before.precision() != after.precision();
+                const bool smallerBlock = !widthChange && before.maxFrames_ > after.maxFrames_ && fadeFrames() == 0;
+                if ((widthChange || smallerBlock) &&
                     before.pdcSequence_.load(std::memory_order_acquire) == before.pdcApplied_) {
                     if (before.latencySamples() == 0 && after.latencySamples() == 0) {
                         // Fix the candidate plan for this physical callback before using its delay.
                         after.pinPhysicalPdc(renderSerial_);
                         zeroDelay = after.latencySamples() == 0 &&
                             after.pdcSequence_.load(std::memory_order_acquire) == after.pdcApplied_;
-                    } else if (fadeFrames() == 0 && keepHistory()) {
+                    } else if (widthChange && fadeFrames() == 0 && keepHistory()) {
                         const auto mixer = state->pausedMixerWidthLatency(previous->transportState());
                         if (mixer.origin == TimedSceneLatency::Origin::Mixer) {
                             after.pinPhysicalPdc(renderSerial_);

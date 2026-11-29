@@ -916,14 +916,45 @@ void LaunchAudioDriver::suspend() noexcept {
     nextTimelineSample_ = -1;
 }
 
-void LaunchAudioDriver::discardIncompatiblePinnedRuns(const LaunchAudioRuntime* after,
-        std::int64_t sample,bool compatibleNativeClock,std::int64_t mixerNativeTrack) noexcept {
+bool LaunchAudioDriver::adoptPinnedRuns(const LaunchAudioRuntime* after,const Transport& transport,
+        bool compatibleNativeClock,std::int64_t mixerNativeTrack,std::int32_t nativeReblockFrames) noexcept {
+    const auto sample = transport.position();
+    const bool atRunBoundary = !wasPlaying_ || nextTimelineSample_ == sample;
+    const auto pausedResume = pinnedResumeRevision(transport);
+    const bool resumedDeferredReblock = transport.playing() && nativeReblockResume_ == transport.revision();
+    const bool reblock = nativeReblockFrames > 0 && tailCount_ == 0 && atRunBoundary &&
+        (pausedResume || resumedDeferredReblock);
+    const auto retainedPlacement = [&](const Retained& entry,const LaunchWarpSource& reader) noexcept {
+        if (!reblock || !entry.run || reader.readErrors() || !matchesRetainedNative(entry,after,sample))
+            return LaunchPcmPlacement{};
+        const auto placement = launcher_.nativePlacement(entry.track,entry.clip,entry.run);
+        return placement && sample >= placement.first && sample <= placement.end ? placement : LaunchPcmPlacement{};
+    };
+    if (reblock) {
+        for (const auto& entry : std::span(retained_).first(retainedCount_)) {
+            auto* reader = entry.source->pcm.warpPageReader();
+            const auto placement = reader ? retainedPlacement(entry,*reader) : LaunchPcmPlacement{};
+            if (!placement || sample == placement.end) continue;
+            const LaunchWarpSource::Window window{{placement.sourceOrigin,placement.first,placement.end},sample};
+            reader->prefetch(window,{},nativeReblockFrames);
+            // The old graph can still render this smaller physical callback.
+            // Hold its run while the worker fills the exact source window.
+            if (!reader->reserveCue(window,nativeReblockFrames,{})) {
+                if (pausedResume) nativeReblockResume_ = pausedResume;
+                return false;
+            }
+            reader->releaseCue();
+        }
+    }
+    nativeReblockResume_.reset();
     finishRanges();
+    const auto* ordinary = nativeReblockFrames > 0 ? nullptr : after;
     std::size_t retained = 0;
     for (std::size_t index = 0; index < retainedCount_; ++index) {
         auto& entry = retained_.data()[index];
-        if (entry.source->pcm.warpPageReader()) {
-            if ((compatibleNativeClock || entry.track == mixerNativeTrack) && matchesRetainedNative(entry,after,sample)) {
+        if (auto* warp = entry.source->pcm.warpPageReader()) {
+            if (((compatibleNativeClock || entry.track == mixerNativeTrack) && matchesRetainedNative(entry,after,sample)) ||
+                retainedPlacement(entry,*warp)) {
                 // Keep the opened reader under the same authored mapping,
                 // even when the new bank opened the same path.
                 retained_.data()[retained++] = entry;
@@ -932,10 +963,10 @@ void LaunchAudioDriver::discardIncompatiblePinnedRuns(const LaunchAudioRuntime* 
             }
             continue;
         }
-        const auto* next = after ? after->pinnedCandidate(sample,entry.track,entry.clip) : nullptr;
-        if (next && after->incarnation() == entry.incarnation && samePinnedShape(entry.slot,next->slot)) {
+        const auto* next = ordinary ? ordinary->pinnedCandidate(sample,entry.track,entry.clip) : nullptr;
+        if (next && ordinary->incarnation() == entry.incarnation && samePinnedShape(entry.slot,next->slot)) {
             retained_.data()[retained++] = entry;
-        } else if (next && after->incarnation() == entry.incarnation && next->source.get() == entry.source &&
+        } else if (next && ordinary->incarnation() == entry.incarnation && next->source.get() == entry.source &&
                    (samePinnedEndOrigin(entry.slot,next->slot) || pinnedStartAdvance(entry.slot,next->slot) > 0)) {
             entry.slot = next->slot;
             retained_.data()[retained++] = entry;
@@ -943,7 +974,7 @@ void LaunchAudioDriver::discardIncompatiblePinnedRuns(const LaunchAudioRuntime* 
             entry.source->leases.fetch_sub(1,std::memory_order_release);
     }
     retainedCount_ = retained;
-    if (!after) {
+    if (!ordinary) {
         std::size_t activeTails = 0;
         for (std::size_t index = 0; index < tailCount_; ++index) {
             const auto& tail = tails_.data()[index];
@@ -954,6 +985,7 @@ void LaunchAudioDriver::discardIncompatiblePinnedRuns(const LaunchAudioRuntime* 
         }
         tailCount_ = activeTails;
     }
+    return true;
 }
 
 bool LaunchAudioDriver::matchesRetainedNative(const Retained& entry,const LaunchAudioRuntime* after,

@@ -1334,10 +1334,16 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
                 return event.posTicks > sceneTempoBanks_->tick && event.bpm != sceneTempoBanks_->bpm;
             })) {
             beforeClock = sceneTempoBanks_->before;
-            if (!beforeClock->supportsRate(timing.sampleRate) || channels != storedLaunchChannels_ ||
-                timing.spec.maxFrames != storedLaunchBlockFrames_)
-                throw std::runtime_error("a prepared Session tempo handover needs its original audio format");
             clockSample = timing.sampleForTick(sceneTempoBanks_->tick);
+            // The actual historical bank served the prior publication's
+            // larger callbacks. A pending cut keeps its reserved format.
+            const bool smallerSettledBlock = !pendingScene && timing.spec.maxFrames > 0 &&
+                timing.spec.maxFrames < storedLaunchBlockFrames_ && prior && prior->launchAudio &&
+                prior->spec.maxFrames == storedLaunchBlockFrames_ &&
+                prior->launchAudio->mediaAt(clockSample-1) == beforeClock;
+            if (!beforeClock->supportsRate(timing.sampleRate) || channels != storedLaunchChannels_ ||
+                (timing.spec.maxFrames != storedLaunchBlockFrames_ && !smallerSettledBlock))
+                throw std::runtime_error("a prepared Session tempo handover needs its original audio format");
             preparedBpm = sceneTempoBanks_->bpm;
             warmWarpClips = sceneTempoBanks_->warmWarpClips;
             budget -= beforeClock->residentBytes();
@@ -4229,8 +4235,16 @@ bool Session::TimingView::readyToAdopt(const GraphTransportState* before, bool z
         if (!delayedSourceReadiness(requested,spec.maxFrames,true)) return false;
     }
     if (driver) {
-        driver->discardIncompatiblePinnedRuns(compatibleFormat ? launchAudio.get() : nullptr,position,
-                                              compatibleNativeClock(*previous,zeroDelay),mixerNativeTrack);
+        const auto resolved = driver->performedSceneToken();
+        const bool nativeReblock = zeroDelay && spec.maxFrames > 0 &&
+            spec.maxFrames < previous->spec.maxFrames && sampleRate == previous->sampleRate &&
+            spec.channels == previous->spec.channels && spec.precision == previous->spec.precision &&
+            spec.delayCompensation == previous->spec.delayCompensation && tempoRevision == previous->tempoRevision &&
+            (!preparedScene || preparedScene->token <= resolved) &&
+            (!previous->preparedScene || previous->preparedScene->token <= resolved);
+        if (!driver->adoptPinnedRuns(compatibleFormat || nativeReblock ? launchAudio.get() : nullptr,
+                                     session->transport_,compatibleNativeClock(*previous,zeroDelay),
+                                     mixerNativeTrack,nativeReblock ? spec.maxFrames : 0)) return false;
         // A prepared Scene already owns its outgoing bank through the cut.
         // Only an ordinary handover needs a separate lease for the running pager.
         if (compatibleFormat && previous->launchAudio && launchAudio && (dropped || !preparedScene))
