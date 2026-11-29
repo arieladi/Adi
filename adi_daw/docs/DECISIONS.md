@@ -22039,3 +22039,55 @@ what he intends for the repositories.
 | `docs/DEFERRED.md` DF-R1 | his words on the rebuild (d3) |
 | `collab/README.md` | ADR 0276 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0277 |
+
+## ADR-0277 — Grooves and swing: the Groove Pool stays at P2, and four small additions from Cubase sit beside it — `DECIDED` (2026-11-29) — **DIRECTOR'S WORD ON WIN'S READING OF CUBASE 16; ADDS TO PLAN MI-05; ANSWERS SC-228's "MOVES UP"**
+
+**What this records.** The director asked whether swing and grooves on clips, as Live has them, were
+thought about, and said Cubase 16 has new things around them. Win looked the subject up first: Live's
+Groove Pool is planned (MI-05, P2) and not built; his own fault list has it twice (SC-228, SC-240); the
+quantize panel with swing, strength and catch range was taken from Cubase (ADR-0242); rule-made drum
+grooves belong to the Jam (ADR-0260 d3). He then handed over Cubase 16's manuals. Two readers went
+through them. What they found: Cubase 16 has no new groove or swing feature; its groove tool is the groove
+quantize of its Quantize Panel, written into the notes with the original positions kept. What is new in
+16 around timing is stretching selected notes with a speed-up or slow-down, Strum, and audio tempo
+detection. The manuals were of the smallest edition, which has no section on Strum, the pattern editor or
+the drum machine and nothing on quantizing warped audio; the director tests the full program himself.
+
+### Decisions
+
+1. **The Groove Pool stays at P2 (his "B").** Win put it to him as his own choice, since it turns on how
+   often he reaches for grooves: right after the basics, beside take lanes and the fades, or where it is.
+   He chose where it is. SC-228's note "moves up" is struck.
+2. **Grooves are Live's, as planned (MI-05):** a pool in the song with Live's groove settings, a groove
+   on a clip that is heard while it is on the clip, Commit Groove, a groove taken from a clip, one global
+   amount, and reading Live's groove files. Cubase's way, written into the notes, is not taken.
+3. **Four small additions from Cubase, later, beside the Groove Pool** ("yes i like your
+   recommendations"). None changes how Live's part works:
+   - a limit on how far a groove may move a note;
+   - a safe range: notes already close to the grid are left alone;
+   - stretching the selected notes in time with a speed-up or a slow-down;
+   - Strum: spreading the starts, or the ends, of a chord's notes (the same idea was taken from another
+     DAW's list on 16 November, ADR-0242).
+   The first two are groove settings and are read against Live's own groove settings before they are
+   built, so that nothing Live already has is built twice. The last two are note tools and go with the
+   Clip View's additions.
+4. **Still open, and not his to answer now:** where ADI's own grooves come from (a starter set, his own
+   material, or rules); SC-240 holds it.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1, d2 | PLAN MI-05; SC-228, SC-240 |
+| d3 | PLAN MI-05 (the two groove settings); DF-W15 with the Clip View's additions (the two note tools) |
+| d4 | SC-240 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| PLAN MI-05 | stays at P2; two groove settings added as later additions (d1, d3) |
+| SC-228 | "moves up" struck: P2 by his word (d1) |
+| ADR-0242 | Strum and a timed stretch of selected notes join its note tools (d3) |
+| `collab/README.md` | ADR 0277 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0278 |
