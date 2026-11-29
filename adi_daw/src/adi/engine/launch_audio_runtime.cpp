@@ -335,7 +335,6 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
         if (restart.grid < LaunchQuantization::Half || restart.grid > LaunchQuantization::ThirtySecond ||
             restart.followingTick <= restart.tick || restart.followingTick >= exactCueTickLimit ||
             (!oneShotGap && restart.followingTick-restart.tick > step) ||
-            (oneShotGap && restart.followingTick-restart.tick == step) ||
             launch_quantize::nextGridTick(position.anchorTick+1,restart.grid,block.meters) != restart.tick ||
             launch_quantize::nextGridTick(restart.tick+1,restart.grid,block.meters) != restart.followingTick)
             return wraps;
@@ -385,7 +384,7 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
         ? static_cast<std::int64_t>(wraps.positions.size()) : 1;
     const auto singleGridGap = oneShotGap && savedSpan > step && resets == 1;
     if ((!singleGridGap && resets <= explicitLimit) || resets > (exactCueTickLimit-restart.tick)/step) return wraps;
-    const auto gridAtEnd = scheduled && savedSpan == step && (looping || untilFirst == untilEnd);
+    const auto gridAtEnd = scheduled && savedSpan == step && (looping || oneShotGap || untilFirst == untilEnd);
     if (scheduledFadedEnd && !gridAtEnd) return wraps;
     const auto firstGridAtEnd = scheduled && looping && untilEnd == untilFirst;
     const auto savedMinimumFrames = period + (gridAtEnd ? 0 : 1);
@@ -474,7 +473,7 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
             const auto oldEnd = first-gapUnits*frameUnits;
             const auto savedEnd = first+savedSpan/tickUnits*frameUnits;
             // The inherited crop bounds the first body. The saved crop
-            // bounds a later body only when its natural End precedes the grid.
+            // bounds a later body when its natural End precedes or meets the grid.
             if (inherited.endFrame != oldEnd || saved.endFrame != savedEnd ||
                 block.sampleAtTick(block.clock,position.anchorTick+untilEnd) != oldEnd ||
                 block.sampleAtTick(block.clock,restart.tick+savedSpan) != savedEnd) return wraps;

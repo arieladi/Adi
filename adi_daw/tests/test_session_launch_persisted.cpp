@@ -905,7 +905,7 @@ enum class NativeLegatoGesture {
     HeldSixGridResetsAtLoopEnd, HeldSixGridResetsFromLoopEnd,
     HeldSixGridResetsTiedAfterOneWrap, HeldSixGridResetsTiedAfterFourWraps,
     HeldSixGridOneShotEndResets, HeldSixGridOneShotRestartsAfterEnd, HeldSixGridOneShotInitialGap,
-    HeldOneGridOneShotInitialGap,
+    HeldOneGridOneShotInitialGap, HeldSixGridOneShotInitialGapThenEndTies,
     HeldSixFadedGridOneShotEndResets, HeldSixFadedGridOneShotEndResetsAcrossCut,
     HeldSixFadedGridOneShotEndResetsWithPriorTail, HeldSixFadedGridOneShotEndResetsWithPairedBank,
     HeldSixFadedEndResets, HeldSixFadedLoopEndResets, HeldSixFadedLoopResetsAcrossCut, HeldSixFadedLoopResetsWithPriorFade, HeldOneFadedLoopResetAcrossCut
@@ -964,7 +964,9 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     const auto fadedGridAtOneShotEnd = gridFadeSpills || gesture == NativeLegatoGesture::HeldSixFadedGridOneShotEndResets;
     const auto gridAfterOneShotEnd = gesture == NativeLegatoGesture::HeldSixGridOneShotRestartsAfterEnd;
     const auto singleGridGap = gesture == NativeLegatoGesture::HeldOneGridOneShotInitialGap;
-    const auto firstGapOnly = singleGridGap || gesture == NativeLegatoGesture::HeldSixGridOneShotInitialGap;
+    const auto firstGapEndTie = gesture == NativeLegatoGesture::HeldSixGridOneShotInitialGapThenEndTies;
+    const auto firstGapOnly = singleGridGap || firstGapEndTie ||
+        gesture == NativeLegatoGesture::HeldSixGridOneShotInitialGap;
     const auto croppedGridOneShot = gridAfterOneShotEnd || firstGapOnly || fadedGridAtOneShotEnd ||
         gesture == NativeLegatoGesture::HeldSixGridOneShotEndResets;
     const auto checkedGridWindow = gridAtLoopEnd || inheritedGridAtLoopEnd || firstGridAtOrdinaryEnd || croppedGridOneShot;
@@ -1008,7 +1010,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     constexpr auto ppq = textproj::kPPQ;
     const std::int64_t framesPerBeat = priorFade ? 4800 : endDriven ? 5760 : expectedResets == 6 ? 4800 : expectedResets == 5 ? 5760 :
         expectedResets == 4 ? 7200 : expectedResets == 3 ? 9000 : expectedResets == 2 ? 12000 : 24000;
-    const auto endPeriod = singleGridGap ? 4000 : firstGapOnly ? 800 : gridAfterOneShotEnd ? 420 :
+    const auto endPeriod = singleGridGap ? 4000 : firstGapEndTie ? 600 : firstGapOnly ? 800 : gridAfterOneShotEnd ? 420 :
         gridAtLoopEnd || croppedGridOneShot ? 600 : inheritedGridAtLoopEnd ? 2995 :
         firstGridTiesAfterOneWrap ? 2420 :
         singleCarriedFade ? 3860 : priorFade ? 600 :
@@ -1064,6 +1066,15 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
             geometry.push_back({207'700,start+ticksForFrames(3250)});
             geometry.push_back({210'000,loopEnd});
             geometry.push_back({230'000,loopEnd+ticksForFrames(1800)});
+        } else if (firstGapEndTie) {
+            geometry.push_back({150'000,ticksForFrames(1000)});
+            geometry.push_back({160'000,ticksForFrames(1600)});
+            geometry.push_back({164'340,start});
+            geometry.push_back({168'340,start+ticksForFrames(200)});
+            geometry.push_back({176'000,start+ticksForFrames(350)});
+            geometry.push_back({185'490,start+ticksForFrames(445)});
+            geometry.push_back({185'800,loopEnd});
+            geometry.push_back({195'000,loopEnd+ticksForFrames(1800)});
         } else if (firstGapOnly) {
             geometry.push_back({150'000,ticksForFrames(1000)});
             geometry.push_back({160'000,ticksForFrames(1600)});
@@ -1264,10 +1275,10 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
             std::atomic<std::int64_t> before{-1}, after{-1};
         } state{repeat && !immediateDeferred,
                 holdUnusedTail ? (singleGridGap ? 23 : 5) : forecastOrder ? (gridLoopHold ? 4 : 2) :
-                coldLoopBegin ? loopBeginPage : singleGridGap ? 21 : firstGapOnly ? 20 :
+                coldLoopBegin ? loopBeginPage : singleGridGap || firstGapEndTie ? 21 : firstGapOnly ? 20 :
                     coldEndpoint || crossTail || croppedGridOneShot ? 21 : deferred ? 6 : startPage,
                 holdUnusedTail ? (singleGridGap ? 23 : 5) : coldLoopBegin ? loopBeginPage :
-                    singleGridGap ? 21 : firstGapOnly ? 20 :
+                    singleGridGap || firstGapEndTie ? 21 : firstGapOnly ? 20 :
                     coldEndpoint || crossTail || croppedGridOneShot ? 21 : deferred ? 6 : startPage};
         const ClipPlayback::RequestSnapshotProbeForTest probe{
             .context=&state,
@@ -1330,7 +1341,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         } resume{state};
         ClipPlayback::setWarpRequestSnapshotProbeForTest(pages,&probe);
 
-        const auto dryStart = singleGridGap ? 8750 : firstGapOnly ? 1750 : gridCarryPriorTail ? 560 :
+        const auto dryStart = singleGridGap ? 8750 : firstGapEndTie ? 1950 : firstGapOnly ? 1750 : gridCarryPriorTail ? 560 :
             firstGridTiesAfterFourWraps ? 100 : firstGridTiesAfterOneWrap ? 180 :
             checkedGridWindow ? 5 : cold ? std::int64_t{0} : priorFade ? 255 : manyOrdinaryWraps ? 5 :
             gridLoopAfterWrap ? (shortAfterWrap ? 250 : 255) : blockSize;
@@ -1407,8 +1418,9 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                         "each cropped one-shot body ends before the next exact subdivision");
             if (firstGapOnly)
                 require(inheritedFramesAtCut == (singleGridGap ? 750 : 150) &&
-                        savedEnd == starts.back().frame+endPeriod && endPeriod > repeatPeriod,
-                        "the inherited suffix ends early and each later grid falls inside the saved body");
+                        savedEnd == starts.back().frame+endPeriod &&
+                        (firstGapEndTie ? endPeriod == repeatPeriod : endPeriod > repeatPeriod),
+                        "the inherited suffix ends early and each later grid meets its exact saved body");
             require((gridAfterOneShotEnd || firstGapOnly || gridLoopAfterWrap || starts.back().frame <= sampleAt(ordinaryEnd)) &&
                     gridPlacements.back().frame == lastReset &&
                     lastReset < due+framesPerBlock && nextReset == lastReset+repeatPeriod && due+framesPerBlock < nextReset &&
@@ -1500,7 +1512,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         }
         Transport transport;
         if (checkedGridWindow && cold) transport.locate(dryStart);
-        else if (firstGapOnly) transport.locate(singleGridGap ? 6000 : 1200);
+        else if (firstGapOnly) transport.locate(singleGridGap ? 6000 : firstGapEndTie ? 1800 : 1200);
         transport.play();
         struct Output {
             std::array<float,maxFrames> left{}, right{}, peerL{}, peerR{};
@@ -1600,7 +1612,8 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                 stopPeer();
             }
         }
-        through(quantized ? due-(gridCarryPriorTail ? 20 : firstGridTiesAfterFourWraps ? 256 : 512) : due);
+        const auto postLead = gridCarryPriorTail ? 20 : firstGapEndTie ? 200 : firstGridTiesAfterFourWraps ? 256 : 512;
+        through(quantized ? due-postLead : due);
         rendering = &runtime;
         if (oldRuntime) {
             require(output.peerCount >= 1 && output.peerEdges[0].newClip == peerClip && output.peerEdges[0].fade,
@@ -1730,7 +1743,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
             const auto savedFrames = std::min(restartOffset,framesPerBlock-restartOffset);
             require(state.held.load(std::memory_order_acquire) &&
                     windowReady(cue,static_cast<std::int32_t>(inheritedFramesAtCut)) &&
-                    (!singleGridGap || windowReady(starts.back(),1)) &&
+                    ((!singleGridGap && !firstGapEndTie) || windowReady(starts.back(),1)) &&
                     !windowReady(starts.back(),savedFrames),
                     "the full inherited suffix is readable while a required part of the saved-Start aperture is cold");
         } else if (coldEndpoint || (croppedGridOneShot && cold)) {
@@ -1789,6 +1802,11 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         }
         render(framesPerBlock);
         global = peerStop ? LaunchQuantization::None : global;
+        if (firstGapEndTie && (earlyCrop || lateEndTick)) {
+            require(!output.leasedWarpCue && allocations == 0 && audio::callbackFileIo == 0,
+                    "moving the authored End by one tick cannot certify the same rounded tie");
+            return false;
+        }
         if (twoTracks && !peerStop) {
             if (peerReplacement)
                 require(LaunchAudioCarryTestAccess::hasPeerTail(runtime),
@@ -2070,7 +2088,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                         windowReady(cue,static_cast<std::int32_t>(inheritedFramesAtCut)) &&
                         allocations == 0 && audio::callbackFileIo == 0,
                         "both body windows are released after the exact mixed callback");
-                return output.leasedWarpCue;
+                if (!firstGapEndTie) return output.leasedWarpCue;
             }
             if (gridAfterOneShotEnd) {
                 const auto before = output.count;
@@ -2157,20 +2175,20 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                     require(driver.post(stop),"queue a track Stop at the next Repeat deadline");
                     render(framesPerBlock);
                     const auto silent = [](float value) { return value == 0.0f; };
-                    if (fadedEndRepeat) {
+                    if (fadedEndRepeat || firstGapEndTie) {
                         std::ranges::fill(expectedLeft,0.0f);
                         std::ranges::fill(expectedRight,0.0f);
                         std::ranges::fill(expectedLeft64,0.0);
                         std::ranges::fill(expectedRight64,0.0);
-                        if (fadedGridAtOneShotEnd) {
+                        if (fadedGridAtOneShotEnd || firstGapEndTie) {
                             const LaunchWarpPosition held{sample,last.anchorTick,last.anchorSourceTick};
                             const auto prefix = static_cast<std::int32_t>(stopOffset);
                             renderLaunchAudio(oracle,0,prefix,reference,0,1.0f,-1,held);
-                            mixFadeIn(0,prefix,sample-last.frame);
+                            if (fadedGridAtOneShotEnd) mixFadeIn(0,prefix,sample-last.frame);
                         }
-                        mixEndpoint(last,nextReset,static_cast<std::int64_t>(stopOffset));
+                        if (fadedEndRepeat) mixEndpoint(last,nextReset,static_cast<std::int64_t>(stopOffset));
                     }
-                    const auto outputStopped = fadedEndRepeat
+                    const auto outputStopped = fadedEndRepeat || firstGapEndTie
                         ? matchesPcm(output.left,expectedLeft) && matchesPcm(output.right,expectedRight) &&
                           (!crossTail || (matchesPcm(output.left64,expectedLeft64) && matchesPcm(output.right64,expectedRight64))) &&
                           pages.underrunSamples() == 0
@@ -2224,6 +2242,13 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                             pages.underrunSamples() == 0,
                             loopHold ? "Release keeps the same run and resumes exact ordinary Loop Begin in both channels"
                                      : "Release cancels later resets and the final saved-Start run continues to its natural End");
+                    if (firstGapEndTie) {
+                        const auto silent = [](float value) { return value == 0.0f; };
+                        render(framesPerBlock);
+                        require(output.count == before+1 && std::ranges::all_of(active(output.left),silent) &&
+                                std::ranges::all_of(active(output.right),silent) && pages.underrunSamples() == 0,
+                                "Release at the saved End tie cancels every subsequent grid");
+                    }
                 }
             }
             if (laterRepeat) {
@@ -2280,6 +2305,13 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
             require(run(Attempt::ColdUnusedTail),"a cold saved suffix beyond the callback does not enter the lease");
         run(Attempt::StopInInitialGap);
         run(Attempt::ReleaseInInitialGap);
+        if (firstGapEndTie) {
+            run(Attempt::Stop);
+            run(Attempt::EarlyCrop);
+            run(Attempt::LateEndTick);
+            std::puts("PASS -- exact native first gap followed by saved subdivision End ties");
+            return;
+        }
         std::puts(singleGridGap
             ? "PASS -- 120 BPM native gap and one exact saved prefix with a cold unused suffix"
             : "PASS -- exact native inherited suffix, initial silent gap and six saved subdivision Starts");
@@ -2953,6 +2985,7 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
 
 int main() {
     try {
+        nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixGridOneShotInitialGapThenEndTies);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldOneGridOneShotInitialGap);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixGridOneShotInitialGap);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixGridOneShotRestartsAfterEnd);
