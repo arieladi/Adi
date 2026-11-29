@@ -72,7 +72,7 @@ public:
         return info_.instrument?engine::EventFlow::Consume:engine::EventFlow::Through;
     }
     std::int32_t sidechainInputChannels() const noexcept override {
-        return std::max(0, info_.inputs - 2);
+        return info_.keyInputs;
     }
     bool wantsDeviceTransport()const noexcept override{return info_.usesTransportPosition;}
     dsp::AdiShaperScope* shaperScope() noexcept override { return native_->shaperScope(); }

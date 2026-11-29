@@ -14,7 +14,7 @@ constexpr bool ready=false;
 #endif
 constexpr std::array<BuiltinInfo,21> entries={{
  {.uid="org.adidaw.builtin.adi-shaper",.name="ADI-Shaper",.category="ADI",.group="Audio Effects",
-  .inputs=4,.available=ready,.midi=true,.usesTransportPosition=true,.resetMissingParameters=true},
+  .inputs=4,.available=ready,.midi=true,.usesTransportPosition=true,.resetMissingParameters=true,.keyInputs=2},
  {"org.adidaw.builtin.auto-filter","Auto Filter","Audio Effects","EQ & Filters",4,ready,false},
  {"org.adidaw.builtin.chord-comb","Chord Comb","ADI","Audio Effects",2,ready,false},
  {"org.adidaw.builtin.chorus-ensemble","Chorus-Ensemble","Audio Effects","Pitch & Modulation",2,ready,false},
