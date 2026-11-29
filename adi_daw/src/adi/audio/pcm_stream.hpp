@@ -6,6 +6,8 @@
 #include <span>
 #include <stop_token>
 
+namespace adi::media { struct FileRevision; }
+
 namespace adi::audio {
 struct PcmStreamInfo {
     SourceFormat format=SourceFormat::Unknown;
@@ -39,6 +41,7 @@ private:
     explicit PcmStream(std::unique_ptr<Impl>);
     std::unique_ptr<Impl> impl_;
     friend PcmOpenResult openPcmStream(const std::filesystem::path&,std::stop_token);
+    friend PcmOpenResult openCapturedPcmStream(const std::filesystem::path&, const media::FileRevision&, std::stop_token);
 };
 struct PcmOpenResult {
     PcmOpenStatus status=PcmOpenStatus::Failed;
@@ -57,4 +60,8 @@ struct PcmOpenResult {
 // length mismatches are terminal. Unknown totals are counted as they stream;
 // EOF integrity then has the native decoder's own limits.
 [[nodiscard]] PcmOpenResult openPcmStream(const std::filesystem::path&,std::stop_token={});
+// Own the exact source for native FLAC, AIFF/AIFC and MP3. PCM reads check
+// the captured revision and use neither a digest nor the verified cache.
+[[nodiscard]] PcmOpenResult openCapturedPcmStream(
+    const std::filesystem::path& absolutePath, const media::FileRevision&, std::stop_token = {});
 } // namespace adi::audio

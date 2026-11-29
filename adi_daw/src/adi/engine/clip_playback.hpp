@@ -118,6 +118,8 @@ public:
     [[nodiscard]] std::span<const ClipMediaSource> externalSources() const noexcept;
     /// Owner-only check of the original native-rate WAV reader.
     [[nodiscard]] bool readsNativePcm(std::int64_t clipId) const noexcept;
+    /// Owner-only check that this generation reads the exact pending prefix.
+    [[nodiscard]] bool readsPendingPcm(const PendingArrangementClip&) const noexcept;
 
     // Off-callback owner controls. One edited clip can be compared at a time
     // in this source generation. Preparation leaves an existing comparison

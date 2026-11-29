@@ -1840,7 +1840,7 @@ bool Session::rebuild() {
                                                 spec_.channels, spec_.maxFrames, spec_.progressiveDecoder,
                                                 spec_.synchronousClipReads);
         if (const auto* pending = pendingArrangement(*clipProject_);
-            pending && !nextClips->readsNativePcm(pending->clipId)) {
+            pending && !nextClips->readsNativePcm(pending->clipId) && !nextClips->readsPendingPcm(*pending)) {
             error_ = "pending Arrangement audio could not be opened at its captured revision";
             return false;
         }
