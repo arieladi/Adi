@@ -114,17 +114,23 @@ what the forward changes, Redo uses recorded values and not the surroundings, a 
 
 ## For the director
 
-1. **F1, what the loop does on Undo.** The loop brace and the Loop switch are not Undo steps in ADI. When
-   you undo an Insert Silence that had pushed the brace, and you clicked the Loop switch in between, I
-   chose: the brace goes back with the music, the switch stays as you set it. When you dragged the brace
-   somewhere else in between, it stays where you put it. The alternative is to make the brace and the
-   switch Undo steps of their own. Recommendation: keep what I built; it never throws away something you
-   set after the edit. Reply "F1 keep" or "F1 loop is an Undo step".
+1. **F1, what the loop does on Undo: struck on 29 November, it is ruled.** This question is not put to
+   the director. He ruled it on 28 November, the other way from what this chain built: the loop's and
+   the punch's positions, and the locators, are undoable; switching the loop or the punch on and off
+   stays outside Undo, like Play (ADR-0269 d9). The fault found here (a time edit read the loop, the
+   switch changed it with no step, Undo refused for good) is answered by ADR-0269 d10 and
+   ADR-0272 d5: no undoable operation reads a value outside the journal, and each declares what it
+   reads. The loop positions were made undoable on `basics/tracks-chain` and are on main (#850). The
+   code on this chain that keeps the brace outside Undo is not landed on its own; the failing tests
+   here are the start of the declared-reads job (the audit of 29 November, ADR-0274 d11).
 2. **Arm and Solo are Undo steps in ADI: this is SC-280, already a row, still "To run".** One more
    consequence for that row, which it does not say: after an Undo, arming a track to record ends the
    Redo line (it is kept as a branch in the history list, but Ctrl+Y no longer reaches it). If Live
    keeps Arm and Solo out of its history, this is where a user will feel it first. Not changed by me;
    the reading of Live 12 that SC-280 asks for decides it.
+   *[29 November: Arm is ruled. A click on Arm is never an Undo step, and Freeze un-arms inside
+   its own step (ADR-0272 d6; on main, #850). Mute and Solo still wait for the reading of Live 12
+   (ADR-0269 d13).]*
 
 ## Reserve
 
