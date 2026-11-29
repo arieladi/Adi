@@ -36,7 +36,7 @@ chapters 4 to 6) and the Dream Reference for what is already decided; the manual
 | One MIDI editor | No separate drum, list or in-place editor exists in any ruling | SETTINGS-CATALOGUE; MR V.3 |
 | Modulators (Bitwig) | Decided: nodes in the graph, routes to device parameters, mono or global now, M7 | ADR-0046, ADR-0230; DEV-07 |
 | Clip envelopes | Modulation, with Live's law per parameter | ADR-0230 d4; AU-06 |
-| The Grid (Bitwig) | The patching tier is Pure Data; his answer of 5 November: the hybrid on Pd with host-owned timing. No cable diagram on screen | ADR-0035; ADR-0113 d2; DEV-15; Q-GRID |
+| The Grid (Bitwig) | The patching tier is Pure Data; his answer of 5 November: the hybrid on Pd with host-owned timing. Cables in the Grid only: its editor is a cable patcher; none in the device area or the Mix View | ADR-0035; ADR-0113 d2; ADR-0245 d5; DEV-15; Q-GRID |
 | Reason | A comparison source for racks and macros; no feature taken | PLAN 1.1 |
 | Mouse gestures of other DAWs | Tool-modifier presets named Live, Cubase, Bitwig, FL | ADR-0125 |
 
