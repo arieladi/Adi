@@ -24,6 +24,7 @@
 #include "adi/ops.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -72,6 +73,16 @@ public:
 
     Result undo(StoredRestore = StoredRestore::Refuse);
     Result redo(StoredRestore = StoredRestore::Refuse);
+
+    struct RedoCandidate {
+        std::optional<std::int64_t> head;
+        Step step;
+    };
+    using RedoVerifier = std::function<bool(const RedoCandidate&, std::string& rejection)>;
+    // The caller can run a file check and choose whether to apply its findings.
+    // Verification runs without a SQL writer. Its result is valid only for
+    // the exact connection revision, head and whole step shown to the caller.
+    Result redoVerified(const RedoVerifier&, StoredRestore = StoredRestore::Refuse);
 
     /// NULL means the branch is at its root: nothing done, nothing to undo.
     [[nodiscard]] std::optional<std::int64_t> head() const;
@@ -223,6 +234,7 @@ public:
                                            std::int64_t utcMicros, int utcOffsetMinutes);
 
 private:
+    Result redoImpl(StoredRestore, const RedoVerifier*);
     UndoCompactionResult compactUndoImpl(const UndoRetentionPolicy*, const media::MediaRetirementLedger*);
     Result dropBranchImpl(std::int64_t branchId, const media::MediaRetirementLedger*);
     Store& store_;

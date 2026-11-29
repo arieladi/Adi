@@ -2,6 +2,7 @@
 #include "adi/freeze_state.hpp"
 
 #include "adi/applied_batches_detail.hpp"
+#include "adi/gesture_capture_detail.hpp"
 #include "adi/gesture_navigation_detail.hpp"
 #include "adi/history.hpp"
 #include "adi/history_content.hpp"
@@ -555,26 +556,80 @@ History::Result History::undo(StoredRestore access) {
 }
 
 History::Result History::redo(StoredRestore access) {
+    return redoImpl(access, nullptr);
+}
+
+History::Result History::redoVerified(const RedoVerifier& verify, StoredRestore access) {
+    if (!verify) {
+        Result result;
+        result.error = "Redo verifier is unavailable";
+        return result;
+    }
+    return redoImpl(access, &verify);
+}
+
+History::Result History::redoImpl(StoredRestore access, const RedoVerifier* verify) {
     Result r;
     if (!mutationAllowed(store_, r.error)) return r;
     auto navigation = gesture::detail::beginNavigation(store_);
     if (!navigation.status.ok()) { r.error = navigation.status.message; return r; }
     if (store_.readOnly()) { r.error = "project is open read-only"; return r; }
 
-    const auto step = nextRedo();
-    if (!step) { r.error = "nothing to redo"; return r; }
-    r.sessionReloadRequired = step->sessionReloadRequired;
-    if (r.sessionReloadRequired && access != StoredRestore::SessionReloadPrepared) {
-        r.error = "this Redo step requires a prepared document reload";
-        return r;
-    }
-
-    auto& db = store_.db();
-    OpContext ctx{store_, db};
     try {
-        SQLite::Transaction txn(db);
+        std::optional<Step> step;
+        std::optional<std::int64_t> expectedHead;
+        std::optional<gesture::detail::StoreWriteStamp> expectedRevision;
+        AppliedSource owner;
+        if (verify) {
+            owner = appliedSource(store_);
+            SQLite::Transaction pin(store_.db(), SQLite::TransactionBehavior::DEFERRED);
+            expectedHead = head();
+            step = nextRedo();
+            expectedRevision = gesture::detail::storeWriteStamp(store_);
+            if (!expectedRevision) {
+                r.error = "could not capture the project revision for Redo verification";
+                return r;
+            }
+            pin.commit();
+        } else {
+            step = nextRedo();
+        }
+        if (!step) { r.error = "nothing to redo"; return r; }
+        r.sessionReloadRequired = step->sessionReloadRequired;
+        if (r.sessionReloadRequired && access != StoredRestore::SessionReloadPrepared) {
+            r.error = "this Redo step requires a prepared document reload";
+            return r;
+        }
+
+        if (verify) {
+            std::string rejection;
+            if (!(*verify)(RedoCandidate{expectedHead, *step}, rejection)) {
+                r.error = rejection.empty() ? "Redo verification was not approved" : std::move(rejection);
+                return r;
+            }
+            if (!owner.alive() || !owner.sameConnection(appliedSource(store_))) {
+                r.error = "project changed during Redo verification";
+                return r;
+            }
+        }
+
+        auto& db = store_.db();
+        OpContext ctx{store_, db};
+        SQLite::Transaction txn(db, verify ? SQLite::TransactionBehavior::IMMEDIATE
+                                          : SQLite::TransactionBehavior::DEFERRED);
+        const auto here = head();
+        if (verify) {
+            const auto current = nextRedo();
+            if (gesture::detail::storeWriteStamp(store_) != expectedRevision || here != expectedHead ||
+                !current || current->txnId != step->txnId || current->firstSeq != step->firstSeq ||
+                current->lastSeq != step->lastSeq || current->opCount != step->opCount ||
+                current->sessionReloadRequired != step->sessionReloadRequired) {
+                r.error = "history or project changed during Redo verification";
+                return r;
+            }
+        }
         detail::AppliedBatchBuilder applied(store_, r.sessionReloadRequired ? AppliedBatchKind::ReplayBaseReset
-                                                                            : AppliedBatchKind::Redo, head());
+                                                                            : AppliedBatchKind::Redo, here);
 
         const auto ops = txnOps(db, step->txnId);
         // Forward order, forward payloads -- redo replays what was originally

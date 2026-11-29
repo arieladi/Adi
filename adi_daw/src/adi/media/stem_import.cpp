@@ -260,7 +260,7 @@ StemImport prepareStemImport(Store &store, const fs::path &input, const StemImpo
 }
 CommitResult commitStemImport(Store &store, StemImport &prepared, std::uint64_t generation, Actor actor,
                               const CommitOptions &extra) {
-    return commitStemImport(store, prepared, generation, actor, extra, nullptr);
+    return commitStemImport(store, prepared, generation, actor, extra, store.songTrashLedger());
 }
 CommitResult commitStemImport(Store &store, StemImport &prepared, std::uint64_t generation, Actor actor,
                               const CommitOptions &extra, const MediaRetirementLedger *ledger) {

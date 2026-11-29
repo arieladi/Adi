@@ -215,7 +215,8 @@ PreparedSeparation prepareSeparatedStems(Store& store,const SeparationResult& re
     return prepared;
 }
 CommitResult commitSeparatedStems(Store& store,PreparedSeparation& prepared,std::uint64_t generation,Actor actor,const CommitOptions& extra) {
-    return commitSeparatedStems(store,prepared,generation,actor,extra,nullptr);
+    if(audio::onAudioThread)return {};
+    return commitSeparatedStems(store,prepared,generation,actor,extra,store.songTrashLedger());
 }
 CommitResult commitSeparatedStems(Store& store,PreparedSeparation& prepared,std::uint64_t generation,Actor actor,
                                   const CommitOptions& extra,const MediaRetirementLedger* ledger) {

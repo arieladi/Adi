@@ -1611,6 +1611,7 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
         // Match retirement's history scope. A detached structural root can
         // outlive its last snapshot without holding any media alive.
         const auto retainedOps = history_detail::retainedHistoryOperations(*this, control.stop);
+        const auto* retirement = control.retirement ? control.retirement : songTrashLedger();
         std::map<std::string,std::vector<Payload>> candidates;
         visitPaths(*db_,[&](Payload& paths,const std::string& original,const std::string& hash){
             if(hash.size()!=64 || hash.find_first_not_of("0123456789abcdef")!=std::string::npos)
@@ -1730,11 +1731,11 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
             for (const auto& [hash, path, original] : sources) {
                 const auto item = publishCollectedMedia(audio, stage.path, path, original, hash, names, files);
                 const auto relative = item.path.lexically_relative(folder);
-                if (control.retirement && item.publication && item.publication->durabilityConfirmed) {
+                if (retirement && item.publication && item.publication->durabilityConfirmed) {
                     const auto verified = media::blake3FileWithRevision(item.path, control.stop);
                     checkSaveCancellation(control.stop);
                     if (!verified.hash || verified.hash.hex != hash || !verified.revision ||
-                        !control.retirement->recordPublication(*db_, {{relative, hash}, *verified.revision}, *item.publication))
+                        !retirement->recordPublication(*db_, {{relative, hash}, *verified.revision}, *item.publication))
                         throw std::runtime_error("collected media changed before ownership could be captured: " + media::pathUtf8(item.path));
                 }
                 locations[hash] = media::pathUtf8(relative);

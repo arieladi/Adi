@@ -296,6 +296,63 @@ void editAutomaticallyRetiresCompactedAudio(bool grouped) {
             store.listSongTrash().entries.size() == 1,
             "the one queued job retires the discarded copy and leaves its external source");
 }
+void normalArrangementRecordingEnrolsOwnedAudio(bool configured) {
+    test::TempDirectory song{"document_recording_ownership", "song"};
+    const auto project = song.path() / "Song.adi";
+    std::string error;
+    auto document = ui::ProjectDocument::open(project, true, {}, error);
+    require(document != nullptr, error);
+    auto& store = document->store();
+    auto& db = store.db();
+    const auto ledger = media::MediaRetirementLedger::forStore("test.document.recording-ownership", store);
+    if (configured)
+        require(store.configureSongTrash({"FixtureVault", ledger, 43, [](auto) {}}),
+                "configure ownership before the normal recording owner hands off its take");
+
+    document->prepare(48000, 64);
+    document->setInputChannels(1);
+    OpRequest arm;
+    arm.opType = "track.setArm";
+    arm.payload = {{"id", db.execAndGet("SELECT id FROM tracks WHERE kind='audio' ORDER BY id LIMIT 1").getInt64()},
+                   {"armed", true}};
+    require(document->ops().submit(arm).ok && document->synchronise(), "arm the default audio input");
+    require(document->startRecording(0, 1, false), document->error());
+
+    std::array<float, 64> input, left{}, right{};
+    input.fill(0.125f);
+    const float* inputs[]{input.data()};
+    float* outputs[]{left.data(), right.data()};
+    engine::AudioIo block;
+    block.in = inputs;
+    block.numIn = 1;
+    block.out = outputs;
+    block.numOut = 2;
+    block.frames = 64;
+    for (int index = 0; index != 6; ++index) {
+        block.streamTimeSamples = index * block.frames;
+        document->process(block);
+    }
+    document->stopRecording();
+    document->release();
+    require(document->settleRecording(), "settle the normal staged Arrangement take");
+    const auto take = document->takeLanded();
+    require(take && take->ok && take->clips.size() == 1, take ? take->message : "no Arrangement take landed");
+    const auto path = media::pathFromUtf8(db.execAndGet("SELECT rel_path FROM media_files").getString());
+    const auto file = media::projectFolder(store) / path;
+    const auto proof = media::blake3FileWithRevision(file, {});
+    const auto state = ledger.load(db);
+    require(proof.hash && proof.revision && state.pending.empty() && state.owned.size() == (configured ? 1u : 0u),
+            "configured staged Arrangement take enrolls exactly one fresh native WAV");
+    if (configured) {
+        const auto& owned = state.owned.front();
+        require(owned.source.relativePath == path && owned.source.blake3 == proof.hash.hex &&
+                owned.revision == *proof.revision,
+                "the ordinary take stores its exact publication locator, BLAKE3 and native revision");
+    }
+    require(document->ops().undo().ok && fs::is_regular_file(file) &&
+            ledger.load(db).owned.size() == state.owned.size() && document->ops().redo().ok,
+            "Undo retains the owned take with its receipt for Redo");
+}
 } // namespace
 
 int main() {
@@ -305,7 +362,9 @@ int main() {
         defaultCopyEnrolsThroughTheDocument(true, true);
         editAutomaticallyRetiresCompactedAudio(false);
         editAutomaticallyRetiresCompactedAudio(true);
-        std::puts("PASS project document import owns only its published copy");
+        normalArrangementRecordingEnrolsOwnedAudio(false);
+        normalArrangementRecordingEnrolsOwnedAudio(true);
+        std::puts("PASS project document import and recording enroll only owned publications");
         return 0;
     } catch (const std::exception& error) {
         std::printf("FAIL: %s\n", error.what());

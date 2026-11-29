@@ -431,6 +431,7 @@ add_library(adi_core STATIC
     src/adi/media/retirement_drain.cpp
     src/adi/media/retirement_ledger.cpp
     src/adi/media/retirement_plan.cpp
+    src/adi/media/redo_media_probe.cpp
     src/adi/media/song_trash.cpp
     src/adi/media/song_trash_dispatch.cpp
     src/adi/media/timed_backup_references.cpp
@@ -816,6 +817,9 @@ add_test(NAME adi_history_move_tests COMMAND adi_history_move_tests)
 add_executable(adi_history_tests tests/test_history.cpp)
 target_link_libraries(adi_history_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_history_tests COMMAND adi_history_tests)
+add_executable(adi_redo_media_probe_tests tests/test_redo_media_probe.cpp)
+target_link_libraries(adi_redo_media_probe_tests PRIVATE adi_core adi_warnings)
+add_test(NAME adi_redo_media_probe_tests COMMAND adi_redo_media_probe_tests)
 
 # The round-trip corpus (ADR-0021 §7.4). Its own binary because it is an
 # INTEGRATION test -- store, ops and history together -- and a failure here

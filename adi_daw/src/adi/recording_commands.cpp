@@ -14,6 +14,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/media/published_rollback.hpp"
+#include "adi/media/retirement_ledger.hpp"
 #include "adi/render/queue.hpp"
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
@@ -1077,6 +1078,14 @@ std::vector<RecordingEdit::PreparedSource> RecordingEdit::prepareSources(Store& 
     const auto folder = recordingFolder(projectFolder);
     requireRecordingFolder(folder);
     auto files=std::make_shared<RecordingEdit::Files>();files->source=recorded;result.files_=files;
+    // Capture the owner connection's authority before handing the edit to a
+    // publisher. The worker verifies the file; the observer runs at commit.
+    if (const auto* configured = store.songTrashLedger()) {
+        files->publicationObserver = [ledger = *configured](SQLite::Database& db, const RecordingPublication& proof) {
+            if (!ledger.recordPublication(db, {{proof.relativePath, proof.blake3}, proof.revision}, proof.delivery))
+                throw std::runtime_error("could not enroll the recorded audio publication");
+        };
+    }
     if (staged) {
         if (!staged->data_ || staged->data_->folder != folder || staged->data_->waves.size() != ids.size())
             throw std::runtime_error("staged recording belongs to a different project folder");

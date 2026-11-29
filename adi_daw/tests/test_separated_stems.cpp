@@ -3,6 +3,7 @@
 #include "adi/control/stem_jobs.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/retirement_ledger.hpp"
+#include "adi/media/song_trash_dispatch.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -316,8 +317,11 @@ void failuresAndRetry() {
 }
 
 void enrollOnlyNewStemPublications() {
-    const MediaRetirementLedger ledger{"test.stems.publication"};
+    constexpr auto ledgerKey = "test.stems.publication";
     Fixture f(2);
+    const auto ledger = MediaRetirementLedger::forStore(ledgerKey, *f.store);
+    check(f.store->configureSongTrash({"FixtureVault", ledger, 31, [](SongTrashRetirementJob) {}}),
+          "configure the normal separated-stem publication ledger");
     const auto folder = f.project.parent_path();
     const auto stemPath = [](const SeparatedStem& stem) {
         return fs::path("audio") / ("separated-" + stem.hash + ".wav");
@@ -329,7 +333,7 @@ void enrollOnlyNewStemPublications() {
     fs::copy_file(f.result.folder / f.result.stems.front().file, folder / reused);
     const auto existing = blake3FileWithRevision(folder / reused, {});
     auto prepared = f.prepare();
-    const auto committed = commitSeparatedStems(*f.store, prepared, 7, Actor::Import, {}, &ledger);
+    const auto committed = commitSeparatedStems(*f.store, prepared, 7);
     const auto owned = ledger.load(f.store->db()).owned;
     const auto fresh = stemPath(f.result.stems.back());
     const auto verified = blake3FileWithRevision(folder / fresh, {});
@@ -344,6 +348,9 @@ void enrollOnlyNewStemPublications() {
           "an identical existing target and the external producer's original keep their identities");
 
     Fixture rollback(1);
+    const auto rollbackLedger = MediaRetirementLedger::forStore(ledgerKey, *rollback.store);
+    check(rollback.store->configureSongTrash({"FixtureVault", rollbackLedger, 31, [](SongTrashRetirementJob) {}}),
+          "configure the separate project used for the ordinary commit rollback");
     const auto rollbackAudio = rollback.project.parent_path() / "audio";
     fs::create_directory(rollbackAudio);
     const std::size_t expectedTentative = syncPublishedDirectory(rollbackAudio) ? 0U : 1U;
@@ -351,19 +358,19 @@ void enrollOnlyNewStemPublications() {
     bool checkedTentativeClaim = false;
     CommitOptions veto;
     veto.beforeCommit = [&](SQLite::Database& writer, std::int64_t, std::string& reason) {
-        checkedTentativeClaim = ledger.load(writer).owned.size() == expectedTentative;
+        checkedTentativeClaim = rollbackLedger.load(writer).owned.size() == expectedTentative;
         reason = "veto separated stem ownership";
         return false;
     };
-    const auto refused = commitSeparatedStems(*rollback.store, tentative, 7, Actor::Import, veto, &ledger);
-    check(!refused.ok && checkedTentativeClaim && ledger.load(rollback.store->db()).owned.empty() &&
+    const auto refused = commitSeparatedStems(*rollback.store, tentative, 7, Actor::Import, veto);
+    check(!refused.ok && checkedTentativeClaim && rollbackLedger.load(rollback.store->db()).owned.empty() &&
               count(*rollback.store, "agent_requests") == 0 &&
               count(*rollback.store, "tracks") == rollback.initialTrackCount,
           "the publication receipt, stem edit and provenance roll back together");
     const auto available = rollback.project.parent_path() / stemPath(rollback.result.stems.front());
     check(fs::is_regular_file(available) &&
-              commitSeparatedStems(*rollback.store, tentative, 7, Actor::Import, {}, &ledger).ok &&
-              ledger.load(rollback.store->db()).owned.empty(),
+              commitSeparatedStems(*rollback.store, tentative, 7).ok &&
+              rollbackLedger.load(rollback.store->db()).owned.empty(),
           "retry can reuse an orphaned file without adopting its old publication");
 
     Fixture redirected(1);
@@ -377,7 +384,8 @@ void enrollOnlyNewStemPublications() {
         auto captured = redirected.prepare();
         if (!captured.ready()) throw std::runtime_error(captured.error());
         fs::remove(redirectedFolder / destination);
-        const auto published = commitSeparatedStems(*redirected.store, captured, 7, Actor::Import, {}, &ledger);
+        const auto redirectedLedger = MediaRetirementLedger::forStore(ledgerKey, *redirected.store);
+        const auto published = commitSeparatedStems(*redirected.store, captured, 7, Actor::Import, {}, &redirectedLedger);
         check(published.ok && mediaRow(redirected.store->db(), redirected.options.stems.front().media).at("rel_path") ==
                   pathUtf8(destination) && fs::is_regular_file(producer),
               "a disappearing destination symlink cannot point the stem row at the producer's file");
