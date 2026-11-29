@@ -66,6 +66,20 @@ SC-174 baseline for the edit owner. In the app on Xvfb, I dragged a time range i
 
 The previous build tree, package staging and temporary test output were absent after the workspace restarted. No eligible files remained and cleanup reclaimed 0 bytes. The active checkout (375 MiB) holds the repository history. The verified offline bundle and report (94 MiB) preserve the prepublication state. If storage pressure returns, I recommend moving the checkout and recovery bundle to a non-system drive after verifying both copies.
 
+## 29 November fade and clip volume follow-up
+
+Read ADR-0273 d1–d9 and d20 on the landing branch for #853. I also read the director's answers supplied in this handoff under ADR-0276 d2 and ADR-0275 d4, including the reserved schema minor and operation names. The follow-up below supersedes the Shift and visibility notes in the original implementation report. [ADR-0273](https://github.com/arieladi/Adi/blob/ab9e4aabdce4d20a5a373c518ab0019d088544e1/adi_daw/docs/DECISIONS.md#L21536)
+
+- A plain drag shares the same fade across the selection. Shift defaults to grading by start time and may use the same share, the pointer or the next clip. Every relation stays available in the menu. Alt bends the fade, and the drag has no single-clip modifier. Fades always play. Write Fades into Audio keeps the original and remains a separate command.
+- Audio clips in Arrangement and Session View have the same clip volume curve. The clip button and a keyboard action reveal it. Schema 1.29 and the names `clip.setVolumeEnvelope` and `arranger.setAutoFades` are reserved.
+- Reading, his to strike: preview the affected clips during a drag, show the count and let Escape cancel.
+- Reading, his to strike: say why a crossfade cannot be made when audio stops at an edge.
+- Reading, his to strike: mark an edited clip volume curve with a badge. Curve visibility has its own button and keyboard action.
+
+### For win
+
+- What registry name should the Shift fade relation setting use? I will keep the gesture policy separate from the settings registry until the name is assigned.
+
 ## ADR-0272 d1 fades and clip volume
 
 The engine work is staged on `basics/tracks-chain` at `429a55f67018848a8fabf045518801bac447b129`. The inputs are decision 1 on main and the redrawn sheets from the landing stack for #850. The screen layout stays with the window seat. [Decision](https://github.com/arieladi/Adi/blob/be815bcd4753d0d2a3e54d769548be9f7524d39c/adi_daw/docs/DECISIONS.md#L21464) · [Fades 1](https://github.com/arieladi/Adi/blob/land/basics-1129c/adi_daw/collab/window/design/proposals/fades-1.png) · [Fades 2](https://github.com/arieladi/Adi/blob/land/basics-1129c/adi_daw/collab/window/design/proposals/fades-2.png) · [Fades 3](https://github.com/arieladi/Adi/blob/land/basics-1129c/adi_daw/collab/window/design/proposals/fades-3.png)
