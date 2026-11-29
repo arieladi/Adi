@@ -76,7 +76,9 @@ HWND hit(POINT point) {
 // Switch like a user on the isolated input desktop. SetForegroundWindow is
 // subject to the foreground lock and can leave an automated check inconclusive.
 bool clickWindow(HWND window, POINT point) {
-    if (!waitFor([&] { return hit(point) == window; }) || !SetCursorPos(point.x, point.y) || hit(point) != window)
+    POINT cursor{};
+    if (!waitFor([&] { return hit(point) == window; }) || !SetCursorPos(point.x, point.y) ||
+        !GetCursorPos(&cursor) || hit(cursor) != window)
         return false;
     INPUT events[2]{};
     events[0].type = events[1].type = INPUT_MOUSE;
@@ -152,6 +154,8 @@ int run(DWORD coverProcess) {
     if (!document)
         return fail(error.c_str());
     settings::AppSettings settings(appdata::App::Daw, folder / "settings.json");
+    if (!settings.set("plugins.autoHideWindows", false, {}, error))
+        return fail(error.c_str());
     AppCommands commands(settings);
     auto root = std::make_unique<AdiRootComponent>(
         document->view(), document->ops(), document->mailbox(), commands, document->views(), document->sessionState(),
@@ -164,7 +168,6 @@ int run(DWORD coverProcess) {
 
     FloatingHost host(ownerWindow.root(), commands, document->views(), document->view(),
                       [](std::int64_t device) { return device == 1; });
-    ownerWindow.root().pluginHost = &host;
     const std::string editorKey = AdiRootComponent::pluginWindowKey(1);
     auto content = std::make_unique<juce::Component>();
     content->setSize(255, 140);
@@ -197,8 +200,10 @@ int run(DWORD coverProcess) {
     host.setAlwaysOnTop(editorKey, false);
     if (GetWindow(editorHandle, GW_OWNER) != nullptr || FloatingHost::nativelyTopmost(*editor))
         return fail("the legacy control needs an initially unowned, non-topmost editor");
+    if (!clickWindow(ownerHandle, ownerClick) || !waitFor([&] { return GetForegroundWindow() == ownerHandle; }))
+        return fail("ADI could not take the foreground before the legacy promotion");
     // Before SC-313, JUCE promoted the editor globally. Use that path as a
-    // positive control with the same HWND and the same external foreground window.
+    // positive control before the root starts applying the production setting on each frame.
     editor->setAlwaysOnTop(true);
     if (!FloatingHost::nativelyTopmost(*editor))
         return fail("JUCE did not set WS_EX_TOPMOST for the control case");
@@ -210,14 +215,16 @@ int run(DWORD coverProcess) {
     host.setAlwaysOnTop(editorKey, true);
     if (!FloatingHost::nativelyOwnedBy(*editor, ownerWindow) || FloatingHost::nativelyTopmost(*editor))
         return fail("the production setting did not make the editor ADI-owned and non-topmost");
-    if (!foregroundCase("owned editor stays above active ADI", ownerHandle, ownerClick, editorHandle, overlap,
-                        editorHandle) ||
-        !foregroundCase("the other foreground program covers the visible editor", cover, coverClick, cover, overlap,
-                        editorHandle) ||
-        !foregroundCase("returning to ADI restores the editor above it", ownerHandle, ownerClick, editorHandle, overlap,
-                        editorHandle))
-        return 1;
-    return 0;
+    ownerWindow.root().pluginHost = &host;
+    const bool passed =
+        foregroundCase("owned editor stays above active ADI", ownerHandle, ownerClick, editorHandle, overlap,
+                       editorHandle) &&
+        foregroundCase("the other foreground program covers the visible editor", cover, coverClick, cover, overlap,
+                       editorHandle) &&
+        foregroundCase("returning to ADI restores the editor above it", ownerHandle, ownerClick, editorHandle, overlap,
+                       editorHandle);
+    ownerWindow.root().pluginHost = nullptr;
+    return passed ? 0 : 1;
 }
 } // namespace
 
