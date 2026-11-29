@@ -1,4 +1,107 @@
-# local/oneshot — log (night of 28-29 November, rounds 1 and 2)
+# local/oneshot — log (night of 28-29 November, rounds 1 to 3)
+
+## Round 3 (29 Nov, from 06:25)
+
+- **Branches:** `local/oneshot-r3`, made from `local/oneshot-r2` at a4fc570e (round 2's last
+  commit; `local/oneshot-r2` is still checked out in round 2's worktree, and the name `oneshot-r3`
+  was already taken, see below). It holds everything of rounds 1 and 2 and goes on from them.
+  Beside it, **`local/oneshot-sampler-trial`**: this branch with the Sampler chain merged on top,
+  a trial for ruling 5 (not for landing on its own word).
+- **origin/main** is still 411b3a5c (merged in round 1): nothing to merge. GitHub stayed closed.
+- **No ruling arrived** (no ADR after ADR-0271 on `origin/win/adr-0269`, nothing new in
+  `ADI-local/`). So round 3 did the one thing that unblocks landing without a ruling: it **built and
+  proved option (a) of ruling 5** (OneShot first, the Sampler on top), so the director's choice is
+  between two finished things, and wrote the parity list's last missing test for a row OneShot plays.
+- **Found:** a branch `oneshot-r3` (another workflow's worktree, head 1cecb2ea, 28 Nov 21:04, never
+  pushed) holds an older, separate take of the amp envelope's Loop modes on top of
+  `basics/oneshot-chain`. Round 1's 430c5785 does the same with tests, plus the filter and pitch
+  envelopes' choosers, so 1cecb2ea is superseded; it is not merged anywhere and nothing here uses it.
+  Whoever cleans up may delete that branch (not done here: not this session's).
+
+| # | Branch, commit | What | Proof |
+|---|---|---|---|
+| 9 | trial, 041f4a4b | **Merge of `local/sampler-r3` (0d08cd79, the Sampler seat's round 3 head at 06:25) onto this chain.** All conflicts were in `oneshot.cpp/.hpp` (10 hunks + 1). Both chains' additions kept side by side: OneShot's own controls and the Sampler's `Travel` (sustain/release loops, ping-pong, reverse by ticket, interpolation, its own pitch/filter/Aux envelopes with slopes, Shaper, Spread tickets). Clashes resolved: OneShot's private envelope state renamed `ModEnvelope` (the Sampler's public `Envelope` keeps its name, `sampler.cpp` uses it); OneShot's Loop enum renamed `LoopMode` (the Sampler's `enum class EnvelopeLoop` has the same order and values); the song's time is one pair `songQuarters_`/`quarterStep_`, set once a block from the device clock while it plays, else the block's transport (round 2's fix; the Sampler's copy read only the block's transport); the loop step is the Sampler's general one (from/to, ping-pong, tail) as a lambda run on both of Spread's read positions, so Spread's lower voice has its own `backward2`; the crossfade reads mirrored for a reversed voice, linear when either chain says so; filter octaves sum OneShot's terms first and the Sampler's envelopes last; the Shaper sits around OneShot's circuit/Morph filter. Every term the other chain adds is `+ 0` or `* 1` when unheard, in each chain's own order, so each alone plays bit for bit as before. | core, filter `oneshot\|sampl\|builtin\|device_presets`: **11 of 11** (06:46), MSVC /WX clean: `adi_oneshot_tests` (legacyState and every SC-482 test), `adi_sampler_tests` (the Sampler's 26-probe saved-before test and every SC-483 test), `adi_builtin_devices_tests`, the sample slot/preset/settings tests. |
+| 10 | trial, 5fb59343 | Test `spreadThroughTravel`: the two combinations neither chain had alone. A reversed note (Sampler ticket) with Spread 100: both halves read the ramp backwards (left 8191 - 1000 x up, right 8191 - 1000 x down at frame 1000). A ping-pong loop (Travel) with Spread 100: each half turns at the end on its own (at 9,000 each is as far back as it ran past) and the held note goes on. No allocation. | core, filter `oneshot`: 2 of 2 (06:57). |
+| 11 | r3, 4f4f9ac5 | Test `oneShotRegion` for the parity row "a fixed region once with one voice and without Classic's Loop, Length or Voices": with Length 25, Loop on and Voices 8 set, One-Shot plays the whole region once and stops, and a second note replaces the first; Classic with the same settings is cut by Length, loops, and sounds two notes together. | see Checks. |
+
+### Round 3 checks
+
+| When | Head | Mode | Result |
+|---|---|---|---|
+| 29 Nov 06:32 | 041f4a4b (trial) | core, filter `oneshot\|sampl\|builtin\|device_presets` | validators ok; 11 of 11. |
+| 29 Nov 06:48 | 5fb59343 (trial) | core, filter `oneshot` | 2 of 2. |
+| 29 Nov 06:57 | 5fb59343 (trial) | **all** | RESULT_ALL |
+| RESULT_R3_WHEN | 4f4f9ac5 (r3) | core, filter `oneshot` | RESULT_R3 |
+
+### What the trial is and is not
+
+It is the zone-model spec's step 0 **in its first half**: one engine that plays both devices, with
+both chains' old-sound tests passing on it. It is **not** the second half the spec also names (one
+`Envelope` for both, OneShot's ADSR as "initial 0, peak 1, end 0"; one Spread). That unification
+changes OneShot's sound in the last bits (OneShot's segments step before the sample, the Sampler's
+read the level before the step; OneShot's Spread is one voice with two read positions, the Sampler's
+two voices with tickets), so it needs `legacyState` loosened or a ruling that the last-bit change is
+allowed; it was not done unattended. Recommended as a separate, later step after landing.
+
+The Sampler seat may commit after 0d08cd79. Its later commits are mostly in `sampler.cpp` and its
+tests; one that touches `oneshot.cpp` again merges onto the trial with the same rules (above).
+
+### Next (round 4)
+
+1. If the full check of the trial is clean (see Checks) and ruling 5 comes back (a): the trial is
+   what lands; merge the Sampler seat's later commits onto it the same way.
+   If (b): drop the trial branch; nothing on `local/oneshot-r3` depends on it.
+2. Ruling 6 (slices' own role) is still the other thing landing waits for.
+3. Without rulings: nothing on the parity list is left that is not a reading, a director's choice,
+   another seat's file or an op name (the row map below says which). Next free ids unchanged:
+   canvas object 178, canvas id 81, `p` 80, enum after `PitchEnvRepeat`.
+
+### The SC-482 rows, where each stands on this chain (for whoever marks the parity list)
+
+Row numbers are the lines of `docs/review/device-parity-2026-11-28.md`. "Item n" is the earlier
+log's (`origin/basics/oneshot-log`); "r1", "r2", "r3" this log's rounds.
+
+| Rows | State on this chain |
+|---|---|
+| 238, 239, 244, 246, 248, 254-256, 261, 262, 267, 270, 274, 284, 309, 310, 317, 319, 329 | `has` before SC-482. |
+| 245 | r1 7969c555 (`region_start`), test `loopFadeAndRegionStart`. |
+| 247, 249, 250, 251, 257, 320, 321 | r1 09b2ac88, tests in `soundControls`. |
+| 253 | r3 4f4f9ac5, test `oneShotRegion`. |
+| 259 | `sliceKeys` (DF-E46: refused past End, cut at End). |
+| 260 | item 8 (Sensitivity) + r1 09b2ac88 (stops at 64). |
+| 263 | item 9 + r2 e45e9731 (plays from the markers after reopening). |
+| 264, 265 | item 9: move and delete as Undo steps (`prepareSampleSlices`); the gesture is the window's. |
+| 266 | not built: reading 3 and ruling 6. |
+| 268, 269 | item 8 (Mono, Poly, Retrigger slice tests). |
+| 271 | f29a42b0 (fades against the slice and the Thru region). |
+| 273, 275-282, 240 | not built: Warp (For the director 2; DEV-34 for 240). |
+| 285, 287-292, 295, 296 | item 2 (circuits, Drive, Filter < Vel, < Key), `filterCircuits`. |
+| 286 | 7316f542 (Morph), `filterMorph`. |
+| 293, 294, 241, 242 | window (devices seat): response curve drag, display switch, expanded view, zoom. |
+| 298 | `has` in law; Live's segment slopes are reading 6. |
+| 299 | r1 430c5785, `ampEnvelopeLoop`. |
+| 300, 301 | item 1 + r1 1f252efc, `filterEnvelope`, `pitchEnvelope`, `modEnvelopeLoops`. |
+| 303 | r2 f4af6e41, `lfoShapes`. |
+| 304 | r2 c5345876 (sync follows the tempo); Live's division list is reading 2. |
+| 305-308 | item 3, `lfoControls`. |
+| 311, 312, 323 | r2 c5345876, `lfoTargets`. |
+| 314, 315 | item 5, `panControls`. |
+| 316 | item 6, `spreadVoices` (+ `spreadThroughTravel` on the trial). |
+| 318 | `has` in law; Vel > Vol's curve is reading 4. |
+| 322 | not built: For the director 1 (the wheel reaches devices in semitones of the input's 2-st master range, so a device range is an engine question too). |
+| 324, 325 | item 4, `glideModes`. |
+| 327 | r1 7969c555 (`loop_fade_power`); "suppressed while Warp is on" waits for Warp. |
+| 331, 332, 333 | r1 dd4f1aaa, item 7: the commands; the menu entries are the window's. |
+| 328, 330, 334, 335 | not built: op names (Convert to Sampler, reveal in browser, Slice to Drum Rack, Slice to new track) and DEV-04. |
+
+### For the director (round 3)
+
+5. **(again, now with both options built)** Which chain lands first. (a) is built and proved on
+   `local/oneshot-sampler-trial` (both chains' old-sound tests pass on one engine; see Checks).
+   **Recommendation: (a)**, landing the trial; the unification of the two envelope and Spread
+   designs afterwards, as its own step with its own ruling on last-bit sound changes.
+
+---
 
 ## Round 2 (29 Nov, from 03:30)
 
