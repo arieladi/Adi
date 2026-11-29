@@ -1017,7 +1017,8 @@ Payload RecordingEdit::slotAudioImage(Store& store, const engine::TempoMap& cloc
     std::int64_t track, std::int64_t media, std::int64_t frames, std::int64_t ticks, std::uint32_t rate) {
     const RecordedPiece piece{ids.clip, 0, frames, 0, ids.name.empty() ? "Recording" : ids.name,
                               std::pair<std::int64_t, std::int64_t>{0, ticks}};
-    auto image = recordedImage(store, clock, piece, track, media, rate);
+    const engine::WarpArrangementClock sampleClock(clock,rate);
+    auto image = recordedImage(store, clock, sampleClock, piece, track, media, rate);
     if (image.at("children").at("audio_clips").front().at("warp_enabled") == 1) {
         auto& row = image.at("row");
         row["loop_enabled"] = 1;
