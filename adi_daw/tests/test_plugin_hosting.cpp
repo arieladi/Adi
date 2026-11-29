@@ -264,6 +264,39 @@ void run() {
     }
 }
 
+void refreshUnavailable() {
+    std::puts("[an unreadable ledger ends only standing streams]");
+    Fixture f;
+    if (control::projectFileConsentBinding(*f.store).empty()) return;
+    const auto question = f.ask();
+    check(question.has_value(), "ask before preparing two leases in the same scope");
+    if (!question) return;
+
+    std::string error;
+    check(f.leases.answer(*question, control::ConsentTerm::ThisTime), "grant this time first");
+    auto once = f.load(error);
+    check(once && once->loaded() && f.stream(*once), "the consumed This-time grant streams");
+    check(f.leases.answer(*question, control::ConsentTerm::UntilRevoked), "then grant standing consent");
+    auto standing = f.load(error);
+    check(standing && standing->loaded() && f.stream(*standing) && f.leases.live() == 2,
+          "the two devices stream under distinct leases");
+    if (!once || !standing) return;
+
+    const auto saved = control::detail::readConsentFile(f.ledgerFile, control::ConsentLedger::kMaxFileBytes);
+    const bool corrupted = control::detail::writeConsentFile(f.ledgerFile, "{ invalid ledger");
+    check(saved.has_value() && corrupted, "replace the ledger with a malformed private file");
+    if (!saved || !corrupted) return;
+    check(f.leases.refresh() == 1 && f.leases.live() == 1, "refresh ends exactly the standing lease");
+    check(!f.stream(*standing) && standing->processingIssue().find("permission") != std::string_view::npos,
+          "the standing device reports permission failure before sending another block");
+    check(f.stream(*once), "the independently consumed This-time grant still streams");
+    check(!f.load(error) && f.leases.takeQuestions().empty(), "an unreadable ledger authorizes no new load");
+
+    check(control::detail::writeConsentFile(f.ledgerFile, *saved), "restore the private ledger");
+    check(f.leases.refresh() == 0 && f.leases.live() == 1 && !f.stream(*standing),
+          "restoring the ledger does not revive the ended lease");
+}
+
 // The pairing store: the local user's records, owner-only, failing closed.
 void pairings() {
     std::puts("[the pairing store records, replaces, removes and fails closed]");
@@ -479,6 +512,7 @@ void owner() {
 int main() {
     try {
         run();
+        refreshUnavailable();
         pairings();
         owner();
     } catch (const std::exception& error) {

@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -57,6 +58,10 @@ void testScopeIsolation() {
     ConsentLedger reopened(fixture.path);
     check(reopened.authorize(request, kNow) == ConsentDecision::Allowed,
           "an exact match still works when the ledger is reopened");
+    const auto standing = reopened.authorizeWithStanding(request, kNow);
+    check(standing.decision == ConsentDecision::Allowed &&
+              standing.standingUntil == std::numeric_limits<std::int64_t>::max(),
+          "authorization reports that the standing grant holds until revoked");
 
     auto different = request;
     different.projectUuid = "different-project";
@@ -116,8 +121,9 @@ void testOnce() {
     wrongPayload.disclosureFingerprint = "another-payload-with-the-same-byte-counts";
     check(fixture.ledger.authorize(wrongPayload, kNow) == ConsentDecision::ConsentRequired,
           "matching sizes cannot substitute another payload fingerprint");
-    check(fixture.ledger.authorize(both, kNow) == ConsentDecision::Allowed,
-          "none of the refusals consumed the approved disclosure");
+    const auto once = fixture.ledger.authorizeWithStanding(both, kNow);
+    check(once.decision == ConsentDecision::Allowed && !once.standingUntil,
+          "the disclosure is still available after refusals and consumes only a This-time grant");
     ConsentLedger reopened(fixture.path);
     check(reopened.authorize(parameters, kNow) == ConsentDecision::ConsentRequired &&
               reopened.authorize(audio, kNow) == ConsentDecision::ConsentRequired,
@@ -138,9 +144,11 @@ void testExpiry() {
               fixture.ledger.grant(notes, ConsentTerm::OneDay, kNow),
           "record different expiry terms in the same scope");
     ConsentLedger reader(fixture.path);
-    check(reader.authorize(both, kNow + 3599) == ConsentDecision::Allowed,
-          "both grants apply until their respective expiry");
-    check(reader.authorize(both, kNow + 3600) == ConsentDecision::ConsentRequired &&
+    const auto live = reader.authorizeWithStanding(both, kNow + 3599);
+    check(live.decision == ConsentDecision::Allowed && live.standingUntil == kNow + 3600,
+          "authorization reports the first expiry of the grants it checked");
+    const auto expired = reader.authorizeWithStanding(both, kNow + 3600);
+    check(expired.decision == ConsentDecision::ConsentRequired && !expired.standingUntil &&
               reader.authorize(notes, kNow + 3600) == ConsentDecision::Allowed,
           "at the hour boundary only the parameter grant expires");
     check(reader.authorize(notes, kNow + 86399) == ConsentDecision::Allowed &&
@@ -175,7 +183,8 @@ void testBadLocalFiles() {
     overwrite(fixture.path, original);
     const auto locked = adi::control::detail::withConsentFileLock(fixture.path, [&] {
         ConsentLedger other(fixture.path);
-        check(other.authorize(request, kNow) == ConsentDecision::Unavailable,
+        const auto unavailable = other.authorizeWithStanding(request, kNow);
+        check(unavailable.decision == ConsentDecision::Unavailable && !unavailable.standingUntil,
               "a held file lock cannot be bypassed");
         check(!other.grant(request, ConsentTerm::OneHour, kNow), "a held lock cannot be overwritten");
     });

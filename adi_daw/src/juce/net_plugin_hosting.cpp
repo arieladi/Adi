@@ -77,8 +77,8 @@ struct PluginHostingLeases::Shared {
         }
     }
 
+    // Callers hold the mutex.
     void ask(const PluginHostingScope& scope, const control::ConsentRequest& request) {
-        const std::lock_guard lock(mutex);
         if (questions.size() >= kMaxQuestions ||
             std::ranges::any_of(questions, [&](const auto& asked) { return sameRequest(asked.request, request); }))
             return;
@@ -100,23 +100,17 @@ PluginHostingAuthorize PluginHostingLeases::authorizer() const {
     return [shared = shared_](const Store& store, const PluginHostingScope& scope) -> PluginHostingLease {
         if (audio::onAudioThread) return {};
         auto request = pluginHostingRequest(scope, control::projectFileConsentBinding(store));
-        const auto now = shared->now();
-        // Read the standing grants first: authorize consumes a This-time grant.
-        const auto standing = shared->ledger.standing(request, now);
-        if (standing.decision == control::ConsentDecision::Unavailable) return {};
-        const auto decision = shared->ledger.authorize(request, now);
-        if (decision == control::ConsentDecision::ConsentRequired) shared->ask(scope, request);
-        if (decision != control::ConsentDecision::Allowed) return {};
+        const std::lock_guard lock(shared->mutex);
+        const auto authorization = shared->ledger.authorizeWithStanding(request, shared->now());
+        if (authorization.decision == control::ConsentDecision::ConsentRequired) shared->ask(scope, request);
+        if (authorization.decision != control::ConsentDecision::Allowed) return {};
 
         auto lease = std::make_shared<Shared::Lease>();
         lease->request = std::move(request);
-        lease->standing = standing.decision == control::ConsentDecision::Allowed;
-        lease->until.store(lease->standing ? standing.until : kForever, std::memory_order_release);
-        {
-            const std::lock_guard lock(shared->mutex);
-            shared->eachLive([](const Shared::Lease&) {});
-            shared->leases.push_back(lease);
-        }
+        lease->standing = authorization.standingUntil.has_value();
+        lease->until.store(authorization.standingUntil.value_or(kForever), std::memory_order_release);
+        shared->eachLive([](const Shared::Lease&) {});
+        shared->leases.push_back(lease);
         // Checked on the device's I/O worker: two atomic loads and the clock.
         return [lease, clock = shared->now] {
             return !lease->ended.load(std::memory_order_acquire) &&
@@ -133,7 +127,9 @@ std::vector<PluginHostingQuestion> PluginHostingLeases::takeQuestions() {
 }
 
 bool PluginHostingLeases::answer(const PluginHostingQuestion& question, control::ConsentTerm term) {
-    return !audio::onAudioThread && shared_->ledger.grant(question.request, term, shared_->now());
+    if (audio::onAudioThread) return false;
+    const std::lock_guard lock(shared_->mutex);
+    return shared_->ledger.grant(question.request, term, shared_->now());
 }
 
 std::size_t PluginHostingLeases::revoke(std::string_view projectUuid, std::string_view connectionId) {
@@ -160,7 +156,7 @@ std::size_t PluginHostingLeases::refresh() {
         const auto standing = shared_->ledger.standing(lease.request, now);
         if (standing.decision == control::ConsentDecision::Allowed) {
             lease.until.store(standing.until, std::memory_order_release);
-        } else if (standing.decision == control::ConsentDecision::ConsentRequired) {
+        } else {
             lease.ended.store(true, std::memory_order_release);
             ++ended;
         }

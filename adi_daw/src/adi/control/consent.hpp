@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -46,6 +47,13 @@ struct ConsentRequest {
 
 enum class ConsentDecision { Allowed, ConsentRequired, Unavailable };
 
+struct ConsentAuthorization {
+    ConsentDecision decision = ConsentDecision::Unavailable;
+    /// Present when an allowed request did not need a This-time grant. The value
+    /// is the earliest standing expiry, or the largest int64 if there is none.
+    std::optional<std::int64_t> standingUntil;
+};
+
 /// A read of the standing (not This-time) grants that cover every requested kind.
 /// `until` is the Unix second at which the first of them expires, or the
 /// largest int64 for grants kept until revoked. Meaningful only when Allowed.
@@ -65,6 +73,8 @@ public:
 
     /// A successful read consumes any matching This-time grants atomically.
     [[nodiscard]] ConsentDecision authorize(const ConsentRequest&, std::int64_t now);
+    /// Reports the standing expiry from the same transaction that authorizes the request.
+    [[nodiscard]] ConsentAuthorization authorizeWithStanding(const ConsentRequest&, std::int64_t now);
     [[nodiscard]] bool grant(const ConsentRequest&, ConsentTerm, std::int64_t now);
     [[nodiscard]] bool revoke(const ConsentRequest&);
     /// Reads without consuming anything, for an owner that keeps a stream open
