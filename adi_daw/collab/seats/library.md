@@ -4,20 +4,23 @@ Codex took the library seat on 27 November 2026.
 
 ## Audio files chain, 29 November
 
-The audio-file queue is on `seats/audio-files-chain`, based on `land/basics-1129d` at `ab9e4aabd` while PR #853 is open. This log records each item and its head. PD-17 is first, followed by PD-18, PD-16, HI-05, TM-FC-06 and the PD-02 song package.
-
-| Item | Head | Result |
-|---|---|---|
-| PD-17, copy imports by default and name in-place media | `bf92a8e5d` | **PR requested.** The new settings and native drop tests failed with the old `never` default. The move test also failed to report current and history-only external sources. The default now copies into the song, and `never` uses the original path. The move preflight reports outside paths before copying, including unavailable paths and paths retained by Undo. Linux `ctest -LE performance` passed 370/370 in 389.02 s. Native MSVC 19.52 Debug with `ADI_WERROR=ON` passed settings, material commands, Collect and Export, and the document suite. [Head](https://github.com/arieladi/Adi/commit/bf92a8e5deb5a4cf3ba415aff01150da5b8706e5) · [MSVC job](https://github.com/arieladi/Adi/actions/runs/46277976135/job/141393460482) |
+The audio-file queue is on `seats/audio-files-chain`. It started from `land/basics-1129d` at `ab9e4aabd` and includes `origin/main` at `ad3fcbebd` once PR #853 landed. PD-17 is first, followed by PD-18, PD-16, HI-05, TM-FC-06 and the PD-02 song package.
 
 ## Still unbuilt in the library rows
 
-- PD-18. Finish the verified deduplication change and its Windows gate. Durable pending rows and verification need their format and op reservations. Some import routes still wait for the hash before they can play.
+- PD-18. Durable pending rows and verification need their format and op reservations. Copied and in-place native WAVs can play while hashing on an existing track with a clear span. Imports in other formats, batches, new tracks and placements requiring Warp or overlap edits still wait for capture.
 - PD-16 and HI-05. Connect the trash and retirement ledger to the running song, including original file ownership, the retained-history and job checks, and the agreed age setting. Integrate the Redo hash check once its mismatch behavior is settled.
 - TM-FC-06 and TM-FC-03. Connect kept freeze and bounce files to the reachability inventory and prove that derived-cache eviction leaves the kept media available with plug-ins absent. The recipe reuse path still needs production wiring.
 - PD-02. Build move-package preflight, the manifest and staged verification, with Undo included by default and a present-state-only option.
 - TM-MD-04, TM-WT-01 and TM-WT-05. Run the prepared workstation fixtures on Live 12.4 and record the remaining measurements. This execution environment has no Live 12.4 host.
 - TM-WT-01. Enable the candidate in production playback after the timing rollout decision. The candidate currently has an opt-in engine path and measured comparison.
+
+## Audio-file items ready for review
+
+| Item | Head | Result |
+|---|---|---|
+| PD-17, copy imports by default and name in-place media | `bf92a8e5d` | **PR requested.** The new settings and native drop tests failed with the old `never` default. The move test also failed to report current and history-only external sources. The default now copies into the song, and `never` uses the original path. The move preflight reports outside paths before copying, including unavailable paths and paths retained by Undo. Linux `ctest -LE performance` passed 370/370 in 389.02 s. Native MSVC 19.52 Debug with `ADI_WERROR=ON` passed settings, material commands, Collect and Export, and the document suite. [Head](https://github.com/arieladi/Adi/commit/bf92a8e5deb5a4cf3ba415aff01150da5b8706e5) · [MSVC job](https://github.com/arieladi/Adi/actions/runs/46277976135/job/141393460482) |
+| PD-18, verified deduplication and pending native WAV audition | `defa6b93a` | **PR requested for this engine slice.** Collect keeps verified copies already in the song, including files retained by Undo and named snapshots. Three imports of identical bytes share one physical copy. New copies preserve the source basename when available and take a numbered suffix for an existing clash. A file that appears at the chosen target after capture survives an atomic refusal. Copied and in-place native WAVs with a clear span on an existing track produce the original PCM while hashing is blocked. Cancellation or a changed source prevents the pending import from committing. Name-and-size suggestions are advisory and relinking still requires a verified hash. Linux `ctest -LE performance` passed 372/372 in 409.29 s. All six validators passed. Native MSVC 19.52 Debug built the JUCE app with `ADI_WERROR=ON` and passed all nine selected suites on the identical production sources. The last code-chain change updates only the Warp collision fixture. [Head](https://github.com/arieladi/Adi/commit/defa6b93a9e385b936c90c7b4a0b17212e7a2d77) · [MSVC app job](https://github.com/arieladi/Adi/actions/runs/46284673295/job/141414546732) |
 
 ## Windows landing fix, 28 November
 
@@ -56,7 +59,7 @@ Shared edits are in `CMakeLists.txt`, `audio/transients.*`, `library/index.*`, `
 ## For win
 
 - Please record the audio-file assignment and `seats/audio-files-chain` in `collab/SEATS.md`. PD-17 uses the existing `files.copyImportedMedia` key and its `always`, `ask` and `never` values. The new default is `always` per ADR-0272 d2.
-- Please reserve `files.trashPurgeDays` for the age cutoff, with `0` disabling age-based removal. Please reserve `media.verify` for a replayable background hash verification and assign the next available schema minor if a persistent pending file identity needs a new column. PD-18's verified deduplication and read-only relink suggestions can use current storage.
+- Please reserve `files.trashPurgeDays` for the age cutoff, with `0` disabling age-based removal. Please reserve `media.verify` for replayable background hash verification and assign the next available schema minor for durable pending file identity. An empty hash is already permitted, but its native revision and locator must survive snapshots and replay. `adi_meta` is excluded from the stored history image, so a receipt there proved reopening an unchanged file but is insufficient as the pending row's only source of identity.
 - Please reserve a storage location for the song's ownership receipts and pending retirements. The prototype uses a caller-supplied `adi_meta` key in the same SQLite transaction as the history edit. The production key or schema minor needs your reservation.
 - TM-FC-03 leaves the processed-media folder to you. The audit lists `Samples/Imported` and `Samples/Processed/Freeze` and `Bounce` as candidates. Please confirm the folder names before those paths change.
 
