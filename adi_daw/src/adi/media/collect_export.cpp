@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "collect_export.hpp"
 #include "media_ops.hpp"
+#include "package_plugins.hpp"
 #include "blake3.hpp"
 #include "zip_writer.hpp"
 #include "publish_file.hpp"
@@ -169,30 +170,138 @@ FileResult extractMedia(Store& store) {
         transaction.commit(); published.committed = true; return {true, {}};
     } catch (const std::exception& e) { return {false, e.what(),published.rollback()}; }
 }
-FileResult collectExport(const fs::path& input, const fs::path& output,
-                         const ArchiveControl& control, bool keepUndoHistory) {
-    return collectExport(input, output, control, keepUndoHistory, nullptr);
+namespace {
+constexpr std::string_view packageManifest = "manifest.json";
+
+struct ArchiveMember {
+    fs::path source;
+    std::string name, hash;
+    std::uint64_t bytes = 0;
+};
+
+ArchiveMember captureArchiveMember(fs::path source, std::string name, std::stop_token stop) {
+    const auto capture = blake3FileWithRevision(source, stop);
+    if (stop.stop_requested()) throw ArchiveCancelled{};
+    if (!capture.hash || !capture.revision) throw std::runtime_error("cannot verify staged entry: " + name);
+    return {std::move(source), std::move(name), capture.hash.hex, capture.revision->size};
 }
 
-FileResult collectExport(const fs::path& input, const fs::path& output,
-                         const ArchiveControl& control, bool keepUndoHistory, const FileIdentity* expectedSource) {
+std::vector<ArchiveMember> preparePackageMembers(const fs::path& project, const fs::path& copyPath,
+                                               const std::vector<detail::StagedAudioMember>& audio,
+                                               const PackagePluginInventory& plugins,
+                                               bool keepUndoHistory, std::stop_token stop) {
+    std::vector<ArchiveMember> members;
+    const auto root = fs::canonical(project);
+    Payload files = Payload::array();
+    for (const auto& sound : audio) {
+        if (stop.stop_requested()) throw ArchiveCancelled{};
+        const auto source = root / pathFromUtf8(sound.relativePath);
+        std::error_code error;
+        const auto revision = readFileRevision(source, error);
+        if (!revision || fs::canonical(source, error) != source || error)
+            throw std::runtime_error("cannot verify staged entry: " + sound.relativePath);
+        files.push_back({{"path", sound.relativePath}, {"bytes", revision->size}, {"blake3", sound.hash},
+                         {"sampleRate", sound.sampleRate > 0 ? Payload(sound.sampleRate) : Payload(nullptr)},
+                         {"channels", sound.channels > 0 ? Payload(sound.channels) : Payload(nullptr)},
+                         {"frames", sound.frames > 0 ? Payload(sound.frames) : Payload(nullptr)}});
+        members.push_back({source, sound.relativePath, sound.hash, revision->size});
+    }
+    auto database = captureArchiveMember(copyPath, pathUtf8(copyPath.filename()), stop);
+    files.push_back({{"path", database.name}, {"bytes", database.bytes}, {"blake3", database.hash}});
+    members.push_back(std::move(database));
+
+    const auto manifestPath = project / packageManifest;
+    std::ofstream manifest(manifestPath, std::ios::binary);
+    const auto pluginRows = [](const std::vector<PackagePlugin>& inventory) {
+        auto rows = Payload::array();
+        for (const auto& plugin : inventory) {
+            Payload row{{"id", plugin.id}, {"name", plugin.name}, {"format", plugin.format}, {"version", plugin.version}};
+            if (plugin.shellId) row["shellId"] = *plugin.shellId;
+            rows.push_back(std::move(row));
+        }
+        return rows;
+    };
+    const Payload contents{{"project", members.back().name}, {"includesUndo", keepUndoHistory},
+                           {"files", std::move(files)},
+                           {"plugins", {{"current", pluginRows(plugins.current)},
+                                        {"retainedOnly", pluginRows(plugins.retainedOnly)}}}};
+    manifest << contents.dump(2) << '\n';
+    manifest.close();
+    if (!manifest) throw std::runtime_error("cannot write song package manifest");
+    members.push_back(captureArchiveMember(manifestPath, std::string(packageManifest), stop));
+    return members;
+}
+
+FileRevision verifyPackage(const fs::path& zipPath, const fs::path& databasePath, const std::string& databaseName,
+                           const std::vector<ArchiveMember>& members, std::stop_token stop) {
+    std::error_code revisionError;
+    const auto revision = readFileRevision(zipPath, revisionError);
+    if (!revision) throw std::runtime_error("cannot open staged song package: " + revisionError.message());
+    std::ofstream recovered(databasePath, std::ios::binary);
+    if (!recovered) throw std::runtime_error("cannot stage the archived project for verification");
+    std::vector<ZipExpectedEntry> expected;
+    expected.reserve(members.size());
+    for (const auto& member : members)
+        expected.push_back({member.name, member.bytes, member.hash, member.name == databaseName ? &recovered : nullptr});
+    const auto verification = verifyStagedZip(zipPath, expected, stop);
+    recovered.close();
+    if (stop.stop_requested()) throw ArchiveCancelled{};
+    if (!verification)
+        throw std::runtime_error("song package verification failed" +
+                                 (verification.path.empty() ? std::string{} : ": " + verification.path));
+    if (!recovered) throw std::runtime_error("cannot close the recovered project");
+    StoreError openError{};
+    const auto archived = Store::open(databasePath, openError, true);
+    if (!archived) throw std::runtime_error(std::string("cannot open archived project: ") + toString(openError));
+    // Package media paths and hashes were verified against the contents above.
+    const auto report = checkProject(*archived);
+    if (!report.clean())
+        throw std::runtime_error("archived project failed check: " + report.findings.front().detail);
+    if (readFileRevision(zipPath, revisionError) != revision)
+        throw std::runtime_error("staged song package changed during verification");
+    return *revision;
+}
+
+FileResult collectArchive(const fs::path& input, const fs::path& output,
+                          const ArchiveControl& control, bool keepUndoHistory, bool package,
+                          const FileIdentity* expectedSource = nullptr) {
     std::string warning;
     try {
         const auto target = fs::absolute(output);
         if (fs::exists(target) || fs::is_symlink(fs::symlink_status(target))) return {false, "output already exists: " + pathUtf8(target)};
         advanceArchive(control, {ArchivePhase::Snapshot});
         StoreError error;
+        if (expectedSource && control.expectedProject && *expectedSource != *control.expectedProject)
+            return {false, "conflicting native archive source identities"};
+        const auto* expected = control.expectedProject ? &*control.expectedProject : expectedSource;
         const auto sourcePath = fs::absolute(input);
-        auto source = expectedSource ? Store::openBound(sourcePath, *expectedSource, error, true)
-                                     : Store::open(sourcePath, error, true);
-        if (!source || error != StoreError::Ok) return {false, "cannot open source: " + pathUtf8(input) + ": " + toString(error)};
+        auto source = expected ? Store::openBound(sourcePath, *expected, error, true)
+                               : Store::open(sourcePath, error, true);
+        if (!source || error != StoreError::Ok) {
+            if (expected) {
+                std::error_code identityError;
+                const auto current = readFileIdentity(sourcePath, identityError);
+                if (current && *current != *expected) return {false, "the project was replaced before packaging"};
+            }
+            return {false, "cannot open source: " + pathUtf8(input) + ": " + toString(error)};
+        }
         const auto originalFolder = projectFolder(*source);
         Stage stage(target.parent_path());
         const auto project = stage.path / "project"; fs::create_directory(project);
         const auto filename = input.extension() == ".adi" ? safeName(pathUtf8(input.filename()), 0) : std::string("project.adi");
         const auto copyPath = project / pathFromUtf8(filename);
         const auto policy = keepUndoHistory ? StoreCopyPolicy::shareWithUndo : StoreCopyPolicy::share;
-        const auto saved = source->saveCopy(copyPath, StoreFileCollision::Fail, policy, control.stop);
+        StoreFileResult saved;
+        if (control.sizePreflight || control.packagePreflight) {
+            StoreFileSave snapshot;
+            saved = source->prepareFileSave(copyPath, StoreSaveKind::copy, snapshot,
+                                            StoreFileCollision::Fail, nullptr, policy);
+            if (saved.ok) saved = snapshot.measureCollection(control, keepUndoHistory);
+            if (control.stop.stop_requested()) throw ArchiveCancelled{};
+            if (saved.ok) saved = snapshot.write(control.stop);
+        } else {
+            saved = source->saveCopy(copyPath, StoreFileCollision::Fail, policy, control.stop);
+        }
         if (control.stop.stop_requested()) throw ArchiveCancelled{};
         if(!saved.ok)throw std::runtime_error(saved.error);
         source.reset();
@@ -201,29 +310,46 @@ FileResult collectExport(const fs::path& input, const fs::path& output,
         if (!copy || copy->readOnly()) throw std::runtime_error("cannot open snapshot for relocation");
         const auto extraction = extractMedia(*copy);
         if (!extraction.ok) throw std::runtime_error(extraction.error);
-        auto collected=copy->collectAllAndSave({originalFolder, control.stop, control.mediaPreflight});
+        CollectionControl collection{originalFolder, control.stop, control.mediaPreflight};
+        auto collected=copy->collectAllAndSave(collection);
         warning=std::move(collected.warning);
         if (control.stop.stop_requested()) throw ArchiveCancelled{};
         if(!collected.ok)throw std::runtime_error(collected.error);
         audioDirectory(project);
         const auto report = checkProject(*copy, true);
         if (!report.clean()) throw std::runtime_error("collected project failed check: " + report.findings.front().detail);
+        const auto packagedAudio = package ? detail::stagedPackageAudio(*copy, control.stop) :
+                                             std::vector<detail::StagedAudioMember>{};
+        const auto plugins = package ? packagePlugins(*copy, keepUndoHistory, control.stop) : PackagePluginInventory{};
+        if (control.stop.stop_requested()) throw ArchiveCancelled{};
+        if (!plugins.error.empty()) throw std::runtime_error("song package plug-ins: " + plugins.error);
         if (!copy->close()) throw std::runtime_error("could not fold copied database WAL");
         copy.reset();
         if (fs::exists(pathFromUtf8(pathUtf8(copyPath) + "-wal"))) throw std::runtime_error("copied WAL survived close");
         const auto zipPath = stage.path / "archive.zip";
         advanceArchive(control, {ArchivePhase::WriteArchive});
         ZipWriter zip(zipPath);
-        if (!zip.addFile(copyPath, filename)) throw std::runtime_error("cannot archive copied database");
-        std::size_t entries = 1;
-        advanceArchive(control, {ArchivePhase::WriteArchive, entries});
-        for (const auto& entry : fs::directory_iterator(project / "audio")) {
-            if (!zip.addFile(entry.path(), "audio/" + pathUtf8(entry.path().filename()))) throw std::runtime_error("cannot archive " + pathUtf8(entry.path()));
+        std::size_t entries = 0;
+        const auto add = [&](const fs::path& memberPath, std::string_view name) {
+            if (!zip.addFile(memberPath, name)) throw std::runtime_error("cannot archive " + std::string(name));
             advanceArchive(control, {ArchivePhase::WriteArchive, ++entries});
+        };
+        std::vector<ArchiveMember> members;
+        if (package) {
+            members = preparePackageMembers(project, copyPath, packagedAudio, plugins, keepUndoHistory, control.stop);
+            for (const auto& member : members) add(member.source, member.name);
+        } else {
+            add(copyPath, filename);
+            for (const auto& entry : fs::directory_iterator(project / "audio"))
+                add(entry.path(), "audio/" + pathUtf8(entry.path().filename()));
         }
         if (!zip.finish()) throw std::runtime_error("ZIP finalization failed");
         advanceArchive(control, {ArchivePhase::Publish, entries});
-        auto publication = publishFile(zipPath, target, {}, PublishPolicy::AtomicOnly);
+        std::optional<FileRevision> packageRevision;
+        if (package) packageRevision = verifyPackage(zipPath, stage.path / "archived.adi", filename, members, control.stop);
+        if (control.stop.stop_requested()) throw ArchiveCancelled{};
+        auto publication = packageRevision ? publishVerifiedFile(zipPath, target, *packageRevision) :
+                                             publishFile(zipPath, target, {}, PublishPolicy::AtomicOnly);
         if (publication.status != PublishStatus::published) throw std::runtime_error("publish archive: " + publication.error);
         if (!publication.warning.empty()) {
             if (!warning.empty()) warning+='\n';
@@ -233,5 +359,25 @@ FileResult collectExport(const fs::path& input, const fs::path& output,
     } catch (const ArchiveCancelled&) {
         return {false, "collection export cancelled", std::move(warning), true};
     } catch (const std::exception& e) { return {false, e.what(), std::move(warning)}; }
+}
+}
+
+FileResult collectExport(const fs::path& input, const fs::path& output,
+                         const ArchiveControl& control, bool keepUndoHistory) {
+    return collectArchive(input, output, control, keepUndoHistory, false);
+}
+
+FileResult collectExport(const fs::path& input, const fs::path& output,
+                         const ArchiveControl& control, bool keepUndoHistory, const FileIdentity* expectedSource) {
+    return collectArchive(input, output, control, keepUndoHistory, false, expectedSource);
+}
+
+FileResult packageSong(const fs::path& input, const fs::path& output,
+                       const ArchiveControl& control, PackageContents contents) {
+    switch (contents) {
+    case PackageContents::WithUndo: return collectArchive(input, output, control, true, true);
+    case PackageContents::PresentOnly: return collectArchive(input, output, control, false, true);
+    }
+    return {false, "unknown song package scope"};
 }
 } // namespace adi::media

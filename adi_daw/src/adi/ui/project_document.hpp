@@ -166,10 +166,13 @@ class ProjectDocument final : public engine::BlockProcessor {
         std::filesystem::path project, zip;
         std::string stateWarning;
         bool keepUndoHistory = false;
+        std::optional<media::FileIdentity> packageSource;
         std::optional<media::FileIdentity> sourceIdentity{};
         std::unique_ptr<media::ProjectJobAdmission> admission{};
     };
     bool prepareCollectAndExport(const std::filesystem::path &zip, ExportJob &out, bool keepUndoHistory = false);
+    bool prepareSongPackage(const std::filesystem::path &zip, ExportJob &out,
+                            media::PackageContents = media::PackageContents::WithUndo);
     static StoreFileResult runCollectAndExport(ExportJob &, const media::ArchiveControl & = {});
     // Finish pending device edits and capture even plug-ins that never report changed state.
     // Call before closing the document or reading the file for an offline render.

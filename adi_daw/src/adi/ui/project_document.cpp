@@ -1228,12 +1228,39 @@ bool ProjectDocument::prepareCollectAndExport(const std::filesystem::path &zip, 
         return false;
     }
 }
+bool ProjectDocument::prepareSongPackage(const std::filesystem::path &zip, ExportJob &out,
+                                        media::PackageContents contents) {
+    const auto* binding = store_->boundFileLease();
+    if (!binding) {
+        error_ = "The song has no native file to package.";
+        return false;
+    }
+    const auto project = binding->path();
+    const auto identity = binding->identity();
+    if (!prepareCollectAndExport(zip, out, contents == media::PackageContents::WithUndo)) return false;
+    if (out.sourceIdentity && *out.sourceIdentity != identity) {
+        out = {};
+        error_ = "The song was replaced before packaging.";
+        return false;
+    }
+    out.project = project;
+    out.packageSource = identity;
+    return true;
+}
 StoreFileResult ProjectDocument::runCollectAndExport(ExportJob &job, const media::ArchiveControl &control) {
     auto admission = std::move(job.admission);
     if (job.sourceIdentity && !admission) return {false, "Collect and Export job is no longer admitted", {}};
     try {
-        auto result = media::collectExport(job.project, job.zip, control, job.keepUndoHistory,
-                                           job.sourceIdentity ? &*job.sourceIdentity : nullptr);
+        media::FileResult result;
+        if (job.packageSource) {
+            auto bound = control;
+            bound.expectedProject = job.packageSource;
+            const auto contents = job.keepUndoHistory ? media::PackageContents::WithUndo : media::PackageContents::PresentOnly;
+            result = media::packageSong(job.project, job.zip, bound, contents);
+        } else {
+            result = media::collectExport(job.project, job.zip, control, job.keepUndoHistory,
+                                          job.sourceIdentity ? &*job.sourceIdentity : nullptr);
+        }
         appendWarning(result.warning, job.stateWarning);
         return {result.ok, result.error, result.warning};
     } catch (const std::exception &e) {

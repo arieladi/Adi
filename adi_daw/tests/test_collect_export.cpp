@@ -5,19 +5,34 @@
 #include "adi/media/song_trash_dispatch.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/blake3.hpp"
+#include "adi/media/zip_writer.hpp"
+#include "adi/audio/io_audit.hpp"
+#include "adi/audio/wav_file.hpp"
+#include "adi/freeze_commands.hpp"
+#include "adi/freeze_state.hpp"
+#include "adi/material_commands.hpp"
+#include "adi/recording_commands.hpp"
 #include "adi/store.hpp"
 #include "adi/digest.hpp"
 #include "adi/check.hpp"
 #include "adi/history.hpp"
+#include "adi/history_compaction.hpp"
 #include "adi/ui/project_document.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <miniz.h>
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <optional>
+#include <set>
+#include <span>
+#include <thread>
 namespace {
 using namespace adi;
 namespace fs = std::filesystem;
@@ -289,6 +304,54 @@ void moveNamesFilesUsedInPlace() {
           collected.warning.find("outside-history.bin") != std::string::npos &&
           f.store->collectAllAndSave().warning.empty(),
           "in-place collection names the outside files once and then uses only song-local copies");
+}
+
+void archiveEstimatesMediaBeforeCopying() {
+    Fixture song;
+    test::TempDirectory library{"collect_export", "preflight_size"};
+    song.add("Samples/Recorded/current.bin", "current", 1);
+    const auto outside = library.path() / "outside.bin";
+    const auto historical = library.path() / "past.bin";
+    song.addAt(outside, "outside sample", 2);
+    song.addAt(historical, "history-only sample", 3);
+    OpRequest detach;
+    detach.opType = "media.unlink";
+    detach.payload = {{"id", 3}};
+    check(OpJournal(*song.store).commit(detach).ok,
+          "archive size fixture retains the past file only in Undo");
+    const auto presentBytes = fs::file_size(song.temp.path() / "Samples/Recorded/current.bin") + fs::file_size(outside);
+    for (const bool includeUndo : {false, true}) {
+        std::optional<media::CollectionEstimate> estimate;
+        bool copiedMedia = false;
+        std::stop_source afterPreflight;
+        media::ArchiveControl control;
+        control.stop = afterPreflight.get_token();
+        control.sizePreflight = [&](media::CollectionEstimate observed) {
+            estimate = observed;
+            for (const auto& entry : fs::directory_iterator(song.temp.path())) {
+                if (!entry.path().filename().string().starts_with(".adi-media-")) continue;
+                const auto audio = entry.path() / "project/audio";
+                if (fs::exists(audio)) copiedMedia |= !fs::is_empty(audio);
+            }
+            afterPreflight.request_stop();
+        };
+        const auto target = song.temp.path() / (includeUndo ? "history.zip" : "present.zip");
+        const auto result = media::collectExport(song.store->path(), target, control, includeUndo);
+        check(estimate && estimate->allAvailable && estimate->files == (includeUndo ? 3u : 2u) &&
+              estimate->audioBytes == presentBytes + (includeUndo ? fs::file_size(historical) : 0u),
+              "the package check measures unique verified files in the selected Undo scope");
+        check(result.cancelled && !fs::exists(target) && !copiedMedia,
+              "the size can be shown and cancelled before copying media or publishing the package");
+    }
+    fs::remove(historical);
+    std::optional<media::CollectionEstimate> incomplete;
+    media::ArchiveControl checkMissing;
+    checkMissing.sizePreflight = [&](const auto estimate) { incomplete = estimate; };
+    const auto target = song.temp.path() / "missing-history.zip";
+    const auto refused = media::collectExport(song.store->path(), target, checkMissing, true);
+    check(incomplete && !incomplete->allAvailable && incomplete->files == 2u && incomplete->audioBytes == presentBytes &&
+          !refused.ok && refused.warning.find("past.bin (unavailable)") != std::string::npos && !fs::exists(target),
+          "the preflight reports available bytes and names a missing history file before refusing the package");
 }
 
 void moveReportsPhysicalOutsideLocation() {
@@ -605,6 +668,389 @@ void exportHistory() {
           current->db().execAndGet("SELECT COUNT(*) FROM media_files").getInt() == 0,
           "default ZIP has no history-only sample or edit to redo");
 }
+void movingPackageDefaultsToUndo() {
+    Fixture song;
+    test::TempDirectory library{"collect_export", "portable_history"};
+    const auto oldSource = library.path() / "history-only.bin";
+    song.addAt(oldSource, "audio only for history", 7);
+    check(History(*song.store).undo().ok, "package fixture gives Undo an external source of its own");
+    const auto before = digestProject(*song.store).text;
+    std::optional<media::CollectionEstimate> size;
+    media::ArchiveControl control;
+    control.sizePreflight = [&](const auto estimate) { size = estimate; };
+    const auto defaultZip = song.temp.path() / "move.zip";
+    const auto presentZip = song.temp.path() / "move-present.zip";
+    const auto defaultPackage = media::packageSong(song.store->path(), defaultZip, control);
+    check(defaultPackage.ok && size && size->files == 1u && size->audioBytes == fs::file_size(oldSource),
+          "the default move check measures and includes the history-only audio");
+    check(media::packageSong(song.store->path(), presentZip, {}, media::PackageContents::PresentOnly).ok &&
+          digestProject(*song.store).text == before, "present-only packaging preserves the source project");
+    const auto defaultRoot = song.temp.path() / "default-open";
+    const auto presentRoot = song.temp.path() / "present-open";
+    check(ZipReader(defaultZip).extract(defaultRoot) && ZipReader(presentZip).extract(presentRoot),
+          "both move package scopes unpack into ordinary songs");
+    fs::remove(oldSource);
+    StoreError openError{};
+    auto withHistory = Store::open(defaultRoot / "song.adi", openError);
+    auto present = Store::open(presentRoot / "song.adi", openError);
+    check(withHistory && History(*withHistory).redo().ok && resolves(*withHistory, 7),
+          "the default move package redoes its edit with no access to the original source");
+    check(present && !History(*present).canRedo() &&
+          present->db().execAndGet("SELECT COUNT(*) FROM media_files").getInt() == 0,
+          "the explicit present-only package omits history and history-only media");
+}
+class PackageGain final : public device::DeviceInstance {
+  public:
+    const device::DeviceIdentity& identity() const noexcept override { return identity_; }
+    bool loaded() const noexcept override { return true; }
+    void process(const engine::NodeIo& io) noexcept override {
+        for (int channel = 0; channel < io.channels; ++channel)
+            for (int frame = 0; frame < io.frames; ++frame) {
+                const auto index = io.blockOffset + frame;
+                io.out[channel][index] = io.in[channel][index] * 0.5f;
+            }
+    }
+
+  private:
+    const device::DeviceIdentity identity_{"vst3", "fixture.package.gain", "Unavailable Package Gain", "", "1.4.0"};
+};
+
+void recordPackageTake(Store& store) {
+    engine::AudioRecordingSpec spec;
+    spec.workFolder = media::projectFolder(store);
+    spec.sampleRate = 48000;
+    spec.maxFrames = 256;
+    spec.ringFrames = 4096;
+    spec.targets = {{21, {0}}};
+    std::string error;
+    engine::AudioInputRecorder recorder;
+    if (!recording::configureRecovery(store, spec, error) || !recorder.start(spec, error))
+        throw std::runtime_error(error);
+    engine::Transport transport;
+    transport.locate(0);
+    transport.play();
+    std::array<float, 256> signal{};
+    for (std::size_t frame = 0; frame < signal.size(); ++frame)
+        signal[frame] = 0.25f + static_cast<float>(frame % 16u) / 128.0f;
+    const float* inputs[]{signal.data()};
+    engine::AudioIo io;
+    io.in = inputs;
+    io.numIn = 1;
+    io.frames = static_cast<std::int32_t>(signal.size());
+    std::span<const std::int64_t> accepted;
+    {
+        audio::CallbackScope mark;
+        accepted = recorder.capture(io, transport);
+    }
+    if (accepted.size() != 1u || accepted.front() != 21)
+        throw std::runtime_error("package fixture did not capture the physical input");
+    recorder.stop();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::optional<engine::AudioRecordingResult> take;
+    while (!(take = recorder.poll(true)) && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (!take || !take->hasAttachableAudio() || take->frames != signal.size())
+        throw std::runtime_error("package fixture did not finalize the native recording");
+    const auto staged = recording::stageTake(*take, media::projectFolder(store));
+    if (!staged.ok) throw std::runtime_error(staged.error);
+    const std::array ids{recording::ClipIds{101, 201, "Native take", "Record and Freeze"}};
+    auto edit = recording::prepareStagedCommit(store, staged, ids);
+    if (!edit.ok) throw std::runtime_error(edit.error);
+    if (!recording::publishStagedTake(edit)) throw std::runtime_error("could not publish the native take");
+    const auto committed = recording::commit(store, edit);
+    if (!committed.ok) throw std::runtime_error(committed.error);
+    const auto cleanup = recording::cleanupStagedTake(edit);
+    if (!cleanup.empty()) throw std::runtime_error(cleanup);
+}
+
+void movingPackageReopensFrozenRecording() {
+    Fixture song;
+    song.store->db().exec(
+        "UPDATE project SET sample_rate=48000;"
+        "INSERT INTO tracks(id,kind,name,index_in_parent,record_armed) "
+        "VALUES(21,'audio','Record and Freeze',0,1),(22,'audio','Outside',1,0),(29,'master','Main',2,0);"
+        "INSERT INTO mixer_strip(track_id) VALUES(21),(22),(29);"
+        "INSERT INTO plugin_refs(id,format,uid,name,version,subtype) "
+        "VALUES(1,'vst3','fixture.package.gain','Unavailable Package Gain','1.4.0','effect');"
+        "INSERT INTO device_chains(id,track_id) VALUES(1,21);"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'Unavailable Package Gain');");
+    recordPackageTake(*song.store);
+    const auto take = media::mediaRow(song.store->db(), 201);
+    const auto takeRel = media::pathFromUtf8(take.at("rel_path").get<std::string>());
+    check(takeRel.parent_path() == fs::path("Samples") / "Recorded" && take.at("channels") == 1 &&
+          take.at("frames") == 256, "native physical input is published as a managed mono recording");
+
+    test::TempDirectory outside{"collect_export", "clean-machine-source"};
+    const auto outsidePath = outside.path() / "outside.wav";
+    {
+        audio::WavWriter writer(outsidePath, 48000, 1, audio::WavFormat::Pcm16);
+        const std::array<float, 8> signal{-0.25f, 0.0f, -0.125f, 0.0f};
+        writer.write(signal.data(), static_cast<std::uint32_t>(signal.size()));
+        writer.close();
+    }
+    clip_edit::ImportOptions import;
+    import.source = outsidePath;
+    import.track = 22;
+    import.clipId = 102;
+    import.mediaId = 202;
+    import.at = {1, 1000000000};
+    auto edit = clip_edit::prepareImportAudio(*song.store, import, 48000);
+    const auto imported = clip_edit::commitMaterial(*song.store, edit);
+    if (!imported.ok) throw std::runtime_error(imported.error);
+    const auto linked = media::mediaRow(song.store->db(), 202);
+    std::string resolutionError;
+    check(fs::equivalent(media::resolveMedia(song.temp.path(), linked, resolutionError), outsidePath),
+          "outside clip uses its original WAV in place before packaging");
+
+    constexpr std::uint32_t freezeFrames = 1024, blockFrames = 64;
+    render::FreezeCaptureSpec capture;
+    capture.tracks = {21};
+    capture.endSample = freezeFrames;
+    capture.session = {2, 48000, blockFrames};
+    int loaderCalls = 0;
+    const engine::DeviceLoader installed = [&](const engine::DeviceRequest& request, std::string& error)
+        -> std::unique_ptr<device::DeviceInstance> {
+        ++loaderCalls;
+        auto device = std::make_unique<PackageGain>();
+        if (request.ref && request.ref->uid == device->identity().uid) return device;
+        error = "unexpected package fixture plug-in";
+        return {};
+    };
+    const auto captured = render::captureFreezeAudio(*song.store, capture, installed);
+    if (!captured.ready()) throw std::runtime_error(captured.error());
+    auto freezeEdit = freeze::prepareFreeze(*song.store, captured, 0, 300);
+    if (!freezeEdit.ready()) throw std::runtime_error(freezeEdit.error());
+    const auto frozen = freeze::commitFreeze(*song.store, freezeEdit, 0);
+    if (!frozen.ok) throw std::runtime_error(frozen.error);
+    const auto renders = freeze::renders(song.store->db());
+    if (renders.size() != 1u) throw std::runtime_error("missing kept Freeze render");
+    const auto& render = renders.front();
+    const auto dryId = render.at("pre_media_id").get<std::int64_t>();
+    const auto wetId = render.at("post_media_id").get<std::int64_t>();
+    const auto dry = media::mediaRow(song.store->db(), dryId);
+    const auto wet = media::mediaRow(song.store->db(), wetId);
+    std::array<float, freezeFrames * 2u> expected{};
+    std::array<float, freezeFrames * 2u> unaffected{};
+    {
+        audio::WavReader dryReader(media::resolveMedia(song.temp.path(), dry, resolutionError));
+        audio::WavReader wetReader(media::resolveMedia(song.temp.path(), wet, resolutionError));
+        check(loaderCalls > 0 && wetReader.channels() == 2 && dryReader.channels() == 2 &&
+              wetReader.frames() == freezeFrames && dryReader.frames() == freezeFrames &&
+              wetReader.read(expected.data(), freezeFrames) == freezeFrames &&
+              dryReader.read(unaffected.data(), freezeFrames) == freezeFrames && expected != unaffected &&
+              std::any_of(expected.begin(), expected.end(), [](float sample) { return sample != 0.0f; }),
+              "native Freeze keeps a non-silent wet render changed by the specified plug-in");
+    }
+    std::set<std::string> expectedAudio;
+    for (const auto& row : {take, linked, dry, wet})
+        expectedAudio.insert(row.at("hash_blake3").get<std::string>());
+    check(expectedAudio.size() == 4u, "recording, outside clip and both kept Freeze WAVs have distinct content");
+
+    test::TempDirectory destination{"collect_export", "clean-machine-destination"};
+    const auto zip = destination.path() / "moved.zip";
+    const auto packaged = media::packageSong(song.store->path(), zip);
+    if (!packaged.ok) throw std::runtime_error(packaged.error);
+    const auto sourceDb = song.store->path();
+    song.store.reset();
+    fs::rename(sourceDb, fs::path(sourceDb).replace_extension(".offline"));
+    fs::rename(outsidePath, fs::path(outsidePath).replace_extension(".offline"));
+    for (const auto& row : {take, dry, wet}) {
+        const auto path = song.temp.path() / media::pathFromUtf8(row.at("rel_path").get<std::string>());
+        fs::rename(path, fs::path(path).replace_extension(".offline"));
+    }
+    const auto unpacked = destination.path() / "unpacked";
+    fs::create_directory(unpacked);
+    ZipReader archive(zip);
+    if (!archive.extract(unpacked)) throw std::runtime_error("could not unpack the moved song");
+    check(mz_zip_reader_get_num_files(&archive.zip) == 6u,
+          "the clean copy carries one song, four native audio files and its manifest");
+
+    const auto manifest = Payload::parse(read(unpacked / "manifest.json"));
+    check(manifest.at("project") == "song.adi" && manifest.at("includesUndo") == true,
+          "clean package keeps the default Undo scope");
+    bool exact = true;
+    std::set<std::string> unpackedAudio;
+    for (const auto& entry : manifest.at("files")) {
+        const auto name = entry.at("path").get<std::string>();
+        const auto path = unpacked / media::pathFromUtf8(name);
+        const auto hash = media::blake3File(path);
+        exact &= hash && entry.at("blake3") == hash.hex && entry.at("bytes") == fs::file_size(path);
+        if (name == "song.adi") continue;
+        const audio::WavReader wave(path);
+        exact &= entry.at("sampleRate") == wave.sampleRate() && entry.at("channels") == wave.channels() &&
+                 entry.at("frames") == wave.frames();
+        unpackedAudio.insert(hash.hex);
+    }
+    check(exact && manifest.at("files").size() == 5u && unpackedAudio == expectedAudio,
+          "every extracted manifest member has matching bytes and all four audio files retain their native facts");
+    const Payload plugin{{"id", "fixture.package.gain"}, {"name", "Unavailable Package Gain"},
+                         {"format", "vst3"}, {"version", "1.4.0"}};
+    const auto plugins = manifest.value("plugins", Payload::object());
+    check(plugins.value("current", Payload::array()) == Payload::array({plugin}) &&
+          plugins.value("retainedOnly", Payload(nullptr)) == Payload::array(),
+          "the manifest names the unavailable plug-in with its exact identity and saved version");
+
+    const auto unpackedProject = unpacked / "song.adi";
+    StoreError storeError{};
+    auto opened = Store::open(unpackedProject, storeError, true);
+    if (!opened) throw std::runtime_error(toString(storeError));
+    check(checkProject(*opened, true).clean() &&
+          cli("check " + quote(unpackedProject), destination.path() / "check.log") == 0,
+          "both headless check entry points accept the clean copy with original media unavailable");
+
+    engine::Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*opened, {}, capture.session)) throw std::runtime_error(session.error());
+    check(session.problems().empty(), "the clean machine needs no plug-in loader for the frozen track");
+    session.transport().locate(0);
+    session.transport().play();
+    const auto wetTap = session.offlineTapOutput(21, engine::Tap::PostFx);
+    if (!wetTap || !session.clips()) throw std::runtime_error("missing clean playback endpoint");
+    std::array<float, blockFrames> left{}, right{};
+    float* outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = static_cast<std::int32_t>(blockFrames);
+    bool heard = true;
+    for (std::size_t first = 0; first < freezeFrames; first += blockFrames) {
+        if (!session.clips()->prime()) throw std::runtime_error("could not prime the frozen track");
+        io.streamTimeSamples = static_cast<std::int64_t>(first);
+        {
+            audio::CallbackScope mark;
+            session.process(io);
+        }
+        heard &= session.graph().currentGraph()->copyNodeOutput(wetTap->node, io);
+        for (std::size_t frame = 0; frame < blockFrames; ++frame)
+            heard &= left[frame] == expected[(first + frame) * 2u] &&
+                     right[frame] == expected[(first + frame) * 2u + 1u];
+    }
+    check(heard, "clean headless playback hears all kept wet Freeze samples unchanged");
+}
+
+void movingPackageIgnoresExpiredSnapshot() {
+    Fixture song;
+    test::TempDirectory library{"collect_export", "expired_point"};
+    const auto obsolete = library.path() / "expired.bin";
+    song.addAt(obsolete, "used only by a deleted archived snapshot", 21);
+    History history(*song.store);
+    const auto point = history.takeSnapshot("Obsolete source", 1, 0);
+    check(point.ok, "package fixture stores a named snapshot with the old media");
+    OpRequest unlink;
+    unlink.opType = "media.unlink";
+    unlink.payload = {{"id", 21}};
+    check(OpJournal(*song.store).commit(unlink).ok, "the old audio leaves the live pool");
+    for (int edit = 0; edit < 6; ++edit) {
+        OpRequest rename;
+        rename.opType = "project.setName";
+        rename.payload = {{"name", "Edit " + std::to_string(edit)}};
+        if (!OpJournal(*song.store).commit(rename).ok) throw std::runtime_error("cannot advance package fixture");
+    }
+    UndoRetentionPolicy budget;
+    budget.maxTransactions = 2;
+    check(history.setUndoRetentionPolicy(budget).ok, "compaction archives the old named snapshot");
+    const auto timeline = history.readTimeline();
+    const auto stored = std::find_if(timeline.snapshots.begin(), timeline.snapshots.end(),
+                                     [&](const auto& saved) { return saved.id == point.id; });
+    check(stored != timeline.snapshots.end() && stored->storedStateHash.has_value(),
+          "the expired sample exists only in an archived history image");
+    check(history.removeSnapshot(point.id).ok, "the old image loses its last reachable anchor");
+    fs::remove(obsolete);
+    std::optional<media::PackageSizeEstimate> sizes;
+    media::ArchiveControl control;
+    control.packagePreflight = [&](auto measured) { sizes = measured; };
+    const auto target = song.temp.path() / "reachable.zip";
+    const auto result = media::packageSong(song.store->path(), target, control);
+    check(result.ok && sizes && sizes->presentOnly.allAvailable && sizes->withUndo.allAvailable &&
+          sizes->withUndo.files == 0u && result.warning.find("expired.bin") == std::string::npos,
+          "Undo package excludes audio reachable only by a physically retained expired checkpoint");
+    if (!result.ok) std::printf("expired snapshot package error: %s\n", result.error.c_str());
+}
+
+void movingPackageVerifiesManifest() {
+    using media::ArchivePhase;
+    Fixture song;
+    song.store->db().exec(
+        "INSERT INTO tracks(id,kind,name) VALUES(3,'audio','Mix');"
+        "INSERT INTO device_chains(id,track_id) VALUES(3,3);"
+        "INSERT INTO plugin_refs(id,format,uid,name,version) VALUES(3,'vst3','fixture.effect','Fixture Effect','4.2');"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(3,3,0,3,'Fixture Effect');");
+    test::TempDirectory library{"collect_export", "manifest-audio"};
+    const auto recording = library.path() / "take.wav";
+    {
+        audio::WavWriter writer(recording, 44100, 1, audio::WavFormat::Pcm16);
+        const std::array<float, 7> samples{0.0f, 0.125f, 0.0f, -0.125f, 0.0f, 0.25f, 0.0f};
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    check(media::importMedia(*song.store, recording, 5, 123).ok, "manifest fixture records one mono WAV");
+    const auto target = song.temp.path() / "package.zip";
+    const auto unpacked = song.temp.path() / "package-unpacked";
+    check(media::packageSong(song.store->path(), target).ok && ZipReader(target).extract(unpacked),
+          "verified package extracts into a separate directory");
+    const auto manifestText = read(unpacked / "manifest.json");
+    const auto manifest = Payload::parse(manifestText, nullptr, false);
+    const auto sound = unpacked / "audio" / "take.wav";
+    const auto pdf = unpacked / "song.adi";
+    if (manifest.is_discarded()) {
+        check(false, "package carries a readable manifest");
+    } else {
+        check(manifest.at("project") == "song.adi" && manifest.at("files").size() == 2u &&
+              manifest.at("includesUndo") == true, "manifest declares the database, audio and default Undo scope");
+        const auto& entries = manifest.at("files");
+        const auto& audioEntry = entries.at(0);
+        const auto& projectEntry = entries.at(1);
+        check(audioEntry.at("path") == "audio/take.wav" && audioEntry.at("bytes") == fs::file_size(sound) &&
+              audioEntry.at("blake3") == media::blake3File(sound).hex && audioEntry.at("sampleRate") == 44100 &&
+              audioEntry.at("channels") == 1 && audioEntry.at("frames") == 7,
+              "manifest records exact audio bytes, digest and native facts");
+        check(projectEntry.at("path") == "song.adi" && projectEntry.at("bytes") == fs::file_size(pdf) &&
+              projectEntry.at("blake3") == media::blake3File(pdf).hex, "manifest covers the archived SQLite bytes");
+        const auto plugins = manifest.value("plugins", Payload::object());
+        const auto currents = plugins.value("current", Payload::array());
+        check(currents.size() == 1u && currents.at(0) == Payload{{"id", "fixture.effect"},
+              {"name", "Fixture Effect"}, {"format", "vst3"}, {"version", "4.2"}} &&
+              plugins.value("retainedOnly", Payload(nullptr)) == Payload::array(),
+              "manifest names the exact portable plug-in identity and recorded version");
+    }
+    StoreError openError{};
+    auto reopened = Store::open(pdf, openError, true);
+    check(reopened && checkProject(*reopened, true).clean(), "unpacked package passes the ordinary project check");
+
+    const auto refused = song.temp.path() / "rejected.zip";
+    bool injected = false;
+    media::ArchiveControl control;
+    control.progress = [&](media::ArchiveProgress progress) {
+        if (progress.phase != ArchivePhase::Publish) return;
+        for (const auto& entry : fs::directory_iterator(song.temp.path())) {
+            if (!entry.path().filename().string().starts_with(".adi-media-")) continue;
+            const auto stage = entry.path();
+            const auto root = stage / "project";
+            const auto original = root / "audio" / "take.wav";
+            auto changed = read(original);
+            if (changed.empty()) return;
+            changed.back() = static_cast<char>(changed.back() ^ 1);
+            const auto replacement = stage / "different";
+            write(replacement, changed);
+            media::ZipWriter forged(stage / "replacement.zip");
+            injected = forged.addFile(root / "song.adi", "song.adi") &&
+                       forged.addFile(replacement, "audio/take.wav") &&
+                       (!fs::exists(root / "manifest.json") || forged.addFile(root / "manifest.json", "manifest.json")) &&
+                       forged.finish();
+            if (injected) {
+                fs::remove(stage / "archive.zip");
+                fs::rename(stage / "replacement.zip", stage / "archive.zip");
+            }
+            break;
+        }
+    };
+    const auto refusal = media::packageSong(song.store->path(), refused, control);
+    check(injected && !refusal.ok && !fs::exists(refused) &&
+          refusal.error.find("audio/take.wav") != std::string::npos,
+          "package refuses an entry with altered bytes and valid ZIP CRC, and names the entry");
+    check(media::blake3File(recording).hex == media::blake3File(sound).hex,
+          "verification failure leaves the original external audio unchanged");
+}
 // On unix SQLite names a project by its resolved path (macOS's temporary folder
 // /var/... is a link to /private/var/...) and ".." climbs physical parents. A
 // link shallower than its target reproduces that on any unix system: paths
@@ -657,6 +1103,117 @@ void legacy(Fixture& f, bool upgraded, bool badSecond = false) {
         "CREATE TRIGGER media_never_embedded_insert BEFORE INSERT ON media_files WHEN NEW.embedded<>0 BEGIN SELECT RAISE(ABORT,'no embedded'); END;"
         "CREATE TRIGGER media_never_embedded_update BEFORE UPDATE OF embedded ON media_files WHEN NEW.embedded<>0 BEGIN SELECT RAISE(ABORT,'no embedded'); END;"
         "CREATE TRIGGER media_blobs_forbidden BEFORE INSERT ON media_blobs BEGIN SELECT RAISE(ABORT,'no blobs'); END;");
+}
+bool stageHasPayload(const fs::path& folder) {
+    for (const auto& entry : fs::directory_iterator(folder)) {
+        if (!entry.path().filename().string().starts_with(".adi-media-")) continue;
+        for (const auto& item : fs::recursive_directory_iterator(entry.path())) {
+            if (item.is_regular_file()) return true;
+        }
+    }
+    return false;
+}
+void dualPackageSizeAndPinnedSource() {
+    Fixture song;
+    test::TempDirectory library{"collect_export", "dual_package"};
+    const auto current = library.path() / "current.bin";
+    const auto history = library.path() / "history.bin";
+    const auto late = library.path() / "late.bin";
+    song.addAt(current, "present bytes", 1);
+    song.addAt(history, "retained historical bytes", 2);
+    OpRequest unlink;
+    unlink.opType = "media.unlink";
+    unlink.payload = {{"id", 2}};
+    check(OpJournal(*song.store).commit(unlink).ok, "dual preflight fixture retains a history-only digest");
+    media::PackageSizeEstimate preview;
+    const auto previewResult = media::estimateSongPackage(song.store->path(), preview);
+    check(previewResult.ok && preview.presentOnly.allAvailable && preview.withUndo.allAvailable &&
+          preview.presentOnly.audioBytes == fs::file_size(current) &&
+          preview.withUndo.audioBytes == fs::file_size(current) + fs::file_size(history) &&
+          !stageHasPayload(song.temp.path()), "a read-only dry run reports both scope sizes without writing a package");
+    const auto currentName = media::pathUtf8(fs::weakly_canonical(current));
+    const auto oldName = media::pathUtf8(fs::weakly_canonical(history));
+    check(preview.presentOnlyOutside.find(currentName) != std::string::npos &&
+          preview.presentOnlyOutside.find(oldName) == std::string::npos &&
+          previewResult.warning.find(currentName) != std::string::npos &&
+          previewResult.warning.find(oldName) != std::string::npos,
+          "the dry run names current and Undo-only audio used in place before staging any bytes");
+    std::stop_source previewStop;
+    previewStop.request_stop();
+    const auto cancelledPreview = media::estimateSongPackage(song.store->path(), preview, previewStop.get_token());
+    check(!cancelledPreview.ok && cancelledPreview.cancelled &&
+          preview.withUndo.audioBytes == fs::file_size(current) + fs::file_size(history),
+          "cancelled dry run preserves the previous complete estimate");
+    std::optional<media::PackageSizeEstimate> estimate;
+    bool payload = true;
+    media::ArchiveControl control;
+    control.packagePreflight = [&](const auto observed) {
+        estimate = observed;
+        payload = stageHasPayload(song.temp.path());
+        song.addAt(late, "new WAL commit after both totals", 3);
+    };
+    const auto archive = song.temp.path() / "present.zip";
+    const auto packaged = media::packageSong(song.store->path(), archive, control, media::PackageContents::PresentOnly);
+    check(estimate && estimate->presentOnly.allAvailable && estimate->withUndo.allAvailable &&
+          estimate->presentOnly.files == 1u && estimate->withUndo.files == 2u &&
+          estimate->presentOnly.audioBytes == fs::file_size(current) &&
+          estimate->withUndo.audioBytes == fs::file_size(current) + fs::file_size(history),
+          "one callback reports the exact unique present and retained-history totals");
+    check(!payload, "both totals arrive before copying the snapshot or any audio payload");
+    const auto unpacked = song.temp.path() / "present";
+    StoreError error{};
+    auto opened = packaged.ok && ZipReader(archive).extract(unpacked) ?
+        Store::open(unpacked / "song.adi", error, true) : nullptr;
+    check(opened && opened->db().execAndGet("SELECT count(*) FROM media_files").getInt() == 1 &&
+          song.store->db().execAndGet("SELECT count(*) FROM media_files").getInt() == 2 &&
+          !History(*opened).canUndo(),
+          "selected present-only package uses the snapshot measured before a later live commit");
+
+    fs::remove(history);
+    const auto absentPreview = media::estimateSongPackage(song.store->path(), preview);
+    check(absentPreview.ok &&
+          absentPreview.warning.find(oldName + " (unavailable)") != std::string::npos,
+          "the dry run names an unavailable external history source");
+    estimate.reset();
+    std::stop_source cancel;
+    control.stop = cancel.get_token();
+    control.packagePreflight = [&](const auto observed) {
+        estimate = observed;
+        cancel.request_stop();
+    };
+    const auto rejected = song.temp.path() / "after-missing.zip";
+    const auto result = media::packageSong(song.store->path(), rejected, control);
+    check(estimate && estimate->presentOnly.allAvailable && estimate->presentOnly.files == 2u &&
+          !estimate->withUndo.allAvailable && estimate->withUndo.files == 2u && result.cancelled &&
+          !fs::exists(rejected), "missing history affects only its own completeness and can cancel before writes");
+}
+void legacyPackageSizeBeforeExtraction() {
+    Fixture song;
+    legacy(song, false);
+    // Declared sizes are stale, so the estimate must count actual SQL chunks.
+    song.store->db().exec("UPDATE media_files SET size_bytes=1");
+    const auto before = digestProject(*song.store).text;
+    std::optional<media::PackageSizeEstimate> estimate;
+    std::optional<media::CollectionEstimate> selected;
+    std::stop_source cancel;
+    media::ArchiveControl control;
+    control.stop = cancel.get_token();
+    bool payload = true;
+    control.packagePreflight = [&](const auto observed) { estimate = observed; };
+    control.sizePreflight = [&](const auto observed) {
+        selected = observed;
+        payload = stageHasPayload(song.temp.path());
+        cancel.request_stop();
+    };
+    const auto archive = song.temp.path() / "legacy-size.zip";
+    const auto result = media::collectExport(song.store->path(), archive, control);
+    check(estimate && selected && estimate->presentOnly.allAvailable && estimate->withUndo.allAvailable &&
+          estimate->presentOnly.files == 2u && estimate->withUndo.files == 2u && selected->files == 2u &&
+          estimate->presentOnly.audioBytes == 160000u && estimate->withUndo.audioBytes == 160000u &&
+          selected->audioBytes == 160000u, "both totals use actual lengths of flagged and unflagged legacy chunks");
+    check(result.cancelled && !payload && !fs::exists(archive) && !fs::exists(song.temp.path() / "audio") &&
+          digestProject(*song.store).text == before,
+          "legacy size cancellation writes no database or extracted media payload and leaves the source unchanged");
 }
 void extraction(bool upgraded) {
     Fixture f; legacy(f, upgraded);
@@ -836,17 +1393,50 @@ void documentRollbackWarning() {
     check(sqlite3_create_function_v2(db.getHandle(),"replace_and_abort",1,SQLITE_UTF8,nullptr,nullptr,nullptr,nullptr,nullptr)==SQLITE_OK,
           "remove document SQL replacement fixture");
 }
+void documentPackageBinding() {
+    test::TempDirectory folder{"collect_export", "document_package"};
+    const auto project = folder.path() / "Song.adi";
+    std::string error;
+    auto document = ui::ProjectDocument::open(project, true, {}, error);
+    if (!document) throw std::runtime_error(error);
+    ui::ProjectDocument::ExportJob job;
+    const auto output = folder.path() / "song.zip";
+    check(document->prepareSongPackage(output, job), "document prepares the song move through its worker");
+    const auto finished = ui::ProjectDocument::runCollectAndExport(job);
+    const auto unpacked = folder.path() / "unpacked";
+    const bool extracted = finished.ok && ZipReader(output).extract(unpacked);
+    const auto manifest = Payload::parse(read(unpacked / "manifest.json"), nullptr, false);
+    check(extracted && !manifest.is_discarded() && manifest.at("includesUndo") == true,
+          "the document worker produces a verified package with Undo by default");
+
+    const auto rejected = folder.path() / "rejected.zip";
+    check(document->prepareSongPackage(rejected, job, media::PackageContents::PresentOnly),
+          "document can prepare a present-state-only move");
+    document.reset();
+    const auto original = folder.path() / "Original.adi";
+    fs::rename(project, original);
+    StoreError openError{};
+    auto replacement = Store::create(project, openError);
+    if (!replacement) throw std::runtime_error(toString(openError));
+    const auto refusal = ui::ProjectDocument::runCollectAndExport(job);
+    check(!refusal.ok && refusal.error.find("replaced") != std::string::npos &&
+          !fs::exists(rejected) && fs::exists(original), "queued move cannot package a replacement native song at the same path");
+}
 }
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
         publication(); collection(); moveNamesFilesUsedInPlace(); moveReportsPhysicalOutsideLocation();
+        archiveEstimatesMediaBeforeCopying();
         moveReportsOutsideHistoryForOwnedBytes(); collectionCancellation(); collectActiveAndHistory();
         collectKeepsOwnedMedia(); collectReusesOwnedHistoryLocation(); collectRevalidatesOwnedMedia();
         collectEnrolsOnlyNewOwnedMedia();
         collectionRefusals(); collectRelink();
-        exportHistory(); linkedOutputFolder(); extraction(false); extraction(true); resolution(); rollbackAndCli();
-        replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning();
+        exportHistory(); movingPackageDefaultsToUndo(); movingPackageIgnoresExpiredSnapshot();
+        movingPackageVerifiesManifest(); movingPackageReopensFrozenRecording();
+        linkedOutputFolder();
+        dualPackageSizeAndPinnedSource(); legacyPackageSizeBeforeExtraction(); extraction(false); extraction(true); resolution(); rollbackAndCli();
+        replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning(); documentPackageBinding();
     }
     catch (const std::exception& e) { check(false, e.what()); }
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);

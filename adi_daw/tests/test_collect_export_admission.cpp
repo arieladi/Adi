@@ -14,7 +14,7 @@ namespace fs = std::filesystem;
 void require(bool ok, const std::string& reason) {
     if (!ok) throw std::runtime_error(reason);
 }
-void configuredCollectAndExportAdmitsMediaReaders() {
+void configuredCollectAndExportAdmitsMediaReaders(bool package) {
     test::TempDirectory song{"document_collect_admission", "song"};
     const auto project = song.path() / "Song.adi";
     std::string error;
@@ -35,16 +35,22 @@ void configuredCollectAndExportAdmitsMediaReaders() {
     };
     require(exclusive() != nullptr, "the native project starts available for maintenance");
 
+    const auto prepare = [&](const fs::path& target, ui::ProjectDocument::ExportJob& job) {
+        return package ? document->prepareSongPackage(target, job) : document->prepareCollectAndExport(target, job);
+    };
     ui::ProjectDocument::ExportJob job;
     const auto asyncZip = song.path() / "Queued.zip";
-    require(document->prepareCollectAndExport(asyncZip, job), document->error());
+    require(prepare(asyncZip, job), document->error());
     const bool heldInQueue = !exclusive();
     bool heldInMediaPhase = false;
+    bool heldThroughArchive = false;
     const auto queued = std::async(std::launch::async, [&] {
         media::ArchiveControl archive;
         archive.progress = [&](media::ArchiveProgress progress) {
             if (progress.phase == media::ArchivePhase::CollectMedia)
                 heldInMediaPhase = !exclusive();
+            if (progress.phase == media::ArchivePhase::Publish)
+                heldThroughArchive = !exclusive();
         };
         return ui::ProjectDocument::runCollectAndExport(job, archive);
     }).get();
@@ -53,7 +59,7 @@ void configuredCollectAndExportAdmitsMediaReaders() {
 
     ui::ProjectDocument::ExportJob cancelled;
     const auto cancelZip = song.path() / "Cancelled.zip";
-    require(document->prepareCollectAndExport(cancelZip, cancelled), document->error());
+    require(prepare(cancelZip, cancelled), document->error());
     std::stop_source stop;
     stop.request_stop();
     const auto cancellation = ui::ProjectDocument::runCollectAndExport(cancelled, {stop.get_token(), {}});
@@ -68,14 +74,16 @@ void configuredCollectAndExportAdmitsMediaReaders() {
     maintenance.reset();
     require(store.collectAndExport(syncZip).ok && fs::is_regular_file(syncZip) && exclusive() != nullptr,
             "synchronous export succeeds and releases its native admission");
-    require(heldInQueue && heldInMediaPhase && !refused.ok && !fs::exists(deniedZip),
-            "queued and running document exports hold native admission and the synchronous path respects it");
+    require(heldInQueue && heldInMediaPhase && heldThroughArchive && !refused.ok && !fs::exists(deniedZip),
+            package ? "queued song package holds native admission through archive finish"
+                    : "queued and running document exports hold native admission and the synchronous path respects it");
 }
 } // namespace
 
 int main() {
     try {
-        configuredCollectAndExportAdmitsMediaReaders();
+        configuredCollectAndExportAdmitsMediaReaders(false);
+        configuredCollectAndExportAdmitsMediaReaders(true);
         std::puts("PASS configured Collect and Export holds native admission through worker release");
         return 0;
     } catch (const std::exception& failure) {

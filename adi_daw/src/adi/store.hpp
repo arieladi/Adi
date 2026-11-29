@@ -36,6 +36,7 @@ class Database;
 
 namespace adi {
 namespace media {
+struct ArchiveControl;
 struct CollectionControl;
 struct FileIdentity;
 class MediaRetirementLedger;
@@ -124,6 +125,8 @@ public:
     StoreFileSave(const StoreFileSave&) = delete;
     StoreFileSave& operator=(const StoreFileSave&) = delete;
 
+    /// Measure media on this job's pinned reader before copying the database.
+    [[nodiscard]] StoreFileResult measureCollection(const media::ArchiveControl&, bool keepUndoHistory);
     [[nodiscard]] StoreFileResult write(std::stop_token = {}, const Progress& = {});
     /// Inspect after the file worker returns.
     [[nodiscard]] bool cancelled() const noexcept;
