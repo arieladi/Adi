@@ -521,3 +521,5 @@ An eight-frame device grant received callbacks of eight, nine, then eight input 
 Existing tests also force writer overflow, missing input, and stream discontinuity. The refusal applies when an oversized callback actually reaches ADI. Native CoreAudio overloads that omit a callback or return damaged input without a report are outside this probe. If the original symptom recurs, collect the granted and delivered block sizes and native timing alongside exact input and take PCM.
 
 After the eleventh bundle, the bridge reads the current atomic output mask and passes a rejected oversized callback to the recording hook. The isolated recorder suite recompiled both paths and passed all 200 checks with DISPLAY unset.
+
+29 November · SC-447 on `basics/test-chain-2` at `9c9947fbf7f256dbe53ec77792febbfed203c491` awaits Win’s choice between stopping with the intact prefix and padding the measured hardware gap. SC-450 is independent. [For win](https://github.com/arieladi/Adi/blob/basics/integrate-log/adi_daw/collab/basics/integrate.md#for-win)
