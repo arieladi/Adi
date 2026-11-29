@@ -1219,32 +1219,37 @@ void reverseNativeEndAtHeldHalfFrame() {
         }
     }
 }
-void nativeWrapAfterIntegralTempoStep() {
+void nativeWrapAfterIntegralTempoStep(bool reflected, std::int64_t placement) {
     constexpr std::uint32_t rate = 44100, frames = 144;
     constexpr std::int64_t step = 137280, stepFrame = 525, tie = 6292, denominator = q*55;
     static_assert(step*60*rate==stepFrame*q*120);
     static_assert(tie*60*rate*2==105*denominator);
+    const auto atTick = [&](std::int64_t tick) { return (tick*60*rate+denominator/2)/denominator; };
+    const auto placedFrame = atTick(placement);
     for (const auto width : {Precision::Float32,Precision::Float64}) {
         for (const int delta : {-1,0,1}) {
             const auto loop = tie + delta;
             const auto wrap = [&](std::int64_t lap) {
-                return (lap*loop*60*rate + denominator/2)/denominator;
+                return atTick(placement+lap*loop)-placedFrame;
             };
             const auto hear = [&](bool stepped) {
                 Fixture f(rate);
+                const bool reverse = stepped && reflected;
                 {
                     std::vector<float> stereo(frames*2);
                     for (std::uint32_t frame = 0; frame < frames; ++frame) {
-                        stereo[frame*2] = -.31f - static_cast<float>((frame*11)%61)/1024;
-                        stereo[frame*2+1] = .24f + static_cast<float>((frame*13)%53)/1024;
+                        const auto source = reverse ? frames-1-frame : frame;
+                        stereo[frame*2] = source == 0 ? .55f : source == 1 ? .25f :
+                            -.31f - static_cast<float>((source*11)%61)/1024;
+                        stereo[frame*2+1] = source == 0 ? -.37f : source == 1 ? -.21f :
+                            .24f + static_cast<float>((source*13)%53)/1024;
                     }
-                    stereo[0]=.55f;stereo[1]=-.37f;stereo[2]=.25f;stereo[3]=-.21f;
                     audio::WavWriter writer(f.temporary.path()/"source.wav",rate,2,audio::WavFormat::Float32);
                     writer.write(stereo.data(),frames);
                     writer.close();
                 }
-                const auto origin = stepped ? step : 0;
-                const auto first = stepped ? stepFrame : 0;
+                const auto origin = (stepped ? step : 0) + placement;
+                const auto first = (stepped ? stepFrame : 0) + placedFrame;
                 {
                     auto& db = f.store->db();
                     db.exec(stepped ?
@@ -1257,8 +1262,9 @@ void nativeWrapAfterIntegralTempoStep() {
                         WarpMarker{0,0},WarpMarker{72,loop},WarpMarker{frames,2*loop}},frames);
                     if (!map) throw std::runtime_error("write the stepped native loop map");
                     SQLite::Statement media(db,"UPDATE audio_clips SET src_len_frames=?,warp_mode='re-pitch',"
-                                                "warp_markers=? WHERE clip_id=7");
-                    media.bind(1,frames);media.bind(2,map.bytes.data(),static_cast<int>(map.bytes.size()));media.exec();
+                                                "warp_markers=?,reverse=? WHERE clip_id=7");
+                    media.bind(1,frames);media.bind(2,map.bytes.data(),static_cast<int>(map.bytes.size()));
+                    media.bind(3,reverse ? 1 : 0);media.exec();
                 }
                 StoreError error{};
                 f.store.reset();
@@ -1312,8 +1318,8 @@ void nativeWrapAfterIntegralTempoStep() {
             const auto actual = hear(true);
             for (const int lap : {1,2,3,4}) {
                 const auto index=static_cast<std::size_t>(wrap(lap))*2;
-                std::printf("Stepped Re-Pitch native loop delta %d lap %d at %lld: actual %.9f/%.9f reference %.9f/%.9f\n",
-                    delta,lap,static_cast<long long>(stepFrame+wrap(lap)),
+                std::printf("Stepped Re-Pitch loop reverse %d, placement %lld, delta %d lap %d at %lld: %.9f/%.9f from %.9f/%.9f\n",
+                    reflected,static_cast<long long>(placement),delta,lap,static_cast<long long>(stepFrame+placedFrame+wrap(lap)),
                     actual[index],actual[index+1],reference[index],reference[index+1]);
                 check(reference[index-2]<-.25 && reference[index-1]>.2 &&
                     reference[index]>.45 && reference[index+1]<-.30,
@@ -1946,7 +1952,12 @@ int main(int argc,char** argv) {
             }
         }
         else if(argc==2 && std::string_view(argv[1])=="--fixed-reverse-end-only")reverseNativeEndAtHeldHalfFrame();
-        else if(argc==2 && std::string_view(argv[1])=="--stepped-native-wrap")nativeWrapAfterIntegralTempoStep();
+        else if(argc==2 && std::string_view(argv[1])=="--stepped-native-wrap") {
+            nativeWrapAfterIntegralTempoStep(false,0);
+            nativeWrapAfterIntegralTempoStep(false,6292);
+            nativeWrapAfterIntegralTempoStep(true,0);
+            nativeWrapAfterIntegralTempoStep(true,6292);
+        }
         else if(argc==2 && std::string_view(argv[1])=="--fixed-native-wrap-only")nativeWrapAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-r3-origin-only")steadyR3OriginAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-r3-origin-only")r3OriginAfterIntegralTempoStep();
@@ -1966,7 +1977,11 @@ int main(int argc,char** argv) {
                 nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ForwardNatural,precision);
                 nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ForwardNaturalAcrossStep,precision);
             }
-            reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();nativeWrapAfterIntegralTempoStep();
+            reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();
+            for (const bool reverse : {false,true}) {
+                nativeWrapAfterIntegralTempoStep(reverse,0);
+                nativeWrapAfterIntegralTempoStep(reverse,6292);
+            }
             steadyR3OriginAtHeldHalfFrame();r3OriginAfterIntegralTempoStep();r3EndAtHeldHalfFrame();
             r3EndAtHeldHalfFrame(true);r3EndAtHeldHalfFrame(true,8082);r3EndAtHeldHalfFrame(true,q);
             rampProjection();modelAndRefusals();workerFailure();
