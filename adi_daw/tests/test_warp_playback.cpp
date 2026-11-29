@@ -388,10 +388,11 @@ void savedReverseAffineAudition() {
     };
     const auto silent = [](const ReverseStereo& sample) { return sample[0]==0 && sample[1]==0; };
     for (const auto& c : {Case{40897,63,true},Case{38912,192,true},Case{40585,257,true},
-                        Case{39900,512,true},Case{38912,2048,true},Case{38911,192,false},
-                        Case{39201,2049,false,33000},Case{0,reverseOutputFrames,false},
-                        Case{40585,257,true,32768,44100},Case{38912,2048,true,32768,44100},
-                        Case{35951,2049,false,30400,44100},
+                        Case{39900,512,true},Case{38912,2048,true},Case{38911,192,true},
+                        Case{35103,5857,true},Case{35102,5858,false},Case{35102,192,false},
+                        Case{0,reverseOutputFrames,false},Case{40585,257,true,32768,44100},
+                        Case{38912,2048,true,32768,44100},Case{31643,5857,true,30000,44100},
+                        Case{32142,5858,false,30400,44100},
                         Case{38908,2048,true,34130,44100,reverseSixToFive},
                         Case{38908,2048,true,34130,48000,reverseSixToFive},
                         Case{38752,2048,true,51000,44100,reverseFourToFive},
@@ -509,10 +510,12 @@ void savedReverseAffineSeam() {
         return std::ranges::equal(actual,reference,sameReverseStereo);
     };
     for (const auto& c : {Case{40832,256,33584,0},Case{40832,257,33584,0},Case{40704,512,33584,0},
-                          Case{39202,2048,33000,0},Case{40950,50,32800,0},
+                          Case{39202,2048,33000,0},Case{39201,2049,33000,0},
+                          Case{35393,5857,33000,0},Case{40950,50,32800,0},
                           Case{40920,80,33584,1},Case{40920,80,33584,2},
                           Case{37507,257,30400,0,44100},Case{37235,512,30400,0,44100},
-                          Case{35952,2048,30400,0,44100},
+                          Case{35952,2048,30400,0,44100},Case{35951,2049,30400,0,44100},
+                          Case{32143,5857,30400,0,44100},
                           Case{37500,257,31665,0,44100,reverseSixToFive},
                           Case{35950,2048,31665,0,44100,reverseSixToFive},
                           Case{39232,2048,34400,0,48000,reverseSixToFive},
