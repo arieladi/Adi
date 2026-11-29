@@ -1647,7 +1647,9 @@ void MixerStrip::mouseDrag(const juce::MouseEvent &e) {
             if (!drag.moving)
                 focusIfShowing(panel_);
             drag.moving = true;
-            if (panel_.getLocalBounds().contains(at))
+            // Strips another view places (the Session View's) reckon no drop yet: the drop places are
+            // the Mixer View's side-by-side columns (the session window log, Unfinished 3).
+            if (panel_.getLocalBounds().contains(at) && !panel_.placement)
                 panel_.previewTrackDrop(panel_.trackDropAt(at.x, drag.movingReturn));
             else
                 panel_.previewTrackDrop(std::nullopt);
@@ -1667,7 +1669,7 @@ void MixerStrip::mouseUp(const juce::MouseEvent &e) {
             return;
         if (drag->moving) {
             const auto at = e.getEventRelativeTo(&panel_).getPosition();
-            if (panel_.getLocalBounds().contains(at))
+            if (panel_.getLocalBounds().contains(at) && !panel_.placement)
                 panel_.root.moveTracks(drag->source, panel_.trackDropAt(at.x, drag->movingReturn).target);
         } else if (drag->selectOnRelease) {
             selectTitle(drag->source);
@@ -2320,7 +2322,7 @@ void MixerPanel::placeColumns() {
     if (placement) {
         // Another view's columns (the Session View's): each track's strip where it says, the ones
         // it does not show or that fall outside this panel left out. Every track of the project is
-        // asked, Main among them (the lanes' rows leave Main out).
+        // asked, Main among them, whatever the lanes show.
         std::size_t n = 0;
         for (const auto &t : root.reader().tracks()) {
             const auto id = t->id;

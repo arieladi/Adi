@@ -96,6 +96,12 @@ void sessionViewShellChecks(Check check, adi::ui::AppCommands &commands, const s
         check(slotted.ok, "the clip is put in its slot");
         if (!slotted.ok)
             return;
+        // The song's Main track, as a new song has one (Store::create here makes none).
+        if (store->db().execAndGet("SELECT count(*) FROM tracks WHERE kind='master'").getInt() == 0) {
+            store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(9,'master','Main',2);"
+                             "INSERT INTO mixer_strip(track_id) VALUES(9)");
+            view.refresh(*store);
+        }
     }
     ui::TransportMailbox mailbox;
     ui::ViewStateStore persistence(*store);

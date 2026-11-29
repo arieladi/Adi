@@ -50,6 +50,10 @@ repository).
 | panel | `3f6a3255f` | `SessionViewPanel`, the window checks, the include fix. | slot 7, "all", MSVC Debug, warnings as errors; five validators passed | core built; 308 of 314 passed, `adi_session_view_tests` among them (10 s). Failed, none touching this work (a timing fixture or a timeout under eight sessions' load): `adi_ui_document_tests` (first save names the active project, 628 s), `adi_warp_playback_tests` (prime warped project), `adi_clip_playback_tests` (timeout at 600 s), `adi_link_playback_tests` (four performed-history checks), `adi_agent_log_tests` (three child writers, as in the held rounds), `adi_library_tests` (timeout at 121 s). ui built (MSVC, JUCE, warnings as errors on `ui_session.cpp`); 4 of 4 window suites passed, `adi_ui_shell_tests` with the Session View checks. |
 | no mark | `d3d4fb714` | The Follow Actions mark taken out of the slot (the sheet draws none; no new look). This log. | slot 7, "all" with the core filter of the six suites above and `adi_session_view_tests`; validators passed | core built; 4 of 7 passed: `adi_session_view_tests`, and alone `adi_ui_document_tests`, `adi_warp_playback_tests`, `adi_clip_playback_tests` now pass (so their failures above were the load). Still failing: `adi_agent_log_tests` (the same three writer checks), `adi_link_playback_tests` (three other performed-history checks), `adi_library_tests` (timeout at 121 s). ui built; 4 of 4 window suites passed. |
 | main alone | `411b3a5ca` (`origin/main`, detached for the check only) | nothing: the three suites still failing, on main without this chain | slot 7, core, filter `adi_agent_log_tests\|adi_library_tests\|adi_link_playback_tests` | 0 of 3 passed: the same agent log checks, link playback (eight checks this time), the library's timeout. They are main's under tonight's load, not this chain's. The agent log's fix is `ab0196602` ("Let agent log writers queue behind each other"), on `origin/win/adr-0269`, not yet on main. |
+| r2: shell | `a8e4aadf4` | Round 2. The Session View in the shell: Tab, F3, the two-button switch on both views, the model rebuilt after each change and the status read each frame, edits through the OpSubmitter, launches through the application's launcher; the shell checks (`session_view_shell_fixture.hpp`). | slot 7, ui; validators passed | ui built (MSVC, JUCE, warnings as errors); 2 of 4 window suites passed. `adi_ui_shell_tests`: every Session check passed, but "generation-change frame allocates zero" (and its groups twin) FAILED: the frame read the store (`tableExists`) after each change. Real, mine; fixed in the next commit. `adi_ui_document_tests`: first save names the active project, slow plug-in loads (the load, as in round 1). |
+| r2: mixer | `95e4e86bb`, `1dc0587bf` | `MixerPanel::placement`: the Mixer View's strips under the Session View's columns; the store read once, on the first frame; a check that says where the strips stand when it fails. | slot 7, ui (at `b18f527f9`, the log after them); validators passed | 3 of 4 passed; both allocation checks pass again. `adi_ui_shell_tests`: one FAIL, "the mixer strips stand under the Session View's columns, Main's under the scenes": the two track strips stood under their columns, Main had none. `adi_ui_document_tests` passed this time (its round 1 failures were the load). |
+| r2: Main | `3cef02cda` | The placed strips come from the project's tracks, Main among them (I took the missing strip for the lanes' rows leaving Main out). | slot 7, all; validators passed | core built; 307 of 314 passed. Failed, none touching this round (round 2 changes nothing in `adi_core`): `adi_agent_log_tests` (the three writer checks, main's, see "main alone"), `adi_link_playback_tests` (tempo checks, main's), `adi_scan_cache_tests` and `adi_ui_document_tests` (the load, as in round 1), and three new to this log: `adi_recording_commands_tests` ("prime recorded clip"), `adi_project_files_tests` ("a busy external writer refuses promptly"), `adi_app_control_tests` ("receive its WebSocket reply"); rerun alone below. ui built; 2 of 4: `adi_ui_document_tests` (slow plug-in loads, the load) and `adi_ui_shell_tests` with the same one FAIL: still no Main strip. The cause was the check, not the code: the check's song (`Store::create` in this suite) has no Main track at all. |
+| r2: test's Main | `see below` | The check's song gets its Main track (as a new song has one), so Main's strip under the scenes is really checked; a title drag in the Session mixer part moves nothing until the drop reads the placed boxes (Unfinished 3). | slot 7, all, core filter of the five suites above that are not main's | see "State of the full check" |
 
 ## What was built
 
@@ -105,6 +109,51 @@ selects and outlines; clicks on a launch block, a scene, a Clip Stop, Stop All, 
 switch give their outcomes; Tab, Use Tab Key to Move Focus, Down, Enter and Ctrl+I; scrolling keeps the
 selection in view.
 
+**Round 2: the view in the window** (`ui_shell_session.cpp`, six hooks in `ui_shell.cpp`):
+
+- **Behind the Session tables.** The root reads once, on its first frame, whether the song holds
+  `clip_slots` (`sessionAvailable`). Without them nothing changes: no switch, Tab and F3 as before, and
+  `setMainView(Session)` is refused with the reason in the Status Bar. Until the storage (1.26, the gaps
+  note's choice A) is active, only the tests make such a song.
+- **The switch.** Tab (with Use Tab Key to Move Focus off) and F3 through `commandForKey`, wherever the
+  focus is in the window; the panel's own switch in the Session View; in the Arrangement `ViewSwitch`, the
+  same drawing (`paintViewSwitch`) with the Arrangement's half lit, 58 by 20 at the right end of the bar
+  over the track names (the bar narrower by it), shown only while the song can hold a Session View.
+  Switching to the Session View closes a docked Mix View first (both take the same place).
+- **The place.** The Session View takes the arrangement's place, its track controls, their strip and the
+  Mixer View (the union of their boxes); the Browser, the Clip View, the Device View and the Info View
+  stay, as on the sheet. Back in the Arrangement every part is where it was (checked).
+- **The model.** Rebuilt from the store (`rows::readModel`, `readLaunchData`, the strip's two settings from
+  `readTransportSettings`) when the view opens, after each of its edits, and after every change of the
+  project while it is shown; never in an Arrangement frame, which still allocates nothing. Each frame
+  while shown: the launcher's status (`applyStatus`, rows sized only when the tracks grow), the launch
+  incarnation into the commands' `Context`, the blink phase (250 ms on the window's clock).
+- **What the view asks for** (`submitSessionOutcome`): `edits` as one batch through `submitEdits` (one step
+  of Undo); with `copies` through `prepareEdit` and `commitEdit`, the step named by the outcome's label;
+  the selection an edit names applied after the rebuild; `launches` through `sessionLauncher.dispatch`
+  (outside Undo; checked: no step made); the clipboard kept by the root, its images taken at once
+  (`snapshotClipboard`) so a Paste after a Cut still has them; a slot or title selected selects its track
+  for the window (the Device View follows, as Live's); `view` switches. A key whose command is the
+  shell's (`passToShell`: a title's Delete, Duplicate, 0) goes on to the shell's commands.
+- **The strip's settings.** The Launch chooser opens Live's Global Quantization list (None to 1/32) and sets
+  `transport.setLaunchQuantization`; the Follow Actions switch flips `session.setFollowActionsEnabled`;
+  both outside Undo, as the ops are.
+- **The launcher** (`ui_main.cpp`): the document's engine Session: `launchIncarnation`, `readLaunchStatus`,
+  `dispatchLaunchOperations` (a refusal says its first issue).
+- **The mixer part.** With the Mixer shown (the Mixer View's switch and height, Ctrl+Alt+M), the Session
+  View leaves its mixer part at the foot and the Mixer View's strips stand in it under the columns,
+  through `MixerPanel::placement`: a track's strip at its column (102 wide), Main's under the scenes
+  (158), a track scrolled even partly out of the area left of the returns without one; the wheel over
+  the strips scrolls the grid. The height is the Mixer View's, kept at least 160 below the strip for the
+  slots.
+- **The checks** (`session_view_shell_fixture.hpp`, in `adi_ui_shell_tests` and its `--session-view-only`
+  mode): a song without the tables keeps the Arrangement on Tab and F3 and shows no switch; with them the
+  switch stands at the top right of the tracks with the Arrangement's half lit; Tab, the panel's Tab, F3,
+  both switches; the view in the arrangement's place; the song's tracks, scenes and slots in the model;
+  Ctrl+I from the window is one step of Undo and Undo is followed; a launch block's click reaches the
+  launcher and makes no step; the launcher's status frame reaches the view; the mixer strips under the
+  columns and Main's under the scenes; back in the Arrangement everything where it was.
+
 ## Decisions taken (and why)
 
 - **The layout is its own drawing-free class in `adi_core`**, beside the model, so every measure is checked
@@ -116,6 +165,19 @@ selection in view.
 - **Returns and Main stay at the right; tracks scroll beneath.** As Live's Session View does.
 - **The Follow Actions mark is not drawn.** The sheet draws none and the look of one is not agreed; the slot's
   `follow` fact is there for it.
+- **Round 2: the root's Session side is its own file** (`ui_shell_session.cpp`), so `ui_shell.cpp`, which
+  other chains change tonight, has six small hooks only.
+- **Round 2: availability is read once.** A frame of the Arrangement must allocate nothing (the shell's
+  own check caught the first version); no edit makes or drops the Session tables, a migration on opening
+  does, and an opened song is a new root.
+- **Round 2: no Status Bar word for Tab in a song without a Session View.** Today's behaviour stays exactly
+  (Tab does nothing there); the switch is not shown there, so it cannot be asked.
+- **Round 2: what has no window yet says so.** Capture and Insert Scene, the name editor (Ctrl+R) and
+  Session Record into a slot are the commands' outcomes but not wired: each says in the Status Bar that
+  it is not wired yet, rather than doing nothing.
+- **Round 2: a new branch name.** Round 1's `local/session-window` stays checked out in round 1's
+  worktree; round 2 works on `local/session-window-r2`, made from it, as the other sessions' second rounds
+  do (`local/sampler-r2`, `local/shaper-r2`).
 - **The window checks live in `adi_ui_shell_tests`** because the ui leg of the build PC runs only four named
   suites; a fifth suite would never run there.
 
@@ -125,23 +187,26 @@ Clean but for three suites that fail on `origin/main` alone at `411b3a5ca` the s
 
 ## Unfinished
 
-1. **Wiring into the shell** (`src/juce/ui_shell.cpp`, `ui_shell.hpp`): the root owns a `SessionViewPanel`
-   and a Main View state (Arrangement or Session); Tab and F3 in the Arrangement go to
-   `commandForKey`/`run`, the outcome's `view` swaps the panel in for the arrangement, its track controls and
-   the Mixer View; the panel's `model` rebuilds from `modelInput(rows::Model, LaunchData)` on each commit and
-   takes `Session::readLaunchStatus` each frame; `onOutcome` submits as the held log's "Next" item 2 says. The
-   Arrangement needs the same two-button switch at its top right (ADR-0269 d2). Not done this round: it
-   touches the shell's layout and key routing, which other chains change tonight, and the window needs the
-   Session tables in a real song first (the gaps note, choice A: storage 1.26 not yet active).
-2. **The mixer part under the columns.** The vertical `MixerPanel` places its strips 95 wide in the
-   Arrangement's order (`placeColumns`); the Session needs them at the layout's columns (`Layout::column`,
-   from `Layout::mixerTop`), returns and Main pinned at the right. A placement hook on `MixerPanel` is the
-   smallest change; the width question is "For the director", B.
-3. Rubber band, drags of clips and scenes, double-clicks, context menus and the name editor: the commands
-   exist (`rubberBand`, `dropSlots`, `dropScenes`, `recolour`, `renameTo`); their looks are on the sheet's
-   list (held log, items 19, 33 to 38) and not drawn.
-4. The pie's play position (the gaps note, W3): `TrackLive` keeps no `sourceTick`; the pie is drawn at the
-   sheet's fixed angle.
+1. **Capture and Insert Scene in the window**: `prepareCaptureAndInsertScene` needs the launcher's
+   publication sequence and head (`SceneCaptureSnapshot`); the application should hand them over beside
+   `sessionLauncher`. Until then the Status Bar says it is not wired.
+2. **The name editor** (Ctrl+R, a double-click) and **Session Record into a slot**: their looks are not on
+   the sheet (held log, items 19 and 33 to 38); the outcome says so in the Status Bar.
+3. **Dragging a title in the Session View's mixer part**: `MixerPanel::trackDropAt` still reckons the
+   Mixer View's 95 px columns side by side, so with `placement` set a title drag there now previews and
+   moves nothing (guarded in `MixerStrip::mouseDrag`/`mouseUp`). Live moves the track: the drop should
+   read the placed boxes (a small change in `ui_mixer.cpp`), with a check.
+4. Rubber band, drags of clips and scenes, double-clicks, context menus: the commands exist (`rubberBand`,
+   `dropSlots`, `dropScenes`, `recolour`, `renameTo`); their looks are on the sheet's list and not drawn.
+5. The pie's play position (the gaps note, W3): `TrackLive` keeps no `sourceTick`; drawn at the sheet's
+   fixed angle.
+6. **The main view is not saved** with the window's state: a song opens in the Arrangement. Live saves the
+   view with the Set. Saving it is a `WindowState` field (`window_state.hpp`, its JSON), left for when the
+   storage is active; see "For the director", L.
+7. The Control Bar's quantization item still reads "Unavailable until Session View can launch clips"; it
+   should become the same Global Quantization chooser as the strip's once a saved song can hold a Session.
+8. Linux and macOS have not built round 2 (no CI tonight): it was written for `-Wconversion`, `-Wshadow`
+   and `-Wsign-conversion` (no local named after a member function, casts spelled), unproved there.
 
 ## Reserve
 
@@ -156,7 +221,7 @@ A. **Track Status row at the foot of the slot area**, with empty ground between 
 B. **Column width.** The sheet's column is 104 (102 drawn); ADI's vertical mixer strip is 95 (Live 11's 93,
    measured). Live uses one width for a track's slots and its mixer strip. Recommendation: the sheet's 104
    for both in the Session View, the Arrangement's Mixer View keeps 95 until its own sheet says. Reply "B
-   104", "B 95" or "B one width everywhere".
+   104", "B 95" or "B one width everywhere". Round 2 built the recommendation: the Session mixer's strips are 102 wide.
 C. **Blink.** Queued launches, stops and recordings blink; the rate is not on the sheet. Recommendation: Live's
    (a reading owed; until then twice a second, on the window's clock). Reply "C yes" or give the rate.
 D. **Scene tempo and signature text**: "98.00" and "7/8" at the scene's right in the value colour, both when
@@ -171,3 +236,14 @@ G. **The strip's other controls on the sheet** ("Show All groups", the I·O S R 
 H. **Deeper groups**: the sheet draws two levels of group bars; a third and further level steps 4 px nearer the
    titles. Reply "H yes".
 I. **F3 beside Tab** (the held log's A, still open): kept, as `commandForKey` has it. Reply "I yes" or "I Tab only".
+J. **The Arrangement's switch** stands at the right end of the bar over the track names, level with the
+   beat ruler, the bar narrower by it (the Arrangement's sheet does not draw it); its Arrangement half is
+   lit the way the Session's is on the Session sheet. Reply "J yes" or say where it goes.
+K. **The Session mixer's height** is the Mixer View's (one height for both, as one switch shows both),
+   kept at least 160 below the strip for the slots. Reply "K yes" or "K its own height".
+L. **The main view saved with the song** (Live does): recommended once the Session storage is active.
+   Reply "L yes" or "L no".
+M. **A scrolled track's strip**: a track partly scrolled under the returns shows no mixer strip until it
+   is wholly in view (Live clips it). Reply "M yes" or "M clip it as Live".
+N. **Switching to the Session View closes a docked Mix View** (both take the same place; Live has no Mix
+   View). Reply "N yes" or "N refuse instead".
