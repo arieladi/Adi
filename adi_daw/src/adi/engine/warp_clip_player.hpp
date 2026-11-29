@@ -29,17 +29,18 @@ public:
                    std::uint16_t channels, double sourceOrigin, double endTick,
                    double loopStart, double loopLength, bool reverseSynthesis = false,
                    std::optional<std::int64_t> fixedTerminalFrame = {},
-                   std::optional<std::int64_t> exactArrangementEnd = {})
+                   std::optional<std::int64_t> exactArrangementEnd = {}, double localLoopFramesPerTick = 0)
         : tempo_(tempo), pendingPlan_(std::move(plan)), markers_(std::move(markers)),
           sourceRate_(sourceRate), channels_(channels), endTick_(endTick),
           loopStart_(loopStart), loopLength_(loopLength),
           arrangement_{sourceOrigin, std::numeric_limits<std::int64_t>::min(),
                        exactArrangementEnd ? *exactArrangementEnd : endFrame(sourceOrigin)},
           framesPerTick_(tempo.constantFramesPerTick()),
+          loopFramesPerTick_(localLoopFramesPerTick > 0 ? localLoopFramesPerTick : framesPerTick_),
           reverseEndTick_(reverseSynthesis && !markers_.empty() ? static_cast<double>(markers_.back().tick) : 0),
           reverseTexture_(reverseSynthesis && pendingPlan_.mode == audio::WarpMode::Texture),
-          heldArrangementLoop_(framesPerTick_ != 0 && loopLength_ > 0 && reverseEndTick_ == 0 &&
-              heldSampleAt(sourceOrigin + loopStart_ + loopLength_).has_value()),
+          heldArrangementLoop_(loopFramesPerTick_ != 0 && loopLength_ > 0 && reverseEndTick_ == 0 &&
+              heldSampleAt(sourceOrigin + loopStart_ + loopLength_,framesPerTick_ == 0).has_value()),
           fixedTerminalFrame_(fixedTerminalFrame) {
         if (pendingPlan_.mode == audio::WarpMode::Beats && pendingPlan_.transients.empty())
             onsetJob_ = requestWarpOnsets(pendingPlan_.source, pendingPlan_.sourceStart,
@@ -224,9 +225,11 @@ private:
         }
     };
 
-    [[nodiscard]] std::optional<std::int64_t> heldSampleAt(double tick) const noexcept {
-        if (tick >= 0 && tick < 0x1p63 && tick == std::trunc(tick))
-            return tempo_.exactPrefixSample(static_cast<std::int64_t>(tick));
+    [[nodiscard]] std::optional<std::int64_t> heldSampleAt(double tick, bool mixedSteps = false) const noexcept {
+        if (tick >= 0 && tick < 0x1p63 && tick == std::trunc(tick)) {
+            const auto integral = static_cast<std::int64_t>(tick);
+            return mixedSteps ? tempo_.exactSampleAtTick(integral) : tempo_.exactPrefixSample(integral);
+        }
         return std::nullopt;
     }
 
@@ -242,7 +245,7 @@ private:
     [[nodiscard]] std::int64_t lapBoundary(Placement placement, double lap, bool exactLoop) const noexcept {
         const auto tick = placement.sourceOrigin + loopStart_ + lap*loopLength_;
         if (exactLoop) {
-            if (const auto held = heldSampleAt(tick)) return *held;
+            if (const auto held = heldSampleAt(tick,framesPerTick_ == 0)) return *held;
         }
         return std::llround(tempo_.frameAtTick(tick));
     }
@@ -258,11 +261,12 @@ private:
 
     [[nodiscard]] ClockView clockView(Placement placement, double lap, bool exactLoop = false) const noexcept {
         const auto tick = placement.sourceOrigin + lap*loopLength_;
-        const auto held = exactLoop ? heldSampleAt(tick) : std::nullopt;
+        const auto held = exactLoop ? heldSampleAt(tick,framesPerTick_ == 0) : std::nullopt;
         const auto frame = held ? static_cast<double>(*held) : tempo_.frameAtTick(tick);
         const auto rounded = held ? *held : std::llround(frame);
         if (reverseEndTick_ == 0)
-            return {&tempo_, tick, static_cast<double>(rounded), rounded, framesPerTick_, 0, 0, 0, false};
+            return {&tempo_, tick, static_cast<double>(rounded), rounded,
+                    exactLoop ? loopFramesPerTick_ : framesPerTick_, 0, 0, 0, false};
         // Keep the forward slice boundaries and envelopes. Reflect the
         // playback clock and the requested frame together.
         const auto duration = framesPerTick_ != 0 ? reverseEndTick_*framesPerTick_ :
@@ -328,7 +332,7 @@ private:
     std::uint16_t channels_;
     double endTick_, loopStart_, loopLength_;
     Placement arrangement_;
-    double framesPerTick_, reverseEndTick_;
+    double framesPerTick_, loopFramesPerTick_, reverseEndTick_;
     bool reverseTexture_, heldArrangementLoop_;
     std::optional<std::int64_t> fixedTerminalFrame_;
     std::shared_ptr<const WarpOnsetJob> onsetJob_;

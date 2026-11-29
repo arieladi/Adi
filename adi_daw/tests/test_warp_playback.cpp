@@ -1219,6 +1219,116 @@ void reverseNativeEndAtHeldHalfFrame() {
         }
     }
 }
+void nativeWrapAfterIntegralTempoStep() {
+    constexpr std::uint32_t rate = 44100, frames = 144;
+    constexpr std::int64_t step = 137280, stepFrame = 525, tie = 6292, denominator = q*55;
+    static_assert(step*60*rate==stepFrame*q*120);
+    static_assert(tie*60*rate*2==105*denominator);
+    for (const auto width : {Precision::Float32,Precision::Float64}) {
+        for (const int delta : {-1,0,1}) {
+            const auto loop = tie + delta;
+            const auto wrap = [&](std::int64_t lap) {
+                return (lap*loop*60*rate + denominator/2)/denominator;
+            };
+            const auto hear = [&](bool stepped) {
+                Fixture f(rate);
+                {
+                    std::vector<float> stereo(frames*2);
+                    for (std::uint32_t frame = 0; frame < frames; ++frame) {
+                        stereo[frame*2] = -.31f - static_cast<float>((frame*11)%61)/1024;
+                        stereo[frame*2+1] = .24f + static_cast<float>((frame*13)%53)/1024;
+                    }
+                    stereo[0]=.55f;stereo[1]=-.37f;stereo[2]=.25f;stereo[3]=-.21f;
+                    audio::WavWriter writer(f.temporary.path()/"source.wav",rate,2,audio::WavFormat::Float32);
+                    writer.write(stereo.data(),frames);
+                    writer.close();
+                }
+                const auto origin = stepped ? step : 0;
+                const auto first = stepped ? stepFrame : 0;
+                {
+                    auto& db = f.store->db();
+                    db.exec(stepped ?
+                        "DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),(137280,55)" :
+                        "DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,55)");
+                    SQLite::Statement row(db,"UPDATE clips SET pos_ticks=?,length_ticks=?,loop_enabled=1,"
+                                              "loop_start_ticks=0,loop_len_ticks=? WHERE id=7");
+                    row.bind(1,origin);row.bind(2,5*loop);row.bind(3,loop);row.exec();
+                    const auto map = audio::writeWarpMap(std::array{
+                        WarpMarker{0,0},WarpMarker{72,loop},WarpMarker{frames,2*loop}},frames);
+                    if (!map) throw std::runtime_error("write the stepped native loop map");
+                    SQLite::Statement media(db,"UPDATE audio_clips SET src_len_frames=?,warp_mode='re-pitch',"
+                                                "warp_markers=? WHERE clip_id=7");
+                    media.bind(1,frames);media.bind(2,map.bytes.data(),static_cast<int>(map.bytes.size()));media.exec();
+                }
+                StoreError error{};
+                f.store.reset();
+                f.store = Store::open(f.temporary.path()/"song.adi",error);
+                if (!f.store) throw std::runtime_error(toString(error));
+                const auto load = [&](Session& session) {
+                    session.graph().setFadeFrames(0);
+                    SessionSpec spec{2,rate,1024};
+                    spec.precision=width;
+                    if (!session.load(*f.store,{},spec)) throw std::runtime_error(session.error());
+                };
+                load(f.session);
+                f.session.transport().play();
+                constexpr auto seekFrames = 8;
+                const auto pcm = f.render(static_cast<std::size_t>(first+wrap(5)+seekFrames),width);
+                check(f.session.clips()->underrunSamples()==0 && f.session.problems().empty(),
+                      "saved native loop rolling has no source faults");
+                if (stepped) {
+                    bool seeksMatch = true;
+                    for (const int lap : {1,3,5}) {
+                        for (const int offset : {-1,0,1}) {
+                            Session cold;
+                            load(cold);
+                            const auto at = first+wrap(lap)+offset;
+                            cold.transport().locate(at);
+                            cold.transport().play();
+                            if (!cold.clips()->prime(std::chrono::seconds(5)))
+                                throw std::runtime_error("prime the cold stepped native loop");
+                            std::array<float,seekFrames> left{},right{};
+                            std::array<double,seekFrames> left64{},right64{};
+                            float* out[]{left.data(),right.data()};
+                            double* out64[]{left64.data(),right64.data()};
+                            AudioIo io;
+                            io.frames = seekFrames;io.numOut = 2;
+                            if (width == Precision::Float32) io.out=out; else io.out64=out64;
+                            {audio::CallbackScope scope;cold.process(io);}
+                            for (std::size_t i=0; i<seekFrames && at+static_cast<std::int64_t>(i)<first+wrap(5)+seekFrames; ++i) {
+                                const auto index=static_cast<std::size_t>(at)*2+i*2;
+                                const auto a = width==Precision::Float32 ? left[i] : left64[i];
+                                const auto b = width==Precision::Float32 ? right[i] : right64[i];
+                                seeksMatch = seeksMatch && a==pcm[index] && b==pcm[index+1];
+                            }
+                            seeksMatch = seeksMatch && cold.problems().empty() && !cold.clips()->underrunSamples();
+                        }
+                    }
+                    check(seeksMatch,"cold loop boundary seeks match rolling stereo through the saved End");
+                }
+                return std::vector<double>(pcm.begin()+static_cast<std::ptrdiff_t>(first*2),pcm.end());
+            };
+            const auto reference = hear(false);
+            const auto actual = hear(true);
+            for (const int lap : {1,2,3,4}) {
+                const auto index=static_cast<std::size_t>(wrap(lap))*2;
+                std::printf("Stepped Re-Pitch native loop delta %d lap %d at %lld: actual %.9f/%.9f reference %.9f/%.9f\n",
+                    delta,lap,static_cast<long long>(stepFrame+wrap(lap)),
+                    actual[index],actual[index+1],reference[index],reference[index+1]);
+                check(reference[index-2]<-.25 && reference[index-1]>.2 &&
+                    reference[index]>.45 && reference[index+1]<-.30,
+                    "reference independently rounds to a signed source reset after the previous lap");
+            }
+            const auto end = static_cast<std::size_t>(wrap(5))*2;
+            check(reference[end-2]<-.25 && reference[end-1]>.2 &&
+                  std::all_of(reference.begin()+static_cast<std::ptrdiff_t>(end),reference.end(),
+                              [](double sample) { return sample==0; }),
+                  "the independent clock renders five complete laps and then silence at the exclusive End");
+            check(actual==reference,"the local held clock after a genuine step retains exact rolling stereo and End");
+        }
+    }
+}
+
 void nativeWrapAtHeldHalfFrame() {
     constexpr std::uint32_t rate=44100;
     constexpr std::array<std::int64_t,2> ties{196768,416416};
@@ -1836,6 +1946,7 @@ int main(int argc,char** argv) {
             }
         }
         else if(argc==2 && std::string_view(argv[1])=="--fixed-reverse-end-only")reverseNativeEndAtHeldHalfFrame();
+        else if(argc==2 && std::string_view(argv[1])=="--stepped-native-wrap")nativeWrapAfterIntegralTempoStep();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-native-wrap-only")nativeWrapAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-r3-origin-only")steadyR3OriginAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-r3-origin-only")r3OriginAfterIntegralTempoStep();
@@ -1855,7 +1966,7 @@ int main(int argc,char** argv) {
                 nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ForwardNatural,precision);
                 nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ForwardNaturalAcrossStep,precision);
             }
-            reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();
+            reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();nativeWrapAfterIntegralTempoStep();
             steadyR3OriginAtHeldHalfFrame();r3OriginAfterIntegralTempoStep();r3EndAtHeldHalfFrame();
             r3EndAtHeldHalfFrame(true);r3EndAtHeldHalfFrame(true,8082);r3EndAtHeldHalfFrame(true,q);
             rampProjection();modelAndRefusals();workerFailure();
