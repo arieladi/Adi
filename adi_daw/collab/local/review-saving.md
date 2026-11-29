@@ -114,13 +114,23 @@ as the chain's local head.
 | `5a6dfad16` | Test `songInAFolderNamedBackup` (`tests/test_project_files.cpp`): a song kept in a folder named "Backup" is not taken for a backup and gets its timed backup; the window's predicate (`backup::isBackup`, round 1's `73f55ebbc`) is what it tests. |
 | `769f3566f` | **N9: a cancelled repeat of a first save leaves no copy without its audio.** When the first save is made again (the song was written while it copied) and the repeat is cancelled or fails, the copy it was replacing had its media taken back (`takeStaleCopy`), and the Status Bar said "A copy was saved". That copy is now removed by compare-and-remove on its identity (`project_document.cpp`, `advanceSave`), and the sentence is said only when a copy stays: after Save As (no media move), or where the host cannot compare-and-remove (POSIX keeps the media then too). Test `cancelledRepeatOfAFirstSave` in `tests/test_ui_document.cpp`: whatever is at the destination reaches its audio, the sentence matches what is there, and the unnamed song stays active with its sample. It holds on every timing (the repeat cancelled, or finished first); by reading, the old code fails its first check on Windows when the repeat is cancelled. |
 | `79061fb5f` | **Test fix:** "first save names the active project" (`tests/test_ui_document.cpp`) waited 5 s for a background save and failed twice tonight with no failure reported, the save still running under the shared PC's load. Now 30 s, as its sibling `saveWhileTheWindowIsUsed`, with a comment: a hang guard, not a speed claim. |
+| `3958e684e` | N9: a local renamed (`statusError`). |
+| `ca2397304` | The N9 test now cancels the repeat once it has started: it waits until the first copy's stage folder is gone (its worker has returned), and gives the copy about 400 pages so the cancellation lands between backup steps. In the run at `79061fb5f` its fixed 50 ms wait was too short under load and it took its other path (a copy, with its audio, and the sentence: still checked, still passing). **Test fix:** "SC-430: staged Save As publishes with the warning saved alongside its result" had the same 5 s loop around a background Save As and failed under load the same way; 30 s, with a comment. |
+
+**N9 proved.** Branch `local/review-saving-n9-proof` (`8ea160983`, proof only, never to land) is
+`ca2397304` with `project_document.cpp` as before the fix. There `adi_ui_document_tests` fails exactly one
+line, "cancelled repeat: a copy left at the destination reaches its audio" (1069 checks, 1 failure; it
+printed "a copy at the destination, said 'A copy was saved...'"). With the fix the suite passes.
 
 ### Checks
 
 | When | Head | Mode | Result |
 |---|---|---|---|
 | 03:43 to 04:51 | `8845aaf79` (round 1's end) | all | Both builds passed (validators passed). Window: **4 of 4 passed**. Core: 284 of 291 passed (one skipped), 6 failed, all timing under load: `adi_agent_log_tests` (child processes), `adi_library_tests` (timeout 123 s), `adi_clip_playback_tests` (timeout 601 s), `adi_link_playback_tests` (tempo lines), `adi_acceptance_wts01` (2a: "the input came faster than it could be written", the recording overflowed under load; 6a follows from it), `adi_ui_document_tests` "first save names the active project" (fixed in `79061fb5f`). |
-| 04:5x | `79061fb5f` | all | started; result below. |
+| 04:52 to 06:02 | `79061fb5f` | all | Both builds passed (`ui_main.cpp`'s N6 change compiles with warnings as errors). Window: **4 of 4 passed**. Core: 283 of 291 passed (one skipped), 7 failed. This round's suites passed: `adi_project_files_tests` (`recoveriesAreChecked`, `songInAFolderNamedBackup`), `adi_ui_window_state_tests` (`saveAsTargets`). `adi_ui_document_tests` failed one line, SC-430's 5 s loop (fixed in `ca2397304`); "first save names the active project" passed. The rest is load, as at `8845aaf79`: `adi_agent_log_tests`, `adi_scan_cache_tests` (crash/timeout strike lines), `adi_library_tests` (timeout), `adi_clip_playback_tests` ("recording writer did not finish"), `adi_link_playback_tests`, `adi_acceptance_wts01` (2a recording overflow, 6a). |
+| 06:03 | `8ea160983` (proof branch) | core, filter `adi_ui_document_tests` | **Failed as expected**: one line, the N9 line (see "N9 proved"). |
+| 06:21 | `ca2397304` | core, filter `adi_ui_document_tests\|adi_ui_window_state_tests\|adi_project_files_tests` | **3 of 3 passed.** |
+| 06:29 | `ca2397304` | all | started; result below. |
 
 Validators (schema, ops, pd, ci, parity) passed at `769f3566f`.
 
