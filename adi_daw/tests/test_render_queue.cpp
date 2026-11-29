@@ -879,6 +879,116 @@ void regionOnHeldHalfFrame() {
               "held half-frame region starts on the actual signed stereo clip onset");
     }
 }
+void queuedCyclesOnRoundedBezier() {
+    constexpr auto quarter=textproj::kPPQ;
+    constexpr auto width=quarter/256;
+    struct Reading { std::uint32_t rate; double bpm; std::int64_t before, edge, after; };
+    // For a +1 Bézier ramp from b to 2b, x=2s-s² and its integral is
+    // 60 * (2*atan(s) - log(1+s²)) / b seconds. The last column adds
+    // the independent held 2b duration after the ramp.
+    constexpr std::array readings{Reading{44100,0x1.a4d2b64890dfbp+6,22022,22073,22123},
+                                  Reading{48000,0x1.a535cd49f7b30p+6,23948,24003,24057},
+                                  Reading{96000,0x1.a54228329711cp+6,47890,48001,48108}};
+    const auto signedSource=[](std::int64_t frame,int channel) {
+        const auto magnitude=.25f+static_cast<float>((frame+channel*7)%191)/1024;
+        return channel==0 ? magnitude : -magnitude;
+    };
+    for (const auto& reading : readings) {
+        Fixture f(reading.rate);
+        constexpr auto frames=4096u;
+        std::vector<float> media(frames*2);
+        for (std::uint32_t i=0; i<frames; ++i) {
+            media[i*2]=signedSource(i,0);
+            media[i*2+1]=signedSource(i,1);
+        }
+        {
+            audio::WavWriter writer(f.dir.path()/"audio.wav",reading.rate,2,audio::WavFormat::Float32);
+            writer.write(media.data(),frames);
+            writer.close();
+        }
+        const auto nanos=[&](std::int64_t frame) {
+            return (frame*1'000'000'000+reading.rate/2)/reading.rate;
+        };
+        const auto clipStart=reading.before-17;
+        {
+            auto& db=f.store->db();
+            db.exec("DELETE FROM tempo_map");
+            SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,?,2,1),(?,?,0,0)");
+            tempo.bind(1,reading.bpm);
+            tempo.bind(2,quarter);
+            tempo.bind(3,2*reading.bpm);
+            tempo.exec();
+            SQLite::Statement clip(db,"UPDATE clips SET pos_ns=? WHERE id=1");
+            clip.bind(1,nanos(clipStart));
+            clip.exec();
+            SQLite::Statement musical(db,"INSERT INTO markers(id,time_base,pos_ticks,length_ticks,name,kind)"
+                                         " VALUES(?,0,?,? ,?,'cycle')");
+            SQLite::Statement literal(db,"INSERT INTO markers(id,time_base,pos_ns,length_ns,name,kind)"
+                                         " VALUES(?,1,?,? ,?,'cycle')");
+            for(int side=0; side<2; ++side) {
+                const auto begin=side==0 ? reading.before : reading.edge;
+                const auto end=side==0 ? reading.edge : reading.after;
+                musical.bind(1,side+1);
+                musical.bind(2,side==0 ? quarter-width : quarter);
+                musical.bind(3,width);
+                musical.bind(4,side==0 ? "Musical End" : "Musical Start");
+                musical.exec();
+                musical.reset();
+                literal.bind(1,side+3);
+                literal.bind(2,nanos(begin));
+                literal.bind(3,nanos(end)-nanos(begin));
+                literal.bind(4,side==0 ? "Literal End" : "Literal Start");
+                literal.exec();
+                literal.reset();
+            }
+        }
+        const auto path=f.store->path();
+        if (!f.store->close()) throw std::runtime_error("close the saved Bézier cycle project");
+        f.store.reset();
+        StoreError error{};
+        f.store=Store::open(path,error);
+        if (!f.store) throw std::runtime_error("reopen the saved Bézier cycle project");
+        const auto digest=digestProject(*f.store).text;
+        Queue queue;
+        for (std::int64_t region=1; region<=4; ++region) {
+            auto job=f.job("{region}-{counter}");
+            job.source.trackId=1;
+            job.session.sampleRate=reading.rate;
+            job.regionId=region;
+            queue.add(job);
+        }
+        queue.run();
+        const auto entries=queue.snapshot();
+        check(entries.size()==4,"four saved cycle regions reached the real queue");
+        for (std::size_t i=0; i<entries.size(); ++i) {
+            const auto begin=i%2==0 ? reading.before : reading.edge;
+            const auto end=i%2==0 ? reading.edge : reading.after;
+            const auto result=entries[i].result;
+            const auto pcm=read(result,result.framesWritten,reading.rate);
+            const auto receivedBegin=result.snapshot ? result.snapshot->beginSample : -1;
+            const auto receivedEnd=result.snapshot ? result.snapshot->endSample : -1;
+            std::vector<float> expected(static_cast<std::size_t>(end-begin)*2);
+            for (auto frame=begin; frame<end; ++frame) {
+                const auto offset=static_cast<std::size_t>(frame-begin)*2;
+                expected[offset]=signedSource(frame-clipStart,0);
+                expected[offset+1]=signedSource(frame-clipStart,1);
+            }
+            std::printf("Queued Bézier %u Hz %s %s: [%lld,%lld), PCM first %+.6f/%+.6f last %+.6f/%+.6f\n",
+                        static_cast<unsigned>(reading.rate),i<2 ? "musical" : "literal",i%2==0 ? "End" : "Start",
+                        static_cast<long long>(receivedBegin),static_cast<long long>(receivedEnd),
+                        pcm.empty() ? 0. : static_cast<double>(pcm[0]),
+                        pcm.empty() ? 0. : static_cast<double>(pcm[1]),
+                        pcm.empty() ? 0. : static_cast<double>(pcm[pcm.size()-2]),
+                        pcm.empty() ? 0. : static_cast<double>(pcm.back()));
+            check(receivedBegin==begin && receivedEnd==end &&
+                      result.framesWritten==static_cast<std::uint64_t>(end-begin) && pcm==expected,
+                  i<2 ? "musical cycle bounds and complete signed PCM match the independent ramp placement"
+                      : "literal cycle bounds and complete signed PCM keep the independent nanosecond placement");
+        }
+        check(digestProject(*f.store).text==digest,"queue export leaves the saved project and history unchanged");
+    }
+}
+
 void regionAfterIntegralTempoStep() {
     constexpr auto quarter=textproj::kPPQ;
     constexpr std::int64_t after=70'928, stepFrame=22'050, exact=22'593;
@@ -2232,6 +2342,10 @@ void mediaIdentities() {
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--export-speed-only") largeSongExportSpeed();
+        else if (argc == 2 && std::string_view(argv[1]) == "--bezier-cycle-only") {
+            queuedCyclesOnRoundedBezier();
+            regionOnHeldHalfFrame();
+        }
         else if (argc == 2 && std::string_view(argv[1]) == "--mixed-step-region-only") regionAfterIntegralTempoStep();
         else if (argc == 2 && std::string_view(argv[1]) == "--staged-offline-devices-only") {
             stagedOfflineDevices();
@@ -2241,7 +2355,7 @@ int main(int argc, char** argv) {
             offlineRouteAdmission();
         } else if (argc == 2 && std::string_view(argv[1]) == "--background-disk-only") {
             backgroundDiskAdmission();
-        } else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); queueEdits(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); regionOnLateTempoLeadIn(); regionOnHeldHalfFrame(); regionAfterIntegralTempoStep(); namesScheduledTempoAtRangeStart(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
+        } else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); queueEdits(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); regionOnLateTempoLeadIn(); regionOnHeldHalfFrame(); queuedCyclesOnRoundedBezier(); regionAfterIntegralTempoStep(); namesScheduledTempoAtRangeStart(); returnStem(); invalidStemSources(); pcmExports(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
     }
     catch(const std::exception& e) {check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures ? "FAIL" : "PASS",checks,failures);
