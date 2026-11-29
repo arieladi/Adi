@@ -13,7 +13,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 50
     env:
-      AUDIO_FILES_SOURCE: 38eb3fb8452699bf8cf3281ecb4461cdfe2eac15
+      AUDIO_FILES_SOURCE: 77a93e3b6f3e77bb3ff5f6446ea823d29d5a7a21
       CXXFLAGS: /bigobj
       MSYS2_ENV_CONV_EXCL: CXXFLAGS
     defaults:
