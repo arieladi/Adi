@@ -4,6 +4,7 @@
 #include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/clip_image.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/automation_time_edit.hpp"
 #include "adi/automation_clipboard.hpp"
 #include "adi/edit_time.hpp"
@@ -116,7 +117,7 @@ Payload& ensurePlayback(Store& store,Payload& image) {
 }
 void retainDetails(edit::RowEdits& plan,const Payload& image) {
     const auto id=detail::signedInteger(image.at("id"));
-    for(const char* table:{"clip_playback_details","clip_warp_fade_domains"})
+    for(const char* table:{"clip_playback_details","clip_warp_fade_domains",clip_volume::kTable})
         if(image.at("children").contains(table))
             for(const auto& row:image.at("children").at(table))plan.set(table,id,row);
 }
@@ -291,9 +292,72 @@ void keepRight(Payload& image,const ImageCut& cut) {
         (*clock)["content_offset_ns"]=*cut.rightOffsetNs;
     }
 }
+std::int64_t sourceSampleRate(Store& store,std::int64_t id);
+std::int64_t wrapCut(std::int64_t position, std::int64_t begin, std::int64_t end) {
+    if(begin>=0 && end>begin && position>=end)
+        return begin+(position-begin)%(end-begin);
+    return position;
+}
+std::optional<double> volumeCutFrame(Store& store, Payload& image, const ImageCut& cut) {
+    const auto& sources=image.at("children").at("audio_clips");
+    if(sources.empty())return std::nullopt;
+    const auto& source=sources.front();
+    const auto frames=detail::signedInteger(source.at("src_len_frames"));
+    const auto start=detail::signedInteger(source.at("src_start_frames"));
+    if(start<0 || frames<=0)return std::nullopt;
+    const double firstFrame=static_cast<double>(start);
+    const auto& clip=image.at("row");
+    const bool reversed=source.at("reverse")!=0;
+    const bool looping=clip.at("loop_enabled")!=0;
+    if(source.at("warp_enabled")!=0) {
+        if(!source.at("warp_markers").is_binary())return std::nullopt;
+        const auto& bytes=source.at("warp_markers").get_binary();
+        const auto map=audio::readWarpMap(std::as_bytes(std::span(bytes)),static_cast<std::uint64_t>(frames));
+        if(!map)return std::nullopt;
+        const auto lastTick=map.markers.back().tick;
+        auto tick=cut.rightOffsetTicks;
+        if(looping && !clip.at("loop_len_ticks").is_null()) {
+            const auto begin=detail::signedInteger(clip.at("loop_start_ticks"));
+            const auto end=edit::addTime(begin,detail::signedInteger(clip.at("loop_len_ticks")));
+            if(end<=lastTick)tick=wrapCut(tick,begin,end);
+        }
+        if(tick<0 || tick>lastTick)return std::nullopt;
+        if(reversed)tick=lastTick-tick;
+        const auto next=std::lower_bound(map.markers.begin(),map.markers.end(),tick,
+            [](const WarpMarker& marker,std::int64_t at){return marker.tick<at;});
+        if(next->tick==tick)return firstFrame+static_cast<double>(next->sourceFrame);
+        const auto& before=*(next-1);
+        const auto fraction=static_cast<double>(tick-before.tick)/static_cast<double>(next->tick-before.tick);
+        return firstFrame+std::lerp(static_cast<double>(before.sourceFrame),static_cast<double>(next->sourceFrame),fraction);
+    }
+    if(!cut.rightOffsetNs)return std::nullopt;
+    auto offset=*cut.rightOffsetNs;
+    if(looping) {
+        const auto* clock=playback(image);
+        if(clock && !clock->at("loop_begin_ns").is_null() && !clock->at("loop_end_ns").is_null())
+            offset=wrapCut(offset,detail::signedInteger(clock->at("loop_begin_ns")),
+                           detail::signedInteger(clock->at("loop_end_ns")));
+    }
+    double sourceRate=0;
+    try {
+        sourceRate=static_cast<double>(sourceSampleRate(store,detail::signedInteger(source.at("media_id"))));
+    } catch(const std::exception&) {
+        // Missing media with no known rate can still be split. Both pieces
+        // retain their untouched source curve when the file becomes available.
+        return std::nullopt;
+    }
+    const double rate=audio::pitchedSampleRate(sourceRate,source.at("transpose_semis").get<double>());
+    const double frame=static_cast<double>(offset)*1e-9*rate;
+    if(rate<=0 || frame<0 || frame>static_cast<double>(frames))return std::nullopt;
+    return firstFrame+(reversed?static_cast<double>(frames)-frame:frame);
+}
 Payload splitImage(Store& store,Payload& image,std::int64_t rightId,TimePoint point,
                    const edit::TimeMap& time,double referenceRate,CopyIds& ids) {
     const auto cut=prepareImageCut(store,image,point,time,referenceRate);
+    if(auto envelope=image["children"].find(clip_volume::kTable);envelope!=image["children"].end()) {
+        if(const auto frame=volumeCutFrame(store,image,cut))
+            clip_volume::subdivideRow(envelope->front(),*frame);
+    }
     auto right=cloneImage(image,rightId,ids,ClonePurpose::SplitPiece);
     keepLeft(image,cut);keepRight(right,cut);
     return right;

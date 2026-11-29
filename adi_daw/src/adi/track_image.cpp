@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/track_image.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/session_schema.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/row_capture.hpp"
@@ -61,8 +62,11 @@ struct Catalog {
             triggers.bind(1,table.name);
             while (triggers.executeStep()) {
                 const auto name = triggers.getColumn(0).getString();
-                if ((table.name != "clips" && table.name != "clip_slots") ||
-                    !isKnownSessionTrigger(name, triggers.getColumn(1).getString())) {
+                const auto definition = triggers.getColumn(1).getString();
+                const bool session = (table.name == "clips" || table.name == "clip_slots") &&
+                    isKnownSessionTrigger(name, definition);
+                const bool volume = table.name == clip_volume::kTable && clip_volume::isKnownTrigger(name, definition);
+                if (!session && !volume) {
                     table.triggers = true;
                     break;
                 }

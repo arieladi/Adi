@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/clip_edit_ops.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/edit_rows.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/row_capture.hpp"
@@ -193,10 +194,10 @@ bool fadeApply(OpContext& context,const Payload& payload,std::string& error) {
     } catch(const std::exception& exception){error=exception.what();return false;}
 }
 constexpr char pitchExtractions[]="clip_pitch_extractions";
-const std::set<std::string> clipTables={"clips","event_streams","note_expression","audio_clips","automation_data","automation_segment_ranges","clip_properties","clip_playback_details","clip_warp_fade_domains","clip_pitch_edits",pitchExtractions};
+const std::set<std::string> clipTables={"clips","event_streams","note_expression","audio_clips","automation_data","automation_segment_ranges","clip_properties","clip_playback_details","clip_warp_fade_domains","clip_pitch_edits",pitchExtractions,clip_volume::kTable};
 void validDuplicate(const Payload& payload) {
     const auto id=detail::signedInteger(payload.at("id"));std::size_t roots=0;
-    bool midi=false,extraction=false;
+    bool midi=false,audio=false,extraction=false,volume=false;
     for(const auto& change:payload.at("changes")) {
         const auto table=change.at("table").get<std::string>();
         if(!clipTables.contains(table) || !change.at("before").is_null() || !change.at("after").is_object())
@@ -204,14 +205,16 @@ void validDuplicate(const Payload& payload) {
         const auto& row=change.at("after");
         if(table=="clips") {
             if(detail::signedInteger(row.at("id"))!=id)throw std::runtime_error("duplicate clip id differs");
-            ++roots;midi=row.at("kind")=="midi";
+            ++roots;midi=row.at("kind")=="midi";audio=row.at("kind")=="audio";
         } else {
             if(detail::signedInteger(row.at("clip_id"))!=id)throw std::runtime_error("duplicate child belongs to another clip");
             extraction|=table==pitchExtractions;
+            volume|=table==clip_volume::kTable;
         }
     }
     if(roots!=1)throw std::runtime_error("duplicate needs one new clip");
     if(extraction && !midi)throw std::runtime_error("pitch extraction ownership requires a MIDI clip");
+    if(volume && !audio)throw std::runtime_error("volume envelope ownership requires an audio clip");
 }
 bool duplicateApply(OpContext& context,const Payload& payload,std::string& error) {
     try{validDuplicate(payload);return edit::applyRows(context,payload,error);}
@@ -267,9 +270,19 @@ void validSplit(const Payload& payload,bool joining) {
         for(const auto* row:{&change.at("before"),&change.at("after")})if(!row->is_null()) {
             const auto owner=detail::signedInteger(row->at("clip_id"));
             if(owner!=id && !createdOwner(owner))throw std::runtime_error("split child belongs to another clip");
-            if(owner==id && table!="clip_playback_details" && table!="clip_warp_fade_domains")throw std::runtime_error("split cannot rewrite the original material");
+            if(owner==id && table!="clip_playback_details" && table!="clip_warp_fade_domains" && table!=clip_volume::kTable)
+                throw std::runtime_error("split cannot rewrite the original material");
         }
         const auto& before=change.at("before");const auto& after=change.at("after");
+        if(table==clip_volume::kTable) {
+            if(sourceBefore->at("kind")!="audio")
+                throw std::runtime_error("volume envelope ownership requires an audio clip");
+            if(detail::signedInteger(change.at("id"))==id &&
+               (!before.is_object() || !after.is_object() ||
+                !clip_volume::isSubdivision(joining?after:before,joining?before:after)))
+                throw std::runtime_error("split must preserve the original clip volume curve");
+            continue;
+        }
         if(before.is_object() && after.is_object() && detail::signedInteger(before.at("clip_id"))==id)
             for(auto it=before.begin();it!=before.end();++it)
                 if(!clocks.contains(it.key()) && after.at(it.key())!=it.value())

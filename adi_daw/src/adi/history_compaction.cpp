@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/history_compaction.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/digest.hpp"
 #include "adi/history_policy.hpp"
 #include "adi/history_roots.hpp"
@@ -203,7 +204,16 @@ void installCheckpoint(Store &target, const Payload &state, bool preserveContent
     for (const auto &table : allowed)
         if (!preserveContentPools || table != "state_blobs")
             target.db().exec("DELETE FROM " + sqlName(table));
-    for (const auto &table : state.at("tables")) {
+    std::vector<const Payload*> ordered;
+    for (const auto& table : state.at("tables"))
+        ordered.push_back(&table);
+    // Restore the original extension marker and its chosen identity before
+    // inserting envelopes, whose trigger supplies a marker only if absent.
+    std::stable_partition(ordered.begin(), ordered.end(), [](const Payload* table) {
+        return table->at("name") != clip_volume::kTable;
+    });
+    for (const auto* entry : ordered) {
+        const auto& table = *entry;
         const auto name = table.at("name").get<std::string>();
         if (std::find(allowed.begin(), allowed.end(), name) == allowed.end() || !seen.insert(name).second)
             throw std::runtime_error("invalid checkpoint table");

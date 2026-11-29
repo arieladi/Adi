@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "temp_directory.hpp"
+#include "adi/audio/warp_map.hpp"
+#include "adi/audio/wav_file.hpp"
 #include "adi/engine/clip_fade.hpp"
 #include "adi/clip_commands.hpp"
+#include "adi/clip_volume.hpp"
+#include "adi/clip_volume_schema_sql.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/fade_commands.hpp"
 #include "adi/blob.hpp"
@@ -11,10 +15,14 @@
 #include "adi/engine/snapshot.hpp"
 #include "adi/engine/project_view.hpp"
 #include "adi/history.hpp"
+#include "adi/history_compaction.hpp"
+#include "adi/freeze_fingerprint.hpp"
+#include "adi/material_commands.hpp"
 #include "adi/note_diff.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj_store.hpp"
 #include "adi/transport_settings.hpp"
+#include "adi/warp_commands.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <array>
@@ -41,6 +49,151 @@ struct Project {
     bool fade(Payload value){OpRequest request;request.opType="clip.setFades";request.payload=std::move(value);return OpJournal(*store).commit(request).ok;}
     const ClipNode& clip(const Snapshot& snapshot,std::size_t index=0){return *snapshot.tracks[0]->clips[index];}
 };
+void authoredClipVolumeEnvelope() {
+    using namespace clip_volume;
+    constexpr std::int64_t quarter = 5765760;
+    Project project;
+    auto& store = *project.store;
+    auto& db = store.db();
+    OpJournal journal(store);
+    History history(store);
+    const Envelope shape{{500, -24, 0.8}, {48500, 12}};
+    check(readProject(store).empty() && gain(read(store, 7), 800) == 1.0 &&
+              !journal.commit(set(7, shape)).ok,
+          "legacy schema reads unit clip volume and refuses unsupported writes");
+    db.exec(std::string(kClipVolumeSchemaSql));
+    db.exec("INSERT INTO media_files(id,hash_blake3,orig_name,sample_rate,channels,frames) "
+            "VALUES(70,'clip-volume-source','source.wav',48000,1,49000);"
+            "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(7,70,500,48000);"
+            "INSERT INTO tracks(id,kind,name) VALUES(22,'audio','Unrelated');"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(10,22,'audio',0,5765760);"
+            "INSERT INTO extensions(id,ns,key) VALUES(40,'example.unrelated','data')");
+    const auto markerCount = [&] {
+        return db.execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.clip-volume' "
+                             "AND key='envelopes' AND criticality='essential'").getInt();
+    };
+    const auto state = [&] { return history_detail::checkpointState(store); };
+    const auto initial = state();
+    auto invalidShape = shape;
+    invalidShape[1].db = 12.1;
+    const std::array invalidBatch{set(7, shape), set(10, invalidShape)};
+    check(!journal.commit(invalidBatch).ok && !journal.commit(set(8, shape)).ok &&
+              readProject(store).empty() && markerCount() == 0 && state() == initial,
+          "a malformed envelope or non-audio target leaves the whole edit and marker unchanged");
+    freeze::FingerprintSpec spec;
+    spec.root = 21;
+    const auto withoutVolume = freeze::fingerprint(store, spec).hash;
+    const std::array editBoth{set(7, shape), set(10, shape)};
+    const auto edited = journal.commit(editBoth);
+    check(edited.ok && read(store, 7) == shape && readProject(store).size() == 2 &&
+              markerCount() == 1 && store.essentialExtensionProblem().empty() &&
+              freeze::fingerprint(store, spec).hash != withoutVolume,
+          "a batch persists both source curves, one essential marker, and audible freeze provenance");
+    if (!edited.ok) throw std::runtime_error(edited.error);
+    const auto recorded = state();
+    check(history.undo().ok && state() == initial && markerCount() == 0 &&
+              history.redo().ok && state() == recorded,
+          "one Undo and Redo round-trip both envelopes and the derived marker exactly");
+    {
+        SQLite::Transaction restore(db);
+        history_detail::installCheckpoint(store, recorded);
+        restore.commit();
+    }
+    check(state() == recorded && markerCount() == 1,
+          "history checkpoint restores the original marker once, with its original id");
+    check(journal.commit(set(10, {})).ok && markerCount() == 1 && readProject(store).size() == 1,
+          "removing an unrelated curve keeps the clip's own volume and project marker");
+
+    const auto duplicate = clip_edit::prepareDuplicate(store, 7, 17, 21, {0, 3*quarter}, 48000);
+    check(duplicate.ok && clip_edit::commitPrepared(store, duplicate).ok &&
+              read(store, 17) == shape && history.undo().ok && read(store, 17).empty(),
+          "ordinary clip duplication gives the copy its own identical envelope");
+    OpRequest trim;
+    trim.opType = "clip.resize";
+    trim.payload = {{"id", 7}, {"pos", 0}, {"length", quarter/2}};
+    check(journal.commit(trim).ok && read(store, 7) == shape &&
+              history.undo().ok && read(store, 7) == shape,
+          "shortening and re-expanding a clip retain its hidden source points");
+    const auto split = clip_edit::prepareSplit(store, 7, 18, {0, quarter/2}, 48000);
+    const auto divided = clip_edit::commitPrepared(store, split);
+    check(split.ok && divided.ok, "audio split journals a boundary knot beside the clip geometry");
+    if (!divided.ok) throw std::runtime_error(divided.error);
+    const auto first = read(store, 7);
+    const auto second = read(store, 18);
+    bool same = first.size() == 3 && second == first && std::abs(first[1].sourceFrame - 12500) < 1e-6 &&
+                first[0].curveSlice.has_value() && first[1].curveSlice.has_value();
+    for (double frame = 500; frame <= 48500; frame += 100.0)
+        same = same && std::abs(decibels(shape, frame) - decibels(first, frame)) < 1e-9;
+    check(same && history.undo().ok && read(store, 7) == shape && read(store, 18).empty() &&
+              history.redo().ok && read(store, 7) == first && read(store, 18) == second,
+          "the split preserves the complete bend on both pieces and round-trips via history");
+    if (!history.undo().ok) throw std::runtime_error("could not undo fixture split");
+
+    const std::array<std::int64_t, 1> selected{7};
+    const auto reverse = clip_edit::prepareReverse(store, selected, {}, 48000);
+    check(reverse.ok && clip_edit::commitPrepared(store, reverse).ok && read(store, 7) == shape &&
+              db.execAndGet("SELECT reverse FROM audio_clips WHERE clip_id=7").getInt() == 1 &&
+              history.undo().ok,
+          "Reverse traverses the same physical points with the reversed audio");
+
+    const std::array markers{WarpMarker{0,0}, WarpMarker{24000,quarter/4}, WarpMarker{48000,quarter}};
+    const auto map = audio::writeWarpMap(markers, 48000);
+    if (!map) throw std::runtime_error("could not prepare fixture Warp map");
+    SQLite::Statement fixtureMap(db, "UPDATE audio_clips SET warp_enabled=1,warp_mode='re-pitch',warp_markers=? WHERE clip_id=7");
+    fixtureMap.bind(1, map.bytes.data(), static_cast<int>(map.bytes.size()));
+    fixtureMap.exec();
+    const auto stretch = clip_edit::prepareStretchWarpedClip(store, 7, 0, 2*quarter, 48000);
+    check(stretch.ok && clip_edit::commitPrepared(store, stretch).ok && read(store, 7) == shape &&
+              history.undo().ok && read(store, 7) == shape,
+          "stretching a Warp map retains the authored forward physical coordinates");
+    const auto warpSplit = clip_edit::prepareSplit(store, 7, 18, {0, quarter/4}, 48000);
+    const auto warped = clip_edit::commitPrepared(store, warpSplit);
+    const auto warpedCurve = read(store, 18);
+    check(warpSplit.ok && warped.ok && warpedCurve.size() == 3 && warpedCurve[1].sourceFrame == 24500 &&
+              history.undo().ok && read(store, 7) == shape,
+          "a Warp split resolves the cut through the nonuniform original marker map");
+    OpRequest remove;
+    remove.opType = "track.delete";
+    remove.payload = {{"id", 21}};
+    check(journal.commit(remove).ok && markerCount() == 0 && readProject(store).empty() &&
+              history.undo().ok && read(store, 7) == shape && markerCount() == 1,
+          "track deletion cascades its owned envelope and Undo restores it and the essential marker");
+}
+void clipVolumeThroughFirstBeatWarp() {
+    Project project;
+    auto& store = *project.store;
+    auto& db = store.db();
+    db.exec(std::string(kClipVolumeSchemaSql));
+    const auto file = project.temporary.path() / "leading.wav";
+    constexpr std::size_t leading = 1234;
+    std::vector<float> pcm(44100 + leading, 0.0f);
+    for (std::size_t beat = 0; beat < 4; ++beat)
+        pcm[leading + 11025 * beat] = 1.0f;
+    {
+        audio::WavWriter writer(file, 44100, 1, audio::WavFormat::Float32);
+        writer.write(pcm.data(), static_cast<std::uint32_t>(pcm.size()));
+        writer.close();
+    }
+    clip_edit::ImportOptions import;
+    import.source = file;
+    import.track = 21;
+    import.clipId = 19;
+    import.mediaId = 90;
+    import.at = {0, 5765760};
+    const auto added = clip_edit::commitMaterial(store, clip_edit::prepareImportAudio(store, import, 48000));
+    if (!added.ok) throw std::runtime_error(added.error);
+    const clip_volume::Envelope shape{{0, -18}, {static_cast<double>(leading), -6}, {20000, -12}};
+    const auto edited = OpJournal(store).commit(clip_volume::set(19, shape));
+    if (!edited.ok) throw std::runtime_error(edited.error);
+    clip_edit::WarpOptions warp;
+    warp.analysis.tempoHint = 240;
+    const auto warped = clip_edit::commitPrepared(store, clip_edit::prepareSetWarp(store, 19, warp, 48000));
+    check(warped.ok && db.execAndGet("SELECT src_start_frames FROM audio_clips WHERE clip_id=19").getInt64() ==
+              static_cast<std::int64_t>(leading) && clip_volume::read(store, 19) == shape &&
+              clip_volume::decibels(clip_volume::read(store, 19), static_cast<double>(leading)) == -6.0 &&
+              History(store).undo().ok && clip_volume::read(store, 19) == shape,
+          "Auto-Warp's first-beat trim keeps both the first audible knot and hidden leading point at their file frames");
+}
 void nativePlacement() {
     Project p;
     auto& db = p.store->db();
@@ -1791,4 +1944,4 @@ void groupedSplits() {
 }
 } // namespace
 
-int main(){try{nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{authoredClipVolumeEnvelope();clipVolumeThroughFirstBeatWarp();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

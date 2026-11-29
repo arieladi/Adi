@@ -2,6 +2,7 @@
 
 #include "adi/store.hpp"
 #include "adi/appdata.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/gesture_navigation_detail.hpp"
@@ -765,6 +766,13 @@ std::string Store::essentialExtensionProblem(int readerVersion) const {
                 readerVersion >= kSessionSchemaUserVersion && readerVersion >= minimum &&
                 rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())
                 continue;
+            if (ns == "org.adidaw.clip-volume" && key == "envelopes" && readerVersion >= minimum &&
+                rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull()) {
+                SQLite::Statement schema(*db_, "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?");
+                schema.bind(1, clip_volume::kTable);
+                if (schema.executeStep())
+                    continue;
+            }
             problem += problem.empty() ? "Unsupported essential project extension " : ", ";
             problem += ns + "/" + key;
             if (minimum > 0)
