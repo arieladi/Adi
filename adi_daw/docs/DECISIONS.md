@@ -21239,3 +21239,224 @@ which has no entry of its own; where any of this sits in the window (its sheet f
 | `docs/SANITY-CHECK.md` | SC-474 and SC-483 are the goal's first steps and stay in their queues |
 | `collab/README.md` | ADR 0268 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0269 |
+
+## ADR-0269 — The Session View's sheet, where the Mix View's processing sits, take lanes brought forward, and Undo: one history, a plug-in's window, the loop's positions, kept Redo lines and a soft cap — `DECIDED` (2026-11-28) — **DIRECTOR'S ANSWERS OF 28 NOVEMBER ("a", "L a, M a, N b, O a, P a", "Q a, R a, S a, T a"); AMENDS ADR-0203 d13; ADDS TO ADR-0212, ADR-0236 AND ADR-0243**
+
+**What this records.** Three sets of answers the director gave on 28 November, each after his outside
+panel had read what win put to it. The panel's conditions that win took are written into the decisions;
+what it proposed and win did not take is at the foot.
+
+### The Session View
+
+1. **Its sheet is agreed for now.** `collab/window/design/proposals/session-1`: Live 12's layout in the
+   agreed design language, with the Browser, the Info box, the Device View and the Status Bar as on the
+   Arrangement's sheet. His word: "session view looking good as far as i can tell from picture". What is
+   built from it is shown to him against it (ADR-0243).
+2. **The switch between Session and Arrangement is Live's ("a").** A small two-button switch at the top
+   right of the tracks, and the Tab key. The Control Bar's switch stays "Arrangement | Mix View".
+
+### The Mix View and takes
+
+3. **The Mix View's processing has a place in the track's chain ("L a").** By default after the track's
+   devices and before its fader; the place is movable, one value for a track, changed in one step of
+   Undo; it shows as a card in the Device View and as the channel's row in the Mix View. There is no
+   second, hidden chain. Freeze and export render up to that place exactly as it plays, with its
+   automation and its reported latency. Tools that only change what is heard while judging (Hear
+   Difference, the gain match while it is being compared) are never in a render.
+   - **Owed as a row of its own, not decided here:** a frozen channel whose processing listened to another
+     channel is marked stale when that other channel changes.
+4. **Take lanes come right after the basics ("M a").** Day one: every pass of an audio loop recording is
+   kept as its own lane, aligned; one click makes a whole pass the take; a range dragged or swiped on a
+   lane goes into the comp ("N b": swiping is in on day one); a lane and the comp can each be heard
+   alone; every edge of a comp has a short fade by default; the choice of takes is saved in the project
+   and does not live in Undo. MIDI passes stay as today. A take a lane refers to counts as used media.
+5. **The Mix View's Align keeps its name ("O a").** Live's Align Delay device is a different thing and
+   keeps its own.
+6. **Marks of keep, maybe and skip on takes wait ("P a")** for the goal of ADR-0268.
+
+### Undo and Redo
+
+7. **One history for the whole project,** as Live's and as ADI has. Views of that one list filtered by a
+   track or by the mixer may be added; a second Undo with its own Ctrl+Z is not.
+8. **A hosted plug-in's own window ("Q a").** A move of a parameter the host can see is one step. What
+   else is done inside the window becomes one step when the window closes, with the state before it taken
+   when the window opens. Opening and closing a window with nothing changed makes no step. Saving while a
+   window is open writes the plug-in's present state. Ctrl+Z inside the window is the plug-in's own. Undo
+   in the project while a window is open first makes that window's step, then undoes.
+9. **The loop's and the punch's positions, and the locators, are undoable ("R a").** Switching the loop or
+   the punch on and off stays outside Undo, like Play. The cue output is no part of this and stays outside.
+10. **No undoable operation reads a value that is outside the journal.** This, not d9, is what answers the
+    fault the review found on 28 November (a time edit read the loop, the Loop switch changed it with no
+    step, and Undo refused for good). Every operation states what it reads and what it changes, and a
+    test fails when an operation reads something it did not state.
+11. **A Redo line that a new edit leaves behind is kept, and the user is told ("S a").** A notice with a
+    way to restore it, and a lasting entry in the history list. Restoring a line is itself one named
+    step that Undo reverses. A restored line brings back its recorded state; nothing is replayed
+    against what has changed since.
+12. **The cap is soft for what is protected ("T a"; amends ADR-0203 d13).** The cap stays 2000 steps or
+    1000 MB, and the oldest plain steps are compacted by themselves. Named snapshots and reachable
+    branches are never compacted. When they alone pass the limit, no edit fails: the user is told and
+    chooses (drop a branch, drop a snapshot, or let it grow). The history list shows where step-by-step
+    Undo ends and which of the two limits holds.
+13. **Mute and solo are undoable and arm is not,** pending a look at Live itself (win's reading, to
+    confirm).
+
+**How Undo is proved.** The stored state compared before an edit, after Undo and after Redo; mixed
+sequences with the controls that make no step clicked in between; a save and a reopen in the middle.
+The review of 28 November (`basics/review-undo-log`) works by this.
+
+**Proposed by the panel and not taken.** Folding Preverb into the Throw (one renders audio, the other
+writes automation); merging Align Delay with the Mix View's Align (d5); dropping the `.amxd` translator
+to an idea (parts of it are built); asking the user each time a branch would be dropped (d12 asks only
+when the protected history alone passes the limit).
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0203 d13 | the cap is soft for snapshots and reachable branches, and is shown (d12) |
+| ADR-0212; ADR-0236 | the Mix View's processing has a stated, movable place in a track's chain (d3) |
+| ADR-0243 | the Session View's sheet is agreed for now (d1) |
+| PLAN CT-01 to CT-05 | take lanes come right after the basics; the plan row for the order is owed (d4) |
+| PLAN TM-SV-05 | the window is built from sheet 1 (d1, d2) |
+| `collab/README.md` | ADR 0269 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0270 |
+
+## ADR-0270 — An export stops the song; rendering in the background stays for jobs that end as a proposal, with seven stops and a proof — `DECIDED` (2026-11-28) — **DIRECTOR'S WORD OF 28 NOVEMBER ("U a"); REPLACES ADR-0266 d4; CLOSES SC-479 AS NOT PURSUED**
+
+**What this records.** ADR-0266 d4 let playback run during an export, on the condition that a check found
+no harm (SC-479). The review seat read the code and reported that three of the five unproved points make
+it unsafe: an edit made during an export can reach the file, a plug-in that fails to load a second time is
+bypassed without a word, and tracks that need real time export as silence. The director, before any of it
+was verified: "i think its ok to show export and the progress bar, stopping playback and treating export
+in the same respect other daw dose". Then, on the second engine: "it could allow an export of an ai
+process work in background then brought in as a ghost and if approved into the project ... maybe we do
+give that a chance ? just making sure where we need to limit or put stops we do and if its not worth it
+drop it". Win put the split to him and he took it, with a condition: "we must test and approve that this
+will not harm".
+
+### Decisions
+
+1. **The user's Export stops playback and blocks editing until it ends,** as Live does. The Export page
+   shows its progress and a Cancel. While it runs no edit, Save As, recording, Freeze, Bounce or second
+   export can start. Cancel leaves no partial file and puts back a file that was moved aside. When it ends
+   the Status Bar names the file, with the button that shows it in its folder (ADR-0266 d4's button stays).
+2. **An export never writes a wrong file silently.** A plug-in that cannot be loaded for the export, and a
+   track that plays through a hardware MIDI output or an external instrument, are named before the export
+   starts: it refuses or warns, by name.
+3. **Rendering in the background stays for jobs whose result is a proposal:** an agent's work, a stem
+   separation, a bounce prepared while the user works. The result is heard and then applied or dropped
+   (ADR-0261 d7). It is not a way to deliver a file.
+4. **Its seven stops:**
+   - a job reads one snapshot of the project, pinned when it starts, across all its tracks;
+   - its result never enters the project by itself, and applying it is one step of Undo;
+   - if what it read has changed, the result is marked stale or refused, never applied quietly;
+   - playback comes first: the job runs at a lowered priority and gives way;
+   - a plug-in that will not load a second time stops the job, by the plug-in's name;
+   - a track that needs real time is refused by name;
+   - one heavy job at a time, seen and cancellable, and its loading never holds the window.
+5. **It is accepted on proof.** Each stop is a test. The fourth is measured: a heavy project playing while
+   a job renders, late audio callbacks counted with the job and without it. If that cannot be met, jobs
+   render only while the transport is stopped, and nothing else of this entry changes.
+6. **Freeze and the bounces may run while the song plays, on the same proof.** His word the same day:
+   "if freeze (also sort of export) and export in place or export to new channel - should also allow to
+   export while playback and project still running if this is possible and healthy". Freeze, Bounce Track
+   in Place and Bounce to New Track are background jobs under the seven stops, with one difference: the
+   user asked for the result, so it is applied when it is ready, as one step of Undo, and is not held as a
+   proposal. If the track changed while it rendered, nothing is applied and the user is told. A playing
+   track changes over to its frozen sound only at a point where nothing is heard of it. Should the proof
+   of d5 fail, they run with the transport stopped, as Live's do.
+7. **Memory.** The second engine loads its own copies of the plug-ins, so a large sampler is in memory
+   twice while it runs. Releasing the playing engine's plug-ins for an export is not built now; it is
+   weighed when a real project shows the need.
+
+**What is not settled here.** Where a job is watched and cancelled in the window (its sheet first,
+ADR-0243 d1); how a ghost is shown in the Arrangement; what else the review seat's second reading of the
+seven stops finds.
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0266 d4 | replaced: an export stops the song (d1); its button that shows the file stays |
+| ADR-0261 d7 | a background job's result is a proposal like any other (d3) |
+| `docs/SANITY-CHECK.md` | SC-479 closes as not pursued when d1 lands; SC-470 stands |
+| `collab/README.md` | ADR 0270 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0271 |
+
+## ADR-0271 — A song's audio files: what is kept, the trash, where imports live, frozen audio as kept files, the recording's rate, a package to move a song, and no ban on sync folders — `DECIDED` (2026-11-28) — **DIRECTOR'S ANSWERS OF 28 NOVEMBER ("V a, W a, X a, Y a, Z a, AA a"); ADDS TO ADR-0127, ADR-0203 d13 AND ADR-0270**
+
+**What this records.** Win put to the director's outside panel how ADI stores, plays, freezes, exports and
+saves audio, with eight points not yet decided. The panel answered; win brought six choices and took the
+rest as its reading. His answers are decisions 1 to 6; his own word is decision 7.
+
+### Decisions
+
+1. **Trashed files are removed only when the user empties the trash ("V a").** A purge by age exists as
+   a setting, off by default.
+2. **An imported file is copied into the song's folder by default ("W a"),** with an explicit "use in
+   place" for large libraries. A file used in place is named in every check before a song is moved.
+   Recordings and renders always go into the song's folder.
+3. **One copy for each song ("X a").** Inside a song a file used many times is stored once, by its
+   hash. A store shared between songs may come later as an option behind the same interface; "one song is
+   one folder" stays true.
+4. **Frozen and bounced audio are kept files ("Y a"),** never evicted. A frozen track plays where its
+   plug-in is missing. The recipe key of a render says that two renders are the same; it is no licence to
+   delete one. Only what can always be made again is evictable: decoded audio, analysis, overviews.
+5. **A take is recorded at the audio device's rate ("Z a"),** without loss, and converted for playback and
+   in renders. Renders are at the project's rate. Samples that clipped at the input are marked.
+6. **A song is moved by a package ("AA a"):** one command gathers a consistent copy of the project, every
+   file it refers to, a list of hashes and facts, and the plug-ins it uses, and verifies it. The files that
+   Undo's reachable history needs are included by default, with the size shown and "the present state
+   only" offered. What can be rebuilt on the other side is left out.
+7. **A project may sit in a synced folder or on a network drive.** His words: "i have no real issue with
+   project file that sit in a sync folder or on a network drive only if it makes problems or performance
+   issue we can put some warning but no blocking or limiting for no reason". ADI refuses nothing there. It
+   warns only when it sees a real fault: a write that fails or is slow enough to matter, a file changed
+   under it by something else, a lock it cannot take. The panel's rule that the working file must never be
+   in such a place is not taken.
+
+### Win's readings from the panel's answers, his to strike
+
+8. **One rule for Undo and for removing files.** A file is kept while the present state, a snapshot, a
+   reachable branch of the history or a running job refers to it. When the history is compacted or a
+   branch is dropped, what nothing refers to any more goes to a trash folder inside the song, with its
+   size shown. Nothing is deleted at once. A take that was undone stays in reach until then.
+9. **Audio does not count toward the cap of Undo** (ADR-0203 d13, ADR-0269 d12). The journal holds
+   references; the cap measures the journal.
+10. **A background job holds the files it reads** for as long as it runs, as well as its snapshot of the
+    project (ADR-0270 d4).
+11. **A hash is pending or verified.** A file plays at once; its hash is made in the background. Finding
+    a moved file again uses verified hashes only. A match by name and size may be offered and is never
+    applied by itself. Redo checks the hash before it restores a reference.
+12. **An export is written under a temporary name** and takes its real name only when it is whole.
+13. **Before a recording starts ADI checks the free space,** and when space runs out it stops cleanly and
+    says what was saved. A gap caused by a slow disk is written into the take and shown.
+14. **The promise is worded as it can be kept:** ADI never silently discards audio that was committed,
+    and says what it could not recover, with the longest loss after a crash stated as a number. The tests
+    behind it: a kill at every step of a take and of a freeze; write and space faults at random points;
+    reachable files recomputed and compared with the disk after random edits, Undo, Redo, branches and
+    compaction; every backup restored and checked; one bit flipped in a file; a package opened on a clean
+    machine without the plug-ins; a renamed folder found again and an impostor of the same name and size
+    refused; one conversion only from device rate to render; recording, playback, a background bounce and
+    analysis at once, with every overflow counted in the take.
+
+**To check in the code first (handed to the reviews of saving and of recording).** Whether the timed
+backup copies the project file while it is open and so can miss what is still in the database's side
+file; whether an overflow of the recorder's buffer is written into the take or lost.
+
+**Parked, each a row of the deferred register when he says so.** A second hash of the decoded sound, so a
+file that was only re-tagged is still found; sending a collaborator only the missing pieces of a large
+file; a check of the files against their hashes while ADI is idle.
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0127 | the hash has a state, pending or verified (d11); one copy for each song (d3) |
+| ADR-0203 d13; ADR-0269 d12 | audio is outside the cap; what leaves the history goes to the trash (d8, d9) |
+| ADR-0270 d4 | a job holds its files as well as its snapshot (d10) |
+| PLAN TM-FC-03 | the recipe key identifies a render and never evicts one (d4) |
+| PLAN PD-02 | Collect All and Save becomes the package of d6 |
+| `collab/README.md` | ADR 0271 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0272 |
