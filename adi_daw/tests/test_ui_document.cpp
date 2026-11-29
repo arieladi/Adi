@@ -5732,6 +5732,90 @@ void firstSavePreservesLaterSourceEdits(const std::filesystem::path &dir) {
 }
 // A save copies on a worker while the window stays in use. What is written to the project meanwhile (a
 // click that moves the selection, Play, an edit) must not fail the save: the copy is made again.
+// N9: the first save is made again because a click moved the selection while it copied, and the repeat is
+// cancelled. Whatever is left at the destination must reach its audio, and the Status Bar says "A copy was
+// saved" only when a copy is there. The unnamed project stays active and still plays its sample.
+void cancelledRepeatOfAFirstSave(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    using SaveKind = ui::ProjectDocument::SaveKind;
+    using Phase = ui::ProjectDocument::SaveProgress::Phase;
+    using namespace std::chrono_literals;
+    const auto staging = dir / "Untitled";
+    const auto song = dir / "Song";
+    for (const auto &folder : {staging, song})
+        fs::create_directory(folder);
+    std::string error;
+    auto doc = ui::ProjectDocument::open(staging / "Untitled.adi", true, {}, error);
+    check(doc != nullptr, "cancelled repeat: open an unnamed project");
+    if (!doc)
+        return;
+    const auto sample = staging / "Samples" / "snare.wav";
+    fs::create_directory(sample.parent_path());
+    {
+        std::array<float, 480> samples{};
+        samples.fill(0.25f);
+        audio::WavWriter writer(sample, 48000, 1, audio::WavFormat::Pcm16);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+    }
+    ui::AudioImport import;
+    const bool prepared = doc->prepareImport(media::pathUtf8(sample), 1'700'000'000'000'000, import);
+    auto drop = ui::dropAudio(*doc->view().current(), 4, 0, "Snare", import);
+    const bool placed = prepared && drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok && doc->synchronise();
+    check(placed, "cancelled repeat: the unnamed project plays a sample from its own folder");
+    if (!placed)
+        return;
+    const auto reaches = [](Store &store) {
+        auto &db = store.db();
+        std::string problem;
+        return !media::resolveMedia(media::projectFolder(store),
+                                    media::mediaRow(db, db.execAndGet("SELECT media_id FROM audio_clips").getInt64()),
+                                    problem).empty();
+    };
+
+    // The first copy is pinned by startSave; the click after it makes the owner refuse to adopt that copy.
+    const auto named = song / "Song.adi";
+    const bool started = doc->startSave(named, SaveKind::firstSave);
+    auto selection = doc->sessionState().selection();
+    selection.track = selection.track == 3 ? 2 : 3;
+    std::string why;
+    const bool selected = doc->sessionState().select(selection, why);
+    // Wait until the first copy is published and its worker has returned, then let the owner find it stale
+    // and start the repeat, and cancel at once.
+    const auto deadline = std::chrono::steady_clock::now() + 30s;
+    while (!fs::exists(named) && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(1ms);
+    std::this_thread::sleep_for(50ms);
+    doc->advanceSave();
+    doc->cancelSave();
+    std::optional<Phase> phase;
+    while (const auto progress = doc->saveProgress()) {
+        phase = progress->phase;
+        if (*phase == Phase::succeeded || *phase == Phase::cancelled || *phase == Phase::failed ||
+            std::chrono::steady_clock::now() >= deadline)
+            break;
+        std::this_thread::sleep_for(1ms);
+        doc->advanceSave();
+    }
+    const auto said = doc->warning();
+    doc->clearSave();
+    check(started && selected && phase == Phase::cancelled, "cancelled repeat: the first save ends cancelled");
+    std::error_code ignored;
+    const bool left = fs::exists(fs::symlink_status(named, ignored));
+    bool leftReaches = false;
+    if (left) {
+        StoreError opened{};
+        auto copy = Store::open(named, opened, true);
+        leftReaches = copy && reaches(*copy);
+    }
+    std::printf("cancelled repeat: %s at the destination, said '%s'\n", left ? "a copy" : "nothing", said.c_str());
+    check(!left || leftReaches, "cancelled repeat: a copy left at the destination reaches its audio");
+    check(left == (said.find("A copy was saved") != std::string::npos),
+          "cancelled repeat: the Status Bar says a copy was saved exactly when one is there");
+    check(fs::equivalent(doc->store().path(), staging / "Untitled.adi", ignored) && reaches(doc->store()) &&
+              fs::is_regular_file(sample),
+          "cancelled repeat: the unnamed project stays active and still reaches its sample");
+}
+
 void saveWhileTheWindowIsUsed(const std::filesystem::path &dir) {
     namespace fs = std::filesystem;
     using SaveKind = ui::ProjectDocument::SaveKind;
@@ -6091,6 +6175,8 @@ int main(int argc, char **argv) {
         firstSavePreservesLaterSourceEdits(firstSaveHeld.path());
         test::TempDirectory saveInUseDir("ui_document", "save-in-use");
         saveWhileTheWindowIsUsed(saveInUseDir.path());
+        test::TempDirectory cancelledRepeatDir("ui_document", "cancelled-repeat");
+        cancelledRepeatOfAFirstSave(cancelledRepeatDir.path());
         test::TempDirectory protectedDir("ui_document", "write-protected");
         writeProtectedProject(protectedDir.path());
         test::TempDirectory refusedDir("ui_document", "refused");
