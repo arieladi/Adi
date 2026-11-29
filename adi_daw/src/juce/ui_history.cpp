@@ -1,11 +1,34 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_history.hpp"
 #include "ui_look.hpp"
+#include <algorithm>
 #include <map>
 namespace adi::ui {
 namespace {
 juce::String historyTime(std::int64_t utcMicros) {
     return utcMicros != 0 ? juce::Time(utcMicros / 1000).formatted("%Y-%m-%d %H:%M") : juce::String{};
+}
+juce::String limits(bool steps, bool bytes) {
+    if (steps && bytes) return "Step and byte limits";
+    return steps ? "Step limit" : "Byte limit";
+}
+juce::String retentionSummaryFor(const History::Timeline &timeline) {
+    const auto &budget = timeline.retention;
+    if (budget.maxTransactions == 0) return {};
+    const auto count = juce::String(timeline.undoSteps);
+    const auto steps = count + (timeline.undoSteps == 1 ? " step" : " steps");
+    const bool cropped = timeline.baseSeq > 0 && timeline.originSeq != timeline.baseSeq;
+    auto text = "Undo to " + juce::String(cropped ? "retained boundary" : "project start") + " in " + steps;
+    if (cropped && (budget.stepBoundary || budget.byteBoundary))
+        text += "\n" + limits(budget.stepBoundary, budget.byteBoundary) + " set this boundary";
+    if (budget.stepLimit() || budget.byteLimit())
+        text += "\n" + limits(budget.stepLimit(), budget.byteLimit()) +
+                (budget.protectedOverBudget() ? " exceeded by protected history" : " exceeded; edits still allowed");
+    if (!budget.stepBoundary && !budget.byteBoundary && !budget.stepLimit() && !budget.byteLimit())
+        text += "\nLimits " + juce::String(budget.maxTransactions) + " steps or " +
+                (budget.maxBytes >= 1000000 ? juce::String(static_cast<double>(budget.maxBytes) / 1000000.0, 0) + " MB"
+                                            : juce::String(budget.maxBytes) + " bytes");
+    return text;
 }
 } // namespace
 UndoHistoryPanel::UndoHistoryPanel() {
@@ -16,14 +39,36 @@ UndoHistoryPanel::UndoHistoryPanel() {
     list.setColour(juce::ListBox::outlineColourId, look::outline);
     list.setOutlineThickness(1);
     addAndMakeVisible(list);
+    retentionText_.setFont(look::font(look::fontCaption));
+    retentionText_.setColour(juce::Label::textColourId, look::textDim);
+    addAndMakeVisible(retentionText_);
     for (auto *tab : {&stepsTab, &snapshotsTab})
         addAndMakeVisible(tab);
-    for (auto *button : {&revertButton, &renameButton, &removeButton, &cancelButton})
+    for (auto *button : {&restoreKeptRedoButton, &revertButton, &renameButton, &removeButton, &cancelButton})
+        addChildComponent(button);
+    for (auto *button : {&dropBranchButton, &manageSnapshotsButton, &allowGrowthButton})
         addChildComponent(button);
     addChildComponent(snapshotName);
     snapshotName.setTitle("Snapshot name");
+    restoreKeptRedoButton.setTitle("Restore Kept Redo");
     stepsTab.onClick = [this] { showSnapshots(false); };
     snapshotsTab.onClick = [this] { showSnapshots(true); };
+    dropBranchButton.onClick = [this] { showDropBranchMenu(); };
+    manageSnapshotsButton.onClick = [this] {
+        if (protectedOverBudget_ && !growthAllowed_ && removeSnapshot && !snapshots_.empty() && !showSnapshots_)
+            showSnapshots(true);
+    };
+    allowGrowthButton.onClick = [this] {
+        if (!protectedOverBudget_)
+            return;
+        growthAllowed_ = !growthAllowed_;
+        updateActions();
+    };
+    restoreKeptRedoButton.onClick = [this] {
+        const auto index = list.getSelectedRow();
+        if (const auto *row = stepRow(index); !showSnapshots_ && row && row->keptRedoBranchId)
+            restoreRow(index);
+    };
     revertButton.onClick = [this] { revertSelectedSnapshot(); };
     renameButton.onClick = [this] { renameSelectedSnapshot(); };
     removeButton.onClick = [this] {
@@ -46,23 +91,38 @@ void UndoHistoryPanel::refresh() {
         selected = snapshot->id;
     rows_.clear();
     snapshots_.clear();
+    savedBranches_.clear();
     currentStep_ = -1;
+    protectedOverBudget_ = false;
     error_.clear();
+    retentionText_.setText({}, juce::dontSendNotification);
     if (!read) {
         list.updateContent();
-        updateSnapshotActions();
+        updateActions();
         return;
     }
     const auto timeline = read();
     if (!timeline.error.empty()) {
         error_ = timeline.error;
         list.updateContent();
-        updateSnapshotActions();
+        updateActions();
         return;
     }
+    retentionText_.setText(retentionSummaryFor(timeline), juce::dontSendNotification);
+    protectedOverBudget_ = timeline.retention.maxTransactions != 0 && timeline.retention.protectedOverBudget();
+    if (!protectedOverBudget_)
+        growthAllowed_ = false;
     std::map<std::int64_t, std::string> branchNames;
-    for (const auto &b : timeline.branches)
-        branchNames[b.id] = b.name;
+    for (const auto &branch : timeline.branches) {
+        branchNames[branch.id] = branch.name;
+        if (protectedOverBudget_ && !branch.isCurrent) {
+            auto label = juce::String::fromUTF8(branch.name.c_str());
+            if (label.isEmpty()) label = "Branch " + juce::String(branch.id);
+            const auto when = historyTime(branch.createdUtc);
+            if (when.isNotEmpty()) label += " (" + when + ")";
+            savedBranches_.push_back({branch.id, std::move(label)});
+        }
+    }
     int currentSnapshot = -1;
     for (const auto &snapshot : timeline.snapshots) {
         if (selected == snapshot.id)
@@ -71,6 +131,7 @@ void UndoHistoryPanel::refresh() {
     }
     const auto opening = openingHead ? openingHead : timeline.originSeq;
     const bool atOpening = timeline.headSeq == opening;
+    const bool cropped = timeline.baseSeq > 0 && timeline.originSeq != timeline.baseSeq;
     for (const auto &s : timeline.steps) {
         Row row;
         row.txnId = s.step.txnId;
@@ -84,6 +145,8 @@ void UndoHistoryPanel::refresh() {
                                                                           : branchNames[s.branchIds.front()]);
         if (opening == s.step.lastSeq)
             row.detail += (row.detail.empty() ? "" : ", ") + std::string("Project opened here");
+        if (cropped && s.onCurrentLine && s.parentSeq == timeline.baseSeq)
+            row.detail += (row.detail.empty() ? "" : ", ") + std::string("Undo ends before this step");
         for (const auto id : s.snapshotIds)
             for (const auto &snap : timeline.snapshots)
                 if (snap.id == id)
@@ -105,6 +168,18 @@ void UndoHistoryPanel::refresh() {
                 currentStep_ = static_cast<int>(rows_.size());
             rows_.push_back(std::move(origin));
         }
+    }
+    // Kept Redo lines have a captured state even if no step identifies their old tip.
+    for (auto branch = timeline.branches.rbegin(); branch != timeline.branches.rend(); ++branch) {
+        if (!branch->keptRedoStateHash || branch->keptRedoStateHash->empty())
+            continue;
+        Row row;
+        row.label = "Kept Redo";
+        row.detail = branch->name;
+        row.time = historyTime(branch->createdUtc);
+        row.otherBranch = !branch->isCurrent;
+        row.keptRedoBranchId = branch->id;
+        rows_.push_back(std::move(row));
     }
     // The opening event has its own row even when earlier edits remain visible.
     {
@@ -129,7 +204,7 @@ void UndoHistoryPanel::refresh() {
         list.selectRow(current, true, true);
     else
         list.deselectAllRows();
-    updateSnapshotActions();
+    updateActions();
     repaint();
 }
 void UndoHistoryPanel::paint(juce::Graphics &g) {
@@ -146,7 +221,26 @@ void UndoHistoryPanel::resized() {
     stepsTab.setBounds(tabs.removeFromLeft(76).reduced(2, 0));
     snapshotsTab.setBounds(tabs.removeFromLeft(96).reduced(2, 0));
     area.removeFromTop(4);
-    if (showSnapshots_) {
+    const auto retention = retentionText_.getText();
+    retentionText_.setBounds(area.removeFromTop(retention.isEmpty() ? 0 :
+        17 * juce::StringArray::fromLines(retention).size()).reduced(4, 0));
+    if (allowGrowthButton.isVisible()) {
+        auto choices = area.removeFromTop(25);
+        if (dropBranchButton.isVisible()) {
+            const int width = choices.getWidth() / 3;
+            dropBranchButton.setBounds(choices.removeFromLeft(width).reduced(2, 0));
+            manageSnapshotsButton.setBounds(choices.removeFromLeft(width).reduced(2, 0));
+            allowGrowthButton.setBounds(choices.reduced(2, 0));
+        } else {
+            allowGrowthButton.setBounds(choices.removeFromLeft(104).reduced(2, 0));
+        }
+        area.removeFromTop(4);
+    }
+    if (restoreKeptRedoButton.isVisible()) {
+        auto actions = area.removeFromBottom(25);
+        restoreKeptRedoButton.setBounds(actions.removeFromLeft(76).reduced(2, 0));
+        area.removeFromBottom(4);
+    } else if (showSnapshots_) {
         auto actions = area.removeFromBottom(25);
         if (renaming_) {
             cancelButton.setBounds(actions.removeFromRight(62).reduced(2, 0));
@@ -171,15 +265,56 @@ void UndoHistoryPanel::showSnapshots(bool shouldShow) {
     list.updateContent();
     if (!showSnapshots_ && currentStep_ >= 0)
         list.selectRow(currentStep_, true, true);
-    updateSnapshotActions();
+    updateActions();
     list.repaint();
+}
+void UndoHistoryPanel::showDropBranchMenu() {
+    if (!protectedOverBudget_ || growthAllowed_ || !dropBranch || savedBranches_.empty())
+        return;
+    juce::PopupMenu menu;
+    const SafePointer<UndoHistoryPanel> alive(this);
+    std::map<juce::String, std::size_t> names;
+    for (const auto &branch : savedBranches_)
+        ++names[branch.label];
+    for (const auto &branch : savedBranches_) {
+        auto label = "Drop " + branch.label;
+        if (names.at(branch.label) > 1)
+            label += " #" + juce::String(branch.id);
+        menu.addItem(std::move(label), [alive, id = branch.id] {
+            if (!alive || !alive->protectedOverBudget_ || alive->growthAllowed_ || !alive->dropBranch ||
+                std::none_of(alive->savedBranches_.begin(), alive->savedBranches_.end(),
+                             [id](const auto &candidate) { return candidate.id == id; }))
+                return;
+            const auto drop = alive->dropBranch;
+            if (drop(id) && alive)
+                alive->refresh();
+        });
+    }
+    if (onDropBranchMenu)
+        onDropBranchMenu(std::move(menu));
+    else
+        menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(&dropBranchButton));
+}
+const UndoHistoryPanel::Row *UndoHistoryPanel::stepRow(int index) const noexcept {
+    return index >= 0 && index < static_cast<int>(rows_.size()) ? &rows_[static_cast<std::size_t>(index)] : nullptr;
 }
 const UndoHistoryPanel::SnapshotRow *UndoHistoryPanel::selectedSnapshot() const {
     const int index = list.getSelectedRow();
     return showSnapshots_ && index >= 0 && index < static_cast<int>(snapshots_.size()) ?
                &snapshots_[static_cast<std::size_t>(index)] : nullptr;
 }
-void UndoHistoryPanel::updateSnapshotActions() {
+void UndoHistoryPanel::updateActions() {
+    const bool choosing = protectedOverBudget_ && !growthAllowed_;
+    dropBranchButton.setVisible(choosing);
+    dropBranchButton.setEnabled(choosing && dropBranch && !savedBranches_.empty());
+    manageSnapshotsButton.setVisible(choosing);
+    manageSnapshotsButton.setEnabled(choosing && removeSnapshot && !snapshots_.empty() && !showSnapshots_);
+    allowGrowthButton.setVisible(protectedOverBudget_);
+    allowGrowthButton.setButtonText(growthAllowed_ ? "Review Limits" : "Allow Growth");
+    const auto *row = showSnapshots_ ? nullptr : stepRow(list.getSelectedRow());
+    const bool keptRedoSelected = row && row->keptRedoBranchId.has_value();
+    restoreKeptRedoButton.setVisible(keptRedoSelected);
+    restoreKeptRedoButton.setEnabled(keptRedoSelected && static_cast<bool>(restoreKeptRedo));
     const auto *snapshot = selectedSnapshot();
     if (!snapshot || renaming_ != snapshot->id)
         renaming_.reset();
@@ -207,7 +342,7 @@ void UndoHistoryPanel::renameSelectedSnapshot() {
     if (!renaming_) {
         renaming_ = snapshot->id;
         snapshotName.setText(juce::String::fromUTF8(snapshot->name.c_str()), false);
-        updateSnapshotActions();
+        updateActions();
         if (isShowing())
             snapshotName.grabKeyboardFocus();
         snapshotName.selectAll();
@@ -221,7 +356,7 @@ void UndoHistoryPanel::renameSelectedSnapshot() {
 }
 void UndoHistoryPanel::cancelSnapshotRename() {
     renaming_.reset();
-    updateSnapshotActions();
+    updateActions();
 }
 int UndoHistoryPanel::getNumRows() { return static_cast<int>(showSnapshots_ ? snapshots_.size() : rows_.size()); }
 void UndoHistoryPanel::paintListBoxItem(int index, juce::Graphics &g, int width, int height, bool selected) {
@@ -247,7 +382,7 @@ void UndoHistoryPanel::paintListBoxItem(int index, juce::Graphics &g, int width,
     }
     const auto &row = rows_[static_cast<std::size_t>(index)];
     // An undone step, or one on another branch, greyed, as Live greys the steps after the current one.
-    g.setColour(row.applied ? look::text : look::textDim.withAlpha(0.7f));
+    g.setColour(row.applied || row.keptRedoBranchId ? look::text : look::textDim.withAlpha(0.7f));
     g.setFont(look::font(look::fontBody, row.current));
     const int timeWidth = row.time.isEmpty() ? 0 : std::min(width / 3, 120);
     const int detailWidth = row.detail.empty() ? 0 : std::min((width - timeWidth) / 2, 160);
@@ -263,15 +398,27 @@ void UndoHistoryPanel::paintListBoxItem(int index, juce::Graphics &g, int width,
         g.drawText(row.time, width - timeWidth, 0, timeWidth - 6, height, juce::Justification::centredRight, true);
 }
 bool UndoHistoryPanel::restoreRow(int index) {
-    if (index < 0 || index >= static_cast<int>(rows_.size()))
+    const auto *row = stepRow(index);
+    if (!row)
         return false;
-    const auto &row = rows_[static_cast<std::size_t>(index)];
-    const bool done = row.root && restoreOpening ? restoreOpening() : restore && restore(row.txnId);
+    if (row->keptRedoBranchId) {
+        const auto restoreLine = restoreKeptRedo;
+        if (!restoreLine)
+            return false;
+        // Restoring a captured line can reload the document and close this panel.
+        const SafePointer<UndoHistoryPanel> alive(this);
+        const bool done = restoreLine(*row->keptRedoBranchId);
+        if (done && alive)
+            alive->refresh();
+        return done;
+    }
+    const bool done = row->root && restoreOpening ? restoreOpening() : restore && restore(row->txnId);
     refresh();
     return done;
 }
 void UndoHistoryPanel::listBoxItemClicked(int row, const juce::MouseEvent &) {
-    if (!showSnapshots_)
+    const auto *step = stepRow(row);
+    if (!showSnapshots_ && step && !step->keptRedoBranchId)
         restoreRow(row);
 }
 void UndoHistoryPanel::returnKeyPressed(int lastRowSelected) {
@@ -280,5 +427,5 @@ void UndoHistoryPanel::returnKeyPressed(int lastRowSelected) {
     else if (!showSnapshots_)
         restoreRow(lastRowSelected);
 }
-void UndoHistoryPanel::selectedRowsChanged(int) { updateSnapshotActions(); }
+void UndoHistoryPanel::selectedRowsChanged(int) { updateActions(); }
 } // namespace adi::ui

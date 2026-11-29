@@ -1229,9 +1229,13 @@ The schema's `window_state` table is reserved and currently has no writer; it is
 not the home of these application window places. This describes their assigned
 storage; WIN-02 owns the window's placement and display-change behavior.
 
-Reserved `session_state` keys for saved performance controls:
+Reserved `session_state` keys for Arrangement positions and saved performance controls:
 `transport.metronome` is a JSON boolean; `transport.loop` is JSON
 `{"on": bool, "start": ticks, "end": ticks}` with `0 <= start < end`.
+The brace's `start` and `end` are the shared, undoable loop and punch positions
+(ADR-0269 d9). `transport.loopEnabled` is a JSON boolean that saves the independent
+Loop switch. When that key is absent, the reader uses `transport.loop.on` from
+older files.
 `transport.metronomeOptions` is JSON with Boolean `recordingOnly` and
 `eighthNotes` fields, both off by default. Its integer `sound` selects
 Classic (0, default), Wood (1), or Bell (2).
@@ -1245,11 +1249,11 @@ its key. Count-In applies to recording starts only; it never shifts the saved
 song point. Readers reject nonintegral, out-of-range and malformed values.
 Absent keys mean click/loop and both punch markers off, no count-in/song-start override, and an initial
 four-bar 4/4 window at zero.
-These are session metadata, not undoable project edits; the ephemeral transport
-ops update them and their audit rows in one transaction. Readers ignore malformed
-session values and use defaults. `Snapshot::transport` exposes them without
-sharing mutable driver state. Loop bounds stay in ticks and are converted through
-the tempo map at the session rate; no fixed-tempo sample count is persisted.
+Switches and the other performance controls use ephemeral transport ops that
+update settings and audit rows in one transaction. Readers ignore malformed session
+values and use defaults. `Snapshot::transport` exposes them without sharing mutable
+driver state. The session converts loop tick bounds through the tempo map at its
+sample rate.
 
 
 `cue.controls` stores JSON performance controls: `cue` (mode, default false),

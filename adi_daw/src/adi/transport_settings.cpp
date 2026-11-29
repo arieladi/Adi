@@ -6,10 +6,11 @@
 namespace adi {
 TransportSettings readTransportSettings(const Store& store) {
     TransportSettings result;
+    std::optional<bool> loopEnabled;
     SQLite::Statement rows(
         const_cast<SQLite::Database &>(store.db()),
         "SELECT key,value FROM session_state WHERE key IN "
-        "('transport.metronome','transport.metronomeOptions','transport.loop',"
+        "('transport.metronome','transport.metronomeOptions','transport.loop','transport.loopEnabled',"
         "'transport.countIn','transport.songStart','transport.punch',"
         "'transport.launchQuantization','session.followActionsEnabled')");
     while(rows.executeStep()) {
@@ -24,6 +25,8 @@ TransportSettings readTransportSettings(const Store& store) {
                 if (const auto item = value.find("sound"); item != value.end() && item->is_number_integer() &&
                     *item >= 0 && *item <= static_cast<int>(MetronomeSound::Bell))
                     result.metronomeOptions.sound = static_cast<MetronomeSound>(item->get<int>());
+            } else if (rows.getColumn(0).getString() == "transport.loopEnabled") {
+                if (value.is_boolean()) loopEnabled = value.get<bool>();
             } else if (rows.getColumn(0).getString() == "transport.countIn") {
                 if (!value.is_number_integer() || value < 0 || value > 4)
                     continue;
@@ -52,6 +55,10 @@ TransportSettings readTransportSettings(const Store& store) {
                 result.loopEnabled=on;result.loopStartTicks=start;result.loopEndTicks=end;result.hasLoop=true;
             }
         }catch(const std::exception&){/* corrupt/unknown session metadata uses defaults */}
+    }
+    if (loopEnabled) {
+        result.loopEnabled = *loopEnabled;
+        result.hasLoop = true; // With no saved brace, even the switch uses the default region.
     }
     return result;
 }

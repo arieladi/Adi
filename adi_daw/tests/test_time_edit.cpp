@@ -7,6 +7,7 @@
 #include "adi/history.hpp"
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
+#include "adi/transport_settings.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <cmath>
 #include <cstdio>
@@ -165,7 +166,9 @@ void guardsAndCollapsedLoops() {
     db.exec("INSERT INTO session_state(key,value) VALUES('transport.loop','{\"on\":true,\"start\":5765760,\"end\":8648640,\"future\":7}')");
     check(p.commit(clip_edit::prepareDeleteTime(*p.store,q,2*q,48000)),"delete the complete saved loop");
     const auto loop=Payload::parse(db.execAndGet("SELECT value FROM session_state WHERE key='transport.loop'").getString());
-    check(loop.at("on")==false && loop.at("start")==q && loop.at("end")==3*q/2 && loop.at("future")==7,"a removed loop disables and retains a positive bracket at the join");
+    check(!readTransportSettings(*p.store).loopEnabled && loop.at("start")==q &&
+          loop.at("end")==3*q/2 && loop.at("future")==7,
+          "a removed loop disables the effective switch and retains its positive bracket and metadata");
     check(!clip_edit::prepareDeleteTime(*p.store,-1,q,48000).ok &&
           !clip_edit::prepareDeleteTime(*p.store,q,q,48000).ok &&
           !clip_edit::prepareDeleteTime(*p.store,0,q,0).ok,"invalid endpoints and render rates refuse");

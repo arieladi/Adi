@@ -98,7 +98,11 @@ class Store;
 namespace adi::ui {
 struct HistorySnapshotTarget { std::int64_t id; };
 struct HistoryHeadTarget { std::optional<std::int64_t> seq; };
-using HistoryRestoreTarget = std::variant<HistorySnapshotTarget, HistoryHeadTarget>;
+struct HistoryKeptRedoTarget { std::int64_t id; };
+enum class HistoryDirection { Undo, Redo };
+struct HistoryStepTarget { HistoryDirection direction; std::int64_t txnId; };
+using HistoryRestoreTarget = std::variant<HistorySnapshotTarget, HistoryHeadTarget, HistoryKeptRedoTarget,
+                                          HistoryStepTarget>;
 
 /// A batch the engine prepared (ADR-0153): its ops, and in `options` the undo
 /// head it expects. `clip_edit::PreparedEdit`, `PreparedDevicePaste`,
