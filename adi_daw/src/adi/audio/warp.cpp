@@ -252,7 +252,8 @@ void renderTexture(const WarpRenderPlan& plan,WavReader& reader,WavWriter& write
 template<class Read, class Write>
 void renderR3(const WarpRenderPlan& plan,std::uint32_t sourceRate,std::uint16_t channels,
               Read&& readSource,Write&& write,std::stop_token stop,
-              std::optional<std::uint64_t> stopAfterOutput = std::nullopt) {
+              std::optional<std::uint64_t> stopAfterOutput = std::nullopt,
+              bool durationOnly = false) {
     using Stretcher=RubberBand::RubberBandStretcher;
     auto options=Stretcher::OptionProcessOffline|Stretcher::OptionEngineFiner|Stretcher::OptionThreadingNever;
     if(plan.mode==WarpMode::Tones) {
@@ -291,10 +292,14 @@ void renderR3(const WarpRenderPlan& plan,std::uint32_t sourceRate,std::uint16_t 
         for(std::uint32_t frame=0;frame<frames;++frame)for(std::size_t channel=0;channel<channels;++channel)
             planes[channel][frame]=std::isfinite(interleaved[static_cast<std::size_t>(frame)*channels+channel])?interleaved[static_cast<std::size_t>(frame)*channels+channel]:0;
     };
-    for(std::uint64_t position=0;position<plan.sourceFrames;) {
-        const auto count=static_cast<std::uint32_t>(std::min<std::uint64_t>(blockFrames,plan.sourceFrames-position));
-        read(position,count);position+=count;
-        stretcher.study(input.data(),count,position==plan.sourceFrames);
+    // Pinned R3 study only counts the duration. Endpoint-only prefix renders
+    // already passed that exact duration with setExpectedInputDuration.
+    if (!durationOnly || !anchors.empty()) {
+        for(std::uint64_t position=0;position<plan.sourceFrames;) {
+            const auto count=static_cast<std::uint32_t>(std::min<std::uint64_t>(blockFrames,plan.sourceFrames-position));
+            read(position,count);position+=count;
+            stretcher.study(input.data(),count,position==plan.sourceFrames);
+        }
     }
     std::uint64_t written=0;
     auto drain=[&]() {
@@ -441,6 +446,55 @@ void renderReversedUnityR3Page(const WarpPcmReader& reader,std::uint64_t sourceS
     } catch (const Failure& failure) {
         throw std::runtime_error(failure.text);
     }
+}
+
+namespace {
+constexpr std::uint64_t affineReverseSourceBudget = 8192;
+}
+
+bool canRenderReversedAffineR3Prefix(const WarpRenderPlan& plan,std::uint32_t sourceRate,
+                                     std::uint16_t channels,std::uint64_t first,std::uint64_t count) noexcept {
+    if (sourceRate != 48000 || plan.outputRate != 48000 || channels != 2 || plan.mode != WarpMode::Complex ||
+        plan.transposeSemis != 0 || plan.formantScale != 1 || plan.sourceFrames <= affineReverseSourceBudget ||
+        plan.sourceFrames > maxFrames || plan.sourceFrames%4 != 0 ||
+        plan.sourceStart > std::numeric_limits<std::uint64_t>::max()-plan.sourceFrames ||
+        plan.anchors.size() != 2 || plan.anchors.front() != WarpAnchor{0,0} ||
+        plan.anchors.back() != WarpAnchor{plan.sourceFrames,plan.sourceFrames/4*5}) return false;
+    const auto end = plan.anchors.back().outputFrame;
+    return end <= maxFrames && first < end && count > 0 && count <= 256 && count <= end-first && end-first <= 2048;
+}
+
+bool renderReversedAffineR3Prefix(const WarpRenderPlan& plan,const WarpPcmReader& reader,
+                                  std::uint32_t sourceRate,std::uint16_t channels,
+                                  std::uint64_t first,std::span<float> output) {
+    if (onAudioThread || !reader.read || channels != 2 || output.size()%channels != 0 ||
+        !canRenderReversedAffineR3Prefix(plan,sourceRate,channels,first,output.size()/channels)) return false;
+    const auto count = output.size()/channels;
+    const auto forwardEnd = plan.anchors.back().outputFrame-first;
+    const auto forwardBegin = forwardEnd-count;
+    std::vector<float> candidate(output.size());
+    std::uint64_t received = 0;
+    try {
+        renderR3(plan,sourceRate,channels,[&](std::uint64_t address,float* pcm,std::uint32_t frames) {
+            const auto local = address-plan.sourceStart;
+            if (local > affineReverseSourceBudget || frames > affineReverseSourceBudget-local)
+                throw Failure{WarpError::Process,"the reverse prefix exceeded its source budget"};
+            reader.read(reader.context,address,pcm,frames);
+        },[&](std::uint64_t firstFrame,const float* pcm,std::uint32_t frames) {
+            const auto from = std::max(firstFrame,forwardBegin);
+            const auto to = std::min(firstFrame+frames,forwardEnd);
+            for (auto frame = from; frame < to; ++frame) {
+                std::copy_n(pcm+(frame-firstFrame)*channels,channels,
+                            candidate.data()+(forwardEnd-1-frame)*channels);
+                ++received;
+            }
+        },{},forwardEnd,true);
+    } catch (const Failure&) {
+        return false;
+    }
+    if (received != count) return false;
+    std::copy(candidate.begin(),candidate.end(),output.begin());
+    return true;
 }
 
 const char* warpModeName(WarpMode mode)noexcept {

@@ -81,6 +81,11 @@ void renderReversedUnityR3Page(const WarpPcmReader&,std::uint64_t sourceStart,st
                                std::uint32_t rate,WarpMode,std::uint16_t channels,
                                std::uint64_t first,std::span<float> output);
 
+// Exact endpoint-only 5:4 reverse interval in the first 2,048 forward samples.
+bool canRenderReversedAffineR3Prefix(const WarpRenderPlan&, std::uint32_t sourceRate,
+                                     std::uint16_t channels, std::uint64_t first, std::uint64_t count) noexcept;
+bool renderReversedAffineR3Prefix(const WarpRenderPlan&, const WarpPcmReader&, std::uint32_t sourceRate,
+                                  std::uint16_t channels, std::uint64_t first, std::span<float> output);
 
 /// A shared worker result. An empty result means the render is pending.
 /// Request and inspect from owner or disk workers only.
