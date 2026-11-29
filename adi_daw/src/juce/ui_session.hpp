@@ -57,6 +57,9 @@ class SessionViewPanel final : public juce::Component {
     /// quantization menu or flips the setting (both outside Undo).
     std::function<void()> onLaunchQuantization;
     std::function<void()> onFollowActions;
+    /// After the view was laid out again (a new size, a scroll, a new project): the owner moves what
+    /// it places under the columns (the mixer strips).
+    std::function<void()> onPlaced;
     /// A refusal or a reason, for the Status Bar.
     std::function<void(const std::string &)> onMessage;
 

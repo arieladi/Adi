@@ -97,6 +97,8 @@ void SessionViewPanel::place() {
     firstRow_ = layout_.firstRow();
     project_ = model.projectRevision();
     repaint();
+    if (onPlaced)
+        onPlaced();
 }
 void SessionViewPanel::refresh() {
     if (model.projectRevision() != project_) {

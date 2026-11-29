@@ -443,6 +443,14 @@ class MixerPanel final : public juce::Component {
     // Auto Gain Stage, the one offline command (ADR-0195 d4, ADR-0203 d14): LUFS or RMS.
     std::function<bool(bool lufs)> autoGain;
     const std::vector<std::unique_ptr<MixerStrip>> &strips() const noexcept { return strips_; }
+    // Where another view stands the vertical strips (the Session View's columns, TM-SV-05): a
+    // track's strip in this panel's coordinates, or none for a track that view does not show. Set,
+    // the strips go where it says, in the arrangement's order, and the wheel goes to `placedWheel`;
+    // unset, they stand side by side as the Mixer View's.
+    std::function<std::optional<juce::Rectangle<int>>(std::int64_t track)> placement;
+    std::function<void(const juce::MouseEvent &, const juce::MouseWheelDetails &)> placedWheel;
+    // Lays the strips out again after the view that places them moved (a scroll, a new layout).
+    void placeAgain() { placeColumns(); }
 
   private:
     friend class MixerStrip;

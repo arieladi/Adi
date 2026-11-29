@@ -198,10 +198,39 @@ void sessionViewShellChecks(Check check, adi::ui::AppCommands &commands, const s
     check(model.slotState(0, 0) == sv::SlotState::Playing && model.transportPlaying(),
           "the launcher's status frame reaches the view each frame");
 
+    // The mixer part: the Mixer View's strips under the columns, Main's under the scenes.
+    const bool mixerWas = root.state().mixerView;
+    if (!mixerWas)
+        check(root.command(adi::ui::AppCommands::ToggleMixerView), "the Mixer is shown");
+    root.frame();
+    {
+        const auto &placed = root.sessionView.layout();
+        bool under = placed.mixerHeight() > 0 && root.mixerView.isVisible() &&
+                     root.mixerView.getY() == root.sessionArea().getY() + placed.mixerTop() &&
+                     root.mixerView.getHeight() == placed.mixerHeight();
+        std::size_t columns = 0, mains = 0;
+        for (const auto &shown : root.mixerView.strips()) {
+            if (!shown->isVisible())
+                continue;
+            if (const auto c = model.columnOf(shown->track())) {
+                under = under && shown->getX() == placed.column(*c).x && shown->getWidth() == placed.column(*c).w;
+                ++columns;
+            } else if (shown->getX() == placed.mainColumn().x && shown->getWidth() == placed.mainColumn().w) {
+                ++mains;
+            }
+        }
+        check(under && columns == 2 && mains == 1,
+              "the mixer strips stand under the Session View's columns, Main's under the scenes");
+    }
+
     // Back to the Arrangement: the arrangement and its controls are back where they were.
-    check(root.setMainView(sv::MainView::Arrangement) && root.arrangement.isVisible() &&
-              root.arrangement.getBounds() == arrangementPlace && root.namesBar.isVisible(),
-          "the Arrangement comes back as it was");
+    check(root.setMainView(sv::MainView::Arrangement) && root.arrangement.isVisible() && root.namesBar.isVisible() &&
+              !root.mixerView.placement,
+          "the Arrangement comes back, the Mixer View's strips its own again");
+    if (root.state().mixerView != mixerWas)
+        (void)root.command(adi::ui::AppCommands::ToggleMixerView);
+    root.frame();
+    check(root.arrangement.getBounds() == arrangementPlace, "the Arrangement stands where it stood");
 }
 
 } // namespace adi::uitest

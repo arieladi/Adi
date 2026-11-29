@@ -2317,6 +2317,33 @@ void MixerPanel::placeColumns() {
     // folding is the timeline's (UI-ARCHITECTURE §4).
     const auto &geometry = root.arrangement.geometry;
     const auto tracks = geometry.rows(root.reader());
+    if (placement) {
+        // Another view's columns (the Session View's): each track's strip where it says, the ones
+        // it does not show or that fall outside this panel left out.
+        std::size_t n = 0;
+        for (const auto &t : tracks) {
+            const auto id = t.track->id;
+            const auto box = placement(id);
+            if (!box || !box->intersects(getLocalBounds()))
+                continue;
+            if (n == strips_.size()) {
+                auto made = std::make_unique<MixerStrip>(*this);
+                addChildComponent(*made);
+                strips_.push_back(std::move(made));
+            }
+            auto &s = *strips_[n++];
+            if (s.track() != id && !s.dragging())
+                s.bind(id);
+            s.setBounds(*box);
+            if (!s.isVisible())
+                s.resized();
+            s.setVisible(true);
+        }
+        for (; n < strips_.size(); ++n)
+            if (!strips_[n]->dragging())
+                strips_[n]->setVisible(false);
+        return;
+    }
     std::size_t count = 0;
     for (const auto t : tracks)
         if (geometry.inView(t.track->id))
@@ -2693,6 +2720,12 @@ void MixerPanel::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWhee
         if (scrollSends(e, w))
             return;
         sendWheelFraction_ = 0.f;
+        // Strips another view places scroll with that view.
+        if (placement) {
+            if (placedWheel)
+                placedWheel(e, w);
+            return;
+        }
         // Elsewhere the Mixer View scrolls sideways, whichever way the wheel turns.
         const float delta = std::abs(w.deltaX) > std::abs(w.deltaY) ? w.deltaX : w.deltaY;
         scrollX_ -= static_cast<int>(delta * 300);

@@ -13,6 +13,7 @@
 #include "adi/transport_settings.hpp"
 #include "adi/ui/session_view_edits.hpp"
 
+#include <algorithm>
 #include <array>
 #include <exception>
 
@@ -57,6 +58,11 @@ void AdiRootComponent::wireSessionView() {
         rebuildSessionView();
     };
     viewSwitch.onView = [this](sv::MainView v) { (void)setMainView(v); };
+    // The strips under the columns follow the grid's scroll and layout.
+    sessionView.onPlaced = [this] {
+        if (mixerView.placement)
+            mixerView.placeAgain();
+    };
 }
 
 bool AdiRootComponent::songHoldsSession() noexcept {
@@ -135,6 +141,12 @@ bool AdiRootComponent::placeSessionView(juce::Rectangle<int> area) {
     if (!showing) {
         sessionView.setVisible(false);
         sessionArea_ = {};
+        // The Mixer View's strips side by side again, where the Arrangement put them.
+        if (mixerView.placement) {
+            mixerView.placement = nullptr;
+            mixerView.placedWheel = nullptr;
+            mixerView.placeAgain();
+        }
         return false;
     }
     for (auto *child : std::initializer_list<juce::Component *>{&arrangement, &arrangement.overview, &namesBar, &mixer,
@@ -142,25 +154,64 @@ bool AdiRootComponent::placeSessionView(juce::Rectangle<int> area) {
         child->setVisible(false);
     viewSwitch.setVisible(false);
     sessionArea_ = area;
-    sessionView.setMixerHeight(0); // the mixer strips under the columns: see the session window log
     sessionView.setBounds(area);
+    // Live's Session mixer: the Mixer View's switch and height, its strips under the columns (In/Out,
+    // Sends and Mixer as the Mixer View shows them), Main's under the scenes. The slot area keeps the
+    // titles, the strip and a few rows above it.
+    const int mixerPart =
+        state_.mixerView ? std::clamp(state_.mixerViewHeight, 120, std::max(120, area.getHeight() - 160)) : 0;
+    sessionView.setMixerHeight(mixerPart);
     sessionView.setVisible(true);
+    const auto &layout = sessionView.layout();
+    if (layout.mixerHeight() <= 0) {
+        mixerView.placement = nullptr;
+        mixerView.placedWheel = nullptr;
+        return true;
+    }
+    mixerView.placement = [this](std::int64_t track) -> std::optional<juce::Rectangle<int>> {
+        const auto &placed = sessionView.layout();
+        sv::Box box;
+        if (const auto c = sessionView.model.columnOf(track)) {
+            box = placed.column(*c);
+            const auto trackSpace = placed.trackArea();
+            // A track scrolled even partly out of the area left of the returns has no strip shown.
+            if (!placed.columnVisible(*c) ||
+                (sessionView.model.column(*c).kind != sv::ColumnKind::Return &&
+                 (box.x < trackSpace.x || box.right() > trackSpace.right())))
+                return std::nullopt;
+        } else if (const auto *shown = reader_ ? reader_->findTrack(track) : nullptr;
+                   shown != nullptr && shown->kind == "master") {
+            box = placed.mainColumn();
+        } else {
+            return std::nullopt;
+        }
+        return juce::Rectangle<int>(box.x, 0, box.w, placed.mixerHeight());
+    };
+    mixerView.placedWheel = [this](const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
+        sessionView.mouseWheelMove(e.getEventRelativeTo(&sessionView), w);
+    };
+    mixerView.setBounds(area.getX(), area.getY() + layout.mixerTop(), area.getWidth(), layout.mixerHeight());
+    mixerView.setVisible(true);
+    mixerView.toFront(false);
+    mixerView.placeAgain();
     return true;
 }
 
 void AdiRootComponent::sessionFrame() {
-    if (const auto latest = view_.generation(); latest != sessionGeneration_) {
-        const bool was = sessionAvailable_;
-        if (mainView_ == sv::MainView::Session) {
-            rebuildSessionView();
-        } else {
-            sessionAvailable_ = songHoldsSession();
-            sessionGeneration_ = latest;
-        }
-        if (!sessionAvailable_)
-            mainView_ = sv::MainView::Arrangement;
-        if (was != sessionAvailable_)
+    // Whether the song holds the Session tables is read once, on the first frame: no edit makes or
+    // drops them (a migration on opening does), and a frame of the Arrangement reads no store and
+    // allocates nothing. While the Session View is shown it is rebuilt after each change.
+    if (const auto latest = view_.generation(); sessionGeneration_ == ~0ull) {
+        sessionAvailable_ = songHoldsSession();
+        sessionGeneration_ = latest;
+        if (sessionAvailable_)
             resized();
+    } else if (latest != sessionGeneration_ && mainView_ == sv::MainView::Session) {
+        rebuildSessionView();
+        if (!sessionAvailable_) {
+            mainView_ = sv::MainView::Arrangement;
+            resized();
+        }
     }
     if (mainView_ != sv::MainView::Session || !sessionView.isVisible())
         return;
