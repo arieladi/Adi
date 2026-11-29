@@ -62,6 +62,10 @@ repository).
 | r3: capture | `7c3c66d27` | Capture and Insert Scene in the window (Unfinished 1 of round 2); the shell checks for the drop and the capture. | with the next rows | |
 | r3: pie | `738283198` | The Track Status pie follows the loop's position (gaps note W3; Unfinished 5 of round 2). | with the next row | |
 | r3: double-click | `2fcbd28ca` | A double-click on an empty MIDI slot inserts a MIDI clip there (gaps note G4). | slot 7, "all", core filter `adi_session_view_tests\|adi_acceptance_wts01\|adi_scan_cache_tests\|adi_ui_document_tests\|adi_session` (11 suites); validators passed | core built; 9 of 11 passed, `adi_session_view_tests` (the pie's checks) and every `adi_session*` suite and `adi_scan_cache_tests` among them. Failed: `adi_acceptance_wts01` (2a, the same recorder overrun, and 6a, which measures the gain over that cut-short take) and `adi_ui_document_tests` ("first save names the active project", load as in round 1). ui built; 3 of 4 passed: **`adi_ui_shell_tests` passed whole** (the drop, the capture, the pie and the double-click checks with it); `adi_ui_document_tests` the slow plug-in loads timing check. |
+| r3: meter | `e8c9edf12` | A new Session MIDI clip is one bar of the song's first meter (`context.barTicks` from the arrangement's meters), no longer always 4/4. | in the last row's "all" | |
+| r3: wts01 | `776fc3771` | nothing: `adi_acceptance_wts01` again | slot 7, core, filter `adi_acceptance_wts01$\|adi_ui_document_tests` | 0 of 2: wts01 the same 2a and 6a (70 s, beside the document suite); the document suite the slow plug-in loads check. |
+| r3: wts01 on main | `411b3a5ca` (`origin/main`, detached for the check only) | nothing | slot 7, core, filter `adi_acceptance_wts01$` | 1 of 1 passed (40 s). |
+| r3: wts01 alone | `9fedda959` | nothing | slot 7, core, filter `adi_acceptance_wts01$` | **1 of 1 passed** (38 s): alone it passes on this chain as on main; its failures beside other suites are the recorder's disk writer under load (it passed in every "all" of rounds 1 and 2). |
 
 
 ## What was built
