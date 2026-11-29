@@ -2319,10 +2319,11 @@ void MixerPanel::placeColumns() {
     const auto tracks = geometry.rows(root.reader());
     if (placement) {
         // Another view's columns (the Session View's): each track's strip where it says, the ones
-        // it does not show or that fall outside this panel left out.
+        // it does not show or that fall outside this panel left out. Every track of the project is
+        // asked, Main among them (the lanes' rows leave Main out).
         std::size_t n = 0;
-        for (const auto &t : tracks) {
-            const auto id = t.track->id;
+        for (const auto &t : root.reader().tracks()) {
+            const auto id = t->id;
             const auto box = placement(id);
             if (!box || !box->intersects(getLocalBounds()))
                 continue;
