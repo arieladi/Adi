@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "replace_operator_new.hpp"
 #include "temp_directory.hpp"
+#include "adi/audio/decode.hpp"
+#include "adi/audio/progressive_decode.hpp"
 #include "adi/audio/transients.hpp"
 #include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
@@ -67,8 +69,9 @@ struct Fixture {
         {SQLite::Statement row(db,"UPDATE audio_clips SET warp_markers=? WHERE clip_id=7");row.bind(1,markers.bytes.data(),static_cast<int>(markers.bytes.size()));row.exec();}
         db.exec("INSERT INTO clip_playback_details(clip_id,content_offset_ns,source_end_ns,loop_begin_ns,loop_end_ns) VALUES(7,0,250000000,0,250000000)");
     }
-    void load(Precision width) {
+    void load(Precision width, audio::ProgressiveDecoder* decoder = nullptr) {
         SessionSpec spec{2,48000,1024};spec.precision=width;session.graph().setFadeFrames(0);
+        spec.progressiveDecoder=decoder;
         if(!session.load(*store,{},spec))throw std::runtime_error(session.error());
         session.transport().locate(0);session.transport().play();
     }
@@ -3730,6 +3733,11 @@ void unwarpedPitch() {
     }
 }
 void compressedPitchAndRecordingWarp() {
+    // The PCM check needs a fresh decode and a small real cache, independently
+    // of the application cache's disk reserve and other test processes.
+    test::TempDirectory decoded{"warp_playback","compressed_pitch"};
+    audio::DecodeCache cache(decoded.path(),{1u<<20,0});
+    audio::ProgressiveDecoder decoder(cache);
     Fixture fixture;
     auto& db=fixture.store->db();
     const auto assets=std::filesystem::path(__FILE__).parent_path()/"fixtures"/"decode";
@@ -3737,7 +3745,7 @@ void compressedPitchAndRecordingWarp() {
     db.exec("UPDATE media_files SET rel_path='source.flac',format='flac' WHERE id=1;"
             "UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,pos_ns=0,length_ns=300000000 WHERE id=7;"
             "UPDATE audio_clips SET warp_enabled=0,src_len_frames=9600,transpose_semis=12 WHERE clip_id=7");
-    fixture.load(Precision::Float32);
+    fixture.load(Precision::Float32,&decoder);
     const auto compressed=fixture.render(8000,Precision::Float32);
     audio::WavReader reference(assets/"src16.wav");
     std::vector<float> source(19200);
@@ -3747,9 +3755,12 @@ void compressedPitchAndRecordingWarp() {
         const auto difference=compressed[i*2]-source[i*4];
         error+=difference*difference;
     }
-    check(fixture.session.problems().empty() && error/3000<0.00005 &&
-          std::all_of(compressed.begin()+9600,compressed.end(),[](double value){return value==0;}),
-          "octave transpose works with a progressive FLAC on an absolute clip clock");
+    for (const auto& problem : fixture.session.problems()) std::printf("progressive FLAC: %s\n",problem.c_str());
+    check(fixture.session.problems().empty() && fixture.session.clips()->underrunSamples()==0,
+          "the progressive FLAC decodes without source problems or underruns");
+    check(error/3000<0.00005,"progressive FLAC uses the octave-transposed PCM");
+    check(std::all_of(compressed.begin()+9600,compressed.end(),[](double value){return value==0;}),
+          "progressive FLAC is silent at its exact resampled End on an absolute clip clock");
 
     Fixture take;
     auto& takeDb=take.store->db();
