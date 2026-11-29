@@ -97,6 +97,18 @@ recording suites and the window suites pass on MSVC. GCC, Clang and macOS have n
   `adi_link_playback_tests` (fails on the base). **ui 4 of 4 passed.** Every recording suite passed,
   `linearTakeStartsAfterTheCountIn` and `recoveredTakeKeepsItsGaps` included, and this time
   `adi_ui_document_tests` passed whole.
+- **Head `463bfae3a` (all of round 2's code), mode all, slot 2, 02:45 to 03:41, both builds OK** (so the
+  app with `ui_main.cpp`'s line builds): **core 288 of 291 passed**, 3 failed; **ui 4 of 4 passed**. Every
+  recording suite passed; `dropoutsWhileRecordingAreSaid` printed its four sentences as meant. The three:
+  `adi_agent_log_tests` (competing child writers; it failed on the base `8681358a3` in round 1 too),
+  `adi_library_tests` (timeout; the base too, above), `adi_ui_document_tests` "opening yields to the owner
+  between slow plug-in loads" (the known load check, seen on other slots for other branches). Link and warp
+  passed this time.
+- The two alone, core with filter, 03:41 to 04:09 (same head): both failed again, under the same load
+  (eight sessions): `adi_agent_log_tests` the same three process checks; `adi_ui_document_tests` this time
+  a different check, "a new Freeze publishes its cache and configured tail in one step" (641 s against
+  451 s in the full run), and not the plug-in one. A check that moves from run to run is load. Neither
+  touches recording code. To settle on a quiet machine: both suites alone at this head.
 
 ### Read and found right (no change)
 
@@ -132,7 +144,20 @@ recording suites and the window suites pass on MSVC. GCC, Clang and macOS have n
   an export and an export during a take. That is the export/background-jobs stream's (its gate is one flag
   in the document); not built here.
 
+## Next round starts with
+
+1. On a quiet build PC: `adi_ui_document_tests`, `adi_agent_log_tests`, `adi_library_tests` alone at the
+   head, to close the load question.
+2. Optional, needs no ruling: the landing sentence for a recovered take says its gaps; a test through
+   `ProjectDocument::startTakeRecovery` would prove the words end to end (today proved in two halves:
+   `recoveredTakeKeepsItsGaps` for the gaps, `recordingGaps` shared by both landing paths, read).
+3. Otherwise the recording review's present steps are done; what is left waits on the director
+   (points 3 and 4 below) or on the window lane (parity row 29's cell, the mark on the clip).
+
 ## For win, when merging the chains
+
+- Round 2's commits are on **`local/review-recording-r2`** (it contains `local/review-recording`). Merge
+  that branch, not the round-1 one.
 
 - The earlier log advised keeping `9c9947fbf` (`basics/test-chain-2`) and dropping this chain's
   `379ed46fc`. The second reading (`ADI-local/review-of-the-three-reviews.md`, N2) shows that breaks
