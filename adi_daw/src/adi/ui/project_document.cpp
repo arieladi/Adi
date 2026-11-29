@@ -3696,6 +3696,11 @@ void ProjectDocument::process(const engine::AudioIo &io) noexcept {
     if (!rolling())
         playbackActivity_.release();
 }
+void ProjectDocument::processDropout(std::int64_t streamStart, std::int32_t frames) noexcept {
+    auto block = session_.beginRender();
+    block.processDropout(streamStart, frames, captureReady_.load(std::memory_order_acquire));
+    mailbox_.publish(session_.transport(), block.countInPosition());
+}
 RecordStates ProjectDocument::recordStates() const {
     RecordStates out;
     for (const auto &t : session_.model().tracks)
@@ -3993,6 +3998,9 @@ std::string recordingFailure(const engine::AudioRecordingResult &r) {
     case F::None: return {};
     case F::Overflow: return "the input came faster than it could be written, and the take was stopped";
     case F::MissingInput: return "the audio device did not deliver the input channels the track records from";
+    case F::UnmeasuredInputGap:
+        return "the driver reported missing input without a reliable frame count. The last verified audio ends at take frame " +
+               std::to_string(r.frames);
     case F::BlockSize: return "the audio device changed its block size while recording";
     case F::Discontinuity: return "the audio stream jumped while recording (a locate, a loop or a device change)";
     case F::Cancelled: return "the recording was cancelled";
@@ -4002,6 +4010,15 @@ std::string recordingFailure(const engine::AudioRecordingResult &r) {
     case F::PassLimit: return "the loop recorded more passes than a take can hold";
     }
     return r.error;
+}
+std::string recordingGapNotice(const engine::AudioRecordingResult &recorded) {
+    std::string notice;
+    for (const auto& gap : recorded.gaps()) {
+        notice += " " + std::to_string(gap.frames) + (gap.frames == 1 ? " frame" : " frames") +
+                  " of audio lost at take frame " + std::to_string(gap.sourceStartFrame) +
+                  " and replaced with silence.";
+    }
+    return notice;
 }
 std::string midiRecordingFailure(engine::MidiCaptureState state) {
     using State = engine::MidiCaptureState;
@@ -4030,7 +4047,8 @@ std::string recordedTakeMessage(std::size_t clips, const std::string &audioProbl
     return message;
 }
 std::string attachmentFailure(const engine::AudioRecordingResult &recorded, const std::string &error) {
-    return "Could not add the recorded take. " + error + "." + retainedCaptureLocation(recorded);
+    return "Could not add the recorded take. " + error + "." + recordingGapNotice(recorded) +
+           retainedCaptureLocation(recorded);
 }
 std::vector<recording::ClipIds> takeClipIds(RowIds &rows, const SnapshotReader &current,
                                            const engine::AudioRecordingResult &take) {
@@ -4290,6 +4308,7 @@ void ProjectDocument::landTake() {
         if (!audio->recoveryWarning().empty()) outcome.message += " " + audio->recoveryWarning();
         if (!audioProblem.empty())
             outcome.message += " Capture stopped because " + audioProblem + ".";
+        outcome.message += recordingGapNotice(*audio);
         landed_ = std::move(outcome);
         return;
     }
@@ -4412,6 +4431,7 @@ void ProjectDocument::pollTakePublication() {
         take.outcome.message = recordedTakeMessage(take.outcome.clips.size() + edit.midiLandings.size(), recordingFailure(take.recorded),
                                                    take.midiProblem, true, take.midi != nullptr);
         if (take.recorded.recovered()) take.outcome.message = "Recovered the interrupted audio recording.";
+        take.outcome.message += recordingGapNotice(take.recorded);
         if (!take.recorded.recoveryWarning().empty()) take.outcome.message += " " + take.recorded.recoveryWarning();
         const auto skippedAudioTracks = take.ids.size() - edit.placedAudioClips.size();
         if (skippedAudioTracks > 0) {

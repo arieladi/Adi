@@ -3067,6 +3067,77 @@ void loopClockAdmission(const std::filesystem::path &dir) {
           "SC-27: the restored authored clock provides the published loop bounds and immutable map");
     doc->release();
 }
+void deviceRecordingGap(const std::filesystem::path &dir, bool oversized) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "gap.adi", true, {}, error);
+    if (!doc)
+        throw std::runtime_error(error);
+    OpRequest arm;
+    arm.opType = "track.setArm";
+    arm.payload = {{"id", 4}, {"armed", true}};
+    if (!doc->ops().submit(arm).ok || !doc->synchronise())
+        throw std::runtime_error("could not arm the recording gap fixture");
+
+    constexpr std::int32_t granted = 64;
+    constexpr std::uint64_t rate = 48000;
+    device::DeviceCore driver;
+    if (!driver.open(*doc, static_cast<double>(rate), granted, granted).opened)
+        throw std::runtime_error("could not open the synthetic recording device");
+    doc->setInputChannels(1);
+    if (!doc->startRecording(0, 1, false))
+        throw std::runtime_error(doc->error());
+
+    std::array<float, granted + 1> input{}, left{}, right{};
+    const float *inputs[]{input.data()};
+    float *outputs[]{left.data(), right.data()};
+    const auto block = [&](float signal, std::int32_t frames, std::uint64_t start, int xruns) {
+        input.fill(signal);
+        const auto time = 1'000'000'000 + (start * 1'000'000'000 + rate / 2) / rate;
+        driver.process(outputs, 2, inputs, 1, frames, {}, {{time}, xruns});
+    };
+    block(0.125f, granted, 0, 0);
+    const auto missing = oversized ? granted + 1 : granted;
+    if (oversized) {
+        block(0.25f, missing, granted, 0);
+        check(driver.oversizeRefusals() == 1 &&
+                  std::all_of(left.begin(), left.end(), [](float value) { return value == 0.0f; }),
+              "a refused oversized driver block silences its entire output");
+    }
+    // In the xrun case there was no callback for B. The device reports the
+    // hardware start time of C and the incremented counter with its first PCM.
+    block(0.375f, granted, static_cast<std::uint64_t>(granted + missing), oversized ? 0 : 1);
+    doc->stopRecording();
+    driver.close();
+    const bool settled = doc->settleRecording();
+    const auto take = doc->takeLanded();
+    check(settled && take && take->ok && take->clips.size() == 1,
+          "the driver gap leaves one usable take including the later block");
+    if (!take || !take->ok || take->clips.size() != 1)
+        return;
+
+    SQLite::Statement path(doc->store().db(), "SELECT m.rel_path FROM audio_clips a JOIN media_files m "
+                                              "ON m.id=a.media_id WHERE a.clip_id=?");
+    path.bind(1, take->clips.front());
+    if (!path.executeStep())
+        throw std::runtime_error("recording gap take has no media");
+    audio::WavReader saved(media::projectFolder(doc->store()) / media::pathFromUtf8(path.getColumn(0).getString()));
+    std::array<float, granted * 3 + 1> pcm{};
+    const auto expected = static_cast<std::uint32_t>(granted * 2 + missing);
+    const auto frames = saved.read(pcm.data(), static_cast<std::uint32_t>(pcm.size()));
+    const bool exact = frames == expected && saved.frames() == expected &&
+        std::all_of(pcm.begin(), pcm.begin() + granted, [](float value) { return value == 0.125f; }) &&
+        std::all_of(pcm.begin() + granted, pcm.begin() + granted + missing, [](float value) { return value == 0.0f; }) &&
+        std::all_of(pcm.begin() + granted + missing, pcm.begin() + expected, [](float value) { return value == 0.375f; });
+    if (!exact)
+        std::printf("%s: WAV has %llu frames, sample %d is %.3f, status \"%s\"\n",
+                    oversized ? "oversized B" : "missing B", static_cast<unsigned long long>(saved.frames()),
+                    granted, static_cast<double>(pcm[granted]), take->message.c_str());
+    check(exact, oversized ? "oversized B is replaced by 65 frames of silence between A and C"
+                           : "missing B is replaced by 64 frames of silence between A and C");
+    check(take->message.find(std::to_string(missing) + " frames") != std::string::npos &&
+              take->message.find("take frame 64") != std::string::npos,
+          "the recording reports the exact missing length and take position");
+}
 void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = false) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "loop.adi", true, {}, error);
@@ -6232,6 +6303,18 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--recording-gap-only") {
+        try {
+            test::TempDirectory xrun("ui_document", "recording-gap-xrun");
+            test::TempDirectory oversized("ui_document", "recording-gap-oversized");
+            deviceRecordingGap(xrun.path(), false);
+            deviceRecordingGap(oversized.path(), true);
+        } catch (const std::exception &error) {
+            check(false, error.what());
+        }
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--export-gate-only") {
         test::TempDirectory directory("ui_document", "export-gate");
         exportDocumentGate(directory.path());
@@ -6339,6 +6422,10 @@ int main(int argc, char **argv) {
         refusedRecordingKeepsAudio(refusedPublicationDir.path());
         test::TempDirectory loopClockDir("ui_document", "loop-clock-admission");
         loopClockAdmission(loopClockDir.path());
+        test::TempDirectory xrunDir("ui_document", "recording-gap-xrun");
+        deviceRecordingGap(xrunDir.path(), false);
+        test::TempDirectory oversizedDir("ui_document", "recording-gap-oversized");
+        deviceRecordingGap(oversizedDir.path(), true);
         test::TempDirectory loopDir("ui_document", "loop");
         loopRecord(loopDir.path());
         test::TempDirectory changedLoopClockDir("ui_document", "changed-loop-clock");

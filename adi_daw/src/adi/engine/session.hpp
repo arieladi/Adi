@@ -398,6 +398,7 @@ public:
         /// Driver-only capture of performed edges and run-local source edits.
         void observeLaunchCapture(LaunchCaptureBuffer& capture) noexcept { launchCapture_ = &capture; }
         bool process(const AudioIo&, bool captureRecording = true) noexcept;
+        void processDropout(std::int64_t streamStart, std::int32_t frames, bool captureRecording = true) noexcept;
     private:
         friend class Session;
         explicit RenderBlock(Session&) noexcept;
@@ -433,6 +434,7 @@ public:
     void prepareWithGraphWorkers(double sampleRate, std::int32_t maxFrames,
                                  std::uint32_t workers, std::int32_t minimumFrames);
     void process(const AudioIo& io) noexcept override;
+    void processDropout(std::int64_t streamStart, std::int32_t frames) noexcept override;
     /// Isolated render driver. May wait for remote DSP and returns a named failure.
     [[nodiscard]] std::string renderOfflineBlock(const AudioIo&);
     void release() override;

@@ -106,6 +106,7 @@ bool AudioRecordingResult::hasAttachableAudio()const noexcept {
     case RecordingFailure::MissingInput:
     case RecordingFailure::BlockSize:
     case RecordingFailure::Discontinuity:
+    case RecordingFailure::UnmeasuredInputGap:
     case RecordingFailure::PassLimit:return finalizedPrefix_;
     default:return false;
     }
@@ -136,6 +137,9 @@ std::error_code AudioRecordingResult::discard() {
 }
 namespace {
 constexpr std::uint32_t kMainChannelBase = 64;
+// The low bits identify the logical take frame. The high bit marks missing
+// physical input when another source (such as Main Mix) still contributed PCM.
+constexpr auto kInputGap = std::uint64_t{1} << 63;
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free && std::atomic<std::int64_t>::is_always_lock_free);
 static_assert(std::atomic<RecordingFailure>::is_always_lock_free);
 class WaveSink final:public AudioRecordingSink {
@@ -172,7 +176,9 @@ struct Job {
     std::vector<std::unique_ptr<AudioRecordingSink>> writers;
     std::vector<std::vector<float>> output;
     std::vector<float> ring,readBuffer;
+    std::vector<std::uint64_t> ringStamp;
     std::atomic<std::uint64_t> written{0},read{0};
+    std::atomic<std::uint64_t> logicalWritten{0};
     std::atomic<std::int64_t> firstSample{-1};
     RecordingPunchWindow punchWindow; // written once before publishing the first captured frames
     std::atomic<RecordingFailure> failure{RecordingFailure::None};
@@ -196,6 +202,7 @@ struct Job {
     std::optional<std::uint64_t> verifiedClockGeneration;
     std::vector<RecordedPass> passes; // sized before publication, never grown here
     std::size_t passCount=0;
+    std::vector<RecordedGap> gaps; // writer only, moved after completion
     void fail(RecordingFailure value)noexcept{auto expected=RecordingFailure::None;failure.compare_exchange_strong(expected,value,std::memory_order_relaxed);}
     ~Job() {
         stopWriter.store(true,std::memory_order_release);
@@ -312,38 +319,72 @@ struct Job {
         if (now >= nextPreview)
             publishPreview(now);
     }
+    void writeBlock(std::uint32_t frames) {
+        for(std::size_t target=0;target<writers.size();++target) {
+            const auto& mapping=mappings[target];auto& values=output[target];
+            for(std::uint32_t frame=0;frame<frames;++frame)for(std::size_t channel=0;channel<mapping.size();++channel)
+                values[static_cast<std::size_t>(frame)*mapping.size()+channel]=readBuffer[static_cast<std::size_t>(frame)*inputChannels.size()+mapping[channel]];
+            writers[target]->write(std::span<const float>(values.data(),static_cast<std::size_t>(frames)*mapping.size()),frames);
+        }
+        appendPreview(frames);
+    }
+    void writeRecoveryStart() {
+        if(!recovery)return;
+        auto warning=recording_recovery::writeStart(
+            directory,recovery->plan.recordingId,firstSample.load(std::memory_order_relaxed),punchWindow);
+        if(!warning.empty())recoveryWarning=std::move(warning);
+    }
+    void markGap(std::uint64_t start,std::uint32_t frames) {
+        if(!gaps.empty() && gaps.back().sourceStartFrame+gaps.back().frames==start)
+            gaps.back().frames+=frames;
+        else
+            gaps.push_back({start,frames});
+    }
     void run()noexcept {
         bool drained=false;
         try {
+            std::uint64_t saved=0;
             while(true) {
-                auto head=written.load(std::memory_order_acquire);
                 const auto tail=read.load(std::memory_order_relaxed);
+                // The callback publishes PCM before the logical extent. Read
+                // the logical extent first so queued PCM never looks like a gap.
+                const bool stopping=stopWriter.load(std::memory_order_acquire);
+                const auto logicalEnd=logicalWritten.load(std::memory_order_acquire);
+                const auto head=written.load(std::memory_order_acquire);
                 if(head==tail) {
-                    if(!stopWriter.load(std::memory_order_acquire)) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                        continue;
-                    }
-                    // Stop is published after the callback quiesces. The first
-                    // read of written may predate that callback's final block.
-                    head=written.load(std::memory_order_acquire);
-                    if(head==tail)break;
+                    if(logicalEnd>saved) {
+                        if(saved==0)writeRecoveryStart();
+                        const auto frames=static_cast<std::uint32_t>(std::min<std::uint64_t>(4096,logicalEnd-saved));
+                        std::fill_n(readBuffer.data(),static_cast<std::size_t>(frames)*inputChannels.size(),0.f);
+                        writeBlock(frames);
+                        markGap(saved,frames);
+                        saved+=frames;
+                    } else if(stopping)break;
+                    else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    continue;
                 }
-                const auto frames=static_cast<std::uint32_t>(std::min<std::uint64_t>(4096,head-tail));
-                if(tail==0 && recovery) {
-                    auto warning=recording_recovery::writeStart(
-                        directory,recovery->plan.recordingId,firstSample.load(std::memory_order_relaxed),punchWindow);
-                    if(!warning.empty())recoveryWarning=std::move(warning);
+                if(saved==0)writeRecoveryStart();
+                const auto stamp=ringStamp[static_cast<std::size_t>(tail%spec.ringFrames)];
+                const auto sourceStart=stamp&~kInputGap;
+                if(sourceStart>saved) {
+                    const auto frames=static_cast<std::uint32_t>(std::min<std::uint64_t>(4096,sourceStart-saved));
+                    std::fill_n(readBuffer.data(),static_cast<std::size_t>(frames)*inputChannels.size(),0.f);
+                    writeBlock(frames);
+                    markGap(saved,frames);
+                    saved+=frames;
+                    continue;
                 }
+                if(sourceStart<saved)throw std::runtime_error("recording queue lost its take position");
+                const auto limit=static_cast<std::uint32_t>(std::min<std::uint64_t>(4096,head-tail));
+                std::uint32_t frames=1;
+                while(frames<limit && ringStamp[static_cast<std::size_t>((tail+frames)%spec.ringFrames)]==stamp+frames)
+                    ++frames;
                 for(std::uint32_t frame=0;frame<frames;++frame)for(std::size_t channel=0;channel<inputChannels.size();++channel)
                     readBuffer[static_cast<std::size_t>(frame)*inputChannels.size()+channel]=ring[static_cast<std::size_t>((tail+frame)%spec.ringFrames)*inputChannels.size()+channel];
                 read.store(tail+frames,std::memory_order_release);
-                for(std::size_t target=0;target<writers.size();++target) {
-                    const auto& mapping=mappings[target];auto& values=output[target];
-                    for(std::uint32_t frame=0;frame<frames;++frame)for(std::size_t channel=0;channel<mapping.size();++channel)
-                        values[static_cast<std::size_t>(frame)*mapping.size()+channel]=readBuffer[static_cast<std::size_t>(frame)*inputChannels.size()+mapping[channel]];
-                    writers[target]->write(std::span<const float>(values.data(),static_cast<std::size_t>(frames)*mapping.size()),frames);
-                }
-                appendPreview(frames);
+                writeBlock(frames);
+                if(stamp&kInputGap)markGap(saved,frames);
+                saved+=frames;
             }
             drained=true;
         } catch(...) {
@@ -356,13 +397,14 @@ struct Job {
         done.store(true,std::memory_order_release);
     }
     struct Capture {
-        std::uint64_t head;
+        std::uint64_t head, source;
         std::int64_t position;
         std::uint32_t frames;
+        bool dropout, finishAtUnmeasuredGap;
     };
     std::optional<Capture> prepareCapture(const AudioIo& io,const Transport& transport,RecordingPunch punch,
                                           const RecordingPunchWindow& window,const TempoMap* clock,
-                                          std::uint64_t clockGeneration) noexcept {
+                                          std::uint64_t clockGeneration,bool dropout=false) noexcept {
         if(failure.load(std::memory_order_relaxed)!=RecordingFailure::None || transportEnded.load(std::memory_order_relaxed))return std::nullopt;
         if(begun && !spec.loop && window!=punchWindow){fail(RecordingFailure::Discontinuity);return std::nullopt;}
         if(!transport.playing() || punch==RecordingPunch::After) {
@@ -374,18 +416,42 @@ struct Job {
             return std::nullopt;
         }
         if(io.frames==0)return std::nullopt;
-        if(io.frames<0 || static_cast<std::uint32_t>(io.frames)>spec.maxFrames){fail(RecordingFailure::BlockSize);return std::nullopt;}
-        const auto frames=static_cast<std::uint32_t>(io.frames);
-        for (std::size_t index = 0; index < physicalChannels; ++index) {
-            const auto channel = inputChannels[index];
-            if (!io.in || io.numIn <= 0 || channel >= static_cast<std::uint32_t>(io.numIn) || !io.in[channel]) {
-                fail(RecordingFailure::MissingInput);
-                return std::nullopt;
-            }
+        if(io.frames<0 || (!dropout && static_cast<std::uint32_t>(io.frames)>spec.maxFrames)) {
+            fail(RecordingFailure::BlockSize);
+            return std::nullopt;
         }
+        auto frames=static_cast<std::uint32_t>(io.frames);
         const auto position=spec.loop?transport.sampleAt(0):transport.position();
         if(position<0 || io.streamTimeSamples<0 || io.streamTimeSamples>std::numeric_limits<std::int64_t>::max()-frames ||
            (begun && (position!=nextTimeline || io.streamTimeSamples!=nextStream))){fail(RecordingFailure::Discontinuity);return std::nullopt;}
+        bool finishAtUnmeasuredGap=false;
+        if(physicalChannels>0 && !dropout) {
+            if(io.unmeasuredInputGap) {
+                fail(RecordingFailure::UnmeasuredInputGap);
+                return std::nullopt;
+            }
+            bool needsInput=io.inputLoss.frames.empty();
+            if(!io.inputLoss.frames.empty())for(std::uint32_t frame=0;frame<frames;++frame) {
+                const auto loss=io.inputLoss.at(io.streamTimeSamples+frame);
+                if(loss==InputLoss::Unmeasured) {
+                    frames=frame;
+                    finishAtUnmeasuredGap=true;
+                    break;
+                }
+                needsInput=needsInput || loss==InputLoss::None;
+            }
+            if(frames==0) {
+                fail(RecordingFailure::UnmeasuredInputGap);
+                return std::nullopt;
+            }
+            if(needsInput)for(std::size_t index=0;index<physicalChannels;++index) {
+                const auto channel=inputChannels[index];
+                if(!io.in || io.numIn<=0 || channel>=static_cast<std::uint32_t>(io.numIn) || !io.in[channel]) {
+                    fail(RecordingFailure::MissingInput);
+                    return std::nullopt;
+                }
+            }
+        }
         if(spec.loop) {
             if(!transport.looping() || transport.loopBegin()!=spec.loop->beginSample || transport.loopEnd()!=spec.loop->endSample ||
                (begun && transport.revision()!=transportRevision)){fail(RecordingFailure::Discontinuity);return std::nullopt;}
@@ -416,26 +482,35 @@ struct Job {
             fail(RecordingFailure::Discontinuity);return std::nullopt;
         }
         const auto head=written.load(std::memory_order_relaxed),tail=read.load(std::memory_order_acquire);
-        if(head>std::numeric_limits<std::uint64_t>::max()-frames || head-tail+frames>spec.ringFrames){fail(RecordingFailure::Overflow);return std::nullopt;}
-        return Capture{head, position, frames};
+        const auto source=logicalWritten.load(std::memory_order_relaxed);
+        if(source>kInputGap-1-frames){fail(RecordingFailure::Overflow);return std::nullopt;}
+        return Capture{head,source,position,frames,dropout || head-tail+frames>spec.ringFrames,finishAtUnmeasuredGap};
     }
-    void copyInput(const Capture& slice, const float* const* samples, std::uint32_t sourceBase,
-                   std::size_t first, std::size_t end) noexcept {
-        if (first == end)
-            return;
-        for (std::uint32_t frame = 0; frame < slice.frames; ++frame) {
-            const auto offset = static_cast<std::size_t>((slice.head + frame) % spec.ringFrames) * inputChannels.size();
-            for (auto channel = first; channel < end; ++channel)
-                ring[offset + channel] = samples[inputChannels[channel] - sourceBase][frame];
+    void stagePhysical(const Capture& slice, const AudioIo& io) noexcept {
+        const bool marked=physicalChannels>0 && !io.inputLoss.frames.empty();
+        for(std::uint32_t frame=0;frame<slice.frames;++frame) {
+            const auto slot=static_cast<std::size_t>((slice.head+frame)%spec.ringFrames);
+            const auto offset=slot*inputChannels.size();
+            const bool missing=marked && io.inputLoss.at(io.streamTimeSamples+frame)==InputLoss::Missing;
+            ringStamp[slot]=(slice.source+frame)|(missing?kInputGap:0);
+            for(std::size_t channel=0;channel<physicalChannels;++channel)
+                ring[offset+channel]=missing?0.f:io.in[inputChannels[channel]][frame];
+        }
+    }
+    void stageMain(const Capture& slice) noexcept {
+        for(std::uint32_t frame=0;frame<slice.frames;++frame) {
+            const auto offset=static_cast<std::size_t>((slice.head+frame)%spec.ringFrames)*inputChannels.size();
+            for(auto channel=physicalChannels;channel<inputChannels.size();++channel)
+                ring[offset+channel]=mainOutput[inputChannels[channel]-kMainChannelBase][frame];
         }
     }
     void publishCapture(const Capture& slice, const AudioIo& io, const Transport& transport,
                         const RecordingPunchWindow& window) noexcept {
-        const auto [head, position, frames] = slice;
+        const auto [head,source,position,frames,dropout,finishAtUnmeasuredGap]=slice;
         if(spec.loop)for(std::int64_t offset=0;offset<frames;) {
             const auto at=transport.sampleAt(offset),count=transport.contiguousFrames(offset,frames-offset);
             if(passCount==0 || passes[passCount-1].timelineEndSample!=at)
-                passes[passCount++]={head+static_cast<std::uint64_t>(offset),0,at,at};
+                passes[passCount++]={source+static_cast<std::uint64_t>(offset),0,at,at};
             auto& pass=passes[passCount-1];pass.frames+=static_cast<std::uint64_t>(count);pass.timelineEndSample=at+count;offset+=count;
         }
         if(!begun){
@@ -443,7 +518,9 @@ struct Job {
             firstSample.store(position,std::memory_order_relaxed);transportRevision=transport.revision();begun=true;
         }
         nextTimeline=spec.loop?transport.sampleAt(frames):position+frames;nextStream=io.streamTimeSamples+frames;
-        written.store(head+frames,std::memory_order_release);
+        if(!dropout)written.store(head+frames,std::memory_order_release);
+        logicalWritten.store(source+frames,std::memory_order_release);
+        if(finishAtUnmeasuredGap)fail(RecordingFailure::UnmeasuredInputGap);
     }
 };
 struct State final:Sequenced {std::shared_ptr<Job> job;};
@@ -546,7 +623,7 @@ struct AudioInputRecorder::Impl {
 AudioInputRecorder::AudioInputRecorder():impl_(std::make_unique<Impl>()){}
 AudioInputRecorder::~AudioInputRecorder()=default;
 bool AudioInputRecorder::pending()const noexcept{return static_cast<bool>(impl_->job);}
-std::uint64_t AudioInputRecorder::acceptedFrames()const noexcept{return impl_->job?impl_->job->written.load(std::memory_order_acquire):0;}
+std::uint64_t AudioInputRecorder::acceptedFrames()const noexcept{return impl_->job?impl_->job->logicalWritten.load(std::memory_order_acquire):0;}
 std::shared_ptr<const AudioRecordingPreview> AudioInputRecorder::preview()const noexcept {
     return impl_->job ? impl_->job->latestPreview() : nullptr;
 }
@@ -577,9 +654,11 @@ bool AudioInputRecorder::start(const AudioRecordingSpec& spec,std::string& error
             } else
                 channels.insert(target.channels.begin(),target.channels.end());
         }
-        if(static_cast<std::uint64_t>(spec.ringFrames)*channels.size()*sizeof(float)>256ULL*1024*1024)throw std::runtime_error("recording ring exceeds memory bound");
+        const auto ringFrameBytes=channels.size()*sizeof(float)+sizeof(std::uint64_t);
+        if(static_cast<std::uint64_t>(spec.ringFrames)*ringFrameBytes>256ULL*1024*1024)throw std::runtime_error("recording ring exceeds memory bound");
         job->trackIds.assign(targetIds.begin(),targetIds.end());
         job->inputChannels.assign(channels.begin(),channels.end());job->ring.resize(static_cast<std::size_t>(spec.ringFrames)*channels.size());job->readBuffer.resize(4096*channels.size());
+        job->ringStamp.resize(spec.ringFrames);
         job->physicalChannels = channels.size();
         if (!job->resamplingTracks.empty()) {
             std::sort(job->resamplingTracks.begin(), job->resamplingTracks.end());
@@ -625,13 +704,14 @@ std::optional<AudioRecordingResult> AudioInputRecorder::poll(bool deviceStopped)
     if(!job->done.load(std::memory_order_acquire))return {};
     if(job->worker.joinable())job->worker.join();
     AudioRecordingResult result;result.failure=job->failure.load(std::memory_order_acquire);result.sampleRate=job->spec.sampleRate;
-    result.frames=job->written.load(std::memory_order_acquire);result.startSample=job->firstSample.load(std::memory_order_acquire);result.tracks=job->tracks;
+    result.frames=job->logicalWritten.load(std::memory_order_acquire);result.startSample=job->firstSample.load(std::memory_order_acquire);result.tracks=job->tracks;
     result.placementOffsetSamples=job->spec.placementOffsetSamples;
     result.finalizedPrefix_=job->finalized;
     result.sourceProject_=job->spec.sourceProject;
     result.loop_=job->spec.loop;
     result.punchWindow_=job->punchWindow;
     result.passes_.assign(job->passes.begin(),job->passes.begin()+static_cast<std::ptrdiff_t>(job->passCount));
+    result.gaps_=std::move(job->gaps);
     if(job->discardRequested) {
         result.failure=RecordingFailure::Cancelled;
     } else if(job->writerError) {
@@ -651,6 +731,7 @@ std::optional<AudioRecordingResult> AudioInputRecorder::poll(bool deviceStopped)
         case RecordingFailure::MissingInput:result.error="A selected recording input is unavailable";break;
         case RecordingFailure::BlockSize:result.error="Audio callback exceeds the recording block size";break;
         case RecordingFailure::Discontinuity:result.error="Recording stopped at a transport or stream discontinuity";break;
+        case RecordingFailure::UnmeasuredInputGap:result.error="Recording stopped at a hardware input gap of unknown length";break;
         case RecordingFailure::Cancelled:result.error="Recording cancelled";break;
         case RecordingFailure::Io:result.error="Recording writer failed";break;
         case RecordingFailure::NoFrames:result.error="No audio was recorded";break;
@@ -687,11 +768,20 @@ std::span<const std::int64_t> AudioInputRecorder::capture(const AudioIo& io,cons
         return {};
     }
     if (const auto slice = job.prepareCapture(io, transport, punch, window, clock, clockGeneration)) {
-        job.copyInput(*slice, io.in, 0, 0, job.physicalChannels);
+        if(!slice->dropout)job.stagePhysical(*slice,io);
         job.publishCapture(*slice, io, transport, window);
         return job.trackIds;
     }
     return {};
+}
+void AudioInputRecorder::captureDropout(const AudioIo& io,const Transport& transport,
+                                       RecordingPunch punch,const RecordingPunchWindow& window,
+                                       const TempoMap* clock,std::uint64_t clockGeneration) noexcept {
+    SnapshotPublisher<State>::AudioRead state(*impl_->published);
+    if(!state.valid() || !state->job)return;
+    auto& job=*state->job;
+    if(const auto slice=job.prepareCapture(io,transport,punch,window,clock,clockGeneration,true))
+        job.publishCapture(*slice,io,transport,window);
 }
 AudioInputRecorder::SliceResult AudioInputRecorder::captureAndRender(
     const AudioIo& io, const Transport& transport, RecordingPunch punch, const RecordingPunchWindow& window,
@@ -705,9 +795,13 @@ AudioInputRecorder::SliceResult AudioInputRecorder::captureAndRender(
     const auto slice = job.prepareCapture(io, transport, punch, window, clock, clockGeneration);
     if (!slice)
         return {render.process(render.context, {}, {}, nullptr), false};
+    if (slice->dropout) {
+        job.publishCapture(*slice,io,transport,window);
+        return {render.process(render.context,job.trackIds,job.resamplingTracks,nullptr),true};
+    }
     // Physical buffers may alias the device's outputs. Stage them before render
     // but publish nothing until every source for this slice has been copied.
-    job.copyInput(*slice, io.in, 0, 0, job.physicalChannels);
+    job.stagePhysical(*slice,io);
     if (job.resamplingTracks.empty()) {
         job.publishCapture(*slice, io, transport, window);
         return {render.process(render.context, job.trackIds, {}, nullptr), true};
@@ -720,8 +814,7 @@ AudioInputRecorder::SliceResult AudioInputRecorder::captureAndRender(
         job.fail(RecordingFailure::MissingInput);
         return {false, false};
     }
-    const std::array<const float*, 2> stereo{job.mainOutput[0], job.mainOutput[1]};
-    job.copyInput(*slice, stereo.data(), kMainChannelBase, job.physicalChannels, job.inputChannels.size());
+    job.stageMain(*slice);
     job.publishCapture(*slice, io, transport, window);
     return {true, true};
 }
