@@ -406,6 +406,8 @@ int main() {
         compressedDropPreview(temp.path() / "mp3", fixtures / "decode/tone.mp3");
         compressedDropPreview(temp.path() / "mp3-no-xing", fixtures / "pcm_stream/no-xing.mp3");
         compressedDropPreview(temp.path() / "flac-44100", fixtures / "decode/tone24.flac", 44100);
+        compressedDropPreview(temp.path() / "ogg-vorbis", fixtures / "pcm_stream/long.ogg");
+        compressedDropPreview(temp.path() / "ogg-flac", fixtures / "pcm_stream/tone-flac.oga");
     } catch (const std::exception& error) {
         std::printf("FAIL %s\n", error.what());
         ++failures;

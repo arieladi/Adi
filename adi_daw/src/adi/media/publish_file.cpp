@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <thread>
 #include <array>
 #include <cstring>
@@ -22,8 +23,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 #else
-#include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/file.h>
@@ -378,6 +380,32 @@ class NativeReadBuffer final : public std::streambuf {
 public:
     explicit NativeReadBuffer(NativeOwner& file) : file_{std::exchange(file.value, invalidFile)} {}
 
+    detail::NativeReadFile takeFile(std::error_code& error) noexcept {
+#if defined(_WIN32)
+        const auto fd = _open_osfhandle(reinterpret_cast<std::intptr_t>(file_.value), _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+        if (fd < 0) {
+            error = {errno, std::generic_category()};
+            return {};
+        }
+        file_.value = invalidFile; // the CRT descriptor owns the checked HANDLE
+        auto* stream = _fdopen(fd, "rb");
+        if (!stream) {
+            error = {errno, std::generic_category()};
+            _close(fd);
+            return {};
+        }
+#else
+        auto* stream = ::fdopen(file_.value, "rb");
+        if (!stream) {
+            error = {errno, std::generic_category()};
+            return {};
+        }
+        file_.value = invalidFile; // stdio owns the checked descriptor
+#endif
+        error.clear();
+        return detail::NativeReadFile(stream);
+    }
+
 private:
     int_type underflow() override {
         if (gptr() != egptr()) return traits_type::to_int_type(*gptr());
@@ -421,6 +449,16 @@ private:
 class NativeReadStream final : public std::istream {
 public:
     explicit NativeReadStream(NativeOwner& file) : std::istream(nullptr), buffer_(file) { rdbuf(&buffer_); }
+
+    detail::NativeReadFile takeFile(std::error_code& error) {
+        clear();
+        seekg(0);
+        if (!*this) {
+            error = std::make_error_code(std::errc::io_error);
+            return {};
+        }
+        return buffer_.takeFile(error);
+    }
 
 private:
     NativeReadBuffer buffer_;
@@ -597,6 +635,21 @@ std::unique_ptr<std::istream> openReadStreamAtRevision(const fs::path& path, con
         return {};
     }
     return std::make_unique<NativeReadStream>(file);
+}
+
+detail::NativeReadFile detail::takeNativeReadFile(std::unique_ptr<std::istream>& input, std::error_code& error) {
+    if (audio::onAudioThread) {
+        error = std::make_error_code(std::errc::operation_not_permitted);
+        return {};
+    }
+    auto* native = dynamic_cast<NativeReadStream*>(input.get());
+    if (!native) {
+        error = std::make_error_code(std::errc::invalid_argument);
+        return {};
+    }
+    auto file = native->takeFile(error);
+    input.reset();
+    return file;
 }
 
 namespace {

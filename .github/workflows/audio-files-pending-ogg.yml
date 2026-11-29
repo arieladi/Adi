@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+name: Pending Ogg audio verification
+on:
+  push:
+    branches: [verify/audio-files-pending-ogg-msvc]
+permissions:
+  contents: read
+concurrency:
+  group: audio-files-pending-ogg-${{ github.sha }}
+  cancel-in-progress: true
+jobs:
+  msvc:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      CXXFLAGS: /bigobj
+      MSYS2_ENV_CONV_EXCL: CXXFLAGS
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: s
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Check the local test filesystem
+        shell: pwsh
+        run: Get-Volume -DriveLetter C | Select-Object DriveLetter,FileSystemType,DriveType | Format-List
+      - name: Fetch pinned dependencies
+        run: bash s/adi_daw/tools/fetch_external.sh
+      - name: Build and test pending audio with MSVC warnings as errors
+        run: |
+          set -euo pipefail
+          test "$(git -C s rev-parse HEAD)" = "$GITHUB_SHA"
+          build="C:/b/ogg-${GITHUB_RUN_ID}"
+          test_temp="C:/b/ogg-temp-${GITHUB_RUN_ID}"
+          mkdir -p "$test_temp"
+          cmake -S s/adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=OFF -DADI_WITH_PD=ON -DADI_WERROR=ON
+          cmake --build "$build" --parallel 4 --target adi_pending_arrangement_tests adi_pending_waveform_tests adi_decode_tests adi_pcm_stream_tests adi_progressive_decode_tests
+          TEMP="$test_temp" TMP="$test_temp" ctest --test-dir "$build" --output-on-failure --no-tests=error --timeout 300 -R '^adi_(pending_(arrangement|waveform)|decode|pcm_stream|progressive_decode)_tests$'
+  full-headless:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned dependencies
+        run: bash adi_daw/tools/fetch_external.sh --build-only
+      - name: Build the entire headless set
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          build="$RUNNER_TEMP/adi-pending-ogg"
+          cmake -S adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS_DEBUG=-g0 -DADI_WITH_JUCE=OFF -DADI_WITH_PD=ON -DADI_WERROR=ON
+          cmake --build "$build" --parallel 4
+      - name: Run the entire headless set except performance tests
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/adi-pending-ogg"
+          test_temp="$RUNNER_TEMP/adi-pending-ogg-tmp"
+          mkdir -p "$test_temp"
+          TMPDIR="$test_temp" ctest --test-dir "$build" --output-on-failure --no-tests=error --parallel 4 -LE performance

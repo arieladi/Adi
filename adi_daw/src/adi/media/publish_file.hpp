@@ -7,6 +7,7 @@
 #include <functional>
 #include <cstdint>
 #include <compare>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <string>
@@ -57,6 +58,16 @@ struct FileRevisionDigest {
 /// expected revision. The caller owns the stream. Later edits are still possible.
 [[nodiscard]] std::unique_ptr<std::istream> openReadStreamAtRevision(const std::filesystem::path&,
                                                                     const FileRevision&, std::error_code&);
+namespace detail {
+struct CloseReadFile {
+    void operator()(std::FILE* file) const noexcept { std::fclose(file); }
+};
+using NativeReadFile = std::unique_ptr<std::FILE, CloseReadFile>;
+// For codecs that require stdio. Rewind and transfer the native descriptor
+// from openReadStreamAtRevision without reopening the path.
+[[nodiscard]] NativeReadFile takeNativeReadFile(std::unique_ptr<std::istream>&, std::error_code&);
+}
+
 // Roll back one exposed publication only when a Windows DELETE handle proves
 // its expected identity. The handle denies concurrent opens/rename/delete and
 // never follows a final reparse point. Missing paths are already clean.
