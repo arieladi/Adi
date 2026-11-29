@@ -175,7 +175,8 @@ struct Fixture {
     int loads = 0;
     std::int64_t clock = 0;
     explicit Fixture(Precision width, bool midi = false, bool automated = false, std::int32_t maxFrames = 64,
-                     bool pedal = false, bool delayProbe = false) : precision(width) {
+                     bool pedal = false, bool delayProbe = false,
+                     std::optional<std::int64_t> mixedLoopEnd = {}) : precision(width) {
         StoreError error{};
         store = Store::createEmpty(directory.path() / "project.adi", error);
         require(static_cast<bool>(store), "create native gesture project");
@@ -218,7 +219,18 @@ struct Fixture {
                 return std::vector<Node*>{};
             });
         }
-        SessionSpec spec; spec.sampleRate = 48000; spec.maxFrames = maxFrames; spec.precision = width;
+        if (mixedLoopEnd) {
+            store->db().exec("UPDATE project SET sample_rate=44100;"
+                             "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(5765760,60)");
+            OpRequest brace;
+            brace.opType="transport.setLoop";
+            brace.payload={{"on",true},{"start",0},{"end",*mixedLoopEnd}};
+            require(OpJournal(*store).commit(brace).ok,"save the actual mixed-step Arrangement brace");
+            store.reset();
+            store=Store::open(directory.path()/"project.adi",error);
+            require(static_cast<bool>(store),"reopen the mixed-step Arrangement brace");
+        }
+        SessionSpec spec; spec.sampleRate = mixedLoopEnd ? 44100 : 48000; spec.maxFrames = maxFrames; spec.precision = width;
         require(session.load(*store, [this, midi](const DeviceRequest&, std::string&) {
             ++loads; return std::make_unique<Device>(probe, store->db().getHandle(), midi);
         }, spec), "load native gesture Session: " + session.error());
@@ -1306,12 +1318,58 @@ void countInAcrossGesture(Precision precision) {
     f.session.transport().play(false);
 }
 
+void exactLoopThroughMixedStepPreview(Precision precision) {
+    constexpr auto quarter=textproj::kPPQ;
+    constexpr std::int64_t after=70'928, step=22'050, exact=22'593, rate=44'100;
+    static_assert(2*after*rate==(2*(exact-step)-1)*quarter);
+    for (const int delta : {-1,0,1}) {
+        const auto ticks=quarter+after+delta;
+        const auto end=step+((ticks-quarter)*rate+quarter/2)/quarter;
+        Fixture f(precision,true,false,64,false,false,ticks);
+        const auto authored=digestProject(*f.store).text;
+        const auto renderControl=[&](const std::string& label) {
+            {
+                auto block=f.session.beginRender();
+                require(block.startPlayback(0),"start rolling on the prepared brace");
+            }
+            auto& transport=f.session.transport();
+            transport.locate(end-2);
+            const auto before=transport.loopEnd();
+            f.block(0,0,false,label);
+            std::printf("Mixed-step structural %s delta %d: End %lld, after %lld, expected %lld/62\n",
+                        label.c_str(),delta,static_cast<long long>(before),static_cast<long long>(transport.position()),
+                        static_cast<long long>(end));
+            check(transport.looping() && before==end && transport.position()==62,
+                  label+" keeps the exclusive physical End and exact crossed loop");
+        };
+        renderControl("published Arrangement");
+        const auto* before=f.session.graph().renderedTransportState();
+        auto clip=f.begin(g::clipLoopProducer(4),g::Strategy::Structural);
+        f.update(*clip,std::make_unique<g::ClipLoopInput>(true,0,48048),"publish structural MIDI clip loop");
+        require(clip->state()==g::State::Previewed,"the structural preview really publishes a transport generation");
+        renderControl("structural preview");
+        check(f.session.graph().renderedTransportState()!=before,
+              "the driver adopts the structural preview graph before crossing the boundary");
+        f.cancel(*clip,"cancel structural preview");
+        renderControl("restored Arrangement");
+        check(digestProject(*f.store).text==authored,"structural preview and cancellation preserve the saved brace and tempo");
+    }
+}
+
 } // namespace
-int main() {
+int main(int argc,char** argv) {
+    if (argc==2 && std::string_view(argv[1])=="--mixed-step-preview") {
+        try {
+            exactLoopThroughMixedStepPreview(Precision::Float32);
+            exactLoopThroughMixedStepPreview(Precision::Float64);
+        } catch (const std::exception& exception) { check(false,exception.what()); }
+        std::printf("gesture playback: %d checks, %d failures\n",checks,failures);
+        return failures ? 1 : 0;
+    }
     for (const auto precision : {Precision::Float32, Precision::Float64}) {
         try { trackDelay(precision); }
         catch (const std::exception& exception) { check(false, std::string("unexpected Track Delay fixture exception: ") + exception.what()); }
-        try { hardwareThroughStructure(precision); scalars(precision); relativeScalars(precision); relativeScalarAtomicFailure(precision); relativeScalarForeign(precision); switches(precision); foreignAndCommit(precision); structure(precision); automationPreview(precision); largeBlockPreview(precision); firstScalarOverAutomation(precision); pedalAcrossPreview(precision); linkAcrossGesture(precision); performedTempoAcrossGesture(precision); countInAcrossGesture(precision); retainedRefusal(precision); nativeMaterialGuard(precision); idleDrainReadsNoImage(precision); referenceAndCue(precision); }
+        try { hardwareThroughStructure(precision); scalars(precision); relativeScalars(precision); relativeScalarAtomicFailure(precision); relativeScalarForeign(precision); switches(precision); foreignAndCommit(precision); structure(precision); automationPreview(precision); largeBlockPreview(precision); firstScalarOverAutomation(precision); pedalAcrossPreview(precision); linkAcrossGesture(precision); performedTempoAcrossGesture(precision); countInAcrossGesture(precision); exactLoopThroughMixedStepPreview(precision); retainedRefusal(precision); nativeMaterialGuard(precision); idleDrainReadsNoImage(precision); referenceAndCue(precision); }
         catch (const std::exception& exception) { check(false, std::string("unexpected native fixture exception: ") + exception.what()); }
     }
     try { endpointLifetimes(); } catch (const std::exception& exception) { check(false, std::string("unexpected endpoint fixture exception: ") + exception.what()); }

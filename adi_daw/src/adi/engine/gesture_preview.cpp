@@ -583,12 +583,11 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         timing->outputSlice.resize(static_cast<std::size_t>(std::max(64,owner->spec_.channels)));
         timing->outputSlice64.resize(timing->outputSlice.size());
         owner->prepareSourceReadiness(*timing, *out->clips);
-        auto sample=[&](std::int64_t tick){
-            if (const auto held = timing->tempoClock.exactPrefixSample(tick)) return *held;
-            const long double value=static_cast<long double>(timing->tempoClock.ticksToSeconds(tick))*owner->spec_.sampleRate;
-            if(!std::isfinite(value) || value<0 || value>static_cast<long double>(std::numeric_limits<std::int64_t>::max()))
+        const auto sample = [&](std::int64_t tick) {
+            const auto value = timing->sampleForTick(tick);
+            if (value == std::numeric_limits<std::int64_t>::max())
                 throw std::runtime_error("preview transport time is unrepresentable");
-            return static_cast<std::int64_t>(std::llround(value));
+            return value;
         };
         timing->setBraceSamples(sample(image->transport.loopStartTicks), sample(image->transport.loopEndTicks));
         timing->signatures=owner->playbackSignatures(image->model);
