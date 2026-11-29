@@ -752,7 +752,7 @@ void testPitchEdits() {
     store = Store::open(path, error, true);
     check(store && store->readOnly() && projectStore(*store).text == baseline &&
               !store->db().tableExists("clip_pitch_edits"),
-          "read-only 1.23 projection has no pitch rows and leaves its schema intact");
+          "read-only projection leaves the pre-pitch schema intact");
     store.reset();
     store = Store::open(path, error);
     if (!store) throw std::runtime_error(toString(error));

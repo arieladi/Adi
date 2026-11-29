@@ -86,8 +86,6 @@ Three consequences worth stating on their own:
 5. clip-scoped `automation_data` → its lane
 6. `macro_mappings.target_device_id` → device
 
-(`clip_slots` was the seventh until ADR-0037 removed Session View.)
-
 These get **designators**: quoted, slash-separated paths of content-derived
 labels. See §6.
 
@@ -249,9 +247,8 @@ renaming `Bass` to `Bass Gtr` cannot change the token's shape.
 ```
 
 The top-level track forest is **role-partitioned** from `tracks.kind` into
-`/trk`, `/ret`, `/vca`, `/master` and `/glob`. There is no `/scene` space:
-ADR-0037 removed Session View, so `scenes` and `clip_slots` are gone from
-Layer 1 and nothing addresses a slot. Sends overwhelmingly target
+`/trk`, `/ret`, `/vca`, `/master` and `/glob`. Native scenes, slots and launch
+settings use the Session addresses in SPEC §6.5. Sends overwhelmingly target
 returns and the master, and those spaces are untouched by inserting an audio
 track — a cheap halving of insertion churn, taken from the path-addressed design.
 
@@ -472,9 +469,9 @@ of the source clip. A project with unreadable extraction provenance has
 | layer | treatment |
 |---|---|
 | 0 Container | header only: format version, `schema`, `ppq`, `defaults` generation |
-| 1 Core | fully projected |
+| 1 Core | Arrangement content is projected. Native Session scenes, slots, slotted clips and launch settings stay in the saved project (SPEC §6.5). |
 | 2 Plugin state | identity and parameters projected; opaque bytes as digest only |
-| 3 Session | **excluded entirely** — this is what makes ADR-0021's test possible |
+| 3 Editor and journal state | **excluded entirely** — this is what makes ADR-0021's test possible |
 | 4 Extensions | namespace, key, scope and a digest; `essential` flagged |
 
 ### 9.1 The pipeline
