@@ -67,6 +67,7 @@ repository).
 | r3: wts01 on main | `411b3a5ca` (`origin/main`, detached for the check only) | nothing | slot 7, core, filter `adi_acceptance_wts01$` | 1 of 1 passed (40 s). |
 | r3: wts01 alone | `9fedda959` | nothing | slot 7, core, filter `adi_acceptance_wts01$` | **1 of 1 passed** (38 s): alone it passes on this chain as on main; its failures beside other suites are the recorder's disk writer under load (it passed in every "all" of rounds 1 and 2). |
 | r3: end | `fbea83079` (all of round 3's code) | nothing new | slot 7, **"all", unfiltered**; five validators passed | core built; **311 of 314 passed**, `adi_acceptance_wts01`, `adi_session_view_tests` and every `adi_session*` suite among them. Failed: `adi_agent_log_tests` and `adi_link_playback_tests` (main's, see "main alone"), `adi_project_files_tests` ("a busy external writer refuses promptly", load; rerun alone below). ui built; 3 of 4 passed: **`adi_ui_shell_tests` passed whole**; `adi_ui_document_tests` the slow plug-in loads timing check. |
+| r3: files alone | `fbea83079` | nothing | slot 7, core, filter `adi_project_files_tests` | **1 of 1 passed** (load, as in round 2). |
 
 
 ## What was built
@@ -247,7 +248,7 @@ Core 311 of 314, ui 3 of 4. What remains, and why:
   failed in every run tonight under eight sessions' load and passed alone in round 1; nothing of this
   chain is in it.
 - `adi_project_files_tests`, "a busy external writer refuses promptly": a timing check; it passed alone
-  in round 2 (see the rerun row, if this round's ended before it came back: rerun it alone first).
+  in round 2 and again alone in round 3 ("r3: files alone").
 - `adi_acceptance_wts01` failed in two filtered runs beside other suites (the recorder's disk writer
   fell behind) and passed alone and in the last "all".
 
