@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_export.hpp"
+#include "adi/media/media_ops.hpp"
 #include "ui_look.hpp"
 #include <algorithm>
 namespace adi::ui {
@@ -13,6 +14,26 @@ void fill(juce::ComboBox &box, const std::vector<juce::String> &items, const juc
     box.setSelectedId(at == items.end() ? 1 : static_cast<int>(at - items.begin()) + 1, juce::dontSendNotification);
 }
 } // namespace
+ExportCompletion exportCompletion(const std::vector<render::Entry> &entries, bool cancelled) {
+    const auto succeeded = static_cast<std::size_t>(std::count_if(entries.begin(), entries.end(), [](const auto &entry) {
+        return entry.result.state == render::JobState::Completed && !entry.result.output.empty();
+    }));
+    if (!entries.empty() && succeeded == entries.size()) {
+        const auto &output = entries.front().result.output;
+        auto message = "Exported " + media::pathUtf8(output.filename());
+        if (succeeded > 1)
+            message += " and " + std::to_string(succeeded - 1) + " more";
+        return {message + ".", output};
+    }
+    const auto failed = std::find_if(entries.begin(), entries.end(), [](const auto &entry) {
+        return entry.result.state == render::JobState::Failed;
+    });
+    auto message = cancelled ? "The export was cancelled."
+                             : "The export failed: " + (failed == entries.end() ? std::string("no output") : failed->result.error);
+    if (succeeded > 0)
+        message += " " + std::to_string(succeeded) + " tracks were exported.";
+    return {std::move(message), {}};
+}
 ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks,
                        std::vector<textproj::Meter> meters)
     : choices_(std::move(initial)), tracks_(std::move(tracks)), meters_(std::move(meters)) {
@@ -98,13 +119,15 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks,
         addAndMakeVisible(*control);
     }
     exportButton.onClick = [this] {
+        if (rendering_)
+            return;
         read();
         judge();
-        if (refusals_.empty() && onExport && !rendering_)
+        if (refusals_.empty() && onExport)
             onExport(choices_);
     };
     cancelButton.onClick = [this] {
-        if (onCancel)
+        if (onCancel && !cancelling_)
             onCancel();
     };
     addAndMakeVisible(exportButton);
@@ -159,7 +182,7 @@ void ExportPage::read() {
     choices_.video = video.getToggleState();
 }
 void ExportPage::judge() {
-    includeReturnAndMain.setEnabled(choices_.tracks != ExportTracks::One || choices_.track != 0);
+    includeReturnAndMain.setEnabled(!rendering_ && (choices_.tracks != ExportTracks::One || choices_.track != 0));
     refusals_ = exportRefusals(choices_);
     if (!startOk_)
         refusals_.insert(refusals_.begin(), "Render Start is not a position in the song (bar.beat.sixteenth).");
@@ -167,16 +190,44 @@ void ExportPage::judge() {
         refusals_.insert(refusals_.begin(), "Render Length is not a length (bars.beats.sixteenths).");
     exportButton.setEnabled(refusals_.empty() && !rendering_);
 }
+void ExportPage::setRendering(bool rendering) {
+    if (rendering_ == rendering)
+        return;
+    rendering_ = rendering;
+    for (const auto &row : rows_)
+        row.second->setEnabled(!rendering);
+    if (!rendering) {
+        cancelling_ = false;
+        cancelButton.setEnabled(true);
+    }
+    judge();
+}
+void ExportPage::showPreparing(std::string message) {
+    if (cancelling_ || (rendering_ && status_ == message))
+        return;
+    setRendering(true);
+    status_ = std::move(message);
+    repaint();
+}
 void ExportPage::showProgress(double fraction) {
-    rendering_ = true;
-    exportButton.setEnabled(false);
-    status_ = "Exporting: " + std::to_string(static_cast<int>(std::clamp(fraction, 0.0, 1.0) * 100)) + " %";
+    showPreparing("Exporting: " + std::to_string(static_cast<int>(std::clamp(fraction, 0.0, 1.0) * 100)) + " %");
+}
+void ExportPage::showWarning(const std::string &message) {
+    if (std::find(warnings_.begin(), warnings_.end(), message) == warnings_.end()) {
+        warnings_.push_back(message);
+        repaint();
+    }
+}
+void ExportPage::showCancelling() {
+    cancelling_ = true;
+    cancelButton.setEnabled(false);
+    status_ = "Cancelling export…";
     repaint();
 }
 void ExportPage::showDone(const std::string &message) {
-    rendering_ = false;
+    setRendering(false);
     status_ = message;
-    judge();
+    warnings_.clear();
     repaint();
 }
 void ExportPage::resized() {
@@ -204,8 +255,34 @@ void ExportPage::paint(juce::Graphics &g) {
                          juce::Justification::centredLeft, 2);
         y += 36;
     }
-    if (!status_.empty())
-        g.drawFittedText(juce::String::fromUTF8(status_.c_str()), 16, getHeight() - 34 - 38, getWidth() - 32, 36,
+    if (!status_.empty() || !warnings_.empty()) {
+        auto summary = juce::String::fromUTF8(status_.c_str());
+        for (const auto &warning : warnings_)
+            summary << "\n" << juce::String::fromUTF8(warning.c_str());
+        g.drawFittedText(summary, 16, getHeight() - 34 - 38, getWidth() - 32, 36,
                          juce::Justification::centredLeft, 2);
+    }
+}
+AudioExportWindow::AudioExportWindow(std::unique_ptr<ExportPage> page, juce::Component *owner, bool native)
+    : DialogWindow("Export Audio/Video", look::panel, false, native) {
+    if (native) {
+        setUsingNativeTitleBar(true);
+        setAssociatedComponent(owner);
+    }
+    setResizable(false, false);
+    setContentOwned(page.release(), true);
+    if (native)
+        centreAroundComponent(owner, getWidth(), getHeight());
+}
+void AudioExportWindow::closeButtonPressed() {
+    if (onClose)
+        onClose();
+}
+bool AudioExportWindow::keyPressed(const juce::KeyPress &key) {
+    if (key == juce::KeyPress::escapeKey) {
+        closeButtonPressed();
+        return true;
+    }
+    return DialogWindow::keyPressed(key);
 }
 } // namespace adi::ui

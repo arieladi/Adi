@@ -77,6 +77,7 @@ bool LiveProject::allowsAutomaticApply() const { return live() && writable_; }
 agent::ApplyResult LiveProject::applyChangeset(const agent::Changeset& changeset, const agent::Limits& limits) {
     auto* document = ownerDocument();
     if (!document) return {false, agent::Refusal::ReadOnly, kClosed};
+    if (document->exporting()) return {false, agent::Refusal::ReadOnly, kExportEditRefusal};
 
     ui::OpSubmitter submitter(document->store(), document->view(), Actor::Agent, changeset.actorDetail);
     submitter.followOverrides(document->session().overriddenLanes());

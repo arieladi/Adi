@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/track_recording.hpp"
+#include "adi/freeze_groups.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <stdexcept>
 namespace adi {
 namespace {
 constexpr const char* table="track_recording_options";
+constexpr std::string_view manualArmPrefix = "record.trackArm.";
 bool gridValid(std::string_view grid){return trackRecordingGridTicks(grid) != 0;}
 std::int64_t trackId(const Payload& payload){return detail::signedInteger(payload.at("id"));}
 void ensureTrack(SQLite::Database& db,std::int64_t id) {
@@ -65,16 +69,128 @@ bool update(OpContext& context,const Payload& payload,std::string& error,int fie
 bool record(OpContext& context,const Payload& payload,std::string& error){return update(context,payload,error,0);}
 bool play(OpContext& context,const Payload& payload,std::string& error){return update(context,payload,error,1);}
 bool monitor(OpContext& context,const Payload& payload,std::string& error){return update(context,payload,error,2);}
+bool manualArm(OpContext &context, const Payload &payload, std::string &error) {
+    try {
+        const auto id = trackId(payload);
+        const bool armed = payload.at("armed").get<bool>();
+        SQLite::Statement track(context.db, "SELECT kind,record_armed,frozen FROM tracks WHERE id=?");
+        track.bind(1, id);
+        if (!track.executeStep())
+            throw std::runtime_error("Arming needs an existing track.");
+        const auto kind = track.getColumn(0).getString();
+        if (kind != "audio" && kind != "midi" && kind != "instrument")
+            throw std::runtime_error("Only audio and MIDI tracks can be armed.");
+        if (armed) {
+            if (track.getColumn(2).getInt() != 0)
+                throw std::runtime_error("A frozen track cannot be armed.");
+            for (const auto &[root, members] : freeze::groups(context.db)) {
+                (void)root;
+                for (const auto &member : members)
+                    if (member.id == id)
+                        throw std::runtime_error("A track in a frozen group cannot be armed.");
+            }
+        }
+        const bool authoredArm = track.getColumn(1).getInt() != 0;
+        const auto key = manualTrackArmKey(id);
+        if (armed == authoredArm) {
+            SQLite::Statement erase(context.db, "DELETE FROM session_state WHERE key=?");
+            erase.bind(1, key);
+            erase.exec();
+        } else {
+            SQLite::Statement write(context.db, "INSERT INTO session_state(key,value) VALUES(?,?) "
+                                                "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
+            write.bind(1, key);
+            // Only an override differs from the authored value. A structural arm
+            // change takes effect until Undo restores that authored value.
+            write.bind(2, armed ? "true" : "false");
+            write.exec();
+        }
+        return true;
+    } catch (const std::exception &exception) {
+        error = exception.what();
+        return false;
+    }
+}
+bool clearTrackArmOverrides(OpContext &context, const Payload &payload, std::string &error) {
+    try {
+        const auto track = trackId(payload);
+        const bool armed = payload.at("armed").get<bool>();
+        const bool exclusive = payload.value("exclusive", false);
+        auto overrides = readManualTrackArms(context.db);
+        std::erase_if(overrides, [&](const auto &entry) {
+            const auto &[id, arm] = entry;
+            return (id != track && !exclusive) || arm.armed == (id == track && armed);
+        });
+        if (overrides.empty()) return true;
+
+        const auto groups = freeze::groups(context.db);
+        SQLite::Statement current(context.db,
+                                  "SELECT record_armed FROM tracks WHERE id=? AND frozen=0 "
+                                  "AND kind IN ('audio','midi','instrument')");
+        SQLite::Statement erase(context.db, "DELETE FROM session_state WHERE key=?");
+        for (const auto &[id, arm] : overrides) {
+            current.bind(1, id);
+            const bool active = current.executeStep() && (current.getColumn(0).getInt() != 0) == arm.authoredArm;
+            current.reset();
+            if (!active || std::ranges::any_of(groups, [id](const auto &group) {
+                    return std::ranges::any_of(group.second, [id](const auto &member) { return member.id == id; });
+                }))
+                continue;
+            // Keep dormant preferences so Undo of the structural change can reveal them again.
+            erase.bind(1, manualTrackArmKey(id));
+            erase.exec();
+            erase.reset();
+        }
+        return true;
+    } catch (const std::exception &exception) {
+        error = exception.what();
+        return false;
+    }
+}
 constexpr std::array<Field,3> recordFields={{{"id",FieldType::Int},{"on",FieldType::Bool},{"grid",FieldType::Text,false}}};
 constexpr std::array<Field,4> playFields={{{"id",FieldType::Int},{"on",FieldType::Bool},{"grid",FieldType::Text,false},{"forgivenessMs",FieldType::Real,false}}};
 constexpr std::array<Field,2> monitorFields={{{"id",FieldType::Int},{"on",FieldType::Bool}}};
 constexpr std::array<Field,2> restoreFields={{{"id",FieldType::Int},{"row",FieldType::Object,false}}};
-const std::array<OpDescriptor,4> ops={{
+constexpr std::array<Field, 2> armFields{{{"id", FieldType::Int}, {"armed", FieldType::Bool}}};
+constexpr std::array<Field, 3> clearArmFields{{{"id", FieldType::Int}, {"armed", FieldType::Bool},
+                                                {"exclusive", FieldType::Bool, false}}};
+const std::array<OpDescriptor,6> ops={{
+ {"session.setTrackArm", "Set a track's manual Arm switch", Scope::Session, EngineImpact::GraphRebuild,
+  armFields, false, true, manualArm, nullptr, {}},
+ {"session.clearTrackArmOverrides", "Clear active Arm overrides after a structural edit", Scope::Session,
+  EngineImpact::GraphRebuild, clearArmFields, false, true, clearTrackArmOverrides, nullptr, {}},
  {"track.setRecordQuantize","Set a track's record quantization",Scope::Edit,EngineImpact::Snapshot,recordFields,false,false,record,inverse,"track.restoreRecording"},
  {"track.setPlayQuantize","Set a track's live quantization",Scope::Edit,EngineImpact::Snapshot,playFields,false,false,play,inverse,"track.restoreRecording"},
  {"track.setKeepMonitoringLatency","Keep monitoring latency in this track's recording",Scope::Edit,EngineImpact::Snapshot,monitorFields,false,false,monitor,inverse,"track.restoreRecording"},
  {"track.restoreRecording","Restore captured track recording options",Scope::Edit,EngineImpact::Snapshot,restoreFields,false,false,restore,inverse,{}}
 }};
+}
+std::string manualTrackArmKey(std::int64_t track) {
+    return std::string(manualArmPrefix) + std::to_string(track);
+}
+ManualTrackArms readManualTrackArms(SQLite::Database &db) {
+    ManualTrackArms result;
+    SQLite::Statement rows(db, "SELECT key,value FROM session_state WHERE key GLOB ? AND value IN ('true','false')");
+    rows.bind(1, std::string(manualArmPrefix) + "*");
+    while (rows.executeStep()) {
+        const auto key = rows.getColumn(0).getString();
+        const auto *end = key.data() + key.size();
+        std::int64_t id = 0;
+        const auto parsed = std::from_chars(key.data() + manualArmPrefix.size(), end, id);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || id <= 0) continue;
+        const bool armed = rows.getColumn(1).getString() == "true";
+        result.emplace(id, ManualTrackArm{armed, !armed});
+    }
+    return result;
+}
+bool resolveTrackArm(const ManualTrackArms &arms, std::int64_t track, bool authoredArm) noexcept {
+    const auto found = arms.find(track);
+    return found != arms.end() && found->second.authoredArm == authoredArm ? found->second.armed : authoredArm;
+}
+void discardManualTrackArms(SQLite::Database &db) {
+    SQLite::Statement erase(db, "DELETE FROM session_state WHERE key GLOB ?");
+    erase.bind(1, std::string(manualArmPrefix) + "*");
+    erase.exec();
 }
 std::int64_t trackRecordingGridTicks(std::string_view grid) noexcept {
     constexpr std::array<std::string_view, 4> grids{"1/4", "1/8", "1/16", "1/32"};

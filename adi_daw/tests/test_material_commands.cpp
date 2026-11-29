@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 #include "adi/material_commands.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/blob.hpp"
+#include "adi/digest.hpp"
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
@@ -149,7 +151,9 @@ void batchImports() {
           db.execAndGet("SELECT count(*) FROM tracks WHERE id=22").getInt() == 0 && !History(*p.store).head(),
           "SC-158: deferred SQL refusal retracts both new copied assets and all project rows");
     db.exec("DROP TRIGGER fail_batch;DROP TABLE batch_deferred");
+    const auto before = digestProject(*p.store).text;
     const auto landed = clip_edit::commitMaterial(*p.store, ready);
+    const auto after = digestProject(*p.store).text;
     check(landed.ok && db.execAndGet("SELECT count(*) FROM media_files").getInt() == 2 &&
           db.execAndGet("SELECT count(*) FROM audio_clips WHERE media_id=8").getInt() == 2 &&
           db.execAndGet("SELECT count(*) FROM clips WHERE track_id=22 AND fade_in_ticks>0 AND fade_out_ticks>0").getInt() == 3 &&
@@ -160,6 +164,51 @@ void batchImports() {
           db.execAndGet("SELECT count(*) FROM tracks WHERE id=22").getInt() == 0 && !History(*p.store).head() &&
           History(*p.store).redo().ok && db.execAndGet("SELECT count(*) FROM clips WHERE track_id=22").getInt() == 3,
           "SC-158: one Undo and one Redo cover the complete drop");
+    // Every stored row, the media pool included, not only the clips and the track.
+    check(History(*p.store).undo().ok && digestProject(*p.store).text == before,
+          "SC-158: Undo of the drop restores every project row, the media pool included");
+    check(History(*p.store).redo().ok && digestProject(*p.store).text == after,
+          "SC-158: Redo of the drop repeats every project row");
+}
+// SC-35: an audio file dropped on the Arrangement over a clip replaces what it
+// covers, in the same Undo step as its import (arrangementPlacement).
+void dropReplacesCovered() {
+    Project p;
+    auto &db = p.store->db();
+    auto earlier = p.options();
+    earlier.clipId = 5;
+    earlier.mediaId = 6;
+    auto seeded = clip_edit::prepareImportAudio(*p.store, earlier, 48000);
+    if (!seeded.edit.ok || !clip_edit::commitMaterial(*p.store, seeded).ok) {
+        check(false, "SC-35: seed the clip the drop covers");
+        return;
+    }
+    auto dropped = p.options();
+    dropped.source = p.temporary.path() / "dropped.wav";
+    {
+        std::vector<float> samples(2048, 0.2f);
+        audio::WavWriter writer(dropped.source, 48000, 2, audio::WavFormat::Float32);
+        writer.write(samples.data(), 1024);
+        writer.close();
+    }
+    dropped.at = {1, 10000000};
+    dropped.arrangementPlacement = edit_plan::EditPolicy{};
+    const auto before = digestProject(*p.store).text;
+    const auto head = History(*p.store).head();
+    auto prepared = clip_edit::prepareImportAudio(*p.store, dropped, 48000);
+    const auto landed = prepared.edit.ok ? clip_edit::commitMaterial(*p.store, prepared) : CommitResult{};
+    check(prepared.edit.ok && landed.ok, ("SC-35: the drop over a clip commits: " + prepared.edit.error + landed.error).c_str());
+    if (!landed.ok)
+        return;
+    check(db.execAndGet("SELECT count(*) FROM clips WHERE id=5 AND pos_ns=0 AND length_ns=10000000").getInt() == 1 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE id=7 AND pos_ns=10000000").getInt() == 1 &&
+              db.execAndGet("SELECT count(*) FROM media_files").getInt() == 2,
+          "SC-35: the dropped file is imported and the covered part of the clip is gone");
+    const auto after = digestProject(*p.store).text;
+    check(History(*p.store).undo().ok && History(*p.store).head() == head && digestProject(*p.store).text == before,
+          "SC-35: one Undo of the drop restores the covered clip, the media pool and every other row");
+    check(History(*p.store).redo().ok && digestProject(*p.store).text == after,
+          "SC-35: Redo of the drop repeats every project row");
 }
 void batchReplacement() {
     Project project;
@@ -193,6 +242,55 @@ void batchReplacement() {
               db.execAndGet("SELECT length_ticks FROM clips WHERE id=6").getInt64() == 1000000,
           "SC-35/158: one Undo restores the whole original after a consecutive replacement");
 }
+
+void dropsIgnoreSessionSlots() {
+    for (const bool consecutive : {false, true}) {
+        Project project;
+        auto& store = *project.store;
+        auto& db = store.db();
+        test::applySessionSchema(db);
+        db.exec("INSERT INTO scenes(id,ord) VALUES(1,0);"
+                "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(101,21,'midi',0,5765760);"
+                "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(21,1,101);"
+                "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain) "
+                "VALUES(91,'track',21,'volume','real');");
+        test::seedSessionMarker(db);
+        AutomationPoint point{};
+        point.time = 50000;
+        point.value = -6;
+        point.point_id = 1;
+        const auto automation = writeStream<AutomationPoint>(FourCC::Automation, {&point, 1});
+        check(store.putAutomationData(91, {}, automation), "drop fixture writes Volume automation inside the import");
+
+        const edit_plan::EditPolicy replace{.deleteOverlaps = true, .automationFollowsClips = true};
+        auto first = project.options();
+        auto prepared = [&] {
+            if (!consecutive) {
+                first.arrangementPlacement = replace;
+                return clip_edit::prepareImportAudio(store, first, 48000);
+            }
+            auto second = first;
+            second.clipId = 9;
+            second.mediaId = 10;
+            clip_edit::ImportBatch batch;
+            batch.imports = {first, second};
+            batch.expectedHead = OpJournal(store).headSeq();
+            batch.consecutive = true;
+            batch.placementPolicy = replace;
+            return clip_edit::prepareImportAudioBatch(store, batch, 48000);
+        }();
+        const auto landed = clip_edit::commitMaterial(store, prepared);
+        if (!landed.ok)
+            std::printf("drop with Session slot: %s\n", landed.error.c_str());
+        check(landed.ok && db.execAndGet("SELECT count(*) FROM clips WHERE id IN (7,9)").getInt() ==
+                  (consecutive ? 2 : 1) &&
+              db.execAndGet("SELECT clip_id FROM clip_slots WHERE track_id=21 AND scene_id=1").getInt64() == 101 &&
+              store.getAutomationData(91, {}) == automation,
+              consecutive ? "batch drop ignores the Session slot and keeps Arrangement Volume automation"
+                          : "single drop ignores the Session slot and keeps Arrangement Volume automation");
+    }
+}
+
 void bounce() {
     Project p;auto& db=p.store->db();auto imported=clip_edit::prepareImportAudio(*p.store,p.options(),48000);
     check(clip_edit::commitMaterial(*p.store,imported).ok,"bounce fixture imports source");
@@ -262,4 +360,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{imports();refusalAndRollback();externalCopyOwnership();batchImports();batchReplacement();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{imports();refusalAndRollback();externalCopyOwnership();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
