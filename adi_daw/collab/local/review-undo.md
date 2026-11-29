@@ -17,6 +17,7 @@ rounds 1 and 2 whole and origin/main (`411b3a5ca`); nothing needed merging. Whoe
 | `2c4fcc88a` | **Failing test for the inventory's item 7 (its W3)**, `guardsOnTheTablesEditsRead` in `adi_undo_declared_reads_tests`: a captured edit guarded by an unchanged row of a note stream (`event_streams`), a take lane (`lanes`), a locator (`markers`), a media row (`media_files`) or an audio attachment (`audio_clips`) must commit, and the same guard on a changed row must refuse because the row changed. Today every one is refused as "unsupported transaction guard table": the guard table list in `op_transaction_resources.cpp` (`shape()`) is a fixed list that names eleven tables that do not exist and leaves out those, so no gesture on notes or a take lane can be guarded. |
 | `ae2aa1aeb` | **Fix (W3):** a guard may name any table the project digest covers (`digestedTables`, `digest.cpp`), which leaves out the log, the history and the session layer just as the old list did. No producer guards any other table (read: the only guarded tables in `src/` are `tracks`, `devices`, `plugin_params`, `plugin_state`, `plugin_refs`), so nothing that was admitted is refused now. Comment at the place. |
 | `28ed2b727` | `cascadeSeenByTheAuthorizer` (in the "sequences" part): **the inventory's open question 2**, does SQLite call the authorizer for the rows a foreign-key cascade deletes? W7 (the authorizer net in the journal) relies on it for `track.delete` and `clip.delete`. Settled on a bare in-memory database; the result is below under the checks. |
+| `a7ace28cc` | **W2, the part that can pass today:** `testReplayUnderDifferentAmbience` (`tests/test_replay.cpp`) also sets the transport's step-free controls differently in its two projects, each by its own operation: the loop (switch and brace), the metronome and its options, count-in, punch, the song start. The corpus must still give the same rows. The other part of W2, a time edit under another loop, stays in `adi_undo_declared_reads_tests` (`timeEditReplaysUnderAnotherLoop`), which fails until d9; `cue.controls` and the reported latency are not varied (I did not read their stored forms). |
 
 ### Round 3 checks
 
@@ -58,6 +59,10 @@ rounds 1 and 2 whole and origin/main (`411b3a5ca`); nothing needed merging. Whoe
 - **Open question 2 answered: yes.** SQLite calls the authorizer with `SQLITE_DELETE` for the child table
   a foreign-key cascade deletes from (`cascadeSeenByTheAuthorizer` passed: "delete child" is seen, and the
   child row is gone). So W7's net will see what `track.delete` and `clip.delete` remove by cascade.
+- **`adi_replay_tests` and `adi_warp_playback_tests` alone** at `a7ace28cc`, slot 1, 08:11 to 08:19:
+  build OK, **2 of 2 passed**: the replay test with the transport varied, and warp playback (so its
+  "prime warped project" failures tonight were the load).
+- **Full check (mode all) at the round's head**: see the next line when it finishes.
 
 ### What the widened walk proves, and what it does not
 
