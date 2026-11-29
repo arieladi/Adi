@@ -268,7 +268,7 @@ no look changed (parameters only, no surface).
 | 7da7675e1 | core, filter: the five Sampler suites (`adi_sampler`, `adi_builtin_devices`, `adi_oneshot`, `adi_oneshot_pd`, `adi_sample_slots`) | **5 of 5 passed.** Built clean, MSVC Debug, warnings as errors. |
 | 8a9a7922e | core, the same filter | 4 of 5 passed: `adi_sampler_tests` failed one check, the first Sync law's ("the first repeat on the song's sixteenth note"). Not chased: that law was replaced in the next commit, whose own Sync checks pass. |
 | 796a0b6aa | core, the same filter | **5 of 5 passed.** |
-| 796a0b6aa | **all** | (below, when it ends) |
+| 796a0b6aa | **all** | core: **288 of 291 passed**, 3 failed: `adi_agent_log_tests` (its three child-process checks, as on the merge 217c5598d and in rounds 1 and 2), `adi_ui_document_tests` ("opening yields to the owner between slow plug-in loads", as on the merge and in round 2), `adi_app_control_tests` ("receive its WebSocket reply", a local socket's timing). ui: **4 of 4 passed**. Built clean in both (MSVC Debug, warnings as errors). |
 
 ## For the director
 
