@@ -32,6 +32,8 @@ public:
     WarpArrangementClock(std::span<const rows::TempoEvent>, double sampleRate);
     ~WarpArrangementClock();
 
+    [[nodiscard]] double sampleRate() const noexcept { return sampleRate_; }
+
     [[nodiscard]] double frameAtTick(double tick) const noexcept;
     // Only for a held integral interval from zero, including its closing edge.
     [[nodiscard]] std::optional<std::int64_t> exactPrefixSample(std::int64_t tick) const noexcept;

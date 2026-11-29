@@ -313,8 +313,8 @@ Payload binary(std::span<const std::byte> bytes) {
     return Payload::binary(std::move(data));
 }
 
-std::vector<std::byte> recordingWarpMap(const engine::TempoMap& tempo, std::int64_t firstTick,
-                                         std::int64_t lastTick, std::int64_t frames, std::uint32_t rate) {
+std::vector<std::byte> recordingWarpMap(const engine::TempoMap& tempo, const engine::WarpArrangementClock& clock,
+                                         std::int64_t firstTick, std::int64_t lastTick, std::int64_t frames, std::uint32_t rate) {
     if (frames > std::numeric_limits<std::int32_t>::max())
         return {}; // preserve long takes beyond the current Warp renderer's frame limit
     std::vector<WarpMarker> markers{{0, 0}};
@@ -322,7 +322,7 @@ std::vector<std::byte> recordingWarpMap(const engine::TempoMap& tempo, std::int6
         if (point.posTicks <= firstTick || point.posTicks >= lastTick)
             continue;
         const auto tick = point.posTicks - firstTick;
-        const auto source = engine::warpSourceSamples(tempo, firstTick, tick, rate);
+        const auto source = engine::warpSourceSamples(clock, firstTick, tick, rate);
         if (source > markers.back().sourceFrame && source < frames)
             markers.push_back({source, tick});
     }
@@ -330,7 +330,7 @@ std::vector<std::byte> recordingWarpMap(const engine::TempoMap& tempo, std::int6
     // Compensated placement is already sample-exact. Keep the original PCM if the
     // current clock cannot reproduce that exact interval through the Warp renderer.
     try {
-        const auto projected = engine::projectWarpAnchors(markers, tempo, firstTick, rate);
+        const auto projected = engine::projectWarpAnchors(markers, tempo, clock, firstTick, rate);
         if (!std::all_of(projected.begin(), projected.end(), [](const auto& anchor) {
                 return anchor.sourceFrame == anchor.outputFrame;
             }))
@@ -342,8 +342,8 @@ std::vector<std::byte> recordingWarpMap(const engine::TempoMap& tempo, std::int6
     return std::move(encoded.bytes);
 }
 
-Payload recordedImage(Store& store,const engine::TempoMap& tempo,const RecordedPiece& piece,
-    std::int64_t track,std::int64_t media,std::uint32_t rate,std::optional<std::int64_t> lane={}) {
+Payload recordedImage(Store& store,const engine::TempoMap& tempo,const engine::WarpArrangementClock& clock,
+    const RecordedPiece& piece,std::int64_t track,std::int64_t media,std::uint32_t rate,std::optional<std::int64_t> lane={}) {
     const auto [first,last]=piece.placementTicks ? *piece.placementTicks
         : std::pair{tickAt(tempo,piece.begin,rate),tickAt(tempo,piece.end,rate)};
     if(last<=first)throw std::runtime_error("recorded pass has no representable musical extent");
@@ -352,7 +352,7 @@ Payload recordedImage(Store& store,const engine::TempoMap& tempo,const RecordedP
     row["lane_id"]=lane?Payload(*lane):Payload{};
     auto audio=edit::defaultRow(store.db(),"audio_clips",{{"clip_id",piece.id},{"media_id",media},
         {"src_start_frames",static_cast<std::int64_t>(piece.source)},{"src_len_frames",piece.end-piece.begin}});
-    if (const auto markers = recordingWarpMap(tempo, first, last, piece.end - piece.begin, rate); !markers.empty()) {
+    if (const auto markers = recordingWarpMap(tempo, clock, first, last, piece.end - piece.begin, rate); !markers.empty()) {
         audio["warp_enabled"] = 1;
         audio["warp_mode"] = "beats";
         audio["warp_markers"] = binary(markers);
@@ -1048,8 +1048,8 @@ RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioReco
                 result.audioOutsidePunch = true;
                 throw std::runtime_error("no audio remains within the compensated punch range");
             }
+            const engine::WarpArrangementClock clock(tempo,recorded.sampleRate);
             if (punch.active()) {
-                const engine::WarpArrangementClock clock(tempo,recorded.sampleRate);
                 if (punch.in) validatePunchBoundary(clock,*punch.in,recorded.sampleRate);
                 if (punch.out) validatePunchBoundary(clock,*punch.out,recorded.sampleRate);
             }
@@ -1067,7 +1067,7 @@ RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioReco
                 const RecordedPiece take{wanted.clip, range.timelineStartSample, range.timelineEndSample,
                     range.sourceStartFrame, wanted.name.empty() ? std::string("Recording") : wanted.name,
                     std::pair{beginTick, endTick}};
-                place(recordedImage(store, tempo, take, target.trackId, source.mediaId, recorded.sampleRate),
+                place(recordedImage(store, tempo, clock, take, target.trackId, source.mediaId, recorded.sampleRate),
                       target.trackId, beginTick, endTick);
                 result.placedAudioClips.push_back(wanted.clip);
             }
@@ -1291,30 +1291,29 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
             throw std::runtime_error("the project tempo changed after the loop recording started");
         const auto& tempo=loop->tempo ? *loop->tempo : authoredTempo;
         const auto rate = recorded.sampleRate;
-        std::optional<engine::WarpArrangementClock> clock;
+        const engine::WarpArrangementClock clock(tempo,rate);
         if (const auto& edges = loop->authoredEdges) {
-            clock.emplace(tempo,rate);
-            if (!edges->valid() || !projectsRecordingSample(*clock,edges->beginTick,loop->beginSample,rate) ||
-                !projectsRecordingSample(*clock,edges->endTick,loop->endSample,rate))
+            if (!edges->valid() || !projectsRecordingSample(clock,edges->beginTick,loop->beginSample,rate) ||
+                !projectsRecordingSample(clock,edges->endTick,loop->endSample,rate))
                 throw std::runtime_error("the recording clock changed at an authored loop edge");
         }
         const auto placementTick = [&](std::int64_t sample) {
-            if (!clock) return tickAt(tempo,sample,rate);
+            if (!loop->authoredEdges) return tickAt(tempo,sample,rate);
             if (sample == loop->beginSample) return loop->authoredEdges->beginTick;
             if (sample == loop->endSample) return loop->authoredEdges->endTick;
             if (sample < 0 || sample > (std::int64_t{1} << 50))
                 throw std::runtime_error("recording exceeds supported timeline sample precision");
             // A partial pass can land before its only matching tick on a slow clock.
-            const auto floor = clock->secondsToTicks(static_cast<double>(sample) / rate);
-            if (projectsRecordingSample(*clock,floor,sample,rate)) return floor;
+            const auto floor = clock.secondsToTicks(static_cast<double>(sample) / rate);
+            if (projectsRecordingSample(clock,floor,sample,rate)) return floor;
             if (floor < std::numeric_limits<std::int64_t>::max() &&
-                projectsRecordingSample(*clock,floor + 1,sample,rate)) return floor + 1;
+                projectsRecordingSample(clock,floor + 1,sample,rate)) return floor + 1;
             throw std::runtime_error("recording boundary cannot preserve its sample on this musical clock");
         };
         const auto loopImage = [&](RecordedPiece piece, std::int64_t track, std::int64_t media,
                                    std::optional<std::int64_t> lane = {}) {
             piece.placementTicks = std::pair{placementTick(piece.begin), placementTick(piece.end)};
-            return recordedImage(store,tempo,piece,track,media,rate,lane);
+            return recordedImage(store,tempo,clock,piece,track,media,rate,lane);
         };
         for (const auto& pass : passes) {
             (void)placementTick(pass.timelineStartSample);
