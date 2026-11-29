@@ -937,6 +937,13 @@ add_executable(adi_foundry_session_tests tests/test_foundry_session.cpp)
 target_link_libraries(adi_foundry_session_tests PRIVATE adi_foundry adi_warnings)
 add_test(NAME adi_foundry_session_tests COMMAND adi_foundry_session_tests)
 
+target_sources(adi_foundry PRIVATE src/adi/foundry/walk.cpp)
+if(ADI_WITH_PD)
+    add_executable(adi_foundry_walk_tests tests/test_foundry_walk.cpp)
+    target_link_libraries(adi_foundry_walk_tests PRIVATE adi_foundry adi_warnings)
+    add_test(NAME adi_foundry_walk_tests COMMAND adi_foundry_walk_tests)
+endif()
+
 add_executable(adi_mcp tools/adi-mcp/main.cpp)
 target_link_libraries(adi_mcp PRIVATE adi_control adi_settings adi_changeset adi_core adi_warnings)
 set_target_properties(adi_mcp PROPERTIES OUTPUT_NAME adi-mcp)
