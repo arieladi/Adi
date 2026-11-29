@@ -21889,3 +21889,106 @@ day (ADR-0273 d19 to d25). The reader of the lead's machine added seven.
 | `docs/PLAN.md` and the lists | brought up to ADR-0273 (d7) |
 | `collab/README.md` | ADR 0274 used |
 | `collab/RESERVATIONS.md` | minors 1.29 and 1.30, two op names; the next free ADR is 0275 |
+
+## ADR-0275 — The director's answers to the fourteen choices of the audit: Consolidate, Shift on fades, the button after an export, the clip's volume curve, many Mix View channels, hybrid tracks, video, Link Audio, an album of several songs, two sentences, the waiting chains, and his plug-ins' source — `DECIDED` (2026-11-29) — **DIRECTOR'S ANSWERS OF 29 NOVEMBER TO ADR-0274 d15; CLOSES PLAN Q-H, Q-F1 AND Q-F2, DF-W67, DF-W68, DF-C10 AND DF-M81; AMENDS ADR-0273 d10, ADR-0204 d5 AND ADR-0126**
+
+**What this records.** The audit of 29 November ended with fourteen choices for the director (ADR-0274
+d15), each with win's recommendation. He first wrote: "wait for a sec with decisions its a bit match for
+me and i tend to just say yes to your recommendation but maybe better if i understand them first". Then
+he answered in one line, "A a, B a, C a, D a, E a, F a, G a, H a, I a, J a, K a, L a, M a, N a", and
+asked: "can you tell me what is what , only things that i might actually have room for real choice were
+you are sure spare me". Win explained the ones where he has real room (d15). His letters stand as
+recorded here unless he changes one.
+
+### Decisions
+
+1. **Consolidate leaves its new clip warped, as Live does (his A; closes PLAN Q-H).** Every other render
+   keeps Warp off: Freeze, Flatten, Bounce in Place, Bounce to New Track, Paste Bounced Audio and the
+   group bounces. See d15 for the third way win offered afterwards.
+2. **Shift while fades are dragged on several clips always means graded by time (his B).** This confirms
+   ADR-0273 d2 and closes the first point of its d21. The other relations are chosen in the menu. See
+   d15.
+3. **After an export the one button shows the file in ADI's Browser (his C).** His words of 28 November
+   read so: "if there is shown in browser i think we then don't need the shown in folder". There is no
+   "Show in folder" button. This amends ADR-0273 d10 and closes the second point of its d21.
+4. **The clip's volume curve is shown by a small button on the clip, and by a key; clips in Session View
+   have the curve too (his D; closes DF-W67).** Its look is settled from its sheet (ADR-0243).
+5. **One Mix View change on many selected channels is relative (his E; closes the open point of
+   ADR-0240 d4 and DF-M81):** each channel moves by the same amount, so the balance between them is
+   kept. Win's reading, his to strike: a value typed in sets that value on every selected channel, which
+   is what his clip-to-zero use needs (ADR-0237 d1).
+6. **Hybrid tracks stay, as a later addition at P2 (his F).** Until it is built a track behaves as
+   Live's, and Paste refuses across kinds (ADR-0255 d7 (c)). ADR-0045 d1 stands as the rule of the
+   stored format, which can hold both kinds on one track.
+7. **Live's video clips and Video Window stay at P2 (his G).** ADR-0207 d3 stands though the bridge it
+   was ruled beside is cancelled.
+8. **Link Audio is reopened, at P2, and the LAN audio node stays as ADI's addition (his H; closes PLAN
+   Q-F1).** It was closed on the ground that Ableton's kit was not open (ADR-0204 d5); the plan found
+   that ground no longer true. It is built after Link itself lands on its pinned version.
+9. **Link works when ADI runs on Windows' own audio system as well as on ASIO (his I; closes PLAN
+   Q-F2).** Each driver is offered only after it passes the timing test; DirectSound stays off, as
+   Live's.
+10. **An album made of several songs, each its own project, on one album timeline: a later addition at
+    P2, a sheet first (his J; closes DF-W68).**
+11. **The sentence that says what the agent is, as offered (his K; closes DF-C10):** "a project-literate,
+    reversible operator that handles tedious work and offers small, audible choices while leaving musical
+    judgment with the producer".
+12. **His sentence on what ADI is goes into the README and the plan's principles (his L):** "A DAW whose
+    entire project state is understandable and editable by both humans and machines, without giving
+    either one a hidden mutation path."
+13. **All seven chains gathered on 28 November land, behind the basics, one at a time, each after a full
+    check (his M):** the engine seat's, the Mix View seat's and the window lane's gathered work, Session
+    View's window, the agent's cards, the plug-in server, and the suite's second wave. The agent's chain
+    and the server's chain go back to their seats.
+14. **The source of his own plug-ins goes into a private repository of its own (his N).** Source only:
+    no build output, no installers, nothing of another maker's, nothing from his research folders. It is
+    a second place for work that existed in one place only; DF-R4's second copy of everything else still
+    waits for his word.
+15. **How far these are his considered word.** He said himself that he tends to say yes to win's
+    recommendation. So win told him, after his letters, where he has real room, with an example of what
+    he would see or hear:
+    - *A.* Warp on means the glued clip follows a later tempo change, and its sound passes through the
+      stretcher even at the same tempo, so it is close to what was glued but not promised identical. Win
+      offered a third way that fits his own Warp rulings (ADR-0273 d13) better than either option: the
+      new clip keeps what its pieces were, warped if they were warped and unwarped if they were not. It
+      is not taken unless he says so.
+    - *B.* A setting for what Shift does contains "always graded" and costs one more setting; he had
+      asked for it twice before he answered. It is not taken unless he says so.
+    - *E.* The typed value of d5.
+    - *N.* What goes up and what stays out.
+    - *G.* P2 stands unless he says he never works to picture.
+    The other nine were taken as sent, with one line each.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 | PLAN Q-H (answered), TM-FC-02, ED-06 |
+| d2 | PLAN ED-11; the tracks seat's chain |
+| d3 | PLAN EX-13; the Export page's chain (the prompt of 29 November, rewritten) |
+| d4 | PLAN AU-07; DF-W67 (closed); the sheet `proposals/fades-3` |
+| d5 | PLAN MX-50; DF-M81 (closed) |
+| d6, d7, d10 | PLAN section 2, the table of P2 and P3 rulings; `docs/FEATURES.md` |
+| d8, d9 | PLAN Q-F1 and Q-F2 (answered), TM-LS-01, TM-LS-02, TM-LS-04 |
+| d11 | DF-C10 (closed); the AI mode's words, AGT-05 |
+| d12 | `README.md`; PLAN section 1.1 |
+| d13 | `collab/SEATS.md`; win's landing stacks |
+| d14 | his private repository; DF-R4 for the rest |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0274 d15 | answered, all fourteen (d1 to d14) |
+| ADR-0273 d2, d21 | Shift confirmed (d2); the button after an export is "Show in Browser" (d3) |
+| ADR-0273 d10 | no "Show in folder" button (d3) |
+| ADR-0273 d22 | its three open questions are answered (d4, d10, d11) |
+| ADR-0240 d4 | an edit across several channels is relative (d5) |
+| ADR-0045 d1; ADR-0255 d7 (c) | both stand; a hybrid track is a later addition at P2 (d6) |
+| ADR-0207 d3 | stands (d7) |
+| ADR-0204 d5; ADR-0126; ADR-0203 d19 | Link Audio reopened at P2 beside the LAN audio node (d8) |
+| ADR-0258 d20 | all seven gathered chains land (d13) |
+| PLAN Q-H, Q-F1, Q-F2 | answered (d1, d8, d9) |
+| `docs/DEFERRED.md` | DF-W67, DF-W68, DF-C10 and DF-M81 closed |
+| `collab/README.md` | ADR 0275 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0276 |
