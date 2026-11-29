@@ -180,9 +180,10 @@ AdiShaper::AdiShaper() noexcept : free_(new (std::nothrow) FreeCurves) {
         stages_[i].enabled = kind < Stage::Filter;
         for (auto& band : stages_[i].bands) {
             const bool startsAtZero = kind == Stage::Pan || kind == Stage::Drive;
-            band.primary.points.fill(startsAtZero ? 0.0f : kind == Stage::Sweep ? 0.5f : 1.0f);
+            const bool centered = kind == Stage::Sweep || kind == Stage::Pitch;
+            band.primary.points.fill(startsAtZero ? 0.0f : centered ? 0.5f : 1.0f);
             band.secondary.points.fill(kind == Stage::Crush || kind == Stage::Reverb ? 1.0f :
-                                       (kind == Stage::Sweep || kind == Stage::Noise) ? 0.5f : 0.0f);
+                                       (centered || kind == Stage::Noise) ? 0.5f : 0.0f);
             if (kind == Stage::Reverb) band.mix = .25f;
             if (kind == Stage::Sweep) band.type = static_cast<int>(AdiShaperSweep::Mode::Flange);
         }
@@ -210,6 +211,7 @@ AdiShaper::StageOrder AdiShaper::orderFor(const StageRanks& ranks) noexcept {
 void AdiShaper::prepare(double sampleRate) noexcept {
     if (!std::isfinite(sampleRate) || sampleRate < 1.0) return;
     for (auto& time : times_) (void)time.prepare();
+    for (auto& pitch : pitch_) (void)pitch.prepare(sampleRate);
     prepareStages(sampleRate);
 }
 
@@ -757,6 +759,7 @@ void AdiShaper::resetKernels(Stage kind) noexcept {
         for (auto& follower : holdFollowers_) follower.reset();
         for (auto& detectorFilter : holdInputFilters_) detectorFilter.reset();
     }
+    if (kind == Stage::Pitch) for (auto& pitch : pitch_) pitch.reset();
     if (kind == Stage::Noise) for (auto& noise : noise_) noise.reset();
     if (kind == Stage::Time) for (auto& time : times_) time.reset();
     if (kind == Stage::Drive) {
@@ -819,6 +822,7 @@ void AdiShaper::setMod(Param id, float value) noexcept {
     static constexpr std::array blocks{
         Parameters{ReverbOn, Stage::Reverb, reverbBandParameterCount},
         Parameters{NoiseOn, Stage::Noise, noiseBandParameterCount},
+        Parameters{PitchOn, Stage::Pitch, pitchBandParameterCount},
         Parameters{TimeOn, Stage::Time, timeBandParameterCount},
         Parameters{CrushOn, Stage::Crush, modBandParameterCount},
         Parameters{DriveOn, Stage::Drive, driveBandParameterCount},
@@ -857,6 +861,7 @@ void AdiShaper::setMod(Param id, float value) noexcept {
     const auto index = static_cast<std::size_t>((local - modHeaderSize) / stride);
     auto& band = stage.bands[index];
     int control = (local - modHeaderSize) % stride;
+    if (kind == Stage::Pitch) ++control; // The first band control is Mix.
     if (kind == Stage::Noise && control > Secondary8) {
         setNoiseOption(index, static_cast<NoiseOption>(control - Secondary8 - 1), value);
         return;
@@ -905,12 +910,12 @@ void AdiShaper::setMod(Param id, float value) noexcept {
     case PrimaryCurve: band.primary.linear = value >= 0.5f; return;
     case SecondaryCurve: band.secondary.linear = value >= 0.5f; return;
     default:
-        if (control < Secondary1)
-            band.primary.points[static_cast<std::size_t>(control - Primary1)] = std::clamp(value, 0.0f, 100.0f) * 0.01f;
-        else
-            band.secondary.points[static_cast<std::size_t>(control - Secondary1)] = kind == Stage::Noise
-                ? (std::clamp(value, -24.0f, 24.0f) + 24.0f) / 48.0f
-                : std::clamp(value, 0.0f, 100.0f) * 0.01f;
+        const bool primary = control < Secondary1;
+        const bool semitones = (kind == Stage::Pitch && primary) || (kind == Stage::Noise && !primary);
+        const float height = semitones ? (std::clamp(value, -24.0f, 24.0f) + 24.0f) / 48.0f
+                                       : std::clamp(value, 0.0f, 100.0f) * 0.01f;
+        auto& contour = primary ? band.primary : band.secondary;
+        contour.points[static_cast<std::size_t>(control - (primary ? Primary1 : Secondary1))] = height;
     }
     updateBand(kind, band);
     updateActivity(stage);
@@ -1340,6 +1345,8 @@ void AdiShaper::render(StageData& stage, const float* inL, const float* inR,
                 filters_[index].process(l, r, primary, band.secondary.at(p));
             } else if constexpr (kind == Stage::Sweep) {
                 sweeps_[index].processStereo(l, r, primary, band.secondary.at(p));
+            } else if constexpr (kind == Stage::Pitch) {
+                pitch_[index].processStereo(l, r, primary, band.secondary.at(p));
             } else if constexpr (kind == Stage::Noise) {
                 noise_[index].processStereo(l, r, primary, band.secondary.at(p));
             } else if constexpr (kind == Stage::Reverb) {
@@ -1771,6 +1778,7 @@ void AdiShaper::processStages(float* outL, float* outR, std::size_t frames, KeyI
         run.template operator()<Stage::Drive>();
         run.template operator()<Stage::Crush>();
         run.template operator()<Stage::Time>();
+        run.template operator()<Stage::Pitch>();
         run.template operator()<Stage::Noise>();
         run.template operator()<Stage::Reverb>();
     } else {
@@ -1786,6 +1794,7 @@ void AdiShaper::processStages(float* outL, float* outR, std::size_t frames, KeyI
             case Stage::Drive: run.template operator()<Stage::Drive>(); break;
             case Stage::Crush: run.template operator()<Stage::Crush>(); break;
             case Stage::Time: run.template operator()<Stage::Time>(); break;
+            case Stage::Pitch: run.template operator()<Stage::Pitch>(); break;
             case Stage::Noise: run.template operator()<Stage::Noise>(); break;
             case Stage::Reverb: run.template operator()<Stage::Reverb>(); break;
             }

@@ -171,6 +171,45 @@ void filterPeakPd(const std::string& directory, bool crossed) {
     check(latency.latencySamples() == 0, "peak processing adds zero latency");
 }
 
+// The unison grain is audibly delayed even though its host latency is zero.
+void pitchImpulsePd(const std::string& directory, bool crossed, int blockSize) {
+    using Engine = adi::device::LibPdEngine;
+    Engine effect(directory, "ADI-Shaper.pd", 2, 2, Engine::Execution::Automatic, Engine::BlockMode::WholeBlocks);
+    effect.addSearchPath(ADI_PD_PATCH_DIR);
+    adi::device::PdLatencyReceiver latency;
+    std::string error;
+    check(effect.open(latency, error) && effect.isNative() != crossed, "open the requested Pitch signal path");
+    effect.prepare(48000, blockSize);
+    effect.bindParameters(adi::device::parsePdDeclarations(adi::builtinCanvas(uid)));
+    check(effect.sendParameter(464, 1), "enable the cyclic Pitch stage");
+    for (int id = 506; id <= 513; ++id)
+        check(effect.sendParameter(id, 12.5f), "set the full band's grain to the reference position");
+
+    constexpr std::size_t frames = 2048;
+    std::array<std::array<float, frames>, 2> source{}, result{};
+    source[0][3] = .5f;
+    source[1][101] = .25f;
+    for (std::size_t offset = 0; offset < frames; offset += static_cast<std::size_t>(blockSize)) {
+        const float* inputs[]{source[0].data() + offset, source[1].data() + offset};
+        float* outputs[]{result[crossed ? 1 : 0].data() + offset, result[crossed ? 0 : 1].data() + offset};
+        adi::engine::NodeIo io;
+        io.channels = 2;
+        io.frames = blockSize;
+        io.in = inputs;
+        io.out = outputs;
+        effect.process(io);
+    }
+    for (std::size_t channel = 0; channel < result.size(); ++channel) {
+        const auto& output = result[channel];
+        const auto crest = std::max_element(output.begin(), output.end());
+        const auto click = channel == 0 ? 3 : 101;
+        check(crest - output.begin() == click + 68, "the registered grain peak is 68 frames after each stereo marker");
+        const float expected = channel == 0 ? .44547f : .222735f;
+        check(std::abs(*crest - expected) < .002f, "registered Pitch has the measured unison crest");
+    }
+    check(effect.adapterLatencySamples() == 0 && latency.latencySamples() == 0, "Pitch reports zero host latency");
+}
+
 void stereoFilterPd(const std::string& directory, bool crossed) {
     using Engine = adi::device::LibPdEngine;
     using Shaper = adi::dsp::AdiShaper;
@@ -1604,10 +1643,10 @@ void combinedDeclarations(DeviceInstance& device) {
     for (int id = 877; id <= 912; ++id) next(id); // the Crush hold follower
     for (int id = 865; id <= 876; ++id) next(id); // Crush bias, treble, jitter and prefilter
     for (int id = 2049; id <= 3078; ++id) next(id); // free points and band trims
+    for (int id = 464; id <= 535; ++id) next(id);
+    next(724);
     check(ordinal == device.paramCount(), "all combined stage descriptors are accounted for");
-    for (int id : {464, 500, 535, 724})
-        check(!device.setParam(std::to_string(id), ParamValue::fromNormalized(1.)), "absent Pitch controls reject writes");
-    check(device.getParam("723").real == 78 && device.getParam("725").real == 98
+    check(device.getParam("724").real == 88 && device.getParam("723").real == 78 && device.getParam("725").real == 98
           && device.getParam("726").real == 108, "stage ranks retain their original identity defaults");
 }
 
@@ -1674,7 +1713,7 @@ StageAudio restoredStageAudio(const adi::Payload& state, const std::string& edit
             const auto value = restored->getParam(std::to_string(param.id));
             check(path.sendParameter(param.id, static_cast<float>(value.real)), "send every recalled value through its declared receiver");
         }
-        check(!path.sendParameter(724, 0) && !path.sendParameter(464, 1), "unbound Pitch receivers remain absent");
+        check(!path.sendParameter(860, 0), "unbound receivers remain absent");
         const auto actual = combinedAudio(path, crossed);
         check(latency.latencySamples() == restored->latencySamples() && path.adapterLatencySamples() == 0,
               "both whole-block routes report the recalled device latency without an adapter delay");
@@ -1722,21 +1761,22 @@ void combinedStageState(const std::string& editedDir) {
             check(combinedDifference(moved, silent) == 0., "Volume after Noise removes its complete output");
         check(combinedDifference(moved, sound) > .0001, "moving the individual Time, Noise or Room rank changes stereo audio");
     }
-    auto withPitch = state;
-    for (const int id : {464, 500, 535, 724}) {
-        const auto key = std::to_string(id);
-        withPitch["params"][key] = .75;
-        withPitch["real"][key] = 93.;
-    }
-    check(combinedDifference(sound, restoredStageAudio(withPitch, editedDir)) == 0., "saved Pitch fields leave all represented stages unchanged");
+    check(device->loadState("state", adi::Payload::to_cbor(state)), "restore combined stages before enabling Pitch");
+    set(*device, 464, 1.);
+    set(*device, 724, 1.);
+    for (int point = 0; point < 8; ++point) set(*device, 498 + point, .75);
+    const auto pitched = restoredStageAudio(adi::Payload::from_cbor(device->saveState("state")), editedDir);
+    check(combinedDifference(sound, pitched) > .001, "restored Pitch was audible after Noise and Room on both audio paths");
     auto previous = state;
     for (const auto* group : {"params", "real"}) {
+        for (int id = 464; id <= 535; ++id) previous.at(group).erase(std::to_string(id));
+        previous.at(group).erase("724");
         for (int id = 416; id <= 463; ++id) previous.at(group).erase(std::to_string(id));
         for (int id = 536; id <= 715; ++id) previous.at(group).erase(std::to_string(id));
         for (const int id : {723, 725, 726}) previous.at(group).erase(std::to_string(id));
     }
     check(device->loadState("state", adi::Payload::to_cbor(previous)), "restore a project that predates the three added stages");
-    check(device->getParam("416").real == 0 && device->getParam("536").real == 0 && device->getParam("626").real == 0,
+    check(device->getParam("416").real == 0 && device->getParam("464").real == 0 && device->getParam("536").real == 0 && device->getParam("626").real == 0,
           "older project restores Time, Noise and Room to Off");
     combinedDeclarations(*device);
     check(combinedDifference(combinedAudio(*device, false), silent) == 0., "old project again plays just the original zero Volume gate");
@@ -1859,7 +1899,7 @@ void audioTriggerPd() {
 int main() try {
     auto device = open();
     const auto* info = adi::findBuiltin(uid);
-    check(info && info->name == "ADI-Shaper" && device->paramCount() == 1802, "device registration");
+    check(info && info->name == "ADI-Shaper" && device->paramCount() == 1875, "device registration");
     for (int id = 727; id <= 753; ++id) {
         const auto* control = device->paramAt(676 + id - 727);
         check(control && control->id == std::to_string(id), "Width follower follows the existing trigger declarations");
@@ -1882,7 +1922,7 @@ int main() try {
         check(descriptor && descriptor->id == std::to_string(id), "room descriptor keeps its saved ID");
     }
     // 855 became the high band's Sweep stereo offset; 860 is still a hole.
-    for (int id : {464, 535, 724, 860, 3079})
+    for (int id : {860, 3079})
         check(!device->setParam(std::to_string(id), ParamValue::fromNormalized(1)), "undeclared ID rejected");
     for (int id = 416; id <= 463; ++id) {
         const auto* desc = device->paramAt(605 + id - 416);
@@ -2307,6 +2347,10 @@ int main() try {
     combinedStageState(editedDir);
     filterPeakPd(ADI_SHAPER_PATCH_DIR, false);
     filterPeakPd(editedDir, true);
+    for (const int blockSize : {256, 2048}) {
+        pitchImpulsePd(ADI_SHAPER_PATCH_DIR, false, blockSize);
+        pitchImpulsePd(editedDir, true, blockSize);
+    }
     stereoFilterPd(ADI_SHAPER_PATCH_DIR, false);
     stereoFilterPd(editedDir, true);
     steepFilterPd(ADI_SHAPER_PATCH_DIR, false);
