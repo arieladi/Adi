@@ -1440,6 +1440,24 @@ bool Session::rebuild() {
         // the owner. Only this unpublished candidate has a request producer.
         std::optional<DriverClock> origin;
         bool ready = false;
+        const auto requestedAt = [&](const DriverClock& clock) {
+            const bool following = clock.playing && primeExternalFollowDriver_;
+            const auto sample = following ? clock.sample : loopSample(*primeExternalAt_);
+            // On a continuous unlooped run, preserve enough driver history
+            // for the source delay. A bare locate starts a new pipeline and
+            // asks for pages later than the samples this graph will render.
+            const auto elapsed = following && clock.loopEnd == 0 && !timing->settings.loopEnabled
+                ? static_cast<std::int32_t>(std::min({clock.streamedFrames, sample,
+                    static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max())}))
+                : 0;
+            Transport requested;
+            requested.locate(sample - elapsed);
+            if (timing->settings.hasLoop)
+                requested.loop(timing->loopBegin, timing->loopEnd, timing->settings.loopEnabled);
+            requested.play();
+            requested.advance(elapsed);
+            return requested;
+        };
         const auto prime = [&](const Transport& requested, std::chrono::milliseconds timeout) {
             if (!timing->settings.hasLoop || !timing->settings.loopEnabled)
                 return nextClips->primeAt(requested, timeout);
@@ -1454,17 +1472,11 @@ bool Session::rebuild() {
             if (!readDriverClock(before)) continue;
             if (!origin) origin = before;
             if (before.revision != origin->revision || before.playing != origin->playing) break;
-            Transport requested;
-            requested.locate(before.playing && primeExternalFollowDriver_ ? before.sample : loopSample(*primeExternalAt_));
-            if (timing->settings.hasLoop)
-                requested.loop(timing->loopBegin, timing->loopEnd, timing->settings.loopEnabled);
-            requested.play();
-            if (!prime(requested, std::chrono::milliseconds(100))) continue;
+            if (!prime(requestedAt(before), std::chrono::milliseconds(100))) continue;
             DriverClock after;
             if (!readDriverClock(after)) continue;
             if (after.revision != origin->revision || after.playing != origin->playing) break;
-            requested.locate(after.playing && primeExternalFollowDriver_ ? after.sample : loopSample(*primeExternalAt_));
-            ready = prime(requested, std::chrono::milliseconds(0));
+            ready = prime(requestedAt(after), std::chrono::milliseconds(0));
         }
         if (!ready) {
             error_ = "external tempo source pages could not catch the current driver position";

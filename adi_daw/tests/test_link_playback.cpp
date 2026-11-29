@@ -573,6 +573,83 @@ void warpedLoopFollowsPeerTempo(std::string_view mode) {
     check(project.unchanged(), "a realtime Warp peer tempo change leaves the project and history untouched");
 }
 
+
+void delayedPageAtLinkBoundary() {
+    constexpr int after = 8192;
+    constexpr int change = after-blockSize;
+    constexpr std::int64_t stamp = 72000000;
+    struct Take {
+        std::array<double, blockSize * 2> pcm{};
+        std::uint64_t underruns = 0;
+        bool clean = false;
+    };
+    const auto run = [&](bool warmActual) {
+        // Keep a genuinely missing old page unavailable during this callback,
+        // regardless of how soon the worker sees the callback's new request.
+        std::atomic<bool> rendered = false;
+        ClipPlayback::RequestSnapshotProbeForTest guard{
+            &rendered,nullptr,nullptr,
+            [](void* opaque,std::int64_t,std::int64_t page) noexcept {
+                if (page!=0) return;
+                const auto& finished = *static_cast<const std::atomic<bool>*>(opaque);
+                while (!finished.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+            },nullptr};
+        Project project(Precision::Float64,120,{.loop=std::nullopt,.warpLandmarks=true,.warpMode="complex"});
+        auto link = participant();
+        LinkPlayback playback(project.session,*link);
+        Buffer buffer(Precision::Float64);
+        LinkPlayback::Result cut;
+        auto frame = captured(stamp);
+        if (project.session.graph().currentGraph()->latencySamples()!=2048)
+            throw std::runtime_error("expected the real compensated R3 track");
+        for (int offset=0;offset<=change;offset+=blockSize) {
+            project.prime();
+            frame.audibleMicros = stamp + microsForFrames(offset);
+            frame.beat = static_cast<double>(offset)*120/(60*rate);
+            frame.tempo = offset<change ? 120 : 140;
+            cut=render(playback,buffer,frame);
+        }
+        const auto& held = project.session.transport();
+        if (!cut.preparation || cut.preparation.tempo!=140 || held.position()!=after ||
+            held.delayedSample(0,2048)!=after-2048 || held.streamedFrames()!=after)
+            throw std::runtime_error("expected the captured tempo packet at the live compensated page edge");
+        bool ready=false;
+        for (unsigned attempt=0;attempt<3 && !ready;++attempt)
+            ready=playback.prepare(*project.store,cut.preparation,frame.audibleMicros);
+        if (!ready) throw std::runtime_error(project.session.error());
+        auto& candidate=*project.session.clips();
+        if (warmActual && !candidate.primeAt(held,std::chrono::seconds(10)))
+            throw std::runtime_error("could not warm the actual compensated playhead");
+        candidate.setRequestSnapshotProbeForTest(&guard);
+        const auto before=candidate.underrunSamples();
+        frame.audibleMicros=stamp+microsForFrames(after);
+        frame.beat=(static_cast<double>(change)*120+blockSize*140)/(60*rate);
+        Audit audit;
+        const auto result=render(playback,buffer,frame);
+        rendered.store(true,std::memory_order_release);
+        candidate.setRequestSnapshotProbeForTest(nullptr);
+        // Join any in-flight test probe before its stack capture goes away.
+        auto wanted=held;
+        if (!candidate.primeAt(wanted,std::chrono::seconds(10)))
+            throw std::runtime_error("compensated source failed after releasing the held page");
+        if (!result.valid || held.position()!=after+blockSize)
+            throw std::runtime_error("the performed callback did not advance once");
+        return Take{buffer.wide,candidate.underrunSamples()-before,
+                    audit.clean() && project.sqlOnCallback==0 && project.unchanged()};
+    };
+    const auto actual = run(false);
+    const auto reference = run(true);
+    check(actual.underruns==0 && reference.underruns==0,
+          "Link owner primes the exact currently heard compensated R3 page before swapping graphs");
+    const auto nonzero = std::ranges::count_if(reference.pcm,[](double sample){return sample!=0;});
+    check(nonzero>0 && actual.pcm==reference.pcm && actual.clean && reference.clean,
+          "performed callback matches independent fully warm stereo and stays realtime clean");
+    std::printf("delayed page: %llu missing, reference nonzero %lld, max delta %.12f\n",
+                static_cast<unsigned long long>(actual.underruns),static_cast<long long>(nonzero),
+                std::abs(actual.pcm[0]-reference.pcm[0]));
+}
+
 void optOutAndValidation() {
     Project project(Precision::Float64);
     auto link = participant();
@@ -1440,7 +1517,7 @@ void peers() {
 int main(int argc, char** argv) {
     try {
         launchStop(); preparation(); latencyBoundary(); continuity(); warpedLoopFollowsPeerTempo("re-pitch");
-        warpedLoopFollowsPeerTempo("complex"); optOutAndValidation(); drift();
+        warpedLoopFollowsPeerTempo("complex"); delayedPageAtLinkBoundary(); optOutAndValidation(); drift();
         pendingLaunchUpdates(); restartClearsPerformedHistory(); cancelPendingIntent();
         captureTimeAdmission(); sdkCaptureExpiry(); slowOwnerAndLoops(); repeatedLocalPlay(); localPlayCancelsPendingPeerStop();
         distantLaunchReadiness();
