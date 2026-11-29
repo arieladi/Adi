@@ -155,6 +155,14 @@ void createsPlayableKit() {
     wrong = files;
     wrong.back().recipe = "../recipe.json";
     check(refuses(directory.path(), wrong), "a recipe path may not escape the session");
+    std::error_code linkError;
+    fs::create_directory_symlink(directory.path() / "recipes", directory.path() / "recipe-alias", linkError);
+    if (!linkError) {
+        wrong = files;
+        wrong.back().recipe = fs::path("recipe-alias") / files.back().recipe.filename();
+        check(refuses(directory.path(), wrong), "a recipe path may not traverse a redirected directory");
+        fs::remove(directory.path() / "recipe-alias");
+    }
     const auto result = writeKit(directory.path(), files, rate);
     check(result == directory.path() / kKitFilename && refuses(directory.path(), files), "existing kit is never replaced");
 

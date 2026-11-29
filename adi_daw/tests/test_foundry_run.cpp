@@ -2,6 +2,7 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/digest.hpp"
 #include "adi/foundry/browser.hpp"
+#include "adi/foundry/journal.hpp"
 #include "adi/foundry/kit.hpp"
 #include "adi/foundry/runner.hpp"
 #include "adi/foundry/sound_record.hpp"
@@ -219,6 +220,23 @@ int run(const fs::path& sample, const fs::path& outputRoot) {
         ++listedSamples;
     }
     require(listedSamples == kKitSounds, "all twelve retained sounds are listed");
+    const auto journal = readJournal(session->directory());
+    require(journal && journal->tail == JournalTail::Clean && journal->records.size() == 2 * result.attempts + 1,
+            "the completed run durably journals the start and disposition of each attempt");
+    std::size_t accepted = 0;
+    for (std::size_t attemptIndex = 0; attemptIndex < result.attempts; ++attemptIndex) {
+        const auto& beginning = std::get<JournalStart>(journal->records.at(2 * attemptIndex));
+        const auto& outcome = std::get<JournalAttempt>(journal->records.at(2 * attemptIndex + 1));
+        require(beginning.recipe == outcome.recipe && !outcome.reason.empty() &&
+                    outcome.accepted == outcome.keptFilename.has_value(), "each candidate has a named outcome");
+        if (!outcome.keptFilename) continue;
+        const auto* record = browser.recipeFor(session->directory() / *outcome.keptFilename);
+        require(record && record->recipe == beginning.recipe, "the journal links the actual listed sound to the attempt");
+        ++accepted;
+    }
+    const auto& summary = std::get<JournalSummary>(journal->records.back());
+    require(summary.outcome == JournalOutcome::Completed && summary.attempts == result.attempts &&
+                summary.kept == accepted && accepted == kKitSounds, "the terminal summary matches the retained kit");
     require(bytes(originalPath) == originalBytes, "the original project file is byte-for-byte unchanged");
     original = Store::open(originalPath, storeError, true);
     require(original && original->projectUuid() == originalUuid && digestProject(*original).text == originalDigest &&

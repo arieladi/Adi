@@ -5,6 +5,7 @@
 #include "adi/builtin_catalog.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/media/publish_file.hpp"
 #include "adi/ops.hpp"
 #include "adi/sample_slots.hpp"
 #include "adi/sampler_declarations.hpp"
@@ -58,7 +59,10 @@ fs::path sessionFile(const fs::path& root, const fs::path& relative) {
         path /= component;
         if (fs::is_symlink(fs::symlink_status(path))) throw std::runtime_error("kit inputs must be session files");
     }
-    if (!fs::is_regular_file(fs::symlink_status(path))) throw std::runtime_error("a kit input file is missing");
+    std::error_code error;
+    if (!media::readFileRevision(path, error)) throw std::runtime_error("a kit input must be a regular session file");
+    const auto expected = fs::canonical(root) / relative;
+    if (fs::canonical(path) != expected) throw std::runtime_error("a kit input resolved outside its session path");
     return path;
 }
 

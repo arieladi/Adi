@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/foundry/runner.hpp"
 
+#include "adi/foundry/journal.hpp"
 #include "adi/foundry/kit.hpp"
 #include "adi/foundry/quality.hpp"
 #include "adi/foundry/sound_record.hpp"
@@ -66,8 +67,9 @@ std::size_t writePair(const std::filesystem::path& folder, SoundRecord& record, 
 bool produceKit(Work& work, const KitRequest& request, KitRun& result, std::string& error) {
     result = {};
     error.clear();
+    const auto stop = work.stopToken();
+    const char* phase = "could not pin the built-in sample";
     try {
-        const auto stop = work.stopToken();
         const auto& folder = work.directory();
         const auto source = folder / ".foundry-source.wav";
         detail::verifyBundledSample(request.bundledSample);
@@ -76,19 +78,41 @@ bool produceKit(Work& work, const KitRequest& request, KitRun& result, std::stri
         detail::verifyBundledSample(source);
 
         const auto engineBuild = std::string(kVersion) + "+" + ADI_FOUNDRY_BUILD_REVISION;
+        phase = "could not prepare the seeded instrument walk";
         const auto candidates = walkOneShot(request.seed, candidateLimit);
         std::vector<QualityFingerprint> fingerprints;
+        std::vector<std::uint32_t> keptOrdinals;
         std::vector<KitSound> sounds;
+        const auto updateProgress = [&] {
+            const auto keptFraction = static_cast<double>(result.kept) / static_cast<double>(kKitSounds);
+            const auto searchFraction = static_cast<double>(result.attempts) / static_cast<double>(candidateLimit);
+            work.progress(0.9 * std::max(keptFraction, searchFraction));
+        };
         for (const auto& candidate : candidates) {
             if (stop.stop_requested()) throw RenderCancelled();
+            phase = "could not write the candidate start";
             auto recipe = makeRecipe(request.seed, candidate, source, engineBuild, request.sampleRate);
+            if (!appendJournal(work, JournalStart{recipe}, error)) throw std::runtime_error(error);
             ++result.attempts;
+            phase = "could not render or measure the candidate";
             const auto start = std::chrono::steady_clock::now();
             const auto pcm = renderOneShot(recipe, source, stop);
-            result.renderTimes.push_back(std::chrono::steady_clock::now() - start);
+            result.renderTimes.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start));
+            const auto renderTime = std::chrono::duration_cast<std::chrono::milliseconds>(result.renderTimes.back());
             auto quality = assessOneShot(pcm.interleaved, pcm.sampleRate, pcm.channels, fingerprints);
-            if (!quality) continue;
+            if (!quality) {
+                phase = "could not write the candidate rejection";
+                const auto duplicate = quality.duplicateOf
+                    ? std::optional{keptOrdinals.at(*quality.duplicateOf)} : std::nullopt;
+                const JournalAttempt dropped{recipe, false, std::string(qualityReason(quality.rejection)),
+                                             renderTime, {}, duplicate};
+                if (!appendJournal(work, dropped, error)) throw std::runtime_error(error);
+                updateProgress();
+                continue;
+            }
 
+            phase = "could not publish the candidate and its recipe";
             const auto name = shotName(sounds.size() + 1);
             const auto sidecar = name + ".recipe.json";
             const auto waveAllowance = waveStorageBytes(pcm.interleaved.size());
@@ -97,22 +121,40 @@ bool produceKit(Work& work, const KitRequest& request, KitRun& result, std::stri
             requireBudget(work, waveAllowance + recordAllowance);
             const auto recordBytes = writePair(folder, record, pcm, recordAllowance, stop);
             result.soundBytes += record.audio.bytes + recordBytes;
+            phase = "could not write the kept candidate";
+            const JournalAttempt kept{record.recipe, true, "passed the one-shot quality checks", renderTime, name, {}};
+            if (!appendJournal(work, kept, error)) throw std::runtime_error(error);
             fingerprints.push_back(std::move(*quality.fingerprint));
+            keptOrdinals.push_back(candidate.ordinal);
             sounds.push_back({name, name, sidecar, std::move(record.audio.blake3)});
             result.kept = sounds.size();
-            work.progress(0.9 * static_cast<double>(result.kept) / static_cast<double>(kKitSounds));
+            updateProgress();
             if (sounds.size() == kKitSounds) break;
         }
-        if (sounds.size() != kKitSounds) throw std::runtime_error("the Foundry walk did not produce twelve usable sounds");
+        phase = "the Foundry walk did not produce twelve usable sounds";
+        if (sounds.size() != kKitSounds) throw std::runtime_error(phase);
 
         // The Store builds a staged project, its SQLite journal and a share
         // copy before publishing the template. Reserve room for all of them.
+        phase = "could not publish the kit template";
         requireBudget(work, kitOverhead + 12 * result.soundBytes);
         result.project = writeKit(folder, sounds, request.sampleRate, stop);
+        phase = "could not write the session summary";
+        const JournalSummary summary{JournalOutcome::Completed, "published the kit", static_cast<std::uint32_t>(result.attempts),
+                                     static_cast<std::uint32_t>(result.kept)};
+        if (!appendJournal(work, summary, error)) throw std::runtime_error(error);
         work.progress(1.0);
         return true;
     } catch (const std::exception& problem) {
         error = problem.what();
+        // Stop and budget refusal prevent further writes. An interrupted
+        // candidate already has its durable Started line in the journal.
+        if (!stop.stop_requested()) {
+            const JournalSummary summary{JournalOutcome::Failed, phase, static_cast<std::uint32_t>(result.attempts),
+                                         static_cast<std::uint32_t>(result.kept)};
+            std::string ignored;
+            (void)appendJournal(work, summary, ignored);
+        }
         return false;
     }
 }
