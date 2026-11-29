@@ -2173,8 +2173,10 @@ juce::PopupMenu ArrangementView::contextMenuItems(bool header, const engine::Aut
                         if (!ops.empty() && safe->root.submitEdits(std::move(ops)))
                             safe->changed();
                     }, colour), nullptr, "Clip Colour");
-                } else if (!createFades(current->tracks, geometry.selectedTracks(reader()), sel.start, sel.end).ops.empty()) {
-                    addActive(Command::CreateFade);
+                } else {
+                    const auto fade = createFades(current->tracks, geometry.selectedTracks(reader()), sel.start, sel.end);
+                    if (fade.crossfade || !fade.ops.empty())
+                        addActive(Command::CreateFade);
                 }
             }
             addActive(Command::ConsolidateMidi);

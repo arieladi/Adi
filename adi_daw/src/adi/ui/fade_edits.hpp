@@ -92,13 +92,11 @@ inline engine::ClipFadeHandles movedFadeHandle(const engine::ClipNode &c, bool i
 struct FadeEdit {
     std::vector<OpRequest> ops;
     std::string refusal;
-    bool crossfade = false; // a boundary between two clips was in the selection
+    bool crossfade = false;
+    std::vector<std::int64_t> crossfadeClips;
 };
-// Create Fade In/Out, or Create Crossfade (manual 6.8; Ctrl/Cmd+Alt+F): on each selected track, a
-// selection that holds an audio clip's start makes its fade in end at the selection's end; one that
-// holds its end makes its fade out start at the selection's start. Over the boundary of two adjacent
-// clips, both: the left clip's fade out and the right one's fade in meet at the boundary, a crossfade.
-// One batch, so one undo step.
+// Classify the time selection before building single-edge edits. A selection
+// around a join requests a crossfade, and the engine verifies its real overlap.
 inline FadeEdit createFades(const SnapshotTracks &tracks, const std::vector<std::int64_t> &selected,
                             std::int64_t start, std::int64_t end) {
     FadeEdit edit;
@@ -107,7 +105,43 @@ inline FadeEdit createFades(const SnapshotTracks &tracks, const std::vector<std:
         edit.refusal = "Select the time to fade first: over an audio clip's start or end, or two clips' boundary.";
         return edit;
     }
-    std::vector<OpRequest> ins, outs;
+    const auto valid = [](const auto &clip) {
+        return clip && fade_edits_detail::isAudio(*clip) && clip->lengthTicks > 0 &&
+               clip->posTicks >= 0 && clip->posTicks <= std::numeric_limits<std::int64_t>::max() - clip->lengthTicks;
+    };
+    bool touches = false;
+    for (const auto id : selected) {
+        const auto *track = track_edits_detail::find(tracks, id);
+        if (!track)
+            continue;
+        std::vector<const engine::ClipNode *> audioClips;
+        for (const auto &clip : track->clips)
+            if (valid(clip))
+                audioClips.push_back(clip.get());
+        std::ranges::sort(audioClips, {}, &engine::ClipNode::posTicks);
+        for (std::size_t index = 1; index < audioClips.size(); ++index) {
+            const auto &earlier = *audioClips[index - 1];
+            const auto &later = *audioClips[index];
+            const auto earlierEnd = earlier.posTicks + earlier.lengthTicks;
+            const auto laterEnd = later.posTicks + later.lengthTicks;
+            if (earlier.posTicks >= from || from > later.posTicks || later.posTicks > earlierEnd ||
+                earlierEnd > to || to >= laterEnd || later.posTicks >= to || from >= earlierEnd)
+                continue;
+            edit.crossfade = true;
+            if (later.posTicks == earlierEnd) {
+                touches = true;
+                continue;
+            }
+            for (const auto clipId : {earlier.id, later.id})
+                if (std::ranges::find(edit.crossfadeClips, clipId) == edit.crossfadeClips.end())
+                    edit.crossfadeClips.push_back(clipId);
+        }
+    }
+    if (edit.crossfade) {
+        if (touches)
+            edit.refusal = "Clips that only touch cannot crossfade. Select overlapping audio.";
+        return edit;
+    }
     // A fade the selection gives the length it already has, playing as a plain fade of that length, is
     // no change, and no op: one the limit clamped to where it was would otherwise make an empty undo
     // step (DF-W30 c). A fade whose clock an edit pinned (a move, a split; it plays at another length
@@ -118,7 +152,7 @@ inline FadeEdit createFades(const SnapshotTracks &tracks, const std::vector<std:
         if (t == nullptr)
             continue;
         for (const auto &c : t->clips) {
-            if (!c || !fade_edits_detail::isAudio(*c))
+            if (!valid(c))
                 continue;
             const auto a = c->posTicks, b = c->posTicks + c->lengthTicks;
             const bool holdsStart = a >= from && a < to && to < b;
@@ -128,13 +162,6 @@ inline FadeEdit createFades(const SnapshotTracks &tracks, const std::vector<std:
                 in = fadeLimit(*c, true, to - a);
             if (holdsEnd)
                 out = fadeLimit(*c, false, b - from);
-            // A clip that ends where another begins, and both get their fade: a crossfade, so named even
-            // when one side is already that long and makes no op.
-            if (holdsEnd)
-                for (const auto &n : t->clips)
-                    if (n && n.get() != c.get() && fade_edits_detail::isAudio(*n) && n->posTicks == b && b < to &&
-                        to < n->posTicks + n->lengthTicks)
-                        edit.crossfade = true;
             if (in && *in == c->fadeInTicks && c->fadeInHandles == engine::ClipFadeHandles{0, *in}) {
                 in.reset();
                 unchanged = true;
@@ -154,9 +181,6 @@ inline FadeEdit createFades(const SnapshotTracks &tracks, const std::vector<std:
                                    "start, or past its end.";
         return edit;
     }
-    if (edit.crossfade)
-        for (auto &op : edit.ops)
-            op.label = "Create Crossfade";
     return edit;
 }
 // Delete Fades/Crossfades (Ctrl/Cmd+Alt+Backspace): both fades of each given audio clip back to none.

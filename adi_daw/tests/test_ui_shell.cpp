@@ -18159,22 +18159,19 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
     sel.start = bar - bar / 4;
     sel.end = 3 * bar;
     check(!root.selectionCrossfades(), "a selection past the right clip's end is no crossfade");
-    // Create Crossfade over the two clips' boundary: both fades in one step.
+    // A shared boundary is a crossfade request, but these clips only touch.
     sel = {};
     sel.track = 4;
     sel.start = bar - bar / 4;
     sel.end = bar + bar / 4;
-    check(root.selectionCrossfades(), "the selection crosses the boundary: Create Crossfade");
-    check(root.keyPressed(juce::KeyPress('f', juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier, 0)),
-          "Ctrl/Cmd+Alt+F over the boundary");
+    const auto beforeTouch = OpJournal(document->store()).headSeq();
+    check(root.selectionCrossfades() && !root.command(AppCommands::CreateFade) &&
+              root.error().find("only touch") != std::string::npos,
+          "a crossfade at a touching boundary is refused with an explanation");
     root.frame();
-    const auto step = document->ops().nextUndo();
-    check(clips()[0]->fadeOutTicks == bar / 4 && clips()[1]->fadeInTicks == bar / 4 && step &&
-              step->label == "Create Crossfade",
-          "the left clip fades out and the right one in, meeting at the boundary");
-    check(root.command(AppCommands::Undo), "one undo");
-    root.frame();
-    check(clips()[0]->fadeOutTicks == 0 && clips()[1]->fadeInTicks == 0, "takes both back: one step");
+    check(clips()[0]->fadeOutTicks == 0 && clips()[1]->fadeInTicks == 0 &&
+              OpJournal(document->store()).headSeq() == beforeTouch,
+          "the touching boundary gets neither ramp and no Undo step");
     // Create Fade In over the first clip's start.
     sel.start = 0;
     sel.end = bar / 2;
@@ -18188,22 +18185,29 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
                   document->ops().nextUndo() && document->ops().nextUndo()->txnId == stepBefore,
               "a fade already that long is no change: refused, and no empty undo step");
     }
-    // A crossfade whose left side is already that long is still a crossfade, so named.
+    // Genuine overlap gets two matching ramps in a single Undo step.
     {
         const auto keep = sel;
+        OpRequest move;
+        move.opType = "clip.move";
+        move.payload = {{"id", second}, {"to", 3 * bar / 4}, {"track", 4}};
+        move.label = "Overlap audio clips";
+        check(document->ops().submit(std::move(move)).ok && document->synchronise(), "create an audio overlap");
+        root.frame();
         sel = {};
         sel.track = 4;
-        sel.start = bar - bar / 4;
+        sel.start = bar / 2;
         sel.end = bar + bar / 4;
-        check(root.command(AppCommands::CreateFade), "a crossfade over the boundary");
-        root.frame();
-        sel.end = bar + bar / 2;
-        check(root.selectionCrossfades() && root.command(AppCommands::CreateFade), "Create Crossfade again, longer");
+        check(root.selectionCrossfades() && root.command(AppCommands::CreateFade), "a crossfade over the overlap");
         root.frame();
         check(document->ops().nextUndo() && document->ops().nextUndo()->label == "Create Crossfade" &&
-                  clips()[0]->fadeOutTicks == bar / 4 && clips()[1]->fadeInTicks == bar / 2,
-              "the left side already that long, the right one longer: still Create Crossfade");
-        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo), "two undos");
+                  clips()[0]->fadeOutTicks == bar / 4 && clips()[1]->fadeInTicks == bar / 4,
+              "both crossfade ramps are limited to the overlap");
+        check(root.command(AppCommands::Undo), "undo both crossfade ramps at once");
+        root.frame();
+        check(clips()[0]->fadeOutTicks == 0 && clips()[1]->fadeInTicks == 0,
+              "one Undo removes both ramps while the overlap remains");
+        check(root.command(AppCommands::Undo), "restore the adjacent clip positions");
         root.frame();
         sel = keep;
     }

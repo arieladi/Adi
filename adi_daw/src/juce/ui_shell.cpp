@@ -17,6 +17,7 @@
 #include "adi/ui/clip_edits.hpp"
 #include "adi/ui/cue_edits.hpp"
 #include "adi/ui/fade_edits.hpp"
+#include "adi/fade_commands.hpp"
 #include "adi/ui/meter_edits.hpp"
 #include "adi/ui/meters.hpp"
 #include "adi/ui/midi_tracks.hpp"
@@ -3634,7 +3635,10 @@ bool AdiRootComponent::createFades() {
     auto edit = createFadesFor(*current, sel, arrangement.geometry.selectedTracks(reader()));
     if (!edit.refusal.empty())
         return fail(edit.refusal);
-    if (!submitEdits(std::move(edit.ops)))
+    const bool committed = edit.crossfade
+        ? commitEdit(clip_edit::prepareCrossfade(submitter_.store(), edit.crossfadeClips))
+        : submitEdits(std::move(edit.ops));
+    if (!committed)
         return false;
     arrangement.changed();
     return true;
