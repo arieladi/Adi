@@ -4,6 +4,7 @@
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/song_trash_dispatch.hpp"
+#include "adi/settings/song_trash_maintenance.hpp"
 #include "adi/ui/project_document.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -11,6 +12,7 @@
 #include <array>
 #include <vector>
 #include <cstdio>
+#include <fstream>
 #include <functional>
 #include <stdexcept>
 
@@ -27,7 +29,66 @@ void writeTone(const fs::path& path, float sample) {
     waveform.write(frames.data(), static_cast<std::uint32_t>(frames.size()));
     waveform.close();
 }
-void defaultCopyEnrolsThroughTheDocument(bool configured) {
+void verifyConfiguredAgeMaintenance(Store& store, settings::AppSettings& preferences,
+    const media::SongTrashEntry& entry, std::chrono::sys_seconds movedAt) {
+    constexpr auto key = "files.trashPurgeDays";
+    const auto expired = movedAt + std::chrono::days{31};
+    const auto inactive = settings::runSongTrashAgeMaintenance(store, preferences, {}, expired);
+    require(inactive.errors.empty() && inactive.removedCount == 0 && fs::is_regular_file(entry.storedPath),
+            "the default zero setting preserves an aged acknowledged payload");
+    std::string error;
+    require(preferences.set(key, 30, {}, error) && preferences.save(error), "save the explicit age opt-in: " + error);
+    const settings::AppSettings optedIn(appdata::App::Daw, preferences.file());
+    const auto young = settings::runSongTrashAgeMaintenance(store, optedIn, {}, movedAt + std::chrono::days{29});
+    require(young.errors.empty() && young.removedCount == 0 && fs::is_regular_file(entry.storedPath),
+            "an acknowledged payload younger than the configured age stays in the vault");
+
+    StoreError openError{};
+    const auto reopened = Store::open(store.path(), openError);
+    require(reopened && !reopened->songTrashLedger() &&
+            settings::runSongTrashAgeMaintenance(*reopened, optedIn, {}, expired).removedCount == 0 &&
+            fs::is_regular_file(entry.storedPath),
+            "the age preference alone never activates an unconfigured Store");
+    const auto* lease = store.boundFileLease();
+    const auto domain = store.songTrashAdmissionDomain();
+    require(lease && domain, "the configured origin supplies the native job domain");
+    std::error_code admissionError;
+    auto reader = media::ProjectJobAdmission::acquire(lease->path(), lease->identity(), *domain,
+        media::ProjectJobAdmissionMode::shared, admissionError);
+    require(reader != nullptr, admissionError.message());
+    const auto admitted = settings::runSongTrashAgeMaintenance(store, optedIn, {}, expired);
+    require(admitted.removedCount == 0 && fs::is_regular_file(entry.storedPath),
+            "an admitted job still protects the configured original song");
+    reader.reset();
+
+    const auto root = media::projectFolder(store);
+    const media::ReferencedFilesResult retained{{{entry.source.relativePath, {}, {}, entry.source.blake3}}, {}};
+    const std::array protections{media::MediaReferenceRoot{root, std::cref(retained)}};
+    const auto protectedSource = settings::runSongTrashAgeMaintenance(store, optedIn, protections, expired);
+    require(protectedSource.errors.empty() && protectedSource.removedCount == 0 && fs::is_regular_file(entry.storedPath),
+            "an explicitly supplied protecting root retains the old payload");
+
+    const fs::path unacknowledged = "Unknown source.bin";
+    std::ofstream(root / unacknowledged, std::ios::binary) << "unacknowledged fixture bytes";
+    const auto digest = media::blake3FileWithRevision(root / unacknowledged, {});
+    require(digest.hash && digest.revision && media::moveToSongTrash(root, "FixtureVault",
+            {unacknowledged, digest.hash.hex}, *digest.revision,
+            [](const auto&, const auto&) { return media::MediaProtection::clear; }, movedAt).status ==
+                media::TrashMoveStatus::moved,
+            "create another old physical vault payload with no committed ownership receipt");
+    const auto raw = media::detail::listSongTrashForRecovery(root, "FixtureVault");
+    const auto unknown = std::ranges::find_if(raw.entries, [&](const auto& item) {
+        return item.source.relativePath == unacknowledged;
+    });
+    require(unknown != raw.entries.end(), "locate the unacknowledged payload");
+    const auto removed = settings::runSongTrashAgeMaintenance(store, optedIn, {}, expired);
+    require(removed.errors.empty() && removed.removedCount == 1 && removed.removedBytes == entry.sizeBytes &&
+            !fs::exists(entry.storedPath) && fs::is_regular_file(unknown->storedPath) &&
+            store.listSongTrash().entries.empty(),
+            "positive age removes only the old acknowledged bytes and consumes their receipt");
+}
+
+void defaultCopyEnrolsThroughTheDocument(bool configured, bool testAge = false) {
     test::TempDirectory song{"document_owned_import", "song"};
     test::TempDirectory library{"document_owned_import", "library"};
     const auto project = song.path() / "Song.adi";
@@ -93,8 +154,13 @@ void defaultCopyEnrolsThroughTheDocument(bool configured) {
     require(listing.error.empty() && listing.entries.size() == 1 &&
             listing.entries.front().source.relativePath == "audio/Outside.wav",
             "the document can list the managed bytes through its configured Store");
-    require(document->store().emptySongTrash({}).removedCount == 1 && fs::is_regular_file(placedInPlace),
-            "explicit configured Empty leaves the library source untouched");
+    if (testAge) {
+        verifyConfiguredAgeMaintenance(document->store(), preferences, listing.entries.front(), now);
+        require(fs::is_regular_file(placedInPlace), "age maintenance leaves the library source untouched");
+    } else {
+        require(document->store().emptySongTrash({}).removedCount == 1 && fs::is_regular_file(placedInPlace),
+                "explicit configured Empty leaves the library source untouched");
+    }
 }
 class CompactionObserver final : public AppliedObserver {
 public:
@@ -236,6 +302,7 @@ int main() {
     try {
         defaultCopyEnrolsThroughTheDocument(false);
         defaultCopyEnrolsThroughTheDocument(true);
+        defaultCopyEnrolsThroughTheDocument(true, true);
         editAutomaticallyRetiresCompactedAudio(false);
         editAutomaticallyRetiresCompactedAudio(true);
         std::puts("PASS project document import owns only its published copy");

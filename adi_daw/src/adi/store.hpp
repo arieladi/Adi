@@ -18,6 +18,7 @@
 #include "adi/blob.hpp"
 #include "adi/media/publish_file.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -279,6 +280,11 @@ public:
     [[nodiscard]] bool dispatchSongTrash();
     [[nodiscard]] media::SongTrashListing listSongTrash();
     [[nodiscard]] media::SongTrashRemoval emptySongTrash(std::span<const media::MediaReferenceRoot> otherRoots);
+    // Owner-invoked age maintenance. A nonpositive age or an unconfigured
+    // song leaves its files untouched.
+    [[nodiscard]] media::SongTrashRemoval purgeConfiguredSongTrashByAge(
+        std::span<const media::MediaReferenceRoot> otherRoots, std::chrono::days minimumAge,
+        std::chrono::sys_seconds now);
     [[nodiscard]] int schemaMajor() const { return major_; }
     [[nodiscard]] int schemaMinor() const { return minor_; }
     /// The minor the file had before this open upgraded it; nullopt when no

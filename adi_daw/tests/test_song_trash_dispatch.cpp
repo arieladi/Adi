@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <fstream>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 using namespace adi;
@@ -40,7 +41,7 @@ void admittedJobDefersRetirement() {
     StoreError openError{};
     auto song = Store::create(project, openError);
     require(song != nullptr, toString(openError));
-    const MediaRetirementLedger ledger{"test.retirement.dispatch"};
+    const auto ledger = MediaRetirementLedger::forStore("test.retirement.dispatch", *song);
     constexpr auto domain = std::uint32_t{5};
     constexpr auto trash = "TestVault";
     const fs::path relative = "audio/example.bin";
@@ -356,6 +357,34 @@ OwnedMediaRevision enrollPending(Store& song, const MediaRetirementLedger& ledge
     return owned;
 }
 
+void reopeningResumesCommittedRetirement() {
+    test::TempDirectory temporary{"trash_restart", "project"};
+    const auto root = fs::canonical(temporary.path());
+    const auto project = root / "Song.adi";
+    const auto relative = fs::path("Retire after reopen.bin");
+    constexpr auto key = "test.retirement.resume";
+    StoreError openError{};
+    {
+        auto song = Store::create(project, openError);
+        require(bool(song), toString(openError));
+        const auto ledger = MediaRetirementLedger::forStore(key, *song);
+        (void)enrollPending(*song, ledger, root, relative);
+    }
+    auto reopened = Store::open(project, openError);
+    require(bool(reopened), toString(openError));
+    const auto rebound = MediaRetirementLedger::forStore(key, *reopened);
+    std::vector<SongTrashRetirementJob> queued;
+    require(reopened->configureSongTrash({"FixtureVault", rebound, 39, [&](auto job) {
+        queued.push_back(std::move(job));
+    }}), "configure the same native song after reopen");
+    require(queued.size() == 1 && fs::is_regular_file(root / relative),
+            "configuring after reopen queues the committed pending intent before moving bytes");
+    const std::chrono::sys_seconds now{std::chrono::seconds(123456)};
+    require(queued.front().run({}, now).moved == 1 &&
+                !fs::exists(root / relative) && reopened->listSongTrash().entries.size() == 1,
+            "the resumed worker acknowledges the original publication once");
+}
+
 void preservedCopyCannotAcquireTheOriginalAuthority() {
     test::TempDirectory temporary{"trash_authority", "project"};
     const auto root = fs::canonical(temporary.path());
@@ -423,6 +452,66 @@ void preservedCopyCannotAcquireTheOriginalAuthority() {
             "an inherited acknowledged receipt cannot authorize deletion in a copy");
 }
 
+void unboundStoreMutationsAreRefused() {
+    enum class Mutation { retire, queued, empty, purge };
+    const std::array cases{
+        std::pair{Mutation::retire, "direct retirement"},
+        std::pair{Mutation::queued, "queued retirement"},
+        std::pair{Mutation::empty, "Empty"},
+        std::pair{Mutation::purge, "age purge"}
+    };
+    constexpr auto trash = "TestVault";
+    constexpr std::uint32_t domain = 49;
+    const std::chrono::sys_seconds now{std::chrono::seconds{123456}};
+    std::string bypasses;
+    for (const auto& [mutation, name] : cases) {
+        test::TempDirectory temporary{"trash_unbound_mutation", "project"};
+        const auto root = fs::canonical(temporary.path());
+        StoreError openError{};
+        const auto song = Store::create(root / "Song.adi", openError);
+        require(song != nullptr, "create the song for an unbound ledger attempt");
+        require(song->configureSongTrash({trash, authorityFor(*song), domain, [](SongTrashRetirementJob) {}}),
+                "configure native authority using a distinct ledger");
+        const MediaRetirementLedger unbound{"test.trash.unbound_mutation"};
+        const auto owned = enrollPending(*song, unbound, root, "native.wav");
+        const auto original = root / owned.source.relativePath;
+        bool refused = false;
+        if (mutation == Mutation::retire || mutation == Mutation::queued) {
+            const auto job = captureSongTrashJobSource(*song);
+            require(job.has_value(), "capture the real native job source");
+            const auto result = mutation == Mutation::retire
+                ? retireUnreachableSongMedia(*song, unbound, trash, domain, {}, now)
+                : runSongTrashJob(*job, unbound, trash, domain, {}, now);
+            refused = result.moved == 0 && result.reconciled == 0 && !result.errors.empty() &&
+                      fs::is_regular_file(original) && !fs::exists(root / trash) &&
+                      unbound.load(song->db()).pending.size() == 1u;
+        } else {
+            // Raw SQLite remains available for a lower-level fixture to model
+            // an old vault with committed receipts but no native authority.
+            const auto inventory = [&](SQLite::Database&, std::stop_token stop) {
+                return referencedFiles(*song, stop);
+            };
+            const auto moved = drainMediaRetirement(song->db(), unbound, root, trash, inventory, {},
+                [](const auto&, const auto&) { return MediaProtection::clear; }, now);
+            const auto listed = listSongTrash(song->db(), unbound, root, trash);
+            require(moved.errors.empty() && moved.moved == 1 && listed.error.empty() && listed.entries.size() == 1u,
+                    "prepare one acknowledged legacy vault payload through the raw SQL seam");
+            const auto result = mutation == Mutation::empty
+                ? emptyRetiredSongMedia(*song, unbound, trash, domain, {})
+                : purgeRetiredSongMedia(*song, unbound, trash, domain, {}, std::chrono::days(1),
+                                        now + std::chrono::days(2));
+            refused = result.removedCount == 0 && !result.errors.empty() &&
+                      fs::is_regular_file(listed.entries.front().storedPath) &&
+                      unbound.load(song->db()).acknowledged.size() == 1u;
+        }
+        if (!refused) {
+            if (!bypasses.empty()) bypasses += ", ";
+            bypasses += name;
+        }
+    }
+    require(bypasses.empty(), "unbound Store mutation paths accepted legacy authority: " + bypasses);
+}
+
 void boundAuthorityNeverPromotesLegacyReceipts() {
     test::TempDirectory temporary{"trash_legacy_authority", "project"};
     const auto root = fs::canonical(temporary.path());
@@ -446,8 +535,10 @@ int main() {
         queuedJobOwnsItsOriginalProject();
         configuredHistoryDispatchesAfterCommit();
         removingTheLastArchivedSnapshotRetiresItsMedia();
+        reopeningResumesCommittedRetirement();
         preservedCopyCannotAcquireTheOriginalAuthority();
         boundAuthorityNeverPromotesLegacyReceipts();
+        unboundStoreMutationsAreRefused();
         std::puts("PASS admitted job fences actual history retirement");
         return 0;
     } catch (const std::exception& error) {

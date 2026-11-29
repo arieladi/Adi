@@ -316,7 +316,7 @@ void compactingEditStagesDurableIntents() {
 
 void collectAfterArchivedMediaRetirement() {
     Fixture f;
-    const MediaRetirementLedger ledger{compactionLedgerKey};
+    const auto ledger = MediaRetirementLedger::forStore(compactionLedgerKey, *f.store);
     History history(*f.store);
     const auto retired = f.publishAndImport("audio/retired.wav", 0.2f, 20, ledger);
     const auto expired = history.takeSnapshot("Archived take", 10, 0);

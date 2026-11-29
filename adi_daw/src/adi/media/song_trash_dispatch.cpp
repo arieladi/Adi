@@ -12,6 +12,11 @@
 namespace adi::media {
 namespace {
 
+void requireNativeSongAuthority(const MediaRetirementLedger& ledger) {
+    if (!ledger.hasNativeAuthority())
+        throw std::runtime_error("song trash requires native song authority");
+}
+
 std::unique_ptr<ProjectJobAdmission> lockSongRetirement(Store& song, std::uint32_t domain) {
     const auto* bound = song.boundFileLease();
     if (song.readOnly() || !bound)
@@ -39,6 +44,7 @@ SongTrashRemoval removeRetiredMedia(Store& song, const MediaRetirementLedger& le
     std::chrono::sys_seconds now) {
     if (audio::onAudioThread || (age && *age <= std::chrono::days::zero())) return {};
     try {
+        requireNativeSongAuthority(ledger);
         const auto admission = lockSongRetirement(song, admissionDomain);
         const MediaRetirementGuard jobs;
         const auto root = projectFolder(song);
@@ -85,11 +91,14 @@ MediaRetirementDrainResult runSongTrashJob(
     std::uint32_t admissionDomain, std::span<const MediaReferenceRoot> otherRoots,
     std::chrono::sys_seconds now, std::stop_token stop) {
     if (audio::onAudioThread || stop.stop_requested()) return {};
-    StoreError openError{};
-    const auto song = Store::openBound(source.project, source.identity, openError);
-    if (!song) return {0, 0, 0, {std::string("could not reopen the song captured for media retirement. ") + toString(openError)}};
     try {
-        return retireUnreachableSongMedia(*song, ledger.forReopenedStore(*song), trashFolder, admissionDomain, otherRoots, now, stop);
+        requireNativeSongAuthority(ledger);
+        StoreError openError{};
+        const auto song = Store::openBound(source.project, source.identity, openError);
+        if (!song)
+            return {0, 0, 0, {std::string("could not reopen the song captured for media retirement. ") + toString(openError)}};
+        const auto reopenedLedger = ledger.forReopenedStore(*song);
+        return retireUnreachableSongMedia(*song, reopenedLedger, trashFolder, admissionDomain, otherRoots, now, stop);
     } catch (const std::exception& failure) {
         return {0, 0, 0, {failure.what()}};
     }
@@ -102,6 +111,7 @@ MediaRetirementDrainResult retireUnreachableSongMedia(
     MediaRetirementDrainResult refused;
     if (audio::onAudioThread) return refused;
     try {
+        requireNativeSongAuthority(ledger);
         const auto admission = lockSongRetirement(song, admissionDomain);
         const MediaRetirementGuard jobs;
         const MediaProtectionCheck protection = [&](const auto&, const std::filesystem::path& physicalPath) {
@@ -148,6 +158,9 @@ bool Store::configureSongTrash(media::SongTrashConfiguration configuration) {
             return false;
         }
         songTrash_ = std::make_shared<const media::SongTrashConfiguration>(std::move(configuration));
+        // A previous session can leave committed intent while an old reader
+        // held the bytes. The bound worker checks current protections again.
+        (void)dispatchSongTrash();
         return true;
     } catch (const std::exception& failure) {
         lastError_ = failure.what();
@@ -198,6 +211,16 @@ media::SongTrashRemoval Store::emptySongTrash(std::span<const media::MediaRefere
         return {0, 0, 0, {"song trash is not configured"}};
     return media::emptyRetiredSongMedia(*this, configuration->ledger, configuration->folder,
                                         configuration->admissionDomain, otherRoots);
+}
+
+media::SongTrashRemoval Store::purgeConfiguredSongTrashByAge(
+    std::span<const media::MediaReferenceRoot> otherRoots, std::chrono::days minimumAge,
+    std::chrono::sys_seconds now) {
+    if (minimumAge <= std::chrono::days::zero()) return {};
+    const auto configuration = songTrash_;
+    if (!configuration || !media::captureSongTrashJobSource(*this)) return {};
+    return media::purgeRetiredSongMedia(*this, configuration->ledger, configuration->folder,
+                                       configuration->admissionDomain, otherRoots, minimumAge, now);
 }
 
 } // namespace adi

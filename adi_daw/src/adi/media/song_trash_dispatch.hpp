@@ -34,6 +34,8 @@ struct SongTrashConfiguration {
 };
 
 [[nodiscard]] std::optional<SongTrashJobSource> captureSongTrashJobSource(const Store&);
+// Store-facing mutations require a ledger with native song authority. The
+// queued path rebinds that authority to a new connection to the original file.
 [[nodiscard]] MediaRetirementDrainResult runSongTrashJob(
     const SongTrashJobSource&, const MediaRetirementLedger&, const std::filesystem::path& trashFolder,
     std::uint32_t admissionDomain, std::span<const MediaReferenceRoot> otherRoots,
@@ -41,11 +43,13 @@ struct SongTrashConfiguration {
 
 // Coordinator for the owner after a durable history edit. The caller assigns
 // the same native admission domain to jobs and supplies any other roots.
+// The ledger must belong to this Store's connection.
 [[nodiscard]] MediaRetirementDrainResult retireUnreachableSongMedia(
     Store&, const MediaRetirementLedger&, const std::filesystem::path& trashFolder,
     std::uint32_t admissionDomain, std::span<const MediaReferenceRoot> otherRoots,
     std::chrono::sys_seconds now, std::stop_token = {});
 
+// Empty and purge require the same connection-bound ledger as retirement.
 [[nodiscard]] SongTrashRemoval emptyRetiredSongMedia(
     Store&, const MediaRetirementLedger&, const std::filesystem::path& trashFolder,
     std::uint32_t admissionDomain, std::span<const MediaReferenceRoot> otherRoots);
