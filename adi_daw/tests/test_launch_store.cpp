@@ -90,9 +90,9 @@ void persisted() {
     if (!store)
         return;
     store->db().exec(
-        "INSERT INTO tracks(id,kind) VALUES(10,'midi'),(20,'audio');"
+        "INSERT INTO tracks(id,kind) VALUES(-1,'midi'),(10,'midi'),(20,'audio');"
         "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) "
-        "VALUES(100,10,'midi',0,400),(101,10,'midi',0,500),(102,20,'audio',0,900);"
+        "VALUES(100,10,'midi',0,400),(101,-1,'midi',0,500),(102,20,'audio',0,900);"
         "INSERT INTO scenes(id,ord,name,tempo_bpm,tempo_enabled) VALUES(40,1,'Verse',117,1);"
         "INSERT INTO scenes(id,ord,name,color,tempo_bpm,signature_numerator,signature_denominator,"
         "signature_enabled,follow_enabled,follow_duration_ticks,follow_a,follow_a_scene_id,"
@@ -114,6 +114,9 @@ void persisted() {
               "Session read borrows the caller's project snapshot");
         check(model.clips.size() == 1 && model.clips.front().id == 101 && model.slotClips.size() == 2,
               "stored clip ownership reaches the typed model");
+        check(model.clips.size() == 1 && model.clips.front().trackId == -1 &&
+              !first.hasTrack(-1) && first.slot({-1, 40}) == Slot{{-1, 40}, std::nullopt, false},
+              "a negative legacy Arrangement track has no Session address");
         snapshot.commit();
     }
     check(first.scenes().size() == 2 && first.scenes()[0].id == 50 && first.scenes()[1].id == 40,
@@ -151,6 +154,10 @@ void persisted() {
     check(refuses(*store, rows::readModel(*store), "launch_mode"),
           "invalid stored enum refuses before narrowing to the launch type");
     store->db().exec("UPDATE clip_launch SET launch_mode=2 WHERE clip_id=100;"
+                     "INSERT INTO clip_slots(track_id,scene_id) VALUES(-1,40);");
+    check(refuses(*store, rows::readModel(*store), "slot names a missing track"),
+          "an explicitly stored cell on a legacy track refuses publication");
+    store->db().exec("DELETE FROM clip_slots WHERE track_id=-1;"
                      "PRAGMA ignore_check_constraints=OFF;");
     check(store->close(), "persisted Session fixture closes");
 
