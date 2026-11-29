@@ -565,7 +565,7 @@ void liveSlotDriverInterruptions() {
                 "enqueue the start event while transport is stopped");
         const auto render = [&] {
             auto block = session.beginRender();
-            require(block.process(io), "run a native recording callback");
+            require(block.process(io, false), "run a live callback while Arrangement recording is off");
         };
         render();
         if (stop == Stop::Ramp) {

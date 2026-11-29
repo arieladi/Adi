@@ -491,7 +491,7 @@ bool Session::startSlotRecording(const Store& store, const AudioRecordingSpec& f
                                  std::span<const launch::SlotRecordingTarget> targets, std::string& error) {
     try {
         const auto refuse = [](const char* reason) { throw std::runtime_error(reason); };
-        if (audio::onAudioThread || !loaded_ || !live_ || !spec_.performanceState || spec_.exporting ||
+        if (audio::onAudioThread || !loaded_ || !live_ || !spec_.performanceState || spec_.offline || spec_.exporting ||
             store.readOnly() || !appliedSource_.sameConnection(adi::appliedSource(store)))
             refuse("Slot recording needs the current writable performance session");
         if (format.sampleRate != spec_.sampleRate || format.maxFrames != static_cast<std::uint32_t>(spec_.maxFrames) ||
@@ -4238,7 +4238,10 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         }
         return false;
     }
-    auto* slotRecorder = captureRecording && timing && timing->spec.performanceState && !timing->spec.exporting && !io.exporting
+    // The document supplies captureRecording for Arrangement takes. An
+    // armed slot has its own gate and receives ordinary live callbacks.
+    auto* slotRecorder = timing && timing->spec.performanceState && !timing->spec.offline &&
+                         !timing->spec.exporting && !io.exporting
         ? session_.driverSlotRecorder_.load(std::memory_order_acquire) : nullptr;
     if (slotRecorder)
         slotRecorder->maybeStart(session_.transport_, timing->launchAudio ? timing->launchAudio->incarnation() : 0);
