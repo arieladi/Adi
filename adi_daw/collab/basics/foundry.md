@@ -48,4 +48,12 @@ The counts exclude OneShot's one sample slot and Sampler's thirty-two sample slo
 
 ## Verification
 
-The final Linux Debug Werror run passed all ten Foundry suites. The acceptance set passed on the kit item, and the Browser and app passed the Debug window shell with no display. A final full Linux pass is running. Native MSVC `/WX` verification for this exact source is in the [Windows-only job](https://github.com/arieladi/Adi/actions/runs/46265909951).
+At `786c86ec7` the Linux Debug Werror build succeeded for the native app. All 35 focused tests passed, including the ten Foundry suites and all 19 window suites with no display. All three acceptance suites and the six repository validators also passed. A fresh extraction of the kit resolved all twelve project-relative media files and passed SQLite integrity checking.
+
+Native MSVC `/WX` verification for this exact source is queued in the [Windows-only job](https://github.com/arieladi/Adi/actions/runs/46265909951).
+
+## Landing with the Sampler zones
+
+The pending `basics/oneshot-sampler-chain` has SC-483’s full Sampler zone stream. A dry merge found a new conflict in `src/adi/pd_builtins/native_devices.hpp` and two pre-existing conflicts also found without Foundry, in `src/adi/sample_slots.hpp` and `tests/test_ui_document.cpp`. The automatic merge of `native_devices.cpp` retains two `SamplerNative::pumpMainThread` definitions. Keep one definition and both native method sets.
+
+When the zone stream lands, give explicit `zones` state precedence over the released kit’s `state.slotKeys`. The fallback is needed to reopen this kit and to preserve its twelve keys when a future zone is edited and undone. Subsequent kits can write the official `zones` stream. Verify both state delivery orders and all twelve pitches.
