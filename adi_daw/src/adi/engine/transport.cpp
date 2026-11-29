@@ -4,6 +4,14 @@
 #include <limits>
 namespace adi::engine {
 void Transport::locate(std::int64_t sample) noexcept {
+    setPosition(sample);
+    lastLocateRevision_ = revision_;
+}
+void Transport::rebaseStoppedPosition(std::int64_t sample) noexcept {
+    if (!playing_ && countInLeft_ == 0)
+        setPosition(sample);
+}
+void Transport::setPosition(std::int64_t sample) noexcept {
     countInLeft_ = 0;
     position_ = std::max<std::int64_t>(0, sample);
     streamed_ = 0;

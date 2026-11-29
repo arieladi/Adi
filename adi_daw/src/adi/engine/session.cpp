@@ -2789,8 +2789,45 @@ void Session::publishDeviceFormat(double sampleRate, std::int32_t maxFrames) noe
     deviceFormatSequence_.fetch_add(1);
 }
 
+static std::int64_t reprojectCursor(std::int64_t sample, double oldRate, double newRate) noexcept {
+    if (oldRate == newRate) return sample;
+    const auto projected = static_cast<long double>(sample) * newRate / oldRate;
+    constexpr auto last = std::numeric_limits<std::int64_t>::max();
+    return projected >= static_cast<long double>(last) ? last : std::llround(projected);
+}
+
 void Session::publishPreparedDeviceFormat() noexcept {
     const auto [sampleRate,maxFrames] = graph_.publishedFormat();
+    if (stoppedRateChange_ && sampleRate == spec_.sampleRate && maxFrames == spec_.maxFrames) {
+        const auto change = std::exchange(stoppedRateChange_, std::nullopt);
+        rejectedStoppedRate_.reset();
+        // This graph completed publication, but the hardware grant is still
+        // closed. The device is between callbacks until prepare() returns.
+        const bool stopped = !transport_.playing() && transport_.countInRemaining() == 0;
+        if (stopped) {
+            // Re-read after a non-locate transport edit. A newer locate
+            // already expressed the cursor in the accepted grant's frames.
+            if (transport_.lastLocateRevision() == change->locateRevision) {
+                const auto held = transport_.revision() == change->revision
+                    ? change->origin : transport_.position();
+                const auto projected = reprojectCursor(held, change->originRate, sampleRate);
+                if (projected != transport_.position())
+                    transport_.rebaseStoppedPosition(projected);
+            }
+            const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+            if (timing) timing->applyLoop();
+            if (auto* playback = clips(); timing && playback) {
+                try {
+                    primeAtTimelineSample(*playback, *timing, transport_.position());
+                } catch (const std::exception&) {
+                    // Published graph remains valid. The driver-side source
+                    // gate can warm asynchronously as for a normal timeout.
+                }
+            }
+        }
+        publishDriverClock();
+    }
+    installedCursorRate_ = sampleRate;
     live_ = true;
     publishDeviceFormat(sampleRate,maxFrames);
 }
@@ -2809,41 +2846,92 @@ void Session::prepareWithGraphWorkers(double sampleRate, std::int32_t maxFrames,
     constexpr std::uint32_t minimumNodes = 2;
     const auto revision = graph_.configurationRevision();
     const bool configured = graph_.setParallelRendering(workers, minimumFrames, minimumNodes);
-    if (prepareFormat(sampleRate, maxFrames, graph_.configurationRevision() != revision))
-        return;
-    if (configured && workers != 0) {
-        // A failed parallel preparation must still give the device a chance to play serially.
-        graph_.setParallelRendering(0, minimumFrames, minimumNodes);
-        rebuild();
-    }
+    const auto fallback = configured && workers != 0 ? std::optional{minimumFrames} : std::nullopt;
+    prepareFormat(sampleRate, maxFrames, graph_.configurationRevision() != revision, fallback);
 }
 
-bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool workerPolicyChanged) {
+bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool workerPolicyChanged,
+                            std::optional<std::int32_t> serialFallback) {
     ++stats_.prepares;
     const bool changed = (sampleRate != spec_.sampleRate) || (maxFrames != spec_.maxFrames);
     // A same-format live restart keeps the existing graph and its state.
-    if (!changed && !workerPolicyChanged && live_ && deviceFormatReady(sampleRate,maxFrames)) return true;
-    publishDeviceFormat(0.0,0);
-    if (changed) {
-        recording_->stop();
-        midiInputCapture_->deviceStopped();
-        resetMidiInput();
-        clearMidiPreviewDevice();
-        if (transport_.countInRemaining() > 0)
-            transport_.play(false);
-        countInTail_ = false;
-        clickCaptureEdgeCount_ = 0;
-        clickEnvelope_ = 0;
-        clickWasPlaying_ = false;
-    }
+    if (!changed && !workerPolicyChanged && !rejectedStoppedRate_ && live_ &&
+        deviceFormatReady(sampleRate,maxFrames)) return true;
+    const auto oldRate = spec_.sampleRate;
+    const auto oldFrames = spec_.maxFrames;
 
-    if (changed) {
-        ++runtimeEpoch_;
-        ++stats_.formatChanges;
-        spec_.sampleRate = sampleRate;
-        spec_.maxFrames = maxFrames;
+    const bool projectStoppedCursor = loaded_ && spec_.performanceState && !spec_.offline && !spec_.exporting &&
+        !spec_.externalTempoBpm && performedTempo_.empty() && !primeExternalAt_ &&
+        !gestureHoldsExternalTempo(gestureRuntime_) &&
+        !transport_.playing() && transport_.countInRemaining() == 0 && installedCursorRate_ > 0.0 &&
+        (installedCursorRate_ != sampleRate || rejectedStoppedRate_) &&
+        std::isfinite(sampleRate) && sampleRate > 0.0 && maxFrames > 0;
+    std::optional<device::DeviceHost::RebuildSpec> previousRebuild;
+    std::shared_ptr<ClipPlayback> previousClips;
+    std::shared_ptr<MidiClips> previousMidi;
+    if (projectStoppedCursor) {
+        const auto locateRevision = transport_.lastLocateRevision();
+        auto originRate = installedCursorRate_;
+        // A later explicit locate is supplied in the latest accepted hardware
+        // frame domain, even if that grant had no renderable graph.
+        if (const auto rejected = rejectedStoppedRate_)
+            originRate = rejected->locateRevision == locateRevision ? rejected->cursorRate : rejected->requestedRate;
+        previousRebuild = devices_.rebuildSpec();
+        previousClips = clips_;
+        previousMidi = midi_;
+        stoppedRateChange_ = StoppedRateChange{originRate, transport_.position(), transport_.revision(), locateRevision};
     }
-    return !loaded_ || (rebuild() && deviceFormatReady(sampleRate,maxFrames));
+    const auto finish = [&](bool ok) {
+        if (!ok && stoppedRateChange_) {
+            const auto locateRevision = transport_.lastLocateRevision();
+            const auto originRate = locateRevision == stoppedRateChange_->locateRevision
+                ? stoppedRateChange_->originRate : sampleRate;
+            rejectedStoppedRate_ = RejectedRateChange{sampleRate, originRate, locateRevision};
+            // Keep an ordinary off-cycle rebuild on the installed format.
+            spec_.sampleRate = oldRate;
+            spec_.maxFrames = oldFrames;
+            clips_ = std::move(previousClips);
+            midi_ = std::move(previousMidi);
+            devices_.attachHost(graph_, std::move(*previousRebuild));
+        }
+        if (ok) rejectedStoppedRate_.reset();
+        stoppedRateChange_.reset();
+        return ok;
+    };
+    try {
+        publishDeviceFormat(0.0,0);
+        if (changed) {
+            recording_->stop();
+            midiInputCapture_->deviceStopped();
+            resetMidiInput();
+            clearMidiPreviewDevice();
+            if (transport_.countInRemaining() > 0)
+                transport_.play(false);
+            countInTail_ = false;
+            clickCaptureEdgeCount_ = 0;
+            clickEnvelope_ = 0;
+            clickWasPlaying_ = false;
+        }
+
+        if (changed) {
+            ++runtimeEpoch_;
+            ++stats_.formatChanges;
+            spec_.sampleRate = sampleRate;
+            spec_.maxFrames = maxFrames;
+        }
+        if (!loaded_) return finish(true);
+        if (rebuild() && deviceFormatReady(sampleRate,maxFrames)) return finish(true);
+        if (serialFallback) {
+            // The second graph uses the original cursor transaction and the
+            // same actual grant. No position was committed by the first failure.
+            graph_.setParallelRendering(0, *serialFallback, 2);
+            return finish(rebuild() && deviceFormatReady(sampleRate,maxFrames));
+        }
+        return finish(false);
+    } catch (...) {
+        finish(false);
+        throw;
+    }
 }
 
 bool Session::setParallelRendering(std::uint32_t workers,std::int32_t minimumFrames,std::uint32_t minimumNodes,RenderWorkers::Initializer initialize,void* context) {
@@ -3116,10 +3204,17 @@ bool Session::readDriverClock(DriverClock& result) const noexcept {
 // An unfinished Warp render must not hold the owner here. Prime the other
 // sources and post the Warp page requests so its worker can join when ready.
 void Session::primeWhilePlaying(ClipPlayback& clips, const TimingView& timing) {
+    // The quiescent format transaction primes its final approved coordinate
+    // after durable graph publication and before the device grant can render.
+    if (stoppedRateChange_) return;
     DriverClock clock;
     if (driverClockSequence_.load() == 0 || !readDriverClock(clock)) return;
+    primeAtTimelineSample(clips, timing, clock.sample);
+}
+
+void Session::primeAtTimelineSample(ClipPlayback& clips, const TimingView& timing, std::int64_t sample) {
     Transport requested;
-    requested.locate(clock.sample);
+    requested.locate(sample);
     if (timing.settings.hasLoop) requested.loop(timing.loopBegin, timing.loopEnd, timing.settings.loopEnabled);
     requested.play();
     constexpr auto timeout = std::chrono::milliseconds(100);

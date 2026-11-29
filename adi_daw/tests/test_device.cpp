@@ -15,13 +15,21 @@
 #include "juce/device_core.hpp"
 #include "adi/audio/floating_point_control.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/audio/wav_file.hpp"
 #include "adi/engine/render_workers.hpp"
 #include "adi/engine/session.hpp"
+#include "adi/media/blake3.hpp"
 #include "adi/store.hpp"
+#include "adi/textproj.hpp"
 #include "temp_directory.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <cmath>
+#include <functional>
 #include <cfenv>
 #include <cstdio>
 #include <cstdlib>
@@ -429,6 +437,307 @@ void testExactGraphGrant(GrantLifecycle lifecycle,double rate,std::int32_t capac
     core.close();
 }
 
+
+using namespace adi;
+using namespace adi::engine;
+
+struct ArrangementRateProbe final : Node {
+    std::function<void()> onNewFormat;
+    std::optional<DeviceTransport> clock;
+    unsigned blocks = 0;
+    double rate = 0;
+
+    void prepare(double sampleRate, std::int32_t) override {
+        if (sampleRate == 96000 && onNewFormat)
+            onNewFormat();
+    }
+    bool wantsDeviceTransport() const noexcept override { return true; }
+    void process(const NodeIo& io) noexcept override {
+        ++blocks;
+        rate = io.sampleRate;
+        if (io.deviceTransport) clock = *io.deviceTransport;
+        for (int channel = 0; channel < io.channels; ++channel)
+            std::fill_n(io.out[channel] + io.blockOffset, io.frames, 0.0f);
+    }
+};
+
+struct ArrangementRateDriver final : BlockProcessor {
+    explicit ArrangementRateDriver(Session& session) : session_(session) {}
+    Session& session_;
+    bool useWorkers = false;
+    bool playNext = false;
+    bool readyOnPlay = false;
+    bool rendered = false;
+    void prepare(double rate, std::int32_t frames) override {
+        if (useWorkers)
+            session_.prepareWithGraphWorkers(rate, frames, 1, 1);
+        else
+            session_.prepare(rate, frames);
+    }
+    void release() override { session_.release(); }
+    void process(const AudioIo& io) noexcept override {
+        auto block = session_.beginRender();
+        if (playNext) {
+            readyOnPlay = block.sourcesReadyAt(session_.transport().position(), io.frames, false);
+            if (readyOnPlay) session_.transport().play();
+            playNext = false;
+        }
+        rendered = block.process(io);
+    }
+    static bool ready(const BlockProcessor& processor, double rate, std::int32_t frames) noexcept {
+        return static_cast<const ArrangementRateDriver&>(processor).session_.deviceFormatReady(rate, frames);
+    }
+};
+
+struct ArrangementRateFixture {
+    ArrangementRateProbe probe;
+    Session session;
+    ArrangementRateDriver driver{session};
+    device::DeviceCore core;
+    std::array<std::array<float, 32>, 2> pcm{};
+    explicit ArrangementRateFixture(Store& source, double rate = 48000) {
+        session.setSourcesFor([this](std::int64_t track) -> std::vector<Node*> {
+            return track == 1 ? std::vector<Node*>{&probe} : std::vector<Node*>{};
+        });
+        session.graph().setFadeFrames(0);
+        if (!session.load(source, {}, {2, rate, 64}))
+            throw std::runtime_error(session.error());
+        if (!core.open(driver, rate, 128, 64, ArrangementRateDriver::ready).opened)
+            throw std::runtime_error("open fixture DeviceCore");
+    }
+    ~ArrangementRateFixture() { core.close(); }
+    void render(bool play = false) {
+        float* channels[] = {pcm[0].data(), pcm[1].data()};
+        pcm[0].fill(.875f);
+        pcm[1].fill(-.875f);
+        driver.playNext = play;
+        driver.rendered = false;
+        const audio::CallbackScope callback;
+        core.process(channels, 2, nullptr, 0, static_cast<int>(pcm[0].size()));
+    }
+};
+
+std::unique_ptr<Store> makeArrangementRateProject(const std::filesystem::path& directory, int curve,
+                                                   bool savedLoop = false) {
+    constexpr std::uint32_t count = 320000;
+    std::vector<float> interleaved(static_cast<std::size_t>(count) * 2);
+    for (std::uint32_t frame = 0; frame < count; ++frame) {
+        const auto i = static_cast<std::size_t>(frame) * 2;
+        interleaved[i] = static_cast<float>(.25 * std::sin(.031 * frame) + .06 * std::sin(.073 * frame));
+        interleaved[i + 1] = static_cast<float>(-.19 * std::cos(.047 * frame) + .08 * std::sin(.101 * frame));
+    }
+    const auto wav = directory / "source.wav";
+    {
+        audio::WavWriter writer(wav, 48000, 2, audio::WavFormat::Float32);
+        writer.write(interleaved.data(), count);
+        writer.close();
+    }
+    const auto hash = media::blake3File(wav);
+    if (!hash) throw std::runtime_error("hash WAV");
+    StoreError error{};
+    auto store = Store::createEmpty(directory / "rate.adi", error);
+    if (!store) throw std::runtime_error(toString(error));
+    {
+        auto& db = store->db();
+        db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Rate',48000);"
+                "INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Source'),(9,'master','Main');"
+                "DELETE FROM tempo_map;");
+        SQLite::Statement tempo(db, "INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,90,?,.375),(?,140,0,0)");
+        tempo.bind(1, curve);
+        tempo.bind(2, 16 * textproj::kPPQ);
+        tempo.exec();
+        SQLite::Statement file(db, "INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames)"
+                                  " VALUES(1,?,'source.wav','wav',48000,2,?)");
+        file.bind(1, hash.hex);
+        file.bind(2, count);
+        file.exec();
+        SQLite::Statement clip(db, "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(7,1,'audio',0,?)");
+        clip.bind(1, 16 * textproj::kPPQ);
+        clip.exec();
+        if (savedLoop) {
+            SQLite::Statement loop(db, "INSERT INTO session_state(key,value) VALUES('transport.loop',?)");
+            loop.bind(1, std::string("{\"on\":true,\"start\":") + std::to_string(textproj::kPPQ) +
+                         ",\"end\":" + std::to_string(5 * textproj::kPPQ) + "}");
+            loop.exec();
+        }
+        db.exec("INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames,warp_enabled)"
+                " VALUES(7,1,0,320000,0);"
+                "INSERT INTO clip_playback_details(clip_id,content_offset_ns,source_end_ns)"
+                " VALUES(7,0,6666666667);");
+    }
+    store.reset();
+    store = Store::open(directory / "rate.adi", error);
+    if (!store) throw std::runtime_error(toString(error));
+    return store;
+}
+
+enum class ArrangementRatePath { Success, Reopen, Refused, RefusedLocate, RefusedLateLocate, RefusedLoop, RefusedPlayStop, LateLocate, SameSampleLocate, Fallback, SavedLoop };
+
+void testArrangementRatePath(Store& store, ArrangementRatePath path) {
+    constexpr std::int64_t origin = 127139;
+    constexpr std::int64_t projection = 254278;
+    constexpr std::int64_t explicitTarget = 480013;
+    const char* label = "";
+    switch (path) {
+    case ArrangementRatePath::Success: label = "ordinary hardware grant"; break;
+    case ArrangementRatePath::Reopen: label = "release and reopen hardware grant"; break;
+    case ArrangementRatePath::Refused: label = "refused then identical retry"; break;
+    case ArrangementRatePath::RefusedLocate: label = "refused then explicit locate"; break;
+    case ArrangementRatePath::RefusedLateLocate: label = "late locate then refusal and retry"; break;
+    case ArrangementRatePath::LateLocate: label = "locate during preparation"; break;
+    case ArrangementRatePath::SameSampleLocate: label = "same-frame locate during preparation"; break;
+    case ArrangementRatePath::RefusedLoop: label = "refused then loop revision"; break;
+    case ArrangementRatePath::RefusedPlayStop: label = "refused then Play and Stop"; break;
+    case ArrangementRatePath::SavedLoop: label = "reproject saved Arrangement loop"; break;
+    case ArrangementRatePath::Fallback: label = "parallel first failure then serial fallback"; break;
+    }
+    section(label);
+    ArrangementRateFixture test(store);
+    test.session.transport().locate(origin);
+    test.render();
+    if (!test.probe.clock) throw std::runtime_error("missing old clock");
+    const auto before = *test.probe.clock;
+    const auto beforeRevision = test.session.transport().revision();
+    const auto beforeLocate = test.session.transport().lastLocateRevision();
+    const auto oldGraph = test.session.graph().currentGraph();
+    const auto oldPublications = test.session.graph().stats().published;
+    const auto oldBlocks = test.probe.blocks;
+    const auto oldSources = test.session.clips();
+    const auto oldFormat = test.session.spec();
+    const bool refuses = path == ArrangementRatePath::Refused || path == ArrangementRatePath::RefusedLocate ||
+        path == ArrangementRatePath::RefusedLateLocate || path == ArrangementRatePath::RefusedLoop ||
+        path == ArrangementRatePath::RefusedPlayStop;
+    const bool failFirst = refuses || path == ArrangementRatePath::Fallback;
+    const auto expected = path == ArrangementRatePath::SameSampleLocate ? origin
+                        : path == ArrangementRatePath::RefusedLocate || path == ArrangementRatePath::RefusedLateLocate || path == ArrangementRatePath::LateLocate
+                            ? explicitTarget : projection;
+    int preparations = 0;
+    test.driver.useWorkers = path == ArrangementRatePath::Fallback;
+    test.probe.onNewFormat = [&] {
+        ++preparations;
+        if (preparations != 1) return;
+        if (path == ArrangementRatePath::LateLocate || path == ArrangementRatePath::SameSampleLocate || path == ArrangementRatePath::RefusedLateLocate)
+            test.session.transport().locate(expected);
+        if (failFirst) throw std::runtime_error("deliberate grant preparation failure");
+    };
+
+    if (path == ArrangementRatePath::Reopen) test.core.close();
+    const auto grant = path == ArrangementRatePath::Reopen ? test.core.open(test.driver, 96000, 512, 64, ArrangementRateDriver::ready)
+                                          : test.core.changeBlockSize(96000, 512, 64);
+    check(grant.opened && grant.granted == 64 && grant.sampleRate == 96000,
+          "real DeviceCore accepts the independently granted hardware format");
+    if (refuses) {
+        const auto held = path == ArrangementRatePath::RefusedLateLocate ? explicitTarget : origin;
+        const auto revision = path == ArrangementRatePath::RefusedLateLocate ? beforeRevision + 1 : beforeRevision;
+        check(!test.session.deviceFormatReady(96000, 64) && !test.session.error().empty() &&
+              test.session.graph().currentGraph() == oldGraph &&
+              test.session.clips() == oldSources &&
+              test.session.spec().sampleRate == oldFormat.sampleRate &&
+              test.session.spec().maxFrames == oldFormat.maxFrames &&
+              test.session.graph().stats().published == oldPublications &&
+              test.session.transport().position() == held &&
+              test.session.transport().revision() == revision,
+              "refusal leaves the old publication and the latest authoritative cursor");
+        const auto streamAt = test.core.streamTime();
+        const auto callbackIo = audio::callbackFileIo.load();
+        g_allocs.store(0);
+        g_counting.store(true);
+        test.render();
+        g_counting.store(false);
+        check(!test.driver.rendered && test.probe.blocks == oldBlocks &&
+              test.pcm == decltype(test.pcm){} && g_allocs.load() == 0 &&
+              audio::callbackFileIo.load() == callbackIo &&
+              test.core.streamTime() == streamAt + static_cast<int>(test.pcm[0].size()),
+              "the refused grant remains silent without dispatch while physical stream advances");
+        if (path == ArrangementRatePath::RefusedLocate)
+            test.session.transport().locate(explicitTarget); // In the hardware-accepted frame domain.
+        if (path == ArrangementRatePath::RefusedLoop)
+            test.session.transport().loop(4000, 330000, true);
+        if (path == ArrangementRatePath::RefusedPlayStop) {
+            test.session.transport().play(true);
+            test.session.transport().play(false);
+        }
+        if (path == ArrangementRatePath::RefusedLoop || path == ArrangementRatePath::RefusedPlayStop)
+            check(test.session.transport().position() == origin && test.session.transport().revision() > beforeRevision &&
+                  test.session.transport().lastLocateRevision() == beforeLocate,
+                  "a real non-locate transport change leaves the held frame's rate provenance in place");
+        test.driver.prepare(96000, 64);
+    }
+    if (path == ArrangementRatePath::Fallback)
+        check(test.session.graph().currentGraph()->renderWorkerCount() == 0,
+              "worker-policy retry built the same hardware format serially");
+    check(preparations == (failFirst ? 2 : 1), "expected attempts through the real graph preparation");
+    const auto revisionIncrement = path == ArrangementRatePath::RefusedLoop ? 2u
+        : path == ArrangementRatePath::RefusedPlayStop ? 3u : 1u;
+    check(test.session.deviceFormatReady(96000, 64) &&
+          test.session.graph().stats().published == oldPublications + 1 &&
+          test.session.transport().position() == expected &&
+          test.session.transport().revision() == beforeRevision + revisionIncrement,
+          "one matching publication opens admission at the finalized stopped revision");
+    check((test.session.transport().lastLocateRevision() == beforeLocate) == (expected == projection),
+          "rate projection and ordinary transport revisions preserve explicit Locate provenance");
+
+    ArrangementRateFixture reference(store, 96000);
+    reference.session.transport().locate(expected);
+    reference.render();
+    if (!reference.probe.clock) throw std::runtime_error("missing new-rate reference clock");
+    const auto refClock = *reference.probe.clock;
+    auto referenceRun = reference.session.transport();
+    referenceRun.play();
+    const auto ready = reference.session.clips()->primeAt(referenceRun, std::chrono::seconds(3));
+    if (!ready) throw std::runtime_error("explicit independent reference warm");
+    reference.render(true);
+    check(reference.driver.readyOnPlay && reference.driver.rendered &&
+          reference.pcm[0] != std::array<float, 32>{} &&
+          reference.pcm[1] != std::array<float, 32>{},
+          "explicit new-rate reference plays distinct nonzero stereo media");
+    test.render(true);
+    check(test.driver.readyOnPlay && test.driver.rendered && test.probe.clock &&
+          test.probe.clock->sample == expected && test.probe.rate == 96000,
+          "the first physical block admits the ready media at the projected or explicitly located sample");
+    check(test.probe.clock && std::abs(test.probe.clock->quarterNotes - refClock.quarterNotes) < 1e-12 &&
+          test.pcm == reference.pcm && test.session.transport().position() == expected + 32,
+          "actual hosted phase and every stereo sample match the independent new-rate reference");
+    if (path == ArrangementRatePath::SavedLoop)
+        check(test.session.transport().looping() && reference.session.transport().looping() &&
+              test.session.transport().loopBegin() == reference.session.transport().loopBegin() &&
+              test.session.transport().loopEnd() == reference.session.transport().loopEnd(),
+              "the saved loop is projected from the selected new-rate graph without relocating the held cursor");
+    if (expected == projection)
+        check(std::abs(before.quarterNotes - refClock.quarterNotes) < 1e-12,
+              "physical remap retains continuous authored musical phase");
+
+    const auto rebuilt = test.session.graph().stats().published;
+    const auto at = test.session.transport().position();
+    test.session.transport().play(false);
+    const auto stoppedRevision = test.session.transport().revision();
+    test.driver.useWorkers = false;
+    test.probe.onNewFormat = {};
+    check(test.core.changeBlockSize(96000, 512, 128).opened &&
+          test.session.deviceFormatReady(96000,128) &&
+          test.session.graph().stats().published == rebuilt + 1 &&
+          test.session.transport().position() == at &&
+          test.session.transport().revision() == stoppedRevision,
+          "same-rate capacity prepare preserves the exact cursor and revision");
+}
+
+void testStoppedArrangementRate() {
+    test::TempDirectory linear{"arrangement-rate", "linear"};
+    test::TempDirectory complex{"arrangement-rate", "complex"};
+    test::TempDirectory looped{"arrangement-rate", "looped"};
+    auto first = makeArrangementRateProject(linear.path(), 1);
+    auto third = makeArrangementRateProject(looped.path(), 1, true);
+    auto second = makeArrangementRateProject(complex.path(), 2);
+    for (const auto path : {ArrangementRatePath::Success, ArrangementRatePath::Reopen, ArrangementRatePath::Refused,
+                           ArrangementRatePath::RefusedLocate, ArrangementRatePath::RefusedLateLocate,
+                           ArrangementRatePath::RefusedLoop, ArrangementRatePath::RefusedPlayStop,
+                           ArrangementRatePath::LateLocate, ArrangementRatePath::SameSampleLocate,
+                           ArrangementRatePath::Fallback})
+        testArrangementRatePath(*first, path);
+    testArrangementRatePath(*second, ArrangementRatePath::Success);
+    testArrangementRatePath(*third, ArrangementRatePath::SavedLoop);
+}
+
 }  // namespace
 
 int main() {
@@ -449,6 +758,12 @@ int main() {
     testExactGraphGrant(GrantLifecycle::InPlace,96000.0,64);
     testExactGraphGrant(GrantLifecycle::Reopen,96000.0,64);
     testExactGraphGrant(GrantLifecycle::InPlace,48000.0,128);
+    try {
+        testStoppedArrangementRate();
+    } catch (const std::exception& error) {
+        std::printf("Stopped Arrangement fixture: %s\n", error.what());
+        check(false, "construct the stopped Arrangement media reference");
+    }
     std::printf("\n%s -- %d checks, %d failure(s)\n",
                 g_failures ? "FAILED" : "PASS", g_checks, g_failures);
     return g_failures ? 1 : 0;
