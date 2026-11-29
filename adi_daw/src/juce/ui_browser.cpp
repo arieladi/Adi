@@ -1051,6 +1051,24 @@ void BrowserPanel::refillRows() {
             rows_.push_back({nullptr, nullptr, heading, nullptr, 0, nullptr, tooltip});
         }
     }
+    if (sounds || all) {
+        const auto appendNative = [&](const std::string &key, const std::string &label) {
+            bool headingAdded = false;
+            for (const auto &entry : presetsFor(key)) {
+                if (!nativePresetInScope(entry, key) || !query.matches(entry.name, label)) continue;
+                if (!headingAdded) {
+                    rows_.push_back({nullptr, nullptr, juce::String::fromUTF8(label.c_str())});
+                    headingAdded = true;
+                }
+                rows_.push_back({nullptr, nullptr, {}, nullptr, 1, &entry});
+                unusedPresets.erase(&entry);
+            }
+        };
+        for (const auto &function : mix::functionCatalog())
+            appendNative(preset::deviceKey({"internal", std::string(function.uid), {}}),
+                         std::string(function.name) + " presets");
+        appendNative(mix::mixSetCatalogueKey, "Channel Mix Sets");
+    }
     for (const auto *entry : hits.presets)
         if (unusedPresets.contains(entry))
             rows_.push_back({nullptr, nullptr, {}, nullptr, 0, entry});

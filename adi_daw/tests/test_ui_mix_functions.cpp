@@ -2340,6 +2340,17 @@ void presetMenus(AppCommands& commands,const std::filesystem::path& directory) {
     });
     check(found != unscoped.end() && browser.load(static_cast<int>(found - unscoped.begin())) && direct,
           "browsing Sounds independently uses the current selection's loader");
+    browser.searchAll();
+    browser.search.setText("Limiter", false);
+    browser.setDevicePresets(entries);
+    const auto &matches = browser.rows();
+    const auto match = std::find_if(matches.begin(), matches.end(), [&](const auto &row) {
+        return row.savedPreset && row.savedPreset->path == file;
+    });
+    direct = false;
+    check(match != matches.end() && match->depth == 1 &&
+              browser.load(static_cast<int>(match - matches.begin())) && direct,
+          "All finds a preset under its native function name and loads through the current target");
 }
 } // namespace
 int main() {

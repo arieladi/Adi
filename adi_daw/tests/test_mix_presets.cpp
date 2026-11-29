@@ -146,6 +146,29 @@ void placementAndRetainedIds() {
         "ON d.chain_id=c.id WHERE c.track_id=2 ORDER BY d.ord,d.id)").getString();
     check(freshKinds == "Gate,EQ,Compressor,De-esser,Limiter", "full new set follows the default order");
 }
+void earlyVersionOne() {
+    Fixture fixture;
+    const auto eq = fixture.add(Function::Eq);
+    fixture.store->db().exec("UPDATE devices SET enabled=0 WHERE id=" + std::to_string(eq));
+    constexpr auto early = R"({"format":"adi.native-presets","version":1,"scope":"mixset","functions":[)"
+                           R"({"uid":"org.adidaw.mix.eq","parameters":{"0":0.25},"states":{}},)"
+                           R"({"uid":"org.adidaw.mix.limiter","parameters":{"0":0.5},"states":{}}]})";
+    std::string error;
+    const auto file = decodePreset(early, error);
+    check(file && !file->set.functions.front().enabled.has_value(), "early v1 omits the native activator");
+    if (!file)
+        return;
+    const auto prepared = prepareMixSetPreset(*fixture.store, 1, file->set);
+    check(prepared.ok && commitPresetLoad(*fixture.store, prepared).ok, "early v1 set loads atomically");
+    check(fixture.store->db().execAndGet("SELECT enabled FROM devices WHERE id=" + std::to_string(eq)).getInt() == 0 &&
+              fixture.store->db().execAndGet("SELECT enabled FROM devices WHERE name='Limiter'").getInt() == 1,
+          "absent activator preserves an existing bypass and enables a newly inserted function");
+    check(History(*fixture.store).undo().ok && fixture.kindCount(Function::Limiter) == 0,
+          "early v1 set uses the same single Undo");
+    auto invalid = Payload::parse(early);
+    invalid["functions"][0]["enabled"] = nullptr;
+    check(!decodePreset(invalid.dump(), error), "a present but invalid activator is refused");
+}
 void singleAndRefusal() {
     Fixture f;
     const auto eq = f.add(Function::Eq), limiter = f.add(Function::Limiter);
@@ -252,6 +275,7 @@ void files() {
 int main() {
     replacement();
     placementAndRetainedIds();
+    earlyVersionOne();
     singleAndRefusal();
     files();
     std::printf("mix presets: %d checks, %d failures\n", checks, failures);

@@ -83,10 +83,11 @@ std::optional<std::string> encodePreset(const PresetDocument &document, std::str
             Payload states = Payload::object();
             for (const auto &[role, bytes] : function.states)
                 states[role] = hex(bytes);
-            functions.push_back({{"uid", functionInfo(function.kind)->uid},
-                                 {"enabled", function.enabled},
-                                 {"parameters", function.parameters},
-                                 {"states", std::move(states)}});
+            Payload entry{{"uid", functionInfo(function.kind)->uid},
+                          {"parameters", function.parameters}, {"states", std::move(states)}};
+            if (function.enabled)
+                entry["enabled"] = *function.enabled;
+            functions.push_back(std::move(entry));
         }
         Payload root{{"format", "adi.native-presets"},
                      {"version", 1},
@@ -139,8 +140,9 @@ std::optional<PresetDocument> decodePreset(std::string_view input, std::string &
             throw std::runtime_error("unknown preset scope");
         std::size_t bytes = 0;
         for (const auto &entry : root["functions"]) {
-            require(entry.is_object() && entry.size() == 4 && entry.contains("enabled") &&
-                        entry["enabled"].is_boolean() && entry.contains("uid") &&
+            const bool hasEnabled = entry.contains("enabled");
+            require(entry.is_object() && entry.size() == (hasEnabled ? 4u : 3u) &&
+                        (!hasEnabled || entry["enabled"].is_boolean()) && entry.contains("uid") &&
                         entry["uid"].is_string() && entry.contains("parameters") &&
                         entry["parameters"].is_object() && entry.contains("states") &&
                         entry["states"].is_object(),
@@ -149,7 +151,7 @@ std::optional<PresetDocument> decodePreset(std::string_view input, std::string &
             require(info != nullptr, "unknown native preset function");
             FunctionPreset function;
             function.kind = info->kind;
-            function.enabled = entry["enabled"].get<bool>();
+            function.enabled = hasEnabled ? std::optional{entry["enabled"].get<bool>()} : std::nullopt;
             for (const auto &[key, value] : entry["parameters"].items()) {
                 require(value.is_number(), "preset parameter is not numeric");
                 function.parameters.emplace(key, value.get<double>());

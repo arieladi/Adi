@@ -3137,7 +3137,9 @@ class AdiApplication final : public juce::JUCEApplication,
                 const auto options = juce::MessageBoxOptions()
                     .withIconType(juce::MessageBoxIconType::QuestionIcon).withTitle("Replace Preset?")
                     .withMessage("Replace " + juce::String::fromUTF8(media::pathUtf8(path.filename()).c_str()) + "?")
-                    .withButton("Replace").withButton("Cancel");
+                    .withButton(juce::MessageBoxButtonOptions("Cancel", 0).withRole(juce::MessageBoxButtonRole::cancel))
+                    .withButton(juce::MessageBoxButtonOptions("Replace", 1).withRole(juce::MessageBoxButtonRole::destroy))
+                    .withAssociatedComponent(target->owner.getComponent());
                 juce::AlertWindow::showAsync(options, [this, target, path](int choice) {
                     if (choice == 1 && target->owner) useMixPreset(target, path, true, true);
                 });
@@ -3184,12 +3186,12 @@ class AdiApplication final : public juce::JUCEApplication,
                 return false;
             }
             const auto feed = document_->parameterFeed().current();
-            if (feed) for (const auto &row : *feed) {
-                const auto *info = mix::functionForReference(row.format, row.uid);
-                if (row.track == track && info && info->kind == *kind) {
-                    expected = row;
-                    break;
-                }
+            if (feed) {
+                const auto found = std::find_if(feed->begin(), feed->end(), [&](const DevicePanelData &row) {
+                    const auto *info = mix::functionForReference(row.format, row.uid);
+                    return row.track == track && info && info->kind == *kind;
+                });
+                if (found != feed->end()) expected = *found;
             }
             if (!expected) {
                 root_->say("Select a channel that has this function before loading its preset.");
@@ -3258,6 +3260,8 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     static preset::Preset readBrowserPreset(const std::filesystem::path &path) {
         auto values = preset::read(path);
+        if (mix::functionForReference(values.device.format, values.device.uid))
+            throw std::runtime_error("Use a Function Preset for a native Mix function.");
         if (media::pathUtf8(path.parent_path().filename()) != preset::deviceKey(values.device))
             throw std::runtime_error("This preset belongs under a different device.");
         return values;
