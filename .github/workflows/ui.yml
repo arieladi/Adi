@@ -36,18 +36,28 @@ jobs:
       - name: Configure and build strict headless ADI
         run: |
           set -euo pipefail
-          build="C:/b/adi-msvc-bench-$GITHUB_RUN_ID"
+          powershell.exe -NoProfile -Command 'Get-PSDrive -PSProvider FileSystem | Select-Object Name,Free,Used | Format-Table'
+          build="D:/b/adi-msvc-bench-$GITHUB_RUN_ID"
+          mkdir -p "$build/temp"
+          export TEMP="$build/temp" TMP="$build/temp"
           echo "ADI_BENCH_BUILD=$build" >> "$GITHUB_ENV"
+          echo "ADI_BENCH_TEMP=$build/temp" >> "$GITHUB_ENV"
           cmake -S adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
             -DADI_ACCEPTANCE=ON -DADI_WITH_JUCE=OFF -DADI_WITH_PD=ON -DADI_WERROR=ON \
             -DADI_BUILD_BENCHMARKS=ON \
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT:STRING= \
+            '-DCMAKE_EXE_LINKER_FLAGS_DEBUG=/INCREMENTAL:NO /DEBUG:NONE /OPT:REF' \
+            '-DCMAKE_SHARED_LINKER_FLAGS_DEBUG=/INCREMENTAL:NO /DEBUG:NONE /OPT:REF' \
+            '-DCMAKE_MODULE_LINKER_FLAGS_DEBUG=/INCREMENTAL:NO /DEBUG:NONE /OPT:REF' \
             2>&1 | tee "$RUNNER_TEMP/adi-configure.log"
           grep -F 'The CXX compiler identification is MSVC' "$RUNNER_TEMP/adi-configure.log"
           grep -F 'ADI_WITH_PD on for MSVC' "$RUNNER_TEMP/adi-configure.log"
           grep -F 'ADI_WERROR:BOOL=ON' "$build/CMakeCache.txt"
           grep -F 'ADI_WITH_JUCE:BOOL=OFF' "$build/CMakeCache.txt"
           grep -m 1 -F '/WX' "$build/build.ninja"
-          cmake --build "$build" --parallel 2 -- -k 0 2>&1 | tee "$RUNNER_TEMP/adi-build.log"
+          grep -Fx 'CMAKE_MSVC_DEBUG_INFORMATION_FORMAT:STRING=' "$build/CMakeCache.txt"
+          grep -m 1 -F '/INCREMENTAL:NO /DEBUG:NONE /OPT:REF' "$build/build.ninja"
+          cmake --build "$build" --parallel 3 -- -k 0 2>&1 | tee "$RUNNER_TEMP/adi-build.log"
       - name: Run the exact ADI export smoke and calibration
         run: |
           set -euo pipefail
@@ -83,6 +93,7 @@ jobs:
       - name: Run all headless suites less performance
         run: |
           set -euo pipefail
+          export TEMP="$ADI_BENCH_TEMP" TMP="$ADI_BENCH_TEMP"
           ctest --test-dir "$ADI_BENCH_BUILD" -LE performance --parallel 2 --output-on-failure \
             2>&1 | tee "$RUNNER_TEMP/adi-ctest.log"
       - name: Upload logs
