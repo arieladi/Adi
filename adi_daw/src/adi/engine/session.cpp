@@ -4786,8 +4786,8 @@ void Session::primeAtTimelineSample(ClipPlayback& clips, const TimingView& timin
 Session::RenderBlock::RenderBlock(Session& session) noexcept : RenderBlock(session,nullptr) {}
 
 Session::RenderBlock::RenderBlock(Session& session,const PhysicalInputAdmission* physical) noexcept
-    : session_(session), graph_(physical ? session.graph_.beginRender(physical,TimingView::admitPhysicalCandidate)
-                                        : session.graph_.beginRender()) {
+    : session_(session), graph_(session.graph_.beginRender(physical,
+        physical ? TimingView::admitPhysicalCandidate : nullptr)) {
     session_.beginScopeRead();
     const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
     if (timing && (!physical || !physical->refused)) timing->applyLoop();
