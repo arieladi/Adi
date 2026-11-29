@@ -1048,6 +1048,7 @@ constexpr TerminalRatio terminalUnity{1,1,37,4096};
 constexpr TerminalRatio terminalFiveFour{5,4,28,1259};
 constexpr TerminalRatio terminalSevenFive{7,5,4684,1769};
 constexpr TerminalRatio terminalSixFive{6,5,2734,1024};
+constexpr TerminalRatio terminalFourFive{4,5,16389,2560};
 constexpr std::uint32_t unityProbeMarker = 8393;
 constexpr std::size_t unityInteriorMarkers = 9;
 
@@ -2760,6 +2761,8 @@ void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change,st
         selector.anchors={{0,0},{saved.windowFrames,saved.renderedFrames}};
         const auto crop=static_cast<std::uint64_t>(offset->rounded);
         const auto count=static_cast<std::uint64_t>(length->rounded);
+        requireUnity(!audio::canRenderReversedAffineR3Prefix(selector,96000,2,crop,count),
+                     "the terminal-only bounds do not admit general 96 kHz reverse streaming");
         requireUnity(!audio::reverseTerminalSpan(selector,96000,2,crop-1,count),
                      "an otherwise matching crop one frame before natural End stays ordinary");
         if (beyondLimit)
@@ -2974,6 +2977,16 @@ void reverseTerminalOwnerTicks() {
                              terminalSixFive.limit,terminalSixFive,sixFiveSourceTail);
     reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,
                              terminalSixFive.limit+1,terminalSixFive,sixFiveSourceTail);
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,
+                             terminalFourFive.limit,terminalFourFive);
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,
+                             terminalFourFive.limit+1,terminalFourFive);
+    // At 4:5, this source tail leaves 7,024 frames on the last output page.
+    constexpr std::uint32_t fourFiveSourceTail=4684;
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,
+                             terminalFourFive.limit,terminalFourFive,fourFiveSourceTail);
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,
+                             terminalFourFive.limit+1,terminalFourFive,fourFiveSourceTail);
 }
 }
 
