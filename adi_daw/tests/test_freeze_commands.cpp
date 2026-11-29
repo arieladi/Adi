@@ -6,10 +6,15 @@
 #include "adi/freeze_fingerprint.hpp"
 #include "adi/freeze_state.hpp"
 #include "adi/history.hpp"
+#include "adi/audio/decode.hpp"
+#include "adi/media/analysis_cache.hpp"
 #include "adi/media/blake3.hpp"
+#include "adi/media/retirement_ledger.hpp"
 #include "freeze_fixture.hpp"
 #include "replace_operator_new.hpp"
+#include <sqlite3.h>
 #include <cstdlib>
+#include <fstream>
 #include <new>
 namespace {
 std::atomic<std::uint32_t> callbackAllocations{0};
@@ -209,7 +214,9 @@ void lifecycle() {
         Counts counts;
         p.store->db().exec("UPDATE tracks SET record_armed=1 WHERE id=1");
         const auto original = digestProject(*p.store).text;
-        auto captured = capture(p, counts, precision);
+        auto independent = p.spec(precision);
+        independent.endSample = 3001;
+        auto captured = render::captureFreezeAudio(*p.store, independent, p.loader(counts));
         check(captured.ready(), "native capture completed");
         auto prepared = freeze::prepareFreeze(*p.store, captured, 0, 100);
         check(prepared.ready(), prepared.error().c_str());
@@ -290,6 +297,250 @@ void lifecycle() {
               "native track-delete undo restores a frozen cache and all original state");
     }
 }
+void keptAudioSurvivesCleanupAndReopen() {
+    Project project;
+    auto spec = project.spec();
+    spec.tracks = {1};
+    spec.endSample = 3000;
+    {
+        // Make the bounced output distinct from either tap and the source.
+        project.store->db().exec("UPDATE clips SET gain_db=-6 WHERE id=2");
+        clip_edit::InPlaceBounceOptions options;
+        options.sourceTrack = 2;
+        options.clipId = 20;
+        options.mediaId = 40;
+        options.replaceDevices = true;
+        options.job.endSample = spec.endSample;
+        options.job.session = spec.session;
+        options.job.encoding.format = audio::WavFormat::Float32;
+        options.job.encoding.dither = audio::WavDither::None;
+        auto bounce = clip_edit::prepareBounceInPlace(*project.store, options);
+        check(bounce.ready(), bounce.error().c_str());
+        if (!bounce.ready()) return;
+        const auto committed = clip_edit::commitTrackBounce(*project.store, bounce, 0);
+        check(committed.ok, committed.error.c_str());
+        if (!committed.ok) return;
+
+        Counts counts;
+        // Give the kept taps their own bytes even after the authored source is moved away.
+        spec.endSample = 3001;
+        const auto captured = render::captureFreezeAudio(*project.store, spec, project.loader(counts));
+        check(captured.ready() && counts.frames[2] >= 3000, captured.error().c_str());
+        if (!captured.ready()) return;
+        auto edit = freeze::prepareFreeze(*project.store, captured, 0, 100);
+        const auto frozen = freeze::commitFreeze(*project.store, edit, 0);
+        check(frozen.ok, edit.ready() ? frozen.error.c_str() : edit.error().c_str());
+        if (!frozen.ok) return;
+    }
+
+    const auto rows = freeze::renders(project.store->db());
+    check(rows.size() == 1 && rows.front().at("track_id") == 1,
+          "only the track with the unavailable plug-in is frozen");
+    if (rows.size() != 1) return;
+    const auto bounced = project.store->db().execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=20").getInt64();
+    const std::array ids{rows.front().at("pre_media_id").get<std::int64_t>(),
+                         rows.front().at("post_media_id").get<std::int64_t>(), bounced};
+    const auto locateKept = [](Store& store, std::int64_t mediaId) {
+        std::string error;
+        return media::resolveMedia(media::projectFolder(store), media::mediaRow(store.db(), mediaId), error);
+    };
+    std::array<fs::path, 3> paths;
+    std::array<std::string, 3> hashes;
+    for (std::size_t index = 0; index < paths.size(); ++index) {
+        paths[index] = locateKept(*project.store, ids[index]);
+        const auto digest = media::blake3File(paths[index]);
+        check(static_cast<bool>(digest), "each kept freeze tap or bounce resolves to verified audio");
+        if (!digest) return;
+        hashes[index] = digest.hex;
+    }
+    check(std::set(hashes.begin(), hashes.end()).size() == paths.size(),
+          "the kept files represent three different PCM streams");
+    const auto collected = project.store->collectAllAndSave();
+    check(collected.ok, collected.ok ? "ordinary Collect keeps the active frozen song" : collected.error.c_str());
+    for (std::size_t index = 0; index < paths.size(); ++index)
+        check(locateKept(*project.store, ids[index]) == paths[index] &&
+              media::blake3File(paths[index]).hex == hashes[index],
+              "ordinary Collect preserves each kept render's location and bytes");
+
+    const auto source = project.root.path() / "source.wav";
+    const auto other = project.root.path() / "original-unavailable.wav";
+    const auto projectPath = project.store->path();
+    project.store.reset();
+    fs::rename(source, other);
+
+    const auto cacheRoot = project.root.path() / "derived";
+    media::AnalysisCache analysis(cacheRoot / "analysed");
+    audio::DecodeCache decoder(cacheRoot / "decoded", {1024 * 1024, 0});
+    const auto encoded = project.root.path() / "decode-input.wav";
+    {
+        // A 48 kHz mono, 8-bit RIFF PCM file: it requires a real cached decode.
+        constexpr std::array<unsigned char, 48> bytes{
+            'R','I','F','F',40,0,0,0,'W','A','V','E','f','m','t',' ',16,0,0,0,
+            1,0,1,0,0x80,0xbb,0,0,0x80,0xbb,0,0,1,0,8,0,
+            'd','a','t','a',4,0,0,0,0,64,128,255};
+        std::ofstream output(encoded, std::ios::binary);
+        output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        output.close();
+        if (!output) throw std::runtime_error("cannot create the decode fixture");
+    }
+    const auto decoded = decoder.playable(encoded);
+    check(decoded != encoded && fs::exists(decoded), "a real decoded cache file exists before Cleanup");
+    decoder.release(decoded);
+    std::string error;
+    const media::AnalysisIdentity analysed{hashes.front(), 48000, 2, static_cast<std::uint64_t>(spec.endSample)};
+    check(analysis.update(analysed, "TEST", {1, 0, {std::byte{0x42}}}, error) == media::AnalysisCacheProblem::None &&
+              static_cast<bool>(analysis.read(analysed)),
+          "a derived analysis for the kept audio hash exists before Cleanup");
+    const auto cleared = media::cleanupMediaCache(analysis, decoder, {}, error);
+    check(cleared && cleared.filesRemoved == 2 && !fs::exists(decoded) &&
+              analysis.read(analysed).problem == media::AnalysisCacheProblem::Missing,
+          "the production Cleanup actually clears both derived files");
+    for (std::size_t index = 0; index < paths.size(); ++index)
+        check(media::blake3File(paths[index]).hex == hashes[index],
+              "Cleanup leaves every authoritative freeze or bounce byte unchanged");
+
+    StoreError openError{};
+    auto reopened = Store::open(projectPath, openError);
+    check(static_cast<bool>(reopened), toString(openError));
+    if (!reopened) return;
+    for (std::size_t index = 0; index < paths.size(); ++index)
+        check(locateKept(*reopened, ids[index]) == paths[index],
+              "the new Store resolves the same kept render bytes");
+    engine::Session session;
+    int requested = 0;
+    const auto missing = [&](const engine::DeviceRequest&, std::string& why) {
+        ++requested;
+        why = "test plug-in unavailable";
+        return std::unique_ptr<device::DeviceInstance>{};
+    };
+    const auto loaded = session.load(*reopened, missing, spec.session);
+    check(loaded && requested == 0 && session.entryCount() == 0 && session.problems().empty(),
+          "a fresh Store and Session play the frozen track without its plug-in or original WAV");
+    check(loaded && heard(session, 0.25f), "the reopened frozen track produces its original wet and dry PCM");
+}
+
+clip_edit::TrackBounce prepareDistinctTrackBounce(Project& project) {
+    project.store->db().exec("UPDATE clips SET gain_db=-6 WHERE id=2");
+    clip_edit::InPlaceBounceOptions options;
+    options.sourceTrack = 2;
+    options.clipId = 20;
+    options.mediaId = 40;
+    options.replaceDevices = true;
+    options.job.endSample = 3000;
+    options.job.session = project.spec().session;
+    options.job.encoding.format = audio::WavFormat::Float32;
+    options.job.encoding.dither = audio::WavDither::None;
+    auto bounce = clip_edit::prepareBounceInPlace(*project.store, options);
+    if (!bounce.ready()) throw std::runtime_error(bounce.error());
+    return bounce;
+}
+
+void bounceDoesNotPublishThroughRedirectedAudioDirectory() {
+    Project project;
+    auto bounce = prepareDistinctTrackBounce(project);
+    const auto ledger = media::MediaRetirementLedger::forStore("test.bounce.redirected_audio", *project.store);
+    const auto record = [&](SQLite::Database& db, const clip_edit::MaterialPublication& publication) {
+        if (!ledger.recordPublication(db, {{publication.relativePath, publication.blake3}, publication.revision},
+                                      publication.delivery))
+            throw std::runtime_error("bounce publisher receipt mismatch");
+    };
+    const auto projectFolder = media::projectFolder(*project.store);
+    const auto audioFolder = projectFolder / "audio";
+    const auto safekeeping = projectFolder / "original-audio";
+    test::TempDirectory outside{"freeze_capture", "different-song"};
+    const auto head = OpJournal(*project.store).headSeq();
+    fs::rename(audioFolder, safekeeping);
+    std::error_code symlinkError;
+    fs::create_directory_symlink(outside.path(), audioFolder, symlinkError);
+    if (symlinkError) {
+        fs::rename(safekeeping, audioFolder);
+        return;
+    }
+    const auto refused = clip_edit::commitTrackBounce(*project.store, bounce, 0, Actor::User, record);
+    check(!refused.ok && OpJournal(*project.store).headSeq() == head &&
+              fs::is_empty(outside.path()) && ledger.load(project.store->db()).owned.empty(),
+          "Bounce refuses a replaced audio directory before saving or enrolling bytes outside the song");
+    fs::remove(audioFolder);
+    fs::rename(safekeeping, audioFolder);
+    const auto retried = clip_edit::commitTrackBounce(*project.store, bounce, 0, Actor::User, record);
+    const std::size_t expectedClaims = media::syncPublishedDirectory(audioFolder) ? 0U : 1U;
+    check(retried.ok && fs::is_regular_file(audioFolder / "bounce.wav") &&
+              ledger.load(project.store->db()).owned.size() == expectedClaims,
+          "the same Bounce can commit its verified kept audio after the directory is restored");
+}
+
+void recipeReuseProcessesZeroFrames() {
+    Project project;
+    auto spec = project.spec();
+    spec.tracks = {1};
+    spec.endSample = 3000;
+    auto memo = std::make_shared<render::FreezeRecipeMemo>();
+    Counts firstCounts;
+    std::string postHash;
+    fs::path keptPost;
+    std::error_code identityError;
+    std::optional<media::FileIdentity> postIdentity;
+    {
+        const auto first = render::captureFreezeAudio(*project.store, spec, project.loader(firstCounts), {}, memo);
+        check(first.ready() && !first.reusedKeptWavs() && firstCounts.frames[2] != 0,
+              "fresh capture processes plug-in DSP");
+        if (!first.ready()) return;
+        const auto key = render::freezeRecipeKey(spec, first.streams());
+        auto otherSpec = spec;
+        ++otherSpec.endSample;
+        check(render::freezeRecipeKey(otherSpec, first.streams()) != key,
+              "the requested range changes the typed recipe key");
+        otherSpec = spec;
+        otherSpec.format = audio::WavFormat::Pcm24;
+        check(render::freezeRecipeKey(otherSpec, first.streams()) != key,
+              "the output encoding changes the typed recipe key");
+        auto otherStreams = first.streams();
+        otherStreams.front().source.devices.back().identity.version = "different installed plug-in";
+        check(render::freezeRecipeKey(spec, otherStreams) != key,
+              "the loaded plug-in identity changes the typed recipe key");
+        auto edit = freeze::prepareFreeze(*project.store, first, 0, 100);
+        const auto committed = freeze::commitFreeze(*project.store, edit, 0);
+        check(committed.ok, committed.error.c_str());
+        if (!committed.ok) return;
+        const auto row = freeze::renders(project.store->db()).front();
+        const auto mediaRow = media::mediaRow(project.store->db(), row.at("post_media_id").get<std::int64_t>());
+        std::string why;
+        keptPost = media::resolveMedia(media::projectFolder(*project.store), mediaRow, why);
+        postHash = mediaRow.at("hash_blake3").get<std::string>();
+        postIdentity = media::readFileIdentity(keptPost, identityError);
+        check(postIdentity.has_value(), "the first successful commit publishes its wet render");
+    }
+    const std::array<std::int64_t, 1> tracks{1};
+    check(freeze::unfreeze(*project.store, tracks).ok, "one exact same recipe can be captured after unfreeze");
+    project.store->db().exec("UPDATE tracks SET name='Renamed' WHERE id=1;"
+                             "UPDATE mixer_strip SET volume_db=-3 WHERE track_id=1;");
+    Counts secondCounts;
+    const auto second = render::captureFreezeAudio(*project.store, spec, project.loader(secondCounts), {}, memo);
+    std::printf("Audio FX processed %llu frames on first capture and %llu on identical second capture\n",
+                static_cast<unsigned long long>(firstCounts.frames[2]),
+                static_cast<unsigned long long>(secondCounts.frames[2]));
+    check(second.ready() && second.reusedKeptWavs() && secondCounts.frames == Counts{}.frames,
+          "the same recipe after a rename/root fader change processes zero DSP frames");
+    if (!second.ready()) return;
+    auto refreeze = freeze::prepareFreeze(*project.store, second, 0, 200);
+    const auto committed = freeze::commitFreeze(*project.store, refreeze, 0);
+    check(committed.ok && media::readFileIdentity(keptPost, identityError) == postIdentity &&
+              media::blake3File(keptPost).hex == postHash,
+          "committing a hit preserves the first publication's file identity and bytes");
+    if (!committed.ok || !postIdentity) return;
+    check(freeze::unfreeze(*project.store, tracks).ok, "the reused render can be unfrozen again");
+    {
+        std::ofstream corrupt(keptPost, std::ios::binary | std::ios::trunc);
+        corrupt << "test changed the kept file";
+    }
+    const auto changedHash = media::blake3File(keptPost).hex;
+    Counts afterChange;
+    const auto replacement = render::captureFreezeAudio(*project.store, spec, project.loader(afterChange), {}, memo);
+    check(replacement.ready() && !replacement.reusedKeptWavs() && afterChange.frames[2] > 0 &&
+              changedHash != postHash && media::blake3File(keptPost).hex == changedHash,
+          "a corrupt kept tap causes a new capture without changing or deleting that tap");
+}
+
 void flattenFrozenTrack() {
     Project p;
     auto &db = p.store->db();
@@ -378,20 +629,299 @@ void recovery() {
         db.exec("INSERT INTO late_failure VALUES(999)");
         return true;
     };
-    check(!freeze::commitFreeze(*p.store, prepared, 0, options).ok && freeze::renders(p.store->db()).empty(),
+    const auto refused = freeze::commitFreeze(*p.store, prepared, 0, options);
+    check(!refused.ok && freeze::renders(p.store->db()).empty(),
           "late deferred SQL failure rolls back all native rows");
     bool noPublic = true;
     for (const auto &file : fs::directory_iterator(p.root.path()))
         if (file.path().filename().string().starts_with("freeze-"))
             noPublic = false;
-    check(noPublic && fs::exists(raw.streams()[0].postFx),
-          "late failure removes only newly published files and keeps private renders");
+    const bool reported = refused.error.find("rollback retained or changed public media") != std::string::npos;
+#if defined(_WIN32)
+    check(noPublic && !reported, "late failure removes the original publication by native identity");
+#else
+    check(!noPublic && reported, "late failure reports retained files where conditional removal is unavailable");
+#endif
+    check(fs::exists(raw.streams()[0].postFx), "late failure preserves the private render for a retry");
     check(freeze::commitFreeze(*p.store, prepared, 0).ok, "same prepared job retries after late SQL failure");
     check(History(*p.store).undo().ok, "undo leaves successful published assets pooled");
     auto reused = freeze::prepareFreeze(*p.store, raw, 0, 200);
     check(reused.ready() && freeze::commitFreeze(*p.store, reused, 0).ok,
           "identical cache safely reuses prior immutable files after undo");
 }
+void freezeEnrollsOwnedAudio() {
+    Project project;
+    Counts counts;
+    const media::MediaRetirementLedger ledger{"test.freeze.ownership"};
+    auto independent = project.spec();
+    independent.endSample = 3001;
+    auto raw = render::captureFreezeAudio(*project.store, independent, project.loader(counts));
+    auto prepared = freeze::prepareFreeze(*project.store, raw, 0, 100);
+    check(prepared.ready(), prepared.error().c_str());
+    auto& db = project.store->db();
+    db.exec("CREATE TABLE late_freeze_receipt(id INTEGER REFERENCES tracks(id) DEFERRABLE INITIALLY DEFERRED)");
+    CommitOptions veto;
+    veto.beforeCommit = [](SQLite::Database& writer, std::int64_t, std::string&) {
+        writer.exec("INSERT INTO late_freeze_receipt VALUES(999)");
+        return true;
+    };
+    const auto refused = freeze::commitFreeze(*project.store, prepared, 0, veto, &ledger);
+    check(!refused.ok && ledger.load(db).owned.empty(), "late freeze rollback leaves no media ownership receipt");
+#if !defined(_WIN32)
+    const auto retry = freeze::commitFreeze(*project.store, prepared, 0, {}, &ledger);
+    check(retry.ok && ledger.load(db).owned.empty(), "a retry reuses matching residuals without claiming ownership");
+    check(History(*project.store).undo().ok, "undo the reused freeze before testing a fresh publication");
+    independent.endSample = 3002;
+    raw = render::captureFreezeAudio(*project.store, independent, project.loader(counts));
+    prepared = freeze::prepareFreeze(*project.store, raw, 0, 100);
+#endif
+    const auto committed = freeze::commitFreeze(*project.store, prepared, 0, {}, &ledger);
+    const auto saved = ledger.load(db);
+    check(committed.ok && saved.owned.size() == 2, "both freshly published freeze streams enter the owner's ledger");
+    for (const auto& claim : saved.owned) {
+        const auto location = project.root.path() / claim.source.relativePath;
+        const auto proof = media::blake3FileWithRevision(location, {});
+        check(proof.hash && proof.hash.hex == claim.source.blake3 && proof.revision == claim.revision,
+              "ownership records the verified post-rename stream revision");
+    }
+    check(History(*project.store).undo().ok, "undo keeps the previously published freeze streams");
+    auto again = freeze::prepareFreeze(*project.store, raw, 0, 200);
+    const auto reused = freeze::commitFreeze(*project.store, again, 0, {}, &ledger);
+    check(reused.ok && ledger.load(db).owned.size() == 2, "reusing kept streams adds no publication receipt");
+}
+
+struct FreezeReplacementVeto {
+    fs::path target, displaced, replacement;
+    bool replaced = false;
+    bool copyPublished = false;
+    std::optional<media::FileIdentity> replacementIdentity{};
+
+    static void invoke(sqlite3_context* sql, int, sqlite3_value**) noexcept {
+        auto& fixture = *static_cast<FreezeReplacementVeto*>(sqlite3_user_data(sql));
+        try {
+            if (fixture.copyPublished) fs::copy_file(fixture.target, fixture.replacement);
+            fs::rename(fixture.target, fixture.displaced);
+            fs::rename(fixture.replacement, fixture.target);
+            std::error_code error;
+            fixture.replacementIdentity = media::readFileIdentity(fixture.target, error);
+            fixture.replaced = true;
+            sqlite3_result_error(sql, "fixture veto after replacing published audio", -1);
+        } catch (const std::exception& error) {
+            sqlite3_result_error(sql, error.what(), -1);
+        }
+    }
+};
+
+void freezeRollbackPreservesAReplacement() {
+    Project project;
+    Counts counts;
+    auto independent = project.spec();
+    independent.endSample = 3001;
+    const auto raw = render::captureFreezeAudio(*project.store, independent, project.loader(counts));
+    auto prepared = freeze::prepareFreeze(*project.store, raw, 0, 100);
+    if (!prepared.ready()) throw std::runtime_error(prepared.error());
+    const auto captured = media::blake3File(raw.streams().front().preFx);
+    if (!captured) throw std::runtime_error("cannot hash the prepared freeze stream");
+    const auto root = media::projectFolder(*project.store);
+    FreezeReplacementVeto fixture{root / ("freeze-" + captured.hex + ".wav"), root / "earlier-owner.wav",
+                                  root / "replacement-stage.wav"};
+    std::ofstream(fixture.replacement, std::ios::binary) << "replacement arrived after freeze publication";
+    const auto replacement = media::blake3FileWithRevision(fixture.replacement, {});
+    if (!replacement.hash || !replacement.revision) throw std::runtime_error("cannot verify the replacement fixture");
+
+    auto& db = project.store->db();
+    const auto before = digestProject(*project.store).text;
+    const media::MediaRetirementLedger ledger{"test.freeze.rollback-replacement"};
+    const auto installed = sqlite3_create_function_v2(db.getHandle(), "replace_freeze_and_veto", 0, SQLITE_UTF8,
+        &fixture, &FreezeReplacementVeto::invoke, nullptr, nullptr, nullptr);
+    if (installed != SQLITE_OK) throw std::runtime_error("cannot install the freeze replacement fixture");
+    db.exec("CREATE TEMP TRIGGER freeze_replacement_veto BEFORE INSERT ON main.adi_meta "
+            "WHEN NEW.key='test.freeze.rollback-replacement' BEGIN SELECT replace_freeze_and_veto(); END");
+    const auto refused = freeze::commitFreeze(*project.store, prepared, 0, {}, &ledger);
+    db.exec("DROP TRIGGER freeze_replacement_veto");
+    const auto removed = sqlite3_create_function_v2(db.getHandle(), "replace_freeze_and_veto", 0, SQLITE_UTF8,
+        nullptr, nullptr, nullptr, nullptr, nullptr);
+    check(removed == SQLITE_OK && !refused.ok && fixture.replaced &&
+              refused.error.find("fixture veto after replacing published audio") != std::string::npos,
+          "Freeze publishes then a real SQL veto follows a native replacement");
+    check(digestProject(*project.store).text == before && ledger.load(db).owned.empty() &&
+              freeze::renders(db).empty() && prepared.ready(), "Freeze veto rolls back SQL and keeps the prepared capture");
+    const auto retained = media::blake3FileWithRevision(fixture.target, {});
+    check(retained.hash && retained.hash.hex == replacement.hash.hex && retained.revision &&
+              retained.revision->identity == replacement.revision->identity &&
+              media::blake3File(fixture.displaced).hex == captured.hex,
+          "Freeze rollback preserves both the replacement and the original moved by its new owner");
+    check(refused.error.find("rollback retained or changed public media") != std::string::npos &&
+              refused.error.find(media::pathUtf8(fixture.target)) != std::string::npos,
+          "Freeze reports which public path remains after rollback");
+}
+
+void bounceRollbackPreservesSameByteReplacement() {
+    Project project;
+    auto bounce = prepareDistinctTrackBounce(project);
+    const auto root = media::projectFolder(*project.store);
+    FreezeReplacementVeto fixture{root / "audio" / "bounce.wav", root / "displaced-bounce.wav",
+                                  root / "replacement-stage.wav"};
+    fixture.copyPublished = true;
+    auto& db = project.store->db();
+    const auto before = digestProject(*project.store).text;
+    const auto ledger = media::MediaRetirementLedger::forStore("test.bounce.rollback-replacement", *project.store);
+    const auto installed = sqlite3_create_function_v2(db.getHandle(), "replace_bounce_and_veto", 0, SQLITE_UTF8,
+        &fixture, &FreezeReplacementVeto::invoke, nullptr, nullptr, nullptr);
+    if (installed != SQLITE_OK) throw std::runtime_error("cannot install the Bounce replacement fixture");
+    db.exec("CREATE TEMP TRIGGER bounce_replacement_veto BEFORE INSERT ON main.adi_meta "
+            "WHEN NEW.key='test.bounce.rollback-replacement' BEGIN SELECT replace_bounce_and_veto(); END");
+    const auto refused = clip_edit::commitTrackBounce(*project.store, bounce, 0, Actor::User,
+        [&](SQLite::Database& writer, const clip_edit::MaterialPublication& publication) {
+            if (!ledger.recordPublication(writer, {{publication.relativePath, publication.blake3}, publication.revision},
+                                          publication.delivery))
+                throw std::runtime_error("bounce publisher receipt mismatch");
+        });
+    db.exec("DROP TRIGGER bounce_replacement_veto");
+    const auto removed = sqlite3_create_function_v2(db.getHandle(), "replace_bounce_and_veto", 0, SQLITE_UTF8,
+        nullptr, nullptr, nullptr, nullptr, nullptr);
+    check(removed == SQLITE_OK && !refused.ok && fixture.replaced && bounce.ready() &&
+              digestProject(*project.store).text == before && ledger.load(db).owned.empty() &&
+              refused.error.find("fixture veto after replacing published audio") != std::string::npos,
+          "Bounce veto rolls back SQL and keeps its private render for retry");
+    bounce = {};
+    const auto retained = media::blake3FileWithRevision(fixture.target, {});
+    const auto displaced = media::blake3FileWithRevision(fixture.displaced, {});
+    check(retained.hash && displaced.hash && retained.hash.hex == displaced.hash.hex &&
+              retained.revision && displaced.revision && fixture.replacementIdentity &&
+              retained.revision->identity == *fixture.replacementIdentity &&
+              retained.revision->identity != displaced.revision->identity,
+          "Bounce rollback and destruction preserve a same-byte replacement inode and displaced render");
+    check(refused.error.find("rollback retained or changed public media") != std::string::npos &&
+              refused.error.find(media::pathUtf8(fixture.target)) != std::string::npos,
+          "Bounce reports the public path retained after the SQL veto");
+}
+
+render::FreezeAudioCapture captureDedupTrack(Project& project, std::int64_t track) {
+    Counts counts;
+    auto spec = project.spec();
+    spec.tracks = {track};
+    spec.endSample = 3000;
+    auto result = render::captureFreezeAudio(*project.store, spec, project.loader(counts));
+    if (!result.ready()) throw std::runtime_error(result.error());
+    return result;
+}
+
+void freezeReusesRetainedPath(bool replaceBeforeCommit) {
+    Project project;
+    auto& store = *project.store;
+    const auto root = media::projectFolder(store);
+    fs::create_directory(root / "audio");
+    const auto relative = fs::path("audio") / "Already owned.wav";
+    const auto path = root / relative;
+    const auto delivered = media::publishFile(root / "source.wav", path, {}, media::PublishPolicy::AtomicOnly);
+    if (delivered.status != media::PublishStatus::published || !media::relinkMedia(store, 1, path).ok)
+        throw std::runtime_error("relocate owned source inside the song");
+    const auto original = media::blake3FileWithRevision(path, {});
+    if (!original.hash || !original.revision) throw std::runtime_error("capture native fixture identity");
+    const media::MediaRetirementLedger ledger{"test.freeze.retained-dedup"};
+    {
+        SQLite::Transaction own(store.db());
+        if (!ledger.recordPublication(store.db(), {{relative, original.hash.hex}, *original.revision}, delivered))
+            throw std::runtime_error("record fixture ownership");
+        own.commit();
+    }
+    auto capture = captureDedupTrack(project, 2);
+    const auto& stream = capture.streams().front();
+    if (media::blake3File(stream.preFx).hex != original.hash.hex ||
+        media::blake3File(stream.postFx).hex != original.hash.hex)
+        throw std::runtime_error("the independent Freeze capture must produce the exact existing WAV bytes");
+    const auto head = OpJournal(store).headSeq();
+    const auto rowBefore = media::mediaRow(store.db(), 1);
+    auto pending = freeze::prepareFreeze(store, std::move(capture), 0, 100);
+    if (!pending.ready()) throw std::runtime_error(pending.error());
+    if (replaceBeforeCommit) {
+        const auto old = root / "displaced.wav";
+        fs::rename(path, old);
+        fs::copy_file(old, path);
+        const auto replacement = media::blake3FileWithRevision(path, {});
+        if (!replacement.hash || replacement.hash.hex != original.hash.hex || replacement.revision == original.revision)
+            throw std::runtime_error("construct byte-identical but natively changed source");
+    }
+    const auto result = freeze::commitFreeze(store, pending, 0, {}, &ledger);
+    const auto duplicate = root / ("freeze-" + original.hash.hex + ".wav");
+    if (replaceBeforeCommit) {
+        check(!result.ok && result.error.find("retained freeze") != std::string::npos &&
+                  OpJournal(store).headSeq() == head && media::mediaRow(store.db(), 1) == rowBefore &&
+                  freeze::state(store.db(), 2).at("render").is_null() && !fs::exists(duplicate) &&
+                  ledger.load(store.db()).owned.size() == 1,
+              "replacing retained WAV after prepare refuses atomically even when its bytes are identical");
+        return;
+    }
+    check(result.ok && media::mediaRow(store.db(), 1) == rowBefore && !fs::exists(duplicate) &&
+              ledger.load(store.db()).owned.size() == 1 &&
+              freeze::state(store.db(), 2).at("render").at("pre_media_id") == 1 &&
+              freeze::state(store.db(), 2).at("render").at("post_media_id") == 1,
+          "Freeze reuses the current song-owned row and path without publishing another copy");
+    History history(store);
+    const auto unchanged = [&] {
+        const auto proof = media::blake3FileWithRevision(path, {});
+        return proof.hash && proof.hash.hex == original.hash.hex && proof.revision == original.revision &&
+               media::mediaRow(store.db(), 1) == rowBefore && !fs::exists(duplicate);
+    };
+    check(history.undo().ok && history.head() == head && unchanged() &&
+              freeze::state(store.db(), 2).at("render").is_null(), "one Undo keeps the identical song-owned WAV and row");
+    check(history.redo().ok && unchanged() && !freeze::state(store.db(), 2).at("render").is_null(),
+          "Redo restores the verified Freeze while retaining the original pathname and native revision");
+}
+
+void freezeReusesHistoricalOwnedPath() {
+    Project project;
+    auto& store = *project.store;
+    const auto root = media::projectFolder(store);
+    fs::create_directory(root / "audio");
+    const auto relative = fs::path("audio") / "Earlier wet.wav";
+    const auto path = root / relative;
+    {
+        const auto first = captureDedupTrack(project, 1);
+        fs::copy_file(first.streams().front().postFx, path);
+    }
+    const auto prior = media::blake3FileWithRevision(path, {});
+    if (!prior.hash || !prior.revision || !media::importMedia(store, path, 20, 0).ok ||
+        !OpJournal(store).commit(op("media.unlink", {{"id", 20}})).ok)
+        throw std::runtime_error("leave the owned wet stream in reachable Undo history only");
+    auto capture = captureDedupTrack(project, 1);
+    if (media::blake3File(capture.streams().front().postFx).hex != prior.hash.hex)
+        throw std::runtime_error("fresh effect render must equal the historical WAV");
+    auto edit = freeze::prepareFreeze(store, std::move(capture), 0, 100);
+    const auto committed = freeze::commitFreeze(store, edit, 0);
+    if (!committed.ok) throw std::runtime_error(committed.error + " " + edit.error());
+    const auto cached = freeze::state(store.db(), 1).at("render");
+    const auto row = media::mediaRow(store.db(), cached.at("post_media_id").get<std::int64_t>());
+    check(row.at("rel_path").get<std::string>() == media::pathUtf8(relative) &&
+              !fs::exists(root / ("freeze-" + prior.hash.hex + ".wav")) &&
+              media::blake3FileWithRevision(path, {}).revision == prior.revision,
+          "Freeze relinks the exact historical song-owned WAV without a second physical copy");
+}
+
+void freezeKeepsExternalOriginal() {
+    Project project;
+    auto& store = *project.store;
+    test::TempDirectory external{"freeze_commands", "external"};
+    const auto path = external.path() / "In Place.wav";
+    fs::copy_file(media::projectFolder(store) / "source.wav", path);
+    fs::remove(media::projectFolder(store) / "source.wav");
+    if (!media::relinkMedia(store, 1, path).ok)
+        throw std::runtime_error("bind the sole source to an external original");
+    const auto rowBefore = media::mediaRow(store.db(), 1);
+    const auto externalProof = media::blake3FileWithRevision(path, {});
+    auto capture = captureDedupTrack(project, 2);
+    auto edit = freeze::prepareFreeze(store, std::move(capture), 0, 100);
+    const auto result = freeze::commitFreeze(store, edit, 0);
+    check(result.ok && externalProof.hash &&
+              media::blake3FileWithRevision(path, {}).revision == externalProof.revision &&
+              fs::exists(media::projectFolder(store) / ("freeze-" + externalProof.hash.hex + ".wav")),
+          "an external-only match still creates kept song audio and leaves the original file in place");
+    check(History(store).undo().ok && media::mediaRow(store.db(), 1) == rowBefore &&
+              media::blake3FileWithRevision(path, {}).revision == externalProof.revision,
+          "Undo restores the external reference and preserves the external file");
+}
+
 void warmSession() {
     Project p;
     Counts live, rendered;
@@ -556,8 +1086,18 @@ int main() {
     try {
         mainLaneExtentMatrix();
         lifecycle();
+        keptAudioSurvivesCleanupAndReopen();
+        bounceDoesNotPublishThroughRedirectedAudioDirectory();
+        recipeReuseProcessesZeroFrames();
         flattenFrozenTrack();
         recovery();
+        freezeEnrollsOwnedAudio();
+        freezeRollbackPreservesAReplacement();
+        bounceRollbackPreservesSameByteReplacement();
+        freezeReusesRetainedPath(false);
+        freezeReusesRetainedPath(true);
+        freezeReusesHistoricalOwnedPath();
+        freezeKeepsExternalOriginal();
         refusals();
         mutedMidiDoesNotForward();
         warmSession();

@@ -349,6 +349,10 @@ TrackBounce prepareBounceInPlace(Store &store, const InPlaceBounceOptions &optio
     return result;
 }
 CommitResult commitTrackBounce(Store &store, TrackBounce &bounce, std::uint64_t generation, Actor actor) {
+    return commitTrackBounce(store, bounce, generation, actor, {});
+}
+CommitResult commitTrackBounce(Store &store, TrackBounce &bounce, std::uint64_t generation, Actor actor,
+                               MaterialPublicationObserver observePublication) {
     CommitResult result;
     if (!bounce.ready()) {
         result.error = bounce.error_.empty() ? "track bounce is absent or already committed" : bounce.error_;
@@ -358,7 +362,7 @@ CommitResult commitTrackBounce(Store &store, TrackBounce &bounce, std::uint64_t 
         result.error = "track bounce belongs to a different document generation";
         return result;
     }
-    result = commitMaterial(store, bounce.data_->material, actor);
+    result = commitMaterial(store, bounce.data_->material, actor, std::move(observePublication));
     if (result.ok)
         bounce.data_->committed = true;
     return result;

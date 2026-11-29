@@ -8,10 +8,12 @@
 #include "adi/audio/io_audit.hpp"
 #include "adi/freeze_fingerprint.hpp"
 #include "adi/freeze_groups.hpp"
+#include "adi/freeze_state.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/render/private_copy.hpp"
 #include "adi/store.hpp"
+#include "adi/version.hpp"
 #include <SQLiteCpp/Backup.h>
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -31,6 +33,10 @@ struct FreezeAudioCapture::Data {
     std::uint64_t generation = 0;
     std::stop_token stop;
     std::vector<FrozenStreamCapture> streams;
+    std::shared_ptr<FreezeRecipeMemo> memo;
+    std::optional<FreezeRecipeKey> recipe;
+    std::string projectUuid;
+    bool reused = false;
     ~Data() {
         if (!directory.empty()) {
             std::error_code error;
@@ -195,7 +201,36 @@ struct Sink {
     std::uint64_t written = 0;
     std::unique_ptr<audio::WavWriter> writer;
 };
+Payload recipeSource(const engine::OfflineSourceInfo &source) {
+    auto devices = Payload::array();
+    for (const auto &device : source.devices)
+        devices.push_back(Payload::array({device.id, device.identity.format, device.identity.uid,
+                                          device.identity.version, device.identity.vendor}));
+    return Payload::array({source.track, source.prefixDevices, std::move(devices)});
+}
 } // namespace
+FreezeRecipeKey freezeRecipeKey(const FreezeCaptureSpec &spec, std::span<const FrozenStreamCapture> streams) {
+    auto sources = Payload::array();
+    for (const auto &stream : streams) {
+        auto contributors = Payload::array();
+        for (const auto &contributor : stream.contributors)
+            contributors.push_back(recipeSource(contributor));
+        sources.push_back(Payload::array({stream.fingerprint, stream.wholeGroup, stream.preFxLatency,
+                                          stream.postFxLatency, recipeSource(stream.source),
+                                          std::move(contributors)}));
+    }
+    // An ordered, versioned array avoids CBOR map-order ambiguity. Include
+    // settings that may change what a loaded plug-in or host renders.
+    const auto tempo = spec.session.externalTempoBpm ? Payload(*spec.session.externalTempoBpm) : Payload{};
+    const auto bytes = encodePayload(Payload::array({
+        1, "freeze", kVersion, spec.endSample, spec.session.channels, spec.session.sampleRate,
+        spec.session.maxFrames, static_cast<int>(spec.session.precision), static_cast<int>(spec.format),
+        spec.session.delayCompensation, spec.session.exporting, tempo, std::move(sources)}));
+    auto digest = media::blake3Bytes(bytes);
+    if (!digest)
+        throw std::runtime_error("cannot hash freeze render recipe");
+    return {std::move(digest.hex)};
+}
 bool FreezeAudioCapture::ready() const noexcept {
     return data_ && error_.empty() && !cancelled();
 }
@@ -223,8 +258,37 @@ const std::string &FreezeAudioCapture::sourceFile() const noexcept {
 std::optional<std::int64_t> FreezeAudioCapture::sourceHead() const noexcept {
     return data_ ? data_->head : std::nullopt;
 }
+bool FreezeAudioCapture::reusedKeptWavs() const noexcept {
+    return ready() && data_->reused;
+}
+void FreezeAudioCapture::rememberCommittedRecipe(Store &store) const noexcept {
+    if (!ready() || !data_->memo || !data_->recipe) return;
+    try {
+        if (identity(store) != data_->sourceFile || store.projectUuid() != data_->projectUuid) return;
+        FreezeRecipeMemo::Record record{*data_->recipe, data_->sourceFile, data_->projectUuid, {}};
+        record.taps.reserve(data_->streams.size());
+        for (const auto &stream : data_->streams) {
+            const auto current = freeze::state(store.db(), stream.track).at("render");
+            if (current.is_null() || current.at("fingerprint") != stream.fingerprint) return;
+            std::array<FreezeRecipeMemo::KeptMedia, 2> taps;
+            for (std::size_t point = 0; point < taps.size(); ++point) {
+                const auto id = current.at(point == 0 ? "pre_media_id" : "post_media_id").get<std::int64_t>();
+                taps[point] = {id, media::mediaRow(store.db(), id).at("hash_blake3").get<std::string>()};
+            }
+            record.taps.push_back(std::move(taps));
+        }
+        const std::scoped_lock lock(data_->memo->mutex_);
+        data_->memo->last_ = std::move(record);
+    } catch (...) {
+        // The journal and kept PCM are authoritative. A missing memo is a miss.
+    }
+}
 FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engine::DeviceLoader loader,
                                       Control control) {
+    return captureFreezeAudio(store, std::move(spec), std::move(loader), std::move(control), {});
+}
+FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engine::DeviceLoader loader,
+                                      Control control, std::shared_ptr<FreezeRecipeMemo> memo) {
     FreezeAudioCapture result;
     try {
         if (audio::onAudioThread)
@@ -250,6 +314,7 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
         data->sourceFile = identity(store);
         data->generation = spec.documentGeneration;
         data->stop = control.stop;
+        data->memo = std::move(memo);
         const bool background = control.offlineAdmission == OfflineAdmission::Background;
         const auto folder = media::projectFolder(store);
         std::uint64_t outputBytes = 0;
@@ -289,6 +354,7 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
         auto snapshot = Store::open(captured, error, true);
         if (!snapshot)
             throw std::runtime_error("cannot open freeze project snapshot");
+        if (data->memo) data->projectUuid = snapshot->projectUuid();
         if (spec.wholeGroups)
             for (const auto root : spec.tracks) {
                 const auto members = freeze::groupMembers(model, root);
@@ -352,6 +418,8 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
         }
         BackgroundBudget budget;
         std::vector<Sink> sinks;
+        std::vector<std::array<engine::OfflineOutput, 2>> endpoints;
+        endpoints.reserve(spec.tracks.size());
         std::int64_t lastFrame = 0;
         for (std::size_t i = 0; i < spec.tracks.size(); ++i) {
             const auto id = spec.tracks[i];
@@ -422,10 +490,63 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
             stream.postFx = data->directory / ("post-" + std::to_string(i) + ".wav");
             stream.preFxLatency = pre->latency;
             stream.postFxLatency = post->latency;
-            data->streams.push_back(stream);
+            data->streams.push_back(std::move(stream));
+            endpoints.push_back({*pre, *post});
+        }
+        if (data->memo && !data->projectUuid.empty()) {
+            data->recipe = freezeRecipeKey(spec, data->streams);
+            std::optional<FreezeRecipeMemo::Record> entry;
+            {
+                const std::scoped_lock lock(data->memo->mutex_);
+                const auto &record = data->memo->last_;
+                if (record && record->key == *data->recipe && record->sourceFile == data->sourceFile &&
+                    record->projectUuid == data->projectUuid && record->taps.size() == data->streams.size())
+                    entry = *record;
+            }
+            if (entry) {
+                try {
+                    for (std::size_t index = 0; index < data->streams.size(); ++index) {
+                        const auto &stream = data->streams[index];
+                        for (std::size_t point = 0; point < 2; ++point) {
+                            cancellation(control);
+                            const auto &tap = entry->taps[index][point];
+                            const auto row = media::mediaRow(snapshot->db(), tap.id);
+                            if (row.at("hash_blake3") != tap.hash)
+                                throw std::runtime_error("cached freeze media row changed");
+                            std::string why;
+                            const auto path = media::resolveMedia(media::projectFolder(*snapshot), row, why, control.stop);
+                            if (path.empty())
+                                throw std::runtime_error("cached freeze audio is unavailable");
+                            const auto &stage = point ? stream.postFx : stream.preFx;
+                            detail::copyPrivate(path, stage, control.stop);
+                            const auto copied = media::blake3File(stage, control.stop);
+                            const audio::WavReader wave(stage);
+                            if (!copied || copied.hex != tap.hash || wave.frames() != static_cast<std::uint64_t>(spec.endSample) ||
+                                wave.sampleRate() != static_cast<std::uint32_t>(rate) ||
+                                wave.channels() != static_cast<std::uint16_t>(channels) || wave.format() != spec.format)
+                                throw std::runtime_error("cached freeze audio and its recipe disagree");
+                        }
+                    }
+                    cancellation(control);
+                    data->reused = true;
+                    result.data_ = std::move(data);
+                    return result;
+                } catch (const std::exception &) {
+                    cancellation(control);
+                    // Only this call's private copies may be cleared. The
+                    // authoritative render survives misses and failed copies.
+                    for (const auto &stream : data->streams) {
+                        fs::remove(stream.preFx);
+                        fs::remove(stream.postFx);
+                    }
+                }
+            }
+        }
+        for (std::size_t index = 0; index < data->streams.size(); ++index) {
+            const auto &stream = data->streams[index];
             for (unsigned point = 0; point < 2; ++point) {
                 Sink sink;
-                sink.endpoint = point ? *post : *pre;
+                sink.endpoint = endpoints[index][point];
                 sink.rawEnd = endWithLatency(spec.endSample, sink.endpoint.latency);
                 lastFrame = (std::max)(lastFrame, sink.rawEnd);
                 sink.writer = std::make_unique<audio::WavWriter>(

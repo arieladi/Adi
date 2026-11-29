@@ -2,6 +2,7 @@
 #pragma once
 #include "adi/render/freeze_capture.hpp"
 #include <array>
+namespace adi::media { class MediaRetirementLedger; }
 namespace adi::freeze {
 struct FreezeFiles;
 class FreezeEdit {
@@ -17,6 +18,8 @@ class FreezeEdit {
     friend FreezeEdit prepareFreeze(Store &, render::FreezeAudioCapture, std::uint64_t, std::int64_t,
                                     std::int64_t);
     friend CommitResult commitFreeze(Store &, FreezeEdit &, std::uint64_t, CommitOptions);
+    friend CommitResult commitFreeze(Store &, FreezeEdit &, std::uint64_t, CommitOptions,
+                                     const media::MediaRetirementLedger *);
 };
 // Whole ordinary tracks, from zero through ALL material plus the requested
 // tail. No incoming audio/sidechain keys. Caller retains document generation.
@@ -24,6 +27,8 @@ class FreezeEdit {
 FreezeEdit prepareFreeze(Store &, render::FreezeAudioCapture, std::uint64_t currentGeneration,
                          std::int64_t firstMediaId, std::int64_t importedUtc = 0);
 CommitResult commitFreeze(Store &, FreezeEdit &, std::uint64_t currentGeneration, CommitOptions = {});
+CommitResult commitFreeze(Store &, FreezeEdit &, std::uint64_t currentGeneration, CommitOptions,
+                          const media::MediaRetirementLedger *);
 // Removes a cache without deleting its media or any original device/state.
 // Fingerprints must match unless explicitly acknowledging externally changed
 // source state. Installed identity comparison is an owner-supplied check.
