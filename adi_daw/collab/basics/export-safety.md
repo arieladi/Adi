@@ -76,3 +76,16 @@ The headless app probe holds the owner callback after reading a WAV, then confir
 The full run used `8a6b8b589`. The final merge from `origin/main` at `4cd64a9be` brought in documentation and export design proposals. Production and test inputs are identical between the tested revision and the pushed head.
 
 The full run covers Freeze disarming the track in the same Undo step and Undo restoring Arm. ADR-0271 d10's separate requirement to retain input files for the lifetime of a running job remains open. The verified snapshot and input-hash checks cover project revision and file identity.
+
+## 29 November 2026 · Review of #849
+
+The remote `gemini/log` ended at the 28 November entry when fetched. These checks use the claims supplied for the 29 November review and the merged #849 code at `be815bcd4`.
+
+### Item 1 · Edit and file operations during Export
+
+- The peerless hosted-editor fixture reproduced five failures in ten checks. Export now hides and disables existing plug-in editors, refuses new show and focus requests, and restores the same editor instances with their visibility preferences after the modal state exits.
+- The app probe reproduced three blocked-workflow failures in eight checks. Audio Export took the edit lock while a Save dialog, a timed backup, or Collect and Export was active. The two opposite-direction checks passed on the baseline. Audio Export already refused a new Collect and Export and kept a due timed backup queued.
+- Direct project-file tests reproduced nine failures in eighteen checks. The save gate now follows native file identity within the process. Save a Copy, staged saves, and both backup paths share it across connections and aliases. Export refuses a file operation already running, and a prepared copy can retry after Export releases the gate.
+- The preset fixture reproduced two failures. Save Preset entered the plug-in SDK and wrote into the User Library while Export was locked. Save Preset and Save Default share the early refusal before state capture or file writes. The positive control saved a preset after Export.
+
+Item 1 is **PR requested** at `2b99a171c`. The Linux Debug build compiled with warnings as errors. Focused runs passed 10/10 hosted-editor checks, 8/8 app-admission checks, the document gate and preset fixture, and 19/19 project-file checks. The complete `ctest -LE performance` run was 383/384 with `DISPLAY` unset. The Link playback fixture hit three timing checks under parallel load and passed its isolated rerun on the same build.
