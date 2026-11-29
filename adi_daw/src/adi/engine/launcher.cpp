@@ -1123,8 +1123,11 @@ bool Launcher::admitWhileStopped(const LaunchBlock& block, const LaunchView& vie
     const auto fresh = [this](const std::optional<Pending>& pending) {
         return pending && pending->admission == admission_;
     };
+    const auto holdSlotStart = [transportJustStopped](const Pending& pending) {
+        return transportJustStopped && pending.action == Action::Start && !pending.sceneGesture;
+    };
     if (std::any_of(active.begin(),active.end(),[&](const Track& track) {
-            return fresh(track.user) && (track.user->action == Action::Start ||
+            return fresh(track.user) && !holdSlotStart(*track.user) && (track.user->action == Action::Start ||
                 (emptySceneStartsStoppedTransport && track.user->sceneGesture));
         })) return true;
     if (userScene_ && userScene_->admission == admission_) {
@@ -1136,6 +1139,9 @@ bool Launcher::admitWhileStopped(const LaunchBlock& block, const LaunchView& vie
         for (auto* request : {&track.back,&track.user,&track.gateStop}) {
             if (!fresh(*request)) continue;
             const auto pending = **request;
+            // The unheard slot command can run on explicit resume or be
+            // replaced by a later gesture after the clock has been held.
+            if (request == &track.user && holdSlotStart(pending)) continue;
             // At the rolling-to-held cut, retain the future manual grid just
             // as a rolling prefix would. Later gestures can stop a held run.
             if (transportJustStopped && request == &track.user && pending.action == Action::Stop &&

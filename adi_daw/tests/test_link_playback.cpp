@@ -187,6 +187,7 @@ struct Content {
     bool fractional = false;
     std::optional<int> interiorCurve = {};
     bool transportStopSlot = false;
+    std::optional<LaunchQuantization> stopTriggerGrid{};
     bool signedRetrySource = false;
 };
 
@@ -321,6 +322,18 @@ struct Project {
                 saved.bind(1,std::to_string(static_cast<int>(LaunchQuantization::Quarter)));
                 saved.exec();
             }
+            if (content.stopTriggerGrid) {
+                db.exec("UPDATE clips SET muted=1 WHERE id=8;"
+                        "INSERT INTO scenes(id,ord,name) VALUES(11,2,'Replacement Trigger');"
+                        "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks,gain_db) "
+                        "VALUES(18,1,'audio',0,11531520,-6.020599913279624);"
+                        "INSERT INTO audio_clips(clip_id,media_id,src_len_frames,warp_enabled,warp_mode,warp_markers) "
+                        "SELECT 18,media_id,src_len_frames,warp_enabled,warp_mode,warp_markers FROM audio_clips WHERE clip_id=17;"
+                        "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,11,18)");
+                SQLite::Statement replacement(db,"INSERT INTO clip_launch(clip_id,ram_mode,launch_quant) VALUES(18,0,?)");
+                replacement.bind(1,*content.stopTriggerGrid==LaunchQuantization::None ? 1 : 0);
+                replacement.exec();
+            }
             store.reset();
             store=Store::open(directory.path()/"song.adi",error);
             if (!store) throw std::runtime_error("reopen the saved native stop fixture");
@@ -413,22 +426,26 @@ LinkPlayback::Result render(LinkPlayback& playback, Buffer& buffer, const LinkFr
 }
 struct BoundaryStopCapture {
     std::array<std::array<double,blockSize>,2> resumed{};
-    std::int64_t heldClip = -1, heldSample = -1, dueTick = -1, resumeClip = -1;
-    std::uint64_t heldRun = 0;
+    std::int64_t heldClip = -1, heldSample = -1, queuedClip = -1, dueTick = -1, resumeClip = -1, resumeStart = -1;
+    std::uint64_t heldRun = 0, resumeRun = 0;
     LaunchQueuedAction heldAction = LaunchQueuedAction::None;
 };
 
-enum class BoundaryStopTiming { FutureQuarter, DueQuarter, AlreadyHeld };
+enum class BoundaryStopTiming { FutureQuarter, DueQuarter, AlreadyHeld, TriggerAtCut, ImmediateTrigger, LaterTrigger };
 
-BoundaryStopCapture boundaryStop(Precision width, bool split, std::optional<LaunchRequestKind> slotStop, bool local,
+BoundaryStopCapture boundaryStop(Precision width, bool split, std::optional<LaunchRequestKind> slotGesture, bool local,
                                  BoundaryStopTiming timing = BoundaryStopTiming::FutureQuarter) {
     constexpr std::int64_t hardwareDelay = 23;
-    const std::int64_t stopAt = timing==BoundaryStopTiming::DueQuarter ? 24000 : 23983;
+    const bool trigger = slotGesture==LaunchRequestKind::SlotPress;
+    const bool quarterTrigger = timing==BoundaryStopTiming::TriggerAtCut;
+    const bool laterTrigger = timing==BoundaryStopTiming::LaterTrigger;
+    const std::int64_t stopAt = timing==BoundaryStopTiming::DueQuarter || quarterTrigger ? 24000 : 23983;
     const auto startAt = stopAt-2*blockSize;
     constexpr std::int64_t anchor = 12000000;
     const auto startTick = (startAt * ppq + 12000) / 24000;
     Content content;
     content.transportStopSlot=true;
+    if (trigger) content.stopTriggerGrid=quarterTrigger ? LaunchQuantization::Quarter : LaunchQuantization::None;
     Project fixture(width,120,content);
     auto link = participant();
     LinkPlayback playback(fixture.session,*link);
@@ -458,6 +475,11 @@ BoundaryStopCapture boundaryStop(Precision width, bool split, std::optional<Laun
           "the actual peer launch opens the saved native run and advances an exact callback");
     const auto* native = TimedSceneOverlayTestAccess::adoptedClip(fixture.session,17);
     check(native && native->warpPageReader(),"the active Session bank opens the saved Re-Pitch pager");
+    if (trigger) {
+        const auto* replacement = TimedSceneOverlayTestAccess::adoptedClip(fixture.session,18);
+        check(native && replacement && replacement->warpPageReader() && replacement->warpPageReader()!=native->warpPageReader(),
+              "the saved replacement has its own native reader");
+    }
     auto frame = frameAt(startAt+blockSize,true);
     const auto rolling = renderLink(split ? blockSize-1 : blockSize,frame);
     std::array<LaunchTrackStatus,4> rows{};
@@ -470,13 +492,15 @@ BoundaryStopCapture boundaryStop(Precision width, bool split, std::optional<Laun
     const auto last = split ? blockSize-2 : blockSize-1;
     check(buffer.sample(0,last)>.20 && buffer.sample(1,last)<-.20,
           "the real compensated rolling native slot contributes signed stereo");
-    const auto enqueueStop = [&] {
-        const std::optional<std::int64_t> track = slotStop==LaunchRequestKind::StopTrack
-            ? std::optional<std::int64_t>{1} : std::nullopt;
-        check(fixture.session.postLaunchGesture(std::array{LaunchRequest{*slotStop,track,{},{},incarnation}}),
-              "enqueue the actual Track or All Stop against the saved Quarter grid");
+    const auto enqueueGesture = [&] {
+        const std::optional<std::int64_t> track = slotGesture==LaunchRequestKind::StopAll
+            ? std::nullopt : std::optional<std::int64_t>{1};
+        const std::optional<std::int64_t> scene = trigger ? std::optional<std::int64_t>{11} : std::nullopt;
+        const std::optional<std::int64_t> clip = trigger ? std::optional<std::int64_t>{18} : std::nullopt;
+        check(fixture.session.postLaunchGesture(std::array{LaunchRequest{*slotGesture,track,scene,clip,incarnation}}),
+              "enqueue the persisted clip gesture");
     };
-    if (slotStop && timing!=BoundaryStopTiming::AlreadyHeld) enqueueStop();
+    if (slotGesture && timing!=BoundaryStopTiming::AlreadyHeld && !laterTrigger) enqueueGesture();
     frame=frameAt(stopAt-(split ? 1 : 0),false);
     frame.transportChangeMicros=anchor+microsForFrames(stopAt-startAt+hardwareDelay+stopGraphDelay);
     LinkCommand command;
@@ -491,7 +515,7 @@ BoundaryStopCapture boundaryStop(Precision width, bool split, std::optional<Laun
     if (timing==BoundaryStopTiming::AlreadyHeld) {
         check(rows[0].clip==17 && rows[0].run==activeRun,
               "the previous real global Stop leaves the native slot held");
-        enqueueStop();
+        enqueueGesture();
         buffer.io.frames=1;
         buffer.io.streamTimeSamples=stream++;
         { audio::CallbackScope callback; fixture.session.process(buffer.io); }
@@ -501,17 +525,42 @@ BoundaryStopCapture boundaryStop(Precision width, bool split, std::optional<Laun
     capture.heldClip=rows[0].clip;
     capture.heldRun=rows[0].run;
     capture.heldAction=rows[0].queued.action;
-    capture.dueTick=capture.heldAction==LaunchQueuedAction::Stop ? rows[0].queued.tick : -1;
-    if (!slotStop)
+    capture.queuedClip=rows[0].queued.clip;
+    capture.dueTick=capture.heldAction!=LaunchQueuedAction::None ? rows[0].queued.tick : -1;
+    if (!slotGesture)
         check(capture.heldClip==17 && capture.heldRun==activeRun && capture.heldAction==LaunchQueuedAction::None,
               "the global transport Stop alone holds the same native slot run");
-    fixture.session.transport().play();
+    if (trigger) {
+        buffer.io.frames=8;
+        buffer.io.streamTimeSamples=stream;
+        { audio::CallbackScope callback; fixture.session.process(buffer.io); }
+        stream+=buffer.io.frames;
+        check(!fixture.session.transport().playing() && fixture.session.transport().position()==stopAt &&
+              buffer.silent(0,buffer.io.frames) && fixture.session.readLaunchStatus(rows,header) &&
+              rows[0].run==capture.heldRun && rows[0].queued.action==capture.heldAction,
+              "the held callback stays silent and keeps the original receipt and run");
+        if (capture.heldAction==LaunchQueuedAction::Start)
+            check(rows[0].queued.clip==capture.queuedClip && rows[0].queued.tick==capture.dueTick,
+                  "an unheard Trigger keeps its saved target and due tick while transport is held");
+    }
+    if (laterTrigger) enqueueGesture();
+    else fixture.session.transport().play();
     buffer.io.frames=blockSize;
     buffer.io.streamTimeSamples=stream;
-    { audio::CallbackScope callback; fixture.session.process(buffer.io); }
-    check(fixture.session.readLaunchStatus(rows,header) && fixture.session.transport().position()==stopAt+blockSize,
-          "ordinary resumed graph processing passes the former Quarter Stop deadline");
+    {
+        audio::CallbackScope callback;
+        auto block=fixture.session.beginRender();
+        block.observeLaunchTransitions(&capture,[](void* context,const LaunchTransition& edge,std::int64_t) noexcept {
+            if (edge.track==1 && edge.newClip==18)
+                static_cast<BoundaryStopCapture*>(context)->resumeStart=edge.sample;
+        });
+        (void)block.process(buffer.io);
+    }
+    check(fixture.session.readLaunchStatus(rows,header) && fixture.session.transport().playing() &&
+          fixture.session.transport().position()==stopAt+blockSize,
+          "ordinary resumed graph processes the same physical interval");
     capture.resumeClip=rows[0].clip;
+    capture.resumeRun=rows[0].run;
     for (std::size_t channel=0; channel<capture.resumed.size(); ++channel)
         for (std::size_t index=0; index<capture.resumed[channel].size(); ++index)
             capture.resumed[channel][index]=buffer.sample(static_cast<int>(channel),static_cast<int>(index));
@@ -549,6 +598,37 @@ void transportStopPriority() {
     }
 }
 
+
+void transportStopKeepsUnheardTrigger() {
+    constexpr auto trigger = LaunchRequestKind::SlotPress;
+    const auto retained = [](const BoundaryStopCapture& result) {
+        return result.heldClip==17 && result.heldRun!=0 && result.heldAction==LaunchQueuedAction::Start &&
+            result.queuedClip==18 && result.resumeClip==18 && result.resumeRun!=result.heldRun;
+    };
+    for (const auto width : {Precision::Float32,Precision::Float64}) {
+        for (const auto local : {false,true}) {
+            const auto zero=boundaryStop(width,false,trigger,local,BoundaryStopTiming::TriggerAtCut);
+            const auto split=boundaryStop(width,true,trigger,local,BoundaryStopTiming::TriggerAtCut);
+            check(retained(zero) && retained(split) && zero.dueTick==ppq && split.dueTick==ppq &&
+                  zero.heldRun==split.heldRun && zero.resumeStart==24000 && split.resumeStart==24000 && zero.resumed==split.resumed,
+                  "an exact Quarter Trigger stays parked at either global Stop cut and resumes the same signed stereo");
+            check(zero.resumed[0][stopGraphDelay-1]==0 && zero.resumed[1][stopGraphDelay-1]==0 &&
+                  zero.resumed[0][stopGraphDelay+4]>.12 && zero.resumed[0][stopGraphDelay+4]<.22 &&
+                  zero.resumed[1][stopGraphDelay+4]<-.12,
+                  "the distinct Trigger produces its own signed stereo at the real compensated resume offset");
+        }
+        const auto immediate=boundaryStop(width,false,trigger,true,BoundaryStopTiming::ImmediateTrigger);
+        check(retained(immediate) && immediate.resumeStart==23983,"the immediate same-cut Trigger also waits for explicit Play");
+        const auto prefix=boundaryStop(width,true,trigger,true,BoundaryStopTiming::ImmediateTrigger);
+        check(prefix.heldClip==18 && prefix.heldRun!=0 && prefix.heldAction==LaunchQueuedAction::None &&
+              prefix.resumeClip==18 && prefix.resumeRun==prefix.heldRun && prefix.resumeStart==-1,
+              "a Trigger that has already played inside the rolling prefix stays on the actual new run");
+        const auto later=boundaryStop(width,false,trigger,true,BoundaryStopTiming::LaterTrigger);
+        check(later.heldClip==17 && later.heldRun!=0 && later.heldAction==LaunchQueuedAction::None &&
+              later.resumeClip==18 && later.resumeRun!=later.heldRun && later.resumeStart==23983 && later.resumed==immediate.resumed,
+              "a genuinely later Trigger while held can still start transport on its own");
+    }
+}
 
 void launchStop() {
     for (const auto width : {Precision::Float32, Precision::Float64}) {
@@ -2203,6 +2283,7 @@ int main(int argc, char** argv) {
             return failures ? 1 : 0;
         }
         transportStopPriority();
+        transportStopKeepsUnheardTrigger();
         launchStop(); preparation(); latencyBoundary(); continuity(); warpedLoopFollowsPeerTempo("re-pitch");
         warpedLoopFollowsPeerTempo("complex"); delayedPageAtLinkBoundary();
         privateLinkSourceRetries(); optOutAndValidation(); drift();
