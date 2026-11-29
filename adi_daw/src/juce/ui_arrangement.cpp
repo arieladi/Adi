@@ -6644,19 +6644,16 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
     if (const auto drag = std::exchange(rangeDrag_, std::nullopt)) {
         if (drag->cancelled)
             return;
-        bool landed = false;
         if (view.geometry.selection == drag->from) {
             if (!draggingTimeRange_) {
                 view.select(pressedAt_.x, pressedAt_.y, view.snaps(e.mods));
                 return;
             }
-            landed = drag->to != std::min(drag->from.start, drag->from.end) && moveTimeSelection(drag->to);
-            if (landed)
+            if (drag->to != std::min(drag->from.start, drag->from.end) &&
+                moveTimeSelection(drag->to, view.root.commands().linkLoopToSelection()))
                 view.locate();
         }
         view.changed(); // Clear the destination outline even if the range stayed where it was.
-        if (landed)
-            view.root.linkLoopToSelection();
         return;
     }
     if (moving_ != 0 && !view.geometry.selection.pickedClips.empty()) {
@@ -7814,7 +7811,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
     announce(view.root.selectionText());
     return true;
 }
-bool ArrangementCanvas::moveTimeSelection(std::int64_t target) {
+bool ArrangementCanvas::moveTimeSelection(std::int64_t target, bool linkBrace) {
     auto &geo = view.geometry;
     auto &sel = geo.selection;
     const auto lo = std::min(sel.start, sel.end), hi = std::max(sel.start, sel.end);
@@ -7823,6 +7820,7 @@ bool ArrangementCanvas::moveTimeSelection(std::int64_t target) {
         view.root.say("The selection would move past the end of the timeline.");
         return false;
     }
+    bool committedMaterial = false;
     if (delta != 0)
         if (const auto current = view.root.current()) {
             auto selected = geo.selectedTracks(view.reader());
@@ -7834,13 +7832,29 @@ bool ArrangementCanvas::moveTimeSelection(std::int64_t target) {
             if (!content.inside.empty() || content.crossing != 0) {
                 const clip_edit::RangeSelection range{std::move(selected), {0, lo}, {0, hi}};
                 const edit_plan::Options options{view.root.editRate(), edit_plan::capturePolicy(view.root.commandSettings())};
-                if (!view.root.commitEdit(clip_edit::prepareMoveRange(view.root.editStore(), range, {0, target}, options)))
+                auto prepared = clip_edit::prepareMoveRange(view.root.editStore(), range, {0, target}, options);
+                committedMaterial = !prepared.requests.empty();
+                std::optional<OpRequest> brace;
+                if (linkBrace && committedMaterial) {
+                    // The linked brace and moved material undo as one drag.
+                    const auto &transport = current->transport;
+                    auto edit = setLoop(transport, transport.loopEnabled, {target, hi + delta});
+                    if (!edit.refusal.empty()) {
+                        view.root.say(std::move(edit.refusal));
+                        return false;
+                    }
+                    if (!edit.ops.empty())
+                        brace = std::move(edit.ops.front());
+                }
+                if (!view.root.commitEdit(std::move(prepared), std::move(brace)))
                     return false;
             }
         }
     sel.start += delta;
     sel.end += delta;
     sel.insert = target;
+    if (linkBrace && !committedMaterial)
+        view.root.linkLoopToSelection();
     return true;
 }
 std::int64_t ArrangementCanvas::clipEdge(std::int64_t tick, bool forward) const {
