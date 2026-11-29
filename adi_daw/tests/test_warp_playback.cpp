@@ -372,11 +372,12 @@ void savedReverseAffineAudition() {
     struct PrefixCase { ReverseRatio ratio; std::uint64_t prefix; };
     constexpr std::array prefixes{PrefixCase{reverseSixToFive,5376},PrefixCase{reverseFourToFive,3081},
                                   PrefixCase{reverseSevenToFive,6622}};
-    for (const auto rate : {44100u,48000u}) for (const auto& [ratio,prefix] : prefixes) {
+    constexpr auto modes = std::array{audio::WarpMode::Complex,audio::WarpMode::ComplexPro};
+    for (const auto mode : modes) for (const auto rate : {44100u,48000u}) for (const auto& [ratio,prefix] : prefixes) {
         audio::WarpRenderPlan plan;
         plan.outputRate = rate;
         plan.sourceFrames = 8195;
-        plan.mode = audio::WarpMode::Complex;
+        plan.mode = mode;
         const auto end = plan.sourceFrames/ratio.source*ratio.output;
         plan.anchors = {{0,0},{plan.sourceFrames,end}};
         const auto accepts = [&](std::uint32_t sourceRate) {
@@ -416,7 +417,7 @@ void savedReverseAffineAudition() {
         return audio::canRenderReversedAffineR3Prefix(pro,rate,channels,end-192,192);
     };
     check(admitsPro(reverseFiveToFour) && admitsPro(reverseSevenToFive) &&
-              !admitsPro(reverseSixToFive) && !admitsPro(reverseFourToFive) && !admitsPro(reverseFiveToFour,48000,1),
+              admitsPro(reverseSixToFive) && admitsPro(reverseFourToFive) && !admitsPro(reverseFiveToFour,48000,1),
           "Complex Pro admits the certified stereo ratios");
     pro.outputRate = 96000;
     check(!admitsPro(reverseFiveToFour,96000), "the affine Complex Pro route refuses 96 kHz");
@@ -460,6 +461,12 @@ void savedReverseAffineAudition() {
                         Case{31010,6622,true,26880,44100,reverseSevenToFive,"complexPro"},
                         Case{34335,6622,true,29255,48000,reverseSevenToFive,"complexPro"},
                         Case{34467,6623,false,29350,48000,reverseSevenToFive,"complexPro"},
+                        Case{32256,5376,true,31360,44100,reverseSixToFive,"complexPro"},
+                        Case{35580,5376,true,34130,48000,reverseSixToFive,"complexPro"},
+                        Case{32621,5377,false,31665,44100,reverseSixToFive,"complexPro"},
+                        Case{37719,3081,true,51000,44100,reverseFourToFive,"complexPro"},
+                        Case{37719,3081,true,51000,48000,reverseFourToFive,"complexPro"},
+                        Case{38118,3082,false,51500,48000,reverseFourToFive,"complexPro"},
                         Case{38912,192,false,32768,48000,reverseFiveToFour,"complexPro",3},
                         Case{38912,192,false,32768,44100,reverseFiveToFour,"complexPro",0,3}}) {
         SavedReverseAudition fixture(c.offset,c.duration,c.sourceLength,0,false,c.rate,c.ratio,
@@ -592,7 +599,11 @@ void savedReverseAffineSeam() {
                           Case{32143,5857,30400,0,44100,reverseFiveToFour,"complexPro"},
                           Case{35393,5857,33000,0,48000,reverseFiveToFour,"complexPro"},
                           Case{31143,6622,26975,0,44100,reverseSevenToFive,"complexPro"},
-                          Case{34468,6622,29350,0,48000,reverseSevenToFive,"complexPro"}}) {
+                          Case{34468,6622,29350,0,48000,reverseSevenToFive,"complexPro"},
+                          Case{32622,5376,31665,0,44100,reverseSixToFive,"complexPro"},
+                          Case{35904,5376,34400,0,48000,reverseSixToFive,"complexPro"},
+                          Case{34919,3081,47500,0,44100,reverseFourToFive,"complexPro"},
+                          Case{38119,3081,51500,0,48000,reverseFourToFive,"complexPro"}}) {
         SavedReverseAudition fixture(c.offset,c.count,c.sourceFrames,c.channelMode,false,c.rate,c.ratio,c.warpMode);
         const auto seam = reverseOrigin+fixture.pageFrames()*5;
         Session reference;
@@ -709,7 +720,11 @@ void savedReverseSelectedAffine() {
     for (const auto& c : {Case{40897,63,32768},Case{38912,192,32768},
                           Case{40950,50,32800},Case{40920,80,33584},
                           Case{37595,75,30136,44100,reverseFiveToFour,"complexPro"},
-                          Case{40950,140,29350,48000,reverseSevenToFive,"complexPro"}}) {
+                          Case{40950,140,29350,48000,reverseSevenToFive,"complexPro"},
+                          Case{37595,205,31500,44100,reverseSixToFive,"complexPro"},
+                          Case{40930,80,34175,48000,reverseSixToFive,"complexPro"},
+                          Case{37600,60,47075,44100,reverseFourToFive,"complexPro"},
+                          Case{40950,50,51250,48000,reverseFourToFive,"complexPro"}}) {
         const auto end = static_cast<std::size_t>(c.duration);
         const auto count = static_cast<std::int32_t>(c.duration+4);
         const auto pageFrames = (reversePageFrames*c.rate+47999)/48000;
