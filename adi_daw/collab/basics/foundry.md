@@ -1,5 +1,7 @@
 # The Foundry
 
+Foundry D1 is complete at `basics/foundry-chain` `786c86ec7`. Linux Debug Werror and native Windows Debug `/WX` verification passed.
+
 29 November 2026. Foundry D1 started. Source is ADR-0257 d7–10, ADR-0270, ADR-0271 and `docs/DREAM-INTAKE.md` §4 D1 and §7.
 
 | Item | Branch and head | What changed | How it was proved | State |
@@ -50,7 +52,9 @@ The counts exclude OneShot's one sample slot and Sampler's thirty-two sample slo
 
 At `786c86ec7` the Linux Debug Werror build succeeded for the native app. All 35 focused tests passed, including the ten Foundry suites and all 19 window suites with no display. All three acceptance suites and the six repository validators also passed. Foundry's eleven source and ten test translation units passed an additional `-Wshadow` syntax check. A fresh extraction of the kit resolved all twelve project-relative media files and passed SQLite integrity checking.
 
-The [first native MSVC run](https://github.com/arieladi/Adi/actions/runs/46265909951) stopped at C1128 in the landing stack's `src/adi/ui/project_document.cpp`. That Debug object exceeded COFF's section limit. The [first retry](https://github.com/arieladi/Adi/actions/runs/46267650860) replaced CMake's default C++ flags and hit C4530 in the EQ dependency because `/EHsc` was missing. The [corrected exact-commit run](https://github.com/arieladi/Adi/actions/runs/46268136922) appends `/bigobj`, checks that CMake kept `/EHsc`, and keeps `/WX` enabled.
+The exact `786c86ec7` source built the native app with MSVC 19.44 Debug `/WX` on Windows Server 2022. All ten Foundry tests passed, including byte-exact replay of the twelve Windows-generated sounds. The build added `/bigobj` to CMake's normal flags and retained `/EHsc`. [Successful Windows run](https://github.com/arieladi/Adi/actions/runs/46268136922)
+
+The initial native run stopped at C1128 because the landing stack's `src/adi/ui/project_document.cpp` exceeded COFF's Debug section limit. The first retry replaced CMake's default C++ flags and hit C4530 in the EQ dependency because `/EHsc` was missing. The successful run appended `/bigobj` while preserving those defaults. [Initial run](https://github.com/arieladi/Adi/actions/runs/46265909951) · [First retry](https://github.com/arieladi/Adi/actions/runs/46267650860)
 
 ## Landing with the Sampler zones
 
