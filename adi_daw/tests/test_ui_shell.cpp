@@ -6478,11 +6478,25 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
               panels[0]->sample->slotName == "Impulse" && panels[0]->sample->state() == SampleTile::State::Empty &&
               !panels[0]->sample->clear.isVisible() && !panels[0]->wrench.isVisible(),
           "Color Cab's panel draws its Impulse tile, empty, with no Clear and no wrench");
-    check(panels[0]->sample->getTooltip().contains("Drop a sample") && !panels[0]->controls.empty() &&
-              std::none_of(panels[0]->controls.begin(), panels[0]->controls.end(), [&](const auto &control) {
-                  return control->isVisible() && control->getBounds().intersects(panels[0]->sample->getBounds());
-              }),
-          "the empty tile hints where to drop, and stands beside the controls, not over them");
+    {
+        // Built-in devices load only with Pd: without it Color Cab has no controls to keep clear of.
+        const auto tile = panels[0]->sample->getBounds();
+        const auto tooltip = panels[0]->sample->getTooltip();
+        juce::String problem;
+        if (!tooltip.contains("Drop a sample"))
+            problem << "the tile's tooltip is \"" << tooltip << "\"; ";
+#if ADI_WITH_PD
+        if (panels[0]->controls.empty())
+            problem << "the device presents no controls; ";
+#endif
+        for (const auto &control : panels[0]->controls)
+            if (control->isVisible() && control->getBounds().intersects(tile))
+                problem << "control " << control->getTitle().quoted() << " at " << control->getBounds().toString()
+                        << " covers the tile at " << tile.toString() << "; ";
+        const auto message = "the empty tile hints where to drop, and stands beside the controls, not over them" +
+                             (problem.isEmpty() ? juce::String() : " (" + problem.trimEnd() + ")");
+        check(problem.isEmpty(), message.toRawUTF8());
+    }
     const auto wav = dir / "cab-impulse.wav";
     {
         std::vector<float> silence(256);
