@@ -4,6 +4,7 @@
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/row_ids.hpp"
+#include "adi/track_recording.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <algorithm>
@@ -551,6 +552,13 @@ void deleteTrack(SQLite::Database& db,std::int64_t root) {
     for (const auto& [key, row] : image.rows)
         if (key.first == "tracks" && row.after.is_null() && row.before.at("kind") == "master")
             throw std::runtime_error("The Main track cannot be deleted.");
+    SQLite::Statement removeArm(db, "DELETE FROM session_state WHERE key=?");
+    for (const auto &[key, row] : image.rows) {
+        if (key.first != "tracks" || !row.after.is_null()) continue;
+        removeArm.bind(1, manualTrackArmKey(signedInteger(row.before.at("id"))));
+        removeArm.exec();
+        removeArm.reset();
+    }
     removeImage(db, catalog, image);
 }
 void restoreTrack(SQLite::Database& db,std::int64_t root,const Payload& packet) {

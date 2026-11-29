@@ -251,6 +251,92 @@ class SilentStateKnobs final : public SurfaceKnobs {
     std::uint64_t epoch_ = 0;
 };
 
+void keptRedoReload(const std::filesystem::path &path) {
+    std::string error;
+    auto document = ui::ProjectDocument::open(path, true, {}, error);
+    check(document != nullptr, "ADR-0269 d11: open a project for the kept Redo reload");
+    if (!document)
+        return;
+    const auto name = [&] {
+        return document->store().db().execAndGet("SELECT name FROM project WHERE id=1").getString();
+    };
+    constexpr std::int64_t reusedTrack = 20;
+    const auto editBranch = [&](const char *projectName, const char *trackName, const char *kind) {
+        std::vector<OpRequest> requests(2);
+        requests[0].opType = "project.setName";
+        requests[0].payload = {{"name", projectName}};
+        requests[1].opType = "track.create";
+        requests[1].payload = {{"id", reusedTrack}, {"name", trackName}, {"kind", kind}};
+        return document->ops().submit(std::move(requests)).ok && document->synchronise();
+    };
+    if (!editBranch("Kept", "Older MIDI Track", "midi") || !document->ops().undo().ok ||
+        !editBranch("Current", "Newer Audio Track", "audio")) {
+        check(false, "ADR-0269 d11: create an abandoned Redo line");
+        return;
+    }
+    const auto head = History(document->store()).head();
+    OpRequest arm;
+    arm.opType = "session.setTrackArm";
+    arm.payload = {{"id", reusedTrack}, {"armed", true}};
+    const auto trackState = [&](std::string_view trackName, bool armed) {
+        const auto snapshot = document->view().current();
+        const auto *track = snapshot->findTrack(reusedTrack);
+        return track && track->name == trackName && track->recordArmed == armed &&
+               document->recordStates().at(reusedTrack).armed == armed;
+    };
+    check(document->ops().submit(arm).ok && document->synchronise() && trackState("Newer Audio Track", true) &&
+              History(document->store()).head() == head,
+          "ADR-0269 d13: a manually armed track reuses the numeric ID of a different track on the kept line");
+    const auto branches = History(document->store()).branches();
+    const auto kept = std::find_if(branches.begin(), branches.end(), [](const auto &branch) {
+        return branch.keptRedoStateHash.has_value();
+    });
+    check(kept != branches.end(), "ADR-0269 d11: the history exposes the lasting Redo entry");
+    if (kept == branches.end())
+        return;
+
+    auto reload = document->reopenAtStoredHistory(ui::HistoryKeptRedoTarget{kept->id}, 100);
+    check(reload.document && reload.error.empty(), "ADR-0269 d11: restore the kept line and reload its Session");
+    if (!reload.document)
+        return;
+    document = std::move(reload.document);
+    const auto restore = History(document->store()).nextUndo();
+    check(name() == "Kept" && restore && restore->opCount == 1 && restore->sessionReloadRequired,
+          "ADR-0269 d11: reopening loads the recorded state and names one new Undo step");
+    check(trackState("Older MIDI Track", false),
+          "ADR-0269 d13: the restored MIDI track does not inherit the unrelated audio track's manual Arm");
+    if (!restore)
+        return;
+    const auto stale = document->reopenAtStoredHistory(ui::HistoryStepTarget{ui::HistoryDirection::Undo, 0}, 200);
+    check(!stale.document && !stale.error.empty() && name() == "Kept",
+          "ADR-0269 d11: a stale queued history command leaves the recorded project untouched");
+    auto undo = document->reopenAtStoredHistory(ui::HistoryStepTarget{ui::HistoryDirection::Undo, restore->txnId}, 300);
+    check(undo.document && undo.error.empty(), "ADR-0269 d11: the restore itself can be undone through reload");
+    if (!undo.document)
+        return;
+    document = std::move(undo.document);
+    check(name() == "Current" && History(document->store()).head() == head,
+          "ADR-0269 d11: one Undo restores the state from before the kept line was restored");
+    check(trackState("Newer Audio Track", false),
+          "ADR-0269 d13: undoing a wholesale restore keeps the authored arm state");
+    auto redo = document->reopenAtStoredHistory(ui::HistoryStepTarget{ui::HistoryDirection::Redo, restore->txnId}, 400);
+    if (redo.document)
+        document = std::move(redo.document);
+    check(redo.error.empty() && name() == "Kept", "ADR-0269 d11: Redo restores the same recorded state");
+    OpRequest laterEdit;
+    laterEdit.opType = "project.setName";
+    laterEdit.payload = {{"name", "Later edit"}};
+    if (document->ops().submit(laterEdit).ok && document->synchronise()) {
+        const auto later = History(document->store()).head();
+        const auto pending = document->ops().restoreHistoryHead(head, 500);
+        check(!pending.ok && pending.sessionReloadRequired && name() == "Later edit" &&
+                  History(document->store()).head() == later,
+              "ADR-0269 d11: history navigation preflights reload before undoing any later edits");
+    } else {
+        check(false, "ADR-0269 d11: add a step after the restore");
+    }
+}
+
 void capturedPluginState(const std::filesystem::path &dir) {
     bool refuseAtOpen = false;
     const auto loader = [&](const engine::DeviceRequest &request, std::string &)
@@ -4991,6 +5077,54 @@ void largeSongResponse(const std::filesystem::path &dir) {
     });
     check(doc->mailbox().desiredPlaying() && undoCount() == afterDrag + 3, "large song: transport reaches mailbox and journal");
 }
+void manualArmHistory(const std::filesystem::path &file) {
+    std::string error;
+    auto document = ui::ProjectDocument::open(file, true, {}, error);
+    check(document != nullptr, "ADR-0269 d13: a project for manual Arm and track history");
+    if (!document) return;
+    const auto submit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return document->ops().submit(std::move(request)).ok && document->synchronise();
+    };
+    const auto state = [&](bool mute, bool solo) {
+        const auto *track = document->view().current()->findTrack(4);
+        return track && track->muted == mute && track->soloed == solo && track->recordArmed &&
+               document->recordStates().at(4).armed &&
+               document->store().db().execAndGet("SELECT record_armed FROM tracks WHERE id=4").getInt() == 0;
+    };
+    const auto head = [&] { return OpJournal(document->store()).headSeq(); };
+    const auto initial = head();
+    const bool muted = submit("track.setMute", {{"id", 4}, {"muted", true}});
+    const auto muteStep = head();
+    const bool soloed = submit("track.setSolo", {{"id", 4}, {"soloed", true}});
+    const auto soloStep = head();
+    check(muted && soloed && initial != muteStep && muteStep != soloStep &&
+              submit("session.setTrackArm", {{"id", 4}, {"armed", true}}) && head() == soloStep && state(true, true),
+          "ADR-0269 d13: Mute and Solo add steps; manual Arm changes only the effective recording state");
+
+    document.reset();
+    document = ui::ProjectDocument::open(file, false, {}, error);
+    check(document != nullptr, "ADR-0269 d13: reopen the armed project");
+    if (!document) return;
+    check(state(true, true) && head() == soloStep,
+          "ADR-0269 d13: reopening keeps manual Arm together with the original edit history");
+    check(document->ops().undo().ok && document->synchronise() && head() == muteStep && state(true, false) &&
+              document->ops().undo().ok && document->synchronise() && head() == initial && state(false, false),
+          "ADR-0269 d13: Undo reverses Solo then Mute while preserving the manual Arm");
+    check(document->ops().redo().ok && document->synchronise() && head() == muteStep && state(true, false) &&
+              document->ops().redo().ok && document->synchronise() && head() == soloStep && state(true, true),
+          "ADR-0269 d13: Redo restores Mute then Solo while preserving the manual Arm");
+
+    constexpr std::int64_t reused = 20;
+    const auto create = [&] { return submit("track.create", {{"id", reused}, {"kind", "audio"}}); };
+    check(create() && submit("session.setTrackArm", {{"id", reused}, {"armed", true}}) &&
+              document->recordStates().at(reused).armed && document->ops().undo().ok && document->synchronise() &&
+              !document->view().current()->findTrack(reused) && create() && !document->recordStates().at(reused).armed,
+          "ADR-0269 d13: an undone track's manual Arm cannot leak into a new track with the same ID");
+}
+
 void exportDocumentGate(const std::filesystem::path &dir) {
     std::string error;
     const auto project = dir / "export-gate.adi";
@@ -5327,6 +5461,17 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
         drive();
         check(doc->ops().undo().ok && doc->synchronise() && !doc->view().current()->findTrack(2)->frozen,
               "one Undo gives back the original unfrozen track");
+        auto arm = OpRequest{};
+        arm.opType = "session.setTrackArm";
+        arm.payload = {{"id", 2}, {"armed", true}};
+        check(doc->ops().submit(arm).ok && doc->synchronise() && doc->recordStates().at(2).armed &&
+                  doc->ops().redo().ok && doc->synchronise() && doc->view().current()->findTrack(2)->frozen &&
+                  !doc->recordStates().at(2).armed && !doc->ops().submit(arm).ok &&
+                  doc->ops().undo().ok && doc->synchronise() && doc->recordStates().at(2).armed,
+              "ADR-0269 d13: a manual Arm cannot stale Freeze redo and is suppressed while frozen");
+        arm.payload["armed"] = false;
+        check(doc->ops().submit(arm).ok && doc->synchronise() && !doc->recordStates().at(2).armed,
+              "restore the unarmed source before the remaining Bounce checks");
     }
 
     for (auto bounce : {&ui::ProjectDocument::bounceTrackToNewTrack, &ui::ProjectDocument::bounceTrackInPlace}) {
@@ -6371,6 +6516,8 @@ int main(int argc, char **argv) {
         largeSongResponse(speedDir.path());
         test::TempDirectory renderDir("ui_document", "track-render");
         trackRenderLifecycle(renderDir.path());
+        test::TempDirectory armDir("ui_document", "manual-arm-history");
+        manualArmHistory(armDir.path() / "manual-arm.adi");
         test::TempDirectory exportDir("ui_document", "export-gate");
         exportDocumentGate(exportDir.path());
     }
@@ -7407,6 +7554,7 @@ int main(int argc, char **argv) {
     deviceDefaultPresets(temp.path());
     mixSurfacePublication(temp.path() / "mix-surface.adi");
     capturedPluginState(temp.path());
+    keptRedoReload(temp.path() / "kept-redo-reload.adi");
     reportedDeviceLatency(temp.path());
     slowProjectOpen(temp.path());
     manyDeviceTickSpeed(temp.path());

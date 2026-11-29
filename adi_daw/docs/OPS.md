@@ -633,8 +633,12 @@ parents before children, including arranger sections and tuning bindings.
 Composite key_map_degrees targets encode id as {key_map_id,degree}; existing
 single-key packets keep their integer id. Every field of a composite FK is
 matched together. Replay uses captured values without evaluating defaults.
-Delete Time uses the same captured arranger.splice packet, including an
-optional saved-loop before/after pair. Its preparation preserves the old
+Time edits include a saved-loop before/after pair when they move the brace used
+by Loop or Punch. An active default brace has a null before-row, which Undo
+restores as an implicit brace. A new splice keeps the legacy `on` field as stored
+or uses `false` when creating the brace row. Delete Time keeps a positive brace
+when its full span is removed and switches Loop off in the same transaction
+outside Undo. Undo and Redo move only the brace. Delete Time preserves the old
 end context, full tuning children and both global automation curve domains.
 Whole-Set Copy Time captures a value without journaling. Cut/Paste/Duplicate
 Time use arranger.splice with source-relative timeline data remapped to captured
@@ -2104,6 +2108,8 @@ commands do not invent schema migrations or rewrite historical op payloads.
 | `transport.stop` | t | N | — | P0 |
 | `transport.seek` | t | N | — | P0 |
 | `transport.setLoop` | t | S | — | P0 |
+| `arranger.setLoopRange` | e | S | cap | P0 |
+| `transport.setLoopEnabled` | t | S | — | P0 |
 | `transport.setRecord` | t | G | — | P0 |
 | `transport.setMetronome` | t | S | — | P1 |
 | `transport.setCountIn` | t | S | — | P1 |
@@ -2138,14 +2144,15 @@ permanently excluded project reference, once that format field exists (N38).
 Offline `performanceState=false` ignores Cue/selection/swap but retains native
 project-role exclusion and normal stored solo/mute behavior.
 
-`transport.setLoop` stores `{on, start?, end?}` in the session layer. Bounds
-are musical ticks, nonnegative start and end strictly after start. Omitted bounds
-retain the last window (initially four 4/4 bars from zero). `transport.setMetronome`
-stores `{on}` there. Both remain ephemeral performance ops: journaled for audit,
-excluded from undo and musical digests. No inverse is built. A failed batch rolls
-back session metadata along with its ops. Their Snapshot impact asks the caller
-to refresh ProjectView and Session after commit. Snapshot `transport` carries the
-saved values; Session applies loop changes on the driver at the next callback,
+`arranger.setLoopRange {start, end}` sets the Arrangement loop and punch positions
+in one Undo step (ADR-0269 d9). Bounds are musical ticks with `0 <= start < end`.
+`transport.setLoopEnabled {on}` and `transport.setPunch {in, out}` save switches
+independently of those positions and stay outside Undo. The default brace spans
+four 4/4 bars from zero. The legacy `transport.setLoop {on, start?, end?}` still
+accepts a combined change outside Undo. Omitted bounds keep the current brace.
+`transport.setMetronome {on}` also stays outside Undo. A failed batch rolls back
+session metadata along with its ops. The Snapshot impact refreshes ProjectView
+and Session. Session applies loop changes on the driver at the next callback
 and renders the metronome only while playing, aligned to the graph's actual
 compensated output latency, including loop wraps. Default output is the first stereo
 pair, outside Main's device/fader chain; N23 routes it through Cue Out/volume. Offline
@@ -2266,7 +2273,17 @@ Two §7 points specific to remarks:
 | `session.cancelSceneLaunch` | s | N | — | P2 |
 | `session.backToArrangement` | s | N | — | P2 |
 | `session.setFollowActionsEnabled` | s | S | — | P2 |
+| `session.setTrackArm` | s | G | — | P0 |
+| `session.clearTrackArmOverrides` | s | G | — | P0 |
 | `capture.sessionPerformance` | e | G | cap | P2 |
+
+`session.setTrackArm {id, armed}` saves a manual Arm switch outside Undo.
+First-instrument Exclusive Arm and Bounce in Place include
+`session.clearTrackArmOverrides {id, armed, exclusive?}` in the same transaction
+as their authored edits. This clears active manual settings that oppose the
+intended authored Arm state. Exclusive mode also clears opposing manual arms
+on the other tracks. Undo and Redo replay the authored changes and leave later
+manual choices in place.
 
 - `scene.create {id, ord, name?, color?}` inserts at an explicit order.
   `scene.delete {id}` removes the scene and its slots.
