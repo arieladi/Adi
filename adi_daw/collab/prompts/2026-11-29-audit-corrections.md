@@ -468,3 +468,72 @@ Rules that bind you:
   variable named small, near, far, min or max. One push per finished item. No pull request: win lands
   your chain.
 ```
+
+## 17. For the library seat: a song's audio files, the rulings of 28 November that nobody builds
+
+```text
+A new job for you. On 28 November the director ruled how ADI keeps a song's audio files (ADR-0271, with
+ADR-0272 d2 and d3). The audit of 29 November found that no session builds any of it, and that main still
+does not copy an imported file into the song. You hold the media and library engine, so it is yours.
+
+Read first, in this order: ADR-0271 whole and ADR-0272 d2, d3 in adi_daw/docs/DECISIONS.md; the plan rows
+PD-16, PD-17, PD-18, PD-02, TM-FC-03, TM-FC-06 and HI-05 with their cards in adi_daw/docs/PLAN.md; and
+adi_daw/docs/review/night-2026-11-28/audio-files-gap-list.md, which sets each rule against the code with
+file and line. These are on main once pull request 853 has merged; until then read them on the branch
+land/basics-1129d.
+
+Build, one item per commit, each with a failing test first:
+1. Imports are copied into the song's folder by default, with an explicit "use in place"; a file used in
+   place is named in every check before a song is moved. The setting files.copyImportedMedia keeps
+   "never" as a choice; its default changes (PD-17; ADR-0271 d2, ADR-0272 d2).
+2. One copy of a file for each song, by its hash; a hash is pending or verified, and only a verified one
+   finds a moved file; a match by name and size may be offered and is never applied by itself (PD-18;
+   ADR-0271 d3, d11).
+3. A file the song no longer refers to goes to a trash folder inside the song, its size shown, and is
+   removed only when the user empties it; a purge by age exists as a setting, off by default (PD-16;
+   ADR-0271 d1, d8).
+4. One rule for Undo and for removing files: a file is kept while the present state, a snapshot, a
+   reachable branch of the history or a running job refers to it (HI-05; ADR-0271 d8, d9).
+5. Frozen and bounced audio are kept files, never evicted; only what can always be made again may be
+   evicted (TM-FC-06; ADR-0271 d4).
+The song package that carries what Undo needs (PD-02; ADR-0271 d6, ADR-0272 d3) comes after these.
+
+Chain seats/library-chain as before, or a new chain seats/audio-files-chain if that is cleaner; say which
+at the top of seats/library-log. "PR requested" per item with its head. A setting's name, an op name or a
+schema minor is asked for under "For win" before you use it. A real choice of the director's goes under
+"For the director" only after you have looked for it in adi_daw/docs/DECIDED.md and the entries it names.
+
+Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
+```
+
+## 18. For "Fix built-in device panels": the built-in devices' panels from the agreed sheets, and the name EQ
+
+```text
+A new job for you. On 28 November the director agreed the look of the built-in devices' panels and said
+"agreed, draw the rest of the devices" (ADR-0267 d1 to d4). The sheets are drawn. Nobody builds the
+panels from them, and the code still calls the equaliser "EQ Eight" though he renamed it EQ.
+
+Read first: ADR-0267 whole, and ADR-0243 (a look is built only from an agreed sheet) in
+adi_daw/docs/DECISIONS.md; the plan row DEV-36 and its card in adi_daw/docs/PLAN.md; the sheets
+devices-3 to devices-8 under adi_daw/collab/window/design/proposals (the third sheet is the agreed look;
+sheets 2 and 3 reach main with pull request 853, until then they are on the branch land/basics-1129d).
+If a sheet you need is not there, say which in your log under "For win" and go on with the others.
+
+Build, one device per commit, each checked against its sheet with a picture of the built panel beside
+the sheet in your log:
+1. The name: the device is EQ everywhere a user sees it (ADR-0267 d4). Saved songs that say the old name
+   still open; say in the log how.
+2. The panels, in the sheets' order: EQ and Utility first (sheet 4), then the others of sheets 4 to 8.
+   What the look is: a card shows the controls one reaches for, an arrow opens the whole device, the
+   main control is large with its value inside, the signal is drawn behind a curve, every card has its
+   meter. Every control that exists today stays reachable (ADR-0267 d3). Change no sound.
+3. Not yours yet: the floating preset list at the device (ADR-0267 d7), whose sheet is still owed; and
+   OneShot's Slice mode and the three opened device views, which are not drawn.
+
+Chain basics/device-panels-chain from origin/main; log basics/device-panels-log (file
+adi_daw/collab/basics/device-panels.md), newest entry first, "PR requested" per device with its head.
+Your earlier chain basics/device-chain (SC-484, SC-485) no longer fits main; another session brings it
+up, so do not build on it.
+
+Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
+```
