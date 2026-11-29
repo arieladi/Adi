@@ -36,6 +36,16 @@ Kept the active libc++ build at `/tmp/l20` (6.9 GiB), its warm cache at `/worksp
 
 ## Results
 
+### 29 November 2026, 10:37 IST — seats/stretcher-chain `d360c87b8f26817fc14d726b4d7f82a0bd2f5a82`
+
+The strict headless Linux build compiled the Warp cache code and stopped at `adi_daw/tests/test_clip_playback.cpp:849:34` and `:850:34`. Both `!fixedBpmForInterval(...)` expressions implicitly convert a `double` to `bool` under `-Wfloat-conversion`. Comparing the return values with `0.0` keeps the test's existing meaning. Both interval APIs return zero when the requested interval has no fixed BPM.
+
+The compiler failure prevents running the full headless set on this exact source commit. The one-commit test fix was sent through the full Linux gate separately.
+
+Apple Silicon macOS 14 Clang reproduced both `test_clip_playback.cpp` diagnostics against the macOS 26.1 SDK. The authored Warp cache declaration fix and the updated Session, TempoMap, MIDI and Link code compiled in the same strict SDK check. The 12 passing files included `warp.cpp`, `session.cpp`, `tempo_map.cpp`, `midi_clips.cpp`, `link_playback.cpp`, `host.cpp`, `graph.cpp`, `clip_playback.cpp`, `test_link_playback.cpp`, `test_midi_clips.cpp`, `test_warp_playback.cpp` and `test_warp.cpp`.
+
+This source still has the inherited macOS 14 Scala parser error described in the `2c25924b` entry. The portable fix is published on `libcxx/main` at `90f6c695` and can reach Stretcher with the next main merge after it lands.
+
 ### 29 November 2026, 10:17 IST — libcxx/main `90f6c6959d1b471fdbeb7ddf7c2f6c8b9ada8b2c`
 
 Headless Debug built with Clang 20, libc++, Pd and the strict warning flags. All 365 registered non-performance CTest suites passed with `ctest -LE performance`.
