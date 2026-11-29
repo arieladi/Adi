@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/engine/session.hpp"
 #include "adi/engine/timeline_clips.hpp"
+#include "adi/engine/timeline_samples.hpp"
 #include "adi/dsp/auto_gain.hpp"
 #include "adi/dsp/true_peak.hpp"
 #include <algorithm>
@@ -96,16 +97,26 @@ GainStageResult Session::autoGainStage(Store& store, const GainStageOptions& opt
     if (!offline.rebuild()) return fail(offline.error());
     std::int64_t end = options.endSample;
     if (end == 0) {
-        const auto tempo = TempoMap::fromRows(offline.playbackModel_.tempo);
+        const auto* timing = dynamic_cast<const TimingView*>(offline.graph_.currentTransportState());
+        if (!timing) return fail("gain-stage Arrangement clock unavailable");
+        const auto rate = static_cast<std::int64_t>(spec_.sampleRate);
+        constexpr std::int64_t dayNanoseconds = 86'400 * 1'000'000'000LL;
         for (const auto& clip : timelineClips(offline.model_)) if (!clip.muted) {
-            const auto position=clip.posTicks.value_or(0), length=clip.lengthTicks.value_or(0);
-            if (length < 0 || position > std::numeric_limits<std::int64_t>::max()-length)
+            const bool linear = clip.timeBase == 1;
+            const auto position = linear ? clip.posNs.value_or(0) : clip.posTicks.value_or(0);
+            const auto length = linear ? clip.lengthNs.value_or(0) : clip.lengthTicks.value_or(0);
+            if (position < 0 || length < 0 || position > std::numeric_limits<std::int64_t>::max()-length)
                 return fail("invalid gain-stage clip range");
-            const double seconds = clip.timeBase == 1
-                ? (static_cast<double>(clip.posNs.value_or(0))+static_cast<double>(clip.lengthNs.value_or(0)))*1e-9
-                : tempo.ticksToSeconds(position+length);
+            const auto clipEnd = position+length;
+            if (linear) {
+                if (clipEnd > dayNanoseconds) return fail("gain-stage range exceeds one day");
+                end = std::max(end,nearestSampleAtNanoseconds(clipEnd,rate));
+                continue;
+            }
+            const auto seconds = timing->tempoClock.ticksToSeconds(clipEnd);
             if (!std::isfinite(seconds) || seconds > 86400) return fail("gain-stage range exceeds one day");
-            end=std::max(end,static_cast<std::int64_t>(std::ceil(seconds*spec_.sampleRate)));
+            const auto held = timing->tempoClock.exactPrefixSample(clipEnd);
+            end = std::max(end,held ? *held : static_cast<std::int64_t>(std::llround(seconds*spec_.sampleRate)));
         }
     }
     if (end <= options.beginSample || static_cast<double>(end)/spec_.sampleRate > 86400)

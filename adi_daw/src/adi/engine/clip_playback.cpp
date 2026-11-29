@@ -2,6 +2,7 @@
 #include "adi/engine/clip_playback.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/engine/timeline_clips.hpp"
+#include "adi/engine/timeline_samples.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/engine/clip_fade.hpp"
 #include "adi/engine/clip_sinc_441_to_480.hpp"
@@ -167,10 +168,7 @@ std::int64_t samples(double seconds, double rate) {
 }
 std::int64_t samplesAtNs(std::int64_t ns, std::int64_t rate) {
     if (ns < 0) throw std::runtime_error("negative nanosecond clock");
-    // ClipPlayback admits only bounded integer sample rates. Separate whole
-    // seconds from the fraction so the products fit and half-sample ties are exact.
-    constexpr std::int64_t second = 1000000000;
-    const auto value = (ns / second) * rate + ((ns % second) * rate + second / 2) / second;
+    const auto value = nearestSampleAtNanoseconds(ns,rate);
     if (value > limit) throw std::runtime_error("time outside supported sample range");
     return value;
 }
