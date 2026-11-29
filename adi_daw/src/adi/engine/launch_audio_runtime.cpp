@@ -497,9 +497,10 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
             const auto lastReset = next-period;
             const auto lastFade = repeatedFadedGaps ? lastReset+(saved.endFrame-first) : lastReset;
             const auto spills = end-lastFade < fadeFrames;
-            // Admit a one-frame Beats spill only when both placements
-            // are the same integral body on this fixed reader clock.
-            const auto exactBeatsSpill = !spills || !scheduled || !pages.player().isBeats() ||
+            // Admit a one-frame Beats or Texture spill only when both
+            // placements are the same integral body on this fixed reader clock.
+            const auto exactNativeEndpointSpill = !spills || !scheduled ||
+                (!pages.player().isBeats() && !pages.player().isTexture()) ||
                 (gridAtEnd && !oneShotGap && !looping &&
                 end-lastFade == fadeFrames-1 && position.anchorSourceTick == restart.sourceTick &&
                 position.anchorTick % tickUnits == 0 &&
@@ -511,7 +512,7 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
             const auto fitsSavedFade = repeatedFadedGaps ? first+period-saved.endFrame > fadeFrames :
                 fadesBeforeSavedEnd ? saved.endFrame >= first+period+fadeFrames : saved.endFrame == first+period;
             if (!pages.player().sourceEndsAt(sourceEnd) || !fitsInheritedFade || !fitsSavedFade ||
-                period < fadeFrames || !exactBeatsSpill ||
+                period < fadeFrames || !exactNativeEndpointSpill ||
                 (spills && (!allowCarriedFade || oneShotGap || fadesBeforeSavedEnd))) return wraps;
             if (fadesBeforeSavedEnd) {
                 // Both regions are cropped. Inherited PCM can extend through
@@ -1835,9 +1836,11 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             const auto fixedScheduled = scheduled && stableClock;
             const auto scheduledBeatsEndpoint = call.runtime.tracks_.size() == 1 &&
                 pcm->latencySamples() == 0 && nativePages->player().isBeats();
+            const auto scheduledTextureEndpoint = call.runtime.tracks_.size() == 1 &&
+                pcm->latencySamples() == 0 && nativePages->player().isTexture();
             const auto scheduledOneShotFade = target.fade && nativeRepeat && fixedScheduled &&
                 target.loopEndTick <= target.loopStartTick && call.media->stored() &&
-                (nativePages->player().isRePitch() || scheduledBeatsEndpoint);
+                (nativePages->player().isRePitch() || scheduledBeatsEndpoint || scheduledTextureEndpoint);
             const auto canCarryFade = target.fade && (cueAdmission == LaunchCueAdmission::HeldRepeat || scheduledOneShotFade) &&
                 pcm->stereoOutput() && stableClock && call.offset == 0 && call.block.frames == call.frames &&
                 call.runtime.hasCarriedFadeCapacity(call.driver,*rendered);
