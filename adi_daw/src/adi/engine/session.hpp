@@ -364,8 +364,8 @@ public:
         [[nodiscard]] double bpmAtTick(std::int64_t) const noexcept;
         /// BPM heard at the current sample, including changes rounded onto it.
         [[nodiscard]] double scheduledBpm() const noexcept;
-        /// Driver only, immediately before rendering this target. Posts bounded
-        /// read-ahead and checks mandatory pages without waiting or doing I/O.
+        /// Driver only, for a stopped local Play/Continue coordinate. Posts
+        /// read-ahead and checks required pages without waiting or doing I/O.
         [[nodiscard]] bool sourcesReadyAt(std::int64_t sample, std::int32_t frames,
                                           bool allowFailedSources = false) const noexcept;
         [[nodiscard]] bool sourcesReady(const Transport& requested, std::int32_t frames,
@@ -395,6 +395,8 @@ public:
     private:
         friend class Session;
         explicit RenderBlock(Session&) noexcept;
+        [[nodiscard]] bool admitSources(const Transport&,std::int32_t,bool,
+                                        ClipPlayback::ReadinessIntent) const noexcept;
         bool processSlice(const AudioIo&, bool captureRecording, bool timedCut) noexcept;
         // CallbackScope precedes acquisition and outlives the graph handle.
         audio::CallbackScope callback_;

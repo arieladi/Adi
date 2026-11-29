@@ -147,12 +147,13 @@ public:
     // Prime the entire bounded physical window of a private one-shot source.
     bool primeTrackWindow(std::int64_t track, const Transport& first, std::int32_t frames,
                           std::chrono::milliseconds timeout);
+    enum class ReadinessIntent { CurrentBlock, LocalPlay };
     struct Readiness {
-        std::function<bool(const Transport&,std::int32_t,bool)> check;
+        std::function<bool(const Transport&,std::int32_t,bool,ReadinessIntent)> check;
         explicit operator bool() const noexcept { return static_cast<bool>(check); }
-        bool operator()(const Transport& transport,std::int32_t frames,
-                        bool allowFailedSources=false) const noexcept {
-            return check && check(transport,frames,allowFailedSources);
+        bool operator()(const Transport& transport,std::int32_t frames,bool allowFailedSources=false,
+                        ReadinessIntent intent=ReadinessIntent::CurrentBlock) const noexcept {
+            return check && check(transport,frames,allowFailedSources,intent);
         }
     };
     // Owner-created query retained with the graph's source generation. Calling
