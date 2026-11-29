@@ -3,6 +3,7 @@
 #include "adi/engine/snapshot.hpp"
 #include <algorithm>
 #include "adi/freeze_commands.hpp"
+#include "adi/freeze_fingerprint.hpp"
 #include "adi/freeze_state.hpp"
 #include "adi/history.hpp"
 #include "adi/media/blake3.hpp"
@@ -293,7 +294,6 @@ void flattenFrozenTrack() {
     Project p;
     auto &db = p.store->db();
     db.exec("UPDATE clips SET name='Original Clip' WHERE id=1;"
-            "UPDATE tracks SET monitor_mode=1 WHERE id=1;"
             "UPDATE mixer_strip SET input_gain_db=6,volume_db=-9,pan=0.25 WHERE track_id=1;"
             "INSERT INTO lanes(id,track_id,name) VALUES(20,1,'Earlier Take');"
             "INSERT INTO clips(id,track_id,lane_id,kind,time_base,pos_ns,length_ns) "
@@ -309,6 +309,15 @@ void flattenFrozenTrack() {
     const auto frozen = freeze::commitFreeze(*p.store, prepared, 0);
     if (!frozen.ok)
         throw std::runtime_error(frozen.error);
+    // Simulate a pre-existing cache made while Monitor In was allowed.
+    {
+        db.exec("UPDATE tracks SET monitor_mode=1 WHERE id=1");
+        freeze::FingerprintSpec fingerprint;
+        fingerprint.root = 1;
+        SQLite::Statement saved(db, "UPDATE frozen_renders SET fingerprint=? WHERE track_id=1");
+        saved.bind(1, freeze::fingerprint(*p.store, fingerprint).hash);
+        saved.exec();
+    }
     const auto before = digestProject(*p.store).text;
     const auto cached = freeze::state(db, 1).at("render").at("post_media_id").get<std::int64_t>();
     std::string error;

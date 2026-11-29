@@ -123,6 +123,30 @@ void failureCases() {
           "cancellation closes streams and removes only the owned private directory");
 }
 
+void foregroundHardwareAdmission() {
+    Project p;
+    OpRequest route;
+    route.opType = "routing.connect";
+    route.payload = {{"id", 41}, {"srcKind", "track"}, {"src", 1}, {"dstKind", "hw_out"},
+                     {"dst", 0}, {"kind", "main"}, {"midiPort", "out:hardware"}, {"midiChannel", 1}};
+    const auto committed = OpJournal(*p.store).commit(route);
+    if (!committed.ok)
+        throw std::runtime_error("foreground Freeze fixture routing: " + committed.error);
+    Counts counts;
+    auto spec = p.spec();
+    spec.tracks = {1};
+    const auto blocked = render::captureFreezeAudio(*p.store, spec, p.loader(counts));
+    check(!blocked.ready() && !blocked.cancelled() && blocked.error().find("Chain") != std::string::npos &&
+              blocked.error().find("hardware") != std::string::npos && counts.loads == 0 && p.stages().empty(),
+          "foreground Freeze names the selected hardware MIDI track before loading devices");
+
+    spec.tracks = {2};
+    const auto independent = render::captureFreezeAudio(*p.store, spec, p.loader(counts));
+    check(independent.ready() && independent.streams().size() == 1 &&
+              samples(independent.streams().front().preFx, 1.0f),
+          "a hardware MIDI route elsewhere does not block foreground Freeze of an independent track");
+}
+
 void scopesOnlyPlayingAssets() {
     Project p;
     auto& db=p.store->db();
@@ -162,6 +186,7 @@ int main() {
     try {
         sharedPass();
         failureCases();
+        foregroundHardwareAdmission();
         scopesOnlyPlayingAssets();
     } catch (const std::exception &error) {
         check(false, error.what());
