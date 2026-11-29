@@ -1,5 +1,21 @@
 # Real-window script seat
 
+## 29 November 2026 — WTS-06
+
+Built `adi_ui_script` over the application’s AdiWindow and fake peer. It creates an ADI_HOME per
+run under its output, uses a software audio callback, and snapshots an input project into the
+output before opening it. JSONL requests, named replies, frame steps, PNGs and expectations are
+written to the transcript. The runner feeds scripted choices at the file chooser boundary.
+
+Proved AT-13 on Linux with DISPLAY unset and GCC warnings as errors. The positive script uses the
+peer to click Play and writes a PNG. The planted expectation on a stopped project exits 1 and
+records the failure. The existing three-leg window workflow builds the runner through
+`adi_ui_shell_tests` and CTest includes AT-13 as a fixture. Windows and macOS execution still
+needs the workflow legs.
+
+**PR requested** — WTS-06 at `2dd2596e450aaf27e25e7f5dcd9981e84db0b2d9` on
+`seats/uiscript-chain`.
+
 ## 29 November 2026 — WTS-05
 
 Built the in-process UiControl description and request path, stable Play and Arrangement IDs,
