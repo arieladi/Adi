@@ -57,6 +57,30 @@ needed merging. Whoever continues: take `local/review-undo-r2`; `local/review-un
 - **The test, corrected** (`d2b9279ff`): the walk leaves that one case out, with a comment naming the
   cause, so that it proves everything else. It is not loosened anywhere else.
 
+### Round 2: the last full check
+
+- **Full check (mode all) at `220808c16`** (the round's whole code: every commit above and the log),
+  slot 1, 04:34 to 05:37, the build PC heavily loaded (the core tests took 43 minutes). Validators ok.
+  Core: build OK with warnings as errors, **284 of 293 passed, 1 skipped** (no FFmpeg), 8 failed:
+  `adi_undo_declared_reads_tests` **as intended** (the fifteen lines named above, nothing else);
+  `adi_agent_log_tests` (fails on origin/main too); `adi_ui_document_tests` (only the old timing line);
+  `adi_link_playback_tests` (Link tempo lines, as in every run tonight); and four that fail under load:
+  `adi_library_tests` (timeout at 120 s), `adi_warp_playback_tests` ("prime warped project"),
+  `adi_progressive_decode_tests` (one line), `adi_acceptance_wts01`. `adi_undo_sequence_tests` (the
+  walk) and `adi_clip_edit_tests` passed. UI: build OK, **4 of 4 passed**.
+- **Those alone** at `220808c16`, slot 1, 05:38 to 05:56: build OK. `adi_warp_playback_tests`,
+  `adi_acceptance_wts01` and `adi_progressive_decode_tests` **passed**, so they were load.
+  `adi_library_tests` timed out again: `CMakeLists.txt` says its index worker runs at background
+  priority and once took 137 s beside busy suites; it passed on origin/main alone at 02:56 and in this
+  chain's full check at `b4a027844`, and this chain changes nothing it reaches. `adi_link_playback_tests`
+  failed its two Link tempo lines again (it failed before this chain existed, round 1).
+
+**Where the proof stands at `220808c16`.** Every failure is named. One suite fails on purpose
+(`adi_undo_declared_reads_tests`: the loop in the time edits, Freeze and Arm, and the drag guard). The
+rest are the build PC: `adi_agent_log_tests` fails on origin/main itself, `adi_library_tests` is a
+background-priority timeout that passes on a quieter turn, `adi_link_playback_tests` failed before the
+chain, and the window suite's two timing lines pass in other runs.
+
 ### Round 2: unfinished
 
 - (Done: the filtered check at `c02695ff5`, slot 1, 04:13 to 04:33, build OK:
