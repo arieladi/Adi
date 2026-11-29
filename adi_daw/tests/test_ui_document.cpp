@@ -5469,6 +5469,9 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
                   !doc->recordStates().at(2).armed && !doc->ops().submit(arm).ok &&
                   doc->ops().undo().ok && doc->synchronise() && doc->recordStates().at(2).armed,
               "ADR-0269 d13: a manual Arm cannot stale Freeze redo and is suppressed while frozen");
+        arm.payload["armed"] = false;
+        check(doc->ops().submit(arm).ok && doc->synchronise() && !doc->recordStates().at(2).armed,
+              "restore the unarmed source before the remaining Bounce checks");
     }
 
     for (auto bounce : {&ui::ProjectDocument::bounceTrackToNewTrack, &ui::ProjectDocument::bounceTrackInPlace}) {
@@ -6513,10 +6516,10 @@ int main(int argc, char **argv) {
         largeSongResponse(speedDir.path());
         test::TempDirectory renderDir("ui_document", "track-render");
         trackRenderLifecycle(renderDir.path());
-        test::TempDirectory exportDir("ui_document", "export-gate");
-        exportDocumentGate(exportDir.path());
         test::TempDirectory armDir("ui_document", "manual-arm-history");
         manualArmHistory(armDir.path() / "manual-arm.adi");
+        test::TempDirectory exportDir("ui_document", "export-gate");
+        exportDocumentGate(exportDir.path());
     }
     test::TempDirectory temp("ui_document", "lifetime");
     std::string error;
