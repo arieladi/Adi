@@ -525,7 +525,8 @@ void Launcher::armUserScene(ScenePending scene, float velocity, const LaunchBloc
 }
 
 void Launcher::applyFollow(const LaunchFollowRequest& follow, const LaunchBlock& block,
-                           const LaunchView& view, std::int64_t now, std::int64_t earliestSample) noexcept {
+                           const LaunchView& view, std::int64_t now, std::int64_t earliestSample,
+                           std::int64_t authoredSource) noexcept {
     const auto& request = follow.request;
     if (!block.followActionsEnabled || follow.tick < 0 || !valid(request,block,view)) return;
     const auto due = std::max(follow.tick,now);
@@ -540,16 +541,19 @@ void Launcher::applyFollow(const LaunchFollowRequest& follow, const LaunchBlock&
             grid,false,earliestSample};
         track.follow->physicalLaps = follow.physicalLaps;
         track.follow->linkedPhysical = follow.physicalLaps > 0;
+        track.follow->followSourceClip = authoredSource;
     }
     if (request.kind == LaunchRequestKind::StopTrack) {
         auto& track = *findTrack(*request.track);
         if (track.stopSuppressesFollow) return;
         track.follow = Pending{Action::Stop,due,0,0,1.0f,LaunchQuantization::None,false,earliestSample};
         track.follow->physicalLaps = follow.physicalLaps;
+        track.follow->followSourceClip = authoredSource;
     }
     if (request.kind == LaunchRequestKind::ScenePress) {
         if (stopAllSuppressesSceneFollow_) return;
         followScene_ = ScenePending{*request.scene,due,earliestSample};
+        followScene_->followSourceScene = authoredSource;
         for (auto& track : std::span(activeTracks_,trackCount_)) {
             track.sceneFollow.reset();
             if (track.stopSuppressesFollow) continue;
@@ -621,7 +625,7 @@ void Launcher::settleScene(const ScenePending& pending, bool fromFollow, bool ro
     if (!clockOnly && rolling && block.followActionsEnabled && sink.followOnSceneLaunch) {
         const auto follow = sink.followOnSceneLaunch(sink.context,edge);
         if (follow && follow->tick > tick && follow->request.kind == LaunchRequestKind::ScenePress)
-            applyFollow(*follow,block,view,tick,sample + 1);
+            applyFollow(*follow,block,view,tick,sample + 1,pending.scene);
     }
 }
 
@@ -692,7 +696,7 @@ bool Launcher::transition(Track& track, const LaunchBlock& block, const LaunchVi
         if (follow && follow->tick > tick && follow->request.track == track.id &&
             (follow->request.kind == LaunchRequestKind::StopTrack ||
              follow->request.kind == LaunchRequestKind::SlotPress)) {
-            applyFollow(*follow,block,view,tick,edge.sample + 1);
+            applyFollow(*follow,block,view,tick,edge.sample + 1,edge.newClip);
         }
     }
     return true;
@@ -989,6 +993,8 @@ Launcher::RetargetResult Launcher::retarget(std::span<const LaunchRequest> reque
         rebindRunRequest(track.gateStop);
         if (track.user && track.user->action == Action::Stop && !track.user->sceneGesture)
             rebindRunRequest(track.user);
+        if (track.follow && track.follow->followSourceClip == *request.expectedClip)
+            track.follow->followSourceClip = *request.clip;
         // No new run edge, chase, gain ramp or Follow Action draw. The new
         // clip section names the copy and the old run's exact clock and age.
         if (sink.retargeted) {
@@ -1140,6 +1146,13 @@ bool Launcher::process(const LaunchBlock& block, const LaunchView& view, LaunchS
         }
     }
     drain(block,view,now,sink);
+    if (sink.clipFollowEnabled) {
+        for (auto& track : active)
+            if (track.follow && track.follow->followSourceClip &&
+                !sink.clipFollowEnabled(sink.context,track.follow->followSourceClip)) track.follow.reset();
+    }
+    if (sink.sceneFollowEnabled && followScene_ && followScene_->followSourceScene &&
+        !sink.sceneFollowEnabled(sink.context,followScene_->followSourceScene)) cancelSceneFollow();
     drainRegionEdits(block,view);
     if (block.preparedScene && block.preparedScene->token > lastPreparedScene_) {
         const auto& scene = *block.preparedScene;

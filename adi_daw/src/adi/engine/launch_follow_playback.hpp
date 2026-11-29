@@ -53,6 +53,8 @@ struct FollowDrawKey {
 class LaunchFollowPlayer {
 public:
     explicit LaunchFollowPlayer(const launch::LaunchData&);
+    [[nodiscard]] bool clipFollowEnabled(std::int64_t clip) const noexcept { return clipEntry(clip) != nullptr; }
+    [[nodiscard]] bool sceneFollowEnabled(std::int64_t scene) const noexcept { return sceneEntry(scene) != nullptr; }
 
     [[nodiscard]] std::optional<LaunchFollowRequest> followOnLaunch(
         const LaunchTransition&, const LaunchView&, std::uint64_t incarnation,
@@ -79,6 +81,8 @@ private:
         std::size_t sceneIndex = 0;
         launch::FollowSettings settings;
     };
+    [[nodiscard]] const Entry* clipEntry(std::int64_t clip) const noexcept;
+    [[nodiscard]] const SceneEntry* sceneEntry(std::int64_t scene) const noexcept;
     std::vector<TrackSlots> tracks_;
     std::vector<Entry> entries_;
     TrackSlots sceneSequence_;

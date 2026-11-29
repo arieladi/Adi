@@ -179,6 +179,9 @@ struct LaunchSink {
                            bool quantizedHandoff) noexcept = nullptr;
     // Driver-only forecast. Linked follows stay out of the user-queued status.
     void (*prefetchLinkedLegato)(void*, const LaunchSlot&, std::int64_t sample, std::int64_t frame) noexcept = nullptr;
+    // Validate the performed source against the current prepared settings.
+    bool (*clipFollowEnabled)(void*, std::int64_t clip) noexcept = nullptr;
+    bool (*sceneFollowEnabled)(void*, std::int64_t scene) noexcept = nullptr;
 };
 
 /// One owner posts gestures and one driver renders. Capacity and all scratch
@@ -235,6 +238,7 @@ private:
         std::uint64_t admission = 0;
         bool prepared = false, linkedPhysical = false;
         std::int64_t physicalLaps = 0;
+        std::int64_t followSourceClip = 0;
     };
     struct Run {
         std::int64_t scene = 0, clip = 0, sourceTick = 0, frames = 0;
@@ -275,6 +279,7 @@ private:
         std::uint64_t admission = 0;
         std::uint64_t preparedToken = 0;
         float velocity = 1.0f;
+        std::int64_t followSourceScene = 0;
     };
 
     [[nodiscard]] Track* findTrack(std::int64_t) noexcept;
@@ -290,7 +295,7 @@ private:
     void armUserScene(ScenePending, float velocity, const LaunchBlock&, const LaunchView&,
                       std::int64_t now) noexcept;
     void applyFollow(const LaunchFollowRequest&, const LaunchBlock&, const LaunchView&,
-                     std::int64_t, std::int64_t earliestSample = 0) noexcept;
+                     std::int64_t, std::int64_t earliestSample = 0, std::int64_t authoredSource = 0) noexcept;
     void cancelSceneFollow() noexcept;
     void discardUnpublishedScene(const LaunchBlock&) noexcept;
     void settleScene(const ScenePending&, bool fromFollow, bool rolling, const LaunchBlock&,

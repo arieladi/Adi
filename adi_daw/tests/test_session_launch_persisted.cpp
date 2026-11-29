@@ -6,6 +6,7 @@
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/engine/launch_audio_runtime.hpp"
+#include "adi/engine/launch_follow.hpp"
 #include "adi/engine/launch_paged_audio.hpp"
 #include "adi/engine/launcher.hpp"
 #include "adi/engine/session.hpp"
@@ -147,6 +148,71 @@ void persisted(Fixture& fixture) {
     require(allocations == 0 && audio::callbackFileIo == 0, "launch callback allocates and reads no files");
     std::printf("PASS -- persisted scenes switch at %lld, 44.1 kHz source converted and 2x Warp verified, "
                 "0 callback allocations/file calls\n", static_cast<long long>(render.edges[1].sample));
+}
+
+void disabledFollowOnRefresh(bool fromScene, bool sourceEnds) {
+    constexpr std::int64_t due = 24'000;
+    Fixture fixture;
+    // Use an immediate source press for the fresh-launch check after re-enable.
+    fixture.store->db().exec("UPDATE clip_launch SET launch_quant=1 WHERE clip_id=101");
+    if (sourceEnds)
+        fixture.store->db().exec("UPDATE clips SET length_ticks=1441440 WHERE id=101");
+    const auto setFollow = [&](bool enabled) {
+        OpRequest edit;
+        edit.opType = "session.setFollowAction";
+        edit.payload = {{"enabled",enabled},{"duration",textproj::kPPQ},
+            {"actionA",static_cast<std::int64_t>(FollowAction::Next)},
+            {"actionB",static_cast<std::int64_t>(FollowAction::None)},{"chanceB",0}};
+        if (fromScene) edit.payload["scene"] = 10;
+        else {
+            edit.payload["clip"] = 101;
+            edit.payload["linked"] = false;
+        }
+        const auto receipt = OpJournal(*fixture.store).commit(edit);
+        if (!receipt.ok) throw std::runtime_error(receipt.error);
+    };
+    setFollow(true);
+    Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*fixture.store, {}, SessionSpec{2,48000,blockSize}))
+        throw std::runtime_error(session.error());
+    const auto incarnation = session.launchIncarnation();
+    require(OpJournal(*fixture.store).commit(scene(10,incarnation)).ok,"start the original Follow source");
+    Render render{session};
+    do { render.block(); } while (sourceEnds && render.stream <= 6'000);
+    const auto edgeCount = sourceEnds ? 2u : 1u;
+    require(render.size == edgeCount && render.edges[0].newClip == 101 && render.edges[0].sample == 0,
+        "the authored source performed before the Follow edit");
+    if (sourceEnds) require(render.edges[1].newClip == 0 && render.edges[1].sample == 6'000,
+        "the one-shot can leave a pending Follow after its run ends");
+
+    const auto publishFollow = [&](bool enabled) {
+        setFollow(enabled);
+        if (!session.refresh(*fixture.store)) throw std::runtime_error(session.error());
+    };
+    publishFollow(false);
+    render.block(); // adopt the disabled settings before their authored deadline
+    if (!fromScene && !sourceEnds) publishFollow(true);
+    while (render.stream <= due + blockSize) render.block();
+    require(render.size == edgeCount,"a committed source disable cancels the previously queued automatic launch");
+    require(sourceEnds ? render.left.back() == 0.0f : render.left.back() > 0.49f,
+        "the disable leaves the source's audible run or natural silence intact");
+    if (!sourceEnds) {
+        LaunchStatusHeader header;
+        std::array<LaunchTrackStatus,1> status{};
+        require(session.readLaunchStatus(status,header) && status[0].run == render.edges[0].newRun,
+            "the Follow edit keeps the original run through the graph publication");
+    }
+    if (!fromScene && !sourceEnds) {
+        const auto fresh = render.stream;
+        const std::array launch{LaunchRequest{LaunchRequestKind::SlotPress,1,10,101,incarnation}};
+        require(session.postLaunchGesture(launch),"run the re-enabled clip again");
+        while (render.stream <= fresh + due) render.block();
+        require(render.size == 3 && render.edges[1].sample == fresh && render.edges[1].newClip == 101 &&
+                render.edges[2].sample == fresh + due && render.edges[2].newClip == 102,
+            "a fresh run schedules its own Follow at the exact due sample after re-enable");
+    }
+    require(allocations == 0 && audio::callbackFileIo == 0,"checking revised Follow enable does no callback allocation or I/O");
 }
 
 void tempoSceneFromArrangementLoop(bool startsAtEnd) {
@@ -574,6 +640,9 @@ void ramModes(Fixture& fixture) {
 
 int main() {
     try {
+        disabledFollowOnRefresh(false,false);
+        disabledFollowOnRefresh(false,true);
+        disabledFollowOnRefresh(true,false);
         Fixture fixture;
         persisted(fixture);
         ramModes(fixture);

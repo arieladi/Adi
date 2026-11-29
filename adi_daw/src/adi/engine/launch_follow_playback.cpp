@@ -193,14 +193,25 @@ LaunchFollowPlayer::LaunchFollowPlayer(const launch::LaunchData& data) {
     std::ranges::sort(entries_, {}, &Entry::clip);
 }
 
+const LaunchFollowPlayer::Entry* LaunchFollowPlayer::clipEntry(std::int64_t clip) const noexcept {
+    const auto entries = std::span<const Entry>(entries_.data(), entries_.size());
+    const auto entry = std::ranges::lower_bound(entries, clip, {}, &Entry::clip);
+    return entry == entries.end() || entry->clip != clip ? nullptr : &*entry;
+}
+
+const LaunchFollowPlayer::SceneEntry* LaunchFollowPlayer::sceneEntry(std::int64_t scene) const noexcept {
+    const auto entries = std::span<const SceneEntry>(sceneEntries_.data(), sceneEntries_.size());
+    const auto entry = std::ranges::lower_bound(entries, scene, {}, &SceneEntry::scene);
+    return entry == entries.end() || entry->scene != scene ? nullptr : &*entry;
+}
+
 std::optional<LaunchFollowRequest> LaunchFollowPlayer::followOnLaunch(
     const LaunchTransition& transition, const LaunchView& view, std::uint64_t incarnation,
     bool globallyEnabled, std::uint64_t passSeed) const noexcept {
     if (!globallyEnabled || transition.newClip <= 0)
         return {};
-    const auto entries = std::span<const Entry>(entries_.data(), entries_.size());
-    const auto entry = std::ranges::lower_bound(entries, transition.newClip, {}, &Entry::clip);
-    if (entry == entries.end() || entry->clip != transition.newClip)
+    const auto* entry = clipEntry(transition.newClip);
+    if (!entry)
         return {};
     const auto address = std::pair{transition.track, entry->scene};
     const auto slotAddress = [](const LaunchSlot& slot) { return std::pair{slot.track, slot.scene}; };
@@ -236,9 +247,8 @@ std::optional<LaunchFollowRequest> LaunchFollowPlayer::followOnSceneLaunch(
     std::uint64_t incarnation, bool globallyEnabled, std::uint64_t passSeed) const noexcept {
     if (!globallyEnabled)
         return {};
-    const auto entries = std::span<const SceneEntry>(sceneEntries_.data(), sceneEntries_.size());
-    const auto source = std::ranges::lower_bound(entries, scene, {}, &SceneEntry::scene);
-    if (source == entries.end() || source->scene != scene)
+    const auto* source = sceneEntry(scene);
+    if (!source)
         return {};
     const auto due = sceneFollowDueTick(source->settings, launchTick, globallyEnabled);
     if (!due)

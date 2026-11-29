@@ -781,6 +781,14 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
     sink.retargeted = [](void* state, const LaunchSlot& previous, const LaunchSlot& next, std::uint64_t run) noexcept {
         static_cast<Context*>(state)->driver.retargetPinnedRun(previous,next,run);
     };
+    sink.clipFollowEnabled = [](void* state, std::int64_t clip) noexcept {
+        const auto* player = static_cast<const Context*>(state)->follow;
+        return player && player->clipFollowEnabled(clip);
+    };
+    sink.sceneFollowEnabled = [](void* state, std::int64_t scene) noexcept {
+        const auto* player = static_cast<const Context*>(state)->follow;
+        return player && player->sceneFollowEnabled(scene);
+    };
     sink.admitLegatoCue = [](void* state, const LaunchSlot& target, const LaunchSourceCue& cue,
            std::int32_t offset, bool quantizedHandoff) noexcept {
         auto& call = *static_cast<Context*>(state);
