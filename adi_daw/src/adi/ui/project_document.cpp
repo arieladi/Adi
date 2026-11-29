@@ -2856,6 +2856,42 @@ bool ProjectDocument::moveDevices(std::span<const DevicePanelData> selected, std
     return true;
 }
 namespace {
+std::optional<ProjectDocument::BoundMediaSource> captureBoundMediaSource(const Store& store, const char* refusal) {
+    const auto domain = store.songTrashAdmissionDomain();
+    if (!domain) return {};
+    auto source = media::captureSongTrashJobSource(store);
+    if (!source) throw std::runtime_error(refusal);
+    return ProjectDocument::BoundMediaSource{std::move(*source), *domain};
+}
+
+struct BoundMediaRead {
+    BoundMediaRead(const std::filesystem::path& projectPath,
+                   const std::optional<ProjectDocument::BoundMediaSource>& source, bool readOnly) {
+        if (source) {
+            admission = media::ProjectJobAdmission::acquire(source->song.project, source->song.identity,
+                source->domain, media::ProjectJobAdmissionMode::shared, admissionError);
+            if (!admission) return;
+            store = Store::openBound(source->song.project, source->song.identity, openError, readOnly);
+        } else {
+            store = Store::open(projectPath, openError, readOnly);
+        }
+    }
+
+    std::error_code admissionError;
+    StoreError openError{};
+    std::unique_ptr<media::ProjectJobAdmission> admission;
+    std::unique_ptr<Store> store;
+};
+
+bool matchesBoundMediaSource(const Store& store, const std::optional<ProjectDocument::BoundMediaSource>& source) {
+    if (!source) return true;
+    const auto* lease = store.boundFileLease();
+    if (!lease || lease->path() != source->song.project || lease->identity() != source->song.identity ||
+        store.songTrashAdmissionDomain() != source->domain) return false;
+    std::error_code error;
+    return media::readFileIdentity(lease->path(), error) == source->song.identity;
+}
+
 // Commits a prepared sample batch and hands each new state to the live device, as the engine's
 // contract asks (ENGINE-SAMPLE-SLOTS.md): forward payloads after the commit.
 std::vector<Payload> loadStates(const PreparedSampleAssignment &prepared) {
@@ -2909,7 +2945,8 @@ bool ProjectDocument::clearSample(std::int64_t device, std::int32_t slot) {
 }
 ProjectDocument::SampleEditJob ProjectDocument::sampleEditJob(std::int64_t device, std::int32_t slot,
                                                               const std::filesystem::path &file, std::int64_t nowUtc) const {
-    return {store_->path(), file, device, slot, nowUtc, engineRate_, OpJournal(*store_).headSeq(), {}};
+    auto source = captureBoundMediaSource(*store_, "The song could not be bound for the sample edit.");
+    return {store_->path(), file, device, slot, nowUtc, engineRate_, OpJournal(*store_).headSeq(), {}, std::move(source)};
 }
 ProjectDocument::SampleEditJob ProjectDocument::colorCabSizeJob(std::int64_t device, std::size_t size) const {
     auto job = sampleEditJob(device, 1, {}, 0);
@@ -2918,18 +2955,19 @@ ProjectDocument::SampleEditJob ProjectDocument::colorCabSizeJob(std::int64_t dev
 }
 PreparedSampleAssignment ProjectDocument::captureSampleEdit(const SampleEditJob &job) {
     PreparedSampleAssignment refused;
-    StoreError error{};
-    auto store = Store::open(job.project, error, false);
-    if (!store) {
-        refused.error = "The project could not be read for the sample edit: " + std::string(toString(error));
+    BoundMediaRead readSource(job.project, job.boundSource, false);
+    const auto& project = readSource.store;
+    if (!project) {
+        refused.error = "The project could not be read for the sample edit: " +
+            (readSource.admissionError ? readSource.admissionError.message() : std::string(toString(readSource.openError)));
         return refused;
     }
-    if (OpJournal(*store).headSeq() != job.head) {
+    if (OpJournal(*project).headSeq() != job.head) {
         refused.error = "The project changed before the sample edit could start.";
         return refused;
     }
-    auto prepared = job.colorCabSize ? prepareColorCabSize(*store, job.device, *job.colorCabSize, job.rate)
-                                     : prepareSampleAssignment(*store, job.device, job.slot, job.file, job.rate,
+    auto prepared = job.colorCabSize ? prepareColorCabSize(*project, job.device, *job.colorCabSize, job.rate)
+                                     : prepareSampleAssignment(*project, job.device, job.slot, job.file, job.rate,
                                                                job.importedUtc, &audio::defaultDecodeCache());
     if (prepared.ok && (!prepared.options.expectHead || *prepared.options.expectHead != job.head)) {
         refused.error = "The project changed while the sample edit was starting.";
@@ -2938,7 +2976,8 @@ PreparedSampleAssignment ProjectDocument::captureSampleEdit(const SampleEditJob 
     return prepared;
 }
 bool ProjectDocument::applySampleEdit(PreparedSampleAssignment prepared, const SampleEditJob &job) {
-    if (store_->path() != job.project || engineRate_ != job.rate || OpJournal(*store_).headSeq() != job.head) {
+    if (store_->path() != job.project || engineRate_ != job.rate || !matchesBoundMediaSource(*store_, job.boundSource) ||
+        OpJournal(*store_).headSeq() != job.head) {
         error_ = "The project or its audio rate changed while the sample edit was prepared.";
         return false;
     }
@@ -3309,11 +3348,7 @@ ProjectDocument::MaterialBatchJob ProjectDocument::materialBatchJob(
     SQLite::Transaction read(store_->db(), SQLite::TransactionBehavior::DEFERRED);
     MaterialBatchJob job;
     job.project = store_->path();
-    if (const auto domain = store_->songTrashAdmissionDomain()) {
-        auto source = media::captureSongTrashJobSource(*store_);
-        if (!source) throw std::runtime_error("The song could not be bound for the import.");
-        job.boundSource.emplace(MaterialBatchJob::BoundSource{std::move(*source), *domain});
-    }
+    job.boundSource = captureBoundMediaSource(*store_, "The song could not be bound for the import.");
     job.rate = engineRate_ > 0 ? engineRate_ : 48000.0;
     job.batch.expectedHead = OpJournal(*store_).headSeq();
     job.batch.consecutive = !separate;
@@ -3342,37 +3377,6 @@ ProjectDocument::MaterialBatchJob ProjectDocument::materialBatchJob(
     }
     return job;
 }
-namespace {
-struct MaterialBatchRead {
-    MaterialBatchRead(const ProjectDocument::MaterialBatchJob& job, bool readOnly) {
-        if (job.boundSource) {
-            const auto& source = *job.boundSource;
-            admission = media::ProjectJobAdmission::acquire(source.song.project, source.song.identity,
-                source.domain, media::ProjectJobAdmissionMode::shared, admissionError);
-            if (!admission) return;
-            store = Store::openBound(source.song.project, source.song.identity, openError, readOnly);
-        } else {
-            store = Store::open(job.project, openError, readOnly);
-        }
-    }
-
-    std::error_code admissionError;
-    StoreError openError{};
-    std::unique_ptr<media::ProjectJobAdmission> admission;
-    std::unique_ptr<Store> store;
-};
-
-bool matchesMaterialBatchSource(const Store& store, const ProjectDocument::MaterialBatchJob& job) {
-    if (!job.boundSource) return true;
-    const auto& source = *job.boundSource;
-    const auto* lease = store.boundFileLease();
-    if (!lease || lease->path() != source.song.project || lease->identity() != source.song.identity ||
-        store.songTrashAdmissionDomain() != source.domain) return false;
-    std::error_code error;
-    return media::readFileIdentity(lease->path(), error) == source.song.identity;
-}
-} // namespace
-
 std::shared_ptr<const engine::PendingArrangementClip> ProjectDocument::capturePendingMaterial(
     const MaterialBatchJob &job, std::stop_token stop) {
     if (audio::onAudioThread || stop.stop_requested() || job.batch.imports.size() != 1 ||
@@ -3380,7 +3384,7 @@ std::shared_ptr<const engine::PendingArrangementClip> ProjectDocument::capturePe
     const auto &options = job.batch.imports.front();
     if (options.warp || options.edgeFades) return {};
     try {
-        MaterialBatchRead readSource(job, true);
+        BoundMediaRead readSource(job.project, job.boundSource, true);
         const auto& project = readSource.store;
         if (!project) return {};
         SQLite::Transaction read(project->db(), SQLite::TransactionBehavior::DEFERRED);
@@ -3401,7 +3405,7 @@ std::shared_ptr<const engine::PendingArrangementClip> ProjectDocument::capturePe
 bool ProjectDocument::presentPendingMaterial(const MaterialBatchJob &job,
         std::shared_ptr<const engine::PendingArrangementClip> pending) {
     if (!pending || audio::onAudioThread || exporting() || job.project != store_->path() || job.batch.imports.size() != 1 ||
-        !matchesMaterialBatchSource(*store_, job) || OpJournal(*store_).headSeq() != job.batch.expectedHead) return false;
+        !matchesBoundMediaSource(*store_, job.boundSource) || OpJournal(*store_).headSeq() != job.batch.expectedHead) return false;
     const auto &options = job.batch.imports.front();
     if (options.track != pending->trackId || options.clipId != pending->clipId || options.mediaId != pending->mediaId)
         return false;
@@ -3416,7 +3420,7 @@ void ProjectDocument::clearPendingMaterial(std::shared_ptr<const engine::Pending
 }
 clip_edit::MaterialEdit ProjectDocument::prepareMaterialBatch(MaterialBatchJob job, std::stop_token stop,
         const std::shared_ptr<const engine::PendingArrangementClip> &pending) {
-    MaterialBatchRead readSource(job, false);
+    BoundMediaRead readSource(job.project, job.boundSource, false);
     const auto& store = readSource.store;
     if (!store) {
         clip_edit::MaterialEdit refused;
@@ -3464,7 +3468,7 @@ bool ProjectDocument::commitMaterialBatchImpl(clip_edit::MaterialEdit &material,
         }
         return false;
     }
-    if (!matchesMaterialBatchSource(*store_, job)) {
+    if (!matchesBoundMediaSource(*store_, job.boundSource)) {
         error_ = "The project changed while the drop was being prepared: drop the files again.";
         return false;
     }

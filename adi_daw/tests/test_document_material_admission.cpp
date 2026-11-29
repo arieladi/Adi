@@ -2,6 +2,7 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/engine/pending_arrangement.hpp"
 #include "adi/media/song_trash_dispatch.hpp"
+#include "adi/sample_slots.hpp"
 #include "adi/ui/project_document.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -160,6 +161,88 @@ void pathReplacement(bool configured) {
         check(result.pending && result.material.edit.ok, "unconfigured jobs keep their path-based reopen behavior");
     }
 }
+
+#if defined(ADI_WITH_PD)
+std::int64_t insertColorCab(ProjectDocument& document) {
+    const auto track = document.store().db().execAndGet(
+        "SELECT id FROM tracks WHERE kind='audio' ORDER BY id LIMIT 1").getInt64();
+    require(document.insertBuiltin("org.adidaw.builtin.color-cab", track, std::nullopt), document.error());
+    return document.store().db().execAndGet(
+        "SELECT d.id FROM devices d JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+        "WHERE p.uid='org.adidaw.builtin.color-cab'").getInt64();
+}
+
+PreparedSampleAssignment captureSample(const ProjectDocument::SampleEditJob& job) {
+    PreparedSampleAssignment prepared;
+    std::jthread worker([&] { prepared = ProjectDocument::captureSampleEdit(job); });
+    worker.join();
+    return prepared;
+}
+
+void sampleAdmission(bool configured) {
+    test::TempDirectory temp{"sample_native_admission", configured ? "configured" : "legacy"};
+    const auto source = temp.path() / "Impulse.wav";
+    writeSource(source);
+    auto document = open(temp.path() / "Song.adi", configured);
+    const auto device = insertColorCab(*document);
+    const auto job = document->sampleEditJob(device, 1, source, 1);
+    auto held = exclude(document->store());
+    const auto blocked = captureSample(job);
+    if (configured)
+        check(!blocked.ok && blocked.requests.empty() && blocked.blobs.empty() && !blocked.error.empty(),
+              "a configured Color Cab worker refuses while retirement has exclusive admission");
+    else
+        check(blocked.ok && !blocked.requests.empty(), "unconfigured Color Cab keeps its admission-free behavior");
+    check(OpJournal(document->store()).headSeq() == job.head, "sample preparation leaves project history unchanged");
+    held.reset();
+    auto accepted = captureSample(job);
+    require(accepted.ok && !accepted.requests.empty(), accepted.error);
+    const auto applied = document->applySampleEdit(std::move(accepted), job);
+    require(applied, document->error());
+    check(document->store().db().execAndGet("SELECT count(*) FROM plugin_state WHERE stream_role='sample:1'").getInt() == 1,
+          "a normally admitted worker assigns the Color Cab sample through the owner");
+    auto resize = document->colorCabSizeJob(device, 512);
+    auto resized = captureSample(resize);
+    require(resized.ok, resized.error);
+    const auto sizeApplied = document->applySampleEdit(std::move(resized), resize);
+    require(sizeApplied, document->error());
+}
+
+void samplePathReplacement(bool configured) {
+    test::TempDirectory temp{"sample_native_replacement", configured ? "configured" : "legacy"};
+    const auto origin = temp.path() / "Song.adi";
+    const auto snapshot = temp.path() / "Copy.adi";
+    const auto parked = temp.path() / "Parked.adi";
+    const auto source = temp.path() / "Impulse.wav";
+    writeSource(source);
+    auto document = open(origin, configured);
+    const auto device = insertColorCab(*document);
+    const auto identity = document->store().boundFileLease()->identity();
+    const auto job = document->sampleEditJob(device, 1, source, 1);
+    auto original = captureSample(job);
+    require(original.ok && !original.requests.empty(), original.error);
+    require(document->saveCopy(snapshot, true), document->error());
+    document.reset();
+    fs::rename(origin, parked);
+    fs::rename(snapshot, origin);
+    auto replacement = open(origin, configured, false);
+    require(replacement->store().boundFileLease()->identity() != identity &&
+            OpJournal(replacement->store()).headSeq() == job.head,
+            "the replacement is a different native song with the same Undo head");
+
+    const auto prepared = captureSample(job);
+    const auto applied = replacement->applySampleEdit(std::move(original), job);
+    if (configured) {
+        check(!prepared.ok && prepared.requests.empty() && !prepared.error.empty(),
+              "an equal-head replacement cannot supply a configured Color Cab job");
+        check(!applied && OpJournal(replacement->store()).headSeq() == job.head &&
+              replacement->store().db().execAndGet("SELECT count(*) FROM plugin_state WHERE stream_role='sample:1'").getInt() == 0,
+              "an equal-head replacement cannot apply a Color Cab edit prepared for the original song");
+    } else {
+        check(prepared.ok && applied, "unconfigured sample jobs retain their existing equal-head path-based behavior");
+    }
+}
+#endif
 } // namespace
 
 int main() {
@@ -167,6 +250,12 @@ int main() {
         configuredCapture();
         pathReplacement(true);
         pathReplacement(false);
+#if defined(ADI_WITH_PD)
+        sampleAdmission(true);
+        sampleAdmission(false);
+        samplePathReplacement(true);
+        samplePathReplacement(false);
+#endif
     } catch (const std::exception& error) {
         ++failures;
         std::printf("FAIL: %s\n", error.what());

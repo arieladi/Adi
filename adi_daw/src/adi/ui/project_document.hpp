@@ -425,6 +425,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool loadSampleInstrument(std::int64_t track, const std::filesystem::path &file, std::int64_t nowUtc);
     bool assignSample(std::int64_t device, std::int32_t slot, const std::filesystem::path &file, std::int64_t nowUtc);
     bool clearSample(std::int64_t device, std::int32_t slot);
+    struct BoundMediaSource {
+        media::SongTrashJobSource song;
+        std::uint32_t domain;
+    };
     struct SampleEditJob {
         std::filesystem::path project, file;
         std::int64_t device = 0;
@@ -433,6 +437,7 @@ class ProjectDocument final : public engine::BlockProcessor {
         double rate = 48000.0;
         std::optional<std::int64_t> head;
         std::optional<std::size_t> colorCabSize;
+        std::optional<BoundMediaSource> boundSource{};
     };
     [[nodiscard]] SampleEditJob sampleEditJob(std::int64_t device, std::int32_t slot,
                                              const std::filesystem::path &file, std::int64_t nowUtc) const;
@@ -493,10 +498,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // The new clip's id when it landed; 0 with `error()` saying why when it did not.
     std::int64_t commitMaterial(clip_edit::MaterialEdit &, const MaterialJob &);
     struct MaterialBatchJob {
-        struct BoundSource {
-            media::SongTrashJobSource song;
-            std::uint32_t domain;
-        };
+        using BoundSource = BoundMediaSource;
         std::filesystem::path project, defaultsIndex;
         clip_edit::ImportBatch batch;
         double rate = 48000.0;
