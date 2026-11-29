@@ -1364,6 +1364,21 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     clip->r3Warp=std::make_unique<WarpR3Pages>(spec,clip->sourceRate,clip->channels,
                         map.markers,warpClock,warpSourceOrigin,static_cast<double>(end),loopStart,loopLength,clip->end);
                 } else {
+                    double localArrangementFramesPerTick = 0;
+                    std::optional<std::int64_t> exactArrangementOrigin;
+                    if (arrangementStreaming && spec.mode == audio::WarpMode::RePitch && row.timeBase == 0 && sourceOrigin >= 0 &&
+                        warpClock.constantFramesPerTick() == 0) {
+                        // A one-shot needs the clock only through its audible End.
+                        const auto clockEnd = !row.loopEnabled && end < endTicks-sourceOrigin ?
+                            sourceOrigin+end : endTicks;
+                        if (warpClock.fixedBpmForInterval(sourceOrigin,clockEnd) > 0 &&
+                            warpClock.exactSampleAtTick(clockEnd)) {
+                            if (const auto exact = warpClock.exactSampleAtTick(sourceOrigin)) {
+                                localArrangementFramesPerTick = warpClock.framesPerTickAt(warpSourceOrigin);
+                                if (!row.loopEnabled) exactArrangementOrigin = exact;
+                            }
+                        }
+                    }
                     std::optional<std::int64_t> fixedTerminalFrame;
                     // Re-Pitch reflects the map and PCM pages, then runs a forward processor clock.
                     // Reverse Beats and Texture still read a reflected processor clock.
@@ -1381,7 +1396,8 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                         } else if (exact) {
                             // Both Re-Pitch directions use a forward processor with
                             // its dynamic clock measured from the rounded source origin.
-                            const auto originFrame = warpClock.frameAtTick(warpSourceOrigin);
+                            const auto originFrame = exactArrangementOrigin ? static_cast<double>(*exactArrangementOrigin) :
+                                warpClock.frameAtTick(warpSourceOrigin);
                             if (std::isfinite(originFrame) && originFrame >= 0 && originFrame < 0x1p50) {
                                 const auto processorOrigin = std::llround(originFrame);
                                 if (processorOrigin <= *exact) {
@@ -1391,17 +1407,10 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                             }
                         }
                     }
-                    double localLoopFramesPerTick = 0;
-                    if (arrangementStreaming && row.loopEnabled && spec.mode == audio::WarpMode::RePitch &&
-                        row.timeBase == 0 && sourceOrigin >= 0 &&
-                        warpClock.constantFramesPerTick() == 0 &&
-                        warpClock.fixedBpmForInterval(sourceOrigin,endTicks) > 0 &&
-                        warpClock.exactSampleAtTick(sourceOrigin) && warpClock.exactSampleAtTick(endTicks))
-                        localLoopFramesPerTick = warpClock.framesPerTickAt(warpSourceOrigin);
                     clip->streamingWarp=std::make_unique<WarpClipPlayer>(warpClock,std::move(spec),
                         std::move(map.markers),clip->sourceRate,clip->channels,warpSourceOrigin,
                         static_cast<double>(end),loopStart,loopLength,reverseSynthesis,fixedTerminalFrame,
-                        exactArrangementEnd,localLoopFramesPerTick);
+                        exactArrangementEnd,localArrangementFramesPerTick,exactArrangementOrigin);
                 }
             }
             if(!std::isfinite(row.gainDb) || std::abs(row.gainDb)>120) throw std::runtime_error("invalid clip gain");
