@@ -9,10 +9,13 @@
 #include "adi/render/queue.hpp"
 #include <functional>
 namespace adi::library {class Index;}
-namespace adi::media {struct MediaResult;}
+namespace adi::media {struct MediaResult; class ProjectJobAdmission;}
 namespace adi::clip_edit {
 struct MaterialFiles;
 struct MaterialEdit {
+    // A configured import protects its captured song while the owner holds
+    // the prepared edit. Staged file cleanup can use the admission until then.
+    std::shared_ptr<const media::ProjectJobAdmission> jobAdmission{};
     PreparedEdit edit;
     std::vector<std::shared_ptr<MaterialFiles>> files;
     std::optional<std::size_t> refusedImport;

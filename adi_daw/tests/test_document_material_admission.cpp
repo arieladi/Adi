@@ -97,15 +97,15 @@ void configuredCapture() {
     require(document->store().songTrashAdmissionDomain() == domain, "fixture uses configured retirement");
 
     const auto job = capture(*document, source, true);
-    auto accept = work(job);
-    require(accept.pending && accept.material.edit.ok, accept.material.edit.error);
-    accept.pending.reset();
     auto held = exclude(document->store());
     auto blocked = work(job);
     check(!blocked.pending, "exclusive retirement keeps the pending capture from reading the source");
     check(!blocked.material.edit.ok, "exclusive retirement defers verification and import preparation");
 
     held.reset();
+    auto accept = work(job);
+    require(accept.pending && accept.material.edit.ok, accept.material.edit.error);
+    accept.pending.reset();
     require(document->commitMaterialBatch(accept.material, job) && document->synchronise(), document->error());
     require(document->ops().undo().ok && document->synchronise(), document->error());
     const auto reusedJob = capture(*document, source, true);
@@ -125,6 +125,42 @@ void configuredCapture() {
     require(oldCapture.pending && oldCapture.material.edit.ok, oldCapture.material.edit.error);
     check(!document->commitMaterialBatch(oldCapture.material, reusedJob), "an old worker cannot commit to the new song");
     check(document->commitMaterialBatch(newCapture.material, newJob), "the new job still commits normally after releasing");
+}
+
+void materialAdmissionThroughApply(bool configured) {
+    test::TempDirectory temp{"material_native_admission", configured ? "apply" : "apply_legacy"};
+    const auto source = temp.path() / "Input.wav";
+    writeSource(source);
+    auto document = open(temp.path() / "Song.adi", configured);
+    const auto job = capture(*document, source, true);
+    const auto mayRetire = [&] {
+        const auto* lease = document->store().boundFileLease();
+        require(lease != nullptr, "fixture needs a native project");
+        std::error_code error;
+        return bool(media::ProjectJobAdmission::acquire(lease->path(), lease->identity(), domain,
+                    media::ProjectJobAdmissionMode::exclusive, error));
+    };
+    const auto prepare = [&] {
+        clip_edit::MaterialEdit material;
+        std::jthread worker([&] { material = ProjectDocument::prepareMaterialBatch(job); });
+        worker.join();
+        require(material.edit.ok, material.edit.error);
+        return material;
+    };
+
+    {
+        const auto abandoned = prepare();
+        check(mayRetire() != configured, "configured material holds admission while awaiting the owner");
+    }
+    check(mayRetire(), "discarding a prepared material edit releases its admission");
+
+    auto material = prepare();
+    material.edit.options.beforeCommit = [&](SQLite::Database&, std::int64_t, std::string&) {
+        check(mayRetire() != configured, "configured material keeps admission through its SQL commit");
+        return true;
+    };
+    require(document->commitMaterialBatch(material, job), document->error());
+    check(mayRetire(), "a committed material edit no longer holds its admission");
 }
 
 void pathReplacement(bool configured) {
@@ -148,10 +184,12 @@ void pathReplacement(bool configured) {
     require(document->saveCopy(snapshot, true), document->error());
 #if defined(_WIN32)
     if (prepared.pending) {
-        // Keep the placement data while letting Windows replace the old native file.
+        // Keep both captured values while releasing the grants that prevent
+        // the test's external rename on Windows.
         auto placement = std::make_shared<engine::PendingArrangementClip>(*prepared.pending);
         placement->admission.reset();
         prepared.pending = std::move(placement);
+        prepared.material.jobAdmission.reset();
     }
 #endif
     document.reset();
@@ -434,6 +472,8 @@ void samplePathReplacement(bool configured) {
 int main() {
     try {
         configuredCapture();
+        materialAdmissionThroughApply(true);
+        materialAdmissionThroughApply(false);
         pathReplacement(true);
         pathReplacement(false);
         plainAdmission(true);

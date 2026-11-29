@@ -3472,7 +3472,9 @@ clip_edit::MaterialEdit ProjectDocument::prepareMaterialBatch(MaterialBatchJob j
             job.batch.imports.front().verifiedPendingHash = verified.hash.hex;
         }
         auto index = openSampleDefaults(job.defaultsIndex);
-        return clip_edit::prepareImportAudioBatch(*store, job.batch, job.rate, index.get());
+        auto material = clip_edit::prepareImportAudioBatch(*store, job.batch, job.rate, index.get());
+        if (material.edit.ok) material.jobAdmission = std::move(readSource.admission);
+        return material;
     } catch (const std::exception &failure) {
         clip_edit::MaterialEdit refused;
         refused.edit.error = failure.what();
@@ -3510,6 +3512,7 @@ bool ProjectDocument::commitMaterialBatchImpl(clip_edit::MaterialEdit &material,
                               : result.error;
         return false;
     }
+    material.jobAdmission.reset();
     error_.clear();
     return true;
 }
