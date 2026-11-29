@@ -28,11 +28,13 @@ public:
                    std::vector<WarpMarker> markers, std::uint32_t sourceRate,
                    std::uint16_t channels, double sourceOrigin, double endTick,
                    double loopStart, double loopLength, bool reverseSynthesis = false,
-                   std::optional<std::int64_t> fixedTerminalFrame = {})
+                   std::optional<std::int64_t> fixedTerminalFrame = {},
+                   std::optional<std::int64_t> croppedArrangementEnd = {})
         : tempo_(tempo), pendingPlan_(std::move(plan)), markers_(std::move(markers)),
           sourceRate_(sourceRate), channels_(channels), endTick_(endTick),
           loopStart_(loopStart), loopLength_(loopLength),
-          arrangement_{sourceOrigin, std::numeric_limits<std::int64_t>::min(), endFrame(sourceOrigin)},
+          arrangement_{sourceOrigin, std::numeric_limits<std::int64_t>::min(),
+                       croppedArrangementEnd ? *croppedArrangementEnd : endFrame(sourceOrigin)},
           framesPerTick_(tempo.constantFramesPerTick()),
           reverseEndTick_(reverseSynthesis && !markers_.empty() ? static_cast<double>(markers_.back().tick) : 0),
           reverseTexture_(reverseSynthesis && pendingPlan_.mode == audio::WarpMode::Texture),
