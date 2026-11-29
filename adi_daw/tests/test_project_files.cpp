@@ -489,6 +489,26 @@ void recoveriesAreChecked() {
           "recovery check: backup::recover also recovers a backup whose audio file is lost");
 }
 
+// The review's suspected item: a song kept in a folder named "Backup" (an external drive's, say) gets its
+// timed backups. The window asks backup::isBackup, which reads the stamp, not the folder's name.
+void songInAFolderNamedBackup() {
+    test::TempDirectory temp("project_files", "backup_named");
+    const auto folder = temp.path() / "Backup";
+    fs::create_directories(folder);
+    StoreError error{};
+    auto song = Store::create(folder / "Backup.adi", error);
+    check(song != nullptr, "a song in a folder named Backup: create it");
+    if (!song) return;
+    check(!backup::isBackup(*song), "a song in a folder named Backup is not taken for a backup");
+    backup::Job job;
+    const auto prepared = backup::prepare(*song, 1795737600000000, job);
+    const auto written = prepared.ok ? backup::write(job) : backup::Result{};
+    check(prepared.ok && written.file.ok && written.path.parent_path() == backup::directoryFor(folder / "Backup.adi"),
+          "a song in a folder named Backup gets its timed backup in its own Backup folder");
+    auto saved = written.file.ok ? Store::open(written.path, error, true) : nullptr;
+    check(saved && backup::isBackup(*saved), "and that backup is known by its stamp");
+}
+
 void copiesAndSwitches() {
     Fixture f;const auto before=digestProject(*f.store).text,history=historyBytes(*f.store);
     const auto projectUuid = f.store->projectUuid();
@@ -959,5 +979,5 @@ void stagedFileSaves() {
     check(closed.empty(), "worker folds the old writable project after releasing the writer gate");
 }
 }
-int main(){try{projectBackups();backupFolderSpelling();automaticProjectBackups();backupsAfterTheClockGoesBack();backupWhileEditsAreWritten();recoveriesAreChecked();copiesAndSwitches();sessionCopies();sharedCopyPrivacy();namedSaveAsKeepsMediaReferences();refusalsAndMissingMedia();readOnlySource();writeProtectedSource();historyBranches();symlinkedDestination();checkpointRelocation();unknownMajorAndReaders();stagedFileSaves();}catch(const std::exception& e){check(false,e.what());}
+int main(){try{projectBackups();backupFolderSpelling();automaticProjectBackups();backupsAfterTheClockGoesBack();backupWhileEditsAreWritten();recoveriesAreChecked();songInAFolderNamedBackup();copiesAndSwitches();sessionCopies();sharedCopyPrivacy();namedSaveAsKeepsMediaReferences();refusalsAndMissingMedia();readOnlySource();writeProtectedSource();historyBranches();symlinkedDestination();checkpointRelocation();unknownMajorAndReaders();stagedFileSaves();}catch(const std::exception& e){check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}
