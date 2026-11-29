@@ -311,6 +311,73 @@ void automaticProjectBackups() {
     }
 }
 
+void backupIndexIntegrity() {
+    constexpr std::int64_t stamp = 1'800'000'000'000'000;
+    const auto corruptIndex = [](const fs::path& file) {
+        SQLite::Database db(media::pathUtf8(file), SQLite::OPEN_READWRITE);
+        // Leave the index B-tree and its records intact, with values from
+        // tracks.name where the indexed keys should come from tracks.kind.
+        db.exec("CREATE INDEX backup_test_index ON tracks(name);"
+                "PRAGMA writable_schema=ON;"
+                "UPDATE sqlite_schema SET sql='CREATE INDEX backup_test_index ON tracks(kind)' "
+                "WHERE type='index' AND name='backup_test_index';"
+                "PRAGMA writable_schema=OFF");
+    };
+    const auto indexMismatch = [](const fs::path& file) {
+        SQLite::Database db(media::pathUtf8(file), SQLite::OPEN_READONLY);
+        return db.execAndGet("PRAGMA quick_check(1)").getString() == "ok" &&
+            db.execAndGet("PRAGMA integrity_check(1)").getString().find("backup_test_index") != std::string::npos;
+    };
+    const auto refused = [](const StoreFileResult& result) {
+        return !result.ok && result.error.find("SQLite integrity check") != std::string::npos;
+    };
+
+    Fixture broken;
+    broken.store.reset();
+    corruptIndex(broken.source);
+    check(indexMismatch(broken.source), "fixture has a secondary index mismatch detected only by the full check");
+    StoreError error{};
+    broken.store = Store::open(broken.source, error);
+    check(broken.store != nullptr, "a structurally intact source can still open for automatic backup");
+    if (!broken.store) return;
+    backup::Job job;
+    const auto prepared = backup::prepare(*broken.store, stamp, job);
+    check(prepared.ok, "pin the source before the copy's independent integrity check");
+    if (prepared.ok) {
+        const auto result = std::async(std::launch::async, [&] { return backup::write(job); }).get();
+        check(refused(result.file) && !fs::exists(job.path) && result.expired.empty(),
+              "the pinned backup rejects an index mismatch without publishing or rotating backups");
+    }
+    const auto direct = Store::writeProjectBackup(broken.source, stamp + 1);
+    const auto directory = backup::directoryFor(broken.source);
+    check(refused(direct) && fs::is_empty(directory),
+          "incremental backup also rejects an index mismatch without leaving a stage or backup");
+
+    // Add enough non-indexed data to exceed the small-project full-check
+    // budget. Only the cost-based check choice should change.
+    broken.store->db().exec("CREATE TABLE backup_test_padding(data BLOB);"
+                            "INSERT INTO backup_test_padding VALUES(zeroblob(5242880))");
+    const auto larger = Store::writeProjectBackup(broken.source, stamp + 2);
+    const auto largerBackups = Store::projectBackups(broken.source);
+    check(larger.ok && largerBackups.size() == 1 && indexMismatch(largerBackups.front().path),
+          "an image above the full-check budget still uses the existing structural check");
+
+    Fixture healthy;
+    const auto saved = Store::writeProjectBackup(healthy.source, stamp);
+    const auto images = Store::projectBackups(healthy.source);
+    check(saved.ok && images.size() == 1, "publish a healthy small backup before testing recovery verification");
+    if (images.size() != 1) return;
+    const auto& image = images.front().path;
+    corruptIndex(image);
+    check(indexMismatch(image), "corrupt only the secondary index of the already published backup");
+    const auto destination = healthy.target("recovered", "Recovered.adi");
+    auto legacyDestination = destination;
+    check(refused(backup::recover(image, destination)) && !fs::exists(destination) &&
+          refused(Store::restoreProjectBackup(healthy.source, image, legacyDestination)) && legacyDestination.empty() &&
+          fs::is_regular_file(healthy.source) && fs::is_regular_file(image),
+          "both recovery paths refuse the mismatched backup and preserve the source and backup files");
+}
+
 void copiesAndSwitches() {
     Fixture f;const auto before=digestProject(*f.store).text,history=historyBytes(*f.store);
     const auto projectUuid = f.store->projectUuid();
@@ -762,5 +829,5 @@ void stagedFileSaves() {
     check(closed.empty(), "worker folds the old writable project after releasing the writer gate");
 }
 }
-int main(){try{projectBackups();backupFolderSpelling();automaticProjectBackups();copiesAndSwitches();sessionCopies();sharedCopyPrivacy();namedSaveAsKeepsMediaReferences();refusalsAndMissingMedia();readOnlySource();historyBranches();pendingRedoCopy();symlinkedDestination();checkpointRelocation();unknownMajorAndReaders();stagedFileSaves();}catch(const std::exception& e){check(false,e.what());}
+int main(){try{projectBackups();backupFolderSpelling();automaticProjectBackups();backupIndexIntegrity();copiesAndSwitches();sessionCopies();sharedCopyPrivacy();namedSaveAsKeepsMediaReferences();refusalsAndMissingMedia();readOnlySource();historyBranches();pendingRedoCopy();symlinkedDestination();checkpointRelocation();unknownMajorAndReaders();stagedFileSaves();}catch(const std::exception& e){check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}

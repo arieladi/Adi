@@ -347,7 +347,8 @@ private:
     static CopyState writeFileCopy(const std::filesystem::path&, const std::filesystem::path&,
         const std::shared_ptr<media::ProjectFileLease>&, int, StoreFileCollision, StoreSaveKind,
         const std::function<void(SQLite::Database&)>&, std::stop_token = {}, const StoreFileSave::Progress& = {},
-        const StoreFileSave* pending = nullptr, StoreCopyPolicy = StoreCopyPolicy::preserve);
+        const StoreFileSave* pending = nullptr, StoreCopyPolicy = StoreCopyPolicy::preserve,
+        bool verifyBackup = false);
     StoreFileResult switchToCopy(const std::filesystem::path&, const CopyState&, gesture::detail::NavigationPermit&,
         std::unique_ptr<Store>& retired, const StoreFileSave* pending = nullptr);
     StoreFileResult saveAsImpl(const std::filesystem::path&,StoreFileCollision,StoreSaveKind,

@@ -94,10 +94,15 @@ struct ProjectDocument::MidiRecording {
         std::optional<engine::Session::MidiRecordMonitor> monitor;
         engine::MidiInputFilter filter;
         std::int64_t quantizeGrid = 0;
-        std::vector<notes::NoteValues> notes;
+        struct Pass {
+            std::vector<notes::NoteValues> notes;
+            std::map<std::pair<std::uint64_t, ExpressionDim>, std::vector<ExpressionPoint>> expression;
+            std::map<std::pair<int, int>, std::vector<controllers::Point>> controllerPoints;
+        };
+        Pass capture;
+        std::vector<Pass> completed;
+        std::size_t previewOffset = 0;
         std::map<std::uint64_t, Held> held;
-        std::map<std::pair<std::uint64_t, ExpressionDim>, std::vector<ExpressionPoint>> expression;
-        std::map<std::pair<int, int>, std::vector<controllers::Point>> controllerPoints;
     };
     std::shared_ptr<const engine::TempoMap> tempo;
     double sampleRate = 0;
@@ -107,6 +112,10 @@ struct ProjectDocument::MidiRecording {
     std::int64_t firstStreamSample = 0;
     engine::MidiCaptureState state = engine::MidiCaptureState::Waiting;
     engine::RecordingPunchWindow punchWindow;
+    std::optional<engine::AudioRecordingLoop> loop;
+    std::int64_t loopBeginTick = 0, loopEndTick = 0;
+    std::int64_t capturedStart = 0, capturedEnd = 0;
+    std::uint64_t pass = 0;
 
     std::int64_t tickAt(std::int64_t sample) const noexcept {
         const double seconds = static_cast<double>(std::max<std::int64_t>(0, sample)) / sampleRate;
@@ -128,21 +137,71 @@ struct ProjectDocument::MidiRecording {
         return range == ranges.end() || sample < range->start;
     }
 
+    void closeHeldNotes() {
+        for (std::size_t i = 0; i < tracks.size(); ++i) {
+            auto &track = tracks[i];
+            for (const auto &[id, held] : track.held) {
+                auto &shown = preview[i].notes[track.previewOffset + held.index];
+                shown.end = capturedEnd;
+                track.capture.notes[held.index].duration = shown.end - shown.start;
+            }
+        }
+    }
+
+    void quantizePass(Track &track, std::int64_t clipStart) const {
+        const auto grid = track.quantizeGrid;
+        if (grid == 0)
+            return;
+        for (auto &note : track.capture.notes) {
+            const auto songStart = clipStart + note.start;
+            const auto before = songStart % grid;
+            if (before == 0)
+                continue;
+            const auto after = grid - before;
+            const bool canMoveBack = before <= songStart - capturedStart;
+            const bool canMoveForward = after <= capturedEnd - songStart - note.duration;
+            if (canMoveBack || canMoveForward)
+                note.start += canMoveBack && (!canMoveForward || before < after) ? -before : after;
+        }
+    }
+
+    void nextPass() {
+        closeHeldNotes();
+        for (std::size_t i = 0; i < tracks.size(); ++i) {
+            auto &track = tracks[i];
+            quantizePass(track, preview[i].start);
+            track.completed.push_back(std::exchange(track.capture, {}));
+            track.previewOffset = preview[i].notes.size();
+            track.held.clear();
+        }
+    }
+
     void ingest(const engine::MidiCapturePacket &packet) {
         if (packet.kind == engine::MidiCapturePacket::Kind::Span) {
+            const bool wrapped = started && packet.pass != pass;
             if (!started)
                 firstStreamSample = packet.streamSample;
+            if (wrapped)
+                nextPass();
+            pass = packet.pass;
             const auto firstSample = packet.timelineSample;
             const auto lastSample = firstSample + packet.frames;
             // The authored brace can share a sample with several nearby ticks.
-            const auto start = punchWindow.in && firstSample == punchWindow.in->sample
-                ? punchWindow.in->tick : tickAt(firstSample);
-            const auto end = punchWindow.out && lastSample == punchWindow.out->sample
-                ? punchWindow.out->tick : tickAt(lastSample);
+            const auto start = loop && firstSample == loop->beginSample ? loopBeginTick
+                : punchWindow.in && firstSample == punchWindow.in->sample ? punchWindow.in->tick
+                : tickAt(firstSample);
+            const auto end = loop && lastSample == loop->endSample ? loopEndTick
+                : punchWindow.out && lastSample == punchWindow.out->sample ? punchWindow.out->tick
+                : tickAt(lastSample);
+            if (!started || wrapped)
+                capturedStart = start;
+            capturedEnd = std::max(capturedStart + 1, end);
+            if (loop)
+                capturedEnd = std::min(capturedEnd, loopEndTick);
             for (auto &take : preview) {
                 if (!started)
-                    take.start = start;
-                take.end = std::max(take.start + 1, end);
+                    take.start = loop ? std::min(loopBeginTick, start) : start;
+                take.end = loop ? loopEndTick : capturedEnd;
             }
             started = true;
             return;
@@ -170,23 +229,23 @@ struct ProjectDocument::MidiRecording {
                 : held != track.held.end() && held->second.monitored;
             // Live input goes directly to the instrument. A replayed clip passes through the upstream nodes first.
             const auto tick = monitored ? tickAt(packet.timelineSample - track.monitor->instrumentArrival) : played;
-            const auto at = std::clamp(tick, take.start, take.end - 1);
+            const auto at = std::clamp(tick, capturedStart, capturedEnd - 1);
             if (control) {
                 if (!monitored && packet.inputSample < firstStreamSample)
                     continue;
-                auto &lane = track.controllerPoints[{event.channel, static_cast<int>(address)}];
+                auto &lane = track.capture.controllerPoints[{event.channel, static_cast<int>(address)}];
                 lane.push_back({lane.size() + 1, at - take.start, controlValue});
             } else if (event.type == engine::EventType::NoteOn) {
                 if (held != track.held.end() || (!monitored && packet.inputSample < firstStreamSample))
                     continue;
-                const auto index = track.notes.size();
+                const auto index = track.capture.notes.size();
                 const auto velocity = static_cast<int>(std::lround(std::clamp(event.value, 0.0, 1.0) * 127.0));
                 track.held.emplace(event.noteId, Track::Held{index, monitored});
-                track.notes.push_back({at - take.start, 1, index + 1, event.dim, std::max(1, velocity), 0, event.channel});
-                take.notes.push_back({at, take.end, event.dim});
+                track.capture.notes.push_back({at - take.start, 1, index + 1, event.dim, std::max(1, velocity), 0, event.channel});
+                take.notes.push_back({at, capturedEnd, event.dim});
             } else if (held != track.held.end()) {
-                auto &note = track.notes[held->second.index];
-                auto &shown = take.notes[held->second.index];
+                auto &note = track.capture.notes[held->second.index];
+                auto &shown = take.notes[track.previewOffset + held->second.index];
                 if (event.type == engine::EventType::NoteOff) {
                     shown.end = std::max(shown.start + 1, at);
                     note.duration = shown.end - shown.start;
@@ -196,7 +255,7 @@ struct ProjectDocument::MidiRecording {
                     const auto dimension = static_cast<ExpressionDim>(event.dim);
                     const auto value = dimension == ExpressionDim::Pitch ? std::clamp(event.value, -48.0, 48.0)
                                                                          : std::clamp(event.value, 0.0, 1.0);
-                    auto &lane = track.expression[{note.id, dimension}];
+                    auto &lane = track.capture.expression[{note.id, dimension}];
                     ExpressionPoint point{};
                     point.time_ticks = std::max(shown.start, at) - shown.start;
                     point.value = static_cast<float>(value);
@@ -220,49 +279,65 @@ struct ProjectDocument::MidiRecording {
         while (const auto count = capture.drain(packets, &punchWindow))
             for (const auto &packet : std::span(packets).first(count))
                 ingest(packet);
-        for (std::size_t i = 0; i < tracks.size(); ++i)
-            for (const auto &item : tracks[i].held) {
-                auto &shown = preview[i].notes[item.second.index];
-                shown.end = preview[i].end;
-                tracks[i].notes[item.second.index].duration = shown.end - shown.start;
-            }
+        closeHeldNotes();
     }
 
     bool finished() const noexcept {
         return state != engine::MidiCaptureState::Waiting && state != engine::MidiCaptureState::Recording;
     }
 
-    struct Placement {
+    struct PassPlacement {
         std::vector<std::vector<recording::MidiExpressionLane>> expressions;
         std::vector<std::vector<recording::MidiControllerLane>> controllers;
         std::vector<recording::MidiLinearTake> takes;
     };
+    struct Placement {
+        std::vector<PassPlacement> passes;
+        std::vector<recording::MidiLoopOverdubPass> loopPasses;
+
+        std::span<const recording::MidiLinearTake> linear() const {
+            return passes.empty() ? std::span<const recording::MidiLinearTake>{} : passes.front().takes;
+        }
+    };
     Placement placements(RowIds &rows, const SnapshotReader &current) {
         Placement placement;
-        placement.expressions.resize(tracks.size());
-        placement.controllers.resize(tracks.size());
-        placement.takes.reserve(tracks.size());
+        const auto passCount = loop ? tracks.front().completed.size() + 1 : 1;
+        placement.passes.resize(passCount);
+        for (auto &result : placement.passes) {
+            result.expressions.resize(tracks.size());
+            result.controllers.resize(tracks.size());
+            result.takes.reserve(tracks.size());
+        }
         for (std::size_t i = 0; i < tracks.size(); ++i) {
             auto &track = tracks[i];
             const auto &span = preview[i];
-            for (auto &[key, points] : track.expression) {
-                const auto &note = track.notes[static_cast<std::size_t>(key.first - 1)];
-                std::erase_if(points, [&note](const auto &point) { return point.time_ticks > note.duration; });
-                if (!points.empty())
-                    placement.expressions[i].push_back({key.first, key.second, points});
+            const auto clip = rows.next("clips");
+            const auto name = shownTrackName(current, span.track);
+            for (std::size_t passIndex = 0; passIndex < passCount; ++passIndex) {
+                auto &result = placement.passes[passIndex];
+                const bool last = passIndex + 1 == passCount;
+                auto &material = last ? track.capture : track.completed[passIndex];
+                for (auto &[key, points] : material.expression) {
+                    const auto &note = material.notes[static_cast<std::size_t>(key.first - 1)];
+                    std::erase_if(points, [&note](const auto &point) { return point.time_ticks > note.duration; });
+                    if (!points.empty())
+                        result.expressions[i].push_back({key.first, key.second, points});
+                }
+                for (auto &[address, points] : material.controllerPoints) {
+                    // Crossing a Monitor Auto boundary can change the clock for the next control.
+                    std::stable_sort(points.begin(), points.end(), [](const auto &a, const auto &b) {
+                        return a.timeTicks < b.timeTicks;
+                    });
+                    result.controllers[i].push_back({address.first, address.second, points});
+                }
+                result.takes.push_back({span.track, clip, span.start, span.end - span.start,
+                                        name.empty() ? "Take" : name, material.notes, result.expressions[i],
+                                        overdub, result.controllers[i]});
             }
-            for (auto &[address, points] : track.controllerPoints) {
-                // Crossing a Monitor Auto boundary can change the clock for the next control.
-                std::stable_sort(points.begin(), points.end(), [](const auto &a, const auto &b) {
-                    return a.timeTicks < b.timeTicks;
-                });
-                placement.controllers[i].push_back({address.first, address.second, points});
-            }
-            auto name = shownTrackName(current, span.track);
-            placement.takes.push_back({span.track, rows.next("clips"), span.start, span.end - span.start,
-                                       name.empty() ? std::string("Take") : std::move(name),
-                                       track.notes, placement.expressions[i], overdub, placement.controllers[i]});
         }
+        if (loop)
+            for (const auto &result : placement.passes)
+                placement.loopPasses.push_back({result.takes});
         return placement;
     }
 };
@@ -3710,6 +3785,11 @@ void ProjectDocument::process(const engine::AudioIo &io) noexcept {
     if (!rolling())
         playbackActivity_.release();
 }
+void ProjectDocument::processDropout(std::int64_t streamStart, std::int32_t frames) noexcept {
+    auto block = session_.beginRender();
+    block.processDropout(streamStart, frames, captureReady_.load(std::memory_order_acquire));
+    mailbox_.publish(session_.transport(), block.countInPosition());
+}
 RecordStates ProjectDocument::recordStates() const {
     RecordStates out;
     for (const auto &t : session_.model().tracks)
@@ -3774,14 +3854,9 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     }
     engine::AudioRecordingSpec spec;
     const auto playingSample = playing ? std::optional{mailbox_.position()} : std::nullopt;
-    if (current->transport.loopEnabled && !session_.recordingStartsAfterLoop(insertTick, playingSample)) {
-        if (!armed.midi.empty()) {
-            error_ = "Loop recording supports audio tracks. Disarm MIDI tracks or turn off the loop.";
-            return false;
-        }
-        if (!armed.audio.empty() && !session_.configureArrangementLoopRecording(spec, error_))
-            return false;
-    }
+    if (current->transport.loopEnabled && !session_.recordingStartsAfterLoop(insertTick, playingSample) &&
+        !session_.configureArrangementLoopRecording(spec, error_))
+        return false;
     if (!playing && !mailbox_.hasRoom()) {
         error_ = "Transport command queue is full";
         return false;
@@ -3790,7 +3865,10 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     if (!armed.midi.empty()) {
         midi = std::make_unique<MidiRecording>();
         midi->tempo = current->tempo;
-        midi->overdub = overdub;
+        midi->overdub = overdub || spec.loop.has_value();
+        midi->loop = spec.loop;
+        midi->loopBeginTick = current->transport.loopStartTicks;
+        midi->loopEndTick = current->transport.loopEndTicks;
         midi->sampleRate = engineRate_;
         midi->tracks.resize(armed.midi.size());
         midi->preview.resize(armed.midi.size());
@@ -3862,7 +3940,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         return false;
     }
     recordingAudio_ = !spec.targets.empty();
-    if (midi && !session_.startMidiInputCapture(armed.midi, why, overdub)) {
+    if (midi && !session_.startMidiInputCapture(armed.midi, why, midi->overdub)) {
         if (recordingAudio_) {
             session_.recording().stop(true);
             cancelTake_ = true;
@@ -4007,6 +4085,9 @@ std::string recordingFailure(const engine::AudioRecordingResult &r) {
     case F::None: return {};
     case F::Overflow: return "the input came faster than it could be written, and the take was stopped";
     case F::MissingInput: return "the audio device did not deliver the input channels the track records from";
+    case F::UnmeasuredInputGap:
+        return "the driver reported missing input without a reliable frame count. The last verified audio ends at take frame " +
+               std::to_string(r.frames);
     case F::BlockSize: return "the audio device changed its block size while recording";
     case F::Discontinuity: return "the audio stream jumped while recording (a locate, a loop or a device change)";
     case F::Cancelled: return "the recording was cancelled";
@@ -4016,6 +4097,15 @@ std::string recordingFailure(const engine::AudioRecordingResult &r) {
     case F::PassLimit: return "the loop recorded more passes than a take can hold";
     }
     return r.error;
+}
+std::string recordingGapNotice(const engine::AudioRecordingResult &recorded) {
+    std::string notice;
+    for (const auto& gap : recorded.gaps()) {
+        notice += " " + std::to_string(gap.frames) + (gap.frames == 1 ? " frame" : " frames") +
+                  " of audio lost at take frame " + std::to_string(gap.sourceStartFrame) +
+                  " and replaced with silence.";
+    }
+    return notice;
 }
 std::string midiRecordingFailure(engine::MidiCaptureState state) {
     using State = engine::MidiCaptureState;
@@ -4044,7 +4134,8 @@ std::string recordedTakeMessage(std::size_t clips, const std::string &audioProbl
     return message;
 }
 std::string attachmentFailure(const engine::AudioRecordingResult &recorded, const std::string &error) {
-    return "Could not add the recorded take. " + error + "." + retainedCaptureLocation(recorded);
+    return "Could not add the recorded take. " + error + "." + recordingGapNotice(recorded) +
+           retainedCaptureLocation(recorded);
 }
 std::vector<recording::ClipIds> takeClipIds(RowIds &rows, const SnapshotReader &current,
                                            const engine::AudioRecordingResult &take) {
@@ -4074,9 +4165,11 @@ void ProjectDocument::finishMidiTake(const MidiRecording &midi, const recording:
     bool keptInTakeLane = false;
     for (std::size_t i = 0; i < edit.midiLandings.size(); ++i) {
         const auto &landing = edit.midiLandings[i];
-        const auto &span = midi.preview[i];
         outcome.clips.push_back(landing.clip);
         keptInTakeLane = keptInTakeLane || landing.inTakeLane;
+        if (midi.loop)
+            continue; // Loop Rec-Q is part of the pass edit.
+        const auto &span = midi.preview[i];
         const auto grid = midi.tracks[i].quantizeGrid;
         if (grid != 0 && !landing.noteIds.empty())
             targets.push_back({landing.clip, landing.sourceStart, span.start, span.end - span.start, grid, landing.noteIds});
@@ -4111,10 +4204,19 @@ ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi,
     try {
         RowIds rows(store_->db());
         const auto placement = midi.placements(rows, SnapshotReader(view_.current()));
-        auto edit = recording::prepareMidiLinearCommit(*store_, placement.takes, midi.sampleRate);
+        auto edit = midi.loop ? recording::prepareMidiLoopOverdub(*store_, placement.loopPasses, midi.sampleRate)
+                              : recording::prepareMidiLinearCommit(*store_, placement.linear(), midi.sampleRate);
         if (!edit.ok)
             return fail(edit.error);
-        outcome.clips.reserve(placement.takes.size());
+        if (edit.requests.empty()) {
+            outcome.message = "No MIDI notes or controllers were recorded.";
+            if (!audioProblem.empty())
+                outcome.message += " Audio recording ended: " + audioProblem + "." + audioLocation;
+            if (const auto problem = midiRecordingFailure(midi.state); !problem.empty())
+                outcome.message += " MIDI recording ended: " + problem + ".";
+            return outcome;
+        }
+        outcome.clips.reserve(edit.midiLandings.size());
         outcome.message = recordedTakeMessage(edit.midiLandings.size(), audioProblem,
                                                midiRecordingFailure(midi.state), false, true, audioLocation);
         const auto committed = ops_.commitPrepared(edit.requests, [&](Store &store, Actor actor) {
@@ -4227,6 +4329,9 @@ void ProjectDocument::landTake() {
     auto midiProblem = midi ? midiRecordingFailure(midi->state) : std::string{};
     const bool hasAudio = audio && audio->hasAttachableAudio();
     const bool hasMidi = midi && midi->started;
+    if (hasMidi && midi->loop)
+        for (std::size_t i = 0; i < midi->tracks.size(); ++i)
+            midi->quantizePass(midi->tracks[i], midi->preview[i].start);
     if (hasAudio && audio->loopSpec()) {
         // Loop recording uses its per-pass Undo groups. The staged linear
         // publisher cannot build the rolling main-lane and take-lane images.
@@ -4253,7 +4358,8 @@ void ProjectDocument::landTake() {
                     lastPassClips.push_back(target.passes.back().clip);
                 loopIds.push_back(std::move(target));
             }
-            auto edit = recording::prepareLoopCommit(*store_, *audio, loopIds);
+            const auto placement = hasMidi ? midi->placements(rows, current) : MidiRecording::Placement{};
+            auto edit = recording::prepareLoopCommit(*store_, *audio, loopIds, {}, placement.loopPasses);
             if (!edit.ok) {
                 refuse(edit.error);
                 return;
@@ -4265,6 +4371,8 @@ void ProjectDocument::landTake() {
                 refuse(committed.error);
                 return;
             }
+            if (hasMidi)
+                finishMidiTake(*midi, edit, committed, outcome);
         } catch (const std::exception &error) {
             refuse(error.what());
             return;
@@ -4297,6 +4405,7 @@ void ProjectDocument::landTake() {
             }
         }
         outcome.ok = true;
+        const auto midiPlacementNotice = std::move(outcome.message);
         const auto passes = audio->passes().size();
         outcome.message = passes == 1 ? "Recorded one pass of the loop."
                                       : "Recorded " + std::to_string(passes) + " passes of the loop, a take each.";
@@ -4304,6 +4413,10 @@ void ProjectDocument::landTake() {
         if (!audio->recoveryWarning().empty()) outcome.message += " " + audio->recoveryWarning();
         if (!audioProblem.empty())
             outcome.message += " Capture stopped because " + audioProblem + ".";
+        if (!midiProblem.empty())
+            outcome.message += " MIDI recording ended because " + midiProblem + ".";
+        outcome.message += recordingGapNotice(*audio);
+        outcome.message += midiPlacementNotice;
         landed_ = std::move(outcome);
         return;
     }
@@ -4364,7 +4477,7 @@ void ProjectDocument::pollTakePublication() {
         take.ids = takeClipIds(rows, current, take.recorded);
         auto midi = take.midi ? take.midi->placements(rows, current) : MidiRecording::Placement{};
         take.outcome.clips.clear();
-        take.outcome.clips.reserve(take.ids.size() + midi.takes.size());
+        take.outcome.clips.reserve(take.ids.size() + midi.linear().size());
         return midi;
     };
     try {
@@ -4386,7 +4499,7 @@ void ProjectDocument::pollTakePublication() {
                 return;
             }
             const auto midi = preparePlacement();
-            auto edit = recording::prepareStagedCommit(*store_, take.staged, take.ids, midi.takes,
+            auto edit = recording::prepareStagedCommit(*store_, take.staged, take.ids, midi.linear(),
                                                        take.recorded.placementOffsetSamples);
             if (!edit.ok) {
                 if (edit.audioOutsidePunch && take.midi)
@@ -4406,7 +4519,7 @@ void ProjectDocument::pollTakePublication() {
         auto edit = take.publication.get();
         if (edit.ok && edit.options.expectHead && *edit.options.expectHead != OpJournal(*store_).headSeq()) {
             const auto midi = preparePlacement();
-            const auto refreshed = recording::refreshStagedCommit(*store_, take.staged, edit, take.ids, midi.takes,
+            const auto refreshed = recording::refreshStagedCommit(*store_, take.staged, edit, take.ids, midi.linear(),
                                                                   take.recorded.placementOffsetSamples);
             if (refreshed == recording::StagedRefresh::restage && !take.retried) {
                 take.retried = true;
@@ -4426,6 +4539,7 @@ void ProjectDocument::pollTakePublication() {
         take.outcome.message = recordedTakeMessage(take.outcome.clips.size() + edit.midiLandings.size(), recordingFailure(take.recorded),
                                                    take.midiProblem, true, take.midi != nullptr);
         if (take.recorded.recovered()) take.outcome.message = "Recovered the interrupted audio recording.";
+        take.outcome.message += recordingGapNotice(take.recorded);
         if (!take.recorded.recoveryWarning().empty()) take.outcome.message += " " + take.recorded.recoveryWarning();
         const auto skippedAudioTracks = take.ids.size() - edit.placedAudioClips.size();
         if (skippedAudioTracks > 0) {
