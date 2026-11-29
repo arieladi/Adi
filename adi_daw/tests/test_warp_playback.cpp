@@ -15,6 +15,7 @@
 #include "adi/digest.hpp"
 #include "adi/history.hpp"
 #include "adi/media/blake3.hpp"
+#include "adi/media/publish_file.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/textproj_store.hpp"
 #include "adi/textproj.hpp"
@@ -2135,6 +2136,83 @@ void replacementSourceInvalidatesWarp() {
               std::all_of(replaced.begin(),replaced.end(),[](float sample){return sample==0.0f;}),
           "changed bytes at the same media path invalidate the old Warp result");
 }
+void sameMtimeSourceInvalidatesRetainedWarp() {
+    namespace fs = std::filesystem;
+    test::TempDirectory temporary{"warp_playback","source_revision"};
+    const auto source = temporary.path()/"source.wav";
+    constexpr std::uint32_t frames = 256;
+    const auto writeSource = [&](float left, float right) {
+        std::array<float,frames*2> pcm;
+        for (std::size_t frame=0; frame<frames; ++frame) {
+            pcm[2*frame] = left;
+            pcm[2*frame+1] = right;
+        }
+        audio::WavWriter writer(source,48000,2,audio::WavFormat::Float32);
+        writer.write(pcm.data(),frames);
+        writer.close();
+    };
+    const auto readPrepared = [&](const audio::WarpResult& result) {
+        if (!result) throw std::runtime_error(result.detail);
+        audio::WavReader reader(result.prepared->file);
+        std::array<float,frames*2> pcm;
+        if (reader.frames()!=frames || reader.channels()!=2 || reader.read(pcm.data(),frames)!=frames)
+            throw std::runtime_error("read exact prepared Warp revision PCM");
+        return pcm;
+    };
+    const auto hear = [&](const std::shared_ptr<const audio::WarpTask>& task) {
+        if (!task) throw std::runtime_error("queue prepared Warp revision control");
+        const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(15);
+        auto result = task->result();
+        while (!result && std::chrono::steady_clock::now()<deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            result = task->result();
+        }
+        if (!result) throw std::runtime_error("timed out waiting for prepared Warp revision");
+        return readPrepared(*result);
+    };
+    writeSource(.375f,-.25f);
+    std::error_code error;
+    const auto revision = media::readFileRevision(source,error);
+    const auto modified = fs::last_write_time(source);
+    audio::WarpRenderPlan plan;
+    plan.source = source;
+    plan.workFolder = temporary.path()/"work";
+    plan.sourceFrames = frames;
+    plan.outputRate = 48000;
+    plan.mode = audio::WarpMode::RePitch;
+    plan.anchors = {{0,0},{frames,frames}};
+    const auto original = readPrepared(audio::prepareWarp(plan));
+    const auto old = audio::requestWarp(plan);
+    check(hear(old)==original && audio::requestWarp(plan)==old,
+          "an unchanged source shares the retained prepared task and exact signed PCM");
+
+    writeSource(-.5f,.125f);
+    fs::last_write_time(source,modified);
+    const auto rewritten = media::readFileRevision(source,error);
+    check(revision && rewritten && revision->identity==rewritten->identity &&
+          revision->size==rewritten->size && revision->modified==rewritten->modified &&
+          revision->changed!=rewritten->changed,
+          "a real in-place rewrite restores size, identity and mtime while changing the native revision");
+    const auto replacement = readPrepared(audio::prepareWarp(plan));
+    check(original[frames]>.3f && original[frames+1]<-.2f &&
+          replacement[frames]<-.4f && replacement[frames+1]>.1f,
+          "the independent prepared references contain opposing signed stereo PCM");
+    const auto next = audio::requestWarp(plan);
+    const auto heard = hear(next);
+    check(next!=old && heard==replacement,
+          "the same Warp recipe hears replacement audio while the old task is still retained");
+    check(hear(old)==original && audio::requestWarp(plan)==next,
+          "existing prepared audio remains pinned and the new revision shares only its own task");
+
+    const auto link = temporary.path()/"alias.wav";
+    fs::create_symlink(source,link,error);
+    if (!error) {
+        plan.source = link;
+        const auto viaLink = audio::requestWarp(plan);
+        check(hear(viaLink)==replacement && audio::requestWarp(plan)==viaLink,
+              "a symlink keeps reading and sharing the current target revision");
+    }
+}
 void trimmedMusicalOffset() {
     for(const auto width:{Precision::Float32,Precision::Float64}) {
         Fixture f;f.load(width);const auto complete=f.render(24000,width);
@@ -2281,6 +2359,7 @@ int main(int argc,char** argv) {
         else if(argc==3 && std::string_view(argv[1])=="--saved-reverse-affine-cold-time")timeSavedReverseAffineAudition(argv[2]);
         else if(argc==2 && std::string_view(argv[1])=="--long-warp-speed-only")longWarpResponse();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-prepared-only")steppedPreparedWarpProjection();
+        else if(argc==2 && std::string_view(argv[1])=="--source-revision-only")sameMtimeSourceInvalidatesRetainedWarp();
         else if(argc==2 && std::string_view(argv[1])=="--redundant-tempo-only")redundantTempoWarpBoundary();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-native-end-only")nativeEndAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-native-crop-only")nativeEndAfterIntegralTempoStep(SteppedNativeEnd::Crop);
@@ -2334,7 +2413,7 @@ int main(int argc,char** argv) {
             steadyR3OriginAtHeldHalfFrame();r3OriginAfterIntegralTempoStep();r3EndAtHeldHalfFrame();
             r3EndAtHeldHalfFrame(true);r3EndAtHeldHalfFrame(true,8082);r3EndAtHeldHalfFrame(true,q);
             rampProjection();modelAndRefusals();workerFailure();
-            replacementSourceInvalidatesWarp();
+            replacementSourceInvalidatesWarp();sameMtimeSourceInvalidatesRetainedWarp();
             unwarpedPitch();compressedPitchAndRecordingWarp();
             trimmedMusicalOffset();trimAtWarpMarker();extendWarpWithStalePhysicalPin();warpedEditsKeepHeardFades();
             warpFadeProjectionAndSharing();warpFadesAcrossTempoAndLinearSplit();
