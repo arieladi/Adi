@@ -1,6 +1,6 @@
 # Basics tracks
 
-**Newest branch** `basics/tracks-chain` at `ad7d31fc2a9c55667418d6906ceb8d39e8d98025` for the 29 November fades follow-up. Linux and MSVC verification are in progress. The preceding verified Export Safety merge was `43ca06c4f45adf684b03bb2b73b522586823099d`. [Tracks chain](https://github.com/arieladi/Adi/tree/basics/tracks-chain)
+**Newest branch** `basics/tracks-chain` at `ad7d31fc2a9c55667418d6906ceb8d39e8d98025` for the 29 November fades follow-up. Linux verified. **PR requested** after Win's MSVC check at this head. [Tracks chain](https://github.com/arieladi/Adi/tree/basics/tracks-chain)
 
 Merged `origin/main` at `be815bcd4753d0d2a3e54d769548be9f7524d39c` after #849 landed. All three document-test conflict resolutions retain both sets of checks. The lifecycle test refuses cached Bounce while playing, acknowledges Stop, undoes Freeze once, and checks manual Arm across Freeze Redo and Undo. It clears the temporary Arm before the later Bounce cases. The manual Arm and Export gate fixtures still run separately.
 
@@ -68,7 +68,7 @@ The previous build tree, package staging and temporary test output were absent a
 
 ## 29 November fade and clip volume follow-up
 
-Read ADR-0273 d1–d9 and d20 on the landing branch for #853. I also read the director's answers supplied in this handoff under ADR-0276 d2 and ADR-0275 d4, including the reserved schema minor and operation names. The follow-up below supersedes the Shift and visibility notes in the original implementation report. [ADR-0273](https://github.com/arieladi/Adi/blob/ab9e4aabdce4d20a5a373c518ab0019d088544e1/adi_daw/docs/DECISIONS.md#L21536)
+Read ADR-0273 d1–d9 and d20 on the landing branch for #853. I also read the director's answers supplied in this handoff under ADR-0276 d2 and ADR-0275 d4, including the reserved schema minor and operation names. The follow-up below supersedes the Shift, visibility and reservation notes in the original implementation report. [ADR-0273](https://github.com/arieladi/Adi/blob/ab9e4aabdce4d20a5a373c518ab0019d088544e1/adi_daw/docs/DECISIONS.md#L21536)
 
 - A plain drag shares the same fade across the selection. Shift defaults to grading by start time and may use the same share, the pointer or the next clip. Every relation stays available in the menu. Alt bends the fade, and the drag has no single-clip modifier. Fades always play. Write Fades into Audio keeps the original and remains a separate command.
 - Audio clips in Arrangement and Session View have the same clip volume curve. The clip button and a keyboard action reveal it. Schema 1.29 and the names `clip.setVolumeEnvelope` and `arranger.setAutoFades` are reserved.
@@ -82,7 +82,8 @@ Read ADR-0273 d1–d9 and d20 on the landing branch for #853. I also read the di
 - Authored multi-point fade shapes share one evaluator in playback, rendering and Write Fades into Audio. Tension bends the shape from the drag without moving its handles. Measured silent extensions and touching edges refuse a crossfade. Smooth Comp Edges and Punch author native fade sides, so the clip volume curve stays independent.
 - Arrangement has a curve button, an edited badge and waveform scaling from the source curve with a 0 dB reference. I chose Alt+Shift+V for the default shortcut and kept the action bindable. Session playback applies clip volume after Warp for resident and paged sources. Clip volume copy supports From Start and Fit to Clip, including reversed source windows.
 - The window seat can wire the same curve button, badge and shortcut into `SessionViewPanel::paintSlot` and the slot's command handling when the held Session window lands. The Session grid needs its audio clip ID and authored-curve state in `SlotFacts`. The fuller Arrangement curve editor still needs point drawing and selection, transient snapping and the copy-fit control. The fade editor needs the add/delete-point control over the stored shape and approved controls for Auto Fades, Smooth Comp Edges and writing the derived WAV. [Held Session window](https://github.com/arieladi/Adi/tree/held/session-window-chain)
-- The 1.29 migration is staged. Released project format remains at 1.23. Activating 1.29 requires the real 1.24 through 1.28 steps and the frozen 1.28 schema. The schema and operation validators pass. The earlier 383-test proof below is for the previous snapshot.
+- The 1.29 migration is staged. Released project format remains at 1.23. Activating 1.29 requires the real 1.24 through 1.28 steps and the frozen 1.28 schema. The schema and operation validators passed.
+- Linux Debug built this exact head with warnings as errors, JUCE, Pd and acceptance enabled. All 383 tests in `ctest -LE performance` passed at two jobs with DISPLAY and WAYLAND_DISPLAY unset, including the window and document suites. The separate real-time acceptance test passed. The focused checks cover custom fade shapes, Punch and comp overlap, the clip volume schema, and Session playback and capture. MSVC is pending Win's build.
 
 ### For win
 
