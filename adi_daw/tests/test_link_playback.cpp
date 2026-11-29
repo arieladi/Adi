@@ -2174,6 +2174,8 @@ enum class HeldRawLinkBacking { Resident, RetainedPages, StreamingPages, ColdStr
 enum class HeldRawLinkMutation { None, BeforePreparation, DuringRealization };
 
 struct StreamingRawPageGate {
+    explicit StreamingRawPageGate(std::int64_t targetPage) : page(targetPage) {}
+    const std::int64_t page;
     std::binary_semaphore entered{0}, resume{0}, filled{0};
     std::atomic<bool> parked{false}, released{false}, timeout{false};
     bool fresh = false, signaled = false; // worker only
@@ -2181,7 +2183,7 @@ struct StreamingRawPageGate {
         this,
         [](void* raw,std::int64_t first) noexcept {
             auto& self = *static_cast<StreamingRawPageGate*>(raw);
-            self.fresh = self.released.load() && first==1;
+            self.fresh = self.released.load() && first==self.page-1;
         },
         [](void* raw) noexcept {
             auto& self = *static_cast<StreamingRawPageGate*>(raw);
@@ -2192,7 +2194,7 @@ struct StreamingRawPageGate {
         },
         [](void* raw,std::int64_t,std::int64_t requested) noexcept {
             auto& self = *static_cast<StreamingRawPageGate*>(raw);
-            if (requested != 2 || self.parked.exchange(true)) return;
+            if (requested != self.page || self.parked.exchange(true)) return;
             self.entered.release();
             if (!self.resume.try_acquire_for(std::chrono::seconds(10))) self.timeout.store(true);
         }
@@ -2211,9 +2213,11 @@ void mixedActiveNativeLink(bool queueStop,HeldRawLinkBacking backing,
     const bool rewrite=backing==HeldRawLinkBacking::RewrittenStreamingPages;
     const bool streaming=cold || rewrite || backing==HeldRawLinkBacking::StreamingPages;
     const auto rawFrames=streaming ? heldRawFrames*2 : heldRawFrames;
-    // The retained and streaming cuts cross native page 1 and page 2
-    // respectively. Page 2 begins just beyond the saved streaming prime.
-    const std::int64_t seam=streaming ? 2*pageFrames : pageFrames;
+    // A nonzero saved Start can prime page 2. Use the next real cold
+    // successor for the held or rewritten page controls in that geometry.
+    const auto successorPage=savedStart>0 && (cold || rewrite) ? 3 : 2;
+    const auto seamPage=streaming ? successorPage : 1;
+    const auto seam=seamPage*pageFrames;
     const auto change=188*blockSize+(streaming ? pageFrames : 0);
     const auto held=change+blockSize;
     const auto launch=paged ? held-seam+savedStart+blockSize/2 : 144*blockSize;
@@ -2222,7 +2226,7 @@ void mixedActiveNativeLink(bool queueStop,HeldRawLinkBacking backing,
                            .mixedHeldRawStart=savedStart};
     const bool edit=mutation!=HeldRawLinkMutation::None;
     const bool refuse=queueStop || edit;
-    StreamingRawPageGate gate;
+    StreamingRawPageGate gate{seamPage};
     Project actual(Precision::Float64,120,material), reference(Precision::Float64,120,material);
     struct ResumeWorker {
         StreamingRawPageGate& gate;
@@ -2437,7 +2441,7 @@ void mixedActiveNativeLink(bool queueStop,HeldRawLinkBacking backing,
     }
 
     if (parkedReader) {
-        const auto revisedPage=2*pageFrames;
+        const auto revisedPage=seam;
         // The C stream can buffer a prefix from its last read. Preserve
         // those samples and independently observe edited bytes past it.
         const auto revisedFrame=revisedPage+2048;
@@ -2461,7 +2465,7 @@ void mixedActiveNativeLink(bool queueStop,HeldRawLinkBacking backing,
         const auto after=status(actual), oldAfter=status(reference);
         const auto rawWindow=[&] {
             for (std::size_t frame=0; frame<blockSize; ++frame) {
-                const auto physical=static_cast<std::size_t>(held-rawOnset)+frame;
+                const auto physical=static_cast<std::size_t>(savedStart+held-rawOnset)+frame;
                 for (std::size_t channel=0; channel<2; ++channel) {
                     const auto sample=heldLinkRawSample(physical,channel);
                     const auto wanted=rewrite || static_cast<std::int64_t>(physical)<revisedPage ? sample : 0.f;
@@ -4941,6 +4945,8 @@ int main(int argc, char** argv) {
             mixedActiveNativeLink(false,HeldRawLinkBacking::StreamingPages,HeldRawLinkMutation::None,317);
             mixedActiveNativeLink(true,HeldRawLinkBacking::StreamingPages,HeldRawLinkMutation::None,317);
             mixedActiveNativeLink(false,HeldRawLinkBacking::StreamingPages,HeldRawLinkMutation::BeforePreparation,317);
+            mixedActiveNativeLink(false,HeldRawLinkBacking::ColdStreamingPages,HeldRawLinkMutation::None,4771);
+            mixedActiveNativeLink(false,HeldRawLinkBacking::RewrittenStreamingPages,HeldRawLinkMutation::None,4771);
             mixedDormantStreamingLink();
             std::printf("%d checks, %d failures\n",checks,failures);
             return failures ? 1 : 0;
