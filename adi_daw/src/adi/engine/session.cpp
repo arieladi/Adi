@@ -2889,7 +2889,7 @@ void Session::TimingView::prepareDeviceClockChanges() {
     std::sort(deviceClockChanges.begin(), deviceClockChanges.end());
 }
 
-double Session::TimingView::quartersAt(std::int64_t sample) const noexcept {
+double Session::TimingView::quartersAt(std::int64_t sample, std::optional<double>* activeRampTick) const noexcept {
     const double seconds = static_cast<double>(sample) / sampleRate;
     if (sample <= 0)
         return seconds * tempoClock.bpmAt(0) / 60.0;
@@ -2897,8 +2897,10 @@ double Session::TimingView::quartersAt(std::int64_t sample) const noexcept {
     constexpr double ppq = static_cast<double>(textproj::kPPQ);
     if (seconds >= lastTickSeconds)
         return static_cast<double>(maximumTick) / ppq;
-    if (const auto rampTick = tempoClock.rampTickAtFrame(static_cast<double>(sample)))
+    if (const auto rampTick = tempoClock.rampTickAtFrame(static_cast<double>(sample))) {
+        if (activeRampTick) *activeRampTick = rampTick;
         return *rampTick / ppq;
+    }
     const auto wholeTick = tempoClock.secondsToTicks(seconds);
     const double remainder = seconds - tempoClock.ticksToSeconds(wholeTick);
     return static_cast<double>(wholeTick) / ppq + remainder * tempoClock.bpmAt(wholeTick) / 60.0;
@@ -2920,7 +2922,8 @@ DeviceTransport Session::TimingView::deviceAt(std::int64_t sample) const noexcep
     constexpr double ppq = static_cast<double>(textproj::kPPQ);
     DeviceTransport result;
     result.sample = sample;
-    result.quarterNotes = quartersAt(sample);
+    std::optional<double> activeRampTick;
+    result.quarterNotes = quartersAt(sample, &activeRampTick);
     const auto* changes = deviceClockChanges.data();
     const auto* endOfChanges = changes + deviceClockChanges.size();
     const auto* next = nextDeviceClockChange(sample);
@@ -2932,8 +2935,11 @@ DeviceTransport Session::TimingView::deviceAt(std::int64_t sample) const noexcep
         const auto changeTick = (next - 1)->second;
         tick = std::max(tick, changeTick);
         result.quarterNotes = std::max(result.quarterNotes, static_cast<double>(changeTick) / ppq);
+        // An authored change can own the sample before its continuous position.
+        if (activeRampTick && *activeRampTick < static_cast<long double>(changeTick))
+            activeRampTick.reset();
     }
-    result.bpm = tempoClock.bpmAt(tick);
+    result.bpm = activeRampTick ? tempoClock.bpmAtPosition(*activeRampTick) : tempoClock.bpmAt(tick);
     const auto& transport = session->transport_;
     result.playing = transport.playing();
     result.recording = result.playing && session->recordingForDevices_.load(std::memory_order_acquire);

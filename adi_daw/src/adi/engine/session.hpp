@@ -684,7 +684,8 @@ private:
         [[nodiscard]] bool projectLoop(Transport&) const noexcept;
         [[nodiscard]] bool readyToAdopt(const GraphTransportState*) const noexcept override;
         [[nodiscard]] TransportInfo at(const Transport& transport) const noexcept;
-        [[nodiscard]] double quartersAt(std::int64_t sample) const noexcept;
+        [[nodiscard]] double quartersAt(std::int64_t sample,
+                                        std::optional<double>* activeRampTick = nullptr) const noexcept;
         [[nodiscard]] DeviceTransport deviceAt(std::int64_t sample) const noexcept;
         [[nodiscard]] const TransportInfo* beginBlock()const noexcept override;
         [[nodiscard]] Node* inputMonitorSource(std::int64_t track) const noexcept;
