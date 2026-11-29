@@ -1603,6 +1603,7 @@ void combinedDeclarations(DeviceInstance& device) {
     for (int id = 853; id <= 855; ++id) next(id); // Sweep stereo offsets
     for (int id = 877; id <= 912; ++id) next(id); // the Crush hold follower
     for (int id = 865; id <= 876; ++id) next(id); // Crush bias, treble, jitter and prefilter
+    for (int id = 937; id <= 973; ++id) next(id);
     check(ordinal == device.paramCount(), "all combined stage descriptors are accounted for");
     for (int id : {464, 500, 535, 724})
         check(!device.setParam(std::to_string(id), ParamValue::fromNormalized(1.)), "absent Pitch controls reject writes");
@@ -1853,12 +1854,66 @@ void audioTriggerPd() {
     }
 }
 
+void stereoKeyAndMidiPd(const std::string& directory, bool crossed) {
+    using Engine = adi::device::LibPdEngine;
+    using S = adi::dsp::AdiShaper;
+    const auto declarations = adi::device::parsePdDeclarations(adi::builtinCanvas(uid));
+    for (bool notes : {false, true}) {
+        Engine path(directory, "ADI-Shaper.pd", 4, 2, Engine::Execution::Automatic, Engine::BlockMode::WholeBlocks);
+        path.addSearchPath(ADI_PD_PATCH_DIR);
+        adi::device::PdLatencyReceiver latency;
+        std::string error;
+        check(path.open(latency, error) && path.isNative() != crossed, "open the four-input shaper on the requested route");
+        path.prepare(48000, 256);
+        path.bindParameters(declarations);
+        const auto write = [&](S::Param control, float value) {
+            check(path.sendParameter(static_cast<int>(control) + 1, value), "send declared Width trigger setting");
+        };
+        write(S::DetectorInput, 1.f);
+        write(S::restartParam(S::Stage::Width, 1), notes ? 1.f : 2.f);
+        write(S::bandParam(S::Stage::Width, S::Band::Mid, S::Cycle), .03125f);
+        write(S::bandParam(S::Stage::Width, S::Band::Mid, S::Point1), 0.f);
+        constexpr int frames = 3072, pulse = 1111;
+        // A native note is deliberately off the 64-frame tick. A Pd [notein]
+        // arriving on a tick exercises the editable patch's MIDI connection.
+        const int onset = notes ? (crossed ? 1152 : 1147) : pulse + 671;
+        const int group = crossed && notes ? 64 : 256;
+        std::array<std::vector<float>, 2> dry{std::vector<float>(frames, .25f), std::vector<float>(frames, -.25f)};
+        std::array<std::vector<float>, 2> key{std::vector<float>(frames), std::vector<float>(frames)};
+        std::array<std::vector<float>, 2> sound{std::vector<float>(frames), std::vector<float>(frames)};
+        key[1][pulse] = .875f;
+        // The main input exceeds the detector threshold. Selecting the silent
+        // left key plus a marked right key must ignore that main-input onset.
+        for (int offset = 0; offset < frames; offset += group) {
+            const float* mainIn[]{dry[0].data(), dry[1].data()};
+            const float* keyIn[]{key[0].data(), key[1].data()};
+            float* output[]{sound[0].data(), sound[1].data()};
+            adi::engine::NodeIo io;
+            io.in = mainIn; io.out = output; io.sidechain = keyIn; io.sidechainSilent = false;
+            io.channels = 2; io.frames = group; io.blockOffset = offset;
+            adi::engine::Event note;
+            note.type = adi::engine::EventType::NoteOn;
+            note.dim = 60; note.noteId = 1; note.value = .75; note.frame = onset;
+            if (notes && onset >= offset && onset < offset + group) io.events = {&note, 1};
+            path.process(io);
+        }
+        check(latency.latencySamples() == (notes ? 0 : 672), "audio detection alone enables lookahead");
+        const float left = crossed ? -.25f : .25f;
+        check(sound[0][static_cast<std::size_t>(onset - 1)] == left &&
+              sound[0][static_cast<std::size_t>(onset)] == 0 &&
+              sound[1][static_cast<std::size_t>(onset + 93)] == 0 &&
+              sound[1][static_cast<std::size_t>(onset + 94)] == -left,
+              "the MIDI/key onset restarts Width at its sample and leaves the key inaudible");
+    }
+}
+
+
 } // namespace
 
 int main() try {
     auto device = open();
     const auto* info = adi::findBuiltin(uid);
-    check(info && info->name == "ADI-Shaper" && device->paramCount() == 772, "device registration");
+    check(info && info->name == "ADI-Shaper" && device->paramCount() == 809, "device registration");
     for (int id = 727; id <= 753; ++id) {
         const auto* control = device->paramAt(676 + id - 727);
         check(control && control->id == std::to_string(id), "Width follower follows the existing trigger declarations");
@@ -2235,11 +2290,13 @@ int main() try {
           device->getParam("736").real == 0 && std::abs(device->getParam("753").real - 20) < 1e-4,
           "an old state restores the disabled follower and original release");
     audioTriggerPd();
+    stereoKeyAndMidiPd(ADI_SHAPER_PATCH_DIR, false);
     automationKeepsTheClock();
     savedSplitFrequency();
     adi::test::TempDirectory edited{"shaper_pd", "crossed_outputs"};
     writeCrossedCanvas(edited.path() / "ADI-Shaper.pd");
     const auto editedDir = edited.path().string();
+    stereoKeyAndMidiPd(editedDir, true);
     panDelayBlend(ADI_SHAPER_PATCH_DIR, false);
     panDelayBlend(editedDir, true);
     stereoSweepPd(ADI_SHAPER_PATCH_DIR, false);

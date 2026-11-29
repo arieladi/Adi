@@ -930,6 +930,21 @@ void AdiShaper::setTrigger(Param id, float value) noexcept {
 
 void AdiShaper::set(Param id, float value) noexcept {
     if (!hasParameter(id) || !std::isfinite(value)) return;
+    if (id == DetectorInput) {
+        detectorKey_ = value >= .5f;
+        return;
+    }
+    if (id >= WidthKeyLow && id <= WidthKeyHigh) {
+        useExternalWidthKey(static_cast<Band>(id - WidthKeyLow), value >= .5f);
+        return;
+    }
+    if (id >= RestartFirst && id <= RestartLast) {
+        const auto stage = static_cast<Stage>((id - RestartFirst) / 3);
+        const auto band = static_cast<Band>((id - RestartFirst) % 3);
+        if (stage == Stage::Volume) useVolumeNotes(band, value >= .5f);
+        else setRestartSource(stage, band, static_cast<RestartSource>(std::lround(std::clamp(value, 0.f, 2.f))));
+        return;
+    }
     if (id >= WaveFirst) {
         // A point word: the curves are rebuilt at the start of the next process call.
         if (free_) {
@@ -1540,12 +1555,24 @@ void AdiShaper::useVolumeNotes(Band band, bool enabled) noexcept {
 }
 
 void AdiShaper::useNotes(Stage stage, Band band, bool enabled) noexcept {
+    setRestartSource(stage, band, enabled ? RestartSource::Midi : RestartSource::Clock);
+}
+
+void AdiShaper::setRestartSource(Stage stage, Band band, RestartSource source) noexcept {
     const auto s = static_cast<std::size_t>(stage), b = static_cast<std::size_t>(band);
     if (s >= stages_.size() || b >= 3 || stage == Stage::Volume) return;
     auto& curve = stages_[s].bands[b];
-    if (curve.notes == enabled) return;
-    curve.notes = enabled;
-    if (!enabled && curve.anchored) {
+    const bool midi = source == RestartSource::Midi;
+    const bool audio = source == RestartSource::Audio;
+    if (curve.notes == midi && curve.audioRestart == audio) return;
+    curve.notes = midi;
+    curve.audioRestart = audio;
+    bool listen = false;
+    for (const Stage kind : activeStages)
+        for (const auto& candidate : stages_[static_cast<std::size_t>(kind)].bands)
+            listen |= candidate.audioRestart;
+    trigger_.useStageDetector(listen);
+    if (curve.anchored) {
         // Back to the song's own grid at once.
         curve.anchored = false;
         if (!curve.hertz) curve.phase = cyclePhase(songCycles(curve, quarterNotes_));
@@ -1567,11 +1594,11 @@ void AdiShaper::noteOn(int note, int velocity) noexcept {
     notePending_ = true;
 }
 
-void AdiShaper::restartNoteBands() noexcept {
+void AdiShaper::restartBands(RestartSource source) noexcept {
     for (const Stage kind : activeStages) {
         if (kind == Stage::Volume) continue;
         for (auto& band : stages_[static_cast<std::size_t>(kind)].bands) {
-            if (!band.notes) continue;
+            if (!(source == RestartSource::Midi ? band.notes : band.audioRestart)) continue;
             band.phase = 0;
             band.anchored = !band.hertz;
             band.anchor = quarterNotes_;
@@ -1654,7 +1681,7 @@ void AdiShaper::process(const float* inL, const float* inR, float* outL, float* 
     if (free_ && free_->dirty) refreshFreeCurves();
     if (notePending_) {
         notePending_ = false;
-        restartNoteBands();
+        restartBands(RestartSource::Midi);
     }
     // Replace a bad upstream sample before it reaches any recursive or delayed
     // stage. A finite sample, including signed zero, is passed through intact.
@@ -1665,7 +1692,9 @@ void AdiShaper::process(const float* inL, const float* inR, float* outL, float* 
     }
     std::size_t start = 0;
     for (std::size_t i = 0; i < frames; ++i) {
-        if (!trigger_.tick(outL[i], outR[i])) continue;
+        const float detectL = detectorKey_ ? (key.left ? shaper::finiteSample(key.left[i]) : 0.f) : outL[i];
+        const float detectR = detectorKey_ ? (key.right ? shaper::finiteSample(key.right[i]) : 0.f) : outR[i];
+        if (!trigger_.tick(outL[i], outR[i], detectL, detectR)) continue;
         if (i > start) processStages(outL + start, outR + start, i - start, key.advanced(start));
         if (trigger_.smoothing()) {
             const auto& volume = stages_[static_cast<std::size_t>(Stage::Volume)];
@@ -1675,6 +1704,7 @@ void AdiShaper::process(const float* inL, const float* inR, float* outL, float* 
             }
         }
         trigger_.restart();
+        restartBands(RestartSource::Audio);
         start = i;
     }
     processStages(outL + start, outR + start, frames - start, key.advanced(start));

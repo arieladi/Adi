@@ -70,6 +70,9 @@ public:
     engine::EventFlow eventFlow()const noexcept override{
         return info_.instrument?engine::EventFlow::Consume:engine::EventFlow::Through;
     }
+    std::int32_t sidechainInputChannels() const noexcept override {
+        return std::max(0, info_.inputs - 2);
+    }
     bool wantsDeviceTransport()const noexcept override{return info_.usesTransportPosition;}
     bool loaded()const noexcept override{return native_!=nullptr;}
     std::int32_t paramCount()const noexcept override{return static_cast<std::int32_t>(descriptors_.size());}
