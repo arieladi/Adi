@@ -145,6 +145,10 @@ SongTrashRemoval purgeRetiredSongMedia(Store& song, const MediaRetirementLedger&
 namespace adi {
 
 bool Store::configureSongTrash(media::SongTrashConfiguration configuration) {
+    if (configuration.admissionDomain == 0) {
+        lastError_ = "song trash requires a nonzero media-job admission domain";
+        return false;
+    }
     if (songTrash_ || !configuration.enqueue || !media::captureSongTrashJobSource(*this)) return false;
     if (!configuration.ledger.hasNativeAuthority()) {
         lastError_ = "song trash requires native song authority";

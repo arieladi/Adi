@@ -22,6 +22,7 @@
 #include "adi/ui/import_choices.hpp"
 #include "adi/ui/live_midi_take.hpp"
 #include "adi/ui/op_submitter.hpp"
+#include "adi/media/song_trash_dispatch.hpp"
 #include "adi/ui/parameter_feed.hpp"
 #include "adi/ui/recording_edits.hpp"
 #include "adi/ui/session_state.hpp"
@@ -54,11 +55,17 @@ struct WaveformSource; // project_document.cpp
 class ProjectDocument final : public engine::BlockProcessor {
   public:
     ~ProjectDocument() override;
+    // Owner-supplied policy for this native Store. Empty leaves retirement off.
+    // An unavailable policy does not prevent opening or adopting a Save As.
+    using SongTrashFactory = std::function<std::optional<media::SongTrashConfiguration>(const Store&)>;
     // New (`create`) captures the registry's recording defaults for its four tracks in the history's
     // root (`Store::createNewProject`'s four-argument form, #397, N31) when `defaults` is given.
     static std::unique_ptr<ProjectDocument> open(const std::filesystem::path &, bool create,
                                                  engine::DeviceLoader, std::string &error,
                                                  const RecordingDefaults *defaults = nullptr);
+    static std::unique_ptr<ProjectDocument> open(const std::filesystem::path&, bool create,
+                                                 engine::DeviceLoader, std::string& error,
+                                                 const RecordingDefaults*, SongTrashFactory);
     // A candidate remains private until its graph and view agree. Advance and
     // destroy this job on the document owner, between message loop turns.
     class OpenJob {
@@ -74,7 +81,7 @@ class ProjectDocument final : public engine::BlockProcessor {
 
       private:
         friend class ProjectDocument;
-        OpenJob(std::filesystem::path, bool, engine::DeviceLoader, const RecordingDefaults *);
+        OpenJob(std::filesystem::path, bool, engine::DeviceLoader, const RecordingDefaults *, SongTrashFactory);
         void prepare();
         void fail(std::string reason);
 
@@ -82,6 +89,7 @@ class ProjectDocument final : public engine::BlockProcessor {
         bool create_;
         engine::DeviceLoader loader_;
         std::optional<RecordingDefaults> defaults_;
+        SongTrashFactory songTrashFactory_;
         std::unique_ptr<ProjectDocument> document_;
         Phase phase_ = Phase::preparing;
         std::size_t completedDevices_ = 0;
@@ -90,6 +98,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     };
     static std::unique_ptr<OpenJob> startOpen(const std::filesystem::path &, bool create, engine::DeviceLoader,
                                               const RecordingDefaults *defaults = nullptr);
+    static std::unique_ptr<OpenJob> startOpen(const std::filesystem::path&, bool create,
+                                              engine::DeviceLoader, const RecordingDefaults*, SongTrashFactory);
     struct HistoryReload {
         std::unique_ptr<ProjectDocument> document;
         std::string error;
@@ -561,6 +571,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     void refreshReportedLatenciesForSave();
     void updateDailyHistory(bool closing = false);
     bool followSaveAs(const StoreFileResult &, bool keptTake);
+    void bindSongTrash();
     struct SaveJob;
     std::unique_ptr<Store> store_;
     std::mutex formatMutex_;                 // SC-384
@@ -581,6 +592,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::optional<std::string> trackRenderStatus_;
     std::function<void(std::function<void()>)> postTrackRenderHost_;
     double freezeTailSeconds_ = 4.0;
+    SongTrashFactory songTrashFactory_;
     engine::ParamOps parameterOps_; // destroyed before Session and its instances
     struct SurfaceGesture {
         std::uint64_t instance = 0;
