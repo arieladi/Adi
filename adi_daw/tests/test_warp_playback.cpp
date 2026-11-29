@@ -6,6 +6,7 @@
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/engine/session.hpp"
+#include "adi/ui/window_state.hpp"
 #include "adi/engine/warp_arrangement_clock.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/store.hpp"
@@ -166,7 +167,7 @@ struct SavedReverseAudition {
     test::TempDirectory files{"warp_playback","saved_reverse"};
     std::unique_ptr<Store> store;
     const std::int64_t begin, end;
-    SavedReverseAudition(std::int64_t offset, std::int64_t duration, std::uint32_t sourceLength)
+    SavedReverseAudition(std::int64_t offset, std::int64_t duration, std::uint32_t sourceLength, int channelMode = 0)
         : begin(reverseOrigin+offset), end(begin+duration) {
         const auto rendered = static_cast<std::int64_t>(sourceLength/4u*5u);
         const auto wav = files.path()/"source.wav";
@@ -208,10 +209,12 @@ struct SavedReverseAudition {
                 std::array{WarpMarker{0,0},WarpMarker{sourceLength,reverseTick(rendered)}},sourceLength);
             if (!markers) throw std::runtime_error("write the endpoint-only reverse map");
             SQLite::Statement audioRow(db,"INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames,"
-                                         "warp_enabled,warp_mode,warp_markers,reverse) VALUES(7,1,?,?,1,'complex',?,1)");
+                                         "warp_enabled,warp_mode,warp_markers,reverse,channel_mode) "
+                                         "VALUES(7,1,?,?,1,'complex',?,1,?)");
             audioRow.bind(1,reverseSourceStart);
             audioRow.bind(2,sourceLength);
             audioRow.bind(3,markers.bytes.data(),static_cast<int>(markers.bytes.size()));
+            audioRow.bind(4,channelMode);
             audioRow.exec();
         }
         const std::array<std::int64_t,1> tracks{1};
@@ -254,13 +257,15 @@ struct ReversePageAudit {
     std::atomic<std::uint64_t> pages{0};
     std::atomic<bool> attached{false}, hold{false};
     std::atomic<std::int64_t> waitingPage{-1};
+    std::int64_t blockedPage = -1;
     ClipPlayback::RequestSnapshotProbeForTest probe{this,
         [](void* context,std::int64_t) noexcept {
             static_cast<ReversePageAudit*>(context)->attached.store(true,std::memory_order_release);
         },nullptr,
         [](void* context,std::int64_t,std::int64_t page) noexcept {
             auto& self = *static_cast<ReversePageAudit*>(context);
-            if (!self.hold.load(std::memory_order_acquire)) return;
+            if ((self.blockedPage >= 0 && self.blockedPage != page) ||
+                !self.hold.load(std::memory_order_acquire)) return;
             self.waitingPage.store(page,std::memory_order_release);
             self.hold.wait(true,std::memory_order_acquire);
         },
@@ -322,11 +327,10 @@ void savedReverseAffineAudition() {
         std::int64_t offset, duration;
         bool bounded;
         std::uint32_t sourceLength = reverseSourceFrames;
-        bool crossesPage = false;
     };
     const auto silent = [](const ReverseStereo& sample) { return sample[0]==0 && sample[1]==0; };
     for (const auto& c : {Case{40897,63,true},Case{38912,192,true},Case{38911,192,false},
-                        Case{40950,50,false,32800,true},Case{0,reverseOutputFrames,false}}) {
+                        Case{40832,257,false,33584},Case{0,reverseOutputFrames,false}}) {
         SavedReverseAudition fixture(c.offset,c.duration,c.sourceLength);
         const auto first = fixture.begin-8;
         const auto count = static_cast<std::int32_t>(std::min<std::int64_t>(c.duration,200)+24);
@@ -373,13 +377,7 @@ void savedReverseAffineAudition() {
               "the bounded route admits only the two certified saved reverse trims");
         const auto page = std::uint64_t{1}<<(c.offset/reversePageFrames);
         const auto claimedPages = pages.pages.load();
-        const auto expectedPages = c.crossesPage ? page|(page<<1) : page;
-        check((claimedPages&expectedPages)==expectedPages,
-              "the reopened trim requests its real page and the fallback seam requests both pages");
-        if ((claimedPages&expectedPages)!=expectedPages)
-            std::printf("reverse offset %lld claimed page bits %llx, required %llx\n",
-                static_cast<long long>(c.offset),static_cast<unsigned long long>(claimedPages),
-                static_cast<unsigned long long>(expectedPages));
+        check((claimedPages&page)!=0,"the reopened trim requests its real first page");
         if (!c.bounded) continue;
         check(pages.pages.load()==page,"the bounded audition holds only its one reachable page");
 
@@ -404,6 +402,122 @@ void savedReverseAffineAudition() {
         const auto sought = renderReverseAudition(cold,seekFrames);
         check(std::equal(sought.begin(),sought.end(),heard.begin()+static_cast<std::ptrdiff_t>(seek-first),sameReverseStereo) &&
                   coldPages.pages.load()==page,"a fresh cold seek renders through the exclusive end using only the certified page");
+    }
+}
+
+std::vector<ReverseStereo> renderReverseMailbox(Session& session, ui::TransportMailbox& mailbox, std::int32_t frames) {
+    std::array<float,reverseBlockFrames> left{},right{};
+    float* out[]{left.data(),right.data()};
+    {
+        auto block = session.beginRender();
+        mailbox.drain(session.transport(),[](std::int64_t) noexcept {},[&](std::int64_t from) noexcept {
+            return block.sourcesReadyAt(from,frames,true);
+        });
+        (void)block.process(AudioIo{out,nullptr,2,0,frames,0});
+    }
+    std::vector<ReverseStereo> pcm(static_cast<std::size_t>(frames));
+    for (std::size_t index=0; index<pcm.size(); ++index) pcm[index] = {left[index],right[index]};
+    return pcm;
+}
+
+void savedReverseAffineSeam() {
+    struct Case { std::int64_t offset, count; std::uint32_t sourceFrames; int channelMode; };
+    constexpr auto boundary = reversePageFrames*5;
+    constexpr auto seam = reverseOrigin+boundary;
+    constexpr auto firstPage = std::uint64_t{1}<<4;
+    constexpr auto secondPage = std::uint64_t{1}<<5;
+    constexpr auto pair = firstPage|secondPage;
+    const auto silent = [](const ReverseStereo& sample) { return sample[0]==0 && sample[1]==0; };
+    const auto same = [](std::span<const ReverseStereo> actual,std::span<const ReverseStereo> reference) {
+        return std::ranges::equal(actual,reference,sameReverseStereo);
+    };
+    for (const auto& c : {Case{40832,256,33584,0},Case{40950,50,32800,0},
+                          Case{40920,80,33584,1},Case{40920,80,33584,2}}) {
+        SavedReverseAudition fixture(c.offset,c.count,c.sourceFrames,c.channelMode);
+        Session reference;
+        fixture.load(reference,fixture.begin,true);
+        reference.transport().play();
+        if (!reference.clips()->prime(std::chrono::seconds(10))) throw std::runtime_error("prime full reverse seam reference");
+        auto expected = renderReverseAudition(reference,static_cast<std::int32_t>(c.count));
+        const auto beyond = renderReverseAudition(reference,4);
+        expected.insert(expected.end(),beyond.begin(),beyond.end());
+        const auto pcm = std::span<const ReverseStereo>(expected);
+        const auto seamIndex = static_cast<std::size_t>(seam-fixture.begin);
+        const auto endIndex = static_cast<std::size_t>(c.count);
+        check(reference.clips()->problems().size()==1 && !silent(pcm[seamIndex-1]) && !silent(pcm[seamIndex]) &&
+                  !silent(pcm[endIndex-1]) && std::ranges::all_of(pcm.subspan(endIndex),silent),
+              "independent prepared playback is audible on both sides of the seam and silent from exclusive End");
+        if (c.channelMode) {
+            check(std::ranges::all_of(pcm,[](const auto& frame){ return frame[0]==frame[1]; }),
+                  "Left and Right mono controls retain independent prepared output routing");
+        }
+
+        ReversePageAudit pages;
+        Session playback;
+        struct ReleaseWorker { ReversePageAudit& pages; ~ReleaseWorker(){ pages.release(); } } release{pages};
+        fixture.load(playback,fixture.begin);
+        pages.blockedPage = 5;
+        pages.hold.store(true,std::memory_order_release);
+        playback.clips()->setRequestSnapshotProbeForTest(&pages.probe);
+        waitForReversePageWorker([&] { return pages.attached.load(std::memory_order_acquire); });
+        ui::TransportMailbox mailbox;
+        check(mailbox.post(ui::TransportMailbox::Command::Play),"post cold Arrangement Play");
+        const auto shortFrames = static_cast<std::int32_t>(seamIndex);
+        check(std::ranges::all_of(renderReverseMailbox(playback,mailbox,shortFrames),silent),
+              "cold Play holds while the actual physical pages are missing");
+        waitForReversePageWorker([&] { return pages.waitingPage.load()==5; });
+        check(pages.pages.load()==firstPage && !reverseSourcesReady(playback,fixture.begin,shortFrames),
+              "the first page is published and the tail is required even before a short callback that ends at the seam");
+        const auto held = renderReverseMailbox(playback,mailbox,shortFrames);
+        check(!playback.transport().playing() && playback.transport().position()==fixture.begin &&
+                  std::ranges::all_of(held,silent),"cold successor keeps short Arrangement Play silent and parked");
+        pages.release();
+        waitForReverseSources(playback,fixture.begin,shortFrames);
+        const auto before = renderReverseMailbox(playback,mailbox,shortFrames);
+        const auto onSeam = renderReverseAudition(playback,1);
+        const auto after = renderReverseAudition(playback,static_cast<std::int32_t>(c.count-shortFrames+3));
+        check(same(before,pcm.first(seamIndex)) && same(onSeam,pcm.subspan(seamIndex,1)) &&
+                  same(after,pcm.subspan(seamIndex+1)),"short Play and rolling across the seam match prepared stereo through End");
+        check(pages.pages.load()==pair && playback.clips()->problems().empty() && !playback.clips()->readErrors() &&
+                  !playback.clips()->underrunSamples() && !playback.graph().renderedLatency(),
+              "the bounded two-page route has neither prepared fallback nor source faults or graph delay");
+        if (c.channelMode) continue;
+
+        ReversePageAudit seekPages;
+        Session seek;
+        ReleaseWorker seekRelease{seekPages};
+        fixture.load(seek,seam);
+        seekPages.blockedPage = 4;
+        seekPages.hold.store(true,std::memory_order_release);
+        seek.clips()->setRequestSnapshotProbeForTest(&seekPages.probe);
+        waitForReversePageWorker([&] { return seekPages.attached.load(std::memory_order_acquire); });
+        const auto seekFrames = static_cast<std::int32_t>(pcm.size()-seamIndex);
+        waitForReverseSources(seek,seam,seekFrames);
+        seek.transport().play();
+        check(same(renderReverseAudition(seek,seekFrames),pcm.subspan(seamIndex)) && seekPages.pages.load()==secondPage,
+              "a cold seek exactly at the seam needs only the second page and plays through physical End");
+        seek.transport().play(false);
+        seek.transport().locate(seam+5);
+        seek.transport().loop(seam-3,seam+6);
+        ui::TransportMailbox rollover;
+        check(rollover.post(ui::TransportMailbox::Command::Play),"post cold loop restart from the second page");
+        (void)renderReverseMailbox(seek,rollover,1);
+        waitForReversePageWorker([&] { return seekPages.waitingPage.load()==4; });
+        check(seekPages.pages.load()==secondPage && !seek.transport().playing() && seek.transport().position()==seam+5,
+              "a one-frame start on the second page waits while loop rollover reaches the cold first page");
+        seekPages.release();
+        waitForReverseSources(seek,seam+5,1);
+        check(same(renderReverseMailbox(seek,rollover,1),pcm.subspan(seamIndex+5,1)) &&
+                  same(renderReverseAudition(seek,3),pcm.subspan(seamIndex-3,3)),
+              "the reverse publication order preserves exact audio before and after the loop wraps");
+        seek.transport().play(false);
+        seek.transport().loop(0,0,false);
+        seek.transport().locate(seam-1);
+        waitForReverseSources(seek,seam-1,3);
+        seek.transport().play();
+        check(same(renderReverseAudition(seek,3),pcm.subspan(seamIndex-1,3)) && seekPages.pages.load()==pair &&
+                  !seek.clips()->readErrors() && !seek.clips()->underrunSamples(),
+              "a stopped backward seek reuses the two coherent pages across the exact seam");
     }
 }
 
@@ -1695,7 +1809,10 @@ int main(int argc,char** argv) {
 #else
         if(setenv("ADI_HOME",home.path().c_str(),1)!=0)throw std::runtime_error("set Warp playback app data");
 #endif
-        if(argc==2 && std::string_view(argv[1])=="--saved-reverse-affine-only")savedReverseAffineAudition();
+        if(argc==2 && std::string_view(argv[1])=="--saved-reverse-affine-only") {
+            savedReverseAffineAudition();
+            savedReverseAffineSeam();
+        }
         else if(argc==3 && std::string_view(argv[1])=="--saved-reverse-affine-cold-time")timeSavedReverseAffineAudition(argv[2]);
         else if(argc==2 && std::string_view(argv[1])=="--long-warp-speed-only")longWarpResponse();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-prepared-only")steppedPreparedWarpProjection();
@@ -1747,6 +1864,7 @@ int main(int argc,char** argv) {
             trimmedMusicalOffset();trimAtWarpMarker();extendWarpWithStalePhysicalPin();warpedEditsKeepHeardFades();
             warpFadeProjectionAndSharing();warpFadesAcrossTempoAndLinearSplit();
             savedReverseAffineAudition();
+            savedReverseAffineSeam();
         }
     } catch(const std::exception& error){check(false,error.what());}
     check(callbackAllocations.load()==0 && audio::callbackFileIo.load()==0,

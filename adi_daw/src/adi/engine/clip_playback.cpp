@@ -166,9 +166,11 @@ struct WarpSource {
         return reader;
     }
 };
-struct ReversedAffineR3Page {
+struct ReversedAffineR3Aperture {
     audio::WarpRenderPlan plan;
-    std::int64_t first, count;
+    std::int64_t first, count, successorPage;
+    // Worker-owned and fixed for this clip generation once rendered.
+    std::vector<float> sharedPcm;
 };
 struct Clip {
     std::int64_t clipId = 0, mediaId = 0;
@@ -193,7 +195,7 @@ struct Clip {
     std::shared_ptr<audio::ProgressiveFile> progressive;
     bool reverse = false;
     std::optional<audio::WarpMode> reversedUnityR3;
-    std::optional<ReversedAffineR3Page> reversedAffineR3;
+    std::optional<ReversedAffineR3Aperture> reversedAffineR3;
     bool monitorInputOnly = false;
     bool failed = false; // page worker only
     // Open streams and cache pins die with the generation off the callback.
@@ -311,6 +313,14 @@ struct Clip {
         // 16384/48000 seconds of lead at every session rate.
         horizon(frames);
         if(lookAhead)horizon(static_cast<std::int32_t>(std::ceil(16384.0*rate/48000.0)));
+        if (used == 1 && reversedAffineR3 && reversedAffineR3->successorPage >= 0) {
+            const auto successor = reversedAffineR3->successorPage;
+            // The short start and the next callback can straddle the seam.
+            // A start on the second page only needs the first after a wrap.
+            if (out[0] == successor-1) out[1] = successor;
+            else if (out[0] == successor && t.looping())
+                timelineRange(t.loopBegin(),t.loopEnd()-t.loopBegin());
+        }
         return out;
     }
     void request(const std::array<std::int64_t,slots>& w) noexcept {
@@ -458,14 +468,30 @@ struct Clip {
                 static_cast<WavSource*>(context)->read(frame,output,frames);
             }};
             if (reversedAffineR3) {
-                const auto& aperture = *reversedAffineR3;
-                const auto at = aperture.first-first;
-                if (at < 0 || at >= count || aperture.count > count-at)
+                auto& aperture = *reversedAffineR3;
+                const auto begin = std::max(first,aperture.first);
+                const auto endFrame = std::min(first+count,aperture.first+aperture.count);
+                if (begin >= endFrame)
                     throw std::runtime_error("reverse R3 request outside its saved aperture");
-                if (!audio::renderReversedAffineR3Prefix(aperture.plan,source,sourceRate,channels,
-                    static_cast<std::uint64_t>(aperture.first),
-                    {p.data.get()+at*channels,static_cast<std::size_t>(aperture.count)*channels}))
-                    throw std::runtime_error("cannot fill the saved reverse R3 aperture");
+                const auto render = [&](std::span<float> pcm) {
+                    if (!audio::renderReversedAffineR3Prefix(aperture.plan,source,sourceRate,channels,
+                        static_cast<std::uint64_t>(aperture.first),pcm))
+                        throw std::runtime_error("cannot fill the saved reverse R3 aperture");
+                };
+                const auto samples = static_cast<std::size_t>(endFrame-begin)*channels;
+                auto* destination = p.data.get()+(begin-first)*channels;
+                if (aperture.successorPage < 0) {
+                    if (begin != aperture.first || endFrame-begin != aperture.count)
+                        throw std::runtime_error("reverse R3 request outside its saved aperture");
+                    render({destination,samples});
+                } else {
+                    if (aperture.sharedPcm.empty()) {
+                        std::vector<float> pcm(static_cast<std::size_t>(aperture.count)*channels);
+                        render(pcm);
+                        aperture.sharedPcm = std::move(pcm);
+                    }
+                    std::copy_n(aperture.sharedPcm.data()+(begin-aperture.first)*channels,samples,destination);
+                }
             } else {
                 audio::renderReversedUnityR3Page(source,sourceStart,sourceLength,rate,*reversedUnityR3,channels,
                     static_cast<std::uint64_t>(first),{p.data.get(),static_cast<std::size_t>(count)*channels});
@@ -1082,12 +1108,14 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                             const auto first = sourceDuration(row.contentOffsetTicks);
                             if (first >= 0 && first < natural) {
                                 const auto count = std::min(clip->end-clip->start,natural-first);
-                                // One ordinary page must cover every reachable sample of the saved trim.
-                                if (count > 0 && first/clip->pageFrames == (first+count-1)/clip->pageFrames &&
+                                const auto firstPage = first/clip->pageFrames;
+                                const auto lastPage = (first+count-1)/clip->pageFrames;
+                                if (count > 0 && lastPage-firstPage <= 1 &&
                                     audio::canRenderReversedAffineR3Prefix(spec,clip->sourceRate,clip->channels,
                                         static_cast<std::uint64_t>(first),static_cast<std::uint64_t>(count))) {
+                                    const auto successor = lastPage == firstPage ? -1 : lastPage;
                                     clip->length = natural;
-                                    clip->reversedAffineR3 = ReversedAffineR3Page{std::move(spec),first,count};
+                                    clip->reversedAffineR3 = ReversedAffineR3Aperture{std::move(spec),first,count,successor,{}};
                                 }
                             }
                         }
