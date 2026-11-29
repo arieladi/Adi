@@ -272,6 +272,9 @@ FileResult collectArchive(const fs::path& input, const fs::path& output,
         StoreError error;
         auto source = Store::open(fs::absolute(input), error, true);
         if (!source || error != StoreError::Ok) return {false, "cannot open source: " + pathUtf8(input) + ": " + toString(error)};
+        const auto* sourceBinding = source->boundFileLease();
+        if (control.expectedProject && (!sourceBinding || sourceBinding->identity() != *control.expectedProject))
+            return {false, "the project was replaced before packaging"};
         const auto originalFolder = projectFolder(*source);
         Stage stage(target.parent_path());
         const auto project = stage.path / "project"; fs::create_directory(project);

@@ -1601,6 +1601,26 @@ void Store::finishUntitledSave() noexcept {
 }
 
 namespace adi {
+media::FileResult media::estimateSongPackage(const fs::path& input, PackageSizeEstimate& result, std::stop_token stop) {
+    try {
+        if (audio::onAudioThread) return {false, "song package preflight runs off the audio callback"};
+        checkSaveCancellation(stop);
+        StoreError openError{};
+        const auto source = Store::open(fs::absolute(input), openError, true);
+        if (!source) return {false, std::string("cannot open source: ") + toString(openError)};
+        SQLite::Transaction read(source->db(), SQLite::TransactionBehavior::DEFERRED);
+        const auto measured = measurePackageMedia(source->db(), projectFolder(*source), true, stop);
+        checkSaveCancellation(stop);
+        read.commit();
+        result = measured;
+        return {true, {}};
+    } catch (const SaveCancelled&) {
+        return {false, "collection preflight cancelled", {}, true};
+    } catch (const std::exception& error) {
+        return {false, error.what()};
+    }
+}
+
 std::vector<media::detail::StagedAudioMember> media::detail::stagedPackageAudio(Store& store, std::stop_token stop) {
     std::map<std::string, StagedAudioMember> members;
     try {

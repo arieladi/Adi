@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "adi/media/publish_file.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -73,6 +74,7 @@ struct ArchiveControl {
     // Both audio totals are measured on a single pinned committed source,
     // before the database backup or legacy chunk extraction writes payloads.
     std::function<void(PackageSizeEstimate)> packagePreflight{};
+    std::optional<FileIdentity> expectedProject{};
 };
 // Snapshot includes committed WAL data. Undo is optional. The source is opened read-only;
 // all relocation/extraction affects the copy. Existing ZIPs are never replaced.
@@ -83,6 +85,10 @@ FileResult collectExport(const std::filesystem::path& input,
                          const ArchiveControl& control = {},
                          bool keepUndoHistory = false);
 enum class PackageContents { WithUndo, PresentOnly };
+// Measure unique source audio payload bytes from one committed read revision.
+// Leave the result untouched on error or cancellation. No output is staged.
+FileResult estimateSongPackage(const std::filesystem::path& input, PackageSizeEstimate& result,
+                               std::stop_token = {});
 FileResult packageSong(const std::filesystem::path& input, const std::filesystem::path& output,
                        const ArchiveControl& control = {}, PackageContents = PackageContents::WithUndo);
 } // namespace adi::media

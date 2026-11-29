@@ -1084,6 +1084,18 @@ void dualPackageSizeAndPinnedSource() {
     unlink.opType = "media.unlink";
     unlink.payload = {{"id", 2}};
     check(OpJournal(*song.store).commit(unlink).ok, "dual preflight fixture retains a history-only digest");
+    media::PackageSizeEstimate preview;
+    const auto previewResult = media::estimateSongPackage(song.store->path(), preview);
+    check(previewResult.ok && preview.presentOnly.allAvailable && preview.withUndo.allAvailable &&
+          preview.presentOnly.audioBytes == fs::file_size(current) &&
+          preview.withUndo.audioBytes == fs::file_size(current) + fs::file_size(history) &&
+          !stageHasPayload(song.temp.path()), "a read-only dry run reports both scope sizes without writing a package");
+    std::stop_source previewStop;
+    previewStop.request_stop();
+    const auto cancelledPreview = media::estimateSongPackage(song.store->path(), preview, previewStop.get_token());
+    check(!cancelledPreview.ok && cancelledPreview.cancelled &&
+          preview.withUndo.audioBytes == fs::file_size(current) + fs::file_size(history),
+          "cancelled dry run preserves the previous complete estimate");
     std::optional<media::PackageSizeEstimate> estimate;
     bool payload = true;
     media::ArchiveControl control;
@@ -1329,6 +1341,35 @@ void documentRollbackWarning() {
     check(sqlite3_create_function_v2(db.getHandle(),"replace_and_abort",1,SQLITE_UTF8,nullptr,nullptr,nullptr,nullptr,nullptr)==SQLITE_OK,
           "remove document SQL replacement fixture");
 }
+void documentPackageBinding() {
+    test::TempDirectory folder{"collect_export", "document_package"};
+    const auto project = folder.path() / "Song.adi";
+    std::string error;
+    auto document = ui::ProjectDocument::open(project, true, {}, error);
+    if (!document) throw std::runtime_error(error);
+    ui::ProjectDocument::ExportJob job;
+    const auto output = folder.path() / "song.zip";
+    check(document->prepareSongPackage(output, job), "document prepares the song move through its worker");
+    const auto finished = ui::ProjectDocument::runCollectAndExport(job);
+    const auto unpacked = folder.path() / "unpacked";
+    const bool extracted = finished.ok && ZipReader(output).extract(unpacked);
+    const auto manifest = Payload::parse(read(unpacked / "manifest.json"), nullptr, false);
+    check(extracted && !manifest.is_discarded() && manifest.at("includesUndo") == true,
+          "the document worker produces a verified package with Undo by default");
+
+    const auto rejected = folder.path() / "rejected.zip";
+    check(document->prepareSongPackage(rejected, job, media::PackageContents::PresentOnly),
+          "document can prepare a present-state-only move");
+    document.reset();
+    const auto original = folder.path() / "Original.adi";
+    fs::rename(project, original);
+    StoreError openError{};
+    auto replacement = Store::create(project, openError);
+    if (!replacement) throw std::runtime_error(toString(openError));
+    const auto refusal = ui::ProjectDocument::runCollectAndExport(job);
+    check(!refusal.ok && refusal.error.find("replaced") != std::string::npos &&
+          !fs::exists(rejected) && fs::exists(original), "queued move cannot package a replacement native song at the same path");
+}
 }
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1342,7 +1383,7 @@ int main() {
         movingPackageVerifiesManifest(); movingPackageReopensFrozenRecording();
         linkedOutputFolder();
         dualPackageSizeAndPinnedSource(); legacyPackageSizeBeforeExtraction(); extraction(false); extraction(true); resolution(); rollbackAndCli();
-        replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning();
+        replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning(); documentPackageBinding();
     }
     catch (const std::exception& e) { check(false, e.what()); }
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);

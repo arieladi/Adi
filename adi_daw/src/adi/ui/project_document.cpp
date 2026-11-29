@@ -1163,12 +1163,33 @@ bool ProjectDocument::prepareCollectAndExport(const std::filesystem::path &zip, 
     out.zip = zip;
     out.stateWarning = pluginStateWarning_;
     out.keepUndoHistory = keepUndoHistory;
+    out.packageSource.reset();
     error_.clear();
+    return true;
+}
+bool ProjectDocument::prepareSongPackage(const std::filesystem::path &zip, ExportJob &out,
+                                        media::PackageContents contents) {
+    const auto* binding = store_->boundFileLease();
+    if (!binding) {
+        error_ = "The song has no native file to package.";
+        return false;
+    }
+    const auto identity = binding->identity();
+    if (!prepareCollectAndExport(zip, out, contents == media::PackageContents::WithUndo)) return false;
+    out.packageSource = identity;
     return true;
 }
 StoreFileResult ProjectDocument::runCollectAndExport(const ExportJob &job, const media::ArchiveControl &control) {
     try {
-        auto result = media::collectExport(job.project, job.zip, control, job.keepUndoHistory);
+        media::FileResult result;
+        if (job.packageSource) {
+            auto bound = control;
+            bound.expectedProject = job.packageSource;
+            const auto contents = job.keepUndoHistory ? media::PackageContents::WithUndo : media::PackageContents::PresentOnly;
+            result = media::packageSong(job.project, job.zip, bound, contents);
+        } else {
+            result = media::collectExport(job.project, job.zip, control, job.keepUndoHistory);
+        }
         appendWarning(result.warning, job.stateWarning);
         return {result.ok, result.error, result.warning};
     } catch (const std::exception &e) {

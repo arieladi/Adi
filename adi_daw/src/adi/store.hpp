@@ -253,6 +253,8 @@ public:
     [[nodiscard]] std::string projectUuid() const;
     [[nodiscard]] bool synchronizedLocation() const noexcept { return synchronizedLocation_; }
     [[nodiscard]] const std::filesystem::path& path() const { return path_; }
+    /// The native binding of the open Store, borrowed on its owner thread.
+    [[nodiscard]] const media::ProjectFileLease* boundFileLease() const noexcept { return fileLease_.get(); }
     [[nodiscard]] int schemaMajor() const { return major_; }
     [[nodiscard]] int schemaMinor() const { return minor_; }
     /// The minor the file had before this open upgraded it; nullopt when no
