@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <stdexcept>
+#include <string_view>
 
 namespace { std::atomic<unsigned> allocations{0}; }
 void adi::test::countReplacedNew() noexcept { if (adi::audio::onAudioThread) ++allocations; }
@@ -80,6 +81,109 @@ struct Render {
         }
     }
 };
+
+void roundedSceneOwnerLead() {
+    struct Probe { int rate, bpm, curve; std::int64_t cut, next; bool includeHeld=false; };
+    // The first two 44.1 kHz controls are exactly 165375/2 and 88200 frames.
+    // Ramp cases independently integrate one quarter at 75 -> bpm, then add
+    // three or seven quarters at the final tempo before rounding.
+    constexpr std::array probes{
+        Probe{44100,128,0,82688,165375,true}, Probe{44100,120,0,88200,176400,true},
+        Probe{44100,127,0,83339,166677}, Probe{48000,127,0,90709,181417},
+        Probe{96000,129,0,178605,357209}, Probe{48000,129,0,89302,178605},
+        Probe{44100,130,1,87524,168939}, Probe{48000,130,1,95264,183879}, Probe{96000,130,1,190528,367759},
+        Probe{44100,123,2,93551,179600}, Probe{48000,123,2,101824,195482}, Probe{96000,123,2,203648,390965}
+    };
+    static_assert(2*240*44100==165375*128);
+    unsigned cases=0, failures=0;
+    for (const auto& probe : probes) for (const bool rolling : {true,false}) {
+        if (!rolling && !probe.includeHeld) continue;
+        for (const int offset : {-1,0,1}) {
+            test::TempDirectory folder{"scene_clock","rounded_owner"};
+            const auto project=folder.path()/"clock.adi";
+            StoreError error{};
+            auto store=Store::createEmpty(project,error);
+            require(static_cast<bool>(store),"create the rounded lead scene project");
+            test::applySessionSchema(store->db());
+            auto& db=store->db();
+            db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Rounded scene owner',48000);"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Clock probe',0),(9,'master','Main',1);"
+                "INSERT INTO time_signature_map(id,pos_ticks,numerator,denominator) VALUES(1,0,4,4);"
+                "INSERT INTO scenes(id,ord,tempo_bpm,tempo_enabled) VALUES(10,0,143,1);");
+            if (probe.curve==0) {
+                SQLite::Statement tempo(db,"INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,?)");
+                tempo.bind(1,probe.bpm);
+                tempo.exec();
+            } else {
+                SQLite::Statement ramp(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,75,?,0.375),(?,?,0,0)");
+                ramp.bind(1,probe.curve);
+                ramp.bind(2,quarter);
+                ramp.bind(3,probe.bpm);
+                ramp.exec();
+            }
+            require(store->close(),"close the authored Scene project");
+            store.reset();
+            store=Store::open(project,error);
+            require(static_cast<bool>(store),"reopen the rounded lead Scene project");
+
+            ClockProbe device;
+            Session session;
+            session.setSourcesFor([&](std::int64_t track) {
+                return track==1 ? std::vector<Node*>{&device} : std::vector<Node*>{};
+            });
+            session.graph().setFadeFrames(0);
+            if (!session.load(*store,{}, {2,static_cast<double>(probe.rate),blockSize}))
+                throw std::runtime_error(session.error());
+            const auto expected=offset<=0 ? probe.cut : probe.next;
+            const auto expectedTick=offset<=0 ? 4*quarter : 8*quarter;
+            require(session.beginRender().sampleAtTick(4*quarter)==probe.cut,
+                    "the saved Global bar agrees with the independent rounded sample");
+            const auto press=probe.cut+offset-(rolling ? blockSize : 0);
+            Render render{session};
+            if (rolling) {
+                session.transport().locate(press-blockSize);
+                session.transport().play();
+                render.runThrough(press-blockSize);
+            } else {
+                session.transport().locate(press);
+                float* outputs[]{render.left.data(),render.right.data()};
+                AudioIo io{outputs,nullptr,2,0,blockSize,render.stream};
+                require(session.beginRender().process(io),"publish the stopped driver position before the owner press");
+                render.stream+=blockSize;
+            }
+            require(session.transport().position()==press,"complete the last callback before the Scene submit");
+
+            LaunchRequest request;
+            request.kind=LaunchRequestKind::ScenePress;
+            request.scene=10;
+            request.incarnation=session.launchIncarnation();
+            require(session.submitLaunchGesture(std::array{request}),
+                    "submit the saved empty tempo Scene through its ordinary owner route");
+            if (!rolling) session.transport().play();
+            // Observe the later stock transition too if the eligible line is skipped.
+            render.runThrough(offset==0 ? probe.next : expected);
+            const auto adopted=std::find_if(device.changes.begin(),device.changes.begin()+static_cast<std::ptrdiff_t>(device.count),
+                [](const DeviceTransport& clock) { return clock.bpm==143; });
+            const bool hasAdoption=adopted!=device.changes.begin()+static_cast<std::ptrdiff_t>(device.count);
+            const auto actual=render.count ? render.scenes[0].sample : -1;
+            const auto deviceSample=hasAdoption ? adopted->sample : -1;
+            std::printf("Owner Scene %s %d Hz, authored curve %d, %d BPM, edge %+d: receipt %lld, hosted %lld, expected %lld\n",
+                        rolling ? "rolling" : "held",probe.rate,probe.curve,probe.bpm,offset,
+                        static_cast<long long>(actual),static_cast<long long>(deviceSample),static_cast<long long>(expected));
+            ++cases;
+            if (!(render.count==1 && render.scenes[0].scene==10 && actual==expected &&
+                  render.scenes[0].tick==expectedTick && render.scenes[0].preparedToken!=0 && deviceSample==expected &&
+                  (rolling ? device.count==2 && device.changes[0].bpm==probe.bpm : true) &&
+                  store->db().execAndGet("SELECT bpm FROM tempo_map ORDER BY pos_ticks DESC LIMIT 1").getInt()==probe.bpm &&
+                  store->db().execAndGet("SELECT curve FROM tempo_map WHERE pos_ticks=0").getInt()==probe.curve &&
+                  store->db().execAndGet("SELECT count(*) FROM tempo_map").getInt()==(probe.curve==0 ? 1 : 2) &&
+                  allocations==0 && audio::callbackFileIo==0))
+                ++failures;
+        }
+    }
+    std::printf("Rounded owner Scene %u/%u passed\n",cases-failures,cases);
+    require(failures==0,"the earliest eligible empty Scene changes receipt and device timing together");
+}
 
 void exercise() {
     test::TempDirectory folder{"scene_clock", "project"};
@@ -585,8 +689,10 @@ void rawAudioClockBank(RawClockCase variant) {
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        roundedSceneOwnerLead();
+        if (argc==2 && std::string_view(argv[1])=="--rounded-owner-only") return 0;
         exercise();
         audioHandover();
         rawAudioClockBank(RawClockCase::Seek);
