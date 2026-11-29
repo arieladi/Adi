@@ -10,6 +10,18 @@ The full Linux Debug headless run passed **385 of 385** with `ctest -LE performa
 
 The same source built the full ADI app and verification targets on Windows with MSVC Debug `/WX`, JUCE and Pd. [Windows verification](https://github.com/arieladi/Adi/actions/runs/46281994064)
 
+## Utility
+
+**PR requested** · `basics/device-panels-chain` · [`bf38a67bf1`](https://github.com/arieladi/Adi/commit/bf38a67bf144de732be9aab146f2e61f6041836c)
+
+Gain is the large dial. The channel buttons, polarity, mono, DC, mute and bass mono row sit beside the stereo meter. Width shows its Mid/Side counterpart when that mode is active.
+
+[Sheet 4](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/collab/window/design/proposals/devices-4.png)
+
+| Agreed sheet | Built panel |
+| --- | --- |
+| ![Approved utility](device-panels/utility-sheet.png) | ![Built utility](device-panels/utility.png) |
+
 ## EQ
 
 **PR requested** · `basics/device-panels-chain` · [`c5bfdb622e`](https://github.com/arieladi/Adi/commit/c5bfdb622e8dda1340367bae3af3bb9844a3fd95)
