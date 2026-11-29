@@ -476,6 +476,13 @@ struct Clip {
                 // WarpR3Pages supplies file offsets. The clip reader applies
                 // its authored source-window offset to relative frames.
                 clip.readSource(frame-clip.sourceStart,output,frames);
+                // R3 analyzes paired channels in mid/side. Keep the selected
+                // PCM independent of the discarded channel before analysis.
+                if (clip.channels == 2 && (clip.mode == 1 || clip.mode == 2)) {
+                    const auto selected = static_cast<std::size_t>(clip.mode - 1);
+                    for (std::size_t i = 0; i < frames; ++i)
+                        output[i * 2 + (1 - selected)] = output[i * 2 + selected];
+                }
             }};
             if (!r3Warp->render(first,static_cast<std::uint32_t>(count),p.data.get(),source))
                 throw std::runtime_error("R3 Warp rate or source is outside supported bounds");

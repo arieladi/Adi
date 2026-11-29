@@ -1108,6 +1108,118 @@ bool bitEqual(std::span<const StereoFrame> a,std::span<const StereoFrame> b) {
     });
 }
 
+constexpr std::size_t r3ChannelTempoFrame = framesPerBeat;
+constexpr std::size_t r3ChannelCaptureFrames = r3ChannelTempoFrame + 12288;
+
+std::vector<StereoFrame> r3ChannelPlayback(int mode, bool otherAudible, bool changeTempo) {
+    Project project("complex");
+    std::vector<float> sourcePcm(sourceFrames * 2);
+    const auto selected = mode == 2 ? 1u : 0u;
+    for (std::size_t frame = 0; frame < sourceFrames; ++frame) {
+        const auto radians = 2.0 * std::numbers::pi * static_cast<double>(frame) / sourceRate;
+        sourcePcm[frame * 2 + selected] = static_cast<float>(0.25 * std::sin(440.0 * radians));
+        if (otherAudible) {
+            sourcePcm[frame * 2 + (1 - selected)] = static_cast<float>(-0.21 * std::sin(311.0 * radians));
+        }
+    }
+    {
+        audio::WavWriter writer(project.source, sourceRate, 2, audio::WavFormat::Float32);
+        writer.write(sourcePcm.data(), sourceFrames);
+        writer.close();
+    }
+    const auto digest = media::blake3File(project.source);
+    if (!digest) throw std::runtime_error("hash the stereo channel-mode fixture");
+    {
+        auto& db = project.store->db();
+        SQLite::Statement mediaRow(db, "UPDATE media_files SET hash_blake3=? WHERE id=1");
+        mediaRow.bind(1, digest.hex);
+        mediaRow.exec();
+        SQLite::Statement clip(db, "UPDATE clips SET loop_enabled=0,loop_len_ticks=NULL,length_ticks=? WHERE id=7");
+        clip.bind(1, sourceBeats * quarter);
+        clip.exec();
+        SQLite::Statement audioRow(db, "UPDATE audio_clips SET channel_mode=?,transpose_semis=3 WHERE clip_id=7");
+        audioRow.bind(1, mode);
+        audioRow.exec();
+    }
+    project.tempo(0, quarter, 120.0);
+
+    const auto saved = project.temporary.path() / "channel-mode.adi";
+    if (!project.store->saveAs(saved).ok) throw std::runtime_error("save the stereo channel-mode project");
+    project.store.reset();
+    StoreError openError{};
+    project.store = Store::open(saved, openError);
+    if (!project.store) throw std::runtime_error(toString(openError));
+
+    Session session;
+    project.load(session, Precision::Float32, sourceRate);
+    constexpr int expectedLatency = 1723;
+    check(session.graph().currentGraph()->latencySamples() == expectedLatency,
+          "the reopened pitched stereo clip reports its native R3 delay");
+    std::vector<StereoFrame> heard(r3ChannelCaptureFrames);
+    auto output = std::span(heard);
+    render(session, Precision::Float32, output.first(r3ChannelTempoFrame), 257);
+    auto after = output.subspan(r3ChannelTempoFrame);
+    if (changeTempo) {
+        std::array<OpRequest, 2> edit;
+        edit[0].opType = "project.removeTempoEvent";
+        edit[0].payload = {{"pos", quarter}};
+        edit[1].opType = "project.insertTempoEvent";
+        edit[1].payload = {{"pos", quarter}, {"bpm", 140.0}, {"curve", 0}};
+        if (!OpJournal(*project.store).commit(edit).ok || !session.refresh(*project.store))
+            throw std::runtime_error("publish the typed tempo while the stereo clip plays");
+        check(session.transport().playing() && session.transport().position() == r3ChannelTempoFrame,
+              "the typed tempo retains the running stereo clip playhead");
+        render(session, Precision::Float32, after.first(257), 257, false);
+        check(session.clips()->underrunSamples() == 0, "the first new-clock callback has ready stereo PCM");
+        after = after.subspan(257);
+    }
+    render(session, Precision::Float32, after, 257);
+    check(session.graph().currentGraph()->latencySamples() == expectedLatency,
+          "the active stereo graph retains its configured R3 delay");
+    check(session.clips()->problems().empty() && session.clips()->readErrors() == 0 &&
+          session.clips()->underrunSamples() == 0, "the reopened stereo clip plays without fallback or page errors");
+    return heard;
+}
+
+void forwardR3SelectedChannel() {
+    for (const int mode : {1, 2}) {
+        const auto isolated = r3ChannelPlayback(mode, false, true);
+        const auto mixed = r3ChannelPlayback(mode, true, true);
+        const auto held = r3ChannelPlayback(mode, true, false);
+        const auto picked = std::span<const StereoFrame>(mixed);
+        const auto expected = std::span<const StereoFrame>(isolated);
+        check(bitEqual(picked.first(r3ChannelTempoFrame), expected.first(r3ChannelTempoFrame)),
+              "discarded stereo input cannot affect the selected output at held tempo");
+        check(bitEqual(picked.subspan(r3ChannelTempoFrame), expected.subspan(r3ChannelTempoFrame)),
+              "discarded stereo input cannot affect the selected output through a typed tempo edit");
+        const auto heldTempo = std::span<const StereoFrame>(held);
+        check(bitEqual(picked.first(r3ChannelTempoFrame), heldTempo.first(r3ChannelTempoFrame)) &&
+              !bitEqual(picked.last(4096), heldTempo.last(4096)),
+              "the typed tempo is adopted by the playing selected channel");
+        check(std::all_of(picked.begin(), picked.end(), [](const auto& sample) {
+                  return std::bit_cast<std::uint32_t>(sample.left) == std::bit_cast<std::uint32_t>(sample.right);
+              }), "the saved selection duplicates the processed channel exactly");
+        check(std::any_of(picked.begin() + r3ChannelTempoFrame, picked.end(), [](const auto& sample) {
+                  return std::abs(sample.left) > 0.1f;
+              }), "the selected channel stays audible on the new tempo");
+        float steadyPeak = 0, changedPeak = 0;
+        for (std::size_t frame = 0; frame < picked.size(); ++frame) {
+            auto& peak = frame < r3ChannelTempoFrame ? steadyPeak : changedPeak;
+            peak = std::max(peak, std::abs(picked[frame].left - expected[frame].left));
+        }
+        std::printf("forward R3 channel mode %d at 120 and after 120 to 140: %zu/%zu frames, "
+                    "discarded-input peak %.9f/%.9f FS\n", mode, r3ChannelTempoFrame,
+                    picked.size() - r3ChannelTempoFrame, static_cast<double>(steadyPeak),
+                    static_cast<double>(changedPeak));
+    }
+
+    const auto stereo = r3ChannelPlayback(0, true, true);
+    const auto changed = std::span<const StereoFrame>(stereo);
+    check(std::any_of(changed.begin() + r3ChannelTempoFrame, changed.end(), [](const auto& sample) {
+              return std::abs(sample.left - sample.right) > 0.1f;
+          }), "ordinary stereo retains distinct channel output on the new tempo");
+}
+
 void reversedUnityPreparedParity(std::uint32_t rate,audio::WarpMode mode,
                                  UnityMarkerShape shape=UnityMarkerShape::Endpoints) {
     SavedWindow source(rate,mode,shape);
@@ -1227,6 +1339,7 @@ int main() {
         tempoRamp("texture", Precision::Float32, sourceRate, 1024);
         typedTempo("beats", 4 * framesPerBeat, 4);
         typedTempo("complex", 12 * 8192 + 64, 160);
+        forwardR3SelectedChannel();
         r3UsesLocalTempoDomain();
         steadyTempo("beats", 120.0);
         steadyTempo("re-pitch", 100.0);
