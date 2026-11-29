@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/track_image.hpp"
+#include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_volume.hpp"
 #include "adi/session_schema.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
@@ -66,7 +67,9 @@ struct Catalog {
                 const bool session = (table.name == "clips" || table.name == "clip_slots") &&
                     isKnownSessionTrigger(name, definition);
                 const bool volume = table.name == clip_volume::kTable && clip_volume::isKnownTrigger(name, definition);
-                if (!session && !volume) {
+                const bool manualFade =
+                    table.name == clip_fade_shapes::kTable && clip_fade_shapes::isKnownTrigger(name, definition);
+                if (!session && !volume && !manualFade) {
                     table.triggers = true;
                     break;
                 }

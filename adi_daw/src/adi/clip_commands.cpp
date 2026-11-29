@@ -544,7 +544,8 @@ void eraseRange(Store& store,edit::RowEdits& plan,CopyIds& ids,const RangeSelect
 }
 void expectedHead(Store& store,PreparedEdit& result) {result.options.expectHead.emplace(OpJournal(store).headSeq());}
 }
-std::optional<TimePoint> audioResizeLimit(Store& store,std::int64_t clipId,const edit::TimeMap& time) {
+std::optional<TimePoint> audioResizeLimit(Store& store,std::int64_t clipId,const edit::TimeMap& time,
+                                          bool keepExistingExtension) {
     SQLite::Statement query(store.db(),
         "SELECT c.time_base,c.pos_ticks,c.pos_ns,c.length_ticks,c.length_ns,c.content_offset_ticks,"
         "d.content_offset_ns,d.source_end_ns,p.end_marker_ticks,a.src_len_frames,"
@@ -573,6 +574,7 @@ std::optional<TimePoint> audioResizeLimit(Store& store,std::int64_t clipId,const
         auto terminal=markers.markers.back().tick;
         if(!endMarker.is_null())terminal=std::min(terminal,detail::signedInteger(endMarker));
         const auto tick=edit::addTime(origin,std::max<std::int64_t>(0,terminal-offsetTicks));
+        if(!keepExistingExtension)return TimePoint{0,tick};
         end=linear?time.nanos(tick):tick;
     } else {
         double rate;
@@ -590,6 +592,7 @@ std::optional<TimePoint> audioResizeLimit(Store& store,std::int64_t clipId,const
         const auto& pinnedOffset=row.at("content_offset_ns");
         const auto offset=pinnedOffset.is_null()?time.duration(origin,offsetTicks):detail::signedInteger(pinnedOffset);
         const auto endNs=edit::addTime(linear?first:time.nanos(first),std::max<std::int64_t>(0,terminal-offset));
+        if(!keepExistingExtension)return TimePoint{1,endNs};
         end=linear?endNs:time.ticks(endNs);
     }
     return TimePoint{linear?1:0,std::max(edit::addTime(first,length),end)};

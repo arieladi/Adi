@@ -302,6 +302,16 @@ add_custom_command(
     COMMENT "Embedding pending clip volume schema"
     VERBATIM)
 
+set(ADI_CLIP_FADE_SHAPES_SCHEMA_SQL "${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/adr-0272-fade-shapes.sql")
+set(ADI_CLIP_FADE_SHAPES_SCHEMA_HPP "${CMAKE_CURRENT_BINARY_DIR}/generated/adi/clip_fade_shapes_schema_sql.hpp")
+add_custom_command(
+    OUTPUT "${ADI_CLIP_FADE_SHAPES_SCHEMA_HPP}"
+    COMMAND "${CMAKE_COMMAND}" -DIN=${ADI_CLIP_FADE_SHAPES_SCHEMA_SQL} -DOUT=${ADI_CLIP_FADE_SHAPES_SCHEMA_HPP}
+            -DSYMBOL=kClipFadeShapesSchemaSql -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_schema.cmake"
+    DEPENDS "${ADI_CLIP_FADE_SHAPES_SCHEMA_SQL}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_schema.cmake"
+    COMMENT "Embedding pending manual fade shape schema"
+    VERBATIM)
+
 add_library(adi_core STATIC
     src/adi/applied_batches.cpp
     src/adi/appdata.cpp
@@ -493,6 +503,7 @@ add_library(adi_core STATIC
     "${ADI_SCHEMA_HPP}"
     "${ADI_SESSION_SCHEMA_HPP}"
     "${ADI_CLIP_VOLUME_SCHEMA_HPP}"
+    "${ADI_CLIP_FADE_SHAPES_SCHEMA_HPP}"
 )
 target_sources(adi_core PRIVATE src/adi/split_pan_ops.cpp src/adi/device_key_routes.cpp src/adi/device_key_edit.cpp)
 include(cmake/mix_cores.cmake)
@@ -506,6 +517,7 @@ target_sources(adi_core PRIVATE src/adi/engine/warp_r3_pages.cpp)
 target_link_libraries(adi_core PRIVATE adi_rubberband)
 target_sources(adi_core PRIVATE src/adi/row_capture.cpp src/adi/clip_edit_ops.cpp src/adi/take_lane_ops.cpp src/adi/edit_rows.cpp src/adi/edit_time.cpp
   src/adi/clip_volume.cpp
+  src/adi/clip_fade_shapes.cpp
   src/adi/row_ids.cpp src/adi/automation_time_edit.cpp src/adi/automation_clipboard.cpp src/adi/automation_splice.cpp src/adi/automation_splice_store.cpp src/adi/clip_image.cpp src/adi/clip_commands.cpp src/adi/fade_commands.cpp
   src/adi/edit_placement.cpp src/adi/edit_plan.cpp
   src/adi/material_commands.cpp src/adi/sample_defaults.cpp src/adi/warp_commands.cpp)

@@ -30,6 +30,7 @@
 #include "adi/midi_output_route.hpp"
 #include "adi/engine/publisher.hpp"
 #include "adi/engine/automation_snapshot.hpp"
+#include "adi/engine/clip_fade.hpp"
 #include "adi/textproj.hpp"
 #include "adi/tempo_ramp.hpp"
 #include "adi/transport_settings.hpp"
@@ -48,6 +49,7 @@
 namespace adi {
 class Store;
 namespace rows { struct TempoEvent; }
+namespace clip_volume { struct Point; }
 }
 
 namespace adi::engine {
@@ -147,6 +149,8 @@ struct ClipNode {
     std::optional<std::int64_t> posNs,lengthNs;
     std::optional<std::int64_t> laneId{}; // null belongs to the main arrangement row
     std::shared_ptr<const MidiClipPreview> midiPreview{};
+    std::optional<FadeShapes> manualFadeShapes{};
+    std::shared_ptr<const std::vector<clip_volume::Point>> volumeCurve{};
 };
 
 struct TakeLaneNode {

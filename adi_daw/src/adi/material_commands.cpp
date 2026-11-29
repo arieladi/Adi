@@ -11,6 +11,7 @@
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/clip_image.hpp"
+#include "adi/clip_fade_shapes.hpp"
 #include "adi/edit_rows.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/edit_plan.hpp"
@@ -610,6 +611,8 @@ MaterialEdit prepareWriteFadesIntoAudio(Store& store, const WriteFadesOptions& o
                                      {"out_begin_ticks", nullptr}, {"out_end_ticks", nullptr}});
                 rows.set("clip_warp_fade_domains", clipId, std::move(*warpedFades));
             }
+            if (clip->manualFadeShapes)
+                rows.set(clip_fade_shapes::kTable, clipId, std::nullopt);
             OpRequest replace;
             replace.opType = "arranger.splice";
             replace.targetKind = "clip";

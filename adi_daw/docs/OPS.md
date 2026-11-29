@@ -601,7 +601,7 @@ updating in place without cascading children; clearing retains extensions.
 links. Legacy captured create payloads remain readable. No unknown child-table
 capture is claimed.
 
-The clip.setFades payload is {id,in?:{ticks?,startTicks?,curve?,tension?,source?},out?:{...}}.
+The clip.setFades payload is {id,in?:{ticks?,startTicks?,curve?,tension?,source?,shape?},out?:{...}}.
 It is audio-only; ticks are nonnegative and no longer than the clip's musical
 span, curve is 0..5, tension is finite [-1,1] or null for legacy arithmetic.
 The two distances are inward from each side's clip edge. `ticks` locates the
@@ -611,16 +611,24 @@ An explicit `source {base, begin, end}` supplies captured source endpoints in
 Warp ticks (`base=0`) or unwarped nanoseconds (`base=1`). This gives prepared
 manual fades and paired overlap fades a common position while retaining each
 clip's source clock. A source interval replaces the `startTicks` field.
+With schema 1.29, `shape` takes any number of ordered interior points
+between fixed silence and unity endpoints. Each point has normalized
+`position`, `gain`, and the `tension` of the segment leaving it. An empty
+array clears the custom shape. Changing a length preserves those points.
 Each selected side must set at least one known field. Both sides are one edit;
-its inverse captures native fields and the full typed details row or absence.
+its inverse captures native fields and the typed details and shape rows or absence.
 
 Manual fade commands prepare one batch across the selected audio clips.
 Lengths can be equal, graded by the clips' times, proportional to each clip,
-or fitted to the pointer or next clip. Shift chooses chronological grading.
-Crossfade uses real overlap on one track and lane and aligns both ramps to the
-same available interval. It reports when clips only touch. Copy carries both
-fades and their curve settings. Paste, per-side removal, and Repeat each use
-one Undo step when they change stored fades.
+or fitted to the pointer or next clip. A plain drag uses equal lengths.
+Shift defaults to chronological grading and accepts a different gesture policy.
+The explicit menu retains every relation. Linked lengths keep independent zero
+handles and shapes. Crossfade uses equal gain or equal power, aligns both
+ramps to the same available overlap, and reports a touching or silent edge.
+Copy carries both fades and their shapes. Paste, per-side removal, and Repeat
+each use one Undo step when they change stored fades. Smooth Comp Edges uses
+native fades with one Undo and keeps the clip's level curve intact. Punch adds
+short native crossfades where playable audio spans the enabled recording edges.
 
 `clip.setVolumeEnvelope {id,points}` replaces the level curve on one audio
 clip. Each point has an absolute source `frame`, `db` from −150 to +12, and
@@ -629,8 +637,10 @@ keeps the original segment when a split inserts a point. Frames increase
 strictly, a zero-point curve plays at unity, and −150 dB represents silence.
 Submit clip requests in one batch to make a single Undo step. The renderer
 evaluates the curve at the source position after Warp or reverse and applies
-it before the track's devices. Clip gain and authored fade ramps multiply
-the curve independently. Trims leave its stored points intact. A volume-only
+it before the track's devices in Arrangement and Session View. Clip gain and
+authored fade ramps multiply the curve independently. Trims leave its stored
+points intact. Copy takes the source's visible curve from the start or scales
+it to the destination's visible length when fitted. A volume-only
 change marks a frozen cache stale until its source matches again or the
 user unfreezes. Renders that depend on a stale cache require a fresh freeze.
 

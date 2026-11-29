@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/history_compaction.hpp"
+#include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_volume.hpp"
 #include "adi/digest.hpp"
 #include "adi/history_policy.hpp"
@@ -210,7 +211,8 @@ void installCheckpoint(Store &target, const Payload &state, bool preserveContent
     // Restore the original extension marker and its chosen identity before
     // inserting envelopes, whose trigger supplies a marker only if absent.
     std::stable_partition(ordered.begin(), ordered.end(), [](const Payload* table) {
-        return table->at("name") != clip_volume::kTable;
+        const auto& name = table->at("name");
+        return name != clip_volume::kTable && name != clip_fade_shapes::kTable;
     });
     for (const auto* entry : ordered) {
         const auto& table = *entry;

@@ -1,11 +1,11 @@
--- ADR-0272 Clip Volume. Pending assignment of the project schema minor.
+-- ADR-0272 Clip Volume, reserved schema 1.29.
+-- Apply with the Auto Fades fragment after the released 1.28 schema.
 --
 -- One versioned CBOR record per clip with authored points. Gain is in dB;
 -- increasing fractional frame coordinates refer to the forward original
 -- file. Trim, placement and Warp changes keep those file coordinates,
--- including when Auto-Warp changes the playback window. Absent row means
--- unit gain. No numeric format version is
--- assigned here, so this fragment is exercised through disposable fixtures.
+-- including when Auto-Warp changes the playback window. An absent row means
+-- unit gain. The development fixtures leave the production version unchanged.
 --
 -- The project marker tells older readers that ignoring these rows would
 -- change playback. Side-table triggers cover captured row edits, Undo/Redo

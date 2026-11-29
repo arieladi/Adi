@@ -11,8 +11,10 @@ namespace adi::clip_edit {
 /// Input coordinate, never an implicit conversion: 0 musical ticks, 1 ns.
 struct TimePoint {int base=0;std::int64_t value=0;};
 /// Rightmost endpoint for an anchored resize of measured, non-looping audio, in the clip's clock.
-/// A preexisting extension is left intact until the user trims it.
-[[nodiscard]] std::optional<TimePoint> audioResizeLimit(Store&,std::int64_t clipId,const edit::TimeMap&);
+/// Resize leaves a preexisting extension intact. Pass false to find the
+/// measured end of the source itself, including inside a silent extension.
+[[nodiscard]] std::optional<TimePoint> audioResizeLimit(Store&,std::int64_t clipId,const edit::TimeMap&,
+                                                        bool keepExistingExtension = true);
 struct PreparedEdit {
     bool ok=false;
     std::string error,sourceFile;

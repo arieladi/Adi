@@ -216,7 +216,8 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         OpenBackup,
         ConsolidateMidi,
         AudioEngine, // SC-385: Live's audio engine off and on, Ctrl+Alt+Shift+E: frees the interface
-        LastId = AudioEngine
+        ToggleClipVolumeCurve,
+        LastId = ToggleClipVolumeCurve
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();

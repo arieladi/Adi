@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/clip_image.hpp"
+#include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_volume.hpp"
 #include "adi/row_capture.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -11,14 +12,15 @@
 namespace adi::clip_edit {
 namespace {
 constexpr char pitchExtractions[]="clip_pitch_extractions";
-constexpr std::array<ChildTable,11> children={{
+constexpr std::array<ChildTable,12> children={{
     {"event_streams","id"},{"note_expression","id"},{"audio_clips","clip_id"},
     {"automation_data","id"},{"automation_segment_ranges","id"},{"clip_properties","clip_id"},{"clip_playback_details","clip_id"},{"clip_warp_fade_domains","clip_id"},
-    {"clip_pitch_edits","clip_id"},{pitchExtractions,"clip_id"},{clip_volume::kTable,"clip_id"}
+    {"clip_pitch_edits","clip_id"},{pitchExtractions,"clip_id"},{clip_volume::kTable,"clip_id"},
+    {clip_fade_shapes::kTable,"clip_id"}
 }};
 }
 std::span<const ChildTable> childTables(){return children;}
-bool tablePresent(SQLite::Database& db,const std::string& table) {
+bool tablePresent(const SQLite::Database& db,const std::string& table) {
     SQLite::Statement st(db,"SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name=? "
         "UNION ALL SELECT 1 FROM sqlite_temp_master WHERE type IN ('table','view') AND name=?");
     st.bind(1,table);st.bind(2,table);return st.executeStep();
@@ -68,12 +70,13 @@ Payload captureImage(OpContext& context,std::int64_t id) {
     for(const auto& child:children) {
         const bool present=tablePresent(context.db,child.table);
         const std::string_view table=child.table;
-        if(!present && (table=="clip_pitch_edits" || table==pitchExtractions || table==clip_volume::kTable))continue;
-        if(table==clip_volume::kTable) {
-            if(const auto envelope=detail::captureRow(context.db,child.table,child.key,id))
-                result["children"][child.table]=Payload::array({*envelope});
+        if(table==clip_volume::kTable || table==clip_fade_shapes::kTable) {
+            if(present)
+                if(const auto shape=detail::captureRow(context.db,child.table,child.key,id))
+                    result["children"][child.table]=Payload::array({*shape});
             continue;
         }
+        if(!present && (table=="clip_pitch_edits" || table==pitchExtractions))continue;
         auto& records=result["children"][child.table];records=Payload::array();
         if(!present)continue;
         SQLite::Statement st(context.db,"SELECT "+std::string(child.key)+" FROM "+child.table+" WHERE clip_id=? ORDER BY "+child.key);

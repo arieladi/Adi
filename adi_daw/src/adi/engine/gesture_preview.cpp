@@ -32,7 +32,7 @@ using TempoFor=std::function<std::vector<rows::TempoEvent>(const rows::Model&)>;
 const std::set<std::string> materialTables{
     "project","tracks","track_recording_options","mixer_strip","mixer_pan_settings","group_summing",
     "tempo_map","time_signature_map","tuning_systems","tuning_degrees","key_map","key_map_tunings","key_map_degrees",
-    "lanes","clips","clip_properties","clip_playback_details","clip_warp_fade_domains","clip_volume_envelopes","audio_clips","warp_markers",
+    "lanes","clips","clip_properties","clip_playback_details","clip_warp_fade_domains","clip_fade_shapes","clip_volume_envelopes","audio_clips","warp_markers",
     "event_streams","note_expression","automation_lanes","automation_data","automation_segment_ranges",
     "media_files","routing","plugin_refs","device_chains","devices","plugin_params","plugin_state",
     "device_panels","device_panel_params","device_expression_routes","markers","marker_details","remarks",

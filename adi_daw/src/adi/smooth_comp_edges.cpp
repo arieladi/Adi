@@ -3,7 +3,6 @@
 #include "adi/audio/progressive_decode.hpp"
 #include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
-#include "adi/clip_volume.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
@@ -21,50 +20,44 @@ namespace adi::clip_edit {
 namespace {
 constexpr std::int64_t smoothingNanos = 5'000'000;
 
-struct EdgeRamp {
+struct Interval {
     std::int64_t begin, end;
-    bool incoming;
 };
 
 struct CompClip {
     std::int64_t id, track, begin, end, audibleBegin, audibleEnd;
     std::int64_t originTick, offsetTick, offsetNanos = 0;
-    double firstFrame = 0, sourceFrames = 0, rate = 0;
-    bool reversed = false, authoredIn = false, authoredOut = false;
-    std::vector<WarpMarker> warp{};
-    std::vector<EdgeRamp> ramps{};
-
-    double frame(std::int64_t position, const edit::TimeMap &time) const {
-        if (warp.empty()) {
-            const auto phase = (static_cast<double>(position - begin) + static_cast<double>(offsetNanos)) * rate * 1e-9;
-            return firstFrame + std::clamp(reversed ? sourceFrames - 1.0 - phase : phase, 0.0, sourceFrames);
-        }
-        const auto phase = edit::addTime(time.ticks(position) - originTick, offsetTick);
-        const auto tick = reversed ? warp.back().tick - phase : phase;
-        const auto next = std::upper_bound(warp.begin() + 1, warp.end(), tick,
-            [](auto at, const WarpMarker &marker) { return at < marker.tick; });
-        const auto right = next == warp.end() ? next - 1 : next;
-        const auto &left = right[-1];
-        const double progress = static_cast<double>(tick - left.tick) / static_cast<double>(right->tick - left.tick);
-        const auto frameAtTick = std::lerp(static_cast<double>(left.sourceFrame), static_cast<double>(right->sourceFrame),
-                                           std::clamp(progress, 0.0, 1.0));
-        return firstFrame + std::clamp(frameAtTick - (reversed ? 1.0 : 0.0), 0.0, sourceFrames);
-    }
+    std::int64_t fadeInPeak = 0, fadeOutPeak = 0;
+    bool warped = false, authoredIn = false, authoredOut = false;
+    std::optional<Interval> rampIn, rampOut;
 };
 
-double compSourceRate(Store &store, const rows::Model &model, const rows::AudioClip &source) {
+double compSourceRate(const rows::Model &model, const rows::AudioClip &source, const std::filesystem::path &path) {
     const auto mediaRow = std::ranges::find(model.media, source.mediaId, &rows::Media::id);
     if (mediaRow == model.media.end()) throw std::runtime_error("A comp clip has no source media.");
     auto rate = mediaRow->sampleRate.value_or(0);
-    if (rate <= 0) {
-        std::string error;
-        const auto path = media::resolveMedia(media::projectFolder(store), media::mediaRow(store.db(), source.mediaId), error);
-        if (path.empty()) throw std::runtime_error(error.empty() ? "A comp clip's sample rate is unavailable." : error);
-        rate = audio::inspectPcm(path).sampleRate;
-    }
+    if (rate <= 0) rate = audio::inspectPcm(path).sampleRate;
     const auto pitched = audio::pitchedSampleRate(static_cast<double>(rate), source.transposeSemis);
     if (!std::isfinite(pitched) || pitched <= 0) throw std::runtime_error("A comp clip has an invalid source rate.");
     return pitched;
+}
+
+std::int64_t fadePeak(const CompClip &comp, const rows::Clip &clip, const edit::TimeMap &time, bool incoming) {
+    const auto side = incoming ? 1u : 2u;
+    if (comp.warped && clip.fadeClockTicks[side]) {
+        const auto tick = edit::addTime(comp.originTick, *clip.fadeClockTicks[side] - comp.offsetTick);
+        return std::clamp(tick <= comp.originTick ? comp.begin : time.nanos(tick), comp.begin, comp.end);
+    }
+    if (!comp.warped && clip.fadeClockNs[side]) {
+        const auto sourceOffset = comp.offsetNanos;
+        const auto position = edit::addTime(comp.begin, edit::addTime(*clip.fadeClockNs[side], -sourceOffset));
+        return std::clamp(position, comp.begin, comp.end);
+    }
+    const auto endTick = time.ticks(comp.end);
+    const auto width = std::clamp(incoming ? clip.fadeInTicks : clip.fadeOutTicks,
+                                  std::int64_t{}, std::max<std::int64_t>(0, endTick - comp.originTick));
+    if (width == 0) return incoming ? comp.begin : comp.end;
+    return std::clamp(time.nanos(incoming ? comp.originTick + width : endTick - width), comp.begin, comp.end);
 }
 
 CompClip captureCompClip(Store &store, const rows::Model &model, std::int64_t id, const edit::TimeMap &time) {
@@ -79,6 +72,16 @@ CompClip captureCompClip(Store &store, const rows::Model &model, std::int64_t id
         throw std::runtime_error("A selected comp clip has no audio source.");
     if (clip->loopEnabled)
         throw std::runtime_error("Unroll a looping clip before smoothing its comp edges.");
+    std::string mediaError;
+    const auto mediaRecord = media::mediaRow(store.db(), source->mediaId);
+    const auto storedPath = [&](const char *field) {
+        const auto &value = mediaRecord.at(field);
+        return value.is_null() ? std::filesystem::path{} : media::pathFromUtf8(value.get<std::string>());
+    };
+    const auto mediaPath = media::resolvePlaybackMedia(media::projectFolder(store), storedPath("rel_path"),
+        storedPath("abs_path_hint"), mediaRecord.at("orig_name").get<std::string>(),
+        mediaRecord.at("hash_blake3").get<std::string>(), mediaError);
+    if (mediaPath.empty()) throw std::runtime_error("A selected comp clip's source is unavailable.");
 
     const bool musical = clip->timeBase == 0;
     const auto position = musical ? clip->posTicks.value_or(0) : clip->posNs.value_or(0);
@@ -89,111 +92,81 @@ CompClip captureCompClip(Store &store, const rows::Model &model, std::int64_t id
     const auto end = musical ? time.nanos(last) : last;
     CompClip result{.id = id, .track = clip->trackId, .begin = begin, .end = end, .audibleBegin = begin, .audibleEnd = end,
                     .originTick = musical ? position : time.ticks(position), .offsetTick = clip->contentOffsetTicks,
-                    .firstFrame = static_cast<double>(source->srcStartFrames),
-                    .sourceFrames = static_cast<double>(source->srcLenFrames), .reversed = source->reverse,
+                    .warped = source->warpEnabled,
                     .authoredIn = clip->fadeInTicks > 0 || clip->fadeClockNs[0].has_value() || clip->fadeClockTicks[0].has_value(),
-                    .authoredOut = clip->fadeOutTicks > 0 || clip->fadeClockNs[2].has_value() || clip->fadeClockTicks[2].has_value()};
+                    .authoredOut = clip->fadeOutTicks > 0 || clip->fadeClockNs[2].has_value() || clip->fadeClockTicks[2].has_value(),
+                    .rampIn = {}, .rampOut = {}};
     if (source->warpEnabled) {
         if (!source->warpMarkers || result.offsetTick < 0) throw std::runtime_error("A comp clip's Warp map is unavailable.");
-        auto map = audio::readWarpMap(*source->warpMarkers, static_cast<std::uint64_t>(source->srcLenFrames));
+        const auto map = audio::readWarpMap(*source->warpMarkers, static_cast<std::uint64_t>(source->srcLenFrames));
         if (!map) throw std::runtime_error("A comp clip's Warp map is invalid.");
         const auto tail = std::min(map.markers.back().tick, clip->endMarkerTicks.value_or(map.markers.back().tick));
         result.audibleEnd = std::min(end, time.nanos(edit::addTime(result.originTick, std::max<std::int64_t>(0, tail - result.offsetTick))));
-        result.warp = std::move(map.markers);
     } else {
-        result.rate = compSourceRate(store, model, *source);
+        const auto rate = compSourceRate(model, *source, mediaPath);
         result.offsetNanos = clip->contentOffsetNs ? *clip->contentOffsetNs : time.duration(result.originTick, result.offsetTick);
-        auto tail = edit::nanosFromSeconds(result.sourceFrames / result.rate);
-        if (clip->sourceEndNs) tail = std::min(tail, *clip->sourceEndNs);
-        else if (clip->endMarkerTicks) tail = std::min(tail, time.duration(result.originTick, *clip->endMarkerTicks));
         const auto consumed = result.offsetNanos;
         if (consumed == std::numeric_limits<std::int64_t>::min()) throw std::runtime_error("A comp clip's source offset is out of range.");
+        auto tail = edit::nanosFromSeconds(static_cast<double>(source->srcLenFrames) / rate);
+        if (clip->sourceEndNs) tail = std::min(tail, *clip->sourceEndNs);
+        else if (clip->endMarkerTicks) tail = std::min(tail, time.duration(result.originTick, *clip->endMarkerTicks));
         if (consumed < 0) result.audibleBegin = edit::addTime(begin, -consumed);
         result.audibleEnd = std::min(end, edit::addTime(begin, edit::addTime(tail, -consumed)));
     }
+    result.fadeInPeak = fadePeak(result, *clip, time, true);
+    result.fadeOutPeak = fadePeak(result, *clip, time, false);
     return result;
 }
 
-double rampLevel(const EdgeRamp &ramp, std::int64_t at) noexcept {
-    const auto progress = std::clamp(static_cast<double>(at - ramp.begin) / static_cast<double>(ramp.end - ramp.begin), 0.0, 1.0);
-    const auto power = ramp.incoming ? progress : 1.0 - progress;
-    return power <= 0.0 ? clip_volume::kMinDb : 10.0 * std::log10(power);
+std::int64_t outgoingFloor(const CompClip &clip) {
+    return std::max(clip.audibleBegin, clip.rampIn ? clip.rampIn->end : clip.fadeInPeak);
 }
 
-void overlayRamp(clip_volume::Envelope &points, const CompClip &clip, const EdgeRamp &ramp, const edit::TimeMap &time) {
-    const auto altered = ramp.incoming ? clip.audibleBegin : clip.audibleEnd;
-    const auto unchanged = ramp.incoming ? ramp.end : ramp.begin;
-    const auto edgeFrame = clip.frame(altered, time);
-    const auto joinFrame = clip.frame(unchanged, time);
-    if (edgeFrame == joinFrame || clip_volume::decibels(points, edgeFrame) <= clip_volume::kMinDb) return;
-
-    // Keep authored curves outside the ramp, including hidden source material.
-    const auto direction = edgeFrame < joinFrame ? -1.0 : 1.0;
-    const auto border = std::clamp(edgeFrame + direction, clip.firstFrame, clip.firstFrame + clip.sourceFrames);
-    const auto original = points;
-    const auto lower = std::min(edgeFrame, joinFrame);
-    const auto upper = std::max(edgeFrame, joinFrame);
-    auto makePoint = [&](double frame) {
-        if (points.empty()) points.push_back({frame, 0.0});
-        else (void)clip_volume::subdivide(points, frame);
-    };
-    makePoint(border);
-    makePoint(joinFrame);
-    makePoint(edgeFrame);
-    const auto rampFrames = std::abs(clip.frame(ramp.end, time) - clip.frame(ramp.begin, time));
-    const auto intervals = static_cast<std::int64_t>(std::clamp(std::floor(rampFrames), 1.0, 32.0));
-    for (std::int64_t index = 0; index <= intervals; ++index) {
-        const auto at = ramp.begin + (ramp.end - ramp.begin) * index / intervals;
-        makePoint(clip.frame(at, time));
-    }
-    // Read the law in timeline time at these source points. Source maps are
-    // monotone for a nonrepeating clip, including reversed audio.
-    auto first = std::lower_bound(points.begin(), points.end(), lower,
-        [](const auto &point, double at) { return point.sourceFrame < at; });
-    auto last = std::upper_bound(first, points.end(), upper,
-        [](double at, const auto &point) { return at < point.sourceFrame; });
-    if (first == last) return;
-    const auto firstTime = std::min(altered, unchanged);
-    const auto lastTime = std::max(altered, unchanged);
-    const bool increasing = clip.frame(firstTime, time) < clip.frame(lastTime, time);
-    for (auto point = first; point != last; ++point) {
-        if (point->sourceFrame == joinFrame) continue;
-        auto left = firstTime;
-        auto right = lastTime;
-        while (left < right) {
-            const auto middle = left + (right - left) / 2;
-            const auto frame = clip.frame(middle, time);
-            if (increasing ? frame < point->sourceFrame : frame > point->sourceFrame) left = middle + 1;
-            else right = middle;
-        }
-        const auto gainDb = point->sourceFrame == edgeFrame ? clip_volume::kMinDb : rampLevel(ramp, left);
-        point->db = gainDb <= clip_volume::kMinDb ? clip_volume::kMinDb
-            : std::max(clip_volume::kMinDb, clip_volume::decibels(original, point->sourceFrame) + gainDb);
-        point->tension = 0.0;
-        point->curveSlice.reset();
-    }
-    if (first != points.begin() && first->sourceFrame != joinFrame) first[-1].curveSlice.reset();
-    if (last != points.begin() && last[-1].sourceFrame != joinFrame) last[-1].curveSlice.reset();
-    if (joinFrame == lower && first != last) {
-        first->curveSlice.reset();
-        first->tension = 0.0;
-    }
+std::int64_t incomingCeiling(const CompClip &clip) {
+    return std::min(clip.audibleEnd, clip.rampOut ? clip.rampOut->begin : clip.fadeOutPeak);
 }
 
 void addFallback(CompClip &clip, bool incoming) {
     if (incoming ? clip.authoredIn : clip.authoredOut) return;
-    const auto width = std::min(smoothingNanos, (clip.audibleEnd - clip.audibleBegin) / 2);
-    if (width <= 0) return;
-    if (incoming) clip.ramps.push_back({clip.audibleBegin, clip.audibleBegin + width, true});
-    else clip.ramps.push_back({clip.audibleEnd - width, clip.audibleEnd, false});
+    const auto room = incoming ? incomingCeiling(clip) - clip.audibleBegin : clip.audibleEnd - outgoingFloor(clip);
+    const auto width = std::min({smoothingNanos, room, (clip.audibleEnd - clip.audibleBegin) / 2});
+    if (width <= 0) throw std::runtime_error("A comp edge has no room for a short fade without changing another fade.");
+    if (incoming) clip.rampIn = Interval{clip.audibleBegin, clip.audibleBegin + width};
+    else clip.rampOut = Interval{clip.audibleEnd - width, clip.audibleEnd};
+}
+
+Payload fadeSide(const CompClip &clip, const edit::TimeMap &time, Interval interval, bool incoming) {
+    const auto beginTick = time.ticks(interval.begin);
+    const auto endTick = time.ticks(interval.end);
+    const auto source = [&](std::int64_t nanos, std::int64_t tick) {
+        return clip.warped ? edit::addTime(clip.offsetTick, tick - clip.originTick)
+                           : edit::addTime(clip.offsetNanos, nanos - clip.begin);
+    };
+    const auto first = source(interval.begin, beginTick);
+    const auto last = source(interval.end, endTick);
+    if (first < 0 || last <= first)
+        throw std::runtime_error("The comp ramp cannot be represented in the clip's source clock.");
+    const auto peak = incoming ? endTick - clip.originTick : time.ticks(clip.end) - beginTick;
+    return {{"ticks", peak}, {"curve", 3}, {"tension", nullptr}, {"shape", Payload::array()},
+            {"source", {{"base", clip.warped ? 0 : 1}, {"begin", first}, {"end", last}}}};
 }
 } // namespace
+
+std::optional<std::pair<std::int64_t, std::int64_t>> detail::playableCompSpan(
+    Store &store, const rows::Model &model, std::int64_t id, const edit::TimeMap &time) {
+    try {
+        const auto clip = captureCompClip(store, model, id, time);
+        if (clip.audibleBegin >= clip.audibleEnd) return {};
+        return std::pair{clip.audibleBegin, clip.audibleEnd};
+    } catch (const std::exception &) {
+        return {};
+    }
+}
 
 SmoothCompEdges prepareSmoothCompEdges(Store &store, std::span<const std::int64_t> clipIds) {
     SmoothCompEdges result;
     try {
         auto &db = store.db();
-        if (!db.tableExists(clip_volume::kTable)) throw std::runtime_error("Smooth Comp Edges requires the new project format.");
         std::optional<SQLite::Transaction> read;
         if (sqlite3_get_autocommit(db.getHandle()) != 0) read.emplace(db, SQLite::TransactionBehavior::DEFERRED);
         const auto *filename = sqlite3_db_filename(db.getHandle(), "main");
@@ -221,25 +194,34 @@ SmoothCompEdges prepareSmoothCompEdges(Store &store, std::span<const std::int64_
                 ++result.cutsWithoutOverlap;
                 addFallback(outgoing, false);
                 addFallback(incoming, true);
-            } else if (!outgoing.authoredOut && !incoming.authoredIn) {
-                const auto width = std::min(smoothingNanos, end - begin);
-                const auto center = begin + (end - begin - width) / 2;
-                outgoing.ramps.push_back({center, center + width, false});
-                incoming.ramps.push_back({center, center + width, true});
+            } else if (outgoing.authoredOut || incoming.authoredIn) {
+                ++result.cutsWithProtectedFades;
+                addFallback(outgoing, false);
+                addFallback(incoming, true);
+            } else {
+                const auto availableBegin = std::max(begin, outgoingFloor(outgoing));
+                const auto availableEnd = std::min(end, incomingCeiling(incoming));
+                if (availableEnd <= availableBegin)
+                    throw std::runtime_error("The comp overlap has no shared fade room without changing another fade.");
+                const auto width = std::min(smoothingNanos, availableEnd - availableBegin);
+                const auto center = availableBegin + (availableEnd - availableBegin - width) / 2;
+                outgoing.rampOut = incoming.rampIn = Interval{center, center + width};
                 ++result.crossfades;
             }
         }
 
-        if (result.crossfades == 0 && result.cutsWithoutOverlap == 0)
+        if (result.crossfades == 0 && result.cutsWithoutOverlap == 0 && result.cutsWithProtectedFades == 0)
             throw std::runtime_error("Select adjoining audio comp clips on the same track, with room to smooth their cuts.");
         for (const auto &clip : clips) {
-            if (clip.ramps.empty()) continue;
-            const auto original = clip_volume::read(store, clip.id);
-            auto points = original;
-            for (const auto &ramp : clip.ramps) overlayRamp(points, clip, ramp, time);
-            if (points == original) continue;
-            auto request = clip_volume::set(clip.id, points);
+            if (!clip.rampIn && !clip.rampOut) continue;
+            OpRequest request;
+            request.opType = "clip.setFades";
             request.label = "Smooth Comp Edges";
+            request.targetKind = "clip";
+            request.targetId = clip.id;
+            request.payload = {{"id", clip.id}};
+            if (clip.rampIn) request.payload["in"] = fadeSide(clip, time, *clip.rampIn, true);
+            if (clip.rampOut) request.payload["out"] = fadeSide(clip, time, *clip.rampOut, false);
             result.edit.requests.push_back(std::move(request));
         }
         result.edit.ok = true;

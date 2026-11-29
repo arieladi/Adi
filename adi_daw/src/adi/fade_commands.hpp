@@ -2,11 +2,23 @@
 #pragma once
 
 #include "adi/clip_commands.hpp"
+#include "adi/engine/clip_fade.hpp"
 
 namespace adi::clip_edit {
 
 enum class FadeRelation { SameLength, Graded, SameShare, ToPointer, ToNextClip };
 enum class FadeEdge { In, Out, Both };
+
+// Direct gestures and explicit menu choices are separate. The window feeds
+// the user's Shift preference into this seam once the setting is registered.
+constexpr FadeRelation fadeDragRelation(bool shift, FadeRelation shiftRelation = FadeRelation::Graded) noexcept {
+    if (!shift) return FadeRelation::SameLength;
+    return shiftRelation == FadeRelation::SameLength ? FadeRelation::Graded : shiftRelation;
+}
+
+[[nodiscard]] long double fadeGrade(std::int64_t at, std::int64_t first, std::int64_t last,
+                                    std::size_t distinctStarts, bool reversed) noexcept;
+[[nodiscard]] std::int64_t scaleFadeLength(std::int64_t length, long double factor) noexcept;
 
 struct FadeSideEdit {
     // Distances from the clip edge to the peak and zero handles, respectively.
@@ -14,6 +26,9 @@ struct FadeSideEdit {
     std::optional<TimePoint> length, start;
     std::optional<std::int64_t> curve;
     std::optional<double> tension;
+    // Normalized from silence to unity on either side. Empty clears the
+    // custom ramp and returns that side to the chosen legacy law.
+    std::optional<engine::FadeShape> shape{};
 };
 
 // These settings are also the value saved for Repeat Fade. Targets and the
@@ -22,8 +37,9 @@ struct FadeChange {
     std::optional<FadeSideEdit> in, out;
     FadeRelation relation = FadeRelation::SameLength;
     std::optional<TimePoint> pointer;
-    bool shift = false;
+    bool gradeReversed = false;
     bool onlyWithoutFades = false;
+    std::optional<FadeEdge> linkLengthsFrom;
 };
 
 struct FadeClipboard {

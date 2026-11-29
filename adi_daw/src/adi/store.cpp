@@ -244,6 +244,11 @@ const std::vector<MigrationStep>& migrationSteps() {
                  "clip_slots_validate_insert", "clip_slots_validate_update",
                  "clips_validate_session_insert", "clips_validate_session_update",
                  "scenes_delete_clips"}});
+        if constexpr (kUserVersion >= kFadeSchemaUserVersion)
+            released.push_back({kFadeSchemaUserVersion % 1000,
+                {"auto_fade_settings", "clip_volume_envelopes", "clip_volume_mark_essential",
+                 "clip_volume_unmark_essential", "clip_fade_shapes", "clip_fade_shapes_mark_essential",
+                 "clip_fade_shapes_unmark_essential"}});
         return released;
     }();
     return steps;
@@ -766,10 +771,15 @@ std::string Store::essentialExtensionProblem(int readerVersion) const {
                 readerVersion >= kSessionSchemaUserVersion && readerVersion >= minimum &&
                 rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())
                 continue;
-            if (ns == "org.adidaw.clip-volume" && key == "envelopes" && readerVersion >= minimum &&
-                rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull()) {
+            const char* fadeTable = nullptr;
+            if (ns == "org.adidaw.clip-volume" && key == "envelopes")
+                fadeTable = clip_volume::kTable;
+            else if (ns == "org.adidaw.clip-fade-shapes" && key == "shapes")
+                fadeTable = "clip_fade_shapes";
+            if (fadeTable && readerVersion >= minimum && rows.getColumn(3).getString() == "project" &&
+                rows.getColumn(4).isNull()) {
                 SQLite::Statement schema(*db_, "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?");
-                schema.bind(1, clip_volume::kTable);
+                schema.bind(1, fadeTable);
                 if (schema.executeStep())
                     continue;
             }

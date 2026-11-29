@@ -1652,3 +1652,33 @@ send (ADR-0245 d10). An absent row inherits the return's tap, or the row's
 legacy `pre_fader` where the return has no explicit choice; the migration adds
 only the empty table, so no existing send changes its sound. OPS.md
 `routing.setSendTap` has the edit and its undo.
+
+### Clip Volume and fades (reserved schema 1.29)
+
+`clip_volume_envelopes(clip_id,data)` belongs to an audio clip and is removed
+with it. The BLOB holds a versioned CBOR record of level points in increasing
+absolute, forward source-file frames. Placement, Warp, reverse, and trims
+preserve those coordinates. An absent row gives unity gain. Authored volume
+contributes to playback, Freeze, bounce, and export before track devices.
+
+The first envelope creates the essential project extension
+`org.adidaw.clip-volume/envelopes`. Deleting the last envelope removes the
+marker. The triggers also cover replacement, history replay, and clip deletion.
+Readers without envelope support warn before rendering or exporting.
+
+`clip_fade_shapes(clip_id,in_shape,out_shape)` stores an authored shape per
+side. Null uses that side's existing fade law. An absent row uses the
+existing laws on both sides. Deleting the clip removes its shape row. The
+first authored shape creates `org.adidaw.clip-fade-shapes/shapes` as a
+separate essential marker. It is removed when the last shape row is deleted.
+
+`auto_fade_settings` holds an optional project row at `id=0` with no track
+owner and optional track rows with `id=track_id`. The primary key allows one
+row per owner. Deleting a track removes its row. An absent track row inherits
+the project. Without a project row, fade in, fade out, and crossfade are all
+off. Policy rows also store the two positive lengths in milliseconds and the
+gain law. Auto Fades alter live Arrangement playback and leave clips and
+rendered audio untouched.
+
+The three tables are additive and start empty when the format is activated. The
+reserved SQL is exercised separately while the released format is below 1.29.

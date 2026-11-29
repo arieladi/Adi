@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
+#include "adi/clip_fade_shapes.hpp"
+#include "adi/fade_commands.hpp"
 #include "adi/ui/track_edits.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <tuple>
@@ -204,8 +208,120 @@ inline FadeEdit deleteFades(const SnapshotTracks &tracks, const std::vector<std:
         edit.refusal = "The selected clips have no fades to delete.";
     return edit;
 }
-// One fade dragged by its handle (manual 6.8): the same length, or the same curve, on the dragged
-// clip and every other selected audio clip, each kept inside its clip. One batch.
+struct FadeDragTarget {
+    std::int64_t clip;
+    engine::ClipFadeHandles handles;
+    engine::FadeShape bentShape{};
+};
+
+// Preview and release share the same plan, so a clamped or unchanged clip
+// never shows a move that the batch would leave out.
+inline std::vector<FadeDragTarget> planFadeDrag(const engine::Snapshot &snapshot,
+        std::span<const std::int64_t> selected, std::int64_t anchorId, bool in, bool start,
+        std::int64_t length, std::int64_t pointer, clip_edit::FadeRelation relation, bool reversed,
+        std::optional<double> tension, double bendDelta) {
+    struct Target {
+        const engine::ClipNode &clip;
+        const engine::TrackNode &track;
+        std::int64_t at;
+    };
+    std::vector<Target> targets;
+    std::set<std::int64_t> starts;
+    const auto timelineStart = [&](const engine::ClipNode &clip) {
+        if (clip.timeBase == 1 && clip.posNs) return *clip.posNs;
+        if (!snapshot.tempo) return clip.posTicks;
+        const auto ns = std::round(static_cast<long double>(snapshot.tempo->ticksToSeconds(clip.posTicks)) * 1e9L);
+        constexpr auto upper = std::numeric_limits<std::int64_t>::max();
+        return ns >= static_cast<long double>(upper) ? upper : static_cast<std::int64_t>(ns);
+    };
+    for (const auto &track : snapshot.tracks) {
+        if (!track) continue;
+        for (const auto &clip : track->clips) {
+            if (clip && clip->audio && clip->lengthTicks > 0 && std::ranges::find(selected, clip->id) != selected.end()) {
+                const auto at = timelineStart(*clip);
+                targets.push_back({*clip, *track, at});
+                starts.insert(at);
+            }
+        }
+    }
+    const auto anchor = std::ranges::find_if(targets, [anchorId](const Target &target) { return target.clip.id == anchorId; });
+    if (anchor == targets.end()) return {};
+    const auto share = static_cast<long double>(length) / static_cast<long double>(anchor->clip.lengthTicks);
+    std::vector<FadeDragTarget> result;
+    for (const auto &target : targets) {
+        const auto &clip = target.clip;
+        const auto old = fadeHandles(clip, in);
+        if (tension) {
+            if (old.peakTicks <= old.zeroTicks) continue;
+            if (clip.manualFadeShapes) {
+                auto shape = (*clip.manualFadeShapes)[in ? 0 : 1];
+                if (shape.size() >= 2) {
+                    const auto right = std::ranges::upper_bound(shape, 0.5, {}, &engine::FadeShapePoint::position);
+                    auto &segment = right[-1];
+                    const auto bent = std::clamp(segment.tension + bendDelta, -1., 1.);
+                    if (bent != segment.tension) {
+                        segment.tension = bent;
+                        result.push_back({clip.id, old, std::move(shape)});
+                    }
+                    continue;
+                }
+            }
+            const auto current = in ? clip.fadeInTension : clip.fadeOutTension;
+            if (current.value_or(0.) != *tension) result.push_back({clip.id, old});
+            continue;
+        }
+        std::int64_t requested = length;
+        using clip_edit::FadeRelation;
+        switch (relation) {
+        case FadeRelation::SameLength: break;
+        case FadeRelation::Graded:
+            requested = clip_edit::scaleFadeLength(length,
+                clip_edit::fadeGrade(target.at, *starts.begin(), *starts.rbegin(), starts.size(), reversed));
+            break;
+        case FadeRelation::SameShare:
+            requested = clip_edit::scaleFadeLength(clip.lengthTicks, share);
+            break;
+        case FadeRelation::ToNextClip: {
+            const engine::ClipNode *following = nullptr;
+            for (const auto &candidate : target.track.clips) {
+                if (candidate && candidate->laneId == clip.laneId && candidate->posTicks > clip.posTicks &&
+                    (!following || candidate->posTicks < following->posTicks)) following = candidate.get();
+            }
+            if (!following) continue;
+            requested = std::clamp(following->posTicks - clip.posTicks, std::int64_t{0}, clip.lengthTicks);
+            if (!in) requested = clip.lengthTicks - requested;
+            break;
+        }
+        case FadeRelation::ToPointer:
+            requested = std::clamp(pointer - clip.posTicks, std::int64_t{0}, clip.lengthTicks);
+            if (!in) requested = clip.lengthTicks - requested;
+            break;
+        }
+        const auto next = movedFadeHandle(clip, in, start, requested);
+        if (next != old) result.push_back({clip.id, next});
+    }
+    return result;
+}
+
+inline FadeEdit commitFadeDrag(std::span<const FadeDragTarget> targets, bool in, bool start,
+                               std::optional<double> tension) {
+    FadeEdit edit;
+    for (const auto &target : targets) {
+        const auto [zeroTicks, peakTicks] = target.handles;
+        const auto peak = !tension || zeroTicks > 0 ? std::optional{peakTicks} : std::nullopt;
+        const auto zero = start || zeroTicks > 0 ? std::optional{zeroTicks} : std::nullopt;
+        const char *label = tension ? "Change Fade Curve" : "Change Fade";
+        auto request = in ? fade_edits_detail::setFades(target.clip, peak, std::nullopt, label, tension, {}, zero)
+                          : fade_edits_detail::setFades(target.clip, std::nullopt, peak, label, {}, tension, {}, zero);
+        if (!target.bentShape.empty()) {
+            request.payload[in ? "in" : "out"] = {{"shape", clip_fade_shapes::payload(target.bentShape)}};
+        }
+        edit.ops.push_back(std::move(request));
+    }
+    return edit;
+}
+
+// Delete on the selected handle uses the same single-side request.
 inline FadeEdit dragFades(const SnapshotTracks &tracks, const std::vector<std::int64_t> &clips, bool in,
                           std::optional<std::int64_t> ticks, std::optional<double> tension, bool start = false) {
     FadeEdit edit;

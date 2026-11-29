@@ -38,6 +38,20 @@ using Envelope = std::vector<Point>;
 /// initialFrame. A saturated segment keeps its monotone Bezier tension.
 [[nodiscard]] Envelope moveLevel(std::span<const Point>, double deltaDb, double initialFrame);
 
+enum class CopyMode { FromStart, FitToClip };
+// Visible window in playback order. Reversed audio has a decreasing window.
+// The supplied file-frame rate determines the distance retained by FromStart.
+struct CopyWindow {
+    double firstFrame = 0, lastFrame = 0, framesPerSecond = 1;
+};
+struct CopyResult {
+    Envelope points;
+    std::size_t droppedPoints = 0;
+};
+/// Project the visible curve onto a new source. Use set() for each destination
+/// in one journal batch. A shorter destination reports omitted authored knots.
+[[nodiscard]] CopyResult copy(std::span<const Point>, CopyWindow source, CopyWindow destination, CopyMode);
+
 // Submit several requests together for a single undoable envelope edit.
 [[nodiscard]] OpRequest set(std::int64_t clipId, std::span<const Point>);
 [[nodiscard]] const OpDescriptor& operation();

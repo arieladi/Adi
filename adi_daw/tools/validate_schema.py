@@ -42,6 +42,8 @@ Checks, in order:
      file yields this schema, ignoring order and comments (ADR-0144).
   9b. The reserved Session schema adds only its own objects to the current
      schema and enforces Session clip ownership before its version is activated.
+  9c. The reserved fade schema is additive and keeps its ownership and
+     essential-marker rules, both before activation and in the released schema.
 """
 
 from __future__ import annotations
@@ -844,6 +846,103 @@ def main() -> int:
                 ok("reserved additions preserve the production version and enforce Session ownership")
         except (OSError, sqlite3.Error) as exc:
             fail(f"pending Session schema could not be validated: {exc}")
+
+    print("[9c] reserved fade schema 1.29 additions")
+    before_fades = fail.count  # type: ignore[attr-defined]
+    fade_minor = 29
+    fade_objects = {
+        "auto_fade_settings", "clip_volume_envelopes", "clip_fade_shapes",
+        "clip_volume_mark_essential", "clip_volume_unmark_essential",
+        "clip_fade_shapes_mark_essential", "clip_fade_shapes_unmark_essential",
+    }
+    try:
+        predecessor = SCHEMA if spec_minor < fade_minor else history / "schema-1.28.sql"
+        with sqlite3.connect(":memory:") as fades:
+            fades.executescript(predecessor.read_text(encoding="utf-8"))
+            before_objects = objects(fades)
+            before_version = fades.execute("PRAGMA user_version").fetchone()[0]
+            before_metadata = fades.execute("SELECT value FROM adi_meta WHERE key='schema_minor'").fetchone()
+            if any(name in fade_objects for _type, name, _table, _sql in before_objects):
+                fail("a released schema before 1.29 already contains reserved fade objects")
+            pending = SCHEMA.parent / "pending"
+            for name in ("auto-fades", "clip-volume", "fade-shapes"):
+                fades.executescript((pending / f"adr-0272-{name}.sql").read_text(encoding="utf-8"))
+            after_objects = objects(fades)
+            added = {name for _type, name, _table, _sql in after_objects - before_objects
+                     if not name.startswith("sqlite_")}
+            if not before_objects <= after_objects or added != fade_objects:
+                fail("the reserved fade step must only add its named tables and triggers")
+            if spec_minor >= fade_minor:
+                staged = {obj for obj in after_objects if obj[1] in fade_objects}
+                shipped = {obj for obj in cur_objects if obj[1] in fade_objects}
+                if staged != shipped:
+                    fail("the reserved fade DDL and activated schema differ")
+            if (fades.execute("PRAGMA user_version").fetchone()[0] != before_version or
+                    fades.execute("SELECT value FROM adi_meta WHERE key='schema_minor'").fetchone() != before_metadata):
+                fail("reserved fade SQL changed the released schema version or metadata")
+            for table in ("auto_fade_settings", "clip_volume_envelopes", "clip_fade_shapes"):
+                schema = fades.execute(f"PRAGMA table_list({table})").fetchone()
+                if schema is None or schema[5] != 1:
+                    fail(f"pending {table} is not STRICT")
+                if fades.execute(f"SELECT count(*) FROM {table}").fetchone()[0]:
+                    fail(f"the fade migration authors rows in {table}")
+
+            fades.executescript("""
+                INSERT INTO tracks(id,kind) VALUES (11,'audio'), (12,'audio');
+                INSERT INTO clips(id,track_id,kind,pos_ticks) VALUES (21,11,'audio',0), (22,12,'audio',0);
+                INSERT INTO auto_fade_settings VALUES
+                    (0,NULL,0,1,0,5,5,'equalPower'), (11,11,1,0,1,2,7,'equalGain');
+                INSERT INTO clip_volume_envelopes VALUES (21,X'00'), (22,X'00');
+                INSERT INTO clip_fade_shapes VALUES (21,X'01',NULL), (22,NULL,X'01');
+            """)
+
+            def reject_fade_edit(sql: str, explanation: str) -> None:
+                try:
+                    with fades:
+                        fades.execute(sql)
+                except sqlite3.IntegrityError:
+                    return
+                fail(explanation)
+
+            reject_fade_edit("INSERT INTO auto_fade_settings VALUES (12,NULL,0,0,0,5,5,'equalGain')",
+                             "Auto Fades accepted a duplicate project policy identity")
+            reject_fade_edit("INSERT INTO auto_fade_settings VALUES (12,11,0,0,0,5,5,'equalGain')",
+                             "Auto Fades accepted another track's identity")
+            reject_fade_edit("INSERT INTO auto_fade_settings VALUES (99,99,0,0,0,5,5,'equalGain')",
+                             "Auto Fades accepted an absent track")
+            reject_fade_edit("UPDATE auto_fade_settings SET in_milliseconds=1e999 WHERE id=0",
+                             "Auto Fades accepted an infinite length")
+            reject_fade_edit("UPDATE clip_fade_shapes SET in_shape=NULL WHERE clip_id=21",
+                             "a fade shape row accepted two absent sides")
+            reject_fade_edit("INSERT INTO clip_volume_envelopes VALUES (99,X'00')",
+                             "Clip Volume accepted an absent clip")
+            reject_fade_edit("INSERT INTO clip_fade_shapes VALUES (99,NULL,X'01')",
+                             "a fade shape accepted an absent clip")
+
+            def markers():
+                return set(fades.execute("SELECT ns,key FROM extensions WHERE criticality='essential'"))
+
+            volume_marker = ("org.adidaw.clip-volume", "envelopes")
+            shape_marker = ("org.adidaw.clip-fade-shapes", "shapes")
+            if markers() != {volume_marker, shape_marker}:
+                fail("authored volume and shape rows did not create independent essential markers")
+            with fades:
+                fades.execute("DELETE FROM tracks WHERE id=11")
+            policies = fades.execute("SELECT id FROM auto_fade_settings ORDER BY id").fetchall()
+            if policies != [(0,)] or markers() != {volume_marker, shape_marker}:
+                fail("track deletion did not preserve the project policy and remaining clip markers")
+            with fades:
+                fades.execute("DELETE FROM clip_volume_envelopes WHERE clip_id=22")
+            if markers() != {shape_marker}:
+                fail("deleting the last volume envelope did not clear only its own marker")
+            with fades:
+                fades.execute("DELETE FROM tracks WHERE id=12")
+            if markers() or fades.execute("PRAGMA foreign_key_check").fetchall():
+                fail("deleting the last authored shape left an essential marker or orphaned data")
+        if fail.count == before_fades:  # type: ignore[attr-defined]
+            ok("fade tables are additive, ownership cascades cleanly, and essential markers are independent")
+    except (OSError, sqlite3.Error) as exc:
+        fail(f"reserved fade schema could not be validated: {exc}")
 
     n = fail.count  # type: ignore[attr-defined]
     print()

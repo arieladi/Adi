@@ -80,9 +80,13 @@ public:
     /// as the render. A clip-level envelope follows this phase, independent
     /// of any overlapping grains or transient slices.
     [[nodiscard]] double sourceFrameAt(std::int64_t frame) const noexcept {
+        return sourceFrameAt(arrangement_, frame);
+    }
+
+    [[nodiscard]] double sourceFrameAt(Placement placement, std::int64_t frame) const noexcept {
         const auto* player = get();
         if (!player) return 0;
-        const auto view = clockView(arrangement_, lapAt(arrangement_, frame));
+        const auto view = clockView(placement, lapAt(placement, frame));
         const auto clock = view.clock();
         return player->sourceAtTick(clock.tickAtFrame(clock.context, static_cast<double>(view.processorFrame(frame))));
     }

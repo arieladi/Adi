@@ -144,10 +144,21 @@ const NoteExpressionsRead& clipNoteExpressions(const ClipProject& project) noexc
     return project.noteExpressions;
 }
 
+static bool sameStoredVolume(const ClipProject& a, const ClipProject& b, std::int64_t clipId) noexcept {
+    const auto left = a.volumeEnvelopes.find(clipId);
+    const auto right = b.volumeEnvelopes.find(clipId);
+    if (left == a.volumeEnvelopes.end()) return right == b.volumeEnvelopes.end();
+    return right != b.volumeEnvelopes.end() && left->second == right->second;
+}
+
+static bool sameSlotVolumes(const ClipProject& a, const ClipProject& b) noexcept {
+    return std::ranges::all_of(a.rows.slotClips, [&](const auto& clip) { return sameStoredVolume(a, b, clip.id); });
+}
+
 bool sameStoredLaunchSources(const ClipProject& a, const ClipProject& b) {
     return a.session && b.session && a.folder == b.folder && a.hints == b.hints &&
         a.rows.slotClips == b.rows.slotClips && a.rows.audioClips == b.rows.audioClips &&
-        a.rows.media == b.rows.media &&
+        a.rows.media == b.rows.media && sameSlotVolumes(a, b) &&
         std::ranges::equal(a.session->tracks(), b.session->tracks()) &&
         std::ranges::equal(a.session->scenes(), b.session->scenes()) &&
         std::ranges::equal(a.session->slots(), b.session->slots()) &&
@@ -174,14 +185,15 @@ bool sameStoredWarpSource(const ClipProject& a, const ClipProject& b, std::int64
     const auto left = std::ranges::find(a.rows.slotClips,id,&rows::Clip::id);
     const auto right = std::ranges::find(b.rows.slotClips,id,&rows::Clip::id);
     return left != a.rows.slotClips.end() && right != b.rows.slotClips.end() && left->gainDb == right->gainDb &&
-        sameStoredAudioBacking(a,b,id);
+        sameStoredAudioBacking(a,b,id) && sameStoredVolume(a,b,id);
 }
 
 bool sameLaunchSource(const ClipProject& a, const ClipProject& b) noexcept {
     if (!a.launchFiles || !b.launchFiles || a.launchFiles != b.launchFiles) return false;
     if (&a == &b) return true;
     if (!a.session || !b.session || a.folder != b.folder || a.hints != b.hints ||
-        a.rows.slotClips != b.rows.slotClips || a.rows.audioClips != b.rows.audioClips || a.rows.media != b.rows.media)
+        a.rows.slotClips != b.rows.slotClips || a.rows.audioClips != b.rows.audioClips ||
+        a.rows.media != b.rows.media || !sameSlotVolumes(a,b))
         return false;
     if (!std::ranges::equal(a.rows.tracks,b.rows.tracks,[](const auto& left, const auto& right) {
             return left.id == right.id && left.kind == right.kind;
@@ -358,6 +370,7 @@ struct Clip {
     std::int64_t loopBegin = 0, loopLength = 0, fadeIn = 0, fadeOut = 0;
     std::int64_t inCurve = 1, outCurve = 1;
     std::optional<double> inTension,outTension;
+    std::optional<FadeShapes> manualFadeShapes;
     std::array<std::optional<std::int64_t>,4> fadeClock;
     AutoFadeRamp automaticIn, automaticOut;
     bool authoredIn = false, authoredOut = false;
@@ -453,14 +466,20 @@ struct Clip {
     }
     template<typename V> V shaped(std::int64_t time,V gainValue)const noexcept {
         const auto local=time-start+offset;
-        const auto shape=[](std::int64_t progressed,std::int64_t width,std::int64_t curve,std::optional<double> tension) {
-            if(width==0)return progressed>=0?V{1}:V{0};
-            return clipFadeShape(static_cast<V>(progressed)/static_cast<V>(width),curve,tension);
+        const auto custom=[this](std::size_t side) -> std::span<const FadeShapePoint> {
+            if(!manualFadeShapes)return {};
+            const auto& points=(*manualFadeShapes)[side];
+            return {points.data(),points.size()};
         };
-        if(fadeClock[0])gainValue*=shape(local-*fadeClock[0],*fadeClock[1]-*fadeClock[0],inCurve,inTension);
-        else if(fadeIn>0)gainValue*=clipFadeShape(static_cast<V>(time-start)/static_cast<V>(fadeIn),inCurve,inTension);
-        if(fadeClock[2])gainValue*=shape(*fadeClock[3]-1-local,*fadeClock[3]-*fadeClock[2],outCurve,outTension);
-        else if(fadeOut>0)gainValue*=clipFadeShape(static_cast<V>(end-1-time)/static_cast<V>(fadeOut),outCurve,outTension);
+        const auto shape=[](std::int64_t progressed,std::int64_t width,std::int64_t curve,
+                            const std::optional<double>& tension,std::span<const FadeShapePoint> points) {
+            if(width==0)return progressed>=0?V{1}:V{0};
+            return clipFadeShape(static_cast<V>(progressed)/static_cast<V>(width),curve,tension,points);
+        };
+        if(fadeClock[0])gainValue*=shape(local-*fadeClock[0],*fadeClock[1]-*fadeClock[0],inCurve,inTension,custom(0));
+        else if(fadeIn>0)gainValue*=shape(time-start,fadeIn,inCurve,inTension,custom(0));
+        if(fadeClock[2])gainValue*=shape(*fadeClock[3]-1-local,*fadeClock[3]-*fadeClock[2],outCurve,outTension,custom(1));
+        else if(fadeOut>0)gainValue*=shape(end-1-time,fadeOut,outCurve,outTension,custom(1));
         if (!volumeEnvelope.empty())
             gainValue *= static_cast<V>(clip_volume::gain(
                 volumeEnvelope, static_cast<double>(volumeSourceStart) + volumeRelativeFrame(time)));
@@ -907,6 +926,7 @@ void configureClipFades(Clip& clip, const rows::Clip& row, bool warped, const Te
     clip.outCurve = row.fadeOutCurve;
     clip.inTension = row.fadeInTension;
     clip.outTension = row.fadeOutTension;
+    clip.manualFadeShapes = row.manualFadeShapes;
 }
 struct PitchComparison : Sequenced {
     const Clip* clip = nullptr;
@@ -1858,7 +1878,9 @@ public:
     const WarpClipPlayer& player() const noexcept override { return *clip_.streamingWarp; }
     std::uint16_t channels() const noexcept override { return clip_.channels; }
     int channelMode() const noexcept override { return clip_.mode; }
-    float gain() const noexcept override { return clip_.gain; }
+    float gain() const noexcept override { return clip_.gain * static_cast<float>(clip_.constantVolumeGain); }
+    std::span<const clip_volume::Point> volumeEnvelope() const noexcept override { return clip_.volumeEnvelope; }
+    double volumeSourceStart() const noexcept override { return static_cast<double>(clip_.volumeSourceStart); }
     std::uint32_t underrunSamples() const noexcept override { return clip_.underruns.load(std::memory_order_relaxed); }
     std::uint32_t readErrors() const noexcept override { return clip_.errors.load(std::memory_order_relaxed); }
     bool allPhasesPrimed() const noexcept override { return allPhasesPrimed_; }
@@ -2004,6 +2026,8 @@ static void appendLaunchSource(ClipProject& project, const ClipProject& original
     if (std::ranges::find(model.media, media->id, &rows::Media::id) == model.media.end()) model.media.push_back(*media);
     if (const auto hint = original.hints.find(media->id); hint != original.hints.end())
         project.hints.emplace(hint->first, hint->second);
+    if (const auto volume = original.volumeEnvelopes.find(authored.id); volume != original.volumeEnvelopes.end())
+        project.volumeEnvelopes.emplace(authored.id, volume->second);
 
     auto source = authored;
     source.trackId = sourceTrack;
@@ -2081,6 +2105,8 @@ static LaunchAudioClip prepareStreamingLaunchClip(const ClipProject& project, co
     plan.transposeSemis=mode==audio::WarpMode::RePitch?0.0:audioRow.transposeSemis;
     LaunchWarpMedia prepared{clock,std::move(plan),std::move(markers.markers),input.wav.sampleRate(),
         nativeChannels,static_cast<int>(audioRow.channelMode),static_cast<float>(std::pow(10.0,clip.gainDb/20.0)),endTick};
+    if (const auto volume = project.volumeEnvelopes.find(clip.id); volume != project.volumeEnvelopes.end())
+        prepared.volumeEnvelope = volume->second;
     return LaunchAudioClip::fromWarp(clip.id,channels,static_cast<std::uint64_t>(referenceFrames),
                                      std::move(prepared),std::move(pcm));
 }
@@ -2337,7 +2363,8 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
                                 priorSlot->physicalLoopBeginFrame == prepared.physicalLoopBeginFrame &&
                                 priorSlot->physicalLoopEndFrame == prepared.physicalLoopEndFrame &&
                                 priorClip != priorClips.end() && *priorClip == *clip &&
-                                sameStoredAudioBacking(*priorPinnedPages.source,original,clip->id)) {
+                                sameStoredAudioBacking(*priorPinnedPages.source,original,clip->id) &&
+                                sameStoredVolume(*priorPinnedPages.source,original,clip->id)) {
                                 // Share the warm reader only for this unchanged
                                 // slot. Only the selected graph calls read().
                                 pcm.push_back(*prior);

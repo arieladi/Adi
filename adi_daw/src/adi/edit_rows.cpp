@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/edit_rows.hpp"
+#include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_volume.hpp"
 #include "adi/row_capture.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -20,7 +21,8 @@ constexpr auto specs = std::to_array<RowSpec>({
     {"tempo_map","id"},{"time_signature_map","id"},{"key_map","id"},{"markers","id"},
     {"marker_details","marker_id"},{"project","id"},{"arranger_sections","id"},
     {"key_map_tunings","key_map_id"},{"key_map_degrees","key_map_id","degree"},{"arranger_chain","id"},
-    {"clip_pitch_edits","clip_id"},{"clip_pitch_extractions","clip_id"},{clip_volume::kTable,"clip_id"}
+    {"clip_pitch_edits","clip_id"},{"clip_pitch_extractions","clip_id"},{clip_volume::kTable,"clip_id"},
+    {clip_fade_shapes::kTable,"clip_id"}
 });
 std::string sqlName(const std::string& value) {
     std::string result="\"";for(char c:value){result+=c;if(c=='"')result+=c;}return result+'"';

@@ -3,6 +3,8 @@
 #include "adi/engine/snapshot.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/engine/clip_details.hpp"
+#include "adi/clip_fade_shapes.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/freeze_groups.hpp"
 #include "adi/track_recording.hpp"
 #include "adi/freeze_state.hpp"
@@ -48,12 +50,13 @@ bool same(const ClipNode& a, const ClipNode& b) {
            a.muted == b.muted && a.gainDb == b.gainDb && a.color == b.color && a.fadeInTicks==b.fadeInTicks &&
            a.fadeOutTicks==b.fadeOutTicks && a.fadeInCurve==b.fadeInCurve && a.fadeOutCurve==b.fadeOutCurve &&
            a.fadeInTension==b.fadeInTension && a.fadeOutTension==b.fadeOutTension &&
+           a.manualFadeShapes==b.manualFadeShapes &&
            a.contentOffsetTicks==b.contentOffsetTicks && a.loopEnabled==b.loopEnabled &&
            a.loopStartTicks==b.loopStartTicks && a.loopLengthTicks==b.loopLengthTicks &&
            a.contentOffsetNs==b.contentOffsetNs && a.loopBeginNs==b.loopBeginNs &&
            a.loopEndNs==b.loopEndNs && a.sourceEndNs==b.sourceEndNs && a.fadeClockNs==b.fadeClockNs && a.fadeClockTicks==b.fadeClockTicks &&
            a.audio == b.audio && a.fadeInHandles == b.fadeInHandles && a.fadeOutHandles == b.fadeOutHandles &&
-           a.controllers == b.controllers && a.midiPreview == b.midiPreview;
+           a.controllers == b.controllers && a.midiPreview == b.midiPreview && a.volumeCurve == b.volumeCurve;
 }
 
 MidiClipPreview readMidiBars(const SQLite::Column& blob) {
@@ -265,8 +268,8 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
         }
     }
 
-    struct FadeShape {std::optional<double> in,out;std::optional<std::int64_t> offset,loopBegin,loopLength,end;std::array<std::optional<std::int64_t>,4> clock{},warpClock{};};
-    std::map<std::int64_t,FadeShape> fadeShapes;
+    struct FadeGeometry {std::optional<double> in,out;std::optional<std::int64_t> offset,loopBegin,loopLength,end;std::array<std::optional<std::int64_t>,4> clock{},warpClock{};};
+    std::map<std::int64_t,FadeGeometry> fadeShapes;
     try {
         SQLite::Statement st(db,"SELECT clip_id,in_tension,out_tension,content_offset_ns,loop_begin_ns,loop_end_ns,source_end_ns,in_begin_ns,in_end_ns,out_begin_ns,out_end_ns FROM clip_playback_details");
         while(st.executeStep()) {
@@ -289,6 +292,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
         }
     } catch(const std::exception&) {}
 
+    auto manualFadeShapes = clip_fade_shapes::readProject(db);
     // Source metadata only: no pool peaks, decoding or filesystem work while
     // rebuilding a frame. Waveform data is read/built by media/peaks off-thread.
     std::map<std::int64_t,AudioClipSource> audioSources;
@@ -322,6 +326,12 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     using ClipList = std::vector<std::shared_ptr<const ClipNode>>;
     struct ClipRows { ClipList main, takes; };
     std::map<std::int64_t, ClipRows> clipsByTrack;
+    std::map<std::int64_t, clip_volume::Envelope> volumeCurves;
+    try {
+        volumeCurves = clip_volume::readProject(store);
+    } catch (const std::exception&) {
+        // A failed optional projection leaves the Arrangement's clips available.
+    }
     std::map<std::int64_t, MidiClipPreview> midiContents;
     try {
         SQLite::Statement notes(db, "SELECT e.clip_id,e.data FROM event_streams e JOIN clips c ON c.id=e.clip_id "
@@ -362,6 +372,8 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 c.loopEndNs=it->second.loopLength;c.sourceEndNs=it->second.end;c.fadeClockNs=it->second.clock;c.fadeClockTicks=it->second.warpClock;
             }
             if(const auto source=audioSources.find(c.id);source!=audioSources.end())c.audio=source->second;
+            if(const auto shapes=manualFadeShapes.find(c.id);shapes!=manualFadeShapes.end())
+                c.manualFadeShapes.emplace(std::move(shapes->second));
             const auto linear=[&](int column)->std::optional<std::int64_t> {
                 return st.getColumn(column).isNull()?std::nullopt:std::optional{st.getColumn(column).getInt64()};
             };
@@ -389,6 +401,11 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             auto& rows = clipsByTrack[trackId];
             auto& destination = c.laneId ? rows.takes : rows.main;
             const auto prev = prevClips.find(c.id);
+            if (const auto points = volumeCurves.find(c.id); points != volumeCurves.end() && !points->second.empty()) {
+                const auto prior = prev != prevClips.end() ? prev->second->volumeCurve : nullptr;
+                c.volumeCurve = prior && *prior == points->second ? prior
+                    : std::make_shared<const clip_volume::Envelope>(std::move(points->second));
+            }
             if (st.getColumn(17).getString() == "midi") {
                 MidiClipPreview preview;
                 if (const auto notes = midiContents.find(c.id); notes != midiContents.end()) preview = std::move(notes->second);

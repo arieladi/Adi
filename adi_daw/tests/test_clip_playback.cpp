@@ -3,7 +3,10 @@
 #include "adi/engine/session.hpp"
 #include "adi/engine/audio_recording.hpp"
 #include "adi/engine/clip_fade.hpp"
+#include "adi/engine/clip_playback.hpp"
 #include "adi/clip_commands.hpp"
+#include "adi/clip_fade_shapes.hpp"
+#include "adi/clip_fade_shapes_schema_sql.hpp"
 #include "adi/digest.hpp"
 #include "adi/clip_volume.hpp"
 #include "adi/clip_volume_schema_sql.hpp"
@@ -20,6 +23,7 @@
 #include "adi/media/blake3.hpp"
 #include "adi/render/freeze_capture.hpp"
 #include "adi/store.hpp"
+#include "adi/store_rows.hpp"
 #include "adi/ops.hpp"
 #include "adi/ui/audio_drop.hpp"
 #include "adi/ui/tempo_edits.hpp"
@@ -650,6 +654,43 @@ void editedFades() {
               "undo restores both offset fade envelopes sample exactly");
     }
 }
+void manualShapePlayback() {
+    Fixture fixture(48000, 2, 1024, -1);
+    auto& store=*fixture.store;
+    auto& db=store.db();
+    if(!db.tableExists(clip_fade_shapes::kTable))
+        db.exec(std::string(kClipFadeShapesSchemaSql));
+    fixture.add(1,0,480,0,480);
+    const engine::FadeShape incoming{{0,0,0}, {0.25,0.1,0.72}, {0.5,0.2,-0.5}, {1,1,0}};
+    const engine::FadeShape outgoing{{0,0,0}, {0.5,0.75,0}, {1,1,0}};
+    const auto authoredSide = [](const engine::FadeShape& points,std::int64_t begin,std::int64_t end) {
+        return Payload{{"source",{{"base",1},{"begin",ns(begin)},{"end",ns(end)}}},
+                       {"shape",clip_fade_shapes::payload(points)}};
+    };
+    OpRequest request;
+    request.opType="clip.setFades";
+    request.payload={{"id",1},{"in",authoredSide(incoming,0,120)},{"out",authoredSide(outgoing,360,480)}};
+    const auto changed=OpJournal(store).commit(request);
+    if(!changed.ok)throw std::runtime_error(changed.error);
+    fixture.load(512);
+    const auto heard=fixture.render(480);
+    check(std::abs(heard[60]-0.1f)<1e-6f && heard[240]==0.5f &&
+          std::abs(heard[419]-0.375f)<1e-6f && heard[479]==0.0f,
+          "manual fade-in and fade-out use their independent custom points while playing");
+
+    const auto material=rows::readModel(store);
+    const auto output=fixture.dir.path()/"written-fades.wav";
+    writeClipFadesIntoSource(material.clips.front(),material.audioClips.front(),
+                             TempoMap::fromRows(material.tempo),fixture.dir.path()/"audio.wav",output);
+    audio::WavReader rendered(output);
+    std::array<float,960> pcm{};
+    const bool loaded=rendered.read(pcm.data(),480)==480;
+    bool same=loaded;
+    for(std::size_t frame=0;same && frame<480;++frame)
+        same=std::abs(pcm[frame*2]-heard[frame])<1e-6f;
+    check(same,"Write Fades renders exactly the custom ramp heard during playback");
+}
+
 void shortenedFade() {
     for (const int start : {0, 400}) {
         Fixture f(48000, 2, 4000, -1);
@@ -2337,9 +2378,15 @@ void smoothCompEdges() {
     f.store->db().exec("UPDATE media_files SET sample_rate=48000,frames=100000 WHERE id=1;"
                        "INSERT INTO lanes(id,track_id,ord,kind,name) VALUES(71,1,0,'take','Take');"
                        "UPDATE clips SET lane_id=71 WHERE id=4");
+    const auto verifiedMedia = media::blake3File(f.dir.path() / "audio.wav");
+    if (!verifiedMedia) throw std::runtime_error("cannot hash comp fixture media");
+    SQLite::Statement rememberMedia(f.store->db(), "UPDATE media_files SET hash_blake3=? WHERE id=1");
+    rememberMedia.bind(1, verifiedMedia.hex);
+    rememberMedia.exec();
     const auto selected = std::array<std::int64_t, 3>{3, 1, 2};
-    check(!clip_edit::prepareSmoothCompEdges(*f.store, selected).edit.ok,
-          "older projects can still comp without the optional smoothing table");
+    const auto withoutVolume = clip_edit::prepareSmoothCompEdges(*f.store, selected);
+    check(withoutVolume.edit.ok && withoutVolume.edit.requests.size() == 3,
+          "Smooth Comp Edges prepares stored fades without the optional clip volume table");
     std::ifstream sql(ADI_SMOOTH_COMP_SCHEMA_PATH);
     if (!sql) throw std::runtime_error("cannot open staged clip volume schema");
     f.store->db().exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
@@ -2356,28 +2403,49 @@ void smoothCompEdges() {
     check(smooth.edit.ok && smooth.crossfades == 1 && smooth.cutsWithoutOverlap == 1 && smooth.edit.requests.size() == 3 &&
               clip_edit::commitPrepared(*f.store, smooth.edit).ok,
           "one Smooth Comp Edges submission handles a true overlap and reports a touching cut separately");
-    const auto outgoing = clip_volume::read(*f.store, 1);
-    const auto middle = clip_volume::read(*f.store, 2);
-    const auto incoming = clip_volume::read(*f.store, 3);
-    const auto outMid = clip_volume::gain(outgoing, 500);
-    const auto inMid = clip_volume::gain(middle, 2100);
-    check(outMid > 0.69 && outMid < 0.72 && inMid > 0.69 && inMid < 0.72 &&
-              std::abs(outMid * outMid + inMid * inMid - 1.0) < 0.02,
-          "the authored equal-power ramps share the audible overlap using absolute source frames");
-    check(clip_volume::gain(middle, 2600) < 0.001 && clip_volume::gain(incoming, 4000) == 0.0 &&
-              clip_volume::decibels(incoming, 4380) == clip_volume::decibels(authored, 4380),
-          "the touching cut has edge ramps and keeps the existing Bezier curve outside the new fade");
+    auto &db = f.store->db();
+    check(db.execAndGet("SELECT out_begin_ns FROM clip_playback_details WHERE clip_id=1").getInt64() == ns(400) &&
+              db.execAndGet("SELECT out_end_ns FROM clip_playback_details WHERE clip_id=1").getInt64() == ns(600) &&
+              db.execAndGet("SELECT in_begin_ns FROM clip_playback_details WHERE clip_id=2").getInt64() == 0 &&
+              db.execAndGet("SELECT in_end_ns FROM clip_playback_details WHERE clip_id=2").getInt64() == ns(600) - ns(400),
+          "the equal-power fade sides pin the same overlap at each clip's own source origin");
+    check(clip_volume::read(*f.store, 1).empty() && clip_volume::read(*f.store, 2).empty() &&
+              clip_volume::read(*f.store, 3) == authored,
+          "comp smoothing preserves the independent authored Bezier curve exactly");
+    f.load(2048);
+    const auto rendered = f.render(1600);
+    check(rendered[499] > 0.70f && rendered[499] < 0.71f && rendered[999] == 0.0f && rendered[1000] == 0.0f,
+          "playback blends the overlap and applies short edge ramps at the touching cut");
     check(f.store->db().execAndGet("SELECT pos_ns FROM clips WHERE id=2").getInt64() == ns(400) &&
               f.store->db().execAndGet("SELECT length_ns FROM clips WHERE id=2").getInt64() == ns(600),
           "smoothing leaves clip geometry unchanged");
     const auto repeated = clip_edit::prepareSmoothCompEdges(*f.store, selected);
     check(repeated.edit.ok && repeated.edit.requests.empty(), "repeating Smooth Comp Edges makes no new step");
+    const auto smoothed = digestProject(*f.store).text;
     History history(*f.store);
     const auto step = history.nextUndo();
     check(step && step->label == "Smooth Comp Edges" && step->opCount == 3 && history.undo().ok &&
-              clip_volume::read(*f.store, 1).empty() && clip_volume::read(*f.store, 2).empty() &&
-              clip_volume::read(*f.store, 3) == authored && history.redo().ok && clip_volume::read(*f.store, 2) == middle,
-          "one Undo restores all prior envelopes and Redo restores the exact smoothed points");
+              db.execAndGet("SELECT SUM(fade_in_ticks+fade_out_ticks) FROM clips WHERE id IN (1,2,3)").getInt64() == 0 &&
+              clip_volume::read(*f.store, 3) == authored && history.redo().ok && digestProject(*f.store).text == smoothed,
+          "one Undo restores all prior fade sides and Redo restores the exact smoothed state");
+    check(history.undo().ok, "restore the unsmoothed comp before adding an explicit fade");
+    OpRequest protectedFade;
+    protectedFade.opType = "clip.setFades";
+    protectedFade.payload = {{"id", 1}, {"out", {{"ticks", textproj::kPPQ / 250}, {"curve", 2}}}};
+    check(OpJournal(*f.store).commit(protectedFade).ok, "author a protected fade in the overlap");
+    const std::array<std::int64_t, 2> join{1, 2};
+    const auto protectedJoin = clip_edit::prepareSmoothCompEdges(*f.store, join);
+    check(protectedJoin.edit.ok && protectedJoin.cutsWithProtectedFades == 1 && protectedJoin.crossfades == 0 &&
+              protectedJoin.edit.requests.size() == 1 && clip_edit::commitPrepared(*f.store, protectedJoin.edit).ok &&
+              db.execAndGet("SELECT fade_in_ticks FROM clips WHERE id=2").getInt64() > 0 &&
+              db.execAndGet("SELECT fade_out_curve FROM clips WHERE id=1").getInt() == 2,
+          "Smooth Comp Edges keeps an authored fade and smooths just the available side of the join");
+    check(history.undo().ok && history.undo().ok, "restore the cut before testing an occupied opposite fade");
+    protectedFade.payload = {{"id", 1}, {"in", {{"ticks", textproj::kPPQ / 40}, {"curve", 2}}}};
+    check(OpJournal(*f.store).commit(protectedFade).ok, "a fade in can occupy the first clip's whole span");
+    const auto noRoom = clip_edit::prepareSmoothCompEdges(*f.store, join);
+    check(!noRoom.edit.ok && noRoom.edit.requests.empty() && noRoom.edit.error.find("no shared fade room") != std::string::npos,
+          "smoothing refuses a crossfade that would alter the other fade side");
 }
 }
 int main(int argc,char** argv) {
@@ -2395,7 +2463,7 @@ int main(int argc,char** argv) {
             volumeEnvelopePlayback();croppedVolumeEnvelopePlayback();warpedVolumeEnvelopePlayback();
             offlineVolumeEnvelopePlayback();
         }
-        if(only=="all" || only=="fades"){editedFades();shortenedFade();resizeClampsFades();}
+        if(only=="all" || only=="fades"){editedFades();manualShapePlayback();shortenedFade();resizeClampsFades();}
         if(only=="all" || only=="auto-fades")automaticFades();
         if(only=="all" || only=="smooth-comp-edges")smoothCompEdges();
         if(only=="all" || only=="split"){splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}

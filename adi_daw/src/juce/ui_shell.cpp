@@ -419,6 +419,7 @@ const StableEntry *stableEntry(int id) noexcept {
         {"file.open-backup", "File"}, // OpenBackup
         {"edit.consolidate", "Edit"}, // ConsolidateMidi
         {"options.audio-engine", "Options"}, // AudioEngine
+        {"arrangement.clip-volume-curve", "Arrangement"}, // ToggleClipVolumeCurve
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -668,7 +669,8 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Toggle Favorite", "Toggle Red Collection",
                                   "Toggle Orange Collection", "Toggle Yellow Collection", "Toggle Green Collection",
                                   "Toggle Blue Collection", "Toggle Purple Collection", "Toggle Gray Collection",
-                                  "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off"};
+                                  "Reverse Clip(s)", "Lock Envelopes", "Open Backup...", "Consolidate", "Audio Engine On/Off",
+                                  "Show or Hide Clip Volume Curve"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -745,6 +747,11 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         // SC-385: Live's Ctrl+Alt+Shift+E (Cmd+Alt+Shift+E): the audio engine off, freeing the interface for
         // another program or stopping a howl, and on again.
         info.addDefaultKeypress('e', cmd | alt | shift);
+        break;
+    case ToggleClipVolumeCurve:
+        info.addDefaultKeypress('v', alt | shift);
+        info.setActive(active_ != nullptr && active_->arrangement.isVisible() &&
+                       active_->arrangement.canvas.canToggleSelectedClipVolumeCurve());
         break;
     case SwitchDetailView:
         info.addDefaultKeypress(juce::KeyPress::tabKey, shift);
@@ -7145,6 +7152,8 @@ bool AdiRootComponent::command(int id) {
         return splitAtMarker();
     case AppCommands::ReverseAudio:
         return reverseAudio();
+    case AppCommands::ToggleClipVolumeCurve:
+        return arrangement.isVisible() && arrangement.canvas.toggleSelectedClipVolumeCurve();
     case AppCommands::CutTime:
     case AppCommands::CopyTime:
     case AppCommands::PasteTime:

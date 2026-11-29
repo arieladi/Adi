@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/fade_commands.hpp"
+#include "adi/clip_fade_shapes.hpp"
+#include "adi/clip_image.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/row_capture.hpp"
@@ -17,6 +19,26 @@
 #include <tuple>
 
 namespace adi::clip_edit {
+
+long double fadeGrade(std::int64_t at, std::int64_t first, std::int64_t last,
+                      std::size_t distinctStarts, bool reversed) noexcept {
+    if (first >= last || distinctStarts < 2) return 1.L;
+    const auto distance = [](std::int64_t from, std::int64_t to) {
+        return static_cast<long double>(static_cast<std::uint64_t>(to) - static_cast<std::uint64_t>(from));
+    };
+    const auto bounded = std::clamp(at, first, last);
+    const auto offset = reversed ? distance(bounded, last) : distance(first, bounded);
+    const auto fraction = offset / distance(first, last);
+    const auto initial = 1.L / static_cast<long double>(distinctStarts);
+    return initial + (1.L - initial) * fraction;
+}
+
+std::int64_t scaleFadeLength(std::int64_t length, long double factor) noexcept {
+    if (factor >= 1) return length;
+    const auto scaled = std::round(static_cast<long double>(length) * std::max(0.L, factor));
+    return scaled >= static_cast<long double>(length) ? length : static_cast<std::int64_t>(scaled);
+}
+
 namespace {
 constexpr std::size_t musical = 0, linear = 1;
 constexpr std::size_t fadeIn = 0, fadeOut = 1;
@@ -34,6 +56,7 @@ struct Fade {
     Handles handles;
     std::int64_t curve = 1;
     std::optional<double> tension;
+    engine::FadeShape shape{};
     bool operator==(const Fade &) const = default;
 };
 struct StoredFade {
@@ -149,11 +172,13 @@ std::optional<Clip> readClip(Store &store, const edit::TimeMap &time, std::int64
     constexpr std::array tickKeys{"fade_in_ticks", "fade_out_ticks"};
     constexpr std::array curveKeys{"fade_in_curve", "fade_out_curve"};
     constexpr std::array tensionKeys{"in_tension", "out_tension"};
+    auto shapes = clip_fade_shapes::read(db, id);
     constexpr std::array beginKeys{"in_begin", "out_begin"}, endKeys{"in_end", "out_end"};
     for (std::size_t side : {fadeIn, fadeOut}) {
         auto &saved = clip.fades[side];
         saved.ticks = detail::signedInteger(row->at(tickKeys[side]));
         saved.fade.curve = detail::signedInteger(row->at(curveKeys[side]));
+        saved.fade.shape = std::move(shapes[side]);
         if (const auto value = play.find(tensionKeys[side]); value != play.end() && !value->is_null())
             saved.fade.tension = value->get<double>();
         const auto suffix = sourceBase == musical ? "_ticks" : "_ns";
@@ -205,11 +230,6 @@ PreparedEdit prepare(Store &store, Plan &&plan) {
     return result;
 }
 
-std::int64_t scale(std::int64_t value, long double factor) {
-    if (factor >= 1) return value;
-    const auto scaled = std::round(static_cast<long double>(value) * std::max(0.L, factor));
-    return scaled >= static_cast<long double>(value) ? value : static_cast<std::int64_t>(scaled);
-}
 void validateShape(std::optional<std::int64_t> curve, std::optional<double> tension) {
     if ((curve && (*curve < 0 || *curve > 5)) || (tension && (!std::isfinite(*tension) || std::abs(*tension) > 1)))
         throw std::runtime_error("Choose a valid fade curve and a finite tension in -1..1.");
@@ -241,6 +261,8 @@ void appendFade(PreparedEdit &result, const edit::TimeMap &time, const Clip &cli
         if (source) edit["source"] = {{"base", clip.sourceBase}, {"begin", source->begin}, {"end", source->end}};
         if (next.tension != old.fade.tension)
             edit["tension"] = next.tension ? Payload(*next.tension) : Payload{};
+        if (next.shape != old.fade.shape)
+            edit["shape"] = clip_fade_shapes::payload(next.shape);
         payload[side == fadeIn ? "in" : "out"] = std::move(edit);
     }
     if (payload.size() == 1) return;
@@ -289,12 +311,12 @@ std::int64_t sharedLength(const Clip &clip, const edit::TimeMap &time, std::size
     case FadeRelation::SameLength:
         break;
     case FadeRelation::Graded:
-        wanted.value = scale(wanted.value, sharing.grade);
+        wanted.value = scaleFadeLength(wanted.value, sharing.grade);
         break;
     case FadeRelation::SameShare: {
         const auto span = sharing.anchor.placement[base].length();
         const auto share = span > 0 ? static_cast<long double>(wanted.value) / static_cast<long double>(span) : 0.L;
-        wanted.value = scale(clip.placement[base].length(), share);
+        wanted.value = scaleFadeLength(clip.placement[base].length(), share);
         break;
     }
     case FadeRelation::ToPointer: {
@@ -320,7 +342,7 @@ void fitFades(const Clip &clip, Changes &changes, const std::array<bool, 2> &mov
         if (in.peak > span - out.peak) {
             const auto factor = static_cast<long double>(span) /
                 (static_cast<long double>(in.peak) + static_cast<long double>(out.peak));
-            clampHandles(in, scale(in.peak, factor));
+            clampHandles(in, scaleFadeLength(in.peak, factor));
             clampHandles(out, std::min(out.peak, span - in.peak));
         }
     } else {
@@ -330,11 +352,33 @@ void fitFades(const Clip &clip, Changes &changes, const std::array<bool, 2> &mov
     }
 }
 
+void linkFadeLengths(const Clip &clip, Changes &changes, std::size_t source) {
+    const auto span = clip.placement[clip.sourceBase].length();
+    const auto desired = changes[source]->handles;
+    const auto width = std::max<std::int64_t>(0, desired.peak - desired.zero);
+    const auto other = 1 - source;
+    if (!changes[other]) changes[other] = clip.fades[other].fade;
+    const auto before = changes[fadeIn]->handles.zero;
+    const auto after = changes[fadeOut]->handles.zero;
+    const auto limit = std::max<std::int64_t>(0, std::min({(span - before - after) / 2,
+        loopLimit(clip, fadeIn) - before, loopLimit(clip, fadeOut) - after}));
+    const auto common = std::min(width, limit);
+    for (const auto side : {fadeIn, fadeOut}) {
+        auto &handles = changes[side]->handles;
+        if (common == 0) handles = {};
+        else handles.peak = handles.zero + common;
+    }
+}
+
 PreparedEdit applyFades(Store &store, std::span<const std::int64_t> ids, const FadeChange &change,
                         std::int64_t anchorId, const char *label) {
     return prepare(store, [&](PreparedEdit &result, const edit::TimeMap &time) {
         if (!change.in && !change.out) throw std::runtime_error("Choose a fade in or fade out to edit.");
-        const auto relation = change.shift ? FadeRelation::Graded : change.relation;
+        const auto relation = change.relation;
+        const auto lengthSource = change.linkLengthsFrom == FadeEdge::In ? fadeIn : fadeOut;
+        if (change.linkLengthsFrom && (*change.linkLengthsFrom == FadeEdge::Both ||
+            !(lengthSource == fadeIn ? change.in : change.out)))
+            throw std::runtime_error("Choose which fade controls the linked length.");
         if (relation == FadeRelation::ToPointer) {
             if (!change.pointer) throw std::runtime_error("A fade to the pointer needs its timeline position.");
             (void)clock(*change.pointer);
@@ -346,17 +390,20 @@ PreparedEdit applyFades(Store &store, std::span<const std::int64_t> ids, const F
         std::set<std::int64_t> starts;
         for (const auto &clip : clips) starts.insert(clip.placement[linear].begin);
         const auto first = *starts.begin(), last = *starts.rbegin();
-        const auto initial = 1.L / static_cast<long double>(starts.size());
         const std::array edits{&change.in, &change.out};
+        for (const auto* sideEdit : edits)
+            if (*sideEdit && (*sideEdit)->shape) {
+                clip_fade_shapes::validate(*(*sideEdit)->shape);
+                if (!(*sideEdit)->shape->empty() && !tablePresent(store.db(), clip_fade_shapes::kTable))
+                    throw std::runtime_error("this project schema does not support manual fade shape points");
+            }
         Starts following;
         for (const auto &clip : clips) {
             if (change.onlyWithoutFades && std::ranges::any_of(clip.fades, [](const StoredFade &fade) {
                     return fade.ticks > 0 || fade.source.has_value();
                 }))
                 continue;
-            const auto fraction = first == last ? 1.L :
-                initial + (1.L - initial) * static_cast<long double>(clip.placement[linear].begin - first) /
-                    static_cast<long double>(last - first);
+            const auto fraction = fadeGrade(clip.placement[linear].begin, first, last, starts.size(), change.gradeReversed);
             const auto next = relation == FadeRelation::ToNextClip ? nextStart(store, time, clip, following) : std::nullopt;
             const Sharing sharing{relation, *anchor, change.pointer, next, fraction};
             const bool targetsPoint = relation == FadeRelation::ToPointer || relation == FadeRelation::ToNextClip;
@@ -382,22 +429,32 @@ PreparedEdit applyFades(Store &store, std::span<const std::int64_t> ids, const F
                 if (edit.curve || edit.tension) {
                     fade.curve = edit.curve.value_or(edit.tension ? bentCurve : smoothCurve);
                     fade.tension = edit.tension;
+                    fade.shape.clear();
                 }
+                if (edit.shape) fade.shape = *edit.shape;
                 moving[side] = fade.handles != old.handles;
                 sides[side] = fade;
             }
-            fitFades(clip, sides, moving);
+            if (change.linkLengthsFrom && sides[lengthSource] &&
+                (setPeak[lengthSource] || (**edits[lengthSource]).start)) {
+                linkFadeLengths(clip, sides, lengthSource);
+                setPeak.fill(true);
+            } else {
+                fitFades(clip, sides, moving);
+            }
             std::array<bool, 2> removeHidden{};
             for (std::size_t side : {fadeIn, fadeOut}) {
                 if (!sides[side]) continue;
                 auto &fade = *sides[side];
-                const auto &edit = **edits[side];
+                const auto &edgeEdit = *edits[side];
                 const auto &old = clip.fades[side].fade;
-                if (!edit.curve && !edit.tension && old.handles.peak == 0 && fade.handles.peak > 0) {
+                if ((!edgeEdit || (!edgeEdit->curve && !edgeEdit->tension && !edgeEdit->shape)) &&
+                    old.handles.peak == 0 && fade.handles.peak > 0) {
                     fade.curve = smoothCurve;
                     fade.tension.reset();
                 }
                 removeHidden[side] = setPeak[side] && fade.handles.peak == 0;
+                if (removeHidden[side] && (!edgeEdit || !edgeEdit->shape)) fade.shape.clear();
             }
             appendFade(result, time, clip, sides, label, removeHidden);
         }
@@ -427,7 +484,7 @@ PreparedEdit prepareRepeatFade(Store &store, std::span<const std::int64_t> clips
 PreparedEdit prepareCrossfade(Store &store, std::span<const std::int64_t> ids, std::optional<TimePoint> length,
                               std::int64_t curve) {
     return prepare(store, [&](PreparedEdit &result, const edit::TimeMap &time) {
-        validateShape(curve, {});
+        if (curve != 1 && curve != 3) throw std::runtime_error("Choose Equal Gain or Equal Power for a crossfade.");
         if (length) {
             (void)clock(*length);
             if (length->value == 0) throw std::runtime_error("Choose a positive crossfade length.");
@@ -438,16 +495,27 @@ PreparedEdit prepareCrossfade(Store &store, std::span<const std::int64_t> ids, s
                    std::tie(right.lane, right.placement[linear].begin, right.placement[linear].end, right.id);
         });
         std::vector<Changes> changes(clips.size());
-        bool touching = false, overlap = false, fitted = false;
+        bool touching = false, overlap = false, audibleOverlap = false, fitted = false;
+        std::map<std::int64_t, std::int64_t> audibleEnds;
+        const auto audibleEnd = [&](const Clip &clip) {
+            auto [at, inserted] = audibleEnds.try_emplace(clip.id, clip.placement[linear].end);
+            if (inserted)
+                if (const auto limit = audioResizeLimit(store, clip.id, time, false))
+                    at->second = std::min(at->second, limit->base == 0 ? time.nanos(limit->value) : limit->value);
+            return at->second;
+        };
         for (std::size_t i = 1; i < clips.size(); ++i) {
             const auto &left = clips[i - 1];
             const auto &right = clips[i];
             if (left.lane != right.lane) continue;
             const auto sharedBegin = right.placement[linear].begin;
-            const auto sharedEnd = std::min(left.placement[linear].end, right.placement[linear].end);
-            touching = touching || sharedEnd == sharedBegin;
-            if (sharedEnd <= sharedBegin) continue;
+            const auto placementEnd = std::min(left.placement[linear].end, right.placement[linear].end);
+            touching = touching || placementEnd == sharedBegin;
+            if (placementEnd <= sharedBegin) continue;
             overlap = true;
+            const auto sharedEnd = std::min(audibleEnd(left), audibleEnd(right));
+            if (sharedEnd <= sharedBegin) continue;
+            audibleOverlap = true;
             const auto leftIn = changes[i - 1][fadeIn].value_or(left.fades[fadeIn].fade).handles.peak;
             const auto rightOut = right.fades[fadeOut].fade.handles.peak;
             const auto availableBegin = std::max({sharedBegin, boundary(left, time, fadeIn, leftIn),
@@ -478,7 +546,9 @@ PreparedEdit prepareCrossfade(Store &store, std::span<const std::int64_t> ids, s
             fitted = true;
         }
         if (!fitted) {
-            if (overlap) throw std::runtime_error("Existing fades or loop boundaries leave no room to crossfade the overlap.");
+            if (audibleOverlap) throw std::runtime_error("Existing fades or loop boundaries leave no room to crossfade the overlap.");
+            // ADR-0273 d20, reading, his to strike. The fit check is independent of the wording.
+            if (overlap) throw std::runtime_error("The clips overlap, but no audio extends into that overlap to crossfade.");
             if (touching) throw std::runtime_error("The selected clips only touch. A crossfade needs overlapping audio.");
             throw std::runtime_error("Select overlapping audio clips on the same track and lane to crossfade.");
         }
@@ -500,7 +570,7 @@ FadeClipboard copyFades(Store &store, std::int64_t id) {
             const auto base = static_cast<int>(saved.source ? clip->sourceBase : musical);
             const auto peak = saved.source ? saved.fade.handles.peak : saved.ticks;
             return FadeSideEdit{TimePoint{base, peak}, TimePoint{base, saved.fade.handles.zero},
-                                saved.fade.curve, saved.fade.tension};
+                                saved.fade.curve, saved.fade.tension, saved.fade.shape};
         };
         result.change.in = side(fadeIn);
         result.change.out = side(fadeOut);

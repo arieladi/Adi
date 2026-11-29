@@ -285,6 +285,79 @@ Envelope moveLevel(std::span<const Point> points, double deltaDb, double initial
     return result;
 }
 
+CopyResult copy(std::span<const Point> points, CopyWindow source, CopyWindow destination, CopyMode mode) {
+    const auto valid = [](CopyWindow window) {
+        return std::isfinite(window.firstFrame) && std::isfinite(window.lastFrame) &&
+            window.firstFrame >= 0 && window.lastFrame >= 0 && window.firstFrame != window.lastFrame &&
+            std::isfinite(window.framesPerSecond) && window.framesPerSecond > 0;
+    };
+    if (!valid(source) || !valid(destination))
+        throw std::runtime_error("copy clip volume needs two valid source windows");
+    CopyResult result;
+    if (points.empty()) return result;
+
+    const auto sourceDuration = std::abs(source.lastFrame - source.firstFrame) / source.framesPerSecond;
+    const auto destinationDuration = std::abs(destination.lastFrame - destination.firstFrame) / destination.framesPerSecond;
+    if (!std::isfinite(sourceDuration) || sourceDuration <= 0 ||
+        !std::isfinite(destinationDuration) || destinationDuration <= 0)
+        throw std::runtime_error("clip volume copy window exceeds timing precision");
+    const bool fit = mode == CopyMode::FitToClip;
+    const double sourceEnd = fit || sourceDuration <= destinationDuration ? source.lastFrame
+        : std::lerp(source.firstFrame, source.lastFrame, destinationDuration / sourceDuration);
+    const double destinationEnd = fit || destinationDuration <= sourceDuration ? destination.lastFrame
+        : std::lerp(destination.firstFrame, destination.lastFrame, sourceDuration / destinationDuration);
+    const auto [first, last] = std::minmax(source.firstFrame, sourceEnd);
+    const auto [visibleFirst, visibleLast] = std::minmax(source.firstFrame, source.lastFrame);
+    if (first == last || destination.firstFrame == destinationEnd)
+        throw std::runtime_error("clip volume copy window is below source-frame precision");
+    for (const auto& point : points) {
+        if (point.sourceFrame >= visibleFirst && point.sourceFrame <= visibleLast &&
+            (point.sourceFrame < first || point.sourceFrame > last))
+            ++result.droppedPoints;
+    }
+
+    // Slice the boundary segments before clipping so a retained bend has
+    // the same shape even when a trim or the destination cuts through it.
+    Envelope sliced(points.begin(), points.end());
+    (void)subdivide(sliced, first);
+    (void)subdivide(sliced, last);
+    const auto firstIndex = firstAtOrAfter(sliced, first);
+    const auto lastIndex = firstAtOrAfter(sliced, last);
+    if (lastIndex >= sliced.size() || sliced[firstIndex].sourceFrame != first || sliced[lastIndex].sourceFrame != last)
+        throw std::runtime_error("clip volume copy boundary is below curve precision");
+    const auto* knots = sliced.data();
+    result.points.assign(knots + firstIndex, knots + lastIndex + 1);
+
+    const bool reflect = (source.firstFrame < sourceEnd) != (destination.firstFrame < destinationEnd);
+    for (auto& point : result.points) {
+        const auto position = (point.sourceFrame - source.firstFrame) / (sourceEnd - source.firstFrame);
+        point.sourceFrame = std::lerp(destination.firstFrame, destinationEnd, position);
+    }
+    if (reflect) {
+        // Outgoing shape belongs to the segment's other endpoint after a
+        // reflection. The Bezier control flips through its midpoint.
+        for (auto index = result.points.size() - 1; index > 0; --index) {
+            auto& newSegment = result.points[index];
+            const auto& oldSegment = result.points[index - 1];
+            newSegment.tension = -oldSegment.tension;
+            if (oldSegment.curveSlice) {
+                const auto& slice = *oldSegment.curveSlice;
+                newSegment.curveSlice = CurveSlice{1 - slice.end, 1 - slice.begin, slice.sourceLast, slice.sourceFirst};
+            } else {
+                newSegment.curveSlice.reset();
+            }
+        }
+        std::reverse(result.points.begin(), result.points.end());
+    }
+    result.points.back().tension = 0;
+    result.points.back().curveSlice.reset();
+    for (std::size_t index = 1; index < result.points.size(); ++index) {
+        if (result.points[index - 1].sourceFrame >= result.points[index].sourceFrame)
+            throw std::runtime_error("clip volume copy collapses points on the destination");
+    }
+    return result;
+}
+
 OpRequest set(std::int64_t clipId, std::span<const Point> points) {
     OpRequest request;
     request.opType = "clip.setVolumeEnvelope";

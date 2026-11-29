@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/clip_edit_ops.hpp"
+#include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_volume.hpp"
 #include "adi/edit_rows.hpp"
 #include "adi/edit_time.hpp"
@@ -60,6 +61,10 @@ FadeTarget target(OpContext& context,const Payload& payload,bool needSpan) {
 const Payload& selected(const Payload& payload) {
     return payload.contains("_restore")?payload.at("_restore").at("sides"):payload;
 }
+bool removesFade(const Payload& edit) {
+    return !edit.contains("source") && edit.contains("ticks") &&
+        detail::signedInteger(edit.at("ticks"))==0;
+}
 void writeFadeDomain(SQLite::Database& db,std::int64_t id,std::size_t side,bool warp,
                      std::int64_t first,std::int64_t last) {
     if(first<0 || last<=first)throw std::runtime_error("fade handles have no extent in the source clock");
@@ -104,14 +109,23 @@ void pinFadeDomain(OpContext& context,std::int64_t id,std::size_t side,std::int6
 bool fadeInverse(OpContext& context,const Payload& payload,Payload& inverse,std::string& error) {
     try {
         const auto clip=target(context,payload,false);const auto& edits=selected(payload);
-        Payload before={{"sides",Payload::object()}};bool any=false,shape=true;
+        const bool restoring=payload.contains("_restore");
+        Payload before={{"sides",Payload::object()}};bool any=false;
+        std::optional<clip_fade_shapes::Sides> priorShapes;
         for(std::size_t side=0;side<sides.size();++side)if(edits.contains(sides[side])) {
-            any=true;before["sides"][sides[side]]={{"ticks",clip.ticks[side]},{"curve",clip.curves[side]}};
-            shape=shape || edits.at(sides[side]).contains("tension");
+            any=true;
+            auto& prior=before["sides"][sides[side]];
+            prior={{"ticks",clip.ticks[side]},{"curve",clip.curves[side]}};
+            const auto& edit=edits.at(sides[side]);
+            const bool explicitShape=edit.contains("shape");
+            if(explicitShape || (!restoring && removesFade(edit))) {
+                if(!priorShapes)priorShapes=clip_fade_shapes::read(context.db,clip.id);
+                const auto& priorShape=(*priorShapes)[side];
+                if(explicitShape || !priorShape.empty())prior["shape"]=clip_fade_shapes::payload(priorShape);
+            }
         }
-        if(payload.contains("_restore"))shape=payload.at("_restore").contains("shape");
         if(!any)throw std::runtime_error("fade edit needs an in or out side");
-        if(shape) {
+        if(!restoring || payload.at("_restore").contains("shape")) {
             const auto row=detail::captureRow(context.db,"clip_playback_details","clip_id",clip.id);
             before["shape"]=row?*row:Payload{};
             if(!payload.contains("_restore") || payload.at("_restore").contains("warpShape")) {
@@ -126,18 +140,31 @@ bool fadeApply(OpContext& context,const Payload& payload,std::string& error) {
     try {
         const bool restoring=payload.contains("_restore");const auto clip=target(context,payload,!restoring);
         const auto& edits=selected(payload);bool any=false;
+        std::optional<clip_fade_shapes::Sides> updatedShapes;
+        bool shapeChanged=false;
         for(std::size_t side=0;side<sides.size();++side)if(edits.contains(sides[side])) {
             const auto& edit=edits.at(sides[side]);
             const auto source=edit.find("source");
-            if(!edit.is_object() || (!edit.contains("ticks") && !edit.contains("startTicks") && !edit.contains("curve") && !edit.contains("tension") && source==edit.end()))
-                throw std::runtime_error("fade side needs ticks, startTicks, curve, tension or a source interval");
+            const auto authoredShape=edit.find("shape");
+            const bool hasShape=authoredShape!=edit.end();
+            if(!edit.is_object() || (!edit.contains("ticks") && !edit.contains("startTicks") && !edit.contains("curve") &&
+                !edit.contains("tension") && source==edit.end() && !hasShape))
+                throw std::runtime_error("fade side needs length, curvature, shape points or a source interval");
             for(auto it=edit.begin();it!=edit.end();++it)
-                if(it.key()!="ticks" && it.key()!="startTicks" && it.key()!="curve" && it.key()!="tension" && it.key()!="source")throw std::runtime_error("unknown fade field");
+                if(it.key()!="ticks" && it.key()!="startTicks" && it.key()!="curve" && it.key()!="tension" &&
+                   it.key()!="source" && it.key()!="shape")throw std::runtime_error("unknown fade field");
             const auto ticks=edit.contains("ticks")?detail::signedInteger(edit.at("ticks")):clip.ticks[side];
             const auto start=edit.contains("startTicks")?detail::signedInteger(edit.at("startTicks")):0;
             const auto curve=edit.contains("curve")?detail::signedInteger(edit.at("curve")):clip.curves[side];
             if(!restoring && (ticks<0 || ticks>clip.span || curve<0 || curve>5))throw std::runtime_error("fade length or curve is outside range");
             if(start<0 || (start>0 && start>=ticks))throw std::runtime_error("fade start must be before the fade peak");
+            if(hasShape || (!restoring && removesFade(edit))) {
+                if(!updatedShapes)updatedShapes=clip_fade_shapes::read(context.db,clip.id);
+                auto& current=(*updatedShapes)[side];
+                auto next=hasShape?clip_fade_shapes::parse(*authoredShape):engine::FadeShape{};
+                shapeChanged=shapeChanged || current!=next;
+                current=std::move(next);
+            }
             if(edit.contains("tension") && !edit.at("tension").is_null()) {
                 const auto& value=edit.at("tension");
                 if(!value.is_number() || !std::isfinite(value.get<double>()) || std::abs(value.get<double>())>1)
@@ -147,7 +174,8 @@ bool fadeApply(OpContext& context,const Payload& payload,std::string& error) {
             // second side rolls back the first, including an inserted shape row.
             SQLite::Statement update(context.db,std::string("UPDATE clips SET ")+tickColumns[side]+"=?,"+curveColumns[side]+"=? WHERE id=?");
             update.bind(1,ticks);update.bind(2,curve);update.bind(3,clip.id);update.exec();
-            if(!restoring) {
+            const bool changesDomain=edit.contains("ticks") || edit.contains("startTicks") || source!=edit.end();
+            if(!restoring && (!hasShape || changesDomain)) {
                 const std::string prefix=side==0?"in":"out";
                 SQLite::Statement reset(context.db,"UPDATE clip_playback_details SET "+prefix+"_begin_ns=NULL,"+prefix+"_end_ns=NULL WHERE clip_id=?");
                 reset.bind(1,clip.id);reset.exec();
@@ -170,6 +198,7 @@ bool fadeApply(OpContext& context,const Payload& payload,std::string& error) {
             any=true;
         }
         if(!any)throw std::runtime_error("fade edit needs an in or out side");
+        if(shapeChanged)clip_fade_shapes::write(context.db,clip.id,*updatedShapes);
         if(restoring && payload.at("_restore").contains("shape")) {
             const auto& shape=payload.at("_restore").at("shape");
             if(shape.is_null()) {
@@ -194,10 +223,10 @@ bool fadeApply(OpContext& context,const Payload& payload,std::string& error) {
     } catch(const std::exception& exception){error=exception.what();return false;}
 }
 constexpr char pitchExtractions[]="clip_pitch_extractions";
-const std::set<std::string> clipTables={"clips","event_streams","note_expression","audio_clips","automation_data","automation_segment_ranges","clip_properties","clip_playback_details","clip_warp_fade_domains","clip_pitch_edits",pitchExtractions,clip_volume::kTable};
+const std::set<std::string> clipTables={"clips","event_streams","note_expression","audio_clips","automation_data","automation_segment_ranges","clip_properties","clip_playback_details","clip_warp_fade_domains","clip_pitch_edits",pitchExtractions,clip_volume::kTable,clip_fade_shapes::kTable};
 void validDuplicate(const Payload& payload) {
     const auto id=detail::signedInteger(payload.at("id"));std::size_t roots=0;
-    bool midi=false,audio=false,extraction=false,volume=false;
+    bool midi=false,audio=false,extraction=false,fadeOrVolume=false;
     for(const auto& change:payload.at("changes")) {
         const auto table=change.at("table").get<std::string>();
         if(!clipTables.contains(table) || !change.at("before").is_null() || !change.at("after").is_object())
@@ -209,12 +238,12 @@ void validDuplicate(const Payload& payload) {
         } else {
             if(detail::signedInteger(row.at("clip_id"))!=id)throw std::runtime_error("duplicate child belongs to another clip");
             extraction|=table==pitchExtractions;
-            volume|=table==clip_volume::kTable;
+            fadeOrVolume|=table==clip_volume::kTable || table==clip_fade_shapes::kTable;
         }
     }
     if(roots!=1)throw std::runtime_error("duplicate needs one new clip");
     if(extraction && !midi)throw std::runtime_error("pitch extraction ownership requires a MIDI clip");
-    if(volume && !audio)throw std::runtime_error("volume envelope ownership requires an audio clip");
+    if(fadeOrVolume && !audio)throw std::runtime_error("fade and volume shapes require an audio clip");
 }
 bool duplicateApply(OpContext& context,const Payload& payload,std::string& error) {
     try{validDuplicate(payload);return edit::applyRows(context,payload,error);}
@@ -266,6 +295,8 @@ void validSplit(const Payload& payload,bool joining) {
         if(!clipTables.contains(table))throw std::runtime_error("split cannot change unrelated tables");
         if(table==pitchExtractions && sourceBefore->at("kind")!="midi")
             throw std::runtime_error("pitch extraction ownership requires a MIDI clip");
+        if(table==clip_fade_shapes::kTable && sourceBefore->at("kind")!="audio")
+            throw std::runtime_error("fade shape ownership requires an audio clip");
         if(table=="clips")continue;
         for(const auto* row:{&change.at("before"),&change.at("after")})if(!row->is_null()) {
             const auto owner=detail::signedInteger(row->at("clip_id"));
