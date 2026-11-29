@@ -526,7 +526,11 @@ void workerLegato(WorkerCueCase testCase, bool immediate = false, int rapidReset
         : shortWraps == 4 ? 49 : nearTail;
     const auto blockSize = repeat ? maxFrames : blockFrames;
     const auto firstSlice = (laterRestart || heldImmediate ? blockFrames : blockSize) - prefix;
-    const auto initialAge = heldImmediate ? repeatPeriod : due;
+    // The cold immediate one-shot still reaches End 37 frames after the cue.
+    // Its older outgoing run puts the inherited cue beyond the pager's
+    // eight-page retention cap, so the real saved Start can be evicted.
+    const auto longImmediateCold = heldImmediate && coldStart;
+    const auto initialAge = heldImmediate ? repeatPeriod + (longImmediateCold ? 8*page : 0) : due;
     const auto restartDelay = deferred ? 750 : heldImmediate ? nearTail : repeatPeriod;
     const auto wrapsBeforeRestart = immediateWrap && !heldImmediate && !shortWrap;
     const auto savedStart = repeat ? 8*page-1 : manyWraps ? (coldShortWrap ? 147460 : 147400) - due
@@ -659,6 +663,10 @@ void workerLegato(WorkerCueCase testCase, bool immediate = false, int rapidReset
         }
     }
     auto& pages = *target->pageReader();
+    if (longImmediateCold)
+        require(target->frames() == static_cast<std::uint64_t>(cue+nearTail) &&
+                !pages.retainsRange(102,savedStart,cue+nearTail),
+                "the cold immediate one-shot keeps its exact End and an evictable saved Start");
     struct ResumeOnExit {
         Gate& gate;
         ~ResumeOnExit() { gate.resume.store(true,std::memory_order_release); }
@@ -770,14 +778,14 @@ void workerLegato(WorkerCueCase testCase, bool immediate = false, int rapidReset
             pages.releaseCue(102);
         }
     }
-    if (deferred || coldShortWrap) {
+    if (deferred || coldShortWrap || longImmediateCold) {
         // Warm the inherited phase without pulling in the disjoint boundary page.
         {
             const audio::CallbackScope callback;
             (void)pages.read(102,cue,1,false);
         }
-        const auto coldPhase = deferred ? savedStart : loopHead;
-        const auto coldFrames = deferred ? blockFrames : shortLap;
+        const auto coldPhase = coldShortWrap ? loopHead : savedStart;
+        const auto coldFrames = coldShortWrap ? shortLap : blockFrames;
         require(waitUntil([&] { return readyFor(cue,firstSlice); }) && !readyFor(coldPhase,coldFrames),
                 "only the inherited phase is ready before the gesture");
     }
@@ -797,7 +805,8 @@ void workerLegato(WorkerCueCase testCase, bool immediate = false, int rapidReset
             const audio::CallbackScope callback;
             pages.prefetch(102,cue);
         }
-        require(waitFor(gate.blocked),"warm the cue while leaving the first saved Start page cold");
+        require(waitFor(gate.blocked) && readyFor(cue,nearTail) && !readyFor(savedStart,1),
+                "the real first cue is warm while the first saved Start page is held cold");
     } else if (immediate && !refused && !deferred) {
         std::array<float,blockFrames> prepared{};
         require(readReady(pages,heldImmediate ? savedStart : cue,prepared),"prepare the exact immediate cue before pressing");
@@ -966,10 +975,10 @@ void workerLegato(WorkerCueCase testCase, bool immediate = false, int rapidReset
     const auto repeated = restarted || laterRestart || (deferred && !stopAtRestart);
     const auto heardAfterRelease = static_cast<std::size_t>(due+2*repeatPeriod+delay+120);
     if (stopAtRestart || stopRapid) require(driver.readStatus(rows,status),"read the final stopped status");
-    if (coldShortWrap || roundedWrap || coldRapid) {
+    if (coldShortWrap || roundedWrap || coldRapid || longImmediateCold) {
         const auto* prior = bank->clip(101);
         for (int frame = 0; frame < firstSlice; ++frame)
-            require(prior && pcm[static_cast<std::size_t>(due+delay+frame)] == prior->sample(due+frame,0),
+            require(prior && pcm[static_cast<std::size_t>(due+delay+frame)] == prior->sample(initialAge+frame,0),
                     "a refused worker cue preserves every outgoing sample through PDC");
     }
     const auto exactRapidRepeat = [&] {
