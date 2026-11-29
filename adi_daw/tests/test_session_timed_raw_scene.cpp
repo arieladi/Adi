@@ -2719,9 +2719,13 @@ struct WidthRebuildBarrier {
 void exerciseFractionalNativeContinuation(std::string_view mode,bool mixerCompensated = false,
                                          std::optional<Precision> resumedWidth = {},bool firstPausedWidth = false) {
     constexpr Clock clock{90709,127,143,true};
-    const bool reblockCold = mode=="reblock-cold";
+    const bool earlyLocate = mode=="reblock-early-locate";
+    const bool earlyCancel = mode=="reblock-early-cancel";
+    const bool earlyLag = mode=="reblock-early-lag";
+    const bool earlyPlay = mode=="reblock-early" || mode=="reblock-early-stop" || earlyLocate || earlyCancel || earlyLag;
+    const bool reblockCold = mode=="reblock-cold" || earlyPlay;
     const bool reblock = mode=="reblock" || mode=="reblock-stop" || mode=="reblock-no-history" || reblockCold;
-    const bool reblockStop = mode=="reblock-stop";
+    const bool reblockStop = mode=="reblock-stop" || mode=="reblock-early-stop";
     const bool widthChange = resumedWidth.has_value();
     const bool formatChange = widthChange || reblock;
     constexpr int nativeBlockFrames = 127;
@@ -2743,10 +2747,10 @@ void exerciseFractionalNativeContinuation(std::string_view mode,bool mixerCompen
     constexpr auto startB = cut-8000;
     constexpr auto gainAt = startB+blockFrames;
     constexpr auto holdAt = cut+blockFrames;
-    const auto pauseFrames = formatChange ? 2*adoptFrames : 0;
+    const auto pauseFrames = formatChange ? (earlyPlay ? 1 : 2)*adoptFrames : 0;
     const auto resumeAt = holdAt+pauseFrames;
     const auto widthAdoptsAt = holdAt+(firstPausedWidth || reblock ? 0 : blockFrames);
-    const auto pulse = formatChange ? widthAdoptsAt-delay+17 : cut-39;
+    const auto pulse = formatChange ? widthAdoptsAt-delay+17+(earlyPlay ? adoptFrames : 0) : cut-39;
     const auto pulseFrame = starts[1]+pulse-startB;
     const auto startA = cut-(cold ? 7500 : 2000);
     const auto endB = cut+(atEnd ? 0 : 2*blockFrames);
@@ -2958,6 +2962,57 @@ void exerciseFractionalNativeContinuation(std::string_view mode,bool mixerCompen
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
+    audio::WarpRenderPlan plan;
+    plan.mode=audio::WarpMode::RePitch;
+    plan.sourceFrames=mediaFrames;
+    const audio::StreamingWarp reference(plan,markers,rate,2);
+    struct FixedClock { double origin, step; };
+    constexpr FixedClock beforeClock{0,127.0*textproj::kPPQ/(60.0*rate)};
+    constexpr FixedClock afterClock{508508,143.0*textproj::kPPQ/(60.0*rate)};
+    std::size_t nativeClip = 0;
+    const audio::WarpStreamInput input{&nativeClip,[](void* opaque,std::int64_t source,std::uint16_t channel) noexcept {
+        const auto clip = *static_cast<const std::size_t*>(opaque);
+        return channel==0 ? signal(clip,source) : rightSignal(clip,source);
+    }};
+    const auto expectedAt = [&](std::int64_t frame) {
+        const auto logical = frame-(formatChange && frame>=resumeAt ? pauseFrames : 0);
+        const bool paused = formatChange && frame>=holdAt && frame<resumeAt;
+        const bool switched = warm && logical>=cut;
+        nativeClip = switched ? 2u : 0u;
+        const audio::WarpStreamClock warpClock{switched ? &afterClock : &beforeClock,
+            [](const void* data,double output) noexcept {
+                const auto& projection = *static_cast<const FixedClock*>(data);
+                return projection.origin+output*projection.step;
+            },[](const void* data,double tick) noexcept {
+                const auto& projection = *static_cast<const FixedClock*>(data);
+                return (tick-projection.origin)/projection.step;
+            }};
+        std::array<float,2> nativePcm{};
+        if (!paused && logical>=startA && !(back && logical>=cut) && (!warm || logical<(reblockStop ? retainedStop : fractionalEnd)))
+            require(reference.renderFrame(logical-(switched ? cut : startA),input,warpClock,nativePcm),
+                    "independently render the exact source phase");
+        std::array<double,2> expected{nativePcm[0],nativePcm[1]};
+        const auto rawInput = frame-delay;
+        const auto rawFrame = rawInput-(formatChange && rawInput>=resumeAt ? pauseFrames : 0);
+        const bool rawPaused = formatChange && rawInput>=holdAt && rawInput<resumeAt;
+        if (!rawPaused && !idle && rawFrame>=startB && rawFrame<(stop ? cut : endB)) {
+            const auto source = starts[1]+rawFrame-startB;
+            const auto gain = rawFrame>=gainAt ? 0.5f : 1.0f;
+            expected[0]+=(signal(1,source)+(rawFrame==pulse ? dryImpulse[0] : 0.0f))*gain;
+            expected[1]+=(rightSignal(1,source)+(rawFrame==pulse ? dryImpulse[1] : 0.0f))*gain;
+        }
+        const auto renderWidth = resumedWidth && frame>=widthAdoptsAt ? *resumedWidth : sourceWidth;
+        if (renderWidth==Precision::Float32)
+            for (auto& sample : expected) sample = static_cast<float>(sample);
+        return expected;
+    };
+    const auto verify = [&](std::int64_t first,std::int64_t last) {
+        for (auto frame=first;frame<last;++frame) {
+            const auto precision = resumedWidth && frame>=widthAdoptsAt ? *resumedWidth : sourceWidth;
+            require(heard(frame,precision)==expectedAt(frame),
+                    "independent stereo agrees at the cut, physical raw End and native End");
+        }
+    };
     bool retainedNativeClean = false;
     if (formatChange) {
         const auto run = after[0].run;
@@ -3059,14 +3114,60 @@ void exerciseFractionalNativeContinuation(std::string_view mode,bool mixerCompen
                     session.graph().stats().swaps==swaps && session.graph().stats().historyCarried==carried &&
                     session.transport().position()==holdAt && core.streamTime()==holdAt+adoptFrames,
                     "the actual cold reader vetoes adoption while the previous graph serves the smaller physical block");
+            if (earlyLag) {
+                const auto previousMisses = originalReader->underrunSamples();
+                session.transport().play();
+                playback.through(resumeAt+adoptFrames);
+                require(!coldWindow->ready(adoptFrames) && originalReader->underrunSamples()>previousMisses &&
+                        session.graph().adoptedTransportState()==playingState && leased()==originalReader &&
+                        session.graph().stats().swaps==swaps && session.graph().stats().historyCarried==carried &&
+                        session.transport().position()==holdAt+adoptFrames && core.streamTime()==resumeAt+adoptFrames,
+                        "Play before the actual refill leaves the old graph running and measures its cold miss");
+                // Demand the actual next aperture. An expired retry cannot
+                // follow this now-advanced playing clock.
+                coldWindow->window.first += adoptFrames;
+                coldWindow->reader.prefetch(coldWindow->window,{},adoptFrames);
+            }
             coldPage.unblock(coldWindow->reader);
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
             while (!coldWindow->ready(adoptFrames)) {
                 require(std::chrono::steady_clock::now()<deadline,"refill the old native reader at the unchanged hold");
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
-            playback.through(resumeAt);
-            std::printf("cold mixer reblock: the old graph served 127 frames before the actual refill and new paused adoption\n");
+            if (earlyPlay) {
+                if (earlyLocate) session.transport().locate(holdAt);
+                if (earlyCancel) {
+                    session.transport().play();
+                    session.transport().play(false);
+                }
+                if (reblockStop) {
+                    LaunchRequest stopRequest;
+                    stopRequest.kind = LaunchRequestKind::StopTrack;
+                    stopRequest.track = 1;
+                    stopRequest.incarnation = session.launchIncarnation();
+                    require(session.postLaunchGesture({&stopRequest,1}),"queue the native Stop before the immediate Play");
+                }
+                session.transport().play();
+                playback.through(resumeAt+(earlyLag ? 2 : 1)*adoptFrames);
+                if (earlyLocate || earlyCancel || earlyLag) {
+                    require(!leased() && freshRaw->pageReader()==&raw &&
+                            session.graph().adoptedTransportState()!=playingState &&
+                            session.graph().adoptedTransportState()==session.graph().currentTransportState() &&
+                            session.graph().stats().swaps==swaps+1 && session.graph().stats().historyCarried==carried+2 &&
+                            session.graph().renderedLatency()==delay && playback.transitionCount==priorEdges+1 &&
+                            playback.sceneCount==1 &&
+                            session.transport().position()==holdAt+(earlyLag ? 2 : 1)*adoptFrames &&
+                            core.streamTime()==resumeAt+(earlyLag ? 2 : 1)*adoptFrames,
+                            "an interrupted or advanced Play cannot reuse the exact paused native authorization");
+                    std::printf("expired mixer reblock authorization: %.*s, same raw reader, no replay, timeline %lld, stream %lld\n",
+                                static_cast<int>(mode.size()),mode.data(),
+                                static_cast<long long>(session.transport().position()),static_cast<long long>(core.streamTime()));
+                    return;
+                }
+            } else {
+                playback.through(resumeAt);
+            }
+            std::printf("cold mixer reblock: older graph served 127 frames before the real page refill; early Play=%d\n",earlyPlay);
         }
         const auto* widthState = session.graph().adoptedTransportState();
         const auto widthHeld = trackStates(session);
@@ -3074,16 +3175,17 @@ void exerciseFractionalNativeContinuation(std::string_view mode,bool mixerCompen
                 session.graph().current()->graph().precision()==targetWidth &&
                 compensatedTrack(*session.graph().current())==2 && session.graph().renderedLatency()==delay &&
                 session.graph().stats().swaps==swaps+(interveningRebuild ? 2u : 1u) &&
-                !session.transport().playing() && session.spec().channels==2 && session.transport().position()==holdAt &&
-                session.transport().revision()==heldRevision &&
+                session.transport().playing()==earlyPlay && session.spec().channels==2 &&
+                session.transport().position()==holdAt+(earlyPlay ? adoptFrames : 0) &&
+                session.transport().revision()==heldRevision+static_cast<unsigned>(earlyPlay) &&
                 playback.transitionCount==priorEdges+1 && playback.sceneCount==1,
                 "one physical width adoption keeps the paused mixer clock and route");
         const auto pulseAt = pulse+delay;
         const std::array<double,2> expectedPulse{
             (signal(1,pulseFrame)+dryImpulse[0])*0.5f,
             (rightSignal(1,pulseFrame)+dryImpulse[1])*0.5f};
-        require(pulseAt==widthAdoptsAt+17 && expectedPulse[0]>0 && expectedPulse[1]<0,
-                "the signed raw pulse was queued to the first new-width paused callback");
+        require(pulseAt==widthAdoptsAt+17+(earlyPlay ? adoptFrames : 0) && expectedPulse[0]>0 && expectedPulse[1]<0,
+                "the signed raw pulse was queued to the first adopted physical callback");
         if (reblock)
             std::printf("reblock first real block: history %llu, latency %d, pulse %.9f / %.9f, native %d, raw reader %d, cap %d, stream %lld\n",
                         static_cast<unsigned long long>(session.graph().stats().historyCarried-carried),session.graph().renderedLatency(),
@@ -3097,13 +3199,21 @@ void exerciseFractionalNativeContinuation(std::string_view mode,bool mixerCompen
             std::printf("Mixer native paused width with history disabled: no transferred stereo pulse\n");
             return;
         }
+        const auto expectedOutput = earlyPlay ? expectedAt(pulseAt) : expectedPulse;
+        if (earlyPlay) {
+            const auto first = heard(resumeAt,targetWidth);
+            const auto expectedFirst = expectedAt(resumeAt);
+            std::printf("first resumed full stereo actual %.9f / %.9f, expected %.9f / %.9f, pulse match %d\n",
+                        first[0],first[1],expectedFirst[0],expectedFirst[1],heard(pulseAt,targetWidth)==expectedOutput);
+        }
         require(session.graph().stats().historyCarried==carried+(interveningRebuild ? 4u : 2u) &&
-                heard(pulseAt,targetWidth)==expectedPulse,
+                heard(pulseAt,targetWidth)==expectedOutput,
                 "the original signed dry pulse is copied to its exact physical sample at the new width");
         for (std::size_t track=0;track<held.size();++track)
             require(widthHeld[track].clip==held[track].clip && widthHeld[track].run==held[track].run &&
-                    widthHeld[track].sourceTick==held[track].sourceTick &&
-                    widthHeld[track].remainingSamples==held[track].remainingSamples,
+                    (earlyPlay ? widthHeld[track].sourceTick>=held[track].sourceTick :
+                                 widthHeld[track].sourceTick==held[track].sourceTick) &&
+                    widthHeld[track].remainingSamples==held[track].remainingSamples-(earlyPlay ? adoptFrames : 0),
                     "paused width adoption preserves both original run identities and phases");
         if (firstPausedWidth)
             std::printf("Mixer first paused Float%u to Float%u: two histories, signed B pulse at %lld, four hardware outputs\n",
@@ -3118,18 +3228,21 @@ void exerciseFractionalNativeContinuation(std::string_view mode,bool mixerCompen
             return;
         }
         require(leased()==originalReader,"the mixer format adoption keeps the original fractional native lease");
+        if (earlyPlay) verify(resumeAt,resumeAt+adoptFrames);
         require(!reblock || freshRaw->pageReader()==&raw,
                 "the smaller receiving bank retains the actual raw pager and its old live gain");
         pending.bank.reset();
         pending.adoptedBank.reset();
         (void)session.graph().collect();
         require(leased()==originalReader,"the driver owns the original fractional reader after graph collection");
-        playback.through(resumeAt);
-        session.transport().play();
-        playback.through(resumeAt+adoptFrames);
+        if (!earlyPlay) {
+            playback.through(resumeAt);
+            session.transport().play();
+            playback.through(resumeAt+adoptFrames);
+        }
         require(leased()==originalReader && trackStates(session)[0].run==run,
                 "resume keeps the original native reader and run");
-        if (reblockStop) {
+        if (reblockStop && !earlyPlay) {
             LaunchRequest request;
             request.kind = LaunchRequestKind::StopTrack;
             request.track = 1;
@@ -3164,53 +3277,6 @@ void exerciseFractionalNativeContinuation(std::string_view mode,bool mixerCompen
             test::sceneClockCallbackAllocations()==allocations && audio::callbackFileIo.load()==reads,
             "no replay, extra track action, underrun, callback allocation or callback read");
 
-    audio::WarpRenderPlan plan;
-    plan.mode=audio::WarpMode::RePitch;
-    plan.sourceFrames=mediaFrames;
-    const audio::StreamingWarp reference(plan,markers,rate,2);
-    struct FixedClock { double origin, step; };
-    constexpr FixedClock beforeClock{0,127.0*textproj::kPPQ/(60.0*rate)};
-    constexpr FixedClock afterClock{508508,143.0*textproj::kPPQ/(60.0*rate)};
-    std::size_t nativeClip = 0;
-    const audio::WarpStreamInput input{&nativeClip,[](void* opaque,std::int64_t source,std::uint16_t channel) noexcept {
-        const auto clip = *static_cast<const std::size_t*>(opaque);
-        return channel==0 ? signal(clip,source) : rightSignal(clip,source);
-    }};
-    const auto verify = [&](std::int64_t first,std::int64_t last) {
-        for (auto frame=first;frame<last;++frame) {
-            const auto logical = frame-(formatChange && frame>=resumeAt ? pauseFrames : 0);
-            const bool paused = formatChange && frame>=holdAt && frame<resumeAt;
-            const bool switched = warm && logical>=cut;
-            nativeClip = switched ? 2u : 0u;
-            const audio::WarpStreamClock warpClock{switched ? &afterClock : &beforeClock,
-                [](const void* data,double output) noexcept {
-                    const auto& projection = *static_cast<const FixedClock*>(data);
-                    return projection.origin+output*projection.step;
-                },[](const void* data,double tick) noexcept {
-                    const auto& projection = *static_cast<const FixedClock*>(data);
-                    return (tick-projection.origin)/projection.step;
-                }};
-            std::array<float,2> nativePcm{};
-            if (!paused && logical>=startA && !(back && logical>=cut) && (!warm || logical<(reblockStop ? retainedStop : fractionalEnd)))
-                require(reference.renderFrame(logical-(switched ? cut : startA),input,warpClock,nativePcm),
-                        "independently render the exact source phase");
-            std::array<double,2> expected{nativePcm[0],nativePcm[1]};
-            const auto rawInput = frame-delay;
-            const auto rawFrame = rawInput-(formatChange && rawInput>=resumeAt ? pauseFrames : 0);
-            const bool rawPaused = formatChange && rawInput>=holdAt && rawInput<resumeAt;
-            if (!rawPaused && !idle && rawFrame>=startB && rawFrame<(stop ? cut : endB)) {
-                const auto source = starts[1]+rawFrame-startB;
-                const auto gain = rawFrame>=gainAt ? 0.5f : 1.0f;
-                expected[0]+=(signal(1,source)+(rawFrame==pulse ? dryImpulse[0] : 0.0f))*gain;
-                expected[1]+=(rightSignal(1,source)+(rawFrame==pulse ? dryImpulse[1] : 0.0f))*gain;
-            }
-            const auto renderWidth = resumedWidth && frame>=widthAdoptsAt ? *resumedWidth : sourceWidth;
-            if (renderWidth==Precision::Float32)
-                for (auto& sample : expected) sample = static_cast<float>(sample);
-            require(heard(frame,renderWidth)==expected,
-                    "independent stereo agrees at the cut, physical raw End and native End");
-        }
-    };
     verify(startB,formatChange ? endB+pauseFrames+delay+blockFrames : cut+3*blockFrames+delay);
     if (warm && !reblockStop) {
         verify(cut+47500+pauseFrames,cut+47512+pauseFrames);
@@ -3274,6 +3340,9 @@ void runTimedRawSceneTests() {
     runMixerFirstPausedWidthTests();
     runMixerWidthDuringRebuildTests();
     for (const auto mode : {"reblock","reblock-stop","reblock-no-history","reblock-cold"})
+        exerciseFractionalNativeContinuation(mode,true);
+    for (const auto mode : {"reblock-early","reblock-early-stop","reblock-early-locate",
+                            "reblock-early-cancel","reblock-early-lag"})
         exerciseFractionalNativeContinuation(mode,true);
     for (const auto mode : {"warm","opening","cold","stop","cancel","supersede","locate","alternate",
                             "round-up","round-down","cold-up","cold-down","fade","structural","reuse"})

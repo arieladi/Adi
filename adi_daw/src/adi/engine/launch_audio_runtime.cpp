@@ -930,12 +930,29 @@ void LaunchAudioDriver::suspend() noexcept {
     nextTimelineSample_ = -1;
 }
 
+bool LaunchAudioDriver::matchesDeferredMixerReblock(const Transport& transport,MixerReblock mixer,
+                                                     std::int64_t track) noexcept {
+    if (!mixer || !nativeReblockResume_ || !transport.playing() || transport.looping() ||
+        transport.countInRemaining() != 0 || transport.streamedFrames() != 0) return false;
+    const auto& request = *nativeReblockResume_;
+    if (request.mixer != mixer || request.track != track || request.revision != transport.revision() ||
+        request.sample != transport.position()) return false;
+    const auto* entry = retainedFor(track,request.clip,request.run);
+    if (!entry || entry->source != request.source) return false;
+    const auto placement = launcher_.nativePlacement(track,request.clip,request.run);
+    return placement && placement.first == request.placement.first && placement.end == request.placement.end &&
+        placement.sourceOrigin == request.placement.sourceOrigin;
+}
+
 bool LaunchAudioDriver::adoptPinnedRuns(const LaunchAudioRuntime* after,const Transport& transport,
-        bool compatibleNativeClock,std::int64_t mixerNativeTrack,std::int32_t nativeReblockFrames) noexcept {
+        bool compatibleNativeClock,std::int64_t mixerNativeTrack,std::int32_t nativeReblockFrames,
+        MixerReblock mixer) noexcept {
     const auto sample = transport.position();
     const bool atRunBoundary = !wasPlaying_ || nextTimelineSample_ == sample;
     const auto pausedResume = pinnedResumeRevision(transport);
-    const bool resumedDeferredReblock = transport.playing() && nativeReblockResume_ == transport.revision();
+    const bool resumedDeferredReblock = mixer ? matchesDeferredMixerReblock(transport,mixer,mixerNativeTrack) :
+        transport.playing() && nativeReblockResume_ && !nativeReblockResume_->mixer &&
+        nativeReblockResume_->revision == transport.revision();
     const bool reblock = nativeReblockFrames > 0 && tailCount_ == 0 && atRunBoundary &&
         (pausedResume || resumedDeferredReblock);
     const auto retainedPlacement = [&](const Retained& entry,const LaunchWarpSource& reader) noexcept {
@@ -954,7 +971,9 @@ bool LaunchAudioDriver::adoptPinnedRuns(const LaunchAudioRuntime* after,const Tr
             // The old graph can still render this smaller physical callback.
             // Hold its run while the worker fills the exact source window.
             if (!reader->reserveCue(window,nativeReblockFrames,{})) {
-                if (pausedResume) nativeReblockResume_ = pausedResume;
+                if (pausedResume && (!mixer || entry.track == mixerNativeTrack))
+                    nativeReblockResume_ = DeferredNativeReblock{*pausedResume,mixer,sample,entry.track,
+                        entry.clip,entry.run,entry.source,placement};
                 return false;
             }
             reader->releaseCue();
@@ -1014,11 +1033,12 @@ bool LaunchAudioDriver::matchesRetainedNative(const Retained& entry,const Launch
 }
 
 bool LaunchAudioDriver::canRetainPausedMixerNative(const LaunchAudioRuntime& after,const Transport& transport,
-                                                  std::int64_t track) noexcept {
+                                                  std::int64_t track,MixerReblock mixer) noexcept {
     const auto sample = transport.position();
-    // The width may change on the first paused callback at the old render boundary.
-    if (track <= 0 || tailCount_ != 0 || !pinnedResumeRevision(transport) ||
-        (wasPlaying_ && nextTimelineSample_ != sample)) return false;
+    // A smaller graph may also arrive on the ordinary Play immediately after
+    // its exact paused request found the original pages cold.
+    if (track <= 0 || tailCount_ != 0 || (wasPlaying_ && nextTimelineSample_ != sample) ||
+        (!pinnedResumeRevision(transport) && !matchesDeferredMixerReblock(transport,mixer,track))) return false;
     const auto runs = std::span(retained_).first(retainedCount_);
     const auto entry = std::ranges::find(runs,track,&Retained::track);
     if (entry == runs.end() || entry->run == 0) return false;

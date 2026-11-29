@@ -106,11 +106,16 @@ public:
     void suspend() noexcept;
     void retainPinnedRuns(const LaunchAudioRuntime& before, const LaunchAudioRuntime& after,
                           const Transport&, bool preserveExisting) noexcept;
+    struct MixerReblock {
+        std::uint64_t previous, candidate;
+        [[nodiscard]] explicit operator bool() const noexcept { return previous && candidate; }
+        bool operator==(const MixerReblock&) const noexcept = default;
+    };
     [[nodiscard]] bool adoptPinnedRuns(const LaunchAudioRuntime*,const Transport&,
                                       bool compatibleNativeClock,std::int64_t mixerNativeTrack,
-                                      std::int32_t nativeReblockFrames) noexcept;
+                                      std::int32_t nativeReblockFrames,MixerReblock) noexcept;
     [[nodiscard]] bool canRetainPausedMixerNative(const LaunchAudioRuntime&,const Transport&,
-                                                 std::int64_t track) noexcept;
+                                                 std::int64_t track,MixerReblock) noexcept;
     void collectPinnedSourceOwners() noexcept; // owner only
     // Driver only. A selected clock is irreversible once its graph has
     // been announced. If its suffix could not emit a Scene receipt, consume
@@ -174,7 +179,16 @@ private:
     std::uint64_t transportRevision_ = 0;
     static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
     std::atomic<std::uint64_t> resolvedScene_{0};
-    std::optional<std::uint64_t> nativeReblockResume_; // driver-only retry on the exact resume
+    struct DeferredNativeReblock {
+        std::uint64_t revision;
+        MixerReblock mixer;
+        std::int64_t sample, track, clip;
+        std::uint64_t run;
+        const LaunchPinnedSource* source; // compare only against a live retained entry
+        LaunchPcmPlacement placement;
+    };
+    [[nodiscard]] bool matchesDeferredMixerReblock(const Transport&,MixerReblock,std::int64_t track) noexcept;
+    std::optional<DeferredNativeReblock> nativeReblockResume_; // driver only
 };
 
 /// Scratch belonging to one published graph. The driver fills the current

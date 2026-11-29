@@ -4219,9 +4219,11 @@ TimedSceneLatency Session::TimingView::pausedMixerFormatLatency(const GraphTrans
         previous->launchAudio->gainRevision() == launchAudio->gainRevision();
     if (!smaller && (!changedWidth || !compatibleNativeClock(*previous,true))) return {};
     const auto resolved = driver->performedSceneToken();
+    const auto mixer = smaller ? LaunchAudioDriver::MixerReblock{previous->gestureGeneration,gestureGeneration} :
+        LaunchAudioDriver::MixerReblock{};
     if ((preparedScene && preparedScene->token > resolved) ||
         (previous->preparedScene && previous->preparedScene->token > resolved) ||
-        !driver->canRetainPausedMixerNative(*launchAudio,session->transport_,timedCutLatency.track)) return {};
+        !driver->canRetainPausedMixerNative(*launchAudio,session->transport_,timedCutLatency.track,mixer)) return {};
     return timedCutLatency;
 }
 
@@ -4267,9 +4269,12 @@ bool Session::TimingView::readyToAdopt(const GraphTransportState* before, bool z
             spec.delayCompensation == previous->spec.delayCompensation && tempoRevision == previous->tempoRevision &&
             (!preparedScene || preparedScene->token <= resolved) &&
             (!previous->preparedScene || previous->preparedScene->token <= resolved);
+        const auto mixer = nativeReblock && mixerNativeTrack > 0 ?
+            LaunchAudioDriver::MixerReblock{previous->gestureGeneration,gestureGeneration} :
+            LaunchAudioDriver::MixerReblock{};
         if (!driver->adoptPinnedRuns(compatibleFormat || nativeReblock ? launchAudio.get() : nullptr,
                                      session->transport_,compatibleNativeClock(*previous,zeroDelay),
-                                     mixerNativeTrack,nativeReblock ? spec.maxFrames : 0)) return false;
+                                     mixerNativeTrack,nativeReblock ? spec.maxFrames : 0,mixer)) return false;
         // A prepared Scene already owns its outgoing bank through the cut.
         // Only an ordinary handover needs a separate lease for the running pager.
         if (compatibleFormat && previous->launchAudio && launchAudio && (dropped || !preparedScene))
