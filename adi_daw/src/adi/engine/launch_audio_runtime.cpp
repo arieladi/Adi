@@ -382,8 +382,10 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     // The explicit planner handles just one grid reset after an ordinary wrap.
     const auto explicitLimit = scheduled && !ordinaryWrapCandidate
         ? static_cast<std::int64_t>(wraps.positions.size()) : 1;
-    const auto singleGridGap = oneShotGap && savedSpan > step && resets == 1;
-    if ((!singleGridGap && resets <= explicitLimit) || resets > (exactCueTickLimit-restart.tick)/step) return wraps;
+    // An inherited one-shot gap needs separate windows even when its resets
+    // fit the explicit planner's array.
+    const auto inheritedOnlyGap = oneShotGap && savedSpan > step;
+    if ((!inheritedOnlyGap && resets <= explicitLimit) || resets > (exactCueTickLimit-restart.tick)/step) return wraps;
     const auto gridAtEnd = scheduled && savedSpan == step && (looping || oneShotGap || untilFirst == untilEnd);
     if (scheduledFadedEnd && !gridAtEnd) return wraps;
     const auto firstGridAtEnd = scheduled && looping && untilEnd == untilFirst;
@@ -506,7 +508,7 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     std::copy_n(ordinaryWraps.data(),ordinaryCount,wraps.positions.data());
     wraps.count = ordinaryCount;
     wraps.positions.data()[wraps.count++] = {demandStartFrame,demandStartTick,restart.sourceTick};
-    if (singleGridGap) {
+    if (inheritedOnlyGap && resets == 1) {
         // The inherited reader ends at its crop. The one saved Start only
         // needs its actual prefix through this callback's exclusive End.
         wraps.demandFrames = frames;
