@@ -7,6 +7,7 @@
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
@@ -256,6 +257,32 @@ double gain(std::span<const Point> points, double sourceFrame) noexcept {
     if (db == 0.0)
         return 1.0;
     return db <= kMinDb ? 0.0 : std::pow(10.0, db / 20.0);
+}
+
+Envelope moveLevel(std::span<const Point> points, double deltaDb, double initialFrame) {
+    if (!std::isfinite(deltaDb) || !std::isfinite(initialFrame) || initialFrame < 0)
+        throw std::runtime_error("clip volume level move needs a finite dB delta and valid source start");
+    Envelope result(points.begin(), points.end());
+    if (deltaDb == 0.0)
+        return result;
+    if (result.empty())
+        return {{initialFrame, std::clamp(deltaDb, kMinDb, kMaxDb)}};
+    deltaDb = std::clamp(deltaDb, kMinDb - kMaxDb, kMaxDb - kMinDb);
+    for (auto& point : result)
+        point.db = std::clamp(point.db + deltaDb, kMinDb, kMaxDb);
+    for (std::size_t index = 0; index + 1 < result.size(); ++index) {
+        auto& point = result[index];
+        if (!point.curveSlice || (point.db == points[index].db && result[index + 1].db == points[index + 1].db))
+            continue;
+        auto& slice = *point.curveSlice;
+        slice.sourceFirst += deltaDb;
+        slice.sourceLast += deltaDb;
+        // A clipped original prototype cannot describe the translated
+        // endpoints. Keep the bend tension on the new, limited endpoints.
+        if (!inRange(slice.sourceFirst, kMinDb, kMaxDb) || !inRange(slice.sourceLast, kMinDb, kMaxDb))
+            point.curveSlice.reset();
+    }
+    return result;
 }
 
 OpRequest set(std::int64_t clipId, std::span<const Point> points) {

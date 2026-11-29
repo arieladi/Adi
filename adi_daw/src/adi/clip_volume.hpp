@@ -34,6 +34,9 @@ using Envelope = std::vector<Point>;
 [[nodiscard]] double gain(std::span<const Point>, double sourceFrame) noexcept;
 /// Insert a knot without changing the gain curve. Returns false at an existing knot.
 [[nodiscard]] bool subdivide(Envelope&, double sourceFrame);
+/// Raise or lower existing points in dB. An absent curve starts at unity at
+/// initialFrame. A saturated segment keeps its monotone Bezier tension.
+[[nodiscard]] Envelope moveLevel(std::span<const Point>, double deltaDb, double initialFrame);
 
 // Submit several requests together for a single undoable envelope edit.
 [[nodiscard]] OpRequest set(std::int64_t clipId, std::span<const Point>);

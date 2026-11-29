@@ -945,6 +945,71 @@ PreparedEdit prepareReverse(Store& store,std::span<const std::int64_t> clipIds,
     } catch(const std::exception& exception){result.error=exception.what();}
     return result;
 }
+PreparedEdit prepareVolumeLevelMove(Store& store,std::span<const std::int64_t> clipIds,
+                                    double deltaDb,bool gradeByTime) {
+    PreparedEdit result;
+    try {
+        if(!std::isfinite(deltaDb))throw std::runtime_error("clip volume level move needs a finite dB delta");
+        Read read(store.db());
+        result.sourceFile=filename(store);
+        expectedHead(store,result);
+        if(clipIds.empty() || deltaDb==0.0) {
+            result.ok=true;
+            return result;
+        }
+        if(!tablePresent(store.db(),clip_volume::kTable))
+            throw std::runtime_error("this project schema does not support clip volume envelopes");
+        std::optional<edit::TimeMap> time;
+        if(gradeByTime)time.emplace(store.db());
+        struct Target {std::int64_t id=0,startNs=0,sourceStart=0;};
+        std::vector<Target> targets;
+        std::set<std::int64_t> seen;
+        SQLite::Statement clip(store.db(),
+            "SELECT c.kind,c.time_base,c.pos_ticks,c.pos_ns,COALESCE(a.src_start_frames,0) "
+            "FROM clips c LEFT JOIN audio_clips a ON a.clip_id=c.id WHERE c.id=?");
+        for(const auto id:clipIds) {
+            if(!seen.insert(id).second)continue;
+            clip.bind(1,id);
+            if(!clip.executeStep() || clip.getColumn(0).getString()!="audio")
+                throw std::runtime_error("clip volume level move requires selected audio clips");
+            std::int64_t startNs=0;
+            if(time) {
+                const bool musical=clip.getColumn(1).getInt()==0;
+                const auto position=clip.getColumn(musical?2:3);
+                if(position.isNull())throw std::runtime_error("selected clip has no position in its clock");
+                const auto start=position.getInt64();
+                if(!musical)startNs=start;
+                else if(start>=0)startNs=time->nanos(start);
+                else startNs=-edit::nanosFromSeconds(
+                    -static_cast<double>(start)*60.0/(textproj::kPPQ*time->bpmBefore(0)));
+            }
+            targets.push_back({id,startNs,clip.getColumn(4).getInt64()});
+            clip.reset();
+        }
+        const auto [first,last]=std::minmax_element(targets.begin(),targets.end(),
+            [](const Target& left,const Target& right){return left.startNs<right.startNs;});
+        const auto distance=[](std::int64_t from,std::int64_t to) {
+            return static_cast<std::uint64_t>(to)-static_cast<std::uint64_t>(from);
+        };
+        const auto timeSpan=distance(first->startNs,last->startNs);
+        for(const auto& target:targets) {
+            const double delta=timeSpan==0?deltaDb:std::lerp(0.0,deltaDb,
+                static_cast<double>(distance(first->startNs,target.startNs))/static_cast<double>(timeSpan));
+            if(delta==0.0)continue;
+            const auto before=clip_volume::read(store,target.id);
+            const auto after=clip_volume::moveLevel(before,delta,static_cast<double>(target.sourceStart));
+            if(after==before)continue;
+            auto request=clip_volume::set(target.id,after);
+            request.label="Move Clip Volume";
+            result.requests.push_back(std::move(request));
+        }
+        result.ok=true;
+    } catch(const std::exception& exception) {
+        result.error=exception.what();
+        result.requests.clear();
+    }
+    return result;
+}
 namespace {
 struct TimeEditLoop {
     Payload stored, region;

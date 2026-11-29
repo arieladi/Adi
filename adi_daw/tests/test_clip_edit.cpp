@@ -194,6 +194,68 @@ void clipVolumeThroughFirstBeatWarp() {
               History(store).undo().ok && clip_volume::read(store, 19) == shape,
           "Auto-Warp's first-beat trim keeps both the first audible knot and hidden leading point at their file frames");
 }
+void selectedClipVolumeLevelMove() {
+    using namespace clip_volume;
+    Project project;
+    auto& store = *project.store;
+    auto& db = store.db();
+    db.exec(std::string(kClipVolumeSchemaSql));
+    db.exec("DELETE FROM tempo_map;"
+            "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0),(5765760,60,0);"
+            "INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(70,'level-move',48000,49000);"
+            "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(7,70,500,48000),(9,70,1000,48000);"
+            "UPDATE clips SET fade_in_ticks=200,fade_out_ticks=500 WHERE id=7;"
+            "UPDATE clips SET pos_ticks=5765760 WHERE id=9;"
+            "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(11,21,'audio',1,500000000,1000);"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(12,21,'audio',11531520,1000)");
+    Envelope bent{{500, -18, 0.7}, {20500, 2}};
+    if (!subdivide(bent, 10500)) throw std::runtime_error("could not prepare a fixture bend");
+    const Envelope wide{{50, -149, -0.75}, {510, 10}};
+    const std::array original{set(7, bent), set(11, wide)};
+    OpJournal journal(store);
+    History history(store);
+    if (!journal.commit(original).ok) throw std::runtime_error("could not author fixture clip curves");
+
+    const std::array<std::int64_t, 4> audio{9, 7, 11, 9};
+    const auto move = clip_edit::prepareVolumeLevelMove(store, audio, 6);
+    const auto moved = clip_edit::commitPrepared(store, move);
+    const auto bentUp = read(store, 7);
+    const auto clamped = read(store, 11);
+    const auto unityUp = read(store, 9);
+    check(moved.ok && move.requests.size() == 3 && bentUp.size() == bent.size() &&
+              bentUp[0].curveSlice.has_value() && bentUp[1].curveSlice.has_value() &&
+              std::abs(decibels(bentUp, 8200) - (decibels(bent, 8200) + 6.0)) < 1e-9 &&
+              unityUp == Envelope{{1000, 6}} && clamped.size() == 2 && clamped.back().db == kMaxDb &&
+              decibels(clamped, 200) < decibels(clamped, 400) && read(store, 12).empty() &&
+              db.execAndGet("SELECT fade_in_ticks=200 AND fade_out_ticks=500 FROM clips WHERE id=7").getInt() == 1,
+          "a parallel dB move preserves independent curve shapes, bounds, absolute frames, fades and unselected clips");
+    if (!moved.ok) throw std::runtime_error(moved.error);
+    check(history.undo().ok && read(store, 7) == bent && read(store, 11) == wide && read(store, 9).empty() &&
+              history.redo().ok && read(store, 7) == bentUp && read(store, 11) == clamped && read(store, 9) == unityUp,
+          "one Undo and Redo restore the full selected volume move");
+    if (!history.undo().ok) throw std::runtime_error("could not reset fixture clip volume");
+
+    const std::array<std::int64_t, 4> graded{12, 11, 7, 9};
+    const auto gradedMove = clip_edit::prepareVolumeLevelMove(store, graded, -12, true);
+    const auto gradedResult = clip_edit::commitPrepared(store, gradedMove);
+    check(gradedResult.ok && read(store, 7) == bent && read(store, 9) == Envelope{{1000, -4}} &&
+              read(store, 12) == Envelope{{0, -12}} && decibels(read(store, 11), 510) == 6.0 &&
+              decibels(read(store, 11), 50) == kMinDb &&
+              history.undo().ok && read(store, 7) == bent && read(store, 9).empty() &&
+              read(store, 11) == wide && read(store, 12).empty(),
+          "Shift uses elapsed project time across tempo changes and gives tied musical and linear starts the same delta");
+    const auto stale = clip_edit::prepareVolumeLevelMove(store, audio, 1);
+    const Envelope ceiling{{0, kMaxDb}};
+    if (!journal.commit(set(12, ceiling)).ok) throw std::runtime_error("could not author fixture volume ceiling");
+    const auto head = journal.headSeq();
+    const std::array<std::int64_t, 1> ceilingClip{12};
+    const auto blocked = clip_edit::prepareVolumeLevelMove(store, ceilingClip, 10);
+    const std::array<std::int64_t, 2> invalid{7, 8};
+    check(blocked.ok && blocked.requests.empty() && clip_edit::commitPrepared(store, blocked).ok &&
+              !clip_edit::prepareVolumeLevelMove(store, invalid, 1).ok &&
+              clip_edit::commitPrepared(store, stale).stale && journal.headSeq() == head && read(store, 7) == bent,
+          "saturation no-op, stale preparation and non-audio targets leave the history head and other curves unchanged");
+}
 void nativePlacement() {
     Project p;
     auto& db = p.store->db();
@@ -1944,4 +2006,4 @@ void groupedSplits() {
 }
 } // namespace
 
-int main(){try{authoredClipVolumeEnvelope();clipVolumeThroughFirstBeatWarp();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{authoredClipVolumeEnvelope();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
