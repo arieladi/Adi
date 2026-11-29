@@ -88,6 +88,7 @@ The engine handoff was checked against `held/session-window-chain` at `a3549f134
 | TM-SV-03 live slot recording | `24215a82c` connects stored empty slots to the physical input path in `Session::RenderBlock`. The owner arms, stops, cancels and drains. The driver pins the initial Global deadline and captures raw port-tagged MIDI and audio ahead of output writes. | The callback fixture expects an exact 6,000-frame take on aliased audio, end-exclusive MIDI, an independent Arrangement punch, one Undo, and a 14-frame take after a Global change while armed. Device stop, gaps, cancel, MIDI reset and a tempo ramp have dedicated cases. | Pushed. Full headless rerun pending. |
 | TM-SV-03 ordinary document callback | `29f470f68` separates the live slot recorder from the Arrangement-record flag passed by `ProjectDocument::process`. An armed slot receives ordinary device callbacks and is excluded from offline and export renders. | The slot-only native callback test reproduces the block with Arrangement capture disabled. The test fails with the previous guard. | Pushed. Full headless rerun pending. |
 | TM-SV-03 Stop All while recording | `8e6167d18` uses the driver's performed Stop All edge to cap the current take even when the playback lanes are silent. A take token keeps an old queued Stop All out of the next take. Raw recording finalizes before any graph output overwrites an input. | The mixed take covers 6,000 PCM frames with MIDI at the last included sample. A separate slot-only proof drives the normal document flag, stale incarnation, an invalid batch and an exact start/stop tie. | Pushed. Full headless rerun pending. |
+| TM-SV-02 legacy Arrangement track IDs | `9432fc034` leaves nonpositive legacy track IDs available to Arrangement readers and keeps them outside the Session address registry. | The old freeze fixture caught the production reader rejecting a legitimate negative track ID. The new Store fixture keeps that track and its Arrangement clip, then refuses an explicit Session cell at the same address. | Pushed. Full headless rerun pending. |
 
 ## Readings owed
 
@@ -98,6 +99,8 @@ The engine handoff was checked against `held/session-window-chain` at `a3549f134
 The plan calls the material writes literal `clip.create`. The present `clip.create` payload omits source pins and native BLOBs. `capture.sessionPerformance` uses the existing literal Arrangement row planner and keeps the complete linked rows in one transaction. Win can accept that journal representation or reserve a full-image `clip.create` contract for a combined follow-up.
 
 ## Verification
+
+- The full `ctest -LE performance` run at `24215a82c` finished with 364 of 369 passing in 361.55 s. The load of a negative Arrangement track exposed one reader regression. Four synthetic legacy fixtures also failed write migration. WTS-01 and the held-window engine target suites passed. The corrected chain is being rerun as a whole.
 
 - `539b3c501` passed all 303 suites in 185.69 s under GCC 14 Debug with Pd on, JUCE off, `ADI_WERROR=ON` and `ctest -LE performance`. Schema, op, parity, Pd and CI validators passed. The platform checker results recorded below cover earlier heads.
 
