@@ -16,6 +16,207 @@ The Focus entry and unsolo rules are confirmed by ADR-0248. ADR-0247 keeps the f
 - **Native dynamics admission (DF-M28).** Recommend Opto and Filtered Clean first, then internal-key Gate and De-esser after the preset and device-key prerequisites pass review. This gates their Add entries. Which middle-function default order do you want? Recommend EQ → Gate → Compressor → De-esser → Clip/Limiter, preserving existing chain edits.
 - **Mix View forms (DF-M47/48).** Recommend the whole-window editor and its optional analyser dock. Confirm any additional detached or docked form after reviewing the Window sheets. This gates those variants.
 
+## For win
+
+### 29 November 2026 â€” Recovery of the November Mix View branches
+
+Audited 364 local Mix View heads against every fetched remote ref and cross-checked their tips against all 1,864 branches advertised by the remote at the start. 123 local branches reached 431 distinct commits outside that history. Counts below are per branch **before** publication and overlap. Each listed tip is now verified on its identically named remote branch. The branches were published as recorded, in 25 groups of up to five with at least one minute between pushes. All qualifying local branches were published.
+
+#### What users could reach if the recovered work landed
+
+- **DF-M23 â€” presets.** On `mixview/native-presets-20261116` at `69f03e2092e0`, the device menu offers Save/Load Function Preset and the channel menu offers Save/Load Channel Mix Set. The chooser calls the four `ProjectDocument` operations. Loading one function targets that device. Loading a Mix Set replaces the channelâ€™s native set in one Undo step and preserves ordinary plug-ins. The `mix_presets`, `mix_preset_file`, `mix_preset_runtime` and document transaction sources and tests are present. The 16 November review build `5aa82cc6cc09` passed the whole-set live test, including an empty set, Undo/Redo and project reopen. The single-function cases that could be staged passed. Held-gesture and replaced-target-under-chooser cases still need live evidence. The proposed v1 file format and storage decision remains with win.
+
+- **DF-M28 â€” native dynamics.** At the audited main tip `17faaa0ea062`, Clean Compressor already has an available Add entry and a processor factory. On `mixview/gate-usable-20261118` at `82197ba34` and `mixview/integration-analyzers-dynamics-20261118` at `4e5c6dfdf`, the availability check and native factory also connect **Classic Gate** and **Allround Wide De-esser**. Both have mono/stereo audio hosts, an automatable threshold, saved state and internal/routed key paths. `test_mix_gate_host.cpp` covers audio and recall. These are loadable implementations on the recovered branches. Other styles, full control surfaces and a current live acceptance run are separate. The Gate and De-esser hosts were absent from the inspected main tree.
+
+- **Other recovered paths.** `mixview/native-carve-routed-20261119` wires the Carve stage and its controls into the native EQ. The original STACK row-picker, paired-EQ gesture and limiter card/broker histories are preserved as well. Main already has a searchable row-end picker. Archived branch availability is distinct from integration or release acceptance.
+
+#### Stash and recovery refs
+
+The paired-EQ stash `13bb87eb80cd` is functionally superseded and can go after the retention decision. Its six tracked edits were unstaged, with no untracked-file parent. Five resulting files match `909e76107c10` byte for byte. The sixth adds refused-gesture and ownership handling in the later revision on `mixview/stack-paired-eq-20261119`. The original stash object and its index parent are preserved in the recovery bundle. The two other stash entries belong to other seats.
+
+All 34 seat-related recovery refs and the exact stash are in the verified `mixview-rescue.bundle` on a second physical disk. The bundle also contains the 123 original named tips. Bundle SHA-256 `c0540c9b307443a65b6b741f34129e1fb8616c9a57408a08173bfacf6db6571b`. Its prerequisite history is available from main at `17faaa0ea062`. The table classifies source retention separately from exact commit identity. Keep refs, stashes and work folders were left in place.
+
+#### Fourteen detached tips published at the director’s request
+
+Each archive branch points at the original recovery commit. The existing keep ref has the same suffix. The three additional pushes carried five, five and four branches, with the same one-minute interval.
+
+| Published branch | Original tip | What it holds |
+|---|---|---|
+| `held/mixview-recovery-1129/limiter-adaptive-cold-phase-1120` | `43a40a5123c0` | Compares cold-start limiter output across styles and isolates the Adaptive mismatch by history and callback split. |
+| `held/mixview-recovery-1129/mix-dfm34-exact-red-1120` | `834f4016e3aa` | Exercises the older native EQ and Clean compressor adapters against exact output after suspension and wake. |
+| `held/mixview-recovery-1129/mix-dynamics-cumulative-proof-1119` | `075024e772bd` | Combines Clean Hold, filtered Clean and Opto work with the device-key preparation refusal, retry and refresh tests. |
+| `held/mixview-recovery-1129/mix-export-suspend-red-1119` | `a72668e49057` | Reproduces zero-tail offline suspension and compares ordinary offline quality with the export-quality path. |
+| `held/mixview-recovery-1129/mix-limiter-idle-history-proof-1119` | `16ba919dca30` | Checks limiter idle behavior before and after buffered audio, alongside the neutral EQ wake and format-handoff proofs. |
+| `held/mixview-recovery-1129/mix-m59-replay-check-1119` | `34e365fdbf45` | Retains staged spectrogram hops and exercises recovery from a full history budget without an idle retry loop. |
+| `held/mixview-recovery-1129/mix-m60b-paired-red-1120` | `2620de1e7cda` | Runs pre/post-FX VST3 key samples, default-active bus shape and real routing tests against the older Session preparation path. |
+| `held/mixview-recovery-1129/mix-native-tail-red-1119` | `3867998d7675` | Reproduces native EQ and limiter idle tails that persist indefinitely. |
+| `held/mixview-recovery-1129/mix-pr651-debug-1119` | `bd1e8f9a1b37` | Combines the historical review stack with shell-fixture diagnostics, including stack use and phase checkpoints. |
+| `held/mixview-recovery-1129/mixview-final-review-1120` | `aad803efe2cf` | Combines realtime spectrum maximum, the paired VST3 key work and Shaper finite-input and low-Drive fixes for the 20 November review. |
+| `held/mixview-recovery-1129/visu-clear-backlog-view-1120` | `b00652b9e670` | Exercises Clear against unpublished spectrogram work with the source-position fence applied. |
+| `held/mixview-recovery-1129/visu-clear-backlog-view-red-1120` | `3e35b012ba39` | Preserves the pre-fix Clear test for an unpublished spectrogram worker backlog. |
+| `held/mixview-recovery-1129/visu-group-pressure-spec-1120` | `7e021f9e0ee4` | Exercises grouped spectrogram history under a frozen byte budget and reader revision changes. |
+| `held/mixview-recovery-1129/visu-raw-group-dual-frozen-red-1120` | `cb107d05f9a0` | Tests fairness between frozen raw and grouped history readers at capacity and stability of the raw picture. |
+
+#### Remaining recovery refs
+
+Each suffix below is under `refs/keep/1129/`. A carrying archive branch contains the exact original commit. Patch witnesses identify equivalent work when the original commit is outside the published archives.
+
+| Keep suffix | Tip | Disposition |
+|---|---|---|
+| `focus-fir-forward-bench-1120` | `ef1cd04847a4` | Can go as a duplicate source snapshot. Corresponding patch exists at `0db1d34d5f`. |
+| `focus-fir-key-reuse-proof-1119` | `c58d081caabb` | Can go as a duplicate source snapshot. Corresponding patch exists at `858c879f9d`. |
+| `focus-match-locate-current-1120` | `876891133635` | Can go as a duplicate source snapshot. Corresponding patch exists at `565ae1589a`. |
+| `focus-match-locate-proof-1120` | `0e9964fb6018` | Can go as a duplicate source snapshot. Corresponding patch exists at `565ae1589a`. |
+| `focus-mid-projection-proof-1119` | `cf806af2d1dc` | Can go as a duplicate source snapshot. Corresponding patch exists at `780aaff807`. The earlier regression is also preserved at `8aaded6587` on `mixview/focus-mid-extrema-red-20261119`. |
+| `limiter-cold-idle-matrix-1119` | `db2ce383ee11` | Carried exactly by `held/mixview-recovery-1129/limiter-adaptive-cold-phase-1120`. |
+| `m60-identity-resolver-1120` | `84d9cab8359e` | Can go as a duplicate source snapshot. Corresponding patch exists at `626cdf8e5f`. |
+| `mix-dsp-gate-1119` | `78d2f81f4ade` | Can go as a duplicate source snapshot. Corresponding patch exists at `d839d365db`. The witness is on the preserved Carve reduction branch. |
+| `mix-focus-one-bar-component-red-1119` | `6bdc4ded1b59` | Can go as a duplicate source snapshot. Corresponding patch exists at `fdf10023ef`. |
+| `mix-hold-cumulative-proof-1119` | `98866c54f825` | Carried exactly by `held/mixview-recovery-1129/mix-dynamics-cumulative-proof-1119`. |
+| `mix-key-prepare-refusal-red-1119` | `10db7c3deacd` | Can go as a duplicate source snapshot. Corresponding patch exists at `7a400ecd58`. |
+| `mix-m60b-paired-proof-1120` | `031bd65c1ca1` | Carried exactly by `held/mixview-recovery-1129/mixview-final-review-1120`. |
+| `mix-neutral-eq-graph-proof-1119` | `364d5c707509` | Carried exactly by `held/mixview-recovery-1129/mix-limiter-idle-history-proof-1119`. |
+| `mix-neutral-eq-wake-proof-1119` | `06c85f39cc79` | Carried exactly by `held/mixview-recovery-1129/mix-limiter-idle-history-proof-1119`. |
+| `visu-clear-default-projection-1120` | `ad2ba25e17b7` | Can go as a duplicate source snapshot. Corresponding patch exists at `b56653a72f`. |
+| `visu-group-publish-proof-1120` | `fa2755c67651` | Carried exactly by `held/mixview-recovery-1129/visu-clear-backlog-view-1120`. |
+| `visu-group-publish-red-1119` | `b2b9a5b7316c` | Carried exactly by `held/mixview-recovery-1129/visu-clear-backlog-view-1120`. |
+| `visu-group-raw-cap-red-1120` | `6c2510f78d4b` | Carried exactly by `held/mixview-recovery-1129/visu-clear-backlog-view-1120`. |
+| `wt-r537` | `d28fc6d59d33` | Can go as a duplicate source snapshot. Entire tree matches `ae6cd08326`. |
+| `wt-trial-mv` | `07066b915338` | Can go as a duplicate source snapshot. Entire tree matches `23f048ef33`. |
+
+Four recovery refs, `clones-time-native-red-check`, `wt-686-clap`, `wt-686-pub` and `wt-trial-1122`, belong to other seats or a cross-seat rehearsal. They remain for their owners.
+
+<details>
+<summary>All preserved branch names, original tips and pre-push counts</summary>
+
+| Branch | Original tip | Commits outside remote history |
+|---|---|---:|
+| `mixview/add-review-work-20261116` | `89032dab326f` | 4 |
+| `mixview/analysers-clean-20261119` | `e5365fb987d7` | 1 |
+| `mixview/analyzer-validation-snapshot-20261114` | `4dc3df82235a` | 12 |
+| `mixview/appearance-layout-clean-20261119` | `5b6e521db657` | 7 |
+| `mixview/appearance-settings-clean-20261119` | `8e91ffadd6db` | 2 |
+| `mixview/average-domain-repair-snapshot-20261114` | `ebc790ea402e` | 24 |
+| `mixview/browser-tool-search-20261119` | `3c61d8994cbe` | 2 |
+| `mixview/bx-meter-click-reset-1119` | `c2dd9c8a148b` | 1 |
+| `mixview/carve-authoring-20261118` | `943f72dfdf26` | 53 |
+| `mixview/carve-reduction-dfm55-20261119` | `d839d365dbb9` | 5 |
+| `mixview/carve-residual-fixture-private-20261119` | `b565fdaa87d4` | 2 |
+| `mixview/channel-groups-ci-20261113` | `6920f815b087` | 13 |
+| `mixview/classic-after-compare-20261119` | `5875ccebfe5a` | 20 |
+| `mixview/classic-scope-20261119` | `3098e15cdc2c` | 2 |
+| `mixview/claude-keys-ui-20261117` | `dc5b123b99ca` | 21 |
+| `mixview/clean-idle-verification-20261116` | `77ffee3af955` | 4 |
+| `mixview/clean-prepare-recovery-1119` | `19c7c832b9d8` | 7 |
+| `mixview/compare-clipped-demand-20261119` | `536b957ec737` | 16 |
+| `mixview/compare-curve-dfm24-20261119` | `3de14050945b` | 5 |
+| `mixview/compare-spectrum-scales-20261119` | `13ca9db67b94` | 14 |
+| `mixview/compressor-hold-ci-20261113` | `2c4358b134ab` | 17 |
+| `mixview/device-identity-extra-regression-20261119` | `3dbe92739ce0` | 9 |
+| `mixview/device-identity-regression-20261119` | `549a83d771ed` | 1 |
+| `mixview/device-key-20261116` | `ba9dccedef87` | 16 |
+| `mixview/device-key-shape-exact-red-local-1120` | `b92115293729` | 1 |
+| `mixview/device-panel-key-1118` | `17824e5728f7` | 31 |
+| `mixview/df-m13-work-red-20261122` | `a3a105c12861` | 1 |
+| `mixview/df-m60-b-vst3-route-red-20261119` | `9d3e6b7df80e` | 1 |
+| `mixview/df-m60-d-width-red-20261119` | `a82c9949b982` | 1 |
+| `mixview/dfm24-classic-fixture-1119` | `c4a768ef175c` | 1 |
+| `mixview/dfm24-classic-idle-paint-1119` | `78619844938a` | 15 |
+| `mixview/dfm60-final-regressions-20261119` | `119de4f2c04d` | 8 |
+| `mixview/dfm60-same-journal-receipt-red-private-20261119` | `54c4d07b311e` | 9 |
+| `mixview/dfm60-same-reference-identity-fixture-private-20261119` | `455fcb18a817` | 9 |
+| `mixview/dfm61-main-meter-transport-20261119` | `bb63e3cc0df5` | 3 |
+| `mixview/dfm61-overview-restore-20261119` | `551e14aee443` | 5 |
+| `mixview/engine-key-shape-windows-proof-20261119` | `2d0b7cd11f10` | 2 |
+| `mixview/engine-review-work-20261116` | `7aa60c14276b` | 19 |
+| `mixview/eq-chain-repair-snapshot-20261114` | `fa9474863082` | 14 |
+| `mixview/eq-equal-pdc-unread-test-20261119` | `0e2bf152a133` | 1 |
+| `mixview/eq-missing-key-20261119` | `90bfcbefad68` | 1 |
+| `mixview/eq-pages-worktree-snapshot-20261114` | `a0548d3c062c` | 7 |
+| `mixview/eq-serial-repair-snapshot-20261114` | `6fb411a986a9` | 1 |
+| `mixview/focus-align-correction-plan-20261119` | `748f780ec60e` | 10 |
+| `mixview/focus-align-measure-20261119` | `c923dd692e9b` | 4 |
+| `mixview/focus-align-preview-20261119` | `5ad59d97802f` | 6 |
+| `mixview/focus-align-proof-20261119` | `5a6b4efd7423` | 15 |
+| `mixview/focus-align-request-20261119` | `405665171318` | 11 |
+| `mixview/focus-align-tap-window-20261119` | `2e2298dcb423` | 5 |
+| `mixview/focus-align-worker-20261119` | `8b2193dab3a3` | 8 |
+| `mixview/focus-bar-scope-broker-20261119` | `c6719680d58b` | 7 |
+| `mixview/focus-clean-20261119` | `0494fd79978e` | 4 |
+| `mixview/focus-flat-scope-paths-20261119` | `d7b9a38cc757` | 2 |
+| `mixview/focus-iir-authoring-20261118` | `f3ca265e3724` | 56 |
+| `mixview/focus-match-learn-20261119` | `a37c95a94f39` | 2 |
+| `mixview/focus-match-response-validation-20261119` | `fc262b0491e4` | 3 |
+| `mixview/focus-match-seek-20261119` | `9684e372365f` | 5 |
+| `mixview/focus-meter-presentation-1118` | `c76af13bf3ec` | 69 |
+| `mixview/focus-mid-extrema-red-20261119` | `dedc37030073` | 3 |
+| `mixview/focus-one-bar-test-20261119` | `49c8a065c699` | 1 |
+| `mixview/focus-raw-summed-scope-20261119` | `9ec53f56f18a` | 2 |
+| `mixview/focus-recover-latency-20261118` | `9e8c3244b7f0` | 88 |
+| `mixview/focus-residual-phase-gate-lands-after-2026-12-03` | `65b9751f7f61` | 1 |
+| `mixview/focus-scope-bar-bounds-20261119` | `ab83d3ee89e6` | 2 |
+| `mixview/focus-scope-bar-projection-20261119` | `8624e6a64b67` | 4 |
+| `mixview/focus-scope-overrange-20261119` | `1d9eabc93638` | 2 |
+| `mixview/focus-signed-lag-20261119` | `75f59fbe4cc9` | 2 |
+| `mixview/focus-worktree-snapshot-20261114` | `ca314cbcb9e2` | 10 |
+| `mixview/folded-dot-audit-1118` | `14dc9a0b8bc1` | 79 |
+| `mixview/functions-worktree-snapshot-20261114` | `2a73e9e8d219` | 4 |
+| `mixview/g-reset-20261114` | `33c641369385` | 20 |
+| `mixview/gate-usable-20261118` | `82197ba3480f` | 25 |
+| `mixview/info-dock-fixtures-1118` | `d56dfc2bddce` | 57 |
+| `mixview/integration-analyzers-dynamics-20261118` | `4e5c6dfdf1bb` | 102 |
+| `mixview/key-gap-latency-20261118` | `a6333fd0bd09` | 31 |
+| `mixview/keyeq-cut-labels-20261113` | `2ebc3f3ba4af` | 20 |
+| `mixview/limiter-bypass-child-fade-1119` | `57aff195851e` | 6 |
+| `mixview/limiter-bypass-dfm15-20261119` | `f77edcc650c6` | 6 |
+| `mixview/locate-fence-test-20261119` | `18124ca7de2a` | 1 |
+| `mixview/main-monitor-audition-clean-20261119` | `e16b665d8f1e` | 4 |
+| `mixview/main-monitor-filter-20261119` | `8aab2379aa70` | 5 |
+| `mixview/main-output-meter-clean-20261119` | `5cfd5b22fc56` | 3 |
+| `mixview/match-locate-exact-red-local-1120` | `8436d15f23e2` | 1 |
+| `mixview/meter-analysers-integrate-20261119` | `52705043e61c` | 5 |
+| `mixview/monitor-detached-reset-20261118` | `8108cf4366b4` | 76 |
+| `mixview/native-carve-observation-20261119` | `60f4ddcd2683` | 10 |
+| `mixview/native-carve-routed-20261119` | `3bcd49e54ec6` | 4 |
+| `mixview/native-device-identity-20261119` | `e1bdcda0dc9c` | 1 |
+| `mixview/native-focus-iir-resume-20261119` | `c5d9db3d57ec` | 9 |
+| `mixview/native-focus-iir-routed-20261119` | `e428769800be` | 7 |
+| `mixview/native-limiter-broker-20261119` | `1816478d0b8a` | 104 |
+| `mixview/native-limiter-card-20261119` | `9fffedfa3baa` | 111 |
+| `mixview/native-limiter-reduction-20261119` | `d28c659a6ad8` | 103 |
+| `mixview/native-presets-20261116` | `69f03e2092e0` | 4 |
+| `mixview/paired-eq-gesture-20261119` | `2df41f89c2ec` | 104 |
+| `mixview/persist-reported-latency-20261119` | `16f46d7e7402` | 1 |
+| `mixview/pr651-windows-shell-diagnostic-20261119` | `b9d92bb23e74` | 2 |
+| `mixview/presentation-tokens-1118` | `41e4837b7a45` | 67 |
+| `mixview/preset-verification-20261116` | `5aa82cc6cc09` | 20 |
+| `mixview/reconcile-dsp-558-573-20261119` | `958441150f2e` | 9 |
+| `mixview/reconcile-dsp-m57-20261119` | `ce8690d0a5e3` | 11 |
+| `mixview/review-phase-bands-20261122` | `37ca5f3ee1df` | 2 |
+| `mixview/scope-continue-20261118` | `404b92673ecc` | 2 |
+| `mixview/sounding-now-clean-20261119` | `43fcef03939e` | 1 |
+| `mixview/span-detail-dfm55-1119` | `029fbd124be7` | 10 |
+| `mixview/spectrogram-budget-finite-20261118` | `b89b139d5930` | 84 |
+| `mixview/spectrogram-column-groups-20261119` | `0e534d566985` | 2 |
+| `mixview/spectrum-remaining-looks-20261119` | `e448d6494625` | 13 |
+| `mixview/stack-eq-spectrum-20261118` | `f38bd5cf5685` | 99 |
+| `mixview/stack-paired-eq-20261119` | `34c7a7aa4382` | 108 |
+| `mixview/stack-row-add-chips-1118` | `0e618fd10df4` | 68 |
+| `mixview/stereo-meter-20261118` | `8873cf82ad2c` | 1 |
+| `mixview/stereo-meter-surface-1118` | `6f6175de2e99` | 7 |
+| `mixview/stereo-meter-weighting-20261118` | `dcba44f1cfec` | 97 |
+| `mixview/test-tile-release-clock-20261119` | `a3fca66df5ed` | 1 |
+| `mixview/theme-main-20261118` | `0cdf08065a7b` | 88 |
+| `mixview/visu-sweep-dfm55-1119` | `fb8711d2e6d2` | 11 |
+| `mixview/vst3-default-active-fixture-private-20261119` | `0f509ae7128b` | 9 |
+| `mixview/width-publication-red-probe-20261119` | `946f03079423` | 4 |
+| `mixview/windows-session-20261119` | `4fe8c6652e71` | 3 |
+| `mixview/work-compressor-noop-prepare-joined-20261122` | `64cc657cc262` | 1 |
+| `mixview/work-owned-portability-ed76-20261122` | `398b060e9da7` | 1 |
+| `mixview/work-strict-owned-d870-20261122` | `6db188d5c8f9` | 1 |
+
+</details>
+
 ## 25 November 2026 — MX-30 Realtime Average monitored burst · lands after 3 December
 
 - Branch `mixview/mx30-parked-realtime-burst-lands-after-2026-12-03` at `b87b53a82504`, after shared Scope `3167cecd45f2`. The one-second average now reuses the certified quiet prefix that already protects Cumulative Average. A monitored pulse and a following silent block can arrive before one pass without resetting the average or changing the hop grid.
