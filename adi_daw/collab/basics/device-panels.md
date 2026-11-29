@@ -10,6 +10,18 @@ The full Linux Debug headless run passed **385 of 385** with `ctest -LE performa
 
 The same source built the full ADI app and verification targets on Windows with MSVC Debug `/WX`, JUCE and Pd. [Windows verification](https://github.com/arieladi/Adi/actions/runs/46281994064)
 
+## Resonators
+
+**PR requested** · `basics/device-panels-chain` · [`5a5818b6f5`](https://github.com/arieladi/Adi/commit/5a5818b6f50653505587e11c279a0b197e3d8da7)
+
+The five resonator rows expose their pitch and gain with the global controls beside them. Every declared control fits on the card.
+
+[Sheet 5](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/collab/window/design/proposals/devices-5.png)
+
+| Agreed sheet | Built panel |
+| --- | --- |
+| ![Approved resonators](device-panels/resonators-sheet.png) | ![Built resonators](device-panels/resonators.png) |
+
 ## Shifter
 
 **PR requested** · `basics/device-panels-chain` · [`03593c248d`](https://github.com/arieladi/Adi/commit/03593c248d0d9a12fdb623773ddb307be115e785)
