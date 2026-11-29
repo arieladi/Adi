@@ -453,6 +453,42 @@ void backupWhileEditsAreWritten() {
           "backup while editing: the restored synced-project backup is whole and a state the project had");
 }
 
+// A project recovered from a backup is checked as the backup was before it takes its name: SQLite's full
+// integrity check, and every audio file the backup reaches reached from the recovered project's folder,
+// also when it is recovered into another Projects folder and every path is rebased. A file the backup
+// itself has lost does not stop the recovery: the song comes back as it was kept.
+void recoveriesAreChecked() {
+    Fixture fixture;
+    const auto written = Store::writeProjectBackup(fixture.source, 1'800'000'000'000'000);
+    const auto backups = Store::projectBackups(fixture.source);
+    check(written.ok && backups.size() == 1, "recovery check: a backup to recover from");
+    if (!written.ok || backups.size() != 1) return;
+    fixture.store.reset();
+    StoreError error{};
+    const auto elsewhere = fixture.temp.path() / "other-projects";
+    fs::create_directory(elsewhere);
+    fs::path moved;
+    const auto into = Store::restoreProjectBackup(fixture.source, backups.front().path, moved, {}, elsewhere);
+    {
+        auto recovered = into.ok ? Store::open(moved, error, true) : nullptr;
+        check(recovered && !backup::isBackup(*recovered) && resolves(*recovered) &&
+                  recovered->db().execAndGet("PRAGMA integrity_check").getString() == "ok" &&
+                  checkProject(*recovered, true).clean(),
+              "recovery check: a recovery into another Projects folder passes its check and reaches its audio");
+        if (!into.ok) std::printf("recovery: %s\n", into.error.c_str());
+    }
+    fs::remove(fixture.folder / "audio" / "tone.wav");
+    fs::path kept;
+    const auto lost = Store::restoreProjectBackup(fixture.source, backups.front().path, kept);
+    auto recovered = lost.ok ? Store::open(kept, error, true) : nullptr;
+    check(recovered && !resolves(*recovered) && kept != moved,
+          "recovery check: an audio file the backup itself has lost does not stop the recovery");
+    if (!lost.ok) std::printf("recovery without its audio: %s\n", lost.error.c_str());
+    const auto recoveredPath = fixture.target("recovered", "Recovered.adi");
+    check(backup::recover(backups.front().path, recoveredPath).ok,
+          "recovery check: backup::recover also recovers a backup whose audio file is lost");
+}
+
 void copiesAndSwitches() {
     Fixture f;const auto before=digestProject(*f.store).text,history=historyBytes(*f.store);
     const auto projectUuid = f.store->projectUuid();
@@ -923,5 +959,5 @@ void stagedFileSaves() {
     check(closed.empty(), "worker folds the old writable project after releasing the writer gate");
 }
 }
-int main(){try{projectBackups();backupFolderSpelling();automaticProjectBackups();backupsAfterTheClockGoesBack();backupWhileEditsAreWritten();copiesAndSwitches();sessionCopies();sharedCopyPrivacy();namedSaveAsKeepsMediaReferences();refusalsAndMissingMedia();readOnlySource();writeProtectedSource();historyBranches();symlinkedDestination();checkpointRelocation();unknownMajorAndReaders();stagedFileSaves();}catch(const std::exception& e){check(false,e.what());}
+int main(){try{projectBackups();backupFolderSpelling();automaticProjectBackups();backupsAfterTheClockGoesBack();backupWhileEditsAreWritten();recoveriesAreChecked();copiesAndSwitches();sessionCopies();sharedCopyPrivacy();namedSaveAsKeepsMediaReferences();refusalsAndMissingMedia();readOnlySource();writeProtectedSource();historyBranches();symlinkedDestination();checkpointRelocation();unknownMajorAndReaders();stagedFileSaves();}catch(const std::exception& e){check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}

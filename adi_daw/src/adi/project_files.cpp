@@ -801,12 +801,6 @@ void clearBackupMarkers(SQLite::Database& database) {
                   "('backup_origin','backup_created_utc','backup_source','backup_utc','backup_collision')");
 }
 
-void verifyBackupImage(SQLite::Database& database) {
-    SQLite::Statement check(database, "PRAGMA quick_check(1)");
-    if (!check.executeStep() || check.getColumn(0).getString() != "ok" || check.executeStep())
-        throw std::runtime_error("the project copy failed its SQLite integrity check");
-}
-
 void stampBackupImage(SQLite::Database& database, const BackupImageStamp& metadata) {
     SQLite::Transaction finish(database);
     database.exec("DELETE FROM main.session_lock");
@@ -854,20 +848,21 @@ bool mediaLinkReaches(const fs::path& folder, const MediaLink& link) {
 // The last step of every backup before it is published: SQLite's integrity check of the copy, and every
 // media file the project reached at the snapshot reached from the copy's folder. A file the project itself
 // has lost is not the backup's fault: the copy stays true to the project, and nothing is said.
+// A project recovered from a backup gets the same check (`what` names the copy in the error).
 void verifyBackupCopy(SQLite::Database& copy, const fs::path& sourceFolder, const fs::path& copyFolder,
-                      const std::map<std::int64_t, MediaLink>& atSnapshot) {
+                      const std::map<std::int64_t, MediaLink>& atSnapshot, const std::string& what) {
     const auto copied = mediaLinks(copy);
     for (const auto& [id, link] : atSnapshot) {
         if (!mediaLinkReaches(sourceFolder, link)) continue;
         const auto found = copied.find(id);
         if (found == copied.end() || !mediaLinkReaches(copyFolder, found->second))
-            throw std::runtime_error("the backup cannot reach the audio file " + link.name);
+            throw std::runtime_error(what + " cannot reach the audio file " + link.name);
     }
     // The full check, not quick_check: it also compares every index with its table. A backup is made once
-    // in ten minutes on a worker, and is what a damaged project is restored from.
+    // in ten minutes on a worker, and is what a damaged project is restored from; a recovery is rarer still.
     SQLite::Statement check(copy, "PRAGMA integrity_check(1)");
     if (!check.executeStep() || check.getColumn(0).getString() != "ok" || check.executeStep())
-        throw std::runtime_error("the backup failed its SQLite integrity check");
+        throw std::runtime_error(what + " failed its SQLite integrity check");
 }
 
 std::optional<BackupImageStamp> readBackupStamp(SQLite::Database& database) {
@@ -1068,12 +1063,16 @@ StoreFileResult Store::restoreProjectBackup(const fs::path& project, const fs::p
             checkSaveCancellation(stop);
             const auto target = numberedAdiFile(destinationFolder, stem, number);
             if (fs::symlink_status(target).type() != fs::file_type::not_found) continue;
-            auto copied = writeFileCopy(target, media::projectFolder(*source), source->fileLease_, source->major_,
-                StoreFileCollision::Fail, StoreSaveKind::copy, [&](SQLite::Database& destination) {
-                    backUpDatabase(destination, source->db(), stop);
-                    clearBackupMarkers(destination);
-                    verifyBackupImage(destination);
-                }, stop);
+            // As backup::recover: a prepared copy marked as a recovery, so writeFileCopy clears the backup's
+            // marks after the rebase and checks the result whole (integrity, and every audio file it reaches).
+            StoreFileSave file;
+            auto copied = source->prepareFileSave(target, StoreSaveKind::copy, file, StoreFileCollision::Fail,
+                                                  nullptr, StoreCopyPolicy::preserve);
+            if (copied.ok) {
+                file.data_->recoveringBackup = true;
+                copied = file.write(stop);
+                if (!copied.ok && file.cancelled()) return {false, "project recovery cancelled", {}};
+            }
             if (copied.ok) restored = target;
             if (copied.ok || fs::symlink_status(target).type() == fs::file_type::not_found) return copied;
         }
@@ -1245,7 +1244,12 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
             // Backups preserve the image; a sharing copy clears the marks and is no backup.
             const bool backupImage = major == kSchemaMajor && copyPolicy == StoreCopyPolicy::preserve &&
                 (pending ? pending->data_->backup.has_value() : stampedAsBackup());
-            const auto linksAtSnapshot = backupImage ? mediaLinks(destination) : std::map<std::int64_t, MediaLink>{};
+            // A project recovered from a backup is checked the same way: the song is restored from it, and a
+            // recovery into another Projects folder rebases every path (Store::restoreProjectBackup,
+            // backup::recover).
+            const bool recovering = major == kSchemaMajor && pending && pending->data_->recoveringBackup;
+            const auto linksAtSnapshot = backupImage || recovering ? mediaLinks(destination)
+                                                                   : std::map<std::int64_t, MediaLink>{};
             if (kind == StoreSaveKind::sessionCopy) renewProjectUuid(destination);
             checkSaveCancellation(stop);
             if (progress) progress({StoreSavePhase::relocating});
@@ -1270,8 +1274,6 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
                     stampBackupImage(destination, *pending->data_->backup);
                 else if (pending || sharing || kind == StoreSaveKind::sessionCopy)
                     clearBackupMarkers(destination);
-                if (pending && pending->data_->recoveringBackup)
-                    verifyBackupImage(destination);
             }
             if (copyPolicy == StoreCopyPolicy::share) {
                 Store stagedStore(std::move(database), staged, false, {});
@@ -1295,9 +1297,9 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
                 destination.exec("PRAGMA wal_checkpoint(TRUNCATE)");
                 destination.exec("PRAGMA journal_mode=DELETE");
                 // On the file as it will be published: after the rebase, the checkpoint and the journal change.
-                if (backupImage)
+                if (backupImage || recovering)
                     verifyBackupCopy(destination, sourceFolder, media::projectFolder(destination).parent_path(),
-                                     linksAtSnapshot);
+                                     linksAtSnapshot, recovering ? "the recovered project" : "the backup");
             }
         }
         if (progress) progress({StoreSavePhase::publishing});
