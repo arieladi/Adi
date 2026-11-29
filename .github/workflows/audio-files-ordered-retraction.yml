@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+name: Ordered song media verification
+on:
+  push:
+    branches: [verify/audio-files-ordered-retraction-msvc]
+permissions:
+  contents: read
+jobs:
+  msvc:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - stage: kept-renders
+            ancestors: 3
+            targets: adi_document_freeze_recipe_tests adi_freeze_commands_tests adi_material_commands_tests adi_track_bounce_tests adi_collect_export_tests adi_document_trash_injection_tests
+            tests: '^adi_(document_freeze_recipe|freeze_commands|material_commands|track_bounce|collect_export|document_trash_injection)_tests$'
+          - stage: song-package
+            ancestors: 2
+            targets: adi_collect_export_tests adi_collect_export_admission_tests adi_package_plugins_tests adi_zip_writer_tests adi_project_files_tests adi_history_stored_tests adi_referenced_files_tests adi_track_bounce_tests
+            tests: '^adi_(collect_export|collect_export_admission|package_plugins|zip_writer|project_files|history_stored|referenced_files|track_bounce)_tests$'
+          - stage: waveform-and-ogg
+            ancestors: 0
+            targets: adi_document_waveform_admission_tests adi_waveform_deferral_tests adi_ui_document_tests adi_pending_arrangement_tests adi_pending_waveform_tests adi_decode_tests adi_pcm_stream_tests adi_track_bounce_tests adi_collect_export_tests adi_collect_export_admission_tests adi_document_freeze_recipe_tests adi_redo_media_probe_tests adi_referenced_files_tests
+            tests: '^adi_(document_waveform_admission|waveform_deferral|ui_document|pending_arrangement|pending_waveform|decode|pcm_stream|track_bounce|collect_export|collect_export_admission|document_freeze_recipe|redo_media_probe|referenced_files)_tests$'
+    env:
+      CXXFLAGS: /bigobj
+      MSYS2_ENV_CONV_EXCL: CXXFLAGS
+      STAGE_ANCESTORS: ${{ matrix.ancestors }}
+      STAGE_TARGETS: ${{ matrix.targets }}
+      STAGE_TESTS: ${{ matrix.tests }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: s
+          fetch-depth: 6
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Check out the exact delivery commit and fetch dependencies
+        run: |
+          set -euo pipefail
+          git -C s checkout --detach "$GITHUB_SHA~$STAGE_ANCESTORS"
+          git -C s rev-parse HEAD
+          bash s/adi_daw/tools/fetch_external.sh
+      - name: Build and test with MSVC warnings as errors
+        run: |
+          set -euo pipefail
+          build="C:/b/r-${GITHUB_RUN_ID}"
+          test_temp="C:/b/t-${GITHUB_RUN_ID}"
+          mkdir -p "$test_temp"
+          read -r -a targets <<< "$STAGE_TARGETS"
+          cmake -S s/adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=OFF -DADI_WITH_PD=ON -DADI_WERROR=ON
+          cmake --build "$build" --parallel 4 --target "${targets[@]}"
+          TEMP="$test_temp" TMP="$test_temp" ctest --test-dir "$build" --output-on-failure --no-tests=error --timeout 300 -R "$STAGE_TESTS"
+  full-headless:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - stage: kept-renders
+            ancestors: 3
+          - stage: song-package
+            ancestors: 2
+          - stage: waveform-and-ogg
+            ancestors: 0
+    env:
+      STAGE_ANCESTORS: ${{ matrix.ancestors }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 6
+      - name: Check out the exact delivery commit and fetch dependencies
+        run: |
+          set -euo pipefail
+          git checkout --detach "$GITHUB_SHA~$STAGE_ANCESTORS"
+          git rev-parse HEAD
+          bash adi_daw/tools/fetch_external.sh --build-only
+      - name: Build the entire headless set
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/adi-retirement"
+          cmake -S adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS_DEBUG=-g0 -DADI_ACCEPTANCE=ON -DADI_WITH_JUCE=OFF -DADI_WITH_PD=ON -DADI_WERROR=ON
+          cmake --build "$build" --parallel 4
+      - name: Run the entire headless set except performance tests
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/adi-retirement"
+          test_temp="$RUNNER_TEMP/adi-retirement-tmp"
+          mkdir -p "$test_temp"
+          TMPDIR="$test_temp" ctest --test-dir "$build" --output-on-failure --no-tests=error --parallel 3 -LE performance
