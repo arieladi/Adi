@@ -84,7 +84,7 @@ LinkPlayback::Result LinkPlayback::consumeWithOffer(Session::RenderBlock& block,
     const auto request=key(pending_);
     const LinkDriverOffer offer{io,request,frame,command,clock,pendingLinkTempo_,
         validInput && validFrame(frame,quantum) && validCommand(command),
-        haveEnd_ && expectedSample_==transport.position() && expectedRevision_==transport.revision() &&
+        havePhysicalEnd_ && expectedSample_==transport.position() && expectedRevision_==transport.revision() &&
             transport.playing() && !transport.looping() && transport.countInRemaining()==0,
         pendingStart_,pendingStop_};
     block.offerLink(offer);
@@ -138,7 +138,8 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
         // A slow owner must be able to finish a drift correction while audio
         // keeps running. Only a real Link tempo/mode change supersedes it.
         const bool inFlight=pending_ && prepared_.load(std::memory_order_acquire)!=pending_.serial;
-        const bool changedIntent=pendingLinkTempo_!=frame.tempo || pending_.tempo.has_value()!=tempo.has_value() || pending_.reset!=reset ||
+        const bool changedIntent=(frame.enabled && pendingLinkTempo_!=frame.tempo) ||
+            pending_.tempo.has_value()!=tempo.has_value() || pending_.reset!=reset ||
             (!reset && repairTick_ && pending_.boundaryTick!=*repairTick_);
         const auto captured=frame.capturedMicros.value_or(frame.audibleMicros);
         if(pending_ && !inFlight && !changedIntent && !reset && tempo &&
@@ -161,11 +162,19 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
         result.preparation=pending_;result.waiting=true;
     };
     if(!frame.enabled) {
-        if(linked_){requested_.fetch_add(1,std::memory_order_acq_rel);pending_={};}
+        const bool moved=havePhysicalEnd_ &&
+            (expectedSample_!=transport.position() || expectedRevision_!=transport.revision());
+        if(linked_ || (moved && pending_ && !pending_.tempo && !pending_.reset)) {
+            requested_.fetch_add(1,std::memory_order_acq_rel);
+            pending_={};
+        }
         pendingStart_=false;pendingStop_=false;anchored_=false;haveChange_=false;linked_=false;repairTick_.reset();
+        if(command.transport==LinkTransport::Stop)transport.play(false);
         if(block.externalTempoBpm())request(std::nullopt,!transport.playing());
-        if(command.transport!=LinkTransport::Keep)transport.play(command.transport==LinkTransport::Play);
-        (void)block.process(io);haveEnd_=false;return result;
+        if(command.transport==LinkTransport::Play)transport.play();
+        havePhysicalEnd_=block.process(io);
+        expectedSample_=transport.position();expectedRevision_=transport.revision();
+        haveEnd_=false;return result;
     }
     if(!linked_){requested_.fetch_add(1,std::memory_order_acq_rel);pending_={};linked_=true;haveChange_=false;anchored_=false;}
     const bool explicitTransport=command.transport!=LinkTransport::Keep;
@@ -216,6 +225,7 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
     if(!result.valid){silence(io);return result;}
 
     std::int32_t cursor=0;
+    bool physicalRendered=true;
     const auto render=[&](std::int32_t end) {
         if(end<=cursor)return;
         if(transport.playing()) {
@@ -245,7 +255,7 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
             }
         }
         AudioIoSlice slice(io,cursor,end-cursor);
-        if(slice.valid())(void)block.process(slice.io());
+        if(!slice.valid() || !block.process(slice.io()))physicalRendered=false;
         cursor=end;
     };
     if(pendingStart_ && clockReady) {
@@ -278,6 +288,7 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
     render(io.frames);
     expectedSample_=transport.position();expectedRevision_=transport.revision();
     endBeat_=block.beatAtSample(transport.sampleAt(0));lastGeneration_=block.generation();haveEnd_=true;
+    havePhysicalEnd_=physicalRendered;
     result.waiting=result.waiting || pendingStart_;
     return result;
 }
@@ -328,7 +339,7 @@ bool LinkPlayback::prepare(const Store& store,const Preparation& packet,std::int
         return false;
     }
     std::shared_ptr<LinkFirstSlice> receipt;
-    if (packet.tempo && !packet.reset) {
+    if (!packet.reset) {
         try { receipt=std::make_shared<LinkFirstSlice>(key(packet)); }
         catch (const std::bad_alloc&) { return false; }
     }

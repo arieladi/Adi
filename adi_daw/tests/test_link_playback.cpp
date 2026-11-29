@@ -2636,6 +2636,178 @@ void fractionalPerformedRepair() {
           "both realtime slices and private map adoption preserve the device, persisted tempo and journal");
 }
 
+enum class AuthoredRestoreCase { Oversized, Locate, Stop };
+
+void authoredRestoreBeforeFirstSlice(AuthoredRestoreCase test) {
+    const Content content{.loop=std::nullopt,.warpMode="complex",.signedRetrySource=true};
+    Project actual(Precision::Float64,120,content), reference(Precision::Float64,120,content);
+    auto local=participant();
+    LinkPlayback adapter(actual.session,*local);
+    Buffer output(Precision::Float64), expected(Precision::Float64);
+    constexpr auto change=188*blockSize;
+    constexpr std::int64_t origin=28000000, hardwareDelay=277;
+    reference.session.transport().play();
+    const auto referenceSlice = [&] {
+        audio::CallbackScope scope;
+        reference.session.process(expected.io);
+    };
+    const auto signedStereo = [&] {
+        return std::memcmp(output.wide.data(),expected.wide.data(),sizeof(output.wide))==0 &&
+            output.sample(0,0)>.2 && output.sample(1,0)<-.2;
+    };
+    LinkPlayback::Result capture;
+    bool prefixExact=true;
+    for (std::int64_t sample=0; sample<=change; sample+=blockSize) {
+        actual.prime();
+        reference.prime();
+        auto frame=captured(origin+microsForFrames(sample),true,sample<change ? 120 : 140);
+        frame.beat=static_cast<double>(sample)*120/(60*rate);
+        capture=render(adapter,output,frame);
+        referenceSlice();
+        prefixExact=prefixExact && capture.valid &&
+            std::memcmp(output.wide.data(),expected.wide.data(),sizeof(output.wide))==0;
+    }
+    const auto first=capture.preparation;
+    auto* instrument=actual.instrument;
+    const auto note=instrument->active;
+    const auto heldMidi = [&] {
+        return note && actual.instrument==instrument && actual.instances==1 && instrument->active==note &&
+            instrument->ons()==1 && instrument->offs()==0;
+    };
+    if (!first || first.tempo!=140 || !prefixExact || !heldMidi() ||
+        !adapter.prepare(*actual.store,first,capture.frame.audibleMicros) ||
+        !reference.session.setExternalTempoAt(*reference.store,140,first.boundaryTick))
+        throw std::runtime_error("prepare the real performed 140 clock and its independent reference");
+    actual.prime();
+    reference.prime();
+    const auto seedSample=actual.session.transport().position();
+    auto seed=captured(origin+microsForFrames(seedSample),true,140);
+    seed.beat=static_cast<double>(seedSample)*120/(60*rate);
+    const auto heard140=render(adapter,output,seed);
+    referenceSlice();
+    (void)adapter.prepare(*actual.store,first,seed.audibleMicros);
+    check(heard140.valid && signedStereo() && heldMidi() && instrument->last.bpm==140 &&
+          actual.session.spec().externalTempoBpm==140 && actual.session.graph().renderedLatency()==2048,
+          "the actual played Complex graph is on its performed 140 clock and original held MIDI voice");
+
+    if (!local->enable(false)) throw std::runtime_error("disable the actual Link SDK adapter");
+    const auto nativeSlice = [&](const AudioIo& io,const LinkCommand& command = {}) {
+        audio::CallbackScope scope;
+        return adapter.process(io,{local->clockMicros(),hardwareDelay,4},command);
+    };
+    const auto disablingAt=actual.session.transport().position();
+    LinkCommand disableCommand;
+    if (test==AuthoredRestoreCase::Stop) {
+        disableCommand.transport=LinkTransport::Stop;
+        reference.session.transport().play(false);
+    }
+    const auto disabled=nativeSlice(output.io,disableCommand);
+    reference.prime();
+    referenceSlice();
+    const auto restore=disabled.preparation;
+    if (!disabled.valid || disabled.frame.enabled || !restore || restore.tempo ||
+        restore.captureClock!=LinkPlayback::CaptureClock::Link)
+        throw std::runtime_error("capture a real disabled request for authored tempo");
+    if (test==AuthoredRestoreCase::Stop) {
+        check(restore.reset && !actual.session.transport().playing() &&
+              actual.session.transport().position()==disablingAt && actual.instrument==instrument &&
+              instrument->active==0 && instrument->offs()==1 &&
+              std::memcmp(output.wide.data(),expected.wide.data(),sizeof(output.wide))==0,
+              "an actual disabled Stop requests a held reset and releases the same note at the old playhead");
+        check(adapter.prepare(*actual.store,restore,local->clockMicros()) &&
+              !LinkPlaybackTestAccess::submitted(adapter) && !actual.session.spec().externalTempoBpm,
+              "a held authored reset settles on the owner without a rolling first-slice receipt");
+        {
+            auto history=actual.session.beginRender();
+            check(history.bpmAtTick(first.boundaryTick)==120 && history.bpmAtTick(restore.boundaryTick)==120,
+                  "the held reset restores the whole authored clock, including former performed boundaries");
+        }
+        check(actual.unchanged() && reference.unchanged() && actual.sqlOnCallback==0 && reference.sqlOnCallback==0,
+              "the disabled Stop and held reset preserve the authored records");
+        return;
+    }
+    if (restore.reset || !signedStereo() || !heldMidi())
+        throw std::runtime_error("a disabled rolling capture still renders exact old 140 stereo and MIDI");
+    if (test==AuthoredRestoreCase::Locate) {
+        const auto located=actual.session.transport().position()+145;
+        actual.session.transport().locate(located);
+        reference.session.transport().locate(located);
+        actual.prime();
+        reference.prime();
+        std::int64_t expectedCut=0;
+        { const auto history=reference.session.beginRender(); expectedCut=history.tick(); }
+        Audit audit;
+        const auto afterLocate=nativeSlice(output.io);
+        referenceSlice();
+        const auto fresh=afterLocate.preparation;
+        check(afterLocate.valid && fresh && !fresh.tempo && !fresh.reset && fresh.serial!=restore.serial &&
+              fresh.boundaryTick==expectedCut && fresh.boundaryTick!=restore.boundaryTick &&
+              actual.session.transport().position()==located+blockSize && audit.clean() &&
+              std::memcmp(output.wide.data(),expected.wide.data(),sizeof(output.wide))==0,
+              "a real Locate discards the unsubmitted old restore cut and captures the new disabled cut");
+        auto* selected=actual.session.clips();
+        check(!adapter.prepare(*actual.store,restore,local->clockMicros()) &&
+              actual.session.clips()==selected && actual.session.spec().externalTempoBpm==140,
+              "the owner refuses the old pre-Locate restore and keeps the physically heard clock");
+        check(actual.unchanged() && reference.unchanged() && actual.sqlOnCallback==0 && reference.sqlOnCallback==0,
+              "locating and reanchoring do not change the authored arrangement or journal");
+        return;
+    }
+    const auto oldStats=actual.session.graph().stats();
+    auto* oldClips=actual.session.clips();
+    Session::DriverClock held{};
+    if (!actual.session.readDriverClock(held) || !held.playing) throw std::runtime_error("capture the rolling physical sample");
+    const auto prepared=adapter.prepare(*actual.store,restore,local->clockMicros());
+    const auto* receipt=LinkPlaybackTestAccess::submitted(adapter);
+    check(prepared && receipt && receipt->state()==LinkFirstSlice::State::Waiting &&
+          actual.session.spec().externalTempoBpm==140 && actual.session.clips()==oldClips &&
+          actual.session.graph().stats().swaps==oldStats.swaps && heldMidi(),
+          "successful rolling restoration remains private until a valid disabled slice is heard");
+    if (!prepared) throw std::runtime_error("prepare the actual authored restoration: "+actual.session.error());
+
+    constexpr auto rejectedFrames=blockSize+1;
+    std::array<double,2*rejectedFrames> oversized{};
+    oversized.fill(.875);
+    double* channels[]{oversized.data(),oversized.data()+rejectedFrames};
+    AudioIo invalid;
+    invalid.frames=rejectedFrames; invalid.numOut=2; invalid.out64=channels;
+    Audit audit;
+    const auto rejected=nativeSlice(invalid);
+    Session::DriverClock after{};
+    const auto invalidStats=actual.session.graph().stats();
+    check(!rejected.valid && audit.clean() && std::ranges::all_of(oversized,[](double sample){return sample==0;}) &&
+          invalidStats.swaps==oldStats.swaps && invalidStats.historyCarried==oldStats.historyCarried &&
+          actual.session.readDriverClock(after) && after.sample==held.sample && after.revision==held.revision &&
+          after.streamedFrames==held.streamedFrames && after.playing && heldMidi() && instrument->last.bpm==140 &&
+          (!receipt || receipt->state()==LinkFirstSlice::State::Waiting),
+          "an oversized native callback cannot restore the clock, transfer history or advance the old voice");
+    if (!reference.session.setExternalTempoAt(*reference.store,std::nullopt,restore.boundaryTick))
+        throw std::runtime_error("prepare the independent authored restoration");
+    actual.prime();
+    reference.prime();
+    const auto heard=nativeSlice(output.io);
+    referenceSlice();
+    check(heard.valid && !heard.frame.enabled && signedStereo() && heldMidi() && instrument->last.bpm==120 &&
+          actual.session.graph().stats().swaps==oldStats.swaps+1 &&
+          (!receipt || receipt->state()==LinkFirstSlice::State::Rendered),
+          "the first valid disabled slice restores authored PCM and keeps the exact held note");
+    (void)adapter.prepare(*actual.store,restore,local->clockMicros());
+    check(!actual.session.spec().externalTempoBpm,"the owner settles the physically restored authored clock");
+    {
+        auto history=actual.session.beginRender();
+        check(history.bpmAtTick(restore.boundaryTick-1)==140 && history.bpmAtTick(restore.boundaryTick)==120,
+              "valid restoration retains the heard 140 prefix and restores at the actual requested boundary");
+    }
+
+    check(actual.unchanged() && reference.unchanged() && actual.sqlOnCallback==0 && reference.sqlOnCallback==0,
+          "rolling authored restoration preserves the Store and journal");
+}
+
+void authoredRestoresBeforeFirstSlice() {
+    for (const auto test : {AuthoredRestoreCase::Oversized,AuthoredRestoreCase::Locate,AuthoredRestoreCase::Stop})
+        authoredRestoreBeforeFirstSlice(test);
+}
+
 void retainedSdkPeer(bool withdraw) {
     ColdRetryPage cold;
     const Content content{.loop=std::nullopt,.warpMode="complex",.signedRetrySource=true};
@@ -2893,6 +3065,11 @@ void peers() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--authored-restore") {
+            authoredRestoresBeforeFirstSlice();
+            std::printf("%d checks, %d failures\n",checks,failures);
+            return failures ? 1 : 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--fresh-link") {
             freshLinkPrepares();
             std::printf("%d checks, %d failures\n", checks, failures);
@@ -2936,7 +3113,7 @@ int main(int argc, char** argv) {
         warpedLoopFollowsPeerTempo("complex"); delayedPageAtLinkBoundary();
         privateLinkSourceRetries(); suppliedLinkOffers(); freshLinkPrepares(); optOutAndValidation(); drift();
         pendingLaunchUpdates(); restartClearsPerformedHistory(); cancelPendingIntent();
-        captureTimeAdmission(); sdkCaptureExpiry(); slowOwnerAndLoops(); repeatedLocalPlay(); localPlayCancelsPendingPeerStop();
+        authoredRestoresBeforeFirstSlice(); captureTimeAdmission(); sdkCaptureExpiry(); slowOwnerAndLoops(); repeatedLocalPlay(); localPlayCancelsPendingPeerStop();
         distantLaunchReadiness();
         performedHistoryLoopRepair(); backwardSeekRepair(); fractionalPerformedRepair(); fractionalPerformedPrefixPhase();
         if (argc == 2 && std::string_view(argv[1]) == "--peers") {

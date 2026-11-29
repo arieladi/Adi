@@ -61,12 +61,15 @@ struct LinkDriverOffer {
         if (!validInput || !frame.valid || !linkCaptureTimeInRange(captured))
             return LinkDriverDecision::Hold;
         const auto& request = candidate.request;
-        if (!request.adapter || !request.serial || !request.tempo || request.reset ||
+        if (!request.adapter || !request.serial || request.reset ||
             !linkCaptureTimeInRange(request.capturedMicros) || request.clock != clock ||
             request != pending || candidate.base != audible || !continuous)
             return LinkDriverDecision::Reject;
-        if (!frame.enabled || frame.tempo != pendingPeerTempo || command.transport == LinkTransport::Stop ||
-            (frame.startStopSync && !frame.requestedPlaying) || pendingStart || pendingStop)
+        // A rolling authored resume belongs to a still-disabled capture.
+        // Its authority comes from the saved timeline rather than peer BPM.
+        if (frame.enabled != request.tempo.has_value() || (frame.enabled && frame.tempo != pendingPeerTempo) ||
+            command.transport == LinkTransport::Stop ||
+            (frame.enabled && frame.startStopSync && !frame.requestedPlaying) || pendingStart || pendingStop)
             return LinkDriverDecision::Reject;
         if (captured - request.capturedMicros > maximumLinkPreparationAge)
             return LinkDriverDecision::Reject;
