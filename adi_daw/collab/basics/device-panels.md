@@ -10,6 +10,18 @@ The full Linux Debug headless run passed **385 of 385** with `ctest -LE performa
 
 The same source built the full ADI app and verification targets on Windows with MSVC Debug `/WX`, JUCE and Pd. [Windows verification](https://github.com/arieladi/Adi/actions/runs/46281994064)
 
+## Hybrid Reverb
+
+**PR requested** · `basics/device-panels-chain` · [`748e542c1e`](https://github.com/arieladi/Adi/commit/748e542c1edbc1c4a0f07ec3117423ba7a6cf189)
+
+The Impulse sample slot and algorithm envelope share the top row above the routing and Decay controls. The right graph reads the actual decay, delay and freeze settings. The source waveform appears in the Impulse tile. The card follows main’s 14 controls, including the two Predelay time variants.
+
+[Sheet 4](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/collab/window/design/proposals/devices-4.png)
+
+| Agreed sheet | Built panel |
+| --- | --- |
+| ![Approved hybrid-reverb](device-panels/hybrid-reverb-sheet.png) | ![Built hybrid-reverb](device-panels/hybrid-reverb.png) |
+
 ## Echo
 
 **PR requested** · `basics/device-panels-chain` · [`c36f6addad`](https://github.com/arieladi/Adi/commit/c36f6addad20493803d5c32d9acf93188491ed0a)
