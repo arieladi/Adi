@@ -411,10 +411,14 @@ silent truncation in JSON, a non-issue in CBOR.
 optional literal `id` and `tension` preserve an existing canonical tempo event
 through HI-01's remove/insert preview and commit (ADR-0216). Omitted fields
 retain the historical allocation/default behavior. `project.removeTempoEvent`
-captures `pos`, `bpm`, `curve`, `id` and `tension` in its insert inverse. No
-opcode, schema or ramp algorithm changes. The existing-row gesture producer
-requires an exactly round-trippable canonical typed row and preserves every
-field except BPM; see `ENGINE-GESTURES.md`.
+captures `pos`, `bpm`, `curve`, `id` and `tension` in its insert inverse. Both
+operations reproject the tick lengths of non-looping Warp-off audio clips at
+their existing musical starts to preserve their audible duration. The
+inverse records the prior and projected lengths of changed clips for Undo
+and Redo. Older entries without those lengths replay only the tempo event.
+The existing-row gesture producer requires an exactly round-trippable
+canonical typed row and preserves every tempo-event field except BPM. See
+`ENGINE-GESTURES.md`.
 
 Native key changes and ADR-0178 tuning definitions use the explicit-ID
 payloads in `ENGINE-TUNING-EDITS.md`. Inserts never upsert. Replacing a tuning
@@ -536,6 +540,26 @@ schema. The snapshot reads null on older schemas and preserves native role text
 | `clip.setEndMarker` | e | S | cap | P1 |
 | `clip.setTimeSignature` | e | S | cap | P1 |
 | `clip.setScale` | e | S | cap | P1 |
+| `clip.setPitchEdits` | e | S | cap | P1 |
+| `clip.splitPitchSegment` | e | S | cap | P1 |
+| `clip.mergePitchSegments` | e | S | cap | P1 |
+
+`clip.setPitchEdits` replaces one clip's complete set of authored pitch edits
+in the reserved schema 1.27 table. The operation captures the previous set
+for Undo. The request identifies the source hash, rate, frame count, analysis
+version and configuration. Each edit includes its original source-note
+bounds and its destination and controls. An empty set without authored
+segmentation clears the clip's edits. Worker evaluation of an edit set
+requires matching source analysis.
+
+`clip.splitPitchSegment` and `clip.mergePitchSegments` use the same source
+identity and complete edit rows, with the resolved `segmentation` required.
+The split image contains at least two segments and the merge image at least one.
+The producer resolves note bounds and corrections before submitting each
+action as its own Undo step. The journal captures the previous clip row or
+its absence. Undo restores that capture, and Redo and replay use the submitted
+image. Boundary correction and previously recorded structural images continue
+through `clip.setPitchEdits`.
 
 `clip.setLane {id,lane?}` preserves the clip identity and all child rows. A
 positive lane must exist, be a take lane and belong to the clip's track; omission
@@ -551,10 +575,12 @@ the full typed details row, including future fields or row absence; undo and
 redo restore it. This optional SQL seam adds no dependency on N17's schema.
 
 `clip.move {id,to,track}` and `clip.resize {id,pos,length}` take arrangement
-ticks. Linear clips store the converted position in nanoseconds. A linear
-resize converts both endpoints through the tempo map. A same-track move keeps
-its lane. Undo restores the exact native placement. Historical scalar inverses
-retain their recorded effects.
+ticks. Linear clips store their placement in nanoseconds. An anchored resize
+of unlooped audio with known source bounds preserves the native start and
+cannot extend over the playable end. Other linear resizes convert both
+endpoints through the tempo map. A same-track move keeps its lane. Undo
+restores the exact native placement. Redo preserves the end recorded when
+the resize was committed, including the effects of historical entries.
 
 N33 Main Clip Properties: `clip.setStartMarker {id,ticks}` and
 `clip.setEndMarker {id,ticks}` use source-relative musical ticks (0..2^50).
@@ -607,8 +633,12 @@ parents before children, including arranger sections and tuning bindings.
 Composite key_map_degrees targets encode id as {key_map_id,degree}; existing
 single-key packets keep their integer id. Every field of a composite FK is
 matched together. Replay uses captured values without evaluating defaults.
-Delete Time uses the same captured arranger.splice packet, including an
-optional saved-loop before/after pair. Its preparation preserves the old
+Time edits include a saved-loop before/after pair when they move the brace used
+by Loop or Punch. An active default brace has a null before-row, which Undo
+restores as an implicit brace. A new splice keeps the legacy `on` field as stored
+or uses `false` when creating the brace row. Delete Time keeps a positive brace
+when its full span is removed and switches Loop off in the same transaction
+outside Undo. Undo and Redo move only the brace. Delete Time preserves the old
 end context, full tuning children and both global automation curve domains.
 Whole-Set Copy Time captures a value without journaling. Cut/Paste/Duplicate
 Time use arranger.splice with source-relative timeline data remapped to captured
@@ -860,12 +890,14 @@ note releases it on the next published playback callback.
 Implemented transform payloads:
 
 - `note.quantize {clip, note_ids[], grid_ticks, origin_ticks, strength, swing,
-  starts, ends}` supplies every setting explicitly. `note_ids` is a nonempty,
+  starts, ends, alternate_grid_ticks?}` supplies every setting explicitly. `note_ids` is a nonempty,
   duplicate-free array of positive uint64 IDs. `grid_ticks` is positive and at
   most INT64_MAX/2; `origin_ticks` is signed. Strength and swing are fixed-point
   percentages from 0 to 10000 (100.00%). Swing delays odd divisions by up to half
-  a grid division. Nearest-grid ties choose the later line; fractional strength
-  rounds the integer movement toward its target on a half tick. Starts and ends
+  a grid division. A positive optional alternate grid adds its lines at the same
+  origin, applying swing to each grid independently. Nearest-grid ties choose the
+  later line; fractional strength rounds the integer movement toward its target
+  on a half tick. Starts and ends
   may be chosen independently. Start-only preserves duration. Independently
   quantized endpoints that collapse keep a one-tick duration. Overflow refuses
   the complete op. All arithmetic uses integers, including above 2^53 ticks.
@@ -907,6 +939,15 @@ rows (`stream_kind='cc'`, ACTL), with channel 0..15 and controller 0..127:
   removes its row. Existing streams restore exact bytes, including future
   record tails/header flags/trailer. The same ID/address collision checks apply.
 
+Controller address 129 identifies the channel pitch wheel for these three ops.
+Its ACTL row uses `stream_kind='pitchbend'`, the same channel, and a NULL SQL
+controller. The normalized extremes are 0 and 1, with .5 for neutral. Losing an
+envelope's playback owner returns the channel wheel to neutral. Notes retain their
+separate per-note pitch expression. Standard MIDI file import and export translate
+the 14-bit channel wheel wire value to and from this lane. Capture MIDI retains
+both normalized typed channel wheel events and the physical parser's unowned pitch
+events on their respective channels.
+
 Streams are sorted stably by time. Updating an existing future record preserves
 its full tail, while insertion of a new record into an unknown wider layout
 refuses. Values retain full normalized precision; MIDI byte quantization belongs
@@ -926,11 +967,10 @@ These are editing/read APIs; ordinary controller-event playback/host routing is
 the next increment. No schema or audio-callback change accompanies this one.
 
 Playback prepares immutable per-track controller timelines off the callback.
-Musical/linear placement, source offsets, clip loops and step tempo changes use
+Musical/linear placement, source offsets, clip loops and tempo ramps use
 musical curve phase; curves use the shared six-shape evaluator. Overlapping lanes
 at the same channel/CC use the latest clip start, then greatest clip ID. Empty
-lanes send nothing; invalid lanes and aliases report preparation errors. Tempo
-ramps retain the MIDI player's existing step-tempo warning. Preparation is capped
+lanes send nothing. Invalid lanes and aliases report preparation errors. Preparation is capped
 at one million spans and placed points. Controllers are sampled on a global
 64-sample cadence and at exact point/placement/note boundaries, independent of
 callback size, with exact state chased on start/seek.
@@ -989,11 +1029,10 @@ These are editing/read APIs; ordinary controller-event playback/host routing is
 the next increment. No schema or audio-callback change accompanies this one.
 
 Playback prepares immutable per-track controller timelines off the callback.
-Musical/linear placement, source offsets, clip loops and step tempo changes use
+Musical/linear placement, source offsets, clip loops and tempo ramps use
 musical curve phase; curves use the shared six-shape evaluator. Overlapping lanes
 at the same channel/CC use the latest clip start, then greatest clip ID. Empty
-lanes send nothing; invalid lanes and aliases report preparation errors. Tempo
-ramps retain the MIDI player's existing step-tempo warning. Preparation is capped
+lanes send nothing. Invalid lanes and aliases report preparation errors. Preparation is capped
 at one million spans and placed points. Controllers are sampled on a global
 64-sample cadence and at exact point/placement/note boundaries, independent of
 callback size, with exact state chased on start/seek.
@@ -1144,11 +1183,10 @@ These are editing/read APIs; ordinary controller-event playback/host routing is
 the next increment. No schema or audio-callback change accompanies this one.
 
 Playback prepares immutable per-track controller timelines off the callback.
-Musical/linear placement, source offsets, clip loops and step tempo changes use
+Musical/linear placement, source offsets, clip loops and tempo ramps use
 musical curve phase; curves use the shared six-shape evaluator. Overlapping lanes
 at the same channel/CC use the latest clip start, then greatest clip ID. Empty
-lanes send nothing; invalid lanes and aliases report preparation errors. Tempo
-ramps retain the MIDI player's existing step-tempo warning. Preparation is capped
+lanes send nothing. Invalid lanes and aliases report preparation errors. Preparation is capped
 at one million spans and placed points. Controllers are sampled on a global
 64-sample cadence and at exact point/placement/note boundaries, independent of
 callback size, with exact state chased on start/seek.
@@ -1268,11 +1306,10 @@ These are editing/read APIs; ordinary controller-event playback/host routing is
 the next increment. No schema or audio-callback change accompanies this one.
 
 Playback prepares immutable per-track controller timelines off the callback.
-Musical/linear placement, source offsets, clip loops and step tempo changes use
+Musical/linear placement, source offsets, clip loops and tempo ramps use
 musical curve phase; curves use the shared six-shape evaluator. Overlapping lanes
 at the same channel/CC use the latest clip start, then greatest clip ID. Empty
-lanes send nothing; invalid lanes and aliases report preparation errors. Tempo
-ramps retain the MIDI player's existing step-tempo warning. Preparation is capped
+lanes send nothing. Invalid lanes and aliases report preparation errors. Preparation is capped
 at one million spans and placed points. Controllers are sampled on a global
 64-sample cadence and at exact point/placement/note boundaries, independent of
 callback size, with exact state chased on start/seek.
@@ -1359,10 +1396,10 @@ and `commitMidi`. The spec supplies a fresh positive clip ID, project tick
 position, explicit integer source range containing the complete retained input,
 name and held-note closing policy. Source driver timestamps are independent of
 project placement. A coherent read checks the regular unlocked/unfrozen target,
-new identities and current step-tempo clock. Every note/CC boundary must roundtrip
+new identities and the current tempo map. Every note/CC boundary must roundtrip
 its exact sample at the captured rate. Prefix-truncated histories, serial/time
 gaps, unknown/duplicate ownership, mismatched releases, zero-duration notes,
-tempo ramps and unsupported expressions refuse without writes. Existing ANOT
+and unsupported expressions refuse without writes. Existing ANOT
 velocity bytes accept only source values that roundtrip exactly through the
 MIDI-1 word; arbitrary doubles are refused, never silently quantized. CC values
 remain full double. Held notes optionally close at the explicit Capture end with
@@ -1379,8 +1416,9 @@ Redo/replay uses only captured values, independent of input devices or UI state.
 The closed opcode payload contains `clip` (the existing explicit MIDI clip.create
 row packet), `controllers` (array of `{id,channel,controller,bytes}`), and optional
 `notes` (`{id,bytes}`). Bytes are CBOR binary known-v1 sorted ACTL/ANOT images,
-with exact record stride/count and no opaque trailer. At most 2,048 controller
-addresses and 1,048,576 total points/notes are accepted. All stream IDs are
+with exact record stride/count and no opaque trailer. At most 2,064 controller
+addresses (2,048 CCs plus 16 channel pitch wheels) and 1,048,576 total points/notes
+are accepted. All stream IDs are
 explicit positive int64; record IDs remain uint64. Fresh records are checked for
 unique identities, times within the clip, valid domains/curves/velocity/channel/
 probability/tuning and zero reserved/flag fields. Invalid/future images,
@@ -1583,10 +1621,10 @@ underlying clip at its ongoing phase, then the arrangement.
 Owner-thread compilation reads clip-relative points with their original curves,
 content offset and musical loop window. It handles musical/linear placements,
 tick/nanosecond envelopes, the pre-loop intro, loops starting inside their window,
-and step tempos. Native curve phase survives trimming and tempo changes rather
+and tempo ramps. Native curve phase survives trimming and tempo changes rather
 than being renormalized between cropped samples. Nanosecond envelopes use elapsed
 seconds plus the musical content offset; while looping, the musical loop phase
-maps back through the source-relative step-tempo clock. All six shared curves and
+maps back through the source-relative tempo clock. All six shared curves and
 coincident-point ordering are preserved. Device-event emission includes exact
 rounded clip/point/wrap boundaries between the existing cadence ticks. Strip
 processing retains its existing control grid and smoothing; both graph widths
@@ -1600,8 +1638,8 @@ arrangement playback remain. Empty streams do not mask arrangement data. The cli
 must belong to the lane owner's track (including nested-device chains). Unknown
 clocks, aliases, unsupported owners and loops shorter than one session sample
 remain explicitly refused; clip-owned relative gain/modulation semantics are not
-claimed. Ramp tempos remain a reported step-tempo fallback, as in arrangement
-playback. No schema/opcode/UI change or measured Live parity claim is introduced.
+claimed. Tempo ramps are integrated as in arrangement playback (TM-TT-01).
+No schema/opcode/UI change or measured Live parity claim is introduced.
 
 Send gain automation addresses an existing track-origin `routing` row of kind
 `send`, with `owner_kind="routing"`, its row ID as `owner_id`,
@@ -1794,6 +1832,11 @@ chooses Post first. A uniform return toggles its setting. The click clears
 individual tap overrides on every incoming send, including disabled sends,
 and captures their complete rows in the same Undo step.
 It persists with zero sends and changes the inherited tap in one undo step.
+`routing.connect` accepts optional `midiPort` and `midiChannel` together for
+an external MIDI destination on a MIDI or instrument track. Use `dstKind`
+`hw_out`, `dst` 0 and `kind` `main`. Disconnect and Undo preserve the
+port identifier and its selected channel.
+
 Ordinary new routing.connect sends inherit an explicit choice on their return.
 A conflicting new per-edge routing.setPreFader edit refuses; the same value is
 allowed. Historical scalar payloads retain their old apply semantics. Absent
@@ -2059,14 +2102,18 @@ commands do not invent schema migrations or rewrite historical op payloads.
 | `cue.setVolume` | t | S | — | P1 |
 | `cue.setTrack` | t | G | — | P1 |
 | `cue.setReference` | t | G | — | P1 |
+| `mixer.setMainOutput` | t | S | — | P1 |
 | `mixer.setSoloInPlace` | t | G | — | P1 |
 | `transport.play` | t | N | — | P0 |
 | `transport.stop` | t | N | — | P0 |
 | `transport.seek` | t | N | — | P0 |
 | `transport.setLoop` | t | S | — | P0 |
+| `arranger.setLoopRange` | e | S | cap | P0 |
+| `transport.setLoopEnabled` | t | S | — | P0 |
 | `transport.setRecord` | t | G | — | P0 |
 | `transport.setMetronome` | t | S | — | P1 |
 | `transport.setCountIn` | t | S | — | P1 |
+| `transport.setLaunchQuantization` | t | S | — | P1 |
 | `transport.setSongStart` | t | S | — | P1 |
 | `controller.bind` | e | N | cap | P1 |
 | `controller.unbind` | e | N | pair `controller.bind` | P1 |
@@ -2081,6 +2128,7 @@ Cue controls are saved performance commands in Transport scope, not undo steps:
 `cue.setMode {on}` selects Solo/Cue; `cue.setTrack {id,on}` changes the Cue selection
 without editing a track's stored solo flag. `cue.setOutput {first}` selects a
 zero-based stereo pair (even 0..62); `cue.setVolume {db}` accepts -150..+6 dB.
+`mixer.setMainOutput {first}` selects Main's stereo pair using the same numbering.
 `cue.setReference {on,id?}` selects/engages exclusive reference audition. Omitted
 id retains the target (or the native reference role when present). Invalid or
 non-audio/Main targets fail. `mixer.setSoloInPlace {on}` controls return audibility
@@ -2096,14 +2144,15 @@ permanently excluded project reference, once that format field exists (N38).
 Offline `performanceState=false` ignores Cue/selection/swap but retains native
 project-role exclusion and normal stored solo/mute behavior.
 
-`transport.setLoop` stores `{on, start?, end?}` in the session layer. Bounds
-are musical ticks, nonnegative start and end strictly after start. Omitted bounds
-retain the last window (initially four 4/4 bars from zero). `transport.setMetronome`
-stores `{on}` there. Both remain ephemeral performance ops: journaled for audit,
-excluded from undo and musical digests. No inverse is built. A failed batch rolls
-back session metadata along with its ops. Their Snapshot impact asks the caller
-to refresh ProjectView and Session after commit. Snapshot `transport` carries the
-saved values; Session applies loop changes on the driver at the next callback,
+`arranger.setLoopRange {start, end}` sets the Arrangement loop and punch positions
+in one Undo step (ADR-0269 d9). Bounds are musical ticks with `0 <= start < end`.
+`transport.setLoopEnabled {on}` and `transport.setPunch {in, out}` save switches
+independently of those positions and stay outside Undo. The default brace spans
+four 4/4 bars from zero. The legacy `transport.setLoop {on, start?, end?}` still
+accepts a combined change outside Undo. Omitted bounds keep the current brace.
+`transport.setMetronome {on}` also stays outside Undo. A failed batch rolls back
+session metadata along with its ops. The Snapshot impact refreshes ProjectView
+and Session. Session applies loop changes on the driver at the next callback
 and renders the metronome only while playing, aligned to the graph's actual
 compensated output latency, including loop wraps. Default output is the first stereo
 pair, outside Main's device/fader chain; N23 routes it through Cue Out/volume. Offline
@@ -2111,6 +2160,10 @@ export/analysis sets `SessionSpec::performanceState=false` so saved monitoring
 loop/click choices do not change rendered material.
 
 `transport.setCountIn {bars}` saves one of `0` (None), `1`, `2`, `4`.
+`transport.setLaunchQuantization {code}` saves Global Quantization in
+`session_state` outside Undo. Codes 0–13 are None, 8 Bars, 4 Bars, 2 Bars,
+1 Bar, 1/2, 1/2T, 1/4, 1/4T, 1/8, 1/8T, 1/16, 1/16T and 1/32. The
+default is 1 Bar. The driver reads the setting from its pinned timing generation.
 `transport.setSongStart {on, start?}` saves a nonnegative musical tick when on;
 `on:false` clears the override. Both use session metadata, Snapshot impact and
 the same ephemeral/audit/batch-rollback rules as loop/click. A missing song start
@@ -2195,6 +2248,99 @@ Two §7 points specific to remarks:
   that lets a human tell who wrote what (ADR-0131 d3) is enforced where the
   agent's requests are built, not in the handler.
 
+### 9.13 Session scenes and clip slots
+
+| Op | S | E | Inv | P |
+|---|---|---|---|---|
+| `scene.create` | e | G | cap | P2 |
+| `scene.delete` | e | G | cap | P2 |
+| `scene.reorder` | e | G | cap | P2 |
+| `scene.rename` | e | G | cap | P2 |
+| `scene.setTempo` | e | G | cap | P2 |
+| `scene.setSignature` | e | G | cap | P2 |
+| `scene.setEnabled` | e | G | cap | P2 |
+| `session.setSlotClip` | e | G | cap | P2 |
+| `session.clearSlot` | e | G | cap | P2 |
+| `session.setStopButton` | e | G | cap | P2 |
+| `session.setLaunchMode` | e | G | cap | P2 |
+| `session.setLaunchQuant` | e | G | cap | P2 |
+| `session.setLaunchSettings` | e | G | cap | P2 |
+| `session.setFollowAction` | e | G | cap | P2 |
+| `session.launchClip` | s | N | — | P2 |
+| `session.launchScene` | s | N | — | P2 |
+| `session.stopTrack` | s | N | — | P2 |
+| `session.stopAll` | s | N | — | P2 |
+| `session.cancelSceneLaunch` | s | N | — | P2 |
+| `session.backToArrangement` | s | N | — | P2 |
+| `session.setFollowActionsEnabled` | s | S | — | P2 |
+| `session.setTrackArm` | s | G | — | P0 |
+| `session.clearTrackArmOverrides` | s | G | — | P0 |
+| `capture.sessionPerformance` | e | G | cap | P2 |
+
+`session.setTrackArm {id, armed}` saves a manual Arm switch outside Undo.
+First-instrument Exclusive Arm and Bounce in Place include
+`session.clearTrackArmOverrides {id, armed, exclusive?}` in the same transaction
+as their authored edits. This clears active manual settings that oppose the
+intended authored Arm state. Exclusive mode also clears opposing manual arms
+on the other tracks. Undo and Redo replay the authored changes and leave later
+manual choices in place.
+
+- `scene.create {id, ord, name?, color?}` inserts at an explicit order.
+  `scene.delete {id}` removes the scene and its slots.
+  `scene.reorder {scenes}` supplies the complete ordered list of scene IDs.
+  `scene.rename {id, name}` sets its name.
+- `scene.setTempo {id, bpm}` and `scene.setSignature {id, numerator, denominator}`
+  set the scene values. `scene.setEnabled {id, tempo?, signature?}` changes one
+  or both enable flags. A disabled value is retained.
+- `session.setSlotClip {track, scene, clip}` assigns a same-track clip to a
+  slot. Its Arrangement placement is captured for Undo.
+  `session.clearSlot {track, scene}` removes the occupied clip and retains
+  the slot's Stop-button choice. `session.setStopButton {track, scene, on}`
+  sets that choice. A missing row means an empty slot with Stop.
+- `session.setLaunchMode {clip, mode}` uses Trigger 0, Gate 1, Toggle 2 or
+  Repeat 3. `session.setLaunchQuant {clip, quant}` uses Global 0 and the
+  fourteen explicit transport codes offset by one.
+  `session.setLaunchSettings {clip, legato?, velocity?, fade?, ram?}` edits the
+  supplied fields. Velocity amount is normalized from 0 to 1.
+- `session.setFollowAction {clip?, scene?, enabled, duration, actionA, jumpA?,
+  actionB, jumpB?, chanceB, linked?, loops?}` targets exactly one clip or scene.
+  Duration uses ticks and Chance B is a percentage. Jump carries a literal
+  scene ID. Linked timing and loop counts belong to clips.
+
+The launcher accepts `session.launchClip {track, scene, clip, incarnation,
+release?, velocity?}`, `session.launchScene {scene, incarnation, velocity?}`,
+`session.stopTrack {track, incarnation}`, `session.stopAll {incarnation}`,
+`session.cancelSceneLaunch {scene, incarnation}` and
+`session.backToArrangement {track?, incarnation}`. An absent track in the last
+command covers every track. A gesture carries literal IDs and one live
+incarnation. The driver validates the whole gesture against its pinned
+generation. An owner can dispatch directly or deliver the committed audit batch
+as one gesture. A live Session with persisted slots subscribes to its Store's
+committed batches. The journal retains the commands outside the Undo head.
+For an enabled tempo or signature, the owner prepares the scene and its
+effective clock together for a Global boundary. A clock-bearing scene
+launch or cancellation is submitted on its own. While playback runs,
+the prepared generation needs one complete render buffer of lead.
+`session.setFollowActionsEnabled {on}` saves the global playback switch
+outside Undo. The default is enabled. The driver reads it from the pinned
+performance snapshot.
+
+`capture.sessionPerformance {changes}` places a prepared Session performance
+in the Arrangement in one undo transaction. The preparation pins the exact
+slot material and checks the performed clock. The literal change images
+contain the copied clip rows and their dependent material, along with the
+Arrangement ranges displaced by launches and stops. Applied scene tempo and
+meter can be recorded in the same changeset. Authored clock values resume
+outside the capture interval. The journal restores the recorded rows without
+running the launcher again.
+The `RenderBlock::observeLaunchCapture` tape detects performed gain and
+region overrides. An override needs complete PCM ranges for its run.
+For raw resident audio played at its source rate, the optional PCM range tape
+records fractional loop wraps, live region revisions and supported gain steps.
+Capture can place those ranges as linear Arrangement clips against the original
+verified source file. Recorded gain needs Float32 playback at unity authored
+gain and a dB value that reproduces the performed multiplier exactly.
+
 **How many ops:** `tools/validate_ops.py` counts the tables above and prints the
 total and the count per priority (check 7). No number is written here: every
 pull request that added an op rewrote it to the same new value, so two such pull
@@ -2235,10 +2381,10 @@ The `transport.*` ops are **performance**, not editing. They write no project
 state, and appending them to undo history would bury the last real edit under
 navigation.
 
-ADR-0037 removed the four `session.*` launch ops along with Session View, so the
-transport scope is the whole of this category, including Cue/monitor commands
-that save performance controls in the session layer. These do not reintroduce
-Session View or launching.
+ADR-0101 d4 restores the Session launch operations as ephemeral. The Transport
+scope includes Cue and monitor commands that save performance controls in the
+session layer. Session launches change the live launcher state and keep their
+audit rows outside Undo.
 
 They still go through the registry — same validation, same scopes, same
 attribution — and still emit an op row, tagged `ephemeral`. Undo skips ephemeral

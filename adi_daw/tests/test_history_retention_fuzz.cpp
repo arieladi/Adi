@@ -204,8 +204,7 @@ void seeded(std::uint64_t seed, std::int64_t cap) {
                 }
             }
             const auto result = OpJournal(*p.store).commit(requests);
-            check(result.ok && result.retentionWarning.empty(),
-                  label + ": whole transaction admitted");
+            check(result.ok, label + ": whole transaction admitted above or below the soft cap");
             if (result.ok) {
                 require(result.seqs.size() == requests.size(), "complete committed seq list");
                 forks += cursor < line.size() ? 1 : 0;
@@ -268,8 +267,9 @@ void seeded(std::uint64_t seed, std::int64_t cap) {
         }
         check(p.equals(current), label + ": independent full typed material oracle");
         const auto timeline = history.readTimeline();
-        check(timeline.error.empty() && timeline.steps.size() <= static_cast<std::size_t>(cap),
-              label + ": global whole-transaction cap and timeline");
+        check(timeline.error.empty() && timeline.retention.transactions == static_cast<std::int64_t>(timeline.steps.size()) &&
+                  timeline.retention.stepLimit() == (timeline.steps.size() > static_cast<std::size_t>(cap)),
+              label + ": timeline reports the whole-transaction count and soft overage accurately");
         std::set<std::int64_t> present;
         for (const auto& branch : timeline.branches) {
             present.insert(branch.id);

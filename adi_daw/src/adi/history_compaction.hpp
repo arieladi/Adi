@@ -10,14 +10,28 @@ struct UndoRetentionPolicy {
     // Missing in collaboration mode protects the entire log.
     std::optional<std::int64_t> uploadedThroughSeq;
 };
+struct UndoRetentionStatus {
+    std::int64_t maxTransactions = 0, maxBytes = 0;
+    std::int64_t transactions = 0, bytes = 0;
+    std::int64_t protectedTransactions = 0, protectedBytes = 0;
+    bool stepBoundary = false, byteBoundary = false;
+    [[nodiscard]] bool stepLimit() const noexcept { return transactions > maxTransactions; }
+    [[nodiscard]] bool byteLimit() const noexcept { return bytes > maxBytes; }
+    [[nodiscard]] bool protectedOverBudget() const noexcept {
+        return protectedTransactions > maxTransactions || protectedBytes > maxBytes;
+    }
+};
 struct UndoCompactionResult {
     bool ok = false, protectedHistory = false;
     std::int64_t baseSeq = 0, transactions = 0, bytes = 0, removedOps = 0;
     std::string error;
+    UndoRetentionStatus retention;
 };
 namespace history_detail {
 // Called only inside the owner's SQLite transaction; never from audio.
 UndoRetentionPolicy undoPolicy(SQLite::Database &);
+bool undoDefinitelyWithinBudget(SQLite::Database &, const UndoRetentionPolicy &);
+UndoRetentionStatus undoRetentionStatus(SQLite::Database &, std::int64_t baseSeq);
 void writeUndoPolicy(SQLite::Database &, const UndoRetentionPolicy &);
 UndoCompactionResult compactUndo(Store &, const UndoRetentionPolicy &);
 // Isolate optional retention work from an existing edit transaction.

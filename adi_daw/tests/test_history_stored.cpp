@@ -141,8 +141,8 @@ void forestReplay() {
     p.name("B2");
     const auto expected = p.digest();
     const auto cap = history.setUndoRetentionPolicy(budget(4));
-    check(cap.ok && cap.transactions == 3 && !cap.protectedHistory,
-          "forest retains global complete-transaction budget");
+    check(cap.ok && cap.transactions == 9 && cap.protectedHistory && cap.retention.protectedTransactions == 8,
+          "forest retains the whole saved line above the soft cap");
     Project target;
     History::ReplayBaseResult restored;
     {
@@ -158,11 +158,11 @@ void forestReplay() {
         }
         read.commit();
     }
-    check(restored.retainedSeqs == std::vector<std::int64_t>({9, 10}) &&
+    check(restored.retainedSeqs == std::vector<std::int64_t>({10}) &&
               target.digest() == expected,
           "replay uses current ancestry and excludes the other retained branch");
     const auto view = history.readTimeline();
-    check(view.error.empty() && view.steps.size() == 3 && view.snapshots.front().storedStateHash,
+    check(view.error.empty() && view.steps.size() == 9 && view.snapshots.front().storedStateHash,
           "forest timeline hides synthetic origin and all baseline metadata");
     const auto internal =
         request("history.root", {{"state_hash", *view.snapshots.front().storedStateHash}});
@@ -177,9 +177,8 @@ void forestReplay() {
             old = branch.id;
     require(old != 0, "old branch retained");
     check(history.switchToBranch(old, prepared).ok && p.name() == "8" && history.undo().ok &&
-              p.name() == "7" && !history.canUndo(),
-          "independent old baseline replays its retained suffix and undoes one "
-          "real step");
+              p.name() == "7" && history.canUndo(),
+          "the saved line reopens at its tip with its original Undo steps");
     check(history.switchToBranch(1, prepared).ok && p.name() == "B2" && p.digest() == expected,
           "return from old root reconstructs current branch exactly");
     check(history.revertToSnapshot(origin.id, 20, prepared).ok && !history.canUndo(),
@@ -404,7 +403,7 @@ void archivedMedia() {
     const auto hash = history.listSnapshots().front().storedStateHash;
     fs::create_directories(p.folder.path() / "copy/deep");
     const auto path = p.folder.path() / "copy/deep/Copy.adi";
-    const auto copied = p.store->saveCopy(path);
+    const auto copied = p.store->saveCopy(path, StoreFileCollision::Fail, StoreCopyPolicy::shareWithUndo);
     require(copied.ok, copied.error);
     check(p.digest() == digest && history.listSnapshots().front().storedStateHash == hash,
           "Save Copy relocation leaves original stored roots unchanged");
@@ -422,7 +421,7 @@ void archivedMedia() {
           "retained ops");
     copy.reset();
     const auto zip = p.folder.path() / "Stored.zip";
-    const auto exported = p.store->collectAndExport(zip);
+    const auto exported = p.store->collectAndExport(zip, true);
     require(exported.ok, exported.error);
     const auto extracted = p.folder.path() / "extracted";
     {

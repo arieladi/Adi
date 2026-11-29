@@ -66,7 +66,12 @@ THIRD_PARTY=(
   "FFmpeg/FFmpeg ffmpeg6 LGPL-2.1-or-later n6.1.3 01d3f764f79b2f571174a4cec855e651258f20ec build headers"
   "FFmpeg/FFmpeg ffmpeg7 LGPL-2.1-or-later n7.1.5 3a0867c2bfda4a4d4309ca1a8cbdc6175e67f587 build headers"
   "libsndfile/libsamplerate libsamplerate BSD-2-Clause 0.2.2 c96f5e3de9c4488f4e6c97f59f5245f22fda22f7 build"
+  # ADR-0226: compile just the approved beat-tracking subset; Mixxx has the short-window tracker.
+  "c4dm/qm-dsp qm-dsp GPL-2.0-or-later qm-vamp-plugins-v1.8.0 4d2a4a4e0c2dd0ddf07bf9d2a224ded912712714 build"
+  "mixxxdj/mixxx mixxx-warp GPL-2.0-or-later - 902cfc2543d7ef65bda1678e6f3c3e98be4aa39d build"
   "JuliaStrings/utf8proc utf8proc MIT v2.11.3 e5e799221b45bbb90f5fdc5c69b6b8dfbf017e78 build"
+  # Read-only sample tags; the gitlink pins UTF8-CPP used by the parser.
+  "taglib/taglib taglib LGPL-2.1-or-MPL-1.1 v2.3.2 deadc2990767dfbda0701e0ab35fdeea653db08f build submodules"
   "BLAKE3-team/BLAKE3          BLAKE3      CC0-1.0/Apache-2.0 1.8.7 f3149ec5bb5449af877ba20377a11008ff499fa2 build"
   "mackron/dr_libs             dr_libs     Unlicense/MIT-0 wav-0.14.5 fa931f3285ced10ace628f7f1ac951e1951e7ea6 build"
   "mackron/miniaudio           miniaudio   MIT/PD    0.11.25   9634bedb5b5a2ca38c1ee7108a9358a4e233f14d  build"
@@ -74,6 +79,7 @@ THIRD_PARTY=(
   # SQLite 3.53.4 in this release contains the upstream WAL-reset fix.
   "SRombauts/SQLiteCpp          SQLiteCpp   MIT       3.4.0     df0a28ca9733f687ab7ce77f070c0df84368a45e  build"
   "nlohmann/json                json        MIT       v3.12.0   55f93686c01528224f448c19128836e7df245f72  build"
+  "yhirose/cpp-httplib          cpp-httplib MIT       v0.64.0   24e58ce5b25d55045af4cd6f463e83a8082fbe6b build"
   "breakfastquay/rubberband     rubberband  GPL-2.0-or-later v4.0.0 1d95888bec3ae0a17c0c4af791810d5a63f6bc35 build"
   "bungee-audio-stretch/bungee  bungee      MPL-2.0   v2.4.30   8cb6977d0c1a1b411ac320493b3c7f5182ed2d22  later"
   "DNedic/lockfree              lockfree    MIT       3.0.1     ae6c4df124536218b0b1adfc21ab4921810a00a5  later"

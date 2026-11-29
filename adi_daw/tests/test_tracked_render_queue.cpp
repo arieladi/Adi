@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+#include "adi/control/render_jobs.hpp"
+#include "adi/ops.hpp"
+#include "adi/render/background_budget.hpp"
+#include "adi/store.hpp"
+#include "temp_directory.hpp"
+
+#include <SQLiteCpp/SQLiteCpp.h>
+
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <stdexcept>
+#include <utility>
+
+namespace {
+using namespace adi;
+
+void require(bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+void run() {
+    test::TempDirectory temp("tracked_render", "owner");
+    StoreError error{};
+    auto store = Store::createEmpty(temp.path() / "project.adi", error);
+    require(static_cast<bool>(store), "open the render fixture");
+    store->db().exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Old',48000);"
+                     "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
+                     "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(9,'master','Main',0);");
+    const auto output = temp.path() / "out";
+    std::filesystem::create_directory(output);
+    const auto job = [&](const char* name) {
+        render::Job value;
+        value.project = store->path();
+        value.directory = output;
+        value.nameTemplate = name;
+        value.endSample = 1024;
+        value.session = {2, 48000, 64};
+        return value;
+    };
+
+    control::JobBook book;
+    control::TrackedRenderQueue queue(book);
+    const auto project = store->projectUuid();
+    const auto pending = queue.enqueue("alice", project, job("pending"));
+    const auto running = queue.enqueue("alice", project, job("running"));
+    const auto previousOutput = output / "existing.wav";
+    {
+        std::ofstream previous(previousOutput);
+        previous << "previous preview";
+        previous.close();
+        require(static_cast<bool>(previous), "write the existing preview fixture");
+    }
+    auto replacement = job("{project}-stale");
+    replacement.collision = render::Collision::Replace;
+    replacement.exactWavFilename = "existing.wav";
+    const auto other = queue.enqueue("bob", project, std::move(replacement), control::JobOwnership::Agent);
+    require(pending && running && other, "the renderer registers jobs before run");
+    require(!book.cancel("bob", pending->id), "another client cannot cancel the pending job");
+    require(book.cancel("alice", pending->id).has_value(), "the owner cancels while pending");
+
+    OpRequest rename;
+    rename.opType = "project.setName";
+    rename.payload = {{"name", "At start"}};
+    const auto moved = OpJournal(*store).commit(rename);
+    require(moved.ok && !moved.seqs.empty(), "move the project past its enqueue revision");
+    const auto runningId = queue.snapshot().at(1).id;
+    bool sawRunning = false;
+    bool cancelled = false;
+    bool paused = false;
+    std::promise<void> workerStarted;
+    std::promise<void> resumeWorker;
+    auto started = workerStarted.get_future();
+    auto resume = resumeWorker.get_future();
+    render::Control renderControl;
+    renderControl.onHost = [&](std::function<void()> action) {
+        if (!paused) {
+            paused = true;
+            workerStarted.set_value();
+            if (resume.wait_for(std::chrono::seconds(10)) != std::future_status::ready)
+                throw std::runtime_error("the owner did not release the paused render worker");
+        }
+        action();
+    };
+    renderControl.progress = [&](render::JobId id, std::uint64_t written, std::uint64_t) {
+        if (id != runningId || cancelled || written == 0) return;
+        const auto current = book.get("alice", running->id);
+        sawRunning = current && current->state == control::JobState::Running && current->progress > 0.0;
+        cancelled = book.cancel("alice", running->id).has_value();
+    };
+    auto worker = std::async(std::launch::async, [&] {
+        if (!render::lowerCurrentWorkerPriority())
+            throw std::runtime_error("could not give the dedicated render worker background priority");
+        queue.run({}, std::move(renderControl));
+    });
+    const bool reachedStart = started.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    std::size_t copies = 0;
+    bool changedWhilePaused = false;
+    if (reachedStart) {
+        for (const auto& entry : std::filesystem::directory_iterator(temp.path()))
+            if (entry.path().filename().string().starts_with(".adi-export-") && entry.path().extension() == ".adi")
+                ++copies;
+        rename.payload = {{"name", "After start"}};
+        changedWhilePaused = OpJournal(*store).commit(rename).ok;
+    }
+    resumeWorker.set_value();
+    worker.get();
+    require(reachedStart && changedWhilePaused, "the live edit commits while the render worker waits to load");
+    require(copies == 1, "the tracked batch owns one pinned snapshot before initialization starts");
+    require(sawRunning && cancelled, "running jobs expose progress and accept owner cancellation");
+    const auto first = book.get("alice", pending->id);
+    const auto second = book.get("alice", running->id);
+    const auto third = book.get("bob", other->id);
+    require(first && first->state == control::JobState::Cancelled &&
+            second && second->state == control::JobState::Cancelled, "both cancellations reach terminal state");
+    require(third && third->state == control::JobState::Failed && third->conflict &&
+            third->error == "the project changed during the render", "the stale worker receipt reports a conflict");
+    const auto& report = queue.lastRun();
+    require(report.plannedCount == 3 && report.members.at(0).removedBeforeStart,
+            "run membership was fixed before skipping the cancelled job");
+    const auto& rendered = report.members.at(2).result;
+    require(rendered && rendered->snapshot && rendered->snapshot->journalHead == moved.seqs.back() &&
+            rendered->snapshot->names.project == "At start" && rendered->framesWritten == 1024 &&
+            rendered->projectStale && !rendered->publication,
+            "the completed render used the captured revision and refused delivery when it became stale");
+    require(report.members.at(2).job && report.members.at(2).job->project == store->path(),
+            "the run report retains the original project path");
+    {
+        std::ifstream previous(previousOutput);
+        std::string text;
+        std::getline(previous, text);
+        require(text == "previous preview" && !std::filesystem::exists(output / "pending.wav") &&
+                !std::filesystem::exists(output / "running.wav"),
+                "cancelled or stale jobs leave the chosen directory and previous preview intact");
+    }
+
+    const auto fresh = queue.enqueue("bob", project, job("{project}-fresh"), control::JobOwnership::Agent);
+    require(fresh.has_value(), "a new preview can be queued after a stale result");
+    std::async(std::launch::async, [&] {
+        if (!render::lowerCurrentWorkerPriority())
+            throw std::runtime_error("could not give the dedicated render worker background priority");
+        queue.run();
+    }).get();
+    const auto freshStatus = book.get("bob", fresh->id);
+    const auto& freshResult = queue.lastRun().members.at(0).result;
+    require(freshStatus && freshStatus->state == control::JobState::Completed && !freshStatus->conflict &&
+            freshResult && freshResult->snapshot && freshResult->snapshot->names.project == "After start" &&
+            std::filesystem::exists(output / "After start-fresh.wav"), "a fresh worker delivers the new revision");
+
+    store->db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'vst3','test.room','Tape Room','effect');"
+                     "INSERT INTO device_chains(id,track_id) VALUES(1,9);"
+                     "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'');");
+    const auto unavailable = queue.enqueue("bob", project, job("unavailable"), control::JobOwnership::Agent);
+    require(unavailable.has_value(), "queue a render with an unavailable effect on Main");
+    const auto privatePath = (temp.path() / "Private Plugins" / "Tape Room.vst3").string();
+    std::async(std::launch::async, [&] {
+        require(render::lowerCurrentWorkerPriority(), "lower priority for the named refusal fixture");
+        queue.run([&](const engine::DeviceRequest&, std::string& why) -> std::unique_ptr<device::DeviceInstance> {
+            why = "Could not load " + privatePath;
+            return {};
+        });
+    }).get();
+    const auto refused = book.get("bob", unavailable->id);
+    const auto& diagnostic = queue.lastRun().members.at(0).result;
+    require(refused && refused->state == control::JobState::Failed && !refused->conflict &&
+            refused->error.find("Tape Room") != std::string::npos && refused->error.find(privatePath) == std::string::npos &&
+            diagnostic && diagnostic->error.find(privatePath) != std::string::npos &&
+            !std::filesystem::exists(output / "unavailable.wav"),
+            "the tracked refusal names the unavailable plugin and keeps the loader path private");
+
+    const auto proposal = queue.enqueue("bob", project, job("stopped-proposal"));
+    const auto foundry = queue.enqueue("bob", project, job("stopped-foundry"), control::JobOwnership::Foundry);
+    const auto ordinary = queue.enqueue("alice", project, job("ordinary"), control::JobOwnership::Ordinary);
+    require(proposal && foundry && ordinary, "queue default, Foundry and explicitly ordinary renders");
+    require(book.stopAgentJobs() == 2, "Stop Agent includes a tracked render with default ownership");
+    const auto proposalStopped = book.get("bob", proposal->id);
+    const auto foundryStopped = book.get("bob", foundry->id);
+    const auto ordinaryPending = book.get("alice", ordinary->id);
+    require(proposalStopped && proposalStopped->state == control::JobState::Cancelled &&
+            foundryStopped && foundryStopped->state == control::JobState::Cancelled &&
+            ordinaryPending && ordinaryPending->state == control::JobState::Pending &&
+            !queue.enqueue("bob", project, job("while-stopped")),
+            "Stop Agent cancels the background proposals, refuses fresh ones and preserves ordinary work");
+
+    for (const auto& entry : std::filesystem::directory_iterator(temp.path()))
+        require(!entry.path().filename().string().starts_with(".adi-export-"), "the worker releases the batch snapshot");
+}
+}  // namespace
+
+int main() {
+    try {
+        run();
+        std::puts("PASS -- tracked render ownership, cancellation, start revision and stale refusal");
+        return 0;
+    } catch (const std::exception& exception) {
+        std::printf("FAIL -- %s\n", exception.what());
+        return 1;
+    }
+}

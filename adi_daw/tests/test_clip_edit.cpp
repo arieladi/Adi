@@ -4,12 +4,16 @@
 #include "adi/clip_commands.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/blob.hpp"
+#include "adi/digest.hpp"
 #include "adi/engine/automation.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/engine/snapshot.hpp"
+#include "adi/engine/project_view.hpp"
 #include "adi/history.hpp"
+#include "adi/note_diff.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj_store.hpp"
+#include "adi/transport_settings.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <array>
@@ -254,7 +258,8 @@ void clipboardAndSplits() {
     db.exec("INSERT INTO clip_playback_details(clip_id,in_tension) VALUES(8,0.4)");
     db.exec("INSERT INTO automation_segment_ranges(id,data_id,clip_id,record_index,progress_begin,progress_end,source_first,source_last) VALUES(72,71,8,0,0.2,0.7,0,1)");
     db.exec("UPDATE clips SET kind='midi',alias_of=8 WHERE id=9");
-    const auto clipboard=clip_edit::copyClip(*p.store,8,48000);
+    edit_plan::Options locked;locked.policy.automationFollowsClips=false;
+    const auto clipboard=clip_edit::copyClip(*p.store,8,locked);
     check(clipboard.ok,"copy captures complete opaque native clip data without decoding/re-encoding blobs");
     OpRequest remove;remove.opType="clip.delete";remove.payload={{"id",8}};
     check(OpJournal(*p.store).commit(remove).ok,"delete captures core, all native children and external alias links");
@@ -268,8 +273,7 @@ void clipboardAndSplits() {
           db.execAndGet("SELECT alias_of FROM clips WHERE id=9").getInt64()==8,"undo returns future bytes, every native child and aliases exactly");
     // This fixture tests opaque copying and existing alias ownership. Keep its
     // authored global lanes locked and place into free space; overlap and
-    // unlocked-automation admission have their own placement fixtures.
-    edit_plan::Options locked;locked.policy.automationFollowsClips=false;
+    // unlocked automation have their own placement fixtures.
     const auto pasted=clip_edit::preparePaste(*p.store,clipboard,18,21,{0,11531520},locked);
     check(pasted.ok && clip_edit::commitPrepared(*p.store,pasted).ok,"paste prepared image as one independent clip");
     check(db.execAndGet("SELECT id FROM event_streams WHERE clip_id=18").getInt64()>100 &&
@@ -294,7 +298,7 @@ void clipboardAndSplits() {
     db.exec("INSERT INTO lanes(id,track_id,ord,name,kind) VALUES(301,21,0,'Comp','take')");
     db.exec("UPDATE clips SET lane_id=301 WHERE id=8");
     db.exec("INSERT INTO tracks(id,kind,name) VALUES(22,'audio','Destination')");
-    const auto laneCopy=clip_edit::copyClip(*p.store,8,48000);
+    const auto laneCopy=clip_edit::copyClip(*p.store,8,locked);
     const auto lanePaste=clip_edit::preparePaste(*p.store,laneCopy,70,22,{0,0},locked);
     check(lanePaste.ok && clip_edit::commitPrepared(*p.store,lanePaste).ok &&
           db.execAndGet("SELECT lane_id IS NULL FROM clips WHERE id=70").getInt()==1,"paste to another track clears the source track's comp lane");
@@ -402,6 +406,139 @@ void rangeCommands() {
     check(!bad.ok,"paste refuses a mismatched track mapping");
 }
 
+void sparseClipboardAutomation() {
+    Project project;
+    auto& store=*project.store;
+    auto& db=store.db();
+    db.exec("DELETE FROM clips;"
+            "UPDATE tracks SET kind='midi' WHERE id=21;"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES"
+            "(7,21,'midi',0,5765760),(8,21,'midi',5765760,11531520),"
+            "(9,21,'midi',17297280,5765760),(10,21,'midi',51891840,11531520);"
+            "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,default_value) "
+            "VALUES(91,'track',21,'pan',0.0)");
+    constexpr std::int64_t q=5765760;
+    const auto point=[](std::int64_t time,double value,std::uint64_t id) {
+        AutomationPoint result{};
+        result.time=time;result.value=value;result.point_id=id;
+        return result;
+    };
+    const auto first=point(q/2,0.125,11), sourceGap=point(2*q,0.375,12), second=point(7*q/2,0.75,13);
+    const auto destinationGap=point(10*q,0.5,15);
+    const auto authored=writeStream<AutomationPoint>(FourCC::Automation,std::array{
+        first,sourceGap,second,point(17*q/2,0.25,14),destinationGap,point(23*q/2,0.625,16),
+    });
+    check(store.putAutomationData(91,{},authored),"SC-179 seed automation on both picked clips and their gaps");
+    const auto hasPoint=[&](std::int64_t time,double value,std::optional<std::uint64_t> id={}) {
+        const auto bytes=store.getAutomationData(91,{});
+        if(!bytes)return false;
+        const auto points=StreamReader<AutomationPoint>(*bytes,FourCC::Automation).all();
+        return points && std::any_of(points->begin(),points->end(),[&](const auto& record) {
+            return record.time==time && record.value==value && (!id || record.point_id==*id);
+        });
+    };
+    const clip_edit::RangeSelection selection{{21},{0,0},{0,4*q}};
+    const std::array<std::int64_t,2> picked{7,9};
+    const edit_plan::Options options{48000,{}};
+    const auto clipboard=clip_edit::copySelectedClips(store,selection,picked,options);
+    const auto paste=clip_edit::preparePasteRange(store,clipboard,{21},{0,8*q},options);
+    const auto pasted=clip_edit::commitPrepared(store,paste);
+    check(pasted.ok && hasPoint(8*q+first.time,first.value) && hasPoint(8*q+second.time,second.value) &&
+          hasPoint(destinationGap.time,destinationGap.value,destinationGap.point_id) &&
+          db.execAndGet("SELECT count(*) FROM clips WHERE id=10").getInt()==1,
+          "SC-179 sparse Paste carries both picked envelopes and keeps the destination gap intact");
+    check(pasted.ok && History(store).undo().ok && store.getAutomationData(91,{})==authored &&
+          db.execAndGet("SELECT count(*) FROM clips").getInt()==4,
+          "SC-179 one Undo restores the original automation bytes and clips after sparse Paste");
+
+    const auto cut=clip_edit::prepareCutClips(store,selection,picked,options);
+    check(cut.copy.ok && edit_plan::describe(cut.edit).ok,"SC-179 sparse Cut retains its placement description");
+    const auto cutResult=clip_edit::commitPrepared(store,cut.edit);
+    check(cutResult.ok && !hasPoint(first.time,first.value) && !hasPoint(second.time,second.value) &&
+          hasPoint(sourceGap.time,sourceGap.value,sourceGap.point_id) &&
+          db.execAndGet("SELECT count(*) FROM clips WHERE id IN (7,9)").getInt()==0 &&
+          db.execAndGet("SELECT count(*) FROM clips WHERE id=8").getInt()==1,
+          "SC-179 sparse Cut removes the picked clips and their automation while retaining the source gap");
+    check(cutResult.ok && History(store).undo().ok && store.getAutomationData(91,{})==authored &&
+          db.execAndGet("SELECT count(*) FROM clips WHERE id IN (7,8,9,10)").getInt()==4,
+          "SC-179 one Undo restores the original automation bytes and clip identities after sparse Cut");
+}
+
+void rangeMoveRefusalsAndNoOps() {
+    Project project;
+    auto& store=*project.store;
+    auto& db=store.db();
+    db.exec("DELETE FROM clips;"
+            "UPDATE tracks SET kind='midi' WHERE id=21;"
+            "INSERT INTO tracks(id,kind,name) VALUES(22,'midi','Alias');"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks,alias_of) VALUES"
+            "(8,21,'midi',0,5765760,NULL),(9,22,'midi',0,5765760,8);"
+            "INSERT INTO event_streams(id,clip_id,stream_kind,data) VALUES(61,8,'notes',X'010203')");
+    constexpr std::int64_t beat=5765760;
+    const edit_plan::Options options{48000,{}};
+    const auto head=OpJournal(store).headSeq();
+    const clip_edit::RangeSelection whole{{21},{0,0},{0,beat}};
+    const clip_edit::RangeSelection middle{{21},{0,beat/4},{0,3*beat/4}};
+    const auto empty=clip_edit::prepareMoveRange(store,{{21},{0,beat},{0,2*beat}},{0,0},options);
+    check(empty.ok && empty.requests.empty() && clip_edit::commitPrepared(store,empty).ok,
+          "SC-180 moving empty time over a clip does not clear it");
+    const auto same=clip_edit::prepareMoveRange(store,middle,middle.begin,options);
+    check(same.ok && same.requests.empty() && clip_edit::commitPrepared(store,same).ok,
+          "SC-180 moving to the original position does not split the source");
+
+    const auto ownsAlias=clip_edit::prepareMoveRange(store,whole,{0,2*beat},options);
+    const auto crossesAliasSource=clip_edit::prepareMoveRange(store,middle,{0,2*beat},options);
+    const auto alias=clip_edit::prepareMoveRange(store,{{22},whole.begin,whole.end},{0,2*beat},options);
+    check(!ownsAlias.ok && ownsAlias.error.find("linked clips")!=std::string::npos &&
+          !crossesAliasSource.ok && crossesAliasSource.error.find("linked clips")!=std::string::npos &&
+          !alias.ok && alias.error.find("linked clips")!=std::string::npos,
+          "SC-180 refuses incoming and outgoing alias links before copying or splitting");
+    check(OpJournal(store).headSeq()==head && db.execAndGet("SELECT count(*) FROM clips").getInt()==2 &&
+          db.execAndGet("SELECT count(*) FROM clips WHERE id=8 AND pos_ticks=0 AND length_ticks=5765760").getInt()==1 &&
+          db.execAndGet("SELECT alias_of FROM clips WHERE id=9").getInt64()==8 &&
+          db.execAndGet("SELECT hex(data) FROM event_streams WHERE id=61 AND clip_id=8").getString()=="010203",
+          "SC-180 no-ops and refusals leave the original rows, note bytes, and journal intact");
+}
+
+void rangeMoveAutomation() {
+    Project project;
+    auto& store=*project.store;
+    auto& db=store.db();
+    db.exec("DELETE FROM clips;"
+            "UPDATE tracks SET kind='midi' WHERE id=21;"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES"
+            "(7,21,'midi',5765760,5765760),(9,21,'midi',23063040,5765760);"
+            "DELETE FROM tempo_map;INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120);"
+            "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,default_value) "
+            "VALUES(91,'track',21,'pan',0.0)");
+    constexpr std::int64_t q=5765760;
+    constexpr std::int64_t samplesPerQuarter=24000;
+    AutomationPoint first{},gap{},second{},outside{};
+    first.time=3*q/2;first.value=0.125;first.point_id=11;
+    gap.time=5*q/2;gap.value=0.375;gap.point_id=12;
+    second.time=9*q/2;second.value=0.75;second.point_id=13;
+    outside.time=8*q;outside.value=0.875;outside.point_id=14;
+    const auto envelope=writeStream<AutomationPoint>(FourCC::Automation,std::array{first,gap,second,outside});
+    check(store.putAutomationData(91,{},envelope),"SC-180 seed automation within and between the clips");
+
+    const clip_edit::RangeSelection selection{{21},{0,q},{0,5*q}};
+    const edit_plan::Options options{48000,{}};
+    const auto move=clip_edit::prepareMoveRange(store,selection,{0,3*q},options);
+    const auto moved=clip_edit::commitPrepared(store,move);
+    check(moved.ok && move.requests.size()==1 && move.requests.front().label=="Move Material" &&
+          db.execAndGet("SELECT count(*) FROM clips WHERE pos_ticks IN (17297280,34594560) AND length_ticks=5765760").getInt()==2,
+          "SC-180 moves the overlapping range as one packet with a gap between the moved clips");
+    const AutomationProgram program(rows::readModel(store),48000);
+    const auto* lane=program.lane(91);
+    check(lane && program.problems().empty() && valueAt(*lane,3*samplesPerQuarter/2)==0.0 &&
+          valueAt(*lane,7*samplesPerQuarter/2)==first.value && valueAt(*lane,9*samplesPerQuarter/2)==gap.value &&
+          valueAt(*lane,13*samplesPerQuarter/2)==second.value && valueAt(*lane,8*samplesPerQuarter)==outside.value,
+          "SC-180 clears source automation before placing the overlapping destination, including automation in the clip gap");
+    check(moved.ok && History(store).undo().ok && store.getAutomationData(91,{})==envelope &&
+          db.execAndGet("SELECT count(*) FROM clips WHERE (id=7 AND pos_ticks=5765760) OR (id=9 AND pos_ticks=23063040)").getInt()==2,
+          "SC-180 one Undo restores the original clip identities and exact automation bytes");
+}
+
 void clockSharing() {
     Project p;auto& db=p.store->db();auto previous=SnapshotBuilder::fromStore(*p.store);
     db.exec("INSERT INTO clip_playback_details(clip_id) VALUES(7)");
@@ -443,6 +580,258 @@ void pureLoopAndCut() {
         try {other.store->db().exec(std::string("INSERT INTO clip_playback_details(clip_id,")+side+"_begin_ns) VALUES(7,0)");}
         catch(const std::exception&){rejected=true;}
         check(rejected,"schema refuses a retained fade begin without its end");
+    }
+}
+
+// Legacy callers can change both the switch and the brace outside Undo. A
+// time edit that moved the brace must still undo and redo after one of them.
+void loopSetAfterTimeEdit() {
+    Project p;auto& db=p.store->db();
+    db.exec("DELETE FROM clips WHERE id<>8;UPDATE clips SET length_ticks=1000 WHERE id=8");
+    const std::int64_t bar=5765760;
+    const auto loop=[&] {
+        return Payload::parse(db.execAndGet("SELECT value FROM session_state WHERE key='transport.loop'").getString());
+    };
+    const auto loopIs=[&](bool on,std::int64_t start,std::int64_t end) {
+        const auto value=loop();
+        return value.at("on")==on && value.at("start")==start && value.at("end")==end;
+    };
+    const auto setLoop=[&](Payload payload) {
+        OpRequest request;request.opType="transport.setLoop";request.payload=std::move(payload);
+        return OpJournal(*p.store).commit(request).ok;
+    };
+    check(setLoop({{"on",true},{"start",bar},{"end",2*bar}}) && loopIs(true,bar,2*bar),"the loop brace is set by its transport command");
+    const auto before=digestProject(*p.store).text;
+    const auto silence=clip_edit::prepareInsertSilence(*p.store,0,bar,48000);
+    check(silence.ok && clip_edit::commitPrepared(*p.store,silence).ok && loopIs(true,2*bar,3*bar) &&
+          db.execAndGet("SELECT pos_ticks FROM clips WHERE id=8").getInt64()==bar,"Insert Silence moves the clip and the loop brace");
+    const auto after=digestProject(*p.store).text;
+
+    check(setLoop({{"on",false}}) && loopIs(false,2*bar,3*bar),"the Loop switch goes off with no Undo step");
+    const auto undone=History(*p.store).undo();
+    check(undone.ok,("Undo of the time edit goes through after the Loop switch: "+undone.error).c_str());
+    check(digestProject(*p.store).text==before,"Undo restores every project row after the Loop switch");
+    check(loopIs(false,bar,2*bar),"Undo puts the brace back and leaves the switch as it was set");
+    const auto redone=History(*p.store).redo();
+    check(redone.ok,("Redo of the time edit goes through after the Loop switch: "+redone.error).c_str());
+    check(digestProject(*p.store).text==after,"Redo repeats the time edit after the Loop switch");
+    check(loopIs(false,2*bar,3*bar),"Redo moves the brace again and leaves the switch as it was set");
+
+    check(setLoop({{"on",true},{"start",4*bar},{"end",6*bar}}),"the brace is dragged elsewhere with no Undo step");
+    const auto undoneMoved=History(*p.store).undo();
+    check(undoneMoved.ok,("Undo of the time edit goes through after the brace was dragged: "+undoneMoved.error).c_str());
+    check(digestProject(*p.store).text==before && loopIs(true,4*bar,6*bar),
+          "Undo restores the rows and leaves a brace the user placed since");
+    const auto redoneMoved=History(*p.store).redo();
+    check(redoneMoved.ok,("Redo of the time edit goes through after the brace was dragged: "+redoneMoved.error).c_str());
+    check(digestProject(*p.store).text==after && loopIs(true,4*bar,6*bar),
+          "Redo repeats the rows and leaves a brace the user placed since");
+
+    // A new edit prepared before the loop changed is still stale.
+    check(History(*p.store).undo().ok,"back before the time edit");
+    const auto stale=clip_edit::prepareInsertSilence(*p.store,0,bar,48000);
+    const auto rows=digestProject(*p.store).text;
+    check(stale.ok && setLoop({{"on",false}}) && !clip_edit::commitPrepared(*p.store,stale).ok &&
+          digestProject(*p.store).text==rows && loopIs(false,4*bar,6*bar),
+          "an edit prepared before the loop changed is refused whole");
+}
+
+void arrangementTimeLoop() {
+    constexpr auto q = textproj::kPPQ;
+    constexpr auto defaultEnd = 4 * textproj::kWhole;
+    const auto switchLoop = [](Store &store, bool on) {
+        OpRequest request;
+        request.opType = "transport.setLoopEnabled";
+        request.payload = {{"on", on}};
+        return OpJournal(store).commit(request).ok;
+    };
+    const auto is = [](Store &store, bool on, std::int64_t start, std::int64_t end) {
+        const auto t = readTransportSettings(store);
+        return t.loopEnabled == on && t.loopStartTicks == start && t.loopEndTicks == end;
+    };
+    const auto hasBrace = [](Store &store) {
+        return store.db().execAndGet("SELECT count(*) FROM session_state WHERE key='transport.loop'").getInt() != 0;
+    };
+    const auto splice = [](Payload before, Payload after) {
+        OpRequest request;
+        request.opType = "arranger.splice";
+        request.payload = {{"id", 0}, {"changes", Payload::array()},
+                           {"loop", {{"before", std::move(before)}, {"after", std::move(after)}}}};
+        return request;
+    };
+    {
+        Project p;
+        auto &store = *p.store;
+        store.db().exec("DELETE FROM clips");
+        History history(store);
+        const auto insert = [&] { return clip_edit::prepareInsertSilence(store, q, q, 48000); };
+        const auto off = insert();
+        check(off.ok && off.requests.empty() && !hasBrace(store),
+              "time edits in an empty Set leave the inactive default brace implicit");
+        check(switchLoop(store, true) && !hasBrace(store), "turning on the default Loop still leaves the geometry implicit");
+        const auto active = insert();
+        check(active.ok && switchLoop(store, false) && clip_edit::commitPrepared(store, active).ok &&
+                  hasBrace(store) && is(store, false, 0, defaultEnd + q),
+              "Insert Silence captures the active default brace and moves it after an intervening switch");
+        check(switchLoop(store, true) && history.undo().ok && !hasBrace(store) && is(store, true, 0, defaultEnd),
+              "Undo restores the implicit default brace and leaves the latest Loop switch on");
+        check(switchLoop(store, false) && history.redo().ok && hasBrace(store) && is(store, false, 0, defaultEnd + q),
+              "Redo moves the captured brace without re-enabling Loop");
+
+        check(history.undo().ok && switchLoop(store, true), "return to the active implicit brace before time pasting");
+        const auto range = clip_edit::copyRange(store, {{21}, {0, 0}, {0, q}}, 48000);
+        const auto pasted = clip_edit::preparePasteRange(store, range, {21}, {0, q}, 48000, true);
+        check(pasted.ok && clip_edit::commitPrepared(store, pasted).ok && is(store, true, 0, defaultEnd + q) &&
+                  history.undo().ok && !hasBrace(store),
+              "inserting empty copied time still moves the brace as one undoable Paste Time");
+        const auto duplicate = clip_edit::prepareDuplicateTime(store, 0, q, 48000);
+        check(duplicate.ok && clip_edit::commitPrepared(store, duplicate).ok && is(store, true, 0, defaultEnd + q) &&
+                  history.undo().ok && !hasBrace(store),
+              "whole-Set Duplicate Time carries the same implicit brace through its merged splice packet");
+
+        const auto stale = insert();
+        OpRequest legacy;
+        legacy.opType = "transport.setLoop";
+        legacy.payload = {{"on", true}, {"start", q}, {"end", 3 * q}};
+        check(stale.ok && OpJournal(store).commit(legacy).ok && !clip_edit::commitPrepared(store, stale).ok &&
+                  is(store, true, q, 3 * q),
+              "a prepared insertion refuses a brace authored by a legacy caller after it captured absence");
+    }
+    {
+        Project p;
+        auto &store = *p.store;
+        store.db().exec("DELETE FROM clips");
+        OpRequest punch;
+        punch.opType = "transport.setPunch";
+        punch.payload = {{"in", false}, {"out", true}};
+        check(OpJournal(store).commit(punch).ok && !hasBrace(store) && is(store, false, 0, defaultEnd),
+              "Punch-Out alone uses the implicit default brace");
+        const auto insert = clip_edit::prepareInsertSilence(store, q, q, 48000);
+        History history(store);
+        check(insert.ok && clip_edit::commitPrepared(store, insert).ok && is(store, false, 0, defaultEnd + q) &&
+                  readTransportSettings(store).punchOut,
+              "Insert Silence moves the active Punch-Out position with Loop off");
+        check(history.undo().ok && !hasBrace(store) && is(store, false, 0, defaultEnd) &&
+                  readTransportSettings(store).punchOut && history.redo().ok &&
+                  is(store, false, 0, defaultEnd + q) && readTransportSettings(store).punchOut,
+              "Undo and Redo restore the Punch-Out position and keep the Punch and Loop switches");
+    }
+    for (const bool separateSwitch : {false, true}) {
+        Project p;
+        auto &store = *p.store;
+        auto &db = store.db();
+        db.exec("DELETE FROM clips");
+        SQLite::Statement row(db, "INSERT INTO session_state(key,value) VALUES('transport.loop',?)");
+        row.bind(1, Payload{{"on", !separateSwitch}, {"start", q}, {"end", 2 * q}}.dump());
+        row.exec();
+        check((!separateSwitch || switchLoop(store, true)) && is(store, true, q, 2 * q),
+              "a saved brace can be active with or without the independent switch key");
+        const auto removed = clip_edit::prepareDeleteTime(store, 0, 2 * q, 48000);
+        History history(store);
+        check(removed.ok && clip_edit::commitPrepared(store, removed).ok && is(store, false, 0, q) &&
+                  history.nextUndo() && history.nextUndo()->opCount == 1,
+              "Delete Time preserves a positive brace and disables Loop in the same accepted edit");
+        check(history.undo().ok && is(store, false, q, 2 * q),
+              "Undo restores a fully removed brace without reenabling Loop, including in an older Set");
+        check(switchLoop(store, true) && history.redo().ok && is(store, true, 0, q),
+              "Redo restores the brace and preserves a later manual Loop switch");
+    }
+    {
+        Project p;
+        auto &store = *p.store;
+        store.db().exec("DELETE FROM clips WHERE id<>8; UPDATE clips SET pos_ticks=11531520 WHERE id=8");
+        check(switchLoop(store, true), "enable the default brace above one musical MIDI clip");
+        ProjectView view;
+        view.refresh(store);
+        const auto edit = clip_edit::prepareInsertSilence(store, q, q, 48000);
+        check(edit.ok && edit.requests.size() == 1 && edit.requests.front().payload.contains("loop"),
+              "one splice captures the MIDI move and the brace move");
+        if (!edit.requests.empty()) {
+            auto clipOnly = edit.requests.front();
+            clipOnly.payload.erase("loop");
+            check(view.prepareLocalEdit(store, clipOnly) && !view.prepareLocalEdit(store, edit.requests.front()),
+                  "a splice changing the brace requires a full view refresh even with only one clip move");
+        }
+    }
+    {
+        Project p;
+        auto &store = *p.store;
+        OpJournal journal(store);
+        const auto head = journal.headSeq();
+        const auto legacyBefore = Payload{{"on", true}, {"start", q}, {"end", 2 * q}}.dump();
+        const auto before = Payload{{"on", false}, {"start", q}, {"end", 2 * q}}.dump();
+        const auto after = Payload{{"on", false}, {"start", 0}, {"end", q}}.dump();
+        const auto forgedImplicit = journal.commit(splice(nullptr, legacyBefore));
+        check(!forgedImplicit.ok && forgedImplicit.error.find("cannot change the Loop switch") != std::string::npos &&
+                  journal.headSeq() == head && !hasBrace(store) && is(store, false, 0, defaultEnd),
+              "a raw splice cannot turn on Loop when the brace is absent");
+        const auto setLegacy = [&](const std::string &value) {
+            SQLite::Statement row(store.db(), "INSERT OR REPLACE INTO session_state(key,value) VALUES('transport.loop',?)");
+            row.bind(1, value);
+            row.exec();
+        };
+        setLegacy(legacyBefore);
+        const auto forgedAuthored = journal.commit(splice(legacyBefore, after));
+        check(!forgedAuthored.ok && forgedAuthored.error.find("cannot change the Loop switch") != std::string::npos &&
+                  journal.headSeq() == head && is(store, true, q, 2 * q),
+              "a raw splice cannot turn off the Loop switch in a legacy-only project");
+
+        setLegacy(before);
+        const auto committed = journal.commit(splice(before, after));
+        if (!committed.ok) throw std::runtime_error(committed.error);
+        // Reconstruct the pre-change operation and inverse on the recorded history row.
+        const auto historical = encodePayload(splice(legacyBefore, after).payload);
+        const auto inverse = encodePayload(splice(after, legacyBefore).payload);
+        SQLite::Statement replace(store.db(), "UPDATE ops SET payload=?,inverse=? WHERE seq=?");
+        replace.bind(1, historical.data(), static_cast<int>(historical.size()));
+        replace.bind(2, inverse.data(), static_cast<int>(inverse.size()));
+        replace.bind(3, committed.seqs.front());
+        replace.exec();
+        History history(store);
+        check(is(store, false, 0, q) && history.undo().ok && is(store, false, q, 2 * q) &&
+                  history.redo().ok && is(store, false, 0, q),
+              "a historical splice with a legacy switch change still undoes and redoes only its saved positions");
+    }
+}
+
+// SC-186: both repairs of a fragmentary bar are one time edit each. A 3/4 bar
+// at beat 4 is cut short by a 4/4 marker at beat 6; a clip, a tempo change and
+// a locator sit across it. Undo and Redo compare every stored row.
+void fragmentaryBarRepair() {
+    constexpr std::int64_t q=5765760;
+    for(const bool complete:{true,false}) {
+        Project p;auto& db=p.store->db();
+        db.exec("DELETE FROM clips WHERE id<>8;UPDATE clips SET pos_ticks=17297280,length_ticks=23063040 WHERE id=8;"
+                "INSERT INTO event_streams(id,clip_id,stream_kind,data) VALUES(61,8,'notes',X'010203');"
+                "DELETE FROM time_signature_map;INSERT INTO time_signature_map(id,pos_ticks,numerator,denominator) "
+                "VALUES(1,0,4,4),(2,23063040,3,4),(3,34594560,4,4);"
+                "DELETE FROM tempo_map;INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120),(2,23063040,90);"
+                "INSERT INTO markers(id,pos_ticks,kind) VALUES(91,28828800,'position');"
+                "UPDATE project SET length_ticks=46126080");
+        const auto meter=[&](std::int64_t id) {
+            SQLite::Statement row(db,"SELECT pos_ticks FROM time_signature_map WHERE id=?");row.bind(1,id);
+            return row.executeStep()?row.getColumn(0).getInt64():-1;
+        };
+        const auto before=digestProject(*p.store).text;const auto head=History(*p.store).head();
+        const auto edit=complete?clip_edit::prepareCompleteFragmentaryBar(*p.store,4*q,q,48000)
+                                :clip_edit::prepareDeleteTime(*p.store,4*q,6*q,48000);
+        const auto committed=edit.ok?clip_edit::commitPrepared(*p.store,edit):CommitResult{};
+        check(edit.ok && committed.ok,(std::string(complete?"Complete":"Delete")+" Fragmentary Bar commits: "+
+                                       edit.error+committed.error).c_str());
+        if(!committed.ok)continue;
+        if(complete)
+            check(meter(1)==0 && meter(2)==4*q && meter(3)==7*q,
+                  "Complete Fragmentary Bar keeps the short bar's meter and moves the next one a beat later");
+        else
+            check(meter(1)==0 && meter(2)==-1 && meter(3)==4*q,
+                  "Delete Fragmentary Bar Time removes the short bar and its meter");
+        const auto after=digestProject(*p.store).text;
+        check(History(*p.store).undo().ok && History(*p.store).head()==head && digestProject(*p.store).text==before,
+              complete?"one Undo of Complete Fragmentary Bar restores every project row":
+                       "one Undo of Delete Fragmentary Bar Time restores every project row");
+        check(History(*p.store).redo().ok && digestProject(*p.store).text==after,
+              complete?"Redo of Complete Fragmentary Bar repeats every project row":
+                       "Redo of Delete Fragmentary Bar Time repeats every project row");
     }
 }
 
@@ -848,6 +1237,32 @@ void ordinaryRangeLaneScope() {
     }
 }
 
+// SC-252: Copy Take to Main Lane is one edit: the take stays, the main lane
+// takes the copy and gives up what it covers.
+void takeToMainRoundTrip() {
+    constexpr std::int64_t q=5765760;
+    Project p;auto& db=p.store->db();
+    db.exec("DELETE FROM clips;INSERT INTO tracks(id,kind,name) VALUES(22,'midi','Takes');"
+            "INSERT INTO lanes(id,track_id,ord,name,kind) VALUES(301,22,0,'Take 1','take');"
+            "INSERT INTO clips(id,track_id,lane_id,kind,pos_ticks,length_ticks,name) VALUES"
+            "(40,22,301,'midi',0,23063040,'Take'),(41,22,NULL,'midi',11531520,23063040,'Main');"
+            "INSERT INTO event_streams(id,clip_id,stream_kind,data) VALUES(61,40,'notes',X'010203'),(62,41,'notes',X'040506')");
+    const auto take=rangeTable(db,"clips","WHERE lane_id IS NOT NULL");
+    const auto before=digestProject(*p.store).text;const auto head=History(*p.store).head();
+    const auto edit=clip_edit::prepareTakeToMain(*p.store,22,301,{0,q},{0,3*q},48000);
+    const auto committed=edit.ok?clip_edit::commitPrepared(*p.store,edit):CommitResult{};
+    check(edit.ok && committed.ok,("Copy Take to Main Lane commits: "+edit.error+committed.error).c_str());
+    if(!committed.ok)return;
+    check(rangeTable(db,"clips","WHERE lane_id IS NOT NULL")==take &&
+          db.execAndGet("SELECT count(*) FROM clips WHERE track_id=22 AND lane_id IS NULL AND pos_ticks=5765760 AND length_ticks=11531520").getInt()==1,
+          "the take stays on its lane and the main lane holds the copied range");
+    const auto after=digestProject(*p.store).text;
+    check(History(*p.store).undo().ok && History(*p.store).head()==head && digestProject(*p.store).text==before,
+          "one Undo of Copy Take to Main Lane restores every project row");
+    check(History(*p.store).redo().ok && digestProject(*p.store).text==after,
+          "Redo of Copy Take to Main Lane repeats every project row");
+}
+
 void rangeSurvivorExhaustedIds() {
     constexpr std::int64_t q=5765760,maximum=std::numeric_limits<std::int64_t>::max();
     for(const int mode:{0,1,2,3}) {
@@ -961,6 +1376,92 @@ void rangeTimeLaneScope() {
     }
 }
 
+void consolidateMidi() {
+    Project project;
+    auto &store = *project.store;
+    auto &db = store.db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(22,'midi','Keys');"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES"
+            "(71,22,'midi',5765760,5765760),(72,22,'midi',17297280,5765760),"
+            "(73,22,'midi',23063040,5765760);");
+    constexpr auto beat = 5765760;
+    constexpr int pressure = static_cast<int>(ExpressionDim::Pressure);
+    constexpr int timbre = static_cast<int>(ExpressionDim::Timbre);
+    constexpr auto sharedId = std::numeric_limits<std::uint64_t>::max();
+    const auto first = writeStream<NoteRecord>(FourCC::Notes, std::array{
+        NoteRecord{beat/4,beat/4,sharedId,60,100,64,1,NoteFlags::HasExpression,10000,12.f,0},
+    });
+    const auto second = writeStream<NoteRecord>(FourCC::Notes, std::array{
+        NoteRecord{beat/2,beat/4,sharedId,62,105,64,1,NoteFlags::HasExpression,10000,0.f,0},
+        NoteRecord{3*beat/4,beat/4,1,64,110,64,1,0,10000,0.f,0},
+    });
+    ExpressionPoint point{};
+    point.value = 0.375f;
+    const auto firstPressure = writeStream<ExpressionPoint>(FourCC::Expression, std::array{point});
+    point.value = 0.625f;
+    const auto secondPressure = writeStream<ExpressionPoint>(FourCC::Expression, std::array{point});
+    point.time_ticks = beat/8;
+    point.value = 0.25f;
+    const auto secondTimbre = writeStream<ExpressionPoint>(FourCC::Expression, std::array{point});
+    check(store.putEventStream(71, "notes", first) && store.putEventStream(72, "notes", second) &&
+              store.putNoteExpression(71, sharedId, pressure, firstPressure) &&
+              store.putNoteExpression(72, sharedId, pressure, secondPressure) &&
+              store.putNoteExpression(72, sharedId, timbre, secondTimbre),
+          "SC-178 sources share a clip-local note ID but carry distinct expression curves");
+    const clip_edit::RangeSelection range{{22},{0,beat},{0,4*beat}};
+    const edit_plan::Options options{48000,{}};
+    const std::array<std::int64_t,2> picked{71,72};
+    const auto originalHead = OpJournal(store).headSeq();
+    db.exec("UPDATE clips SET loop_enabled=1,loop_len_ticks=2882880 WHERE id=71");
+    const auto repeated = clip_edit::prepareMidiConsolidation(store, range, picked, options);
+    check(!repeated.edit.ok && repeated.edit.error.find("repeated") != std::string::npos,
+          "SC-178 refuses a clip whose loop would repeat a note");
+    db.exec("UPDATE clips SET loop_enabled=1,loop_len_ticks=5765760 WHERE id=71");
+    const std::array<std::int64_t,2> skipMiddle{71,73};
+    check(!clip_edit::prepareMidiConsolidation(store, {{22},{0,beat},{0,5*beat}}, skipMiddle, options).edit.ok,
+          "SC-178 refuses replacing an unpicked clip in the gap");
+    const auto prepared = clip_edit::prepareMidiConsolidation(store, range, picked, options);
+    check(prepared.edit.ok && prepared.edit.requests.size() == 1 &&
+              prepared.edit.requests.front().label == "Consolidate" && OpJournal(store).headSeq() == originalHead,
+          "SC-178 prepares one operation for two single-pass MIDI clips without changing the journal");
+    if (!prepared.edit.ok)
+        throw std::runtime_error(prepared.edit.error);
+    const auto rowsBefore = digestProject(store).text;
+    const auto committed = clip_edit::commitPrepared(store, prepared.edit);
+    const auto rowsAfter = digestProject(store).text;
+    check(committed.ok && db.execAndGet("SELECT count(*) FROM clips WHERE id IN (71,72,73)").getInt() == 1,
+          "SC-178 removes both sources and keeps the clip touching the right boundary");
+    if (!committed.ok)
+        throw std::runtime_error(committed.error);
+    const auto merged = notes::captureNotes(store, prepared.clip);
+    std::string error;
+    const auto records = merged.records();
+    const auto earlier = records.size() == 3 ? notes::values(records[0], error) : std::nullopt;
+    const auto later = records.size() == 3 ? notes::values(records[1], error) : std::nullopt;
+    const auto unique = records.size() == 3 ? notes::values(records[2], error) : std::nullopt;
+    check(merged.ok && earlier && later && unique && earlier->id == sharedId && earlier->start == beat/4 &&
+              earlier->cents == 12.f && later->id == 2 && later->start == 2*beat+beat/2 && unique->id == 1,
+          "SC-178 keeps the first and unique IDs and remaps the collision without closing the gap");
+    check(store.getNoteExpression(prepared.clip, sharedId, pressure) == firstPressure &&
+              !store.getNoteExpression(prepared.clip, sharedId, timbre) &&
+              store.getNoteExpression(prepared.clip, 2, pressure) == secondPressure &&
+              store.getNoteExpression(prepared.clip, 2, timbre) == secondTimbre,
+          "SC-178 both notes retain their exact expression curves at their output IDs");
+    const auto undone = History(store).undo();
+    check(undone.ok && undone.txnId == committed.txnId && store.getEventStream(71, "notes") == first &&
+              store.getEventStream(72, "notes") == second && !store.getEventStream(prepared.clip, "notes") &&
+              store.getNoteExpression(71, sharedId, pressure) == firstPressure &&
+              store.getNoteExpression(72, sharedId, pressure) == secondPressure &&
+              store.getNoteExpression(72, sharedId, timbre) == secondTimbre &&
+              !store.getNoteExpression(prepared.clip, 2, pressure),
+          "SC-178 one Undo restores both original streams and their clip-local expression");
+    check(digestProject(store).text == rowsBefore, "SC-178 one Undo of Consolidate restores every project row");
+    check(History(store).redo().ok && notes::captureNotes(store, prepared.clip).records().size() == 3 &&
+              store.getNoteExpression(prepared.clip, 2, pressure) == secondPressure &&
+              store.getNoteExpression(prepared.clip, 2, timbre) == secondTimbre,
+          "SC-178 Redo restores the consolidated clip and exact remapped expression");
+    check(digestProject(store).text == rowsAfter, "SC-178 Redo of Consolidate repeats every project row");
+}
 } // namespace
 namespace {
 void twoPointSplitPayloadBounds() {
@@ -1156,4 +1657,4 @@ void groupedSplits() {
 }
 } // namespace
 
-int main(){try{nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();clipboardAndSplits();silenceAndCurves();rangeCommands();clockSharing();pureLoopAndCut();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();rangeSurvivorExhaustedIds();rangeTimeLaneScope();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();clipboardAndSplits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

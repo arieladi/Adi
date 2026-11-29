@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_export.hpp"
+#include "adi/media/media_ops.hpp"
 #include "ui_look.hpp"
 #include <algorithm>
 namespace adi::ui {
@@ -13,17 +14,49 @@ void fill(juce::ComboBox &box, const std::vector<juce::String> &items, const juc
     box.setSelectedId(at == items.end() ? 1 : static_cast<int>(at - items.begin()) + 1, juce::dontSendNotification);
 }
 } // namespace
-ExportPage::ExportPage(ExportChoices initial, std::vector<std::pair<std::int64_t, std::string>> tracks,
-                       std::vector<textproj::Meter> meters)
-    : choices_(std::move(initial)), tracks_(std::move(tracks)), meters_(std::move(meters)) {
-    std::vector<juce::String> trackNames{"Main"};
-    juce::String currentTrack = "Main";
-    for (const auto &[id, name] : tracks_) {
-        trackNames.push_back(juce::String::fromUTF8(name.c_str()));
-        if (id == choices_.track)
-            currentTrack = trackNames.back();
+ExportCompletion exportCompletion(const std::vector<render::Entry> &entries, bool cancelled) {
+    const auto succeeded = static_cast<std::size_t>(std::count_if(entries.begin(), entries.end(), [](const auto &entry) {
+        return entry.result.state == render::JobState::Completed && !entry.result.output.empty();
+    }));
+    if (!entries.empty() && succeeded == entries.size()) {
+        const auto &output = entries.front().result.output;
+        auto message = "Exported " + media::pathUtf8(output.filename());
+        if (succeeded > 1)
+            message += " and " + std::to_string(succeeded - 1) + " more";
+        return {message + ".", output};
     }
-    fill(renderedTrack, trackNames, currentTrack);
+    const auto failed = std::find_if(entries.begin(), entries.end(), [](const auto &entry) {
+        return entry.result.state == render::JobState::Failed;
+    });
+    auto message = cancelled ? "The export was cancelled."
+                             : "The export failed: " + (failed == entries.end() ? std::string("no output") : failed->result.error);
+    if (succeeded > 0)
+        message += " " + std::to_string(succeeded) + " tracks were exported.";
+    return {std::move(message), {}};
+}
+ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks,
+                       std::vector<textproj::Meter> meters, AdmissionCheck admission)
+    : choices_(std::move(initial)), tracks_(std::move(tracks)), meters_(std::move(meters)),
+      admission_(std::move(admission)) {
+    renderedTrack.addItem("Main", 1);
+    renderedTrack.addItem("All Individual Tracks", 2);
+    renderedTrack.addItem("Selected Tracks Only", 3);
+    renderedTrack.setItemEnabled(3, std::any_of(tracks_.begin(), tracks_.end(), [](const ExportTrack &track) {
+        return track.selected && (track.hasAudio || track.hardwareMidi);
+    }));
+    int currentTrack = choices_.tracks == ExportTracks::All ? 2 : 1;
+    if (choices_.tracks == ExportTracks::Selected && renderedTrack.isItemEnabled(3))
+        currentTrack = 3;
+    for (std::size_t i = 0; i < tracks_.size(); ++i) {
+        const auto &track = tracks_[i];
+        if (track.id == 0)
+            continue;
+        const int item = static_cast<int>(i) + 4;
+        renderedTrack.addItem(juce::String::fromUTF8(track.name.c_str()), item);
+        if (choices_.tracks == ExportTracks::One && choices_.track == track.id)
+            currentTrack = item;
+    }
+    renderedTrack.setSelectedId(currentTrack, juce::dontSendNotification);
     std::vector<juce::String> rates;
     for (const int r : kExportSampleRates)
         rates.push_back(juce::String(r));
@@ -87,13 +120,15 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<std::pair<std::int64_t
         addAndMakeVisible(*control);
     }
     exportButton.onClick = [this] {
+        if (rendering_)
+            return;
         read();
         judge();
-        if (refusals_.empty() && onExport && !rendering_)
+        if (refusals_.empty() && onExport)
             onExport(choices_);
     };
     cancelButton.onClick = [this] {
-        if (onCancel)
+        if (onCancel && !cancelling_)
             onCancel();
     };
     addAndMakeVisible(exportButton);
@@ -104,8 +139,21 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<std::pair<std::int64_t
 }
 ExportPage::~ExportPage() = default;
 void ExportPage::read() {
-    const int track = renderedTrack.getSelectedId() - 1;
-    choices_.track = track <= 0 || track > static_cast<int>(tracks_.size()) ? 0 : tracks_[static_cast<std::size_t>(track - 1)].first;
+    const int source = renderedTrack.getSelectedId();
+    const int track = source - 4;
+    choices_.tracks = source == 2 ? ExportTracks::All : source == 3 ? ExportTracks::Selected : ExportTracks::One;
+    choices_.track = track < 0 || track >= static_cast<int>(tracks_.size()) ? 0 : tracks_[static_cast<std::size_t>(track)].id;
+    choices_.stemTracks.clear();
+    choices_.batchAdmissionTracks.clear();
+    if (choices_.tracks != ExportTracks::One) {
+        for (const auto &stem : tracks_) {
+            if (choices_.tracks == ExportTracks::Selected && !stem.selected)
+                continue;
+            choices_.batchAdmissionTracks.push_back(stem.id);
+            if (stem.hasAudio)
+                choices_.stemTracks.push_back(stem.id);
+        }
+    }
     if (const auto at = parsePosition(start.getText().toStdString()))
         if (const auto tick = tickOf(*at, meters_)) {
             choices_.startTicks = *tick;
@@ -141,23 +189,52 @@ void ExportPage::read() {
     choices_.video = video.getToggleState();
 }
 void ExportPage::judge() {
-    refusals_ = exportRefusals(choices_);
+    includeReturnAndMain.setEnabled(!rendering_ && (choices_.tracks != ExportTracks::One || choices_.track != 0));
+    refusals_ = exportRefusals(choices_, !rendering_ && admission_ ? admission_(choices_) : std::string{});
     if (!startOk_)
         refusals_.insert(refusals_.begin(), "Render Start is not a position in the song (bar.beat.sixteenth).");
     if (!lengthOk_)
         refusals_.insert(refusals_.begin(), "Render Length is not a length (bars.beats.sixteenths).");
     exportButton.setEnabled(refusals_.empty() && !rendering_);
 }
+void ExportPage::setRendering(bool rendering) {
+    if (rendering_ == rendering)
+        return;
+    rendering_ = rendering;
+    for (const auto &row : rows_)
+        row.second->setEnabled(!rendering);
+    if (!rendering) {
+        cancelling_ = false;
+        cancelButton.setEnabled(true);
+    }
+    judge();
+}
+void ExportPage::showPreparing(std::string message) {
+    if (cancelling_ || (rendering_ && status_ == message))
+        return;
+    setRendering(true);
+    status_ = std::move(message);
+    repaint();
+}
 void ExportPage::showProgress(double fraction) {
-    rendering_ = true;
-    exportButton.setEnabled(false);
-    status_ = "Exporting: " + std::to_string(static_cast<int>(std::clamp(fraction, 0.0, 1.0) * 100)) + " %";
+    showPreparing("Exporting: " + std::to_string(static_cast<int>(std::clamp(fraction, 0.0, 1.0) * 100)) + " %");
+}
+void ExportPage::showWarning(const std::string &message) {
+    if (std::find(warnings_.begin(), warnings_.end(), message) == warnings_.end()) {
+        warnings_.push_back(message);
+        repaint();
+    }
+}
+void ExportPage::showCancelling() {
+    cancelling_ = true;
+    cancelButton.setEnabled(false);
+    status_ = "Cancelling export…";
     repaint();
 }
 void ExportPage::showDone(const std::string &message) {
-    rendering_ = false;
+    setRendering(false);
     status_ = message;
-    judge();
+    warnings_.clear();
     repaint();
 }
 void ExportPage::resized() {
@@ -185,8 +262,34 @@ void ExportPage::paint(juce::Graphics &g) {
                          juce::Justification::centredLeft, 2);
         y += 36;
     }
-    if (!status_.empty())
-        g.drawFittedText(juce::String::fromUTF8(status_.c_str()), 16, getHeight() - 34 - 38, getWidth() - 32, 36,
+    if (!status_.empty() || !warnings_.empty()) {
+        auto summary = juce::String::fromUTF8(status_.c_str());
+        for (const auto &warning : warnings_)
+            summary << "\n" << juce::String::fromUTF8(warning.c_str());
+        g.drawFittedText(summary, 16, getHeight() - 34 - 38, getWidth() - 32, 36,
                          juce::Justification::centredLeft, 2);
+    }
+}
+AudioExportWindow::AudioExportWindow(std::unique_ptr<ExportPage> page, juce::Component *owner, bool native)
+    : DialogWindow("Export Audio/Video", look::panel, false, native) {
+    if (native) {
+        setUsingNativeTitleBar(true);
+        setAssociatedComponent(owner);
+    }
+    setResizable(false, false);
+    setContentOwned(page.release(), true);
+    if (native)
+        centreAroundComponent(owner, getWidth(), getHeight());
+}
+void AudioExportWindow::closeButtonPressed() {
+    if (onClose)
+        onClose();
+}
+bool AudioExportWindow::keyPressed(const juce::KeyPress &key) {
+    if (key == juce::KeyPress::escapeKey) {
+        closeButtonPressed();
+        return true;
+    }
+    return DialogWindow::keyPressed(key);
 }
 } // namespace adi::ui

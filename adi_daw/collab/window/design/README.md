@@ -177,8 +177,37 @@ The large analyser screen, a page of the Mix View, reached by a click on the Inf
   correlation, clipped samples, what masks it, a note.
 - **Cost.** Nothing here costs processing while the view is closed (ADR-0237).
 
+## The Browser and the floating search, proposal 2 ([proposals/browser-2.png](proposals/browser-2.png))
+
+Drawn on 27 November 2026 after ADR-0261, with its source beside it (`proposals/browser-2.html`). It
+shows the Browser's column in four states (a sample search with the filters by what a sound measures,
+a device selected and so no preview row, AI chosen, AI with the column wider) and the floating search
+twice (opened on samples, and moved to AI). His four choices from it are ADR-0262: choosing AI widens
+the column by itself; the full list of a proposed change opens in a floating window; in the Mix View
+the floating search calls the agent and the column slides in; four buttons, Samples first. His word for
+the sheet, 27 November: "agreed". What is built from it is shown to him against it. Where this
+picture and the Arrangement's differ (the preview row always shown there, no AI label), this one and
+ADR-0261 win. Proposal 1 of the Browser (19 November, on `window/proposals`) was never shown to him
+and is overtaken.
+
+## The built-in devices, sheets 1 to 8 (`proposals/devices-1` to `devices-8`)
+
+Drawn on 28 November 2026 after the director's second test (SC-454, SC-455), each with its source beside
+it and the shared drawing code in `src/devlib.js`. Sheet 1 lays seven devices out as Live lays its own;
+sheet 2 was a first try at the look he asked for and is overtaken. **Sheet 3 is the agreed look**
+("agreed, draw the rest of the devices"): a card shows the controls reached for and opens to the whole
+device; the main control is large with its value inside; the signal is drawn behind a curve; short lists
+are joined buttons; every card has a meter; orange is the device's own, blue a modulator or the signal.
+Sheets 4 to 8 follow it: 4 (EQ, Utility, Overdrive, Redux, Echo opened, Hybrid Reverb), 5
+(Chorus-Ensemble, Phaser-Flanger, Shifter, Resonators, Vocoder), 6 (ADI-Shaper), 7 (OneShot, Sampler), 8
+(Chord Comb, Color Cab: "looks perfect to me"). A sheet draws only what a device has today: what
+ADI-Shaper, OneShot and Sampler lack beside their models is three lists, not a fault of the look (SC-481
+to SC-483). The record is ADR-0267. Still to draw: OneShot in its Slice mode; the opened views of
+Phaser-Flanger, Shifter and Vocoder; the card's preset row and the floating preset list (ADR-0267 d7).
+
 ## What is not on a sheet yet
 
-Each Pd device's panel; the Clip View; the Mixer and the track rows in detail; the Browser; menus,
+The Clip View; the Mixer and the track rows in detail; the Browser's plug-in list
+(folders by maker, Rescan); menus,
 dialogs and Settings; the contents of a channel's name tag in the Mix View. They are rows in
 `docs/DEFERRED.md` (DF-W20, DF-W23).

@@ -1,0 +1,169 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>ADI built-in devices sheet, proposal 2</title>
+<style>html,body{margin:0;background:#101010}svg{display:block}text{font-family:"Segoe UI",Arial,sans-serif}</style></head>
+<body><div id="o"></div><script src="../src/lib.js"></script><script src="../src/lib2.js"></script>
+<script>
+// ADI, the built-in devices' panels, proposal 2 (28 November 2026). SC-455. After proposal 1 the director
+// showed pictures he liked better: one large main knob, the signal drawn behind each curve, joined
+// buttons for a short list, meters on each device, an editor for the chosen band. This sheet puts that
+// feel on ADI's real controls and asks three things: how tall, what a card shows, the main knob's colour.
+// ADI's own drawing; the controls are the ones in pd/devices/*.pd.
+const W=1920,H=1080;let s=R(0,0,W,H,C.win);
+s+=T(20,30,'ADI  ·  the built-in devices, second proposal',{z:17,w:700});
+s+=T(20,48,'The same three devices at two heights, then one device opened in full. Every control drawn is one the device has today. Drawn at 1.15 times the window.',{z:11.5,f:C.dim});
+s+=R(1716,12,190,22,C.acc,{r:5});s+=T(1811,27,'DEVICES SHEET  ·  proposal 2',{z:11.5,w:700,a:'middle',f:C.ink});
+const para=(x,y,lines,o={})=>lines.map((t,k)=>T(x,y+k*(o.lh||15),t,{z:o.z||11.5,f:o.f||'#bdbdbd',w:o.w||400})).join('');
+// the main knob: its name above, its value inside
+const mk=(cx,cy,r,v,col,label,val,o={})=>{let g='';const a0=-135,a1=135,av=a0+(a1-a0)*v,rw=Math.max(5,r*0.15);
+  g+=P(arc(cx,cy,r,a0,a1),{s:'#101012',sw:rw});g+=P(arc(cx,cy,r,a0,av+0.01),{s:col,sw:rw});
+  g+=CI(cx,cy,r-rw-2,'url(#dial)',{s:'#101012'});
+  const[px,py]=pol(cx,cy,r-rw-4,av),[qx,qy]=pol(cx,cy,r-rw-13,av);g+=L(qx,qy,px,py,col,2.6,{cap:'round'});
+  g+=T(cx,cy+5,val,{z:o.vz||Math.max(11.5,r*0.3),w:700,a:'middle',f:'#f4f4f4'});
+  g+=T(cx,cy-r-9,label,{z:10.5,f:C.dim,a:'middle',w:600,ls:0.5});return g};
+// a small knob: its name above, its value below
+const sk=(cx,cy,r,v,label,val,o={})=>knob(cx,cy,r,v,o.c||C.val,null,null,o)+T(cx,cy-r-7,label,{z:9.5,f:C.dim,a:'middle',w:600,ls:0.4})+T(cx,cy+r+14,val,{z:10.5,f:o.dis?C.faint:C.text,a:'middle'});
+const pills=(x,y,w,h,labels,sel,o={})=>{let g=R(x,y,w,h,C.well,{r:h/2,s:'#3a3a3a'});const n=labels.length,cw=w/n;
+  labels.forEach((t,k)=>{if(k===sel)g+=R(x+k*cw+1.5,y+1.5,cw-3,h-3,o.c||C.acc,{r:(h-3)/2});
+   g+=T(x+k*cw+cw/2,y+h/2+3.6,t,{z:o.z||10,a:'middle',f:k===sel?C.ink:C.text,w:k===sel?700:400})});return g};
+const sw=(x,y,w,h,t,on,o={})=>btn(x,y,w,h,t,Object.assign({on:on,z:10,r:h/2},o));
+const mtr=(x,y,h,a,b)=>meterV(x,y,4,h,a,Math.min(0.98,a+0.1))+meterV(x+6,y,4,h,b,Math.min(0.98,b+0.08));
+const open=(x,y)=>R(x,y,18,15,C.ctl,{r:3,s:C.edge})+P(`M${x+5} ${y+10}L${x+13} ${y+4}M${x+9} ${y+4}h4v4`,{s:C.text,sw:1.4});
+function spec(x,y,w,h,seed,col,op,peak){const r=rng(seed);let d=`M${x} ${y+h}`;const n=Math.floor(w/3);
+  for(let k=0;k<=n;k++){const u=k/n;const env=0.22+0.5*Math.exp(-Math.pow((u-(peak||0.25))*2.6,2))-0.2*u;const v=Math.max(0.03,env*(0.72+0.28*r()));d+=`L${(x+u*w).toFixed(1)} ${(y+h-v*h).toFixed(1)}`}
+  return P(d+`L${x+w} ${y+h}Z`,{f:col,op:op})}
+function well(x,y,w,h,fn){const id='w'+(UID++);return `<clipPath id="${id}"><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="5"/></clipPath><g clip-path="url(#${id})">`+R(x,y,w,h,C.well)+fn()+'</g>'+R(x,y,w,h,'none',{r:5,s:'#2c2c30'})}
+const ticks=(x,y,w,h)=>{let g='';[['100',0.23],['1k',0.56],['10k',0.9]].forEach(a=>{g+=L(x+w*a[1],y,x+w*a[1],y+h,'#ffffff',1,{op:0.06})+T(x+w*a[1]+3,y+h-4,a[0],{z:8.5,f:C.faint})});
+  [0.25,0.5,0.75].forEach(v=>{g+=L(x,y+h*v,x+w,y+h*v,'#ffffff',1,{op:0.05})});return g};
+// a low-pass with a resonant peak, over the signal
+function lpGraph(x,y,w,h,col){return well(x,y,w,h,()=>{let g=ticks(x,y,w,h)+spec(x,y+h*0.2,w,h*0.8,31,'#8f8f8f',0.22,0.3);
+  const f=0.6,mid=y+h*0.45;let d='';for(let k=0;k<=140;k++){const u=k/140;const v=0.5*Math.exp(-Math.pow((u-f)/0.04,2))-(u>f?(u-f)*4.4:0);d+=(k?'L':'M')+(x+w*u).toFixed(1)+' '+(mid-v*h*0.5).toFixed(1)}
+  g+=P(d+`L${x+w} ${y+h}L${x} ${y+h}Z`,{f:col,op:0.13})+P(d,{s:col,sw:2})+CI(x+w*f,mid-0.25*h,5,col,{s:C.well,sw:1.5});return g})}
+function bpGraph(x,y,w,h,col){return well(x,y,w,h,()=>{let g=ticks(x,y,w,h)+spec(x,y+h*0.25,w,h*0.75,17,'#8f8f8f',0.2,0.4);
+  const f=0.52;let d='';for(let k=0;k<=120;k++){const u=k/120;const v=Math.exp(-Math.pow((u-f)/0.2,2));d+=(k?'L':'M')+(x+w*u).toFixed(1)+' '+(y+h*0.88-v*h*0.6).toFixed(1)}
+  g+=P(d+`L${x+w} ${y+h}L${x} ${y+h}Z`,{f:col,op:0.12})+P(d,{s:col,sw:2})+CI(x+w*f,y+h*0.28,5,col,{s:C.well,sw:1.5});return g})}
+function satGraph(x,y,w,h,col){return well(x,y,w,h,()=>{let g='';for(let k=1;k<4;k++)g+=L(x+w*k/4,y,x+w*k/4,y+h,'#ffffff',1,{op:0.05})+L(x,y+h*k/4,x+w,y+h*k/4,'#ffffff',1,{op:0.05});
+  g+=L(x,y+h,x+w,y,'#ffffff',1,{op:0.14});
+  let d='';for(let k=0;k<=100;k++){const u=k/100;const v=Math.tanh(u*2.4)/Math.tanh(2.4);d+=(k?'L':'M')+(x+w*u).toFixed(1)+' '+(y+h-v*h*0.86).toFixed(1)}
+  g+=spec(x,y+h*0.45,w*0.78,h*0.55,9,'#f2c53d',0.22,0.35);
+  g+=P(d+`L${x+w} ${y+h}L${x} ${y+h}Z`,{f:col,op:0.1})+P(d,{s:col,sw:2.2});
+  g+=T(x+6,y+12,'out',{z:8.5,f:C.faint})+T(x+w-6,y+h-5,'in',{z:8.5,f:C.faint,a:'end'});return g})}
+const band=(t,x,y)=>T(x,y,t,{z:13,w:700})+'';
+const A=C.acc;                                  // the main knob's colour on this sheet; the box D shows the other
+
+// ================= A: one row =================
+const YA=82,HA=220;
+s+=T(20,YA-8,'A   One row, the Device View as tall as it is today',{z:12.5,w:700});
+{const x=20,y=YA,w=640;s+=panel(x,y,w,HA,'Auto Filter','')+open(x+w-26,y+4);
+ s+=mtr(x+12,y+44,160,0.62,0.58);
+ s+=mk(x+92,y+130,44,0.62,A,'FREQUENCY','1.20 kHz');
+ s+=sk(x+178,y+98,15,0.4,'RES','35 %')+sk(x+238,y+98,15,0.0,'DRIVE','0 %');
+ s+=pills(x+150,y+160,150,22,['LP','HP','BP','Notch','More'],0);
+ s+=lpGraph(x+315,y+40,190,168,A);
+ s+=sk(x+545,y+98,14,0.25,'LFO','25 %')+sk(x+600,y+98,14,0.45,'RATE','0.80 Hz');
+ s+=sk(x+545,y+172,14,0.5,'ENV','0 %',{bi:1})+sk(x+600,y+172,14,1.0,'DRY/WET','100 %');}
+{const x=675,y=YA,w=640;s+=panel(x,y,w,HA,'Delay','')+open(x+w-26,y+4);
+ s+=mtr(x+12,y+44,160,0.55,0.6);
+ s+=mk(x+92,y+130,44,0.2,A,'TIME','3 / 16');
+ s+=pills(x+150,y+44,84,20,['Sync','Free'],0);
+ s+=sk(x+192,y+122,15,0.2,'TIME R','3 / 16',{dis:1});
+ s+=sw(x+158,y+182,68,20,'Link',true);
+ s+=sk(x+278,y+104,18,0.52,'FEEDBACK','50 %');
+ s+=sw(x+246,y+182,64,20,'Freeze',false);
+ s+=bpGraph(x+324,y+40,170,112,C.val);
+ s+=sk(x+366,y+184,10,0.5,'FREQ','1.00 kHz')+sk(x+452,y+184,10,1.0,'WIDTH','9.0');
+ s+=sk(x+566,y+104,18,0.5,'DRY/WET','50 %');
+ s+=sw(x+524,y+182,84,20,'Ping Pong',false);}
+{const x=1330,y=YA,w=500;s+=panel(x,y,w,HA,'Saturator','')+open(x+w-26,y+4);
+ s+=mtr(x+12,y+44,160,0.7,0.66);
+ s+=mk(x+92,y+130,44,0.66,A,'DRIVE','12.0 dB');
+ s+=satGraph(x+150,y+40,170,168,A);
+ s+=chooser(x+335,y+44,150,22,'Analog Clip');
+ s+=sw(x+335,y+74,72,20,'Soft Clip',false)+sw(x+413,y+74,72,20,'Color',true);
+ s+=sk(x+372,y+160,14,1.0,'OUTPUT','0.0 dB')+sk(x+448,y+160,14,1.0,'DRY/WET','100 %');}
+
+// ================= B: a taller Device View =================
+const YB=340,HB=345;
+s+=T(20,YB-8,'B   A taller Device View, about a third of the window',{z:12.5,w:700});
+{const x=20,y=YB,w=640;s+=panel(x,y,w,HB,'Auto Filter','')+open(x+w-26,y+4);
+ s+=mtr(x+12,y+44,140,0.62,0.58);
+ s+=mk(x+96,y+118,50,0.62,A,'FREQUENCY','1.20 kHz');
+ s+=sk(x+190,y+94,17,0.4,'RES','35 %')+sk(x+250,y+94,17,0.0,'DRIVE','0 %')+sk(x+310,y+94,17,0.5,'MORPH','',{dis:1});
+ s+=sk(x+432,y+94,14,0.25,'LFO','25 %')+sk(x+487,y+94,14,0.45,'RATE','0.80 Hz')+sk(x+542,y+94,14,0.5,'ENV','0 %',{bi:1})+sk(x+600,y+94,14,1.0,'DRY/WET','100 %');
+ s+=pills(x+165,y+140,235,20,['LP','HP','BP','Notch','Morph'],0)+pills(x+165,y+163,235,20,['DJ','Comb','Resamp','Notch+LP','Vowel'],-1,{z:9.5});
+ s+=pills(x+412,y+140,216,20,['SVF','DFM','MS2','PRD'],2)+pills(x+412,y+163,216,20,['6 dB','12 dB','24 dB','48 dB'],2,{z:9.5});
+ s+=lpGraph(x+12,y+194,w-24,141,A);}
+{const x=675,y=YB,w=640;s+=panel(x,y,w,HB,'Delay','')+open(x+w-26,y+4);
+ s+=mtr(x+12,y+44,140,0.55,0.6);
+ s+=mk(x+96,y+118,50,0.2,A,'TIME','3 / 16');
+ s+=sk(x+196,y+98,19,0.2,'TIME R','3 / 16',{dis:1})+sk(x+268,y+98,19,0.52,'FEEDBACK','50 %')+sk(x+340,y+98,19,0.5,'DRY/WET','50 %');
+ s+=pills(x+165,y+148,90,20,['Sync','Free'],0)+sw(x+262,y+148,52,20,'Link',true)+sw(x+320,y+148,62,20,'Freeze',false);
+ s+=sw(x+412,y+44,92,20,'Ping Pong',false)+pills(x+412,y+72,216,20,['Repitch','Fade','Jump'],0);
+ s+=sk(x+440,y+136,12,0.3,'MOD RATE','0.50 Hz')+sk(x+520,y+136,12,0.0,'MOD FILTER','0 %')+sk(x+600,y+136,12,0.0,'MOD TIME','0 %');
+ s+=bpGraph(x+12,y+194,330,141,C.val);
+ s+=sw(x+356,y+198,46,18,'Filter',true)+sk(x+392,y+268,18,0.5,'FREQ','1.00 kHz')+sk(x+462,y+268,18,1.0,'WIDTH','9.0');
+ s+=box(x+510,y+240,118,20,'Offset L   0.0 %',{z:9.5})+box(x+510,y+266,118,20,'Offset R   0.0 %',{z:9.5});}
+{const x=1330,y=YB,w=570;s+=panel(x,y,w,HB,'Saturator','')+open(x+w-26,y+4);
+ s+=mtr(x+12,y+44,150,0.7,0.66);
+ s+=mk(x+112,y+124,58,0.66,A,'DRIVE','12.0 dB');
+ s+=sw(x+38,y+206,72,20,'Soft Clip',false)+sw(x+116,y+206,44,20,'HQ',false)+sw(x+166,y+206,22,20,'DC',false,{z:9});
+ s+=satGraph(x+200,y+40,358,170,A);
+ s+=pills(x+200,y+218,358,20,['Analog Clip','Soft Sine','Bass Shaper','Medium Curve'],0,{z:9.5})+pills(x+200,y+241,358,20,['Hard Curve','Sinoid Fold','Digital Clip','Waveshaper'],-1,{z:9.5});
+ s+=sk(x+44,y+294,13,1.0,'OUTPUT','0.0 dB')+sk(x+110,y+294,13,1.0,'DRY/WET','100 %');
+ s+=sw(x+166,y+284,54,20,'Color',true);
+ s+=sk(x+262,y+296,11,0.5,'BASE','0.0 dB',{bi:1})+sk(x+336,y+296,11,0.5,'FREQ','1.00 kHz')+sk(x+410,y+296,11,0.3,'WIDTH','0.30')+sk(x+484,y+296,11,0.5,'DEPTH','0.0 dB',{bi:1});}
+
+// ================= C: one device opened in full =================
+const YC=724,HC=340;
+s+=T(20,YC-8,'C   The whole device, opened from its card: Multiband Dynamics',{z:12.5,w:700});
+{const x=20,y=YC,w=700;s+=panel(x,y,w,HC,'Multiband Dynamics','');
+ const bx=x+12,bw=w-24,by=y+40,bh=118,c1=bx+bw*0.26,c2=bx+bw*0.7;
+ s+=well(bx,by,bw,bh,()=>{let g=R(bx,by,c1-bx,bh,'#ffad3b',{op:0.1})+R(c1,by,c2-c1,bh,'#62d36b',{op:0.16})+R(c2,by,bx+bw-c2,bh,'#4fc3ea',{op:0.1});
+  g+=ticks(bx,by,bw,bh)+spec(bx,by+bh*0.2,bw,bh*0.8,23,'#9a9a9a',0.3,0.3);return g});
+ s+=L(c1,by,c1,by+bh,'#f0f0f0',2)+L(c2,by,c2,by+bh,'#f0f0f0',2);
+ s+=R(c1-7,by+bh/2-12,14,24,'#f0f0f0',{r:4})+R(c2-7,by+bh/2-12,14,24,'#f0f0f0',{r:4});
+ s+=R(c1-28,by+bh-18,56,15,C.ctl,{r:3,s:C.edge})+T(c1,by+bh-7,'120 Hz',{z:9.5,a:'middle'})+R(c2-28,by+bh-18,56,15,C.ctl,{r:3,s:C.edge})+T(c2,by+bh-7,'2.50 kHz',{z:9.5,a:'middle'});
+ s+=sw(bx+8,by+7,44,18,'Low',true,{c:'#ffad3b'})+sw(bx+56,by+7,20,18,'S',false,{z:9});
+ s+=sw(c1+8,by+7,44,18,'Mid',true,{c:'#62d36b'})+sw(c1+56,by+7,20,18,'S',false,{z:9});
+ s+=sw(c2+8,by+7,44,18,'High',true,{c:'#4fc3ea'})+sw(c2+56,by+7,20,18,'S',false,{z:9});
+ const iy=y+170;s+=R(x+12,iy,w-24,128,'#26302a',{r:6,s:'#3f6a48'});
+ s+=R(x+12,iy,76,18,'#62d36b',{r:6})+T(x+50,iy+13,'MID BAND',{z:10,w:700,a:'middle',f:C.ink});
+ const g2='#62d36b',cy=iy+72;
+ s+=T(x+140,iy+14,'ABOVE',{z:9.5,f:C.dim,w:600,a:'middle',ls:0.5})+T(x+292,iy+14,'BELOW',{z:9.5,f:C.dim,w:600,a:'middle',ls:0.5})+T(x+436,iy+14,'TIME',{z:9.5,f:C.dim,w:600,a:'middle',ls:0.5})+T(x+563,iy+14,'GAIN',{z:9.5,f:C.dim,w:600,a:'middle',ls:0.5});
+ s+=sk(x+108,cy,19,0.7,'THRESHOLD','-18.5 dB',{c:g2})+sk(x+172,cy,19,0.45,'RATIO','4 : 1',{c:g2});
+ s+=sk(x+260,cy,19,0.3,'THRESHOLD','-48.0 dB',{c:g2})+sk(x+324,cy,19,0.5,'RATIO','1 : 1',{c:g2});
+ s+=sk(x+404,cy,19,0.25,'ATTACK','12.0 ms',{c:g2})+sk(x+468,cy,19,0.5,'RELEASE','180 ms',{c:g2});
+ s+=sk(x+536,cy,15,0.5,'INPUT','0.0 dB',{bi:1,c:g2})+sk(x+590,cy,15,0.6,'OUTPUT','3.2 dB',{bi:1,c:g2});
+ s+=T(x+655,iy+14,'GR',{z:9.5,f:C.dim,w:600,a:'middle'})+R(x+640,iy+22,10,96,'#0d0d0f',{r:2})+R(x+640,iy+22,10,34,'#f2a93b',{r:2})+meterV(x+656,iy+22,10,96,0.6,0.72);
+ s+=pills(x+12,y+308,108,20,['RMS','Peak'],0)+sw(x+128,y+308,76,20,'Soft Knee',true);
+ s+=box(x+212,y+308,96,20,'Time   100 %',{z:9.5})+box(x+314,y+308,108,20,'Amount   100 %',{z:9.5})+box(x+428,y+308,116,20,'Output   0.0 dB',{z:9.5})+sw(x+552,y+308,84,20,'Sidechain',false);}
+
+// ================= D: the main knob's colour =================
+{const x=740,y=YC,w=330;s+=T(x,y-8,'D   The main knob\'s colour',{z:12.5,w:700});
+ s+=R(x,y,w,HC,C.panel,{r:6,s:'#404044'});
+ s+=mk(x+86,y+118,50,0.66,C.acc,'DRIVE','12.0 dB')+pills(x+30,y+190,112,20,['Sync','Free'],0);
+ s+=T(x+86,y+236,'a',{z:14,w:700,a:'middle'})+para(x+22,y+256,['Orange, as in the','pictures you liked.','It then shares its','colour with what is','switched on.'],{z:10.5,lh:14});
+ s+=L(x+w/2,y+20,x+w/2,y+HC-20,'#3a3a3a');
+ s+=mk(x+246,y+118,50,0.66,C.val,'DRIVE','12.0 dB')+pills(x+190,y+190,112,20,['Sync','Free'],0);
+ s+=T(x+246,y+236,'b',{z:14,w:700,a:'middle'})+para(x+182,y+256,['Blue, as agreed on','18 November: blue','is a value, orange','is on or chosen.','The size sets it apart.'],{z:10.5,lh:14});}
+
+// ================= the three questions =================
+{const x=1095,y=YC;s+=T(x,y-8,'What this sheet asks',{z:12.5,w:700});
+ s+=R(x,y,805,HC,C.panel,{r:6,s:'#404044'});
+ const q=(n,yy,title,lines)=>note(x+24,yy,n)+T(x+44,yy+5,title,{z:12.5,w:700})+para(x+44,yy+24,lines,{lh:15});
+ s+=q(1,y+28,'How tall is a device?',[
+  'a   One row, as A. The Arrangement keeps its space; a card shows fewer of its controls.',
+  'b   Taller, as B, about a third of the window. A card shows most of its controls and a wide graph.',
+  'c   One row as A, and the Device View can be pulled up to B when wanted.']);
+ s+=q(2,y+122,'Where do the rest of a device\'s controls go?',[
+  'Auto Filter has 42 controls, Echo 50, Reverb 31. No card of this kind holds them all.',
+  'a   The card shows the ones reached for; a button on it opens the whole device, as C.',
+  'b   Everything on the card, small and close, as on the first sheet.']);
+ s+=q(3,y+216,'The main knob: orange or blue? (box D)',[
+  'a   Orange.      b   Blue.']);
+ s+=L(x+16,y+262,x+789,y+262,'#3a3a3a');
+ s+=para(x+16,y+282,[
+  'Taken from the pictures: one large main knob with its value inside; the signal behind every curve; joined buttons',
+  'where a list is short (a list of eight or ten stays a chooser on a one-row card); meters on each device; the chosen',
+  'band\'s own editor. Not taken: their invented controls. Each ADI device keeps the controls it has today.'],{lh:15,z:11});}
+finish(W,H,s);
+</script></body></html>

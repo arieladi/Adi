@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <span>
 #include <utility>
 namespace adi::ui {
 namespace {
@@ -184,6 +185,10 @@ void BarItem::setCountInPosition(engine::CountInPosition position) noexcept {
         repaint();
     }
 }
+void BarItem::clicked(const juce::ModifierKeys &modifiers) {
+    if (onModifiedClick)
+        onModifiedClick(modifiers);
+}
 void BarItem::mouseDown(const juce::MouseEvent &event) {
     dropdownPress_ = onDropdown && (event.mods.isPopupMenu() || event.x >= getWidth() - 10);
     if (dropdownPress_)
@@ -220,6 +225,7 @@ void BarItem::paintButton(juce::Graphics &g, bool over, bool down) {
     }
     if (glyph != Glyph::None)
         paintGlyph(g, glyph, content,
+                   !isEnabled() ? look::text.withMultipliedAlpha(.4f) :
                    getToggleState() ? (boxed ? look::ink : look::accent) : look::text);
     if (countIn_.bar < 0) {
         char position[48];
@@ -393,7 +399,7 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         {&nudgeUp, "Nudge Up", "Unavailable until playback supports temporary tempo changes.", false},
         {&signature, "Time Signature", "Drag, scroll or use Up and Down to adjust the numerator or denominator "
                                        "at the play location. Click to type a signature such as 3/4."},
-        {&metronome, "Metronome", "O toggles the metronome. Its menu sets count-in and the shared Cue Volume."},
+        {&metronome, "Metronome", "O toggles the metronome. Its menu sets the click, Count-In and shared Cue Volume."},
         {&quantize, "Launch Quantization", "Unavailable until Session View can launch clips.", false},
         {&follow, "Follow", "The arrangement follows the playhead while it plays. An edit, a "
                             "sideways scroll or a click on the ruler pauses it. Ctrl+Shift+F "
@@ -403,11 +409,11 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         {&play, "Play", "Starts playback from the insert marker, or stops it. Space."},
         {&stop, "Stop", "Stops playback. Press while stopped to return to the start."},
         {&record, "Arrangement Record", "Records into the arrangement. F9."},
-        {&overdub, "MIDI Arrangement Overdub", "Unavailable until Arrangement Record can overdub MIDI clips.", false},
-        {&automationArm, "Automation Arm", "Unavailable until Arrangement Record can write automation.", false},
+        {&overdub, "MIDI Arrangement Overdub", "Adds notes to MIDI clips during Arrangement Record."},
+        {&automationArm, "Automation Arm", "While on, moving a control during Arrangement Record writes automation."},
         {&reEnable, "Re-Enable Automation", "Lit while a control you moved overrides its automation. "
                                             "Click to follow every envelope again."},
-        {&capture, "Capture MIDI", "Unavailable until the app can turn recently played MIDI into a clip.", false},
+        {&capture, "Capture MIDI", "Turns recently played MIDI into clips."},
         {&sessionRecord, "Session Record", "Unavailable until Session View can record clips.", false},
         {&loopStart, "Loop Start", "Drag, scroll or use Up and Down on a number to move the loop without changing "
                                    "its length. Click to type a start such as 5.1.1."},
@@ -417,11 +423,12 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         {&loopLength, "Loop Length", "Drag, scroll or use Up and Down on a number to move the loop's end. "
                                      "Click to type a length such as 8.0.0."},
         {&draw, "Draw Mode", "Draws notes and automation with the mouse. B."},
-        {&keyboard, "Computer MIDI Keyboard", "Unavailable until computer keys can send MIDI notes.", false},
+        {&keyboard, "Computer MIDI Keyboard", "Plays MIDI notes from the computer keyboard (M). Z and X change the octave. C and V change velocity."},
         {&key, "Key Map Mode", "Unavailable until controls can be mapped to computer keys.", false},
         {&midi, "MIDI Map Mode", "Unavailable until the app can act on MIDI controller mappings.", false},
         {&cpu, "CPU Load Meter", "How much of the audio thread's time is used."},
-        {&indicators, "MIDI Indicators", "Light when MIDI comes in or goes out."},
+        {&indicators, "MIDI In", "Lights when MIDI arrives from a port."},
+        {&midiOutIndicator, "MIDI Out", "Lights when MIDI is sent to a port."},
         {&arrangementPage, "Arrangement", "Return to the Arrangement workspace (F4)."},
         {&mix, "Mix View", "Open the channel chains and analysers (F4)."}};
     for (const auto &info : infos) {
@@ -435,6 +442,8 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         // The bar remembers the control that last had the focus.
         info.item->onFocus = [this, item = info.item] { lastFocused_ = item; };
     }
+    for (auto *item : {&play, &stop, &record, &follow, &metronome, &loop})
+        item->getProperties().set(controls::iconTooltip, true);
     play.onClick = [this] { root_.command(AppCommands::PlayStop); };
     stop.onClick = [this] { root_.command(AppCommands::Stop); };
     follow.onClick = [this] { root_.command(AppCommands::Follow); };
@@ -472,14 +481,14 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
             root_.setMeterAtPlay((juce::String(num) + "/" + juce::String(den)).toStdString());
         return juce::String(num) + " / " + juce::String(den);
     };
-    // The metronome and the Arrangement Loop (manual 19.4.1, 6.6; #383, N19): outside undo, saved
-    // with the project, lit from the snapshot.
+    // The saved metronome, loop, and punch switches light from the snapshot.
+    // The loop start and length fields edit the shared brace in Undo (ADR-0269 d9).
     metronome.onClick = [this] { root_.command(AppCommands::Metronome); };
     metronome.onDropdown = [this] {
         metronomeMenu().showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(&metronome));
     };
     punchIn.onClick = [this] { root_.togglePunch(true); };
-    loop.onClick = [this] { root_.toggleLoop(); };
+    loop.onClick = [this] { root_.clickLoopSwitch(); };
     punchOut.onClick = [this] { root_.togglePunch(false); };
     loopStart.onClick = [this] { beginLoopStartEdit(); };
     loopLength.onClick = [this] { beginLoopLengthEdit(); };
@@ -506,11 +515,39 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         }
         root_.reenableAutomation(); // a refusal says why; the snapshot unlights the switch
     };
+    automationArm.onClick = [this] {
+        if (!root_.automationArmed || !root_.armAutomation)
+            return;
+        root_.armAutomation(!root_.automationArmed());
+        root_.mark(DirtySet::Transport);
+    };
+    automationArm.setEnabled(false);
+    automationArm.setAlpha(.45f);
     // Live 12 manual 21.1: Arrangement Record records every armed track; F9 is the same command.
-    record.onClick = [this] { root_.command(AppCommands::ArrangementRecord); };
+    record.onModifiedClick = [this](const juce::ModifierKeys &modifiers) {
+        root_.command(modifiers.isShiftDown() ? AppCommands::ArrangementRecordAlternate
+                                              : AppCommands::ArrangementRecord);
+    };
     draw.onClick = [this] { root_.command(AppCommands::DrawMode); };
-    // The MIDI Indicators show what comes in; a click on them does nothing, as Live's.
+    capture.setEnabled(false);
+    capture.onClick = [this] {
+        const bool playing = root_.playing();
+        const auto tick = playing ? root_.timelineTick() : root_.arrangement.geometry.selection.insert;
+        if (root_.captureRecentMidi) root_.captureRecentMidi(tick, playing);
+    };
+    keyboard.onClick = [this] { root_.command(AppCommands::ComputerMidiKeyboard); };
+    // Manual 21.2: MIDI Arrangement Overdub, the window's own switch; it decides what a MIDI recording
+    // does to the notes already there.
+    overdub.onClick = [this] {
+        const bool on = !root_.midiOverdub();
+        root_.setMidiOverdub(on);
+        overdub.setToggleState(on, juce::dontSendNotification);
+        root_.say(on ? "MIDI Arrangement Overdub on: a MIDI recording will add to the notes already there."
+                     : "MIDI Arrangement Overdub off: a MIDI recording will replace the notes it records over.");
+    };
+    // The MIDI Indicators follow the app's input and output activity.
     indicators.onClick = [this] { indicators.setToggleState(root_.midiIn(), juce::dontSendNotification); };
+    midiOutIndicator.onClick = [this] { midiOutIndicator.setToggleState(root_.midiOut(), juce::dontSendNotification); };
     onCpuMenu = [this](juce::PopupMenu menu) {
         menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(&cpu));
     };
@@ -520,63 +557,127 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
     };
 }
 void TransportBar::resized() {
-    // Live's widths, in points; the left group from the left, the right group from the
-    // right, the transport and the loop centred.
-    const int y = (getHeight() - look::fieldHeight) / 2, h = look::fieldHeight;
-    int x = 8;
-    auto place = [&](BarItem &item, int w, int after = 2) {
-        item.setBounds(x, y, w, h);
-        x += w + after;
+    // Keep Live's wide positions. At narrower widths reclaim spacing and unavailable
+    // controls before hiding working controls, leaving the transport until last.
+    enum class Overflow {
+        Placeholders, Mapping, MidiActivity, EditTools, LoopRange, Secondary, Fields, Workspace, Transport
     };
-    place(link, 43);
-    place(tap, 25);
-    place(tempo, 41, 4);
-    place(nudgeDown, 17);
-    place(nudgeUp, 16, 2);
-    place(signature, 40);
-    place(metronome, 40);
-    place(quantize, 45);
-    // Live puts the middle group's left edge 297 points left of the window's centre.
-    x = std::max(x + 20, getWidth() / 2 - 297);
-    place(follow, 21);
-    place(position, 82, 18);
-    place(play, 18);
-    place(stop, 18);
-    place(record, 18, 18);
-    place(overdub, 17, 1);
-    place(automationArm, 17, 1);
-    place(reEnable, 17, 1);
-    place(capture, 17, 1);
-    place(sessionRecord, 17, 12);
-    place(loopStart, 85, 1);
-    place(punchIn, 20, 1);
-    place(loop, 21, 1);
-    place(punchOut, 20, 1);
-    place(loopLength, 85);
-    // Preserve the positions of the right-hand global switches. The
-    // workspace labels shorten when the controls to their left need room.
-    const auto workspaceRight = getWidth() - 223;
-    const auto full = workspaceRight - x >= 2 * look::workspaceSegmentWidth + look::gap;
-    const int segmentWidth = full ? look::workspaceSegmentWidth : look::workspaceCompactSegmentWidth;
-    x = workspaceRight - 2 * segmentWidth;
+    struct Slot {
+        BarItem &item;
+        int width;
+        int after;
+        Overflow overflow;
+    };
+    std::array left{
+        Slot{link, 43, 2, Overflow::Placeholders}, Slot{tap, 25, 2, Overflow::Secondary},
+        Slot{tempo, 41, 4, Overflow::Fields}, Slot{nudgeDown, 17, 2, Overflow::Placeholders},
+        Slot{nudgeUp, 16, 2, Overflow::Placeholders}, Slot{signature, 40, 2, Overflow::Fields},
+        Slot{metronome, 40, 2, Overflow::Fields}, Slot{quantize, 45, 2, Overflow::Placeholders},
+    };
+    std::array middle{
+        Slot{follow, 21, 2, Overflow::Secondary}, Slot{position, 82, 18, Overflow::Fields},
+        Slot{play, 18, 2, Overflow::Transport}, Slot{stop, 18, 2, Overflow::Transport}, Slot{record, 18, 18, Overflow::Transport},
+        Slot{overdub, 17, 1, Overflow::Secondary}, Slot{automationArm, 17, 1, Overflow::Secondary},
+        Slot{reEnable, 17, 1, Overflow::EditTools}, Slot{capture, 17, 1, Overflow::EditTools},
+        Slot{sessionRecord, 17, 12, Overflow::Placeholders}, Slot{loopStart, 85, 1, Overflow::LoopRange},
+        Slot{punchIn, 20, 1, Overflow::Fields}, Slot{loop, 21, 1, Overflow::Workspace},
+        Slot{punchOut, 20, 1, Overflow::Fields}, Slot{loopLength, 85, 2, Overflow::LoopRange},
+    };
+    const int segment = look::workspaceSegmentWidth;
+    std::array right{
+        Slot{arrangementPage, segment, 0, Overflow::Workspace}, Slot{mix, segment, look::gap, Overflow::Workspace},
+        Slot{draw, 17, 2, Overflow::EditTools}, Slot{keyboard, 17, 2, Overflow::EditTools}, Slot{key, 26, 12, Overflow::Mapping},
+        Slot{midi, 28, 2, Overflow::Mapping}, Slot{cpu, 58, 2, Overflow::Fields}, Slot{indicators, 13, 1, Overflow::MidiActivity},
+        Slot{midiOutIndicator, 18, 0, Overflow::MidiActivity},
+    };
+    const auto widthOf = [](std::span<const Slot> group) {
+        int width = 0;
+        for (const auto &slot : group)
+            if (slot.width > 0)
+                width += slot.width + slot.after;
+        return width;
+    };
+    const int width = getWidth(), leftMargin = 8;
+    // The segment's right edge used to sit 223 px from the window's edge.
+    const int rightMargin = 223 - (widthOf(right) - 2 * segment);
+    int leftGap = 20;
+    const auto middleMinimum = [&] { return leftMargin + widthOf(left) + leftGap; };
+    const auto middlePreferred = [&] { return std::max(middleMinimum(), width / 2 - 297); };
+    const auto middleMaximum = [&] { return width - rightMargin - widthOf(right) - look::gap - widthOf(middle); };
+    const bool full = middlePreferred() <= middleMaximum();
+    if (!full) {
+        right[0].width = right[1].width = look::workspaceCompactSegmentWidth;
+        if (middleMinimum() > middleMaximum()) {
+            leftGap = look::gap;
+            for (auto group : {std::span<Slot>(left), std::span<Slot>(middle)})
+                for (auto &slot : group)
+                    slot.after = std::min(slot.after, 2);
+        }
+        for (auto tier = static_cast<int>(Overflow::Placeholders); tier <= static_cast<int>(Overflow::Transport) &&
+             middleMinimum() > middleMaximum(); ++tier)
+            for (auto group : {std::span<Slot>(left), std::span<Slot>(middle), std::span<Slot>(right)})
+                for (auto &slot : group)
+                    if (static_cast<int>(slot.overflow) == tier)
+                        slot.width = 0;
+    }
+    const int y = (getHeight() - look::fieldHeight) / 2, h = look::fieldHeight;
+    const auto place = [&](std::span<const Slot> group, int x) {
+        for (const auto &slot : group) {
+            const bool shown = slot.width > 0;
+            slot.item.setBounds(shown ? juce::Rectangle<int>(x, y, slot.width, h) : juce::Rectangle<int>());
+            slot.item.setVisible(shown);
+            if (shown)
+                x += slot.width + slot.after;
+        }
+    };
     arrangementPage.setText(full ? "Arrangement" : "Arr");
     mix.setText(full ? "Mix View" : "Mix");
-    place(arrangementPage, segmentWidth, 0);
-    place(mix, segmentWidth, look::gap);
-    place(draw, 17, 2);
-    place(keyboard, 17, 2);
-    place(key, 26, 12);
-    place(midi, 28, 2);
-    place(cpu, 58, 2);
-    place(indicators, 30);
+    place(left, leftMargin);
+    place(middle, std::min(middlePreferred(), middleMaximum()));
+    place(right, width - rightMargin - widthOf(right));
+    if (const auto *item = editing(); item != nullptr) {
+        if (item->isVisible())
+            fieldEditor.setBounds(item->getBounds());
+        else
+            fieldEditor.setVisible(false);
+    }
 }
 juce::PopupMenu TransportBar::metronomeMenu() const {
     juce::PopupMenu menu;
-    menu.addSectionHeader("Count-In");
     const auto current = root_.current();
+    const auto safe = juce::Component::SafePointer<AdiRootComponent>(&root_);
+    const auto options = current ? current->transport.metronomeOptions : MetronomeOptions{};
+    const bool enabled = static_cast<bool>(current);
+    menu.addItem("Enable Only While Recording", enabled, enabled && options.recordingOnly, [safe] {
+        if (safe)
+            safe->toggleMetronomeWhileRecording();
+    });
+    juce::PopupMenu sounds;
+    constexpr std::array soundChoices{std::pair{MetronomeSound::Classic, "Classic"},
+                                      std::pair{MetronomeSound::Wood, "Wood"},
+                                      std::pair{MetronomeSound::Bell, "Bell"}};
+    for (const auto &[sound, label] : soundChoices)
+        sounds.addItem(label, enabled, enabled && options.sound == sound, [safe, value = sound] {
+            if (safe)
+                safe->setMetronomeSound(value);
+        });
+    menu.addSubMenu("Sound", sounds, enabled);
+    const bool eighthNotesFit = current && metronomeEighthNotesFit(meterAt(root_.timelineTick(), current->meters).barTicks());
+    const bool playsEighthNotes = options.eighthNotes && eighthNotesFit;
+    juce::PopupMenu rhythms;
+    rhythms.addItem("Auto", enabled, enabled && !playsEighthNotes, [safe] {
+        if (safe)
+            safe->setMetronomeEighthNotes(false);
+    });
+    rhythms.addItem("1/8", eighthNotesFit, playsEighthNotes, [safe] {
+        if (safe)
+            safe->setMetronomeEighthNotes(true);
+    });
+    menu.addSubMenu("Rhythm", rhythms, enabled);
+    menu.addSeparator();
+    menu.addSectionHeader("Count-In");
     constexpr std::array choices{std::pair{0, "None"}, std::pair{1, "1 Bar"},
                                  std::pair{2, "2 Bars"}, std::pair{4, "4 Bars"}};
-    const auto safe = juce::Component::SafePointer<AdiRootComponent>(&root_);
     for (const auto &[bars, label] : choices) {
         menu.addItem(label, static_cast<bool>(current), current && current->transport.countInBars == bars,
                      [safe, value = bars] {
@@ -632,8 +733,15 @@ void TransportBar::refresh() {
     loop.setToggleState(transport.loopEnabled, juce::dontSendNotification);
     punchOut.setToggleState(transport.punchOut, juce::dontSendNotification);
     play.setToggleState(root_.playing(), juce::dontSendNotification);
-    record.setToggleState(root_.isRecording(), juce::dontSendNotification);
+    record.setToggleState(root_.arrangementRecordEnabled(), juce::dontSendNotification);
+    overdub.setToggleState(root_.midiOverdub(), juce::dontSendNotification);
+    keyboard.setToggleState(root_.computerMidiEnabled(), juce::dontSendNotification);
+    const bool canArmAutomation = root_.automationArmed && root_.armAutomation;
+    automationArm.setEnabled(canArmAutomation);
+    automationArm.setAlpha(canArmAutomation ? 1.f : .45f);
+    automationArm.setToggleState(canArmAutomation && root_.automationArmed(), juce::dontSendNotification);
     indicators.setToggleState(root_.midiIn(), juce::dontSendNotification);
+    midiOutIndicator.setToggleState(root_.midiOut(), juce::dontSendNotification);
     follow.setToggleState(root_.state().follow, juce::dontSendNotification);
     // Re-Enable Automation lights from the frame's snapshot (manual 25.4).
     reEnable.setToggleState(root_.reader().automationOverridden(), juce::dontSendNotification);
@@ -693,12 +801,17 @@ juce::PopupMenu TransportBar::cpuMenu() {
 void TransportBar::paint(juce::Graphics &g) {
     g.fillAll(look::frame);
     const auto group = arrangementPage.getBounds().getUnion(mix.getBounds()).toFloat();
-    g.setColour(look::field);
-    g.fillRoundedRectangle(group.expanded(look::hairline), look::radiusGroup);
+    if (!group.isEmpty()) {
+        g.setColour(look::field);
+        g.fillRoundedRectangle(group.expanded(look::hairline), look::radiusGroup);
+    }
 }
 void TransportBar::focus() {
-    auto &item = lastFocused_ && lastFocused_->isEnabled() ? *lastFocused_ : link.isEnabled() ? link : tap;
-    focusIfShowing(item);
+    for (auto *item : {lastFocused_, &link, &tap, &play})
+        if (item != nullptr && item->isVisible() && item->isEnabled()) {
+            focusIfShowing(*item);
+            return;
+        }
 }
 juce::String TransportBar::adjustTime(TimeField field, int part, int steps, bool commit) {
     const auto current = root_.current();

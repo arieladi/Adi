@@ -829,6 +829,45 @@ void samplerSession() {
           "a stereo sample holds at most 4M frames, a mono one 8M");
 #endif
 }
+#if ADI_WITH_PD
+void instrumentSustainWithAutomation(DeviceInstance& source) {
+    auto instrument=load("org.adidaw.builtin.oneshot");
+    const auto param=[](int index){return std::to_string(index+1);};
+    const auto volume=param(OneShot::Volume);
+    instrument->prepare(48000,64);
+    check(instrument->loadState("sample:1",source.saveState("sample:1")) &&
+          instrument->setParam(param(OneShot::Attack),ParamValue::withReal(0,0)) &&
+          instrument->setParam(param(OneShot::Release),ParamValue::withReal(0,1)) &&
+          instrument->setParam(volume,ParamValue::withReal(0,0)),"OneShot loads the sample for live MIDI");
+    std::array<std::array<float,64>,2> output{};
+    float* out[]{output[0].data(),output[1].data()};
+    NodeIo io;io.out=out;io.channels=2;io.frames=64;
+    const auto peak=[&](std::size_t from,std::size_t to) {
+        double result=0;
+        for(std::size_t i=from;i<to;++i)result=std::max(result,std::abs(static_cast<double>(output[0][i])));
+        return result;
+    };
+    const std::array<Event,4> play{{{0,EventType::NoteOn,7,60,1,0,1},
+        {12,EventType::Controller,7,0,0,64,1},
+        {32,EventType::ParamValue,0,0,0,OneShot::Volume+1,0},
+        {48,EventType::NoteOff,7,60,1,0,0}}};
+    io.events={play.data(),static_cast<std::int32_t>(play.size())};
+    allocations.store(0,std::memory_order_relaxed);counting=true;
+    {audio::CallbackScope callback;instrument->process(io);}
+    counting=false;
+    check(peak(12,32)>.05 && peak(34,48)<.025 && allocations.load(std::memory_order_relaxed)==0,
+          "typed MIDI and one-based automation share a split callback without allocating");
+    const Event restore{0,EventType::ParamValue,0,0,0,OneShot::Volume+1,
+                        instrument->getParam(volume).normalized};
+    io.events={&restore,1};
+    instrument->process(io);
+    check(peak(0,64)>.05,"the pedal holds the released live note across automation");
+    const Event pedalUp{8,EventType::Controller,7,0,0,64,0};
+    io.events={&pedalUp,1};
+    instrument->process(io);
+    check(peak(0,8)>.05 && peak(57,64)==0,"the pedal starts the one-millisecond release at its frame");
+}
+#endif
 void instrumentSession() {
 #if ADI_WITH_PD
     const auto* info=findBuiltin("org.adidaw.builtin.oneshot");
@@ -866,6 +905,7 @@ void instrumentSession() {
     const bool loaded=session.load(store,withBuiltinDevices(),{2,48000,64});
     if(!session.error().empty())std::printf("session: %s\n",session.error().c_str());
     check(loaded,"the project with OneShot loads in an ordinary Session");
+    if(auto* live=session.instanceFor(inserted.deviceId))instrumentSustainWithAutomation(*live);
     session.transport().play();
     std::array<std::array<float,64>,2> output{};float* out[]={output[0].data(),output[1].data()};
     double peak=0;int firstSound=-1;
@@ -883,6 +923,55 @@ void instrumentSession() {
 #endif
     hybridSession();  // DEV-22
     samplerSession();  // DEV-21
+}
+void structuralExclusiveArm() {
+    Project project;
+    auto &store = *project.store;
+    store.db().exec("INSERT INTO tracks(id,kind,name,record_armed) VALUES "
+                    "(2,'midi','Keys',1),(3,'audio','Microphone',0),(4,'audio','Line Input',1),"
+                    "(5,'audio','Guitar',1)");
+    OpJournal journal(store);
+    const auto arm = [&](std::int64_t id, bool armed) {
+        OpRequest request;
+        request.opType = "session.setTrackArm";
+        request.payload = {{"id", id}, {"armed", armed}};
+        return journal.commit(request).ok;
+    };
+    const auto arms = [&] {
+        const auto view = SnapshotBuilder::fromStore(store);
+        return std::array{view->findTrack(2)->recordArmed, view->findTrack(3)->recordArmed,
+                          view->findTrack(4)->recordArmed, view->findTrack(5)->recordArmed};
+    };
+    const auto initialHead = journal.headSeq();
+    check(arm(2, false) && arm(4, false), "manual disarming overrides saved authored arms");
+
+    rows::PluginRef plugin;
+    plugin.format = "clap";
+    plugin.uid = "test.exclusive-instrument";
+    plugin.name = "Instrument";
+    plugin.subtype = "instrument";
+    PluginInsertOptions options;
+    options.exclusiveArm = true;
+    const auto prepared = preparePluginInsert(store, plugin, 2, {}, options);
+    check(prepared.ok && arm(3, true) && journal.headSeq() == initialHead && arms() == std::array{false, true, false, true},
+          "manual Arm changes after first instrument preparation leave its structural edit valid");
+
+    auto failed = prepared;
+    OpRequest invalid;
+    invalid.opType = "transport.setLoopRange";
+    invalid.payload = {{"start", 1}, {"end", 1}};
+    failed.requests.push_back(std::move(invalid));
+    check(!commitBuiltinInsert(store, failed).ok && journal.headSeq() == initialHead &&
+              arms() == std::array{false, true, false, true},
+          "refusing the insertion also rolls back its Arm changes");
+    check(commitBuiltinInsert(store, prepared).ok && arms() == std::array{true, false, false, false},
+          "first instrument Exclusive Arm applies to effective Arm switches");
+
+    History history(store);
+    check(history.undo().ok && journal.headSeq() == initialHead && arms() == std::array{true, false, false, true},
+          "undo restores authored arms and does not recreate cleared live overrides");
+    check(arm(3, true) && history.redo().ok && arms() == std::array{true, true, false, false},
+          "redo restores the insertion and leaves a newer manual Arm choice alone");
 }
 // Walk-A A7 (DF-W48): a built-in instrument loaded from the Browser (or the Mix View's menu, or a
 // drop) goes where Live puts an instrument: onto a MIDI track only, in front of the audio effects,
@@ -920,4 +1009,4 @@ void builtinInstrumentPlacement() {
           "SC-282: one Undo restores the original effect order");
 #endif
 }
-int main(){try{catalogueAndHost();paramsAndState();insertionAndHistory();thirdPartyPlacement();hotSwapPlacement();moveDeviceRange();playingSession();instrumentSession();duplicatePrepareKeepsBuiltinState();builtinInstrumentPlacement();}catch(const std::exception& exception){counting=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{catalogueAndHost();paramsAndState();insertionAndHistory();thirdPartyPlacement();hotSwapPlacement();moveDeviceRange();playingSession();instrumentSession();duplicatePrepareKeepsBuiltinState();structuralExclusiveArm();builtinInstrumentPlacement();}catch(const std::exception& exception){counting=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

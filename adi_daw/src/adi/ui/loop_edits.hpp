@@ -12,10 +12,9 @@
 #include <vector>
 namespace adi::ui {
 // Live's metronome and Arrangement Loop (Live 12 manual 6.6, 19.4.1): the control bar's switches and
-// fields, O, Loop Selection (Ctrl/Cmd+L) and the loop brace. Both are the transport's saved state
-// (#383, N19): `transport.setMetronome {on}` and `transport.setLoop {on,start,end}`, in ticks,
-// outside undo and saved with the project. The window reads them from `Snapshot::transport`. Each
-// edit is at most one op; the same state again is none.
+// fields, O, Loop Selection (Ctrl/Cmd+L) and the loop brace. The switches are saved performance
+// state. Moving the shared loop and punch brace is one Undo step (ADR-0269 d9). The window reads
+// them from `Snapshot::transport`.
 struct LoopRange {
     std::int64_t start = 0, end = 0;
     std::int64_t length() const noexcept { return end - start; }
@@ -30,6 +29,11 @@ inline LoopEdit setMetronome(const TransportSettings &t, bool on) {
     LoopEdit edit;
     if (t.metronome != on)
         edit.ops.push_back(track_edits_detail::op("transport.setMetronome", {{"on", on}}, "Metronome"));
+    return edit;
+}
+inline LoopEdit setMetronomeOptions(Payload changes) {
+    LoopEdit edit;
+    edit.ops.push_back(track_edits_detail::op("transport.setMetronomeOptions", std::move(changes), "Metronome Options"));
     return edit;
 }
 inline LoopEdit setCountIn(const TransportSettings &t, int bars) {
@@ -52,10 +56,11 @@ inline LoopEdit setLoop(const TransportSettings &t, bool on, LoopRange range) {
         edit.refusal = "The loop needs a start at or after the arrangement's start and an end after it.";
         return edit;
     }
-    if (t.loopEnabled == on && loopOf(t) == range)
-        return edit;
-    edit.ops.push_back(track_edits_detail::op("transport.setLoop",
-                                              {{"on", on}, {"start", range.start}, {"end", range.end}}, "Loop"));
+    if (loopOf(t) != range)
+        edit.ops.push_back(track_edits_detail::op("arranger.setLoopRange",
+                                                  {{"start", range.start}, {"end", range.end}}, "Set Loop Brace"));
+    if (t.loopEnabled != on)
+        edit.ops.push_back(track_edits_detail::op("transport.setLoopEnabled", {{"on", on}}, "Loop"));
     return edit;
 }
 // Loop Selection (manual 6.6): "turn on the Arrangement loop and set the loop brace to the current

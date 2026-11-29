@@ -16,6 +16,7 @@ namespace adi::engine {
 
 class Session;
 class LiveMidiInput;
+namespace launch { class SlotInputRecorder; }
 
 enum class MidiCaptureState : std::uint8_t {
     Idle, Waiting, Recording, Complete, InputReset, Discontinuity, Overflow, DeviceStopped
@@ -31,6 +32,7 @@ struct MidiCapturePacket {
     std::int64_t inputSample = 0;    ///< the producer's sample, for an Event (may arrive late)
     std::int32_t frames = 0;         ///< Span's half-open length
     Event event;                    ///< typed input, frame relative to preceding Span
+    std::uint64_t port = 0;         ///< stable identifier of the input endpoint
 };
 
 /// One recording at a time. The audio driver publishes packets, in order,
@@ -50,12 +52,14 @@ public:
 private:
     friend class Session;
     friend class LiveMidiInput;
-    bool start(std::vector<std::int64_t> targets, double sampleRate);
+    friend class launch::SlotInputRecorder;
+    bool start(std::vector<std::int64_t> targets, double sampleRate, bool overdub = false);
     void deviceStopped() noexcept; ///< owner, with the driver already quiescent
     void beginSlice(const AudioIo&, const Transport&, std::uint64_t inputEpoch, RecordingPunch,
                     const RecordingPunchWindow&) noexcept;
-    void record(std::int64_t scheduledSample, std::int64_t inputSample, const Event&) noexcept;
+    void record(std::int64_t scheduledSample, std::int64_t inputSample, const Event&, std::uint64_t port) noexcept;
     void endSlice() noexcept;
+    [[nodiscard]] bool overdubs(std::int64_t track) const noexcept; // driver, within a slice
 
     void finish(MidiCaptureState) noexcept;
     bool append(MidiCapturePacket) noexcept;
@@ -66,7 +70,9 @@ private:
     std::atomic<std::size_t> read_{0}, written_{0};
     std::atomic<std::uint64_t> epoch_{0}, stopEpoch_{0};
     std::atomic<MidiCaptureState> state_{MidiCaptureState::Idle};
-    std::vector<std::int64_t> tracks_; // owner-only; the tap observes one common Track stream
+    // Published with the epoch and read by the driver only during an open slice.
+    std::vector<std::int64_t> tracks_;
+    bool overdub_ = false;
     double sampleRate_ = 0;
 
     std::uint64_t driverEpoch_ = 0;

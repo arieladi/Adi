@@ -1,16 +1,41 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/history_roots.hpp"
 #include "adi/history_compaction.hpp"
+#include "adi/history_content.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <limits>
 #include <stdexcept>
 namespace adi {
+namespace {
+bool installRedoState(OpContext& context, const Payload& payload, std::string& error) {
+    try {
+        history_detail::installCheckpoint(context.store,
+            history_detail::readCheckpointContent(context.db, payload.at("state_hash").get<std::string>()), true);
+        return true;
+    } catch (const std::exception& exception) {
+        error = exception.what();
+        return false;
+    }
+}
+bool captureRedoInverse(OpContext& context, const Payload&, Payload& inverse, std::string& error) {
+    try {
+        inverse = {{"state_hash", history_detail::storeCheckpointContent(
+            context.db, history_detail::checkpointState(context.store))}};
+        return true;
+    } catch (const std::exception& exception) {
+        error = exception.what();
+        return false;
+    }
+}
+} // namespace
 std::span<const OpDescriptor> historyRootOps() {
     static constexpr Field fields[] = {{"state_hash", FieldType::Text, true}};
     static constexpr OpDescriptor descriptors[] = {
         {"history.root", "Stored history baseline (internal metadata)", Scope::Read,
-         EngineImpact::None, fields, false, false, nullptr, nullptr, ""}};
+         EngineImpact::None, fields, false, false, nullptr, nullptr, ""},
+        {history_detail::kRestoreRedoOp, "Restore the recorded state of a kept Redo line", Scope::Edit,
+         EngineImpact::RequiresPause, fields, false, false, installRedoState, captureRedoInverse, ""}};
     return descriptors;
 }
 namespace history_detail {
@@ -157,6 +182,19 @@ void syncCurrentRoot(Store &store) {
                               "ON CONFLICT(id) DO UPDATE SET state_hash=excluded.state_hash");
     content.bind(1, *hash);
     content.exec();
+}
+std::int64_t seedShareBaseline(Store &store) {
+    auto &db = store.db();
+    const auto hash = storeCheckpointContent(db, checkpointState(store));
+    const auto root = materializeRoot(store, std::nullopt, hash);
+    SQLite::Statement origin(db, "INSERT INTO history_origin_root VALUES(1,?)");
+    origin.bind(1, root);
+    origin.exec();
+    SQLite::Statement branch(db, "UPDATE op_branches SET head_seq=? WHERE is_current=1");
+    branch.bind(1, root);
+    branch.exec();
+    syncCurrentRoot(store);
+    return root;
 }
 } // namespace history_detail
 } // namespace adi

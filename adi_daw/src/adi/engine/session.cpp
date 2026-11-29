@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "adi/device_param_ref.hpp"
+#include "adi/engine/midi_hardware.hpp"
 #include "adi/freeze_groups.hpp"
 #include "adi/freeze_state.hpp"
 #include "adi/media/media_ops.hpp"
@@ -10,13 +12,18 @@
 // mechanics. ADR-0122.
 
 #include "adi/engine/session.hpp"
+#include "adi/engine/midi_expression_clock.hpp"
 #include "adi/engine/project_view.hpp"
 
+#include "adi/applied_batches_detail.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "juce/clap_host.hpp"
 #include "adi/engine/audio_recording.hpp"
+#include "adi/engine/launch_audio_runtime.hpp"
+#include "adi/engine/launch_ops.hpp"
+#include "adi/engine/launch_paged_audio.hpp"
 #include "adi/engine/midi_input_capture.hpp"
 #include "adi/gesture_capture_detail.hpp"
 
@@ -25,6 +32,8 @@
 #include <limits>
 #include <cmath>
 #include <cstddef>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <functional>
@@ -36,6 +45,93 @@ namespace {
 
 // Preserve playback with Monitor Off until the overlap behavior is measured (R45).
 constexpr bool kMonitorOffMutesPreviousTake = false;
+constexpr std::size_t kMaximumStoredLaunchTracks = 1024;
+std::atomic<std::uint64_t> nextLaunchIncarnation{1};
+
+bool pinnedLegatoTarget(const LaunchSlot& slot, std::int64_t scene) noexcept {
+    return slot.scene == scene && slot.legato && slot.physicalFrames > 0;
+}
+
+bool pinnedLegatoLoop(const LaunchSlot& slot) noexcept {
+    return slot.legato && slot.physicalFrames > 0 && slot.physicalLoopEndFrame > 0;
+}
+
+bool retainedPinnedLegatoLoop(const LaunchSlot& slot, std::span<const LaunchSlot> slots,
+                             std::int64_t scene) noexcept {
+    if (!pinnedLegatoLoop(slot)) return false;
+    const auto cell = std::ranges::lower_bound(slots,std::pair{slot.track,scene},{},[](const LaunchSlot& candidate) {
+        return std::pair{candidate.track,candidate.scene};
+    });
+    return cell != slots.end() && cell->track == slot.track && cell->scene == scene && !cell->clip && !cell->hasStop;
+}
+
+bool hasReadyPhysicalSource(const LaunchAudioClip* clip, const LaunchSlot& slot) noexcept {
+    return clip && slot.physicalStartFrame >= 0 && slot.physicalFrames > 0 &&
+        !clip->followsTempo() && clip->latencySamples() == 0 &&
+        static_cast<std::uint64_t>(slot.physicalStartFrame) + static_cast<std::uint64_t>(slot.physicalFrames) <= clip->frames();
+}
+
+bool hasCompletePhysicalWindow(const LaunchAudioProject& bank, const LaunchSlot& slot) noexcept {
+    const auto* clip = bank.clip(slot.clip);
+    return hasReadyPhysicalSource(clip,slot) &&
+        (!clip->pageReader() || clip->pageReader()->allPhysicalPhasesPrimed(slot.clip));
+}
+
+bool samePhysicalWindow(const LaunchSlot& before, const LaunchSlot& after) noexcept {
+    return before.track == after.track && before.physicalStartFrame == after.physicalStartFrame &&
+        before.physicalFrames == after.physicalFrames && before.physicalLoopBeginFrame == after.physicalLoopBeginFrame &&
+        before.physicalLoopEndFrame == after.physicalLoopEndFrame;
+}
+
+bool sameLogicalWarpWindow(const LaunchSlot& before, const LaunchSlot& after) noexcept {
+    return before.track == after.track && before.startTick == after.startTick && before.endTick == after.endTick &&
+        before.loopStartTick == after.loopStartTick && before.loopEndTick == after.loopEndTick;
+}
+
+bool sameNativeWarpWindow(const LaunchAudioClip* beforeAudio, const LaunchSlot& before,
+                          const LaunchAudioClip* afterAudio, const LaunchSlot& after) noexcept {
+    const auto nativeWarp = [](const LaunchAudioClip* clip) {
+        return clip && clip->followsTempo() && clip->latencySamples() == 0;
+    };
+    return nativeWarp(beforeAudio) && nativeWarp(afterAudio) && beforeAudio->usesPages() == afterAudio->usesPages() &&
+        sameLogicalWarpWindow(before,after);
+}
+
+bool samePreparedWarpWindow(const LaunchAudioClip* beforeAudio, const LaunchSlot& before,
+                            const LaunchAudioClip* afterAudio, const LaunchSlot& after) noexcept {
+    return beforeAudio && afterAudio && beforeAudio->latencySamples() > 0 &&
+        beforeAudio->latencySamples() == afterAudio->latencySamples() && sameLogicalWarpWindow(before,after);
+}
+
+const LaunchSlot* sceneCell(const LaunchView& view, std::int64_t track, std::int64_t scene) noexcept {
+    const auto key = std::pair{track,scene};
+    const auto address = [](const LaunchSlot& slot) { return std::pair{slot.track,slot.scene}; };
+    const auto it = std::ranges::lower_bound(view.slots,key,{},address);
+    return it != view.slots.end() && address(*it) == key ? &*it : nullptr;
+}
+
+bool retainsTrack(const LaunchView& view, std::int64_t track, std::int64_t scene) noexcept {
+    const auto* cell = sceneCell(view,track,scene);
+    return cell && !cell->clip && !cell->hasStop;
+}
+
+bool unpinnedNativeOneShot(const LaunchAudioProject& media, const LaunchSlot& slot) noexcept {
+    if (!slot.nativePcmClock || slot.physicalFrames > 0 || slot.legato || slot.loopEndTick > slot.loopStartTick)
+        return false;
+    const auto* pcm = media.clip(slot.clip);
+    return pcm && pcm->hasDirectPcm();
+}
+
+bool sameNativeOneShotWindow(const LaunchAudioProject& before, const LaunchSlot& oldSlot,
+                             const LaunchAudioProject& after, const LaunchSlot* newSlot) noexcept {
+    if (!newSlot || newSlot->clip != oldSlot.clip || !unpinnedNativeOneShot(before,oldSlot) ||
+        !unpinnedNativeOneShot(after,*newSlot)) return false;
+    const auto* oldPcm = before.clip(oldSlot.clip);
+    const auto* newPcm = after.clip(newSlot->clip);
+    return oldPcm->sameResidentSourceShape(*newPcm) &&
+        oldPcm->frameForTick(oldSlot.startTick,before.bpm()) == newPcm->frameForTick(newSlot->startTick,after.bpm()) &&
+        oldPcm->frameForTick(oldSlot.endTick,before.bpm()) == newPcm->frameForTick(newSlot->endTick,after.bpm());
+}
 
 std::string deviceRef(const rows::Device& row) {
     std::string s = "devices#" + std::to_string(row.id);
@@ -112,9 +208,9 @@ struct Session::InputMonitors {
     public:
         Source(const InputMonitors& owner, const Transport& transport,
                const std::span<const std::int64_t>& recordingTracks, std::int64_t track,
-               std::array<std::int32_t, 2> channels, std::vector<ClipPlayback::SampleRange> ranges)
+               std::array<std::int32_t, 2> sourceChannels, std::vector<ClipPlayback::SampleRange> ranges)
             : owner_(owner), transport_(transport), recordingTracks_(recordingTracks), track_(track),
-              channels_(channels), ranges_(std::move(ranges)) {
+              channels_(sourceChannels), ranges_(std::move(ranges)) {
             std::sort(ranges_.begin(), ranges_.end());
             std::size_t count = 0;
             for (const auto& range : ranges_) {
@@ -258,6 +354,7 @@ struct Session::PendingLoad {
     std::uint64_t sequence = 0;
     std::vector<std::size_t> deviceRows;
     std::size_t next = 0;
+    bool borrowedSnapshot = false;
     bool failed = false;
 };
 
@@ -316,6 +413,15 @@ void Session::retainRuntimeClient(std::shared_ptr<SessionRuntimeClient> client) 
 }
 
 AudioInputRecorder& Session::recording() noexcept{return *recording_;}
+bool Session::recordingStartsAfterLoop(std::int64_t insertTick,
+                                       std::optional<std::int64_t> playingSample) const noexcept {
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    if (!timing || !timing->settings.loopEnabled || !timing->settings.hasLoop)
+        return false;
+    const auto start = playingSample ? *playingSample
+                                     : timing->sampleForTick(timing->settings.songStartTicks.value_or(insertTick));
+    return start >= timing->loopEnd;
+}
 bool Session::configureArrangementLoopRecording(AudioRecordingSpec& options, std::string& error) const {
     const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
     if (!timing || !timing->settings.loopEnabled || !timing->settings.hasLoop) {
@@ -323,11 +429,7 @@ bool Session::configureArrangementLoopRecording(AudioRecordingSpec& options, std
         return false;
     }
 
-    TempoMap authored;
-    for (const auto& point : model_.tempo)
-        authored.events.push_back({point.posTicks, point.bpm, static_cast<int>(point.curve)});
-    if (authored.events.empty())
-        authored.events.push_back({0, 120.0, 0});
+    auto authored = TempoMap::fromRows(model_.tempo);
     if (timing->spec.externalTempoBpm || timing->tempo.events != authored.events) {
         error = "Loop recording needs playback to follow the project's authored tempo.";
         return false;
@@ -350,6 +452,14 @@ bool Session::configureArrangementLoopRecording(AudioRecordingSpec& options, std
     options.loop = std::move(loop);
     return true;
 }
+bool Session::setSelectionArmedTrack(std::int64_t track) {
+    if (track == selectionArmedTrack_) return true;
+    const auto previous = std::exchange(selectionArmedTrack_, track);
+    if (!loaded_ || rebuild()) return true;
+    selectionArmedTrack_ = previous;
+    return false;
+}
+
 bool Session::startRecording(const AudioRecordingSpec& options,std::string& error) {
     if(!live_){error="No active audio session for recording";return false;}
     if(options.sampleRate!=spec_.sampleRate || options.maxFrames!=static_cast<std::uint32_t>(spec_.maxFrames)) {
@@ -357,9 +467,17 @@ bool Session::startRecording(const AudioRecordingSpec& options,std::string& erro
     }
     for(const auto& target:options.targets) {
         const auto track=std::find_if(model_.tracks.begin(),model_.tracks.end(),[&](const auto& row){return row.id==target.trackId;});
-        if(track==model_.tracks.end() || !track->recordArmed || (track->kind!="audio" && track->kind!="midi")) {
+        if(track==model_.tracks.end() || !recordArmed(*track) || (track->kind!="audio" && track->kind!="midi")) {
             error="Recording target must be an armed audio or MIDI track";return false;
         }
+        if (target.source == RecordingSource::MainMix && (track->kind != "audio" || spec_.channels < 2)) {
+            error = "Resampling needs Main stereo and an armed audio track";
+            return false;
+        }
+    }
+    if(!options.recoveryProjectUuid.empty() && options.sourceProject!=recordingProject_) {
+        error="Recording recovery was configured for a different project";
+        return false;
     }
     auto captured=options;captured.sourceProject=recordingProject_;
     return recording_->start(captured,error);
@@ -558,6 +676,7 @@ void Session::resolveOne(const Store& store, const rows::Device& row,
     e.deviceId = row.id;
     e.runtimeIdentity=std::make_shared<const int>(0);
     e.resolvedPluginRef = row.pluginRefId;
+    e.resolvedRemoteHost = row.remoteHostId;
     if(ref!=nullptr) {e.resolvedFormat=ref->format;e.resolvedUid=ref->uid;}
     e.trackId = chain->trackId.value_or(0);
     e.name = !row.name.empty() ? row.name
@@ -580,7 +699,21 @@ void Session::resolveOne(const Store& store, const rows::Device& row,
         rq.maxFrames = spec_.maxFrames;
         rq.channels = spec_.channels;
         rq.exporting = spec_.exporting;
-        inst = loader_(rq, err);
+        rq.offline = spec_.offline || spec_.exporting;
+        rq.project = &store;
+        if (spec_.exporting) {
+            // SC-479: the export's second set of plug-ins and samples may not
+            // fit beside the playing one. The export then stops and names the
+            // device, instead of ending with an allocator's word or leaving
+            // the device out of the file.
+            try {
+                inst = loader_(rq, err);
+            } catch (const std::bad_alloc &) {
+                throw std::runtime_error(e.name + ": there is not enough memory to load it for the export");
+            }
+        } else {
+            inst = loader_(rq, err);
+        }
         if (inst == nullptr && err.empty()) err = "the loader returned nothing";
     }
 
@@ -589,10 +722,15 @@ void Session::resolveOne(const Store& store, const rows::Device& row,
         e.error = err;
         inst = makePlaceholder(store, row, ref);
         ++stats_.placeholders;
-        sessionProblems_.push_back(deviceRef(row) + ": kept as a placeholder (ADR-0011): " + err);
     } else {
+        if (row.remoteHostId && !err.empty()) sessionProblems_.push_back(deviceRef(row) + ": " + err);
         inst->setOffline(spec_.offline || spec_.exporting);
-        restoreState(store, row, *inst);
+        try {
+            restoreState(store, row, *inst);
+        } catch (const std::bad_alloc &) {
+            if (!spec_.offline && !spec_.exporting) throw;
+            throw std::runtime_error(e.name + ": there is not enough memory to restore its plug-in state");
+        }
         ++stats_.loaded;
         syncRoute(e, *inst);
     }
@@ -628,6 +766,7 @@ void Session::resolveNewRows(const Store& store) {
         }
         const auto compatible = [&](const Entry& candidate) {
             return candidate.deviceId == row.id && candidate.resolvedPluginRef == row.pluginRefId &&
+                candidate.resolvedRemoteHost == row.remoteHostId &&
                 (ref ? candidate.resolvedFormat == ref->format && candidate.resolvedUid == ref->uid
                      : candidate.resolvedFormat.empty() && candidate.resolvedUid.empty());
         };
@@ -680,6 +819,7 @@ void Session::resolveNewRows(const Store& store) {
 std::size_t Session::retryPlaceholders(const Store& store) {
     if (!loaded_ || !loader_ || audio::onAudioThread) return 0;
     std::size_t woke = 0;
+    bool reasonChanged = false;
     for (const rows::Device& row : model_.devices) {
         if (parkedDevice(row)) continue;
         const auto mapped = byId_.find(row.id);
@@ -695,15 +835,17 @@ std::size_t Session::retryPlaceholders(const Store& store) {
         rq.maxFrames = spec_.maxFrames;
         rq.channels = spec_.channels;
         rq.exporting = spec_.exporting;
+        rq.offline = spec_.offline || spec_.exporting;
+        rq.project = &store;
         std::string err;
         auto inst = loader_(rq, err);
         if (inst == nullptr) {
-            if (!err.empty()) entries_[previous].error = err;
+            if (!err.empty() && entries_[previous].error != err) {
+                entries_[previous].error = std::move(err);
+                reasonChanged = true;
+            }
             continue;
         }
-        // The open's "kept as a placeholder" line goes with the placeholder.
-        const std::string said = deviceRef(row) + ": kept as a placeholder (ADR-0011): ";
-        std::erase_if(sessionProblems_, [&](const std::string& p) { return p.rfind(said, 0) == 0; });
         resolveOne(store, row, std::move(inst));
         Entry& old = entries_[previous];  // resolveOne may have grown entries_
         old.retired = true;
@@ -715,7 +857,7 @@ std::size_t Session::retryPlaceholders(const Store& store) {
     if (woke != 0) {
         syncFlags();
         (void)rebuild();
-    }
+    } else if (reasonChanged) refreshProblems();
     return woke;
 }
 
@@ -732,11 +874,6 @@ void Session::retireDepartedRows() {
         e.retired = true;
         e.trackId = 0;
         ++stats_.retired;
-        if (e.parked)
-            continue;
-        sessionProblems_.push_back("devices#" + std::to_string(e.deviceId) + " (" + e.name +
-                                   "): removed from the project; its instance is kept out "
-                                   "of every chain until the session closes (ADR-0122)");
     }
 }
 
@@ -802,6 +939,78 @@ void Session::syncRoute(Entry& e, device::DeviceInstance& inst) {
 // The graph
 // ---------------------------------------------------------------------------
 
+struct Session::MidiHardwareNode final : Node {
+    MidiHardwareNode(Session& owner, const StripNode& strip, std::int64_t track, rows::MidiOutput route,
+                     std::uint64_t serial)
+        : owner_(owner), strip_(strip), track_(track), route_(std::move(route)), port_(midiPortKey(route_.port)),
+          serial_(serial) {}
+
+    EventFlow eventFlow() const noexcept override { return EventFlow::Consume; }
+    bool processesDouble() const noexcept override { return true; }
+    const char* name() const noexcept override { return "MIDI hardware output"; }
+
+    void process(const NodeIo& io) noexcept override {
+        if (io.wide()) copyAudio(io.in64, io.out64, io.channels, io.blockOffset, io.frames);
+        else copyAudio(io.in, io.out, io.channels, io.blockOffset, io.frames);
+        sendMidi(io);
+    }
+
+    // The graph can sleep after notes end even while a hardware pedal is held.
+    void silenceTaps(const NodeIo& io) noexcept override { sendMidi(io); }
+
+    const rows::MidiOutput& route() const noexcept { return route_; }
+    const StripNode& strip() const noexcept { return strip_; }
+    std::uint64_t serial() const noexcept { return serial_; }
+    // Only the owner accesses this reference. Each prepared input route
+    // retains its own shared reference for audio-thread use.
+    std::shared_ptr<LiveMidiInput::Voices> liveVoices;
+
+private:
+    void sendMidi(const NodeIo& io) noexcept {
+        const auto* sink = owner_.midiHardwareSink_;
+        if (!sink || !sink->send || io.exporting || (!releasePending_ && io.events.empty())) return;
+        const auto now = owner_.midiHardwareStreamSample_;
+        const auto blockEnd = io.blockOffset + io.frames;
+        auto event = io.events.begin();
+        const auto eventsEnd = io.events.end();
+        for (auto frame = io.blockOffset; frame < blockEnd;) {
+            const auto run = strip_.midiAudibleRun(io, frame);
+            if (!run.audible && releasePending_) {
+                sink->send(sink->context, port_, track_, now + frame, kMidiHardwareRelease);
+                releasePending_ = false;
+            }
+            for (; event != eventsEnd && event->frame < run.endFrame; ++event) {
+                if (!run.audible) continue;
+                if (const auto word = midiHardwareWord(*event, route_.channel); word != 0) {
+                    sink->send(sink->context, port_, track_, now + event->frame, word);
+                    releasePending_ = true;
+                }
+            }
+            if (event == eventsEnd && !releasePending_) break;
+            frame = run.endFrame;
+        }
+    }
+
+    template<class Sample>
+    static void copyAudio(const Sample* const* input, Sample* const* output,
+                          std::int32_t channels, std::int32_t offset, std::int32_t frames) noexcept {
+        for (std::int32_t channel = 0; channel < channels; ++channel) {
+            if (input && input[channel])
+                std::copy_n(input[channel] + offset, frames, output[channel] + offset);
+            else
+                std::fill_n(output[channel] + offset, frames, Sample{});
+        }
+    }
+
+    Session& owner_;
+    const StripNode& strip_;
+    std::int64_t track_;
+    rows::MidiOutput route_;
+    std::uint64_t port_;
+    std::uint64_t serial_;
+    bool releasePending_ = false;
+};
+
 void Session::attach(std::shared_ptr<const TimingView> timing) {
     device::DeviceHost::RebuildSpec rs;
     rs.transportState=timing;
@@ -816,7 +1025,7 @@ void Session::attach(std::shared_ptr<const TimingView> timing) {
     rs.channels = spec_.channels;
     rs.sampleRate = spec_.sampleRate;
     rs.maxFrames = spec_.maxFrames;
-    rs.devicesFor = [this](std::int64_t trackId) { return trackChain(trackId); };
+    rs.devicesFor = [this, timing](std::int64_t trackId) { return graphTrackChain(trackId, *timing); };
     rs.keyTapFor = [this](std::int64_t track,Tap tap)->std::optional<Node*> {
         if(tap==Tap::PreFx && frozenSources_.contains(track))return std::nullopt;
         return tapFor(track,tap);
@@ -867,7 +1076,7 @@ SourceFn Session::playbackSources(ClipPlayback* clipSource, MidiClips* midiSourc
     };
 }
 
-bool Session::validateDeviceKey(const rows::Model& candidate,std::string& error) {
+bool Session::validateRouting(const rows::Model& candidate,std::string& error) {
     RealizeOptions options;options.channels=spec_.channels;
     options.devicesFor=[this](std::int64_t track){return trackChain(track);};
     options.keyTapFor=[this](std::int64_t track,Tap tap)->std::optional<Node*> {
@@ -901,6 +1110,292 @@ Node* Session::TimingView::inputMonitorSource(std::int64_t track) const noexcept
     return found == inputMonitors->tracks.end() ? nullptr : found->second.get();
 }
 
+bool Session::sceneTempoBanksFit(const TempoMap& clock) const noexcept {
+    if (!sceneTempoBanks_ || sceneTempoBanks_->periods.empty()) return false;
+    const auto& periods = sceneTempoBanks_->periods;
+    for (std::size_t i = 0; i < periods.size(); ++i) {
+        const auto& period = periods[i];
+        const auto next = i+1 < periods.size() ? periods[i+1].posTicks : std::numeric_limits<std::int64_t>::max();
+        if (clock.bpmAt(period.posTicks) != period.bpm || std::ranges::any_of(clock.events,[&](const TempoEvent& event) {
+                return event.posTicks > period.posTicks && event.posTicks < next && event.bpm != period.bpm;
+            })) return false;
+    }
+    return true;
+}
+
+std::vector<LaunchTempoBank> Session::prepareSceneTempoBanks(const TimingView& timing, const rows::Model& model) {
+    auto periods = std::span<const TempoEvent>{sceneTempoBanks_->periods};
+    const auto* previous = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    if (!previous || previous->sampleRate != timing.sampleRate || previous->spec.channels != timing.spec.channels ||
+        previous->spec.maxFrames != timing.spec.maxFrames)
+        throw std::runtime_error("a prepared Session tempo handover needs its original audio format");
+    const bool reuse = previous->launchAudio && previous->launchSource &&
+        sameLaunchSource(*previous->launchSource,*clipProject_);
+    if (!reuse && sceneClockPending())
+        throw std::runtime_error("a Session scene clock needs its current launch source image");
+    // Rebuilding the prepared banks still tolerates known unavailable cells.
+    // A new cell or one that previously played must have PCM in each bank.
+    std::set<std::pair<std::int64_t,std::int64_t>> unavailable;
+    if (previous->launchAudio) {
+        const auto& lastBank = previous->launchAudio->mediaAt(std::numeric_limits<std::int64_t>::max());
+        for (const auto& slot : lastBank->view().slots)
+            if (slot.clip != 0 && !lastBank->clip(slot.clip)) unavailable.emplace(slot.track,slot.clip);
+    }
+    const auto rate = static_cast<std::uint32_t>(timing.sampleRate);
+    const auto channels = static_cast<std::uint16_t>(timing.spec.channels);
+    auto budget = kSessionResidentPcmBudget;
+    auto diagnostics = model.slotProblems;
+    std::map<double,std::shared_ptr<const LaunchAudioProject>> prepared;
+    const auto prepareBank = [&](const TempoEvent& period) -> const std::shared_ptr<const LaunchAudioProject>& {
+        auto& bank = prepared[period.bpm];
+        if (!bank) {
+            if (reuse) bank = previous->launchAudio->bankAtTempo(period.bpm);
+            // A native Warp source uses absolute timeline frames. A flattened
+            // period clock is suitable only for fixed source projections.
+            if (bank && std::ranges::any_of(bank->view().slots,[&](const LaunchSlot& slot) {
+                    const auto* pcm = bank->clip(slot.clip);
+                    return pcm && pcm->followsTempo();
+                })) bank.reset();
+            if (!bank) {
+                const TempoMap clock{{{0,period.bpm,0}}};
+                bank = prepareStoredLaunchHistoryBank(*clipProject_,clock,rate,channels,timing.spec.maxFrames,
+                    storedLaunchIncarnation_,diagnostics,budget);
+            }
+            if (!bank || bank->residentBytes() > budget || std::ranges::any_of(model.slotClips,[&](const rows::Clip& clip) {
+                    return clip.kind == "audio" && !clip.muted && !bank->clip(clip.id) &&
+                        !unavailable.contains({clip.trackId,clip.id});
+                })) throw std::runtime_error("cannot prepare the complete Session media banks within the resident audio budget");
+            if (bank->view().tracks.size() > kMaximumStoredLaunchTracks)
+                throw std::runtime_error("Session launch track capacity exceeded");
+            budget -= bank->residentBytes();
+        }
+        return bank;
+    };
+    // An ordinary RAM Off refresh needs only the preceding and current page
+    // banks. Probe the current bank before preparing any earlier periods.
+    if (periods.size() > 2 && !sceneClockPending() && prepareBank(periods.back())->hasPagedAudio())
+        periods = periods.last(2);
+    std::vector<LaunchTempoBank> result;
+    result.reserve(periods.size());
+    for (std::size_t i = 0; i < periods.size(); ++i) {
+        const auto& period = periods[i];
+        const auto sample = i == 0 ? 0 : timing.sampleForTick(period.posTicks);
+        if ((!result.empty() && sample <= result.back().startSample) || sample == std::numeric_limits<std::int64_t>::max())
+            throw std::runtime_error("Session tempo bank boundaries need distinct samples");
+        const auto& bank = prepareBank(period);
+        if (periods.size() > 2 && bank->hasPagedAudio())
+            throw std::runtime_error("retained Session tempo history needs resident audio banks");
+        result.push_back({sample,bank});
+    }
+    if (sceneClockPending() && result.size() >= 2 && periods.back().posTicks == preparedScene_->tick) {
+        const auto& before = *result[result.size()-2].media;
+        const auto& after = *result.back().media;
+        const auto from = before.view();
+        const auto to = after.view();
+        for (const auto& clip : model.slotClips) {
+            if (clip.kind != "audio" || clip.muted || !retainsTrack(from,clip.trackId,preparedScene_->scene))
+                continue;
+            const auto oldSlot = std::ranges::find(from.slots,clip.id,&LaunchSlot::clip);
+            if (oldSlot == from.slots.end())
+                throw std::runtime_error("a retained Session clip needs a prepared source window");
+            if (!sameNativeOneShotWindow(before,*oldSlot,after,sceneCell(to,clip.trackId,oldSlot->scene)))
+                throw std::runtime_error("a retained Session clip needs the same native frame window across tempo banks");
+        }
+    }
+    if (!launchFilesCurrent(*clipProject_))
+        throw std::runtime_error("Session media changed during tempo bank preparation");
+    return result;
+}
+
+void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, ClipPlayback& clips) {
+    if (!timing.spec.performanceState || timing.spec.exporting || !launchAudioDriver_)
+        return;
+    launchAudioDriver_->collectSourceEdit();
+    auto project = timing.spec.launchAudio;
+    std::vector<LaunchTempoBank> banks;
+    std::shared_ptr<const LaunchAudioProject> beforeClock;
+    std::int64_t clockSample = 0;
+    const auto* prior = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    bool sameBankSources = false;
+    if (!project && clipProject_ && storedLaunchIncarnation_ != 0 && sceneTempoBanksFit(timing.tempo)) {
+        banks = prepareSceneTempoBanks(timing,model);
+        project = banks.back().media;
+        timing.launchSource = clipProject_;
+        sameBankSources = prior && prior->launchSource && sameStoredLaunchSources(*prior->launchSource,*clipProject_);
+    } else if (!project && clipProject_ && storedLaunchIncarnation_ != 0) {
+        if (sceneTempoBanks_ && !sceneTempoBanks_->periods.empty() && sceneClockPending())
+            throw std::runtime_error("a committed Session scene needs its prepared tempo map");
+        const auto rate = static_cast<std::uint32_t>(timing.sampleRate);
+        const auto channels = static_cast<std::uint16_t>(timing.spec.channels);
+        std::optional<double> preparedBpm;
+        std::span<const std::int64_t> warmWarpClips;
+        auto budget = kSessionResidentPcmBudget;
+        if (sceneTempoBanks_ && sceneTempoBanks_->before &&
+            timing.tempo.bpmAt(sceneTempoBanks_->tick) == sceneTempoBanks_->bpm &&
+            std::ranges::none_of(timing.tempo.events, [&](const TempoEvent& event) {
+                return event.posTicks > sceneTempoBanks_->tick && event.bpm != sceneTempoBanks_->bpm;
+            })) {
+            beforeClock = sceneTempoBanks_->before;
+            if (!beforeClock->supportsRate(timing.sampleRate) || channels != storedLaunchChannels_ ||
+                timing.spec.maxFrames != storedLaunchBlockFrames_)
+                throw std::runtime_error("a prepared Session tempo handover needs its original audio format");
+            clockSample = timing.sampleForTick(sceneTempoBanks_->tick);
+            preparedBpm = sceneTempoBanks_->bpm;
+            warmWarpClips = sceneTempoBanks_->warmWarpClips;
+            budget -= beforeClock->residentBytes();
+        }
+        const auto hasCompatibleFormat = [&](const TimingView* clock) {
+            return clock && clock->session == this && clock->launchAudio && clock->launchSource &&
+                clock->launchAudio->incarnation() == storedLaunchIncarnation_ &&
+                clock->sampleRate == timing.sampleRate && clock->spec.channels == timing.spec.channels &&
+                clock->spec.maxFrames == timing.spec.maxFrames;
+        };
+        const auto* adopted = dynamic_cast<const TimingView*>(graph_.adoptedTransportState());
+        const bool priorCompatible = hasCompatibleFormat(prior);
+        const bool adoptedCompatible = hasCompatibleFormat(adopted);
+        timing.protectCompatiblePinnedPages = priorCompatible || adoptedCompatible;
+        sameBankSources = priorCompatible &&
+            sameStoredLaunchSources(*prior->launchSource,*clipProject_);
+        const bool pinnedLegato = beforeClock && sceneClockPending() && preparedScene_->tempoBpm > 0 &&
+            sceneTempoBanks_->tick == preparedScene_->tick && std::ranges::any_of(beforeClock->view().slots,[&](const LaunchSlot& slot) {
+                return pinnedLegatoTarget(slot,preparedScene_->scene) ||
+                    retainedPinnedLegatoLoop(slot,beforeClock->view().slots,preparedScene_->scene);
+            });
+        // The driver may replace its outgoing run before the scene bar.
+        // Each publication while the cut is pending must keep the same
+        // saved sources as the publication that admitted the scene.
+        if (pinnedLegato && !sameBankSources)
+            throw std::runtime_error("a pinned Session Legato scene needs unchanged saved source audio and gain");
+        if (storedLaunchSource_ != clipProject_ || rate != storedLaunchRate_ || channels != storedLaunchChannels_ ||
+            storedLaunchBlockFrames_ != timing.spec.maxFrames || storedLaunchTempo_ != timing.tempo.events ||
+            storedLaunchPreparedBpm_ != preparedBpm || !std::ranges::equal(storedLaunchWarmWarpClips_,warmWarpClips)) {
+            auto diagnostics = model.slotProblems;
+            const bool hasPriorBank = (storedLaunchProject_ && storedLaunchProject_->incarnation() == storedLaunchIncarnation_) ||
+                (prior && prior->launchAudio && prior->launchAudio->incarnation() == storedLaunchIncarnation_);
+            // A superseded publication can have a different clock from the
+            // one still rendering. Prepare an ordinary replacement against
+            // the driver's exact clock, including a restoration of that clock.
+            const bool sameAdoptedTempo = adoptedCompatible && adopted->tempo.events == timing.tempo.events;
+            timing.preparedPinnedRestart = sameAdoptedTempo && !primeExternalAt_;
+            const auto* reuse = sameAdoptedTempo ? adopted : (priorCompatible ? prior : nullptr);
+            const auto priorPinnedPages = reuse
+                ? StoredLaunchPageReuse{reuse->launchSource.get(),
+                    reuse->launchAudio->mediaAt(std::numeric_limits<std::int64_t>::max()).get()}
+                : StoredLaunchPageReuse{};
+            auto prepared = prepareStoredLaunchProject(*clipProject_, timing.tempo, rate, channels, timing.spec.maxFrames,
+                storedLaunchIncarnation_, diagnostics, budget, preparedBpm, warmWarpClips, priorPinnedPages,
+                !hasPriorBank || (adoptedCompatible && !primeExternalAt_));
+            if (prepared && prepared->view().tracks.size() > kMaximumStoredLaunchTracks)
+                throw std::runtime_error("Session launch track capacity exceeded");
+            if (beforeClock) {
+                if (!prepared) throw std::runtime_error("cannot prepare the Session media bank at the scene tempo");
+                for (const auto& slot : prepared->view().slots)
+                    if (beforeClock->clip(slot.clip) && !prepared->clip(slot.clip))
+                        throw std::runtime_error("Session clips#" + std::to_string(slot.clip) +
+                                                 ": cannot prepare media at the scene tempo");
+            }
+            storedLaunchTempo_ = timing.tempo.events;
+            storedLaunchPreparedBpm_ = preparedBpm;
+            storedLaunchWarmWarpClips_.assign(warmWarpClips.begin(),warmWarpClips.end());
+            storedLaunchSource_ = clipProject_;
+            storedLaunchRate_ = rate;
+            storedLaunchChannels_ = channels;
+            storedLaunchBlockFrames_ = timing.spec.maxFrames;
+            storedLaunchProject_ = std::move(prepared);
+            launchProblems_ = std::move(diagnostics);
+        } else if (priorCompatible && prior->preparedPinnedRestart &&
+                   prior->launchAudio->mediaAt(std::numeric_limits<std::int64_t>::max()) == storedLaunchProject_) {
+            timing.preparedPinnedRestart = true;
+        }
+        if (pinnedLegato) {
+            const bool adoptedBefore = adoptedCompatible &&
+                adopted->launchAudio->mediaAt(clockSample - 1) == beforeClock;
+            const auto before = beforeClock->view().slots;
+            const auto after = storedLaunchProject_ ? storedLaunchProject_->view().slots : std::span<const LaunchSlot>{};
+            for (const auto& target : before) {
+                const bool retained = retainedPinnedLegatoLoop(target,before,preparedScene_->scene);
+                if (!retained && !pinnedLegatoTarget(target,preparedScene_->scene)) continue;
+                for (const auto& oldSlot : before) {
+                    if (!oldSlot.clip || oldSlot.track != target.track || (retained && oldSlot.clip != target.clip)) continue;
+                    const auto newSlot = std::ranges::find(after,oldSlot.clip,&LaunchSlot::clip);
+                    const auto* oldAudio = beforeClock->clip(oldSlot.clip);
+                    const auto* newAudio = storedLaunchProject_ ? storedLaunchProject_->clip(oldSlot.clip) : nullptr;
+                    const bool samePhysical = newSlot != after.end() && samePhysicalWindow(oldSlot,*newSlot) &&
+                        hasReadyPhysicalSource(oldAudio,oldSlot) && hasReadyPhysicalSource(newAudio,*newSlot) &&
+                        oldAudio->pageReader() == newAudio->pageReader();
+                    const bool sameWarp = !retained && newSlot != after.end() &&
+                        sameNativeWarpWindow(oldAudio,oldSlot,newAudio,*newSlot);
+                    const bool samePrepared = !retained && newSlot != after.end() &&
+                        samePreparedWarpWindow(oldAudio,oldSlot,newAudio,*newSlot);
+                    if (!samePhysical && !sameWarp && !samePrepared)
+                        throw std::runtime_error("a pinned Session Legato scene needs unchanged outgoing source windows");
+                    if (samePrepared && !adoptedBefore)
+                        throw std::runtime_error("a pinned Session Legato prepared Warp scene waits for the adopted outgoing bank");
+                    // An unadopted replacement pager may only have pages
+                    // around Start and Loop Begin.
+                    if (sameWarp && oldAudio->usesPages() && !adoptedBefore && !oldAudio->allWarpPhasesPrimed())
+                        throw std::runtime_error("a pinned Session Legato scene waits for the adopted outgoing bank");
+                    if (oldSlot.clip == target.clip) {
+                        const bool hasSceneSlot = retained
+                            ? retainedPinnedLegatoLoop(*newSlot,after,preparedScene_->scene)
+                            : pinnedLegatoTarget(*newSlot,preparedScene_->scene);
+                        if (!hasSceneSlot || !hasCompletePhysicalWindow(*storedLaunchProject_,*newSlot))
+                            throw std::runtime_error("a pinned Session Legato scene needs the clip's complete physical window");
+                    }
+                }
+            }
+        }
+        project = storedLaunchProject_;
+        if (launchFilesCurrent(*clipProject_)) timing.launchSource = clipProject_;
+    }
+    const bool timedScenePending = preparedScene_ && preparedScene_->token > launchAudioDriver_->performedSceneToken();
+    if (!project || !project->supportsRate(timing.sampleRate) || (!project->stored() &&
+        std::ranges::any_of(timing.tempo.events, [&](const TempoEvent& event) { return event.bpm != project->bpm(); }))) {
+        if (timedScenePending) throw std::runtime_error("a committed Session scene needs its prepared project");
+        return;
+    }
+    std::vector<std::int64_t> tracks;
+    for (const auto id : project->view().tracks) {
+        const auto track = std::find_if(model.tracks.begin(), model.tracks.end(),
+            [id](const rows::Track& row) { return row.id == id; });
+        if (track == model.tracks.end()) continue;
+        const bool audio = track->kind == "audio";
+        const bool midi = track->kind == "midi" || track->kind == "instrument";
+        if ((audio || midi) && track->monitorMode != 1 && !track->frozen &&
+             !frozenGroupChildren_.contains(id) && !frozenSources_.contains(id))
+            tracks.push_back(id);
+    }
+    std::uint64_t gainRevision = 0;
+    if (prior && prior->launchAudio && prior->launchAudio->incarnation() == project->incarnation()) {
+        const auto& priorProject = prior->launchAudio->mediaAt(std::numeric_limits<std::int64_t>::max());
+        // A retimed generation gets fresh page and tail identities. Carry
+        // the gain baseline for an identical bank, its outgoing clock bank,
+        // or a reprojection of the same stored audio, settings and driver format.
+        // The gain driver clears the multiplier when the launch run changes.
+        if (project == priorProject || beforeClock == priorProject || sameBankSources)
+            gainRevision = prior->launchAudio->gainRevision();
+    }
+    if (banks.empty()) {
+        timing.launchAudio = std::make_shared<LaunchAudioRuntime>(project, tracks, timing.spec.maxFrames, beforeClock,
+                                                                 clockSample, gainRevision, launchAudioDriver_.get());
+    } else {
+        timing.launchAudio = std::make_shared<LaunchAudioRuntime>(project, tracks, timing.spec.maxFrames, std::move(banks),
+                                                                 gainRevision, launchAudioDriver_.get());
+    }
+    if (timedScenePending) {
+        if (!timing.launchAudio->hasScene(preparedScene_->scene))
+            throw std::runtime_error("a committed Session scene must remain available until launch");
+        timing.preparedScene = preparedScene_;
+    }
+    for (const auto id : tracks) {
+        const bool createAudioSource = !project->isMidiTrack(id) ||
+            std::ranges::any_of(project->view().slots, [&](const LaunchSlot& slot) {
+                return slot.track == id && (project->clip(slot.clip) || (beforeClock && beforeClock->clip(slot.clip)));
+            });
+        clips.attachLaunchAudio(id, timing.launchAudio, createAudioSource, clips_.get());
+    }
+}
+
 void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model, ClipPlayback& clips) {
     if (!timing.spec.performanceState || timing.spec.exporting) return;
     for (const auto& track : model.tracks) {
@@ -908,8 +1403,9 @@ void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model,
             frozenGroupChildren_.contains(track.id))
             continue;
         const bool inputOnly = track.monitorMode == 1;
-        const bool armedAuto = track.monitorMode == 2 && track.recordArmed;
-        const bool armedOff = track.monitorMode == 0 && track.recordArmed;
+        const bool armed = recordArmed(track);
+        const bool armedAuto = track.monitorMode == 2 && armed;
+        const bool armedOff = track.monitorMode == 0 && armed;
         if (armedAuto || (armedOff && kMonitorOffMutesPreviousTake))
             clips.muteWhileRecording(track.id, recordingAudioTracks_);
         if (!inputOnly && !armedAuto) continue;
@@ -1037,8 +1533,18 @@ std::optional<OfflineSourceInfo> Session::offlineSourceInfo(std::int64_t trackId
     return info;
 }
 
-DeviceChainFn Session::eventPathFor(const rows::Model& model) {
-    return [this, plan = std::make_shared<const GraphPlan>(planGraph(model))](std::int64_t track) {
+std::vector<Node*> Session::graphTrackChain(std::int64_t track, const TimingView& timing) {
+    auto chain = trackChain(track);
+    if (const auto output = timing.midiHardware.find(track); output != timing.midiHardware.end()) {
+        const auto stopsMidi = std::find_if(chain.begin(), chain.end(),
+            [](const Node* node) { return node->eventFlow() != EventFlow::Through; });
+        chain.insert(stopsMidi, output->second.get());
+    }
+    return chain;
+}
+
+DeviceChainFn Session::eventPathFor(const rows::Model& model, const TimingView& timing) {
+    return [this, &timing, plan = std::make_shared<const GraphPlan>(planGraph(model))](std::int64_t track) {
         std::vector<Node*> result;
         const auto start = plan->indexOf(track);
         if (!start) return result;
@@ -1049,12 +1555,22 @@ DeviceChainFn Session::eventPathFor(const rows::Model& model) {
             if (visited[index]) continue;
             visited[index] = true;
             if (plan->nodes[index].kind == PlannedKind::Vca) continue;
+            const auto trackId = plan->nodes[index].trackId;
+            MidiHardwareNode* output = nullptr;
+            if (const auto found = timing.midiHardware.find(trackId); found != timing.midiHardware.end())
+                output = found->second.get();
             bool through = true;
-            for (auto* node : chainFor(plan->nodes[index].trackId)) {
+            for (auto* node : chainFor(trackId)) {
+                const bool passesMidi = node->eventFlow() == EventFlow::Through;
+                if (output && !passesMidi) break;
                 result.push_back(node);
-                if (node->eventFlow() != EventFlow::Through) { through = false; break; }
+                if (!passesMidi) { through = false; break; }
             }
             if (!through) continue;
+            if (output) {
+                result.push_back(output);
+                continue;
+            }
             // Sends stop notes and sidechains carry only audio. An
             // unconsumed main path can reach more than one instrument;
             // retain every destination identity, never its later audio FX.
@@ -1067,23 +1583,112 @@ DeviceChainFn Session::eventPathFor(const rows::Model& model) {
     };
 }
 
+void Session::prepareMidiHardware(TimingView& timing, const rows::Model& model, const TimingView* previous) {
+    for (const auto& route : model.routing) {
+        if (!route.enabled || !route.midiOutput || timing.midiHardware.contains(route.srcId)) continue;
+        const auto track = std::find_if(model.tracks.begin(), model.tracks.end(),
+            [&](const rows::Track& row) { return row.id == route.srcId; });
+        if (track == model.tracks.end() || (track->kind != "midi" && track->kind != "instrument") ||
+            track->frozen || frozenGroupChildren_.contains(track->id)) continue;
+        const auto* strip = strips_.stripFor(track->id);
+        if (!strip) continue;
+        std::shared_ptr<MidiHardwareNode> output;
+        if (previous) {
+            const auto found = previous->midiHardware.find(track->id);
+            if (found != previous->midiHardware.end() && found->second->route() == *route.midiOutput &&
+                &found->second->strip() == strip)
+                output = found->second;
+        }
+        if (!output)
+            output = std::make_shared<MidiHardwareNode>(*this, *strip, track->id, *route.midiOutput,
+                                                        ++midiHardwareNodeSerial_);
+        timing.midiHardware.emplace(track->id, std::move(output));
+    }
+    if (timing.midiHardware.empty()) return;
+
+    // Reused nodes keep their sounding voices through an unrelated rebuild.
+    // A new node may replace one that has sent notes even when its wire
+    // address is the same (for example a removed and restored track).
+    auto key = std::uint64_t{14695981039346656037ull};
+    constexpr std::uint64_t prime = 1099511628211ull;
+    for (const auto& [track, output] : timing.midiHardware) {
+        key = (key ^ static_cast<std::uint64_t>(track)) * prime;
+        key = (key ^ output->serial()) * prime;
+    }
+    timing.midiHardwareRouting = key != 0 ? key : 1;
+}
+
 void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, const MidiClips& clips) {
     if (!timing.spec.performanceState || timing.spec.exporting) return;
     struct Target {
         std::int64_t track;
         std::span<const MidiMonitorRange> blockedRanges;
+        MidiInputFilter filter;
+        std::int64_t playGrid;
+        std::int64_t playForgiveness;
     };
     std::map<const Node*, Target> monitored;
+    const auto setTarget = [&clips](LiveMidiInput::Route& route, const Target& target) {
+        route.monitorTrack = target.track;
+        route.filter = target.filter;
+        route.playGrid = target.playGrid;
+        route.playForgiveness = target.playForgiveness;
+        if (!target.blockedRanges.empty()) {
+            route.blockedRanges.assign(target.blockedRanges.begin(), target.blockedRanges.end());
+            route.authoredPitchChase = clips.pitchChaseFor(target.track);
+        }
+    };
+    const auto firstMidiEffect = [this](std::int64_t track, Node* output) {
+        const auto chain = chainFor(track);
+        return !chain.empty() && chain.front()->eventFlow() == EventFlow::Through ? chain.front() : output;
+    };
+    decltype(midiHistories_) histories;
+    const bool validPlayRate = std::isfinite(timing.sampleRate) && timing.sampleRate >= 1 &&
+                               timing.sampleRate <= std::numeric_limits<std::uint32_t>::max();
     for (const auto& track : model.tracks) {
         const bool midi = track.kind == "midi" || track.kind == "instrument";
-        const bool monitorMidi = midi && (track.monitorMode == 1 || (track.monitorMode == 2 && track.recordArmed));
-        if (!monitorMidi && !(track.kind == "audio" && track.recordArmed))
+        const bool armed = recordArmed(track);
+        const auto filter = midi ? midiInputFilter(track.inputRef) : MidiInputFilter{};
+        if (midi && !track.locked && !track.frozen && !frozenGroupChildren_.contains(track.id) &&
+            (armed || track.monitorMode == 1) && timing.sampleRate >= 8000 && timing.sampleRate <= 768000) {
+            const auto rate = static_cast<std::uint32_t>(std::lround(timing.sampleRate));
+            const auto found = midiHistories_.find(track.id);
+            std::shared_ptr<LiveMidiInput::History> history;
+            if (found != midiHistories_.end() && found->second->sampleRate == rate && found->second->filter == filter) {
+                history = found->second;
+            } else {
+                if (lastMidiHistoryId_ == std::numeric_limits<std::int64_t>::max())
+                    throw std::overflow_error("MIDI history identifiers exhausted");
+                history = std::make_shared<LiveMidiInput::History>(++lastMidiHistoryId_, track.id, rate, filter);
+            }
+            timing.midiHistories.push_back(history);
+            histories.emplace(track.id, std::move(history));
+        }
+        const bool monitorMidi = midi && (track.monitorMode == 1 || (track.monitorMode == 2 && armed));
+        if (!monitorMidi && !(track.kind == "audio" && armed))
             continue;
         const auto blocked = midi && track.monitorMode == 2 ? clips.monitorRanges(track.id)
                                                            : std::span<const MidiMonitorRange>{};
+        const auto& recording = track.recording;
+        const auto playGrid = midi && recording.playEnabled && validPlayRate
+            ? trackRecordingGridTicks(recording.playGrid) * playQuantizePpq / textproj::kPPQ : 0;
+        const auto playForgiveness = playGrid != 0 && std::isfinite(recording.playForgivenessMs)
+            ? std::llround(std::clamp(recording.playForgivenessMs, 0., 1000.) * timing.sampleRate / 1000.) : 0;
+        const Target target{track.id, blocked, filter, playGrid, playForgiveness};
+        if (const auto output = timing.midiHardware.find(track.id); output != timing.midiHardware.end()) {
+            auto& voices = output->second->liveVoices;
+            if (!voices) voices = std::make_shared<LiveMidiInput::Voices>();
+            LiveMidiInput::Route route;
+            route.node = firstMidiEffect(track.id, output->second.get());
+            route.voices = voices;
+            route.processes = true;
+            setTarget(route, target);
+            timing.midiInputRoutes.push_back(std::move(route));
+            continue;
+        }
         for (const auto* node : chainFor(track.id)) {
             if (node->eventFlow() == EventFlow::Consume) {
-                monitored.emplace(node, Target{track.id, blocked});
+                monitored.emplace(node, target);
                 break;
             }
         }
@@ -1107,14 +1712,99 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
         route.node = &node;
         route.voices = voices->second;
         route.processes = node.eventFlow() == EventFlow::Consume;
-        if (target != monitored.end()) {
-            route.monitorTrack = target->second.track;
-            const auto ranges = target->second.blockedRanges;
-            if (!ranges.empty())
-                route.blockedRanges.assign(ranges.begin(), ranges.end());
-        }
+        if (target != monitored.end()) setTarget(route, target->second);
         timing.midiInputRoutes.push_back(std::move(route));
     }
+    for (const auto& [track, output] : timing.midiHardware) {
+        const auto* voice = output->liveVoices.get();
+        if (!voice || std::any_of(timing.midiInputRoutes.begin(), timing.midiInputRoutes.end(),
+                                  [voice](const auto& route) { return route.voices.get() == voice; })) continue;
+        LiveMidiInput::Route route;
+        route.node = firstMidiEffect(track, output.get());
+        route.voices = output->liveVoices;
+        route.processes = true;
+        timing.midiInputRoutes.push_back(std::move(route));
+    }
+    if (std::any_of(timing.midiInputRoutes.begin(), timing.midiInputRoutes.end(),
+                    [](const auto& route) { return route.processes && route.playGrid != 0; }))
+        timing.playQuantizeClock.emplace(timing.tempo, timing.sampleRate);
+    midiHistories_.swap(histories);
+    prepareMidiPreview(timing, model);
+}
+
+void Session::prepareMidiPreview(TimingView& timing, const rows::Model& model) {
+    std::map<const Node*, std::int64_t> targets;
+    for (const auto& track : model.tracks) {
+        if ((track.kind != "midi" && track.kind != "instrument" && track.kind != "audio") ||
+            track.frozen || frozenGroupChildren_.contains(track.id))
+            continue;
+        for (const auto* node : chainFor(track.id)) {
+            if (node->eventFlow() != EventFlow::Consume)
+                continue;
+            targets.emplace(node, track.id);
+            midiPreviewVoices_.try_emplace(node);
+            break;
+        }
+    }
+    timing.midiPreviewRoutes.reserve(midiPreviewVoices_.size());
+    for (auto& [node, voice] : midiPreviewVoices_) {
+        const auto target = targets.find(node);
+        timing.midiPreviewRoutes.push_back({node, &voice, target == targets.end() ? 0 : target->second});
+    }
+}
+
+const device::DeviceInstance* Session::resolvedAutomationDevice(
+    std::int64_t id, const rows::Model& model, bool requireAudioEffect) const noexcept {
+    const auto* entry = entryFor(id);
+    if (!entry || entry->retired || entry->parked || entry->placeholder)
+        return nullptr;
+
+    // A preview can propose different rows with the same numeric device ID.
+    const auto row = std::find_if(model.devices.begin(), model.devices.end(),
+        [id](const auto& candidate) { return candidate.id == id; });
+    if (row == model.devices.end() || !row->pluginRefId || row->pluginRefId != entry->resolvedPluginRef)
+        return nullptr;
+    const auto reference = std::find_if(model.pluginRefs.begin(), model.pluginRefs.end(),
+        [&](const auto& candidate) { return candidate.id == *row->pluginRefId; });
+    if (reference == model.pluginRefs.end() || reference->format != entry->resolvedFormat ||
+        reference->uid != entry->resolvedUid)
+        return nullptr;
+
+    const auto& instance = devices_.deviceAt(entry->hostIndex);
+    if (!instance.loaded())
+        return nullptr;
+    // Switching a note processor off also needs a protocol to release notes
+    // it holds or generated. Until that exists, only audio effects can play
+    // an Activator lane.
+    if (requireAudioEffect && (reference->subtype != "effect" || instance.eventFlow() != EventFlow::Through))
+        return nullptr;
+    return &instance;
+}
+
+std::shared_ptr<DeviceAutomationBinding> Session::bindResolvedDeviceAutomation(
+    std::shared_ptr<const AutomationProgram> program, const std::set<std::int64_t>& suspended,
+    const rows::Model& model) {
+    return bindDeviceAutomation(std::move(program), suspended, transport_, spec_.sampleRate,
+        [&](std::int64_t id, std::uint32_t parameter) -> std::optional<DeviceParameterSteps> {
+            const auto* instance = resolvedAutomationDevice(id, model);
+            if (!instance) return DeviceParameterSteps{};
+            const auto native = entryFor(id)->resolvedFormat == "clap" ? device::ClapDevice::paramIdToText(parameter)
+                                                                     : std::to_string(parameter);
+            const auto* descriptor = instance->findParam(native);
+            if (!descriptor) return DeviceParameterSteps{};
+            if (!descriptor->automatable) return std::nullopt;
+            if (descriptor->missing) return DeviceParameterSteps{};
+            if (descriptor->shape == device::ParamShape::Switch)
+                return DeviceParameterSteps{true, 2};
+            const bool stepped = descriptor->shape == device::ParamShape::Menu || descriptor->stepCount > 1;
+            return DeviceParameterSteps{stepped, descriptor->stepCount};
+        }, [&](std::int64_t id) {
+            const auto* entry = entryFor(id);
+            if (entry && entry->placeholder && !entry->retired && !entry->parked)
+                return DeviceActivatorTarget::WaitingForPlugin;
+            return resolvedAutomationDevice(id, model, true) ? DeviceActivatorTarget::Available
+                                                              : DeviceActivatorTarget::Unsupported;
+        });
 }
 
 bool Session::rebuild() {
@@ -1136,28 +1826,20 @@ bool Session::rebuild() {
     timing->inputSlice.resize(64);
     timing->outputSlice.resize(static_cast<std::size_t>(std::max(64, spec_.channels)));
     timing->outputSlice64.resize(timing->outputSlice.size());
-    // Same construction as MidiClips: TempoMap integrates STEP tempos, even
-    // when a stored event requests a ramp. Do not create a second converter.
-    for (const auto& e : playbackModel_.tempo)
-        timing->tempo.events.push_back({e.posTicks, e.bpm, static_cast<int>(e.curve)});
-    if (timing->tempo.events.empty()) timing->tempo.events.push_back({0, 120.0, 0});
+    timing->tempo = TempoMap::fromRows(playbackModel_.tempo);
     const auto loopSample = [&](std::int64_t ticks) { return timing->sampleForTick(ticks); };
     timing->setBraceSamples(loopSample(transportSettings_.loopStartTicks), loopSample(transportSettings_.loopEndTicks));
     // Snapshot has tempo but no meter data. rows::readModel reads this vector
     // from time_signature_map, sorted by position and id.
-    timing->signatures = model_.signatures;
+    timing->signatures = playbackSignatures(model_);
     timing->prepareDeviceClockChanges();
     std::shared_ptr<ClipPlayback> nextClips;
-    std::shared_ptr<MidiClips> nextMidi;
     try {
-        const DeviceChainFn eventPath = eventPathFor(model_);
         nextClips = std::make_shared<ClipPlayback>(clipProject_, transport_, spec_.sampleRate,
                                                 spec_.channels, spec_.maxFrames, spec_.progressiveDecoder,
                                                 spec_.synchronousClipReads);
-        nextMidi = std::make_shared<MidiClips>(playbackModel_,transport_,spec_.sampleRate,midiState_,
-                                               eventPath,clipNoteExpressions(*clipProject_),
-                                               spec_.performanceState && !spec_.exporting);
         prepareInputMonitors(*timing, model_, *nextClips);
+        prepareLaunchAudio(*timing, model_, *nextClips);
     } catch (const std::exception& e) { error_ = e.what(); return false; }
     // ADR-0164: the automation this graph plays, bound to strips, less every
     // lane the user overrode. An override of a lane that is gone goes with it.
@@ -1203,17 +1885,38 @@ bool Session::rebuild() {
     } else {
         primeWhilePlaying(*nextClips, *timing);
     }
+    timing->protectExternalSessionAudio = primeExternalAt_.has_value() && !timing->preparedScene;
+    if (timing->protectExternalSessionAudio) {
+        const auto* prior = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+        if (prior && prior->launchAudio) {
+            DriverClock clock;
+            std::array<LaunchTrackStatus,kMaximumStoredLaunchTracks> tracks{};
+            LaunchStatusHeader status;
+            if (readDriverClock(clock) && clock.playing && readLaunchStatus(tracks,status) &&
+                status.transportPlaying && status.incarnation == prior->launchAudio->incarnation()) {
+                for (const auto& track : std::span(tracks).first(status.trackCount)) {
+                    const auto dropsWarp = prior->launchAudio->dropsWorkerWarp(timing->launchAudio.get(),clock.sample,
+                                                                             track.track,track.clip);
+                    if (!dropsWarp && !prior->launchAudio->dropsPinnedPages(timing->launchAudio.get(),clock.sample,
+                                                                          track.track,track.clip)) continue;
+                    error_ = "Session clips#" + std::to_string(track.clip) + (dropsWarp
+                        ? ": external tempo has no source for the running worker-stretched slot"
+                        : ": external tempo needs the active unwarped page bank");
+                    return false;
+                }
+            }
+        }
+    }
     if (externalPublishGuard_ && *externalPublishGuard_ && !(*externalPublishGuard_)()) {
         error_ = "external tempo preparation became stale";
         return false;
     }
-    timing->sourceReadiness = nextClips->readiness();
+    prepareSourceReadiness(*timing, *nextClips);
     clips_ = std::move(nextClips);
-    midi_ = std::move(nextMidi);
     auto suspended = overridden_;
     suspended.insert(writingAutomation_.begin(), writingAutomation_.end());
     stripAutomation_ = bindStripAutomation(program, suspended);
-    deviceAutomation_ = bindDeviceAutomation(program, suspended, transport_, spec_.sampleRate);
+    deviceAutomation_ = bindResolvedDeviceAutomation(program, suspended, model_);
     for (auto it = overridden_.begin(); it != overridden_.end();) {
         bool known = false;
         for (const auto& [key, laneId] : stripAutomation_->laneFor) known = known || laneId == *it;
@@ -1249,7 +1952,20 @@ bool Session::rebuild() {
     cueMonitor_.captureLanes(*laneBindings);
     timing->stripLanes = std::move(laneBindings);
     timing->generationControls=nativeGestureControls(*this);
+    try {
+        const auto* previousTiming =
+            dynamic_cast<const TimingView*>(devices_.rebuildSpec().transportState.get());
+        prepareMidiHardware(*timing, model_, previousTiming);
+        const auto eventPath = eventPathFor(model_, *timing);
+        auto nextMidi = std::make_shared<MidiClips>(playbackModel_, transport_, spec_.sampleRate, midiState_,
+                                              eventPath, clipNoteExpressions(*clipProject_),
+                                              spec_.performanceState && !spec_.exporting);
+        if (timing->launchAudio) nextMidi->attachLaunchPlayback(timing->launchAudio);
+        midi_ = std::move(nextMidi);
+    } catch (const std::exception& e) { error_ = e.what(); return false; }
     prepareMidiInput(*timing, model_, *midi_);
+    const auto retainedSceneBanks = timing->launchAudio && sceneTempoBanks_ && !sceneTempoBanks_->periods.empty()
+        ? timing->launchAudio->tempoBankCount() : 0;
     attach(std::move(timing)); // publish the matching clock with this graph
     gestureAudio_->stageReset(gestureGeneration); // tagged, inert until this graph is adopted
     ++stats_.rebuilds;
@@ -1257,6 +1973,17 @@ bool Session::rebuild() {
     if (!ok) error_ = devices_.lastRebuildError();
     else {
         live_ = true; // durable audio publication; later auxiliary work cannot undo it
+        if (sceneTempoBanks_ && !sceneTempoBanks_->periods.empty()) {
+            if (retainedSceneBanks) {
+                auto& periods = sceneTempoBanks_->periods;
+                if (retainedSceneBanks < periods.size())
+                    periods.erase(periods.begin(),periods.end()-static_cast<std::ptrdiff_t>(retainedSceneBanks));
+                storedLaunchProject_.reset();
+                storedLaunchSource_.reset();
+            } else {
+                sceneTempoBanks_.reset();
+            }
+        }
         gestureAudio_->publishedGeneration(gestureGeneration);
         presentationPending_=!cueMonitor_.publish(cueSettings_,spec_.sampleRate,spec_.maxFrames,spec_.channels,spec_.performanceState,graph_.currentGraph());
     }
@@ -1274,24 +2001,52 @@ bool Session::rebuild() {
 }
 
 void Session::refreshProblems() {
-    problems_ = model_.problems;
-    if (midi_) problems_.insert(problems_.end(), midi_->problems().begin(), midi_->problems().end());
-    if (auto* c = clips()) problems_.insert(problems_.end(), c->problems().begin(), c->problems().end());
-    problems_.insert(problems_.end(), sessionProblems_.begin(), sessionProblems_.end());
-    problems_.insert(problems_.end(), strips_.problems().begin(), strips_.problems().end());
-    problems_.insert(problems_.end(), summing_.problems().begin(), summing_.problems().end());
+    problems_ = collectProblems(true);
+}
+
+std::vector<std::string> Session::exportBlockingProblems() {
+    auto problems = collectProblems(false);
+    // A range of leading silence can finish without rendering a graph block.
+    if (auto remote = offlineRemoteIssue(); !remote.empty())
+        problems.push_back(std::move(remote));
+    return problems;
+}
+
+std::vector<std::string> Session::collectProblems(bool includeUnavailable) {
+    auto problems = model_.problems;
+    const auto append = [&](const auto& found) {
+        problems.insert(problems.end(), found.begin(), found.end());
+    };
+    if (midi_) append(midi_->problems());
+    if (auto* c = clips()) {
+        if (includeUnavailable) c->appendPlaybackProblems(problems);
+        else c->appendExportBlockingProblems(problems);
+    }
+    append(sessionProblems_);
+    if (includeUnavailable) {
+        append(launchProblems_);
+        for (const auto& row : model_.devices) {
+            const auto* entry = entryFor(row.id);
+            if (entry && entry->placeholder && !entry->retired)
+                problems.push_back(deviceRef(row) + ": kept as a placeholder (ADR-0011): " + entry->error);
+        }
+    }
+    append(strips_.problems());
+    append(summing_.problems());
     // The program's own findings only when there is automation to find them in:
     // a project with a tempo ramp and no lanes has no automation problem.
     if (stripAutomation_ && stripAutomation_->program && !model_.automationLanes.empty()) {
-        const auto& found = stripAutomation_->program->problems();
-        problems_.insert(problems_.end(), found.begin(), found.end());
-        problems_.insert(problems_.end(), stripAutomation_->problems.begin(), stripAutomation_->problems.end());
+        append(stripAutomation_->program->problems());
+        append(stripAutomation_->problems);
     }
-    if (deviceAutomation_)
-        problems_.insert(problems_.end(), deviceAutomation_->problems.begin(), deviceAutomation_->problems.end());
-    problems_.insert(problems_.end(), deviceSourceProblems_.begin(), deviceSourceProblems_.end());
-    const std::vector<std::string>& fromGraph = graph_.problems();
-    problems_.insert(problems_.end(), fromGraph.begin(), fromGraph.end());
+    if (deviceAutomation_) {
+        append(deviceAutomation_->problems);
+        if (includeUnavailable) append(deviceAutomation_->waitingForPlugins);
+    }
+    append(deviceSourceProblems_);
+    if (includeUnavailable) append(placeholderAutomationProblems_);
+    append(graph_.problems());
+    return problems;
 }
 
 bool Session::parkedDevice(const rows::Device &device) const {
@@ -1299,6 +2054,27 @@ bool Session::parkedDevice(const rows::Device &device) const {
     return chain && chain->trackId &&
            (frozenSources_.contains(*chain->trackId) || frozenGroupChildren_.contains(*chain->trackId));
 }
+namespace {
+TempoRampSpan tempoSpan(const rows::TempoEvent& left, const rows::TempoEvent& right) {
+    return left.rampSpan.value_or(TempoRampSpan{left.posTicks, right.posTicks, left.bpm, right.bpm});
+}
+
+void appendAuthoredTempo(std::vector<rows::TempoEvent>& result,
+                         const std::vector<rows::TempoEvent>& authored, std::int64_t boundary) {
+    const auto next = std::upper_bound(authored.begin(), authored.end(), boundary,
+        [](auto tick, const auto& event) { return tick < event.posTicks; });
+    rows::TempoEvent resume{boundary, TempoMap::fromRows(authored).bpmAt(boundary), 0, 0};
+    if (next != authored.begin() && next != authored.end()) {
+        const auto& previous = *std::prev(next);
+        resume.curve = previous.curve;
+        resume.tension = previous.tension;
+        if (resume.curve != 0 && previous.posTicks != boundary) resume.rampSpan = tempoSpan(previous, *next);
+    }
+    result.push_back(resume);
+    result.insert(result.end(), next, authored.end());
+}
+}  // namespace
+
 std::vector<rows::TempoEvent> Session::playbackTempo(const rows::Model& model) const {
     if (performedTempo_.empty()) {
         if (spec_.externalTempoBpm) return {rows::TempoEvent{0, *spec_.externalTempoBpm, 0, 0}};
@@ -1308,16 +2084,15 @@ std::vector<rows::TempoEvent> Session::playbackTempo(const rows::Model& model) c
     if (authoredResumeAt_) {
         const auto boundary = *authoredResumeAt_;
         std::erase_if(result, [boundary](const auto& event) { return event.posTicks >= boundary; });
-        TempoMap authored;
-        for (const auto& event : model.tempo)
-            authored.events.push_back({event.posTicks, event.bpm, static_cast<int>(event.curve)});
-        result.push_back({boundary, authored.bpmAt(boundary), 0, 0});
-        for (const auto& event : model.tempo)
-            if (event.posTicks > boundary) result.push_back(event);
+        appendAuthoredTempo(result, model.tempo, boundary);
         if (result.size() > 4096)
             throw std::runtime_error("performed tempo history exceeds 4096 boundaries");
     }
     return result;
+}
+
+const std::vector<rows::TimeSignature>& Session::playbackSignatures(const rows::Model& model) const noexcept {
+    return performedSignatures_.empty() ? model.signatures : performedSignatures_;
 }
 bool Session::readPlayback(const Store &store) {
     try {
@@ -1325,7 +2100,10 @@ bool Session::readPlayback(const Store &store) {
         std::optional<SQLite::Transaction> read;
         if (sqlite3_get_autocommit(db.getHandle()) != 0)
             read.emplace(db, SQLite::TransactionBehavior::DEFERRED);
+        if (auto problem = store.essentialExtensionProblem(kSessionSchemaUserVersion); !problem.empty())
+            throw std::runtime_error(problem);
         model_ = rows::readModel(store);
+        manualTrackArms_ = readManualTrackArms(db);
         transportSettings_ = readTransportSettings(store);
         cueSettings_ = readCueSettings(store);
         // A malformed/stale cache never falls back to a different live sound.
@@ -1442,7 +2220,15 @@ bool Session::readPlayback(const Store &store) {
             return lane.ownerKind == "track" && frozenSources_.contains(lane.ownerId) &&
                    lane.paramRef == "input_gain";
         });
-        clipProject_ = readClipProject(store, playbackModel_);
+        std::erase_if(auditionedTakeLanes_, [&](const auto& selection) {
+            return frozenSources_.contains(selection.first) || frozenGroupChildren_.contains(selection.first) ||
+                   std::none_of(model_.lanes.begin(), model_.lanes.end(), [&](const auto& lane) {
+                return lane.trackId == selection.first && lane.id == selection.second &&
+                       lane.kind == "take" && !lane.muted;
+            });
+        });
+        playbackModel_.auditionedTakeLanes = auditionedTakeLanes_;
+        clipProject_ = readClipProject(store, playbackModel_, storedLaunchIncarnation_ != 0);
         if (read) read->commit();
         return true;
     } catch (const std::exception &e) {
@@ -1473,6 +2259,30 @@ void Session::observeKeyRoutes() {
     auto observed = appliedSource_.observe(routes);
     routes->subscription = std::move(observed.subscription);
     endpoint_->keyRoutes_ = std::move(routes);
+}
+
+struct Session::LaunchAudit final : AppliedObserver {
+    std::weak_ptr<const SessionEndpoint> endpoint;
+    AppliedSubscription subscription;
+
+    void committed(std::shared_ptr<const AppliedBatch> batch) override {
+        const auto session = endpoint.lock();
+        if (session && session->get() && session->get()->launchIncarnation() != 0)
+            (void)dispatchLaunchOperations(*session->get(), *batch);
+    }
+    void sourceInvalidated(const AppliedSource&, AppliedSourceInvalidation) override {
+        subscription.reset();
+    }
+};
+
+void Session::observeLaunchAudits(bool readOnly) {
+    launchAudit_.reset();
+    if (readOnly || !spec_.performanceState || spec_.exporting || spec_.launchAudio)
+        return;
+    auto audit = std::make_shared<LaunchAudit>();
+    audit->endpoint = endpoint_;
+    audit->subscription = std::move(appliedSource_.observe(audit).subscription);
+    launchAudit_ = std::move(audit);
 }
 
 std::optional<bool> Session::refreshDeviceKeys(const Store& store, const std::shared_ptr<const std::vector<std::uint8_t>>& image) {
@@ -1601,17 +2411,21 @@ std::optional<bool> Session::refreshDeviceKeys(const Store& store, const std::sh
 }
 
 bool Session::load(const Store& store, DeviceLoader loader, SessionSpec spec) {
-    if (!prepareLoad(store, std::move(loader), spec, false)) return false;
+    if (!prepareLoad(store, std::move(loader), spec, LoadMode::synchronous)) return false;
     while (pendingLoad_->next < pendingLoad_->deviceRows.size())
         if (!loadNextDevice(store)) return false;
     return finishLoad(store);
 }
 
 bool Session::beginLoad(const Store& store, DeviceLoader loader, SessionSpec spec) {
-    return prepareLoad(store, std::move(loader), spec, true);
+    return prepareLoad(store, std::move(loader), spec, LoadMode::current);
 }
 
-bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec spec, bool staged) {
+bool Session::beginLoadFromSnapshot(const Store& store, DeviceLoader loader, SessionSpec spec) {
+    return prepareLoad(store, std::move(loader), spec, LoadMode::borrowedSnapshot);
+}
+
+bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec spec, LoadMode mode) {
     if(audio::onAudioThread)return false;
     error_.clear();
     if (loaded_ || pendingLoad_) {
@@ -1620,10 +2434,31 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
         error_ = "a project is already loaded in this session";
         return false;
     }
+    launchAudioDriver_.reset();
+    storedLaunchIncarnation_ = 0;
     if(spec.externalTempoBpm && (!spec.performanceState || !std::isfinite(*spec.externalTempoBpm) ||
        *spec.externalTempoBpm<20 || *spec.externalTempoBpm>999)) {
         error_="external tempo needs a performance generation and finite 20..999 BPM";
         return false;
+    }
+    const bool borrowedSnapshot = mode == LoadMode::borrowedSnapshot;
+    if (borrowedSnapshot && (!store.readOnly() || sqlite3_get_autocommit(store.db().getHandle()) != 0)) {
+        error_ = "offline loading needs a read-only project snapshot transaction";
+        return false;
+    }
+    if (spec.launchAudio && spec.performanceState && !spec.exporting) {
+        if (spec.launchAudio->stored()) {
+            error_ = "stored launch media has a private driver and cannot be injected";
+            return false;
+        }
+        if (!spec.launchAudio->supportsRate(spec.sampleRate)) {
+            error_ = "Session clip PCM rate differs from the session rate";
+            return false;
+        }
+        launchAudioDriver_ = std::make_unique<LaunchAudioDriver>(spec.launchAudio->view().tracks.size());
+    } else if (spec.performanceState && !spec.exporting && store.db().tableExists("clip_slots")) {
+        launchAudioDriver_ = std::make_unique<LaunchAudioDriver>(kMaximumStoredLaunchTracks);
+        storedLaunchIncarnation_ = nextLaunchIncarnation.fetch_add(1, std::memory_order_relaxed);
     }
     loader_ = std::move(loader);
     appliedSource_ = adi::appliedSource(store);
@@ -1631,8 +2466,8 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
     // A staged open may yield to another owner turn. Synchronous load uses
     // the coherent playback image read in readPlayback, including a caller's
     // pinned transaction when present.
-    const auto revision = staged ? gesture::detail::storeWriteStamp(store) : std::nullopt;
-    if (staged && !revision) {
+    const auto revision = mode == LoadMode::current ? gesture::detail::storeWriteStamp(store) : std::nullopt;
+    if (mode == LoadMode::current && !revision) {
         error_ = "cannot capture the project revision for opening";
         return false;
     }
@@ -1659,6 +2494,7 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
     pending->owner = std::this_thread::get_id();
     pending->stamp = revision;
     pending->sequence = sequence;
+    pending->borrowedSnapshot = borrowedSnapshot;
     pending->deviceRows.reserve(model_.devices.size());
     for (std::size_t index = 0; index < model_.devices.size(); ++index)
         if (!parkedDevice(model_.devices[index])) pending->deviceRows.push_back(index);
@@ -1688,6 +2524,11 @@ bool Session::checkLoadRevision(const Store& store) {
     }
     auto& pending = *pendingLoad_;
     if (pending.owner != std::this_thread::get_id() || pending.failed) return false;
+    if (pending.borrowedSnapshot && sqlite3_get_autocommit(store.db().getHandle()) != 0) {
+        pending.failed = true;
+        error_ = "the offline project snapshot ended during loading";
+        return false;
+    }
     if (pending.store != &store || !appliedSource_.sameConnection(adi::appliedSource(store)) ||
         (pending.stamp && (appliedSource_.sequence() != pending.sequence ||
                            gesture::detail::storeWriteStamp(store) != pending.stamp))) {
@@ -1703,8 +2544,8 @@ bool Session::loadNextDevice(const Store& store) {
     auto& pending = *pendingLoad_;
     if (pending.next == pending.deviceRows.size()) return true;
     try {
-        // SDK construction and state restoration stay on the owner. Leave
-        // no SQLite transaction open across a yield between devices.
+        // SDK construction and state restoration stay on the owner. Only
+        // offline loads hold a caller-owned read transaction across turns.
         resolveOne(store, model_.devices[pending.deviceRows[pending.next]]);
         if (!checkLoadRevision(store)) return false;
         ++pending.next;
@@ -1737,6 +2578,7 @@ bool Session::finishLoad(const Store& store) {
             return false;
         }
         appliedSequence_ = pending.stamp ? pending.sequence : appliedSource_.sequence();
+        observeLaunchAudits(store.readOnly());
         pendingLoad_.reset();
         return true;
     } catch (const std::exception& exception) {
@@ -1776,11 +2618,13 @@ std::map<std::pair<std::int64_t, std::string>, double> paramValues(const rows::M
     std::map<std::pair<std::int64_t, std::string>, double> v;
     std::set<std::int64_t> clapRefs, clapDevices;
     for (const auto& reference : m.pluginRefs) if (reference.format == "clap") clapRefs.insert(reference.id);
-    for (const auto& item : m.devices)
+    for (const auto& item : m.devices) {
         if (item.pluginRefId && clapRefs.contains(*item.pluginRefId)) clapDevices.insert(item.id);
+        v[{item.id, std::string(kDeviceActivatorParamRef)}] = item.enabled ? 1.0 : 0.0;
+    }
     for (const rows::PluginParam& p : m.pluginParams) {
         const auto ref = automationParamRef(clapDevices.contains(p.deviceId) ? "clap" : "",p.paramId);
-        if (ref) v[{p.deviceId,*ref}] = p.normalized;
+        if (ref && *ref != kDeviceActivatorParamRef) v[{p.deviceId,*ref}] = p.normalized;
     }
     return v;
 }
@@ -1821,12 +2665,19 @@ std::optional<bool> Session::refreshLocalEdit(const Store& store, const ProjectV
         !frozenSources_.empty() || !frozenGroupChildren_.empty()) return {};
     const auto timing = std::dynamic_pointer_cast<const TimingView>(devices_.rebuildSpec().transportState);
     if (!timing) return {};
+    if (!playbackModel_.controllers.empty() &&
+        std::any_of(timing->midiInputRoutes.begin(), timing->midiInputRoutes.end(),
+                    [](const auto& route) { return route.authoredPitchChase != nullptr; })) {
+        // With controller material the MIDI compiler replaces every source.
+        // An Auto route in this timing view still points at its old source's pitch chase.
+        return {};
+    }
     const auto byId = [&](const rows::Clip& clip) { return clip.id == delta->id && clip.kind == "midi"; };
     const auto authored = std::find_if(model_.clips.begin(), model_.clips.end(), byId);
     if (authored == model_.clips.end()) return {};
     if (delta->kind == Kind::MidiPlacement && spec_.performanceState && !spec_.exporting &&
         std::any_of(model_.tracks.begin(), model_.tracks.end(), [&](const rows::Track& track) {
-            return (track.id == delta->fromTrack || track.id == delta->toTrack) && track.recordArmed &&
+            return (track.id == delta->fromTrack || track.id == delta->toTrack) && recordArmed(track) &&
                    track.monitorMode == 2 && (track.kind == "midi" || track.kind == "instrument");
         })) {
         // Auto monitoring copies the Arrangement ranges into the audio
@@ -1865,7 +2716,7 @@ std::optional<bool> Session::refreshLocalEdit(const Store& store, const ProjectV
             authoredNotes = candidate.notes;
         }
         auto midi = std::make_shared<MidiClips>(candidate, transport_, spec_.sampleRate, midiState_,
-            eventPathFor(model_), clipNoteExpressions(*clipProject_), midi_.get(), affected);
+            eventPathFor(model_, *timing), clipNoteExpressions(*clipProject_), midi_.get(), affected);
         if (!view.storeCurrent(store)) return {};
         if (!devices_.publishSources(candidate, playbackSources(clips_.get(), midi.get(), timing))) return {};
         // The graph now owns the affected MIDI sources and the old timing.
@@ -1905,7 +2756,10 @@ bool Session::refresh(const Store& store) {
     // switch kept its stamp and has landed in the old file first (PD06-SAVEAS-GUARD).
     if (replaced) recordingProject_ = recordingIdentity(store);
     if (replaced && !store.readOnly()) observeKeyRoutes();
-    if(!store.readOnly() && !isGestureCommittedRefresh(gestureRuntime_)) {
+    // The Session is already registered on this connection. A committed
+    // scene audit may rebuild its clock during read-only observer delivery.
+    const bool sceneAuditRefresh = !replaced && externalPublishGuard_ && adi::detail::appliedDispatchActive(store);
+    if(!store.readOnly() && !sceneAuditRefresh && !isGestureCommittedRefresh(gestureRuntime_)) {
         const auto registered=gesture::detail::registerSessionEndpoint(appliedSource_,endpoint_);
         if(!registered.ok()) {error_=registered.message;return false;}
     }
@@ -1948,7 +2802,9 @@ bool Session::refresh(const Store& store) {
         const std::map<std::pair<std::int64_t, std::string>, double> paramsAfter = paramValues(model_);
         for (const auto& [key, laneId] : deviceAutomation_->laneFor) {
             if (overridden_.count(laneId) || writingAutomation_.count(laneId)) continue;
-            if (knownNonAutomatable(instanceFor(key.first),key.second,true)) continue;
+            if (key.second == kDeviceActivatorParamRef) {
+                if (!deviceActivatorAvailable(key.first)) continue;
+            } else if (knownNonAutomatable(instanceFor(key.first),key.second,true)) continue;
             const auto b = paramsBefore.find(key);
             const auto a = paramsAfter.find(key);
             const bool had = b != paramsBefore.end(), has = a != paramsAfter.end();
@@ -1959,8 +2815,48 @@ bool Session::refresh(const Store& store) {
     retireDepartedRows();
     syncFlags();
     const bool rebuilt = rebuild();
-    if (rebuilt) appliedSequence_ = appliedSource_.sequence();
+    if (rebuilt) {
+        appliedSequence_ = appliedSource_.sequence();
+        if (replaced)
+            observeLaunchAudits(store.readOnly());
+    }
     return rebuilt;
+}
+
+bool Session::sceneClockPending() const noexcept {
+    return launchAudioDriver_ && preparedScene_ && preparedScene_->token > launchAudioDriver_->performedSceneToken();
+}
+
+bool Session::auditionTakeLane(const Store& store, std::int64_t track, std::int64_t lane) {
+    if (audio::onAudioThread)
+        return false;
+    if (!loaded_ || gestureHoldsExternalTempo(gestureRuntime_)) {
+        error_ = "take audition needs an open session with no active gesture";
+        return false;
+    }
+    if (lane != 0 && (frozenSources_.contains(track) || frozenGroupChildren_.contains(track) ||
+        std::none_of(model_.lanes.begin(), model_.lanes.end(), [track, lane](const auto& candidate) {
+            return candidate.trackId == track && candidate.id == lane && candidate.kind == "take" && !candidate.muted;
+        }))) {
+        error_ = "that take lane cannot be auditioned";
+        return false;
+    }
+    const auto previous = auditionedTakeLanes_.find(track);
+    const auto prior = previous != auditionedTakeLanes_.end() ? previous->second : 0;
+    if (prior == lane)
+        return true;
+    if (lane != 0)
+        auditionedTakeLanes_[track] = lane;
+    else
+        auditionedTakeLanes_.erase(track);
+    if (refresh(store))
+        return true;
+    if (prior != 0)
+        auditionedTakeLanes_[track] = prior;
+    else
+        auditionedTakeLanes_.erase(track);
+    playbackModel_.auditionedTakeLanes = auditionedTakeLanes_;
+    return false;
 }
 
 bool Session::setExternalTempo(const Store& store, std::optional<double> bpm,
@@ -1975,11 +2871,16 @@ bool Session::setExternalTempo(const Store& store, std::optional<double> bpm,
         error_ = "external tempo waits for the active gesture";
         return false;
     }
+    if (sceneClockPending()) {
+        error_ = "external tempo waits for the committed Session scene boundary";
+        return false;
+    }
     auto previousPlayback = playbackModel_;
     auto previousProject = clipProject_;
     const auto previousBpm = spec_.externalTempoBpm;
     auto previousHistory = performedTempo_;
     const auto previousResume = authoredResumeAt_;
+    auto previousBanks = std::exchange(sceneTempoBanks_, std::nullopt);
     spec_.externalTempoBpm = bpm;
     performedTempo_.clear();
     authoredResumeAt_.reset();
@@ -1998,6 +2899,7 @@ bool Session::setExternalTempo(const Store& store, std::optional<double> bpm,
         spec_.externalTempoBpm = previousBpm;
         performedTempo_ = std::move(previousHistory);
         authoredResumeAt_ = previousResume;
+        sceneTempoBanks_ = std::move(previousBanks);
     }
     return ok;
 }
@@ -2005,6 +2907,18 @@ bool Session::setExternalTempo(const Store& store, std::optional<double> bpm,
 bool Session::setExternalTempoAt(const Store& store, std::optional<double> bpm, std::int64_t tick,
                                  const std::function<bool()>& publishGuard) {
     if (audio::onAudioThread) return false;
+    if (sceneClockPending()) {
+        error_ = "external tempo waits for the committed Session scene boundary";
+        return false;
+    }
+    auto previousBanks = std::exchange(sceneTempoBanks_, std::nullopt);
+    if (applyPerformedTempoAt(store, bpm, tick, publishGuard)) return true;
+    sceneTempoBanks_ = std::move(previousBanks);
+    return false;
+}
+
+bool Session::applyPerformedTempoAt(const Store& store, std::optional<double> bpm, std::int64_t tick,
+                                    const std::function<bool()>& publishGuard) {
     if (!loaded_ || !spec_.performanceState || tick < 0 ||
         (bpm && (!std::isfinite(*bpm) || *bpm < 20 || *bpm > 999))) {
         error_ = "performed tempo needs a loaded performance session, nonnegative tick and finite 20..999 BPM";
@@ -2014,19 +2928,18 @@ bool Session::setExternalTempoAt(const Store& store, std::optional<double> bpm, 
         error_ = "external tempo waits for the active gesture";
         return false;
     }
-    std::vector<rows::TempoEvent> candidate;
-    for (const auto& event : playbackModel_.tempo)
-        if (event.posTicks < tick) candidate.push_back(event);
-    if (candidate.empty() && tick > 0) candidate.push_back({0, 120, 0, 0});
-    if (bpm) candidate.push_back({tick, *bpm, 0, 0});
-    else {
-        TempoMap authored;
-        for (const auto& event : model_.tempo)
-            authored.events.push_back({event.posTicks, event.bpm, static_cast<int>(event.curve)});
-        candidate.push_back({tick, authored.bpmAt(tick), 0, 0});
-        for (const auto& event : model_.tempo)
-            if (event.posTicks > tick) candidate.push_back(event);
+    const auto split = std::lower_bound(playbackModel_.tempo.begin(), playbackModel_.tempo.end(), tick,
+        [](const auto& event, auto at) { return event.posTicks < at; });
+    std::vector<rows::TempoEvent> candidate(playbackModel_.tempo.begin(), split);
+    if (!candidate.empty() && split != playbackModel_.tempo.end() && candidate.back().curve != 0)
+        candidate.back().rampSpan = tempoSpan(candidate.back(), *split);
+    if (candidate.empty() && tick > 0) {
+        // Before the first stored point the shared clock holds its BPM.
+        const auto firstBpm = TempoMap::fromRows(playbackModel_.tempo).bpmAt(0);
+        candidate.push_back({0, firstBpm, 0, 0});
     }
+    if (bpm) candidate.push_back({tick, *bpm, 0, 0});
+    else appendAuthoredTempo(candidate, model_.tempo, tick);
     if (candidate.size() > 4096) {
         error_ = "performed tempo history exceeds 4096 boundaries";
         return false;
@@ -2056,6 +2969,340 @@ bool Session::setExternalTempoAt(const Store& store, std::optional<double> bpm, 
         authoredResumeAt_ = previousResume;
     }
     return ok;
+}
+
+bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::int64_t tick, float velocity) {
+    if (audio::onAudioThread) return false;
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    const auto* clock = timing && timing->launchAudio ? timing->launchAudio->sceneClock(scene) : nullptr;
+    if (!loaded_ || !launchAudioDriver_ || !clock || !appliedSource_.sameConnection(adi::appliedSource(store)) ||
+        tick < 0 || !std::isfinite(velocity) || velocity < 0.0f || velocity > 1.0f ||
+        gestureHoldsExternalTempo(gestureRuntime_)) {
+        error_ = "a committed launch needs a loaded scene clock, project, boundary and normalized velocity";
+        return false;
+    }
+    if (sceneClockPending()) {
+        error_ = "wait for the committed Session scene boundary";
+        return false;
+    }
+    const auto grid = timing->settings.launchQuantization.value_or(timing->launchAudio->globalQuantization());
+    const auto sample = timing->sampleForTick(tick);
+    const auto arrangementLoops = [&](const DriverClock& position) {
+        return position.loopEnd > position.loopBegin ||
+            (timing->settings.hasLoop && timing->settings.loopEnabled && position.sample < timing->loopEnd);
+    };
+    DriverClock origin;
+    if (launch_quantize::nextGridTick(tick, grid, timing->signatures) != tick ||
+        sample == std::numeric_limits<std::int64_t>::max() || !readDriverClock(origin) ||
+        origin.sample > sample || arrangementLoops(origin)) {
+        error_ = "the Session scene boundary must be reachable on the current Global grid without an Arrangement loop";
+        return false;
+    }
+    const auto bpm = clock->bpm;
+    auto signature = clock->signature;
+    auto nextBanks = sceneTempoBanks_;
+    const auto hasAudio = [&](const rows::Clip& clip) {
+        return clip.kind == "audio" && !clip.muted && timing->launchAudio->hasTrack(clip.trackId);
+    };
+    const auto followsSceneTempo = [&](const LaunchAudioProject& project) {
+        return project.stored() && std::ranges::all_of(model_.slotClips, [&](const rows::Clip& clip) {
+            if (!hasAudio(clip)) return true;
+            const auto* source=project.clip(clip.id);
+            return source && source->followsTempo();
+        });
+    };
+    bool keepStreamingBank = false;
+    bool missingWorkerLegato = false;
+    std::vector<std::int64_t> workerLegatoTargets;
+    constexpr auto legatoReadinessError = "a tempo scene needs the Legato R3 target's complete bounded playback window";
+    const LaunchAudioProject* mixedBefore = nullptr;
+    std::vector<std::int64_t> continuingWarp;
+    std::vector<std::int64_t> retainedWarp;
+    std::vector<std::int64_t> retainedPinned;
+    std::vector<std::int64_t> retainedNative;
+    std::vector<std::int64_t> nativeTracks;
+    bool changedNative = false;
+    bool missingNative = false;
+    std::optional<std::int64_t> missingWarp;
+    std::optional<std::int64_t> changedWarp;
+    std::optional<std::int64_t> missingPin;
+    std::optional<std::int64_t> changedPin;
+    if (bpm && tick > 0) {
+        const auto& before = timing->launchAudio->mediaAt(sample - 1);
+        if ((*bpm != before->bpm() || *bpm != timing->tempo.bpmAt(tick)) &&
+            std::ranges::any_of(model_.slotClips, hasAudio)) {
+            keepStreamingBank = followsSceneTempo(*before);
+            if (keepStreamingBank) {
+                // The performed clock carries the same prefix and the new
+                // tempo after the scene. Resident Warp keeps its source
+                // phase and run identity on that clock.
+                nextBanks.reset();
+            } else {
+                const auto view = before->view();
+                const auto continuesWarp = [&](std::int64_t id) {
+                    const auto* source = before->clip(id);
+                    if (!source || !source->followsTempo()) return false;
+                    continuingWarp.push_back(id);
+                    return true;
+                };
+                const auto needsRestart = [&](const rows::Clip& clip) {
+                    if (!hasAudio(clip)) return false;
+                    const auto cell = std::ranges::find_if(view.slots, [&](const LaunchSlot& slot) {
+                        return slot.track == clip.trackId && slot.scene == scene;
+                    });
+                    if (cell == view.slots.end()) return false;
+                    if (!cell->clip) {
+                        if (cell->hasStop) return false;
+                        const auto old = std::ranges::find(view.slots,clip.id,&LaunchSlot::clip);
+                        if (old != view.slots.end() && old->physicalFrames > 0 && before->clip(clip.id) &&
+                            (!pinnedLegatoLoop(*old) || hasCompletePhysicalWindow(*before,*old))) {
+                            retainedPinned.push_back(clip.id);
+                            return false;
+                        }
+                        if (old != view.slots.end() && unpinnedNativeOneShot(*before,*old)) {
+                            retainedNative.push_back(clip.id);
+                            nativeTracks.push_back(clip.trackId);
+                            return false;
+                        }
+                        if (!continuesWarp(clip.id)) return true;
+                        retainedWarp.push_back(clip.id);
+                        return false;
+                    }
+                    if (!cell->legato) return false;
+                    if (continuesWarp(cell->clip)) return false;
+                    if (pinnedLegatoTarget(*cell,scene)) return !hasCompletePhysicalWindow(*before,*cell);
+                    const auto* target = before->clip(cell->clip);
+                    if (!target || target->latencySamples() == 0) return true;
+                    if (!target->allWorkerPhasesPrimed()) {
+                        missingWorkerLegato = true;
+                        return true;
+                    }
+                    if (std::ranges::find(workerLegatoTargets,cell->clip) == workerLegatoTargets.end())
+                        workerLegatoTargets.push_back(cell->clip);
+                    return false;
+                };
+                const auto since = sceneTempoBanks_ ? sceneTempoBanks_->tick : 0;
+                if (!before->stored() || (since && origin.sample < timing->sampleForTick(since)) ||
+                    std::ranges::any_of(timing->tempo.events, [&](const TempoEvent& event) {
+                        return event.posTicks > since && event.posTicks < tick && event.bpm != before->bpm();
+                    }) || std::ranges::any_of(model_.slotClips, needsRestart)) {
+                    error_ = missingWorkerLegato ? legatoReadinessError :
+                        "a tempo scene needs fixed-tempo source audio and a Stop or non-legato clip on each audio track";
+                    return false;
+                }
+                std::ranges::sort(continuingWarp);
+                const auto uniqueEnd = std::unique(continuingWarp.begin(),continuingWarp.end());
+                continuingWarp.erase(uniqueEnd,continuingWarp.end());
+                // Retain clock history for ordinary resident clips. A paged,
+                // continuing Warp, worker, or physical Legato run instead
+                // needs the exact outgoing source and phase across the cut.
+                const bool retainHistory = !before->hasPagedAudio() && continuingWarp.empty() &&
+                    workerLegatoTargets.empty() && retainedPinned.empty() &&
+                    std::ranges::none_of(view.slots, [&](const LaunchSlot& slot) { return pinnedLegatoTarget(slot,scene); });
+                if (!nativeTracks.empty()) {
+                    if (launchAudioDriver_->sourceEditReserved()) {
+                        error_ = "a tempo scene cannot retain a clip while a live source replacement is reserved";
+                        return false;
+                    }
+                    LaunchStatusHeader status;
+                    if (!launchAudioDriver_->regionEditsSettled(status,nativeTracks)) {
+                        std::vector<LaunchTrackStatus> tracks(kMaximumStoredLaunchTracks);
+                        if (!readLaunchStatus(tracks,status) || status.incarnation != before->incarnation() ||
+                            !launchAudioDriver_->regionEditsSettled(status,nativeTracks) ||
+                            std::ranges::any_of(std::span(tracks).first(status.trackCount),[&](const auto& track) {
+                                return track.hasLiveRegion && before->clip(track.clip) &&
+                                    std::ranges::find(nativeTracks,track.track) != nativeTracks.end();
+                            })) {
+                            error_ = "a tempo scene needs unedited playback bounds on retained Session clips";
+                            return false;
+                        }
+                    }
+                }
+                if (retainHistory) {
+                    auto periods = nextBanks && !nextBanks->periods.empty() && nextBanks->periods.front().posTicks == 0
+                        ? nextBanks->periods : std::vector<TempoEvent>{{since,before->bpm(),0}};
+                    periods.push_back({tick,*bpm,0});
+                    nextBanks = SceneTempoBanks{{},tick,*bpm,{},std::move(periods)};
+                } else {
+                    mixedBefore = before.get();
+                    nextBanks = SceneTempoBanks{before,tick,*bpm,continuingWarp,{}};
+                }
+            }
+        }
+    } else if (bpm) {
+        nextBanks.reset();
+    }
+    // The candidate already carries this exact scene action. Publication is
+    // the only admission point: a full audit queue cannot orphan the clock.
+    const auto maxFrames = timing->spec.maxFrames;
+    const std::function<bool()> guard = [&] {
+        // A ratio or memory bound in the retimed clock may refuse a source.
+        // Leave the old graph playing rather than publish an incomplete bank.
+        if (keepStreamingBank && (!storedLaunchProject_ || !followsSceneTempo(*storedLaunchProject_))) return false;
+        if (std::ranges::any_of(workerLegatoTargets,[&](const auto id) {
+                const auto* target = storedLaunchProject_ ? storedLaunchProject_->clip(id) : nullptr;
+                return !target || !target->allWorkerPhasesPrimed();
+            })) {
+            missingWorkerLegato = true;
+            return false;
+        }
+        for (const auto id : continuingWarp) {
+            const auto* target = storedLaunchProject_ ? storedLaunchProject_->clip(id) : nullptr;
+            if (!target || !target->allWarpPhasesPrimed()) {
+                missingWarp = id;
+                return false;
+            }
+        }
+        if (mixedBefore && !retainedNative.empty()) {
+            changedNative = !timing->launchSource || !storedLaunchSource_ ||
+                !sameLaunchSource(*timing->launchSource,*storedLaunchSource_) || !launchFilesCurrent(*storedLaunchSource_);
+            if (changedNative || !storedLaunchProject_) return false;
+            const auto from = mixedBefore->view();
+            const auto to = storedLaunchProject_->view();
+            for (const auto id : retainedNative) {
+                const auto oldSlot = std::ranges::find(from.slots,id,&LaunchSlot::clip);
+                if (oldSlot == from.slots.end() || !sameNativeOneShotWindow(*mixedBefore,*oldSlot,*storedLaunchProject_,
+                        sceneCell(to,oldSlot->track,oldSlot->scene))) {
+                    missingNative = true;
+                    return false;
+                }
+            }
+        }
+        if (mixedBefore && (!retainedWarp.empty() || !retainedPinned.empty())) {
+            const auto before = mixedBefore->view().slots;
+            const auto after = storedLaunchProject_ ? storedLaunchProject_->view().slots : std::span<const LaunchSlot>{};
+            // No Stop may retain any slot on this track after a queued or
+            // Follow action. Its live gain belongs to the old source baseline.
+            const bool sameBank = timing->launchSource && storedLaunchSource_ &&
+                sameStoredLaunchSources(*timing->launchSource,*storedLaunchSource_);
+            if (!retainedPinned.empty() && !sameBank) {
+                changedPin = retainedPinned.front();
+                return false;
+            }
+            for (const auto id : retainedPinned) {
+                const auto oldSlot = std::ranges::find(before,id,&LaunchSlot::clip);
+                const auto newSlot = std::ranges::find(after,id,&LaunchSlot::clip);
+                const auto* oldSource = mixedBefore->clip(id);
+                const auto* newSource = storedLaunchProject_ ? storedLaunchProject_->clip(id) : nullptr;
+                if (oldSlot == before.end() || newSlot == after.end() || !oldSource || !newSource ||
+                    !samePhysicalWindow(*oldSlot,*newSlot) || oldSource->pageReader() != newSource->pageReader() ||
+                    (pinnedLegatoLoop(*oldSlot) && !hasCompletePhysicalWindow(*storedLaunchProject_,*newSlot))) {
+                    missingPin = id;
+                    return false;
+                }
+            }
+            for (const auto id : retainedWarp) {
+                const auto oldSlot = std::ranges::find(before,id,&LaunchSlot::clip);
+                const auto newSlot = std::ranges::find(after,id,&LaunchSlot::clip);
+                if (oldSlot == before.end() || newSlot == after.end() ||
+                    oldSlot->track != newSlot->track || oldSlot->startTick != newSlot->startTick ||
+                    oldSlot->endTick != newSlot->endTick || oldSlot->loopStartTick != newSlot->loopStartTick ||
+                    oldSlot->loopEndTick != newSlot->loopEndTick) {
+                    missingWarp = id;
+                    return false;
+                }
+                if (!sameBank && (!timing->launchSource || !storedLaunchSource_ ||
+                    !sameStoredWarpSource(*timing->launchSource,*storedLaunchSource_,id))) {
+                    changedWarp = id;
+                    return false;
+                }
+            }
+        }
+        DriverClock latest;
+        return readDriverClock(latest) && latest.revision == origin.revision && latest.sample <= sample &&
+            !arrangementLoops(latest) && (!latest.playing || sample - latest.sample >= maxFrames);
+    };
+    const auto previousScene = preparedScene_;
+    const auto previousBanks = sceneTempoBanks_;
+    auto previousSignatures = performedSignatures_;
+    auto previousClock = SceneClockRollback{performedTempo_, previousSignatures, previousBanks,
+        spec_.externalTempoBpm, authoredResumeAt_};
+    auto staged = std::make_shared<const PreparedSceneLaunch>(PreparedSceneLaunch{scene, tick, velocity,
+        ++preparedSceneToken_, bpm.value_or(0), signature ? static_cast<std::int32_t>(signature->numerator) : 0,
+        signature ? static_cast<std::int32_t>(signature->denominator) : 0});
+    if (signature) {
+        auto meters = timing->signatures;
+        std::erase_if(meters, [&](const rows::TimeSignature& event) { return event.posTicks >= tick; });
+        signature->posTicks = tick;
+        meters.push_back(*signature);
+        performedSignatures_ = std::move(meters);
+    }
+    preparedScene_ = std::move(staged);
+    sceneTempoBanks_ = std::move(nextBanks);
+    bool admitted = false;
+    if (bpm)
+        admitted = applyPerformedTempoAt(store, bpm, tick, guard);
+    else {
+        primeExternalAt_ = tick;
+        primeExternalFollowDriver_ = true;
+        externalPublishGuard_ = &guard;
+        try { admitted = refresh(store); }
+        catch (const std::exception& failure) { error_ = failure.what(); }
+        catch (...) { error_ = "Session scene meter preparation failed"; }
+        externalPublishGuard_ = nullptr;
+        primeExternalAt_.reset();
+    }
+    if (!admitted) {
+        performedSignatures_ = std::move(previousSignatures);
+        preparedScene_ = previousScene;
+        sceneTempoBanks_ = previousBanks;
+        if (missingWorkerLegato) error_ = legatoReadinessError;
+        else if (changedNative) error_ = "a Session scene clock needs its current launch source image";
+        else if (missingNative) error_ = "a retained Session clip needs the same native frame window across tempo banks";
+        else if (missingWarp) error_ = "Session clips#" + std::to_string(*missingWarp) +
+                                       ": a continuing tempo scene needs the same Warp region and warm source pages";
+        else if (changedWarp) error_ = "Session clips#" + std::to_string(*changedWarp) +
+                                       ": No Stop needs unchanged Warp source audio and clip gain at the scene tempo";
+        else if (missingPin) error_ = "Session clips#" + std::to_string(*missingPin) +
+                                      ": No Stop needs the same physical region and ready unwarped source";
+        else if (changedPin) error_ = "Session clips#" + std::to_string(*changedPin) +
+                                      ": No Stop needs unchanged unwarped source audio and clip gain at the scene tempo";
+        else if (keepStreamingBank && storedLaunchProject_ && !followsSceneTempo(*storedLaunchProject_) && !launchProblems_.empty())
+            error_ = launchProblems_.front();
+    } else sceneClockRollback_ = std::move(previousClock);
+    return admitted;
+}
+
+bool Session::cancelPreparedScene(const Store& store, std::int64_t scene) {
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    if (!timing || !sceneClockRollback_ || !preparedScene_ || preparedScene_->scene != scene) return false;
+    const auto staged = preparedScene_;
+    const auto sample = timing->sampleForTick(staged->tick);
+    const auto maxFrames = timing->spec.maxFrames;
+    DriverClock origin;
+    if (!readDriverClock(origin)) return false;
+    const std::function<bool()> guard = [&] {
+        DriverClock latest;
+        return launchAudioDriver_->performedSceneToken() < staged->token && readDriverClock(latest) &&
+            latest.revision == origin.revision && latest.sample <= sample &&
+            (!latest.playing || sample - latest.sample >= maxFrames);
+    };
+    if (!guard()) return false;
+    auto& prior = *sceneClockRollback_;
+    performedTempo_.swap(prior.tempo);
+    performedSignatures_.swap(prior.signatures);
+    std::swap(sceneTempoBanks_, prior.banks);
+    std::swap(spec_.externalTempoBpm, prior.externalBpm);
+    std::swap(authoredResumeAt_, prior.authoredResume);
+    preparedScene_.reset();
+    primeExternalAt_ = staged->tick;
+    primeExternalFollowDriver_ = true;
+    externalPublishGuard_ = &guard;
+    bool canceled = false;
+    try { canceled = refresh(store); }
+    catch (const std::exception& failure) { error_ = failure.what(); }
+    catch (...) { error_ = "Session scene cancellation failed"; }
+    externalPublishGuard_ = nullptr;
+    primeExternalAt_.reset();
+    if (!canceled) {
+        performedTempo_.swap(prior.tempo);
+        performedSignatures_.swap(prior.signatures);
+        std::swap(sceneTempoBanks_, prior.banks);
+        std::swap(spec_.externalTempoBpm, prior.externalBpm);
+        std::swap(authoredResumeAt_, prior.authoredResume);
+        preparedScene_ = staged;
+    } else sceneClockRollback_.reset();
+    return canceled;
 }
 
 void Session::setSourcesFor(SourceFn fn) { sources_ = std::move(fn); }
@@ -2265,6 +3512,7 @@ void Session::attachTaps() {
 
 void Session::bindDeviceSources() {
     deviceSourceProblems_.clear();
+    placeholderAutomationProblems_.clear();
     std::set<std::int64_t> attached;
     for (Entry& e : entries_) {
         device::DeviceNode& node = devices_.nodeAt(e.hostIndex);
@@ -2280,7 +3528,7 @@ void Session::bindDeviceSources() {
         if (source != nullptr) {
             attached.insert(e.deviceId);
             if (e.placeholder)
-                deviceSourceProblems_.push_back("devices#" + std::to_string(e.deviceId) +
+                placeholderAutomationProblems_.push_back("devices#" + std::to_string(e.deviceId) +
                                                 ": a placeholder; its automation waits for the plug-in");
         }
     }
@@ -2329,14 +3577,34 @@ bool Session::reenableAutomation(std::int64_t laneId) {
     return rebuild();
 }
 
+bool Session::deviceActivatorAvailable(std::int64_t deviceId) const noexcept {
+    return resolvedAutomationDevice(deviceId, model_, true) != nullptr;
+}
+
+std::optional<bool> Session::deviceActivatorPlaying(std::int64_t deviceId) const noexcept {
+    if (!deviceAutomation_) return std::nullopt;
+    const auto source = deviceAutomation_->byDevice.find(deviceId);
+    return source == deviceAutomation_->byDevice.end() ? std::nullopt : source->second->playingEnabled();
+}
+
+bool Session::overrideDeviceActivator(std::int64_t deviceId) {
+    if (!deviceAutomation_ || !deviceActivatorAvailable(deviceId)) return true;
+    const auto lane = deviceAutomation_->laneFor.find({deviceId, std::string(kDeviceActivatorParamRef)});
+    if (lane == deviceAutomation_->laneFor.end() || overridden_.contains(lane->second) ||
+        writingAutomation_.contains(lane->second)) return true;
+    overridden_.insert(lane->second);
+    return rebuild();
+}
+
 bool Session::overrideDeviceAutomation(std::int64_t deviceId, const std::string& paramId) {
     if (!deviceAutomation_) return true;
     const auto* instance = instanceFor(deviceId);
     if (knownNonAutomatable(instance,paramId,false)) return true;
     const auto ref = automationParamRef(instance ? instance->identity().format : "",paramId);
-    if (!ref) return true;
+    if (!ref || *ref == kDeviceActivatorParamRef) return true;
     const auto lane = deviceAutomation_->laneFor.find({deviceId,*ref});
-    if (lane == deviceAutomation_->laneFor.end() || overridden_.contains(lane->second)) return true;
+    if (lane == deviceAutomation_->laneFor.end() || overridden_.contains(lane->second) ||
+        writingAutomation_.contains(lane->second)) return true;
     overridden_.insert(lane->second);
     return rebuild();
 }
@@ -2346,13 +3614,17 @@ bool Session::tick(std::int64_t nowMs) {
         presentationPending_=false;error_.clear();
     }
     collectScopeTaps();
+    if (launchAudioDriver_) launchAudioDriver_->collectSourceEdit();
     if(gestureAudio_)gestureAudio_->collect();
+    if(auto* playback=clips())playback->collectPitchComparisons();
     mainLoudness_.collect();
     cueMonitor_.collect();
     const auto clients=runtimeClients_;
     for(const auto& client:clients)client->pump(nowMs);
     std::erase_if(runtimeClients_,[](const auto& client){return client->releasable();});
     pumpGestureCoordinator(*this,nowMs);
+    if (auto* playback = clips(); playback && playback->pollDecodeProblems())
+        refreshProblems();
     return devices_.tick(nowMs);
 }
 
@@ -2385,8 +3657,13 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
         recording_->stop();
         midiInputCapture_->deviceStopped();
         resetMidiInput();
+        clearMidiPreviewDevice();
         if (transport_.countInRemaining() > 0)
             transport_.play(false);
+        countInTail_ = false;
+        clickCaptureEdgeCount_ = 0;
+        clickEnvelope_ = 0;
+        clickWasPlaying_ = false;
     }
 
     // Decision 3, second half: same format, graph live, nothing to do. A driver
@@ -2397,6 +3674,14 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
     if (changed) {
         ++runtimeEpoch_;
         ++stats_.formatChanges;
+        // SC-382: the song stays where it was. The position is kept in samples, so a new rate moved it
+        // (4.01 s became 1.85 s from 44.1 to 96 kHz); it is carried over as time. Loops follow from their
+        // ticks at the rebuild.
+        if (sampleRate != spec_.sampleRate && spec_.sampleRate > 0 && sampleRate > 0) {
+            const auto seconds = static_cast<long double>(transport_.position()) / spec_.sampleRate;
+            const auto moved = static_cast<std::int64_t>(std::llround(seconds * sampleRate));
+            transport_.locate(moved); // playing or not, as it was
+        }
         spec_.sampleRate = sampleRate;
         spec_.maxFrames = maxFrames;
     }
@@ -2440,11 +3725,12 @@ TransportInfo Session::TimingView::at(const Transport& transport) const noexcept
     constexpr auto whole = textproj::kWhole;
     info.ticksInQuarter = ticks % ppq;
 
-    // Allocation-free counterpart of renderPosition(metersOf(signatures)).
-    // Default 4/4 from zero; a change truncating a bar still counts that bar.
+    // Default 4/4 from zero. A change truncating a bar still counts that bar.
+    // Driver traversal avoids MSVC Debug's locking vector iterators.
     std::int64_t start = 0, barsBefore = 0;
     std::int64_t barTicks = whole;
-    for (const auto& meter : signatures) {
+    for (std::size_t i = 0; i < signatures.size(); ++i) {
+        const auto& meter = signatures[i];
         if (meter.posTicks > ticks) break;
         const auto span = meter.posTicks - start;
         barsBefore += span / barTicks + (span % barTicks != 0 ? 1 : 0);
@@ -2466,6 +3752,33 @@ std::int64_t Session::TimingView::sampleForTick(std::int64_t tick) const noexcep
     if (!std::isfinite(sample) || sample >= static_cast<long double>(limit)) return limit;
     if (sample <= 0) return 0;
     return static_cast<std::int64_t>(std::llround(sample));
+}
+
+LaunchBlock Session::TimingView::launchBlock(std::int32_t frames) const noexcept {
+    LaunchBlock block;
+    block.frames = frames;
+    block.global = settings.launchQuantization.value_or(launchAudio->globalQuantization());
+    block.meters = signatures;
+    block.followActionsEnabled = settings.followActionsEnabled;
+    block.preparedScenePinned = true;
+    if (preparedScene) block.preparedScene = *preparedScene;
+    block.sampleRate = sampleRate;
+    block.preciseTickAtSample = [](const void* state, std::int64_t sample) noexcept {
+        return static_cast<const TimingView*>(state)->quartersAt(sample) * static_cast<double>(textproj::kPPQ);
+    };
+    block.notePositionAtSample = [](const void* state, std::int64_t sample) noexcept {
+        const auto& timing = *static_cast<const TimingView*>(state);
+        return midiNotePosition(timing.tempo, static_cast<double>(sample) / timing.sampleRate);
+    };
+    block.clock = this;
+    block.tickAtSample = [](const void* state, std::int64_t sample) noexcept {
+        const auto& timing = *static_cast<const TimingView*>(state);
+        return timing.tempo.secondsToTicks(static_cast<double>(sample) / timing.sampleRate);
+    };
+    block.sampleAtTick = [](const void* state, std::int64_t tick) noexcept {
+        return static_cast<const TimingView*>(state)->sampleForTick(tick);
+    };
+    return block;
 }
 
 void Session::TimingView::setBraceSamples(std::int64_t begin, std::int64_t end) noexcept {
@@ -2505,14 +3818,16 @@ DeviceTransport Session::TimingView::deviceAt(std::int64_t sample) const noexcep
     DeviceTransport result;
     result.sample = sample;
     result.quarterNotes = quartersAt(sample);
-    const auto next = std::upper_bound(deviceClockChanges.begin(), deviceClockChanges.end(), sample,
+    const auto* changes = deviceClockChanges.data();
+    const auto* endOfChanges = changes + deviceClockChanges.size();
+    const auto* next = std::upper_bound(changes, endOfChanges, sample,
         [](std::int64_t value, const auto& change) { return value < change.first; });
-    if (next != deviceClockChanges.end()) result.nextChange = next->first;
+    if (next != endOfChanges) result.nextChange = next->first;
     constexpr auto maximumTick = std::numeric_limits<std::int64_t>::max();
     const auto seconds = static_cast<double>(sample) / sampleRate;
     auto tick = seconds >= lastTickSeconds ? maximumTick : tempo.secondsToTicks(seconds);
-    if (next != deviceClockChanges.begin()) {
-        const auto changeTick = std::prev(next)->second;
+    if (next != changes) {
+        const auto changeTick = (next - 1)->second;
         tick = std::max(tick, changeTick);
         result.quarterNotes = std::max(result.quarterNotes, static_cast<double>(changeTick) / ppq);
     }
@@ -2531,7 +3846,8 @@ DeviceTransport Session::TimingView::deviceAt(std::int64_t sample) const noexcep
     std::int64_t start = 0;
     std::int64_t barsBefore = 0;
     std::int64_t barTicks = textproj::kWhole;
-    for (const auto& meter : signatures) {
+    for (std::size_t i = 0; i < signatures.size(); ++i) {
+        const auto& meter = signatures[i];
         if (meter.posTicks > tick) break;
         const auto span = meter.posTicks - start;
         barsBefore += span / barTicks + (span % barTicks != 0 ? 1 : 0);
@@ -2550,15 +3866,81 @@ DeviceTransport Session::TimingView::deviceAt(std::int64_t sample) const noexcep
     return result;
 }
 
-void Session::TimingView::applyLoop() const noexcept {
+bool Session::TimingView::projectLoop(Transport& transport) const noexcept {
     const bool sameLoop = session->loopApplied_ && session->loopOn_ == settings.loopEnabled &&
                           session->loopStartTick_ == settings.loopStartTicks && session->loopEndTick_ == settings.loopEndTicks;
-    if(settings.hasLoop && (!sameLoop || session->loopBegin_!=loopBegin || session->loopEnd_!=loopEnd)) {
-        session->loopApplied_=true;session->loopOn_=settings.loopEnabled;session->loopBegin_=loopBegin;session->loopEnd_=loopEnd;
-        session->loopStartTick_ = settings.loopStartTicks; session->loopEndTick_ = settings.loopEndTicks;
-        if (sameLoop) session->transport_.retimeLoop(loopBegin,loopEnd,settings.loopEnabled);
-        else session->transport_.loop(loopBegin,loopEnd,settings.loopEnabled);
+    if (!settings.hasLoop || (sameLoop && session->loopBegin_==loopBegin && session->loopEnd_==loopEnd)) return false;
+    if (sameLoop) transport.retimeLoop(loopBegin,loopEnd,settings.loopEnabled);
+    else transport.loop(loopBegin,loopEnd,settings.loopEnabled);
+    return true;
+}
+
+void Session::TimingView::applyLoop() const noexcept {
+    if (!projectLoop(session->transport_)) return;
+    session->loopApplied_=true;session->loopOn_=settings.loopEnabled;session->loopBegin_=loopBegin;session->loopEnd_=loopEnd;
+    session->loopStartTick_ = settings.loopStartTicks; session->loopEndTick_ = settings.loopEndTicks;
+}
+
+void Session::prepareSourceReadiness(TimingView& timing, const ClipPlayback& clips) {
+    timing.sourceReadiness = clips.readiness();
+    const auto* previous = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    // Use the publication's unique owner-assigned generation for each changed
+    // tempo. Equal clocks carry the same revision through superseding edits.
+    timing.tempoRevision = previous && previous->tempo.events == timing.tempo.events
+        ? previous->tempoRevision : timing.gestureGeneration;
+    timing.authoredPerformanceTempo = timing.spec.performanceState && !timing.spec.offline &&
+        !timing.spec.exporting && !primeExternalAt_ && !timing.spec.externalTempoBpm && performedTempo_.empty();
+    if (timing.authoredPerformanceTempo)
+        timing.delayedSourceReadiness = clips.readiness(ClipPlayback::ReadinessScope::Delayed);
+}
+
+bool Session::TimingView::samePausedTempo(const TimingView& previous) const noexcept {
+    if (previous.tempoRevision == tempoRevision) return true;
+    if (comparedPausedTempo != previous.tempoRevision) {
+        const auto& left = previous.tempo.events;
+        const auto& right = tempo.events;
+        matchesComparedPausedTempo = left.size() == right.size() &&
+            (left.empty() || std::equal(left.data(),left.data() + left.size(),right.data()));
+        comparedPausedTempo = previous.tempoRevision;
     }
+    return matchesComparedPausedTempo;
+}
+
+void Session::TimingView::collectRetiredSources() const noexcept {
+    if (auto* driver = session->launchAudioDriver_.get()) driver->collectPinnedSourceOwners();
+}
+
+bool Session::TimingView::readyToAdopt(const GraphTransportState* before) const noexcept {
+    const auto* previous = dynamic_cast<const TimingView*>(before);
+    if (!previous || previous->session != session) return true;
+    const auto playing = session->transport_.playing();
+    const auto position = session->transport_.position();
+    const auto protectExternal = playing && protectExternalSessionAudio;
+    // Compare with the graph that actually played. The owner's prior publication
+    // can have been superseded before its page reader ever reached the driver.
+    // A global pause preserves the old slot run on the same clock.
+    const bool compatibleFormat = previous->sampleRate == sampleRate && previous->spec.channels == spec.channels &&
+        previous->spec.maxFrames == spec.maxFrames;
+    const bool protectPinned = (protectExternal || protectCompatiblePinnedPages) && compatibleFormat;
+    auto* driver = session->launchAudioDriver_.get();
+    const bool dropped = (protectExternal || protectPinned) && previous->launchAudio && driver &&
+        driver->dropsRunningProtectedAudio(*previous->launchAudio,launchAudio.get(),
+            position,protectExternal,protectPinned);
+    if (dropped && (playing || preparedPinnedRestart || samePausedTempo(*previous))) return false;
+    if (playing && delayedSourceReadiness && previous->authoredPerformanceTempo &&
+        previous->tempoRevision != tempoRevision && compatibleFormat &&
+        previous->spec.precision == spec.precision && previous->spec.delayCompensation == spec.delayCompensation) {
+        // The driver owns this clock. Its elapsed and loop history select the
+        // page that will actually be heard after this generation's source delay.
+        auto requested = session->transport_;
+        (void)projectLoop(requested);
+        if (!delayedSourceReadiness(requested,spec.maxFrames,true)) return false;
+    }
+    if (driver) {
+        driver->discardIncompatiblePinnedRuns(compatibleFormat ? launchAudio.get() : nullptr,position);
+        if (dropped && launchAudio) driver->retainPinnedRuns(*previous->launchAudio,*launchAudio,position);
+    }
+    return true;
 }
 
 const TransportInfo* Session::TimingView::beginBlock()const noexcept {
@@ -2583,6 +3965,9 @@ void Session::publishDriverClock() noexcept {
     // is a bounded atomic snapshot, never an audio-side lock or retry loop.
     driverClockSequence_.fetch_add(1);
     driverSample_.store(transport_.position());
+    driverStreamed_.store(transport_.streamedFrames());
+    driverLoopBegin_.store(transport_.looping() ? transport_.loopBegin() : 0);
+    driverLoopEnd_.store(transport_.looping() ? transport_.loopEnd() : 0);
     driverRevision_.store(transport_.revision());
     driverPlaying_.store(transport_.playing());
     driverClockSequence_.fetch_add(1);
@@ -2593,6 +3978,9 @@ bool Session::readDriverClock(DriverClock& result) const noexcept {
         if ((before & 1U) != 0) continue;
         DriverClock candidate;
         candidate.sample = driverSample_.load();
+        candidate.streamedFrames = driverStreamed_.load();
+        candidate.loopBegin = driverLoopBegin_.load();
+        candidate.loopEnd = driverLoopEnd_.load();
         candidate.revision = driverRevision_.load();
         candidate.playing = driverPlaying_.load();
         if (driverClockSequence_.load() == before) { result = candidate; return true; }
@@ -2710,7 +4098,8 @@ bool Session::RenderBlock::startPlayback(std::int64_t insertMarkerTick, bool rec
     if (sample == std::numeric_limits<std::int64_t>::max())
         return false;
     std::int64_t numerator = 4, denominator = 4;
-    for (const auto &meter : timing->signatures) {
+    for (std::size_t i = 0; i < timing->signatures.size(); ++i) {
+        const auto& meter = timing->signatures[i];
         if (meter.posTicks > tick)
             break;
         numerator = meter.numerator;
@@ -2763,26 +4152,20 @@ CountInPosition Session::RenderBlock::countInPosition() const noexcept {
             static_cast<int>((step % perBar) / divisions) + 1,
             static_cast<int>(step % divisions) + 1};
 }
-bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noexcept {
-    const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
-    if (!graph_.valid() || io.frames <= 0 || io.numIn < 0 || io.numOut < 0 ||
-        (timing && io.frames > timing->spec.maxFrames)) {
-        // A stopped device uses an empty callback to consume the meter's
-        // pending reset. It renders no graph and advances no transport.
-        if (io.frames == 0) session_.mainLoudness_.process(io);
-        if (io.frames > 0) {
-            SilenceProcessor silence;
-            silence.process(io);
-        }
-        return false;
-    }
-    const auto remaining = session_.transport_.countInRemaining();
-    auto prefix = io.frames;
-    auto punch = RecordingPunch::Within;
-    RecordingPunchWindow punchWindow;
+namespace {
+struct RecordingDriverSlice {
+    std::int32_t frames;
+    RecordingPunch punch = RecordingPunch::Within;
+    RecordingPunchWindow punchWindow{};
+};
+template<class Timing>
+RecordingDriverSlice recordingDriverSlice(std::int32_t frames, const Timing* timing,
+                                          const Transport& transport, bool captureRecording) noexcept {
+    RecordingDriverSlice slice{frames};
+    const auto remaining = transport.countInRemaining();
+    auto& [prefix, punch, punchWindow] = slice;
     if (remaining > 0 && remaining < prefix && timing)
         prefix = static_cast<std::int32_t>(remaining);
-    const auto &transport = session_.transport_;
     if (timing && captureRecording) {
         const bool looping = transport.looping();
         if (timing->settings.punchIn) {
@@ -2802,9 +4185,33 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
             if (boundary && boundary->sample > position && boundary->sample - position < prefix)
                 prefix = static_cast<std::int32_t>(boundary->sample - position);
         }
-        if (looping || timing->settings.loopEnabled)
+        if (looping)
             punchWindow = {}; // only linear takes use these bounds for placement
     }
+    return slice;
+}
+} // namespace
+
+bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noexcept {
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
+    if (!graph_.valid() || io.frames <= 0 || io.numIn < 0 || io.numOut < 0 ||
+        (timing && io.frames > timing->spec.maxFrames)) {
+        // A stopped device uses an empty callback to consume the meter's
+        // pending reset. It renders no graph and advances no transport.
+        if (io.frames == 0) session_.mainLoudness_.process(io);
+        if (io.frames > 0) {
+            SilenceProcessor silence;
+            silence.process(io);
+        }
+        return false;
+    }
+    auto* launchAudio = timing ? timing->launchAudio.get() : nullptr;
+    auto* launchDriver = session_.launchAudioDriver_.get();
+    if (launchAudio && launchDriver)
+        launchAudio->startIfQueued(*launchDriver, timing->launchBlock(io.frames), session_.transport_);
+    const auto& transport = session_.transport_;
+    const auto remaining = transport.countInRemaining();
+    const auto [prefix, punch, punchWindow] = recordingDriverSlice(io.frames, timing, transport, captureRecording);
     if ((remaining > 0 || prefix < io.frames) && timing &&
         (static_cast<std::size_t>(io.numIn) > timing->inputSlice.size() ||
          static_cast<std::size_t>(io.numOut) > timing->outputSlice.size() ||
@@ -2838,10 +4245,6 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         tail.out64 = io.out64 ? timing->outputSlice64.data() : nullptr;
         return process(tail, captureRecording);
     }
-    session_.recordingAudioTracks_ = captureRecording
-        ? session_.recording_->capture(io, session_.transport_, punch, punchWindow,
-                                       timing ? &timing->tempo : nullptr, graph_.generation())
-        : std::span<const std::int64_t>{};
     session_.playbackRunning_.store(session_.transport_.playing(), std::memory_order_release);
     AudioIo block = io;
     if (timing) {
@@ -2849,36 +4252,87 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         block.exporting = timing->spec.exporting;
         auto* capture = captureRecording && timing->spec.performanceState && !timing->spec.exporting
             ? session_.midiInputCapture_.get() : nullptr;
-        session_.midiInput_->render(graph_, io, timing->midiInputRoutes, session_.transport_, capture, punch, punchWindow);
+        const auto* playClock = timing->playQuantizeClock ? &*timing->playQuantizeClock : nullptr;
+        session_.midiInput_->render(graph_, io, timing->midiInputRoutes, timing->midiHistories, session_.transport_,
+                                    {{}, 0, playClock}, capture, punch, punchWindow);
+        session_.midiInput_->renderPreview(graph_, io.frames, timing->midiPreviewRoutes, timing->sampleRate);
     }
-    auto* inputMonitors = timing ? timing->inputMonitors.get() : nullptr;
-    if (inputMonitors) {
-        inputMonitors->input = io.in;
-        inputMonitors->channels = io.numIn;
+    const auto* midiSink = timing && timing->spec.performanceState && !block.exporting && !io.exporting &&
+                           io.streamTimeSamples >= 0 &&
+                           io.streamTimeSamples <= std::numeric_limits<std::int64_t>::max() - io.frames
+        ? io.midiHardware : nullptr;
+    if (midiSink && session_.midiHardwareRouting_ != timing->midiHardwareRouting) {
+        session_.midiHardwareRouting_ = timing->midiHardwareRouting;
+        if (midiSink->reset) midiSink->reset(midiSink->context);
     }
-    const bool rendered = graph_.process(block);
-    session_.recordingAudioTracks_ = {};
-    if (inputMonitors) {
-        inputMonitors->input = nullptr;
-        inputMonitors->channels = 0;
-    }
-    if (!rendered) return false;
+    struct RenderContext {
+        RenderBlock& driver;
+        const AudioIo& block;
+        const TimingView* timing;
+        InputMonitors* monitors;
+        const MidiHardwareSink* midi;
+    };
+    RenderContext renderContext{*this, block, timing, timing ? timing->inputMonitors.get() : nullptr, midiSink};
+    const auto render = [](void* raw, std::span<const std::int64_t> tracks,
+                           std::span<const std::int64_t> resampling, const AudioIo* mainOutput) noexcept {
+        const auto& call = *static_cast<RenderContext*>(raw);
+        auto& liveSession = call.driver.session_;
+        liveSession.recordingAudioTracks_ = tracks;
+        if (call.monitors) {
+            call.monitors->input = call.block.in;
+            call.monitors->channels = call.block.numIn;
+        }
+        liveSession.midiHardwareSink_ = call.midi;
+        liveSession.midiHardwareStreamSample_ = call.block.streamTimeSamples;
+        auto* runtime = call.timing ? call.timing->launchAudio.get() : nullptr;
+        auto* launcher = liveSession.launchAudioDriver_.get();
+        if (runtime && launcher) {
+            runtime->begin(*launcher, call.timing->launchBlock(call.block.frames), liveSession.transport_,
+                           call.block.streamTimeSamples, call.driver.launchObserverContext_, call.driver.launchObserver_,
+                           call.driver.sceneObserverContext_, call.driver.sceneObserver_, call.driver.launchCapture_);
+        } else if (launcher) {
+            launcher->suspend();
+        }
+        const bool rendered = call.driver.graph_.process(call.block, resampling);
+        if (runtime && launcher) runtime->finish(*launcher);
+        liveSession.midiHardwareSink_ = nullptr;
+        liveSession.recordingAudioTracks_ = {};
+        if (call.monitors) {
+            call.monitors->input = nullptr;
+            call.monitors->channels = 0;
+        }
+        return rendered && (!mainOutput || call.driver.graph_.copyMainOutput(*mainOutput));
+    };
+    const auto slice = captureRecording
+        ? session_.recording_->captureAndRender(io, transport, punch, punchWindow,
+                                               timing ? &timing->tempo : nullptr, graph_.generation(),
+                                               {&renderContext, render})
+        : AudioInputRecorder::SliceResult{render(&renderContext, {}, {}, nullptr), false};
+    // MIDI can still report Recording after a locate outside the punch. Only
+    // a playing slice inside the punch can contribute to the capture gate.
+    const bool capturing = captureRecording
+        ? slice.captured || (transport.playing() && punch == RecordingPunch::Within &&
+                             session_.midiInputCapture_->state() == MidiCaptureState::Recording)
+        : transport.playing() && session_.recordingForDevices_.load(std::memory_order_acquire);
+    if (!slice.rendered) return false;
+    session_.noteClickCapture(capturing);
     session_.mainLoudness_.process(block);
-    struct ClickContext { Session* session; const TimingView* timing; };
-    ClickContext click{&session_, timing};
+    const bool rollingClick = timing && timing->settings.metronome && session_.transport_.playing() &&
+                              (!timing->settings.metronomeOptions.recordingOnly || session_.recordingClickPending());
+    struct ClickContext { Session* session; const TimingView* timing; bool rolling; };
+    ClickContext click{&session_, timing, rollingClick};
     CueMonitor::Click renderClick;
-    if (timing && (session_.transport_.countInRemaining() > 0 || session_.countInTailActive() ||
-                   (timing->settings.metronome && session_.transport_.playing()))) {
+    if (timing && (session_.transport_.countInRemaining() > 0 || session_.countInTailActive() || rollingClick)) {
         renderClick.context = &click;
         renderClick.render = [](void* context, const AudioIo& cueIo) noexcept {
             const auto& call = *static_cast<ClickContext*>(context);
             if (call.session->transport_.countInRemaining() > 0)
                 call.session->renderCountIn(*call.timing, cueIo);
             else
-                call.session->renderMetronome(*call.timing, cueIo);
+                call.session->renderMetronome(*call.timing, cueIo, call.rolling);
         };
     } else if (timing)
-        session_.renderMetronome(*timing, AudioIo{});
+        session_.renderMetronome(*timing, AudioIo{}, false);
     session_.cueMonitor_.process(session_.graph_, block, renderClick);
     session_.transport_.advance(io.frames);
     if (remaining > 0 && session_.transport_.countInRemaining() == 0 &&
@@ -2893,18 +4347,262 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
     session_.publishDriverClock();
     return true;
 }
+
+void Session::RenderBlock::processDropout(std::int64_t streamStart, std::int32_t frames,
+                                          bool captureRecording) noexcept {
+    if (!graph_.valid() || frames <= 0 || streamStart < 0 ||
+        streamStart > std::numeric_limits<std::int64_t>::max() - frames)
+        return;
+    auto& transport = session_.transport_;
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
+    const bool hadCountIn = transport.countInRemaining() > 0;
+    // Count-in and punch boundaries can cut a gap exactly like an ordinary
+    // buffer. Advancing them here neither renders plug-ins nor fills scratch.
+    while (frames > 0) {
+        const auto [count, punch, window] = recordingDriverSlice(frames, timing, transport, captureRecording);
+        if (captureRecording) {
+            AudioIo missing;
+            missing.frames = count;
+            missing.streamTimeSamples = streamStart;
+            session_.recording_->captureDropout(missing, transport, punch, window,
+                                                timing ? &timing->tempo : nullptr, graph_.generation());
+        }
+        transport.advance(count);
+        streamStart += count;
+        frames -= count;
+    }
+    if (hadCountIn && transport.countInRemaining() == 0)
+        session_.countInTail_ = false;
+    session_.playbackRunning_.store(transport.playing(), std::memory_order_release);
+    session_.publishDriverClock();
+}
+
 void Session::process(const AudioIo& io) noexcept {
     auto block = beginRender();
     (void)block.process(io);
 }
 
-bool Session::enqueueMidiInput(std::int64_t sample, const Event& event, std::int64_t inputSample) noexcept {
-    return midiInput_->push(sample, event, inputSample < 0 ? sample : inputSample);
+void Session::processDropout(std::int64_t streamStart, std::int32_t frames) noexcept {
+    auto block = beginRender();
+    block.processDropout(streamStart, frames);
+}
+
+bool Session::postLaunchGesture(std::span<const LaunchRequest> requests) noexcept {
+    if (audio::onAudioThread) return false;
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    if (!launchAudioDriver_ || !timing || !timing->launchAudio) return false;
+    for (const auto& request : requests)
+        if (request.kind == LaunchRequestKind::ScenePress && request.scene && timing->launchAudio->sceneClock(*request.scene))
+            return false;
+    const auto stops = [](const LaunchRequest& request) {
+        return request.kind == LaunchRequestKind::StopTrack || request.kind == LaunchRequestKind::StopAll;
+    };
+    if (timing->preparedScene && timing->preparedScene->token > launchAudioDriver_->performedSceneToken() &&
+        std::ranges::any_of(requests, stops)) {
+        std::array<LaunchRequest, LaunchGestureQueue::capacity> stamped;
+        if (requests.size() > stamped.size()) return false;
+        const auto gesture = std::span(stamped).first(requests.size());
+        std::ranges::copy(requests, gesture.begin());
+        for (auto& request : gesture)
+            if (stops(request)) request.preparedSceneToken = timing->preparedScene->token;
+        return launchAudioDriver_->post(gesture);
+    }
+    return launchAudioDriver_->post(requests);
+}
+
+bool Session::submitLaunchGesture(std::span<const LaunchRequest> requests) {
+    if (audio::onAudioThread) return false;
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    if (!launchAudioDriver_ || !timing || !timing->launchAudio) return false;
+    const auto* store = adi::detail::appliedSourceStore(appliedSource_);
+    if (requests.size() == 1 && requests.front().kind == LaunchRequestKind::StopAll && sceneClockPending()) {
+        if (requests.front().incarnation != timing->launchAudio->incarnation() ||
+            !postLaunchGesture(requests)) return false;
+        // Keep the stop queued even when the clock has reached its publish deadline.
+        if (store) (void)cancelPreparedScene(*store, preparedScene_->scene);
+        return true;
+    }
+    const auto cancel = std::ranges::find_if(requests, [&](const LaunchRequest& request) {
+        return request.kind == LaunchRequestKind::CancelScene && preparedScene_ &&
+            request.scene == preparedScene_->scene && preparedScene_->token > launchAudioDriver_->performedSceneToken();
+    });
+    if (cancel != requests.end())
+        return requests.size() == 1 && cancel->incarnation == timing->launchAudio->incarnation() &&
+            store && cancelPreparedScene(*store, *cancel->scene);
+    const auto clockRequest = std::ranges::find_if(requests, [&](const LaunchRequest& request) {
+        return request.kind == LaunchRequestKind::ScenePress && request.scene &&
+            timing->launchAudio->sceneClock(*request.scene);
+    });
+    if (clockRequest == requests.end()) return postLaunchGesture(requests);
+    if (requests.size() != 1 || clockRequest->incarnation != timing->launchAudio->incarnation()) return false;
+    DriverClock origin;
+    if (!store || !readDriverClock(origin)) return false;
+    // One full driver buffer of lead allows this new clock and its media to
+    // publish together. The owner preparation rechecks that against the
+    // completed driver position before the candidate can publish.
+    const auto lead = origin.playing ? timing->spec.maxFrames : 0;
+    if (origin.sample > std::numeric_limits<std::int64_t>::max() - lead) return false;
+    const auto earliest = origin.sample + lead;
+    auto tick = timing->tempo.secondsToTicks(static_cast<double>(earliest) / timing->sampleRate);
+    if (timing->sampleForTick(tick) < earliest && tick < std::numeric_limits<std::int64_t>::max()) ++tick;
+    const auto grid = timing->settings.launchQuantization.value_or(timing->launchAudio->globalQuantization());
+    const auto boundary = launch_quantize::nextGridTick(tick, grid, timing->signatures);
+    return boundary && prepareSceneLaunch(*store, *clockRequest->scene, *boundary, clockRequest->velocity);
+}
+
+bool Session::postLaunchClipGainEdit(const LaunchClipGainEdit& edit) noexcept {
+    if (audio::onAudioThread) return false;
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    return launchAudioDriver_ && timing && timing->launchAudio &&
+        timing->launchAudio->postGainEdit(*launchAudioDriver_, edit);
+}
+
+bool Session::postLaunchClipRegionEdit(const LaunchClipRegionEdit& edit) noexcept {
+    if (audio::onAudioThread) return false;
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    DriverClock clock;
+    if (!launchAudioDriver_ || !timing || !timing->launchAudio || !readDriverClock(clock)) return false;
+    const auto& audio = *timing->launchAudio;
+    if (timing->preparedScene && sceneClockPending() && timing->preparedScene->tempoBpm > 0) {
+        const auto cut = timing->sampleForTick(timing->preparedScene->tick);
+        if (cut > 0) {
+            const auto& before = audio.mediaAt(cut-1);
+            const auto& after = audio.mediaAt(cut);
+            const auto view = before->view();
+            const auto slot = std::ranges::find(view.slots,edit.clip,&LaunchSlot::clip);
+            if (before->bpm() != after->bpm() && slot != view.slots.end() && slot->track == edit.track &&
+                unpinnedNativeOneShot(*before,*slot) && retainsTrack(view,edit.track,timing->preparedScene->scene))
+                return false;
+        }
+    }
+    return audio.postRegionEdit(*launchAudioDriver_,edit,clock.sample);
+}
+
+bool Session::postLaunchClipSourceEdit(const LaunchClipSourceEdit& edit,
+                                       std::unique_ptr<LaunchAudioClip>& replacement) noexcept {
+    if (audio::onAudioThread) return false;
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    DriverClock clock;
+    return launchAudioDriver_ && timing && timing->launchAudio && readDriverClock(clock) && clock.playing &&
+        timing->launchAudio->postSourceEdit(*launchAudioDriver_, edit, replacement);
+}
+
+bool Session::launchSourceEditReserved() const noexcept {
+    return launchAudioDriver_ && launchAudioDriver_->sourceEditReserved();
+}
+
+std::uint64_t Session::launchIncarnation() const noexcept {
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    return timing && timing->launchAudio ? timing->launchAudio->incarnation() : 0;
+}
+
+bool Session::readLaunchStatus(std::span<LaunchTrackStatus> tracks, LaunchStatusHeader& header) const noexcept {
+    return launchAudioDriver_ && launchAudioDriver_->readStatus(tracks, header);
+}
+
+bool Session::enqueueMidiInput(std::int64_t sample, const Event& event, std::int64_t inputSample,
+                               std::uint64_t port) noexcept {
+    return midiInput_->push(sample, event, inputSample < 0 ? sample : inputSample, port);
 }
 void Session::resetMidiInput() noexcept {
     midiInput_->reset();
 }
-bool Session::startMidiInputCapture(std::span<const std::int64_t> tracks, std::string& error) {
+
+std::optional<Session::MidiRecordMonitor> Session::midiRecordMonitor(std::int64_t track) const {
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    const auto* graph = graph_.currentGraph();
+    if (!live_ || !timing || !graph || track <= 0) return std::nullopt;
+    for (const auto& route : timing->midiInputRoutes) {
+        if (route.monitorTrack != track || !route.processes) continue;
+        const auto instrument = graph->find(*route.node);
+        if (instrument != kInvalidNode)
+            return MidiRecordMonitor{std::max(0, graph->arrivalOf(instrument)), route.blockedRanges};
+    }
+    return std::nullopt;
+}
+
+bool Session::midiHistoryAvailable() const noexcept {
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    if (!live_ || !timing) return false;
+    return std::any_of(timing->midiHistories.begin(), timing->midiHistories.end(), [](const auto& history) {
+        return history->memory.hasEventsAfter(history->consumed);
+    });
+}
+
+bool Session::readMidiHistories(std::vector<MidiMemorySnapshot>& output, std::string& error) const {
+    output.clear();
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    if (live_ && timing) {
+        const auto before = midiInput_->historyRevision();
+        if ((before & 1) != 0) {
+            error = "A MIDI input block is arriving. Try Capture MIDI again.";
+            return false;
+        }
+        for (const auto& history : timing->midiHistories) {
+            if (!history->memory.hasEventsAfter(history->consumed)) continue;
+            MidiMemorySnapshot snapshot;
+            if (!history->memory.snapshot(snapshot, error)) {
+                output.clear();
+                return false;
+            }
+            std::erase_if(snapshot.events, [&](const auto& event) { return event.serial < history->consumed; });
+            if (!snapshot.events.empty()) output.push_back(std::move(snapshot));
+        }
+        if (midiInput_->historyRevision() != before) {
+            output.clear();
+            error = "MIDI input changed during Capture. Try Capture MIDI again.";
+            return false;
+        }
+    }
+    if (!output.empty()) return true;
+    error = "No recent MIDI input on an armed or input-monitored track.";
+    return false;
+}
+
+void Session::consumeMidiHistories(std::span<const MidiMemorySnapshot> snapshots) noexcept {
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    if (!timing) return;
+    for (const auto& snapshot : snapshots) {
+        if (snapshot.events.empty()) continue;
+        const auto found = std::find_if(timing->midiHistories.begin(), timing->midiHistories.end(), [&](const auto& history) {
+            return history->inputId == snapshot.inputId;
+        });
+        if (found != timing->midiHistories.end())
+            (*found)->consumed = std::max((*found)->consumed, snapshot.events.back().serial + 1);
+    }
+}
+
+const LiveMidiInput::PreviewRoute* Session::midiPreviewRoute(std::int64_t track) const noexcept {
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    if (!live_ || !timing || track <= 0)
+        return nullptr;
+    for (const auto& route : timing->midiPreviewRoutes)
+        if (route.track == track)
+            return &route;
+    return nullptr;
+}
+
+bool Session::previewMidiNote(std::int64_t track, int key, int velocity, bool held) noexcept {
+    const auto* route = midiPreviewRoute(track);
+    return route && midiInput_->preview(*route, key, velocity, held);
+}
+
+void Session::stopMidiPreview() noexcept { midiInput_->stopPreview(); }
+
+std::array<std::uint64_t, 2> Session::midiKeysSounding(std::int64_t track) const noexcept {
+    const auto* route = midiPreviewRoute(track);
+    return route ? route->node->heldNotes().keyMask() : std::array<std::uint64_t, 2>{};
+}
+
+void Session::clearMidiPreviewDevice() noexcept {
+    midiInput_->clearPreviewDevice();
+    for (auto& [node, voice] : midiPreviewVoices_) {
+        (void)node;
+        voice = {};
+    }
+}
+
+bool Session::startMidiInputCapture(std::span<const std::int64_t> tracks, std::string& error, bool overdub) {
     if (!loaded_ || !spec_.performanceState || spec_.exporting || tracks.empty() || tracks.size() > 256) {
         error = "MIDI capture needs a live project and between 1 and 256 armed tracks";
         return false;
@@ -2913,13 +4611,13 @@ bool Session::startMidiInputCapture(std::span<const std::int64_t> tracks, std::s
     for (const auto id : tracks) {
         const auto track = std::find_if(model_.tracks.begin(), model_.tracks.end(),
             [id](const rows::Track& t) { return t.id == id; });
-        if (id <= 0 || track == model_.tracks.end() || !track->recordArmed ||
+        if (id <= 0 || track == model_.tracks.end() || !recordArmed(*track) ||
             (track->kind != "midi" && track->kind != "instrument") || !seen.insert(id).second) {
             error = "MIDI capture needs distinct armed MIDI or instrument tracks";
             return false;
         }
     }
-    if (!midiInputCapture_->start({tracks.begin(), tracks.end()}, spec_.sampleRate)) {
+    if (!midiInputCapture_->start({tracks.begin(), tracks.end()}, spec_.sampleRate, overdub)) {
         error = "finish and drain the previous MIDI capture first";
         return false;
     }
@@ -2949,32 +4647,54 @@ bool Session::countInTailActive() const noexcept {
            transport_.revision() == countInTailRevision_ &&
            transport_.streamedFrames() < countInTailLag_;
 }
+namespace {
+double clickDecay(MetronomeSound sound, double rate) noexcept {
+    const double seconds = sound == MetronomeSound::Wood ? 0.002 : sound == MetronomeSound::Bell ? 0.016 : 0.004;
+    return std::exp(-1.0 / (seconds * rate));
+}
+}
+void Session::triggerClick(bool accent, MetronomeSound sound) noexcept {
+    clickPhase_ = 0;
+    clickEnvelope_ = 0.2;
+    switch (sound) {
+    case MetronomeSound::Wood: clickFrequency_ = accent ? 1200 : 690; break;
+    case MetronomeSound::Bell: clickFrequency_ = accent ? 1280 : 960; break;
+    case MetronomeSound::Classic: clickFrequency_ = accent ? 1760 : 880; break;
+    }
+}
+double Session::nextClickSample(double rate, double decay, MetronomeSound sound) noexcept {
+    const double fundamental = std::sin(clickPhase_);
+    double shape = fundamental;
+    if (sound == MetronomeSound::Wood)
+        shape = 0.6 * fundamental - 0.4 * std::sin(3 * clickPhase_);
+    else if (sound == MetronomeSound::Bell)
+        shape = 0.65 * fundamental + 0.25 * std::sin(2 * clickPhase_) + 0.1 * std::sin(3 * clickPhase_);
+    clickPhase_ += 2 * std::numbers::pi * clickFrequency_ / rate;
+    if (clickPhase_ >= 2 * std::numbers::pi)
+        clickPhase_ -= 2 * std::numbers::pi;
+    const double value = shape * clickEnvelope_;
+    clickEnvelope_ *= decay;
+    return value;
+}
 // One count-in frame at `heard` frames after the first heard count-in beat;
 // before that beat it only carries the (silent) envelope on.
-double Session::countInClick(std::int64_t heard, double rate, double decay) noexcept {
+double Session::countInClick(std::int64_t heard, double rate, double decay, MetronomeSound sound) noexcept {
     if (heard >= 0) {
         const auto beat = static_cast<std::int64_t>(
             std::llround(static_cast<double>(heard) / countInBeatSamples_));
         const auto boundary = static_cast<std::int64_t>(
             std::llround(static_cast<double>(beat) * countInBeatSamples_));
-        if (heard == boundary) {
-            clickPhase_ = 0;
-            clickEnvelope_ = 0.2;
-            clickFrequency_ = beat % countInBeatsPerBar_ == 0 ? 1760 : 880;
-        }
+        if (heard == boundary)
+            triggerClick(beat % countInBeatsPerBar_ == 0, sound);
     }
-    const double value = std::sin(clickPhase_) * clickEnvelope_;
-    clickPhase_ += 2 * std::numbers::pi * clickFrequency_ / rate;
-    if (clickPhase_ >= 2 * std::numbers::pi)
-        clickPhase_ -= 2 * std::numbers::pi;
-    clickEnvelope_ *= decay;
-    return value;
+    return nextClickSample(rate, decay, sound);
 }
 void Session::renderCountIn(const TimingView &timing, const AudioIo &io) noexcept {
     const auto heard = transport_.countInElapsed() - countInLag(graph_.renderedLatency());
-    const double decay = std::exp(-1.0 / (0.004 * timing.sampleRate));
+    const auto sound = timing.settings.metronomeOptions.sound;
+    const double decay = clickDecay(sound, timing.sampleRate);
     for (std::int32_t frame = 0; frame < io.frames; ++frame) {
-        const double value = countInClick(heard + frame, timing.sampleRate, decay);
+        const double value = countInClick(heard + frame, timing.sampleRate, decay, sound);
         for (std::int32_t channel = 0; channel < io.numOut; ++channel) {
             if (io.out && io.out[channel])
                 io.out[channel][frame] += static_cast<float>(value);
@@ -2983,46 +4703,102 @@ void Session::renderCountIn(const TimingView &timing, const AudioIo &io) noexcep
         }
     }
 }
-void Session::renderMetronome(const TimingView& timing,const AudioIo& io) noexcept {
+void Session::noteClickCapture(bool capturing) noexcept {
+    if (clickCaptureRevision_ != transport_.revision()) {
+        clickCaptureRevision_ = transport_.revision();
+        clickCaptureEdgeCount_ = 0;
+    }
+    const bool wasCapturing = clickCaptureEdgeCount_ && clickCaptureEdges_[clickCaptureEdgeCount_ - 1].capturing;
+    if (capturing == wasCapturing)
+        return;
+    if (clickCaptureEdgeCount_ == clickCaptureEdges_.size()) {
+        // If more than 32 takes fit inside the delay, drop the earliest edge.
+        // An unheard frame older than the retained history is treated as silent.
+        std::move(clickCaptureEdges_.begin() + 1, clickCaptureEdges_.end(), clickCaptureEdges_.begin());
+        --clickCaptureEdgeCount_;
+    }
+    clickCaptureEdges_[clickCaptureEdgeCount_++] = {transport_.streamedFrames(), capturing};
+}
+
+bool Session::recordingClickPending() const noexcept {
+    if (clickCaptureEdgeCount_ == 0)
+        return false;
+    const auto& lastEdge = clickCaptureEdges_[clickCaptureEdgeCount_ - 1];
+    return lastEdge.capturing || transport_.streamedFrames() - lastEdge.streamFrame < graph_.renderedLatency();
+}
+
+void Session::renderMetronome(const TimingView& timing, const AudioIo& io, bool rollingClick) noexcept {
     const bool tail=countInTailActive();
-    if((!timing.settings.metronome && !tail) || !transport_.playing()) {
+    if((!rollingClick && !tail) || !transport_.playing()) {
         clickEnvelope_=0;clickWasPlaying_=false;countInTail_=false;return;
     }
     const auto& tempo=timing.tempo;const double rate=timing.sampleRate;
     const auto latency=graph_.renderedLatency();
-    const double decay=std::exp(-1.0/(0.004*rate));
+    const auto options = timing.settings.metronomeOptions;
+    const double decay = clickDecay(options.sound, rate);
+    const auto captureEdges = std::span{clickCaptureEdges_}.first(options.recordingOnly ? clickCaptureEdgeCount_ : 0);
+    auto edge = captureEdges.begin();
+    bool clickAllowed = !options.recordingOnly;
+    const auto streamFrame = transport_.streamedFrames();
     // Heard count-in clock of this callback's first frame (DF-E6 (a)).
     const auto heard=countInTailTotal_-countInTailLag_+transport_.streamedFrames();
+    std::int64_t previous = -1, beatTick = 0;
+    double boundary = 0, nextBoundary = 0;
+    bool accented = false;
+    const auto* firstMeter = timing.signatures.data();
+    const auto* endOfMeters = firstMeter + timing.signatures.size();
     for(std::int32_t i=0;i<io.frames;++i) {
         const auto sample=transport_.delayedSample(i,latency);
         if(sample<0 && tail && heard+i<countInTailTotal_) {
             // The compensated program is not heard yet: the count-in's last
             // clicks and their decay play on, on the count-in grid.
-            const double click=countInClick(heard+i,rate,decay);
+            const double click=countInClick(heard+i,rate,decay,options.sound);
             for(std::int32_t c=0;c<std::min<std::int32_t>(io.numOut,2);++c) {
                 if(io.out && io.out[c])io.out[c][i]+=static_cast<float>(click);
                 if(io.out64 && io.out64[c])io.out64[c][i]+=click;
             }
             clickWasPlaying_=false;continue;
         }
-        if(!timing.settings.metronome){clickEnvelope_=0;clickWasPlaying_=false;countInTail_=false;return;}
-        if(sample<0){clickWasPlaying_=false;clickEnvelope_=0;continue;}
-        const auto tick=tempo.secondsToTicks(static_cast<double>(sample)/rate);
-        std::int64_t signature=0,numerator=4,denominator=4;
-        for(const auto& meter:timing.signatures)if(meter.posTicks<=tick){signature=meter.posTicks;numerator=meter.numerator;denominator=meter.denominator;}else break;
-        const auto beatTicks=textproj::kWhole/denominator;
-        const auto beat=(tick-signature)/beatTicks;
-        const auto beatTick=signature+beat*beatTicks;
-        const double boundary=tempo.ticksToSeconds(beatTick)*rate;
-        const bool adjacent=clickWasPlaying_ && sample>0 && clickLastSample_==sample-1;
-        const bool atBoundary=std::abs(static_cast<double>(sample)-boundary)<=1.01;
-        if((adjacent && beatTick!=clickLastBeat_) || (!adjacent && atBoundary)) {
-            clickPhase_=0;clickEnvelope_=0.2;clickFrequency_=beat%numerator==0?1760:880;
+        if (!rollingClick) {
+            clickEnvelope_ = 0;
+            clickWasPlaying_ = false;
+            countInTail_ = false;
+            return;
         }
-        const double click=clickEnvelope_*std::sin(clickPhase_);
-        clickPhase_+=2*std::numbers::pi*clickFrequency_/rate;
-        if(clickPhase_>=2*std::numbers::pi)clickPhase_-=2*std::numbers::pi;
-        clickEnvelope_*=decay;if(clickEnvelope_<1e-12)clickEnvelope_=0;
+        // Capture edges are stored on the undelayed driver clock.
+        while (edge != captureEdges.end() && edge->streamFrame - streamFrame <= i - latency)
+            clickAllowed = (edge++)->capturing;
+        if (sample < 0 || !clickAllowed) {
+            clickWasPlaying_ = false;
+            clickEnvelope_ = 0;
+            previous = -1;
+            continue;
+        }
+        if (previous < 0 || sample - 1 != previous || static_cast<double>(sample) >= nextBoundary) {
+            const auto tick = tempo.secondsToTicks(static_cast<double>(sample) / rate);
+            const auto* nextMeter = std::upper_bound(firstMeter, endOfMeters, tick,
+                [](auto at, const auto& meter) { return at < meter.posTicks; });
+            const auto meter = nextMeter == firstMeter ? rows::TimeSignature{} : *(nextMeter - 1);
+            const auto signatureBeat = textproj::kWhole / meter.denominator;
+            const auto barTicks = signatureBeat * meter.numerator;
+            const auto barStart = tick - (tick - meter.posTicks) % barTicks;
+            const auto interval = options.eighthNotes && metronomeEighthNotesFit(barTicks)
+                ? kMetronomeEighthNoteTicks : signatureBeat;
+            beatTick = tick - (tick - barStart) % interval;
+            accented = beatTick == barStart;
+            boundary = tempo.ticksToSeconds(beatTick) * rate;
+            auto nextTick = beatTick + std::min(interval, std::numeric_limits<std::int64_t>::max() - beatTick);
+            if (nextMeter != endOfMeters) nextTick = std::min(nextTick, nextMeter->posTicks);
+            nextBoundary = std::nextafter(tempo.ticksToSeconds(nextTick) * rate,
+                                          -std::numeric_limits<double>::infinity());
+        }
+        previous = sample;
+        const bool adjacent = clickWasPlaying_ && sample > 0 && clickLastSample_ == sample - 1;
+        const bool atBoundary = std::abs(static_cast<double>(sample) - boundary) <= 1.01;
+        if ((adjacent && beatTick != clickLastBeat_) || (!adjacent && atBoundary))
+            triggerClick(accented, options.sound);
+        const double click = nextClickSample(rate, decay, options.sound);
+        if (clickEnvelope_ < 1e-12) clickEnvelope_ = 0;
         // Default Cue pair until the separate Cue Out routing (N23) is built.
         for(std::int32_t c=0;c<std::min<std::int32_t>(io.numOut,2);++c) {
             if(io.out && io.out[c])io.out[c][i]+=static_cast<float>(click);
@@ -3034,9 +4810,14 @@ void Session::renderMetronome(const TimingView& timing,const AudioIo& io) noexce
 
 void Session::release() {
     ++runtimeEpoch_;
+    if (launchAudioDriver_) {
+        launchAudioDriver_->suspendSourceEdits();
+        launchAudioDriver_->collectSourceEdit();
+    }
     recording_->stop();
     midiInputCapture_->deviceStopped();
     resetMidiInput();
+    clearMidiPreviewDevice();
     // A device stop cancels a pending lead-in, as a format change does in
     // prepare(): the recorder it was counting in for has just stopped, so a
     // same-format restart must not resume clicking and then start the
@@ -3044,6 +4825,9 @@ void Session::release() {
     if (transport_.countInRemaining() > 0)
         transport_.play(false);
     countInTail_ = false;
+    clickCaptureEdgeCount_ = 0;
+    clickEnvelope_ = 0;
+    clickWasPlaying_ = false;
     // The device has stopped; nothing is rendering. Release the plugins so a
     // later `prepare` -- at the same format or not -- prepares them again
     // rather than finding ADR-0090 d5's guard satisfied on a released

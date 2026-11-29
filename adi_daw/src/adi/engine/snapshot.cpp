@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "adi/engine/snapshot.hpp"
+#include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/freeze_groups.hpp"
+#include "adi/track_recording.hpp"
 
 #include "adi/controller_lanes.hpp"
 #include "adi/store.hpp"
@@ -34,7 +36,6 @@ bool same(const SendRoute& a, const SendRoute& b) {
         a.sendTap==b.sendTap;
 }
 
-constexpr double kTicksPerQuarter = 5765760.0;   // ADI_PPQ, SPEC §4.2
 
 /// Do two clips hold the same values? Used to decide whether a node can be
 /// reused. Comparing content rather than tracking dirty flags is deliberate: a
@@ -46,6 +47,8 @@ bool same(const ClipNode& a, const ClipNode& b) {
            a.muted == b.muted && a.gainDb == b.gainDb && a.color == b.color && a.fadeInTicks==b.fadeInTicks &&
            a.fadeOutTicks==b.fadeOutTicks && a.fadeInCurve==b.fadeInCurve && a.fadeOutCurve==b.fadeOutCurve &&
            a.fadeInTension==b.fadeInTension && a.fadeOutTension==b.fadeOutTension &&
+           a.contentOffsetTicks==b.contentOffsetTicks && a.loopEnabled==b.loopEnabled &&
+           a.loopStartTicks==b.loopStartTicks && a.loopLengthTicks==b.loopLengthTicks &&
            a.contentOffsetNs==b.contentOffsetNs && a.loopBeginNs==b.loopBeginNs &&
            a.loopEndNs==b.loopEndNs && a.sourceEndNs==b.sourceEndNs && a.fadeClockNs==b.fadeClockNs && a.fadeClockTicks==b.fadeClockTicks &&
            a.audio == b.audio && a.fadeInHandles == b.fadeInHandles && a.fadeOutHandles == b.fadeOutHandles &&
@@ -109,95 +112,17 @@ void projectFadeHandles(ClipNode& clip,const TempoMap& tempo,std::int64_t offset
 bool same(const TrackNode& a, const TrackNode& b) {
     if (a.id != b.id || a.name != b.name || a.parent != b.parent || a.indexInParent != b.indexInParent ||
         a.kind != b.kind || a.role != b.role || a.recording != b.recording || a.returnSendTap != b.returnSendTap || a.color != b.color || a.muted != b.muted || a.soloed != b.soloed ||
-        a.recordArmed != b.recordArmed || a.monitorMode != b.monitorMode || a.inputRef != b.inputRef ||
+        a.recordArmed != b.recordArmed || a.monitorMode != b.monitorMode || a.inputRef != b.inputRef || a.audioOutput != b.audioOutput ||
+        a.midiOutput != b.midiOutput ||
         a.volumeDb != b.volumeDb || a.pan != b.pan || a.panMode != b.panMode ||
         a.panLeft != b.panLeft || a.panRight != b.panRight || a.delaySamples != b.delaySamples ||
-        a.clips != b.clips || a.takeClips != b.takeClips || // pointer identity: already shared
+        a.clips != b.clips || a.takeClips != b.takeClips || a.takeLanes != b.takeLanes || // pointer identity: already shared
         a.frozen != b.frozen || a.frozenByGroup != b.frozenByGroup || a.freezeMediaId != b.freezeMediaId || a.freezeMode != b.freezeMode)
         return false;
     return true;
 }
 
 }  // namespace
-
-// --- tempo ---------------------------------------------------------------------
-
-double TempoMap::bpmAt(std::int64_t ticks) const noexcept {
-    if (events.empty()) return 120.0;
-    double bpm = events.front().bpm;
-    for (const auto& e : events) {
-        if (e.posTicks > ticks) break;
-        bpm = e.bpm;
-    }
-    return bpm;
-}
-
-double TempoMap::ticksToSeconds(std::int64_t ticks) const noexcept {
-    if (ticks <= 0 || events.empty()) return 0.0;
-
-    // Integrate segment by segment. A tempo map is a piecewise-constant function
-    // of tick position, so the honest conversion is a sum over segments, not
-    // ticks * (60 / bpm / ppq) with one bpm -- which is the bug every DAW has
-    // shipped at least once and which only shows up after a tempo change.
-    double seconds = 0.0;
-    std::int64_t at = 0;
-    double bpm = events.front().bpm;
-
-    for (const auto& e : events) {
-        if (e.posTicks >= ticks) break;
-        if (e.posTicks > at) {
-            const double quarters = static_cast<double>(e.posTicks - at) / kTicksPerQuarter;
-            seconds += quarters * 60.0 / bpm;
-            at = e.posTicks;
-        }
-        bpm = e.bpm;
-    }
-    const double quarters = static_cast<double>(ticks - at) / kTicksPerQuarter;
-    return seconds + quarters * 60.0 / bpm;
-}
-
-std::int64_t TempoMap::secondsToTicks(double seconds) const noexcept {
-    if (!(seconds > 0.0) || !std::isfinite(seconds) || events.empty()) return 0;
-
-    double elapsed = 0.0;
-    std::int64_t at = 0;
-    double bpm = events.front().bpm;
-    const auto tickAt = [&] {
-        const double offset = (seconds - elapsed) * bpm / 60.0 * kTicksPerQuarter;
-        if (!(offset > 0.0)) return at;
-        const auto maximum = std::numeric_limits<std::int64_t>::max();
-        if (offset >= static_cast<double>(maximum - at)) return maximum;
-        const auto whole = static_cast<std::int64_t>(offset);
-        // Subtraction after a tempo step inherits the precision of the
-        // absolute clock. Allow a few ulps of that clock in the current
-        // segment, while keeping a genuinely fractional tick on the floor.
-        const double noise = std::min(0.125,
-            (4.0 * std::numeric_limits<double>::epsilon()) * seconds * bpm / 60.0 * kTicksPerQuarter);
-        const auto next = whole + 1;
-        return at + (static_cast<double>(next) - offset <= noise ? next : whole);
-    };
-
-    for (const auto& e : events) {
-        if (e.posTicks <= at) { bpm = e.bpm; continue; }
-        const double quarters = static_cast<double>(e.posTicks - at) / kTicksPerQuarter;
-        const double segment = quarters * 60.0 / bpm;
-        if (elapsed + segment >= seconds) return std::min(e.posTicks, tickAt());
-        elapsed += segment;
-        at = e.posTicks;
-        bpm = e.bpm;
-    }
-    return tickAt();
-}
-
-std::int64_t TempoMap::storedNanosecondsToTicks(std::int64_t nanos) const noexcept {
-    if(nanos<0 || events.empty())return 0;
-    const auto floor=secondsToTicks(static_cast<double>(nanos)*1e-9);
-    if(floor==std::numeric_limits<std::int64_t>::max())return floor;
-    // An integer nanosecond can round just below its originating tick.
-    const auto following=static_cast<long double>(ticksToSeconds(floor+1))*1e9L;
-    const auto requested=static_cast<long double>(nanos);
-    return following>=requested-0.5L && following<requested+0.5L?floor+1:floor;
-}
 
 // --- snapshot -------------------------------------------------------------------
 
@@ -281,11 +206,12 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
         auto tempo = std::make_shared<TempoMap>();
         try {
             SQLite::Statement st(db,
-                "SELECT pos_ticks, bpm, curve FROM tempo_map ORDER BY pos_ticks");
+                "SELECT pos_ticks, bpm, curve, tension FROM tempo_map ORDER BY pos_ticks");
             while (st.executeStep())
                 tempo->events.push_back({st.getColumn(0).getInt64(),
                                          st.getColumn(1).getDouble(),
-                                         st.getColumn(2).getInt()});
+                                         st.getColumn(2).getInt(),
+                                         st.getColumn(3).getDouble()});
         } catch (const std::exception&) {
         }
         // A map with no event at 0 has no defined tempo before its first one
@@ -365,7 +291,10 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     // rebuilding a frame. Waveform data is read/built by media/peaks off-thread.
     std::map<std::int64_t,AudioClipSource> audioSources;
     try {
-        SQLite::Statement query(db,"SELECT a.clip_id,a.media_id,a.src_start_frames,a.src_len_frames,a.warp_enabled,a.warp_mode,a.warp_markers,a.transpose_semis,a.formant_shift,a.reverse,a.channel_mode,m.id,m.hash_blake3,m.sample_rate,m.channels,m.frames,m.missing FROM audio_clips a LEFT JOIN media_files m ON m.id=a.media_id ORDER BY a.clip_id");
+        SQLite::Statement query(db,"SELECT a.clip_id,a.media_id,a.src_start_frames,a.src_len_frames,a.warp_enabled,"
+                                  "a.warp_mode,a.warp_markers,a.transpose_semis,a.formant_shift,a.reverse,a.channel_mode,"
+                                  "m.id,m.hash_blake3,m.sample_rate,m.channels,m.frames,m.missing,m.orig_name,m.bit_depth "
+                                  "FROM audio_clips a LEFT JOIN media_files m ON m.id=a.media_id ORDER BY a.clip_id");
         while(query.executeStep()) {
             AudioClipSource source;source.mediaId=query.getColumn(1).getInt64();source.sourceStartFrames=query.getColumn(2).getInt64();source.sourceLengthFrames=query.getColumn(3).getInt64();source.warpEnabled=query.getColumn(4).getInt()!=0;source.warpMode=query.getColumn(5).getString();
             if(!query.getColumn(6).isNull()) {
@@ -378,7 +307,10 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 if(!query.getColumn(13).isNull())media.sampleRate=query.getColumn(13).getInt64();
                 if(!query.getColumn(14).isNull())media.channels=query.getColumn(14).getInt64();
                 if(!query.getColumn(15).isNull())media.frames=query.getColumn(15).getInt64();
-                media.missing=query.getColumn(16).getInt()!=0;source.mediaInfo=std::move(media);
+                media.missing=query.getColumn(16).getInt()!=0;
+                media.originalName=query.getColumn(17).getString();
+                if(!query.getColumn(18).isNull())media.bitDepth=query.getColumn(18).getInt64();
+                source.mediaInfo=std::move(media);
             }
             audioSources.emplace(query.getColumn(0).getInt64(),std::move(source));
         }
@@ -392,7 +324,8 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     try {
         SQLite::Statement notes(db, "SELECT e.clip_id,e.data FROM event_streams e JOIN clips c ON c.id=e.clip_id "
                                     "WHERE c.kind='midi' AND e.stream_kind='notes' AND e.channel IS NULL "
-                                    "AND e.controller IS NULL ORDER BY e.clip_id,e.id");
+                                    "AND e.controller IS NULL" + excludeSlotClips(db, "c.id") +
+                                    " ORDER BY e.clip_id,e.id");
         while (notes.executeStep()) {
             const auto clip = notes.getColumn(0).getInt64();
             if (!midiContents.contains(clip)) midiContents.emplace(clip, readMidiBars(notes.getColumn(1)));
@@ -407,7 +340,8 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             "gain_db, name, fade_in_ticks, fade_out_ticks, fade_in_curve, fade_out_curve, "
             "content_offset_ticks,time_base,pos_ns,length_ns,lane_id,color, "
             "kind,loop_enabled,loop_start_ticks,loop_len_ticks "
-            "FROM clips WHERE track_id IS NOT NULL ORDER BY track_id, pos_ticks, id");
+            "FROM clips WHERE track_id IS NOT NULL" + excludeSlotClips(db, "clips.id") +
+            " ORDER BY track_id, pos_ticks, id");
         while (st.executeStep()) {
             ClipNode c;
             c.id = st.getColumn(0).getInt64();
@@ -419,6 +353,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             c.name = st.getColumn(6).getString();
             c.fadeInTicks=st.getColumn(7).getInt64();c.fadeOutTicks=st.getColumn(8).getInt64();
             c.fadeInCurve=st.getColumn(9).getInt64();c.fadeOutCurve=st.getColumn(10).getInt64();
+            c.contentOffsetTicks=st.getColumn(11).getInt64();
             if(const auto it=fadeShapes.find(c.id);it!=fadeShapes.end()) {
                 c.fadeInTension=it->second.in;c.fadeOutTension=it->second.out;
                 c.contentOffsetNs=it->second.offset;c.loopBeginNs=it->second.loopBegin;
@@ -433,6 +368,9 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             c.lengthNs=linear(14);
             c.laneId=linear(15);
             c.color=linear(16);
+            c.loopEnabled=st.getColumn(18).getInt()!=0;
+            c.loopStartTicks=st.getColumn(19).getInt64();
+            c.loopLengthTicks=linear(20);
             if(c.timeBase==1) {
                 c.posTicks=c.posNs?snap->tempo->storedNanosecondsToTicks(*c.posNs):0;
                 c.lengthTicks=0;
@@ -442,7 +380,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                     c.lengthTicks=std::max(std::int64_t{0},end-c.posTicks);
                 }
             }
-            projectFadeHandles(c,*snap->tempo,st.getColumn(11).getInt64());
+            projectFadeHandles(c,*snap->tempo,c.contentOffsetTicks);
             if (const auto lanes = controllersByClip.find(c.id); lanes != controllersByClip.end())
                 c.controllers = lanes->second;
 
@@ -452,11 +390,10 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             if (st.getColumn(17).getString() == "midi") {
                 MidiClipPreview preview;
                 if (const auto notes = midiContents.find(c.id); notes != midiContents.end()) preview = std::move(notes->second);
-                preview.startMarker = st.getColumn(11).getInt64();
-                const auto loopLength = st.getColumn(20).getInt64();
-                if (st.getColumn(18).getInt() != 0 && loopLength > 0) {
-                    preview.loopStart = st.getColumn(19).getInt64();
-                    preview.loopLength = loopLength;
+                preview.startMarker = c.contentOffsetTicks;
+                if (c.loopEnabled && c.loopLengthTicks.value_or(0) > 0) {
+                    preview.loopStart = c.loopStartTicks;
+                    preview.loopLength = *c.loopLengthTicks;
                 }
                 const auto prior = prev != prevClips.end() ? prev->second->midiPreview : nullptr;
                 c.midiPreview = prior && *prior == preview ? prior : std::make_shared<const MidiClipPreview>(std::move(preview));
@@ -499,10 +436,46 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
         }
     } catch (const std::exception &) {
     }
+    std::map<std::int64_t, std::int64_t> audioOutputs;
+    try {
+        SQLite::Statement routes(db,
+            "SELECT src_id,dst_id FROM routing WHERE src_kind='track' AND dst_kind='track' "
+            "AND kind='main' AND enabled<>0 ORDER BY id");
+        while (routes.executeStep())
+            audioOutputs.try_emplace(routes.getColumn(0).getInt64(), routes.getColumn(1).getInt64());
+    } catch (const std::exception&) {
+    }
+
+    std::map<std::int64_t, std::vector<TakeLaneNode>> takeLanes;
+    try {
+        SQLite::Statement lanes(db, "SELECT track_id,id,name,muted FROM lanes WHERE kind='take' ORDER BY track_id,ord,id");
+        while (lanes.executeStep())
+            takeLanes[lanes.getColumn(0).getInt64()].push_back(
+                {lanes.getColumn(1).getInt64(), lanes.getColumn(2).getString(), lanes.getColumn(3).getInt() != 0});
+    } catch (const std::exception &) {
+        // A partially readable project can still show its main rows.
+    }
+
+    std::map<std::int64_t, rows::MidiOutput> midiOutputs;
+    try {
+        SQLite::Statement routes(db, "SELECT src_id,channel_map FROM routing WHERE src_kind='track' "
+                                    "AND dst_kind='hw_out' AND dst_id=0 AND kind='main' "
+                                    "AND enabled<>0 AND channel_map IS NOT NULL ORDER BY id");
+        while (routes.executeStep()) {
+            const auto data = routes.getColumn(1);
+            if (data.getBytes() == 0) continue;
+            auto route = rows::decodeMidiOutput({static_cast<const std::byte*>(data.getBlob()),
+                                                 static_cast<std::size_t>(data.getBytes())});
+            if (route) midiOutputs.try_emplace(routes.getColumn(0).getInt64(), std::move(*route));
+        }
+    } catch (const std::exception&) {
+    }
+
     // --- tracks --------------------------------------------------------------------
     // This deterministic flat traversal is not a display order. The window
     // orders the tree using parent and indexInParent from the snapshot.
     try {
+        const auto manualArms = readManualTrackArms(db);
         SQLite::Statement st(db,
             "SELECT t.id, t.name, t.muted, t.soloed, "
             "  IFNULL(m.volume_db, 0.0), IFNULL(m.pan, 0.0), "
@@ -534,10 +507,14 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             if (!st.getColumn(13).isNull())
                 t.freezeMediaId = st.getColumn(13).getInt64();
             t.freezeMode = !st.getColumn(14).isNull() ? "wet" : t.frozen ? "unverified" : "";
-            t.recordArmed = st.getColumn(15).getInt() != 0;
+            t.recordArmed = resolveTrackArm(manualArms, t.id, st.getColumn(15).getInt() != 0);
             t.monitorMode = st.getColumn(16).getInt64();
             if (!st.getColumn(17).isNull())
                 t.inputRef = st.getColumn(17).getString();
+            if (const auto output = audioOutputs.find(t.id); output != audioOutputs.end())
+                t.audioOutput = output->second;
+            if (const auto output = midiOutputs.find(t.id); output != midiOutputs.end())
+                t.midiOutput = output->second;
             if (groupRoots.contains(t.id))
                 t.freezeMode = "group";
             if (groupOwners.contains(t.id)) {
@@ -545,10 +522,14 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 t.frozen = true;
                 t.freezeMode = "group-member";
             }
+            if (t.frozen) t.recordArmed = false;
             if (auto it = clipsByTrack.find(t.id); it != clipsByTrack.end()) {
                 t.clips = std::move(it->second.main);
                 t.takeClips = std::move(it->second.takes);
             }
+
+            if (auto found = takeLanes.find(t.id); found != takeLanes.end())
+                t.takeLanes = std::move(found->second);
 
             const auto prev = prevTracks.find(t.id);
             if (prev != prevTracks.end() && same(*prev->second, t))

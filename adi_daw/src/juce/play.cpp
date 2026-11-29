@@ -83,6 +83,9 @@ public:
     explicit MeteredSession(adi::engine::Session& s) : s_(&s) {}
     void prepare(double sampleRate, std::int32_t maxFrames) override { s_->prepare(sampleRate, maxFrames); }
     void release() override { s_->release(); }
+    void processDropout(std::int64_t streamStart, std::int32_t frames) noexcept override {
+        s_->processDropout(streamStart, frames);
+    }
     void process(const adi::engine::AudioIo& io) noexcept override {
         s_->process(io);
         float pk = 0.0f;
@@ -445,7 +448,10 @@ int renderOffline(adi::engine::Session& session, int channels, double rate, int 
         io.numOut = channels;
         io.frames = frames;
         io.streamTimeSamples = stream;
-        session.process(io);
+        if (const auto error = session.renderOfflineBlock(io); !error.empty()) {
+            std::printf("FAILED -- %s\n", error.c_str());
+            return 1;
+        }
         if (capture != nullptr)
             for (int c = 0; c < channels; ++c)
                 capture->copyFrom(c, static_cast<int>(done), ptrs[static_cast<std::size_t>(c)], frames);
