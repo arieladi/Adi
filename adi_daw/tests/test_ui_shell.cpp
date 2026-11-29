@@ -9803,12 +9803,12 @@ void browserColumns(const std::filesystem::path &dir) {
     // Real files: a Place read without the index knows each one's size and time, as the index does.
     const auto place = dir / "Column Sounds";
     fs::create_directories(place / "Folder");
-    const auto big = place / "Big.wav", small = place / "small.aif", tune = place / "Tune.mid";
+    const auto big = place / "Big.wav", smallSample = place / "small.aif", tune = place / "Tune.mid";
     std::ofstream(big, std::ios::binary) << std::string(4096, 'b');
-    std::ofstream(small, std::ios::binary) << std::string(10, 's');
+    std::ofstream(smallSample, std::ios::binary) << std::string(10, 's');
     std::ofstream(tune, std::ios::binary) << std::string(100, 'm');
     const auto now = fs::last_write_time(big);
-    fs::last_write_time(small, now - std::chrono::hours(48));
+    fs::last_write_time(smallSample, now - std::chrono::hours(48));
     fs::last_write_time(tune, now - std::chrono::hours(24));
     LibraryPlace walked{"Column Sounds", place, "columns"};
     auto files = readUnindexedPlace(walked, {});
@@ -9817,7 +9817,7 @@ void browserColumns(const std::filesystem::path &dir) {
         const auto found = std::ranges::find(files, path, &LibraryFile::path);
         return found == files.end() ? nullptr : &*found;
     };
-    const auto *bigFile = walkedFile(big), *smallFile = walkedFile(small), *tuneFile = walkedFile(tune);
+    const auto *bigFile = walkedFile(big), *smallFile = walkedFile(smallSample), *tuneFile = walkedFile(tune);
     check(files.size() == 3 && bigFile && smallFile && tuneFile && bigFile->size == 4096 && smallFile->size == 10 &&
               tuneFile->size == 100 && smallFile->modifiedNs > 0 && smallFile->modifiedNs < tuneFile->modifiedNs &&
               tuneFile->modifiedNs < bigFile->modifiedNs,
@@ -9921,10 +9921,10 @@ void browserColumns(const std::filesystem::path &dir) {
         check(colours.size() > 1, "SC-138: the Size column's title is drawn in its header");
     }
     const auto *folder = folderRow();
-    check(rowOf(small) && rowOf(tune) && folder &&
-              browser.columnText(*rowOf(small), Column::Size) == juce::File::descriptionOfSizeInBytes(10) &&
+    check(rowOf(smallSample) && rowOf(tune) && folder &&
+              browser.columnText(*rowOf(smallSample), Column::Size) == juce::File::descriptionOfSizeInBytes(10) &&
               browser.columnText(*rowOf(big), Column::Kind) == "WAV" &&
-              browser.columnText(*rowOf(small), Column::Kind) == "AIF" &&
+              browser.columnText(*rowOf(smallSample), Column::Kind) == "AIF" &&
               browser.columnText(*rowOf(tune), Column::Kind) == "MIDI" &&
               browser.columnText(*folder, Column::Kind) == "Folder" &&
               browser.columnText(*folder, Column::Size).isEmpty() &&
