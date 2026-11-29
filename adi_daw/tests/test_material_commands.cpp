@@ -6,6 +6,7 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/blob.hpp"
 #include "adi/clip_volume.hpp"
+#include "adi/clip_volume_schema_sql.hpp"
 #include "adi/digest.hpp"
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
@@ -210,6 +211,7 @@ void writeFadesIntoLoopingAudio() {
     Project fixture;
     auto& store = *fixture.store;
     auto& db = store.db();
+    db.exec(std::string(kClipVolumeSchemaSql));
     auto options = fixture.options();
     options.edgeFades = true;
     auto imported = clip_edit::prepareImportAudio(store, options, 48000);
@@ -226,7 +228,8 @@ void writeFadesIntoLoopingAudio() {
     flatten.importedUtc = 100;
     flatten.flattenAtSampleRate = 48000;
     const std::array curve{clip_volume::Point{0, -12, 0}, clip_volume::Point{1023, -12, 0}};
-    if (!OpJournal(store).commit(clip_volume::set(7, curve)).ok) throw std::runtime_error("clip volume fixture failed");
+    const auto levelEdit = OpJournal(store).commit(clip_volume::set(7, curve));
+    if (!levelEdit.ok) throw std::runtime_error(levelEdit.error);
     const auto blocked = clip_edit::prepareWriteFadesIntoAudio(store, flatten);
     check(!blocked.edit.ok && blocked.edit.error.find("editable volume curve") != std::string::npos,
           "flattening never bakes or silently misaligns an authored clip volume curve");
