@@ -1174,6 +1174,12 @@ void LaunchAudioDriver::finishRanges() noexcept {
     endedRetainedRun_ = false;
 }
 
+void LaunchAudioDriver::retirePausedRawOneShot(std::int64_t track,std::int64_t clip,std::uint64_t run) noexcept {
+    launcher_.retirePausedRawOneShot(track,clip,run);
+    retireRun(track,run);
+    finishRanges();
+}
+
 void LaunchAudioDriver::suspend() noexcept {
     if (wasPlaying_) launcher_.suspendStatus();
     wasPlaying_ = false;
@@ -1479,9 +1485,47 @@ std::uint64_t LaunchAudioRuntime::gainRevision() const noexcept {
     return tempoBanks_.empty() ? project_->pcmRevision() : tempoBanks_.front().media->pcmRevision();
 }
 
-void LaunchAudioRuntime::startIfQueued(LaunchAudioDriver& driver, LaunchBlock block, Transport& transport) const noexcept {
-    if (!project_->stored() || transport.playing() || transport.countInRemaining() != 0) return;
-    block.sample = transport.sampleAt(0);
+bool LaunchAudioRuntime::rebasePausedRawOneShot(LaunchAudioDriver& driver,const LaunchAudioRuntime& previous,
+        const LaunchBlock& before,const LaunchBlock& after,std::int64_t track,std::int64_t clip,
+        std::uint64_t run,std::int64_t age,std::uint64_t resumeRevision) noexcept {
+    if (driver.wasPlaying_ || driver.tailCount_ || driver.retainedCount_ || driver.nativeReblockResume_ ||
+        driver.sourceEditReserved() || !driver.gains_.idleOnDriver() ||
+        !driver.gains_.hasSettledMultiplier(track,clip,run,1.0f) || !before.transportRevision ||
+        *before.transportRevision != driver.transportRevision_ + 1) return false;
+    const auto* old = previous.pinnedCandidate(before.sample,track,clip);
+    const auto* next = pinnedCandidate(after.sample,track,clip);
+    const auto* audio = mediaAt(after.sample)->clip(clip);
+    auto* reader = audio ? audio->pageReader() : nullptr;
+    if (!old || !next || !reader || age <= 0 || age >= old->slot.physicalFrames ||
+        !reader->allPhysicalPhasesPrimed(clip)) return false;
+    const auto start = next->slot.physicalStartFrame, extent = next->slot.physicalFrames;
+    if (start < 0 || extent <= 0 || start > std::numeric_limits<std::int64_t>::max() - extent ||
+        age > extent / 2 || !reader->retainsRange(clip,start+age*2,start+extent)) return false;
+    if (!driver.launcher_.rebasePausedRawOneShot(old->slot,next->slot,run,age,before,after)) return false;
+    pausedRateCue_ = PausedRateCue{reader,track,clip,after.sample,start+age*2,extent-age*2,run,resumeRevision};
+    return true;
+}
+
+void LaunchAudioRuntime::handoverPausedRateCue(LaunchAudioDriver& driver,LaunchAudioRuntime* next,
+        const Transport& transport,bool compatible) noexcept {
+    const auto cue = std::exchange(pausedRateCue_,std::nullopt);
+    if (!cue || !driver.launcher_.matchesRunningClip(cue->track,cue->clip,cue->run)) return;
+    const auto revision = transport.playing() ? cue->resumeRevision : cue->resumeRevision-1;
+    if (compatible && next && transport.position() == cue->sample && transport.revision() == revision &&
+        !transport.countInRemaining() && !transport.looping() && !transport.streamedFrames()) {
+        const auto* old = pinnedCandidate(cue->sample,cue->track,cue->clip);
+        const auto* incoming = next->pinnedCandidate(cue->sample,cue->track,cue->clip);
+        const auto* audio = next->mediaAt(cue->sample)->clip(cue->clip);
+        if (old && incoming && audio && audio->pageReader() == cue->reader && samePinnedShape(old->slot,incoming->slot)) {
+            next->pausedRateCue_ = cue;
+            return;
+        }
+    }
+    driver.retirePausedRawOneShot(cue->track,cue->clip,cue->run);
+}
+
+bool LaunchAudioRuntime::admitStoppedIngress(LaunchAudioDriver& driver, LaunchBlock block,
+        bool transportJustStopped, bool atRollingBoundary) const noexcept {
     block.incarnation = project_->incarnation();
     block.followPass = driver.pass_;
     auto view = mediaAt(block.sample)->view();
@@ -1494,12 +1538,18 @@ void LaunchAudioRuntime::startIfQueued(LaunchAudioDriver& driver, LaunchBlock bl
     sink.retargeted = [](void* state, const LaunchSlot& previous, const LaunchSlot& next, std::uint64_t run) noexcept {
         static_cast<LaunchAudioDriver*>(state)->retargetPinnedRun(previous,next,run);
     };
+    return driver.launcher_.admitWhileStopped(block,view,sink,transportJustStopped,atRollingBoundary);
+}
+
+void LaunchAudioRuntime::startIfQueued(LaunchAudioDriver& driver, LaunchBlock block, Transport& transport) const noexcept {
+    if (!project_->stored() || transport.playing() || transport.countInRemaining() != 0) return;
+    block.sample = transport.sampleAt(0);
     // The stop itself advances one revision. Any intervening locate or
     // edit owns a different boundary even if it lands on the same sample.
     const bool atRollingBoundary = driver.wasPlaying_ && driver.nextTimelineSample_ == block.sample &&
         transport.revision() == driver.transportRevision_ + 1;
     if ((block.preparedScene && block.preparedScene->token > driver.performedSceneToken()) ||
-        driver.launcher_.admitWhileStopped(block,view,sink,driver.wasPlaying_,atRollingBoundary)) transport.play();
+        admitStoppedIngress(driver,block,driver.wasPlaying_,atRollingBoundary)) transport.play();
     driver.finishRanges();
 }
 
@@ -1965,6 +2015,28 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
     if (!active_) {
         driver.suspend();
         return;
+    }
+    if (const auto cue = std::exchange(pausedRateCue_, std::nullopt);
+        cue && driver.launcher_.matchesRunningClip(cue->track,cue->clip,cue->run)) {
+        auto* range = trackRanges(cue->track);
+        const auto available = static_cast<std::int32_t>(std::min<std::int64_t>(frames,cue->remainder));
+        const bool resume = transport.position() == cue->sample && transport.revision() == cue->resumeRevision &&
+            !transport.looping() && !transport.streamedFrames();
+        if (resume) {
+            // A device Play can switch the clock before begin(). Settle
+            // gestures that arrived during the hold before the first PCM.
+            auto held = block;
+            held.sample = cue->sample;
+            (void)admitStoppedIngress(driver,held,false,false);
+        }
+        if (driver.launcher_.matchesRunningClip(cue->track,cue->clip,cue->run)) {
+            if (resume && range && cue->reader->reserveCue(cue->clip,cue->sourceFrame,available,false)) {
+                range->cuePages = cue->reader;
+                range->cueClip = cue->clip;
+            } else {
+                driver.retirePausedRawOneShot(cue->track,cue->clip,cue->run);
+            }
+        }
     }
     driver.beginSourceCallback();
     if (!driver.wasPlaying_ || transport.streamedFrames() == 0) ++driver.pass_;

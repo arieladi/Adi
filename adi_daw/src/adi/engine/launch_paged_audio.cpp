@@ -128,6 +128,17 @@ bool LaunchPagedAudio::canReuseSavedRaw(std::int64_t clip, const media::FileRevi
     return backing==ClipPlayback::RawBacking::ExactNative || backing==ClipPlayback::RawBacking::Converted;
 }
 
+bool LaunchPagedAudio::samePausedRateBacking(std::int64_t clip,const LaunchPagedAudio& next) const {
+    if (audio::onAudioThread || &next == this) return false;
+    const auto* old = find(clip);
+    const auto* incoming = next.find(clip);
+    if (!old || !incoming || !old->source.rawRevision || old->source.rawRevision != incoming->source.rawRevision)
+        return false;
+    const auto* revision = &*old->source.rawRevision;
+    return ClipPlayback::checkRawBacking(*old->playback,revision) == ClipPlayback::RawBacking::ExactNative &&
+        ClipPlayback::checkRawBacking(*incoming->playback,revision) == ClipPlayback::RawBacking::ExactNative;
+}
+
 bool LaunchPagedAudio::convertedRawRevisionChanged(std::int64_t clip,
                                                     const std::optional<media::FileRevision>& expected) const {
     if (audio::onAudioThread) return false;

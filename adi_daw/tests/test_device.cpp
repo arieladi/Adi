@@ -16,6 +16,7 @@
 #include "adi/audio/floating_point_control.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/engine/launch_audio_runtime.hpp"
 #include "adi/engine/launch_gestures.hpp"
 #include "adi/engine/launcher.hpp"
 #include "adi/engine/render_workers.hpp"
@@ -32,6 +33,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <functional>
 #include <cfenv>
 #include <cstdio>
@@ -41,6 +43,7 @@
 #include <ranges>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // --- allocation counter -------------------------------------------------
@@ -967,6 +970,251 @@ void testMixedProjectRateCursor() {
           "the exact hardware graph sees the same held song time in the new rate domain");
 }
 
+enum class PausedPagedRateCase { Unchanged, Replace, Stop, Locate, RefreshBeforeAdoption, RefreshAfterAdoption, ReplaceAtRefresh };
+
+void testPausedPagedRatePhase(PausedPagedRateCase mode) {
+    using Case = PausedPagedRateCase;
+    switch (mode) {
+    case Case::Unchanged: section("paused paged rate grant keeps exact phase and End"); break;
+    case Case::Replace: section("paused paged rate grant with a replaced WAV"); break;
+    case Case::Stop: section("paused Stop wins before the renewed source"); break;
+    case Case::Locate: section("same-sample explicit Locate revokes the paused source"); break;
+    case Case::RefreshBeforeAdoption: section("paused rate offer survives a refresh before adoption"); break;
+    case Case::RefreshAfterAdoption: section("paused rate cue survives an adopted refresh before Play"); break;
+    case Case::ReplaceAtRefresh: section("incompatible refresh cannot relabel the paused rate cue"); break;
+    }
+    const bool replaceSource = mode == Case::Replace || mode == Case::ReplaceAtRefresh;
+    constexpr auto clip = std::int64_t{7};
+    constexpr auto start = std::int64_t{2400};
+    constexpr auto age = std::int64_t{512};
+    constexpr auto oldEnd = age+48;
+    constexpr auto origin = std::int64_t{127139}-age;
+    constexpr auto held = origin+age;
+    constexpr auto block = std::int64_t{32};
+    constexpr auto ns=[](std::int64_t frames) { return (frames*1'000'000'000+24'000)/48'000; };
+    test::TempDirectory directory{"paused-paged-rate", "source"};
+    auto store = makeArrangementRateProject(directory.path(), 0);
+    test::applySessionSchema(store->db());
+    auto& db = store->db();
+    db.exec("DELETE FROM tempo_map;"
+            "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120);"
+            "INSERT INTO scenes(id,ord,name) VALUES(10,0,'Held');"
+            "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,10,7);"
+            "INSERT INTO clip_launch(clip_id,launch_quant,clip_fade,ram_mode) VALUES(7,1,0,0);");
+    {
+        SQLite::Statement row(db,"UPDATE clips SET time_base=1,pos_ticks=NULL,pos_ns=0,length_ticks=NULL,length_ns=?"
+                                 " WHERE id=7");
+        row.bind(1,ns(oldEnd));
+        row.exec();
+        SQLite::Statement pins(db,"UPDATE clip_playback_details SET content_offset_ns=?,source_end_ns=?"
+                                  " WHERE clip_id=7");
+        pins.bind(1,ns(start));pins.bind(2,ns(start+oldEnd));pins.exec();
+    }
+    const auto saved=directory.path()/"reopened.adi";
+    if (!store->saveAs(saved).ok) throw std::runtime_error("save the paged Session rate fixture");
+    StoreError error{};
+    store.reset();
+    store=Store::open(saved,error);
+    if (!store) throw std::runtime_error(toString(error));
+
+    const auto media=readClipProject(*store,rows::readModel(*store),true);
+    TempoMap tempo;
+    tempo.events={{0,120,0}};
+    for (const auto rate:{48000u,96000u}) {
+        std::vector<std::string> problems;
+        const auto ordinary=prepareStoredLaunchProject(*media,tempo,rate,2,64,1,problems);
+        const auto* source=ordinary ? ordinary->clip(clip) : nullptr;
+        if (!source || !source->pageReader() || !problems.empty() || source->latencySamples()!=0)
+            throw std::runtime_error("admit the ordinary zero-delay saved slot through the real paged worker at both rates");
+    }
+    const auto launch=[&](ArrangementRateFixture& fixture,std::int64_t position) {
+        fixture.session.transport().locate(position);
+        fixture.render();
+        const auto incarnation=fixture.session.launchIncarnation();
+        const std::array requests{LaunchRequest{LaunchRequestKind::SlotPress,1,10,clip,incarnation}};
+        if (!incarnation || !fixture.session.postLaunchGesture(requests))
+            throw std::runtime_error("launch the saved direct paged source");
+    };
+    const auto status=[](ArrangementRateFixture& fixture,LaunchStatusHeader& header) {
+        std::array<LaunchTrackStatus,1> tracks;
+        if (!fixture.session.readLaunchStatus(tracks,header) || header.trackCount!=tracks.size() || tracks[0].track!=1)
+            throw std::runtime_error("read the real Session slot and run state");
+        return tracks[0];
+    };
+    using Pcm=decltype(ArrangementRateFixture::pcm);
+    std::array<Pcm,4> reference{};
+    Pcm oldAgeAtNewRate{};
+    {
+        ArrangementRateFixture fresh(*store,96000);
+        launch(fresh,origin*2);
+        for (auto i=std::int64_t{0};i<age*2;i+=block) {
+            fresh.render();
+            if (i==age) oldAgeAtNewRate=fresh.pcm;
+        }
+        LaunchStatusHeader header;
+        const auto selected=status(fresh,header);
+        if (!selected.run || selected.clip!=clip || fresh.session.transport().position()!=held*2 ||
+            selected.remainingSamples!=96)
+            throw std::runtime_error("fresh 96 kHz reference reaches the exact pre-End phase");
+        for (auto& pcm:reference) {
+            fresh.render();
+            pcm=fresh.pcm;
+        }
+        if (reference[0]==Pcm{} || reference[2]==Pcm{} || reference[3]!=Pcm{} ||
+            oldAgeAtNewRate==Pcm{} || oldAgeAtNewRate==reference[0] ||
+            status(fresh,header).clip!=0 || fresh.session.graph().renderedLatency()!=0)
+            throw std::runtime_error("fresh reference is audible through the exact natural End, then goes silent");
+    }
+
+    ArrangementRateFixture actual(*store);
+    launch(actual,origin);
+    for (auto i=std::int64_t{0};i<age;i+=block) actual.render();
+    actual.session.transport().play(false);
+    actual.render();
+    LaunchStatusHeader oldHeader;
+    const auto old=status(actual,oldHeader);
+    const auto oldPosition=actual.session.transport().position();
+    const auto oldLocate=actual.session.transport().lastLocateRevision();
+    if (oldPosition!=held || old.clip!=clip || !old.run || oldHeader.transportPlaying ||
+        old.remainingSamples!=48 || actual.session.graph().renderedLatency()!=0)
+        throw std::runtime_error("old device holds a real nonzero-age paged run with no mixer compensation");
+
+    const auto replaceFile = [&] {
+        const auto temporary=directory.path()/"replacement.wav";
+        const auto selected=directory.path()/"source.wav";
+        constexpr std::uint32_t count=320000;
+        std::vector<float> replacement(static_cast<std::size_t>(count)*2);
+        for (std::uint32_t frame=0;frame<count;++frame) {
+            replacement[static_cast<std::size_t>(frame)*2]=-.61f;
+            replacement[static_cast<std::size_t>(frame)*2+1]=.69f;
+        }
+        {
+            audio::WavWriter writer(temporary,48000,2,audio::WavFormat::Float32);
+            writer.write(replacement.data(),count);
+            writer.close();
+        }
+        std::filesystem::rename(temporary,selected);
+    };
+    if (mode == Case::Replace) replaceFile();
+    const auto grant=actual.core.changeBlockSize(96000,512,64);
+    const auto grantedLocate=actual.session.transport().lastLocateRevision();
+    check(grant.opened && actual.session.deviceFormatReady(96000,64) &&
+          actual.session.transport().position()==held*2 &&
+          !actual.session.transport().playing(),
+          "the compatible graph carries the held song cursor and remains paused");
+    check(grantedLocate==oldLocate,"the hardware clock rebase preserves the last explicit Locate receipt");
+    const auto refresh = [&] {
+        const auto publication = actual.session.graph().stats().published;
+        check(actual.session.refresh(*store) && actual.session.graph().stats().published == publication + 1,
+              "ordinary refresh publishes a new exact-rate graph before Play");
+    };
+    if (mode == Case::Locate) actual.session.transport().locate(held*2);
+    if (mode == Case::RefreshBeforeAdoption) refresh();
+    actual.render();
+    if (mode == Case::RefreshAfterAdoption || mode == Case::ReplaceAtRefresh) {
+        if (mode == Case::ReplaceAtRefresh) replaceFile();
+        refresh();
+        actual.render();
+    }
+    LaunchStatusHeader newHeader;
+    const auto after=status(actual,newHeader);
+    if (mode == Case::Stop) {
+        const auto incarnation=actual.session.launchIncarnation();
+        const std::array requests{LaunchRequest{LaunchRequestKind::StopTrack,1,{},{},incarnation}};
+        if (!actual.session.postLaunchGesture(requests))
+            throw std::runtime_error("post the Stop before requesting Play");
+    }
+    const auto fileIo=audio::callbackFileIo.load();
+    g_allocs.store(0);
+    g_counting.store(true);
+    actual.render(true);
+    g_counting.store(false);
+    check(actual.driver.rendered && actual.driver.readyOnPlay && actual.probe.clock &&
+          actual.probe.clock->sample==held*2 && actual.probe.rate==96000 && g_allocs.load()==0 &&
+          audio::callbackFileIo.load()==fileIo,
+          "the first resumed device callback consumes no allocations or file I/O at the real new rate");
+
+    auto sounding=status(actual,newHeader);
+    std::printf("Paused paged rate: substituted %d, song %lld→%lld, Locate %llu→%llu, same run %d, "
+                "actual and expected first stereo (%.7f,%.7f)/(%.7f,%.7f), physical remainder old %lld "
+                "first resumed %lld, matches obsolete age %d\n",replaceSource,
+                static_cast<long long>(held),static_cast<long long>(actual.session.transport().position()-block),
+                static_cast<unsigned long long>(oldLocate),static_cast<unsigned long long>(grantedLocate),
+                after.run==old.run,actual.pcm[0][0],actual.pcm[1][0],reference[0][0][0],reference[0][1][0],
+                static_cast<long long>(old.remainingSamples),static_cast<long long>(sounding.remainingSamples),
+                actual.pcm==oldAgeAtNewRate);
+    if (mode == Case::Stop) {
+        check(after.run==old.run && !sounding.run && sounding.source==LaunchTrackSource::Silence && actual.pcm==Pcm{},
+              "a Stop posted while held precedes explicit Play even with the global grid");
+        return;
+    }
+    if (mode == Case::Locate) {
+        check(actual.session.transport().lastLocateRevision()!=oldLocate && !after.run &&
+              !sounding.run && sounding.source==LaunchTrackSource::Silence && actual.pcm==Pcm{},
+              "an explicit Locate at the same sample retires this old run without auditioning new-rate PCM");
+        return;
+    }
+    if (replaceSource) {
+        check(after.clip==0 && sounding.clip==0 && actual.pcm==Pcm{},
+              "an unproven replaced backing retires the old run and frames stay silent until an explicit fresh launch");
+        const auto incarnation=actual.session.launchIncarnation();
+        const std::array requests{LaunchRequest{LaunchRequestKind::SlotPress,1,10,clip,incarnation}};
+        if (!actual.session.postLaunchGesture(requests)) throw std::runtime_error("post the explicit fresh source launch");
+        actual.render();
+        sounding=status(actual,newHeader);
+        check(sounding.clip==clip && sounding.run && sounding.run!=old.run &&
+              actual.pcm[0][0]<-.5F && actual.pcm[1][0]>.5F,
+              "the replacement WAV sounds only on a fresh run");
+        return;
+    }
+
+    check(after.run==old.run && sounding.run==old.run && sounding.remainingSamples==64 &&
+          actual.pcm==reference[0],
+          "the preserved raw runtime starts at twice its old age with the same run and no silent lead-in");
+    std::int64_t audibleEnd=-1;
+    const auto observeAudibleEnd=[&]{
+        for (auto frame=std::int64_t{0};frame<block;++frame) {
+            if (actual.pcm[0][static_cast<std::size_t>(frame)]!=0.F ||
+                actual.pcm[1][static_cast<std::size_t>(frame)]!=0.F)
+                audibleEnd=actual.session.transport().position()-block+frame+1;
+        }
+    };
+    observeAudibleEnd();
+    bool exact=true;
+    for (std::size_t i=1;i<reference.size();++i) {
+        actual.render();
+        observeAudibleEnd();
+        exact=exact && actual.pcm==reference[i];
+    }
+    check(exact && status(actual,newHeader).clip==0 &&
+          actual.session.transport().position()==held*2+4*block,
+          "the signed remainder reaches its exact natural End without a retrigger or extra silent frames after End");
+    while (status(actual,newHeader).clip!=0 && actual.session.transport().position()<held*2+20*block) {
+        actual.render();
+        observeAudibleEnd();
+    }
+    std::printf("Paused paged rate: rendered audible End %lld, expected %lld, retired run %d\n",
+                static_cast<long long>(audibleEnd),static_cast<long long>(held*2+96),
+                status(actual,newHeader).clip==0);
+    check(audibleEnd==held*2+96,"the last nonzero signed frame is immediately before the projected exclusive End");
+}
+
+void testPausedPagedRateGrants() {
+    using Case = PausedPagedRateCase;
+    try {
+        for (const auto mode : {Case::Unchanged,Case::Stop,Case::Locate,
+                                Case::RefreshBeforeAdoption,Case::RefreshAfterAdoption})
+            testPausedPagedRatePhase(mode);
+#if !defined(_WIN32)
+        testPausedPagedRatePhase(Case::Replace);
+        testPausedPagedRatePhase(Case::ReplaceAtRefresh);
+#endif
+    } catch (const std::exception& error) {
+        std::printf("Paused paged Session fixture: %s\n",error.what());
+        check(false,"construct the paused Session source");
+    }
+}
+
 void testStoppedArrangementRatePdc() {
     section("stopped Arrangement rate change clears and reprimes real mixer compensation");
     test::TempDirectory directory{"arrangement-rate", "compensated"};
@@ -1070,16 +1318,22 @@ void testStoppedArrangementRate() {
     testStoppedRateColdAdmission(*first);
     testStoppedArrangementRatePdc();
     testMixedProjectRateCursor();
+    testPausedPagedRateGrants();
 }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     // Unbuffered, so the last line before a crash survives. On Windows a
     // crashing test binary loses its whole block-buffered stdout, and the
     // harness then reports a blank line where a failure should be -- which
     // is how this suite's own segfault first looked like a harness glitch.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc==2 && std::string_view(argv[1])=="--paused-paged-rate") {
+        testPausedPagedRateGrants();
+        std::printf("focused paused paged rate: %d checks, %d failure(s)\n",g_checks,g_failures);
+        return g_failures ? 1 : 0;
+    }
     std::printf("adi_device_tests -- the audio device core\n\n");
     testGrantedIsTheOnlySize();
     testVaryingFrames();

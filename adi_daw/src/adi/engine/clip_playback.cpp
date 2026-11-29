@@ -202,6 +202,12 @@ bool sameLaunchSource(const ClipProject& a, const ClipProject& b) noexcept {
         std::ranges::equal(a.session->settingsRows(),b.session->settingsRows());
 }
 
+std::shared_ptr<const ClipProject> refreshLaunchFileRevisions(const ClipProject& project) {
+    auto refreshed = std::make_shared<ClipProject>(project);
+    refreshed->launchFiles = readLaunchFiles(*refreshed);
+    return refreshed;
+}
+
 bool launchFilesCurrent(const ClipProject& project) {
     return project.launchFiles && project.launchFiles == readLaunchFiles(project);
 }

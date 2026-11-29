@@ -1463,6 +1463,13 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
     const auto requiredNativeContinuation = pendingScene ? preparedScene_->requiredNativeContinuation : std::nullopt;
     const bool requiredPair = requiredWorkerPair.has_value() || requiredNativeContinuation.has_value();
     constexpr auto pairCutError = "a paired timed Scene needs its adopted two-track graph and saved cells";
+    const auto* prior = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    if (prior && prior->pausedRawRate && prior->sampleRate == timing.sampleRate) {
+        // The owner may supersede the published rate graph before the driver
+        // sees it. Carry the address, then certify this candidate's backing.
+        timing.pausedRawRate = prior->pausedRawRate;
+        timing.pausedRawRate->sameBacking = false;
+    }
     if (!timing.spec.performanceState || timing.spec.exporting || !launchAudioDriver_) {
         if (requiredPair) throw std::runtime_error(pairCutError);
         return;
@@ -1475,7 +1482,6 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
     bool timedRaw = false;
     TimedSceneLatency requiredPairLatency;
     auto timedRawPreviousGeneration = std::uint64_t{0};
-    const auto* prior = dynamic_cast<const TimingView*>(graph_.currentTransportState());
     bool sameBankSources = false;
     bool mixerShrink = false;
     if (!project && clipProject_ && storedLaunchIncarnation_ != 0 && sceneTempoBanksFit(timing.tempo)) {
@@ -1770,6 +1776,8 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
         if (!source || !clips.reuseLaunchOverlay(*source))
             throw std::runtime_error("a timed Scene restoration needs its adopted launch delay history");
     }
+    if (timing.pausedRawRate)
+        preparePausedRawRate(timing,*timing.pausedRawRate);
 }
 
 void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model, ClipPlayback& clips) {
@@ -2308,6 +2316,8 @@ bool Session::rebuildWithPreimage(std::optional<AuthoredPreimage> preimage,
             nextClips->setRequestSnapshotProbeForTest(retry->probeForTest);
         prepareInputMonitors(*timing, model_, *nextClips);
         prepareLaunchAudio(*timing, model_, *nextClips);
+        if (formatCursor && formatCursor->pausedRawRate)
+            preparePausedRawRate(*timing,*formatCursor->pausedRawRate);
     } catch (const std::exception& e) { error_ = e.what(); return false; }
     // ADR-0164: the automation this graph plays, bound to strips, less every
     // lane the user overrode. An override of a lane that is gone goes with it.
@@ -4600,6 +4610,63 @@ void Session::prepareWithGraphWorkers(double sampleRate, std::int32_t maxFrames,
     prepareFormat(sampleRate, maxFrames, graph_.configurationRevision() != revision, fallback);
 }
 
+std::optional<Session::PausedRawRate> Session::pausedRawRateFor(double rate,std::int32_t maxFrames) const noexcept {
+    const auto* adopted = dynamic_cast<const TimingView*>(graph_.adoptedTransportState());
+    if (!adopted || adopted != graph_.currentTransportState() || !adopted->launchAudio || !adopted->launchSource ||
+        !loaded_ || !spec_.performanceState || spec_.offline || spec_.exporting || spec_.launchAudio ||
+        spec_.externalTempoBpm || !performedTempo_.empty() || gestureHoldsExternalTempo(gestureRuntime_) ||
+        sceneClockPending() || primeExternalAt_ || transport_.playing() || transport_.looping() ||
+        transport_.countInRemaining() || transport_.position() <= 0 ||
+        transport_.position() > (std::numeric_limits<std::int64_t>::max() / 2) ||
+        recording_->armedOnDriver() || recordingForDevices_.load(std::memory_order_acquire) ||
+        graph_.renderedLatency() != 0 || graph_.fadeFrames() != 0 ||
+        rejectedStoppedRate_ || installedCursorRate_ != 48000 || adopted->sampleRate != 48000 ||
+        rate != 96000 || adopted->spec.maxFrames != maxFrames || adopted->spec.channels != 2 ||
+        adopted->launchAudio->tempoBankCount() != 0 || adopted->launchAudio->routedTracks().size() != 1)
+        return {};
+    std::array<LaunchTrackStatus,1> status{};
+    LaunchStatusHeader header;
+    if (!readLaunchStatus(status,header) || header.trackCount != 1 || header.transportPlaying ||
+        header.endSample != transport_.position() || header.incarnation != adopted->launchAudio->incarnation())
+        return {};
+    const auto& active = status.front();
+    if (!active.run || !active.clip || active.hasLiveRegion || active.remainingSamples <= 0) return {};
+    const auto& bank = *adopted->launchAudio->mediaAt(header.endSample);
+    const auto slots = bank.view().slots;
+    const auto old = std::ranges::find(slots,active.clip,&LaunchSlot::clip);
+    const auto* audio = bank.clip(active.clip);
+    const auto source = std::ranges::find(playbackModel_.audioClips,active.clip,&rows::AudioClip::clipId);
+    if (source == playbackModel_.audioClips.end() || source->reverse || source->warpEnabled ||
+        source->transposeSemis != 0 || source->formantShift != 0 ||
+        old == slots.end() || !bank.stored() || !audio || !audio->pageReader() || audio->latencySamples() ||
+        old->track != active.track || old->scene != active.scene || !old->nativePcmClock || old->mode != LaunchMode::Trigger || old->fade || old->legato ||
+        old->physicalStartFrame < 0 || old->physicalFrames <= active.remainingSamples ||
+        old->physicalLoopEndFrame || old->loopEndTick ||
+        (bank.followPlayer() && bank.followPlayer()->hasClipOrSceneActions(active.clip)))
+        return {};
+    return PausedRawRate{header.endSample,active.track,active.clip,
+        old->physicalFrames-active.remainingSamples,active.run,header.incarnation,adopted->gestureGeneration,
+        transport_.revision(),transport_.lastLocateRevision()};
+}
+
+void Session::preparePausedRawRate(TimingView& next,PausedRawRate ticket) const {
+    const auto* prior = dynamic_cast<const TimingView*>(graph_.adoptedTransportState());
+    if (prior && prior->launchAudio && next.launchAudio && next.launchSource &&
+        prior->launchSource && sameLaunchSource(*prior->launchSource,*next.launchSource) &&
+        prior->tempo.events == next.tempo.events && !next.settings.loopEnabled &&
+        !next.settings.punchIn && !next.settings.punchOut && !next.preparedScene && next.launchAudio->tempoBankCount() == 0) {
+        if (prior->gestureGeneration == ticket.previousGeneration) {
+            const auto* old = prior->launchAudio->mediaAt(ticket.sample)->clip(ticket.clip);
+            const auto* audio = next.launchAudio->mediaAt(ticket.sample*2)->clip(ticket.clip);
+            if (old && audio && old->pageReader() && audio->pageReader())
+                ticket.sameBacking = old->pageReader()->samePausedRateBacking(ticket.clip,*audio->pageReader());
+        } else if (prior->sampleRate == next.sampleRate) {
+            next.pausedRawRefreshGeneration = prior->gestureGeneration;
+        }
+    }
+    next.pausedRawRate = ticket;
+}
+
 bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool workerPolicyChanged,
                             std::optional<std::int32_t> serialFallback) {
     if (!settleDeferredLinkDraft(true)) return false;
@@ -4616,9 +4683,10 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
     const auto* adoptedTiming = dynamic_cast<const TimingView*>(graph_.adoptedTransportState());
     const bool arrangementOnly = !spec_.launchAudio && !sceneClockPending() &&
         currentTiming && !currentTiming->launchAudio && (!adoptedTiming || !adoptedTiming->launchAudio);
+    const auto pausedRawRate = pausedRawRateFor(sampleRate,maxFrames);
     const bool projectStoppedCursor = loaded_ && spec_.performanceState && !spec_.offline && !spec_.exporting &&
         !spec_.externalTempoBpm && performedTempo_.empty() && !primeExternalAt_ &&
-        !gestureHoldsExternalTempo(gestureRuntime_) && arrangementOnly &&
+        !gestureHoldsExternalTempo(gestureRuntime_) && (arrangementOnly || pausedRawRate) &&
         !transport_.playing() && transport_.countInRemaining() == 0 && installedCursorRate_ > 0.0 &&
         (installedCursorRate_ != sampleRate || rejectedStoppedRate_) &&
         std::isfinite(sampleRate) && sampleRate > 0.0 && maxFrames > 0;
@@ -4631,7 +4699,8 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
     // domain, even if that grant did not have a renderable graph.
     if (const auto rejected = rejectedStoppedRate_)
         originRate = rejected->locateRevision == locateRevision ? rejected->cursorRate : rejected->requestedRate;
-    const FormatCursor formatCursor{originRate,locateRevision};
+    const FormatCursor formatCursor{originRate,locateRevision,pausedRawRate};
+    const auto previousProject = pausedRawRate ? clipProject_ : nullptr;
     if (projectStoppedCursor) {
         previousRebuild = devices_.rebuildSpec();
         previousClips = clips_;
@@ -4649,6 +4718,7 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
             spec_.maxFrames = oldFrames;
             clips_ = std::move(previousClips);
             midi_ = std::move(previousMidi);
+            if (previousProject) clipProject_ = previousProject;
             devices_.attachHost(graph_, std::move(*previousRebuild));
         }
         if (ok) rejectedStoppedRate_.reset();
@@ -4677,6 +4747,8 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
             spec_.maxFrames = maxFrames;
         }
         if (!loaded_) return finish(true);
+        if (pausedRawRate && !launchFilesCurrent(*clipProject_))
+            clipProject_ = refreshLaunchFileRevisions(*clipProject_);
         if (rebuildWithPreimage({},formatCursor) && deviceFormatReady(sampleRate,maxFrames)) return finish(true);
         if (serialFallback) {
             // The second graph uses the original cursor transaction and the
@@ -5116,6 +5188,29 @@ bool Session::TimingView::readyToAdopt(const GraphTransportState* before, bool z
         if (!delayedSourceReadiness(requested,spec.maxFrames,true)) return false;
     }
     if (driver) {
+        if (const auto& ticket = pausedRawRate; ticket && sampleRate != previous->sampleRate) {
+            auto& transport = session->transport_;
+            const auto rebasedRevision = ticket->transportRevision + 1;
+            const auto resumeRevision = rebasedRevision + 1;
+            const bool cursor = position == ticket->sample*2 && transport.lastLocateRevision() == ticket->locateRevision &&
+                !transport.looping() && !transport.countInRemaining() && !transport.streamedFrames() &&
+                transport.revision() == (transport.playing() ? resumeRevision : rebasedRevision);
+            bool carried = false;
+            if (previous->gestureGeneration == ticket->previousGeneration && ticket->sameBacking && cursor &&
+                zeroDelay && session->graph_.fadeFrames() == 0 &&
+                previous->launchAudio && launchAudio && previous->launchAudio->incarnation() == ticket->incarnation &&
+                launchAudio->incarnation() == ticket->incarnation && !session->recording_->armedOnDriver()) {
+                auto from = previous->launchBlock(previous->spec.maxFrames);
+                auto to = launchBlock(spec.maxFrames);
+                from.sample = ticket->sample;
+                from.transportRevision = ticket->transportRevision;
+                from.incarnation = to.incarnation = ticket->incarnation;
+                to.sample = position;
+                carried = launchAudio->rebasePausedRawOneShot(*driver,*previous->launchAudio,from,to,
+                    ticket->track,ticket->clip,ticket->run,ticket->age,resumeRevision);
+            }
+            if (!carried) driver->retirePausedRawOneShot(ticket->track,ticket->clip,ticket->run);
+        }
         const auto resolved = driver->performedSceneToken();
         const bool nativeReblock = (zeroDelay || mixerNativeTrack > 0) && spec.maxFrames > 0 &&
             spec.maxFrames < previous->spec.maxFrames && sampleRate == previous->sampleRate &&
@@ -5133,6 +5228,10 @@ bool Session::TimingView::readyToAdopt(const GraphTransportState* before, bool z
         // Only an ordinary handover needs a separate lease for the running pager.
         if (compatibleFormat && previous->launchAudio && launchAudio && (dropped || !preparedScene))
             driver->retainPinnedRuns(*previous->launchAudio,*launchAudio,session->transport_,dropped);
+        if (previous->launchAudio)
+            previous->launchAudio->handoverPausedRateCue(*driver,launchAudio.get(),session->transport_,
+                zeroDelay && compatibleFormat && session->graph_.fadeFrames() == 0 &&
+                pausedRawRefreshGeneration == previous->gestureGeneration);
     }
     return true;
 }

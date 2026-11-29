@@ -300,6 +300,13 @@ public:
     /// Driver only, at a graph boundary before consuming the next gestures.
     [[nodiscard]] bool canKeepPinnedExtentRun(std::int64_t track,std::uint64_t run,bool loop,
                                                 std::int64_t startAdvance) const noexcept;
+    /// Driver only, after the paused graph/source and transport have been certified.
+    /// Rebase one ordinary pinned raw Trigger from 48 to 96 kHz without launching it again.
+    [[nodiscard]] bool rebasePausedRawOneShot(const LaunchSlot& before,const LaunchSlot& after,
+                                             std::uint64_t run,std::int64_t age,const LaunchBlock& heldBefore,
+                                             const LaunchBlock& heldAfter) noexcept;
+    /// Driver only. Retire only this old run. Independent gestures remain queued.
+    void retirePausedRawOneShot(std::int64_t track,std::int64_t clip,std::uint64_t run) noexcept;
     void advancePinnedStart(const LaunchSlot&,std::uint64_t run,std::int64_t startAdvance) noexcept;
     void carryPinnedLoopFollow(std::int64_t track,std::uint64_t run,std::int64_t sample,
                                std::uint64_t resumeRevision) noexcept;

@@ -144,6 +144,7 @@ public:
                                               bool residentRaw) const noexcept;
     [[nodiscard]] bool blocksPinnedExtentEdit(const LaunchAudioRuntime& before,const LaunchAudioRuntime* after,
                                               const ClipProject&,const Transport&,bool pausedClockChange) const noexcept;
+    void retirePausedRawOneShot(std::int64_t track,std::int64_t clip,std::uint64_t run) noexcept;
     void suspend() noexcept;
     void retainPinnedRuns(const LaunchAudioRuntime& before, const LaunchAudioRuntime& after,
                           const Transport&, bool preserveExisting) noexcept;
@@ -289,6 +290,12 @@ public:
                        std::uint64_t compatibleGainRevision = 0, LaunchAudioDriver* owner = nullptr,
                        bool timedRawScene = false);
 
+    /// Driver only, before ordinary graph admission changes ownership.
+    [[nodiscard]] bool rebasePausedRawOneShot(LaunchAudioDriver&,const LaunchAudioRuntime& previous,
+        const LaunchBlock& before,const LaunchBlock& after,std::int64_t track,std::int64_t clip,
+        std::uint64_t run,std::int64_t age,std::uint64_t resumeRevision) noexcept;
+    /// Driver only. A superseding graph may carry only the actual pending pager.
+    void handoverPausedRateCue(LaunchAudioDriver&,LaunchAudioRuntime* next,const Transport&,bool compatible) noexcept;
     void startIfQueued(LaunchAudioDriver&, LaunchBlock, Transport&) const noexcept;
     [[nodiscard]] LaunchQuantization globalQuantization() const noexcept {
         return project_->globalQuantization();
@@ -341,6 +348,8 @@ public:
     [[nodiscard]] std::span<const LaunchRenderSlice> sectionsFor(std::int64_t track) const noexcept;
 
 private:
+    [[nodiscard]] bool admitStoppedIngress(LaunchAudioDriver&,LaunchBlock,bool transportJustStopped,
+                                           bool atRollingBoundary) const noexcept;
     friend class LaunchAudioDriver;
     friend struct LaunchAudioCarryTestAccess;
     struct Candidate {
@@ -408,6 +417,12 @@ private:
     [[nodiscard]] const LaunchAudioProject* mediaByRevision(std::uint64_t) const noexcept;
 
     std::shared_ptr<const LaunchAudioProject> project_;
+    struct PausedRateCue {
+        LaunchPagedAudio* reader;
+        std::int64_t track, clip, sample, sourceFrame, remainder;
+        std::uint64_t run, resumeRevision;
+    };
+    std::optional<PausedRateCue> pausedRateCue_;
     std::vector<LaunchTempoBank> tempoBanks_;
     // The immediate before/cut of the latest prepared handover. The full
     // history above owns all banks, including this one.

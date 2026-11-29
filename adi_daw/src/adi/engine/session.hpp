@@ -678,9 +678,17 @@ private:
         std::array<std::int64_t, 4> stamp;
     };
     [[nodiscard]] static std::optional<AuthoredPreimage> authoredPreimage(const Store&);
+    struct PausedRawRate {
+        std::int64_t sample, track, clip, age;
+        std::uint64_t run, incarnation, previousGeneration, transportRevision, locateRevision;
+        bool sameBacking = false;
+    };
+    [[nodiscard]] std::optional<PausedRawRate> pausedRawRateFor(double rate,std::int32_t maxFrames) const noexcept;
+    void preparePausedRawRate(TimingView&,PausedRawRate) const;
     struct FormatCursor {
         double sampleRate;
         std::uint64_t locateRevision;
+        std::optional<PausedRawRate> pausedRawRate{};
     };
     bool rebuildWithPreimage(std::optional<AuthoredPreimage>, std::optional<FormatCursor> = {});
     bool primeExternalSources(ClipPlayback&, const TimingView&, std::int64_t primeTick, bool followDriver);
@@ -830,6 +838,8 @@ private:
         std::optional<AuthoredPreimage> authoredPreimage; // preparation owner only
         std::shared_ptr<LinkFirstSlice> linkFirstSlice;
         std::shared_ptr<ClipPlayback> deferredLinkClips;
+        std::optional<PausedRawRate> pausedRawRate;
+        std::uint64_t pausedRawRefreshGeneration = 0;
         std::uint64_t linkBaseTiming = 0, linkBaseTransport = 0;
         [[nodiscard]] DriverOfferState driverOfferState() const noexcept override;
         [[nodiscard]] static bool admitLink(const void*,const PublishedGraph&,const PublishedGraph&,

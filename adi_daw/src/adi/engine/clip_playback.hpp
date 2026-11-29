@@ -30,6 +30,8 @@ struct ClipMediaSource {
 // Read the media hints and immutable rows off the callback. No Store survives.
 std::shared_ptr<const ClipProject> readClipProject(const Store&, const rows::Model&, bool readSession = false);
 [[nodiscard]] bool sameLaunchSource(const ClipProject&, const ClipProject&) noexcept;
+/// Observe saved launch file revisions again without re-reading or changing project rows.
+[[nodiscard]] std::shared_ptr<const ClipProject> refreshLaunchFileRevisions(const ClipProject&);
 [[nodiscard]] bool launchFilesCurrent(const ClipProject&);
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject&) noexcept;
 bool sameStoredLaunchSources(const ClipProject&, const ClipProject&);

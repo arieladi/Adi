@@ -146,6 +146,93 @@ void idleClockFenceKeepsNewIngressForTheNextBlock() {
     }
 }
 
+void pausedRawRateReprojectsAgeAndStop() {
+    constexpr int oldRate = 48000, newRate = 96000;
+    auto oldSlot = slot(1,1,11);
+    oldSlot.nativePcmClock = true;
+    oldSlot.startTick = quarter / 10;
+    oldSlot.endTick = oldSlot.startTick + quarter * 560 / 24000;
+    oldSlot.physicalStartFrame = 2400;
+    oldSlot.physicalFrames = 560;
+    oldSlot.quantization = LaunchQuantization::None;
+    auto newSlot = oldSlot;
+    newSlot.physicalStartFrame = 4800;
+    newSlot.physicalFrames = 1120;
+    const LaunchView before{std::span(tracks).first(1),std::span(&oldSlot,1),scenes};
+    const LaunchView after{std::span(tracks).first(1),std::span(&newSlot,1),scenes};
+
+    for (const auto stopCase : {0,1,2}) {
+        Launcher launcher(1);
+        Output output;
+        const auto held = std::int64_t{stopCase == 1 ? 23960 : 127139};
+        const auto oldOutput = block(held-32,32,oldRate,LaunchQuantization::Quarter);
+        const auto oldHold = block(held,32,oldRate,LaunchQuantization::Quarter);
+        auto newHold = block(held*2,32,newRate,LaunchQuantization::Quarter);
+        newHold.sampleRate = newRate;
+        check(post(launcher,request(LaunchRequestKind::SlotPress,1,1,11)) &&
+            launcher.process(block(held-512,480,oldRate),before,output.sink()),"start the saved raw run");
+        if (stopCase == 1)
+            check(post(launcher,request(LaunchRequestKind::StopTrack,1)),"queue the old musical Stop");
+        check(launcher.process(oldOutput,before,output.sink()) &&
+            !launcher.admitWhileStopped(oldHold,before,output.sink(),true,true),"complete the old paused boundary");
+        std::array<LaunchTrackStatus,1> status;
+        LaunchStatusHeader header;
+        check(launcher.readStatus(status,header) && !header.transportPlaying && header.endSample == held &&
+              status.front().run != 0 && status.front().remainingSamples == 48,"read exact old paused play age");
+        const auto old = status.front();
+        auto badSlot = newSlot;
+        ++badSlot.physicalFrames;
+        check(!launcher.rebasePausedRawOneShot(oldSlot,badSlot,old.run,512,oldHold,newHold),
+              "a mismatched exclusive End cannot rebase the run");
+        auto moved = newHold;
+        moved.sample += 2;
+        check(!launcher.rebasePausedRawOneShot(oldSlot,newSlot,old.run,512,oldHold,moved),
+              "another held position cannot rebase the run");
+
+        const auto beforeAllocations = allocations;
+        countAllocations = true;
+        const bool reprojected = launcher.rebasePausedRawOneShot(oldSlot,newSlot,old.run,512,oldHold,newHold);
+        countAllocations = false;
+        check(reprojected && allocations == beforeAllocations,"rebase the exact held raw run without allocating");
+        check(output.edgeCount == 1 && !launcher.admitWhileStopped(newHold,after,output.sink()) &&
+            launcher.readStatus(status,header) && status.front().run == old.run &&
+            status.front().remainingSamples == 96 && status.front().queued == old.queued,
+            "new paused status retains serial, doubled remainder and the original pending musical Stop");
+
+        if (stopCase == 2) {
+            check(post(launcher,request(LaunchRequestKind::StopTrack,1)),"post a fresh immediate Stop after the rate rebase");
+            newHold.global = LaunchQuantization::None;
+        }
+        const auto first = output.sectionCount;
+        check(launcher.process(newHold,after,output.sink()),"process the first rolling callback at the new rate");
+        const auto& range = output.sections[first % output.sections.size()];
+        if (stopCase == 2) {
+            check(output.edgeCount == 2 && output.edges[1].sample == held*2 &&
+                output.edges[1].oldRun == old.run && output.edges[1].explicitImmediateStopTrack && !range.clip,
+                "fresh Stop wins before the first resumed sample of the old run");
+            continue;
+        }
+        check(range.clip == 11 && range.run == old.run && range.framesSinceStart == 1024 &&
+            range.physicalSourceAnchorFrame + range.framesSinceSourceAnchor == 5824 &&
+            launcher.readStatus(status,header) && status.front().remainingSamples == 64,
+            "first resumed callback reads the independent new-rate source frame for the exact doubled age");
+
+        for (auto offset : {32,64,96}) {
+            auto rendered = newHold;
+            rendered.sample += offset;
+            check(launcher.process(rendered,after,output.sink()),"render the resumed physical callback");
+        }
+        const auto expectedEnd = stopCase == 1 ? 48000 : held*2 + 96;
+        check(output.edgeCount == 2 && output.edges[1].oldRun == old.run &&
+            output.edges[1].newClip == 0 && output.edges[1].sample == expectedEnd &&
+            output.edges[1].oldFramesSinceStart == (stopCase == 1 ? 1104 : 1120),
+            "exact Stop precedes natural End and either terminates the original un-retriggered run");
+        if (stopCase == 1)
+            check(old.queued.action == LaunchQueuedAction::Stop && old.queued.tick == quarter &&
+                output.edges[1].tick == old.queued.tick,"settle the exact old Stop tick on the new physical grid");
+    }
+}
+
 void scenesAtSampleBoundaries() {
     const std::array slots{slot(1,1,11), slot(1,2,12), slot(2,1,21)};
     const LaunchView view{tracks, slots, scenes};
@@ -821,8 +908,8 @@ void statusTapAndStoppedAdmission() {
         std::size_t count = 0;
     } trace;
     const LaunchSink sink{&trace,nullptr,nullptr,nullptr,[](void* p,const LaunchTrackStatus& status,const LaunchSourceCue::ScheduledRepeat*) noexcept {
-        auto& trace = *static_cast<TapTrace*>(p);
-        trace.rows[trace.count++ % trace.rows.size()] = status;
+        auto& tap = *static_cast<TapTrace*>(p);
+        tap.rows[tap.count++ % tap.rows.size()] = status;
     }};
     launcher.process(block(1,95999,rate),view,sink);
     check(launcher.readStatus(tapRows,header) && trace.rows == tapRows && header.transportPlaying &&
@@ -945,10 +1032,10 @@ void meterAndTempoStep() {
         std::int64_t stepSample;
         LaunchBlock at(std::int64_t sample, std::int32_t frames) const {
             return {sample,frames,17,LaunchQuantization::Bar,meters,this,
-                [](const void* p, std::int64_t sample) noexcept {
+                [](const void* p, std::int64_t frame) noexcept {
                     const auto& clock = *static_cast<const SteppedClock*>(p);
-                    if (sample <= clock.stepSample) return sample * 2 * quarter / clock.rate;
-                    return 3*quarter + (sample-clock.stepSample)*quarter/clock.rate;
+                    if (frame <= clock.stepSample) return frame * 2 * quarter / clock.rate;
+                    return 3*quarter + (frame-clock.stepSample)*quarter/clock.rate;
                 },
                 [](const void* p, std::int64_t tick) noexcept {
                     const auto& clock = *static_cast<const SteppedClock*>(p);
@@ -1080,13 +1167,13 @@ void repeatedDeadlinesDontDrift() {
         Launcher launcher(1);
         Repetitions result;
         const LaunchSink sink{&result,nullptr,[](void* p,const LaunchTransition& edge) noexcept {
-            auto& result = *static_cast<Repetitions*>(p);
-            const auto tick = result.count * step;
+            auto& trace = *static_cast<Repetitions*>(p);
+            const auto tick = trace.count * step;
             const auto sample = (tick * rate + quarter)/(2*quarter);
-            result.exact &= edge.tick == tick && edge.sample == sample && edge.oldRun == result.recent &&
+            trace.exact &= edge.tick == tick && edge.sample == sample && edge.oldRun == trace.recent &&
                 edge.newRun != edge.oldRun && edge.sourceTick == 0;
-            result.recent = edge.newRun;
-            ++result.count;
+            trace.recent = edge.newRun;
+            ++trace.count;
         }};
         check(post(launcher,request(LaunchRequestKind::SlotPress,1,1,11)),"start thousand-repeat deadline proof");
         for (std::int64_t begin = 0; begin < horizon; begin += width) {
@@ -1190,6 +1277,7 @@ void captureRetargetWaitsForTheRenderedView() {
 }
 
 int main() {
+    pausedRawRateReprojectsAgeAndStop();
     idleClockFenceKeepsNewIngressForTheNextBlock();
     scenesAtSampleBoundaries();
     pressesAdjacentToGrid();

@@ -1738,6 +1738,58 @@ bool Launcher::canKeepPinnedExtentRun(std::int64_t id,std::uint64_t run,bool loo
         (!track->follow || (loop && track->follow->action == Action::Stop && track->follow->physicalLaps > 0));
 }
 
+bool Launcher::rebasePausedRawOneShot(const LaunchSlot& before,const LaunchSlot& after,
+                                      std::uint64_t serial,std::int64_t age,const LaunchBlock& heldBefore,
+                                      const LaunchBlock& heldAfter) noexcept {
+    const auto twice = [](std::int64_t first,std::int64_t second) noexcept {
+        return first >= 0 && first <= lastTick / 2 && first * 2 == second;
+    };
+    const auto raw = [](const LaunchSlot& slot) noexcept {
+        return occupied(&slot) && slot.nativePcmClock && slot.physicalStartFrame >= 0 &&
+            slot.physicalFrames > 0 && slot.physicalStartFrame <= lastTick - slot.physicalFrames &&
+            !slot.loopStartTick && !slot.loopEndTick && !slot.physicalLoopBeginFrame && !slot.physicalLoopEndFrame &&
+            slot.mode == LaunchMode::Trigger && !slot.fade && !slot.legato;
+    };
+    if (heldBefore.sampleRate != 48000 || heldAfter.sampleRate != 96000 || heldBefore.sample != nextSample_ ||
+        !twice(heldBefore.sample,heldAfter.sample) || !heldBefore.tickAtSample || !heldAfter.tickAtSample ||
+        heldBefore.incarnation != incarnation_ || heldAfter.incarnation != incarnation_ ||
+        heldBefore.arrangementWrap || heldAfter.arrangementWrap || heldBefore.preparedScene || heldAfter.preparedScene ||
+        atSample(heldBefore,heldBefore.sample) != nextTick_ || atSample(heldAfter,heldAfter.sample) != nextTick_ ||
+        timedPrefix_ || deferredRetargetSize_ || userScene_ || followScene_ || trackCount_ != 1 ||
+        regionRead_.load(std::memory_order_relaxed) != regionWritten_.load(std::memory_order_acquire) ||
+        !raw(before) || !raw(after) || before.track != after.track || before.clip != after.clip ||
+        before.scene != after.scene || before.startTick != after.startTick || before.endTick != after.endTick ||
+        before.quantization != after.quantization || before.velocityAmount != after.velocityAmount ||
+        !twice(before.physicalStartFrame,after.physicalStartFrame) ||
+        !twice(physicalExtent(before).endFrame,physicalExtent(after).endFrame) ||
+        !serial || !canKeepPinnedExtentRun(before.track,serial,false,0))
+        return false;
+    auto* track = findTrack(before.track);
+    auto& run = track->run;
+    if (run.arrangement || run.clip != before.clip || run.scene != before.scene || run.fade || run.nativePlacement ||
+        run.legacyRawAnchorFrame >= 0 || run.pcmAnchorFrame != 0 || run.frames != age || run.frames <= 0 || run.frames >= before.physicalFrames ||
+        track->back || track->gateStop || track->sceneFollow || track->dueScene ||
+        (track->user && (track->user->action != Action::Stop || track->user->clip || track->user->scene ||
+                         track->user->sceneGesture || track->user->prepared || track->user->earliestSample != 0)))
+        return false;
+
+    run.frames *= 2;
+    run.sourceTick = physicalExtent(after).tickAt(run.frames);
+    nextSample_ = heldAfter.sample;
+    return true;
+}
+
+void Launcher::retirePausedRawOneShot(std::int64_t id,std::int64_t clip,std::uint64_t serial) noexcept {
+    auto* track = findTrack(id);
+    if (!track || !serial || track->run.serial != serial || track->run.clip != clip) return;
+    track->run = {};
+    track->run.arrangement = false;
+    track->follow.reset();
+    track->repeat.reset();
+    track->regionEdit.reset();
+    track->stopSuppressesFollow = true;
+}
+
 void Launcher::advancePinnedStart(const LaunchSlot& slot,std::uint64_t run,std::int64_t startAdvance) noexcept {
     auto* track = findTrack(slot.track);
     if (!track || track->run.serial != run) return;
