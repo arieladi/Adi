@@ -35,6 +35,8 @@ public:
     [[nodiscard]] double frameAtTick(double tick) const noexcept;
     // Only for a held integral interval from zero, including its closing edge.
     [[nodiscard]] std::optional<std::int64_t> exactPrefixSample(std::int64_t tick) const noexcept;
+    // Exact nearest sample on a held span with a proved integral absolute origin.
+    [[nodiscard]] std::optional<std::int64_t> exactSampleAtTick(std::int64_t tick) const noexcept;
     [[nodiscard]] double tickAtFrame(double frame) const noexcept;
     /// Fractional inverse only on a ramp, for readers with an existing held clock.
     [[nodiscard]] std::optional<double> rampTickAtFrame(double frame) const noexcept;
@@ -58,6 +60,7 @@ public:
 
 private:
     struct Segment;
+    void prepareExactSampleAnchors() noexcept;
     [[nodiscard]] const Segment& segmentAtTick(double tick) const noexcept;
     [[nodiscard]] const Segment& segmentAtFrame(double frame) const noexcept;
     [[nodiscard]] const Segment& segmentAtExactTick(std::int64_t tick) const noexcept;
