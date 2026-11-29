@@ -24,6 +24,28 @@ Linux GCC 14 Debug with JUCE, Pd and warnings as errors built every target, incl
 
 The published head passed the native Windows MSVC `/WX` build with JUCE enabled and Pd disabled. The Windows peerless step passed 26 of 27 suites. Shell failed its inherited SC-313 assertion about desktop-wide always-on-top, and the workflow skipped the subsequent native smoke. Main now has `6071c9346cdeaa3f4a9b612bee5de916fde7563d`, which tests hidden native window ownership independently of activation and passed in #853. The clean merge-tree check against current main contains that fixture and both Device cases. The single Device source push remains at the head above. [Exact Windows job](https://github.com/arieladi/Adi/actions/runs/46280936518/job/141403748970) [Landed SC-313 fix](https://github.com/arieladi/Adi/commit/6071c9346cdeaa3f4a9b612bee5de916fde7563d)
 
+### For win
+
+**Test chain, SC-447 and SC-450.** The owner tip is `9c9947fbf7f256dbe53ec77792febbfed203c491`. The merge check against landed main `ad3fcbebd28e7d77fdcfd102cc4237563b48fbb2` found eight conflicts. SC-447 needs a decision about what a callback exceeding the device's granted frame count means for the current take.
+
+- SC-447 ends the take with `BlockSize` and salvages the intact prefix. `oversizedDeviceBlockEndsTake` grants eight frames, sends callbacks of 8, 9 and 8, and requires exactly the initial eight samples.
+- Main's measured-dropout path advances the clocks and continues the take. An isolated device-and-recorder replay of that same grant and sequence produced a 25-frame WAV with the initial eight samples, nine frames of silence, and the later eight samples. It reported the gap at frame 8 with length 9. `explicitDropoutPreservesPunch` independently requires an oversized measured gap and later audio in the same take. [Measured-dropout change](https://github.com/arieladi/Adi/commit/d80b7beba)
+
+ADR-0271 specifies padding for slow-disk gaps. The disposition of this hardware refusal remains open. The Test source branch stays at its owner tip.
+
+| Conflict | What needs to be reconciled |
+| --- | --- |
+| `adi_daw/src/adi/ui/project_document.cpp` | SC-447 sends the explicit block-size refusal to the recorder. Main forwards the measured loss into the active session and publishes the advanced transport. |
+| `adi_daw/src/juce/device_bridge.hpp` | The owner passes the core's oversized result to the capture hook. Main supplies callback timing and measured input-loss information to the core. |
+| `adi_daw/src/juce/device_core.cpp` | Both sides silence the rejected hardware output. The owner reports a take-ending result. Main passes the rejected frame count to its dropout path. |
+| `adi_daw/src/juce/device_core.hpp` | The owner's explicit `CallbackResult` and main's `CallbackTiming` and dropout contract meet at the process API. |
+| `adi_daw/src/juce/ui_main.cpp` | The desktop processor must route the oversized callback according to the recording policy. |
+| `adi_daw/src/juce/ui_shell.hpp` | The SC-450 Undo and Redo state can coexist with the landed window and device actions. |
+| `adi_daw/tests/test_audio_recording.cpp` | The intact-prefix and continuing-gap fixtures pin different results for the hardware refusal. |
+| `adi_daw/tests/test_ui_shell.cpp` | SC-450's Undo and Redo behavior, Info text, geometry, and steady-frame allocation checks can coexist with the landed software-picture checks. |
+
+The isolated eight-nine-eight replay and the merge check ran without a display. The whole Test-chain gate awaits a recording policy.
+
 ## Integrate-4
 
 PR requested: basics/integrate-4 at 4c1091f187f89ab7602621d32d6fadc776c420ef
