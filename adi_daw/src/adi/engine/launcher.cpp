@@ -1781,8 +1781,15 @@ bool Launcher::canKeepPinnedExtentRun(std::int64_t id,std::uint64_t run,bool loo
 
 std::optional<std::int64_t> projectPausedRawRateFrame(std::int64_t frame,double fromRate,double toRate) noexcept {
     if (frame < 0) return {};
-    if (fromRate == 48000 && toRate == 96000 && frame <= lastTick / 2) return frame * 2;
-    if (fromRate == 96000 && toRate == 48000 && frame % 2 == 0) return frame / 2;
+    const auto project = [frame](std::int64_t fromFrames,std::int64_t toFrames) -> std::optional<std::int64_t> {
+        const auto periods = frame / fromFrames;
+        if (frame % fromFrames || periods > lastTick / toFrames) return {};
+        return periods * toFrames;
+    };
+    if (fromRate == 48000 && toRate == 96000) return project(1,2);
+    if (fromRate == 96000 && toRate == 48000) return project(2,1);
+    if (fromRate == 44100 && toRate == 48000) return project(147,160);
+    if (fromRate == 48000 && toRate == 44100) return project(160,147);
     return {};
 }
 

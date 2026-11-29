@@ -18,6 +18,7 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/engine/launch_audio_runtime.hpp"
 #include "adi/engine/launch_gestures.hpp"
+#include "adi/engine/launch_paged_audio.hpp"
 #include "adi/engine/launcher.hpp"
 #include "adi/engine/render_workers.hpp"
 #include "adi/engine/session.hpp"
@@ -972,15 +973,18 @@ void testMixedProjectRateCursor() {
 
 enum class PausedPagedRateCase { Unchanged, Replace, Stop, Locate, RefreshBeforeAdoption, RefreshAfterAdoption, ReplaceAtRefresh };
 
-enum class PausedPagedRateDirection { Up, Down, DownOddAge, DownOddSong };
+enum class PausedPagedRateDirection { Up, Down, DownOddAge, DownOddSong, LatticeUp, LatticeDown };
+enum class PausedPagedRateLattice { Integral, OffAge, OffSong };
 
 void testPausedPagedRatePhase(PausedPagedRateCase mode,
-        PausedPagedRateDirection direction = PausedPagedRateDirection::Up) {
+        PausedPagedRateDirection direction = PausedPagedRateDirection::Up,
+        PausedPagedRateLattice proof = PausedPagedRateLattice::Integral) {
     using Case = PausedPagedRateCase;
     using Direction = PausedPagedRateDirection;
-    const bool down = direction != Direction::Up;
-    const bool oddAge = direction == Direction::DownOddAge;
-    const bool oddSong = direction == Direction::DownOddSong;
+    const bool lattice = direction == Direction::LatticeUp || direction == Direction::LatticeDown;
+    const bool down = direction != Direction::Up && direction != Direction::LatticeUp;
+    const bool offAge = direction == Direction::DownOddAge || proof == PausedPagedRateLattice::OffAge;
+    const bool offSong = direction == Direction::DownOddSong || proof == PausedPagedRateLattice::OffSong;
     switch (mode) {
     case Case::Unchanged: section("paused paged rate grant keeps exact phase and End"); break;
     case Case::Replace: section("paused paged rate grant with a replaced WAV"); break;
@@ -992,22 +996,25 @@ void testPausedPagedRatePhase(PausedPagedRateCase mode,
     }
     const bool replaceSource = mode == Case::Replace || mode == Case::ReplaceAtRefresh;
     constexpr auto clip = std::int64_t{7};
-    constexpr auto start = std::int64_t{2400};
-    constexpr auto age = std::int64_t{512};
-    constexpr auto oldEnd = age+48;
-    constexpr auto origin = std::int64_t{127139}-age;
-    constexpr auto held = origin+age;
+    // One shared unit is exactly 147 frames at 44.1 kHz and 160 at 48 kHz.
+    const auto start = std::int64_t{lattice ? 15 : 2400};
+    const auto age = std::int64_t{lattice ? 5 : 512};
+    const auto extent = age + (lattice ? 1 : 48);
+    const auto held = std::int64_t{lattice ? 794 : 127139};
     constexpr auto block = std::int64_t{32};
-    const auto fromRate = down ? 96000 : 48000;
-    const auto toRate = down ? 48000 : 96000;
-    const auto fromScale = down ? 2 : 1;
-    const auto toScale = down ? 1 : 2;
-    const auto fromSong = held * fromScale - (oddSong ? 1 : 0);
-    const auto toSong = held * toScale;
-    const auto fromAge = oddAge ? age-1 : oddSong ? age : age*fromScale;
-    const auto fromRemain = fromScale*oldEnd-fromAge;
-    const auto toRemain = toScale*(oldEnd-age);
-    constexpr auto ns=[](std::int64_t frames) { return (frames*1'000'000'000+24'000)/48'000; };
+    const auto fromRate = lattice ? (down ? 48000 : 44100) : (down ? 96000 : 48000);
+    const auto toRate = lattice ? (down ? 44100 : 48000) : (down ? 48000 : 96000);
+    const auto fromScale = lattice ? (down ? 160 : 147) : (down ? 2 : 1);
+    const auto toScale = lattice ? (down ? 147 : 160) : (down ? 1 : 2);
+    const auto fromSong = held * fromScale - static_cast<int>(offSong);
+    const auto toSong = held * toScale - static_cast<int>(lattice && offSong);
+    const auto fromAge = lattice ? age*fromScale-static_cast<int>(offAge) :
+        offAge ? age-1 : offSong ? age : age*fromScale;
+    const auto toAge = age*toScale;
+    const auto fromRemain = fromScale*extent-fromAge;
+    const auto toRemain = toScale*(extent-age);
+    const auto unitsPerSecond = lattice ? 300 : 48000;
+    const auto ns = [unitsPerSecond](std::int64_t units) { return (units*1'000'000'000+unitsPerSecond/2)/unitsPerSecond; };
     test::TempDirectory directory{"paused-paged-rate", "source"};
     auto store = makeArrangementRateProject(directory.path(), 0);
     test::applySessionSchema(store->db());
@@ -1020,11 +1027,11 @@ void testPausedPagedRatePhase(PausedPagedRateCase mode,
     {
         SQLite::Statement row(db,"UPDATE clips SET time_base=1,pos_ticks=NULL,pos_ns=0,length_ticks=NULL,length_ns=?"
                                  " WHERE id=7");
-        row.bind(1,ns(oldEnd));
+        row.bind(1,ns(extent));
         row.exec();
         SQLite::Statement pins(db,"UPDATE clip_playback_details SET content_offset_ns=?,source_end_ns=?"
                                   " WHERE clip_id=7");
-        pins.bind(1,ns(start));pins.bind(2,ns(start+oldEnd));pins.exec();
+        pins.bind(1,ns(start));pins.bind(2,ns(start+extent));pins.exec();
     }
     const auto saved=directory.path()/"reopened.adi";
     if (!store->saveAs(saved).ok) throw std::runtime_error("save the paged Session rate fixture");
@@ -1036,12 +1043,27 @@ void testPausedPagedRatePhase(PausedPagedRateCase mode,
     const auto media=readClipProject(*store,rows::readModel(*store),true);
     TempoMap tempo;
     tempo.events={{0,120,0}};
-    for (const auto rate:{48000u,96000u}) {
-        std::vector<std::string> problems;
-        const auto ordinary=prepareStoredLaunchProject(*media,tempo,rate,2,64,1,problems);
-        const auto* source=ordinary ? ordinary->clip(clip) : nullptr;
-        if (!source || !source->pageReader() || !problems.empty() || source->latencySamples()!=0)
-            throw std::runtime_error("admit the ordinary zero-delay saved slot through the real paged worker at both rates");
+    {
+        const std::array rates{static_cast<std::uint32_t>(fromRate),static_cast<std::uint32_t>(toRate)};
+        const std::array scales{fromScale,toScale};
+        std::array<std::shared_ptr<const LaunchAudioProject>,2> banks;
+        std::array<LaunchPagedAudio*,2> readers{};
+        for (std::size_t i=0;i<rates.size();++i) {
+            std::vector<std::string> problems;
+            banks[i]=prepareStoredLaunchProject(*media,tempo,rates[i],2,64,1,problems);
+            const auto* source=banks[i] ? banks[i]->clip(clip) : nullptr;
+            if (!source || !source->pageReader() || !problems.empty() || source->latencySamples()!=0)
+                throw std::runtime_error("admit the ordinary zero-delay saved slot through the real paged worker at both rates");
+            readers[i]=source->pageReader();
+            const auto view=banks[i]->view();
+            const auto& slot=view.slots.front();
+            if (!readers[i]->hasPreparedNativeRawRevision(clip) || !readers[i]->allPhysicalPhasesPrimed(clip) ||
+                slot.physicalStartFrame!=start*scales[i] || slot.physicalFrames!=extent*scales[i] ||
+                !readers[i]->retainsRange(clip,start*scales[i],(start+extent)*scales[i]))
+                throw std::runtime_error("both independently prepared pagers own exact saved native Start and exclusive End");
+        }
+        if (!readers[0]->samePausedRateBacking(clip,*readers[1]))
+            throw std::runtime_error("both physical rates parse the same current opened WAV revision");
     }
     const auto launch=[&](ArrangementRateFixture& fixture,std::int64_t position) {
         fixture.session.transport().locate(position);
@@ -1058,13 +1080,14 @@ void testPausedPagedRatePhase(PausedPagedRateCase mode,
         return tracks[0];
     };
     using Pcm=decltype(ArrangementRateFixture::pcm);
-    std::array<Pcm,4> reference{};
+    const auto blocks=std::max<std::int64_t>(4,(toRemain+block-1)/block+1);
+    std::vector<Pcm> reference(static_cast<std::size_t>(blocks));
     Pcm oldAgeAtNewRate{};
     {
         ArrangementRateFixture fresh(*store,toRate);
-        launch(fresh,origin*toScale);
-        for (auto i=std::int64_t{0};i<age*toScale;i+=block) {
-            fresh.render();
+        launch(fresh,toSong-toAge);
+        for (auto i=std::int64_t{0};i<toAge;i+=block) {
+            fresh.render(false,static_cast<std::int32_t>(std::min(block,toAge-i)));
             if (i==age) oldAgeAtNewRate=fresh.pcm;
         }
         LaunchStatusHeader header;
@@ -1078,7 +1101,7 @@ void testPausedPagedRatePhase(PausedPagedRateCase mode,
         }
         const auto lastAudible = static_cast<std::size_t>((toRemain-1)/block);
         if (reference[0]==Pcm{} || reference[lastAudible]==Pcm{} || reference[lastAudible+1]!=Pcm{} ||
-            (!down && (oldAgeAtNewRate==Pcm{} || oldAgeAtNewRate==reference[0])) ||
+            (!lattice && !down && (oldAgeAtNewRate==Pcm{} || oldAgeAtNewRate==reference[0])) ||
             status(fresh,header).clip!=0 || fresh.session.graph().renderedLatency()!=0)
             throw std::runtime_error("fresh reference is audible through the exact natural End, then goes silent");
     }
@@ -1161,9 +1184,9 @@ void testPausedPagedRatePhase(PausedPagedRateCase mode,
                 after.run==old.run,actual.pcm[0][0],actual.pcm[1][0],reference[0][0][0],reference[0][1][0],
                 static_cast<long long>(old.remainingSamples),static_cast<long long>(sounding.remainingSamples),
                 actual.pcm==oldAgeAtNewRate);
-    if (oddAge || oddSong) {
+    if (offAge || offSong) {
         check(!after.run && !sounding.run && sounding.source==LaunchTrackSource::Silence && actual.pcm==Pcm{},
-              "an odd old-rate sample or run age retires the unrepresentable old phase before it can sound");
+              "an unrepresentable old-rate sample or run age retires the unrepresentable old phase before it can sound");
         return;
     }
     if (mode == Case::Stop) {
@@ -1210,7 +1233,7 @@ void testPausedPagedRatePhase(PausedPagedRateCase mode,
         exact=exact && actual.pcm==reference[i];
     }
     check(exact && status(actual,newHeader).clip==0 &&
-          actual.session.transport().position()==toSong+4*block,
+          actual.session.transport().position()==toSong+blocks*block,
           "the signed remainder reaches its exact natural End without a retrigger or extra silent frames after End");
     while (status(actual,newHeader).clip!=0 && actual.session.transport().position()<toSong+20*block) {
         actual.render();
@@ -1220,6 +1243,23 @@ void testPausedPagedRatePhase(PausedPagedRateCase mode,
                 static_cast<long long>(audibleEnd),static_cast<long long>(toSong+toRemain),
                 status(actual,newHeader).clip==0);
     check(audibleEnd==toSong+toRemain,"the last nonzero signed frame is immediately before the projected exclusive End");
+}
+
+void testPausedPagedRateLatticeGrants() {
+    using Case = PausedPagedRateCase;
+    using Direction = PausedPagedRateDirection;
+    using Proof = PausedPagedRateLattice;
+    for (const auto direction : {Direction::LatticeUp,Direction::LatticeDown}) {
+        try {
+            testPausedPagedRatePhase(Case::Unchanged,direction);
+            testPausedPagedRatePhase(Case::Stop,direction);
+            testPausedPagedRatePhase(Case::Unchanged,direction,Proof::OffAge);
+            testPausedPagedRatePhase(Case::Unchanged,direction,Proof::OffSong);
+        } catch (const std::exception& error) {
+            std::printf("Paused paged lattice fixture: %s\n",error.what());
+            check(false,"construct the exact-lattice Session source");
+        }
+    }
 }
 
 void testPausedPagedRateDownGrants() {
@@ -1357,6 +1397,7 @@ void testStoppedArrangementRate() {
     testMixedProjectRateCursor();
     testPausedPagedRateGrants();
     testPausedPagedRateDownGrants();
+    testPausedPagedRateLatticeGrants();
 }
 
 }  // namespace

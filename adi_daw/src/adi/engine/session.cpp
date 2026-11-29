@@ -4932,18 +4932,18 @@ void Session::prepareWithGraphWorkers(double sampleRate, std::int32_t maxFrames,
 }
 
 std::optional<Session::PausedRawRate> Session::pausedRawRateFor(double rate,std::int32_t maxFrames) const noexcept {
-    const bool up = installedCursorRate_ == 48000 && rate == 96000;
-    const bool down = installedCursorRate_ == 96000 && rate == 48000;
+    const bool doublesRate = installedCursorRate_ == 48000 && rate == 96000;
+    const bool supportedPair = projectPausedRawRateFrame(0,installedCursorRate_,rate).has_value();
     const auto* adopted = dynamic_cast<const TimingView*>(graph_.adoptedTransportState());
     if (!adopted || adopted != graph_.currentTransportState() || !adopted->launchAudio || !adopted->launchSource ||
         !loaded_ || !spec_.performanceState || spec_.offline || spec_.exporting || spec_.launchAudio ||
         spec_.externalTempoBpm || !performedTempo_.empty() || gestureHoldsExternalTempo(gestureRuntime_) ||
         sceneClockPending() || primeExternalAt_ || transport_.playing() || transport_.looping() ||
         transport_.countInRemaining() || transport_.position() <= 0 ||
-        (up && !projectPausedRawRateFrame(transport_.position(),installedCursorRate_,rate)) ||
+        (doublesRate && !projectPausedRawRateFrame(transport_.position(),installedCursorRate_,rate)) ||
         recording_->armedOnDriver() || recordingForDevices_.load(std::memory_order_acquire) ||
         graph_.renderedLatency() != 0 || graph_.fadeFrames() != 0 ||
-        rejectedStoppedRate_ || (!up && !down) || adopted->sampleRate != installedCursorRate_ ||
+        rejectedStoppedRate_ || !supportedPair || adopted->sampleRate != installedCursorRate_ ||
         adopted->spec.maxFrames != maxFrames || adopted->spec.channels != 2 ||
         adopted->launchAudio->tempoBankCount() != 0 || adopted->launchAudio->routedTracks().size() != 1)
         return {};
