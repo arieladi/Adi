@@ -998,9 +998,9 @@ void ProjectDocument::advanceSave() {
                     return false;
                 if (job.kind != SaveKind::firstSave || !job.expectedTarget)
                     return true;
-                std::error_code exists;
+                std::error_code statusError;
                 return media::removePublishedFile(job.path, *job.expectedTarget) ||
-                       std::filesystem::exists(std::filesystem::symlink_status(job.path, exists));
+                       std::filesystem::exists(std::filesystem::symlink_status(job.path, statusError));
             }();
             if (job.file.cancelled()) {
                 warning_ = staleCopyKept ? "A copy was saved. The original project remains active." : "";
