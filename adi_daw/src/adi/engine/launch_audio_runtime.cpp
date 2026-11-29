@@ -1250,8 +1250,18 @@ bool LaunchAudioDriver::adoptPinnedRuns(const LaunchAudioRuntime* after,const Tr
     const bool resumedDeferredReblock = mixer ? matchesDeferredMixerReblock(transport,mixer,mixerNativeTrack) :
         transport.playing() && nativeReblockResume_ && !nativeReblockResume_->mixer &&
         nativeReblockResume_->revision == transport.revision();
+    bool explicitResume = false;
+    if (nativeReblockFrames > 0 && mixerNativeTrack == 0 && !wasPlaying_ && !resumedDeferredReblock &&
+        retainedCount_ == 1 && transport.unadvancedExplicitPlay() && !transport.looping() && !transport.countInRemaining() &&
+        transport.revision() == transportRevision_ + 2 && transport.lastLocateRevision() <= transportRevision_ &&
+        !sourceEditReserved()) {
+        // The last rolling callback ended at this held native cursor. Only
+        // the ordinary producer Pause and explicit Play can span two revisions.
+        const auto& entry = retained_.front();
+        explicitResume = launcher_.canResumePausedNativeAt(sample,entry.track,entry.clip,entry.run);
+    }
     const bool reblock = nativeReblockFrames > 0 && tailCount_ == 0 && atRunBoundary &&
-        (pausedResume || resumedDeferredReblock);
+        (pausedResume || resumedDeferredReblock || explicitResume);
     const auto retainedPlacement = [&](const Retained& entry,const LaunchWarpSource& reader) noexcept {
         if (!reblock || !entry.run || reader.readErrors() || !matchesRetainedNative(entry,after,sample))
             return LaunchPcmPlacement{};

@@ -294,6 +294,9 @@ public:
     /// Driver only, before draining the next block's launch requests.
     [[nodiscard]] bool matchesRunningClip(std::int64_t track, std::int64_t clip,
                                           std::uint64_t run) noexcept;
+    /// Driver only. Match a held native run before authorizing an exact early Play.
+    [[nodiscard]] bool canResumePausedNativeAt(std::int64_t sample,std::int64_t track,std::int64_t clip,
+                                               std::uint64_t run) noexcept;
     /// Driver only. Drain a stopped block's valid gestures. A surviving fresh
     /// launch asks the caller to roll the clock; process() then runs it. Fresh
     /// stops and Back to Arrangement can settle even while the clock is held.

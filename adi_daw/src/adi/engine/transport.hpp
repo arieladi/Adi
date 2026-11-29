@@ -27,6 +27,7 @@ class Transport {
 public:
   void play(bool enabled = true) noexcept {
       if (playing_ != enabled || countInLeft_ > 0) {
+          explicitPlay_ = enabled && countInLeft_ == 0;
           countInLeft_ = 0;
           playing_ = enabled;
           if (enabled)
@@ -58,6 +59,8 @@ public:
     [[nodiscard]] std::int64_t loopBegin() const noexcept { return begin_; }
     [[nodiscard]] std::int64_t loopEnd() const noexcept { return end_; }
     [[nodiscard]] bool playing() const noexcept { return playing_; }
+    /// A successful explicit Play still owns the unadvanced producer boundary.
+    [[nodiscard]] bool unadvancedExplicitPlay() const noexcept { return explicitPlay_ && playing_ && streamed_ == 0; }
     [[nodiscard]] std::int64_t position() const noexcept { return position_; }
     [[nodiscard]] std::int64_t sampleAt(std::int64_t offset) const noexcept;
     /// Timeline heard after a compensated output delay. Negative means the
@@ -81,7 +84,7 @@ private:
     [[nodiscard]] std::int64_t sampleBehind(std::int64_t behind) const noexcept;
     std::int64_t position_ = 0, begin_ = 0, end_ = 0;
     std::uint64_t revision_ = 0;
-    bool playing_ = false, loopEnabled_ = false;
+    bool playing_ = false, loopEnabled_ = false, explicitPlay_ = false;
     std::int64_t streamed_ = 0;
     std::int64_t firstWrap_ = -1; ///< stream offset of this run's first wrap
     std::int64_t retimedLeadInWrap_ = -1; ///< first wrap after a newly projected lead-in

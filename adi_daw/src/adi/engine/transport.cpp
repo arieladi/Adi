@@ -12,6 +12,7 @@ void Transport::rebaseStoppedPosition(std::int64_t sample) noexcept {
         setPosition(sample);
 }
 void Transport::setPosition(std::int64_t sample) noexcept {
+    explicitPlay_ = false;
     countInLeft_ = 0;
     position_ = std::max<std::int64_t>(0, sample);
     streamed_ = 0;
@@ -20,6 +21,7 @@ void Transport::setPosition(std::int64_t sample) noexcept {
     ++revision_;
 }
 void Transport::loop(std::int64_t begin, std::int64_t end, bool enabled) noexcept {
+    explicitPlay_ = false;
     ++revision_;
     streamed_ = 0;
     firstWrap_ = -1;
@@ -89,6 +91,7 @@ std::int64_t Transport::contiguousFrames(std::int64_t offset, std::int64_t count
     return looping() ? std::min(count, end_ - sampleAt(offset)) : count;
 }
 void Transport::countIn(std::int64_t frames) noexcept {
+    explicitPlay_ = false;
     countInTotal_ = countInLeft_ = std::max<std::int64_t>(0, frames);
     playing_ = countInLeft_ == 0;
     streamed_ = 0;

@@ -383,6 +383,18 @@ bool Launcher::matchesRunningClip(std::int64_t track, std::int64_t clip, std::ui
     return current && run != 0 && current->run.serial == run && current->run.clip == clip;
 }
 
+bool Launcher::canResumePausedNativeAt(std::int64_t sample,std::int64_t track,std::int64_t clip,
+                                       std::uint64_t run) noexcept {
+    if (sample != nextSample_ || timedPrefix_ || deferredRetargetSize_ || userScene_ || followScene_ ||
+        !gestures_.emptyOnDriver() || regionRead_.load(std::memory_order_relaxed) != regionWritten_.load(std::memory_order_acquire))
+        return false;
+    const auto* item = findTrack(track);
+    return item && run && item->run.serial == run && item->run.clip == clip && item->run.nativePlacement &&
+        !item->run.arrangement && !item->run.fade && !item->run.region && !item->run.physicalRegion &&
+        !item->user && !item->back && !item->gateStop && !item->follow && !item->repeat &&
+        !item->sceneFollow && !item->dueScene && !item->regionEdit;
+}
+
 void Launcher::adopt(const LaunchBlock& block, const LaunchView& view, LaunchSink sink) noexcept {
     if (incarnation_ != block.incarnation) {
         trackCount_ = 0;
