@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/engine/midi_controllers.hpp"
 #include "adi/engine/timeline_clips.hpp"
+#include "adi/engine/timeline_samples.hpp"
 #include "adi/engine/curves.hpp"
 #include "adi/engine/warp_arrangement_clock.hpp"
 #include <algorithm>
@@ -301,6 +302,7 @@ MidiControllerPrograms::MidiControllerPrograms(const rows::Model &model, double 
         problems_.push_back(e.what());
         return;
     }
+    const auto nanosecondRate = rate == std::trunc(rate) ? static_cast<std::int64_t>(rate) : 0;
     std::map<std::int64_t, const rows::Clip *> clips;
     std::set<std::int64_t> tracks;
     for (const auto &clip : timelineClips(model))
@@ -340,11 +342,12 @@ MidiControllerPrograms::MidiControllerPrograms(const rows::Model &model, double 
                 return left.timeTicks < right.timeTicks;
             });
             double offset = 0;
-            const auto sampleAt = [&](std::int64_t tick) {
-                return clip.timeBase == 0 ? clock->musicalSampleAt(tick) :
-                    roundedSample(clock->sampleAt(tick) + offset);
-            };
             std::int64_t origin = 0, length = 0, first = 0, last = 0;
+            const auto sampleAt = [&](std::int64_t tick) {
+                if (clip.timeBase == 0) return clock->musicalSampleAt(tick);
+                if (nanosecondRate != 0 && tick == origin) return first;
+                return roundedSample(clock->sampleAt(tick) + offset);
+            };
             if (clip.timeBase == 0 && clip.posTicks && clip.lengthTicks) {
                 origin = *clip.posTicks;
                 length = *clip.lengthTicks;
@@ -354,10 +357,18 @@ MidiControllerPrograms::MidiControllerPrograms(const rows::Model &model, double 
                 last = sampleAt(origin + length);
             } else if (clip.timeBase == 1 && clip.posNs && clip.lengthNs && *clip.posNs >= 0 &&
                        *clip.lengthNs > 0 && *clip.posNs <= INT64_MAX - *clip.lengthNs) {
+                const auto endNs = *clip.posNs + *clip.lengthNs;
                 const double realStart = static_cast<double>(*clip.posNs) * 1e-9 * rate;
-                first = roundedSample(realStart);
-                const auto realEnd = static_cast<double>(*clip.posNs + *clip.lengthNs) * 1e-9 * rate;
-                last = roundedSample(realEnd);
+                const auto realEnd = static_cast<double>(endNs) * 1e-9 * rate;
+                if (nanosecondRate != 0) {
+                    first = nearestSampleAtNanoseconds(*clip.posNs, nanosecondRate);
+                    last = nearestSampleAtNanoseconds(endNs, nanosecondRate);
+                    if (last > static_cast<std::int64_t>(sampleLimit))
+                        throw std::runtime_error("controller time outside supported sample range");
+                } else {
+                    first = roundedSample(realStart);
+                    last = roundedSample(realEnd);
+                }
                 origin = clock->wholeTick(realStart);
                 offset = realStart - clock->sampleAt(origin);
                 length = clock->wholeTick(realEnd - offset, true) - origin;

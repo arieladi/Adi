@@ -1054,6 +1054,89 @@ void nanosecondEnd(){
     f.load();f.render();
     check(f.instrument->count==3 && f.instrument->heard[2].clock==101,"nanosecond clip end rounds the absolute endpoint once");
 }
+void literalLinearMidiBoundaries() {
+    struct Case {
+        double rate;
+        std::int64_t beginNs, widthNs, start, width;
+        Precision precision;
+        bool exactTie;
+    };
+    constexpr std::array cases{
+        Case{44100,8'055'000'000,10'000'000,355'226,441,Precision::Float32,true},
+        Case{48000,4'781'250,4'000'000,230,192,Precision::Float64,true},
+        Case{96000,4'765'625,2'000'000,458,192,Precision::Float32,true},
+        Case{44100,12'345'678'015'000'000,10'000'000,544'444'400'462,441,Precision::Float64,true},
+        Case{48000,12'345'678'000'093'750,4'000'000,592'592'544'005,192,Precision::Float32,true},
+        Case{96000,12'345'678'000'046'875,2'000'000,1'185'185'088'005,192,Precision::Float64,true},
+        Case{48000.5,5'000'000,4'000'000,240,192,Precision::Float32,false},
+    };
+    for (const auto& c : cases) {
+        for (const auto delta : {-1,0,1}) {
+            if (!c.exactTie && delta!=0) continue;
+            const auto begin=c.beginNs+delta;
+            const auto on=c.start-(delta<0 ? 1 : 0), off=on+c.width;
+            Fixture f(c.rate,512,c.precision);
+            // The saved note is longer than the physical clip. Only the
+            // literal nanosecond End can release it at the expected sample.
+            f.clip(1,0,textproj::kPPQ);
+            {
+                SQLite::Statement clip(f.store->db(),"UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,"
+                                    "pos_ns=?,length_ns=? WHERE id=1");
+                clip.bind(1,begin);clip.bind(2,c.widthNs);clip.exec();
+            }
+            const std::array points{controllers::Point{0,0,.375}};
+            const auto prepared=controllers::prepareWrite(*f.store,1,3,7,points);
+            if (!prepared.ok || !controllers::commitPrepared(*f.store,prepared).ok)
+                throw std::runtime_error("save literal linear MIDI controller");
+            f.store.reset();
+            StoreError error{};
+            f.store=Store::open(f.dir.path()/"session.adi",error);
+            if (!f.store) throw std::runtime_error("reopen literal linear MIDI endpoints");
+            if (!c.exactTie) {
+                // Session's audio graph requires an integral device rate. The
+                // directly usable MIDI source still accepts fractional rates.
+                Transport transport;
+                transport.locate(on-3);transport.play();
+                MidiClips midi(rows::readModel(*f.store),transport,c.rate,makeMidiClipState());
+                std::array<Event,16> buffer{};
+                EventList events(buffer.data(),static_cast<std::int32_t>(buffer.size()));
+                midi.sourcesFor(1).at(0)->sourceEvents(events,512);
+                const auto emitted=std::span(buffer).first(static_cast<std::size_t>(events.size()));
+                const auto at=[&](EventType type, std::int64_t sample) {
+                    return std::ranges::any_of(emitted,[&](const Event& event) {
+                        return event.type==type && on-3+event.frame==sample;
+                    });
+                };
+                check(midi.problems().empty() && at(EventType::Controller,on) &&
+                          at(EventType::NoteOn,on) && at(EventType::NoteOff,off),
+                      "the direct MIDI source retains the fractional-rate linear fallback");
+                continue;
+            }
+            f.load();
+            f.clock=on-3;
+            f.session.transport().locate(f.clock);
+            f.render();
+            const auto heard=std::span(f.instrument->heard).first(f.instrument->count);
+            const auto note=std::ranges::find_if(heard,[](const Heard& event){return event.e.type==EventType::NoteOn;});
+            const auto release=std::ranges::find_if(heard,[](const Heard& event){return event.e.type==EventType::NoteOff;});
+            const auto controller=std::ranges::find_if(heard,[](const Heard& event){
+                return event.e.type==EventType::Controller && event.e.channel==3 &&
+                       event.e.paramId==7 && event.e.value==.375;
+            });
+            const auto clock=[&](auto it){return it==heard.end() ? -1LL : static_cast<long long>(it->clock);};
+            std::printf("literal MIDI %.1f Hz at %lld ns: CC %lld note %lld off %lld, expected %lld/%lld\n",
+                        c.rate,static_cast<long long>(begin),clock(controller),clock(note),clock(release),
+                        static_cast<long long>(on),static_cast<long long>(off));
+            check(clock(note)==on && clock(controller)==on && controller<note,
+                  "the saved linear Start puts the CC before the hosted Note On on the literal sample");
+            check(clock(release)==off && release!=heard.end() && note!=heard.end() &&
+                      release->e.noteId==note->e.noteId && f.instrument->balance()==0 &&
+                      f.session.problems().empty(),
+                  "the saved linear End releases the same hosted note on the literal exclusive sample");
+        }
+    }
+}
+
 void maximumLocate(){
     Fixture f;f.clip(1,0,5765760);f.load();f.render();
     f.session.transport().locate(std::numeric_limits<std::int64_t>::max());f.render();
@@ -3154,6 +3237,8 @@ int main(int argc,char** argv){
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "pitch-bend") livePitchBendOwnership(); }
     catch (const std::exception& e) { check(false, e.what()); }
+    try { if (only == "all" || only == "literal-linear-ns") literalLinearMidiBoundaries(); }
+    catch (const std::exception& e) { check(false,e.what()); }
     try { if (only == "all" || only == "controller-ramps") sessionControllerRamps(); }
     catch (const std::exception& e) { check(false,e.what()); }
     try { if (only == "all" || only == "controller-fractional-ramp") sessionControllerFractionalRamp(); }
