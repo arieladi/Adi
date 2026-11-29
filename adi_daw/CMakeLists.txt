@@ -427,6 +427,12 @@ add_library(adi_core STATIC
     src/adi/render/heavy_job.cpp
     src/adi/render/background_budget.cpp
     src/adi/render/queue.cpp
+    src/adi/media/job_media_lease.cpp
+    src/adi/media/retirement_drain.cpp
+    src/adi/media/redo_media_probe.cpp
+    src/adi/media/retirement_plan.cpp
+    src/adi/media/song_trash_dispatch.cpp
+    src/adi/media/timed_backup_references.cpp
     src/adi/render/freeze_capture.cpp
     src/adi/freeze_fingerprint.cpp
     src/adi/freeze_groups.cpp
@@ -2636,6 +2642,21 @@ add_test(NAME adi_heavy_job_playback_tests COMMAND adi_heavy_job_playback_tests)
 add_executable(adi_export_while_playing_tests tests/test_export_while_playing.cpp)
 target_link_libraries(adi_export_while_playing_tests PRIVATE adi_core adi_warnings Threads::Threads)
 add_test(NAME adi_export_while_playing_tests COMMAND adi_export_while_playing_tests)
+foreach(suite IN ITEMS referenced_files media_reachability_fuzz job_media_lease
+        explicit_compaction_retirement retirement_drain retirement_plan redo_media_probe song_trash_dispatch timed_backup_references)
+    add_executable(adi_${suite}_tests tests/test_${suite}.cpp)
+    target_link_libraries(adi_${suite}_tests PRIVATE adi_core adi_warnings)
+    add_test(NAME adi_${suite}_tests COMMAND adi_${suite}_tests)
+endforeach()
+add_executable(adi_document_owned_import_tests tests/test_document_owned_import.cpp)
+target_link_libraries(adi_document_owned_import_tests PRIVATE adi_core adi_settings adi_warnings)
+add_test(NAME adi_document_owned_import_tests COMMAND adi_document_owned_import_tests)
+add_executable(adi_document_trash_injection_tests tests/test_document_trash_injection.cpp)
+target_link_libraries(adi_document_trash_injection_tests PRIVATE adi_core adi_settings adi_warnings)
+add_test(NAME adi_document_trash_injection_tests COMMAND adi_document_trash_injection_tests)
+add_executable(adi_collect_export_admission_tests tests/test_collect_export_admission.cpp)
+target_link_libraries(adi_collect_export_admission_tests PRIVATE adi_core adi_settings adi_warnings)
+add_test(NAME adi_collect_export_admission_tests COMMAND adi_collect_export_admission_tests)
 add_executable(adi_background_render_budget_tests tests/test_background_render_budget.cpp)
 target_link_libraries(adi_background_render_budget_tests PRIVATE adi_core adi_warnings Threads::Threads)
 add_test(NAME adi_background_render_budget_tests COMMAND adi_background_render_budget_tests)

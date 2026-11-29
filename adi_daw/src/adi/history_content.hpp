@@ -3,6 +3,7 @@
 #include "adi/ops.hpp"
 #include <functional>
 #include <set>
+#include <stop_token>
 namespace adi::history_detail {
 inline constexpr std::string_view kRestoreRedoOp = "history.restoreState";
 
@@ -27,7 +28,12 @@ void copyHistoryRestoreState(SQLite::Database& source, SQLite::Database& target,
 // Owner transaction: visit a legacy checkpoint's typed state, including media
 // absent from the current pool. Rewrites refresh the optional content link.
 // Older read-only backups may lack the new main-schema content tables.
-void visitCheckpointState(SQLite::Database&,const std::function<bool(Payload&)>&,bool write);
+void visitCheckpointState(SQLite::Database&, const std::function<bool(Payload&)>&, bool write);
+void visitCheckpointState(SQLite::Database&, const std::function<bool(Payload&)>&, bool write,
+                          const std::set<std::int64_t>* selectedOps);
+// Owner transaction: include baselines reached by the same line that Redo uses,
+// saved branches and snapshots, and the current document's opening point.
+std::set<std::int64_t> retainedHistoryOperations(Store&, std::stop_token);
 // Owner transaction: remove old objects left behind by rewritten roots.
 void pruneCheckpointContent(SQLite::Database&, const std::function<void()>& checkCancellation);
 }

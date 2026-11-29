@@ -18,6 +18,7 @@
 #include "adi/blob.hpp"
 #include "adi/media/publish_file.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -37,8 +38,12 @@ namespace adi {
 namespace media {
 struct CollectionControl;
 struct FileIdentity;
-class ProjectFileLease;
 class MediaRetirementLedger;
+struct MediaReferenceRoot;
+class ProjectFileLease;
+struct SongTrashConfiguration;
+struct SongTrashListing;
+struct SongTrashRemoval;
 }
 class Store;
 namespace ui { class ProjectDocument; }
@@ -182,6 +187,10 @@ public:
     /// table on this connection, so every reader sees "no rows".
     static std::unique_ptr<Store> open(const std::filesystem::path&, StoreError&,
                                        bool readOnly = false);
+    // A queued file job must reopen the same native project before reading or
+    // changing its database. Refuses replacement even if the pathname is unchanged.
+    static std::unique_ptr<Store> openBound(const std::filesystem::path&, const media::FileIdentity&,
+                                            StoreError&, bool readOnly = false);
     /// The headless changeset writer must be the only holder of this project.
     static std::unique_ptr<Store> openForHeadlessApply(const std::filesystem::path&, StoreError&);
 
@@ -208,6 +217,8 @@ public:
     /// Managed copies for this project, newest first. Missing folders have no copies.
     [[nodiscard]] static std::vector<ProjectBackup> projectBackups(const std::filesystem::path& project,
                                                                    bool requireSourceIdentity = false);
+    /// A protection inventory must be complete. Throws if it cannot inspect a potential backup.
+    [[nodiscard]] static std::vector<ProjectBackup> projectBackupsForProtection(const std::filesystem::path& project);
     [[nodiscard]] static StoreFileResult restoreProjectBackup(const std::filesystem::path& project,
                                                              const std::filesystem::path& backup,
                                                              std::filesystem::path& restored, std::stop_token = {},
@@ -256,6 +267,24 @@ public:
     [[nodiscard]] std::string projectUuid() const;
     [[nodiscard]] bool synchronizedLocation() const noexcept { return synchronizedLocation_; }
     [[nodiscard]] const std::filesystem::path& path() const { return path_; }
+    /// The native binding of the open Store, borrowed on its owner thread.
+    [[nodiscard]] const media::ProjectFileLease* boundFileLease() const noexcept { return fileLease_.get(); }
+
+    // Owner-only, explicit opt-in for this open native song. Save As and reopening
+    // require a new opt-in. The configuration never chooses a key or a folder.
+    [[nodiscard]] bool configureSongTrash(media::SongTrashConfiguration);
+    [[nodiscard]] const media::MediaRetirementLedger* songTrashLedger() const noexcept;
+    [[nodiscard]] std::optional<std::uint32_t> songTrashAdmissionDomain() const noexcept;
+    // After an edit commits, enqueue pending work. Admission and current
+    // reference checks run in the bound job. Failure retains the durable intent.
+    [[nodiscard]] bool dispatchSongTrash();
+    [[nodiscard]] media::SongTrashListing listSongTrash();
+    [[nodiscard]] media::SongTrashRemoval emptySongTrash(std::span<const media::MediaReferenceRoot> otherRoots);
+    // Owner-invoked age maintenance. A nonpositive age or an unconfigured
+    // song leaves its files untouched.
+    [[nodiscard]] media::SongTrashRemoval purgeConfiguredSongTrashByAge(
+        std::span<const media::MediaReferenceRoot> otherRoots, std::chrono::days minimumAge,
+        std::chrono::sys_seconds now);
     [[nodiscard]] int schemaMajor() const { return major_; }
     [[nodiscard]] int schemaMinor() const { return minor_; }
     /// The minor the file had before this open upgraded it; nullopt when no
@@ -342,7 +371,8 @@ private:
     Store(std::unique_ptr<SQLite::Database>, std::filesystem::path, bool readOnly,
           std::shared_ptr<media::ProjectFileLease>);
     static std::unique_ptr<Store> openWithLease(const std::filesystem::path&, StoreError&,
-                                               bool readOnly, bool exclusive);
+                                               bool readOnly, bool exclusive,
+                                               const media::FileIdentity* expected = nullptr);
     struct CopyState;
     static std::filesystem::path copyBeforeMigration(SQLite::Database&, int fromMinor, std::int64_t now,
                                                       const std::shared_ptr<media::ProjectFileLease>&);
@@ -350,6 +380,7 @@ private:
     friend class ui::ProjectDocument;
     friend class media::MediaRetirementLedger;
     friend StoreFileResult backup::prepare(Store&, std::int64_t, backup::Job&);
+    [[nodiscard]] std::unique_ptr<media::ProjectJobAdmission> acquireCollectExportAdmission() const;
     [[nodiscard]] bool beginFileExport();
     void endFileExport() noexcept;
     bool exportInProgress_ = false;
@@ -387,6 +418,7 @@ private:
     std::string clientLabel_;
     std::filesystem::path upgradeBackup_;
     std::optional<OpeningHistoryPoint> openingHistory_;
+    std::shared_ptr<const media::SongTrashConfiguration> songTrash_;
 };
 
 // --- upgrading an older 1.x file (ADR-0144, SPEC §11) -------------------------

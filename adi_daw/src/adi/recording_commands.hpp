@@ -7,6 +7,7 @@
 #include "adi/media/publish_file.hpp"
 #include "adi/note_diff.hpp"
 #include "adi/ops.hpp"
+#include <functional>
 #include <stop_token>
 #include <string_view>
 namespace adi::clip_edit { class CopyIds; }
@@ -106,6 +107,14 @@ struct RecoveryTake {
 // receipts already placed in the matching project. Holding Alt can skip this
 // call entirely. The caller presents the candidates and revalidates on reopen.
 [[nodiscard]] std::vector<engine::recording_recovery::LaunchTake> discoverInterrupted();
+struct RecordingPublication {
+    std::filesystem::path relativePath;
+    std::string blake3;
+    media::FileRevision revision;
+    media::PublishResult delivery;
+};
+using RecordingPublicationObserver = std::function<void(SQLite::Database&, const RecordingPublication&)>;
+
 struct RecordingEdit {
     bool ok=false;
     bool audioOutsidePunch=false; // valid latency placement with no frames inside the punch
@@ -117,6 +126,10 @@ struct RecordingEdit {
     // Test support, off-callback: hooks for each project-side AtomicOnly
     // publication at commit. Null hooks use the real OS.
     media::PublishHooks publicationHooks{};
+    // Set after preparation and before handing the edit to the file worker or
+    // committing inline. Fresh verified publications are observed on the
+    // document owner in the same SQL transaction as the edit.
+    [[nodiscard]] bool setPublicationObserver(RecordingPublicationObserver);
 private:
     struct Files;
     struct PreparedSource;

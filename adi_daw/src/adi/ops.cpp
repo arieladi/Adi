@@ -478,16 +478,26 @@ CommitResult OpJournal::commit(std::span<const OpRequest> reqs) {
 }
 
 CommitResult OpJournal::commit(std::span<const OpRequest> reqs, const CommitOptions& options) {
+    return commitWithRetirement(reqs, options, nullptr);
+}
+
+CommitResult OpJournal::commit(std::span<const OpRequest> reqs, const CommitOptions& options,
+                               const media::MediaRetirementLedger& retirement) {
+    return commitWithRetirement(reqs, options, &retirement);
+}
+
+CommitResult OpJournal::commitWithRetirement(std::span<const OpRequest> reqs, const CommitOptions& options,
+                                            const media::MediaRetirementLedger* retirement) {
     std::shared_ptr<const OpCapturedTransaction> captured;
     for (const auto& request : reqs) {
         if (request.capturedTransaction) { captured = request.capturedTransaction; break; }
     }
-    if (!captured) return commitImpl(reqs, options, nullptr, nullptr);
+    if (!captured) return commitImpl(reqs, options, nullptr, nullptr, {}, retirement);
     CommitResult result;
     if (!CapturedTransactionAccess::begin(captured, reqs, store_, options, result.error)) return result;
     auto guarded = options;
     guarded.expectHead.emplace(captured->expectedHead());
-    result = commitImpl(reqs, guarded, &captured->source(), &captured->inputs());
+    result = commitImpl(reqs, guarded, &captured->source(), &captured->inputs(), {}, retirement);
     if (!result.ok) CapturedTransactionAccess::refuse(captured, result.error);
     return result;
 }
@@ -530,7 +540,7 @@ CommitResult OpJournal::commitGrouped(std::span<const OpRequest> reqs,
 
 CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const CommitOptions& options,
     const AppliedSource* expectedSource, const OpTransactionInputs* inputs,
-    std::span<const std::size_t> groupEnds) {
+    std::span<const std::size_t> groupEnds, const media::MediaRetirementLedger* retirement) {
     CommitResult r;
     if (detail::appliedDispatchActive(store_)) { r.error = "reentrant journal commit during applied-batch delivery"; return r; }
     if (!gesture::detail::mutationAllowed(store_, r.error)) return r;
@@ -782,10 +792,13 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
                     (isEphemeralTransportNavigation(descriptor->name) ||
                      engine::isSessionLaunchOperation(descriptor->name) || descriptor->name == "session.setTrackArm");
             });
+        bool retirementStaged = false;
         if (!navigationOnly) {
             // ADR-0213: optional compaction owns its savepoint. A failure
             // reports a warning and the edit can still commit.
-            const auto retention = history_detail::tryCompactUndo(store_);
+            const auto* configured = retirement ? nullptr : store_.songTrashLedger();
+            const auto retention = history_detail::tryCompactUndo(
+                store_, retirement ? retirement : configured, configured ? &retirementStaged : nullptr);
             if (!retention.ok)
                 r.retentionWarning = "history compaction: " + retention.error;
             else if (retention.protectedHistory)
@@ -825,6 +838,10 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
         r.ok = true;
         if (!reqs.empty()) CapturedTransactionAccess::durable(reqs.front().capturedTransaction, r.txnId);
         delivery->publish(); // noexcept; observer failure cannot falsify SQL success
+        if (retirementStaged && !store_.dispatchSongTrash()) {
+            if (!r.retentionWarning.empty()) r.retentionWarning += '\n';
+            r.retentionWarning += "media retirement dispatch: " + store_.lastError();
+        }
         return r;
     } catch (const std::exception& e) {
         r.error = e.what();

@@ -2,6 +2,8 @@
 #include "adi/media/separated_stems.hpp"
 #include "adi/control/stem_jobs.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/media/retirement_ledger.hpp"
+#include "adi/media/song_trash_dispatch.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -313,6 +315,82 @@ void failuresAndRetry() {
               count(*destination.store, "tracks") == destination.initialTrackCount && fs::file_size(target) == 8,
           "different pre-existing destination is preserved and no partial group commits");
 }
+
+void enrollOnlyNewStemPublications() {
+    constexpr auto ledgerKey = "test.stems.publication";
+    Fixture f(2);
+    const auto ledger = MediaRetirementLedger::forStore(ledgerKey, *f.store);
+    check(f.store->configureSongTrash({"FixtureVault", ledger, 31, [](SongTrashRetirementJob) {}}),
+          "configure the normal separated-stem publication ledger");
+    const auto folder = f.project.parent_path();
+    const auto stemPath = [](const SeparatedStem& stem) {
+        return fs::path("audio") / ("separated-" + stem.hash + ".wav");
+    };
+    fs::create_directory(folder / "audio");
+    // A filesystem may publish the WAV without confirming directory durability.
+    const bool durable = !syncPublishedDirectory(folder / "audio");
+    const auto reused = stemPath(f.result.stems.front());
+    fs::copy_file(f.result.folder / f.result.stems.front().file, folder / reused);
+    const auto existing = blake3FileWithRevision(folder / reused, {});
+    auto prepared = f.prepare();
+    const auto committed = commitSeparatedStems(*f.store, prepared, 7);
+    const auto owned = ledger.load(f.store->db()).owned;
+    const auto fresh = stemPath(f.result.stems.back());
+    const auto verified = blake3FileWithRevision(folder / fresh, {});
+    const bool verifiedClaim = owned.size() == 1 && verified.revision &&
+                              owned.front().source.relativePath == fresh &&
+                              owned.front().source.blake3 == f.result.stems.back().hash &&
+                              owned.front().revision == *verified.revision;
+    check(committed.ok && (durable ? verifiedClaim : owned.empty()),
+          "a new separated stem records exactly its owned path, digest and delivery revision");
+    check(existing.revision && blake3FileWithRevision(folder / reused, {}).revision == existing.revision &&
+              fs::is_regular_file(f.result.folder / f.result.stems.front().file),
+          "an identical existing target and the external producer's original keep their identities");
+
+    Fixture rollback(1);
+    const auto rollbackLedger = MediaRetirementLedger::forStore(ledgerKey, *rollback.store);
+    check(rollback.store->configureSongTrash({"FixtureVault", rollbackLedger, 31, [](SongTrashRetirementJob) {}}),
+          "configure the separate project used for the ordinary commit rollback");
+    const auto rollbackAudio = rollback.project.parent_path() / "audio";
+    fs::create_directory(rollbackAudio);
+    const std::size_t expectedTentative = syncPublishedDirectory(rollbackAudio) ? 0U : 1U;
+    auto tentative = rollback.prepare();
+    bool checkedTentativeClaim = false;
+    CommitOptions veto;
+    veto.beforeCommit = [&](SQLite::Database& writer, std::int64_t, std::string& reason) {
+        checkedTentativeClaim = rollbackLedger.load(writer).owned.size() == expectedTentative;
+        reason = "veto separated stem ownership";
+        return false;
+    };
+    const auto refused = commitSeparatedStems(*rollback.store, tentative, 7, Actor::Import, veto);
+    check(!refused.ok && checkedTentativeClaim && rollbackLedger.load(rollback.store->db()).owned.empty() &&
+              count(*rollback.store, "agent_requests") == 0 &&
+              count(*rollback.store, "tracks") == rollback.initialTrackCount,
+          "the publication receipt, stem edit and provenance roll back together");
+    const auto available = rollback.project.parent_path() / stemPath(rollback.result.stems.front());
+    check(fs::is_regular_file(available) &&
+              commitSeparatedStems(*rollback.store, tentative, 7).ok &&
+              rollbackLedger.load(rollback.store->db()).owned.empty(),
+          "retry can reuse an orphaned file without adopting its old publication");
+
+    Fixture redirected(1);
+    const auto redirectedFolder = redirected.project.parent_path();
+    fs::create_directory(redirectedFolder / "audio");
+    const auto destination = stemPath(redirected.result.stems.front());
+    const auto producer = redirected.result.folder / redirected.result.stems.front().file;
+    std::error_code linkError;
+    fs::create_symlink(producer, redirectedFolder / destination, linkError);
+    if (!linkError) {
+        auto captured = redirected.prepare();
+        if (!captured.ready()) throw std::runtime_error(captured.error());
+        fs::remove(redirectedFolder / destination);
+        const auto redirectedLedger = MediaRetirementLedger::forStore(ledgerKey, *redirected.store);
+        const auto published = commitSeparatedStems(*redirected.store, captured, 7, Actor::Import, {}, &redirectedLedger);
+        check(published.ok && mediaRow(redirected.store->db(), redirected.options.stems.front().media).at("rel_path") ==
+                  pathUtf8(destination) && fs::is_regular_file(producer),
+              "a disappearing destination symlink cannot point the stem row at the producer's file");
+    }
+}
 void shapesAndValidation() {
     Fixture f;const auto baseline=digestProject(*f.store).text;
     bool refused=true;
@@ -421,6 +499,6 @@ void boundaries() {
     if(!ec){linked.result.stems.front().file="linked.wav";check(!linked.prepare().ready(),"result file symlink refuses without following outside the result boundary");}
 }
 } // namespace
-int main(){try{jobReadSet();stemJobAdmission();nativeLifecycle();failuresAndRetry();shapesAndValidation();cancellationAndCallbacks();boundaries();}
+int main(){try{jobReadSet();stemJobAdmission();nativeLifecycle();failuresAndRetry();enrollOnlyNewStemPublications();shapesAndValidation();cancellationAndCallbacks();boundaries();}
     catch(const std::exception& error){++failures;std::printf("EXCEPTION: %s\n",error.what());}
     std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

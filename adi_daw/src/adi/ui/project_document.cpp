@@ -14,6 +14,7 @@
 #include "adi/media/blake3.hpp"
 #include "adi/midi_capture.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/media/retirement_ledger.hpp"
 #include "adi/mix_function_edit.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/row_ids.hpp"
@@ -424,6 +425,15 @@ struct ProjectDocument::TrackRenderWork {
     std::jthread worker;
 };
 namespace {
+clip_edit::MaterialPublicationObserver enrollOwnedPublication(const media::MediaRetirementLedger* retirement) {
+    if (!retirement) return {};
+    return [retirement](SQLite::Database& writer, const clip_edit::MaterialPublication& published) {
+        if (!retirement->recordPublication(writer,
+                {{published.relativePath, published.blake3}, published.revision}, published.delivery))
+            throw std::runtime_error("could not enroll the imported audio publication");
+    };
+}
+
 void appendSharedStorageWarning(const Store &store, std::string &warning) {
     if (!store.synchronizedLocation())
         return;
@@ -647,8 +657,15 @@ ProjectDocument::~ProjectDocument() {
 std::unique_ptr<ProjectDocument> ProjectDocument::open(const std::filesystem::path &path,
                                                        bool create, engine::DeviceLoader loader,
                                                        std::string &error, const RecordingDefaults *defaults) {
+    return open(path, create, std::move(loader), error, defaults, {});
+}
+
+std::unique_ptr<ProjectDocument> ProjectDocument::open(const std::filesystem::path& path,
+                                                       bool create, engine::DeviceLoader loader,
+                                                       std::string& error, const RecordingDefaults* defaults,
+                                                       SongTrashFactory songTrash) {
     try {
-        auto job = startOpen(path, create, std::move(loader), defaults);
+        auto job = startOpen(path, create, std::move(loader), defaults, std::move(songTrash));
         while (job->phase() != OpenJob::Phase::ready && job->phase() != OpenJob::Phase::failed)
             job->advance();
         error = job->error();
@@ -660,8 +677,8 @@ std::unique_ptr<ProjectDocument> ProjectDocument::open(const std::filesystem::pa
 }
 
 ProjectDocument::OpenJob::OpenJob(std::filesystem::path path, bool create, engine::DeviceLoader loader,
-                                 const RecordingDefaults *defaults)
-    : path_(std::move(path)), create_(create), loader_(std::move(loader)) {
+                                 const RecordingDefaults *defaults, SongTrashFactory songTrash)
+    : path_(std::move(path)), create_(create), loader_(std::move(loader)), songTrashFactory_(std::move(songTrash)) {
     if (defaults) defaults_ = *defaults;
 }
 
@@ -670,7 +687,14 @@ ProjectDocument::OpenJob::~OpenJob() = default;
 std::unique_ptr<ProjectDocument::OpenJob> ProjectDocument::startOpen(const std::filesystem::path &path,
                                                                     bool create, engine::DeviceLoader loader,
                                                                     const RecordingDefaults *defaults) {
-    return std::unique_ptr<OpenJob>(new OpenJob(path, create, std::move(loader), defaults));
+    return startOpen(path, create, std::move(loader), defaults, {});
+}
+
+std::unique_ptr<ProjectDocument::OpenJob> ProjectDocument::startOpen(const std::filesystem::path& path,
+                                                                    bool create, engine::DeviceLoader loader,
+                                                                    const RecordingDefaults* defaults,
+                                                                    SongTrashFactory songTrash) {
+    return std::unique_ptr<OpenJob>(new OpenJob(path, create, std::move(loader), defaults, std::move(songTrash)));
 }
 
 ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRestoreTarget target,
@@ -729,8 +753,11 @@ ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRes
     const auto opening = store_->openingHistory();
     const auto reopen = [&](std::string& error) {
         auto document = open(store_->path(), false, renderLoader_, error);
-        if (document && opening)
-            document->store_->retainOpeningHistory(opening->seq);
+        if (document) {
+            if (opening) document->store_->retainOpeningHistory(opening->seq);
+            document->songTrashFactory_ = songTrashFactory_;
+            document->bindSongTrash();
+        }
         return document;
     };
     out.document = reopen(out.error);
@@ -829,6 +856,8 @@ void ProjectDocument::OpenJob::advance() {
         doc.feed_.publish(doc.session_, doc.realisedGeneration_);
         doc.persistReportedLatencies();
         appendSharedStorageWarning(*doc.store_, doc.warning_);
+        doc.songTrashFactory_ = std::move(songTrashFactory_);
+        doc.bindSongTrash();
         phase_ = Phase::ready;
     } catch (const std::exception &error) {
         fail(error.what());
@@ -841,6 +870,22 @@ void appendWarning(std::string &message, const std::string &addition) {
     message += addition;
 }
 } // namespace
+
+void ProjectDocument::bindSongTrash() {
+    if (!songTrashFactory_ || store_->readOnly()) return;
+    std::string reason;
+    try {
+        auto configuration = songTrashFactory_(*store_);
+        if (!configuration || store_->configureSongTrash(std::move(*configuration))) return;
+        reason = store_->lastError();
+    } catch (const std::exception& error) {
+        reason = error.what();
+    } catch (...) {
+        reason = "The song retirement policy failed.";
+    }
+    appendWarning(warning_, "Song media retirement is unavailable." +
+                           (reason.empty() ? std::string{} : " " + reason));
+}
 
 History::SnapshotResult ProjectDocument::takeSnapshot(const std::string &name,
                                                       std::int64_t nowUtc, int utcOffsetMinutes) {
@@ -936,6 +981,7 @@ bool ProjectDocument::followSaveAs(const StoreFileResult &result, bool keptTake)
         warning_ += "Saved, but the session did not re-read the file: " + refreshError;
     }
     appendSharedStorageWarning(*store_, warning_);
+    bindSongTrash();
     error_.clear();
     return refreshError.empty();
 }
@@ -1157,18 +1203,35 @@ bool ProjectDocument::prepareCollectAndExport(const std::filesystem::path &zip, 
     if (refuseDuringExport()) return false;
     if (refuseExisting(zip, "Collect and Export", error_))
         return false;
-    if (!capturePluginState())
-        return false;
-    out.project = media::projectFolder(*store_) / store_->path().filename();
-    out.zip = zip;
-    out.stateWarning = pluginStateWarning_;
-    out.keepUndoHistory = keepUndoHistory;
-    error_.clear();
-    return true;
-}
-StoreFileResult ProjectDocument::runCollectAndExport(const ExportJob &job, const media::ArchiveControl &control) {
     try {
-        auto result = media::collectExport(job.project, job.zip, control, job.keepUndoHistory);
+        ExportJob prepared;
+        prepared.admission = store_->acquireCollectExportAdmission();
+        if (prepared.admission) {
+            const auto& file = *store_->boundFileLease();
+            prepared.project = file.path();
+            prepared.sourceIdentity = file.identity();
+        }
+        if (!capturePluginState())
+            return false;
+        if (!prepared.admission)
+            prepared.project = media::projectFolder(*store_) / store_->path().filename();
+        prepared.zip = zip;
+        prepared.stateWarning = pluginStateWarning_;
+        prepared.keepUndoHistory = keepUndoHistory;
+        out = std::move(prepared);
+        error_.clear();
+        return true;
+    } catch (const std::exception& error) {
+        error_ = error.what();
+        return false;
+    }
+}
+StoreFileResult ProjectDocument::runCollectAndExport(ExportJob &job, const media::ArchiveControl &control) {
+    auto admission = std::move(job.admission);
+    if (job.sourceIdentity && !admission) return {false, "Collect and Export job is no longer admitted", {}};
+    try {
+        auto result = media::collectExport(job.project, job.zip, control, job.keepUndoHistory,
+                                           job.sourceIdentity ? &*job.sourceIdentity : nullptr);
         appendWarning(result.warning, job.stateWarning);
         return {result.ok, result.error, result.warning};
     } catch (const std::exception &e) {
@@ -3214,6 +3277,14 @@ clip_edit::MaterialEdit ProjectDocument::prepareMaterialBatch(MaterialBatchJob j
     }
 }
 bool ProjectDocument::commitMaterialBatch(clip_edit::MaterialEdit &material, const MaterialBatchJob &job) {
+    return commitMaterialBatchImpl(material, job, store_->songTrashLedger());
+}
+bool ProjectDocument::commitMaterialBatch(clip_edit::MaterialEdit &material, const MaterialBatchJob &job,
+                                            const media::MediaRetirementLedger &retirement) {
+    return commitMaterialBatchImpl(material, job, &retirement);
+}
+bool ProjectDocument::commitMaterialBatchImpl(clip_edit::MaterialEdit &material, const MaterialBatchJob &job,
+                                                const media::MediaRetirementLedger *retirement) {
     if (!material.edit.ok) {
         error_ = material.edit.error;
         if (const auto failed = material.refusedImport; failed && *failed < job.batch.imports.size()) {
@@ -3225,7 +3296,7 @@ bool ProjectDocument::commitMaterialBatch(clip_edit::MaterialEdit &material, con
         return false;
     }
     const auto result = ops_.commitPrepared(material.edit.requests, [&](Store &store, Actor actor) {
-        return clip_edit::commitMaterial(store, material, actor);
+        return clip_edit::commitMaterial(store, material, actor, enrollOwnedPublication(retirement));
     });
     if (!result) {
         error_ = result.stale ? "The project changed while the drop was being prepared: drop the files again."

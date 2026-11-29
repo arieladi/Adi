@@ -22,6 +22,7 @@
 #include "adi/ui/import_choices.hpp"
 #include "adi/ui/live_midi_take.hpp"
 #include "adi/ui/op_submitter.hpp"
+#include "adi/media/song_trash_dispatch.hpp"
 #include "adi/ui/parameter_feed.hpp"
 #include "adi/ui/recording_edits.hpp"
 #include "adi/ui/session_state.hpp"
@@ -40,6 +41,7 @@
 namespace adi::recording { struct RecordingEdit; }
 namespace adi::engine { struct PendingArrangementClip; }
 namespace adi::engine::recording_recovery { struct LaunchTake; }
+namespace adi::media { class MediaRetirementLedger; }
 namespace adi::ui {
 using media::pathFromUtf8;
 // The history's first entry in a project made by New; never undone (Live 5.4.2).
@@ -53,11 +55,17 @@ struct WaveformSource; // project_document.cpp
 class ProjectDocument final : public engine::BlockProcessor {
   public:
     ~ProjectDocument() override;
+    // Owner-supplied policy for this native Store. Empty leaves retirement off.
+    // An unavailable policy does not prevent opening or adopting a Save As.
+    using SongTrashFactory = std::function<std::optional<media::SongTrashConfiguration>(const Store&)>;
     // New (`create`) captures the registry's recording defaults for its four tracks in the history's
     // root (`Store::createNewProject`'s four-argument form, #397, N31) when `defaults` is given.
     static std::unique_ptr<ProjectDocument> open(const std::filesystem::path &, bool create,
                                                  engine::DeviceLoader, std::string &error,
                                                  const RecordingDefaults *defaults = nullptr);
+    static std::unique_ptr<ProjectDocument> open(const std::filesystem::path&, bool create,
+                                                 engine::DeviceLoader, std::string& error,
+                                                 const RecordingDefaults*, SongTrashFactory);
     // A candidate remains private until its graph and view agree. Advance and
     // destroy this job on the document owner, between message loop turns.
     class OpenJob {
@@ -73,7 +81,7 @@ class ProjectDocument final : public engine::BlockProcessor {
 
       private:
         friend class ProjectDocument;
-        OpenJob(std::filesystem::path, bool, engine::DeviceLoader, const RecordingDefaults *);
+        OpenJob(std::filesystem::path, bool, engine::DeviceLoader, const RecordingDefaults *, SongTrashFactory);
         void prepare();
         void fail(std::string reason);
 
@@ -81,6 +89,7 @@ class ProjectDocument final : public engine::BlockProcessor {
         bool create_;
         engine::DeviceLoader loader_;
         std::optional<RecordingDefaults> defaults_;
+        SongTrashFactory songTrashFactory_;
         std::unique_ptr<ProjectDocument> document_;
         Phase phase_ = Phase::preparing;
         std::size_t completedDevices_ = 0;
@@ -89,6 +98,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     };
     static std::unique_ptr<OpenJob> startOpen(const std::filesystem::path &, bool create, engine::DeviceLoader,
                                               const RecordingDefaults *defaults = nullptr);
+    static std::unique_ptr<OpenJob> startOpen(const std::filesystem::path&, bool create,
+                                              engine::DeviceLoader, const RecordingDefaults*, SongTrashFactory);
     struct HistoryReload {
         std::unique_ptr<ProjectDocument> document;
         std::string error;
@@ -148,13 +159,17 @@ class ProjectDocument final : public engine::BlockProcessor {
     // when it exists, and the job names the project's file. Run anywhere: `runCollectAndExport` reads
     // the file on a short read-only connection of its own (SPEC §3.8), so the app runs it on a worker
     // it owns and the window keeps working; a project replaced meanwhile does not wait for it.
+    // A configured song's job owns its native admission until the worker
+    // finishes or a queued job is discarded. The worker consumes that admission.
     struct ExportJob {
         std::filesystem::path project, zip;
         std::string stateWarning;
         bool keepUndoHistory = false;
+        std::optional<media::FileIdentity> sourceIdentity{};
+        std::unique_ptr<media::ProjectJobAdmission> admission{};
     };
     bool prepareCollectAndExport(const std::filesystem::path &zip, ExportJob &out, bool keepUndoHistory = false);
-    static StoreFileResult runCollectAndExport(const ExportJob &, const media::ArchiveControl & = {});
+    static StoreFileResult runCollectAndExport(ExportJob &, const media::ArchiveControl & = {});
     // Finish pending device edits and capture even plug-ins that never report changed state.
     // Call before closing the document or reading the file for an offline render.
     // Save, Export and Quit keep stored state for an unreadable plug-in and
@@ -469,6 +484,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     static clip_edit::MaterialEdit prepareMaterialBatch(MaterialBatchJob, std::stop_token = {},
         const std::shared_ptr<const engine::PendingArrangementClip> &pending = {});
     bool commitMaterialBatch(clip_edit::MaterialEdit &, const MaterialBatchJob &);
+    bool commitMaterialBatch(clip_edit::MaterialEdit &, const MaterialBatchJob &, const media::MediaRetirementLedger &);
     // The audio clips' waveforms (N40, #404): peaks built on a worker of their own, which reads the
     // project through its own read-only store (`Store::open(path, error, true)`), never this one.
     WaveformCache &waveforms() noexcept { return waveforms_; }
@@ -479,6 +495,7 @@ class ProjectDocument final : public engine::BlockProcessor {
                                                     std::string_view expectedHash);
     enum class TrackRenderKind { Freeze, BounceToNew, BounceInPlace };
     struct TrackRenderWork;
+    bool commitMaterialBatchImpl(clip_edit::MaterialEdit &, const MaterialBatchJob &, const media::MediaRetirementLedger *);
     bool startTrackRender(TrackRenderKind, std::int64_t track);
     void pollTrackRender();
     void stopTrackRender();
@@ -554,6 +571,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     void refreshReportedLatenciesForSave();
     void updateDailyHistory(bool closing = false);
     bool followSaveAs(const StoreFileResult &, bool keptTake);
+    void bindSongTrash();
     struct SaveJob;
     std::unique_ptr<Store> store_;
     std::mutex formatMutex_;                 // SC-384
@@ -574,6 +592,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::optional<std::string> trackRenderStatus_;
     std::function<void(std::function<void()>)> postTrackRenderHost_;
     double freezeTailSeconds_ = 4.0;
+    SongTrashFactory songTrashFactory_;
     engine::ParamOps parameterOps_; // destroyed before Session and its instances
     struct SurfaceGesture {
         std::uint64_t instance = 0;
