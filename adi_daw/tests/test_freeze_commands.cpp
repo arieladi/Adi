@@ -1,5 +1,6 @@
 #include "adi/digest.hpp"
 #include "adi/bounce_commands.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/engine/snapshot.hpp"
 #include <algorithm>
 #include "adi/freeze_commands.hpp"
@@ -501,6 +502,92 @@ void schemaInvalidation() {
     check(freeze::unfreeze(*p.store, ids, true).ok,
           "explicit acknowledgement can unfreeze externally changed source metadata");
 }
+
+void clipVolumeFreezeStaleness() {
+    for (const bool authoredAtCapture : {false, true}) {
+        Project project;
+        auto& db = project.store->db();
+        db.exec("CREATE TABLE IF NOT EXISTS clip_volume_envelopes ("
+                "clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE, data BLOB NOT NULL) STRICT");
+        const std::array<clip_volume::Point, 1> points{{{0, -6, 0, {}}}};
+        if (authoredAtCapture) {
+            const auto initial = OpJournal(*project.store).commit(clip_volume::set(1, points));
+            if (!initial.ok) throw std::runtime_error(initial.error);
+        }
+        Counts counts;
+        auto captureSpec = project.spec();
+        captureSpec.tracks = {1};
+        captureSpec.endSample = 3000;
+        const auto captured = render::captureFreezeAudio(*project.store, captureSpec, project.loader(counts));
+        auto prepared = freeze::prepareFreeze(*project.store, captured, 0, 100);
+        if (!prepared.ready()) throw std::runtime_error(prepared.error());
+        const auto frozen = freeze::commitFreeze(*project.store, prepared, 0);
+        if (!frozen.ok) throw std::runtime_error(frozen.error);
+        const auto prior = engine::SnapshotBuilder::fromStore(*project.store);
+        check(prior->findTrack(1) && !prior->findTrack(1)->freezeStale,
+              "a fresh clip volume freeze starts with the current fingerprint");
+
+        const auto changed = OpJournal(*project.store).commit(clip_volume::set(1,
+            authoredAtCapture ? std::span<const clip_volume::Point>{} : std::span<const clip_volume::Point>(points)));
+        if (!changed.ok) throw std::runtime_error(changed.error);
+        auto stale = engine::SnapshotBuilder::fromStore(*project.store, *prior);
+        check(stale->findTrack(1) && stale->findTrack(1)->frozen && stale->findTrack(1)->freezeStale &&
+                  stale->findTrack(1) != prior->findTrack(1),
+              authoredAtCapture ? "removing a captured curve makes the versioned freeze stale" :
+                                  "adding a curve to a legacy freeze makes it stale");
+        const auto guarded = OpJournal(*project.store).commit(op("clip.setGain", {{"id", 1}, {"gain", 6.0}}));
+        check(!guarded.ok && OpJournal(*project.store).headSeq() == changed.seqs.back(),
+              "a stale freeze still refuses changes to other baked properties");
+        check(History(*project.store).undo().ok && freeze::staleVolumeTracks(*project.store).empty(),
+              "one undo of the envelope makes the freeze current again");
+        check(History(*project.store).redo().ok &&
+                  freeze::staleVolumeTracks(*project.store) == std::vector<std::int64_t>{1},
+              "one redo reclassifies the same cache as stale without rewriting its metadata");
+
+        const auto projectFile = project.store->path();
+        project.store.reset();
+        StoreError openError{};
+        project.store = Store::open(projectFile, openError);
+        if (!project.store) throw std::runtime_error(toString(openError));
+        const auto reopened = engine::SnapshotBuilder::fromStore(*project.store);
+        check(reopened->findTrack(1) && reopened->findTrack(1)->freezeStale,
+              "freeze staleness is derived consistently after reopening the document");
+
+        engine::Session session;
+        session.graph().setFadeFrames(0);
+        const auto loaded = session.load(*project.store, project.loader(counts), captureSpec.session);
+        const auto originalGain = authoredAtCapture ? static_cast<float>(std::pow(10.0, -6.0 / 20)) : 1.0f;
+        check(loaded && heard(session, 0.25f * originalGain, originalGain),
+              "interactive playback still hears the original frozen cache while the volume edit is stale");
+        const std::array<render::Source, 1> unrelated{{{2, engine::OfflineTap::PreFader}}};
+        check(loaded && render::offlineAdmissionError(session.model(), unrelated).empty(),
+              "an unrelated stem remains eligible to render with a stale freeze elsewhere");
+        render::Job exportJob;
+        exportJob.project = projectFile;
+        exportJob.directory = project.root.path();
+        exportJob.endSample = 64;
+        exportJob.session = captureSpec.session;
+        exportJob.source = {1, engine::OfflineTap::PreFader};
+        const auto rejected = render::renderWav(exportJob, project.loader(counts));
+        check(rejected.state == render::JobState::Failed && rejected.admissionError.find("stale freeze") != std::string::npos,
+              "the actual export runner refuses to emit stale cached PCM");
+        check(!freeze::flatten(*project.store, 1, 40).ok, "Flatten refuses a stale freeze cache");
+
+        bool provenanceVerified = false;
+        const std::array<std::int64_t, 1> tracks{1};
+        const auto unfrozen = freeze::unfreeze(*project.store, tracks, false,
+            [&](std::int64_t track, const Payload& identities, std::string&) {
+                provenanceVerified = track == 1 && identities.is_array() && identities.size() == 3;
+                return provenanceVerified;
+            });
+        check(unfrozen.ok && provenanceVerified && freeze::staleVolumeTracks(*project.store).empty(),
+              "ordinary Unfreeze accepts volume-only changes and still checks the captured device identities");
+        check(unfrozen.ok && History(*project.store).undo().ok &&
+                  freeze::staleVolumeTracks(*project.store) == std::vector<std::int64_t>{1},
+              "one undo of Unfreeze restores the same stale cache");
+    }
+}
+
 void refusals() {
     Project p;
     Counts counts;
@@ -554,6 +641,7 @@ int main() {
         warmSession();
         integrity();
         schemaInvalidation();
+        clipVolumeFreezeStaleness();
     } catch (const std::exception &e) {
         check(false, e.what());
     }

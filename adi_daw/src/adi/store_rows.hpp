@@ -454,6 +454,8 @@ struct Model {
     std::vector<std::string> problems;
     // Populated only on the live Session's playback copy of this model.
     std::map<std::int64_t, std::int64_t> auditionedTakeLanes;
+    // The Session's verified stale freeze roots, used by offline admission.
+    std::vector<std::int64_t> staleFrozenTracks;
 };
 
 /// Read only one clip's note stream, with the same diagnostics as readModel.

@@ -168,6 +168,7 @@ struct TrackNode {
     bool muted = false;
     bool soloed = false;
     bool frozen = false;
+    bool freezeStale = false; // authored clip volume changed since the active cache
     std::int64_t frozenByGroup = 0; // the group whose cache currently replaces this track
     std::optional<std::int64_t> freezeMediaId;
     std::string freezeMode; // wet, unverified legacy flag, or empty

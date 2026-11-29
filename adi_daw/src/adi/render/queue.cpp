@@ -476,12 +476,20 @@ std::string offlineAdmissionError(const rows::Model& model, std::span<const Sour
     for (const auto& route : model.routing)
         if (route.enabled && route.midiOutput) hardwareMidi.insert(route.srcId);
     const bool background = admission == OfflineAdmission::Background;
-    if (hardwareMidi.empty() && (!background || std::none_of(model.tracks.begin(), model.tracks.end(), inputMonitor)))
+    if (model.staleFrozenTracks.empty() && hardwareMidi.empty() &&
+        (!background || std::none_of(model.tracks.begin(), model.tracks.end(), inputMonitor)))
         return {};
     const auto tracks = offlineTracks(model, sources);
     std::string error;
     for (const auto& track : model.tracks) {
-        if (track.frozen || !tracks.contains(track.id)) continue;
+        if (!tracks.contains(track.id)) continue;
+        if (std::binary_search(model.staleFrozenTracks.begin(), model.staleFrozenTracks.end(), track.id)) {
+            if (!error.empty()) error.push_back('\n');
+            error += track.name.empty() ? "Track #" + std::to_string(track.id) : track.name;
+            error += " has a stale freeze after editing clip volume. Unfreeze and freeze it again before rendering.";
+            continue;
+        }
+        if (track.frozen) continue;
         const bool midi = track.kind == "midi" || track.kind == "instrument";
         const bool hardware = midi && hardwareMidi.contains(track.id) && canUnmute(model, track);
         const bool monitoring = background && inputMonitor(track);

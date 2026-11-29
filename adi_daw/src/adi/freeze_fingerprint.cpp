@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/freeze_fingerprint.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/engine/plan.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/row_capture.hpp"
@@ -174,6 +175,33 @@ bool liveStrip(const std::string &parameter) {
     static const std::set<std::string> names{"volume",      "pan",          "width",       "mute", "delay",
                                              "track_delay", "phase_invert", "phaseInvert", "solo"};
     return names.contains(parameter);
+}
+
+std::string hashSource(const Payload &source) {
+    const auto bytes = encodePayload(source);
+    if (bytes.size() > 64 * 1024 * 1024)
+        throw std::runtime_error("freeze source fingerprint exceeds metadata limit");
+    const auto digest = media::blake3Bytes(bytes);
+    if (!digest)
+        throw std::runtime_error("cannot hash freeze source state");
+    return digest.hex;
+}
+
+Payload decodeIdentities(const Payload &render) {
+    const auto &binary = render.at("identities").get_binary();
+    const auto *bytes = reinterpret_cast<const std::byte *>(binary.data());
+    std::string error;
+    auto decoded = decodeFromLog({bytes, binary.size()}, error);
+    if (!decoded)
+        throw std::runtime_error(error.empty() ? "invalid frozen device provenance" : error);
+    if (decoded->is_array())
+        return std::move(*decoded);
+    if (!decoded->is_object() || decoded->size() != 3 || decoded->value("version", 0) != 1 ||
+        !decoded->contains("devices") || !decoded->at("devices").is_array() ||
+        !decoded->contains("without_clip_volume") || !decoded->at("without_clip_volume").is_string() ||
+        decoded->at("without_clip_volume").get_ref<const std::string &>().size() != 64)
+        throw std::runtime_error("invalid frozen device provenance");
+    return std::move(*decoded);
 }
 } // namespace
 Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
@@ -370,13 +398,40 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
         result.source["rows"].push_back(
             {{"table", entry.table}, {"key", entry.key}, {"value", std::move(value)}});
     }
-    const auto bytes = encodePayload(result.source);
-    if (bytes.size() > 64 * 1024 * 1024)
-        throw std::runtime_error("freeze source fingerprint exceeds metadata limit");
-    const auto digest = media::blake3Bytes(bytes);
-    if (!digest)
-        throw std::runtime_error("cannot hash freeze source state");
-    result.hash = digest.hex;
+    result.hash = hashSource(result.source);
+    result.withoutVolumeHash = result.hash;
+    auto &fingerprintRows = result.source.at("rows");
+    const auto isVolume = [](const Payload &row) { return row.at("table") == clip_volume::kTable; };
+    if (std::any_of(fingerprintRows.begin(), fingerprintRows.end(), isVolume)) {
+        Payload withoutVolume = result.source;
+        auto &baselineRows = withoutVolume.at("rows");
+        baselineRows.erase(std::remove_if(baselineRows.begin(), baselineRows.end(), isVolume), baselineRows.end());
+        result.withoutVolumeHash = hashSource(withoutVolume);
+    }
     return result;
+}
+
+Payload cacheIdentities(Payload devices, const Fingerprint &source) {
+    if (source.withoutVolumeHash == source.hash)
+        return devices;
+    return {{"version", 1}, {"devices", std::move(devices)}, {"without_clip_volume", source.withoutVolumeHash}};
+}
+
+Payload cachedDeviceIdentities(const Payload &render) {
+    auto decoded = decodeIdentities(render);
+    if (decoded.is_array()) return decoded;
+    return std::move(decoded.at("devices"));
+}
+
+CacheMatch cacheMatch(const Payload &render, const Fingerprint &source) {
+    const auto &captured = render.at("fingerprint").get_ref<const std::string &>();
+    if (source.hash == captured)
+        return CacheMatch::Current;
+    const auto provenance = decodeIdentities(render);
+    // Prior renders recorded no clip volume, so their full hash already
+    // describes the exact baseline without that table.
+    const auto &baseline = provenance.is_array()
+        ? captured : provenance.at("without_clip_volume").get_ref<const std::string &>();
+    return source.withoutVolumeHash == baseline ? CacheMatch::VolumeStale : CacheMatch::SourceChanged;
 }
 } // namespace adi::freeze

@@ -5,6 +5,7 @@
 #include "adi/engine/clip_details.hpp"
 #include "adi/freeze_groups.hpp"
 #include "adi/track_recording.hpp"
+#include "adi/freeze_state.hpp"
 
 #include "adi/controller_lanes.hpp"
 #include "adi/store.hpp"
@@ -117,7 +118,8 @@ bool same(const TrackNode& a, const TrackNode& b) {
         a.volumeDb != b.volumeDb || a.pan != b.pan || a.panMode != b.panMode ||
         a.panLeft != b.panLeft || a.panRight != b.panRight || a.delaySamples != b.delaySamples ||
         a.clips != b.clips || a.takeClips != b.takeClips || a.takeLanes != b.takeLanes || // pointer identity: already shared
-        a.frozen != b.frozen || a.frozenByGroup != b.frozenByGroup || a.freezeMediaId != b.freezeMediaId || a.freezeMode != b.freezeMode)
+        a.frozen != b.frozen || a.freezeStale != b.freezeStale || a.frozenByGroup != b.frozenByGroup ||
+        a.freezeMediaId != b.freezeMediaId || a.freezeMode != b.freezeMode)
         return false;
     return true;
 }
@@ -428,6 +430,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
 
     std::map<std::int64_t, std::int64_t> groupOwners;
     std::set<std::int64_t> groupRoots;
+    std::vector<std::int64_t> staleFrozenTracks;
     try {
         for (const auto &[root, members] : freeze::groups(db)) {
             groupRoots.insert(root);
@@ -435,6 +438,11 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 groupOwners[member.id] = root;
         }
     } catch (const std::exception &) {
+    }
+    try {
+        staleFrozenTracks = freeze::staleVolumeTracks(const_cast<Store&>(store));
+    } catch (const std::exception &) {
+        // Keep the track visible if its cache failed validation.
     }
     std::map<std::int64_t, std::int64_t> audioOutputs;
     try {
@@ -523,6 +531,8 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 t.freezeMode = "group-member";
             }
             if (t.frozen) t.recordArmed = false;
+            const auto cacheOwner = t.frozenByGroup ? t.frozenByGroup : t.id;
+            t.freezeStale = std::binary_search(staleFrozenTracks.begin(), staleFrozenTracks.end(), cacheOwner);
             if (auto it = clipsByTrack.find(t.id); it != clipsByTrack.end()) {
                 t.clips = std::move(it->second.main);
                 t.takeClips = std::move(it->second.takes);

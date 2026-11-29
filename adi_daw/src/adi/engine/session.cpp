@@ -2102,8 +2102,9 @@ bool Session::readPlayback(const Store &store) {
         manualTrackArms_ = readManualTrackArms(db);
         transportSettings_ = readTransportSettings(store);
         cueSettings_ = readCueSettings(store);
-        // A malformed/stale cache never falls back to a different live sound.
-        freeze::validate(const_cast<Store &>(store));
+        // Keep the verified cached sound when clip volume alone changed.
+        // Other source changes still fail validation.
+        model_.staleFrozenTracks = freeze::staleVolumeTracks(const_cast<Store &>(store));
         freeze::remember(const_cast<Store &>(store));
         const auto cached = freeze::renders(const_cast<SQLite::Database &>(store.db()));
         if((spec_.externalTempoBpm || !performedTempo_.empty()) && !cached.empty())

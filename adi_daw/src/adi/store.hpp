@@ -38,7 +38,12 @@ namespace media { struct FileIdentity; class ProjectFileLease; }
 class Store;
 namespace ui { class ProjectDocument; }
 namespace control { [[nodiscard]] std::string projectFileConsentBinding(const Store&); }
-namespace freeze {bool validated(Store&) noexcept;void remember(Store&) noexcept;}
+namespace freeze {
+bool validated(Store&) noexcept;
+void remember(Store&) noexcept;
+void validate(Store&, bool source);
+std::vector<std::int64_t> staleVolumeTracks(Store&);
+}
 namespace detail {struct AppliedDomain; struct AppliedSourceAccess;}
 namespace gesture::detail {struct Domain; struct DomainAccess; class NavigationPermit;}
 
@@ -327,8 +332,11 @@ private:
     std::shared_ptr<detail::AppliedDomain> appliedDomain_;
     friend bool freeze::validated(Store&) noexcept;
     friend void freeze::remember(Store&) noexcept;
+    friend void freeze::validate(Store&, bool source);
+    friend std::vector<std::int64_t> freeze::staleVolumeTracks(Store&);
     std::int64_t frozenValidationChanges_=-1,frozenValidationDataVersion_=-1;
     std::int64_t frozenValidationSchema_=-1,frozenValidationTempSchema_=-1;
+    std::vector<std::int64_t> frozenVolumeStaleTracks_;
 
     Store(std::unique_ptr<SQLite::Database>, std::filesystem::path, bool readOnly,
           std::shared_ptr<media::ProjectFileLease>);
