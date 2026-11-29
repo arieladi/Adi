@@ -1254,7 +1254,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                         }
                     }
                     double localLoopFramesPerTick = 0;
-                    if (row.loopEnabled && !a->reverse && spec.mode == audio::WarpMode::RePitch &&
+                    if (row.loopEnabled && spec.mode == audio::WarpMode::RePitch &&
                         row.timeBase == 0 && sourceOrigin == origin && loopStart == 0 &&
                         warpClock.constantFramesPerTick() == 0 &&
                         warpClock.fixedBpmForInterval(origin,endTicks) > 0 &&
