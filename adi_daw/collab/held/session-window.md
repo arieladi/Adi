@@ -225,8 +225,14 @@ Round 2 asks for two names, neither taken:
 
 ## For the director
 
-A. **F3 beside Tab for the Session View.** Live switches with Tab only; the plan row names F3 too, mirroring F4
-   for the Mix View. Recommendation: keep F3 as ADI's addition beside Tab. Reply "A yes" or "A Tab only".
+A. **F3 beside Tab for the Session View: struck on 29 November, it is ruled.** This question is not put to
+   the director. The Session View is summoned with F3 (ADR-0101 d1); it docks in the main window as Live's
+   and detaches freely, and F3 stays (ADR-0117 section 1); function keys do functions (ADR-0203 d6).
+   ADR-0273 d23 says it again: the view takes the centre of the main window in place of the Arrangement,
+   switched as Live switches (Tab, and the switch at the top right, ADR-0269 d2); it detaches into a
+   window of its own; F3 shows it; and the Cubase-style MixConsole view inside it, with its button,
+   stands (ADR-0101 d3). The sheet `proposals/session-1` left out F3, the detaching and the MixConsole
+   view and is redrawn with them, so they join the list of what the picture must settle.
 
 ## What the picture must settle (item 4: the sheet's list)
 
