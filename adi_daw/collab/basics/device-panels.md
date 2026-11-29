@@ -10,6 +10,18 @@ The full Linux Debug headless run passed **385 of 385** with `ctest -LE performa
 
 The same source built the full ADI app and verification targets on Windows with MSVC Debug `/WX`, JUCE and Pd. [Windows verification](https://github.com/arieladi/Adi/actions/runs/46281994064)
 
+## Chord Comb
+
+**PR requested** · `basics/device-panels-chain` · [`c2e539993c`](https://github.com/arieladi/Adi/commit/c2e539993c955801467736686b427b3bb96c9f37)
+
+Eight state buttons show the existing fixed chord states and their notes. The transfer uses the actual active comb frequencies. The jazz voicing labels and typed or played note edits in the reference are future device controls.
+
+[Sheet 8](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/collab/window/design/proposals/devices-8.png)
+
+| Agreed sheet | Built panel |
+| --- | --- |
+| ![Approved chord-comb](device-panels/chord-comb-sheet.png) | ![Built chord-comb](device-panels/chord-comb.png) |
+
 ## Sampler
 
 **PR requested** · `basics/device-panels-chain` · [`010329597e`](https://github.com/arieladi/Adi/commit/010329597ed01e2f02adcba5d7939cf78d106c1c)
