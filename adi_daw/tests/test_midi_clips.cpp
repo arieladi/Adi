@@ -1295,6 +1295,88 @@ void monitoredBezierFirstFeasibleSample() {
               "a monitored ramp attack waits for the first feasible actual grid sample and keeps its note length");
     }
 }
+void monitoredRampNearWholeFrame() {
+    constexpr auto quarter = textproj::kPPQ;
+    struct Rate { int value; double above, below; std::int64_t earliest, following; };
+    // Independent +1 Bézier endpoint: 60*rate*(pi/2 - log(2))/b for b -> 2b.
+    // The two BPMs place it about 3e-11 frames above and below earliest.
+    // The following quarter adds 30*rate/b and rounds up independently.
+    constexpr std::array rates{Rate{44100,0x1.a54586ef53e33p+6,0x1.a54586ef53e47p+6,22050,34612},
+                               Rate{48000,0x1.a54586ef53e34p+6,0x1.a54586ef53e47p+6,24000,37673},
+                               Rate{96000,0x1.a54586ef53e39p+6,0x1.a54586ef53e42p+6,48000,75346}};
+    for (const auto& rate : rates) for (const int side : {-1,0,1}) {
+        if (side==0 && rate.value!=44100) continue;
+        const auto first=rate.earliest+(side>0 ? 1 : 0);
+        const auto next=side==0 ? 2*rate.earliest : rate.following;
+        for (const bool hardware : {false,true}) for (const int delta : {-1,0,1,2}) {
+            Fixture f(rate.value,257);
+            auto& db=f.store->db();
+            db.exec("UPDATE tracks SET monitor_mode=1 WHERE id=1; DELETE FROM tempo_map");
+            if (side==0) db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+            else {
+                const auto bpm=side>0 ? rate.above : rate.below;
+                SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,?,2,1),(?,?,0,0)");
+                tempo.bind(1,bpm);
+                tempo.bind(2,quarter);
+                tempo.bind(3,2*bpm);
+                tempo.exec();
+            }
+            OpRequest setting;
+            setting.opType="track.setPlayQuantize";
+            setting.payload={{"id",1},{"on",true},{"grid","1/4"},{"forgivenessMs",0.0}};
+            if (!OpJournal(*f.store).commit(setting).ok) throw std::runtime_error("save near-whole-grid Play-Q");
+            if (hardware) connectMidiHardware(*f.store);
+            const auto path=f.store->path();
+            if (!f.store->close()) throw std::runtime_error("close saved Play-Q ramp");
+            f.store.reset();
+            StoreError error{};
+            f.store=Store::open(path,error);
+            if (!f.store) throw std::runtime_error("reopen saved Play-Q ramp");
+            f.load();
+
+            const auto input=rate.earliest+delta;
+            const auto expected=input<=first ? first : next;
+            const auto tempoMap=TempoMap::fromRows(rows::readModel(*f.store).tempo);
+            const WarpArrangementClock clock(tempoMap,rate.value);
+            const auto scheduled=playQuantizeReleaseOnClock(input,clock,960);
+            const auto raw=playQuantizeReleaseOnTempoMap(input,tempoMap,static_cast<std::uint32_t>(rate.value),960);
+            check(clock.nearestSampleAtTick(quarter)==rate.earliest,
+                  "nearest placement retains the same whole sample on either side of the Play-Q ceiling");
+
+            HardwareTrace trace;
+            f.clock=rate.earliest-32;
+            f.session.transport().locate(f.clock);
+            if (!f.session.enqueueMidiInput(input,{0,EventType::NoteOn,0,66,1,0,.75}) ||
+                !f.session.enqueueMidiInput(input+13,{0,EventType::NoteOff,0,66,1,0,0}))
+                throw std::runtime_error("queue the monitored note and release");
+            while (f.clock<=next+13) f.render(257,{},hardware ? &trace.sink : nullptr);
+
+            std::int64_t attack=-1, release=-1;
+            if (hardware) {
+                const auto written=std::span(trace.words).first(trace.size);
+                const auto on=std::ranges::find(written,0x2096425fu,&HardwareTrace::Word::value);
+                const auto off=std::ranges::find(written,0x20864200u,&HardwareTrace::Word::value);
+                if (on!=written.end()) attack=on->sample;
+                if (off!=written.end()) release=off->sample;
+            } else if (f.instrument->count==2 && f.instrument->heard[0].e.type==EventType::NoteOn &&
+                       f.instrument->heard[1].e.type==EventType::NoteOff &&
+                       f.instrument->heard[0].e.noteId==f.instrument->heard[1].e.noteId) {
+                attack=f.instrument->heard[0].clock;
+                release=f.instrument->heard[1].clock;
+            }
+            std::printf("Near-whole Play-Q %d Hz, side %d, %s input %lld: indexed %lld, raw %lld, heard %lld/%lld, expected %lld/%lld\n",
+                        rate.value,side,hardware ? "hardware" : "hosted",static_cast<long long>(input),
+                        static_cast<long long>(scheduled.value_or(-1)),static_cast<long long>(raw.value_or(-1)),
+                        static_cast<long long>(attack),
+                        static_cast<long long>(release),static_cast<long long>(expected),
+                        static_cast<long long>(expected+13));
+            check(raw==expected,"raw allocation-free Play-Q follows the same first-feasible ramp grid");
+            check(scheduled==expected && attack==expected && release==expected+13,
+                  "monitored Play-Q meets its first physical grid and retains the attack/release distance");
+        }
+    }
+}
+
 void monitoredFractionalCeiling() {
     constexpr std::int64_t rate = 44100, sixteenth = textproj::kPPQ/4, samplesPerSixteenthBpm = rate*15;
     const auto run = [&]<std::size_t N>(const std::array<std::int64_t,N>& bpms,
@@ -3813,6 +3895,8 @@ int main(int argc,char** argv){
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "play-quantize-ramp") livePlayQuantizeRamp(); }
     catch (const std::exception& e) { check(false,e.what()); }
+    try { if (only == "all" || only == "play-quantize-near-whole-ramp") monitoredRampNearWholeFrame(); }
+    catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "play-quantize-ramp-ceiling") monitoredBezierFirstFeasibleSample(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all") monitoredFractionalCeiling(); }

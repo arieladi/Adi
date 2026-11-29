@@ -205,6 +205,20 @@ long double interpolateSecondsPosition(long double seconds, const auto& ticksAtS
     if (finish <= start) return static_cast<long double>(anchor);
     return static_cast<long double>(anchor) + std::clamp((seconds - start) / (finish - start), 0.0L, 1.0L);
 }
+std::optional<std::int64_t> projectRampCeiling(double seconds, double sampleRate) noexcept {
+    const auto frame = seconds * sampleRate;
+    if (!(frame >= 0 && frame <= 0x1p63)) return std::nullopt;
+    const auto ceiling = std::ceil(frame);
+    if (frame < 0x1p52 && ceiling != frame) return static_cast<std::int64_t>(ceiling);
+
+    // A rounded whole frame can hide a genuine fraction after it.
+    const auto anchor = std::min(frame,0x1.fffffffffffffp62);
+    const auto correction = static_cast<std::int64_t>(std::ceil(std::fma(seconds,sampleRate,-anchor)));
+    const auto whole = static_cast<std::int64_t>(anchor);
+    if (correction >= std::numeric_limits<std::int64_t>::max() - whole) return std::nullopt;
+    return whole + correction;
+}
+
 using FixedTempoRatio = std::pair<std::int64_t,std::int64_t>;
 std::optional<FixedTempoRatio> fixedTempoRatio(double rate, double bpm) noexcept {
     if (!(rate >= 1 && rate <= 768000 && rate == std::trunc(rate)) ||
@@ -372,6 +386,13 @@ double TempoMap::ticksToSeconds(std::int64_t ticks) const noexcept {
     return seconds + static_cast<double>(ticks - left.posTicks) / ticksPerQuarter * 60.0 / left.bpm;
 }
 
+std::optional<std::int64_t> TempoMap::rampCeilingSampleAtTick(std::int64_t tick,
+                                                                    double sampleRate) const noexcept {
+    for (std::size_t i=1; i<events.size() && events[i-1].posTicks<tick; ++i)
+        if (isRamp(events[i-1],events[i])) return projectRampCeiling(ticksToSeconds(tick),sampleRate);
+    return std::nullopt;
+}
+
 std::int64_t TempoMap::secondsToTicks(double seconds) const noexcept {
     if (!(seconds > 0.0) || !std::isfinite(seconds) || events.empty()) return 0;
     auto left = TempoEvent{0, events.front().bpm, 0, 0};
@@ -476,6 +497,7 @@ struct WarpArrangementClock::Segment {
     double startSeconds, startFrame, endFrame;
     std::int64_t heldEndTick = -1;
     std::int64_t exactBeginSample = -1, exactBeginCeiling = -1;
+    bool rampBefore = false;
     std::optional<ExactHeldPhase> exactHeld{};
 
     [[nodiscard]] long double secondsAtTick(long double tick) const noexcept {
@@ -494,6 +516,7 @@ WarpArrangementClock::WarpArrangementClock(const TempoMap& tempo, double sampleR
     segments_.reserve(tempo.events.size() + 1);
     auto left = TempoEvent{0, leadInBpm_, 0, 0};
     double seconds = 0;
+    bool rampBefore = false;
     for (const auto& right : tempo.events) {
         if (right.posTicks > left.posTicks) {
             const double duration = segmentSeconds(left, right, right.posTicks);
@@ -502,6 +525,8 @@ WarpArrangementClock::WarpArrangementClock(const TempoMap& tempo, double sampleR
             minimumBpm_ = std::min({minimumBpm_, first, last});
             maximumBpm_ = std::max({maximumBpm_, first, last});
             segments_.push_back({left, right, seconds, seconds * sampleRate_, (seconds + duration) * sampleRate_});
+            segments_.back().rampBefore = rampBefore;
+            rampBefore |= isRamp(left,right);
             seconds += duration;
         }
         left = right;
@@ -512,6 +537,7 @@ WarpArrangementClock::WarpArrangementClock(const TempoMap& tempo, double sampleR
     // on that point since it has no outgoing destination.
     left.curve = 0;
     segments_.push_back({left, left, seconds, seconds * sampleRate_, std::numeric_limits<double>::infinity(), highestTick});
+    segments_.back().rampBefore = rampBefore;
     // Each held interval may close at the next real step or ramp start.
     // Propagate its closing tick back through equal steps once on the owner.
     for (auto index = segments_.size()-1; index > 0; --index) {
@@ -674,6 +700,17 @@ std::optional<std::int64_t> WarpArrangementClock::nearestSampleAtTick(std::int64
 
 std::optional<std::int64_t> WarpArrangementClock::exactCeilingSampleAtTick(std::int64_t tick) const noexcept {
     return exactHeldSampleAtTick(tick,true);
+}
+
+std::optional<std::int64_t> WarpArrangementClock::firstSampleAtTick(std::int64_t tick) const noexcept {
+    if (tick < 0) return std::nullopt;
+    if (const auto held = exactCeilingSampleAtTick(tick)) return held;
+    const auto& segment = segmentAtExactTick(tick);
+    if (!segment.rampBefore && (tick == segment.left.posTicks || !isRamp(segment.left,segment.right)))
+        return std::nullopt;
+
+    const auto seconds = segment.startSeconds + segmentSeconds(segment.left,segment.right,tick);
+    return projectRampCeiling(seconds,sampleRate_);
 }
 
 std::optional<std::int64_t> WarpArrangementClock::exactHeldSampleAtTick(std::int64_t tick, bool ceil) const noexcept {

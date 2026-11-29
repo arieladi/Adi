@@ -52,6 +52,9 @@ public:
         std::int64_t tick, std::int64_t limit = std::numeric_limits<std::int64_t>::max()) const noexcept;
     // First physical sample at or after a certified held grid tick.
     [[nodiscard]] std::optional<std::int64_t> exactCeilingSampleAtTick(std::int64_t tick) const noexcept;
+    // First playable sample on a certified held grid or an integrated ramp grid.
+    // Uncertified step-only projections retain their existing caller policy.
+    [[nodiscard]] std::optional<std::int64_t> firstSampleAtTick(std::int64_t tick) const noexcept;
     // Nearest physical duration between two points with certified held phase.
     [[nodiscard]] std::optional<std::int64_t> exactSampleDistance(std::int64_t first,
                                                                   std::int64_t last) const noexcept;

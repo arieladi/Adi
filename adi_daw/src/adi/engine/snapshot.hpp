@@ -74,6 +74,9 @@ struct TempoMap {
     /// Ticks to seconds, integrating the map. Pure and allocation-free, so the
     /// audio thread may call it.
     [[nodiscard]] double ticksToSeconds(std::int64_t ticks) const noexcept;
+    /// First playable sample for an integer grid with real elapsed ramp time.
+    [[nodiscard]] std::optional<std::int64_t> rampCeilingSampleAtTick(
+        std::int64_t tick, double sampleRate) const noexcept;
     [[nodiscard]] std::int64_t secondsToTicks(double seconds) const noexcept;
     /// Continuous projection for fractional positions between the stored ticks.
     [[nodiscard]] long double secondsAtPosition(long double ticks) const noexcept;
