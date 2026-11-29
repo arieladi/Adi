@@ -38,51 +38,65 @@ double tensionOf(const TempoEvent& event) noexcept {
 }
 
 long double integral(long double start, long double finish, long double change,
-                     long double shape, long double x) noexcept {
+                     long double shape, long double x, long double remainingX) noexcept {
     if (x <= 0) return 0;
     if (shape == 0) {
         const auto relativeChange = change * x / start;
         if (relativeChange >= -.5L) return std::log1p(relativeChange) / change;
         // Preserve a positive endpoint too small to survive subtraction from the start.
-        const auto bpm = (1 - x) * start + x * finish;
+        const auto bpm = remainingX * start + x * finish;
         return (std::log(bpm) - std::log(start)) / change;
     }
 
-    // The same quadratic Bezier as curveShape. Solve x(s) for its parameter.
+    // Solve the same quadratic Bézier as curveShape in both directions.
+    // The complementary root preserves 1-s near the right endpoint.
     const auto edge = 1 + shape;
-    const auto discriminant = std::max(0.0L, edge * edge - 4 * shape * x);
-    const auto s = 2 * x / (edge + std::sqrt(discriminant));
+    const auto opposite = 1 - shape;
+    const auto discriminant = shape > 0 ? opposite * opposite + 4 * shape * remainingX
+                                        : edge * edge - 4 * shape * x;
+    const auto root = std::sqrt(std::max(0.0L,discriminant));
+    const auto s = 2 * x / (edge + root);
+    const auto remainingS = remainingX > 0 ? 2 * remainingX / (opposite + root) : 0;
 
     // P(s) is BPM. x'(s)/P(s) equals 2/P(s) - P'(s)/(change*P(s)).
-    // Use the definite rational primitive of 1/P(s), with its root terms
-    // combined before evaluation to preserve precision for short intervals.
-    const auto b = change * (1 - shape);
-    const auto c = change * shape;
-    const auto determinant = 4 * start * c - b * b;
-    const auto centre = 2 * start + b * s;
+    // Use both saved BPMs in the quadratic terms so positive P survives
+    // even when the falling difference rounds to the negated start BPM.
+    const auto determinant = change * (start * edge * edge - finish * opposite * opposite);
+    const auto centre = start * (edge + opposite * remainingS) + finish * opposite * s;
+    const auto remainingY = remainingS * (edge - shape * remainingS);
+    const auto bpm = start * remainingY + finish * (1 - remainingY);
+    const auto delta = change * s * (opposite + shape * s) / start;
+    const auto logBpmRatio = delta >= -.5L ? std::log1p(delta) : std::log(bpm) - std::log(start);
     long double reciprocal = 0;
     if (determinant > 0) {
-        const auto root = std::sqrt(determinant);
-        reciprocal = 2 * std::atan2(s * root, centre) / root;
+        const auto determinantRoot = std::sqrt(determinant);
+        reciprocal = 2 * std::atan2(s * determinantRoot, centre) / determinantRoot;
     } else if (determinant < 0) {
-        const auto root = std::sqrt(-determinant);
-        reciprocal = std::log1p(2 * s * root / (centre - s * root)) / root;
+        const auto determinantRoot = std::sqrt(-determinant);
+        const auto at = s * determinantRoot;
+        const auto low = centre - at;
+        // (centre-at)(centre+at) = 4*start*P(s). Use that identity when
+        // subtracting the two quadratic terms would lose a small BPM.
+        const auto logRatio = at <= centre / 2
+            ? std::log1p(2 * at / low)
+            : 2 * std::log(centre + at) - std::log(4 * start) - std::log(bpm);
+        reciprocal = logRatio / determinantRoot;
     } else {
         reciprocal = 2 * s / centre;
     }
-    const auto delta = s * (b + c * s) / start;
-    return 2 * reciprocal - std::log1p(delta) / change;
+    return 2 * reciprocal - logBpmRatio / change;
 }
 
 long double rampSeconds(const TempoEvent& left, const TempoEvent& right, long double tick) noexcept {
     const auto span = spanFor(left, right);
-    const auto quarters = static_cast<long double>(span.lastTick - span.firstTick) / ticksPerQuarter;
+    const auto ticks = static_cast<long double>(span.lastTick - span.firstTick);
     const long double change = static_cast<long double>(span.lastBpm) - span.firstBpm;
     const auto tension = tensionOf(left);
-    const auto begin = integral(span.firstBpm, span.lastBpm, change, tension,
-                                fraction(span, static_cast<long double>(left.posTicks)));
-    const auto end = integral(span.firstBpm, span.lastBpm, change, tension, fraction(span, tick));
-    return 60 * quarters * (end - begin);
+    const auto elapsed = [&](long double at) noexcept {
+        const auto remaining = (static_cast<long double>(span.lastTick) - at) / ticks;
+        return integral(span.firstBpm,span.lastBpm,change,tension,fraction(span,at),remaining);
+    };
+    return 60 * (ticks / ticksPerQuarter) * (elapsed(tick) - elapsed(static_cast<long double>(left.posTicks)));
 }
 
 double segmentSeconds(const TempoEvent& left, const TempoEvent& right, std::int64_t tick) noexcept {

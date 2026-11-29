@@ -342,21 +342,17 @@ void fallingTempoRampEndpoint() {
     // The last authored tick has a finite endpoint even though the BPM
     // difference alone is indistinguishable from a difference to zero.
     struct Probe { double rate; std::int64_t middle, previous, end; };
-    constexpr std::array probes{
-        Probe{44'100,15'284,343'262,1'019'460},
-        Probe{48'000,16'636,373'619,1'109'617},
-        Probe{96'000,33'271,747'237,2'219'233}
-    };
-    for (const auto& probe : probes) {
-        for (const auto curve : {1,2}) {
+    using Probes = std::array<Probe,3>;
+    const auto run = [&](int curve, double tension, std::int64_t width, const Probes& probes) {
+        for (const auto& probe : probes) {
             Fixture f;
             {
                 auto& db = f.store->db();
                 db.exec("DELETE FROM tempo_map;");
-                SQLite::Statement start(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,?)");
-                start.bind(1,curve); start.exec();
+                SQLite::Statement start(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,120,?,?)");
+                start.bind(1,curve); start.bind(2,tension); start.exec();
                 SQLite::Statement end(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,?)");
-                end.bind(1,ppq); end.bind(2,low); end.exec();
+                end.bind(1,width); end.bind(2,low); end.exec();
             }
             StoreError error{};
             f.store.reset();
@@ -364,13 +360,13 @@ void fallingTempoRampEndpoint() {
             if (!f.store) throw std::runtime_error("reopen the falling tempo ramp");
             f.load(32,probe.rate);
             const auto map = f.tempo();
-            const auto seconds = map.ticksToSeconds(ppq);
+            const auto seconds = map.ticksToSeconds(width);
             check(std::isfinite(seconds) && std::abs(seconds*probe.rate-static_cast<double>(probe.end))<.5,
                   "the saved falling ramp ends at its independently integrated finite sample");
             {
                 const auto block = f.session.beginRender();
-                check(block.sampleAtTick(ppq/2)==probe.middle && block.sampleAtTick(ppq-1)==probe.previous &&
-                      block.sampleAtTick(ppq)==probe.end,
+                check(block.sampleAtTick(width/2)==probe.middle && block.sampleAtTick(width-1)==probe.previous &&
+                      block.sampleAtTick(width)==probe.end,
                       "the same finite endpoint clock places the middle, preceding tick, and actual End");
             }
             f.session.transport().play();
@@ -381,7 +377,30 @@ void fallingTempoRampEndpoint() {
                   boundary.timelineSample==probe.end && boundary.bpm==low,
                   "the driver changes to the saved terminal BPM on the independently rounded sample");
         }
-    }
+    };
+    constexpr Probes linear{{
+        {44'100,15'284,343'262,1'019'460},
+        {48'000,16'636,373'619,1'109'617},
+        {96'000,33'271,747'237,2'219'233}
+    }};
+    run(1,0,ppq,linear);
+    run(2,0,ppq,linear);
+    // Independent parametric quadrature of dx / BPM gives these Bézier positions.
+    run(2,1,ppq,Probes{{
+        {44'100,11'329,30'559,30'568},
+        {48'000,12'330,33'261,33'271},
+        {96'000,24'661,66'522,66'542}
+    }});
+    run(2,-1,1000,Probes{{
+        {44'100,9,15'228,131'611'102'744},
+        {48'000,10,16'574,143'250'179'858},
+        {96'000,20,33'149,286'500'359'716}
+    }});
+    run(2,.375,ppq,Probes{{
+        {44'100,13'006,168'553,483'818},
+        {48'000,14'156,183'459,526'605},
+        {96'000,28'312,366'918,1'053'210}
+    }});
 }
 
 void concurrentEdits() {
