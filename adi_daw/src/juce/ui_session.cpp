@@ -547,6 +547,26 @@ void SessionViewPanel::mouseDown(const juce::MouseEvent &e) {
     press(e.getPosition(), e.mods);
 }
 void SessionViewPanel::mouseUp(const juce::MouseEvent &e) { release(e.getPosition()); }
+void SessionViewPanel::mouseDoubleClick(const juce::MouseEvent &e) {
+    if (!e.mods.isPopupMenu())
+        doubleClick(e.getPosition());
+}
+
+void SessionViewPanel::doubleClick(juce::Point<int> p) {
+    // Live: a double-click on an empty slot of a MIDI track makes an empty MIDI clip there (Insert MIDI
+    // Clip, selected for the Clip View). Elsewhere nothing yet: a clip's double-click opens the Clip
+    // View, not wired (the session window log, Unfinished).
+    const auto hit = layout_.hit(p.x, p.y);
+    if (hit.part != sv::Part::Slot || hit.column >= model.columnCount() || hit.row >= model.sceneCount())
+        return;
+    const auto &facts = model.column(hit.column);
+    if (facts.kind != sv::ColumnKind::Clips || !facts.midi || model.slot(hit.column, hit.row).clip != 0)
+        return;
+    apply(sv::click(model, {sv::Target::Slot, hit.column, hit.row, false, false}));
+    auto ctx = context;
+    ctx.view = sv::MainView::Session;
+    apply(sv::run(sv::Command::InsertMidiClip, model, ctx));
+}
 void SessionViewPanel::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
     // Up and down by scenes; sideways (or with Shift) by pixels, as the Arrangement's wheel.
     const bool sideways = e.mods.isShiftDown() || std::abs(w.deltaX) > std::abs(w.deltaY);

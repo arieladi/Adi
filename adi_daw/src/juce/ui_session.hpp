@@ -70,6 +70,7 @@ class SessionViewPanel final : public juce::Component {
     void resized() override;
     void mouseDown(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
+    void mouseDoubleClick(const juce::MouseEvent &) override;
     void mouseWheelMove(const juce::MouseEvent &, const juce::MouseWheelDetails &) override;
     bool keyPressed(const juce::KeyPress &) override;
     bool keyStateChanged(bool isKeyDown) override;
@@ -77,6 +78,8 @@ class SessionViewPanel final : public juce::Component {
     /// The same path a click takes, for the owner's keys and the tests: what a press at `p` does.
     void press(juce::Point<int> p, const juce::ModifierKeys &);
     void release(juce::Point<int> p);
+    /// What a double-click at `p` does: on an empty slot of a MIDI track, Insert MIDI Clip there.
+    void doubleClick(juce::Point<int> p);
 
   private:
     void place();

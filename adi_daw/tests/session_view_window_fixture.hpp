@@ -275,6 +275,26 @@ template <typename Check> void sessionViewWindowChecks(Check check) {
         check(f.panel.keyPressed(juce::KeyPress('i', juce::ModifierKeys(juce::ModifierKeys::commandModifier), 0)) && f.last() &&
                   !f.last()->edits.empty() && f.last()->edits[0].opType == "scene.create",
               "session view: Ctrl+I inserts a scene, as an edit for the owner to submit");
+
+        // A double-click on an empty slot of a MIDI track makes an empty MIDI clip there (Insert MIDI
+        // Clip); on an audio track's empty slot, a clip or the Stop square it asks for nothing.
+        f.panel.context.nextClipId = 500;
+        f.outcomes.clear();
+        f.panel.doubleClick({l.slot(cA, 2).x + 60, l.slot(cA, 2).y + 10});
+        const auto made = f.last();
+        check(made && made->edits.size() == 3 && made->edits[0].opType == "clip.create" &&
+                  made->edits[2].opType == "session.setSlotClip" && made->selection &&
+                  made->selection->track == A && made->selection->scene == 30,
+              "session view: a double-click on an empty MIDI slot inserts a MIDI clip there, selected");
+        f.outcomes.clear();
+        f.panel.doubleClick({l.slot(cC, 2).x + 60, l.slot(cC, 2).y + 10});
+        f.panel.doubleClick({l.slot(cA, 0).x + 60, l.slot(cA, 0).y + 10});
+        f.panel.doubleClick(centre(l.launchBlock(cB, 2)));
+        bool asked = false;
+        for (const auto &o : f.outcomes)
+            asked = asked || !o.edits.empty() || !o.launches.empty();
+        check(!asked, "session view: a double-click on an audio track's empty slot, a clip or a Stop square makes nothing");
+        f.panel.context.nextClipId = 0;
         const auto chord = SessionViewPanel::chordOf(juce::KeyPress('E', juce::ModifierKeys(juce::ModifierKeys::commandModifier), 0));
         check(chord && chord->key == sv::Key::Character && chord->character == U'e' && chord->command,
               "session view: a letter key reads in lower case with its modifiers");
