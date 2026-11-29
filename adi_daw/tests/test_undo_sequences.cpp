@@ -25,17 +25,22 @@
 #include "session_layer_net.hpp"
 #include "temp_directory.hpp"
 
+#include "adi/audio/wav_file.hpp"
+#include "adi/automation_edits.hpp"
+#include "adi/check.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/digest.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
+#include "adi/take_lane_ops.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <cstddef>
+#include <filesystem>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -81,11 +86,13 @@ struct Song {
             "(9,21,'midi',23063040,5765760)");
     }
 
+    /// Close and open the file the song is in now (after a Save As, the new one).
     void reopen() {
+        const auto where = store->path();
         if (!store->close()) throw std::runtime_error("the song did not close");
         store.reset();
         StoreError error{};
-        store = Store::open(path(), error);
+        store = Store::open(where, error);
         if (!store) throw std::runtime_error(std::string("the song did not reopen: ") + toString(error));
     }
 };
@@ -310,16 +317,24 @@ void sessionLayerStaysOutside() {
     for (const auto& who : net.touched()) std::printf("        touched: %s\n", who.c_str());
 }
 
-// --- a seeded walk (the declared-reads inventory's W9, a first cut) --------------
+// --- a seeded walk (the declared-reads inventory's W9) ---------------------------
 //
 // The same oracle as the mixed sequence, on random input: edits, step-free
-// controls, history moves (Undo, Redo, a move to any point the walk made, on
-// any branch) and reopens, drawn from a fixed seed. Every head the walk makes
-// is remembered with its rows; every later visit must find them; no history
-// move may refuse; the controls must stay as set. An edit that refuses (a
-// tempo change or a locator where one already is, a clip that is not there in
-// this branch) is allowed, but it must change nothing. On the first failure the
-// walk prints its last ten actions and stops.
+// controls, history moves (Undo, Redo, a move to any point the history list
+// still holds, on any branch) and reopens, drawn from a fixed seed. Every head
+// the walk makes is remembered with its rows; every later visit must find them;
+// no history move may refuse; the controls must stay as set. An edit that
+// refuses (a tempo change or a locator where one already is, a clip or device
+// that is not there in this branch) is allowed, but it must change nothing.
+// On the first failure the walk prints its last ten actions and stops.
+//
+// Round 3 widened it: audio clips (a real file in the song's folder), a device
+// with stored parameters and state, automation writes on a device lane and a
+// track lane, take lanes and Copy Take to Main Lane, Split, every tenth reopen a
+// Save As first, and walks with an Undo budget small enough that the history is
+// compacted again and again. A song that passes the project check before the
+// walk must pass it after every edit and every history move (the first finding
+// is printed, and the walk goes on).
 
 struct Random {
     std::uint64_t state;
@@ -340,17 +355,76 @@ std::vector<std::int64_t> rowIds(Store& store, const char* sql) {
     return out;
 }
 
-void seededWalk(std::uint64_t seed, int steps) {
+constexpr const char* kStateA = "b3aaaa0000000000000000000000aaaa";
+constexpr const char* kStateB = "b3bbbb0000000000000000000000bbbb";
+constexpr std::int64_t kMedia = 70;
+constexpr std::int64_t kChain = 60;
+constexpr std::int64_t kDevice = 61;
+constexpr std::int64_t kDeviceLane = 71;
+constexpr std::int64_t kTrackLane = 72;
+constexpr std::int64_t kDeviceData = 81;
+constexpr std::int64_t kTrackData = 82;
+
+/// What a recorded file and a plug-in's saved state leave in a song before the
+/// walk: content, not edits (media and state blobs are content, ADR-0038). The
+/// file is real and lies in the song's own folder, as an imported file does.
+void walkContent(Song& song) {
+    std::filesystem::create_directories(song.temporary.path() / "audio");
+    {
+        std::vector<float> silence(96000, 0.0f);
+        audio::WavWriter wave(song.temporary.path() / "audio" / "take.wav", 48000, 1, audio::WavFormat::Float32);
+        wave.write(silence.data(), static_cast<std::uint32_t>(silence.size()));
+        wave.close();
+    }
+    song.store->db().exec(
+        "INSERT INTO media_files(id,hash_blake3,orig_name,rel_path,sample_rate,channels,frames,format) VALUES"
+        "(70,'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef','take.wav','audio/take.wav',"
+        "48000,1,96000,'wav')");
+    for (const char* hash : {kStateA, kStateB}) {
+        SQLite::Statement blob(song.store->db(), "INSERT INTO state_blobs(hash_blake3,data,size_bytes) VALUES(?,?,?)");
+        const std::string bytes = std::string("chunk-") + hash;
+        blob.bind(1, hash);
+        blob.bind(2, bytes.data(), static_cast<int>(bytes.size()));
+        blob.bind(3, static_cast<std::int64_t>(bytes.size()));
+        blob.exec();
+    }
+}
+
+OpRequest laneRequest(std::int64_t id, const char* ownerKind, std::int64_t owner, const char* param) {
+    return request("automation.createLane",
+                   {{"id", id},
+                    {"row", {{"id", id}, {"owner_kind", ownerKind}, {"owner_id", owner}, {"param_ref", param},
+                             {"param_name", param}, {"time_base", 0}, {"value_domain", "normalized"}, {"unit", ""},
+                             {"default_value", 0.5}, {"min_value", nullptr}, {"max_value", nullptr}, {"enabled", 1},
+                             {"visible", 0}, {"height", 0}}}});
+}
+
+Payload automationPoint(std::uint64_t id, std::int64_t time, double value) {
+    return {{"id", id}, {"time", time}, {"value", value}, {"curve", 1}, {"tension", 0.0}};
+}
+
+/// One audio clip with the walk's file attached, as one transaction.
+std::vector<OpRequest> audioClip(std::int64_t id, std::int64_t track, std::int64_t pos, std::int64_t length) {
+    return {request("clip.create", {{"id", id}, {"track", track}, {"kind", "audio"}, {"name", "Audio"},
+                                    {"pos", pos}, {"length", length}}),
+            request("clip.attachAudio", {{"id", id}, {"media", kMedia}, {"frames", 48000}})};
+}
+
+/// `budget` is the Undo budget in steps; zero keeps the project's default.
+void seededWalk(std::uint64_t seed, int steps, std::int64_t budget) {
     Song song;
+    walkContent(song);
     Random dice{seed * 0x9E3779B97F4A7C15ull + 1};
     std::map<std::int64_t, std::string> rows;  // head -> every stored project row there
     std::vector<std::string> recent;
     bool failed = false;
+    bool unclean = false;
     int step = 0;
     std::int64_t nextId = 100;
-    int edits = 0, refused = 0, moves = 0, reopens = 0;
+    int edits = 0, refused = 0, moves = 0, reopens = 0, saves = 0;
+    const std::string name = "seed " + std::to_string(seed) + (budget > 0 ? " (budget " + std::to_string(budget) + ")" : "");
     const auto verify = [&](bool ok, const std::string& what) {
-        check(ok, "seed " + std::to_string(seed) + " step " + std::to_string(step) + ": " + what);
+        check(ok, name + " step " + std::to_string(step) + ": " + what);
         if (ok || failed) return;
         failed = true;
         std::printf("        the last actions:\n");
@@ -358,6 +432,23 @@ void seededWalk(std::uint64_t seed, int steps) {
         for (auto i = from; i < recent.size(); ++i) std::printf("          %s\n", recent[i].c_str());
     };
     const auto logStep = [&](const std::string& what) { recent.push_back(std::to_string(step) + " " + what); };
+    // A song that passes the project check before the walk must pass it after
+    // each edit and each history move. Reported once; the walk goes on.
+    const bool cleanAtStart = checkProject(*song.store).clean();
+    check(cleanAtStart, name + ": the walk's song passes the project check before the walk");
+    const auto stillClean = [&](const std::string& what) {
+        if (!cleanAtStart || unclean) return;
+        const auto report = checkProject(*song.store);
+        if (report.clean()) return;
+        unclean = true;
+        check(false, name + " step " + std::to_string(step) + ": the song passes the project check after " + what);
+        for (const auto& finding : report.findings)
+            if (finding.severity == Severity::Error)
+                std::printf("        %s at %s: %s\n", finding.code.c_str(), finding.where.c_str(), finding.detail.c_str());
+        std::printf("        the last actions:\n");
+        const auto from = recent.size() > 10 ? recent.size() - 10 : std::size_t{0};
+        for (auto i = from; i < recent.size(); ++i) std::printf("          %s\n", recent[i].c_str());
+    };
     auto expected = controls(*song.store);
     auto expectedLoop = loopSwitch(*song.store);
     const auto settled = [&](const std::string& what) {
@@ -374,14 +465,54 @@ void seededWalk(std::uint64_t seed, int steps) {
     const auto commitOp = [&](const char* type, Payload payload) {
         return OpJournal(*song.store).commit(request(type, std::move(payload)));
     };
+    const auto commitAll = [&](const std::vector<OpRequest>& requests) { return OpJournal(*song.store).commit(requests); };
     const auto pick = [&](const std::vector<std::int64_t>& from) {
         return from[static_cast<std::size_t>(dice.below(static_cast<int>(from.size())))];
     };
+    const auto prepared = [&](const clip_edit::PreparedEdit& edit) {
+        return edit.ok ? clip_edit::commitPrepared(*song.store, edit) : CommitResult{};
+    };
 
-    check(commitOp("transport.setLoop", {{"on", true}, {"start", kBar}, {"end", 3 * kBar}}).ok, "the walk's loop");
+    if (budget > 0) {
+        UndoRetentionPolicy policy;
+        policy.maxTransactions = budget;
+        check(History(*song.store).setUndoRetentionPolicy(policy).ok, name + ": the Undo budget is set");
+    }
+    check(commitOp("transport.setLoop", {{"on", true}, {"start", kBar}, {"end", 3 * kBar}}).ok, name + ": the walk's loop");
     expected = controls(*song.store);
     expectedLoop = loopSwitch(*song.store);
     rows[headKey(*song.store)] = digestProject(*song.store).text;
+
+    // The song the walk starts from, built by edits, so that Undo can go below
+    // it too: a device with a parameter, a state and an automation lane; a track
+    // lane; an audio clip; an audio take lane and a MIDI take lane.
+    const auto setup = [&](const char* what, const std::vector<OpRequest>& requests) {
+        const auto done = commitAll(requests);
+        check(done.ok, name + ": the walk's song: " + what + ": " + done.error);
+        rows[headKey(*song.store)] = digestProject(*song.store).text;
+    };
+    setup("a device chain", {request("chain.create", {{"id", kChain}, {"track", 21}, {"name", "FX"}})});
+    setup("a device", {request("device.insert", {{"id", kDevice}, {"chain", kChain}, {"ord", 0}, {"name", "Drive"}})});
+    setup("a parameter", {request("device.setParam", {{"dev", kDevice}, {"param", "7"}, {"norm", 0.25}})});
+    setup("a state", {request("device.loadState", {{"dev", kDevice}, {"role", "component"}, {"hash", kStateA}})});
+    setup("a device lane", {laneRequest(kDeviceLane, "device", kDevice, "7")});
+    setup("a track lane", {laneRequest(kTrackLane, "track", 22, "pan")});
+    setup("device automation",
+          {automation::writePoints(kDeviceData, kDeviceLane, nullptr,
+                                   Payload::array({automationPoint(1, kBar, 0.25), automationPoint(2, 3 * kBar, 0.75)}))});
+    setup("an audio clip", audioClip(10, 21, 4 * kBar, kBar));
+    {
+        auto take = audioClip(11, 21, kBar, 2 * kBar);
+        take.insert(take.begin(), createTakeLane(*song.store, 302, 21, "Take 1"));
+        take.push_back(request("clip.setLane", {{"id", 11}, {"lane", 302}}));
+        setup("an audio take", take);
+    }
+    setup("a MIDI take",
+          {createTakeLane(*song.store, 303, 22, "Take 2"),
+           request("clip.create", {{"id", 12}, {"track", 22}, {"kind", "midi"}, {"name", "Take"}, {"pos", 0}, {"length", 3 * kBar}}),
+           request("note.insert", {{"clip", 12}, {"note", 1}, {"start", 0}, {"dur", 1441440}, {"key", 64}, {"vel", 90}}),
+           request("clip.setLane", {{"id", 12}, {"lane", 303}})});
+    stillClean("the walk's song is built");
 
     for (step = 0; step < steps && !failed; ++step) {
         const int kind = dice.below(10);
@@ -391,7 +522,7 @@ void seededWalk(std::uint64_t seed, int steps) {
             const auto before = digestProject(*song.store).text;
             const auto clips = rowIds(*song.store, "SELECT id FROM clips ORDER BY id");
             const std::int64_t track = dice.coin() ? 21 : 22;
-            const int which = dice.below(11);
+            const int which = dice.below(21);
             std::string what;
             CommitResult done;
             if (which == 0) {
@@ -422,8 +553,7 @@ void seededWalk(std::uint64_t seed, int steps) {
                 done = commitOp("clip.setGain", {{"id", pick(clips)}, {"gain", -static_cast<double>(dice.below(12))}});
             } else if (which == 8) {
                 what = "Insert Silence";
-                const auto prepared = clip_edit::prepareInsertSilence(*song.store, position(), kBar, 48000);
-                if (prepared.ok) done = clip_edit::commitPrepared(*song.store, prepared);
+                done = prepared(clip_edit::prepareInsertSilence(*song.store, position(), kBar, 48000));
             } else if (which == 9) {
                 what = "Delete Time";
                 const auto start = position();
@@ -432,7 +562,8 @@ void seededWalk(std::uint64_t seed, int steps) {
                 // Undo turns it on again: a time edit writing the session layer,
                 // the cause test_undo_declared_reads.cpp already fails on
                 // (ADR-0269 d9, d10). The walk leaves that case out so that it
-                // proves everything else; the review log asks for Live's reading.
+                // proves everything else; the review log asks for Live's reading
+                // (its "For the director" U3).
                 SQLite::Statement loop(song.store->db(), "SELECT value FROM session_state WHERE key='transport.loop'");
                 if (loop.executeStep()) {
                     const auto value = Payload::parse(loop.getColumn(0).getString());
@@ -442,11 +573,72 @@ void seededWalk(std::uint64_t seed, int steps) {
                         continue;
                     }
                 }
-                const auto prepared = clip_edit::prepareDeleteTime(*song.store, start, start + kBar, 48000);
-                if (prepared.ok) done = clip_edit::commitPrepared(*song.store, prepared);
-            } else if (!clips.empty()) {
+                done = prepared(clip_edit::prepareDeleteTime(*song.store, start, start + kBar, 48000));
+            } else if (which == 10 && !clips.empty()) {
                 what = "Delete Clip";
                 done = commitOp("clip.delete", {{"id", pick(clips)}});
+            } else if (which == 11) {
+                what = "an audio clip";
+                done = commitAll(audioClip(nextId++, 21, position(), kBar));
+            } else if (which == 12) {
+                what = "a device parameter";
+                const char* params[] = {"7", "8", "9"};
+                done = commitOp("device.setParam", {{"dev", kDevice},
+                                                    {"param", params[static_cast<std::size_t>(dice.below(3))]},
+                                                    {"norm", static_cast<double>(dice.below(9)) / 8.0}});
+            } else if (which == 13) {
+                what = "the device's state";
+                done = commitOp("device.loadState",
+                                {{"dev", kDevice}, {"role", "component"}, {"hash", dice.coin() ? kStateA : kStateB}});
+            } else if (which == 14) {
+                what = "the device on or off";
+                done = commitOp("device.setEnabled", {{"id", kDevice}, {"enabled", dice.coin()}});
+            } else if (which == 15) {
+                what = "remove the device";
+                done = commitOp("device.remove", {{"id", kDevice}});
+            } else if (which == 16) {
+                const bool onDevice = dice.coin();
+                what = onDevice ? "write device automation" : "write track automation";
+                const auto id = static_cast<std::uint64_t>(1 + dice.below(6));
+                const auto at = position();
+                const auto value = static_cast<double>(dice.below(9)) / 8.0;
+                done = OpJournal(*song.store).commit(automation::writePoints(
+                    onDevice ? kDeviceData : kTrackData, onDevice ? kDeviceLane : kTrackLane, nullptr,
+                    Payload::array({automationPoint(id, at, value)})));
+            } else if (which == 17) {
+                what = "delete automation points";
+                const auto id = static_cast<std::uint64_t>(1 + dice.below(6));
+                done = OpJournal(*song.store).commit(
+                    automation::deletePoints(kDeviceData, kDeviceLane, nullptr, Payload::array({id})));
+            } else if (which == 18) {
+                const auto lanes = rowIds(*song.store, "SELECT id FROM lanes WHERE kind='take' ORDER BY id");
+                if (lanes.empty()) {
+                    logStep("(no take lane)");
+                    continue;
+                }
+                what = "Copy Take to Main Lane";
+                const auto lane = pick(lanes);
+                const auto owner = song.store->db().execAndGet("SELECT track_id FROM lanes WHERE id=" + std::to_string(lane)).getInt64();
+                const auto begin = static_cast<std::int64_t>(dice.below(3)) * kBar;
+                done = prepared(clip_edit::prepareTakeToMain(*song.store, owner, lane, clip_edit::TimePoint{0, begin},
+                                                             clip_edit::TimePoint{0, begin + kBar}, 48000));
+            } else if (which == 19) {
+                what = "a take lane";
+                const auto lane = nextId++;
+                const auto clip = nextId++;
+                done = commitAll({createTakeLane(*song.store, lane, 22, "Take"),
+                                  request("clip.create", {{"id", clip}, {"track", 22}, {"kind", "midi"}, {"name", "Take"},
+                                                          {"pos", position()}, {"length", kBar}}),
+                                  request("clip.setLane", {{"id", clip}, {"lane", lane}})});
+            } else if (!clips.empty()) {
+                what = "Split";
+                const auto clip = pick(clips);
+                SQLite::Statement extent(song.store->db(), "SELECT pos_ticks,length_ticks FROM clips WHERE id=?");
+                extent.bind(1, clip);
+                std::int64_t cut = 0;
+                if (extent.executeStep()) cut = extent.getColumn(0).getInt64() + extent.getColumn(1).getInt64() / 2;
+                extent.reset();
+                done = prepared(clip_edit::prepareSplit(*song.store, clip, nextId++, clip_edit::TimePoint{0, cut}, 48000));
             } else {
                 logStep("(no clip to edit)");
                 continue;
@@ -460,6 +652,7 @@ void seededWalk(std::uint64_t seed, int steps) {
                 rows[now] = digestProject(*song.store).text;
                 verify(loopSwitch(*song.store) == expectedLoop, what + " leaves the Loop switch as set");
                 expected = controls(*song.store);
+                stillClean(what);
             } else {
                 ++refused;
                 verify(headKey(*song.store) == head && digestProject(*song.store).text == before,
@@ -506,31 +699,51 @@ void seededWalk(std::uint64_t seed, int steps) {
                 what = "Redo";
                 moved = History(*song.store).redo();
             } else {
-                auto target = rows.begin();
-                std::advance(target, dice.below(static_cast<int>(rows.size())));
-                what = "a move to " + std::to_string(target->first);
-                moved = History(*song.store).moveTo(target->first < 0 ? std::nullopt
-                                                                      : std::optional<std::int64_t>(target->first));
+                // A point the history list still offers: every step on every
+                // branch, and the song before any edit while history has not
+                // been compacted (after that, Undo reaches the retained root).
+                const auto timeline = History(*song.store).readTimeline();
+                verify(timeline.error.empty(), "the history list reads: " + timeline.error);
+                std::vector<std::int64_t> targets;
+                for (const auto& point : timeline.steps) targets.push_back(point.step.lastSeq);
+                if (timeline.baseSeq == 0) targets.push_back(-1);
+                if (targets.empty()) { logStep("(no point to move to)"); continue; }
+                const auto target = pick(targets);
+                what = "a move to " + std::to_string(target);
+                moved = History(*song.store).moveTo(target < 0 ? std::nullopt : std::optional<std::int64_t>(target));
             }
             logStep(what);
             ++moves;
             verify(moved.ok, what + " goes through: " + moved.error);
             atKnownHead(what);
             settled(what);
+            stillClean(what);
         } else {
-            // Close and open the song.
-            logStep("reopen");
+            // Close and open the song; every tenth time, Save As first.
             ++reopens;
             const auto head = headKey(*song.store);
             const auto before = digestProject(*song.store).text;
+            if (reopens % 10 == 1) {
+                ++saves;
+                const auto target = song.temporary.path() / ("saved-" + std::to_string(saves) + ".adi");
+                logStep("Save As " + target.filename().string() + ", then reopen");
+                const auto saved = song.store->saveAs(target);
+                verify(saved.ok, "Save As goes through: " + saved.error);
+                verify(song.store->path().filename() == target.filename(), "after Save As the song is the new file");
+                verify(headKey(*song.store) == head && digestProject(*song.store).text == before,
+                       "Save As keeps the head and every stored project row");
+                settled("Save As");
+            } else {
+                logStep("reopen");
+            }
             song.reopen();
             verify(headKey(*song.store) == head && digestProject(*song.store).text == before,
                    "a reopen keeps the head and every stored project row");
             settled("a reopen");
         }
     }
-    std::printf("  seed %llu: %d steps, %d edits, %d refused, %d history moves, %d reopens\n",
-                static_cast<unsigned long long>(seed), step, edits, refused, moves, reopens);
+    std::printf("  %s: %d steps, %d edits, %d refused, %d history moves, %d reopens (%d after Save As)\n",
+                name.c_str(), step, edits, refused, moves, reopens, saves);
 }
 
 }  // namespace
@@ -541,7 +754,9 @@ int main() {
         std::printf("adi_undo_sequence_tests -- ADR-0269: before, Undo, Redo, step-free controls, reopen\n");
         for (const int reopenAt : {-1, 0, 3, 7, 12, 20}) mixedSequence(reopenAt);
         sessionLayerStaysOutside();
-        for (std::uint64_t seed = 1; seed <= 8; ++seed) seededWalk(seed, 150);
+        for (std::uint64_t seed = 1; seed <= 8; ++seed) seededWalk(seed, 150, 0);
+        // A small Undo budget: the history is compacted under the walk.
+        for (std::uint64_t seed = 9; seed <= 12; ++seed) seededWalk(seed, 150, 6);
     } catch (const std::exception& e) {
         std::printf("FAILED -- exception escaped: %s\n", e.what());
         return 1;
