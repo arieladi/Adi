@@ -28,6 +28,7 @@
 #include "adi/ui/project_document.hpp"
 #include "adi/ui/project_library.hpp"
 #include "adi/ui/recording_edits.hpp"
+#include "adi/ui/save_as_target.hpp"
 #include "juce/device_bridge.hpp"
 #include "juce/editor_host_component.hpp"
 #include "juce/juce_device_loader.hpp"
@@ -2871,24 +2872,54 @@ class AdiApplication final : public juce::JUCEApplication,
         startProjectSave(file, path, root_->needsFirstSave ? SaveKind::firstSave : SaveKind::as,
                          created, collision, expectedTarget);
     }
+    // N6: the first save chose the unnamed song's own file (the chooser suggests Untitled.adi, which
+    // resolves to <Projects>/Untitled/Untitled.adi). Nothing is copied: the song keeps its file,
+    // its folder and its media, and stops being unnamed, so closing it no longer discards it or
+    // removes its folder. Plug-in states are written into the file as a save does.
+    void keepUnnamedProjectInPlace(const juce::File &file) {
+        if (!document_->capturePluginState()) {
+            root_->say(document_->error());
+            return;
+        }
+        untitledIdentity_.reset();
+        untitledFolder_.clear();
+        root_->needsFirstSave = false;
+        if (!testLaunch()) {
+            commands_->rememberProject(file);
+            window_->menu()->menuItemsChanged();
+        }
+        commands_->manager.commandStatusChanged();
+        if (diagnosticLog_)
+            diagnosticLog_->write("Saved project as", file.getFileName().toStdString());
+        window_->setName("ADI - " + file.getFileNameWithoutExtension());
+        // As a Save As that succeeded: nothing to say unless a plug-in's state could not be read.
+        if (const auto &warning = document_->pluginStateWarning(); !warning.empty())
+            root_->say(withWarning("Project saved.", warning));
+        requestProjectBackup();
+    }
     void requestSaveAs(const juce::File &chosenFile) {
         if (!document_ || !root_ || !window_ || projectOpen_ || projectSave_ || installingDocument_)
             return;
         const auto file = songProjectFile(chosenFile);
-        if (file == juce::File{}) {
+        const auto destination =
+            file == juce::File{} ? std::filesystem::path{} : pathFromUtf8(file.getFullPathName().toStdString());
+        switch (saveAsTarget(destination, document_->store().path(), root_->needsFirstSave)) {
+        case SaveAsTarget::needsName:
             root_->say("Choose a name for the project.");
             return;
-        }
-        if (!file.existsAsFile()) {
+        case SaveAsTarget::newFile:
             saveAs(file);
             return;
-        }
-        const auto destination = pathFromUtf8(file.getFullPathName().toStdString());
-        std::error_code error;
-        if (std::filesystem::equivalent(destination, document_->store().path(), error)) {
+        case SaveAsTarget::keepInPlace:
+            keepUnnamedProjectInPlace(file);
+            return;
+        case SaveAsTarget::alreadyOpenHere:
             root_->say("The current project is already at this location. Choose another name or folder.");
             return;
+        case SaveAsTarget::replaceExisting:
+            break;
         }
+        std::error_code error;
         const auto expected = media::readFileIdentity(destination, error);
         if (!expected) {
             root_->say("Save As could not identify the existing project: " + error.message());
