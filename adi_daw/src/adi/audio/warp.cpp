@@ -463,9 +463,14 @@ void renderReversedUnityR3Page(const WarpPcmReader& reader,std::uint64_t sourceS
 namespace {
 constexpr std::uint64_t affineReverseSourceBudget = 8192;
 
-bool supportedAffineReverseRatio(std::uint64_t sourceFrames,std::uint64_t outputFrames) noexcept {
-    return (sourceFrames%4 == 0 && outputFrames == sourceFrames/4*5) ||
-        (sourceFrames%5 == 0 && (outputFrames == sourceFrames/5*6 || outputFrames == sourceFrames/5*4));
+std::uint64_t affineReversePrefixLimit(std::uint64_t sourceFrames,std::uint64_t outputFrames) noexcept {
+    if (sourceFrames%4 == 0 && outputFrames == sourceFrames/4*5)
+        // The pinned R3 schedule emits 757 and 5,100 compensated
+        // frames from the first two nonfinal 4,096-frame input blocks.
+        return 5857;
+    if (sourceFrames%5 == 0 && (outputFrames == sourceFrames/5*6 || outputFrames == sourceFrames/5*4))
+        return 2048;
+    return 0;
 }
 }
 
@@ -479,8 +484,8 @@ bool canRenderReversedAffineR3Prefix(const WarpRenderPlan& plan,std::uint32_t so
         plan.anchors.size() != 2 || plan.anchors.front() != WarpAnchor{0,0} ||
         plan.anchors.back().sourceFrame != plan.sourceFrames) return false;
     const auto end = plan.anchors.back().outputFrame;
-    return end <= maxFrames && supportedAffineReverseRatio(plan.sourceFrames,end) &&
-        first < end && count > 0 && count <= end-first && end-first <= 2048;
+    return end <= maxFrames && first < end && count > 0 && count <= end-first &&
+        end-first <= affineReversePrefixLimit(plan.sourceFrames,end);
 }
 
 bool renderReversedAffineR3Prefix(const WarpRenderPlan& plan,const WarpPcmReader& reader,

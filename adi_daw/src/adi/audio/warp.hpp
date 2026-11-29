@@ -82,7 +82,8 @@ void renderReversedUnityR3Page(const WarpPcmReader&,std::uint64_t sourceStart,st
                                std::uint32_t rate,WarpMode,std::uint16_t channels,
                                std::uint64_t first,std::span<float> output);
 
-// Exact 5:4, 6:5 or 4:5 endpoint-only reverse interval in the first 2,048 forward samples.
+// Exact endpoint-only reverse intervals through a bounded forward prefix.
+// 5:4 admits 5,857 frames. The 6:5 and 4:5 prefixes remain 2,048 frames.
 bool canRenderReversedAffineR3Prefix(const WarpRenderPlan&, std::uint32_t sourceRate,
                                      std::uint16_t channels, std::uint64_t first, std::uint64_t count) noexcept;
 bool renderReversedAffineR3Prefix(const WarpRenderPlan&, const WarpPcmReader&, std::uint32_t sourceRate,
