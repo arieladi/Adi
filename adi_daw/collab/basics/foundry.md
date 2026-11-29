@@ -6,6 +6,7 @@
 |---|---|---|---|---|
 | D1.1 session | `basics/foundry-chain` `d440fe98e` | One start consent for a uniquely owned folder, a stopped-transport heavy job, background cancellation, time and disk limits, and whole-folder Trash. The Window seat’s existing backup Trash adapter supplies the recycle-only native operation. | The headless strict build passed consent, admission, Stop, limits and Trash tests. Removing the post-consent directory check reproduced the folder-replacement failure. | PR requested. Native MSVC verification is tracked below. |
 | D1.2 seeded walk | `basics/foundry-chain` `c1616c6eb` | Read OneShot’s declared writable controls and keep all 41 settings. The stable seeded rules vary selected pitch, envelope, gain and filter controls and carry the rest at their defaults. | The Werror native-runtime test passed. Ignoring the seed failed the distinct-patch assertion. The built-in Sampler inventory has 24 controls. | PR requested. |
+| D1.3 offline render | `basics/foundry-chain` `64685cc36` | Render a named C4 note and explicit duration through the native device in the offline graph at the requested project rate. Publish a fresh stereo float WAVE and hash the complete file with BLAKE3. | Four focused Debug Werror suites passed. The actual 44.1 kHz graph is silent before the scheduled note. Removing NoteOn failed the audible-onset check. The WAVE test verifies exact samples, cancellation and collision refusal. | PR requested. |
 
 ## Reservations
 
