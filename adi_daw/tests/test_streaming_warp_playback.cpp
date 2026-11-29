@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #define ADI_TEST_COUNT_REPLACED_DELETE
 #include "replace_operator_new.hpp"
+#include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 
 #include "adi/audio/decode.hpp"
@@ -10,6 +11,8 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/edit_plan.hpp"
+#include "adi/engine/launcher.hpp"
+#include "adi/engine/midi_clips.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/engine/warp_clip_player.hpp"
 #include "adi/engine/warp_projection.hpp"
@@ -1049,8 +1052,9 @@ struct SavedWindow {
     }
 
     SavedWindow(std::uint32_t sampleRate,audio::WarpMode mode,
-                UnityMarkerShape shape=UnityMarkerShape::Endpoints,int channelMode=0,bool changedDiscarded=false)
-        : rate(sampleRate),pageFrames((8192u*rate+47999u)/48000u),windowFrames(8*pageFrames+37) {
+                UnityMarkerShape shape=UnityMarkerShape::Endpoints,int channelMode=0,bool changedDiscarded=false,
+                bool signedTerminal=false)
+        : rate(sampleRate),pageFrames((8192u*rate+47999u)/48000u),windowFrames((signedTerminal ? 4u : 8u)*pageFrames+37) {
         const auto song = directory.path()/"unity.adi";
         StoreError error{};
         store = Store::createEmpty(song,error);
@@ -1066,7 +1070,9 @@ struct SavedWindow {
             for (std::size_t channel=0;channel<2;++channel) {
                 const auto edge = channel == 0 ? frame : windowFrames-1-frame;
                 double value = 0;
-                if (edge < 257)
+                if (signedTerminal)
+                    value = channel == 0 ? .32*std::cos(.051*frame) : -.23*std::cos(.037*frame+.22);
+                else if (edge < 257)
                     value = (1+std::cos(edge*std::numbers::pi/257))*.32;
                 else if (edge > 2048 && edge < windowFrames-4096)
                     value = channel == 0 ? std::pow(std::sin(phase),3)*.6+pulse
@@ -2694,6 +2700,176 @@ void reversedComplexModesKeepPreparedAt96k() {
                      "96 kHz reversed Complex and Complex Pro use the prepared PCM path");
     }
 }
+
+struct TerminalLatencyNode final : Node {
+    int preparations = 0;
+    void prepare(double,std::int32_t) override { ++preparations; }
+    std::int32_t latencySamples() const noexcept override { return 256; }
+    void process(const NodeIo&) noexcept override {}
+};
+
+enum class TerminalOwnerChange { Unchanged, ScheduledStop, ReplaceBacking, EmptyBacking, AddExternalSource };
+
+void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change) {
+    constexpr std::uint32_t visible=77;
+    constexpr std::int32_t grant=512;
+    constexpr auto silent=[](const StereoFrame& frame) { return frame==StereoFrame{}; };
+    SavedWindow saved(96000,mode,UnityMarkerShape::Endpoints,0,false,true);
+    const auto first = placementFrame + saved.windowFrames - visible;
+    const std::array<std::int64_t,1> tracks{1};
+    const auto scope=edit_plan::materialScope(tracks,edit_plan::PlacementClock::Ticks,{0,saved.tick(first+4096)});
+    edit_plan::Options options;
+    options.policy.automationFollowsClips=false;
+    const auto trim=edit_plan::prepareTrim(*saved.store,scope,{7,{0,saved.tick(first)}},options);
+    requireUnity(trim.ok && clip_edit::commitPrepared(*saved.store,trim).ok,"save a real 77-frame terminal Trim");
+    {
+        auto& db=saved.store->db();
+        if (change==TerminalOwnerChange::ScheduledStop) test::applySessionSchema(db);
+        db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(2,'midi','Held',2);"
+                "INSERT INTO session_state(key,value) VALUES('transport.launchQuantization','0')");
+        if (change==TerminalOwnerChange::ScheduledStop) db.exec("INSERT INTO scenes(id,ord) VALUES(10,0)");
+        SQLite::Statement clip(db,"INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(8,2,'midi',?,?)");
+        clip.bind(1,saved.tick(first-1024));
+        clip.bind(2,saved.tick(8192));
+        clip.exec();
+    }
+    NoteRecord note{};
+    note.dur_ticks=saved.tick(4096);
+    note.note_id=42; note.key=60; note.channel=1; note.vel_on=100; note.vel_off=40; note.probability=10000;
+    requireUnity(saved.store->putEventStream(8,"notes",writeStream<NoteRecord>(FourCC::Notes,std::array{note})),
+                 "save an Arrangement MIDI note that is held across the source exchange");
+
+    SessionSpec spec{2,96000,grant};
+    auto fullSpec=spec;
+    fullSpec.synchronousClipReads=true;
+    Session ordinary;
+    ordinary.graph().setFadeFrames(0);
+    requireUnity(ordinary.load(*saved.store,{},fullSpec) && ordinary.clips()->waitForWarp(),
+                 "open an independent ordinary full Warp reader");
+    ordinary.transport().locate(first-1);
+    ordinary.transport().play();
+    std::array<StereoFrame,grant> reference{};
+    render(ordinary,Precision::Float32,reference,grant);
+    requireUnity(reference[1].left!=0 && reference[1].right!=0 && reference[visible].left!=0 &&
+                 reference[visible].right!=0 &&
+                 std::ranges::all_of(std::span(reference).subspan(visible+1),silent),
+                 "the independent stereo reference has signed first and last frames and exclusive End");
+
+    const auto raw=saved.directory.path()/"stereo.wav";
+    const auto replacement=saved.directory.path()/"replacement.wav";
+    if (change==TerminalOwnerChange::ReplaceBacking) {
+        const auto frames=windowStart+saved.windowFrames+509;
+        std::vector<float> different(static_cast<std::size_t>(frames)*2,-0.5f);
+        {
+            audio::WavWriter writer(replacement,96000,2,audio::WavFormat::Float32);
+            writer.write(different.data(),frames);
+            writer.close();
+        }
+        std::filesystem::last_write_time(replacement,std::filesystem::last_write_time(raw));
+    }
+    TerminalLatencyNode external;
+    Session actual;
+    const Graph* incumbent=nullptr;
+    const ClipPlayback* priorClips=nullptr;
+    const MidiClips* priorMidi=nullptr;
+    bool armed=false;
+    int attempts=0;
+    actual.setSourcesFor([&](std::int64_t track) {
+        if (track!=1) return std::vector<Node*>{};
+        if (armed) {
+            ++attempts;
+            requireUnity(actual.graph().currentGraph()==incumbent && actual.clips()==priorClips &&
+                         actual.midiClips()==priorMidi,"the installed supplier sees its ordinary owner bindings during realization");
+            if (change==TerminalOwnerChange::ReplaceBacking) std::filesystem::rename(replacement,raw);
+            if (change==TerminalOwnerChange::EmptyBacking) std::filesystem::resize_file(raw,0);
+            if (change==TerminalOwnerChange::AddExternalSource) return std::vector<Node*>{&external};
+        }
+        return std::vector<Node*>{};
+    });
+    actual.graph().setFadeFrames(0);
+    const auto isPrepared=[](const ClipPlayback& clips) {
+        return std::ranges::any_of(clips.problems(),[](const auto& issue) {
+            return issue.find("tempo changes need a new prepared Warp render") != std::string::npos;
+        });
+    };
+    requireUnity(actual.load(*saved.store,{},spec) && isPrepared(*actual.clips()) &&
+                 actual.clips()->waitForWarp(),"the first real load owns the full ordinary fallback");
+    incumbent=actual.graph().currentGraph();
+    priorClips=actual.clips();
+    auto* const midi=actual.midiClips();
+    priorMidi=midi;
+    const auto incarnation=actual.launchIncarnation();
+    const auto noteSources=midi->sourcesFor(2);
+    const auto publications=actual.graph().stats().published;
+    actual.transport().locate(first-grant-1);
+    actual.transport().play();
+    std::array<StereoFrame,grant> output{};
+    render(actual,Precision::Float32,output,grant);
+    const auto held=midi->noteActivity(2);
+    requireUnity((incarnation!=0)==(change==TerminalOwnerChange::ScheduledStop),
+                 "a default blank scene has a launch runtime while a project without scenes does not");
+    requireUnity(noteSources.size()==1,"the saved Arrangement MIDI track realizes one source");
+    requireUnity(held.held && held.onsets==1,"the adopted ordinary graph holds one Arrangement note");
+    requireUnity(std::ranges::all_of(output,silent),"the approach before the terminal region is silent");
+
+    const bool refused = change==TerminalOwnerChange::ReplaceBacking || change==TerminalOwnerChange::EmptyBacking ||
+                         change==TerminalOwnerChange::AddExternalSource;
+    armed=refused;
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    std::int64_t now=1;
+    while (attempts==0 && actual.graph().currentGraph()==incumbent && std::chrono::steady_clock::now()<deadline) {
+        (void)actual.tick(now++);
+        if (attempts==0 && actual.graph().currentGraph()==incumbent)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (refused) {
+        requireUnity(attempts==1 && actual.graph().currentGraph()==incumbent && actual.clips()==priorClips &&
+                     actual.graph().stats().published==publications && isPrepared(*actual.clips()) && external.preparations==0,
+                     "refuse changed backing or external latency during actual realization and keep the ordinary graph");
+        for (int extra=0;extra<4;++extra) (void)actual.tick(now++);
+        requireUnity(attempts==1 && actual.graph().stats().published==publications,
+                     "later ticks do not realize the refused candidate again");
+    } else {
+        requireUnity(actual.graph().currentGraph()!=incumbent && actual.clips()!=priorClips &&
+                     actual.graph().stats().published==publications+1 && !isPrepared(*actual.clips()),
+                     "a later matching owner tick publishes the complete native pair once");
+        actual.clips()->stallForTest(true);
+    }
+    std::span<StereoFrame> audible=output;
+    std::span<const StereoFrame> expected=reference;
+    if (change==TerminalOwnerChange::ScheduledStop) {
+        const std::array stop{LaunchRequest{LaunchRequestKind::StopTrack,1,{},{},incarnation}};
+        requireUnity(actual.postLaunchGesture(stop),"the ready exchange still accepts the default driver's Stop Track");
+        std::array<StereoFrame,2> stopped{};
+        render(actual,Precision::Float32,stopped,2,false);
+        std::array<LaunchTrackStatus,2> status{};
+        LaunchStatusHeader header;
+        requireUnity(std::ranges::all_of(stopped,silent) && actual.readLaunchStatus(status,header) &&
+                     header.incarnation==incarnation && status[0].track==1 && status[0].source==LaunchTrackSource::Silence,
+                     "the still-current driver suppresses signed Arrangement PCM on its first new graph callback");
+        const std::array back{LaunchRequest{LaunchRequestKind::BackToArrangement,1,{},{},incarnation}};
+        requireUnity(actual.postLaunchGesture(back),"the matching Back command uses the same driver");
+        audible = audible.subspan(stopped.size());
+        expected = expected.subspan(stopped.size());
+    }
+    render(actual,Precision::Float32,audible,grant,false);
+    const auto after=midi->noteActivity(2);
+    check(bitEqual(audible,expected) && actual.clips()->underrunSamples()==0 && actual.clips()->readErrors()==0,
+          "audible signed terminal PCM and exclusive End match the independent full render");
+    check(actual.midiClips()==midi && midi->sourcesFor(2)==noteSources && after.held && after.onsets==held.onsets &&
+          actual.launchIncarnation()==incarnation,"the owner cut retains the live MIDI note and launcher identity");
+    actual.transport().play(false);
+    render(actual,Precision::Float32,output,grant,false);
+    check(std::ranges::all_of(output,silent),"Stop silences the retained source on the following callback");
+}
+
+void reverseTerminalOwnerTicks() {
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged);
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::ScheduledStop);
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::ReplaceBacking);
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::EmptyBacking);
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::AddExternalSource);
+}
 }
 
 int main(int argc,char** argv) {
@@ -2704,7 +2880,9 @@ int main(int argc,char** argv) {
 #else
         if (setenv("ADI_HOME", cache.path().c_str(), 1) != 0) throw std::runtime_error("set Warp test cache");
 #endif
-        if (argc == 2 && std::string_view(argv[1]) == "--reverse-tones-song-loop-only") {
+        if (argc == 2 && std::string_view(argv[1]) == "--reverse-terminal-owner") {
+            reverseTerminalOwnerTicks();
+        } else if (argc == 2 && std::string_view(argv[1]) == "--reverse-tones-song-loop-only") {
             reverseTonesDelayedWrap(DelayedTonesWrap::Transport,true);
             reverseTonesDelayedWrap(DelayedTonesWrap::CombinedTie,true);
         } else if (argc == 2 && std::string_view(argv[1]) == "--reverse-tones-runway-only") {
@@ -2754,6 +2932,7 @@ int main(int argc,char** argv) {
         reversedTonesKeepsAuthoredWrapReady(true);
         reversedTonesKeepsCombinedWrapReady();
         reversedComplexModesKeepPreparedAt96k();
+        reverseTerminalOwnerTicks();
         steadyTempo("texture", 120.0);
         // Real-time and offline R3 use different spectral histories around
         // transients. Compare at -22 dBFS peak and -48 dBFS RMS error.

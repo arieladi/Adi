@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <stop_token>
 #include <thread>
+#include <utility>
 
 namespace adi::audio {
 struct WarpPreparation {
@@ -388,13 +389,8 @@ bool validUnityR3Source(std::uint64_t start,std::uint64_t frames,std::uint16_t c
     return channels >= 1 && channels <= 2 && frames > shape.sourceLengthFloor && frames <= maxFrames &&
         start <= std::numeric_limits<std::uint64_t>::max()-frames;
 }
-}
-
-std::optional<std::uint32_t> reversedUnityR3PageFrames(const WarpRenderPlan& plan,
+std::optional<std::uint32_t> unityR3PlanPageFrames(const WarpRenderPlan& plan,
     std::uint32_t sourceRate,std::uint16_t channels) noexcept {
-    // The multi-window 96 kHz modes can exhaust read-ahead even with
-    // optimized DSP. Keep their whole prepared render.
-    if (sourceRate == 96000 && (plan.mode == WarpMode::Complex || plan.mode == WarpMode::ComplexPro)) return {};
     const auto shape = unityR3PageShape(sourceRate,plan.mode);
     if (!shape || sourceRate != plan.outputRate ||
         !validUnityR3Source(plan.sourceStart,plan.sourceFrames,channels,*shape) ||
@@ -412,6 +408,34 @@ std::optional<std::uint32_t> reversedUnityR3PageFrames(const WarpRenderPlan& pla
         });
     if (nonidentity != plan.anchors.end()) return {};
     return shape->pageFrames;
+}
+
+bool exactReverseTerminal(const ReverseTerminalSpan& span) noexcept {
+    const auto shape = unityR3PageShape(96000,span.mode);
+    return (span.mode == WarpMode::Complex || span.mode == WarpMode::ComplexPro) && shape &&
+        span.pageFrames == shape->pageFrames && validUnityR3Source(span.sourceStart,span.sourceFrames,2,*shape) &&
+        span.frames > 0 && span.frames <= kReverseTerminalFrames && span.first < span.sourceFrames &&
+        span.frames == span.sourceFrames-span.first &&
+        (span.sourceFrames-1)/span.pageFrames-span.first/span.pageFrames == 1;
+}
+}
+
+std::optional<std::uint32_t> reversedUnityR3PageFrames(const WarpRenderPlan& plan,
+    std::uint32_t sourceRate,std::uint16_t channels) noexcept {
+    // The multi-window 96 kHz modes can exhaust read-ahead even with
+    // optimized DSP. Keep their whole prepared render.
+    if (sourceRate == 96000 && (plan.mode == WarpMode::Complex || plan.mode == WarpMode::ComplexPro)) return {};
+    return unityR3PlanPageFrames(plan,sourceRate,channels);
+}
+
+std::optional<ReverseTerminalSpan> reverseTerminalSpan(const WarpRenderPlan& plan,
+    std::uint32_t sourceRate, std::uint16_t channels, std::uint64_t first, std::uint64_t frames) noexcept {
+    if (sourceRate != 96000 || channels != 2 || frames > kReverseTerminalFrames || plan.anchors.size() != 2)
+        return {};
+    const auto width = unityR3PlanPageFrames(plan,sourceRate,channels);
+    if (!width) return {};
+    ReverseTerminalSpan span{plan.sourceStart,plan.sourceFrames,first,static_cast<std::uint32_t>(frames),*width,plan.mode};
+    return exactReverseTerminal(span) ? std::optional{span} : std::nullopt;
 }
 
 void renderReversedUnityR3Page(const WarpPcmReader& reader,std::uint64_t sourceStart,std::uint64_t sourceFrames,
@@ -886,6 +910,111 @@ private:
     unsigned requests_ = 0;
     std::jthread worker_;
 };
+
+struct ReverseTerminalTask::State {
+    State(std::uint64_t id,const ReverseTerminalRequest& input) : owner(id), request(input) {}
+    const std::uint64_t owner;
+    const ReverseTerminalRequest request;
+    std::stop_source stop;
+    std::optional<ReverseTerminalPcm> pcm;
+    std::atomic<bool> complete{false};
+};
+
+ReverseTerminalTask::ReverseTerminalTask(std::shared_ptr<State> state) : state_(std::move(state)) {}
+ReverseTerminalTask::~ReverseTerminalTask() { (void)state_->stop.request_stop(); }
+const ReverseTerminalPcm* ReverseTerminalTask::result() const noexcept {
+    if (!state_->complete.load(std::memory_order_acquire) || state_->stop.stop_requested() || !state_->pcm)
+        return nullptr;
+    return &*state_->pcm;
+}
+
+struct WarpRenderCache::ReverseTerminalWorker {
+    using State = ReverseTerminalTask::State;
+
+    std::shared_ptr<const ReverseTerminalTask> request(std::uint64_t owner,const ReverseTerminalRequest& input) {
+        auto state = std::make_shared<State>(owner,input);
+        auto task = std::shared_ptr<const ReverseTerminalTask>(new ReverseTerminalTask(state));
+        {
+            const std::lock_guard lock(mutex_);
+            if ((active_ && active_->owner != owner) || (pending_ && pending_->owner != owner)) return {};
+            // This stop source does not register callbacks. Replacing a
+            // draft never executes or waits for its codec on this thread.
+            if (active_) (void)active_->stop.request_stop();
+            if (pending_) (void)pending_->stop.request_stop();
+            pending_ = std::move(state);
+        }
+        wake_.notify_one();
+        return task;
+    }
+
+private:
+    static std::optional<ReverseTerminalPcm> render(const State& state) {
+        if (state.stop.stop_requested()) return {};
+        const auto& input = state.request;
+        const auto& span = input.span;
+        std::optional<media::FileRevision> parsed;
+        WavReader reader(input.source,parsed);
+        if (parsed != input.revision || reader.sampleRate() != 96000 ||
+            reader.channels() != 2 || reader.frames() < span.sourceStart+span.sourceFrames) return {};
+        struct Read {
+            WavReader& reader;
+            const media::FileRevision& revision;
+        } read{reader,input.revision};
+        const WarpPcmReader source{&read,[](void* context,std::uint64_t first,float* pcm,std::uint32_t frames) {
+            auto& inputRead = *static_cast<Read*>(context);
+            std::error_code error;
+            if (inputRead.reader.revision(error) != inputRead.revision) throw std::runtime_error("stale Warp terminal source");
+            inputRead.reader.seek(first);
+            if (inputRead.reader.read(pcm,frames) != frames || inputRead.reader.revision(error) != inputRead.revision)
+                throw std::runtime_error("changed Warp terminal source");
+        }};
+        ReverseTerminalPcm pcm{};
+        renderReversedUnityR3Page(source,span.sourceStart,span.sourceFrames,96000,span.mode,2,span.first,
+                                 {pcm.data(),static_cast<std::size_t>(span.frames)*2});
+        std::error_code error;
+        if (state.stop.stop_requested() || reader.revision(error) != input.revision ||
+            media::readFileRevision(input.source,error) != input.revision ||
+            reader.revision(error) != input.revision) return {};
+        return pcm;
+    }
+
+    void run(std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            std::shared_ptr<State> job;
+            {
+                std::unique_lock lock(mutex_);
+                if (!wake_.wait(lock,stop,[this] { return pending_ != nullptr; }) || stop.stop_requested()) return;
+                active_ = std::exchange(pending_,{});
+                job = active_;
+            }
+            std::optional<ReverseTerminalPcm> result;
+            try { result = render(*job); }
+            catch (const std::exception&) {}
+            {
+                const std::lock_guard lock(mutex_);
+                if (!stop.stop_requested() && !job->stop.stop_requested()) {
+                    job->pcm = std::move(result);
+                    job->complete.store(true,std::memory_order_release);
+                }
+                active_.reset();
+            }
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable_any wake_;
+    std::shared_ptr<State> active_, pending_;
+    std::jthread worker_{[this](std::stop_token stop) { run(stop); }};
+};
+
+std::shared_ptr<const ReverseTerminalTask> WarpRenderCache::requestReverseTerminal(
+    std::uint64_t owner,const ReverseTerminalRequest& input) noexcept {
+    if (onAudioThread || !owner || !exactReverseTerminal(input.span)) return {};
+    try {
+        static ReverseTerminalWorker worker;
+        return worker.request(owner,input);
+    } catch (const std::exception&) { return {}; }
+}
 
 WarpRenderCache::WarpRenderCache(DecodeCache& cache) : worker_(std::make_unique<Worker>(cache)) {}
 WarpRenderCache::WarpRenderCache(DecodeCache& cache,media::AnalysisCache& analysis)

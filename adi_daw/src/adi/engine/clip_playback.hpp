@@ -228,10 +228,26 @@ private:
     enum class Backing { Ordinary, CheckRetry, CheckLaunchRaw };
     enum class RawBacking { Unavailable, Converted, ExactNative, ChangedNative };
     [[nodiscard]] static RawBacking checkRawBacking(const Node&, const media::FileRevision*);
+    // Held by the owner outside the published generation. Same immutable
+    // project and format may transfer a completed value into a fresh build.
+    struct ReverseTerminalPrepare {
+        struct State;
+        enum class Intent : std::uint8_t { QueueOnly, CandidateOnly };
+        std::shared_ptr<State> state;
+        std::uint64_t formatEpoch = 0;
+        Precision precision = Precision::Float32;
+        Intent intent = Intent::QueueOnly;
+    };
     ClipPlayback(std::shared_ptr<const ClipProject>, Transport&, double rate, std::int32_t channels,
                  std::int32_t maxFrames, audio::ProgressiveDecoder*, bool synchronousReads, WarpPlayback, Backing);
+    ClipPlayback(std::shared_ptr<const ClipProject>, Transport&, double rate, std::int32_t channels,
+                 std::int32_t maxFrames, audio::ProgressiveDecoder*, bool synchronousReads, WarpPlayback,
+                 Backing, ReverseTerminalPrepare*);
     [[nodiscard]] bool hasRetryBackingShape() const;
     [[nodiscard]] bool currentRetryBacking() const;
+    [[nodiscard]] bool currentReverseTerminalBacking() const noexcept;
+    [[nodiscard]] bool retainTerminalLaunchAttachments(const ClipPlayback& ordinary);
+    [[nodiscard]] static bool reverseTerminalReady(const ReverseTerminalPrepare&) noexcept;
     bool primeTargets(const Transport&,const Transport*,std::chrono::milliseconds,bool waitForPendingWarp,
                       std::stop_token stop = {}, std::optional<std::int64_t> track = {},
                       std::int32_t windowFrames = 0);

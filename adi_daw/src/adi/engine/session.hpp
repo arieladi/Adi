@@ -695,7 +695,9 @@ private:
     bool prepareLoad(const Store&, DeviceLoader, SessionSpec, bool staged);
     [[nodiscard]] std::string offlineRemoteIssue();
     bool checkLoadRevision(const Store&);
-    SourceFn playbackSources(ClipPlayback*, MidiClips*, std::shared_ptr<const TimingView>);
+    SourceFn playbackSources(ClipPlayback*, MidiClips*, std::shared_ptr<const TimingView>,
+                             bool requireEmptyExternal = false);
+    [[nodiscard]] bool reverseTerminalCanBorrowGraph() const noexcept;
     struct InputMonitors;
     void attach(std::shared_ptr<const TimingView>);
     void prepareInputMonitors(TimingView&, const rows::Model&, ClipPlayback&);
@@ -820,6 +822,10 @@ private:
         ClipPlayback::Readiness sourceReadiness;
         ClipPlayback::Readiness delayedSourceReadiness;
         std::uint64_t tempoRevision=0;
+        std::uint64_t sourceProviderRevision=0;
+        // Owner-only realization facts, tied to the ordinary graph's publication.
+        mutable bool externalSourcesSupplied=false;
+        std::int64_t reverseTerminalSourcePublication=-1;
         bool authoredPerformanceTempo=false;
         bool protectExternalSessionAudio=false;
         bool protectCompatiblePinnedPages = false;
@@ -1066,6 +1072,10 @@ private:
     };
     const ActiveLinkSourceRetry* activeLinkSourceRetry_ = nullptr;
     std::unique_ptr<ExternalTempoDraft> deferredLinkDraft_;
+    void publishReadyReverseTerminal();
+    // Owner-only ticket. Published source generations own just their PCM.
+    ClipPlayback::ReverseTerminalPrepare reverseTerminal_;
+    std::uint64_t sourceProviderRevision_ = 0;
 };
 
 }  // namespace adi::engine
