@@ -26,7 +26,23 @@
 | 29 Nov 04:21 | c5345876 | core, filter `oneshot` | 2 of 2. |
 | 29 Nov 04:28 | f4af6e41 | core, filter `oneshot` | 2 of 2. |
 | 29 Nov 04:40 | e45e9731 | core, filter `oneshot\|sample_slots` | 3 of 3. |
-| 29 Nov 04:45 | this log's commit | validators (local) | schema, ops, pd, ci, parity: all pass. |
+| 29 Nov 04:45 | 9d1e773c | validators (local) | schema, ops, pd, ci, parity: all pass. |
+| 29 Nov 05:45 | 9d1e773c (all round 2 work) | **all** | Validators ok. Core 285 of 291; UI 3 of 4. Failed: `adi_agent_log_tests`, `adi_library_tests` (timeout), `adi_link_playback_tests` (all three as on the base, round 1); `adi_app_control_tests` (a WebSocket reply), `adi_clip_playback_tests` (timeout at 600 s), `adi_ui_document_tests` (core and UI: "opening yields to the owner between slow plug-in loads"; core also "first save names the active project", 668 s under load). |
+| 29 Nov 06:06 | 9d1e773c | core, filter `adi_app_control\|adi_clip_playback\|adi_ui_document` | 2 of 3: app_control and clip_playback pass alone (load). ui_document fails again on "opening yields to the owner between slow plug-in loads". |
+| 29 Nov 06:22 | **411b3a5c (origin/main, the base)** | core, filter `adi_ui_document` | 0 of 1: the same check fails on main, so it is not this work (a timing check on plug-in loading; OneShot is not in it). |
+
+**State of the full check (round 2):** every failure left fails on the base too: `adi_link_playback_tests`,
+`adi_agent_log_tests`, `adi_library_tests` (round 1's base runs) and `adi_ui_document_tests`'s
+"opening yields to the owner between slow plug-in loads" (main 411b3a5c, 06:22). The other two
+passed alone. Nothing in OneShot, the sample slots or their tests fails.
+
+### Next (round 3)
+
+Switch to `local/oneshot-r2` (or a new name if git says it is checked out elsewhere). Then take any
+ruling that has arrived: 5 (merge order) and 6 (slices' role) are the ones that unblock landing;
+1 to 3 of round 1 unblock features. Without rulings nothing on the parity list is left that is not
+a reading, a director's choice, another seat's file or an op name. Next free ids unchanged:
+canvas object 178, canvas id 81, `p` 80, enum after `PitchEnvRepeat`.
 
 ### Merging with the Sampler chain (measured, not done)
 
