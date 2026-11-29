@@ -530,13 +530,6 @@ PcmOpenResult openCapturedPcmStream(const fs::path& path, const media::FileRevis
     return result;
 }
 
-PcmOpenResult openCapturedFlac(const fs::path& path, const media::FileRevision& revision, std::stop_token stop) {
-    auto opened=openCapturedPcmStream(path,revision,stop);
-    if (opened.ready() && opened.stream->info().format!=SourceFormat::Flac)
-        return {PcmOpenStatus::Failed,{},DecodeProblem::UnknownFormat,"captured source is not native FLAC"};
-    return opened;
-}
-
 namespace {
 SourceFormat sniffBytes(std::istream& in) {
     std::array<unsigned char, 12> b{};

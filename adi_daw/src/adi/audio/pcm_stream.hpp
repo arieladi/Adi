@@ -64,7 +64,4 @@ struct PcmOpenResult {
 // the captured revision and use neither a digest nor the verified cache.
 [[nodiscard]] PcmOpenResult openCapturedPcmStream(
     const std::filesystem::path& absolutePath, const media::FileRevision&, std::stop_token = {});
-// FLAC-only probe retained for existing callers.
-[[nodiscard]] PcmOpenResult openCapturedFlac(
-    const std::filesystem::path& absolutePath, const media::FileRevision&, std::stop_token = {});
 } // namespace adi::audio
