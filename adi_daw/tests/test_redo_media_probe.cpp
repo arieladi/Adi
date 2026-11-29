@@ -48,9 +48,10 @@ struct Fixture {
                          "INSERT OR IGNORE INTO mixer_strip(track_id) VALUES(1)");
         {
             audio::WavWriter writer(audio, 48000, 1, audio::WavFormat::Float32);
-            std::array<float, 128> pcm{};
+            constexpr std::uint32_t frameCount = 128;
+            std::array<float, frameCount> pcm{};
             pcm.fill(0.25f);
-            writer.write(pcm.data(), pcm.size());
+            writer.write(pcm.data(), frameCount);
         }
         const auto imported = importMedia(*store, audio, 10, 0);
         require(imported.ok, "import pooled source: " + imported.error);
