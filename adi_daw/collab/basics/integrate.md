@@ -1,5 +1,6 @@
 PR requested · basics/device-chain at `80be659692df79c47596d340594937f5eb5dfb4b`
 PR requested · basics/browser-chain at `9d97ef6b4d63d3d134c4b600b1d0cab96e3724f7`
+PR requested · basics/plugins-chain at `6d1c142265f79d090e7fd27f115d41b243ff1fea`
 
 # Basics integration
 
@@ -47,6 +48,20 @@ The first focused run found 90 differing pixels in each of the Devices, Mixer, a
 Linux GCC 14 Debug with JUCE, Pd and warnings as errors built every target. On the pushed head, all 24 focused suites, 388 non-performance suites, 21 dedicated display-free window suites and three acceptance suites passed. The six validators, landing-check helper tests and 15 Node helper tests passed.
 
 The pushed head passed the native Windows MSVC `/WX` build with JUCE enabled and Pd disabled, the Windows peerless suites, and the hidden native window smoke. [Exact Windows job](https://github.com/arieladi/Adi/actions/runs/46286071654/job/141419538498)
+
+### Plugins
+
+Merged main `ad3fcbebd28e7d77fdcfd102cc4237563b48fbb2` into owner tip `1e5f0c78cd1cb6325f68bfa43725eaa88cfdd42e` as `e955b576f55ca3582da45fa3869791237bd18dd7`. The recovery head is `6d1c142265f79d090e7fd27f115d41b243ff1fea`.
+
+| Conflict | Resolution |
+| --- | --- |
+| `adi_daw/src/juce/ui_main.cpp` | Kept the SC-329 preset chooser with main's audio-engine start, arm and off state and untitled-project identity and folder state. The program and preset actions, CLAP and VST3 host code, and both sets of window and preset fixtures carried through. |
+
+`b5d996fed` removes a chooser-local shadow and uses UTF-8 for the VST3 preset fixture paths. `6d1c14226` rechecks the installed document and the exact plug-in instance when the asynchronous file chooser returns. The document fixture covers the replaced instance after Undo. The plug-in's own preset and program actions remain part of the existing Undo path.
+
+Linux GCC 14 Debug with JUCE, Pd and warnings as errors built every target, including `adi_app` and `adi_play`. Shell, Document, VST3 Key, and CLAP passed the focused gate. VST3 Key exercised the real fixture's `.vstpreset` round trip. The full gate passed 388 non-performance, 21 dedicated display-free window, and three acceptance suites. Six validators, the landing-check helper tests and all 15 Node helper tests passed.
+
+The pushed head passed the native Windows MSVC `/WX` build with JUCE enabled and Pd disabled, the Windows peerless suites, and the hidden native window smoke. The real VST3 preset round trip ran in the Linux focused gate. [Exact Windows job](https://github.com/arieladi/Adi/actions/runs/46287856186/job/141426808938)
 
 ### For win
 
