@@ -96,26 +96,53 @@ a line this chain's code runs. The failures that remain are timing lines under t
 `adi_scan_cache_tests`, `adi_link_playback_tests`, `adi_library_tests` (each passed alone or in an
 earlier run). Owed: one `all` run on a quiet PC to see everything green together.
 
+## Round 2
+
+**Branch.** Round 2 works on `local/review-saving-r2`, made from `local/review-saving` at `8845aaf79`:
+`local/review-saving` itself is still checked out in round 1's worktree, which this session may not touch,
+so git refuses to switch to it here. `local/review-saving-r2` holds all of round 1 and continues it; take it
+as the chain's local head.
+
+`origin/main` is still `411b3a5ca`, already merged in round 1; nothing to merge.
+
+### What was done
+
+| Commit | What |
+|---|---|
+| `5171034b6` | **N6: the first save onto the unnamed song's own file keeps it.** The unnamed song lives at `<Projects>/Untitled/Untitled.adi`; the first save's chooser suggests `<Projects>/Untitled.adi`, which `songProjectFile` resolves into that same file, and `requestSaveAs` refused it ("already at this location"): the suggested name could not be accepted. The decision is now a pure function, `ui::saveAsTarget` (new `src/adi/ui/save_as_target.hpp`): needs a name, a new file, keep in place, refused (a named song onto its own file), or ask before replacing. Test `saveAsTargets` in `tests/test_ui_window_state.cpp` (core, `adi_ui_window_state_tests`), on real files, the review's smallest test included. In `ui_main.cpp` (window seat's file) the new case `keepUnnamedProjectInPlace`: plug-in states captured into the file, the unnamed state and its private-folder cleanup dropped (so closing no longer discards the song or removes its folder), Recent Projects, the window's name, and the timed backup armed. Nothing is copied: the song keeps its file, folder and media. **Decided:** `songProjectFile` stays in the window (JUCE's file comparison is case-insensitive on Windows and macOS; a `std::filesystem` copy would not be), so the test starts from the resolved file. |
+| `773f1c73c` | **A recovered project is checked whole and for its audio.** Both recovery paths (`Store::restoreProjectBackup`, `backup::recover`) now go through a prepared copy marked as a recovery (`restoreProjectBackup` uses `prepareFileSave` as `recover` already did, instead of its own snapshot); `writeFileCopy` runs `verifyBackupCopy` on it after the rebase, the checkpoint and the journal change: the full `integrity_check(1)` and every audio file the backup reaches, reached from the recovered project's folder (also when it goes into another Projects folder). The error names "the recovered project". **Decided:** the recovery's `quick_check` is replaced by the full check (recovery is rare and is the song coming back); `verifyBackupImage` is gone. A file the backup itself has lost does not stop a recovery. Test `recoveriesAreChecked` in `tests/test_project_files.cpp`. |
+| `5a6dfad16` | Test `songInAFolderNamedBackup` (`tests/test_project_files.cpp`): a song kept in a folder named "Backup" is not taken for a backup and gets its timed backup; the window's predicate (`backup::isBackup`, round 1's `73f55ebbc`) is what it tests. |
+| `769f3566f` | **N9: a cancelled repeat of a first save leaves no copy without its audio.** When the first save is made again (the song was written while it copied) and the repeat is cancelled or fails, the copy it was replacing had its media taken back (`takeStaleCopy`), and the Status Bar said "A copy was saved". That copy is now removed by compare-and-remove on its identity (`project_document.cpp`, `advanceSave`), and the sentence is said only when a copy stays: after Save As (no media move), or where the host cannot compare-and-remove (POSIX keeps the media then too). Test `cancelledRepeatOfAFirstSave` in `tests/test_ui_document.cpp`: whatever is at the destination reaches its audio, the sentence matches what is there, and the unnamed song stays active with its sample. It holds on every timing (the repeat cancelled, or finished first); by reading, the old code fails its first check on Windows when the repeat is cancelled. |
+| `79061fb5f` | **Test fix:** "first save names the active project" (`tests/test_ui_document.cpp`) waited 5 s for a background save and failed twice tonight with no failure reported, the save still running under the shared PC's load. Now 30 s, as its sibling `saveWhileTheWindowIsUsed`, with a comment: a hang guard, not a speed claim. |
+
+### Checks
+
+| When | Head | Mode | Result |
+|---|---|---|---|
+| 03:43 to 04:51 | `8845aaf79` (round 1's end) | all | Both builds passed (validators passed). Window: **4 of 4 passed**. Core: 284 of 291 passed (one skipped), 6 failed, all timing under load: `adi_agent_log_tests` (child processes), `adi_library_tests` (timeout 123 s), `adi_clip_playback_tests` (timeout 601 s), `adi_link_playback_tests` (tempo lines), `adi_acceptance_wts01` (2a: "the input came faster than it could be written", the recording overflowed under load; 6a follows from it), `adi_ui_document_tests` "first save names the active project" (fixed in `79061fb5f`). |
+| 04:5x | `79061fb5f` | all | started; result below. |
+
+Validators (schema, ops, pd, ci, parity) passed at `769f3566f`.
+
 ## Unfinished
 
 - One full check (`all`) on a quiet build PC, to see every suite pass in one run (see "State of the proof").
 - The proof that `projectBackupRevision` fails without its fix was not run (the test needs
   `backup::revisionOf`, which the fix adds); by reading, its first check fails on the old revision.
-- From the review's "Suspected" list, still open: a writable file in a folder that refuses new files (POSIX);
-  the first Ctrl+S and the name "Untitled" (N6); a cancelled repeat of finding 2 leaving a stale copy
-  without its media; macOS NFC/NFD path spellings. (Built tonight: N3 and the "Backup" folder name.)
-- N6, the first Ctrl+S and "Untitled": not touched. The fix decides what a first save onto the unnamed
-  song's own file means (keep the file and drop the "unnamed" state, with its private-folder cleanup), in
-  the window's untitled life cycle (`ui_main.cpp` `requestSaveAs`, `ui_shell.cpp` `songProjectFile`),
-  which no headless test reaches; it needs the decision moved into a pure function first.
-- The recovery copy is not checked for reaching its audio (`restoreProjectBackup` into another Projects
-  folder rebases the paths). The same `verifyBackupCopy` could run there; it needs the snapshot's links
-  passed in, since the restore's snapshot clears the backup marks.
+- From the review's "Suspected" list, still open: a writable file in a folder that refuses new files (POSIX,
+  needs a POSIX host); macOS NFC/NFD path spellings (needs a Mac). Built: N3, the "Backup" folder name, N6,
+  N9.
+- `keepUnnamedProjectInPlace` (N6, the window's half) has no headless test: it is in `ui_main.cpp`'s
+  application class. The decision it follows is tested.
+- No test makes the media check *refuse* a backup or a recovery: no real path loses a link in the rebase
+  (round 1's note). It stays a guard.
 
 ## For the director
 
 Nothing new needs you tonight; what I decided is marked **Decided** above and is engineering (no warning for
-an audio file the song itself has lost; the full integrity check for backups; loop, metronome and punch
-settings alone no longer start a timed backup). Strike any of them. The review's own three questions stand (its log, "For the director": the
+an audio file the song itself has lost; the full integrity check for backups and now recoveries; loop,
+metronome and punch settings alone no longer start a timed backup; the first save onto the unnamed song's
+own file keeps it there; a cancelled repeat of a first save leaves nothing rather than a silent copy).
+Strike any of them. The review's own three questions stand (its log, "For the director": the
 sentence for a write-protected song; what a save does when you keep working; backups and a clock set back,
 "3b" or "3c").
