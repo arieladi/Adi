@@ -6475,8 +6475,10 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
               panels[0]->sample->slotName == "Impulse" && panels[0]->sample->state() == SampleTile::State::Empty &&
               !panels[0]->sample->clear.isVisible() && !panels[0]->wrench.isVisible(),
           "Color Cab's panel draws its Impulse tile, empty, with no Clear and no wrench");
-    check(panels[0]->sample->getTooltip().contains("Drop a sample") &&
-              panels[0]->sample->getX() >= (panels[0]->controls.empty() ? 0 : panels[0]->controls.back()->getRight()),
+    check(panels[0]->sample->getTooltip().contains("Drop a sample") && !panels[0]->controls.empty() &&
+              std::none_of(panels[0]->controls.begin(), panels[0]->controls.end(), [&](const auto &control) {
+                  return control->isVisible() && control->getBounds().intersects(panels[0]->sample->getBounds());
+              }),
           "the empty tile hints where to drop, and stands beside the controls, not over them");
     const auto wav = dir / "cab-impulse.wav";
     {
@@ -6492,6 +6494,13 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
     const auto *buildStatus = panels[0]->colorCabBuildStatus();
     check(size && buildStatus, "SC-484: Color Cab has a Size chooser and a build status");
     if (!size || !buildStatus) return;
+    check(size->isVisible() && !size->getBounds().intersects(panels[0]->sample->getBounds()) &&
+              !buildStatus->getBounds().intersects(size->getBounds()) &&
+              std::none_of(panels[0]->controls.begin(), panels[0]->controls.end(), [&](const auto &control) {
+                  return control->isVisible() && (control->getBounds().intersects(size->getBounds()) ||
+                                                  control->getBounds().intersects(buildStatus->getBounds()));
+              }),
+          "SC-484: Size and its build status sit clear of the tile and the controls");
     check(size->getSelectedId() == 256 && size->getNumItems() == 5 &&
               size->getItemText(0).contains(juce::String::fromUTF8("1× work")) &&
               size->getItemText(4).contains(juce::String::fromUTF8("16× work")) &&
