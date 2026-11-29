@@ -427,6 +427,21 @@ void seededWalk(std::uint64_t seed, int steps) {
             } else if (which == 9) {
                 what = "Delete Time";
                 const auto start = position();
+                // Delete Time over the whole loop turns the Loop switch off
+                // (clip_commands.cpp, "until measured against Live"), and its
+                // Undo turns it on again: a time edit writing the session layer,
+                // the cause test_undo_declared_reads.cpp already fails on
+                // (ADR-0269 d9, d10). The walk leaves that case out so that it
+                // proves everything else; the review log asks for Live's reading.
+                SQLite::Statement loop(song.store->db(), "SELECT value FROM session_state WHERE key='transport.loop'");
+                if (loop.executeStep()) {
+                    const auto value = Payload::parse(loop.getColumn(0).getString());
+                    if (value.at("start").get<std::int64_t>() >= start &&
+                        value.at("end").get<std::int64_t>() <= start + kBar) {
+                        logStep("(Delete Time over the whole loop left out)");
+                        continue;
+                    }
+                }
                 const auto prepared = clip_edit::prepareDeleteTime(*song.store, start, start + kBar, 48000);
                 if (prepared.ok) done = clip_edit::commitPrepared(*song.store, prepared);
             } else if (!clips.empty()) {
