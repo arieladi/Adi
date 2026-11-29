@@ -1732,12 +1732,13 @@ void steppedHeldNativeLoops(int control = 0, bool trimmed = false) {
     }
 }
 
-void savedNativeLoopCrossesStep(int stepLap) {
+void savedNativeLoopCrossesStep(int stepLap,bool trimmed) {
     constexpr std::uint32_t rate=44100, sourceFrames=49152;
     constexpr std::int64_t step=137280, stepFrame=525, tie=6292, denominator=q*55;
     constexpr std::int64_t pageFrames=(8192*std::int64_t{rate}+47999)/48000;
     static_assert(step*60*rate==stepFrame*q*120 && tie*60*rate*2==105*denominator);
     constexpr std::int64_t sourceTail=150*q/100;
+    const std::int64_t loopBegin=trimmed ? 9100 : 0, trimmedOffset=trimmed ? 12111 : 0;
     TempoMap map;
     map.events={{0,120,0},{step,55,0}};
     const WarpArrangementClock clock(map,rate);
@@ -1769,17 +1770,17 @@ void savedNativeLoopCrossesStep(int stepLap) {
     for (const auto mode : {audio::WarpMode::Beats,audio::WarpMode::Texture})
         for (const auto width : {Precision::Float32,Precision::Float64})
             for (const int delta : {-1,0,1}) {
-                const auto lapTicks=(step+tie)/stepLap+delta;
-                const auto wrap=[&](std::int64_t lap) {
-                    const auto tick=lap*lapTicks;
+                const auto lapTicks=(step+tie-loopBegin)/stepLap+delta;
+                const auto project=[&](std::int64_t tick) {
                     return tick<=step ? (tick*60*rate+q*120/2)/(q*120) :
                         stepFrame+((tick-step)*60*rate+denominator/2)/denominator;
                 };
-                const auto end=wrap(3);
+                const auto wrap=[&](std::int64_t lap) { return project(loopBegin+lap*lapTicks); };
+                const auto start=project(trimmedOffset), end=wrap(3);
                 const auto firstWrap=wrap(1), secondWrap=wrap(2), crossing=wrap(stepLap);
                 const auto beforeStep=step-(stepLap-1)*lapTicks-917;
                 const std::array markers{WarpMarker{0,0},WarpMarker{pageFrames+17,beforeStep},
-                    WarpMarker{2*pageFrames+5,lapTicks},WarpMarker{sourceFrames,sourceTail}};
+                    WarpMarker{2*pageFrames+5,loopBegin+lapTicks},WarpMarker{sourceFrames,sourceTail}};
                 ReversePageAudit rollingPages;
                 Fixture f(rate);
                 std::vector<float> stereo(sourceFrames*2);
@@ -1795,8 +1796,10 @@ void savedNativeLoopCrossesStep(int stepLap) {
                 {
                     auto& db=f.store->db();
                     db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
-                    SQLite::Statement row(db,"UPDATE clips SET length_ticks=?,loop_enabled=1,loop_start_ticks=0,loop_len_ticks=? WHERE id=7");
-                    row.bind(1,3*lapTicks);row.bind(2,lapTicks);row.exec();
+                    SQLite::Statement row(db,"UPDATE clips SET pos_ticks=?,content_offset_ticks=?,length_ticks=?,"
+                                                 "loop_enabled=1,loop_start_ticks=?,loop_len_ticks=? WHERE id=7");
+                    row.bind(1,trimmedOffset);row.bind(2,trimmedOffset);
+                    row.bind(3,loopBegin+3*lapTicks-trimmedOffset);row.bind(4,loopBegin);row.bind(5,lapTicks);row.exec();
                     const auto blob=audio::writeWarpMap(markers,sourceFrames);
                     if (!blob) throw std::runtime_error("write the forward crossing loop map");
                     SQLite::Statement media(db,"UPDATE audio_clips SET src_len_frames=?,warp_mode=?,warp_markers=? WHERE clip_id=7");
@@ -1830,11 +1833,12 @@ void savedNativeLoopCrossesStep(int stepLap) {
                 const auto expected=[&](std::int64_t first,std::size_t count,LoggedSource& source) {
                     std::vector<double> output(count*2);
                     for (auto at=first;at<end && at<first+static_cast<std::int64_t>(count);++at) {
-                        if (at<0) continue;
+                        if (at<start) continue;
                         const auto lap=at<firstWrap ? 0 : at<secondWrap ? 1 : 2;
-                        const ScalarClock view{clock,static_cast<double>(lap*lapTicks),static_cast<double>(wrap(lap))};
+                        const auto processorOrigin=project(lap*lapTicks);
+                        const ScalarClock view{clock,static_cast<double>(lap*lapTicks),static_cast<double>(processorOrigin)};
                         std::array<float,2> sample{};
-                        if (!scalar.renderFrame(at-wrap(lap),source.view(),view.view(),sample))
+                        if (!scalar.renderFrame(at-processorOrigin,source.view(),view.view(),sample))
                             throw std::runtime_error("stage the independent scalar waveform");
                         const auto i=static_cast<std::size_t>(at-first)*2;
                         output[i]=sample[0];output[i+1]=sample[1];
@@ -1846,8 +1850,9 @@ void savedNativeLoopCrossesStep(int stepLap) {
                 {
                     auto block=f.session.beginRender();
                     check(block.sampleAtTick(step)==stepFrame && block.bpmAtTick(step-1)==120 &&
-                              block.bpmAtTick(step)==55 && block.sampleAtTick(lapTicks)==firstWrap &&
-                              block.sampleAtTick(2*lapTicks)==secondWrap && block.sampleAtTick(3*lapTicks)==end &&
+                              block.bpmAtTick(step)==55 && block.sampleAtTick(loopBegin+lapTicks)==firstWrap &&
+                              block.sampleAtTick(loopBegin+2*lapTicks)==secondWrap &&
+                              block.sampleAtTick(loopBegin+3*lapTicks)==end && block.sampleAtTick(trimmedOffset)==start &&
                               wrap(stepLap-1)<stepFrame && stepFrame<crossing,
                           "the reopened clock changes BPM within a lap before its exact wrap");
                 }
@@ -1871,7 +1876,7 @@ void savedNativeLoopCrossesStep(int stepLap) {
                 check(!f.session.graph().renderedLatency() && f.session.problems().empty() &&
                           !f.session.clips()->readErrors() && !f.session.clips()->underrunSamples(),
                       "native rolling across the tempo step requires zero latency with no source faults");
-                for (const auto seek : {stepFrame-3,firstWrap-3,secondWrap-3,end-3}) {
+                for (const auto seek : {std::max(std::int64_t{0},start-2),stepFrame-3,firstWrap-3,secondWrap-3,end-3}) {
                     ReversePageAudit coldPages;
                     Session cold;
                     load(cold);
@@ -3073,8 +3078,10 @@ int main(int argc,char** argv) {
             steppedNativeBeatsAndTexture(true,true);
         }
         else if(argc==2 && std::string_view(argv[1])=="--saved-native-loop-real-step") {
-            savedNativeLoopCrossesStep(1);
-            savedNativeLoopCrossesStep(2);
+            for (const bool trimmed : {false,true}) {
+                savedNativeLoopCrossesStep(1,trimmed);
+                savedNativeLoopCrossesStep(2,trimmed);
+            }
         }
         else if(argc==2 && std::string_view(argv[1])=="--long-native-page-proof")nativeLongMiddleLapPaging();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-held-native-loop")steppedHeldNativeLoops();
@@ -3124,8 +3131,10 @@ int main(int argc,char** argv) {
             steppedHeldNativeLoops(1,true);
             steppedHeldNativeLoops(2,true);
             steppedHeldNativeLoops(3,true);
-            savedNativeLoopCrossesStep(1);
-            savedNativeLoopCrossesStep(2);
+            for (const bool trimmed : {false,true}) {
+                savedNativeLoopCrossesStep(1,trimmed);
+                savedNativeLoopCrossesStep(2,trimmed);
+            }
             nativeLongMiddleLapPaging();
             reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();
             steppedNativeWarpLoops();
