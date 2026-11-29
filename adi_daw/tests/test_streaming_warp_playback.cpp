@@ -1231,7 +1231,7 @@ struct SavedProject {
     test::TempDirectory folder{"prepared_channel", "project"};
     const std::filesystem::path projectPath = folder.path() / "saved.adi";
 
-    SavedProject(audio::WarpMode warpMode, int selected, bool otherAudible) {
+    SavedProject(audio::WarpMode warpMode, int selected, bool otherAudible, double transpose = 3) {
         const auto source = folder.path() / "source.wav";
         std::vector<float> pcm(inputFrames * 2);
         const auto channel = selected == 2 ? 1u : 0u;
@@ -1273,10 +1273,11 @@ struct SavedProject {
             const auto map = audio::writeWarpMap(std::array{WarpMarker{0,0}, WarpMarker{inputFrames,2*quarter}}, inputFrames);
             if (!map) throw std::runtime_error("write prepared channel-mode source map");
             SQLite::Statement warp(db, "INSERT INTO audio_clips(clip_id,media_id,src_len_frames,warp_enabled,warp_mode,warp_markers,"
-                                       "transpose_semis) VALUES(7,1,?,1,?,?,3)");
+                                       "transpose_semis) VALUES(7,1,?,1,?,?,?)");
             warp.bind(1, inputFrames);
             warp.bind(2, audio::warpModeName(warpMode));
             warp.bind(3, map.bytes.data(), static_cast<int>(map.bytes.size()));
+            warp.bind(4, transpose);
             warp.exec();
         }
         // A 120 BPM source at an authored 300 BPM has stretch ratio .4.
@@ -1334,9 +1335,14 @@ bool copiedLane(std::span<const StereoFrame> stereo, std::span<const StereoFrame
         return std::bit_cast<std::uint32_t>(copy.left) == expected && std::bit_cast<std::uint32_t>(copy.right) == expected;
     });
 }
+
+std::vector<StereoFrame> reflected(std::vector<StereoFrame> pcm) {
+    std::ranges::reverse(pcm);
+    return pcm;
+}
 }
 
-void forwardPreparedR3SelectedChannel() {
+void preparedR3SelectedChannel() {
     using namespace prepared_channel;
     {
         // One saved source keeps the media hash and resolved path throughout
@@ -1367,10 +1373,18 @@ void forwardPreparedR3SelectedChannel() {
         std::printf("prepared cache Left %s, Right %s\n",
                     leftKey.size()==1 ? leftKey.front().string().c_str() : "shared",
                     rightKey.size()==1 ? rightKey.front().string().c_str() : "shared");
-        auto reversed = stereo;
-        std::ranges::reverse(reversed);
-        check(copiedLane(reversed,project.hear(1,true),false) && copiedLane(reversed,project.hear(2,true),true) &&
-              cachedWaves() == afterRight, "prepared reverse keeps its historical Stereo recipe and selects the rendered lane");
+        check(bitEqual(reflected(stereo),project.hear(0,true)) &&
+              bitEqual(reflected(left),project.hear(1,true)) && bitEqual(reflected(right),project.hear(2,true)) &&
+              cachedWaves() == afterRight,
+              "pitched prepared reverse reflects each matching forward recipe without creating a new cache entry");
+    }
+    {
+        const SavedProject legacy(audio::WarpMode::Complex, 1, true, 0);
+        const auto reversed = reflected(legacy.hear(0));
+        const auto stereoCache = cachedWaves();
+        check(copiedLane(reversed,legacy.hear(1,true),false) && copiedLane(reversed,legacy.hear(2,true),true) &&
+              cachedWaves() == stereoCache,
+              "zero-transpose prepared reverse keeps its historical Stereo recipe and selects the rendered lane");
     }
     for (const auto mode : {audio::WarpMode::Complex, audio::WarpMode::ComplexPro}) {
         for (const int direction : {1,2}) {
@@ -1378,6 +1392,9 @@ void forwardPreparedR3SelectedChannel() {
             const auto selected = mixed.hear(direction);
             const auto reference = quiet.hear(direction);
             check(bitEqual(selected,reference), "changing the discarded WAV lane leaves selected prepared R3 PCM bit exact");
+            const auto reversed = mixed.hear(direction,true);
+            check(bitEqual(reversed,quiet.hear(direction,true)) && bitEqual(reversed,reflected(selected)),
+                  "changing the discarded WAV lane leaves reversed prepared R3 PCM bit exact");
             check(copiedLane(selected,selected,false) && std::ranges::any_of(selected, [](const auto& pair) {
                       return std::abs(pair.left) > 0.1f;
                   }), "prepared R3 duplicates the audible selected lane");
@@ -1510,7 +1527,7 @@ int main() {
         typedTempo("beats", 4 * framesPerBeat, 4);
         typedTempo("complex", 12 * 8192 + 64, 160);
         forwardR3SelectedChannel();
-        forwardPreparedR3SelectedChannel();
+        preparedR3SelectedChannel();
         r3UsesLocalTempoDomain();
         steadyTempo("beats", 120.0);
         steadyTempo("re-pitch", 100.0);
