@@ -13,7 +13,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 50
     env:
-      AUDIO_FILES_SOURCE: bf92a8e5deb5a4cf3ba415aff01150da5b8706e5
+      AUDIO_FILES_SOURCE: 38eb3fb8452699bf8cf3281ecb4461cdfe2eac15
       CXXFLAGS: /bigobj
       MSYS2_ENV_CONV_EXCL: CXXFLAGS
     defaults:
@@ -26,12 +26,12 @@ jobs:
           ref: ${{ env.AUDIO_FILES_SOURCE }}
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Fetch pinned dependencies
-        run: bash s/adi_daw/tools/fetch_external.sh --build-only
+        run: bash s/adi_daw/tools/fetch_external.sh --with-juce
       - name: Build and test with MSVC warnings as errors
         run: |
           set -euo pipefail
           test "$(git -C s rev-parse HEAD)" = "$AUDIO_FILES_SOURCE"
           build="C:/b/af-${GITHUB_RUN_ID}"
-          cmake -S s/adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=OFF -DADI_WITH_PD=ON -DADI_WERROR=ON -DADI_ACCEPTANCE=ON
-          cmake --build "$build" --parallel 4 --target adi_settings_tests adi_material_commands_tests adi_collect_export_tests adi_ui_document_tests
-          ctest --test-dir "$build" --output-on-failure --no-tests=error -R '^adi_(settings|material_commands|collect_export|ui_document)_tests$'
+          cmake -S s/adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_WERROR=ON -DADI_ACCEPTANCE=ON
+          cmake --build "$build" --parallel 4 --target adi_settings_tests adi_material_commands_tests adi_collect_export_tests adi_ui_document_tests adi_media_ops_tests adi_pending_waveform_tests adi_pending_arrangement_tests adi_wav_file_tests adi_app
+          ctest --test-dir "$build" --output-on-failure --no-tests=error -R '^adi_(settings|material_commands|collect_export|ui_document|media_ops|pending_waveform|pending_arrangement|wav_file)_tests$'
