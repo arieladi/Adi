@@ -250,8 +250,7 @@ public:
         std::error_code ec;
         const auto size = fs::file_size(p, ec);
         if (ec) throw DecodeError(DecodeProblem::Unreadable, display(p) + ": " + ec.message());
-        if (size > static_cast<std::uintmax_t>(INT_MAX))
-            throw DecodeError(DecodeProblem::Unsupported, display(p) + ": an Ogg file over 2 GiB");
+        checkSize(p,size);
         std::FILE* native=nullptr;
         fileIoPoint();
 #if defined(_WIN32)
@@ -264,21 +263,12 @@ public:
         native=std::fopen(p.c_str(),"rb");
 #endif
         file_.reset(native);
-        if(!file_)throw DecodeError(DecodeProblem::Unreadable,display(p)+": cannot open Ogg");
-        int error = 0;
-        stb_vorbis_info info{};
-        unsigned int length = 0;
-        {
-            const std::lock_guard<std::mutex> lock(stbVorbisTableLock());
-            vorbis_ = stb_vorbis_open_file_section(file_.get(),0,&error,nullptr,static_cast<unsigned int>(size));
-            if (vorbis_) {
-                info = stb_vorbis_get_info(vorbis_);
-                length = stb_vorbis_stream_length_in_samples(vorbis_);
-            }
-        }
-        if (!vorbis_) throw DecodeError(DecodeProblem::Corrupt, display(p) + ": not a readable Ogg Vorbis stream (stb_vorbis error " + std::to_string(error) + ")");
-        channels = static_cast<std::uint32_t>(info.channels); rate = info.sample_rate;
-        frames = length;
+        initialize(p,size);
+    }
+    VorbisDecoder(const fs::path& p, media::detail::NativeReadFile capture, std::uint64_t size)
+        : file_(std::move(capture)) {
+        checkSize(p,size);
+        initialize(p,size);
     }
     ~VorbisDecoder() override { stb_vorbis_close(vorbis_); }
     // Decoding packets never reads the CRC table. A future stb_vorbis_seek or
@@ -296,17 +286,41 @@ public:
         return done;
     }
 private:
-    struct Close {void operator()(std::FILE* file)const noexcept{if(file)std::fclose(file);}};
-    std::unique_ptr<std::FILE,Close> file_;
+    static void checkSize(const fs::path& path, std::uintmax_t bytes) {
+        if (bytes > static_cast<std::uintmax_t>(INT_MAX))
+            throw DecodeError(DecodeProblem::Unsupported, display(path) + ": an Ogg file over 2 GiB");
+    }
+    void initialize(const fs::path& p, std::uintmax_t size) {
+        if(!file_)throw DecodeError(DecodeProblem::Unreadable,display(p)+": cannot open Ogg");
+        int error = 0;
+        stb_vorbis_info info{};
+        unsigned int length = 0;
+        {
+            const std::lock_guard<std::mutex> lock(stbVorbisTableLock());
+            vorbis_ = stb_vorbis_open_file_section(file_.get(),0,&error,nullptr,static_cast<unsigned int>(size));
+            if (vorbis_) {
+                info = stb_vorbis_get_info(vorbis_);
+                length = stb_vorbis_stream_length_in_samples(vorbis_);
+            }
+        }
+        if (!vorbis_) throw DecodeError(DecodeProblem::Corrupt, display(p) + ": not a readable Ogg Vorbis stream (stb_vorbis error " + std::to_string(error) + ")");
+        channels = static_cast<std::uint32_t>(info.channels); rate = info.sample_rate;
+        frames = length;
+    }
+    media::detail::NativeReadFile file_;
     stb_vorbis* vorbis_ = nullptr;
 };
 
 /// Ogg holds Vorbis or FLAC; the first packet says which.
+bool oggIsFlac(std::istream& input) {
+    std::array<char, 34> header{};
+    input.read(header.data(), static_cast<std::streamsize>(header.size()));
+    return input.gcount() == static_cast<std::streamsize>(header.size()) &&
+        std::string_view(header.data() + 28, 5) == "\x7F" "FLAC";
+}
 bool oggIsFlac(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    std::array<char, 34> b{};
-    in.read(b.data(), static_cast<std::streamsize>(b.size()));
-    return in.gcount() == static_cast<std::streamsize>(b.size()) && std::string(b.data() + 28, 5) == "\x7F" "FLAC";
+    std::ifstream input(p, std::ios::binary);
+    return oggIsFlac(input);
 }
 
 std::unique_ptr<Decoder> openDecoder(const fs::path& p, SourceFormat f,bool scan=true) {
@@ -506,12 +520,26 @@ PcmOpenResult openCapturedPcmStream(const fs::path& path, const media::FileRevis
         input->clear();
         input->seekg(0);
         if (!*input) throw DecodeError(DecodeProblem::Unreadable,"cannot seek the captured PCM source");
+        const bool oggFlac=format==SourceFormat::Ogg && oggIsFlac(*input);
+        if (oggFlac) {
+            input->clear();
+            input->seekg(0);
+            if (!*input) throw DecodeError(DecodeProblem::Unreadable,"cannot seek the captured Ogg FLAC source");
+        }
         std::unique_ptr<Decoder> decoder;
         switch (format) {
         case SourceFormat::Flac: decoder=std::make_unique<FlacDecoder>(path,std::move(input)); break;
         case SourceFormat::Aiff: decoder=std::make_unique<WavDecoder>(path,std::move(input)); break;
         case SourceFormat::Mp3: decoder=std::make_unique<Mp3Decoder>(path,std::move(input)); break;
-        default: throw DecodeError(DecodeProblem::UnknownFormat,"captured source does not have a native FLAC, AIFF or MP3 reader");
+        case SourceFormat::Ogg:
+            if (oggFlac) decoder=std::make_unique<FlacDecoder>(path,std::move(input));
+            else {
+                auto file=media::detail::takeNativeReadFile(input,error);
+                if (!file) throw DecodeError(DecodeProblem::Unreadable,display(path)+": "+error.message());
+                decoder=std::make_unique<VorbisDecoder>(path,std::move(file),revision.size);
+            }
+            break;
+        default: throw DecodeError(DecodeProblem::UnknownFormat,"captured source does not have a supported native reader");
         }
         if (!decoder->channels || decoder->channels>kMaxDecodeChannels || !decoder->rate || decoder->rate>kMaxDecodeRate)
             throw DecodeError(DecodeProblem::Unsupported,"captured source has unsupported PCM dimensions");
