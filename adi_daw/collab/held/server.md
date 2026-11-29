@@ -55,14 +55,17 @@ MSVC `/WX`. The landing chain carries the application and tests.
 |---|---|---|---|---|---|
 | 2 | Main merge and app-owner check | `0afb1ce3c` | Merged `origin/main` through #850. The app's offline export retains both the hosting loader and main's output transaction, cancellation lease and plug-in hold-off. | MSVC `/WX` application and UI suites passed on the original published round-2 head `2f12c0124`. Exact merged native check is running. [Published round 2](https://github.com/arieladi/Adi/actions/runs/46277114550) · [Merged round 2](https://github.com/arieladi/Adi/actions/runs/46277561895) | Native exact check pending. |
 | 3 | Hosting authorization and refresh | `b60abe5ff2` | A single ledger transaction authorizes the load and determines its term. The owner publishes leases under the lock used by revoke and refresh. Unreadable ledgers end standing streams. The app uses a monotonic clock for its refresh interval. | Three assertions failed against the prior implementation. They pass with the fix, and an independently consumed This-time lease keeps streaming. Full strict Linux headless passed. | Native exact check pending. |
-| 3 | Real player loopback proof | `32ab100f46` | Added a named CTest for the unchanged player and a real CLAP module hosted in a second process. It uses an isolated test ledger and pairing store. | Linux Debug `/Werror` player and fixture CTests passed at the final chain head. Real render, 100 ms withheld reply, named disconnect, retained output and fallback measurements are below. | Native exact check pending. |
+| 3 | Real player loopback proof | `32ab100f46` | Added a named CTest for the unchanged player and a real CLAP module hosted in a second process. It uses an isolated test ledger and pairing store. | Linux Debug `-Werror` and native MSVC `/WX` player checks passed at the final chain head. Real render, 100 ms withheld reply, named disconnect, retained output and fallback measurements are below. | Ready for landing. |
 | 3 | Hosting consent isolation | `0dd4a44645` | The ledger binds a hosting grant to the sending app and exact transport, address and fingerprint. Recipients with the same identifiers on a different app or transport need approval. Grants from the earlier held implementation need approval again. | Four assertions failed against the prior scope. The strict final hosting suite passed all 82 assertions, consent passed 75, and admission passed 27. Full strict Linux headless passed. | Native exact check pending. |
 
 The final `0dd4a44645` Linux GCC Debug build passed with `ADI_WERROR=ON`,
 libstdc++ assertions, Pd and acceptance enabled. All **370 tests** selected
 by `ctest -LE performance` passed in 347.34 seconds, with zero skips. The
 six current validators and all four compiled SPEC layout checks passed.
-The exact native headless and player/app jobs are running. [Final native check](https://github.com/arieladi/Adi/actions/runs/46278583916)
+The exact final source also built the headless targets, `adi_app`, `adi_play`
+and its tests under native MSVC 19.52 `/WX`. Both native player CTests
+passed, including the real loopback gate in 7.55 seconds. Full native
+headless CTest is still running. [Final native check](https://github.com/arieladi/Adi/actions/runs/46278583916)
 
 ## The gate, where it stands
 
