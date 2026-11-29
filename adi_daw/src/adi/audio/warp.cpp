@@ -424,7 +424,7 @@ bool exactReverseTerminal(const ReverseTerminalSpan& span) noexcept {
         span.frames>0 && span.frames<=kReverseTerminalFrames && span.frames==span.outputFrames-span.first;
     if (!terminal) return false;
     const auto pageDistance=(span.outputFrames-1)/span.pageFrames-span.first/span.pageFrames;
-    return pageDistance==1 || (pageDistance==0 && unity && span.mode==WarpMode::Complex);
+    return pageDistance<=1;
 }
 }
 

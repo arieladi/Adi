@@ -2731,22 +2731,22 @@ void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change,st
     const auto trim=edit_plan::prepareTrim(*saved.store,scope,{7,{0,saved.tick(first)}},options);
     requireUnity(trim.ok && clip_edit::commitPrepared(*saved.store,trim).ok,"save the real reverse terminal Trim");
     const bool beyondLimit=visible>limit;
-    if (beyondLimit) {
+    if (beyondLimit || terminalPageTail) {
         SQLite::Statement row(saved.store->db(),
             "SELECT c.content_offset_ticks,c.length_ticks,a.src_start_frames,a.src_len_frames,a.warp_markers "
             "FROM clips c JOIN audio_clips a ON c.id=a.clip_id WHERE c.id=7");
-        requireUnity(row.executeStep(),"read the exact saved over-limit crop and original source");
+        requireUnity(row.executeStep(),"read the exact saved terminal crop and original source");
         const auto offset=projectFixedTempoFrame(row.getColumn(0).getInt64(),96000,120);
         const auto length=projectFixedTempoFrame(row.getColumn(1).getInt64(),96000,120);
         const auto savedSourceFrames=row.getColumn(3).getInt64();
-        requireUnity(savedSourceFrames==saved.windowFrames,"the over-limit Trim retains the original WAV range");
+        requireUnity(savedSourceFrames==saved.windowFrames,"the Trim retains the original WAV range");
         const auto packed=row.getColumn(4);
         const auto map=audio::readWarpMap({static_cast<const std::byte*>(packed.getBlob()),
                                          static_cast<std::size_t>(packed.getBytes())},saved.windowFrames);
-        requireUnity(offset && length && length->rounded==limit+1 && map && map.markers.size()==2 &&
+        requireUnity(offset && offset->rounded>0 && length && length->rounded==visible && map && map.markers.size()==2 &&
                      map.markers.front()==WarpMarker{0,0} &&
                      map.markers.back()==WarpMarker{savedSourceFrames,saved.tick(saved.renderedFrames)},
-                     "the persisted crop and endpoints differ from the admitted range by one frame");
+                     "the persisted crop has its expected length and original Warp endpoints");
         audio::WarpRenderPlan selector;
         selector.mode=mode;
         selector.outputRate=96000;
@@ -2755,9 +2755,12 @@ void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change,st
         selector.anchors={{0,0},{saved.windowFrames,saved.renderedFrames}};
         const auto crop=static_cast<std::uint64_t>(offset->rounded);
         const auto count=static_cast<std::uint64_t>(length->rounded);
-        requireUnity(!audio::reverseTerminalSpan(selector,96000,2,crop,count) &&
-                     audio::reverseTerminalSpan(selector,96000,2,crop+1,count-1).has_value(),
-                     "the saved over-limit aperture refuses while its one-frame-smaller twin qualifies");
+        requireUnity(!audio::reverseTerminalSpan(selector,96000,2,crop-1,count),
+                     "an otherwise matching crop one frame before natural End stays ordinary");
+        if (beyondLimit)
+            requireUnity(!audio::reverseTerminalSpan(selector,96000,2,crop,count) &&
+                         audio::reverseTerminalSpan(selector,96000,2,crop+1,count-1).has_value(),
+                         "the saved over-limit aperture refuses while its one-frame-smaller twin qualifies");
     }
     {
         auto& db=saved.store->db();
@@ -2794,7 +2797,7 @@ void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change,st
                  "the independent stereo reference has signed first and last frames and exclusive End");
     if (terminalPageTail) {
         const auto crop=saved.renderedFrames-visible;
-        requireUnity(crop%saved.pageFrames==117 && crop/saved.pageFrames==(saved.renderedFrames-1)/saved.pageFrames,
+        requireUnity(crop%saved.pageFrames>0 && crop/saved.pageFrames==(saved.renderedFrames-1)/saved.pageFrames,
                      "the whole saved terminal crop fits inside one existing page");
     } else if (visible==limit) {
         const auto seam=1+visible-(saved.renderedFrames%saved.pageFrames);
@@ -2888,8 +2891,9 @@ void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change,st
                      actual.graph().stats().published==publications+1 && !isPrepared(*actual.clips()),
                      "a later matching owner tick publishes the complete native terminal once");
         if (terminalPageTail)
-            requireUnity(actual.clips()->pageBytesCeiling()==saved.pageFrames*2*sizeof(float),
-                         "the adopted one-page terminal owns just one stereo page buffer");
+            requireUnity(actual.clips()->pageBytesCeiling()==saved.pageFrames*2*sizeof(float) &&
+                         actual.graph().currentGraph()->latencySamples()==0,
+                         "the adopted one-page terminal owns just one stereo page buffer without added latency");
         actual.clips()->stallForTest(true);
     }
     std::span<StereoFrame> audible=output;
@@ -2943,6 +2947,13 @@ void reverseTerminalOwnerTicks() {
     constexpr auto onePageTail=terminalVisibleLimit+117;
     reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,terminalVisibleLimit,false,onePageTail);
     reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::ReplaceBacking,terminalVisibleLimit,false,onePageTail);
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,terminalVisibleLimit,false,onePageTail);
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,terminalVisibleLimit+1,false,onePageTail);
+    // At 5:4, a 1,052-frame source tail puts 1,315 output frames on the last page.
+    constexpr std::uint32_t affineSourceTail=1052;
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,terminalFiveFourLimit,true,affineSourceTail);
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,terminalFiveFourLimit,true,affineSourceTail);
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,terminalFiveFourLimit+1,true,affineSourceTail);
 }
 }
 
