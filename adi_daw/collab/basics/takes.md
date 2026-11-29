@@ -34,3 +34,44 @@ Linux verification is pending the normal landing run. The Ubuntu SSH host timed 
 The day-one range edit clears its chosen extent and copies the audio found in that span. Selecting a wholly empty span is refused. The whole-pass choice replaces that pass's native extent. Audition follows the track's existing routing and Session clip ownership. These are the engine contracts for the sheet above.
 
 Please review the engine and data chain for the combined landing stack. The whole-pass and swipe interactions in the window follow the sheet.
+
+## 29 November — CT-02 and CT-04 take selection, save and names
+
+ADR-0272 d1 supersedes CT-05 above. New comps add no automatic edge fades. Authored fades use the existing trim and copy rules. Offline and driver fixtures check the PCM at the boundaries.
+
+Starting with the approved ADR-0247 take-lanes sheet, a primary click on a recorded audio clip
+chooses its full pass. A Draw Mode swipe previews the range while moving and installs it in the
+comp on release. Ordinary drag still selects a range, followed by Enter or Copy Selection to Main
+Lane. Escape, stale selection and zero-length moves do not write a comp edit. The existing take-lane
+audition controls play one take on that track and return to the comp when toggled off.
+
+Each changed choice is one captured splice. Its placed clips, names and source windows save in the
+project's main-lane rows. The save/reopen and fresh-history copy tests confirm the saved comp plays
+with those choices. A separate Undo test restores the prior comp. Raw takes retain their media
+references for collection. The comp has the names of its copied sources. The view has its existing
+selection highlight. The still-open sheet work is the lasting source highlight and its editable
+edge.
+
+Live and recovered audio pass clips get `Take 1`, `Take 2` and onward. New lane headers use the
+same label, while reused headers keep their names. Later recordings on a track skip names already
+in use. The shared WAV keeps its track-based name. Tests cover live and recovery, and two recordings
+on one track with a renamed header and clip, then Undo and Redo after reopen.
+
+Reserve: no new schema minor or op names are needed. The choice reuses `arranger.splice` and the
+recording uses the existing lane and clip ops. Win can record that reuse in the register.
+
+`basics/takes-chain` head `a1df8f0ad` includes the published MIDI recording chain `afb19944c`,
+main `39eb77ed8` and 1129c `e6454394c`. The Debug application and test binaries built with MSVC
+warnings as errors, using two jobs.
+
+The headless baseline did not commit the whole-pass click or the reverse swipe. On the take chain,
+all 552 focused Arrangement checks passed. All 356 recording-command checks and 1,246 document
+checks passed. The focused shell printed the same two 32-byte unfreed allocations at Debug CRT
+teardown on both the baseline and the take chain.
+
+The full shell suite passed in 390.53 seconds. The 35 targeted Windows suites all passed after
+rerunning the collection fixture with the current no-fade expectation. Its 161 checks passed,
+including the history-free comp and take-only source. The existing symlink cases were skipped
+because this Windows account lacks the link privilege. All three acceptance tests passed in
+432.98 seconds. Schema, op, parity and CI validators passed. Linux with DISPLAY unset remains for
+the landing run because the existing Linux SSH host is unreachable.
