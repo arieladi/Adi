@@ -80,6 +80,8 @@ public:
     static std::shared_ptr<ProjectFileLease> createShared(const std::filesystem::path&, std::error_code&) noexcept;
     static std::shared_ptr<ProjectFileLease> openExclusive(const std::filesystem::path&, std::error_code&) noexcept;
     FileIdentity identity() const noexcept;
+    // Refuses filesystems that cannot prove the bound file's creation time.
+    [[nodiscard]] std::optional<std::array<std::int64_t, 2>> birthTime(std::error_code&) const noexcept;
     const std::filesystem::path& path() const noexcept;
     // Remove a closed project under an exclusive lease if its revision still matches.
     bool removeExclusive(const FileRevision&, std::error_code&,

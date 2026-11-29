@@ -792,10 +792,13 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
                     (isEphemeralTransportNavigation(descriptor->name) ||
                      engine::isSessionLaunchOperation(descriptor->name) || descriptor->name == "session.setTrackArm");
             });
+        bool retirementStaged = false;
         if (!navigationOnly) {
             // ADR-0213: optional compaction owns its savepoint. A failure
             // reports a warning and the edit can still commit.
-            const auto retention = history_detail::tryCompactUndo(store_, retirement);
+            const auto* configured = retirement ? nullptr : store_.songTrashLedger();
+            const auto retention = history_detail::tryCompactUndo(
+                store_, retirement ? retirement : configured, configured ? &retirementStaged : nullptr);
             if (!retention.ok)
                 r.retentionWarning = "history compaction: " + retention.error;
             else if (retention.protectedHistory)
@@ -835,6 +838,10 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
         r.ok = true;
         if (!reqs.empty()) CapturedTransactionAccess::durable(reqs.front().capturedTransaction, r.txnId);
         delivery->publish(); // noexcept; observer failure cannot falsify SQL success
+        if (retirementStaged && !store_.dispatchSongTrash()) {
+            if (!r.retentionWarning.empty()) r.retentionWarning += '\n';
+            r.retentionWarning += "media retirement dispatch: " + store_.lastError();
+        }
         return r;
     } catch (const std::exception& e) {
         r.error = e.what();

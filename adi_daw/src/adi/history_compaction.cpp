@@ -291,17 +291,21 @@ UndoCompactionResult compactUndo(Store &store, const UndoRetentionPolicy &policy
 }
 namespace {
 UndoCompactionResult compactWithRetirement(Store& store, const UndoRetentionPolicy& policy,
-                                           const media::MediaRetirementLedger* retirement) {
+                                           const media::MediaRetirementLedger* retirement,
+                                           bool* retirementStaged = nullptr) {
     if (!retirement) return compactUndo(store, policy);
     auto& db = store.db();
-    const auto owned = retirement->load(db).owned;
-    if (owned.empty()) return compactUndo(store, policy);
+    const auto previous = retirement->load(db);
+    if (previous.owned.empty()) return compactUndo(store, policy);
     const auto before = media::referencedFiles(store);
     if (!before) throw std::runtime_error(before.error);
     auto result = compactUndo(store, policy);
     if (result.ok && result.removedOps > 0) {
         const auto after = media::referencedFiles(store);
-        retirement->stage(db, media::planMediaRetirement(before, after, owned));
+        const auto plan = media::planMediaRetirement(before, after, previous.owned);
+        retirement->stage(db, plan);
+        if (retirementStaged && !plan.candidates.empty())
+            *retirementStaged = retirement->load(db).pending.size() > previous.pending.size();
     }
     return result;
 }
@@ -317,16 +321,18 @@ UndoCompactionResult tryCompactUndo(Store& store) {
     return tryCompactUndo(store, nullptr);
 }
 
-UndoCompactionResult tryCompactUndo(Store& store, const media::MediaRetirementLedger* retirement) {
+UndoCompactionResult tryCompactUndo(Store& store, const media::MediaRetirementLedger* retirement,
+                                     bool* retirementStaged) {
     auto& db=store.db();UndoCompactionResult result;
     bool active=false;
+    bool staged = false;
     try{
         db.exec("SAVEPOINT adi_optional_compaction");active=true;
         const auto policy = undoPolicy(db);
         if (undoDefinitelyWithinBudget(db, policy)) {
             result.ok = true;
         } else {
-            result = compactWithRetirement(store, policy, retirement);
+            result = compactWithRetirement(store, policy, retirement, retirementStaged ? &staged : nullptr);
         }
         if(!result.ok){db.exec("ROLLBACK TO adi_optional_compaction");}
         db.exec("RELEASE adi_optional_compaction");active=false;
@@ -334,6 +340,7 @@ UndoCompactionResult tryCompactUndo(Store& store, const media::MediaRetirementLe
         if(active){db.exec("ROLLBACK TO adi_optional_compaction");db.exec("RELEASE adi_optional_compaction");}
         result={};result.error=error.what();
     }
+    if (retirementStaged) *retirementStaged = result.ok && staged;
     return result;
 }
 } // namespace adi::history_detail

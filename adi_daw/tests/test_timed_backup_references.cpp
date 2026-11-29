@@ -55,6 +55,26 @@ void backupProtectsMediaAfterBranchDrop() {
     const auto held = verifyMediaRetirement(folder, pending, present, roots);
     require(held.proof == RetirementProof::referenced && blake3FileWithRevision(file, {}).revision == digest.revision,
             "a backup-only reference preserves the verified original revision");
+
+    auto sidecar = backups.front().path;
+    sidecar += "-journal";
+    std::ofstream(sidecar, std::ios::binary) << "unrecovered backup sidecar";
+    require(Store::projectBackups(project, true).empty(), "the backup picker still hides unavailable backups");
+    const auto unavailable = timedBackupReferences(*song);
+    bool refused = false;
+    try {
+        (void)unavailable.roots();
+    } catch (const std::runtime_error&) {
+        refused = true;
+    }
+    require(!unavailable.error.empty() && refused && blake3FileWithRevision(file, {}).revision == digest.revision,
+            "an unavailable managed backup leaves retirement protection unproved");
+    fs::remove(sidecar);
+
+    const auto unrelatedPath = backups.front().path.parent_path() / "Song - unrelated.adi";
+    auto unrelated = Store::create(unrelatedPath, openError);
+    require(unrelated != nullptr, "create an ordinary project with a similar filename");
+    unrelated.reset();
     fs::remove(backups.front().path);
     const auto expired = timedBackupReferences(*song);
     require(expired.error.empty() && expired.backups.empty() &&

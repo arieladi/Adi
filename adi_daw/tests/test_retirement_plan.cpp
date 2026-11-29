@@ -5,6 +5,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/media/retirement_ledger.hpp"
 #include "adi/media/retirement_plan.hpp"
+#include "adi/media/song_trash_dispatch.hpp"
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -313,6 +314,78 @@ void compactingEditStagesDurableIntents() {
           "a successful outer commit durably queues the pruned owned revision exactly once");
 }
 
+void collectAfterArchivedMediaRetirement() {
+    Fixture f;
+    const MediaRetirementLedger ledger{compactionLedgerKey};
+    History history(*f.store);
+    const auto retired = f.publishAndImport("audio/retired.wav", 0.2f, 20, ledger);
+    const auto expired = history.takeSnapshot("Archived take", 10, 0);
+    require(expired.ok, expired.error);
+    const auto unlink = [&](std::int64_t id) {
+        OpRequest request;
+        request.opType = "media.unlink";
+        request.payload = {{"id", id}};
+        const auto result = OpJournal(*f.store).commit(request);
+        require(result.ok, result.error);
+    };
+    unlink(20);
+
+    const auto outside = f.tmp.path() / "outside.wav";
+    f.write(outside, -0.25f);
+    const auto imported = importMedia(*f.store, outside, 21, 0);
+    require(imported.ok, imported.error);
+    const auto kept = history.takeSnapshot("Kept outside take", 11, 0);
+    require(kept.ok, kept.error);
+    unlink(21);
+    require(f.rename().ok && f.rename().ok, "create current work without either take");
+    UndoRetentionPolicy policy;
+    policy.maxTransactions = 1;
+    const auto compacted = history.setUndoRetentionPolicy(policy);
+    require(compacted.ok && compacted.removedOps > 0, "archive both named points: " + compacted.error);
+    const auto timeline = history.readTimeline();
+    const auto oldPoint = std::ranges::find_if(timeline.snapshots, [&](const auto& point) {
+        return point.id == expired.id;
+    });
+    require(timeline.error.empty() && timeline.snapshots.size() == 2u &&
+            std::ranges::all_of(timeline.snapshots, [](const auto& point) { return point.storedStateHash.has_value(); }) &&
+            oldPoint != timeline.snapshots.end() && oldPoint->opSeq,
+            "both audio files live in archived history states");
+
+    const auto before = f.references();
+    require(history.removeSnapshot(expired.id).ok, "remove only the old archived name");
+    const auto plan = planMediaRetirement(before, f.references(), std::span(&retired, 1));
+    require(plan && plan.candidates.size() == 1u, "the remaining structural root no longer protects the retired WAV");
+    {
+        SQLite::Transaction writer(f.store->db());
+        ledger.stage(f.store->db(), plan);
+        writer.commit();
+    }
+    const std::chrono::sys_seconds now{std::chrono::seconds{123456}};
+    const auto moved = retireUnreachableSongMedia(*f.store, ledger, "TestVault", 5, {}, now);
+    require(moved.errors.empty() && moved.moved == 1u && !fs::exists(f.dir / retired.source.relativePath),
+            "the verified native vault move removes the old source path");
+    const auto listing = listSongTrash(f.store->db(), ledger, f.dir, "TestVault");
+    require(listing.entries.size() == 1u && listing.error.empty(), "keep the acknowledged retired WAV in the vault");
+    const auto archivedRootExists = [&] {
+        SQLite::Statement root(f.store->db(), "SELECT 1 FROM history_roots WHERE seq=?");
+        root.bind(1, *oldPoint->opSeq);
+        return root.executeStep();
+    };
+    require(archivedRootExists(), "the detached structural root is still physically present");
+
+    const auto collected = f.store->collectAllAndSave();
+    require(collected.ok, "collect ordinary reachable history after retirement: " + collected.error);
+    check(archivedRootExists() && fs::is_regular_file(listing.entries.front().storedPath),
+          "Collect leaves the detached structural root and its vault payload alone");
+    fs::rename(outside, f.tmp.path() / "outside.offline");
+    const auto restored = history.revertToSnapshot(kept.id, 12, History::StoredRestore::SessionReloadPrepared);
+    require(restored.ok, restored.error);
+    const auto row = mediaRow(f.store->db(), 21);
+    check(row.at("rel_path") == "audio/outside.wav" && row.at("abs_path_hint").is_null() &&
+          blake3File(f.dir / "audio" / "outside.wav").hex == row.at("hash_blake3").get<std::string>(),
+          "Collect still copies and rewrites the reachable archived WAV");
+}
+
 void proofsAndAliases() {
     Fixture f;
     f.write(relative);
@@ -369,6 +442,7 @@ int main() {
         compactionAndVeto();
         compactingEditStagesDurableIntents();
         proofsAndAliases();
+        collectAfterArchivedMediaRetirement();
     } catch (const std::exception& error) {
         check(false, error.what());
     }

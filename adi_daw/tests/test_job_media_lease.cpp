@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/media/job_media_lease.hpp"
+#include "adi/media/song_trash_dispatch.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/referenced_files.hpp"
 #include "adi/render/queue.hpp"
@@ -221,6 +222,9 @@ struct CaptureAdmissionProbe {
 
 void crossProcessProjectAdmission(const fs::path& self) {
     CaptureFixture f;
+    require(f.project->configureSongTrash({"TestVault", MediaRetirementLedger::forStore("tests.job-media-lease", *f.project),
+                                          admissionDomain, [](SongTrashRetirementJob) {}}),
+            "configure protected song before admitting an ordinary render");
     const auto* ownerFile = f.project->boundFileLease();
     require(ownerFile != nullptr, "capture the live Store's native identity");
     const auto identity = ownerFile->identity();
@@ -243,7 +247,7 @@ void crossProcessProjectAdmission(const fs::path& self) {
             "install the pre-read admission probe");
     const auto resetTrace = [&db](SQLite::Database*) { (void)sqlite3_trace_v2(db.getHandle(), 0, nullptr, nullptr); };
     std::unique_ptr<SQLite::Database, decltype(resetTrace)> trace(&db, resetTrace);
-    auto pinned = render::PinnedProject::capture(*f.project, admissionDomain);
+    auto pinned = render::PinnedProject::capture(*f.project);
     check(probe.sawRead && probe.protectedBeforeRead,
           "PinnedProject holds shared admission before its SQLite snapshot read");
     auto retained = pinned;
@@ -258,7 +262,7 @@ void crossProcessProjectAdmission(const fs::path& self) {
     db.exec("UPDATE project SET name='Ordinary SQLite write' WHERE id=1");
     probe.sawRead = false;
     bool refused = false;
-    try { (void)render::PinnedProject::capture(*f.project, admissionDomain); }
+    try { (void)render::PinnedProject::capture(*f.project); }
     catch (const fs::filesystem_error&) { refused = true; }
     check(refused && !probe.sawRead, "exclusive retirement refuses capture before SQLite reads the snapshot");
     bool imageLeft = false;

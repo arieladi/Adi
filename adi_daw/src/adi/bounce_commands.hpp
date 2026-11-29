@@ -36,6 +36,7 @@ class TrackBounce {
     friend TrackBounce prepareBounceInPlace(Store &, const InPlaceBounceOptions &, engine::DeviceLoader,
                                             render::Control);
     friend CommitResult commitTrackBounce(Store &, TrackBounce &, std::uint64_t, Actor);
+    friend CommitResult commitTrackBounce(Store &, TrackBounce &, std::uint64_t, Actor, MaterialPublicationObserver);
 };
 // Wet render placed Warp off on an audio sibling with the source's parent,
 // color and explicit Main destination. copyMixerSettings renders post-FX,
@@ -52,4 +53,6 @@ class TrackBounce {
                                                engine::DeviceLoader = {}, render::Control = {});
 [[nodiscard]] CommitResult commitTrackBounce(Store &, TrackBounce &, std::uint64_t documentGeneration,
                                              Actor = Actor::User);
+[[nodiscard]] CommitResult commitTrackBounce(Store &, TrackBounce &, std::uint64_t documentGeneration,
+                                             Actor, MaterialPublicationObserver);
 } // namespace adi::clip_edit

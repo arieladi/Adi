@@ -3,6 +3,7 @@
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/retirement_ledger.hpp"
+#include "adi/media/song_trash_dispatch.hpp"
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -36,10 +37,11 @@ struct Fixture {
     media::MediaRetirementLedger ledger{key};
     media::OwnedMediaRevision owned;
 
-    Fixture() {
+    explicit Fixture(bool configured = false) {
         StoreError error{};
         store = Store::createEmpty(root / "Song.adi", error);
         require(bool(store), "create fixture project");
+        if (configured) ledger = media::MediaRetirementLedger::forStore(key, *store);
         fs::create_directory(root / "audio");
         db().exec("INSERT INTO project(id,name) VALUES(1,'Original')");
         const auto stage = root / "stage.wav";
@@ -86,12 +88,24 @@ struct Fixture {
     }
 };
 
-void explicitCompaction(bool setPolicy) {
-    Fixture f;
+void explicitCompaction(bool setPolicy, bool configured) {
+    Fixture f(configured);
     History history(*f.store);
-    const std::string endpoint = setPolicy ? "setUndoRetentionPolicy" : "compactUndo";
+    std::string endpoint = setPolicy ? "setUndoRetentionPolicy" : "compactUndo";
+    if (configured) endpoint += " using the configured Store";
+    std::vector<media::SongTrashRetirementJob> queued;
+    if (configured) {
+        require(f.store->configureSongTrash({"FixtureTrash", f.ledger, 29, [&](auto job) {
+            StoreError openError{};
+            const auto observer = Store::open(f.store->path(), openError, true);
+            require(observer && f.ledger.forReopenedStore(*observer).load(observer->db()).pending.size() == 1,
+                    "compaction dispatch observes the committed intent");
+            queued.push_back(std::move(job));
+        }}), "capture one song retirement configuration for explicit compaction");
+    }
     UndoRetentionPolicy policy;
     const auto invoke = [&] {
+        if (configured) return setPolicy ? history.setUndoRetentionPolicy(policy) : history.compactUndo();
         return setPolicy ? history.setUndoRetentionPolicy(policy, f.ledger) : history.compactUndo(f.ledger);
     };
     const auto head = history.head();
@@ -103,7 +117,7 @@ void explicitCompaction(bool setPolicy) {
 
     const auto noChange = invoke();
     check(noChange.ok && noChange.removedOps == 0 && noChange.retention.transactions == count &&
-              f.refers() && f.ledger.load(f.db()).pending.empty() && f.untouched(),
+              f.refers() && f.ledger.load(f.db()).pending.empty() && f.untouched() && queued.empty(),
           endpoint + " no-op reports full retention counts and never stages a file");
 
     policy.maxTransactions = 2;
@@ -119,7 +133,7 @@ void explicitCompaction(bool setPolicy) {
           endpoint + " fails when the pending retirement write is vetoed");
     check(history.head() == head && OpJournal(*f.store).count() == count && history.readTimeline().baseSeq == base &&
               history_detail::undoPolicy(f.db()).maxTransactions == retainedLimit && f.refers() &&
-              f.ledger.load(f.db()).pending.empty() && f.untouched(),
+              f.ledger.load(f.db()).pending.empty() && f.untouched() && queued.empty(),
           endpoint + " veto rolls back policy, journal, checkpoint and retirement intent");
     if (vetoed.ok) return;
 
@@ -131,8 +145,10 @@ void explicitCompaction(bool setPolicy) {
               pending.front().source.relativePath == relative && pending.front().revision == f.owned.revision &&
               pending.front().source.blake3 == f.owned.source.blake3 && f.untouched(),
           endpoint + " commits compaction and its exact pending proof without moving the file");
+    check(queued.size() == (configured ? 1u : 0u), endpoint + " dispatches one job after committed compaction");
     const auto repeated = invoke();
-    check(repeated.ok && repeated.removedOps == 0 && f.ledger.load(f.db()).pending.size() == 1 && f.untouched(),
+    check(repeated.ok && repeated.removedOps == 0 && f.ledger.load(f.db()).pending.size() == 1 && f.untouched() &&
+              queued.size() == (configured ? 1u : 0u),
           endpoint + " repeated no-op retains one durable intent and the original waveform");
 }
 
@@ -152,7 +168,8 @@ void defaultDoesNotStage() {
 int main() {
     for (bool setPolicy : {false, true}) {
         try {
-            explicitCompaction(setPolicy);
+            explicitCompaction(setPolicy, false);
+            explicitCompaction(setPolicy, true);
         } catch (const std::exception& error) {
             check(false, error.what());
         }

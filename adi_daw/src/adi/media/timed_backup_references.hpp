@@ -12,6 +12,7 @@ struct BackupMediaInventories {
     std::vector<BackupMediaInventory> backups;
     std::string error;
 
+    // Throws when the backup inventory is incomplete.
     std::vector<MediaReferenceRoot> roots() const;
 };
 

@@ -418,6 +418,7 @@ struct ProjectDocument::TrackRenderWork {
     std::optional<std::int64_t> head;
     std::string label;
     std::shared_ptr<render::HeavyJobLease> lease;
+    std::shared_ptr<const media::MediaRetirementLedger> retirement;
     std::shared_ptr<render::HostDispatch> host = std::make_shared<render::HostDispatch>();
     std::future<Result> completion;
     std::optional<Result> ready;
@@ -425,6 +426,15 @@ struct ProjectDocument::TrackRenderWork {
     std::jthread worker;
 };
 namespace {
+clip_edit::MaterialPublicationObserver enrollOwnedPublication(const media::MediaRetirementLedger* retirement) {
+    if (!retirement) return {};
+    return [retirement](SQLite::Database& writer, const clip_edit::MaterialPublication& published) {
+        if (!retirement->recordPublication(writer,
+                {{published.relativePath, published.blake3}, published.revision}, published.delivery))
+            throw std::runtime_error("could not enroll the imported audio publication");
+    };
+}
+
 void appendSharedStorageWarning(const Store &store, std::string &warning) {
     if (!store.synchronizedLocation())
         return;
@@ -1700,6 +1710,19 @@ void ProjectDocument::configureFreezeTail(double seconds) noexcept {
         freezeTailSeconds_ = seconds;
 }
 
+void ProjectDocument::configureFreezeRecipeReuse(bool enabled) {
+    if (enabled) {
+        if (!freezeRecipeMemo_)
+            freezeRecipeMemo_ = std::make_shared<render::FreezeRecipeMemo>();
+    } else {
+        freezeRecipeMemo_.reset();
+    }
+}
+
+void ProjectDocument::configureTrackRenderRetirement(std::shared_ptr<const media::MediaRetirementLedger> ledger) {
+    trackRenderRetirement_ = std::move(ledger);
+}
+
 void ProjectDocument::configureTrackRenderDispatch(std::function<void(std::function<void()>)> post) {
     postTrackRenderHost_ = std::move(post);
 }
@@ -1784,6 +1807,10 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
         work->generation = work->source.editSequence();
         work->label = label;
         work->lease = std::move(lease);
+        work->retirement = trackRenderRetirement_;
+        if (!work->retirement)
+            if (const auto* ledger = store_->songTrashLedger())
+                work->retirement = std::make_shared<media::MediaRetirementLedger>(*ledger);
         render::Job job;
         job.project = store_->path();
         job.session.sampleRate = engineRate_;
@@ -1841,6 +1868,7 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
             [kind, path = std::move(job.project), head = work->head, host = work->host, lease = work->lease,
              pinned = std::move(pinned), post = postTrackRenderHost_,
              loader = renderLoader_, freezeSpec = std::move(freezeSpec), newTrack = std::move(newTrack),
+             memo = kind == TrackRenderKind::Freeze ? freezeRecipeMemo_ : nullptr,
              inPlace = std::move(inPlace), mediaId, now](std::stop_token stop) mutable -> TrackRenderWork::Result {
                 std::stop_callback stopWork(stop, [&] { lease->requestStop(); });
                 if (!render::lowerCurrentWorkerPriority())
@@ -1867,7 +1895,7 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
                 if (kind == TrackRenderKind::Freeze) {
                     const auto generation = freezeSpec.documentGeneration;
                     auto capture = render::captureFreezeAudio(*reader, std::move(freezeSpec), std::move(loader),
-                                                              std::move(control));
+                                                              std::move(control), std::move(memo));
                     if (!capture.ready())
                         return capture.error();
                     return freeze::prepareFreeze(*reader, std::move(capture), generation, mediaId, now);
@@ -1925,7 +1953,7 @@ void ProjectDocument::pollTrackRender() {
         if (freezeEdit) {
             if (freezeEdit->ready())
                 failure = ops_.commitPrepared([&](Store &s, Actor) {
-                    return freeze::commitFreeze(s, *freezeEdit, work.generation);
+                    return freeze::commitFreeze(s, *freezeEdit, work.generation, {}, work.retirement.get());
                 }).error;
             else
                 failure = freezeEdit->error();
@@ -1933,7 +1961,8 @@ void ProjectDocument::pollTrackRender() {
             auto &bounce = std::get<clip_edit::TrackBounce>(prepared);
             if (bounce.ready())
                 failure = ops_.commitPrepared([&](Store &s, Actor actor) {
-                    return clip_edit::commitTrackBounce(s, bounce, work.generation, actor);
+                    return clip_edit::commitTrackBounce(s, bounce, work.generation, actor,
+                                                        enrollOwnedPublication(work.retirement.get()));
                 }).error;
             else
                 failure = bounce.error();
@@ -3215,7 +3244,7 @@ clip_edit::MaterialEdit ProjectDocument::prepareMaterialBatch(MaterialBatchJob j
     }
 }
 bool ProjectDocument::commitMaterialBatch(clip_edit::MaterialEdit &material, const MaterialBatchJob &job) {
-    return commitMaterialBatchImpl(material, job, nullptr);
+    return commitMaterialBatchImpl(material, job, store_->songTrashLedger());
 }
 bool ProjectDocument::commitMaterialBatch(clip_edit::MaterialEdit &material, const MaterialBatchJob &job,
                                             const media::MediaRetirementLedger &retirement) {
@@ -3234,13 +3263,7 @@ bool ProjectDocument::commitMaterialBatchImpl(clip_edit::MaterialEdit &material,
         return false;
     }
     const auto result = ops_.commitPrepared(material.edit.requests, [&](Store &store, Actor actor) {
-        if (!retirement) return clip_edit::commitMaterial(store, material, actor);
-        return clip_edit::commitMaterial(store, material, actor,
-            [retirement](SQLite::Database &writer, const clip_edit::MaterialPublication &published) {
-                if (!retirement->recordPublication(writer,
-                        {{published.relativePath, published.blake3}, published.revision}, published.delivery))
-                    throw std::runtime_error("could not enroll the imported audio publication");
-            });
+        return clip_edit::commitMaterial(store, material, actor, enrollOwnedPublication(retirement));
     });
     if (!result) {
         error_ = result.stale ? "The project changed while the drop was being prepared: drop the files again."

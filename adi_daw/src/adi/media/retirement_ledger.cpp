@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/media/retirement_ledger.hpp"
+#include "adi/store.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
@@ -120,18 +121,32 @@ std::vector<OwnedMediaRevision> decodeClaims(const Json& values) {
     return claims;
 }
 
-} // namespace
-
-MediaRetirementLedger::MediaRetirementLedger(std::string metadataKey) : key_(std::move(metadataKey)) {
-    if (key_.empty() || key_.find('\0') != std::string::npos)
-        throw std::invalid_argument("media retirement ledger requires a distinct metadata key");
+std::optional<Json> readImage(SQLite::Database& db, const std::string& key) {
+    SQLite::Statement query(db, "SELECT value FROM main.adi_meta WHERE key=?");
+    query.bind(1, key);
+    if (!query.executeStep()) return {};
+    return Json::parse(query.getColumn(0).getString());
 }
 
-MediaRetirementLedgerState MediaRetirementLedger::load(SQLite::Database& db) const {
-    SQLite::Statement query(db, "SELECT value FROM adi_meta WHERE key=?");
-    query.bind(1, key_);
-    if (!query.executeStep()) return {};
-    const auto image = Json::parse(query.getColumn(0).getString());
+Json authorityToken(const FileIdentity& identity, const std::array<std::int64_t, 2>& birth) {
+    return Json::array({static_cast<unsigned>(identity.scheme), identity.volume, identity.file, identity.fileHigh, birth});
+}
+
+Json* scopeOf(Json& image, const Json& authority) {
+    if (!image.is_array() || image.size() != 2 || unsignedInteger(image[0]) != 3 || !image[1].is_array())
+        throw std::runtime_error("retirement requires a native-bound ledger; existing metadata was left intact");
+    Json* result = nullptr;
+    for (auto& scope : image[1]) {
+        if (!scope.is_array() || scope.size() != 2 || !scope[0].is_array() || scope[0].size() != 5)
+            throw std::runtime_error("invalid media retirement authority");
+        if (scope[0] != authority) continue;
+        if (result) throw std::runtime_error("duplicate media retirement authority");
+        result = &scope[1];
+    }
+    return result;
+}
+
+MediaRetirementLedgerState decodeImage(const Json& image) {
     if (!image.is_array() || image.empty())
         throw std::runtime_error("unsupported media retirement ledger");
     const auto version = unsignedInteger(image[0]);
@@ -146,7 +161,60 @@ MediaRetirementLedgerState MediaRetirementLedger::load(SQLite::Database& db) con
             version == 2 ? decodeReceipts(image[3]) : std::vector<MediaRetirementMoveReceipt>{}};
 }
 
+} // namespace
+
+MediaRetirementLedger::MediaRetirementLedger(std::string metadataKey) : key_(std::move(metadataKey)) {
+    if (key_.empty() || key_.find('\0') != std::string::npos)
+        throw std::invalid_argument("media retirement ledger requires a distinct metadata key");
+}
+
+MediaRetirementLedger MediaRetirementLedger::forStore(std::string metadataKey, const Store& song) {
+    if (!song.db_ || !song.fileLease_)
+        throw std::runtime_error("media retirement requires a Store with a native database");
+    const auto& lease = song.fileLease_;
+    std::error_code error;
+    const auto birth = lease->birthTime(error);
+    if (!birth) throw fs::filesystem_error("cannot prove the retirement database's creation time", lease->path(), error);
+    MediaRetirementLedger result(std::move(metadataKey));
+    result.authority_ = Authority{song.db_.get(), lease, lease->identity(), *birth};
+    result.checkAuthority(*song.db_);
+    return result;
+}
+
+MediaRetirementLedger MediaRetirementLedger::forReopenedStore(const Store& song) const {
+    if (!authority_) return *this;
+    auto reopened = forStore(key_, song);
+    if (reopened.authority_->identity != authority_->identity || reopened.authority_->birth != authority_->birth)
+        throw std::runtime_error("reopened media retirement database has a different native authority");
+    return reopened;
+}
+
+void MediaRetirementLedger::checkAuthority(SQLite::Database& db) const {
+    if (!authority_) return;
+    const auto lease = authority_->lease.lock();
+    if (!lease || &db != authority_->database)
+        throw std::runtime_error("media retirement ledger belongs to a different database connection");
+    std::error_code error;
+    if (lease->birthTime(error) != authority_->birth)
+        throw std::runtime_error("media retirement database was replaced or its creation time could not be proved");
+#if !defined(_WIN32)
+    int moved = 0;
+    if (sqlite3_file_control(db.getHandle(), "main", SQLITE_FCNTL_HAS_MOVED, &moved) != SQLITE_OK || moved)
+        throw std::runtime_error("SQLite no longer holds the database bound to this retirement ledger");
+#endif
+}
+
+MediaRetirementLedgerState MediaRetirementLedger::load(SQLite::Database& db) const {
+    checkAuthority(db);
+    auto image = readImage(db, key_);
+    if (!image) return {};
+    if (!authority_) return decodeImage(*image);
+    const auto* attached = scopeOf(*image, authorityToken(authority_->identity, authority_->birth));
+    return attached ? decodeImage(*attached) : MediaRetirementLedgerState{};
+}
+
 void MediaRetirementLedger::save(SQLite::Database& db, const MediaRetirementLedgerState& state) const {
+    checkAuthority(db);
     auto owned = Json::array();
     auto pending = Json::array();
     auto acknowledged = Json::array();
@@ -155,10 +223,19 @@ void MediaRetirementLedger::save(SQLite::Database& db, const MediaRetirementLedg
     for (const auto& receipt : state.acknowledged)
         acknowledged.push_back(Json::array({utf8(receipt.storedRelativePath),
                                            encode({receipt.source, receipt.storedRevision})}));
-    SQLite::Statement update(db, "INSERT INTO adi_meta(key,value) VALUES(?,?) "
+    auto image = Json::array({2, std::move(owned), std::move(pending), std::move(acknowledged)});
+    if (authority_) {
+        auto stored = readImage(db, key_);
+        if (!stored) stored = Json::array({3U, Json::array()});
+        const auto token = authorityToken(authority_->identity, authority_->birth);
+        if (auto* active = scopeOf(*stored, token)) *active = std::move(image);
+        else (*stored)[1].push_back(Json::array({token, std::move(image)}));
+        image = std::move(*stored);
+    }
+    SQLite::Statement update(db, "INSERT INTO main.adi_meta(key,value) VALUES(?,?) "
                                  "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
     update.bind(1, key_);
-    update.bind(2, Json::array({2, std::move(owned), std::move(pending), std::move(acknowledged)}).dump());
+    update.bind(2, image.dump());
     update.exec();
 }
 

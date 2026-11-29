@@ -34,7 +34,16 @@ class Database;
 }
 
 namespace adi {
-namespace media { struct CollectionControl; struct FileIdentity; class ProjectFileLease; }
+namespace media {
+struct CollectionControl;
+struct FileIdentity;
+class MediaRetirementLedger;
+struct MediaReferenceRoot;
+class ProjectFileLease;
+struct SongTrashConfiguration;
+struct SongTrashListing;
+struct SongTrashRemoval;
+}
 class Store;
 namespace ui { class ProjectDocument; }
 namespace control { [[nodiscard]] std::string projectFileConsentBinding(const Store&); }
@@ -207,6 +216,8 @@ public:
     /// Managed copies for this project, newest first. Missing folders have no copies.
     [[nodiscard]] static std::vector<ProjectBackup> projectBackups(const std::filesystem::path& project,
                                                                    bool requireSourceIdentity = false);
+    /// A protection inventory must be complete. Throws if it cannot inspect a potential backup.
+    [[nodiscard]] static std::vector<ProjectBackup> projectBackupsForProtection(const std::filesystem::path& project);
     [[nodiscard]] static StoreFileResult restoreProjectBackup(const std::filesystem::path& project,
                                                              const std::filesystem::path& backup,
                                                              std::filesystem::path& restored, std::stop_token = {},
@@ -257,6 +268,17 @@ public:
     [[nodiscard]] const std::filesystem::path& path() const { return path_; }
     /// The native binding of the open Store, borrowed on its owner thread.
     [[nodiscard]] const media::ProjectFileLease* boundFileLease() const noexcept { return fileLease_.get(); }
+
+    // Owner-only, explicit opt-in for this open native song. Save As and reopening
+    // require a new opt-in. The configuration never chooses a key or a folder.
+    [[nodiscard]] bool configureSongTrash(media::SongTrashConfiguration);
+    [[nodiscard]] const media::MediaRetirementLedger* songTrashLedger() const noexcept;
+    [[nodiscard]] std::optional<std::uint32_t> songTrashAdmissionDomain() const noexcept;
+    // After an edit commits, enqueue pending work. Admission and current
+    // reference checks run in the bound job. Failure retains the durable intent.
+    [[nodiscard]] bool dispatchSongTrash();
+    [[nodiscard]] media::SongTrashListing listSongTrash();
+    [[nodiscard]] media::SongTrashRemoval emptySongTrash(std::span<const media::MediaReferenceRoot> otherRoots);
     [[nodiscard]] int schemaMajor() const { return major_; }
     [[nodiscard]] int schemaMinor() const { return minor_; }
     /// The minor the file had before this open upgraded it; nullopt when no
@@ -350,6 +372,7 @@ private:
                                                       const std::shared_ptr<media::ProjectFileLease>&);
     friend class StoreFileSave;
     friend class ui::ProjectDocument;
+    friend class media::MediaRetirementLedger;
     friend StoreFileResult backup::prepare(Store&, std::int64_t, backup::Job&);
     [[nodiscard]] bool beginFileExport();
     void endFileExport() noexcept;
@@ -388,6 +411,7 @@ private:
     std::string clientLabel_;
     std::filesystem::path upgradeBackup_;
     std::optional<OpeningHistoryPoint> openingHistory_;
+    std::shared_ptr<const media::SongTrashConfiguration> songTrash_;
 };
 
 // --- upgrading an older 1.x file (ADR-0144, SPEC §11) -------------------------

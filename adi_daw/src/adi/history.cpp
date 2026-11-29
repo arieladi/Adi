@@ -928,9 +928,14 @@ History::Result History::removeSnapshot(std::int64_t id) {
         result.error = "project is open read-only";
         return result;
     }
+    const auto* retirement = store_.songTrashLedger();
+    bool retirementStaged = false;
     try {
         auto &db = store_.db();
         SQLite::Transaction transaction(db);
+        const auto previous = retirement ? retirement->load(db) : media::MediaRetirementLedgerState{};
+        const auto before = previous.owned.empty() ? media::ReferencedFilesResult{} : media::referencedFiles(store_);
+        if (!before) throw std::runtime_error(before.error);
         SQLite::Statement remove(db, "DELETE FROM history_snapshots WHERE id=?");
         remove.bind(1, id);
         if (remove.exec() != 1) {
@@ -938,16 +943,27 @@ History::Result History::removeSnapshot(std::int64_t id) {
             return result;
         }
         history_detail::clearDailyReference(db, id);
+        if (retirement && !previous.owned.empty()) {
+            const auto after = media::referencedFiles(store_);
+            const auto plan = media::planMediaRetirement(before, after, previous.owned);
+            retirement->stage(db, plan);
+            if (!plan.candidates.empty())
+                retirementStaged = retirement->load(db).pending.size() > previous.pending.size();
+        }
         transaction.commit();
         result.ok = true;
     } catch (const std::exception &error) {
         result.error = error.what();
     }
+    if (result.ok && retirementStaged) (void)store_.dispatchSongTrash();
     return result;
 }
 
 History::Result History::dropBranch(std::int64_t branchId) {
-    return dropBranchImpl(branchId, nullptr);
+    const auto* retirement = store_.songTrashLedger();
+    auto result = dropBranchImpl(branchId, retirement);
+    if (result.ok && retirement) (void)store_.dispatchSongTrash();
+    return result;
 }
 
 History::Result History::dropBranch(std::int64_t branchId, const media::MediaRetirementLedger& retirement) {
@@ -1176,14 +1192,20 @@ Payload checkpointAt(Store &store, std::optional<std::int64_t> seq) {
 }
 } // namespace history_detail
 UndoCompactionResult History::setUndoRetentionPolicy(const UndoRetentionPolicy &policy) {
-    return compactUndoImpl(&policy, nullptr);
+    const auto* retirement = store_.songTrashLedger();
+    auto result = compactUndoImpl(&policy, retirement);
+    if (result.ok && result.removedOps > 0 && retirement) (void)store_.dispatchSongTrash();
+    return result;
 }
 UndoCompactionResult History::setUndoRetentionPolicy(const UndoRetentionPolicy &policy,
                                                       const media::MediaRetirementLedger& retirement) {
     return compactUndoImpl(&policy, &retirement);
 }
 UndoCompactionResult History::compactUndo() {
-    return compactUndoImpl(nullptr, nullptr);
+    const auto* retirement = store_.songTrashLedger();
+    auto result = compactUndoImpl(nullptr, retirement);
+    if (result.ok && result.removedOps > 0 && retirement) (void)store_.dispatchSongTrash();
+    return result;
 }
 UndoCompactionResult History::compactUndo(const media::MediaRetirementLedger& retirement) {
     return compactUndoImpl(nullptr, &retirement);

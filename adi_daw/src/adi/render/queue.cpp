@@ -1097,7 +1097,7 @@ void sweepPinnedCopies(const fs::path& folder) noexcept {
 } // namespace
 
 std::shared_ptr<const PinnedProject> PinnedProject::capture(Store& live) {
-    return captureImpl(live, std::nullopt);
+    return captureImpl(live, live.songTrashAdmissionDomain());
 }
 
 std::shared_ptr<const PinnedProject> PinnedProject::capture(Store& live, std::uint32_t admissionDomain) {

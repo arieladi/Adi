@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/render/queue.hpp"
+#include <array>
+#include <mutex>
 namespace adi::render {
 struct FreezeCaptureSpec {
     std::vector<std::int64_t> tracks;
@@ -20,6 +22,15 @@ struct FrozenStreamCapture {
     bool wholeGroup = false;
     std::vector<engine::OfflineSourceInfo> contributors{};
 };
+struct FreezeRecipeKey {
+    std::string hex;
+    friend bool operator==(const FreezeRecipeKey&, const FreezeRecipeKey&) = default;
+};
+// Deterministic, typed key from already captured source facts. Runtime identities
+// describe what actually loaded. Call after checking the capture format/range.
+[[nodiscard]] FreezeRecipeKey freezeRecipeKey(const FreezeCaptureSpec&,
+                                             std::span<const FrozenStreamCapture>);
+class FreezeRecipeMemo;
 class FreezeAudioCapture {
   public:
     [[nodiscard]] bool ready() const noexcept;
@@ -33,13 +44,18 @@ class FreezeAudioCapture {
     [[nodiscard]] const std::filesystem::path &directory() const noexcept;
     [[nodiscard]] const std::string &sourceFile() const noexcept;
     [[nodiscard]] std::optional<std::int64_t> sourceHead() const noexcept;
+    [[nodiscard]] bool reusedKeptWavs() const noexcept;
+    // Freeze commit calls this only after the journal transaction succeeds.
+    // A missing advisory record never impairs a committed freeze.
+    void rememberCommittedRecipe(Store&) const noexcept;
 
   private:
     struct Data;
     std::shared_ptr<Data> data_;
     std::string error_;
     bool cancelled_ = false;
-    friend FreezeAudioCapture captureFreezeAudio(Store &, FreezeCaptureSpec, engine::DeviceLoader, Control);
+    friend FreezeAudioCapture captureFreezeAudio(Store &, FreezeCaptureSpec, engine::DeviceLoader, Control,
+                                                 std::shared_ptr<FreezeRecipeMemo>);
 };
 // Document owner/worker only, not the audio driver. One immutable SQLite backup
 // (including WAL), one loaded Session, one processing pass for all tap streams.
@@ -47,4 +63,26 @@ class FreezeAudioCapture {
 // project operation is committed and no public destination is replaced.
 [[nodiscard]] FreezeAudioCapture captureFreezeAudio(Store &, FreezeCaptureSpec, engine::DeviceLoader = {},
                                                     Control = {});
+// Opt-in proof for the caller's most recent committed Freeze recipe. Each
+// prospective hit is reverified and copied into normal private capture files.
+[[nodiscard]] FreezeAudioCapture captureFreezeAudio(Store &, FreezeCaptureSpec, engine::DeviceLoader, Control,
+                                                    std::shared_ptr<FreezeRecipeMemo>);
+
+class FreezeRecipeMemo {
+  private:
+    struct KeptMedia {
+        std::int64_t id = 0;
+        std::string hash;
+    };
+    struct Record {
+        FreezeRecipeKey key;
+        std::string sourceFile, projectUuid;
+        std::vector<std::array<KeptMedia, 2>> taps;
+    };
+    std::mutex mutex_;
+    std::optional<Record> last_;
+    friend class FreezeAudioCapture;
+    friend FreezeAudioCapture captureFreezeAudio(Store &, FreezeCaptureSpec, engine::DeviceLoader, Control,
+                                                 std::shared_ptr<FreezeRecipeMemo>);
+};
 } // namespace adi::render

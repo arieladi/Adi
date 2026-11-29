@@ -422,7 +422,7 @@ void catalogueSettings(std::vector<Setting>& r) {
                        "Always copies into the song folder and is the default. Never uses the "
                        "original file in place. Ask offers the choice on import (ADR-0271, ADR-0272).",
                        {"always", "ask", "never"}, "always"));
-    r.push_back(ranged("files.trashPurgeDays", Type::Int, ff, "Empty song trash after days",
+    r.push_back(ranged("files.trashPurgeDays", Type::Int, "", "Empty song trash after days",
                        "Remove song trash entries older than this many days. Zero disables automatic removal.",
                        0, 0, (std::numeric_limits<int>::max)()));
     r.push_back(choice("files.openOnStart", ff, "Open on start",

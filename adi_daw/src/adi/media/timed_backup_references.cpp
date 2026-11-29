@@ -8,6 +8,7 @@
 namespace adi::media {
 
 std::vector<MediaReferenceRoot> BackupMediaInventories::roots() const {
+    if (!error.empty()) throw std::runtime_error(error);
     std::vector<MediaReferenceRoot> result;
     for (const auto& backup : backups) result.push_back({backup.folder, std::cref(backup.files)});
     return result;
@@ -21,7 +22,7 @@ BackupMediaInventories timedBackupReferences(const Store& project, std::stop_tok
         };
         checkStop();
         BackupMediaInventories result;
-        for (const auto& backup : Store::projectBackups(project.path(), true)) {
+        for (const auto& backup : Store::projectBackupsForProtection(project.path())) {
             checkStop();
             std::error_code pathError;
             if (readFileRevision(backup.path, pathError) != backup.revision)

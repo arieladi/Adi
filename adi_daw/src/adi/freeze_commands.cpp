@@ -9,8 +9,10 @@
 #include "adi/freeze_groups.hpp"
 #include "adi/freeze_state.hpp"
 #include "adi/media/blake3.hpp"
+#include "adi/media/history_owned_media.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/media/published_rollback.hpp"
 #include "adi/media/retirement_ledger.hpp"
 #include "adi/render/private_copy.hpp"
 #include "adi/row_capture.hpp"
@@ -21,6 +23,7 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 namespace adi::freeze {
@@ -30,9 +33,16 @@ struct FreezeFiles {
         fs::path source, target;
         std::string hash;
     };
+    struct RetainedFile {
+        std::int64_t mediaId;
+        fs::path path;
+        std::string hash;
+        media::FileRevision revision;
+    };
     render::FreezeAudioCapture capture;
     std::vector<OpRequest> requests;
     std::vector<File> files;
+    std::vector<RetainedFile> retained;
     bool committed = false;
 };
 bool FreezeEdit::ready() const noexcept {
@@ -65,11 +75,37 @@ OpRequest request(std::int64_t id, const Payload &before, const Payload &after, 
     q.targetId = id;
     return q;
 }
-void destination(OpRequest &request, const fs::path &file, Store &store) {
+void destination(OpRequest &request, const fs::path &file, const fs::path& root) {
     auto &paths = request.payload.at(request.opType == "media.import" ? "row" : "paths");
-    paths["rel_path"] = media::pathUtf8(file.lexically_relative(media::projectFolder(store)));
+    paths["rel_path"] = media::pathUtf8(file.lexically_relative(root));
     paths["abs_path_hint"] = media::pathUtf8(file);
     paths["missing"] = 0;
+}
+fs::path ownedPath(const fs::path& root, const fs::path& path) {
+    if (path.empty()) return {};
+    std::error_code error;
+    const auto canonical = fs::canonical(path, error);
+    if (error || !fs::is_regular_file(canonical, error) || error) return {};
+    const auto relative = canonical.lexically_relative(root);
+    if (relative.empty() || relative.has_root_path() || relative == "." || *relative.begin() == "..") return {};
+    return canonical;
+}
+
+fs::path boundOwnedPath(const fs::path& root, const Payload& row) {
+    if (row.at("missing") != 0 || !row.at("rel_path").is_string()) return {};
+    const auto relative = media::pathFromUtf8(row.at("rel_path").get<std::string>());
+    if (relative.empty() || relative.has_root_path()) return {};
+    return ownedPath(root, root / relative);
+}
+
+std::optional<FreezeFiles::RetainedFile> retainOwnedFile(
+    const fs::path& root, const fs::path& candidate, std::int64_t id, const std::string& hash, std::stop_token stop) {
+    const auto path = ownedPath(root, candidate);
+    if (path.empty()) return {};
+    const auto verified = media::blake3FileWithRevision(path, stop);
+    if (!verified.hash || verified.hash.hex != hash || !verified.revision || ownedPath(root, path) != path)
+        return {};
+    return FreezeFiles::RetainedFile{id, path, hash, *verified.revision};
 }
 } // namespace
 FreezeEdit prepareFreeze(Store &store, render::FreezeAudioCapture capture, std::uint64_t generation,
@@ -93,6 +129,7 @@ FreezeEdit prepareFreeze(Store &store, render::FreezeAudioCapture capture, std::
         const auto plan = engine::planGraph(model);
         if (!plan.problems.empty() || !model.problems.empty())
             throw std::runtime_error("freeze requires a fully resolved project");
+        const auto root = fs::canonical(media::projectFolder(store));
         std::map<std::string, std::int64_t> mediaByHash;
         for (const auto &stream : files->capture.streams()) {
             const auto id = stream.track;
@@ -154,15 +191,29 @@ FreezeEdit prepareFreeze(Store &store, render::FreezeAudioCapture capture, std::
                     throw std::runtime_error(imported.error);
                 mediaIds[point] = imported.mediaId;
                 mediaByHash.emplace(hash.hex, imported.mediaId);
-                const auto target = media::projectFolder(store) / ("freeze-" + hash.hex + ".wav");
+                const auto stop = files->capture.stopToken();
+                const auto active = imported.existing ? boundOwnedPath(root, media::mediaRow(store.db(), imported.mediaId))
+                                                      : fs::path{};
+                auto retained = retainOwnedFile(root, active, imported.mediaId, hash.hex, stop);
+                if (!retained) {
+                    const auto historical = media::findOwnedMediaInHistory(store, hash.hex, stop);
+                    retained = retainOwnedFile(root, historical, imported.mediaId, hash.hex, stop);
+                }
+                if (stop.stop_requested()) throw std::runtime_error("freeze preparation cancelled");
+                const auto target = retained ? retained->path : root / ("freeze-" + hash.hex + ".wav");
+                if (retained && retained->path == active && mediaRequest.opType.empty()) {
+                    files->retained.push_back(std::move(*retained));
+                    continue;
+                }
                 if (imported.existing) {
                     mediaRequest.opType = "media.relink";
                     mediaRequest.payload = {
                         {"id", imported.mediaId}, {"hash", hash.hex}, {"paths", Payload::object()}};
                 }
-                destination(mediaRequest, target, store);
+                destination(mediaRequest, target, root);
                 files->requests.push_back(std::move(mediaRequest));
-                files->files.push_back({source, target, hash.hex});
+                if (retained) files->retained.push_back(std::move(*retained));
+                else files->files.push_back({source, target, hash.hex});
             }
             for (const auto &clip : engine::timelineClips(model))
                 if (scoped.contains(clip.trackId)) {
@@ -240,10 +291,24 @@ CommitResult commitFreeze(Store &store, FreezeEdit &prepared, std::uint64_t gene
     }
     options.expectHead.emplace(files->capture.sourceHead());
     const auto previous = options.beforeCommit;
-    std::vector<fs::path> created;
+    media::detail::PublishedRollback rollback;
+    rollback.files.reserve(files->files.size());
     options.beforeCommit = [&](SQLite::Database &db, std::int64_t txn, std::string &error) {
         if (previous && !previous(db, txn, error))
             return false;
+        if (!files->retained.empty()) {
+            const auto root = fs::canonical(media::projectFolder(db));
+            for (const auto& file : files->retained) {
+                const auto current = media::mediaRow(db, file.mediaId);
+                const auto verified = media::blake3FileAtRevision(file.path, file.revision, files->capture.stopToken());
+                if (current.at("hash_blake3").get<std::string>() != file.hash ||
+                    !verified.hash || verified.hash.hex != file.hash || verified.revision != file.revision ||
+                    boundOwnedPath(root, current) != file.path) {
+                    error = "retained freeze audio changed before commit";
+                    return false;
+                }
+            }
+        }
         for (std::size_t i = 0; i < files->files.size(); ++i) {
             if (files->capture.cancelled()) {
                 error = "freeze publication cancelled";
@@ -265,8 +330,13 @@ CommitResult commitFreeze(Store &store, FreezeEdit &prepared, std::uint64_t gene
                 error = "freeze publication copy changed";
                 return false;
             }
+            rollback.files.push_back({file.target, {}});
             const auto published = media::publishFile(publication, file.target, {},
                                                       media::PublishPolicy::AtomicOnly);
+            if (published.status == media::PublishStatus::published)
+                rollback.files.back().identity = published.identity;
+            else
+                rollback.files.pop_back();
             if (published.status == media::PublishStatus::exists) {
                 const auto status = fs::symlink_status(file.target, ec);
                 const auto existing = !ec && fs::is_regular_file(status)
@@ -279,7 +349,6 @@ CommitResult commitFreeze(Store &store, FreezeEdit &prepared, std::uint64_t gene
                 error = "cannot publish freeze cache without replacing a file";
                 return false;
             }
-            created.push_back(file.target);
             if (retirement && published.durabilityConfirmed) {
                 const auto verified = media::blake3FileWithRevision(file.target, files->capture.stopToken());
                 const auto relative = file.target.lexically_relative(media::projectFolder(db));
@@ -297,13 +366,17 @@ CommitResult commitFreeze(Store &store, FreezeEdit &prepared, std::uint64_t gene
         return true;
     };
     result = OpJournal(store).commit(files->requests, options);
-    if (result.ok)
+    if (result.ok) {
+        rollback.committed = true;
         files->committed = true;
-    else
-        for (const auto &file : created) {
-            std::error_code ec;
-            fs::remove(file, ec);
+        files->capture.rememberCommittedRecipe(store);
+    } else {
+        const auto residual = rollback.rollback();
+        if (!residual.empty()) {
+            if (!result.error.empty()) result.error += '\n';
+            result.error += residual;
         }
+    }
     return result;
 }
 CommitResult unfreeze(Store &store, std::span<const std::int64_t> tracks, bool acknowledgeChanged,

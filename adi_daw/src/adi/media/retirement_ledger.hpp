@@ -25,7 +25,12 @@ struct MediaRetirementLedgerState {
 // must restrict receipt creation to managed publishers and the trash mover.
 class MediaRetirementLedger {
 public:
+    // Unbound compatibility for previous scratch fixtures. Explicit owners
+    // bind against Store's native database before interpreting any receipts.
     explicit MediaRetirementLedger(std::string metadataKey);
+    [[nodiscard]] static MediaRetirementLedger forStore(std::string metadataKey, const Store&);
+    [[nodiscard]] MediaRetirementLedger forReopenedStore(const Store&) const;
+    [[nodiscard]] bool hasNativeAuthority() const noexcept { return authority_.has_value(); }
     [[nodiscard]] MediaRetirementLedgerState load(SQLite::Database&) const;
 
     // All mutations join a caller-owned SQL transaction. A no-clobber
@@ -40,7 +45,15 @@ public:
     // Retire this exact authorization after its verified payload is removed.
     [[nodiscard]] bool forgetRemovedMove(SQLite::Database&, const MediaRetirementMoveReceipt&) const;
 private:
+    struct Authority {
+        const SQLite::Database* database;
+        std::weak_ptr<ProjectFileLease> lease;
+        FileIdentity identity;
+        std::array<std::int64_t, 2> birth;
+    };
     std::string key_;
+    std::optional<Authority> authority_;
+    void checkAuthority(SQLite::Database&) const;
     void save(SQLite::Database&, const MediaRetirementLedgerState&) const;
 };
 
