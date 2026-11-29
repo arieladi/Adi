@@ -1374,25 +1374,27 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     std::optional<std::int64_t> exactArrangementOrigin;
                     bool exactSteppedLaps = false;
                     const bool rePitch = spec.mode == audio::WarpMode::RePitch;
+                    const bool beats = spec.mode == audio::WarpMode::Beats;
                     const bool texture = spec.mode == audio::WarpMode::Texture;
-                    // Beats can consult the next slice after a crop. Certify
-                    // forward Beats and Texture only through a natural End.
-                    const bool forwardNativeOneShot = !row.loopEnabled && !reverseSynthesis && end == tail &&
-                        (spec.mode == audio::WarpMode::Beats || texture);
+                    const bool forwardNativeOneShot = !row.loopEnabled && !reverseSynthesis &&
+                        end <= endTicks-sourceOrigin && (texture ||
+                            (beats && sourceOrigin <= std::numeric_limits<std::int64_t>::max()-tail));
                     if (arrangementStreaming && row.timeBase == 0 && sourceOrigin >= 0 && warpClock.constantFramesPerTick() == 0 &&
-                        (rePitch || (forwardNativeOneShot && tail <= endTicks-sourceOrigin))) {
+                        (rePitch || forwardNativeOneShot)) {
                         // A one-shot needs the clock only through its audible End.
                         const auto clockEnd = !row.loopEnabled && end < endTicks-sourceOrigin ?
                             sourceOrigin+end : endTicks;
                         const auto exactStart = warpClock.exactSampleAtTick(sourceOrigin);
                         if (exactStart && warpClock.exactSampleAtTick(clockEnd)) {
                             const auto slope = warpClock.framesPerTickAt(warpSourceOrigin);
-                            // Texture reads grain centers on both sides of the audible window.
+                            // Beats can project the next slice after a crop. Texture
+                            // reads grain centers around the audible window.
+                            const auto phaseEnd = beats ? sourceOrigin+tail : clockEnd;
                             const auto lookaround = texture ? std::ceil((std::ceil(spec.grainSeconds*rate/2) + 2) / slope) : 0;
                             const auto margin = lookaround >= 0 && lookaround < 0x1p63 ?
                                 static_cast<std::int64_t>(lookaround) : std::numeric_limits<std::int64_t>::max();
-                            if (sourceOrigin >= margin && clockEnd <= std::numeric_limits<std::int64_t>::max()-margin &&
-                                warpClock.fixedBpmForInterval(sourceOrigin-margin,clockEnd+margin) > 0) {
+                            if (sourceOrigin >= margin && phaseEnd <= std::numeric_limits<std::int64_t>::max()-margin &&
+                                warpClock.fixedBpmForInterval(sourceOrigin-margin,phaseEnd+margin) > 0) {
                                 localArrangementFramesPerTick = slope;
                                 if (!row.loopEnabled) exactArrangementOrigin = exactStart;
                             } else {

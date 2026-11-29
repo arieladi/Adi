@@ -1269,10 +1269,11 @@ void steppedNativeOneShots() {
             nativeOneShotAfterIntegralTempoStep(cropped,reflected);
 }
 
-void steppedForwardNativeBeatsAndTexture() {
+void steppedForwardNativeBeatsAndTexture(bool cropped = false) {
     constexpr std::uint32_t rate = 44100, frames = 6000;
     constexpr std::int64_t step = 137280, stepFrame = 525, tie = 6292, denominator = q*55;
     constexpr auto headTick = 41*tie, sourceEnd = 40*tie;
+    const auto audibleEnd = cropped ? 24*tie : sourceEnd;
     static_assert(step*60*rate==stepFrame*q*120);
     static_assert(tie*60*rate*2==105*denominator);
     const auto heldFrame = [](std::int64_t tick) {
@@ -1281,7 +1282,7 @@ void steppedForwardNativeBeatsAndTexture() {
     for (const std::string_view mode : {"beats","texture"}) {
         for (const auto width : {Precision::Float32,Precision::Float64}) {
             for (const int delta : {-1,0,1}) {
-                const auto start = heldFrame(headTick+delta), end = heldFrame(headTick+delta+sourceEnd);
+                const auto start = heldFrame(headTick+delta), end = heldFrame(headTick+delta+audibleEnd);
                 const auto hear = [&](bool stepped) {
                     Fixture f(rate);
                     {
@@ -1305,6 +1306,10 @@ void steppedForwardNativeBeatsAndTexture() {
                             "DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,55)");
                         SQLite::Statement row(db,"UPDATE clips SET pos_ticks=?,length_ticks=? WHERE id=7");
                         row.bind(1,tick); row.bind(2,sourceEnd+q/64); row.exec();
+                        if (cropped) {
+                            SQLite::Statement crop(db,"INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(7,?)");
+                            crop.bind(1,audibleEnd); crop.exec();
+                        }
                         const auto map = audio::writeWarpMap(std::array{
                             WarpMarker{0,0},WarpMarker{3000,21*tie},WarpMarker{frames,sourceEnd}},frames);
                         if (!map) throw std::runtime_error("write the saved native Warp map");
@@ -1330,7 +1335,7 @@ void steppedForwardNativeBeatsAndTexture() {
                     load(f.session);
                     {
                         auto block=f.session.beginRender();
-                        check(block.sampleAtTick(tick)==shift+start && block.sampleAtTick(tick+sourceEnd)==shift+end,
+                        check(block.sampleAtTick(tick)==shift+start && block.sampleAtTick(tick+audibleEnd)==shift+end,
                               "the reopened native mode owns the rounded Arrangement Start and End");
                     }
                     f.session.transport().play();
@@ -2381,6 +2386,7 @@ int main(int argc,char** argv) {
         }
         else if(argc==2 && std::string_view(argv[1])=="--stepped-native-one-shot")steppedNativeOneShots();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-native-beats-texture")steppedForwardNativeBeatsAndTexture();
+        else if(argc==2 && std::string_view(argv[1])=="--stepped-cropped-beats-texture")steppedForwardNativeBeatsAndTexture(true);
         else if(argc==2 && std::string_view(argv[1])=="--fixed-reverse-end-only")reverseNativeEndAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-native-wrap")steppedNativeWarpLoops();
         else if(argc==2 && std::string_view(argv[1])=="--cross-step-native-wrap") {
@@ -2407,6 +2413,7 @@ int main(int argc,char** argv) {
             }
             steppedNativeOneShots();
             steppedForwardNativeBeatsAndTexture();
+            steppedForwardNativeBeatsAndTexture(true);
             reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();
             steppedNativeWarpLoops();
             nativeWarpLoopCrossesStep(false);nativeWarpLoopCrossesStep(true);
