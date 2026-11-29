@@ -23,14 +23,12 @@ if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or -not [Enviro
 
 $exe = (Resolve-Path -LiteralPath $Probe).ProviderPath
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ("adi-sc313-" + [Guid]::NewGuid())
-$previousHome = $env:ADI_HOME
 $probeOutput = Join-Path $scratch 'probe.stdout.log'
 $probeErrors = Join-Path $scratch 'probe.stderr.log'
 $cover = $null
 $activeProbe = $null
 New-Item -ItemType Directory -Path $scratch | Out-Null
 try {
-    $env:ADI_HOME = $scratch
     $cover = Start-Process -FilePath $exe -ArgumentList '--cover' -NoNewWindow -PassThru
     $activeProbe = Start-Process -FilePath $exe -ArgumentList '--cover-pid', "$($cover.Id)" -NoNewWindow -PassThru `
         -RedirectStandardOutput $probeOutput -RedirectStandardError $probeErrors
@@ -53,7 +51,6 @@ try {
             Get-Content -LiteralPath $log | ForEach-Object { Write-Host $_ }
         }
     }
-    $env:ADI_HOME = $previousHome
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }
 exit $result
