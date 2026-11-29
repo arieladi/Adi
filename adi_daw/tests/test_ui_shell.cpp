@@ -158,6 +158,20 @@ juce::Colour renderedPixel(juce::Component &component, juce::Point<int> at) {
     }
     return image.getPixelAt(at.x, at.y);
 }
+void maskBrowserHeadingText(const BrowserPanel &browser, juce::Graphics &g) {
+    if (!browser.isVisible())
+        return;
+    const auto iconGutter = browser.list.getLocalBounds().withWidth(22);
+    const auto position = browser.getPosition() + browser.list.getPosition();
+    const auto &rows = browser.rows();
+    for (std::size_t index = 0; index < rows.size(); ++index) {
+        const auto &item = rows[index];
+        if (item.heading.isNotEmpty() && !item.folds()) {
+            const auto bounds = browser.list.getRowPosition(static_cast<int>(index), true);
+            g.fillRect(bounds.getIntersection(iconGutter) + position);
+        }
+    }
+}
 juce::Rectangle<int> maskRootText(AdiRootComponent &root, juce::Image &image) {
     // Narrow transport fields can now cross the gap between the original text masks.
     const juce::Rectangle<int> maskGap(198, 5, 30, 34);
@@ -249,6 +263,8 @@ juce::Rectangle<int> maskRootText(AdiRootComponent &root, juce::Image &image) {
             g.fillRect(root.browser.contentArea().withHeight(19) + at);
             // The names in the content list are words as well; each row's icon, left of them, stays.
             g.fillRect(root.browser.contentArea().withTrimmedTop(19).withTrimmedLeft(22) + at);
+            // Plain headings and empty-search notices have no icon and their words start in the gutter.
+            maskBrowserHeadingText(root.browser, g);
         }
         g.fillRect(area.getX(), area.getBottom() - ArrangementView::kTimeRulerHeight, area.getWidth(),
                    ArrangementView::kTimeRulerHeight);
@@ -330,10 +346,11 @@ void reference(AdiRootComponent &root, const char *name, bool write) {
     check(expected.isValid(), "reference exists");
     if (!expected.isValid())
         return;
-    if (!compactBarMask.isEmpty()) {
+    {
         juce::Graphics mask(expected);
         mask.setColour(juce::Colours::black);
         mask.fillRect(compactBarMask);
+        maskBrowserHeadingText(root.browser, mask);
     }
     bool equal =
         expected.getWidth() == image.getWidth() && expected.getHeight() == image.getHeight();
@@ -693,6 +710,19 @@ juce::MouseEvent pressAt(juce::Component &c, juce::Point<float> at, juce::Modifi
     const auto now = juce::Time::getCurrentTime();
     return {juce::Desktop::getInstance().getMainMouseSource(), at, mods, 1.f, 0.f, 0.f, 0.f, 0.f, &c, &c, now, at,
             now, 1, false};
+}
+// SC-147: opens every closed heading of Audio Effects or Plug-Ins, as a user's clicks would.
+bool openBrowserGroups(BrowserPanel &browser) {
+    for (int guard = 0; guard < 1000; ++guard) {
+        const auto closed = std::ranges::find_if(browser.rows(), [](const BrowserPanel::Row &row) {
+            return !row.group.empty() && !row.folderOpen;
+        });
+        if (closed == browser.rows().end())
+            return true;
+        if (!browser.load(static_cast<int>(closed - browser.rows().begin())))
+            return false;
+    }
+    return false;
 }
 // The mouse at `at` in a drag that began at `from`.
 juce::MouseEvent dragAt(juce::Component &c, juce::Point<float> from, juce::Point<float> at, juce::ModifierKeys mods = {}) {
@@ -4363,6 +4393,83 @@ void browserSidebarScroll(AppCommands &commands, const std::filesystem::path &di
               viewport.contains(browser.sidebarRowBounds(browser.selected())),
           "SC-124: removing folders clamps the sidebar to its shorter extent");
 }
+void browserSidebarResize(const std::filesystem::path &dir) {
+    const auto settingsFile = dir / "browser-sidebar-width.json";
+    settings::AppSettings settings(appdata::App::Daw, settingsFile);
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "browser-sidebar-width.adi", true, {}, error);
+    check(document != nullptr, "SC-145: a project for the Browser's pane divider");
+    if (!document)
+        return;
+    auto root = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
+                                                  document->views(), document->sessionState(), "browser-sidebar-width");
+    auto &browser = root->browser;
+    browser.setSize(308, 443); // The Browser column in a 1200×720 Compact window with Info shown.
+    browser.restoreLabel(settings);
+    const auto saved = [&] { return settings.get(settings::kBrowserSidebarWidthKey).get<int>(); };
+    const auto grip = browser.sidebarDividerArea();
+    check(browser.sidebarArea() == juce::Rectangle<int>(4, 27, 113, 412) &&
+              grip == juce::Rectangle<int>(114, 27, 5, 412) && browser.contentArea().getX() == 119 &&
+              !browser.list.getBounds().intersects(grip) && !browser.search.getBounds().intersects(grip) &&
+              saved() == 113,
+          "SC-145: the left list starts at Live's 113 px and the line beside it belongs to the Browser");
+    const auto down = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+    const auto start = grip.getCentre().toFloat();
+    browser.mouseMove(pressAt(browser, start));
+    const bool cursor = browser.getMouseCursor() == juce::MouseCursor::LeftRightResizeCursor;
+    browser.mouseMove(pressAt(browser, browser.contentArea().getCentre().toFloat()));
+    check(cursor && browser.getMouseCursor() == juce::MouseCursor::NormalCursor,
+          "SC-145: the pointer shows the drag over the line only");
+    const int selected = browser.selected();
+    browser.mouseDown(pressAt(browser, start, down));
+    browser.mouseDrag(dragAt(browser, start, start.translated(40.f, 0.f), down));
+    check(browser.sidebarArea().getWidth() == 153 && browser.contentArea().getX() == 159 &&
+              browser.list.getX() == 159 && browser.contentArea().getRight() == 304 &&
+              browser.sidebarRowBounds(0).getWidth() == 153 && browser.selected() == selected && saved() == 113,
+          "SC-145: a drag widens the left list and narrows the content pane, saving waits for release");
+    browser.mouseUp(dragAt(browser, start, start.translated(40.f, 0.f), down));
+    check(saved() == 153, "SC-145: the width is kept with the program on release");
+    browser.mouseDown(pressAt(browser, start.translated(40.f, 0.f), down));
+    browser.mouseDrag(dragAt(browser, start.translated(40.f, 0.f), start.translated(1000.f, 0.f), down));
+    browser.mouseUp(dragAt(browser, start.translated(40.f, 0.f), start.translated(1000.f, 0.f), down));
+    check(browser.contentArea().getWidth() == BrowserPanel::kContentMinWidth &&
+              browser.sidebarArea().getWidth() == 308 - 8 - 2 - BrowserPanel::kContentMinWidth,
+          "SC-145: the content pane keeps its least width");
+    const auto wide = browser.sidebarDividerArea().getCentre().toFloat();
+    browser.mouseDown(pressAt(browser, wide, down));
+    browser.mouseUp(dragAt(browser, wide, wide.translated(-1000.f, 0.f), down));
+    check(browser.sidebarArea().getWidth() == settings::kBrowserSidebarWidthMin &&
+              saved() == settings::kBrowserSidebarWidthMin,
+          "SC-145: the left list stops at its least width");
+    const auto narrow = browser.sidebarDividerArea().getCentre().toFloat();
+    browser.mouseDown(pressAt(browser, narrow, down));
+    browser.mouseUp(dragAt(browser, narrow, narrow.translated(90.f, 0.f), down));
+    check(saved() == settings::kBrowserSidebarWidthMin + 90, "SC-145: a drag back keeps the new width");
+    browser.setSize(160, 443);
+    check(browser.contentArea().getWidth() == BrowserPanel::kContentMinWidth && saved() == settings::kBrowserSidebarWidthMin + 90,
+          "SC-145: a narrower Browser narrows the shown left list, not the kept width");
+    root.reset();
+    auto again = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
+                                                   document->views(), document->sessionState(), "browser-sidebar-width");
+    again->browser.setSize(308, 443);
+    again->browser.restoreLabel(settings);
+    check(again->browser.sidebarArea().getWidth() == settings::kBrowserSidebarWidthMin + 90 &&
+              again->browser.contentArea().getX() == again->browser.sidebarArea().getRight() + 2,
+          "SC-145: a new window opens the left list at the kept width");
+    auto &panel = again->browser;
+    const auto samples = std::ranges::find(panel.sidebar(), true, &BrowserPanel::Entry::samples);
+    const int samplesRow = static_cast<int>(samples - panel.sidebar().begin());
+    const auto row = panel.sidebarRowBounds(samplesRow);
+    const int before = panel.selected();
+    panel.mouseDown(pressAt(panel, juce::Point<int>(row.getRight() - 1, row.getCentreY()).toFloat(), down));
+    panel.mouseUp(pressAt(panel, juce::Point<int>(row.getRight() - 1, row.getCentreY()).toFloat(), down));
+    const bool gripKeepsLabel = panel.selected() == before && samplesRow != before;
+    panel.mouseDown(pressAt(panel, row.withWidth(40).getCentre().toFloat(), down));
+    check(samples != panel.sidebar().end() && gripKeepsLabel && panel.selected() == samplesRow &&
+              panel.sidebarArea().getWidth() == settings::kBrowserSidebarWidthMin + 90,
+          "SC-145: a press on the line does not choose the label under it; a click away from it does");
+}
 void browserEdgeResize(AppCommands &commands, const std::filesystem::path &dir) {
     std::string why;
     const auto document = ProjectDocument::open(dir / "browser-width.adi", true, {}, why);
@@ -4595,6 +4702,53 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             plugIns = static_cast<int>(i);
     }
     browser.choose(audioEffects);
+    {
+        // SC-147: the seven folders start closed, as Live's; a click on the triangle, a double-click,
+        // Enter and the arrows open and close one.
+        const auto &rows = browser.rows();
+        const bool allClosed = rows.size() == 7 && std::ranges::all_of(rows, [](const BrowserPanel::Row &row) {
+            return !row.group.empty() && !row.folderOpen && row.depth == 0 && row.selectable();
+        });
+        check(allClosed, "SC-147: Audio Effects starts as Live's seven closed folders");
+        auto *model = browser.list.getListBoxModel();
+        model->listBoxItemClicked(0, pressAt(browser.list, {10.f, 9.f}));
+        const auto opened = rows.size() > 1 && rows[0].folderOpen && rows[1].device != nullptr && rows[1].depth == 1;
+        const auto openRows = rows.size();
+        model->listBoxItemClicked(0, pressAt(browser.list, {10.f, 9.f}));
+        check(opened && openRows > 7 && rows.size() == 7 && !rows[0].folderOpen,
+              "SC-147: a click on a folder's triangle opens and closes it");
+        model->listBoxItemClicked(1, pressAt(browser.list, {60.f, 28.f}));
+        check(rows.size() == 7 && !rows[1].folderOpen, "SC-147: a click on a folder's name does not open it");
+        browser.list.selectRow(1);
+        check(browser.list.getSelectedRow() == 1, "SC-147: a folder is a row the keyboard can select");
+        check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)) && rows.size() > 1 &&
+                  rows[1].folderOpen && browser.list.getSelectedRow() == 1,
+              "SC-147: Right opens the selected folder");
+        check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)) &&
+                  browser.list.getSelectedRow() == 2 && rows.size() > 2 && rows[2].device != nullptr,
+              "SC-147: Right on an open folder steps to its first device");
+        check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) &&
+                  browser.list.getSelectedRow() == 1 && rows.size() > 1 && rows[1].folderOpen,
+              "SC-147: Left on a device steps to its folder");
+        check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && rows.size() == 7 &&
+                  !rows[1].folderOpen,
+              "SC-147: Left closes the open folder");
+        model->returnKeyPressed(1);
+        const bool enterOpens = rows.size() > 1 && rows[1].folderOpen;
+        model->listBoxItemDoubleClicked(1, pressAt(browser.list, {60.f, 28.f}));
+        check(enterOpens && rows.size() > 1 && !rows[1].folderOpen,
+              "SC-147: Enter and a double-click open and close a folder too");
+        check(model->getNameForRow(1).endsWith(", collapsed"), "SC-147: a folder says whether it is open");
+        browser.search.setText("reverb", false);
+        browser.search.onTextChange();
+        check(std::ranges::none_of(rows, [](const BrowserPanel::Row &row) { return !row.group.empty(); }) &&
+                  std::ranges::any_of(rows, [](const BrowserPanel::Row &row) { return row.device != nullptr; }),
+              "SC-147: a search shows what it finds under fixed headings");
+        browser.search.setText({}, false);
+        browser.search.onTextChange();
+        check(rows.size() == 7, "SC-147: clearing the search shows the folders as they were");
+    }
+    check(openBrowserGroups(browser), "SC-147: open every Audio Effects folder");
     std::vector<juce::String> folders;
     bool dimmedRight = true;
     int rowOf = -1;
@@ -4714,6 +4868,28 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
         scan.candidates = 0;
         scan.listing = found;
         browser.setPluginScan(scan);
+        {
+            // SC-147: the formats start closed; a format opens to its makers, closed in turn.
+            const auto &rows = browser.rows();
+            check(rows.size() == 3 && rows[0].group == "format:clap" && rows[1].group == "format:vst3" &&
+                      rows[0].heading == "CLAP" && !rows[0].folderOpen && rows[2].group.empty() &&
+                      rows[2].heading.startsWith("Scan failed"),
+                  "SC-147: Plug-Ins starts as one closed folder per format, the scan failure below them");
+            check(browser.load(0) && rows.size() == 4 && rows[1].group == "vendor:clap\nNorthwind Audio" &&
+                      rows[1].depth == 1 && !rows[1].folderOpen,
+                  "SC-147: an open format shows its makers, closed");
+            check(browser.load(1) && rows.size() == 6 && rows[2].plugin && rows[3].plugin && rows[3].depth == 2,
+                  "SC-147: an open maker shows its plug-ins");
+            browser.list.selectRow(3);
+            check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && browser.list.getSelectedRow() == 1 &&
+                      browser.list.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && rows.size() == 4 &&
+                      browser.list.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && browser.list.getSelectedRow() == 0 &&
+                      browser.list.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && rows.size() == 3,
+                  "SC-147: Left steps from a plug-in to its maker, closes it, steps to the format and closes that");
+            check(browser.load(0) && rows.size() == 4 && !rows[1].folderOpen,
+                  "SC-147: a reopened format keeps its makers as they were");
+        }
+        check(openBrowserGroups(browser), "SC-147: open every Plug-Ins folder");
         std::vector<std::pair<juce::String, int>> layout;
         for (const auto &r : browser.rows())
             layout.emplace_back(r.plugin != nullptr ? juce::String(r.plugin->name) : r.heading, r.depth);
@@ -4905,6 +5081,7 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
                                    {"vst3", "d", "Hum", "", "1", "/d.vst3"},
                                    {"vst3", "e", "Fizz", "other", "1", "/e.vst3"}};
         browser.setPluginScan(spelled);
+        openBrowserGroups(browser);
         layout.clear();
         for (const auto &r : browser.rows())
             layout.emplace_back(r.plugin != nullptr ? juce::String(r.plugin->name) : r.heading, r.depth);
@@ -5002,6 +5179,7 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
                                 {"vst3", "fixture.shell", "First Shell", "Fixture", "1", {}, PluginEntry::Kind::Effect, 12},
                                 {"vst3", "fixture.shell", "Second Shell", "Fixture", "1", {}, PluginEntry::Kind::Effect, 34}};
         browser.setPluginScan(scan);
+        openBrowserGroups(browser);
         const auto linked = [&](std::string_view name, std::string_view parent) {
             const int row = presetRow(name);
             if (row <= 0)
@@ -8797,7 +8975,7 @@ void browserFavorites(const std::filesystem::path &dir) {
                            {"vst3", "sc133.plugin", "Unmarked", "Test Vendor", "1", "other.vst3",
                             PluginEntry::Kind::Effect}};
     browser.setPluginScan(scan);
-    check(choose(browser, "Plug-Ins") && select(browser, [](const auto &row) {
+    check(choose(browser, "Plug-Ins") && openBrowserGroups(browser) && select(browser, [](const auto &row) {
               return row.plugin && row.plugin->format == "clap";
           }) && browser.list.keyPressed(juce::KeyPress('7')),
           "SC-133: a plug-in can be marked independently of a matching UID in another format");
@@ -9037,6 +9215,7 @@ void browserContextMenus(AppCommands &commands, const std::filesystem::path &dir
               invoke("Show in File Manager") && revealed == presetPath && loads == 0,
           "SC-129: the preset popup uses its actual path and does not load the preset");
     choose("Plug-Ins");
+    openBrowserGroups(browser);
     check(rowMenu([](const auto &row) { return row.plugin != nullptr; }) &&
               invoke("Show in File Manager") && revealed == plug,
           "SC-129: a plug-in popup reveals the discovered bundle");
@@ -9123,6 +9302,132 @@ void browserClearSearch(AppCommands &commands, const std::filesystem::path &dir)
           "Escape keeps its Hot-Swap exit action and restores the ordinary query");
     browser.setHotSwap(sampleSlot);
     check(browser.search.getText() == "kick" && clear->isVisible(), "Hot-Swap keeps its own query between visits");
+}
+void browserEmptySearch(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string why;
+    auto doc = ProjectDocument::open(dir / "browser-empty-search.adi", true, {}, why);
+    check(doc != nullptr, "SC-146: a project for the Browser's empty search");
+    if (!doc)
+        return;
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(),
+                          "empty-search");
+    root.setSize(1440, 900);
+    auto &browser = root.browser;
+    const auto files = [&] {
+        LibraryListing listing;
+        listing.files = {{"808 Kick.wav", dir / "808 Kick.wav", {}}, {"Snare.wav", dir / "Snare.wav", {}}};
+        return listing;
+    };
+    browser.setListing(files());
+    const auto label = [&](const char *name) {
+        const auto found = std::ranges::find(browser.sidebar(), juce::String(name), &BrowserPanel::Entry::name);
+        if (found == browser.sidebar().end())
+            return false;
+        browser.choose(static_cast<int>(found - browser.sidebar().begin()));
+        return true;
+    };
+    const auto type = [&](const juce::String &text) {
+        browser.search.setText(text, false);
+        browser.search.onTextChange();
+    };
+    const auto says = [&](const juce::String &text) {
+        const auto &rows = browser.rows();
+        return rows.size() == 1 && rows.front().heading == text && !rows.front().file && browser.shown().empty();
+    };
+    check(label("Samples"), "SC-146: the Samples label exists");
+    type("kick 808");
+    check(browser.rows().size() == 1 && browser.rows().front().file != nullptr,
+          "SC-146: a search that finds a file shows it and no notice");
+    type("zzz");
+    check(says(juce::String(BrowserPanel::kNoMatchesIn) + "Samples"),
+          "SC-146: a search that finds nothing says so in the list, naming the label");
+    check(browser.searchKeys().keyPressed(juce::KeyPress(juce::KeyPress::downKey), &browser.search) &&
+              browser.list.getNumSelectedRows() == 0 && browser.load(0) == false,
+          "SC-146: the notice is not a row the keyboard can select or load");
+    check(label("All") && says(juce::String(BrowserPanel::kNoMatchesIn) + "All"),
+          "SC-146: the notice follows the label the search runs in");
+    type({});
+    check(label("Favorites") && browser.rows().empty(),
+          "SC-146: an empty label with no search keeps its list empty, as before");
+    type("zzz");
+    check(says(juce::String(BrowserPanel::kNoMatchesIn) + "Favorites"), "SC-146: Favorites says it too");
+    check(label("Samples"), "SC-146: back to Samples");
+    browser.setListing(files(), false);
+    check(says(BrowserPanel::kNoMatchesWhileIndexing),
+          "SC-146: while the first scan runs, a library label says the index is not done rather than no matches");
+    browser.setListing(files());
+    type({});
+    check(browser.rows().size() == 2 && browser.rows().front().file != nullptr,
+          "SC-146: clearing the search removes the notice");
+    const BrowserPanel::HotSwapFilter sampleSlot{{}, "OneShot", true};
+    browser.setHotSwap(sampleSlot);
+    type("zzz");
+    check(browser.rows().size() == 1 && browser.rows().front().heading == "No matching samples",
+          "SC-146: Hot-Swap keeps its own notice");
+    browser.setHotSwap(std::nullopt);
+}
+void browserHistory(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string why;
+    auto doc = ProjectDocument::open(dir / "browser-history.adi", true, {}, why);
+    check(doc != nullptr, "SC-139: a project for the Browser's history");
+    if (!doc)
+        return;
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(),
+                          "browser-history");
+    root.setSize(1440, 900);
+    auto &browser = root.browser;
+    LibraryListing listing;
+    listing.places = {{"Gone Soon", dir / "Gone Soon", "gone-soon"}};
+    listing.files = {{"Kick.wav", dir / "Gone Soon" / "Kick.wav", "gone-soon"}};
+    browser.setListing(listing);
+    const auto index = [&](const char *name) {
+        const auto found = std::ranges::find(browser.sidebar(), juce::String(name), &BrowserPanel::Entry::name);
+        return found == browser.sidebar().end() ? -1 : static_cast<int>(found - browser.sidebar().begin());
+    };
+    const auto at = [&](const char *name, const juce::String &text) {
+        return browser.selected() == index(name) && browser.search.getText() == text;
+    };
+    const auto type = [&](const juce::String &text) {
+        browser.search.setText(text, false);
+        browser.search.onTextChange();
+    };
+    auto *keys = commands.manager.getKeyMappings();
+    const auto cmd = juce::ModifierKeys::commandModifier;
+    check(AppCommands::commandFor("browser.back") == AppCommands::BrowserBack &&
+              AppCommands::commandFor("browser.forward") == AppCommands::BrowserForward &&
+              keys->findCommandForKeyPress(juce::KeyPress('[', cmd, 0)) == AppCommands::BrowserBack &&
+              keys->findCommandForKeyPress(juce::KeyPress(']', cmd, 0)) == AppCommands::BrowserForward,
+          "SC-139: Back and Forward are commands with stable ids, on Ctrl+[ and Ctrl+]");
+    check(at("Instruments", {}) && !browser.canGoBack() && !browser.canGoForward() && !root.command(AppCommands::BrowserBack),
+          "SC-139: a new Browser has no history");
+    browser.choose(index("Samples"));
+    type("kick");
+    check(browser.searchKeys().keyPressed(juce::KeyPress(juce::KeyPress::downKey), &browser.search),
+          "SC-139: a search taken into the list");
+    browser.choose(index("Gone Soon"));
+    browser.choose(index("All"));
+    check(at("All", "kick") && browser.canGoBack() && !browser.canGoForward(), "SC-139: four visits");
+    check(root.command(AppCommands::BrowserBack) && at("Gone Soon", "kick"), "SC-139: Back returns to the Place");
+    check(root.command(AppCommands::BrowserBack) && at("Samples", "kick") && browser.shown().size() == 1,
+          "SC-139: Back returns to the label with its search and its results");
+    check(browser.goBack() && at("Samples", {}) && browser.goBack() && at("Instruments", {}) && !browser.canGoBack(),
+          "SC-139: Back walks to the first visit and stops there");
+    check(root.command(AppCommands::BrowserForward) && at("Samples", {}) && browser.goForward() && at("Samples", "kick"),
+          "SC-139: Forward walks the same visits again");
+    browser.setListing({});
+    check(browser.goForward() && at("All", "kick"), "SC-139: Forward to a Place that has gone opens All");
+    check(browser.goBack() && at("Samples", "kick"),
+          "SC-139: the gone label's visit is now All, and Back goes on past it");
+    type("snare");
+    check(browser.canGoBack() && browser.goBack() && browser.search.getText() == "kick" && browser.goForward() &&
+              browser.search.getText() == "snare",
+          "SC-139: a search typed and not yet entered is kept as a visit when going back");
+    browser.choose(index("Instruments"));
+    check(!browser.canGoForward(), "SC-139: a new visit after going back drops the visits ahead");
+    browser.setHotSwap(BrowserPanel::HotSwapFilter{{}, "OneShot", true});
+    check(!browser.canGoBack() && !browser.goBack(), "SC-139: Hot-Swap keeps no history");
+    browser.setHotSwap(std::nullopt);
+    check(browser.canGoBack(), "SC-139: the history returns after Hot-Swap");
 }
 void browserCurrentProject(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -9491,6 +9796,140 @@ void browserSampleFolders(AppCommands &commands, const std::filesystem::path &di
               browser.load(0) && file(1, drums, 1),
           "an overlapping Place has its own folder tree and browses the shared sample");
 }
+void browserMissingPlace(AppCommands &commands, const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    // Canonical, so the stored folder text and the scanned Place's root are written alike.
+    const auto base = fs::canonical(dir) / "missing-place";
+    const auto user = base / "User Library", here = base / "Here", gone = base / "Gone", moved = base / "Moved" / "Gone";
+    for (const auto &folder : {user, here, moved})
+        fs::create_directories(folder);
+    std::ofstream(user / "Kick.wav") << "user";
+    std::ofstream(here / "Here.wav") << "here";
+    std::ofstream(moved / "Moved.wav") << "moved";
+    std::string error;
+    auto index = library::Index::open(base / "index.sqlite", error, false);
+    auto doc = ProjectDocument::open(base / "missing.adi", true, {}, error);
+    check(index && doc, "SC-142: a project and a library index for a Place that has gone");
+    if (!index || !doc)
+        return;
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(),
+                          "missing-place");
+    root.setSize(1200, 1000);
+    auto &browser = root.browser;
+    library::MarkerVolumeProvider volumes;
+    settings::AppSettings prefs(appdata::App::Daw, base / "missing-settings.json");
+    browser.restoreLabel(prefs);
+    settings::Value configured = settings::Value::array();
+    configured.push_back(contentFolderText(gone));
+    configured.push_back(contentFolderText(here));
+    check(prefs.set(kContentFolders, configured, {settings::Actor::User, {}, 1}, error),
+          "SC-142: two Places are configured, one of them gone");
+    const auto publish = [&] {
+        std::vector<LibraryFolder> folders{{"User Library", user, true}};
+        for (const auto &stored : prefs.get(kContentFolders)) {
+            const auto path = media::pathFromUtf8(stored.get<std::string>());
+            folders.push_back({media::pathUtf8(path.filename()), path});
+        }
+        browser.setListing(scanLibrary(*index, folders, volumes));
+    };
+    publish();
+    const auto rowNamed = [&](const char *name) {
+        for (int row = 0; row < static_cast<int>(browser.sidebar().size()); ++row)
+            if (browser.sidebar()[static_cast<std::size_t>(row)].name == name && !browser.sidebar()[static_cast<std::size_t>(row)].heading)
+                return row;
+        return -1;
+    };
+    const int goneRow = rowNamed("Gone"), hereRow = rowNamed("Here"), userRow = rowNamed("User Library");
+    const auto entry = [&](int row) -> const BrowserPanel::Entry & { return browser.sidebar()[static_cast<std::size_t>(row)]; };
+    check(goneRow >= 0 && hereRow >= 0 && userRow >= 0 && entry(goneRow).missing && !entry(hereRow).missing &&
+              !entry(userRow).missing,
+          "SC-142: the Place whose folder has gone keeps its row, marked missing; the others are not");
+    // SC-138's indexed path: the index's size and time reach the Browser's file.
+    const auto kick = std::ranges::find(browser.listing().files, user / "Kick.wav", &LibraryFile::path);
+    check(kick != browser.listing().files.end() && kick->size == 4 && kick->modifiedNs > 0,
+          "SC-138: an indexed file carries the index's size and modified time");
+    if (goneRow < 0 || hereRow < 0 || userRow < 0)
+        return;
+
+    // Drawn dim: the brightest pixel of the gone Place's name is darker than a present Place's.
+    const auto brightest = [&](int row) {
+        juce::Image picture(juce::Image::ARGB, browser.getWidth(), browser.getHeight(), true, juce::SoftwareImageType());
+        {
+            juce::Graphics g(picture);
+            browser.paintEntireComponent(g, false);
+        }
+        const auto text = browser.sidebarRowBounds(row).withTrimmedLeft(25).getIntersection(browser.sidebarArea());
+        float most = 0.f;
+        for (int y = text.getY(); y < text.getBottom(); ++y)
+            for (int x = text.getX(); x < text.getRight(); ++x)
+                most = std::max(most, picture.getPixelAt(x, y).getPerceivedBrightness());
+        return most;
+    };
+    check(goneRow != browser.selected() && hereRow != browser.selected() && brightest(goneRow) < brightest(hereRow),
+          "SC-142: the gone Place's name is drawn dim");
+
+    juce::PopupMenu captured;
+    browser.onContextMenu = [&](juce::PopupMenu menu, juce::Point<int>) { captured = std::move(menu); };
+    const auto menuFor = [&](int row) {
+        captured = juce::PopupMenu();
+        browser.mouseDown(pressAt(browser, browser.sidebarRowBounds(row).getCentre().toFloat(),
+                                  juce::ModifierKeys::rightButtonModifier));
+        std::vector<juce::PopupMenu::Item> items;
+        for (juce::PopupMenu::MenuItemIterator it(captured); it.next();)
+            if (!it.getItem().isSeparator)
+                items.push_back(it.getItem());
+        return items;
+    };
+    fs::path located;
+    int locates = 0;
+    browser.locateFolder = [&](const fs::path &path) {
+        ++locates;
+        located = path;
+    };
+    browser.removeFolder = [](const fs::path &) {};
+    const auto texts = [](const std::vector<juce::PopupMenu::Item> &items) {
+        std::vector<std::string> out;
+        for (const auto &item : items)
+            out.push_back(item.text.toStdString());
+        return out;
+    };
+    const auto goneMenu = menuFor(goneRow);
+    check(texts(goneMenu) == std::vector<std::string>{"Show in File Manager", "Locate Folder...", "Remove from Places"},
+          "SC-142: a gone Place's menu offers Locate Folder before Remove from Places");
+    check(texts(menuFor(hereRow)) == std::vector<std::string>{"Show in File Manager", "Remove from Places"},
+          "SC-142: a Place that is there offers no Locate Folder");
+    const auto locate = std::ranges::find(goneMenu, juce::String("Locate Folder..."), &juce::PopupMenu::Item::text);
+    if (locate != goneMenu.end() && locate->action)
+        locate->action();
+    check(locates == 1 && located == gone, "SC-142: Locate Folder asks the app for the gone Place's folder");
+
+    // What the app does with the folder chosen: the entry takes it where it stood.
+    check(prefs.set(kContentFolders, relocateContentFolder(prefs.get(kContentFolders), located, moved),
+                    {settings::Actor::User, {}, 2}, error),
+          "SC-142: the located folder is kept in Content folders");
+    const auto stored = prefs.get(kContentFolders);
+    check(stored.size() == 2 && stored[0].get<std::string>() == contentFolderText(moved) &&
+              stored[1].get<std::string>() == contentFolderText(here),
+          "SC-142: the located folder takes the gone one's place in the list");
+    publish();
+    const int again = rowNamed("Gone");
+    check(again >= 0 && again == goneRow && !entry(again).missing,
+          "SC-142: the located Place returns in its row, no longer dim");
+    if (again >= 0)
+        browser.choose(again);
+    check(again >= 0 && browser.shown().size() == 1 && browser.shown().front()->path == moved / "Moved.wav",
+          "SC-142: the located Place lists the folder's files");
+    const auto unchanged = relocateContentFolder(stored, moved, base / "No Such Folder");
+    settings::Value both = settings::Value::array();
+    both.push_back(contentFolderText(gone));
+    both.push_back(contentFolderText(here));
+    const auto merged = relocateContentFolder(both, gone, here);
+    check(unchanged == stored && merged.size() == 1 && merged[0].get<std::string>() == contentFolderText(here),
+          "SC-142: a path that is no folder changes nothing; a folder already listed drops the gone entry");
+    fs::create_directories(gone);
+    check(relocateContentFolder(both, gone, gone) == both,
+          "SC-142: locating a folder that has returned at its original path keeps its Place");
+}
 void browserNameAndHide(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto doc = ProjectDocument::open(dir / "browser-name-and-hide.adi", true, {}, error);
@@ -9544,6 +9983,196 @@ void browserNameAndHide(AppCommands &commands, const std::filesystem::path &dir)
     click(BrowserPanel::hideButtonArea().getCentre());
     check(root.browserArea().isEmpty() && root.infoArea().isEmpty(),
           "SC-136: clicking the Browser's round button uses the Browser collapse command");
+}
+void browserColumns(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    using Column = BrowserPanel::Column;
+    const auto settingsFile = dir / "browser-columns.json";
+    settings::AppSettings settings(appdata::App::Daw, settingsFile);
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "browser-columns.adi", true, {}, error);
+    check(document != nullptr, "SC-138: a project for the Browser's columns");
+    if (!document)
+        return;
+    const auto makeRoot = [&] {
+        return std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
+                                                  document->views(), document->sessionState(), "browser-columns");
+    };
+    auto root = makeRoot();
+    auto &browser = root->browser;
+    browser.setSize(308, 443); // The Browser column in a 1200×720 Compact window with Info shown.
+    browser.restoreLabel(settings);
+
+    // Real files: a Place read without the index knows each one's size and time, as the index does.
+    const auto place = dir / "Column Sounds";
+    fs::create_directories(place / "Folder");
+    const auto big = place / "Big.wav", smallSample = place / "small.aif", tune = place / "Tune.mid";
+    std::ofstream(big, std::ios::binary) << std::string(4096, 'b');
+    std::ofstream(smallSample, std::ios::binary) << std::string(10, 's');
+    std::ofstream(tune, std::ios::binary) << std::string(100, 'm');
+    const auto now = fs::last_write_time(big);
+    fs::last_write_time(smallSample, now - std::chrono::hours(48));
+    fs::last_write_time(tune, now - std::chrono::hours(24));
+    LibraryPlace walked{"Column Sounds", place, "columns"};
+    auto files = readUnindexedPlace(walked, {});
+    sortLibraryFiles(files);
+    const auto walkedFile = [&](const fs::path &path) -> const LibraryFile * {
+        const auto found = std::ranges::find(files, path, &LibraryFile::path);
+        return found == files.end() ? nullptr : &*found;
+    };
+    const auto *bigFile = walkedFile(big), *smallFile = walkedFile(smallSample), *tuneFile = walkedFile(tune);
+    check(files.size() == 3 && bigFile && smallFile && tuneFile && bigFile->size == 4096 && smallFile->size == 10 &&
+              tuneFile->size == 100 && smallFile->modifiedNs > 0 && smallFile->modifiedNs < tuneFile->modifiedNs &&
+              tuneFile->modifiedNs < bigFile->modifiedNs,
+          "SC-138: the read-only walk reads each file's size and modified time");
+    LibraryListing listing;
+    listing.places = {{"Column Sounds", place, "columns", false, {}, {"Folder"}}};
+    listing.files = files;
+    browser.setListing(std::move(listing));
+    const auto label = std::ranges::find(browser.sidebar(), std::string("columns"), &BrowserPanel::Entry::place);
+    check(label != browser.sidebar().end(), "SC-138: the column fixture is in Places");
+    if (label == browser.sidebar().end())
+        return;
+    browser.choose(static_cast<int>(label - browser.sidebar().begin()));
+    const auto &rows = browser.rows();
+    const auto rowOf = [&](const fs::path &path) -> const BrowserPanel::Row * {
+        for (const auto &row : rows)
+            if (row.file && row.file->path == path)
+                return &row;
+        return nullptr;
+    };
+    const auto folderRow = [&]() -> const BrowserPanel::Row * {
+        for (const auto &row : rows)
+            if (row.folder)
+                return &row;
+        return nullptr;
+    };
+    // The order of the list's entries by name, a folder as its name.
+    const auto order = [&] {
+        std::vector<std::string> names;
+        for (const auto &row : rows)
+            names.push_back(row.folder ? row.folder->name : row.file ? row.file->name : std::string());
+        return names;
+    };
+    const auto header = browser.nameHeaderArea();
+    check(browser.columnHeaderArea(Column::Name) == header && browser.columnHeaderArea(Column::DateModified).isEmpty() &&
+              browser.columnHeaderArea(Column::Size).isEmpty() && browser.columnHeaderArea(Column::Kind).isEmpty() &&
+              browser.sortColumn() == Column::Name && browser.showExtensions() && rowOf(big) &&
+              browser.columnText(*rowOf(big), Column::Name) == "Big.wav",
+          "SC-138: at first the list shows Name alone over the whole header, with the extensions");
+
+    // The header's menu: Live's columns and the extensions; no native menu is shown.
+    juce::PopupMenu captured;
+    int menus = 0;
+    browser.onContextMenu = [&](juce::PopupMenu menu, juce::Point<int>) {
+        captured = std::move(menu);
+        ++menus;
+    };
+    const auto openMenu = [&] {
+        browser.mouseDown(pressAt(browser, header.getCentre().toFloat(),
+                                  juce::ModifierKeys(juce::ModifierKeys::rightButtonModifier)));
+    };
+    const auto items = [&] {
+        std::vector<juce::PopupMenu::Item> found;
+        for (juce::PopupMenu::MenuItemIterator it(captured); it.next();)
+            if (!it.getItem().isSeparator)
+                found.push_back(it.getItem());
+        return found;
+    };
+    const auto invoke = [&](const char *text) {
+        openMenu();
+        for (const auto &item : items())
+            if (item.text == text && item.isEnabled && item.action) {
+                item.action();
+                return true;
+            }
+        return false;
+    };
+    openMenu();
+    const auto menu = items();
+    check(menus == 1 && menu.size() == 5 && menu[0].text == "Name" && !menu[0].isEnabled && menu[0].isTicked &&
+              menu[1].text == "Date Modified" && !menu[1].isTicked && menu[2].text == "Size" && menu[3].text == "Kind" &&
+              menu[4].text == "Show File Extensions" && menu[4].isTicked && browser.sortColumn() == Column::Name,
+          "SC-138: a right-click on the header offers the columns and the extensions, and sorts nothing");
+    const auto kept = [&](const char *key) { return settings.get(key); };
+    check(invoke("Size") && browser.columnShown(Column::Size) &&
+              browser.columnHeaderArea(Column::Size) == juce::Rectangle<int>(252, 27, 52, 19) &&
+              browser.columnHeaderArea(Column::Name) == juce::Rectangle<int>(119, 27, 133, 19) &&
+              kept(settings::kBrowserColumnsKey).get<std::string>() == "size",
+          "SC-138: Size takes the header's right and is kept with the program");
+    check(invoke("Date Modified") && browser.columnShown(Column::DateModified) &&
+              browser.columnHeaderArea(Column::DateModified) == juce::Rectangle<int>(208, 27, 96, 19) &&
+              browser.columnHeaderArea(Column::Size).isEmpty() &&
+              kept(settings::kBrowserColumnsKey).get<std::string>() == "date,size",
+          "SC-138: a column that would leave Name too narrow is not drawn, and stays chosen");
+    browser.setSize(500, 443);
+    check(browser.columnHeaderArea(Column::Name) == juce::Rectangle<int>(119, 27, 229, 19) &&
+              browser.columnHeaderArea(Column::DateModified) == juce::Rectangle<int>(348, 27, 96, 19) &&
+              browser.columnHeaderArea(Column::Size) == juce::Rectangle<int>(444, 27, 52, 19),
+          "SC-138: a wider Browser draws both chosen columns right of Name");
+    {
+        juce::Image picture(juce::Image::ARGB, browser.getWidth(), browser.getHeight(), true, juce::SoftwareImageType());
+        {
+            juce::Graphics g(picture);
+            browser.paintEntireComponent(g, false);
+        }
+        std::set<juce::uint32> colours;
+        const auto area = browser.columnHeaderArea(Column::Size).reduced(2);
+        for (int y = area.getY(); y < area.getBottom(); ++y)
+            for (int x = area.getX(); x < area.getRight(); ++x)
+                colours.insert(picture.getPixelAt(x, y).getARGB());
+        check(colours.size() > 1, "SC-138: the Size column's title is drawn in its header");
+    }
+    const auto *folder = folderRow();
+    check(rowOf(big) && rowOf(smallSample) && rowOf(tune) && folder &&
+              browser.columnText(*rowOf(smallSample), Column::Size) == juce::File::descriptionOfSizeInBytes(10) &&
+              browser.columnText(*rowOf(big), Column::Kind) == "WAV" &&
+              browser.columnText(*rowOf(smallSample), Column::Kind) == "AIF" &&
+              browser.columnText(*rowOf(tune), Column::Kind) == "MIDI" &&
+              browser.columnText(*folder, Column::Kind) == "Folder" &&
+              browser.columnText(*folder, Column::Size).isEmpty() &&
+              browser.columnText(*folder, Column::DateModified).isEmpty() &&
+              browser.columnText(*rowOf(big), Column::DateModified).isNotEmpty(),
+          "SC-138: each row says its size, kind and date; a folder only its kind");
+
+    const auto click = [&](Column column) {
+        browser.mouseDown(pressAt(browser, browser.columnHeaderArea(column).getCentre().toFloat(),
+                                  juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier)));
+    };
+    click(Column::Size);
+    check(browser.sortColumn() == Column::Size &&
+              order() == std::vector<std::string>{"Folder", "small.aif", "Tune.mid", "Big.wav"},
+          "SC-138: a click on Size sorts from the smallest, a folder first");
+    click(Column::Size);
+    check(order() == std::vector<std::string>{"Folder", "Big.wav", "Tune.mid", "small.aif"},
+          "SC-138: a second click on Size turns the order round");
+    click(Column::DateModified);
+    check(browser.sortColumn() == Column::DateModified &&
+              order() == std::vector<std::string>{"Folder", "small.aif", "Tune.mid", "Big.wav"},
+          "SC-138: a click on Date Modified sorts from the oldest");
+    check(invoke("Date Modified") && !browser.columnShown(Column::DateModified) &&
+              browser.sortColumn() == Column::Name && kept(settings::kBrowserColumnsKey).get<std::string>() == "size",
+          "SC-138: hiding the sorted column returns the list to its order by name");
+    check(invoke("Show File Extensions") && !browser.showExtensions() && rowOf(big) &&
+              browser.columnText(*rowOf(big), Column::Name) == "Big" &&
+              !kept(settings::kBrowserShowExtensionsKey).get<bool>(),
+          "SC-138: the extensions are hidden from the names, and that is kept");
+    root.reset();
+    auto again = makeRoot();
+    again->browser.setSize(308, 443);
+    again->browser.restoreLabel(settings);
+    check(again->browser.columnShown(Column::Size) && !again->browser.columnShown(Column::DateModified) &&
+              !again->browser.columnShown(Column::Kind) && !again->browser.showExtensions(),
+          "SC-138: a new window shows the kept columns and hides the extensions");
+    std::string why;
+    check(settings.set(settings::kBrowserColumnsKey, std::string("kind,unknown"), {}, why),
+          "SC-138: keep a column word this build does not know");
+    again.reset();
+    auto third = makeRoot();
+    third->browser.restoreLabel(settings);
+    check(third->browser.columnShown(Column::Kind) && !third->browser.columnShown(Column::Size),
+          "SC-138: an unknown column word is passed over");
 }
 void browserProjectAndMidiFiles(AppCommands &commands, const std::filesystem::path &dir) {
     namespace fs = std::filesystem;
@@ -17967,6 +18596,7 @@ void showcase(AppCommands &commands, const std::filesystem::path &dir) {
         for (std::size_t i = 0; i < root.browser.sidebar().size(); ++i)
             if (root.browser.sidebar()[i].name == "Plug-Ins")
                 root.browser.choose(static_cast<int>(i));
+        openBrowserGroups(root.browser);
         for (std::size_t i = 0; i < root.browser.rows().size(); ++i)
             if (root.browser.rows()[i].plugin != nullptr && root.browser.rows()[i].plugin->name == "Arc Synth")
                 root.browser.list.selectRow(static_cast<int>(i));
@@ -32959,7 +33589,9 @@ int main(int argc, char **argv) {
                       C::ToggleCollectionRed == C::ToggleFavorite + 1 && C::ToggleCollectionGray == C::ToggleCollectionRed + 6 &&
                       C::ReverseAudio == C::ToggleCollectionGray + 1 &&
                       C::LockEnvelopes == C::ReverseAudio + 1 && C::OpenBackup == C::LockEnvelopes + 1 &&
-                      C::ConsolidateMidi == C::OpenBackup + 1 && C::AudioEngine == C::ConsolidateMidi + 1 && C::LastId == C::AudioEngine,
+                      C::ConsolidateMidi == C::OpenBackup + 1 && C::AudioEngine == C::ConsolidateMidi + 1 &&
+
+                      C::BrowserBack == C::AudioEngine + 1 && C::BrowserForward == C::BrowserBack + 1 && C::LastId == C::BrowserForward,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -32968,7 +33600,7 @@ int main(int argc, char **argv) {
                   "Volume, Pan and Meters, Switch Clip and Device Views, Arrangement Record (Alternate Start), "
                   "Computer MIDI Keyboard, MIDI import and export, About, Audio Import, Browser Preview controls, "
                   "Hot-Swap, Manage Project Files, the Favorite and Collection commands, Reverse Clip(s), Lock Envelopes, "
-                  "Open Backup, Consolidate, and Audio Engine");
+                  "Open Backup, Consolidate, Audio Engine, and Browser Back and Forward");
             // The Note Editor's commands, the last ids: named in the table's order, each on the editor's key.
             {
                 const auto named = [&](int id) {
@@ -35701,11 +36333,15 @@ int main(int argc, char **argv) {
     trace("browserSearchAll", [&] { browserSearchAll(commands, temp.path()); });
     trace("browserContextMenus", [&] { browserContextMenus(commands, temp.path()); });
     trace("browserClearSearch", [&] { browserClearSearch(commands, temp.path()); });
+    trace("browserEmptySearch", [&] { browserEmptySearch(commands, temp.path()); });
+    trace("browserHistory", [&] { browserHistory(commands, temp.path()); });
     trace("browserCurrentProject", [&] { browserCurrentProject(commands, temp.path()); });
     trace("browserPlaces", [&] { browserPlaces(commands, temp.path()); });
     trace("browserLibraryRescan", [&] { browserLibraryRescan(commands, temp.path()); });
     trace("browserSampleFolders", [&] { browserSampleFolders(commands, temp.path()); });
+    trace("browserMissingPlace", [&] { browserMissingPlace(commands, temp.path()); });
     trace("browserNameAndHide", [&] { browserNameAndHide(commands, temp.path()); });
+    trace("browserColumns", [&] { browserColumns(temp.path()); });
     trace("browserProjectAndMidiFiles", [&] { browserProjectAndMidiFiles(commands, temp.path()); });
     trace("browserPreview", [&] { browserPreview(temp.path()); });
     trace("browserSearchSpeed", [&] { browserSearchSpeed(commands, temp.path()); });
@@ -35713,6 +36349,7 @@ int main(int argc, char **argv) {
     trace("foldedDeviceGestures", [&] { foldedDeviceGestures(commands, temp.path()); });
     trace("deviceOutputMeters", [&] { deviceOutputMeters(commands, temp.path()); });
     trace("browserSidebarScroll", [&] { browserSidebarScroll(commands, temp.path()); });
+    trace("browserSidebarResize", [&] { browserSidebarResize(temp.path()); });
     trace("browserEdgeResize", [&] { browserEdgeResize(commands, temp.path()); });
     trace("splitAndRangeEdits", [&] { splitAndRangeEdits(commands, settings, temp.path()); });
     trace("deleteArrangementSelection", [&] { deleteArrangementSelection(commands, temp.path()); });

@@ -216,7 +216,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         OpenBackup,
         ConsolidateMidi,
         AudioEngine, // SC-385: Live's audio engine off and on, Ctrl+Alt+Shift+E: frees the interface
-        LastId = AudioEngine
+        BrowserBack,    // SC-139: Live's Browser history, Ctrl+[ and Ctrl+]
+        BrowserForward,
+        LastId = BrowserForward
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
