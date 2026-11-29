@@ -452,6 +452,14 @@ struct Clip {
         return cropped;
     }
 
+    void selectStereoInput(float* output, std::uint32_t frames) const noexcept {
+        if (channels == 2 && (mode == 1 || mode == 2)) {
+            const auto selected = static_cast<std::size_t>(mode - 1);
+            for (std::size_t i = 0; i < frames; ++i)
+                output[i * 2 + (1 - selected)] = output[i * 2 + selected];
+        }
+    }
+
     void fill(Page& p, std::int64_t number) {
         const auto first=number*pageFrames;
         const auto sampleCount=static_cast<std::size_t>(pageFrames)*channels;
@@ -463,9 +471,13 @@ struct Clip {
         }
         const auto count=std::min(pageFrames,pageSourceEnd()-first);
         if (reversedAffineR3 || reversedUnityR3) {
-            const audio::WarpPcmReader source{reader.get(),[](void* context,std::uint64_t frame,float* output,
-                                                               std::uint32_t frames) {
-                static_cast<WavSource*>(context)->read(frame,output,frames);
+            const audio::WarpPcmReader source{this,[](void* context,std::uint64_t frame,float* output,
+                                                       std::uint32_t frames) {
+                const auto& clip = *static_cast<Clip*>(context);
+                clip.reader->read(frame,output,frames);
+                if (clip.reversedAffineR3 || clip.reversedUnityR3 == audio::WarpMode::Complex ||
+                    clip.reversedUnityR3 == audio::WarpMode::ComplexPro)
+                    clip.selectStereoInput(output,frames);
             }};
             if (reversedAffineR3) {
                 auto& aperture = *reversedAffineR3;
@@ -504,11 +516,7 @@ struct Clip {
                 clip.readSource(frame-clip.sourceStart,output,frames);
                 // R3 analyzes paired channels in mid/side. Keep the selected
                 // PCM independent of the discarded channel before analysis.
-                if (clip.channels == 2 && (clip.mode == 1 || clip.mode == 2)) {
-                    const auto selected = static_cast<std::size_t>(clip.mode - 1);
-                    for (std::size_t i = 0; i < frames; ++i)
-                        output[i * 2 + (1 - selected)] = output[i * 2 + selected];
-                }
+                clip.selectStereoInput(output,frames);
             }};
             if (!r3Warp->render(first,static_cast<std::uint32_t>(count),p.data.get(),source))
                 throw std::runtime_error("R3 Warp rate or source is outside supported bounds");
@@ -1124,8 +1132,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                         clip->sourceStart=0;clip->sourceLength=spec.anchors.back().outputFrame;clip->sourceRate=clip->rate;
                         clip->length=static_cast<std::int64_t>(clip->sourceLength);
                         std::optional<audio::WarpInputChannel> selectedChannel;
-                        // Both bounded reverse R3 routes require zero transpose.
-                        if ((!a->reverse || spec.transposeSemis != 0) && clip->channels == 2 &&
+                        if (clip->channels == 2 &&
                             (spec.mode == audio::WarpMode::Complex || spec.mode == audio::WarpMode::ComplexPro)) {
                             if (a->channelMode == 1) selectedChannel = audio::WarpInputChannel::Left;
                             else if (a->channelMode == 2) selectedChannel = audio::WarpInputChannel::Right;

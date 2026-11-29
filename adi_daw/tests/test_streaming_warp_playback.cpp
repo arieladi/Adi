@@ -1005,7 +1005,7 @@ struct SavedWindow {
     }
 
     SavedWindow(std::uint32_t sampleRate,audio::WarpMode mode,
-                UnityMarkerShape shape=UnityMarkerShape::Endpoints)
+                UnityMarkerShape shape=UnityMarkerShape::Endpoints,int channelMode=0,bool changedDiscarded=false)
         : rate(sampleRate),pageFrames((8192u*rate+47999u)/48000u),windowFrames(8*pageFrames+37) {
         const auto song = directory.path()/"unity.adi";
         StoreError error{};
@@ -1027,6 +1027,8 @@ struct SavedWindow {
                 else if (edge > 2048 && edge < windowFrames-4096)
                     value = channel == 0 ? std::pow(std::sin(phase),3)*.6+pulse
                                          : std::pow(std::cos(phase/2),3)*-.8-pulse;
+                if (changedDiscarded && channelMode != 0 && channel != static_cast<std::size_t>(channelMode-1))
+                    value = .4*std::sin(phase+.2)+.16*std::cos(.037*static_cast<double>(frame));
                 input[(windowStart+frame)*2+channel] = static_cast<float>(value);
             }
         }
@@ -1065,16 +1067,21 @@ struct SavedWindow {
             const auto blob = audio::writeWarpMap(markers,windowFrames);
             requireUnity(static_cast<bool>(blob),"encode the saved unity Warp fixture");
             SQLite::Statement audioRow(db,"INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames,"
-                                          "warp_enabled,warp_mode,warp_markers,reverse) VALUES(7,1,?,?,1,?,?,1)");
+                                          "warp_enabled,warp_mode,warp_markers,reverse,channel_mode) VALUES(7,1,?,?,1,?,?,1,?)");
             audioRow.bind(1,windowStart);
             audioRow.bind(2,windowFrames);
             audioRow.bind(3,audio::warpModeName(mode));
             audioRow.bind(4,blob.bytes.data(),static_cast<int>(blob.bytes.size()));
+            audioRow.bind(5,channelMode);
             audioRow.exec();
         }
+        const auto saved = directory.path()/"reopened.adi";
+        requireUnity(store->saveAs(saved).ok,"Save As keeps the reverse unity source");
         store.reset();
-        store = Store::open(song,error);
+        store = Store::open(saved,error);
         if (!store) throw std::runtime_error(toString(error));
+        requireUnity(store->db().execAndGet("SELECT channel_mode FROM audio_clips WHERE clip_id=7").getInt()==channelMode,
+                     "the reopened unity clip keeps its saved channel row");
     }
 
     void verifyInteriorMarkers(bool shifted) const {
@@ -1344,10 +1351,10 @@ std::vector<StereoFrame> reflected(std::vector<StereoFrame> pcm) {
 
 void preparedR3SelectedChannel() {
     using namespace prepared_channel;
-    {
+    for (const auto transpose : {0.0,3.0}) {
         // One saved source keeps the media hash and resolved path throughout
         // Stereo -> Left -> Right -> Left -> Stereo.
-        SavedProject project(audio::WarpMode::Complex, 1, true);
+        SavedProject project(audio::WarpMode::Complex, 1, true, transpose);
         const auto before = cachedWaves();
         const auto stereo = project.hear(0);
         const auto afterStereo = cachedWaves();
@@ -1376,15 +1383,7 @@ void preparedR3SelectedChannel() {
         check(bitEqual(reflected(stereo),project.hear(0,true)) &&
               bitEqual(reflected(left),project.hear(1,true)) && bitEqual(reflected(right),project.hear(2,true)) &&
               cachedWaves() == afterRight,
-              "pitched prepared reverse reflects each matching forward recipe without creating a new cache entry");
-    }
-    {
-        const SavedProject legacy(audio::WarpMode::Complex, 1, true, 0);
-        const auto reversed = reflected(legacy.hear(0));
-        const auto stereoCache = cachedWaves();
-        check(copiedLane(reversed,legacy.hear(1,true),false) && copiedLane(reversed,legacy.hear(2,true),true) &&
-              cachedWaves() == stereoCache,
-              "zero-transpose prepared reverse keeps its historical Stereo recipe and selects the rendered lane");
+              "prepared reverse reflects each matching forward recipe without creating a new cache entry");
     }
     for (const auto mode : {audio::WarpMode::Complex, audio::WarpMode::ComplexPro}) {
         for (const int direction : {1,2}) {
@@ -1482,6 +1481,41 @@ void reversedUnityPreparedParity(std::uint32_t rate,audio::WarpMode mode,
     std::printf("reversed Complex clock edit: bit-exact legacy prepared PCM\n");
 }
 
+void reversedUnitySelectedChannels(std::uint32_t rate,audio::WarpMode mode) {
+    for (const int channelMode : {1,2}) {
+        SavedWindow original(rate,mode,UnityMarkerShape::IdentityInterior,channelMode,false);
+        SavedWindow changed(rate,mode,UnityMarkerShape::IdentityInterior,channelMode,true);
+        const auto heard = [](SavedWindow& source,bool prepared) {
+            Session session;
+            source.load(session,prepared);
+            requireUnity(session.clips()->problems().size()==static_cast<std::size_t>(prepared) &&
+                         session.graph().currentGraph()->latencySamples()==0,
+                         "the saved unity selector opens the requested page or prepared route at zero delay");
+            std::vector<StereoFrame> result;
+            for (const auto first : {placementFrame-1,placementFrame+source.pageFrames-73,
+                                     placementFrame+source.windowFrames-129}) {
+                session.transport().locate(first);
+                const auto samples = compensatedPlayback(session,257,113);
+                result.insert(result.end(),samples.begin(),samples.end());
+            }
+            requireUnity(session.clips()->underrunSamples()==0 && session.clips()->readErrors()==0,
+                         "selected unity pages seek without missing source audio");
+            return result;
+        };
+        const auto bounded = heard(original,false);
+        const auto prepared = heard(original,true);
+        const auto changedBounded = heard(changed,false);
+        requireUnity(bitEqual(bounded,prepared) && bitEqual(bounded,changedBounded) &&
+                     bitEqual(changedBounded,heard(changed,true)),
+                     "selected reverse unity preserves signed PCM against both full prepared recipes");
+        requireUnity(prepared_channel::copiedLane(bounded,bounded,false) &&
+                     std::ranges::any_of(bounded,[](const auto& pair) { return std::abs(pair.left)>.025f; }),
+                     "both output lanes reproduce the audible selected source through the unity page seam and edges");
+        std::printf("saved reverse unity %s %u Hz channel %d: %zu exact inspected frames\n",
+            audio::warpModeName(mode),rate,channelMode,bounded.size());
+    }
+}
+
 void reversedUnityOneFrameKeepsPrepared() {
     SavedWindow source(48000,audio::WarpMode::Complex,UnityMarkerShape::ShiftedInterior);
     source.verifyInteriorMarkers(true);
@@ -1537,6 +1571,9 @@ int main() {
         reverseTexture();
         reverseTextureTypedTempo();
         reverseTextureRenderCursor();
+        for (const auto rate : {44100u,48000u})
+            for (const auto mode : {audio::WarpMode::Complex,audio::WarpMode::ComplexPro})
+                reversedUnitySelectedChannels(rate,mode);
         reversedUnityPreparedParity(44100,audio::WarpMode::ComplexPro);
         reversedUnityPreparedParity(48000,audio::WarpMode::Complex,UnityMarkerShape::IdentityInterior);
         reversedUnityOneFrameKeepsPrepared();

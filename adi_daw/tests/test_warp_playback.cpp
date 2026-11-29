@@ -170,7 +170,8 @@ struct SavedReverseAudition {
     test::TempDirectory files{"warp_playback","saved_reverse"};
     std::unique_ptr<Store> store;
     const std::int64_t begin, end;
-    SavedReverseAudition(std::int64_t offset, std::int64_t duration, std::uint32_t sourceLength, int channelMode = 0)
+    SavedReverseAudition(std::int64_t offset, std::int64_t duration, std::uint32_t sourceLength, int channelMode = 0,
+                         bool changedDiscarded = false)
         : begin(reverseOrigin+offset), end(begin+duration) {
         const auto rendered = static_cast<std::int64_t>(sourceLength/4u*5u);
         const auto wav = files.path()/"source.wav";
@@ -180,6 +181,11 @@ struct SavedReverseAudition {
             const auto time = static_cast<double>(frame);
             stereo[at] = static_cast<float>(.32*std::cos(.051*time)+(frame>=821 && frame<863 ? .19 : 0));
             stereo[at+1] = static_cast<float>(-.23*std::cos(.037*time+.22)-(frame>=1121 && frame<1162 ? .14 : 0));
+            if (changedDiscarded && channelMode != 0) {
+                const auto other = channelMode == 1 ? 1u : 0u;
+                const auto nearby = channelMode == 1 ? .052 : .038;
+                stereo[at+other] = static_cast<float>(.39*std::cos(nearby*time+.7)+.16*std::sin(.041*time));
+            }
         }
         {
             audio::WavWriter writer(wav,48000,2,audio::WavFormat::Float32);
@@ -237,9 +243,13 @@ struct SavedReverseAudition {
             const auto committed = clip_edit::commitPrepared(*store,trim);
             if (!committed.ok) throw std::runtime_error(committed.error);
         }
+        const auto saved = files.path()/"reopened.adi";
+        if (!store->saveAs(saved).ok) throw std::runtime_error("save the reverse audition under a new name");
         store.reset();
-        store = Store::open(project,error);
+        store = Store::open(saved,error);
         if (!store) throw std::runtime_error(toString(error));
+        check(store->db().execAndGet("SELECT channel_mode FROM audio_clips WHERE clip_id=7").getInt()==channelMode,
+              "Save As reopens the exact saved reverse channel mode");
         SQLite::Statement row(store->db(),"SELECT pos_ticks,length_ticks,content_offset_ticks FROM clips WHERE id=7");
         check(row.executeStep() && row.getColumn(0).getInt64()==reverseTick(reverseOrigin)+reverseTick(offset) &&
                   row.getColumn(1).getInt64()==reverseTick(offset+duration)-reverseTick(offset) &&
@@ -521,6 +531,63 @@ void savedReverseAffineSeam() {
         check(same(renderReverseAudition(seek,3),pcm.subspan(seamIndex-1,3)) && seekPages.pages.load()==pair &&
                   !seek.clips()->readErrors() && !seek.clips()->underrunSamples(),
               "a stopped backward seek reuses the two coherent pages across the exact seam");
+    }
+}
+
+void savedReverseSelectedAffine() {
+    struct Case { std::int64_t offset, duration; std::uint32_t sourceFrames; };
+    const auto same = [](std::span<const ReverseStereo> a, std::span<const ReverseStereo> b) {
+        return std::ranges::equal(a,b,sameReverseStereo);
+    };
+    for (const auto& c : {Case{40897,63,32768},Case{38912,192,32768},
+                          Case{40950,50,32800},Case{40920,80,33584}}) {
+        const auto end = static_cast<std::size_t>(c.duration);
+        const auto count = static_cast<std::int32_t>(c.duration+4);
+        const auto firstPage = c.offset/reversePageFrames;
+        const auto lastPage = (c.offset+c.duration-1)/reversePageFrames;
+        const auto expectedPages = (std::uint64_t{1}<<firstPage)|(std::uint64_t{1}<<lastPage);
+        for (const int mode : {0,1,2}) {
+            const auto audition = [&](bool changed) {
+                SavedReverseAudition fixture(c.offset,c.duration,c.sourceFrames,mode,changed);
+                Session prepared;
+                fixture.load(prepared,fixture.begin,true);
+                prepared.transport().play();
+                if (!prepared.clips()->prime(std::chrono::seconds(10)))
+                    throw std::runtime_error("prime the complete selected reverse reference");
+                const auto reference = renderReverseAudition(prepared,count);
+                check(prepared.clips()->problems().size()==1 && !prepared.clips()->readErrors(),
+                      "synchronous comparison takes the full prepared reverse route");
+
+                ReversePageAudit pages;
+                Session bounded;
+                fixture.load(bounded,fixture.begin);
+                bounded.clips()->setRequestSnapshotProbeForTest(&pages.probe);
+                waitForReverseSources(bounded,fixture.begin,count);
+                bounded.transport().play();
+                const auto output = renderReverseAudition(bounded,count);
+                check(same(output,reference) && bounded.clips()->problems().empty() &&
+                      !bounded.clips()->readErrors() && !bounded.clips()->underrunSamples() &&
+                      !bounded.graph().renderedLatency() && pages.pages.load()==expectedPages,
+                      "selected bounded reverse matches the full prepared recipe on the exact page aperture");
+                check((output[end-1][0]!=0 || output[end-1][1]!=0) &&
+                       std::ranges::all_of(std::span(output).subspan(end),[](const auto& sample) {
+                           return sample==ReverseStereo{};
+                       }), "bounded reverse preserves audible last PCM and the exact exclusive End");
+                return output;
+            };
+            const auto heard = audition(false);
+            if (mode==0) {
+                const auto hash = media::blake3Bytes(std::as_bytes(std::span(heard)));
+                check(hash && std::ranges::any_of(heard,[](const auto& sample) { return sample[0]!=sample[1]; }),
+                      "ordinary bounded Stereo preserves the two distinct source lanes");
+                std::printf("bounded reverse Stereo %lld/%lld PCM %s\n",
+                    static_cast<long long>(c.offset),static_cast<long long>(c.duration),hash.hex.c_str());
+            } else {
+                check(same(heard,audition(true)) && std::ranges::all_of(heard,[](const auto& sample) {
+                          return std::bit_cast<std::uint32_t>(sample[0])==std::bit_cast<std::uint32_t>(sample[1]);
+                      }), "discarded lane is inaudible in both outputs of the saved bounded selection");
+            }
+        }
     }
 }
 
@@ -2560,6 +2627,7 @@ int main(int argc,char** argv) {
         if(argc==2 && std::string_view(argv[1])=="--saved-reverse-affine-only") {
             savedReverseAffineAudition();
             savedReverseAffineSeam();
+            savedReverseSelectedAffine();
         }
         else if(argc==3 && std::string_view(argv[1])=="--saved-reverse-affine-cold-time")timeSavedReverseAffineAudition(argv[2]);
         else if(argc==2 && std::string_view(argv[1])=="--long-warp-speed-only")longWarpResponse();
@@ -2650,6 +2718,7 @@ int main(int argc,char** argv) {
             warpFadeProjectionAndSharing();warpFadesAcrossTempoAndLinearSplit();
             savedReverseAffineAudition();
             savedReverseAffineSeam();
+            savedReverseSelectedAffine();
         }
     } catch(const std::exception& error){check(false,error.what());}
     check(callbackAllocations.load()==0 && audio::callbackFileIo.load()==0,
