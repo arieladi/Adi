@@ -684,7 +684,7 @@ void delayedPageAtLinkBoundary() {
 enum class RetryAuthority { Same, Expired, Superseded, Store, Format, Rewrite, Replace };
 
 struct ColdRetryPage {
-    std::binary_semaphore resume{0}, finished{0};
+    std::binary_semaphore entered{0}, resume{0}, finished{0};
     std::atomic<unsigned> firstPageClaims{0};
     std::atomic<bool> parked{false}, timeLimit{false}, signalFinish{false};
     ClipPlayback::RequestSnapshotProbeForTest probe{
@@ -696,6 +696,7 @@ struct ColdRetryPage {
         [](void* context, std::int64_t, std::int64_t requested) noexcept {
             auto& page = *static_cast<ColdRetryPage*>(context);
             if (requested != 2 || page.parked.exchange(true)) return;
+            page.entered.release();
             if (!page.resume.try_acquire_for(std::chrono::seconds(10))) page.timeLimit.store(true);
             page.signalFinish.store(true);
         },
@@ -793,12 +794,16 @@ void privateLinkSourceRetry(RetryAuthority authority) {
     const auto stamp = result.frame.audibleMicros;
     const bool ready = playback.prepare(*project.store,packet,stamp);
     const auto privateWorker = retrySourceLifetime(LinkPlaybackTestAccess::privateSource(playback));
-    const auto parked = cold.parked.load() && !cold.timeLimit.load();
+    const bool retained = !ready && !privateWorker.expired();
+    // A busy host can return from the owner timeout before the retained
+    // disk worker reaches the test gate. Keep the same candidate parked.
+    const bool entered = retained && cold.entered.try_acquire_for(std::chrono::seconds(10));
     cold.resume.release();
-    const auto workerFinished = !parked || cold.finished.try_acquire_for(std::chrono::seconds(10));
-    check(!ready && parked && workerFinished && cold.firstPageClaims.load() == 1 && !privateWorker.expired(),
-          "the real owner times out once and retains its completed page and still-parked private worker");
-    if (ready || !parked || !workerFinished || privateWorker.expired()) return;
+    const bool completed = entered && cold.finished.try_acquire_for(std::chrono::seconds(10)) &&
+                           !cold.timeLimit.load() && cold.firstPageClaims.load() == 1;
+    check(retained && completed,
+          "cold owner retains the private worker, which completes page one before the gate on page two");
+    if (!retained || !completed) return;
     check(project.session.readDriverClock(after) && before.sample == after.sample &&
           before.revision == after.revision && before.streamedFrames == after.streamedFrames &&
           project.session.graph().currentGraph() == graph && project.session.clips() == clips &&
