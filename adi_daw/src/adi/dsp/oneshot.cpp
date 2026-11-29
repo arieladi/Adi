@@ -409,9 +409,13 @@ double PreparedSample::warpCoordinate(double frame, bool virtualFrame) const noe
         return static_cast<double>(virtualFrame ? marker.tick : marker.sourceFrame);
     };
     const double at = virtualFrame ? relative : relative * ticksPerFrame;
-    const auto after = std::upper_bound(warpMarkers.begin(), warpMarkers.end(), at,
+    // Debug MSVC vector iterators use a shared proxy lock. This search runs
+    // for each rendered frame, so borrow the immutable marker array directly.
+    const auto* first = warpMarkers.data();
+    const auto* last = first + warpMarkers.size();
+    const auto* after = std::upper_bound(first, last, at,
         [&](double point, const WarpMarker& marker) { return point < input(marker); });
-    if (after == warpMarkers.end()) return warpStart + span;
+    if (after == last) return warpStart + span;
     const auto before = after - 1;
     const double mapped = output(*before) + (at - input(*before)) *
         (output(*after) - output(*before)) / (input(*after) - input(*before));
