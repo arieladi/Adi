@@ -32,17 +32,27 @@ function clip(x,y,w,h,col,name,fi,fo,o={}){let g=R(x,y,w,h,col,{r:3,op:o.sel?0.5
  {const cx=lx+0.42*lw+0.22*lw-88,cy=ly+6+18;s+=P(`M${cx} ${cy}l0 16l4.5 -4l3 7l3 -1.4l-3 -6.8l6 -0.4z`,{f:'#ffffff',s:'#141414',sw:1})+R(cx+16,cy-6,118,20,'#16171a',{r:4,s:'#55565c'})+T(cx+24,cy+8,'Fade out  240 ms  ×7',{z:10.5})}
  s+=T(lx,ly+214,'Seven clips are selected on two tracks. Dragging the fade handle of any one of them moves the same fade on all seven. Keys is not selected and has none.',{z:11.5,f:'#c8c8c8'});
  s+=T(lx,ly+234,'Also on the whole selection: Create Fade In, Create Fade Out, Create Crossfade where two selected clips touch, Remove Fades, and the curve dragged up or down between the handle and the corner.',{z:11.5,f:C.dim});
- s+=T(lx,ly+254,'A comp\'s edges are clips\' edges like any other: select the comp\'s pieces and fade them together. Nothing fades by itself.',{z:11.5,f:C.dim})}
+ s+=T(lx,ly+254,'A comp\'s edges are clips\' edges like any other: select the comp\'s pieces and fade them together. Nothing fades by itself, unless you switch Auto Fades on:',{z:11.5,f:C.dim});
+ // auto fades, off by default
+ {const ax=lx+1010,ay=ly+204;s+=R(ax,ay,lw-1010,62,'#26262a',{r:6,s:'#45464d'})+CI(ax+14,ay+16,3,C.acc)+T(ax+24,ay+20,'Auto Fades',{z:12,w:700})+T(ax+104,ay+20,'for the song, with a different setting for a track if you want',{z:10.5,f:C.faint});
+  s+=R(ax+14,ay+34,26,13,'#33343a',{r:6.5})+CI(ax+21,ay+40.5,4.5,'#8a8a8a')+T(ax+48,ay+45,'Off',{z:11,f:C.dim});
+  s+=T(ax+88,ay+45,'In',{z:10.5,f:C.dim})+box(ax+104,ay+33,58,18,'5 ms',{z:10})+T(ax+172,ay+45,'Out',{z:10.5,f:C.dim})+box(ax+198,ay+33,58,18,'5 ms',{z:10})+chooser(ax+266,ay+33,110,18,'Equal power',{z:10})+T(ax+388,ay+45,'A tiny fade at every clip edge, only while playing; never stored on the clip.',{z:10.5,f:C.faint})}}
 // ================= 2. how a stretch is shared =================
 {const x=24,y=410,w=760,h=646;s+=pan(x,y,w,h,'2  ·  How a drag is shared across the selection','a chooser beside the pointer while dragging, and in the editor');s+=add(x+356,y+17);
- const opts=[['Same length','Every clip gets the same fade: 240 ms on each. The usual choice for takes and dialogue.',[70,70,70]],['Same share of each clip','Every clip gets the same part of its own length: 10 % of each, so long clips fade longer.',[112,58,84]],['By distance','Each clip\'s fade ends where the pointer is in time: clips further from the pointer get longer fades. For a fan of fades that all end on one beat.',[150,96,40]],['To the next clip','Each fade runs to the start of whatever follows it on its track, so no gap is left bare.',[60,110,46]]];
- opts.forEach(([t,d,f],k)=>{const oy=y+50+k*128;s+=R(x+14,oy,w-28,118,k===0?'#2c2d32':'#26262a',{r:6,s:k===0?C.acc:'#38383d'});
-  s+=CI(x+30,oy+20,6,'none',{s:k===0?C.acc:'#77787e',sw:1.6})+(k===0?CI(x+30,oy+20,3,C.acc):'')+T(x+46,oy+24,t,{z:12.5,w:700})+T(x+46,oy+44,d,{z:11,f:C.dim});
-  const cw=[190,100,144],gap=24;let cx=x+46;cw.forEach((c2,i)=>{s+=clip(cx,oy+56,c2,52,'#5ec8ff','',0,f[i]*0.9>c2-10?c2-10:f[i]*0.9,{seed:k*3+i,p:1.5});cx+=c2+gap});
-  if(k===2){const px=x+46+190+24+100+24+144-6;s+=L(px,oy+52,px,oy+112,'#ffffff',1,{op:0.6})}});
- s+=T(x+16,y+h-62,'Hold Alt while dragging to move one clip\'s fade alone without leaving the selection.',{z:11.5,f:'#c8c8c8'});
- s+=T(x+16,y+h-42,'Hold Shift to keep every fade\'s curve and change the lengths only.',{z:11.5,f:C.dim});
- s+=T(x+16,y+h-22,'Each drag is one step of Undo, however many clips it touched.',{z:11.5,f:C.dim})}
+ // the plain drag, always the same
+ {const oy=y+44;s+=R(x+14,oy,w-28,92,'#2c2d32',{r:6,s:'#5a5b62'})+T(x+28,oy+22,'A plain drag: the same fade on every selected clip',{z:12.5,w:700})+T(x+w-28,oy+22,'always',{z:10.5,f:C.dim,a:'end'});
+  const cw=[190,100,144];let cx=x+28;cw.forEach((c2,i)=>{s+=clip(cx,oy+32,c2,52,'#5ec8ff','',0,62,{seed:i,p:1.5});cx+=c2+24});
+  s+=T(cx+10,oy+54,'240 ms on each.',{z:11,f:C.dim})+T(cx+10,oy+72,'Takes, dialogue, a comp.',{z:11,f:C.faint})}
+ s+=T(x+16,y+158,'WITH SHIFT HELD: one of these, chosen here. The first is the default.',{z:11,f:'#d0d0d0',w:700,ls:0.5});
+ const opts=[['Graded across the selection','Dragging a fade out to the right: the clip furthest left gets the smallest fade, the one furthest right the largest, the others in between. To the left, the other way round.',[14,40,96]],['Same share of each clip','Every clip gets the same part of its own length, so long clips fade longer.',[112,58,84]],['To the pointer','Every fade ends where the pointer is in time: a fan of fades that all end on one beat.',[150,96,40]],['To the next clip','Each fade runs to the start of whatever follows it on its track, so no gap is left bare.',[60,110,46]]];
+ opts.forEach(([t,d,f],k)=>{const oy=y+170+k*104;s+=R(x+14,oy,w-28,96,k===0?'#2c2d32':'#26262a',{r:6,s:k===0?C.acc:'#38383d'});
+  s+=CI(x+30,oy+18,6,'none',{s:k===0?C.acc:'#77787e',sw:1.6})+(k===0?CI(x+30,oy+18,3,C.acc):'')+T(x+46,oy+22,t,{z:12,w:700});
+  const cw=[150,84,120],gap=18;let cx=x+46;cw.forEach((c2,i)=>{s+=clip(cx,oy+32,c2,52,'#5ec8ff','',0,f[i]*0.8>c2-10?c2-10:f[i]*0.8,{seed:k*3+i,p:1.5});cx+=c2+gap});
+  const words=d.split(' ');let line='',ly2=oy+44;words.forEach(wd=>{if((line+wd).length>44){s+=T(cx+6,ly2,line,{z:10.5,f:C.dim});ly2+=15;line=''}line+=wd+' '});s+=T(cx+6,ly2,line,{z:10.5,f:C.dim});
+  if(k===2){const px=x+46+150+18+84+18+120-5;s+=L(px,oy+30,px,oy+88,'#ffffff',1,{op:0.6})}});
+ s+=T(x+16,y+h-50,'Alt (Option) on a fade bends its curve, as on an automation line in the Arrangement; on a selection it bends them all.',{z:11.5,f:'#c8c8c8'});
+ s+=T(x+16,y+h-32,'Ctrl (Cmd) moves one clip\'s fade alone without leaving the selection.',{z:11.5,f:C.dim});
+ s+=T(x+16,y+h-14,'Each drag is one step of Undo, however many clips it touched.',{z:11.5,f:C.dim})}
 // ================= 3. the fade editor =================
 {const x=800,y=410,w=1096,h=646;s+=pan(x,y,w,h,'3  ·  The fade editor','opens on a double-click on any fade');s+=add(x+186,y+17);
  // tabs
@@ -56,7 +66,12 @@ function clip(x,y,w,h,col,name,fi,fo,o={}){let g=R(x,y,w,h,col,{r:3,op:o.sel?0.5
  const pts=[[0,0],[0.22,0.10],[0.55,0.52],[0.82,0.90],[1,1]];let d='';for(let k=0;k<=100;k++){const u=k/100;let i=0;while(i<pts.length-2&&u>pts[i+1][0])i++;const a=pts[i],b=pts[i+1],t=(u-a[0])/(b[0]-a[0]),tt=t*t*(3-2*t),v=a[1]+(b[1]-a[1])*tt;d+=(k?'L':'M')+(gx+gw*u).toFixed(1)+' '+(gy+8+(gh-16)*v).toFixed(1)}
  s+=P(d,{s:C.acc,sw:2.4});pts.forEach(([u,v],k)=>{s+=CI(gx+gw*u,gy+8+(gh-16)*v,k===0||k===4?5:6.5,k===0||k===4?'#ffffff':C.acc,{s:'#141414',sw:1.5})});
  s+=T(gx+8,gy+18,'0 dB',{z:10,f:C.faint})+T(gx+8,gy+gh-8,'silence',{z:10,f:C.faint})+T(gx+gw-8,gy+gh-8,'240 ms',{z:10,f:C.faint,a:'end'});
- s+=T(gx,gy+gh+18,'Drag a point; click the line to add one; double-click a point to remove it. The clip\'s own sound is drawn behind the curve as it will be heard.',{z:11,f:C.dim});
+ s+=T(gx,gy+gh+18,'As many points as you want: click the line to add one, double-click a point to remove it, drag to move. Alt (Option) on a stretch between two points bends it.',{z:11,f:C.dim});
+ s+=T(gx,gy+gh+36,'The clip\'s own sound is drawn behind the curve as it will be heard.',{z:11,f:C.faint});
+ // how the fade is applied, and auto fades
+ {const ay=gy+gh+52;s+=T(gx,ay+14,'This fade is',{z:11.5,f:'#bdbdbd'});s+=grp(gx+92,ay,330,22)+R(gx+94,ay+2,196,18,C.acc,{r:4})+T(gx+192,ay+15,'Applied while playing',{z:11,a:'middle',w:700,f:C.ink})+T(gx+356,ay+15,'Written into the audio',{z:11,a:'middle',w:700,f:C.dim});
+  s+=T(gx+434,ay+15,'Playing: nothing is changed, the fade stays editable.',{z:10.5,f:C.faint});
+  s+=T(gx+92,ay+38,'Written: a new file is made with the fade in it and the clip plays that; the original is kept and Undo returns to it.',{z:10.5,f:C.faint})}
  // the right column
  const cx=x+734,cw=w-734-16;let cy=y+92;
  s+=T(cx,cy,'Shape',{z:11,f:'#d0d0d0',w:700});cy+=10;
