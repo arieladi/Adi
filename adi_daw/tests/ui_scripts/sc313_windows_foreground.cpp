@@ -2,6 +2,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/ui/project_document.hpp"
 #include "juce/ui_floating.hpp"
+#include "../ui_test_hygiene.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -12,6 +13,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdio>
+#include <optional>
 #include <string_view>
 
 namespace {
@@ -87,8 +89,9 @@ bool clickWindow(HWND window, POINT point) {
     return SendInput(2, events, static_cast<int>(sizeof(INPUT))) == 2;
 }
 
-bool foregroundCase(const char *label, HWND foreground, POINT click, HWND expectedHit, POINT overlap, HWND editor) {
-    const auto reached = clickWindow(foreground, click) && waitFor([&] {
+bool foregroundCase(const char *label, HWND foreground, std::optional<POINT> click, HWND expectedHit, POINT overlap,
+                    HWND editor) {
+    const auto reached = (!click || clickWindow(foreground, *click)) && waitFor([&] {
         return GetForegroundWindow() == foreground && hit(overlap) == expectedHit &&
                IsWindowVisible(editor) && !IsIconic(editor);
     });
@@ -127,6 +130,7 @@ int serveCover() {
 }
 
 int run(DWORD coverProcess) {
+    std::puts("SC-313 probe: checking the input desktop");
     const auto inputDesktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
     if (inputDesktop == nullptr)
         return fail("an interactive Windows input desktop is required");
@@ -188,7 +192,8 @@ int run(DWORD coverProcess) {
         !position(editorHandle, 190, 115, 260, 170))
         return fail("the three window rectangles could not be arranged");
 
-    const POINT ownerClick{area.left + 100, area.top + 54};
+    // Click inside the windows, away from their shared rectangle and native title bars.
+    const POINT ownerClick{area.left + 100, area.top + 304};
     const POINT coverClick{area.left + 590, area.top + 180};
     const POINT overlap{area.left + 360, area.top + 170};
     for (const auto window : {ownerHandle, cover, editorHandle}) {
@@ -207,7 +212,7 @@ int run(DWORD coverProcess) {
     editor->setAlwaysOnTop(true);
     if (!FloatingHost::nativelyTopmost(*editor))
         return fail("JUCE did not set WS_EX_TOPMOST for the control case");
-    if (!foregroundCase("ADI starts in the foreground", ownerHandle, ownerClick, editorHandle, overlap, editorHandle) ||
+    if (!foregroundCase("ADI starts in the foreground", ownerHandle, std::nullopt, editorHandle, overlap, editorHandle) ||
         !foregroundCase("JUCE topmost editor covers the foreground program", cover, coverClick, editorHandle, overlap,
                         editorHandle))
         return 1;
@@ -229,6 +234,8 @@ int run(DWORD coverProcess) {
 } // namespace
 
 int main(int argc, char **argv) {
+    adi::uitest::noDialogs();
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     juce::ScopedJuceInitialiser_GUI gui;
     if (argc == 2 && std::string_view(argv[1]) == "--cover")
         return serveCover();

@@ -71,11 +71,15 @@ jobs:
       - name: Fetch pinned sources
         shell: bash
         run: bash adi_daw/tools/fetch_external.sh --with-juce
-      - name: Build and run the opt-in real-window probe
+      - name: Build the opt-in real-window probe
         shell: pwsh
         run: |
           cmake -S adi_daw -B $env:SC313_PROBE_BUILD -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_WITH_PD=OFF -DADI_WERROR=ON
           if ($LASTEXITCODE -ne 0) { throw 'Configure failed' }
           cmake --build $env:SC313_PROBE_BUILD --target adi_sc313_foreground_probe --parallel 2
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+      - name: Run the real-window probe
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
           & ./adi_daw/tests/ui_scripts/sc313-windows-foreground.ps1 -Probe (Join-Path $env:SC313_PROBE_BUILD 'adi_sc313_foreground_probe.exe')
