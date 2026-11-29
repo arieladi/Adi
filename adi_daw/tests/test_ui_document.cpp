@@ -23,6 +23,7 @@
 #include "return_project_fixture.hpp"
 #include "scoped_environment.hpp"
 #include "juce/builtin_host.hpp"
+#include "juce/builtin_samples.hpp"
 #include "juce/device_core.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
@@ -1794,6 +1795,32 @@ void devicePresetRoundTrip(const std::filesystem::path &dir) {
     recall->tick(2);
     check(originalAutomation() && recall->session().instanceFor(device) == originalRuntime && renderNote(*recall) == expectedAudio,
           "SC-285: Redo restores the same instrument's recalled sound");
+    const auto encodePresetRole = [](const Payload &value) {
+        const auto encoded = Payload::to_cbor(value);
+        const auto bytes = std::as_bytes(std::span(encoded));
+        return std::vector<std::byte>(bytes.begin(), bytes.end());
+    };
+    auto modern = values;
+    auto legacySample = Payload::from_cbor(originalRuntime->saveState("sample:1"));
+    const auto markerSourceHash = legacySample.at("mediaHash").get<std::string>();
+    modern.state[device::kOneShotSlicesRole] =
+        encodePresetRole(device::writeOneShotSlices({markerSourceHash, {128}}));
+    const auto recalledMarkers = [&] {
+        return device::readOneShotSlices(Payload::from_cbor(originalRuntime->saveState(device::kOneShotSlicesRole)));
+    };
+    check(recall->hotSwapPreset(expected, std::move(modern)) == device &&
+              recalledMarkers().frames == std::vector<std::size_t>{128},
+          "SC-482: preset recall loads the separate OneShot marker role");
+    auto legacyPreset = values;
+    legacyPreset.state.erase(device::kOneShotSlicesRole);
+    legacySample["slices"] = std::vector<std::size_t>{256};
+    legacyPreset.state["sample:1"] = encodePresetRole(legacySample);
+    check(recall->hotSwapPreset(expected, std::move(legacyPreset)) == device &&
+              recalledMarkers().mediaHash.empty() && Payload::from_cbor(originalRuntime->saveState("sample:1")) == legacySample,
+          "SC-482: a legacy preset restores its embedded markers over a separate role for the same source");
+    check(recall->ops().undo().ok && recall->synchronise() &&
+              recalledMarkers().frames == std::vector<std::size_t>{128},
+          "SC-482: one Undo restores the previously authored preset marker role");
     recall->release();
 }
 
