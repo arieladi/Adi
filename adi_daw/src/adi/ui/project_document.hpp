@@ -478,9 +478,14 @@ class ProjectDocument final : public engine::BlockProcessor {
     // The new clip's id when it landed; 0 with `error()` saying why when it did not.
     std::int64_t commitMaterial(clip_edit::MaterialEdit &, const MaterialJob &);
     struct MaterialBatchJob {
+        struct BoundSource {
+            media::SongTrashJobSource song;
+            std::uint32_t domain;
+        };
         std::filesystem::path project, defaultsIndex;
         clip_edit::ImportBatch batch;
         double rate = 48000.0;
+        std::optional<BoundSource> boundSource{};
     };
     MaterialBatchJob materialBatchJob(const std::vector<std::pair<std::string, std::string>> &files,
                                       std::int64_t track, std::int64_t atTicks, bool separate, const ImportChoices &,
