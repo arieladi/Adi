@@ -13,6 +13,7 @@
 #include "adi/store.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <sqlite3.h>
 
 #include <algorithm>
 #include <chrono>
@@ -330,11 +331,15 @@ void civilFromDays(std::int64_t z, std::int64_t& y, int& m, int& d) {
 
 }  // namespace
 
-std::set<std::int64_t> history_detail::retainedHistoryOperations(Store& store, std::stop_token stop) {
-    auto& db = store.db();
+namespace {
+std::set<std::int64_t> retainedOperations(SQLite::Database& db, std::optional<std::int64_t> opening,
+                                          std::stop_token stop) {
+    if (sqlite3_get_autocommit(db.getHandle()) != 0)
+        throw std::runtime_error("history reachability requires a pinned transaction");
     const auto checkStop = [stop] {
-        if (stop.stop_requested()) throw std::runtime_error("media reference inventory cancelled");
+        if (stop.stop_requested()) throw std::runtime_error("history reachability cancelled");
     };
+    checkStop();
     const auto tableExists = [&db](const char* name) {
         SQLite::Statement table(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
         table.bind(1, name);
@@ -369,9 +374,9 @@ std::set<std::int64_t> history_detail::retainedHistoryOperations(Store& store, s
             points.insert(readPoint(snapshots.getColumn(0)));
         }
     }
-    if (const auto opening = store.openingHistory()) points.insert(opening->seq);
+    if (opening) points.insert(opening);
     if (tableExists("history_origin_root")) {
-        if (const auto origin = originRoot(db)) points.insert(origin);
+        if (const auto origin = history_detail::originRoot(db)) points.insert(origin);
     }
     {
         // Compaction names these legacy/unclaimed lines as branches. Keep them
@@ -401,13 +406,24 @@ std::set<std::int64_t> history_detail::retainedHistoryOperations(Store& store, s
             if (parent.getColumn(2).getString() == "ephemeral")
                 throw std::runtime_error("history point refers to an ephemeral operation");
             if (parent.getColumn(1).getString() == "history.root" &&
-                (next || !storedRootHash(db, *point)))
+                (next || !history_detail::storedRootHash(db, *point)))
                 throw std::runtime_error("history baseline is invalid");
             point = next;
         }
         retained.merge(ancestry);
     }
     return retained;
+}
+
+} // namespace
+
+std::set<std::int64_t> history_detail::retainedHistoryOperations(SQLite::Database& db, std::stop_token stop) {
+    return retainedOperations(db, std::nullopt, stop);
+}
+
+std::set<std::int64_t> history_detail::retainedHistoryOperations(Store& store, std::stop_token stop) {
+    const auto opening = store.openingHistory();
+    return retainedOperations(store.db(), opening ? opening->seq : std::nullopt, stop);
 }
 
 History::History(Store& s) : store_(s), journal_(s) {}
@@ -1214,6 +1230,22 @@ History::Result History::revertToSnapshot(std::int64_t snapshotId, std::int64_t 
 
 namespace adi {
 namespace history_detail {
+void replayRetainedEdit(Store &store, std::int64_t transaction, bool inverse, std::stop_token stop) {
+    auto &db = store.db();
+    if (!store.path().empty() || sqlite3_get_autocommit(db.getHandle()) != 0)
+        throw std::runtime_error("retained replay requires a private rollback transaction");
+    auto edits = txnOps(db, transaction);
+    if (edits.empty()) throw std::runtime_error("retained transaction is missing");
+    if (inverse) std::reverse(edits.begin(), edits.end());
+    OpContext context{store, db};
+    for (const auto &edit : edits) {
+        if (stop.stop_requested()) throw std::runtime_error("retained edit replay cancelled");
+        std::string error;
+        if ((inverse && !edit.hasInverse) || !applyOne(context, edit, inverse, error))
+            throw std::runtime_error("could not replay retained transaction");
+    }
+}
+
 Payload checkpointAt(Store &store, std::optional<std::int64_t> seq) {
     auto &db = store.db();
     // A move across stored baselines installs a checkpoint, which turns

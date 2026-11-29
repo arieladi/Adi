@@ -455,6 +455,98 @@ void archivedMedia() {
     check(checkProject(*p.store).clean(),
           "relocated archived roots retain consistent hashes and metadata");
 }
+std::set<std::string> projectedNames(SQLite::Database &db, const std::set<std::int64_t> *selection) {
+    std::set<std::string> names;
+    history_detail::visitCheckpointState(db, [&](Payload &state) {
+        for (const auto &table : state.at("tables")) {
+            if (table.at("name") != "project") continue;
+            const auto &columns = table.at("columns");
+            const auto name = std::find(columns.begin(), columns.end(), "name");
+            require(name != columns.end(), "project checkpoint has name");
+            const auto index = static_cast<std::size_t>(name - columns.begin());
+            for (const auto &row : table.at("rows"))
+                names.insert(row.at(index).at(1).get<std::string>());
+        }
+        return false;
+    }, false, selection);
+    return names;
+}
+
+void reachableCheckpointProjection() {
+    Project p;
+    History history(*p.store);
+    const auto originName = p.name();
+    const auto origin = history.takeSnapshot("Original", 0, 0);
+    require(origin.ok, origin.error);
+    p.name("Only in deleted point");
+    const auto obsolete = history.takeSnapshot("Will remove", 1, 0);
+    require(obsolete.ok, obsolete.error);
+    p.name("Named point content");
+    const auto named = history.takeSnapshot("Stays", 2, 0);
+    require(named.ok, named.error);
+    for (int i = 0; i < 6; ++i)
+        p.name("Current " + std::to_string(i));
+    require(history.setUndoRetentionPolicy(budget(2)).ok, "working history compaction");
+    require(history.setUndoRetentionPolicy(UndoRetentionPolicy{}).ok, "restore budget");
+    const auto timeline = history.readTimeline();
+    require(timeline.error.empty() && timeline.originSeq, timeline.error);
+    const auto dead = std::find_if(timeline.snapshots.begin(), timeline.snapshots.end(),
+                                  [&](const auto& point) { return point.id == obsolete.id; });
+    const auto keep = std::find_if(timeline.snapshots.begin(), timeline.snapshots.end(),
+                                  [&](const auto& point) { return point.id == named.id; });
+    require(dead != timeline.snapshots.end() && dead->opSeq && dead->storedStateHash &&
+            keep != timeline.snapshots.end() && keep->opSeq && keep->storedStateHash,
+            "both named points have separately archived contents");
+
+    p.name("Diverged kept tip");
+    const auto forkSeq = history.head();
+    require(forkSeq && history.undo().ok, "rewind saved fixture");
+    p.name("New branch");
+    p.name("Live redo");
+    const auto redoSeq = history.head();
+    require(redoSeq && history.undo().ok, "rewind live redo fixture");
+
+    auto& db = p.store->db();
+    std::int64_t sequenceFloor;
+    {
+        SQLite::Transaction write(db);
+        sequenceFloor = history_detail::materializeRoot(*p.store, std::nullopt, *dead->storedStateHash);
+        write.commit();
+    }
+    require(sequenceFloor == db.execAndGet("SELECT MAX(seq) FROM ops").getInt64(),
+            "disconnected structural record holds the highest sequence");
+    {
+        SQLite::Transaction read(db);
+        const auto selected = history_detail::retainedHistoryOperations(db);
+        check(selected.contains(*dead->opSeq) && selected.contains(*keep->opSeq) &&
+              selected.contains(*timeline.originSeq) && selected.contains(*forkSeq) &&
+              selected.contains(*redoSeq) && !selected.contains(sequenceFloor),
+              "current Undo/Redo, saved fork, named anchors and origin select their own roots, not the physical sequence floor");
+        check(projectedNames(db, &selected).contains("Only in deleted point"),
+              "stored state is visited while its named point remains reachable");
+        read.commit();
+    }
+
+    require(history.removeSnapshot(obsolete.id).ok, "delete the only reachable anchor of old content");
+    {
+        SQLite::Transaction read(db);
+        const auto selected = history_detail::retainedHistoryOperations(db);
+        const auto kept = projectedNames(db, &selected);
+        const auto broad = projectedNames(db, nullptr);
+        check(history_detail::storedRootHash(db, *dead->opSeq) == dead->storedStateHash &&
+              history_detail::storedRootHash(db, sequenceFloor) == dead->storedStateHash &&
+              !selected.contains(*dead->opSeq) && !selected.contains(sequenceFloor),
+              "removing a named point excludes two now-unreachable records without pruning either root");
+        check(broad.contains("Only in deleted point") && !kept.contains("Only in deleted point") &&
+              kept.contains("Named point content") && kept.contains(originName) &&
+              kept.contains("Diverged kept tip") && kept.contains("Live redo"),
+              "filtered checkpoint inventory reaches named, origin, kept fork, and pending live Redo states only");
+        check(history_detail::retainedHistoryOperations(*p.store) == selected,
+              "owner overload uses the same pinned classification when it has no separate opening point");
+        read.commit();
+    }
+}
+
 void incompleteAnchor() {
     Project p;
     const auto batch = OpJournal(*p.store).commit(
@@ -653,6 +745,7 @@ int main() {
         redoGap();
         runtimeRestore();
         archivedMedia();
+        reachableCheckpointProjection();
         incompleteAnchor();
         legacyCheckpoint();
         corruptionRollback();

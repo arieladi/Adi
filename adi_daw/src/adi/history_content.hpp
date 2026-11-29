@@ -21,6 +21,8 @@ void finishPendingRedoTip(SQLite::Database&, std::int64_t tip);
 // still keep the branch pointer when no trustworthy state can be captured.
 std::int64_t keepRedoState(Store&, std::int64_t tip, std::string_view name, std::int64_t nowUtc);
 std::optional<std::string> keptRedoStateHash(SQLite::Database&, std::int64_t branch);
+Payload readCheckpointTables(SQLite::Database&, const std::string& hash,
+                             std::span<const std::string_view> tables, std::stop_token);
 std::set<std::string> historyRestoreStateHashes(SQLite::Database&);
 void copyHistoryRestoreState(SQLite::Database& source, SQLite::Database& target,
                              const std::string& hash);
@@ -28,12 +30,14 @@ void copyHistoryRestoreState(SQLite::Database& source, SQLite::Database& target,
 // Owner transaction: visit a legacy checkpoint's typed state, including media
 // absent from the current pool. Rewrites refresh the optional content link.
 // Older read-only backups may lack the new main-schema content tables.
-void visitCheckpointState(SQLite::Database&, const std::function<bool(Payload&)>&, bool write);
+void visitCheckpointState(SQLite::Database&,const std::function<bool(Payload&)>&,bool write);
 void visitCheckpointState(SQLite::Database&, const std::function<bool(Payload&)>&, bool write,
                           const std::set<std::int64_t>* selectedOps);
-// Owner transaction: include baselines reached by the same line that Redo uses,
-// saved branches and snapshots, and the current document's opening point.
-std::set<std::int64_t> retainedHistoryOperations(Store&, std::stop_token);
+// Requires a pinned caller transaction. Includes structural baselines needed
+// by the selected operations; a physically retained standalone root is not
+// itself an anchor. The Store overload also protects its live opening point.
+std::set<std::int64_t> retainedHistoryOperations(SQLite::Database&, std::stop_token = {});
+std::set<std::int64_t> retainedHistoryOperations(Store&, std::stop_token = {});
 // Owner transaction: remove old objects left behind by rewritten roots.
 void pruneCheckpointContent(SQLite::Database&, const std::function<void()>& checkCancellation);
 }
