@@ -44,6 +44,9 @@ public:
     [[nodiscard]] std::optional<std::int64_t> exactSampleAtTick(std::int64_t tick) const noexcept;
     // First physical sample at or after a certified held grid tick.
     [[nodiscard]] std::optional<std::int64_t> exactCeilingSampleAtTick(std::int64_t tick) const noexcept;
+    // Nearest physical duration between two points with certified held phase.
+    [[nodiscard]] std::optional<std::int64_t> exactSampleDistance(std::int64_t first,
+                                                                  std::int64_t last) const noexcept;
     [[nodiscard]] double tickAtFrame(double frame) const noexcept;
     /// Invert a driver sample without rounding the large whole tick into its fractional part.
     [[nodiscard]] TempoTickPosition positionAtFrameExact(std::int64_t frame) const noexcept;

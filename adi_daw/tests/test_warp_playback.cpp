@@ -859,7 +859,7 @@ void r3OriginAfterIntegralTempoStep() {
     }
 }
 
-void r3EndAtHeldHalfFrame(bool stepped = false) {
+void r3EndAtHeldHalfFrame(bool stepped = false, std::int64_t origin = 0) {
     constexpr std::uint32_t rate = 44100;
     constexpr std::int64_t steadyTie = 3674528, steppedTie = 6292;
     constexpr std::int64_t step = 137280, stepFrame = 525;
@@ -870,7 +870,8 @@ void r3EndAtHeldHalfFrame(bool stepped = false) {
     enum class End { Natural, Crop, Extended };
     for (const int delta : {-1, 0, 1}) {
         const auto tick = (stepped ? step + steppedTie : steadyTie) + delta;
-        const auto exclusive = stepped ? stepFrame + ((steppedTie+delta)*60*rate + q*55/2) / (q*55)
+        const auto initial = (origin*60*rate + q*60) / (q*120);
+        const auto exclusive = stepped ? initial + stepFrame + ((steppedTie+delta)*60*rate + q*55/2) / (q*55)
                                        : (tick*60*rate + q*60) / (q*120);
         const auto render = [&](End end, bool cold = false) {
             Fixture f(rate);
@@ -890,7 +891,14 @@ void r3EndAtHeldHalfFrame(bool stepped = false) {
             {
                 auto& db = f.store->db();
                 db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
-                if (stepped) db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(137280,55)");
+                if (stepped) {
+                    SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,55)");
+                    tempo.bind(1,origin+step); tempo.exec();
+                }
+                if (origin != 0) {
+                    SQLite::Statement position(db,"UPDATE clips SET pos_ticks=? WHERE id=7");
+                    position.bind(1,origin); position.exec();
+                }
                 std::vector<WarpMarker> markers{{0,0},{sourceFrames,tick}};
                 // Continue through physical zeros at exactly the same stretch ratio.
                 if (end != End::Natural) markers.push_back({2 * sourceFrames,2 * tick});
@@ -931,8 +939,8 @@ void r3EndAtHeldHalfFrame(bool stepped = false) {
         std::fill(reference.begin()+static_cast<std::ptrdiff_t>(ending),reference.end(),0.0);
         for (const auto end : {End::Natural, End::Crop}) {
             const auto heard = render(end);
-            std::printf("R3 End stepped %d, delta %d, crop %d, exclusive %lld: final %.7f/%.7f, reference %.7f/%.7f\n",
-                        stepped,delta,end==End::Crop,static_cast<long long>(exclusive),
+            std::printf("R3 End stepped %d, origin %lld, delta %d, crop %d, exclusive %lld: final %.7f/%.7f, reference %.7f/%.7f\n",
+                        stepped,static_cast<long long>(origin),delta,end==End::Crop,static_cast<long long>(exclusive),
                         heard[ending-2],heard[ending-1],reference[ending-2],reference[ending-1]);
             check(heard==reference,"R3 includes the final signed stereo frame and then exactly falls silent");
             if (stepped) {
@@ -1258,8 +1266,12 @@ int main(int argc,char** argv) {
         else if(argc==2 && std::string_view(argv[1])=="--fixed-r3-origin-only")steadyR3OriginAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-r3-origin-only")r3OriginAfterIntegralTempoStep();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-r3-end-only")r3EndAtHeldHalfFrame();
+        else if(argc==2 && std::string_view(argv[1])=="--relative-r3-step-end") {
+            r3EndAtHeldHalfFrame(true,8082);
+            r3EndAtHeldHalfFrame(true,q);
+        }
         else {
-            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();redundantTempoWarpBoundary();sourceRelativeHalfFrame();nativeEndAtHeldHalfFrame();nativeCropAfterIntegralTempoStep();reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();steadyR3OriginAtHeldHalfFrame();r3OriginAfterIntegralTempoStep();r3EndAtHeldHalfFrame();r3EndAtHeldHalfFrame(true);rampProjection();modelAndRefusals();workerFailure();
+            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();redundantTempoWarpBoundary();sourceRelativeHalfFrame();nativeEndAtHeldHalfFrame();nativeCropAfterIntegralTempoStep();reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();steadyR3OriginAtHeldHalfFrame();r3OriginAfterIntegralTempoStep();r3EndAtHeldHalfFrame();r3EndAtHeldHalfFrame(true);r3EndAtHeldHalfFrame(true,8082);r3EndAtHeldHalfFrame(true,q);rampProjection();modelAndRefusals();workerFailure();
             replacementSourceInvalidatesWarp();
             unwarpedPitch();compressedPitchAndRecordingWarp();
             trimmedMusicalOffset();trimAtWarpMarker();extendWarpWithStalePhysicalPin();warpedEditsKeepHeardFades();
