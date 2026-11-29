@@ -19,11 +19,15 @@
 //   3. A drag's edit (any gesture commit) is refused when the Loop switch, the
 //      metronome or punch was clicked during the drag: its guard image holds
 //      those session keys (the inventory's item 6, its work W4).
+//   4. A captured edit cannot guard a row in a note stream, a take lane, a
+//      locator, a media row or an audio attachment: the guard table list leaves
+//      them out (the inventory's item 7, its work W3).
 //
 // Fixing 1 needs a schema minor and an op change (Reserve, in the review log);
 // fixing 2 waits on the director's choice A of the inventory and on SC-280;
 // fixing 3 is W4: compare the guard without the session keys, keep them in the
-// image the preview shows.
+// image the preview shows; fixing 4 is W3: take the guard tables from the
+// schema itself, not from a list.
 
 #include "adi/applied_batches.hpp"
 #include "adi/clip_commands.hpp"
@@ -36,8 +40,13 @@
 #include "freeze_fixture.hpp"
 #include "session_layer_net.hpp"
 
+#include <SQLiteCpp/SQLiteCpp.h>
+#include <sqlite3.h>
+
 #include <array>
+#include <cstdint>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -250,6 +259,94 @@ void dragCommitAfterAStepFreeClick() {
     }
 }
 
+// 4. The guard table list (the inventory's item 7, its work W3). A captured edit
+// may guard the rows its preparation read, but only in a fixed list of tables
+// (op_transaction_resources.cpp, shape()). The list names eleven tables that do
+// not exist and leaves out real ones an edit reads: a note stream, a take lane,
+// a locator, a media row, an audio clip's attachment. A guard on any of them is
+// refused ("unsupported transaction guard table"), so a gesture on notes or a
+// take lane cannot be guarded at all. The FAILING checks: each guard is
+// admitted when its row is unchanged, and refuses (for that reason, not for the
+// table) when its row changed.
+Payload typedRow(Store& store, const std::string& sql) {
+    SQLite::Statement query(store.db(), sql);
+    if (!query.executeStep()) throw std::runtime_error("no row for: " + sql);
+    Payload row = Payload::object();
+    for (int i = 0; i < query.getColumnCount(); ++i) {
+        const auto cell = query.getColumn(i);
+        Payload value;
+        switch (cell.getType()) {
+            case SQLITE_INTEGER: value = cell.getInt64(); break;
+            case SQLITE_FLOAT: value = cell.getDouble(); break;
+            case SQLITE_TEXT: value = cell.getString(); break;
+            case SQLITE_NULL: value = nullptr; break;
+            default: {
+                std::vector<std::uint8_t> bytes;
+                if (cell.getBytes() > 0) {
+                    const auto* begin = static_cast<const std::uint8_t*>(cell.getBlob());
+                    bytes.assign(begin, begin + cell.getBytes());
+                }
+                value = Payload::binary(std::move(bytes));
+            }
+        }
+        row[query.getColumnName(i)] = value;
+    }
+    return row;
+}
+
+void guardsOnTheTablesEditsRead() {
+    TimeSong song(loopValue(false, 2 * kBar, 3 * kBar).c_str());
+    auto& store = *song.store;
+    store.db().exec(
+        "INSERT INTO event_streams(id,clip_id,stream_kind,data) VALUES(61,8,'notes',X'010203');"
+        "INSERT INTO lanes(id,track_id,ord,name,kind) VALUES(301,21,0,'Take 1','take');"
+        "INSERT INTO media_files(id,hash_blake3,orig_name,frames,format) VALUES"
+        "(70,'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef','take.wav',64000,'wav')");
+    const auto setup = [&](const char* type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        const auto done = OpJournal(store).commit(request);
+        expect(done.ok, std::string("the guard song: ") + type + ": " + done.error);
+    };
+    setup("marker.create", {{"id", 1}, {"pos", 3 * kBar}, {"name", "Verse"}});
+    setup("clip.create", {{"id", 30}, {"track", 21}, {"kind", "audio"}, {"name", "Audio"}, {"pos", 0}, {"length", kBar}});
+    setup("clip.attachAudio", {{"id", 30}, {"media", 70}, {"frames", 64}});
+    struct Guarded { const char* table; const char* key; std::int64_t id; const char* change; };
+    const std::array<Guarded, 5> guarded{{
+        {"event_streams", "id", 61, "UPDATE event_streams SET data=X'0102' WHERE id=61"},
+        {"lanes", "id", 301, "UPDATE lanes SET name='Take 2' WHERE id=301"},
+        {"markers", "id", 1, "UPDATE markers SET name='Chorus' WHERE id=1"},
+        {"media_files", "id", 70, "UPDATE media_files SET orig_name='other.wav' WHERE id=70"},
+        {"audio_clips", "clip_id", 30, "UPDATE audio_clips SET transpose_semis=2.0 WHERE clip_id=30"},
+    }};
+    for (const auto& guard : guarded) {
+        const std::string table = guard.table;
+        OpTransactionInputs inputs;
+        inputs.rowGuards.push_back({table, Payload{{guard.key, guard.id}},
+                                    typedRow(store, "SELECT * FROM " + table + " WHERE " + guard.key + "=" +
+                                                        std::to_string(guard.id))});
+        OpRequest mute;
+        mute.opType = "track.setMute";
+        mute.payload = {{"id", 21}, {"muted", true}};
+        const std::vector<OpRequest> edits{mute};
+        CommitOptions options;
+        options.expectHead.emplace(OpJournal(store).headSeq());
+        const auto admitted = OpJournal(store).commitCaptured(edits, appliedSource(store), options, inputs);
+        // The FAILING check.
+        expect(admitted.ok, "W3: an edit guarded by an unchanged " + table + " row commits: " + admitted.error);
+        if (admitted.ok) {
+            const auto undone = History(store).undo();
+            expect(undone.ok, "Undo of the guarded edit: " + undone.error);
+        }
+        store.db().exec(guard.change);
+        options.expectHead.emplace(OpJournal(store).headSeq());
+        const auto stale = OpJournal(store).commitCaptured(edits, appliedSource(store), options, inputs);
+        expect(!stale.ok && stale.error.find("unsupported transaction guard table") == std::string::npos,
+               "W3: the guard on a changed " + table + " row refuses because the row changed: " + stale.error);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -261,6 +358,7 @@ int main() {
         freezeHistoryAfterArm();
         groupFreezeHistoryAfterArm();
         dragCommitAfterAStepFreeClick();
+        guardsOnTheTablesEditsRead();
     } catch (const std::exception& e) {
         check(false, e.what());
     }
