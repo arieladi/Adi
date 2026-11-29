@@ -8,15 +8,17 @@ Dependencies were verified using `adi_daw/tools/fetch_external.sh --build-only`.
 
 ### Finished and proved
 
-- The restored GitHub connection accepted the pending report for Stretcher `5e5f8583`. The strict Linux Debug gate passed all 295 non-performance headless tests and all three JUCE window suites. The last verified main tip, `411b3a5c`, passed 290 headless tests and all three window suites.
+- The restored GitHub connection accepted the pending report for Stretcher `5e5f8583`. Its strict Linux Debug gate passed all 295 non-performance headless tests and all three JUCE window suites. Main `2c25924b` and the Scala portability fix `90f6c695` each passed 365 headless tests and all three window suites.
 - All six portability fix branches match their published heads. Main contains the Pitch `0ef9c557e`, Server `5cce0417`, Session `6ebcbd5f` and Library benchmark `b2bd4f79` fixes. The equivalent clip-rate conversion `7c59f39e` and Darwin entropy declaration `b58e4738` are also on main. The Control catalogue's shared-pointer fix was already taken by the Control branch.
 
 ### Unfinished
 
-- Run the exact fetched `main` `2c25924b` and Stretcher `107a3ce4` through the full Linux gate. The source merges are recorded separately from test results below.
+- Run the current Stretcher tip through the full Linux gate. The author's Warp cache declarations already passed the scoped Apple Silicon checks at `d360c87b`.
 - Browser `f3b8691a` remains green headless with 290 tests. Its JUCE shell suite repeats three 90-pixel snapshot failures. The fixture cleanup and the relevant file line are in the result below.
 
 ### PR requested
+
+Win can merge the Scala portability fix from `libcxx/main` at `90f6c6959d1b471fdbeb7ddf7c2f6c8b9ada8b2c`. The full Linux headless and window gates passed. The exact parser and test source also passed Apple Silicon macOS 14 syntax checks.
 
 The published fix heads below passed the full headless and window gates and are ready for the corresponding older source tips if those tips need a direct fix. Main already carries these changes.
 
