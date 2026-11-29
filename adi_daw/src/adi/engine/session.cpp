@@ -2098,6 +2098,7 @@ bool Session::readPlayback(const Store &store) {
         if (auto problem = store.essentialExtensionProblem(kSessionSchemaUserVersion); !problem.empty())
             throw std::runtime_error(problem);
         model_ = rows::readModel(store);
+        manualTrackArms_ = readManualTrackArms(db);
         transportSettings_ = readTransportSettings(store);
         cueSettings_ = readCueSettings(store);
         // A malformed/stale cache never falls back to a different live sound.

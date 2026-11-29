@@ -72,7 +72,7 @@ class ScrubArea final : public juce::Component, public juce::SettableTooltipClie
     // Live's loop brace (manual 6.6) along the band's top, over the loop region, dark while the loop
     // is on: a press on it selects it, and the material in the loop with it (Select Loop); dragged by
     // an edge it moves that end, by its bar it moves whole, its length kept, each to the nearest grid
-    // line while snapping; let go, the loop is set there, outside undo.
+    // line while snapping. Releasing the brace commits its new position in one undo step.
     enum class BracePart { None, Start, End, Bar };
     static constexpr float kBraceHeight = 8.f, kBraceEdge = 5.f;
     BracePart bracePart(juce::Point<float>) const;
@@ -588,7 +588,7 @@ class ArrangementCanvas final : public juce::Component,
     void extendTo(int x, int y, bool snapToGrid);
     // Delete or 0 on a time selection, on every selected track, as one undo step.
     bool rangeEdit(bool deactivate);
-    bool moveTimeSelection(std::int64_t target);
+    bool moveTimeSelection(std::int64_t target, bool linkBrace = false);
     struct RangeDrag {
         Selection from;
         std::int64_t to;

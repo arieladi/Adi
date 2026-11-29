@@ -4,6 +4,7 @@
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/freeze_groups.hpp"
+#include "adi/track_recording.hpp"
 
 #include "adi/controller_lanes.hpp"
 #include "adi/store.hpp"
@@ -474,6 +475,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     // This deterministic flat traversal is not a display order. The window
     // orders the tree using parent and indexInParent from the snapshot.
     try {
+        const auto manualArms = readManualTrackArms(db);
         SQLite::Statement st(db,
             "SELECT t.id, t.name, t.muted, t.soloed, "
             "  IFNULL(m.volume_db, 0.0), IFNULL(m.pan, 0.0), "
@@ -505,7 +507,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             if (!st.getColumn(13).isNull())
                 t.freezeMediaId = st.getColumn(13).getInt64();
             t.freezeMode = !st.getColumn(14).isNull() ? "wet" : t.frozen ? "unverified" : "";
-            t.recordArmed = st.getColumn(15).getInt() != 0;
+            t.recordArmed = resolveTrackArm(manualArms, t.id, st.getColumn(15).getInt() != 0);
             t.monitorMode = st.getColumn(16).getInt64();
             if (!st.getColumn(17).isNull())
                 t.inputRef = st.getColumn(17).getString();
@@ -520,6 +522,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 t.frozen = true;
                 t.freezeMode = "group-member";
             }
+            if (t.frozen) t.recordArmed = false;
             if (auto it = clipsByTrack.find(t.id); it != clipsByTrack.end()) {
                 t.clips = std::move(it->second.main);
                 t.takeClips = std::move(it->second.takes);

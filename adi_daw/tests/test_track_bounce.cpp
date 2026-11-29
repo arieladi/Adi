@@ -2,6 +2,7 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/bounce_commands.hpp"
 #include "adi/digest.hpp"
+#include "adi/engine/snapshot.hpp"
 #include "adi/freeze_commands.hpp"
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
@@ -375,6 +376,38 @@ void inPlace() {
     check(!incoming.ready() && incoming.error().find("incoming") != std::string::npos,
           "live incoming main audio refuses a double-summed in-place replacement");
 }
+void inPlaceManualArm() {
+    Project p;
+    auto &store = *p.store;
+    OpJournal journal(store);
+    const auto armed = [&] { return engine::SnapshotBuilder::fromStore(store)->findTrack(21)->recordArmed; };
+    const auto arm = [&] {
+        OpRequest change;
+        change.opType = "session.setTrackArm";
+        change.payload = {{"id", 21}, {"armed", true}};
+        return journal.commit(change).ok;
+    };
+    const auto before = journal.headSeq();
+    clip_edit::InPlaceBounceOptions options;
+    options.sourceTrack = 21;
+    options.clipId = 31;
+    options.mediaId = 32;
+    options.documentGeneration = 7;
+    options.job = p.options().job;
+    options.job.beginSample = 0;
+    options.job.endSample = 1024;
+    auto prepared = clip_edit::prepareBounceInPlace(store, options, loader());
+    check(prepared.ready() && arm() && armed() && journal.headSeq() == before,
+          "manual Arm made while a Bounce in Place is pending does not change its starting undo head");
+    check(!clip_edit::commitTrackBounce(store, prepared, 8).ok && armed(),
+          "a refused Bounce in Place preserves the live Arm switch");
+    check(clip_edit::commitTrackBounce(store, prepared, 7).ok && !armed(),
+          "committing Bounce in Place disarms the manually armed source");
+    History history(store);
+    check(history.undo().ok && journal.headSeq() == before && !armed(),
+          "one Undo restores the source without replaying its manual Arm switch");
+    check(arm() && history.redo().ok && armed(), "Redo keeps a newer manual Arm switch");
+}
 void failureRecovery() {
     Project p;
     auto options = p.options();
@@ -422,6 +455,7 @@ int main() {
         wetCopy();
         frozenWetCopy();
         inPlace();
+        inPlaceManualArm();
         failureRecovery();
     } catch (const std::exception &error) {
         check(false, error.what());

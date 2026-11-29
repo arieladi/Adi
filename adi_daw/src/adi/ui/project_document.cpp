@@ -621,9 +621,23 @@ ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRes
     History history(*store_);
     const auto priorHead = history.head();
     constexpr auto prepared = History::StoredRestore::SessionReloadPrepared;
-    const auto *snapshot = std::get_if<HistorySnapshotTarget>(&target);
-    const auto result = snapshot ? history.revertToSnapshot(snapshot->id, nowUtc, prepared)
-                                 : history.moveTo(std::get<HistoryHeadTarget>(target).seq, nowUtc, prepared);
+    History::Result result;
+    if (const auto *snapshot = std::get_if<HistorySnapshotTarget>(&target)) {
+        result = history.revertToSnapshot(snapshot->id, nowUtc, prepared);
+    } else if (const auto *head = std::get_if<HistoryHeadTarget>(&target)) {
+        result = history.moveTo(head->seq, nowUtc, prepared);
+    } else if (const auto *kept = std::get_if<HistoryKeptRedoTarget>(&target)) {
+        result = history.restoreKeptRedo(kept->id, prepared);
+    } else {
+        const auto step = std::get<HistoryStepTarget>(target);
+        const bool undo = step.direction == HistoryDirection::Undo;
+        const auto next = undo ? history.nextUndo() : history.nextRedo();
+        if (!next || next->txnId != step.txnId) {
+            out.error = "The history changed before the step could be restored.";
+            return out;
+        }
+        result = undo ? history.undo(prepared) : history.redo(prepared);
+    }
     if (!result.ok) {
         out.error = result.error;
         return out;
