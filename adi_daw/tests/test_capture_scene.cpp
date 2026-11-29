@@ -12,7 +12,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <latch>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 using namespace adi;
@@ -325,7 +327,8 @@ void testSceneSnapshotPublication() {
     Project project;
     Session session;
     session.graph().setFadeFrames(0);
-    require(session.load(*project.store, {}, {2,sampleRate,framesPerBlock}), session.error());
+    const auto loaded = session.load(*project.store, {}, {2,sampleRate,framesPerBlock});
+    require(loaded, session.error());
     std::array<LaunchTrackStatus, 2> snapshotRows{};
     SceneCaptureSnapshot snapshot;
     check(!session.readSceneCaptureSnapshot(snapshotRows,snapshot), "a graph with no driver status has no capture image");
@@ -353,11 +356,14 @@ void testSceneSnapshotPublication() {
     check(!session.readSceneCaptureSnapshot(snapshotRows,incomplete) &&
           !prepareCaptureAndInsertScene(*project.store,snapshot,10).edit.ok,
           "an unpublished material edit invalidates the previous graph and borrowed snapshot");
-    {
+    std::latch pinned{1}, publishComplete{1};
+    std::uint64_t pinnedGeneration = 0;
+    bool renderedPrevious = false;
+    std::jthread driver([&] {
         auto previousGraph = session.beginRender();
-        require(previousGraph.generation() == priorGeneration && session.refresh(*project.store), session.error());
-        check(!session.readSceneCaptureSnapshot(snapshotRows,incomplete),
-              "the latest publication waits for its own completed driver status");
+        pinnedGeneration = previousGraph.generation();
+        pinned.count_down();
+        publishComplete.wait();
         std::array<float, framesPerBlock> left{}, right{};
         float* output[]{left.data(),right.data()};
         AudioIo io;
@@ -365,10 +371,25 @@ void testSceneSnapshotPublication() {
         io.numOut = 2;
         io.out = output;
         io.streamTimeSamples = framesPerBlock;
-        require(previousGraph.process(io), "finish the old pinned callback after publication");
-        check(!session.readSceneCaptureSnapshot(snapshotRows,incomplete),
-              "a later completed callback for the old graph still cannot stamp the new head");
+        renderedPrevious = previousGraph.process(io);
+    });
+    pinned.wait();
+    bool refreshed = false;
+    bool waitsForStatus = false;
+    try {
+        refreshed = session.refresh(*project.store);
+        waitsForStatus = !session.readSceneCaptureSnapshot(snapshotRows,incomplete);
+    } catch (...) {
+        publishComplete.count_down();
+        throw;
     }
+    publishComplete.count_down();
+    driver.join();
+    require(refreshed, session.error());
+    check(waitsForStatus, "the latest publication waits for its own completed driver status");
+    require(pinnedGeneration == priorGeneration && renderedPrevious, "finish the old pinned callback after publication");
+    check(!session.readSceneCaptureSnapshot(snapshotRows,incomplete),
+          "a later completed callback for the old graph still cannot stamp the new head");
     require(render(session,2 * framesPerBlock), "adopt the refreshed capture source");
     require(session.readSceneCaptureSnapshot(snapshotRows,snapshot), "read the new graph's capture image");
     check(snapshot.currentIncarnation == incarnation && snapshot.header.graphGeneration > priorGeneration &&
