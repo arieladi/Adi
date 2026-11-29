@@ -1979,6 +1979,50 @@ void samplerPresetRoundTrip(const std::filesystem::path &dir) {
     target->release();
 }
 
+void samplerDefaultPreset(const std::filesystem::path &dir) {
+    const auto *builtin = findBuiltin(device::samplerUid);
+    if (!builtin || !builtin->available)
+        return;
+    auto source = openSamplerPresetProject(dir / "sampler-default-source.adi");
+    auto target = openSamplerPresetProject(dir / "sampler-default-target.adi");
+    check(source && target, "SC-483: open two projects for a shared Sampler default");
+    if (!source || !target)
+        return;
+    const auto panel = populateSamplerPreset(*source, dir);
+    check(panel.has_value(), "SC-483: prepare a mapped, edited source for the Sampler default");
+    if (!panel)
+        return;
+    const auto expected = renderSamplerPreset(*source);
+    check(expected[100] > .1f && expected[600] < -.1f,
+          "SC-483: the default's source distinguishes the two sample zones");
+    const auto library = dir / "Sampler Default Library";
+    const auto sourceHead = OpJournal(source->store()).headSeq();
+    const bool saved = source->saveDefaultDevicePreset(*panel, library);
+    check(saved && OpJournal(source->store()).headSeq() == sourceHead && preset::list(library).empty(),
+          "SC-483: saving the sampler default leaves project history and the named preset list alone");
+    if (!saved)
+        return;
+    source->release();
+    source.reset();
+    check(std::filesystem::remove(dir / "sampler-preset-layer-1.wav") &&
+              std::filesystem::remove(dir / "sampler-preset-layer-2.wav"),
+          "SC-483: remove both original sources before inserting the default");
+    target->devicePresetLibrary = [library] { return library; };
+    const auto targetHead = OpJournal(target->store()).headSeq();
+    const bool inserted = target->insertBuiltin(std::string(device::samplerUid), samplerPresetTrack, {});
+    check(inserted && renderSamplerPreset(*target) == expected,
+          "SC-483: an ordinary Sampler insert loads the default's mapped samples and edited Volume");
+    if (inserted) {
+        const bool undone = target->ops().undo().ok && target->synchronise();
+        check(undone && OpJournal(target->store()).headSeq() == targetHead,
+              "SC-483: one Undo removes the new Sampler and its default state");
+        const auto afterUndo = renderSamplerPreset(*target);
+        check(std::all_of(afterUndo.begin(), afterUndo.end(), [](float sample) { return sample == 0; }),
+              "SC-483: the destination is silent after undoing the default insertion");
+    }
+    target->release();
+}
+
 void deviceDefaultPresets(const std::filesystem::path &dir) {
     constexpr auto utilityUid = "org.adidaw.builtin.utility";
     constexpr auto utilityGain = "11";
@@ -6022,6 +6066,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--sampler-preset-only") {
         test::TempDirectory presetDir("ui_document", "sampler-preset");
         samplerPresetRoundTrip(presetDir.path());
+        samplerDefaultPreset(presetDir.path());
         return failures != 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--slow-open-only") {
@@ -7170,6 +7215,7 @@ int main(int argc, char **argv) {
         hotSwapLiveState(hotSwapStateDir.path());
     }
     deviceDefaultPresets(temp.path());
+    samplerDefaultPreset(temp.path());
     mixSurfacePublication(temp.path() / "mix-surface.adi");
     capturedPluginState(temp.path());
     reportedDeviceLatency(temp.path());
