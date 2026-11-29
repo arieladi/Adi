@@ -11,6 +11,7 @@
 #include "builtin_cards/hybrid_reverb.hpp"
 #include "builtin_cards/chorus_ensemble.hpp"
 #include "builtin_cards/phaser_flanger.hpp"
+#include "builtin_cards/shifter.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -47,7 +48,7 @@ std::string_view numericId(int index) noexcept {
 }
 const Profile *profileFor(std::string_view uid) noexcept {
     static constexpr std::array profiles{&eq, &utility, &overdrive, &redux, &echo, &hybridReverb, &chorusEnsemble,
-        &phaserFlanger};
+        &phaserFlanger, &shifter};
     const auto found = std::find_if(profiles.begin(), profiles.end(), [&](const auto *item) { return item->uid == uid; });
     return found != profiles.end() ? *found : nullptr;
 }
