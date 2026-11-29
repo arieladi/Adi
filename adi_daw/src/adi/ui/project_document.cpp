@@ -653,9 +653,10 @@ ProjectDocument::~ProjectDocument() {
 }
 std::unique_ptr<ProjectDocument> ProjectDocument::open(const std::filesystem::path &path,
                                                        bool create, engine::DeviceLoader loader,
-                                                       std::string &error, const RecordingDefaults *defaults) {
+                                                       std::string &error, const RecordingDefaults *defaults,
+                                                       const std::filesystem::path &templatePath) {
     try {
-        auto job = startOpen(path, create, std::move(loader), defaults);
+        auto job = startOpen(path, create, std::move(loader), defaults, templatePath);
         while (job->phase() != OpenJob::Phase::ready && job->phase() != OpenJob::Phase::failed)
             job->advance();
         error = job->error();
@@ -667,8 +668,8 @@ std::unique_ptr<ProjectDocument> ProjectDocument::open(const std::filesystem::pa
 }
 
 ProjectDocument::OpenJob::OpenJob(std::filesystem::path path, bool create, engine::DeviceLoader loader,
-                                 const RecordingDefaults *defaults)
-    : path_(std::move(path)), create_(create), loader_(std::move(loader)) {
+                                 const RecordingDefaults *defaults, std::filesystem::path templatePath)
+    : path_(std::move(path)), templatePath_(std::move(templatePath)), create_(create), loader_(std::move(loader)) {
     if (defaults) defaults_ = *defaults;
 }
 
@@ -676,8 +677,9 @@ ProjectDocument::OpenJob::~OpenJob() = default;
 
 std::unique_ptr<ProjectDocument::OpenJob> ProjectDocument::startOpen(const std::filesystem::path &path,
                                                                     bool create, engine::DeviceLoader loader,
-                                                                    const RecordingDefaults *defaults) {
-    return std::unique_ptr<OpenJob>(new OpenJob(path, create, std::move(loader), defaults));
+                                                                    const RecordingDefaults *defaults,
+                                                                    const std::filesystem::path &templatePath) {
+    return std::unique_ptr<OpenJob>(new OpenJob(path, create, std::move(loader), defaults, templatePath));
 }
 
 ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRestoreTarget target,
@@ -763,17 +765,46 @@ std::unique_ptr<ProjectDocument> ProjectDocument::OpenJob::takeDocument() {
 }
 
 void ProjectDocument::OpenJob::fail(std::string reason) {
+    document_.reset();
+    if (const auto identity = std::exchange(templateIdentity_, std::nullopt)) {
+        templateProblem_ = reason.empty() ? "the project could not be loaded" : std::move(reason);
+        if (!discardUntouchedProject(path_, *identity))
+            templateProblem_ += ". The provisional project could not be removed";
+        // The template path was consumed in prepare(). Start a fresh session on the built-in Set.
+        completedDevices_ = totalDevices_ = 0;
+        error_.clear();
+        phase_ = Phase::preparing;
+        return;
+    }
+    if (!templateProblem_.empty())
+        reason += ". Could not use the default template: " + templateProblem_;
     error_ = std::move(reason);
     phase_ = Phase::failed;
-    document_.reset();
 }
 
 void ProjectDocument::OpenJob::prepare() {
     StoreError result{};
-    // New starts from the store's default Set and history root.
-    auto store = !create_ ? Store::open(path_, result)
-                 : defaults_ ? Store::createNewProject(path_, result, defaults_->quantize, defaults_->keepMonitoringLatency)
-                             : Store::createNewProject(path_, result);
+    std::unique_ptr<Store> store;
+    if (!create_) {
+        store = Store::open(path_, result);
+    } else {
+        if (const auto templatePath = std::exchange(templatePath_, {}); !templatePath.empty()) {
+            const auto source = Store::open(templatePath, result, true);
+            const auto copy = source ? source->createFromTemplate(path_, store)
+                                     : StoreFileResult{false, std::string(toString(result)), {}};
+            if (copy.ok) {
+                templateIdentity_ = store->fileLease_->identity();
+                error_ = copy.warning;
+            } else {
+                templateProblem_ = copy.error;
+            }
+        }
+        if (!store) {
+            store = defaults_ ? Store::createNewProject(path_, result, defaults_->quantize,
+                                                        defaults_->keepMonitoringLatency)
+                              : Store::createNewProject(path_, result);
+        }
+    }
     if (!store) {
         fail("Cannot open project: " + std::string(toString(result)));
         return;
@@ -796,7 +827,8 @@ void ProjectDocument::OpenJob::prepare() {
     engine::SessionSpec spec;
     spec.sampleRate = doc.view_.current()->sampleRate;
     doc.renderLoader_ = loader_;
-    if (!doc.session_.beginLoad(*doc.store_, std::move(loader_), spec)) {
+    // A template attempt gets its own loader copy so a fallback can use the original.
+    if (!doc.session_.beginLoad(*doc.store_, templateIdentity_ ? loader_ : std::move(loader_), spec)) {
         fail(doc.session_.error());
         return;
     }
@@ -840,6 +872,10 @@ void ProjectDocument::OpenJob::advance() {
         doc.feed_.publish(doc.session_, doc.realisedGeneration_);
         doc.persistReportedLatencies();
         appendSharedStorageWarning(*doc.store_, doc.warning_);
+        if (!templateProblem_.empty())
+            error_ = "Could not use the default template: " + templateProblem_ +
+                     ". Opened a new project with the built-in layout.";
+        templateIdentity_.reset();
         phase_ = Phase::ready;
     } catch (const std::exception &error) {
         fail(error.what());

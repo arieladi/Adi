@@ -2225,6 +2225,12 @@ bool AdiRootComponent::playFrom(std::int64_t tick) {
         return fail("Wait for the background render before starting playback.");
     if (!mailbox_.hasRoom(start ? 2 : 1))
         return fail("Transport command queue is full");
+    const bool requestedRecording = start && recordPending_;
+    const bool inputReady = !requestedRecording || prepareArrangementRecording([tick](AdiRootComponent &owner) {
+        (void)owner.playFrom(tick);
+    });
+    if (requestedRecording && recordingPermissionPending_)
+        return true;
     if (start) {
         OpRequest request;
         request.opType = "transport.play";
@@ -2233,8 +2239,7 @@ bool AdiRootComponent::playFrom(std::int64_t tick) {
             return fail(result.error);
     }
     // Scrub playback keeps its explicitly requested position.
-    const bool requestedRecording = start && recordPending_;
-    const bool recordingFromHere = requestedRecording && beginArrangementRecording(tick, true);
+    const bool recordingFromHere = requestedRecording && inputReady && beginArrangementRecording(tick, true);
     if (requestedRecording && !recordingFromHere)
         setRecordPending(false);
     if (!locate(tick)) {
@@ -5065,7 +5070,19 @@ void AdiRootComponent::setRecordPending(bool pending) {
     recordPending_ = pending;
     mark(DirtySet::Transport);
 }
+void AdiRootComponent::setRecordingPermissionPending(bool pending) {
+    if (recordingPermissionPending_ == pending)
+        return;
+    recordingPermissionPending_ = pending;
+    mark(DirtySet::Transport);
+}
 bool AdiRootComponent::toggleRecord(bool alternate) {
+    if (recordingPermissionPending_) {
+        ++recordingStartIntent_;
+        setRecordPending(false);
+        setRecordingPermissionPending(false);
+        return true;
+    }
     if (recordPending_) {
         setRecordPending(false);
         return true;
@@ -5084,7 +5101,38 @@ bool AdiRootComponent::toggleRecord(bool alternate) {
         setRecordPending(true);
         return true;
     }
-    return beginArrangementRecording(rolling ? timelineTick() : arrangement.geometry.selection.insert, rolling);
+    return requestArrangementRecording(rolling ? timelineTick() : arrangement.geometry.selection.insert, rolling) ||
+           recordingPermissionPending_;
+}
+bool AdiRootComponent::prepareArrangementRecording(std::function<void(AdiRootComponent &)> retry) {
+    if (!prepareRecordingInput)
+        return true;
+    const auto intent = ++recordingStartIntent_;
+    const auto readiness = prepareRecordingInput(
+        [window = juce::Component::SafePointer<AdiRootComponent>(this), intent, retry = std::move(retry)](bool granted) {
+            auto *owner = window.getComponent();
+            if (!owner || owner->recordingStartIntent_ != intent)
+                return;
+            owner->setRecordingPermissionPending(false);
+            if (!granted) {
+                owner->setRecordPending(false);
+                owner->say("Microphone access was denied.");
+            } else if (!owner->mailbox_.playbackBlocked() && !owner->isRecording()) {
+                retry(*owner);
+            }
+        });
+    setRecordingPermissionPending(readiness == RecordingInput::waiting);
+    return readiness == RecordingInput::ready;
+}
+bool AdiRootComponent::requestArrangementRecording(std::int64_t takeStart, bool rolling) {
+    if (!rolling && !mailbox_.hasRoom())
+        return fail("Transport command queue is full");
+    if (!prepareArrangementRecording([takeStart](AdiRootComponent &owner) {
+            const bool playing = owner.mailbox_.desiredPlaying();
+            (void)owner.requestArrangementRecording(playing ? owner.timelineTick() : takeStart, playing);
+        }))
+        return false;
+    return beginArrangementRecording(takeStart, rolling);
 }
 bool AdiRootComponent::beginArrangementRecording(std::int64_t takeStart, bool rolling) {
     if (!startRecording || !stopRecording || !recording)
@@ -6762,19 +6810,29 @@ bool AdiRootComponent::command(int id) {
             return fail("Wait for the background render before starting playback.");
         // Stop clears a waiting request even if the driver cannot accept another command.
         if (!play) {
+            ++recordingStartIntent_;
             setRecordPending(false);
+            setRecordingPermissionPending(false);
             if (isRecording() && stopRecording)
                 stopRecording();
         }
         if (fromMarker && recordPending_) {
             // The Record command starts at the normal recording point with the saved Count-In.
-            if (beginArrangementRecording(arrangement.geometry.selection.insert, false))
+            if (requestArrangementRecording(arrangement.geometry.selection.insert, false))
                 break;
+            if (recordingPermissionPending_)
+                return true;
             recordStartRefused = true;
             setRecordPending(false);
         }
         if (!mailbox_.hasRoom(fromMarker ? 2 : 1))
             return fail("Transport command queue is full");
+        const bool continuingRecording = play && recordPending_;
+        const bool inputReady = !continuingRecording || prepareArrangementRecording([](AdiRootComponent &owner) {
+            (void)owner.command(AppCommands::ContinuePlay);
+        });
+        if (continuingRecording && recordingPermissionPending_)
+            return true;
         OpRequest request;
         request.opType = play ? "transport.play" : "transport.stop";
         request.payload = Payload::object();
@@ -6782,7 +6840,7 @@ bool AdiRootComponent::command(int id) {
         if (!result)
             return fail(result.error);
         // Continue keeps the exact stopped sample owned by the driver's mailbox.
-        if (play && recordPending_ && !beginArrangementRecording(timelineTick(), true)) {
+        if (continuingRecording && (!inputReady || !beginArrangementRecording(timelineTick(), true))) {
             recordStartRefused = true;
             setRecordPending(false);
         }

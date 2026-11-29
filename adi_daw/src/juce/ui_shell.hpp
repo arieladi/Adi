@@ -698,6 +698,9 @@ class AdiRootComponent final : public juce::Component,
         if (states != recordStates_)
             recordStates_ = std::move(states);
     }
+    // Waiting input preparation finishes asynchronously with the permission result.
+    enum class RecordingInput { ready, waiting, unavailable };
+    std::function<RecordingInput(std::function<void(bool)>)> prepareRecordingInput;
     std::function<bool(std::int64_t insertTick, bool playing, bool overdub)> startRecording;
     std::function<void()> stopRecording;
     std::function<bool()> recording, capturingAudioTake;
@@ -712,7 +715,7 @@ class AdiRootComponent final : public juce::Component,
     // not known).
     TrackRecordState recordState(std::int64_t track) const;
     bool isRecording() const { return recording && recording(); }
-    bool arrangementRecordEnabled() const { return recordPending_ || isRecording(); }
+    bool arrangementRecordEnabled() const { return recordPending_ || recordingPermissionPending_ || isRecording(); }
     bool clipMediaOffline(const engine::ClipNode &clip) const {
         return clip.audio && (!clip.audio->mediaInfo || clip.audio->mediaInfo->missing ||
                               (unavailableClipMedia && unavailableClipMedia(clip.id)));
@@ -1183,6 +1186,9 @@ class AdiRootComponent final : public juce::Component,
     ProjectDocument *trackRenderDocument_ = nullptr;
     bool beginArrangementRecording(std::int64_t takeStart, bool rolling);
     void setRecordPending(bool pending);
+    void setRecordingPermissionPending(bool pending);
+    bool prepareArrangementRecording(std::function<void(AdiRootComponent &)> retry);
+    bool requestArrangementRecording(std::int64_t takeStart, bool rolling);
     bool deleteTrack();
     // Transport edits leave Follow running and re-read the session after commit (afterEdit).
     // The registry gives the shared brace an Undo step and keeps the performance switches outside it.
@@ -1220,6 +1226,8 @@ class AdiRootComponent final : public juce::Component,
     unsigned lastDrain_ = 0;
     bool playing_ = false;
     bool recordPending_ = false;
+    bool recordingPermissionPending_ = false;
+    std::uint64_t recordingStartIntent_ = 0;
     bool midiOverdub_ = false; // Live's MIDI Arrangement Overdub, off in a new Set
     RecordStates recordStates_; // the arm and monitoring the application last handed over (MX-09)
     std::int64_t selectionArmedTrack_ = 0;

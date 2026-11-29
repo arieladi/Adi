@@ -79,6 +79,12 @@ if(ADI_WITH_JUCE)
         endif()
     endif()
     add_library(adi_ui_shell STATIC src/juce/ui_shell.cpp src/juce/ui_arrangement.cpp src/juce/ui_browser.cpp src/juce/ui_controlbar.cpp src/juce/ui_devices.cpp src/juce/ui_floating.cpp src/juce/ui_look.cpp src/juce/ui_controls.cpp src/juce/ui_mixer.cpp src/juce/ui_mixview.cpp src/juce/ui_mix_channels.cpp src/juce/ui_mix_meter.cpp src/juce/ui_mix_analysers.cpp src/juce/ui_mix_focus.cpp src/juce/ui_settings.cpp src/juce/ui_stack.cpp src/juce/ui_analysis.cpp src/juce/ui_channel_config.cpp src/juce/ui_history.cpp src/juce/ui_clipview.cpp src/juce/ui_clip_controller.cpp src/juce/ui_export.cpp)
+    if(APPLE)
+        target_sources(adi_ui_shell PRIVATE src/juce/audio_input_permission_mac.mm)
+        set_target_properties(adi_ui_shell PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
+        find_library(ADI_AVFOUNDATION AVFoundation REQUIRED)
+        target_link_libraries(adi_ui_shell PRIVATE "${ADI_AVFOUNDATION}")
+    endif()
     # Some libraries offer only integer charconv, or expose floating symbols
     # that the selected macOS deployment target cannot call.
     set(adi_ui_charconv_flags)
@@ -120,6 +126,9 @@ if(ADI_WITH_JUCE)
     # The Settings window's Audio page drives a device manager; the tests build it over an unopened one.
     target_sources(adi_ui_shell_tests PRIVATE tests/test_ui_shell.cpp src/juce/app_audio_page.cpp src/juce/app_midi_ports.cpp)
     target_link_libraries(adi_ui_shell_tests PRIVATE adi_ui_shell juce::juce_audio_devices)
+    if(WIN32)
+        target_link_libraries(adi_ui_shell_tests PRIVATE ole32)
+    endif()
     target_compile_definitions(adi_ui_shell_tests PRIVATE ADI_UI_REFERENCES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/ui")
     # The suite's fixtures keep whole root windows on the stack. Windows gives a program 1 MB of stack
     # where Linux and macOS give 8 MB, and a Debug build's frames are large: on 27 November the root grew

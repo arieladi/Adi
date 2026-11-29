@@ -93,7 +93,7 @@ StoreFileResult prepare(Store&, std::int64_t, Job&);
 StoreFileResult recover(const std::filesystem::path&, const std::filesystem::path&, std::stop_token);
 }
 
-enum class StoreSaveKind { copy, saveAs, firstSave, sessionCopy };
+enum class StoreSaveKind { copy, saveAs, firstSave, sessionCopy, templateInstance };
 /// Backups and relocation preserve identity. Shared copies always remove private audit data.
 enum class StoreCopyPolicy { share, shareWithUndo, preserve };
 enum class StoreSavePhase { copying, relocating, publishing };
@@ -197,6 +197,9 @@ public:
     /// A session works on its own project. Give the staged copy a fresh
     /// identity before publishing it and refuse an existing destination.
     [[nodiscard]] StoreFileResult saveSessionCopy(const std::filesystem::path&) const;
+    /// Copy the current state into a new, unnamed Set with a fresh identity and Undo root.
+    [[nodiscard]] StoreFileResult createFromTemplate(const std::filesystem::path&,
+                                                      std::unique_ptr<Store>& instance) const;
     /// File-worker operations use their own read connection. The active
     /// project and the recovery source are kept in place.
     [[nodiscard]] static StoreFileResult writeProjectBackup(const std::filesystem::path& project,
@@ -335,7 +338,8 @@ private:
     Store(std::unique_ptr<SQLite::Database>, std::filesystem::path, bool readOnly,
           std::shared_ptr<media::ProjectFileLease>);
     static std::unique_ptr<Store> openWithLease(const std::filesystem::path&, StoreError&,
-                                               bool readOnly, bool exclusive);
+                                                 bool readOnly, bool exclusive,
+                                                 const media::FileIdentity* expectedPublished = nullptr);
     struct CopyState;
     static std::filesystem::path copyBeforeMigration(SQLite::Database&, int fromMinor, std::int64_t now,
                                                       const std::shared_ptr<media::ProjectFileLease>&);

@@ -36,6 +36,8 @@ struct LaunchTake {
 // session marker. A launch sweep only reads markers it can lease exclusively.
 [[nodiscard]] std::string registerLaunchTake(const std::filesystem::path&,const TakePlan&);
 void forgetLaunchTake(std::string_view recordingId) noexcept;
+// A fresh installation can open its song without waiting for a recovery sweep.
+[[nodiscard]] bool hasLaunchRegistry();
 [[nodiscard]] std::vector<LaunchTake> findLaunchTakes();
 
 // Owner/worker only, never the callback. Throw on invalid data or pre-publication

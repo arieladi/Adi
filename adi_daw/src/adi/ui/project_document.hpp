@@ -14,6 +14,7 @@
 #include "adi/mix/limiter/ReductionMailbox.h"
 #include "adi/media/collect_export.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/media/publish_file.hpp"
 #include "adi/store.hpp"
 #include "adi/material_commands.hpp"
 #include "adi/ui/arm_edits.hpp"
@@ -54,9 +55,11 @@ class ProjectDocument final : public engine::BlockProcessor {
     ~ProjectDocument() override;
     // New (`create`) captures the registry's recording defaults for its four tracks in the history's
     // root (`Store::createNewProject`'s four-argument form, #397, N31) when `defaults` is given.
+    // A template that cannot be opened falls back to that built-in Set and returns a notice in `error`.
     static std::unique_ptr<ProjectDocument> open(const std::filesystem::path &, bool create,
                                                  engine::DeviceLoader, std::string &error,
-                                                 const RecordingDefaults *defaults = nullptr);
+                                                 const RecordingDefaults *defaults = nullptr,
+                                                 const std::filesystem::path &templatePath = {});
     // A candidate remains private until its graph and view agree. Advance and
     // destroy this job on the document owner, between message loop turns.
     class OpenJob {
@@ -72,22 +75,27 @@ class ProjectDocument final : public engine::BlockProcessor {
 
       private:
         friend class ProjectDocument;
-        OpenJob(std::filesystem::path, bool, engine::DeviceLoader, const RecordingDefaults *);
+        OpenJob(std::filesystem::path, bool, engine::DeviceLoader, const RecordingDefaults *,
+                std::filesystem::path templatePath);
         void prepare();
         void fail(std::string reason);
 
         std::filesystem::path path_;
+        std::filesystem::path templatePath_;
         bool create_;
         engine::DeviceLoader loader_;
         std::optional<RecordingDefaults> defaults_;
         std::unique_ptr<ProjectDocument> document_;
+        std::optional<media::FileIdentity> templateIdentity_;
+        std::string templateProblem_;
         Phase phase_ = Phase::preparing;
         std::size_t completedDevices_ = 0;
         std::size_t totalDevices_ = 0;
         std::string error_;
     };
     static std::unique_ptr<OpenJob> startOpen(const std::filesystem::path &, bool create, engine::DeviceLoader,
-                                              const RecordingDefaults *defaults = nullptr);
+                                              const RecordingDefaults *defaults = nullptr,
+                                              const std::filesystem::path &templatePath = {});
     struct HistoryReload {
         std::unique_ptr<ProjectDocument> document;
         std::string error;

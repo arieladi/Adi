@@ -2,6 +2,7 @@
 #include "adi/appdata.hpp"
 #include "adi/plugin_registry.hpp"
 #include "adi/engine/clip_details.hpp"
+#include "adi/engine/recording_recovery_plan.hpp"
 #include "adi/engine/sample_preview.hpp"
 #include "adi/history.hpp"
 #include "adi/interchange/midi_clip_file.hpp"
@@ -473,7 +474,8 @@ class AdiApplication final : public juce::JUCEApplication,
             startPluginCatalogue();
         manager_.addChangeListener(this);
         startTimer(20);
-        if (testLaunch() || juce::ModifierKeys::getCurrentModifiersRealtime().isAltDown()) {
+        if (testLaunch() || juce::ModifierKeys::getCurrentModifiersRealtime().isAltDown() ||
+            !engine::recording_recovery::hasLaunchRegistry()) {
             openStartupProject(project);
         } else {
             startupProject_ = project;
@@ -1618,7 +1620,7 @@ class AdiApplication final : public juce::JUCEApplication,
             openProject(project, false);
             return;
         }
-        // ADI opens a new Untitled when there is no requested or recovered project.
+        // Open the default Untitled song directly when there is no requested or recovered project.
         if (!installNew(nextUntitledProject(*settings_))) {
             setApplicationReturnValue(1);
             quit();
@@ -2062,6 +2064,7 @@ class AdiApplication final : public juce::JUCEApplication,
         std::string catalogueError;
         (void)loader_.hydrateCatalogue(catalogueError); // no scanner child or root enumeration
         const auto projectPath = pathFromUtf8(file.getFullPathName().toStdString());
+        const auto templatePath = media::pathFromUtf8(settings_->get("files.startTemplate").get<std::string>());
         ProjectPluginLoad plugins;
         const juce::ScopedValueSetter<bool> installing(installingDocument_, true);
         std::unique_ptr<ProjectDocument> next;
@@ -2069,7 +2072,7 @@ class AdiApplication final : public juce::JUCEApplication,
             const ScopedLoadingMarker marker(plugins.guard.get(), projectPath);
             next = ProjectDocument::open(projectPath, true,
                                          holdingOff(loader_.fn(), plugins.holdOff, plugins.guard), error,
-                                         &commands_->recordingDefaults());
+                                         &commands_->recordingDefaults(), templatePath);
         }
         if (!next) {
             if (diagnosticLog_)
@@ -2078,6 +2081,8 @@ class AdiApplication final : public juce::JUCEApplication,
             return false;
         }
         const bool installed = install(file, true, std::move(next), std::move(plugins));
+        if (installed && !error.empty() && root_)
+            root_->say(withWarning(root_->error(), error));
         if (!installed) {
             std::error_code ignored;
             if (std::filesystem::is_empty(projectPath.parent_path(), ignored))
@@ -2632,6 +2637,9 @@ class AdiApplication final : public juce::JUCEApplication,
             if (applicationCommand(AppCommands::Settings))
                 settingsWindow_->panel().showPage("Audio");
         };
+        root->prepareRecordingInput = [this](std::function<void(bool)> complete) {
+            return prepareAudioRecording(std::move(complete));
+        };
         root->startRecording = [this](std::int64_t insertTick, bool playing, bool overdub) {
             auto *audioDevice = manager_.getCurrentAudioDevice();
             if (audioDevice == nullptr) {
@@ -3054,15 +3062,59 @@ class AdiApplication final : public juce::JUCEApplication,
             }),
             true);
     }
+    AdiRootComponent::RecordingInput prepareAudioRecording(std::function<void(bool)> complete) {
+        using RecordingInput = AdiRootComponent::RecordingInput;
+        if (!manager_.getCurrentAudioDevice() ||
+            settings_->get("audio.inputDevice").get<std::string>() == kNoInputDevice)
+            return RecordingInput::ready;
+        const auto snapshot = document_->view().current();
+        if (!snapshot)
+            return RecordingInput::ready;
+        const auto armed = armedTracks(snapshot->tracks, document_->recordStates());
+        const bool needsInput = std::ranges::any_of(armed.audio, [&](std::int64_t id) {
+            const auto *track = snapshot->findTrack(id);
+            return track && track->inputRef != kResamplingInput;
+        });
+        if (!needsInput)
+            return RecordingInput::ready;
+        const auto permission = audioInputPermission();
+        if (permission == AudioInputPermission::denied) {
+            root_->say("Microphone access is off. Allow ADI in your system privacy settings to record audio.");
+            return RecordingInput::unavailable;
+        }
+        if (permission == AudioInputPermission::notDetermined) {
+            afterAudioPermission_ = std::move(complete);
+            if (!audioPermissionPending_) {
+                audioPermissionPending_ = true;
+                requestAudioInputPermission([this](bool granted) {
+                    if (juce::JUCEApplicationBase::getInstance() != this)
+                        return;
+                    audioPermissionPending_ = false;
+                    if (auto continuation = std::exchange(afterAudioPermission_, {}))
+                        continuation(granted);
+                });
+            }
+            return RecordingInput::waiting;
+        }
+        systemRecordingInput_ = settings_->get("audio.inputDevice").get<std::string>().empty();
+        if (const auto why = openRecordingInput(manager_, *settings_); why.isNotEmpty()) {
+            root_->say(why.toStdString());
+            return RecordingInput::unavailable;
+        }
+        return RecordingInput::ready;
+    }
     void attachAudio() {
-        juce::AudioDeviceManager::AudioDeviceSetup setup;
-        setup.inputDeviceName = settings_->get("audio.inputDevice").get<std::string>();
-        const bool noInput = setup.inputDeviceName == kNoInputDevice; // SC-383: No Device, kept as itself
-        if (noInput)
-            setup.inputDeviceName = {};
-        setup.outputDeviceName = settings_->get("audio.outputDevice").get<std::string>();
-        setup.sampleRate = settings_->get("audio.sampleRate").get<double>();
-        setup.bufferSize = settings_->get("audio.bufferSize").get<int>();
+        const auto setup = audioStartupSetup(*settings_);
+        const auto audioProblem = [this](std::string message) {
+            if (!root_) {
+                report(message);
+                return;
+            }
+            if (diagnosticLog_)
+                diagnosticLog_->write("Audio device", message);
+            root_->status.setAudioDeviceProblem(juce::String::fromUTF8(message.c_str()));
+            root_->say(std::move(message));
+        };
         const auto requested = settings_->get("audio.driverType").get<std::string>();
         bool matched = requested.empty();
         if (!requested.empty())
@@ -3079,15 +3131,13 @@ class AdiApplication final : public juce::JUCEApplication,
         // here left it unattached, and a device chosen later opened, showed its latency and stayed
         // silent, Play not moving, until the project was opened again.
         if (!matched)
-            report("The audio driver \"" + requested + "\" is not available. Choose one in Settings > Audio.");
+            audioProblem("The audio driver \"" + requested + "\" is not available. Choose one in Settings > Audio.");
         // The devices named, an empty one the system's, then the channels each device's record keeps
         // in use: Live's 1, 2 and 1/2 in and out where none is kept (N20; Live 12 manual 17.2).
-        else if (const auto error = openAudioDevice(manager_, setup, *settings_); error.isNotEmpty())
-            report(error.toStdString());
-        // SC-381: with the system's input kept (a first run), none is open until it is wanted; say so once.
-        else if (setup.inputDeviceName.isEmpty() && !noInput && root_)
-            root_->say("No audio input is open: arming an audio track opens the system's input, or choose one in "
-                       "Settings > Audio.");
+        else if (const auto error = openAudioDevice(manager_, setup, *settings_,
+                                                    audioInputPermission() == AudioInputPermission::granted);
+                 error.isNotEmpty())
+            audioProblem(error.toStdString());
         if (document_)
             document_->configureGraphWorkers([this](std::int32_t granted) -> std::uint32_t {
                 if (!settings::graphWorkersEnabled(settings_->get(settings::kGraphWorkersKey), granted))
@@ -4321,7 +4371,7 @@ class AdiApplication final : public juce::JUCEApplication,
                         auto page = std::make_unique<AudioDevicePage>(manager_, *settings_);
                         page->onSetupChanged = [this](bool applied) {
                             userChoseDevice_ = true; // SC-378: the user's own choice, saved as made
-                            inputForArm_ = false;    // SC-381: and an input chosen there is the user's
+                            systemRecordingInput_ = false; // An input chosen there is the user's.
                             if (applied) {
                                 if (bridge_)
                                     bridge_->acknowledgeDeviceSetup();
@@ -4437,6 +4487,7 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto setup = manager_.getAudioDeviceSetup();
         if (!manager_.getCurrentAudioDevice())
             return;
+        const bool inputPermitted = audioInputPermission() == AudioInputPermission::granted;
         // SC-378: an interface unplugged opens the system's device in its place, and plugged back nothing
         // returned to it, the system's device saved over the user's choice. The choice is kept: while its
         // device is missing nothing is saved over it and the Status Bar says what plays; when it is back,
@@ -4446,7 +4497,7 @@ class AdiApplication final : public juce::JUCEApplication,
             watch.userChose = std::exchange(userChoseDevice_, false);
             watch.chosenOutput = settings_->get("audio.outputDevice").get<std::string>();
             watch.chosenInput = settings_->get("audio.inputDevice").get<std::string>();
-            if (watch.chosenInput == kNoInputDevice)
+            if (!inputPermitted || watch.chosenInput == kNoInputDevice)
                 watch.chosenInput.clear(); // SC-383: No Device holds nothing to come back to
             watch.openOutput = setup.outputDeviceName.toStdString();
             watch.openInput = setup.inputDeviceName.toStdString();
@@ -4493,15 +4544,12 @@ class AdiApplication final : public juce::JUCEApplication,
         // SC-379: Windows Audio's mode is kept, not folded into shared mode.
         const auto type = juce::String(settings::driverSettingFor(manager_.getCurrentAudioDeviceType().toStdString()));
         std::string why;
-        // SC-381: an input opened for an armed track is the system's, as the setting keeps it: not saved by name.
+        // Keep deferred input choices and leave the system's recording input unnamed.
         const auto keptInput = settings_->get("audio.inputDevice").get<std::string>();
-        const bool systemInput = inputForArm_ && keptInput.empty();
-        // SC-383: No Device stays No Device while no input is open; an empty name would be the system's.
-        const bool noInput = keptInput == kNoInputDevice && setup.inputDeviceName.isEmpty();
+        const bool keepInputChoice = !inputPermitted || (systemRecordingInput_ && keptInput.empty()) ||
+                                     (keptInput == kNoInputDevice && setup.inputDeviceName.isEmpty());
         if (!settings::keepGrant(*settings_,
-                                 {type.toStdString(), systemInput ? std::string()
-                                                      : noInput   ? keptInput
-                                                                  : setup.inputDeviceName.toStdString(),
+                                 {type.toStdString(), keepInputChoice ? keptInput : setup.inputDeviceName.toStdString(),
                                   setup.outputDeviceName.toStdString(), static_cast<int>(setup.sampleRate),
                                   setup.bufferSize},
                                  {}, why))
@@ -4666,26 +4714,6 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->transport.setCpuLoad(live_ ? live_->cpuLoad() : std::nullopt);
             const auto states = document_->recordStates();
             root_->setRecordStates(states);
-            // SC-381: an audio track armed with no input open opens the system's input, once per arming.
-            if (!noAudio_ && settings_->get("audio.inputDevice").get<std::string>().empty()) {
-                bool armedAudio = false;
-                for (const auto &[id, state] : states)
-                    if (state.armed)
-                        if (const auto *t = root_->reader().findTrack(id); t != nullptr && t->kind == "audio")
-                            armedAudio = true;
-                if (armedAudio && !inputOpenedForArm_) {
-                    inputOpenedForArm_ = true;
-                    inputForArm_ = true;
-                    juce::String opened;
-                    if (const auto why = openDefaultInput(manager_, *settings_, opened); why.isNotEmpty())
-                        root_->say(why.toStdString());
-                    else if (opened.isNotEmpty())
-                        root_->say("The input “" + opened.toStdString() + "” is open for the armed track.");
-                    applyInputChannels();
-                }
-                if (!armedAudio)
-                    inputOpenedForArm_ = false;
-            }
             refreshRecordingPreview();
             refreshSamplePreview();
             root_->transport.capture.setEnabled(document_->canCaptureMidi());
@@ -4847,7 +4875,8 @@ class AdiApplication final : public juce::JUCEApplication,
     ScanStatusLine scanLine_; // SC-330: the scan's progress in the Status Bar
     std::unique_ptr<juce::FileChooser> presetChooser_; // SC-329: Load Preset File
     bool userChoseDevice_ = false, holdingDevice_ = false; // SC-378
-    bool inputOpenedForArm_ = false, inputForArm_ = false; // SC-381
+    bool systemRecordingInput_ = false, audioPermissionPending_ = false;
+    std::function<void(bool)> afterAudioPermission_;
     bool audioEngineOff_ = false;                           // SC-385
     std::optional<media::FileIdentity> untitledIdentity_;
     std::filesystem::path untitledFolder_;

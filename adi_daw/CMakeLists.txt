@@ -15,6 +15,11 @@
 cmake_minimum_required(VERSION 3.25)
 project(adi_daw LANGUAGES C CXX VERSION 0.1.0)
 
+option(ADI_WITH_JUCE "Build the JUCE-dependent targets (step 6)" OFF)
+if(APPLE AND ADI_WITH_JUCE)
+    enable_language(OBJCXX)
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -1672,8 +1677,6 @@ endif()
 #   cmake -S adi_daw -B build-juce -DADI_WITH_JUCE=ON
 #   ./build-juce/adi_audio_probe --block 8192
 # ---------------------------------------------------------------------------
-option(ADI_WITH_JUCE "Build the JUCE-dependent targets (step 6)" OFF)
-
 if(ADI_WITH_JUCE)
     set(ADI_JUCE_DIR "${ADI_THIRD_PARTY}/JUCE")
     if(NOT EXISTS "${ADI_JUCE_DIR}/CMakeLists.txt")
