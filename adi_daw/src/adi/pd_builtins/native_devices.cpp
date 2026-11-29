@@ -316,7 +316,13 @@ template <class Core> class NativeDevice final : public NativePdDevice {
             // to the sidechain bus (which has io.channels planes too).
             for (int channel = 0; channel < inputs_; ++channel) {
                 const float* source = nullptr;
-                if (channel < channels) {
+                if constexpr (std::is_same_v<Core, dsp::AdiShaper>) {
+                    // The registered device has two stereo buses. A narrow or
+                    // surround graph cannot move main audio into a key inlet.
+                    const auto* bus = channel < 2 ? io.in : io.sidechain;
+                    const int plane = channel % 2;
+                    if (bus && plane < channels) source = bus[plane];
+                } else if (channel < channels) {
                     if (io.in) source = io.in[channel];
                 } else if (io.sidechain && channel - channels < channels) {
                     source = io.sidechain[channel - channels];

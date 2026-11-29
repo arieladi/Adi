@@ -220,6 +220,7 @@ void AdiShaper::prepareStages(double sampleRate) noexcept {
     splitStep_ = -std::expm1(-72.02133 / sampleRate_);
     steepStep_ = -std::expm1(-72.021329136175 / sampleRate_);
     trigger_.prepare(sampleRate);
+    notePending_ = false;
     quarterNotes_ = 0.0;
     historyStampSet_ = false;
     sampleStampSet_ = false;
@@ -251,6 +252,7 @@ void AdiShaper::prepareStages(double sampleRate) noexcept {
         updateSplits(stage, true);
         for (auto& band : stage.bands) {
             band.phase = 0;
+            band.anchored = false;
             updateStep(band);
         }
     }
@@ -705,6 +707,7 @@ void AdiShaper::layout(StageData& stage, int value) noexcept {
     stage.low.reset();
     stage.high.reset();
     stage.layout = value;
+    updateStageDetector();
     updateSplits(stage, true);
     updateActivity(stage);
 }
@@ -839,6 +842,7 @@ void AdiShaper::setMod(Param id, float value) noexcept {
         case 0:
             if (const bool on = value >= 0.5f; on != stage.enabled) {
                 stage.enabled = on;
+                updateStageDetector();
                 if (on) restart(kind);
             }
             break;
@@ -1590,16 +1594,24 @@ void AdiShaper::setRestartSource(Stage stage, Band band, RestartSource source) n
     if (curve.notes == midi && curve.audioRestart == audio) return;
     curve.notes = midi;
     curve.audioRestart = audio;
-    bool listen = false;
-    for (const Stage kind : activeStages)
-        for (const auto& candidate : stages_[static_cast<std::size_t>(kind)].bands)
-            listen |= candidate.audioRestart;
-    trigger_.useStageDetector(listen);
+    updateStageDetector();
     if (curve.anchored) {
         // Back to the song's own grid at once.
         curve.anchored = false;
         if (!curve.hertz) curve.phase = cyclePhase(songCycles(curve, quarterNotes_));
     }
+}
+
+void AdiShaper::updateStageDetector() noexcept {
+    for (const auto& stage : stages_) {
+        if (!stage.enabled) continue;
+        if (stage.bands[1].audioRestart || ((stage.layout & 1) && stage.bands[0].audioRestart) ||
+            ((stage.layout & 2) && stage.bands[2].audioRestart)) {
+            trigger_.useStageDetector(true);
+            return;
+        }
+    }
+    trigger_.useStageDetector(false);
 }
 
 void AdiShaper::noteOn(int note, int velocity) noexcept {

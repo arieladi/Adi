@@ -380,6 +380,7 @@ class AdiShaper {
     enum class RestartSource { Clock, Midi, Audio };
     void setRestartSource(Stage stage, Band band, RestartSource source) noexcept;
     void restartBands(RestartSource source) noexcept;
+    void updateStageDetector() noexcept;
     bool detectorKey_ = false;
     [[nodiscard]] static double songCycles(const CurveBand& band, double quarterNotes) noexcept;
     std::unique_ptr<FreeCurves> free_;

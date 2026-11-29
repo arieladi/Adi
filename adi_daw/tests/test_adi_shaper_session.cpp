@@ -359,6 +359,108 @@ void clipGateAndOrder(const std::filesystem::path& file) {
         throw std::runtime_error("one journal undo must restore the Filter-Drive render sample for sample");
 }
 
+// Track 1 carries stereo programme with nonzero mid and side. Track 2 holds
+// separated impulses before a silent fader. Its signal can reach the detector
+// only through the saved pre-FX route.
+class KeyGraphSource final : public Node {
+public:
+    explicit KeyGraphSource(bool impulseTrack) : impulseTrack_(impulseTrack) {}
+    static constexpr std::array hitFrames{1111, 2863};
+    void process(const NodeIo& io) noexcept override {
+        for (int sample = 0; sample < io.frames; ++sample, ++position_) {
+            const int outIndex = io.blockOffset + sample;
+            io.out[0][outIndex] = impulseTrack_ ? (position_ == hitFrames[1] ? .75f : 0.f) : .375f;
+            io.out[1][outIndex] = impulseTrack_ ? (position_ == hitFrames[0] ? .875f : 0.f) : -.125f;
+        }
+    }
+private:
+    bool impulseTrack_;
+    int position_ = 0;
+};
+
+void routedStereoKey(const std::filesystem::path& file) {
+    StoreError error{};
+    auto store = Store::createEmpty(file, error);
+    if (!store) throw std::runtime_error(toString(error));
+    auto& db = store->db();
+    db.exec("UPDATE project SET sample_rate=48000;"
+            "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES"
+            "(1,'audio','Programme',0),(2,'audio','Key',1),(9,'master','Main',2);"
+            "INSERT INTO mixer_strip(track_id,volume_db) VALUES(1,0),(2,-150),(9,0);"
+            "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES"
+            "(1,'internal','org.adidaw.builtin.adi-shaper','ADI-Shaper','effect');"
+            "INSERT INTO device_chains(id,track_id) VALUES(1,1);"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'ADI-Shaper');"
+            "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0);");
+    OpRequest route;
+    route.opType = "routing.connect";
+    route.payload = {{"id", 1}, {"srcKind", "track"}, {"src", 2}, {"dstKind", "device"},
+                     {"dst", 1}, {"kind", "sidechain"}, {"keyTap", "pre_fx"}};
+    route.label = "Key input";
+    const auto connected = OpJournal(*store).commit(route);
+    if (!connected.ok) throw std::runtime_error(connected.error);
+    // External detection; restart Width from audio. At 120 BPM its cycle
+    // lasts 750 frames; only the first of its eight held points has zero width.
+    saveSettings(*store, {{937, 1.}, {945, 1.}, {62, 0.}, {65, 0.}});
+    store.reset();
+    store = Store::open(file, error);
+    if (!store) throw std::runtime_error(toString(error));
+
+    constexpr int frames = 4096;
+    for (bool preFx : {true, false}) {
+        if (!preFx) store->db().exec("UPDATE routing_key_taps SET tap='post_mixer' WHERE routing_id=1");
+        for (const int quantum : {256, 2048}) {
+            KeyGraphSource programme(false), key(true);
+            Session reader;
+            reader.graph().setFadeFrames(0);
+            reader.setSourcesFor([&](std::int64_t owner) {
+                if (owner == 1) return std::vector<Node*>{&programme};
+                if (owner == 2) return std::vector<Node*>{&key};
+                return std::vector<Node*>{};
+            });
+            SessionSpec spec;
+            spec.sampleRate = sampleRate;
+            spec.maxFrames = quantum;
+            if (!reader.load(*store, device::withBuiltinDevices(), spec)) throw std::runtime_error(reader.error());
+            const auto* effect = reader.instanceFor(1);
+            if (!effect || !effect->loaded() || effect->sidechainInputChannels() != 2 || effect->latencySamples() != 672)
+                throw std::runtime_error("expected the registered stereo key and detector lookahead");
+            reader.transport().play();
+            std::array<std::array<float, frames>, 2> capture{};
+            for (int start = 0; start < frames; start += quantum) {
+                float* outputs[]{capture[0].data() + start, capture[1].data() + start};
+                AudioIo sink;
+                sink.out = outputs;
+                sink.numOut = 2;
+                sink.frames = quantum;
+                sink.streamTimeSamples = start;
+                reader.process(sink);
+            }
+            for (const int marker : KeyGraphSource::hitFrames) {
+                const int onset = marker + 671;
+                // Width can change the side component. A key summed into the
+                // output would also move mid; check every sample around its arrival.
+                for (int position = marker - 1; position <= onset + 94; ++position) {
+                    const auto index = static_cast<std::size_t>(position);
+                    if (std::abs(.5f * (capture[0][index] + capture[1][index]) - .125f) > 2.e-6f)
+                        throw std::runtime_error("external stereo key leaked into the programme or muted its mid");
+                }
+                for (int delta = -1; delta <= 94; ++delta) {
+                    const auto index = static_cast<std::size_t>(onset + delta);
+                    const bool narrowed = preFx && delta >= 0 && delta < 94;
+                    const float expectedLeft = narrowed ? .125f : .375f;
+                    const float expectedRight = narrowed ? .125f : -.125f;
+                    if (std::abs(capture[0][index] - expectedLeft) > 2.e-6f ||
+                        std::abs(capture[1][index] - expectedRight) > 2.e-6f)
+                        throw std::runtime_error("session key at " + std::to_string(onset + delta) +
+                            " with block " + std::to_string(quantum) + " pre FX " + std::to_string(preFx) +
+                            ": " + std::to_string(capture[0][index]) + ", " + std::to_string(capture[1][index]));
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -384,6 +486,7 @@ int main() {
         for (const int size : {256, 2048}) {
             for (const bool compensate : {true, false}) render(*store, size, compensate);
         }
+        routedStereoKey(temp.path() / "routed-key.adi");
         clipGateAndOrder(temp.path() / "clips.adi");
         reopenedStages(store, temp.path() / "gate.adi");
         std::puts("ADI-Shaper Session beat gate passed at both block sizes with compensation on and off.");
