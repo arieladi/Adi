@@ -100,6 +100,10 @@ void AdiRootComponent::rebuildSessionView() {
     sessionView.setFollowActionsOn(followActionsOn_);
     const auto now = view_.current();
     sessionView.context.nextClipId = now ? audio_drop_detail::newClipId(*now) : 0;
+    // A new Session MIDI clip is one bar of the song's meter (its first: a slot has no place in the
+    // song's time); 4/4 until the arrangement has read the meters.
+    if (const auto *meters = arrangement.geometry.meters; meters != nullptr && !meters->empty())
+        sessionView.context.barTicks = std::max<std::int64_t>(1, meters->front().barTicks());
     sessionView.context.clipboard = sessionClipboard_ ? &*sessionClipboard_ : nullptr;
     sessionView.keyOptions.useTabToMoveFocus = commands_.tabMovesFocus();
     sessionView.refresh();
