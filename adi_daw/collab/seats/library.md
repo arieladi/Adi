@@ -4,7 +4,7 @@ Codex took the library seat on 27 November 2026.
 
 ## Audio files chain, 29 November
 
-The audio-file queue is on `seats/audio-files-chain`. It started from `land/basics-1129d` at `ab9e4aabd` and includes `origin/main` at `ad3fcbebd` once PR #853 landed. The chain also includes PR #854 at `fd69964ae`. PD-17 is first, followed by PD-18, PD-16, HI-05, TM-FC-06 and the PD-02 song package.
+The audio-file queue is on `seats/audio-files-chain`. It started from `land/basics-1129d` at `ab9e4aabd` and includes `origin/main` at `ad3fcbebd` once PR #853 landed. The chain also includes PR #854 at `fd69964ae` and PR #855 at `472eaa4da`. The #855 merge is `dafe98227`. PD-17 is first, followed by PD-18, PD-16, HI-05, TM-FC-06 and the PD-02 song package.
 
 ## Still unbuilt in the library rows
 
@@ -32,7 +32,7 @@ The audio-file queue is on `seats/audio-files-chain`. It started from `land/basi
 ### In progress off the landing chain
 
 - The intermediate Ogg checkout passed all 388 tests on its exact repeat. The archive cancellation fixture passed 4,050 checks in 450 local iterations with diagnostics enabled. A controlled lease refusal reproduced the cancellation assertion, and the separate native regression proved that Linux kept the advisory lease after unlink. The original CI logs omit the OS error, leaving attribution open. The follow-up releases the lease after unlink and adds both diagnostic messages. [Original job](https://github.com/arieladi/Adi/actions/runs/46304902716/job/141477907475) · [Repeat job](https://github.com/arieladi/Adi/actions/runs/46304902716/job/141488931488) · [Lease verification](https://github.com/arieladi/Adi/actions/runs/46308972292)
-- Main bundle #855 is merged locally at `dafe98227`. The resolution keeps pending Arrangement playback alongside the take audition declarations and keeps both sides of the recording and archive fixtures. Strict syntax checking passed on the joined Session, recording, document, settings and test units. The configured MaterialBatch worker patch and the lease release are composed on top at `988ebf3d`. The entire Linux set and native MSVC application build are running for the combined candidate. [Integrated verification](https://github.com/arieladi/Adi/actions/runs/46310429392)
+- The #855 merge at `dafe98227` is pushed. The resolution keeps pending Arrangement playback alongside take audition and keeps both sets of recording and archive fixtures. The combined head `988ebf3d` passed 391/391 full Linux headless and acceptance tests. Native MSVC built the application with `ADI_WERROR=ON` and ran all 19 selected suites successfully. [Integrated Linux job](https://github.com/arieladi/Adi/actions/runs/46310429392/job/141495345288) · [Integrated MSVC application job](https://github.com/arieladi/Adi/actions/runs/46310429392/job/141495345511)
 
 ## Windows landing fix, 28 November
 
