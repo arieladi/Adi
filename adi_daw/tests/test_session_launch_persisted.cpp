@@ -907,6 +907,8 @@ enum class NativeLegatoGesture {
     HeldSixGridOneShotEndResets, HeldSixGridOneShotRestartsAfterEnd, HeldSixGridOneShotInitialGap,
     HeldOneGridOneShotInitialGap, HeldSixGridOneShotInitialGapThenEndTies,
     HeldTwoGridOneShotInitialGap, HeldThreeGridOneShotInitialGap, HeldFourGridOneShotInitialGap,
+    HeldOneGridOneShotRestartsAfterEnd, HeldTwoGridOneShotRestartsAfterEnd,
+    HeldThreeGridOneShotRestartsAfterEnd, HeldFourGridOneShotRestartsAfterEnd,
     HeldSixFadedGridOneShotEndResets, HeldSixFadedGridOneShotEndResetsAcrossCut,
     HeldSixFadedGridOneShotEndResetsWithPriorTail, HeldSixFadedGridOneShotEndResetsWithPairedBank,
     HeldSixFadedEndResets, HeldSixFadedLoopEndResets, HeldSixFadedLoopResetsAcrossCut, HeldSixFadedLoopResetsWithPriorFade, HeldOneFadedLoopResetAcrossCut
@@ -963,7 +965,10 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     const auto gridAtLoopEnd = firstGridTiesAfterFourWraps || gesture == NativeLegatoGesture::HeldSixGridResetsAtLoopEnd;
     const auto inheritedGridAtLoopEnd = gesture == NativeLegatoGesture::HeldSixGridResetsFromLoopEnd;
     const auto fadedGridAtOneShotEnd = gridFadeSpills || gesture == NativeLegatoGesture::HeldSixFadedGridOneShotEndResets;
-    const auto gridAfterOneShotEnd = gesture == NativeLegatoGesture::HeldSixGridOneShotRestartsAfterEnd;
+    const auto shortSilentGapBurst = gesture >= NativeLegatoGesture::HeldOneGridOneShotRestartsAfterEnd &&
+        gesture <= NativeLegatoGesture::HeldFourGridOneShotRestartsAfterEnd;
+    const auto gridAfterOneShotEnd = shortSilentGapBurst ||
+        gesture == NativeLegatoGesture::HeldSixGridOneShotRestartsAfterEnd;
     const auto singleGridGap = gesture == NativeLegatoGesture::HeldOneGridOneShotInitialGap;
     const auto firstGapEndTie = gesture == NativeLegatoGesture::HeldSixGridOneShotInitialGapThenEndTies;
     const auto shortGapBurst = gesture >= NativeLegatoGesture::HeldTwoGridOneShotInitialGap &&
@@ -992,6 +997,8 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     const auto gridBurst = gesture >= NativeLegatoGesture::HeldTwoGridResets && gesture <= NativeLegatoGesture::HeldSixGridResets;
     const auto expectedResets = singleGridGap ? 1u : shortGapBurst
         ? static_cast<unsigned>(gesture)-static_cast<unsigned>(NativeLegatoGesture::HeldTwoGridOneShotInitialGap)+2 :
+        shortSilentGapBurst
+        ? static_cast<unsigned>(gesture)-static_cast<unsigned>(NativeLegatoGesture::HeldOneGridOneShotRestartsAfterEnd)+1 :
         firstGridAtOrdinaryEnd || croppedGridOneShot ? 6u :
         singleCarriedFade ? 1u :
         fadedEndRepeat ? 6u : manyOrdinaryWraps ? (initialWrapCount == 4 ? 5u : 6u) : twoOrdinaryWraps ?
@@ -1002,7 +1009,8 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         ? static_cast<unsigned>(gesture)-static_cast<unsigned>(NativeLegatoGesture::HeldOneEndReset)+1
         : gridBurst ? static_cast<unsigned>(gesture)-static_cast<unsigned>(NativeLegatoGesture::HeldTwoGridResets)+2 : 0u;
     const auto shortAfterWrap = gridLoopAfterWrap && expectedResets <= kMaximumLaunchWarpCueWraps;
-    const auto exactRepeatWindow = firstGapOnly || endDriven || gridLoopAfterWrap || expectedResets > kMaximumLaunchWarpCueWraps;
+    const auto exactRepeatWindow = firstGapOnly || gridAfterOneShotEnd || endDriven || gridLoopAfterWrap ||
+        expectedResets > kMaximumLaunchWarpCueWraps;
     const auto nonloopRapid = exactRepeatWindow && !loopHold;
     const bool quantized = gesture == NativeLegatoGesture::HeldQuantized || afterWrap || deferred ||
         (expectedResets != 0 && !endDriven);
@@ -1016,7 +1024,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     const std::int64_t framesPerBeat = priorFade ? 4800 : endDriven ? 5760 : expectedResets == 6 ? 4800 : expectedResets == 5 ? 5760 :
         expectedResets == 4 ? 7200 : expectedResets == 3 ? 9000 : expectedResets == 2 ? 12000 : 24000;
     const auto endPeriod = singleGridGap ? 4000 : firstGapEndTie ? 600 : shortGapBurst ? static_cast<std::int32_t>(framesPerBeat/6) :
-        firstGapOnly ? 800 : gridAfterOneShotEnd ? 420 :
+        firstGapOnly ? 800 : shortSilentGapBurst ? 400 : gridAfterOneShotEnd ? 420 :
         gridAtLoopEnd || croppedGridOneShot ? 600 : inheritedGridAtLoopEnd ? 2995 :
         firstGridTiesAfterOneWrap ? 2420 :
         singleCarriedFade ? 3860 : priorFade ? 600 :
@@ -2333,7 +2341,8 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     if (!cropAtLoopEnd && ((expectedResets == 5 && !endDriven) || (gridLoopAfterWrap && expectedResets == 2)))
         run(Attempt::ForecastOrder);
     if (singleEnd) run(Attempt::ColdUnusedTail);
-    if (expectedResets == 6 || singleEnd || (endDriven && expectedResets == 2) || (gridLoopAfterWrap && expectedResets == 4))
+    if (gridAfterOneShotEnd || expectedResets == 6 || singleEnd ||
+        (endDriven && expectedResets == 2) || (gridLoopAfterWrap && expectedResets == 4))
         run(Attempt::Stop);
     if (gridAfterOneShotEnd) run(Attempt::ResumeAcrossGap);
     if (inheritedGridAtLoopEnd || firstGridTiesAfterOneWrap || gridAfterOneShotEnd) run(Attempt::EarlyCrop);
@@ -2358,6 +2367,10 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                     "the reader distinguishes an earlier source tick even when its sample rounds to Loop End");
         }
         std::printf("Exact cropped Loop End: ");
+    }
+    if (shortSilentGapBurst) {
+        std::printf("PASS -- %u exact %.0f BPM native restarts across cropped one-shot silence\n",expectedResets,bpm);
+        return;
     }
     std::printf("PASS -- %s native %.*s %s reused warm pages and a refused cue never replayed\n",
                 fadedGridAtOneShotEnd ? "six subdivision resets with complete Fades at the exact one-shot End" :
@@ -2996,6 +3009,11 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
 
 int main() {
     try {
+        for (const auto gesture : {NativeLegatoGesture::HeldOneGridOneShotRestartsAfterEnd,
+                                   NativeLegatoGesture::HeldTwoGridOneShotRestartsAfterEnd,
+                                   NativeLegatoGesture::HeldThreeGridOneShotRestartsAfterEnd,
+                                   NativeLegatoGesture::HeldFourGridOneShotRestartsAfterEnd})
+            nativeManualLegato("re-pitch",gesture);
         for (const auto gesture : {NativeLegatoGesture::HeldTwoGridOneShotInitialGap,
                                    NativeLegatoGesture::HeldThreeGridOneShotInitialGap,
                                    NativeLegatoGesture::HeldFourGridOneShotInitialGap})
