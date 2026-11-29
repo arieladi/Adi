@@ -2137,6 +2137,8 @@ bool Session::rebuildWithPreimage(std::optional<AuthoredPreimage> preimage) {
             reused = true;
         }
         if (activeLinkSourceRetry_) activeLinkSourceRetry_->retry = {};
+        if (!nextClips && retry && retry->ordinaryClips && retryStillCurrent())
+            nextClips = std::move(retry->ordinaryClips);
         if (!nextClips && retry) {
             nextClips.reset(new ClipPlayback(clipProject_, transport_, spec_.sampleRate,
                                             spec_.channels, spec_.maxFrames, spec_.progressiveDecoder,
@@ -3131,10 +3133,11 @@ bool Session::auditionTakeLane(const Store& store, std::int64_t track, std::int6
 }
 
 bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
-                                 std::vector<rows::TempoEvent> history, std::optional<std::int64_t> authoredResume,
+                                 std::vector<rows::TempoEvent>& history, std::optional<std::int64_t> authoredResume,
                                  std::int64_t primeTick, bool followDriver, const std::function<bool()>& publishGuard,
                                  LinkSourceRetry& retry, const ClipPlayback::RequestSnapshotProbeForTest* probeForTest,
-                                 std::shared_ptr<LinkFirstSlice> receipt) {
+                                 std::shared_ptr<LinkFirstSlice> receipt,
+                                 std::shared_ptr<ClipPlayback>& ordinaryClips) {
     error_.clear();
     try {
         auto rebuild = devices_.rebuildSpec();
@@ -3170,6 +3173,21 @@ bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
             project = readClipProject(store, playback);
             read.commit();
         }
+        auto clips = retry.clips;
+        if (!clips) {
+            clips.reset(new ClipPlayback(project, transport_, spec.sampleRate, spec.channels, spec.maxFrames,
+                                         spec.progressiveDecoder, spec.synchronousClipReads,
+                                         ClipPlayback::WarpPlayback::Streaming, ClipPlayback::Backing::CheckRetry));
+            if (!clips->hasRetryBackingShape()) {
+                ordinaryClips = std::move(clips);
+                return false;
+            }
+        }
+        if (!clips->currentRetryBacking()) {
+            error_ = "external tempo source authority changed while preparing playback";
+            retry = {};
+            return false;
+        }
         auto timing = std::make_shared<TimingView>(TempoMap::fromRows(playback.tempo), spec.sampleRate);
         timing->session = this;
         timing->spec = spec;
@@ -3190,9 +3208,8 @@ bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
 
         const auto candidateCurrent = [&] {
             const auto key = linkSourceRetryKey(store);
-            return key && retry.key && key->matches(*retry.key) && retry.clips && retry.clips->currentRetryBacking();
+            return key && retry.key && key->matches(*retry.key) && clips->currentRetryBacking();
         };
-        auto clips = retry.clips;
         if (timing->linkFirstSlice) timing->deferredLinkClips = clips;
         clips->setRequestSnapshotProbeForTest(probeForTest);
         prepareInputMonitors(*timing, model_, *clips);
@@ -3238,7 +3255,8 @@ bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
         timing->stripLanes = std::shared_ptr<const StripLaneBindings>(
             timing->generationControls, timing->generationControls->laneBindings());
         if (!primeExternalSources(*clips, *timing, primeTick, followDriver)) {
-            if (!samePreimage() || !candidateCurrent() || !publishGuard()) retry = {};
+            if (samePreimage() && candidateCurrent() && publishGuard()) retry.clips = std::move(clips);
+            else retry = {};
             return false;
         }
         if (probeForTest) clips->setRequestSnapshotProbeForTest(nullptr);
@@ -3267,7 +3285,7 @@ bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
             return false;
         }
         ExternalTempoDraft draft{spec, std::move(history), authoredResume, std::move(playback),
-            std::move(project), std::move(clips), std::move(midi), std::move(midiState), std::move(strips),
+            std::move(project), clips, std::move(midi), std::move(midiState), std::move(strips),
             std::move(deviceAutomation), timing, std::move(rebuild), std::chrono::steady_clock::now()};
         auto pending = timing->linkFirstSlice ? std::make_unique<ExternalTempoDraft>(std::move(draft)) : nullptr;
         bool changed = false, sourceChanged = false, stale = false;
@@ -3472,19 +3490,32 @@ bool Session::applyPerformedTempoAt(const Store& store, std::optional<double> bp
         error_ = "performed tempo history exceeds 4096 boundaries";
         return false;
     }
-    if (retry && retry->clips && retry->key && publishGuard) {
-        const auto current = linkSourceRetryKey(store);
+    std::shared_ptr<ClipPlayback> ordinaryClips;
+    const auto key = retry ? linkSourceRetryKey(store) : std::nullopt;
+    if (retry && key && publishGuard) {
         const auto* selected = dynamic_cast<const TimingView*>(graph_.currentTransportState());
         const auto mark = authoredPreimage(store);
-        if (current && current->matches(*retry->key) && selected && selected->authoredPreimage && mark &&
+        const bool stable = selected && selected->authoredPreimage && mark &&
             mark->source.sameConnection(selected->authoredPreimage->source) &&
             mark->sequence == selected->authoredPreimage->sequence && mark->stamp == selected->authoredPreimage->stamp &&
-            !gestureClips(gestureRuntime_) && !selected->settings.loopEnabled && retry->clips->currentRetryBacking()) {
+            !gestureClips(gestureRuntime_) && !selected->settings.loopEnabled;
+        const bool retained = retry->clips && retry->key && key->matches(*retry->key) &&
+            retry->clips->currentRetryBacking();
+        const bool fresh = !retry->clips && receipt && selected && !selected->launchAudio && selected->timedCutSample < 0 &&
+            graph_.isAnnouncedCurrent(*selected, receipt->request.generation) &&
+            !selected->settings.hasLoop && !selected->settings.punchIn && !selected->settings.punchOut &&
+            !recording_->pending() && !recordingForDevices_.load(std::memory_order_acquire) &&
+            frozenSources_.empty() && frozenGroupChildren_.empty();
+        if (stable && (retained || fresh)) {
+            if (fresh) retry->key = key;
             const bool deferred = static_cast<bool>(receipt);
-            const bool ready = stageExternalTempo(store,bpm,std::move(candidate),bpm ? std::nullopt : std::optional{tick},
-                                                 tick,true,publishGuard,*retry,probeForTest,std::move(receipt));
-            if (submitted) *submitted = deferred && ready;
-            return ready;
+            const bool ready = stageExternalTempo(store, bpm, candidate, bpm ? std::nullopt : std::optional{tick},
+                                                  tick, true, publishGuard, *retry, probeForTest,
+                                                  std::move(receipt), ordinaryClips);
+            if (!ordinaryClips) {
+                if (submitted) *submitted = deferred && ready;
+                return ready;
+            }
         }
         *retry = {};
     }
@@ -3499,10 +3530,9 @@ bool Session::applyPerformedTempoAt(const Store& store, std::optional<double> bp
     primeExternalAt_ = tick;
     primeExternalFollowDriver_ = true;
     externalPublishGuard_ = &publishGuard;
-    const auto key = retry ? linkSourceRetryKey(store) : std::nullopt;
     if (retry && (!key || !retry->key || !key->matches(*retry->key))) *retry = {};
     std::optional<ActiveLinkSourceRetry> active;
-    if (retry && key) active.emplace(store, *retry, *key, probeForTest);
+    if (retry && key) active.emplace(store, *retry, *key, probeForTest, ordinaryClips);
     activeLinkSourceRetry_ = active ? &*active : nullptr;
     bool ok = false;
     try { ok = refresh(store); }

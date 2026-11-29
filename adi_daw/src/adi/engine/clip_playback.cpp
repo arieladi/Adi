@@ -2973,15 +2973,20 @@ std::span<const ClipMediaSource> ClipPlayback::externalSources() const noexcept 
     if(audio::onAudioThread)return {};
     return impl_->externalSources;
 }
-bool ClipPlayback::currentRetryBacking() const {
+bool ClipPlayback::hasRetryBackingShape() const {
     if (audio::onAudioThread || !fatalProblems().empty() || !impl_->unavailableMedia.empty()) return false;
     bool complex = false;
     for (const auto& clip : impl_->clips) {
-        if (!clip->retryWav || clip->errors.load(std::memory_order_relaxed) ||
-            !clip->reader->currentRetryBacking()) return false;
+        if (!clip->retryWav || clip->reader->file.path != clip->path) return false;
         complex |= clip->r3Warp != nullptr;
     }
     return complex;
+}
+bool ClipPlayback::currentRetryBacking() const {
+    if (!hasRetryBackingShape()) return false;
+    return std::all_of(impl_->clips.begin(), impl_->clips.end(), [](const auto& clip) {
+        return !clip->errors.load(std::memory_order_relaxed) && clip->reader->currentRetryBacking();
+    });
 }
 void ClipPlayback::stallForTest(bool v) noexcept { impl_->stalled.store(v,std::memory_order_release); }
 void ClipPlayback::setRequestSnapshotProbeForTest(const RequestSnapshotProbeForTest* probe) noexcept {
