@@ -1,4 +1,47 @@
-# local/oneshot — log (night of 28-29 November, round 1)
+# local/oneshot — log (night of 28-29 November, rounds 1 and 2)
+
+## Round 2 (29 Nov, from 03:30)
+
+- **Branch:** `local/oneshot-r2`, made from `local/oneshot` at b4f1058d (round 1's last commit).
+  `local/oneshot` itself is still checked out in round 1's worktree, so git would not switch to it
+  here; the earlier log's rule ("use a local branch of another name") was followed. Nothing is lost:
+  `local/oneshot-r2` holds all of `local/oneshot` and goes on from it. Whoever lands it takes
+  `local/oneshot-r2`.
+- **origin/main** has no commit beyond 411b3a5c, which round 1 merged: nothing to merge.
+- **No ruling arrived** on pitch bend range, Warp or Transient manual markers, and the LFO's
+  discrete sync divisions are not read yet, so round 2 took the parity list's rows that OneShot
+  already plays but whose own test was missing (status `part`), and fixed what they found.
+
+| # | Commit | What | Proof |
+|---|---|---|---|
+| 6 | c5345876 | **Fix:** a synced LFO read only the block's first-sample tempo, while the amp envelope's Beat and Sync read the device clock's (the engine splits segments where the tempo changes). It now takes the device clock's tempo while the song plays, else the block's, as they do. Songs without a tempo change inside a block sound as before. Tests (new `lfoTargets` in `adi_oneshot_tests`) for rows 304, 311, 312 and 323: the synced period halves (1500 -> 750 samples) when the tempo doubles during a note, the first cycle is the note's tempo's, the device clock wins over the block's tempo, and an LFO in Hz keeps 2400 samples through the change; LFO pan swings a centred note hard right, left, right at constant power and through the centre; LFO filter holds the cutoff at 2 fc and fc/2 (read against the state-variable filter's exact bilinear response, within 0.01) and at 0 leaves it; a clip envelope's Transpose (ParamValue) at its frame doubles a ramp's read increment, a mapped control's modulation (ParamMod) moves it back and lets it go, the stored value is the automated one. | `adi_oneshot_tests`, `adi_oneshot_pd_tests`: 2 of 2. |
+| 7 | f4af6e41 | Test for row 303: each of the six LFO shapes recovered sample by sample from a full-depth volume LFO on two notes 1,200 samples apart, each voice on its own phase; Random holds a value a cycle and draws a new one. | 2 of 2. |
+| 8 | e45e9731 | Test for row 263 (the parity list's own: "reopen the project"): after Undo, the project is closed and opened again and keys 36..39 play from the stored markers. | see Checks. |
+
+### Round 2 checks
+
+| When | Head | Mode | Result |
+|---|---|---|---|
+| 29 Nov 03:50 | b4f1058d | core, filter `agent_log\|adi_library_tests\|link_playback` | 0 of 3: the same three fail as in round 1 (agent_log's three multi-process checks, library timeout, link_playback's tempo checks). The PC was not quiet (the run waited nine minutes for a build place), so the "quiet PC" run asked for is still owed; all three fail on the base too (round 1). |
+| 29 Nov 04:21 | c5345876 | core, filter `oneshot` | 2 of 2. |
+| 29 Nov 04:28 | f4af6e41 | core, filter `oneshot` | 2 of 2. |
+| 29 Nov 04:40 | e45e9731 | core, filter `oneshot\|sample_slots` | 3 of 3. |
+| 29 Nov 04:45 | this log's commit | validators (local) | schema, ops, pd, ci, parity: all pass. |
+
+### Merging with the Sampler chain (measured, not done)
+
+`git merge-tree` of this branch against tonight's `local/sampler-r2` (438f3ffd) conflicts in two
+files only: `src/adi/dsp/oneshot.cpp` (10 hunks) and `oneshot.hpp` (1 hunk). The Sampler's side is
+small (+244 -42 in those two files: `queueNoteGain`'s ticket with reverse, cents, pan, partner;
+`Travel` with its own `Envelope`s, loops, interpolation; `EnvelopeState`); this side is about a
+thousand lines. Re-expressing the Sampler's additions on this engine is therefore the smaller job
+(zone-model-spec choice D (a)); the landing-conflict map recommends the reverse order. Either way it
+is one author's day; who does it is the director's call (For the director 5). Not started: the
+Sampler seat is still committing tonight and its file is its own (ADR-0248).
+
+---
+
+## Round 1
 
 The OneShot stream, worked locally while GitHub is closed: OneShot up to Live 12's Simpler (SC-482).
 Feature list: `docs/review/device-parity-2026-11-28.md`, part SC-482. The stream's earlier log is
@@ -85,5 +128,48 @@ Nothing in OneShot, the sample slots or their tests fails. Worth one quiet-PC ru
 4. The earlier log's "For the director" 1, 3, 5, 6 stand (new controls in the generic panel; Reverse,
    Crop and now Normalize in the tile's menu; the `slices` field in SPEC.md; markers on the tile).
    The generic panel now lists 39 new controls after the first 41.
+
+5. **(round 2) Which chain lands first, OneShot or Sampler** (zone-model-spec choice D; the
+   landing-conflict map says Sampler first, the zone spec says OneShot first). Measured tonight: 11
+   conflict hunks, all in `oneshot.cpp/.hpp`; the Sampler's part of them is about 250 lines, this
+   chain's about 1,000. **Recommendation:** (a) OneShot first, the Sampler's `Travel`, ticket and
+   envelope additions re-expressed on top of it, proved by the Sampler's 26-probe test
+   (`samplerSavedBefore`) and OneShot's `legacyState`; the smaller rewrite, and both old-sound tests
+   check it.
+6. **(round 2) Where hand-placed slice markers are stored** (zone-model-spec choice B). They are
+   still inside the `sample:1` blob as built in item 9 of the earlier log, so each marker move
+   stores the whole sample again. **Recommendation:** as the spec, (a) a small `slices` role of its
+   own, before this chain lands; about a day, mostly `prepareSampleSlices`, `restoreBuiltinSample`
+   and the `reverseAndCrop` test tail. Not started without the ruling, because it adds a stored role
+   that every later build must read. The list's shape already is the spec's (sorted frames, 0
+   implied, at most 63).
+
+### The readings, in one list (one sitting with Live 12 and Simpler)
+
+1. Pitch bend range of Simpler on ordinary MIDI bend (the parity list says +-5).
+2. The LFO's synced rates: Live's list of divisions (ADI: a continuous period in quarter notes).
+3. Whether hand-placed markers in Transient mode play beside the detected ones and survive a
+   Sensitivity change.
+4. Vel > Vol's curve at 0, 50 and 100 % (ADI's own law).
+5. The Voices chooser's list (ADI: every number 1..32).
+6. The envelopes: filter and pitch envelopes' default times and sustain; the three envelopes'
+   segment slopes; the Loop chooser's order, its controls' ranges and defaults; whether Beat and
+   Sync jump back or return over Loop time; whether Trigger skips Sustain.
+7. The filter: Filter < Vel's span; Drive on Clean and on the notch; each circuit's law; Morph's
+   stops and Drive.
+8. LFO Attack's range; Glide time's range and default; whether legato Glide restarts the sample.
+9. Spread's law; Sensitivity's default and steps; the linear loop crossfade's curve; whether
+   Normalize reads the whole file or the region.
+
+### Reserve (register rows this stream leaves for whoever may take ids)
+
+- Reserve: a DEFERRED row "OneShot Warp (eight parity rows; design: render through warp.hpp vs a
+  live stretcher)".
+- Reserve: a DEFERRED row "OneShot pitch bend range (+-5 per the parity list; old projects keep +-2)".
+- Reserve: a DEFERRED row "OneShot Slice to Drum Rack, Slice to new MIDI track, Convert to Sampler
+  (need op names and DEV-04)".
+- Reserve: a DEFERRED row "OneShot window work: waveform flags, opened view, zoom, markers, filter
+  display, menu entries Reverse/Crop/Normalize (devices seat)".
+- Reserve: a DEFERRED row "OneShot readings (the list above)".
 
 No schema minor, ADR number, register id or op name was taken.
