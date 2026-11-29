@@ -137,6 +137,7 @@ FileResult extractMedia(Store& store) {
 }
 FileResult collectExport(const fs::path& input, const fs::path& output,
                          const ArchiveControl& control, bool keepUndoHistory) {
+    std::string warning;
     try {
         const auto target = fs::absolute(output);
         if (fs::exists(target) || fs::is_symlink(fs::symlink_status(target))) return {false, "output already exists: " + pathUtf8(target)};
@@ -144,6 +145,7 @@ FileResult collectExport(const fs::path& input, const fs::path& output,
         StoreError error;
         auto source = Store::open(fs::absolute(input), error, true);
         if (!source || error != StoreError::Ok) return {false, "cannot open source: " + pathUtf8(input) + ": " + toString(error)};
+        const auto originalFolder = projectFolder(*source);
         Stage stage(target.parent_path());
         const auto project = stage.path / "project"; fs::create_directory(project);
         const auto filename = input.extension() == ".adi" ? safeName(pathUtf8(input.filename()), 0) : std::string("project.adi");
@@ -158,7 +160,9 @@ FileResult collectExport(const fs::path& input, const fs::path& output,
         if (!copy || copy->readOnly()) throw std::runtime_error("cannot open snapshot for relocation");
         const auto extraction = extractMedia(*copy);
         if (!extraction.ok) throw std::runtime_error(extraction.error);
-        const auto collected=copy->collectAllAndSave();
+        auto collected=copy->collectAllAndSave({originalFolder, control.stop, control.mediaPreflight});
+        warning=std::move(collected.warning);
+        if (control.stop.stop_requested()) throw ArchiveCancelled{};
         if(!collected.ok)throw std::runtime_error(collected.error);
         audioDirectory(project);
         const auto report = checkProject(*copy, true);
@@ -180,9 +184,13 @@ FileResult collectExport(const fs::path& input, const fs::path& output,
         advanceArchive(control, {ArchivePhase::Publish, entries});
         auto publication = publishFile(zipPath, target, {}, PublishPolicy::AtomicOnly);
         if (publication.status != PublishStatus::published) throw std::runtime_error("publish archive: " + publication.error);
-        return {true, {}, std::move(publication.warning)};
+        if (!publication.warning.empty()) {
+            if (!warning.empty()) warning+='\n';
+            warning+=publication.warning;
+        }
+        return {true, {}, std::move(warning)};
     } catch (const ArchiveCancelled&) {
-        return {false, "collection export cancelled", {}, true};
-    } catch (const std::exception& e) { return {false, e.what()}; }
+        return {false, "collection export cancelled", std::move(warning), true};
+    } catch (const std::exception& e) { return {false, e.what(), std::move(warning)}; }
 }
 } // namespace adi::media

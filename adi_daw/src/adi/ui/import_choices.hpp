@@ -15,9 +15,9 @@ inline constexpr std::array<WarpModeChoice, 6> kWarpModeChoices{{
     {audio::WarpMode::RePitch, "Re-Pitch"}, {audio::WarpMode::Complex, "Complex"}, {audio::WarpMode::ComplexPro, "Complex Pro"},
 }};
 // ADI's import prompt (E5; Live 12 manual 9.2.1, 9.2.2, 5.7; ADR-0132 d6): what a dropped audio file
-// is imported with. All off by default: no Warp, no fades on the clip's edges, the file referred to
-// where it is (Live's Collect Files "never"). The choices live in the settings, so "use the last
-// ones" reads what the prompt last wrote.
+// is imported with. Fresh settings copy into the song (ADR-0271, ADR-0272) and leave Warp and
+// clip-edge fades off. Use importChoicesFrom() for the user's policy. An empty choices object
+// explicitly opts out of import processing, including copying.
 struct ImportChoices {
     bool warp = false;                            // record.importAutoWarp
     audio::WarpMode mode = audio::WarpMode::Beats; // record.defaultWarpMode

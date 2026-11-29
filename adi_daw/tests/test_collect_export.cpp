@@ -226,6 +226,111 @@ void collection() {
     bool staged = false; for (const auto& e : fs::directory_iterator(f.temp.path())) staged |= e.path().filename().string().starts_with(".adi-media-");
     check(!staged, "success and failure clean private staging directories");
 }
+void moveNamesFilesUsedInPlace() {
+    Fixture f;
+    adi::test::TempDirectory library{"collect_export", "outside_library"};
+    f.add("Samples/Recorded/local-take.bin", "project-local bytes", 1);
+    const auto current = library.path() / "outside-current.bin";
+    const auto historyOnly = library.path() / "outside-history.bin";
+    write(current, "external current bytes");
+    write(historyOnly, "external historical bytes");
+    check(media::importMedia(*f.store, current, 2, 123).ok &&
+          media::importMedia(*f.store, historyOnly, 3, 123).ok && History(*f.store).undo().ok,
+          "a current file and a file needed only by history are used in place");
+    const auto before = digestProject(*f.store).text;
+    const auto result = f.store->collectAndExport(f.temp.path() / "portable.zip", true);
+    check(result.ok && result.warning.find("outside-current.bin") != std::string::npos &&
+          result.warning.find("outside-history.bin") != std::string::npos &&
+          result.warning.find("local-take.bin") == std::string::npos,
+          "move preflight names both files used in place, including the history-only file");
+    check(digestProject(*f.store).text == before, "move preflight leaves the source database unchanged");
+
+    fs::remove(historyOnly);
+    const auto failedOutput = f.temp.path() / "missing.zip";
+    const auto failed = f.store->collectAndExport(failedOutput, true);
+    check(!failed.ok && !fs::exists(failedOutput) &&
+          failed.warning.find("outside-current.bin") != std::string::npos &&
+          failed.warning.find("outside-history.bin (unavailable)") != std::string::npos,
+          "move preflight names files used in place even when an outside file is missing");
+
+    const auto presentOnly = f.store->collectAndExport(f.temp.path() / "present.zip");
+    check(presentOnly.ok && presentOnly.warning.find("outside-current.bin") != std::string::npos &&
+          presentOnly.warning.find("outside-history.bin") == std::string::npos,
+          "the present-state package checks only the media it will carry");
+
+    std::stop_source stop;
+    std::string preflight;
+    bool beganCopyingMedia = false;
+    bool beganWritingArchive = false;
+    const auto cancelledOutput = f.temp.path() / "cancelled.zip";
+    const auto cancelled = media::collectExport(f.store->path(), cancelledOutput, {stop.get_token(),
+        [&](media::ArchiveProgress progress) {
+            beganWritingArchive |= progress.phase == media::ArchivePhase::WriteArchive;
+        },
+        [&](std::string_view report) {
+            preflight = report;
+            for (const auto& entry : fs::directory_iterator(f.temp.path()))
+                if (entry.path().filename().string().starts_with(".adi-media-"))
+                    beganCopyingMedia |= fs::exists(entry.path() / "project/audio/outside-current.bin");
+            stop.request_stop();
+        }});
+    check(cancelled.cancelled && !beganCopyingMedia && !beganWritingArchive && !fs::exists(cancelledOutput) &&
+          preflight.find("outside-current.bin") != std::string::npos && preflight == cancelled.warning,
+          "the move check reports before copying and can cancel publication");
+
+    write(historyOnly, "external historical bytes");
+    const auto collected = f.store->collectAllAndSave();
+    check(collected.ok && collected.warning.find("outside-current.bin") != std::string::npos &&
+          collected.warning.find("outside-history.bin") != std::string::npos &&
+          f.store->collectAllAndSave().warning.empty(),
+          "in-place collection names the outside files once and then uses only song-local copies");
+}
+
+void moveReportsPhysicalOutsideLocation() {
+    Fixture f;
+    adi::test::TempDirectory library{"collect_export", "linked_library"};
+    f.add("looks-local.bin", "linked media bytes", 1);
+    const auto external = library.path() / "actual-external.bin";
+    write(external, "linked media bytes");
+    const auto alias = f.temp.path() / "looks-local.bin";
+    fs::remove(alias);
+    std::error_code linkError;
+    fs::create_symlink(external, alias, linkError);
+    if (linkError) {
+#if defined(_WIN32)
+        std::printf("SKIP move preflight symlink fixture unavailable: %s\n", linkError.message().c_str());
+#else
+        check(false, "move preflight symlink fixture is available");
+#endif
+        return;
+    }
+    const auto result = f.store->collectAndExport(f.temp.path() / "linked.zip");
+    check(result.ok && result.warning.find("actual-external.bin") != std::string::npos,
+          "preflight names the physical file outside the song even when a stored location looks local");
+}
+
+void moveReportsOutsideHistoryForOwnedBytes() {
+    Fixture f;
+    adi::test::TempDirectory library{"collect_export", "same_content"};
+    const auto external = library.path() / "old-location.bin";
+    const auto owned = f.temp.path() / "Samples/owned.bin";
+    write(external, "shared content");
+    fs::create_directories(owned.parent_path());
+    write(owned, "shared content");
+    check(media::importMedia(*f.store, external, 1, 123).ok && media::relinkMedia(*f.store, 1, owned).ok,
+          "relink keeps the previous outside path for the same digest in Undo");
+
+    const auto withHistory = f.store->collectAndExport(f.temp.path() / "history.zip", true);
+    const auto presentOnly = f.store->collectAndExport(f.temp.path() / "present.zip");
+    check(withHistory.ok && withHistory.warning.find("old-location.bin") != std::string::npos &&
+          presentOnly.ok && presentOnly.warning.find("old-location.bin") == std::string::npos,
+          "the move check names the old outside location only when including history");
+
+    fs::remove(external);
+    const auto recovered = f.store->collectAndExport(f.temp.path() / "recovered.zip", true);
+    check(recovered.ok && recovered.warning.find("old-location.bin (unavailable)") != std::string::npos,
+          "a known outside location remains named and the owned bytes supply its content");
+}
 bool resolves(Store& store,std::int64_t id) {
     std::string error;
     return !media::resolveMedia(media::projectFolder(store),media::mediaRow(store.db(),id),error).empty();
@@ -586,7 +691,7 @@ void documentRollbackWarning() {
 }
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    try { publication(); collection(); collectionCancellation(); collectActiveAndHistory(); collectionRefusals(); collectRelink(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true); resolution(); rollbackAndCli(); replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning(); }
+    try { publication(); collection(); moveNamesFilesUsedInPlace(); moveReportsPhysicalOutsideLocation(); moveReportsOutsideHistoryForOwnedBytes(); collectionCancellation(); collectActiveAndHistory(); collectionRefusals(); collectRelink(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true); resolution(); rollbackAndCli(); replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning(); }
     catch (const std::exception& e) { check(false, e.what()); }
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;

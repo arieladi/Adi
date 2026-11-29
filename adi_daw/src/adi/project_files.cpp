@@ -1484,9 +1484,15 @@ void Store::finishUntitledSave() noexcept {
 
 namespace adi {
 StoreFileResult Store::collectAllAndSave() {
+    return collectAllAndSave({});
+}
+
+StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control) {
     if(detail::appliedDispatchActive(*this))return {false,"reentrant collection during applied-batch delivery",{}};
     media::detail::PublishedRollback files;
+    std::string warning;
     try {
+        checkSaveCancellation(control.stop);
         if(closed_ || !db_)return {false,"project is closed",{}};
         if(readOnly_ || major_!=kSchemaMajor)return {false,"project is read-only or unsupported",{}};
         if(!sqlite3_get_autocommit(db_->getHandle()) || sqlite3_next_stmt(db_->getHandle(),nullptr))
@@ -1507,14 +1513,26 @@ StoreFileResult Store::collectAllAndSave() {
                 throw std::runtime_error("invalid media hash in pool or history");
             auto row=paths;row["orig_name"]=original;row["hash_blake3"]=hash;
             candidates[hash].push_back(std::move(row));return false;
-        },false);
+        },false,control.stop);
         const auto folder=media::projectFolder(*this),audio=folder/"audio";
+        const auto originalFolder=fs::weakly_canonical(control.originalFolder.empty()?folder:control.originalFolder);
+        std::map<std::string,bool> outsideFiles;
+        const auto noteOutside=[&](const fs::path& path,bool unresolved) {
+            std::error_code error;
+            const auto canonical=fs::weakly_canonical(path,error);
+            const auto physical=error?path.lexically_normal():canonical;
+            if(physical==originalFolder || localPath(physical.lexically_relative(originalFolder)))return;
+            const bool unavailable=unresolved || !fs::is_regular_file(physical,error);
+            auto& recorded=outsideFiles[media::pathUtf8(physical)];
+            recorded=recorded || unavailable;
+        };
         struct Source {
             std::string hash;
             fs::path path;
             std::string original;
         };
         std::vector<Source> sources;
+        std::string unresolved;
         // Resolve before publishing any new basename that a later source
         // might otherwise pick up through resolveMedia's audio/ fallback.
         for (const auto& [hash, rows] : candidates) {
@@ -1523,13 +1541,46 @@ StoreFileResult Store::collectAllAndSave() {
             std::string original;
             for (const auto& row : rows) {
                 if (original.empty()) original = row.at("orig_name").get<std::string>();
-                source = media::resolveMedia(folder, row, error);
+                source = media::resolveMedia(folder, row, error, control.stop);
+                checkSaveCancellation(control.stop);
                 if (!source.empty()) break;
             }
-            if (source.empty()) throw std::runtime_error(error);
+            // Report retained outside paths even if another location for the
+            // same bytes supplies the package. Deduplicate captured paths
+            // before examining their location. Only resolution hashes files.
+            std::set<fs::path> namedPaths;
+            if (!source.empty()) namedPaths.insert(source);
+            for (const auto& row : rows) {
+                const auto& relative=row.at("rel_path");
+                if (relative.is_string()) {
+                    const auto path=media::pathFromUtf8(relative.get<std::string>());
+                    if (!path.empty() && !path.is_absolute()) namedPaths.insert(folder/path);
+                }
+                const auto& hint=row.at("abs_path_hint");
+                if (hint.is_string()) {
+                    const auto path=media::pathFromUtf8(hint.get<std::string>());
+                    if (path.is_absolute()) namedPaths.insert(path);
+                }
+            }
+            for (const auto& path : namedPaths) noteOutside(path,source.empty());
+            if (source.empty()) {
+                if (unresolved.empty()) unresolved=error;
+                continue;
+            }
             if (original.empty()) original = media::pathUtf8(source.filename());
             sources.push_back({hash, std::move(source), std::move(original)});
         }
+        if (!outsideFiles.empty()) {
+            warning="Files used in place outside the project.";
+            for (const auto& [path,unavailable] : outsideFiles) {
+                warning+='\n';
+                warning+=path;
+                if (unavailable) warning+=" (unavailable)";
+            }
+        }
+        if (control.preflight) control.preflight(warning);
+        checkSaveCancellation(control.stop);
+        if (!unresolved.empty()) throw std::runtime_error(unresolved);
         std::map<std::string,std::string> locations;
         if(!sources.empty()) {
             if(fs::is_symlink(fs::symlink_status(audio)))throw std::runtime_error("audio/ must not be a symlink");
@@ -1554,8 +1605,10 @@ StoreFileResult Store::collectAllAndSave() {
         },true);
         db_->exec("COMMIT");transaction.committed=true;files.committed=true;
         const auto status=sqlite3_wal_checkpoint_v2(db_->getHandle(),nullptr,SQLITE_CHECKPOINT_PASSIVE,nullptr,nullptr);
-        return {true,{},status==SQLITE_OK?std::string{}:std::string("collection saved; WAL checkpoint is pending")};
-    }catch(const std::exception& e){return {false,e.what(),files.rollback()};}
+        if (status!=SQLITE_OK) warning=joinedWarning(std::move(warning),"collection saved; WAL checkpoint is pending");
+        return {true,{},std::move(warning)};
+    }catch(const SaveCancelled&){return {false,"collection cancelled",joinedWarning(std::move(warning),files.rollback())};}
+    catch(const std::exception& e){return {false,e.what(),joinedWarning(std::move(warning),files.rollback())};}
 }
 StoreFileResult Store::collectAndExport(const std::filesystem::path& output, bool keepUndoHistory) const {
     if(closed_ || !db_)return {false,"project is closed",{}};
