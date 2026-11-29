@@ -10,6 +10,18 @@ The full Linux Debug headless run passed **385 of 385** with `ctest -LE performa
 
 The same source built the full ADI app and verification targets on Windows with MSVC Debug `/WX`, JUCE and Pd. [Windows verification](https://github.com/arieladi/Adi/actions/runs/46281994064)
 
+## EQ
+
+**PR requested** · `basics/device-panels-chain` · [`c5bfdb622e`](https://github.com/arieladi/Adi/commit/c5bfdb622e8dda1340367bae3af3bb9844a3fd95)
+
+Selected-band Frequency, Gain and Q sit beside the real eight-band transfer and output spectrum. The numbered band cells, pair of banks and mode reach all 87 controls. Audition and Hi Quality appear beneath the meter. The response follows the selected bank in L/R or M/S. A dragged frequency/gain pair makes one Undo step.
+
+[Sheet 4](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/collab/window/design/proposals/devices-4.png)
+
+| Agreed sheet | Built panel |
+| --- | --- |
+| ![Approved eq](device-panels/eq-sheet.png) | ![Built eq](device-panels/eq.png) |
+
 ## EQ name
 
 **PR requested** · `basics/device-panels-chain` · [`70d76a2711`](https://github.com/arieladi/Adi/commit/70d76a271172bfb019e8f41d486e144d9ab86125)
