@@ -1295,6 +1295,71 @@ void heldHalfFramePlacement() {
         }
     }
 }
+void mixedStepHalfFrameNotes() {
+    constexpr std::int64_t quarter=textproj::kPPQ, after=203'632;
+    constexpr std::int64_t rate=44'100, stepFrame=22'050, exact=23'608;
+    static_assert(after*rate*2==(2*(exact-stepFrame)-1)*quarter);
+    for (const auto placement : {std::int64_t{0},quarter}) {
+        for (const int neighbor : {-1,0,1}) {
+            const auto edge=quarter+after+neighbor;
+            const auto sample=stepFrame+((edge-quarter)*rate+quarter/2)/quarter;
+            constexpr auto earlier=quarter+10;
+            Fixture f(rate,512);
+            f.clip(1,0,quarter,2*quarter);
+            {
+                auto& db=f.store->db();
+                db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),(5765760,60)");
+                SQLite::Statement clip(db,"UPDATE clips SET pos_ticks=? WHERE id=1");
+                clip.bind(1,placement);clip.exec();
+                const auto note=[&](std::uint64_t id,int key,std::int64_t begin,std::int64_t end) {
+                    NoteRecord record{};
+                    record.note_id=id;record.key=static_cast<std::uint8_t>(key);
+                    record.start_ticks=begin-placement;record.dur_ticks=end-begin;
+                    record.vel_on=100;record.vel_off=64;record.probability=10000;
+                    return record;
+                };
+                const std::array notes{note(41,60,earlier,edge),note(42,62,earlier,edge+quarter/8),
+                                       note(43,65,edge,edge+quarter/8)};
+                if (!f.store->putEventStream(1,"notes",writeStream<NoteRecord>(FourCC::Notes,notes)))
+                    throw std::runtime_error("write the mixed-clock note edges");
+                std::array<ExpressionPoint,2> points{};
+                points[0].value=.25f;
+                points[1].time_ticks=edge-earlier;points[1].value=.75f;
+                const auto blob=writeStream<ExpressionPoint>(FourCC::Expression,points);
+                SQLite::Statement expression(db,"INSERT INTO note_expression(clip_id,note_id,dimension,data) VALUES(1,42,?,?)");
+                expression.bind(1,static_cast<int>(ExpressionDim::Pressure));
+                expression.bind(2,blob.data(),static_cast<int>(blob.size()));
+                expression.exec();
+            }
+            StoreError error{};
+            f.store.reset();
+            f.store=Store::open(f.dir.path()/"session.adi",error);
+            if (!f.store) throw std::runtime_error(toString(error));
+            f.load();
+            while(f.clock<=sample)f.render();
+            const auto heard=std::span(f.instrument->heard).first(f.instrument->count);
+            const auto attack=[&](std::uint16_t key) {
+                return std::ranges::find_if(heard,[&](const Heard& item){return item.e.type==EventType::NoteOn && item.e.dim==key;});
+            };
+            const auto releaseNote=attack(60),sustained=attack(62),incoming=attack(65);
+            if(releaseNote==heard.end() || sustained==heard.end() || incoming==heard.end())
+                throw std::runtime_error("hear all three saved mixed-step notes");
+            const auto released=std::ranges::find_if(heard,[&](const Heard& item){
+                return item.e.type==EventType::NoteOff && item.e.noteId==releaseNote->e.noteId;
+            });
+            const auto expression=std::ranges::find_if(heard,[&](const Heard& item){
+                return item.e.type==EventType::NoteExpression && item.e.noteId==sustained->e.noteId &&
+                    item.e.dim==static_cast<std::uint16_t>(ExpressionDim::Pressure) && item.e.value==.75;
+            });
+            const auto offset=[&](auto event){return event==heard.end()?std::int64_t{-1}:event->clock;};
+            std::printf("Mixed step MIDI placement %lld, delta %d: on %lld, off %lld, expression %lld, expected %lld\n",
+                static_cast<long long>(placement),neighbor,static_cast<long long>(incoming->clock),
+                static_cast<long long>(offset(released)),static_cast<long long>(offset(expression)),static_cast<long long>(sample));
+            check(f.session.problems().empty() && incoming->clock==sample && offset(released)==sample && offset(expression)==sample,
+                  "the first real tempo step shares an exact sample for MIDI attack, release, and expression");
+        }
+    }
+}
 void indexedSessionTransport() {
     constexpr auto quarter = textproj::kPPQ;
     constexpr int lead = 96;
@@ -3139,7 +3204,8 @@ int main(int argc,char** argv){
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "rounded-metadata") roundedSessionMetadata(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "held-half-frame") heldHalfFramePlacement(); }
+    try { if (only == "all" || only == "held-half-frame") heldHalfFramePlacement();
+          if (only == "all" || only == "mixed-step-half-frame") mixedStepHalfFrameNotes(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "indexed-transport") indexedSessionTransport(); }
     catch (const std::exception& e) { check(false, e.what()); }
