@@ -75,7 +75,7 @@ inline void curveSamples(const DevicePanelData &data, const Selection &, double 
             const Complex loop = resonator.feedback * std::polar(1., -angle * resonator.delay) * fractional * lowPass;
             sum += (1. - std::abs(resonator.feedback)) / (1. - loop);
         }
-        sum /= static_cast<double>(resonators.size());
+        sum /= static_cast<double>(chordVoices.size());
         const double magnitude = std::abs(1. - wet + wet * sum);
         const double db = 20. * std::log10(std::max(1.e-6, magnitude)) + output;
         return std::clamp((db + 60.) / 72., 0., 1.);

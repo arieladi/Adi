@@ -21,7 +21,7 @@ jobs:
       run:
         shell: bash
     env:
-      DEVICE_PANELS_SOURCE: 'e2b80b603623a9fc9de221fcacaa7494be48634a'
+      DEVICE_PANELS_SOURCE: 'b40674736e16c3c816f4835c7849ed38c35a4fe0'
       DEVICE_PANELS_BUILD: C:/b/dp-${{ github.run_id }}-${{ github.run_attempt }}
       CXXFLAGS: /bigobj
       MSYS2_ENV_CONV_EXCL: CXXFLAGS
