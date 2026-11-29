@@ -41,8 +41,10 @@ chapters 4 to 6) and the Dream Reference for what is already decided; the manual
 | Mouse gestures of other DAWs | Tool-modifier presets named Live, Cubase, Bitwig, FL | ADR-0125 |
 
 Two things the plan decided by win's placement, not in the director's words, which he may strike:
-Bitwig's operators (occurrence, recurrence, repeats) are rejected as note properties (MI-07, MI-09),
-and Bitwig's automation clips are deferred (AU-06).
+~~Bitwig's operators (occurrence, recurrence, repeats) are rejected as note properties (MI-07, MI-09),~~
+and Bitwig's automation clips are deferred (AU-06). *[Bitwig's operators are taken (ADR-0241 d4): repeats,
+occurrence and recurrence, with chance, as note properties beside Live 12's probability groups, at P2 with
+MI-09 (win's placement until he says otherwise).]*
 
 ## 2. What the Live baseline still needs, with no ruling required
 
