@@ -51,6 +51,13 @@ void snap(Points& points, double x0, double x1, int divisions, bool triplet = fa
 void randomise(Points& points, double x0, double x1, double amount, std::uint64_t seed, bool keepRhythm);
 // Play the whole curve `times` times in one cycle (double time is 2, triple time 3).
 void repeat(Points& points, int times);
+// Double and triple time on a selection: the points from x0 to x1 play
+// `times` times across the span from the first of them to the last. Each copy
+// starts at the first point's height and ends at the last one's (a hard step
+// where one copy ends and the next starts, unless those heights are equal);
+// the curve outside the selection plays as before. A range of 0..1 is the
+// whole wave, as `repeat`.
+void repeatSelection(Points& points, double x0, double x1, int times);
 // Flip the heights in range upside down.
 void flipVertical(Points& points, double x0, double x1);
 

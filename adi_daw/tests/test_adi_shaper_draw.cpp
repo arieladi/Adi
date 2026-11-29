@@ -203,6 +203,63 @@ void horizontalFlip() {
     check(near(one[0].x, .7, 1e-6) && near(one[0].y, .6, 1e-6), "one point flips to its mirror");
 }
 
+// Row 118, the selection form: double and triple time on the selected points.
+void repeatingASelection() {
+    // Where, in the original, a point x of the selection [a, b] played `times` times sounds from.
+    const auto within = [](double a, double b, int times) {
+        return [a, b, times](double x) {
+            const double u = (x - a) / (b - a) * times;
+            return a + (u - std::floor(u)) * (b - a);
+        };
+    };
+    const auto same = [](double x) { return x; };
+
+    // A bend, a held step and the step out of it: the points at .2, .45 and .6.
+    const Points p = mixedCurve();
+    Points d = p;
+    draw::repeatSelection(d, .15, .65, 2);
+    check(d.size() == p.size() + 3, "double time on three points adds a copy of them");
+    check(playsAs(d, p, .2, .6, within(.2, .6, 2)), "double time plays the selected part twice across it");
+    check(playsAs(d, p, 0., .2, same) && playsAs(d, p, .6, 1., same), "the curve outside the selection plays as before");
+
+    // Lines, the points at .25, .5 and .75; their ends differ, so each copy joins the next with a hard step.
+    const Points l{{0.f, 0.f, 0.f, Shape::Line}, {.25f, 1.f, 0.f, Shape::Line}, {.5f, 0.f, 0.f, Shape::Line},
+                   {.75f, .5f, 0.f, Shape::Line}};
+    Points t = l;
+    draw::repeatSelection(t, .2, .9, 3);
+    check(t.size() == 10, "triple time on three points: three copies of three");
+    check(playsAs(t, l, .25, .75, within(.25, .75, 3)), "triple time plays the selected part three times");
+    check(playsAs(t, l, 0., .25, same) && playsAs(t, l, .75, 1., same), "and leaves the rest");
+    const double join = .25 + .5 / 3.;
+    check(draw::heightAt(t, join - .001) < .5 && near(draw::heightAt(t, join + 1e-4), 1., .01),
+          "a hard step where one copy ends and the next starts");
+
+    // Equal heights at the selection's ends: one copy runs into the next with no extra point.
+    const Points v{{0.f, 0.f, 0.f, Shape::Line}, {.25f, 0.f, 0.f, Shape::Line}, {.5f, 1.f, 0.f, Shape::Line},
+                   {.75f, 0.f, 0.f, Shape::Line}};
+    Points e = v;
+    draw::repeatSelection(e, .25, .75, 2);
+    check(e.size() == 6 && near(draw::heightAt(e, .375), 1.) && near(draw::heightAt(e, .5), 0.)
+              && near(draw::heightAt(e, .625), 1.) && near(draw::heightAt(e, .875), 0.),
+          "a selection that starts and ends at one height repeats as one smooth run");
+
+    // The whole wave is `repeat`; one point, no point or once change nothing.
+    Points w = p, r = p;
+    draw::repeatSelection(w, 0., 1., 2);
+    draw::repeat(r, 2);
+    bool whole = w.size() == r.size();
+    for (std::size_t i = 0; whole && i < w.size(); ++i)
+        whole = w[i].x == r[i].x && w[i].y == r[i].y && w[i].shape == r[i].shape;
+    check(whole, "a selection of the whole wave is double time on the wave");
+    Points o = p;
+    draw::repeatSelection(o, .4, .5, 3);
+    draw::repeatSelection(o, .9, .95, 2);
+    draw::repeatSelection(o, .1, .9, 1);
+    bool unchanged = o.size() == p.size();
+    for (std::size_t i = 0; unchanged && i < o.size(); ++i) unchanged = o[i].x == p[i].x && o[i].y == p[i].y;
+    check(unchanged, "one point, no point, or once: nothing changes");
+}
+
 void nudging() {
     check(draw::gridStep(4) == .25 && near(draw::gridStep(4, true), 1. / 6., 1e-12) && draw::gridStep(0) == 0.,
           "grid steps");
@@ -544,6 +601,7 @@ int main() {
     randomising();
     repeatAndFlip();
     horizontalFlip();
+    repeatingASelection();
     nudging();
     movingScalingSkewing();
     shiftingAndMatching();

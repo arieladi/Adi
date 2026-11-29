@@ -197,6 +197,46 @@ void repeat(Points& points, int times) {
     sortPoints(points);
 }
 
+void repeatSelection(Points& points, double x0, double x1, int times) {
+    if (times < 2) return;
+    const auto [lo, hi] = ordered(x0, x1);
+    if (wholeWave(lo, hi)) {
+        repeat(points, times);
+        return;
+    }
+    sortPoints(points);
+    const Run run = selection(points, lo, hi);
+    if (run.last - run.first < 2) return;
+    const Points q(points.begin() + static_cast<std::ptrdiff_t>(run.first),
+                   points.begin() + static_cast<std::ptrdiff_t>(run.last));
+    const double a = q.front().x, width = static_cast<double>(q.back().x) - a;
+    if (width <= 0.0) return;
+    // One copy's end and the next copy's start are both at a + width * k / times
+    // (k + 1.0 and k + 0.0 are exact), so they share one x: a hard step.
+    const bool joinsLevel = q.front().y == q.back().y;
+    Points out;
+    out.reserve(q.size() * static_cast<std::size_t>(times));
+    for (int k = 0; k < times; ++k) {
+        const bool lastCopy = k + 1 == times;
+        for (std::size_t j = 0; j < q.size(); ++j) {
+            const bool atEnd = j + 1 == q.size();
+            if (atEnd && lastCopy) {
+                out.push_back(q.back()); // the curve after the selection leaves it as it did
+                break;
+            }
+            // Where the heights meet, the next copy's first point is the join.
+            if (atEnd && joinsLevel) break;
+            Point p = q[j];
+            const double t = atEnd ? 1.0 : (static_cast<double>(p.x) - a) / width;
+            p.x = unit(a + width * (static_cast<double>(k) + t) / times);
+            out.push_back(p);
+        }
+    }
+    points.erase(points.begin() + static_cast<std::ptrdiff_t>(run.first),
+                 points.begin() + static_cast<std::ptrdiff_t>(run.last));
+    points.insert(points.begin() + static_cast<std::ptrdiff_t>(run.first), out.begin(), out.end());
+}
+
 void flipVertical(Points& points, double x0, double x1) {
     const auto [lo, hi] = ordered(x0, x1);
     for (auto& p : points)
