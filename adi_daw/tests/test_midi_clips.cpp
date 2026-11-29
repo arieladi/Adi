@@ -2305,6 +2305,97 @@ void sessionControllerRamps() {
     }
 }
 
+void sessionControllerFractionalRamp() {
+    constexpr double rate = 48000, tickFrames = 8.5;
+    constexpr std::int64_t grid = 64, rampTick = 7, left = rampTick-1, right = rampTick+1;
+    constexpr auto bpm = rate * 60 / (static_cast<double>(textproj::kPPQ) * tickFrames);
+    constexpr auto linear = static_cast<std::uint8_t>(CurveShape::Linear);
+    constexpr std::int64_t linearStartNs = 1'070'313;
+    const auto offset = static_cast<double>(linearStartNs)*1e-9*rate-left*tickFrames;
+    const auto bezierTime = [](double s) { return 2*std::atan(s)-std::log1p(s*s); };
+    for (const int curve : {0,1,2}) {
+        for (const auto width : {Precision::Float32,Precision::Float64}) {
+            Fixture f(rate,127,width);
+            f.clip(1,right-left,5,24);
+            {
+                auto& db=f.store->db();
+                db.exec("DELETE FROM tempo_map; UPDATE clips SET pos_ticks=6 WHERE id=1");
+                const auto tempo = [&](std::int64_t tick, double value, int shape, double tension) {
+                    SQLite::Statement row(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(?,?,?,?)");
+                    row.bind(1,tick);row.bind(2,value);row.bind(3,shape);row.bind(4,tension);row.exec();
+                };
+                tempo(0,bpm,0,0);
+                tempo(rampTick,bpm,curve,curve==2 ? 1. : 0.);
+                tempo(right,curve ? 2*bpm : bpm,0,0);
+                SQLite::Statement absolute(db,"INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) "
+                                         "VALUES(2,1,'midi',1,?,2400000)");
+                absolute.bind(1,linearStartNs);absolute.exec();
+            }
+            const auto save = [&](int clip, int cc, std::int64_t first, std::int64_t last) {
+                const std::array points{controllers::Point{0,first,.25,0,linear},controllers::Point{0,last,.75}};
+                const auto prepared=controllers::prepareWrite(*f.store,clip,3,cc,points);
+                if (!prepared.ok || !controllers::commitPrepared(*f.store,prepared).ok)
+                    throw std::runtime_error("save fractional ramp controller");
+            };
+            save(1,7,0,right-left);
+            save(2,8,0,right-left);
+            f.store.reset();
+            StoreError error{};
+            f.store=Store::open(f.dir.path()/"session.adi",error);
+            if (!f.store) throw std::runtime_error("reopen fractional ramp controllers");
+            f.load();
+            f.render();
+
+            const auto rampFrames=tickFrames*(curve==2 ? bezierTime(1) : curve==1 ? std::log(2.) : 1.);
+            const auto expectedValue = [&](double position) {
+                const auto elapsed=(position-rampTick*tickFrames)/tickFrames;
+                double fraction=elapsed;
+                if (curve==1) fraction=std::expm1(elapsed);
+                if (curve==2) {
+                    double lo=0,hi=1;
+                    for (int i=0;i<64;++i) {
+                        const auto mid=(lo+hi)/2;
+                        if (bezierTime(mid)<elapsed) lo=mid;
+                        else hi=mid;
+                    }
+                    const auto s=(lo+hi)/2;
+                    fraction=2*s-s*s;
+                }
+                return .25+.5*(rampTick-left+fraction)/(right-left);
+            };
+            const auto heard=std::span(f.instrument->heard).first(f.instrument->count);
+            const auto at = [&](int cc, std::int64_t sample) {
+                return std::ranges::find_if(heard,[&](const Heard& item) {
+                    return item.clock==sample && item.e.type==EventType::Controller &&
+                           item.e.channel==3 && item.e.paramId==static_cast<std::uint32_t>(cc);
+                });
+            };
+            const auto checkCadence = [&](int cc, double shift) {
+                const auto item=at(cc,grid);
+                const auto actual=item==heard.end() ? -1. : item->e.value;
+                const auto expected=expectedValue(static_cast<double>(grid)-shift);
+                std::printf("fractional controller curve %d cc %d sample %lld: %.12f expected %.12f\n",
+                            curve,cc,static_cast<long long>(grid),actual,expected);
+                return std::abs(actual-expected)<1e-10;
+            };
+            const auto musical=checkCadence(7,0), absolute=checkCadence(8,offset);
+            check(musical && absolute,
+                  "ordinary 64-frame CC cadence follows the true held or ramp phase in both placements");
+            const auto startSample=std::llround(left*tickFrames);
+            const auto endFrame=rampTick*tickFrames+rampFrames;
+            const auto clipEnd=std::llround(endFrame), absoluteEnd=std::llround(endFrame+offset);
+            const auto first=at(7,startSample), second=at(8,std::llround(left*tickFrames+offset));
+            const auto knot=at(7,clipEnd), linearKnot=at(8,absoluteEnd);
+            const auto note=std::ranges::find_if(heard,[](const Heard& item){return item.e.type==EventType::NoteOn;});
+            check(first!=heard.end() && std::abs(first->e.value-.25)<1e-10 &&
+                      second!=heard.end() && std::abs(second->e.value-.25)<1e-10 &&
+                      knot!=heard.end() && knot->e.value==.75 && linearKnot!=heard.end() && linearKnot->e.value==.75 &&
+                      note!=heard.end() && note->clock==clipEnd && knot<note && f.session.problems().empty(),
+                  "musical and linear CC edges keep their independently rounded frames and same-sample note order");
+        }
+    }
+}
+
 void sessionControllerIntegralStep() {
     constexpr std::int64_t quarter = textproj::kPPQ, rate = 44100;
     constexpr std::int64_t step = quarter/8, scale = rate*60;
@@ -3387,6 +3478,8 @@ int main(int argc,char** argv){
     try { if (only == "all" || only == "pitch-bend") livePitchBendOwnership(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "controller-ramps") sessionControllerRamps(); }
+    catch (const std::exception& e) { check(false,e.what()); }
+    try { if (only == "all" || only == "controller-fractional-ramp") sessionControllerFractionalRamp(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "controller-held-prefix") sessionControllerHeldPrefix(); }
     catch (const std::exception& e) { check(false,e.what()); }
