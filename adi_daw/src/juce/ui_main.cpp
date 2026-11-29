@@ -7,6 +7,7 @@
 #include "adi/interchange/midi_clip_file.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "adi/audio/decode.hpp"
+#include "adi/audio/wav_file.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/recording_commands.hpp"
 #include "adi/render/queue.hpp"
@@ -402,6 +403,8 @@ class AdiApplication final : public juce::JUCEApplication,
                 controlTest_ = true; // WTS-01: a test drives this instance (its API is WTS-05's)
             else if (a == "--quit-export-probe" && i + 1 < args.size())
                 quitExportProbe_ = std::make_shared<QuitExportProbe>(juce::File(args[++i].unquoted()));
+            else if (a == "--export-drop-probe" && i + 1 < args.size())
+                exportDropProbe_ = juce::File(args[++i].unquoted());
             else if (a.startsWithChar('-')) {
                 setApplicationReturnValue(2);
                 quit();
@@ -415,8 +418,8 @@ class AdiApplication final : public juce::JUCEApplication,
             quit();
             return;
         }
-        if (quitExportProbe_ && (!controlTest_ || !noAudio_ || project == juce::File{} || smokeOutput_ != juce::File{})) {
-            std::fprintf(stderr, "ADI: --quit-export-probe needs --control-test, --no-audio and a project file\n");
+        if (headlessProbe() && (!controlTest_ || !noAudio_ || project == juce::File{} || smokeOutput_ != juce::File{})) {
+            std::fprintf(stderr, "ADI: a headless probe needs --control-test, --no-audio and a project file\n");
             setApplicationReturnValue(2);
             quit();
             return;
@@ -458,7 +461,7 @@ class AdiApplication final : public juce::JUCEApplication,
         configurePluginSources();
         pluginSourcesKey_ = pluginSourcesKey();
         // The plug-in catalogue's service (DF-W34, N58); its first job starts once the window is open.
-        if (smokeOutput_ == juce::File{} && !quitExportProbe_)
+        if (smokeOutput_ == juce::File{} && !headlessProbe())
             startPluginCatalogue();
         manager_.addChangeListener(this);
         startTimer(20);
@@ -492,7 +495,7 @@ class AdiApplication final : public juce::JUCEApplication,
         }
     }
     void startAfterFirstOpen() {
-        if (quitExportProbe_)
+        if (headlessProbe())
             return;
         startLibrary();
         // The catalogue the first project read is listed at once; an Incremental discovery then finds
@@ -816,7 +819,7 @@ class AdiApplication final : public juce::JUCEApplication,
             exportWindow_->setVisible(false);
         };
         page->onExport = [this](const ExportChoices &c) { chooseExportFile(c); };
-        exportWindow_ = std::make_unique<AudioExportWindow>(std::move(page), window_.get());
+        exportWindow_ = std::make_unique<AudioExportWindow>(std::move(page), window_.get(), !headlessProbe());
         exportWindow_->onClose = [this] {
             if (exportPage_ && exportPage_->onCancel)
                 exportPage_->onCancel();
@@ -2726,18 +2729,18 @@ class AdiApplication final : public juce::JUCEApplication,
         // The Undo History's first action, as Live's "Open Live Set" row names the file.
         root->undoHistory.rootLabel = std::string(create ? "New Project: \u201c" : "Open Project: \u201c") +
                                       file.getFileName().toStdString() + "\u201d";
-        window_ = std::make_unique<AdiWindow>(std::move(root), *commands_, !quitExportProbe_);
+        window_ = std::make_unique<AdiWindow>(std::move(root), *commands_, !headlessProbe());
         window_->onClose = [this] { systemRequestedQuit(); };
         window_->setName("ADI - " + file.getFileNameWithoutExtension());
         // Where it was when the application last stood (window.places, WIN-02), at first run centred; full
         // screen again once it shows, so JUCE keeps the rectangle it goes back to.
-        if (quitExportProbe_)
+        if (headlessProbe())
             window_->setSize(1200, 720);
         else if (standingAt)
             window_->setBounds(fromPlace(*standingAt));
         else
             fullScreen = restorePlace(*window_, *settings_, "main", 1200, 720);
-        if (!quitExportProbe_)
+        if (!headlessProbe())
             window_->place.save = [this] {
                 std::string why;
                 if (window_ && !keepPlace(*window_, *settings_, "main", why))
@@ -2796,7 +2799,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (auto *peer = window_->getPeer())
             peer->setIcon(icon);
 #endif
-        if (fullScreen && !quitExportProbe_)
+        if (fullScreen && !headlessProbe())
             window_->setFullScreen(true);
         // A Mix View kept open in its own window opens there again.
         syncMixView(*floating_, *root_, true);
@@ -3426,6 +3429,87 @@ class AdiApplication final : public juce::JUCEApplication,
         if (!passed) {
             std::fprintf(stderr, "SC-420 last owner status: %s\n", probe.status.c_str());
             setApplicationReturnValue(1);
+        }
+    }
+    void runExportDropProbe() {
+        const auto finish = [this](bool passed, const std::string &detail) {
+            std::fprintf(stderr, "SC-377 Export %s: %s\n", passed ? "PASS" : "FAIL", detail.c_str());
+            setApplicationReturnValue(passed ? 0 : 1);
+            stopTimer();
+            quit();
+        };
+        try {
+            const auto source = pathFromUtf8(exportDropProbe_.getSiblingFile("Dropped.wav").getFullPathName().toStdString());
+            {
+                std::vector<float> samples(2400, .2f);
+                audio::WavWriter writer(source, 48000, 1, audio::WavFormat::Pcm16);
+                writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+            }
+            std::string why;
+            if (!settings_->set("editing.importOptions", std::string("never"), {}, why) ||
+                !keepImportChoices(*settings_, ImportChoices{}, why)) {
+                finish(false, why);
+                return;
+            }
+            root_->frame();
+            std::int64_t track = 0;
+            for (const auto &candidate : root_->reader().tracks())
+                if (candidate->kind == "audio") {
+                    track = candidate->id;
+                    break;
+                }
+            const auto clipsOnTrack = [&] { return root_->reader().findTrack(track)->clips.size(); };
+            AudioImport captured;
+            if (!track || !ProjectDocument::captureImport(document_->projectPath(), media::pathUtf8(source),
+                                                           juce::Time::currentTimeMillis() * 1000, captured, why)) {
+                finish(false, "could not capture the fixture: " + why);
+                return;
+            }
+            AdiRootComponent::CaptureDone delivered;
+            auto capture = std::exchange(root_->captureAudio, [&](std::vector<std::string>, AdiRootComponent::CaptureDone done) {
+                delivered = std::move(done); // the read is ready, its owner callback has not run
+                return true;
+            });
+            const auto before = clipsOnTrack();
+            const bool dropped = root_->dropAudio(media::pathUtf8(source), track, 0, "Dropped");
+            root_->captureAudio = std::move(capture);
+            if (!dropped || !delivered || !root_->capturing()) {
+                finish(false, "the plain drop did not hold its owner callback");
+                return;
+            }
+            ExportChoices choices;
+            choices.lengthTicks = textproj::kWhole;
+            openExport(choices);
+            if (!exportPage_ || exportWindow_->getPeer() || window_->getPeer()) {
+                finish(false, "the Export options must open without a native peer");
+                return;
+            }
+            const ExportPicker origin{installGeneration_, document_->store().path(), exportPage_};
+            const auto accept = [&] { acceptExportDestination(exportPage_->choices(), exportDropProbe_, false, origin); };
+            accept();
+            const bool refused = !audioExport_ && !document_->exporting() && !render::currentHeavyJob() &&
+                                 root_->error().find("import") != std::string::npos;
+            const auto refusal = root_->error();
+            delivered({{std::move(captured), {}}}, {});
+            root_->frame();
+            const bool landed = !root_->capturing() && clipsOnTrack() == before + 1;
+            if (audioExport_) {
+                requestAudioExportCancel();
+                pollAudioExport();
+            }
+            bool retried = false;
+            if (refused && landed) {
+                accept();
+                retried = audioExport_.has_value() && document_->exporting();
+                requestAudioExportCancel();
+                pollAudioExport();
+            }
+            finish(refused && landed && retried && !exportDropProbe_.existsAsFile(),
+                   "pending admission refused " + std::string(refused ? "yes" : "no") +
+                   ", first drop landed " + (landed ? "yes" : "no") +
+                   ", admitted after landing " + (retried ? "yes" : "no") + ". " + refusal);
+        } catch (const std::exception &e) {
+            finish(false, e.what());
         }
     }
     bool chooseMidiFile(bool exporting) {
@@ -4130,6 +4214,10 @@ class AdiApplication final : public juce::JUCEApplication,
         pollCollectAndExport();
         if (quitExportProbe_)
             advanceQuitExportProbe();
+        if (exportDropProbe_ != juce::File{}) {
+            runExportDropProbe();
+            return;
+        }
         if (smokeOutput_ != juce::File{}) {
             // Native-window smoke: software screenshot only, never an audio device.
             if (!window_->isShowing() || window_->getPeer() == nullptr) {
@@ -4158,8 +4246,9 @@ class AdiApplication final : public juce::JUCEApplication,
         }
     }
     bool noAudio_ = false, smokeSettings_ = false;
-    juce::File smokeOutput_;
+    juce::File smokeOutput_, exportDropProbe_;
     std::shared_ptr<QuitExportProbe> quitExportProbe_;
+    bool headlessProbe() const { return quitExportProbe_ || exportDropProbe_ != juce::File{}; }
     bool controlTest_ = false;
     bool testLaunch() const { return smokeOutput_ != juce::File{} || controlTest_; }
     std::unique_ptr<settings::AppSettings> settings_;
