@@ -2647,16 +2647,26 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto asker = juce::Component::SafePointer<AdiRootComponent>(root_);
             import_ = std::thread([this, job = std::move(job), finished = std::move(done), installed, asker, running = importing_,
                                    stop = importStop_.get_token()] {
+                const auto pending = ProjectDocument::capturePendingMaterial(job, stop);
+                if (pending) {
+                    juce::MessageManager::callAsync([this, job, pending, installed, asker, stop] {
+                        if (stop.stop_requested() || juce::JUCEApplicationBase::getInstance() != this ||
+                            installGeneration_ != installed || asker == nullptr || asker.getComponent() != root_ ||
+                            !document_) return;
+                        (void)document_->presentPendingMaterial(job, pending);
+                    });
+                }
                 auto prepared =
-                    std::make_shared<adi::clip_edit::MaterialEdit>(ProjectDocument::prepareMaterialBatch(job, stop));
+                    std::make_shared<adi::clip_edit::MaterialEdit>(ProjectDocument::prepareMaterialBatch(job, stop, pending));
                 running->store(false);
-                juce::MessageManager::callAsync([this, job, finished, installed, asker, prepared] {
+                juce::MessageManager::callAsync([this, job, finished, installed, asker, prepared, pending] {
                     if (juce::JUCEApplicationBase::getInstance() != this || installGeneration_ != installed ||
                         asker == nullptr || asker.getComponent() != root_ || !document_)
                         return;
                     const bool committed = document_->commitMaterialBatch(*prepared, job);
                     if (committed && !document_->synchronise())
                         report(document_->error());
+                    document_->clearPendingMaterial(pending);
                     const auto &first = job.batch.imports.front();
                     finished(committed ? first.clipId : 0, first.track, committed ? std::string{} : document_->error());
                 });
@@ -2665,7 +2675,8 @@ class AdiApplication final : public juce::JUCEApplication,
         };
         // SC-377: a plain drop's files read on the import worker (a connection of its own), each
         // file's name said as it is read; Esc stops it. Back on the message thread, to the same document only.
-        root->captureAudio = [this](std::vector<std::string> paths, AdiRootComponent::CaptureDone done) {
+        root->captureAudio = [this](std::vector<std::string> paths, AdiRootComponent::CapturePlacement placement,
+                                    AdiRootComponent::CaptureDone done) {
             if (importing_ && importing_->load())
                 return false;
             if (import_.joinable())
@@ -2677,8 +2688,27 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto project = document_->projectPath();
             const auto defaultsIndex = appdata::libraryIndexFile();
             const auto now = juce::Time::currentTimeMillis() * 1000;
+            std::optional<ProjectDocument::MaterialBatchJob> preview;
+            if (placement.track != 0 && paths.size() == 1) {
+                try {
+                    preview = document_->materialBatchJob({{paths.front(), {}}}, placement.track, placement.atTicks,
+                                                           false, {}, {}, now);
+                } catch (const std::exception &) {
+                    // Preview admission does not change the ordinary drop's placement and refusal rules.
+                }
+            }
             import_ = std::thread([this, paths = std::move(paths), finished = std::move(done), installed, asker,
-                                   project, defaultsIndex, now, running = importing_, stop = importStop_.get_token()] {
+                                   project, defaultsIndex, now, preview = std::move(preview),
+                                   running = importing_, stop = importStop_.get_token()] {
+                const auto pending = preview ? ProjectDocument::capturePendingMaterial(*preview, stop) : nullptr;
+                if (pending) {
+                    juce::MessageManager::callAsync([this, job = *preview, pending, installed, asker, stop] {
+                        if (stop.stop_requested() || juce::JUCEApplicationBase::getInstance() != this ||
+                            installGeneration_ != installed || asker == nullptr || asker.getComponent() != root_ ||
+                            !document_) return;
+                        (void)document_->presentPendingMaterial(job, pending);
+                    });
+                }
                 std::vector<AdiRootComponent::CapturedFile> captured;
                 std::string why;
                 std::int64_t nextId = 0;
@@ -2697,7 +2727,7 @@ class AdiApplication final : public juce::JUCEApplication,
                     AudioImport one;
                     one.firstFreeId = nextId;
                     std::string bad;
-                    if (!ProjectDocument::captureImport(project, paths[i], now, one, bad, stop, defaultsIndex)) {
+                    if (!ProjectDocument::captureImport(project, paths[i], now, one, bad, stop, defaultsIndex, pending)) {
                         if (stop.stop_requested()) {
                             why = "Cancelled.";
                             break;
@@ -2710,11 +2740,17 @@ class AdiApplication final : public juce::JUCEApplication,
                     captured.push_back({std::move(one), {}});
                 }
                 running->store(false);
-                juce::MessageManager::callAsync([this, finished, installed, asker, captured = std::move(captured), why] {
+                juce::MessageManager::callAsync([this, finished, installed, asker, captured = std::move(captured),
+                                                 why, stop, pending] {
                     if (juce::JUCEApplicationBase::getInstance() != this || installGeneration_ != installed ||
                         asker == nullptr || asker.getComponent() != root_ || !document_)
                         return;
-                    finished(captured, why);
+                    if (stop.stop_requested())
+                        finished({}, "Cancelled.");
+                    else
+                        finished(captured, why);
+                    if (installGeneration_ == installed && asker != nullptr && asker.getComponent() == root_ && document_)
+                        document_->clearPendingMaterial(pending);
                 });
             });
             return true;
@@ -3534,7 +3570,8 @@ class AdiApplication final : public juce::JUCEApplication,
                 return;
             }
             AdiRootComponent::CaptureDone delivered;
-            auto capture = std::exchange(root_->captureAudio, [&](std::vector<std::string>, AdiRootComponent::CaptureDone done) {
+            auto capture = std::exchange(root_->captureAudio, [&](std::vector<std::string>, AdiRootComponent::CapturePlacement,
+                                                                 AdiRootComponent::CaptureDone done) {
                 delivered = std::move(done); // the read is ready, its owner callback has not run
                 return true;
             });

@@ -6855,10 +6855,13 @@ void plainDropReadsOffTheWindow(AppCommands &commands, settings::AppSettings &se
         return false;
     };
     std::vector<std::vector<std::string>> asked;
+    std::vector<AdiRootComponent::CapturePlacement> placements;
     AdiRootComponent::CaptureDone pending;
     int cancels = 0;
-    const auto queueCapture = [&](std::vector<std::string> paths, AdiRootComponent::CaptureDone done) {
+    const auto queueCapture = [&](std::vector<std::string> paths, AdiRootComponent::CapturePlacement placement,
+                                  AdiRootComponent::CaptureDone done) {
         asked.push_back(paths);
+        placements.push_back(placement);
         pending = std::move(done);
         return true;
     };
@@ -6885,7 +6888,7 @@ void plainDropReadsOffTheWindow(AppCommands &commands, settings::AppSettings &se
         return out;
     };
     check(root.dropAudio(wav.string(), audioTrack, 0, "Long") && root.capturing() && asked.size() == 1 &&
-              inPlace == 0 && clipsOn() == 0,
+              placements.back().track == audioTrack && placements.back().atTicks == 0 && inPlace == 0 && clipsOn() == 0,
           "a drop returns at once: its file is read on the worker, never in the window (SC-377)");
     check(!root.dropAudio(wav.string(), audioTrack, 0, "Long") && asked.size() == 1,
           "a second drop waits for the first");
@@ -6902,7 +6905,7 @@ void plainDropReadsOffTheWindow(AppCommands &commands, settings::AppSettings &se
         // SC-389: one bad file among the dropped: the others land, one step, and the bad one is named.
         const auto clipsBefore = clipsOn();
         check(root.dropAudioFiles({{wav.string(), "Long"}, {broken, "Broken"}}, audioTrack, textproj::kWhole, false) &&
-                  asked.size() == 3 && asked.back().size() == 2,
+                  asked.size() == 3 && asked.back().size() == 2 && placements.back().track == 0,
               "SC-389: two files are read together");
         if (pending) std::exchange(pending, nullptr)({{capture(), {}}, {std::nullopt, "it is not audio ADI can read"}}, "");
         root.frame();

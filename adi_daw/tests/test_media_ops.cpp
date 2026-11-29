@@ -9,6 +9,7 @@
 #include "adi/media/blake3.hpp"
 #include "adi/media/peaks.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/ui/project_media.hpp"
 #include "adi/store.hpp"
 #include "adi/history.hpp"
 #include "adi/digest.hpp"
@@ -212,6 +213,74 @@ void batchRelink() {
         check(reopened.undo().ok && digestProject(*f.store).text==before && reopened.redo().ok && digestProject(*f.store).text==after,
               "the reopened project retains the same atomic relink Undo/Redo");
     }
+}
+void missingMediaSuggestions() {
+    Fixture f;
+    auto& store = *f.store;
+    const auto folder = media::projectFolder(store);
+    const auto name = media::pathFromUtf8("Room \xC3\x89.bin");
+    const auto original = folder / "source" / name;
+    const auto fallback = folder / "audio" / name;
+    const auto recovered = folder / "located" / "Recovered.bin";
+    fs::create_directories(original.parent_path());
+    fs::create_directories(fallback.parent_path());
+    fs::create_directories(recovered.parent_path());
+    const auto offeredPath = [](const fs::path& path) { return fs::canonical(path.parent_path()) / path.filename(); };
+    write(original, "expected");
+    constexpr std::int64_t id = 10;
+    check(media::importMedia(store, original, id, 1).ok, "import a source with a space and non-ASCII name");
+    const auto row = media::mediaRow(store.db(), id);
+    const auto count = OpJournal(store).count();
+    fs::rename(original, recovered);
+
+    auto inventory = ui::captureProjectMedia(store);
+    auto& file = inventory.files.at(0);
+    write(fallback, "short");
+    write(fallback.parent_path() / "Unrelated.bin", "expected");
+    ui::inspectProjectMedia(inventory);
+    check(file.nameSizeSuggestions.empty(), "same name alone and same size alone do not qualify");
+
+    write(fallback, "impostor");
+    ui::inspectProjectMedia(inventory);
+    check(file.nameSizeSuggestions == std::vector<fs::path>{offeredPath(fallback)},
+          "missing-media search offers the same basename and byte size");
+    check(file.location == original && !file.problem.empty() && media::mediaRow(store.db(), id) == row &&
+              OpJournal(store).count() == count,
+          "an offer leaves the media unresolved and its original path and history intact");
+    const std::array<media::RelinkTarget, 1> offered{{{id, fallback}}};
+    check(!media::relinkMediaBatch(store, offered).ok && media::mediaRow(store.db(), id) == row &&
+              OpJournal(store).count() == count,
+          "selecting an offered same-name same-size impostor still fails hash verification");
+
+    const auto previous = folder / "previous";
+    fs::create_directories(previous);
+    write(previous / name, "impostor");
+    file.hint = previous / "Earlier spelling.bin";
+    ui::inspectProjectMedia(inventory);
+    check(file.nameSizeSuggestions == std::vector<fs::path>{offeredPath(fallback), offeredPath(previous / name)},
+          "the search offers the stored name within each recorded location directory");
+    file.bytes.reset();
+    ui::inspectProjectMedia(inventory);
+    check(file.nameSizeSuggestions.empty(), "unknown byte size yields no advisory match");
+
+    inventory = ui::captureProjectMedia(store);
+    fs::copy_file(recovered, fallback, fs::copy_options::overwrite_existing);
+    ui::inspectProjectMedia(inventory);
+    check(inventory.files.front().location == fallback && inventory.files.front().problem.empty() &&
+              inventory.files.front().nameSizeSuggestions.empty() && media::mediaRow(store.db(), id) == row &&
+              OpJournal(store).count() == count,
+          "an exact fallback remains available through the existing resolver without a project edit");
+    fs::copy_file(recovered, original);
+    ui::inspectProjectMedia(inventory);
+    check(inventory.files.front().location == original && inventory.files.front().problem.empty() &&
+              inventory.files.front().nameSizeSuggestions.empty(),
+          "the verified original path remains the first choice");
+    write(original, "impostor");
+    ui::inspectProjectMedia(inventory);
+    check(inventory.files.front().location == original && !inventory.files.front().problem.empty() &&
+              inventory.files.front().nameSizeSuggestions ==
+                  std::vector<fs::path>{offeredPath(original), offeredPath(fallback)},
+          "a changed original retains its mismatch and lower-priority locations remain advisory");
 }
 void importClip() {
     Fixture f;auto& s=*f.store;
@@ -645,7 +714,7 @@ void atomicAttachmentFailure() {
 }
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    try { registry(); operations(); replay(); batchRelink(); importClip(); moreThanTwoChannelsRefused(); longPathImports(); plainWordsForUnreadable(); movedProjectKeepsExternalSample(); warmRelocatedWarpRefresh(); captureDecodeAndDedup(); atomicAttachmentFailure(); } catch (const std::exception& e) { check(false, e.what()); }
+    try { registry(); operations(); replay(); batchRelink(); missingMediaSuggestions(); importClip(); moreThanTwoChannelsRefused(); longPathImports(); plainWordsForUnreadable(); movedProjectKeepsExternalSample(); warmRelocatedWarpRefresh(); captureDecodeAndDedup(); atomicAttachmentFailure(); } catch (const std::exception& e) { check(false, e.what()); }
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }

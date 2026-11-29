@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 
 namespace adi::audio {
@@ -58,6 +59,8 @@ private:
 class WavReader {
 public:
     explicit WavReader(const std::filesystem::path&);
+    // Takes ownership of an already-open seekable binary input.
+    explicit WavReader(std::unique_ptr<std::istream>);
     ~WavReader();
     WavReader(const WavReader&) = delete;
     WavReader& operator=(const WavReader&) = delete;
@@ -69,7 +72,8 @@ public:
     std::uint32_t read(float* interleaved, std::uint32_t frames);
     void seek(std::uint64_t frame); // frame==frames() is EOF; beyond EOF throws
 private:
-    std::ifstream file_;
+    void readHeader();
+    std::unique_ptr<std::istream> file_;
     WavFormat format_ = WavFormat::Pcm16;
     std::uint32_t rate_ = 0;
     std::uint32_t speakerMask_ = 0; // Zero when WAVE does not name channel roles.

@@ -29,6 +29,8 @@ struct AudioImport {
     // their one batch lands, so each after the first starts past the ids the earlier ones took.
     std::int64_t firstFreeId = 0;
     std::shared_ptr<const library::SampleSettings> savedDefaults = {};
+    // An exact pending audition contributes a transient check to its native drop transaction.
+    decltype(CommitOptions::beforeCommit) verifyPending{};
 };
 // One file of a drop: its clip's name and what its capture found.
 struct DroppedAudio {
@@ -38,6 +40,7 @@ struct DroppedAudio {
 struct AudioDropEdit : TrackEdit {
     std::int64_t endOnTarget = 0; // additional files may be sent to other tracks
     std::int64_t lastClip = 0; // reserve every newcomer before allocating leftovers
+    CommitOptions commitOptions{};
 };
 namespace audio_drop_detail {
 // The first id past every live row of a kind and every id a remark still holds for it: `RowIds`' rule
@@ -117,6 +120,8 @@ inline AudioDropEdit dropAudio(const engine::Snapshot &snapshot, std::int64_t tr
         edit.refusal = "The project has no tempo yet.";
         return edit;
     }
+    if (files.size() == 1)
+        edit.commitOptions.beforeCommit = std::move(files.front().import.verifyPending);
     pos = std::max<std::int64_t>(0, pos);
     const auto &tempo = *snapshot.tempo;
     for (auto &f : files)

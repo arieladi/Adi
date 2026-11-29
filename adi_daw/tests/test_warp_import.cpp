@@ -138,10 +138,26 @@ void ownedFileReuseAndCancellation() {
     p.store->db().exec("DROP TRIGGER fail_reuse");
     {std::ofstream foreign(target,std::ios::binary|std::ios::trunc);foreign<<"preserve this foreign content";}
     auto collision=clip_edit::prepareImportAudio(*p.store,options,48000);
+    const auto capture = std::ranges::find_if(collision.edit.requests, [](const auto& request) {
+        return request.opType == "media.import";
+    });
+    if (!collision.edit.ok || capture == collision.edit.requests.end()) {
+        check(false, "Warp capture chooses a fresh owned filename after detecting different bytes");
+        return;
+    }
+    const auto chosen = p.temporary.path() /
+        media::pathFromUtf8(capture->payload.at("row").at("rel_path").get<std::string>());
+    if (chosen == target) {
+        check(false, "Warp capture reserves a separate name for different bytes");
+        return;
+    }
+    {std::ofstream newcomer(chosen,std::ios::binary);newcomer<<"preserve this late arrival";}
     const auto refused=clip_edit::commitMaterial(*p.store,collision);std::ifstream existing(target,std::ios::binary);
     const std::string content((std::istreambuf_iterator<char>(existing)),std::istreambuf_iterator<char>());
-    check(collision.edit.ok && !refused.ok && content=="preserve this foreign content" &&
-          digestProject(*p.store).text==root,"a conflicting existing file is preserved and rejects the entire import");
+    std::ifstream arrival(chosen,std::ios::binary);
+    const std::string lateContent((std::istreambuf_iterator<char>(arrival)),std::istreambuf_iterator<char>());
+    check(!refused.ok && content=="preserve this foreign content" && lateContent=="preserve this late arrival" &&
+          digestProject(*p.store).text==root,"a conflicting file arriving after capture refuses the import and preserves both files");
 }
 
 }

@@ -16,6 +16,8 @@ struct ProjectMediaFile {
     std::filesystem::path relative, hint, location;
     std::optional<std::int64_t> bytes;
     std::string problem;
+    // Candidates for explicit selection; location only comes from exact resolution or the recorded path.
+    std::vector<std::filesystem::path> nameSizeSuggestions = {};
 };
 
 struct ProjectMediaInventory {
@@ -44,6 +46,8 @@ inline ProjectMediaInventory captureProjectMedia(Store &store) {
 inline void inspectProjectMedia(ProjectMediaInventory &inventory, std::stop_token stop = {}) {
     for (auto &file : inventory.files) {
         if (stop.stop_requested()) return;
+        file.location.clear();
+        file.nameSizeSuggestions.clear();
         auto found = media::resolveMedia(inventory.folder, file.relative, file.hint, file.name, file.hash, file.problem, stop);
         if (!found.empty()) {
             file.location = found.lexically_normal();
@@ -55,6 +59,9 @@ inline void inspectProjectMedia(ProjectMediaInventory &inventory, std::stop_toke
             if (file.problem.empty()) file.problem = "File not found";
             if (!file.relative.empty()) file.location = (inventory.folder / file.relative).lexically_normal();
             else if (!file.hint.empty()) file.location = file.hint;
+            if (file.bytes && *file.bytes >= 0)
+                file.nameSizeSuggestions = media::suggestMediaByNameAndSize(inventory.folder, file.relative, file.hint,
+                    file.name, static_cast<std::uintmax_t>(*file.bytes), stop);
         }
     }
 }
