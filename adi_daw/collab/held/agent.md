@@ -46,6 +46,12 @@ look follows the agreed sheet only (ADR-0262, `collab/window/design/proposals/br
   processes (item 10); this stream does not touch the agent log.
 - 20:09, 840e831e3, `ui`: started; waiting for a build place when this was written.
 
+## 29 November continuation
+
+| Item | Chain head | Proof | State |
+|---|---|---|---|
+| 8. Browser label and cards | `758ba17d0` | Merged `origin/main` and passed the full Linux Debug Werror `adi_ui_shell_tests` with no display (5,861 checks). The regressions failed on the lead’s implementation where the connected AI label disappeared after readiness dropped and the card button geometry allocated. Both pass after the fix. An outside-only proposal still shows review temporarily and falls back to All after its last card goes. The exact merged baseline’s [native Windows job](https://github.com/arieladi/Adi/actions/runs/46276820800) is tracked separately from the corrected head. | Ready for landing. |
+
 ## Next, in this order
 
 1. **Prove items 8 and 9 on the build PC**: `slot.sh wait 20` for the `ui` run of 840e831e3 (or start
