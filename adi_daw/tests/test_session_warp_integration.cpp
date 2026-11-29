@@ -40,6 +40,17 @@
 #include <thread>
 #include <vector>
 
+namespace adi::engine {
+struct TimedSceneOverlayTestAccess {
+    static const LaunchAudioProject* loopEditBank(const Session& session, std::int64_t sample,
+                                                  bool published = false) noexcept {
+        const auto* graphClock = published ? session.graph_.currentTransportState() : session.graph_.adoptedTransportState();
+        const auto* timing = dynamic_cast<const Session::TimingView*>(graphClock);
+        return timing && timing->launchAudio ? timing->launchAudio->mediaAt(sample).get() : nullptr;
+    }
+};
+} // namespace adi::engine
+
 namespace { unsigned callbackAllocations = 0; }
 void adi::test::countReplacedNew() noexcept {
     if (adi::audio::onAudioThread) ++callbackAllocations;
@@ -2169,6 +2180,141 @@ void pausedPinnedLoopEnd() {
         all = all && exact;
     }
     require(all,"paused pinned Loop source End edits keep the same native reader and linked Follow boundary");
+}
+
+void pausedPhysicalLoopEndEdit() {
+    constexpr auto start = 2400, loopBegin = 6000, loopEnd = 144000, sourceEnd = 194400;
+    constexpr auto trimmedEnd = 132000, heldFrame = 102400;
+    constexpr auto elapsed = loopEnd - start + heldFrame - loopBegin;
+    constexpr auto rekeyedFrame = loopBegin + (elapsed - (trimmedEnd - start)) % (trimmedEnd - loopBegin);
+    constexpr auto oldWrap = elapsed + loopEnd - heldFrame;
+    constexpr auto ns = [](std::int64_t frame) { return (frame * 1000000000 + rate / 2) / rate; };
+    struct Case {
+        const char* name;
+        std::int64_t endNs;
+        int endFrame;
+        bool equivalent;
+    };
+    constexpr auto cases = std::array{
+        Case{"same-frame-and-tick", ns(loopEnd) + 1, loopEnd, true},
+        Case{"same-frame-new-tick", ns(loopEnd) + 1000, loopEnd, false},
+        Case{"revised-physical-end", ns(trimmedEnd), trimmedEnd, false}
+    };
+    std::vector<float> source(240000);
+    for (std::size_t frame = 0; frame < source.size(); ++frame) {
+        const auto value = .125f + static_cast<float>((frame * 413u + 153u) % 521u) / 2048.f;
+        source[frame] = frame % 2u == 0 ? value : -value;
+    }
+    source[heldFrame] = .625f;
+    source[rekeyedFrame] = -.375f;
+    source[loopBegin] = -.75f;
+
+    for (const auto& testCase : cases) {
+        test::TempDirectory folder{"paused-physical-loop-end",testCase.name};
+        auto store = residentLegacyRawSlot(folder,source,false,false);
+        pinUnwarpedOneShot(*store,ns(start),ns(sourceEnd-start));
+        {
+            auto& db = store->db();
+            SQLite::Statement loop(db,"UPDATE clips SET loop_enabled=1,loop_start_ticks=?,loop_len_ticks=? WHERE id=101");
+            loop.bind(1,quarter/4);
+            loop.bind(2,6*quarter-quarter/4);
+            loop.exec();
+            SQLite::Statement pins(db,"UPDATE clip_playback_details SET loop_begin_ns=?,loop_end_ns=? WHERE clip_id=101");
+            pins.bind(1,ns(loopBegin));
+            pins.bind(2,ns(loopEnd));
+            pins.exec();
+        }
+        store.reset();
+        StoreError error{};
+        store = Store::open(folder.path()/"song.adi",error);
+        require(static_cast<bool>(store),"reopen the signed WAV and pinned physical loop");
+
+        Session session;
+        session.graph().setFadeFrames(0);
+        require(session.load(*store,{}, {2,rate,blockFrames}) && session.problems().empty(),"load signed native paged loop");
+        std::vector<float> heard(oldWrap + loopEnd - start + 2 * blockFrames);
+        Playback playback{session,heard};
+        playback.paged = true;
+        scene(*store,session,10);
+        playback.through(elapsed);
+        const auto before = trackState(session);
+        const auto* bank = TimedSceneOverlayTestAccess::loopEditBank(session,elapsed);
+        const auto* clip = bank ? bank->clip(101) : nullptr;
+        auto* reader = clip ? clip->pageReader() : nullptr;
+        require(reader && bank->view().slots.size()==1 && before.run && before.completedLoops==1 &&
+                session.transport().position()==elapsed && heard[elapsed-1]==source[heldFrame-1],
+                "validate the adopted original reader and held phase after a physical wrap");
+        const auto originalSlot = bank->view().slots.front();
+        require(originalSlot.physicalStartFrame==start && originalSlot.physicalFrames==sourceEnd-start &&
+                originalSlot.physicalLoopBeginFrame==loopBegin && originalSlot.physicalLoopEndFrame==loopEnd,
+                "validate original physical extent");
+        session.transport().play(false);
+        playback.through(elapsed+1);
+        const auto swaps = session.graph().stats().swaps;
+        require(heard[elapsed]==0 && trackState(session).run==before.run,"ordinary Pause is silent and keeps the run");
+
+        // The public loop command clears both pins. Edit the stored physical
+        // End in isolation so this fixture holds all other geometry fixed.
+        SQLite::Statement update(store->db(),"UPDATE clip_playback_details SET loop_end_ns=? WHERE clip_id=101");
+        update.bind(1,testCase.endNs);
+        update.exec();
+        require(session.refresh(*store),"prepare the sole saved Loop End edit at the same clock");
+        const auto* pending = TimedSceneOverlayTestAccess::loopEditBank(session,elapsed,true);
+        const auto* pendingClip = pending ? pending->clip(101) : nullptr;
+        require(pendingClip && pendingClip->pageReader() && pending->view().slots.size()==1,
+                "build the real pending paged candidate");
+        const auto nextSlot = pending->view().slots.front();
+        require(nextSlot.physicalStartFrame==start && nextSlot.physicalFrames==sourceEnd-start &&
+                nextSlot.physicalLoopBeginFrame==loopBegin && nextSlot.physicalLoopEndFrame==testCase.endFrame &&
+                (nextSlot.loopEndTick==originalSlot.loopEndTick)==testCase.equivalent,
+                "distinguish a true shrink, a different projected tick, and an equivalent physical End edit");
+        require((pendingClip->pageReader()==reader)==testCase.equivalent,
+                "only the equivalent frame and tick can reuse the original opened reader");
+
+        playback.through(playback.first+1);
+        const auto paused = trackState(session);
+        const auto* adopted = TimedSceneOverlayTestAccess::loopEditBank(session,elapsed);
+        require((session.graph().stats().swaps>swaps)==testCase.equivalent &&
+                adopted && adopted->clip(101) && adopted->clip(101)->pageReader()==reader &&
+                session.transport().position()==elapsed && paused.run==before.run &&
+                paused.completedLoops==1 && paused.sourceTick==before.sourceTick,
+                "equivalent Loop End publishes during Pause, preserving the run and its original reader");
+
+        session.transport().play();
+        const auto resumed = playback.first;
+        playback.through(resumed + oldWrap - elapsed + 1);
+        for (auto sample = elapsed; sample < oldWrap; ++sample)
+            require(heard[static_cast<std::size_t>(resumed+sample-elapsed)]==source[static_cast<std::size_t>(heldFrame+sample-elapsed)],
+                    "resumed signed audio follows the held frame to the original wrap");
+        require(heard[static_cast<std::size_t>(resumed)]==.625f &&
+                heard[static_cast<std::size_t>(resumed+oldWrap-elapsed)]==source[loopBegin] &&
+                trackState(session).run==before.run && trackState(session).completedLoops==2 &&
+                reader->underrunSamples()==0,
+                "same signed phase and original exact wrap, without a rekey or underrun");
+
+        OpRequest stop;
+        stop.opType = "session.stopTrack";
+        stop.payload = {{"track",1},{"incarnation",session.launchIncarnation()}};
+        const auto stopSample = session.transport().position();
+        const auto stopOutput = static_cast<std::size_t>(playback.first);
+        require(OpJournal(*store).commit(stop).ok,"submit explicit Stop to the running loop");
+        playback.through(playback.first+2);
+        require(trackState(session).clip==0 && playback.count==2 && playback.edges[1].sample==stopSample && heard[stopOutput]==0,
+                "explicit Stop cuts the old run on its target sample");
+        scene(*store,session,10);
+        const auto fresh = playback.first;
+        const auto freshLap = testCase.endFrame - start;
+        playback.through(fresh+freshLap+1);
+        require(playback.count==3 && trackState(session).run!=before.run && trackState(session).completedLoops==1 &&
+                heard[static_cast<std::size_t>(fresh)]==source[start] &&
+                heard[static_cast<std::size_t>(fresh+freshLap-1)]==source[static_cast<std::size_t>(testCase.endFrame-1)] &&
+                heard[static_cast<std::size_t>(fresh+freshLap)]==source[loopBegin],
+                "the fresh run wraps at the saved physical Loop End");
+        require(callbackAllocations==0 && audio::callbackFileIo.load()==0,"physical Loop End paths allocate and read off callback");
+        std::printf("Paused physical Loop End %s frame %d, tick delta %lld, %d exact resumed samples\n",
+                    testCase.name,testCase.endFrame,static_cast<long long>(nextSlot.loopEndTick-originalSlot.loopEndTick),
+                    oldWrap-elapsed+1);
+    }
 }
 
 void pausedPinnedStart(std::string_view filter = {}) {
@@ -5438,6 +5584,7 @@ int main(int argc, char** argv) {
         pausedPinnedStart();
         pausedPinnedStartChain();
         pausedPinnedLoopEnd();
+        pausedPhysicalLoopEndEdit();
         pausedSupersessionReturnsToSameClock(false);
         pausedSupersessionReturnsToSameClock(true);
         pausedSupersessionAdoptsChangedClock(1.0f,false);
