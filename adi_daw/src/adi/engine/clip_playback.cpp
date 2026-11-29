@@ -1255,10 +1255,10 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     }
                     double localLoopFramesPerTick = 0;
                     if (row.loopEnabled && spec.mode == audio::WarpMode::RePitch &&
-                        row.timeBase == 0 && sourceOrigin == origin && loopStart == 0 &&
+                        row.timeBase == 0 && sourceOrigin >= 0 &&
                         warpClock.constantFramesPerTick() == 0 &&
-                        warpClock.fixedBpmForInterval(origin,endTicks) > 0 &&
-                        warpClock.exactSampleAtTick(origin) && warpClock.exactSampleAtTick(endTicks))
+                        warpClock.fixedBpmForInterval(sourceOrigin,endTicks) > 0 &&
+                        warpClock.exactSampleAtTick(sourceOrigin) && warpClock.exactSampleAtTick(endTicks))
                         localLoopFramesPerTick = warpClock.framesPerTickAt(warpSourceOrigin);
                     clip->streamingWarp=std::make_unique<WarpClipPlayer>(warpClock,std::move(spec),
                         std::move(map.markers),clip->sourceRate,clip->channels,warpSourceOrigin,
