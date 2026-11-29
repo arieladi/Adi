@@ -5,6 +5,7 @@
 #include <functional>
 #include <cstdint>
 #include <compare>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <string>
@@ -41,6 +42,15 @@ struct FileRevision {
 /// Like readFileIdentity, but refuses a final symlink or reparse point.
 [[nodiscard]] std::optional<FileRevision> readFileRevision(const std::filesystem::path&,
                                                           std::error_code&) noexcept;
+struct CloseReadStream {
+    void operator()(std::FILE* file) const noexcept { std::fclose(file); }
+};
+using ReadStream = std::unique_ptr<std::FILE,CloseReadStream>;
+// Follow a final link and open only a regular file. POSIX opens without
+// blocking so a path replaced by a FIFO cannot stall the reader.
+[[nodiscard]] ReadStream openReadStream(const std::filesystem::path&) noexcept;
+/// Inspect the regular file already held by a live stream, without moving its cursor.
+[[nodiscard]] std::optional<FileRevision> readOpenFileRevision(std::FILE*, std::error_code&) noexcept;
 // Roll back one exposed publication only when a Windows DELETE handle proves
 // its expected identity. The handle denies concurrent opens/rename/delete and
 // never follows a final reparse point. Missing paths are already clean.

@@ -7,6 +7,7 @@
 #include <stop_token>
 
 namespace adi::media {
+struct FileRevision;
 enum class HashError { none, open, read, resource, cancelled };
 struct HashResult {
     std::string hex; // 64 lowercase hex digits on success; empty on failure.
@@ -18,4 +19,6 @@ struct HashResult {
 [[nodiscard]] HashResult blake3Bytes(std::span<const std::byte> bytes) noexcept;
 [[nodiscard]] HashResult blake3File(const std::filesystem::path& path) noexcept;
 [[nodiscard]] HashResult blake3File(const std::filesystem::path& path, std::stop_token stop) noexcept;
+// Bind the bytes to the expected open-file revision before and after reading.
+[[nodiscard]] HashResult blake3File(const std::filesystem::path& path, const FileRevision&, std::stop_token stop) noexcept;
 } // namespace adi::media

@@ -18,6 +18,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <io.h>
+#include <share.h>
 #else
 #include <cerrno>
 #include <fcntl.h>
@@ -216,6 +218,22 @@ std::optional<FileRevision> windowsRevisionOf(NativeFile file, std::error_code& 
     error.clear();
     return FileRevision{*identity,static_cast<std::uint64_t>(dimensions.EndOfFile.QuadPart),
                         {times.LastWriteTime.QuadPart,0},{times.ChangeTime.QuadPart,0}};
+}
+#else
+std::optional<FileRevision> posixRevisionOf(const struct stat& info,std::error_code& error) noexcept {
+    if(!S_ISREG(info.st_mode) || info.st_size<0){error=std::make_error_code(std::errc::invalid_argument);return {};}
+#if defined(__APPLE__)
+    const auto modified=info.st_mtimespec;
+    const auto changed=info.st_ctimespec;
+#else
+    const auto modified=info.st_mtim;
+    const auto changed=info.st_ctim;
+#endif
+    error.clear();
+    return FileRevision{{static_cast<std::uint64_t>(info.st_dev),static_cast<std::uint64_t>(info.st_ino)},
+                        static_cast<std::uint64_t>(info.st_size),
+                        {static_cast<std::int64_t>(modified.tv_sec),static_cast<std::int64_t>(modified.tv_nsec)},
+                        {static_cast<std::int64_t>(changed.tv_sec),static_cast<std::int64_t>(changed.tv_nsec)}};
 }
 #endif
 std::optional<FileIdentity> identityOf(NativeFile file,std::error_code& error) noexcept {
@@ -432,19 +450,46 @@ std::optional<FileRevision> readFileRevision(const fs::path& path,std::error_cod
 #else
     struct stat info{};
     if(::lstat(path.c_str(),&info)!=0){error=nativeError();return {};}
-    if(!S_ISREG(info.st_mode) || info.st_size<0){error=std::make_error_code(std::errc::invalid_argument);return {};}
-#if defined(__APPLE__)
-    const auto modified=info.st_mtimespec;
-    const auto changed=info.st_ctimespec;
-#else
-    const auto modified=info.st_mtim;
-    const auto changed=info.st_ctim;
+    return posixRevisionOf(info,error);
 #endif
-    error.clear();
-    return FileRevision{{static_cast<std::uint64_t>(info.st_dev),static_cast<std::uint64_t>(info.st_ino)},
-                        static_cast<std::uint64_t>(info.st_size),
-                        {static_cast<std::int64_t>(modified.tv_sec),static_cast<std::int64_t>(modified.tv_nsec)},
-                        {static_cast<std::int64_t>(changed.tv_sec),static_cast<std::int64_t>(changed.tv_nsec)}};
+}
+ReadStream openReadStream(const fs::path& path) noexcept {
+#if defined(_WIN32)
+    ReadStream stream(_wfsopen(path.c_str(),L"rb",_SH_DENYNO));
+    if (!stream) return {};
+    const auto descriptor = _fileno(stream.get());
+    if (descriptor < 0) return {};
+    const auto handle = _get_osfhandle(descriptor);
+    if (handle == -1 || handle == -2 || GetFileType(reinterpret_cast<NativeFile>(handle)) != FILE_TYPE_DISK)
+        return {};
+    return stream;
+#else
+    const auto descriptor = ::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+    if (descriptor < 0) return {};
+    struct stat info{};
+    if (::fstat(descriptor,&info) != 0 || !S_ISREG(info.st_mode)) {
+        ::close(descriptor);
+        return {};
+    }
+    ReadStream stream(::fdopen(descriptor,"rb"));
+    if (!stream) ::close(descriptor);
+    return stream;
+#endif
+}
+std::optional<FileRevision> readOpenFileRevision(std::FILE* stream,std::error_code& error) noexcept {
+    if(audio::onAudioThread){error=std::make_error_code(std::errc::operation_not_permitted);return {};}
+    if(!stream){error=std::make_error_code(std::errc::bad_file_descriptor);return {};}
+#if defined(_WIN32)
+    const auto descriptor=_fileno(stream);
+    if(descriptor<0){error=std::make_error_code(std::errc::bad_file_descriptor);return {};}
+    const auto handle=_get_osfhandle(descriptor);
+    if(handle==-1 || handle==-2){error=std::make_error_code(std::errc::bad_file_descriptor);return {};}
+    return windowsRevisionOf(reinterpret_cast<NativeFile>(handle),error);
+#else
+    struct stat info{};
+    const auto descriptor=::fileno(stream);
+    if(descriptor<0 || ::fstat(descriptor,&info)!=0){error=nativeError();return {};}
+    return posixRevisionOf(info,error);
 #endif
 }
 struct ProjectFileLease::Impl {

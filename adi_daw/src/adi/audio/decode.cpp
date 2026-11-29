@@ -433,11 +433,10 @@ PcmOpenResult openPcmStream(const fs::path& source,std::stop_token stop) {
 }
 
 SourceFormat sniff(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
+    const auto in = media::openReadStream(p);
     if (!in) throw DecodeError(DecodeProblem::Unreadable, display(p) + ": cannot be opened");
     std::array<unsigned char, 12> b{};
-    in.read(reinterpret_cast<char*>(b.data()), static_cast<std::streamsize>(b.size()));
-    const auto n = static_cast<std::size_t>(in.gcount());
+    const auto n = std::fread(b.data(),1,b.size(),in.get());
     auto is = [&](std::size_t at, const char* tag) {
         const auto len = std::char_traits<char>::length(tag);
         return n >= at + len && std::equal(tag, tag + len, b.begin() + static_cast<std::ptrdiff_t>(at),

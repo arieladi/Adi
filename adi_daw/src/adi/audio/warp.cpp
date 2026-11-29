@@ -540,14 +540,22 @@ PreparedWarp::~PreparedWarp() {
     }
 }
 static WarpResult prepareWarp(const WarpRenderPlan& plan,std::stop_token stop,
-                              std::optional<WarpInputChannel> selectedChannel) {
+                              std::optional<WarpInputChannel> selectedChannel,
+                              std::optional<media::FileRevision> expectedSource = {}) {
     WarpResult result;
     if(onAudioThread){result.error=WarpError::Realtime;return result;}
     try {
         cancelled(stop);
 
         Decoded decoded(plan.source);std::shared_ptr<PreparedWarp> converted;
-        auto reader=std::make_unique<WavReader>(decoded.file);validate(plan,*reader);
+        std::optional<media::FileRevision> parsed;
+        const bool direct = expectedSource && decoded.file==plan.source;
+        auto reader = direct ? std::make_unique<WavReader>(decoded.file,parsed) :
+            std::make_unique<WavReader>(decoded.file);
+        if (direct && parsed!=expectedSource) throw Failure{WarpError::Io,"the opened Warp source differs from the hashed source"};
+        const auto* original = reader.get();
+        std::unique_ptr<WavReader> retainedOriginal;
+        validate(plan,*reader);
         auto working=plan;
         if(working.mode==WarpMode::Beats && working.transients.empty()) {
             const auto detected=detectTransients(*reader,working.sourceStart,working.sourceFrames,50,stop);
@@ -569,6 +577,7 @@ static WarpResult prepareWarp(const WarpRenderPlan& plan,std::stop_token stop,
             for(auto& onset:working.transients)onset=sourceFrame(onset);
             working.transients.erase(std::remove_if(working.transients.begin(),working.transients.end(),[&](auto frame){return frame>=convertedFrames;}),working.transients.end());
             working.sourceStart=0;working.sourceFrames=convertedFrames;
+            if (parsed) retainedOriginal=std::move(reader);
             reader=std::make_unique<WavReader>(converted->file);validate(working,*reader);
         }
         auto prepared=stage(working,reader->channels());
@@ -584,6 +593,10 @@ static WarpResult prepareWarp(const WarpRenderPlan& plan,std::stop_token stop,
                 default:throw Failure{WarpError::UnsupportedMode,"unknown warp mode"};
             }
             cancelled(stop);writer.close();
+        }
+        if (parsed) {
+            std::error_code error;
+            if (original->revision(error)!=parsed) throw Failure{WarpError::Io,"the opened Warp source changed during rendering"};
         }
         result.prepared=std::move(prepared);
     } catch(const Failure& failure){result.error=failure.code;result.detail=failure.text;}
@@ -694,7 +707,7 @@ private:
         auto& plan = job.plan;
         cancelled(stop);
         if (warpSourceRevision(plan.source) != job.revision) throw std::runtime_error("Warp source changed before rendering");
-        const auto hash = media::blake3File(plan.source, stop);
+        const auto hash = media::blake3File(plan.source,job.revision,stop);
         cancelled(stop);
         if (!hash || warpSourceRevision(plan.source) != job.revision) throw std::runtime_error("cannot hash the current Warp source");
         job.recipe.insert(job.recipe.end(), hash.hex.begin(), hash.hex.end());
@@ -710,9 +723,9 @@ private:
             }
         }
 
-        auto result = prepareWarp(plan,stop,job.selectedChannel);
+        auto result = prepareWarp(plan,stop,job.selectedChannel,job.revision);
         if (!result) return result;
-        const auto after = media::blake3File(plan.source, stop);
+        const auto after = media::blake3File(plan.source,job.revision,stop);
         cancelled(stop);
         if (!after || after.hex != hash.hex || warpSourceRevision(plan.source) != job.revision)
             throw std::runtime_error("Warp source changed during rendering");
