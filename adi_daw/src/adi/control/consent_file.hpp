@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#if defined(_WIN32)
+#include <chrono>
+#endif
 #include <cstddef>
 #include <filesystem>
 #include <functional>
@@ -42,6 +45,13 @@ struct PrivateFileLockAttempt {
 /// Acquire the stable sibling lock, optionally creating it. A busy lock is
 /// distinct from a missing, unreadable, or unsafe lock file.
 [[nodiscard]] PrivateFileLockAttempt lockPrivateFile(const std::filesystem::path&, bool create);
+
+#if defined(_WIN32)
+/// Queue an exclusive acquisition on the same verified sibling lock. The
+/// deadline bounds the wait for a holder that does not release the lock.
+[[nodiscard]] std::shared_ptr<PrivateFileLock> waitForPrivateFileLock(
+    const std::filesystem::path&, bool create, std::chrono::milliseconds timeout);
+#endif
 
 /// Remove an ordinary owner-only file while its stable lock is held.
 [[nodiscard]] bool removePrivateFile(const std::filesystem::path&);
