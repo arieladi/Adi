@@ -2,6 +2,7 @@
 #pragma once
 
 #include "adi/media/retirement_ledger.hpp"
+#include "adi/media/retirement_plan.hpp"
 #include <functional>
 
 namespace adi::media {

@@ -4,6 +4,7 @@
 #include "adi/history_policy.hpp"
 #include "adi/history_roots.hpp"
 #include "adi/media/retirement_ledger.hpp"
+#include "adi/media/retirement_plan.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
 #include "adi/track_recording.hpp"
