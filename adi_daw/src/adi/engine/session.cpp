@@ -4178,30 +4178,20 @@ CountInPosition Session::RenderBlock::countInPosition() const noexcept {
             static_cast<int>((step % perBar) / divisions) + 1,
             static_cast<int>(step % divisions) + 1};
 }
-bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noexcept {
-    const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
-    if (!graph_.valid() || io.frames <= 0 || io.numIn < 0 || io.numOut < 0 ||
-        (timing && io.frames > timing->spec.maxFrames)) {
-        // A stopped device uses an empty callback to consume the meter's
-        // pending reset. It renders no graph and advances no transport.
-        if (io.frames == 0) session_.mainLoudness_.process(io);
-        if (io.frames > 0) {
-            SilenceProcessor silence;
-            silence.process(io);
-        }
-        return false;
-    }
-    auto* launchAudio = timing ? timing->launchAudio.get() : nullptr;
-    auto* launchDriver = session_.launchAudioDriver_.get();
-    if (launchAudio && launchDriver)
-        launchAudio->startIfQueued(*launchDriver, timing->launchBlock(io.frames), session_.transport_);
-    const auto remaining = session_.transport_.countInRemaining();
-    auto prefix = io.frames;
-    auto punch = RecordingPunch::Within;
-    RecordingPunchWindow punchWindow;
+namespace {
+struct RecordingDriverSlice {
+    std::int32_t frames;
+    RecordingPunch punch = RecordingPunch::Within;
+    RecordingPunchWindow punchWindow{};
+};
+template<class Timing>
+RecordingDriverSlice recordingDriverSlice(std::int32_t frames, const Timing* timing,
+                                          const Transport& transport, bool captureRecording) noexcept {
+    RecordingDriverSlice slice{frames};
+    const auto remaining = transport.countInRemaining();
+    auto& [prefix, punch, punchWindow] = slice;
     if (remaining > 0 && remaining < prefix && timing)
         prefix = static_cast<std::int32_t>(remaining);
-    const auto &transport = session_.transport_;
     if (timing && captureRecording) {
         const bool looping = transport.looping();
         if (timing->settings.punchIn) {
@@ -4224,6 +4214,30 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         if (looping)
             punchWindow = {}; // only linear takes use these bounds for placement
     }
+    return slice;
+}
+} // namespace
+
+bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noexcept {
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
+    if (!graph_.valid() || io.frames <= 0 || io.numIn < 0 || io.numOut < 0 ||
+        (timing && io.frames > timing->spec.maxFrames)) {
+        // A stopped device uses an empty callback to consume the meter's
+        // pending reset. It renders no graph and advances no transport.
+        if (io.frames == 0) session_.mainLoudness_.process(io);
+        if (io.frames > 0) {
+            SilenceProcessor silence;
+            silence.process(io);
+        }
+        return false;
+    }
+    auto* launchAudio = timing ? timing->launchAudio.get() : nullptr;
+    auto* launchDriver = session_.launchAudioDriver_.get();
+    if (launchAudio && launchDriver)
+        launchAudio->startIfQueued(*launchDriver, timing->launchBlock(io.frames), session_.transport_);
+    const auto& transport = session_.transport_;
+    const auto remaining = transport.countInRemaining();
+    const auto [prefix, punch, punchWindow] = recordingDriverSlice(io.frames, timing, transport, captureRecording);
     if ((remaining > 0 || prefix < io.frames) && timing &&
         (static_cast<std::size_t>(io.numIn) > timing->inputSlice.size() ||
          static_cast<std::size_t>(io.numOut) > timing->outputSlice.size() ||
@@ -4359,9 +4373,44 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
     session_.publishDriverClock();
     return true;
 }
+
+void Session::RenderBlock::processDropout(std::int64_t streamStart, std::int32_t frames,
+                                          bool captureRecording) noexcept {
+    if (!graph_.valid() || frames <= 0 || streamStart < 0 ||
+        streamStart > std::numeric_limits<std::int64_t>::max() - frames)
+        return;
+    auto& transport = session_.transport_;
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
+    const bool hadCountIn = transport.countInRemaining() > 0;
+    // Count-in and punch boundaries can cut a gap exactly like an ordinary
+    // buffer. Advancing them here neither renders plug-ins nor fills scratch.
+    while (frames > 0) {
+        const auto [count, punch, window] = recordingDriverSlice(frames, timing, transport, captureRecording);
+        if (captureRecording) {
+            AudioIo missing;
+            missing.frames = count;
+            missing.streamTimeSamples = streamStart;
+            session_.recording_->captureDropout(missing, transport, punch, window,
+                                                timing ? &timing->tempo : nullptr, graph_.generation());
+        }
+        transport.advance(count);
+        streamStart += count;
+        frames -= count;
+    }
+    if (hadCountIn && transport.countInRemaining() == 0)
+        session_.countInTail_ = false;
+    session_.playbackRunning_.store(transport.playing(), std::memory_order_release);
+    session_.publishDriverClock();
+}
+
 void Session::process(const AudioIo& io) noexcept {
     auto block = beginRender();
     (void)block.process(io);
+}
+
+void Session::processDropout(std::int64_t streamStart, std::int32_t frames) noexcept {
+    auto block = beginRender();
+    block.processDropout(streamStart, frames);
 }
 
 bool Session::postLaunchGesture(std::span<const LaunchRequest> requests) noexcept {

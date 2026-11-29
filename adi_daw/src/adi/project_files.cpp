@@ -781,8 +781,18 @@ void clearBackupMarkers(SQLite::Database& database) {
                   "('backup_origin','backup_created_utc','backup_source','backup_utc','backup_collision')");
 }
 
-void verifyBackupImage(SQLite::Database& database) {
-    SQLite::Statement check(database, "PRAGMA quick_check(1)");
+void verifyBackupImage(const fs::path& staged, std::stop_token stop) {
+    SQLite::Database database(media::pathUtf8(staged), SQLite::OPEN_READONLY);
+    sqlite3_progress_handler(database.getHandle(), 10000, [](void* token) {
+        return static_cast<const std::stop_token*>(token)->stop_requested() ? 1 : 0;
+    }, &stop);
+    // Full checks also compare secondary index entries with their tables.
+    // Stay below the measured scan cost on dense journals and locator tables.
+    constexpr std::int64_t kFullBackupCheckBytes = 4 * 1024 * 1024;
+    const auto pageSize = database.execAndGet("PRAGMA page_size").getInt64();
+    const auto pageCount = database.execAndGet("PRAGMA page_count").getInt64();
+    const bool checkIndices = pageSize > 0 && pageCount <= kFullBackupCheckBytes / pageSize;
+    SQLite::Statement check(database, checkIndices ? "PRAGMA integrity_check(1)" : "PRAGMA quick_check(1)");
     if (!check.executeStep() || check.getColumn(0).getString() != "ok" || check.executeStep())
         throw std::runtime_error("the project copy failed its SQLite integrity check");
 }
@@ -799,7 +809,6 @@ void stampBackupImage(SQLite::Database& database, const BackupImageStamp& metada
     stamp.bind(5, std::to_string(metadata.collisionIndex.value_or(0)));
     stamp.exec();
     finish.commit();
-    verifyBackupImage(database);
 }
 
 std::optional<BackupImageStamp> readBackupStamp(SQLite::Database& database) {
@@ -916,7 +925,7 @@ StoreFileResult Store::writeProjectBackup(const fs::path& project, std::int64_t 
                 [&](SQLite::Database& destination) {
                     backUpDatabase(destination, source->db(), stop);
                     stampBackupImage(destination, {media::pathUtf8(project.filename()), createdUtc, number - 1});
-                }, stop);
+                }, stop, {}, nullptr, StoreCopyPolicy::preserve, true);
             if (copied.ok || fs::symlink_status(target).type() == fs::file_type::not_found) return copied;
         }
         return {false, "could not reserve a name for the project backup", {}};
@@ -1004,8 +1013,7 @@ StoreFileResult Store::restoreProjectBackup(const fs::path& project, const fs::p
                 StoreFileCollision::Fail, StoreSaveKind::copy, [&](SQLite::Database& destination) {
                     backUpDatabase(destination, source->db(), stop);
                     clearBackupMarkers(destination);
-                    verifyBackupImage(destination);
-                }, stop);
+                }, stop, {}, nullptr, StoreCopyPolicy::preserve, true);
             if (copied.ok) restored = target;
             if (copied.ok || fs::symlink_status(target).type() == fs::file_type::not_found) return copied;
         }
@@ -1132,7 +1140,7 @@ Store::CopyState Store::saveCopyImpl(const std::filesystem::path& output, StoreF
 Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& sourceFolder,
     const std::shared_ptr<media::ProjectFileLease>& sourceLease, int major, StoreFileCollision collision, StoreSaveKind kind,
     const std::function<void(SQLite::Database&)>& snapshot, std::stop_token stop, const StoreFileSave::Progress& progress,
-    const StoreFileSave* pending, StoreCopyPolicy copyPolicy) {
+    const StoreFileSave* pending, StoreCopyPolicy copyPolicy, bool verifyBackup) {
     try {
         checkSaveCancellation(stop);
         const auto target = saveDestination(output, sourceLease, collision);
@@ -1176,8 +1184,6 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
                     stampBackupImage(destination, *pending->data_->backup);
                 else if (pending || sharing || kind == StoreSaveKind::sessionCopy)
                     clearBackupMarkers(destination);
-                if (pending && pending->data_->recoveringBackup)
-                    verifyBackupImage(destination);
             }
             if (copyPolicy == StoreCopyPolicy::share) {
                 Store stagedStore(std::move(database), staged, false, {});
@@ -1201,6 +1207,10 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
                 destination.exec("PRAGMA wal_checkpoint(TRUNCATE)");
                 destination.exec("PRAGMA journal_mode=DELETE");
             }
+        }
+        if (verifyBackup || (pending && (pending->data_->backup || pending->data_->recoveringBackup))) {
+            checkSaveCancellation(stop);
+            verifyBackupImage(staged, stop);
         }
         if (progress) progress({StoreSavePhase::publishing});
         checkSaveCancellation(stop);
