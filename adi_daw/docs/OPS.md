@@ -600,14 +600,26 @@ updating in place without cascading children; clearing retains extensions.
 links. Legacy captured create payloads remain readable. No unknown child-table
 capture is claimed.
 
-The clip.setFades payload is {id,in?:{ticks?,startTicks?,curve?,tension?},out?:{...}}.
+The clip.setFades payload is {id,in?:{ticks?,startTicks?,curve?,tension?,source?},out?:{...}}.
 It is audio-only; ticks are nonnegative and no longer than the clip's musical
 span, curve is 0..5, tension is finite [-1,1] or null for legacy arithmetic.
 The two distances are inward from each side's clip edge. `ticks` locates the
 peak, and `startTicks` locates the zero-gain handle. A positive `startTicks`
 must precede its peak, and a zero or omitted value puts it at the clip edge.
+An explicit `source {base, begin, end}` supplies captured source endpoints in
+Warp ticks (`base=0`) or unwarped nanoseconds (`base=1`). This gives prepared
+manual fades and paired overlap fades a common position while retaining each
+clip's source clock. A source interval replaces the `startTicks` field.
 Each selected side must set at least one known field. Both sides are one edit;
 its inverse captures native fields and the full typed details row or absence.
+
+Manual fade commands prepare one batch across the selected audio clips.
+Lengths can be equal, graded by the clips' times, proportional to each clip,
+or fitted to the pointer or next clip. Shift chooses chronological grading.
+Crossfade uses real overlap on one track and lane and aligns both ramps to the
+same available interval. It reports when clips only touch. Copy carries both
+fades and their curve settings. Paste, per-side removal, and Repeat each use
+one Undo step when they change stored fades.
 
 The clip.split op and its captured inverse clip.join take {id,changes}:
 full typed before/after rows, never ambient ID allocation. One cut creates one

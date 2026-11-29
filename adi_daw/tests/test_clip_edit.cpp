@@ -3,6 +3,7 @@
 #include "adi/engine/clip_fade.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/edit_plan.hpp"
+#include "adi/fade_commands.hpp"
 #include "adi/blob.hpp"
 #include "adi/digest.hpp"
 #include "adi/engine/automation.hpp"
@@ -193,6 +194,135 @@ void refusalAndCurves() {
     check(p.fade({{"id",7},{"in",{{"ticks",8000000},{"curve",5},{"tension",0.5}}}}),"linear clip fade bound integrates variable tempo");
     check(!p.fade({{"id",7},{"in",{{"ticks",9000000}}}}),"linear clip fade refuses length beyond integrated span");
 }
+void manualFadeCommands() {
+    using namespace adi::clip_edit;
+    constexpr auto q = textproj::kPPQ;
+    Project p;
+    auto &store = *p.store;
+    auto &db = store.db();
+    db.exec("DELETE FROM clips; INSERT INTO tracks(id,kind,name) VALUES(22,'audio','Other')");
+    SQLite::Statement clip(db, "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(?,?,'audio',?,?)");
+    const auto add = [&](std::int64_t id, std::int64_t track, std::int64_t at, std::int64_t span) {
+        clip.bind(1, id); clip.bind(2, track); clip.bind(3, at); clip.bind(4, span);
+        clip.exec(); clip.reset();
+    };
+    add(40, 21, 0, 8 * q);
+    add(41, 21, 4 * q, 4 * q);
+    add(42, 22, 4 * q, 2 * q);
+    add(43, 22, 12 * q, 5 * q);
+    const auto fade = [&](std::int64_t id, bool in) {
+        SQLite::Statement read(db, in ? "SELECT fade_in_ticks FROM clips WHERE id=?" : "SELECT fade_out_ticks FROM clips WHERE id=?");
+        read.bind(1, id);
+        return read.executeStep() ? read.getColumn(0).getInt64() : std::int64_t{-1};
+    };
+    const auto command = [&](const PreparedEdit &edit) {
+        const auto result = commitPrepared(store, edit);
+        if (!result.ok) std::printf("  fade command: %s\n", result.error.c_str());
+        return result.ok;
+    };
+    const std::array<std::int64_t, 5> selection{43, 42, 40, 41, 41};
+    FadeSideEdit side;
+    side.length = TimePoint{0, q};
+    FadeChange change;
+    change.in = side;
+    const auto before = digestProject(store).text;
+    check(command(prepareSetFades(store, selection, change)) && fade(40, true) == q && fade(41, true) == q &&
+              fade(42, true) == q && fade(43, true) == q &&
+              db.execAndGet("SELECT fade_in_curve FROM clips WHERE id=40").getInt() == 4,
+          "plain fade sharing applies the same length and a smooth curve on every selected audio clip");
+    const auto after = digestProject(store).text;
+    History history(store);
+    check(prepareSetFades(store, selection, change).requests.empty() && history.nextUndo() &&
+              history.nextUndo()->opCount == 4 && history.undo().ok && digestProject(store).text == before &&
+              history.redo().ok && digestProject(store).text == after && history.undo().ok,
+          "duplicate picks change one side once, a no-op adds nothing, and one Undo restores all clip rows");
+
+    change.in->length = TimePoint{0, 3 * q};
+    change.relation = FadeRelation::ToNextClip;
+    change.shift = true;
+    check(command(prepareSetFades(store, selection, change)) && fade(40, true) == q &&
+              fade(41, true) == 5 * q / 3 && fade(42, true) == 5 * q / 3 && fade(43, true) == 3 * q,
+          "Shift forces chronological grading across tracks, with ties getting the same length");
+    check(history.undo().ok, "undo graded length");
+
+    change.shift = false;
+    change.relation = FadeRelation::SameShare;
+    change.in->length = TimePoint{0, q};
+    check(!prepareSetFades(store, selection, change, 9999).ok && command(prepareSetFades(store, selection, change, 40)) &&
+              fade(40, true) == q && fade(41, true) == q / 2 && fade(42, true) == q / 4,
+          "Same Share uses the selected reference clip's fraction and validates its identity");
+    check(history.undo().ok, "undo fractional fades");
+
+    const std::array<std::int64_t, 2> tied{41, 42};
+    change.relation = FadeRelation::ToPointer;
+    change.pointer = TimePoint{0, 5 * q};
+    check(command(prepareSetFades(store, tied, change)) && fade(41, true) == q && fade(42, true) == q &&
+              fade(40, true) == 0, "fades to the pointer align on one absolute time and leave an unselected clip alone");
+    check(history.undo().ok, "undo the pointer fade");
+
+    const std::array<std::int64_t, 1> first{40}, last{43};
+    change.out = std::exchange(change.in, std::nullopt);
+    change.relation = FadeRelation::ToNextClip;
+    check(command(prepareSetFades(store, first, change)) && fade(40, false) == 4 * q &&
+              prepareSetFades(store, last, change).requests.empty(),
+          "To Next Clip uses the following clip on the same track and skips clips without a follower");
+    check(history.undo().ok, "undo fade to the next clip");
+
+    change.relation = FadeRelation::SameLength;
+    change.in = side;
+    change.in->start = TimePoint{0, q / 4};
+    change.in->curve = 5;
+    change.in->tension = 0.3;
+    change.out->length = TimePoint{0, q / 2};
+    const auto stale = prepareSetFades(store, first, change);
+    check(command(prepareSetFades(store, first, change)) && !commitPrepared(store, stale).ok,
+          "prepared fade edits cannot overwrite a newer head");
+    const auto copied = copyFades(store, 40);
+    check(copied.ok && command(preparePasteFades(store, tied, copied)) && fade(41, true) == q && fade(42, false) == q / 2 &&
+              db.execAndGet("SELECT in_tension FROM clip_playback_details WHERE clip_id=41").getDouble() == 0.3 &&
+              db.execAndGet("SELECT in_begin_ns FROM clip_playback_details WHERE clip_id=42").getInt64() == 125000000,
+          "copy/paste keeps both fades, independent handles, and the curve and tension");
+    check(command(prepareRemoveFades(store, tied, FadeEdge::In)) && fade(41, true) == 0 && fade(41, false) == q / 2 &&
+              history.undo().ok && fade(41, true) == q,
+          "Remove Fade In leaves Fade Out intact and the whole removal is one step");
+    check(command(prepareRepeatFade(store, last, change)) && fade(43, true) == q && fade(43, false) == q / 2,
+          "Repeat Fade applies the saved change to a different selection");
+    change.onlyWithoutFades = true;
+    check(prepareSetFades(store, selection, change).requests.empty(), "only clips without fades skips previously faded clips");
+}
+
+void manualCrossfades() {
+    using namespace adi::clip_edit;
+    constexpr auto q = textproj::kPPQ;
+    Project p;
+    auto &store = *p.store;
+    auto &db = store.db();
+    db.exec("DELETE FROM clips; INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES"
+            "(40,21,'audio',0,23063040),(41,21,'audio',23063040,23063040)");
+    const std::array<std::int64_t, 2> pair{41, 40};
+    const auto touching = prepareCrossfade(store, pair);
+    check(!touching.ok && touching.error.find("only touch") != std::string::npos && !History(store).canUndo(),
+          "touching clips are diagnosed without manufacturing two separate edge fades");
+    db.exec("UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,pos_ns=1000000000,length_ns=2000000000 WHERE id=41");
+    const auto before = digestProject(store).text;
+    const auto crossfade = prepareCrossfade(store, pair, TimePoint{0, 8 * q});
+    const auto committed = commitPrepared(store, crossfade);
+    check(committed.ok && db.execAndGet("SELECT out_begin_ns FROM clip_playback_details WHERE clip_id=40").getInt64() == 1000000000 &&
+              db.execAndGet("SELECT out_end_ns FROM clip_playback_details WHERE clip_id=40").getInt64() == 2000000000 &&
+              db.execAndGet("SELECT in_begin_ns FROM clip_playback_details WHERE clip_id=41").getInt64() == 0 &&
+              db.execAndGet("SELECT in_end_ns FROM clip_playback_details WHERE clip_id=41").getInt64() == 1000000000,
+          "the two native ramps align and a longer request clamps to the real mixed-clock overlap");
+    const auto after = digestProject(store).text;
+    History history(store);
+    check(history.nextUndo() && history.nextUndo()->opCount == 2 && history.undo().ok && digestProject(store).text == before &&
+              history.redo().ok && digestProject(store).text == after && history.undo().ok,
+          "one Undo and Redo restores both source intervals exactly");
+    const auto shorter = prepareCrossfade(store, pair, TimePoint{1, 250000000}, 1);
+    check(commitPrepared(store, shorter).ok && db.execAndGet("SELECT out_begin_ns FROM clip_playback_details WHERE clip_id=40").getInt64() == 1375000000 &&
+              db.execAndGet("SELECT in_end_ns FROM clip_playback_details WHERE clip_id=41").getInt64() == 625000000,
+          "a shorter fade shares the same interval inside the overlap at both clip origins");
+}
+
 void independentFadeHandles() {
     constexpr std::int64_t q=5765760;
     Project p;auto& db=p.store->db();
@@ -1657,4 +1787,4 @@ void groupedSplits() {
 }
 } // namespace
 
-int main(){try{nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();clipboardAndSplits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

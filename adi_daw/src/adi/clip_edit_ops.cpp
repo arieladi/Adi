@@ -20,14 +20,16 @@ constexpr std::array<const char*,2> sides={"in","out"};
 constexpr std::array<const char*,2> tickColumns={"fade_in_ticks","fade_out_ticks"};
 constexpr std::array<const char*,2> curveColumns={"fade_in_curve","fade_out_curve"};
 constexpr std::array<const char*,2> tensionColumns={"in_tension","out_tension"};
-struct FadeTarget {std::int64_t id=0,span=0;std::array<std::int64_t,2> ticks{},curves{};};
+struct FadeTarget {std::int64_t id=0,span=0;std::array<std::int64_t,2> ticks{},curves{};bool warp=false;};
 FadeTarget target(OpContext& context,const Payload& payload,bool needSpan) {
     FadeTarget result;result.id=detail::signedInteger(payload.at("id"));
-    SQLite::Statement st(context.db,"SELECT kind,time_base,pos_ns,length_ticks,length_ns,fade_in_ticks,fade_out_ticks,fade_in_curve,fade_out_curve FROM clips WHERE id=?");
+    SQLite::Statement st(context.db,"SELECT kind,time_base,pos_ns,length_ticks,length_ns,fade_in_ticks,fade_out_ticks,"
+        "fade_in_curve,fade_out_curve,COALESCE(a.warp_enabled,0) FROM clips c LEFT JOIN audio_clips a ON c.id=a.clip_id WHERE c.id=?");
     st.bind(1,result.id);
     if(!st.executeStep() || st.getColumn(0).getString()!="audio")throw std::runtime_error("fade target must be an existing audio clip");
     result.ticks={st.getColumn(5).getInt64(),st.getColumn(6).getInt64()};
     result.curves={st.getColumn(7).getInt64(),st.getColumn(8).getInt64()};
+    result.warp=st.getColumn(9).getInt()!=0;
     if(!needSpan)return result;
     if(st.getColumn(1).getInt64()==0) {
         if(st.getColumn(3).isNull())throw std::runtime_error("fade needs a finite clip length");
@@ -57,6 +59,17 @@ FadeTarget target(OpContext& context,const Payload& payload,bool needSpan) {
 const Payload& selected(const Payload& payload) {
     return payload.contains("_restore")?payload.at("_restore").at("sides"):payload;
 }
+void writeFadeDomain(SQLite::Database& db,std::int64_t id,std::size_t side,bool warp,
+                     std::int64_t first,std::int64_t last) {
+    if(first<0 || last<=first)throw std::runtime_error("fade handles have no extent in the source clock");
+    const std::string table=warp?"clip_warp_fade_domains":"clip_playback_details";
+    const std::string suffix=warp?"_ticks":"_ns";
+    const std::string prefix=sides[side];
+    const std::string begin=prefix+"_begin"+suffix,end=prefix+"_end"+suffix;
+    SQLite::Statement update(db,"INSERT INTO "+table+"(clip_id,"+begin+","+end+") VALUES(?,?,?) "
+        "ON CONFLICT(clip_id) DO UPDATE SET "+begin+"=excluded."+begin+","+end+"=excluded."+end);
+    update.bind(1,id);update.bind(2,first);update.bind(3,last);update.exec();
+}
 void pinFadeDomain(OpContext& context,std::int64_t id,std::size_t side,std::int64_t peak,std::int64_t zero) {
     SQLite::Statement clip(context.db,
         "SELECT c.time_base,c.pos_ticks,c.length_ticks,c.pos_ns,c.length_ns,c.content_offset_ticks,"
@@ -85,14 +98,7 @@ void pinFadeDomain(OpContext& context,std::int64_t id,std::size_t side,std::int6
     };
     const auto first=sourceTime(side==0?zero:span-peak);
     const auto last=sourceTime(side==0?peak:span-zero);
-    if(first<0 || last<=first)throw std::runtime_error("fade handles have no extent in the source clock");
-    const std::string table=warp?"clip_warp_fade_domains":"clip_playback_details";
-    const std::string suffix=warp?"_ticks":"_ns";
-    const std::string prefix=sides[side];
-    const std::string begin=prefix+"_begin"+suffix,end=prefix+"_end"+suffix;
-    SQLite::Statement update(context.db,"INSERT INTO "+table+"(clip_id,"+begin+","+end+") VALUES(?,?,?) "
-        "ON CONFLICT(clip_id) DO UPDATE SET "+begin+"=excluded."+begin+","+end+"=excluded."+end);
-    update.bind(1,id);update.bind(2,first);update.bind(3,last);update.exec();
+    writeFadeDomain(context.db,id,side,warp,first,last);
 }
 bool fadeInverse(OpContext& context,const Payload& payload,Payload& inverse,std::string& error) {
     try {
@@ -121,10 +127,11 @@ bool fadeApply(OpContext& context,const Payload& payload,std::string& error) {
         const auto& edits=selected(payload);bool any=false;
         for(std::size_t side=0;side<sides.size();++side)if(edits.contains(sides[side])) {
             const auto& edit=edits.at(sides[side]);
-            if(!edit.is_object() || (!edit.contains("ticks") && !edit.contains("startTicks") && !edit.contains("curve") && !edit.contains("tension")))
-                throw std::runtime_error("fade side needs ticks, startTicks, curve or tension");
+            const auto source=edit.find("source");
+            if(!edit.is_object() || (!edit.contains("ticks") && !edit.contains("startTicks") && !edit.contains("curve") && !edit.contains("tension") && source==edit.end()))
+                throw std::runtime_error("fade side needs ticks, startTicks, curve, tension or a source interval");
             for(auto it=edit.begin();it!=edit.end();++it)
-                if(it.key()!="ticks" && it.key()!="startTicks" && it.key()!="curve" && it.key()!="tension")throw std::runtime_error("unknown fade field");
+                if(it.key()!="ticks" && it.key()!="startTicks" && it.key()!="curve" && it.key()!="tension" && it.key()!="source")throw std::runtime_error("unknown fade field");
             const auto ticks=edit.contains("ticks")?detail::signedInteger(edit.at("ticks")):clip.ticks[side];
             const auto start=edit.contains("startTicks")?detail::signedInteger(edit.at("startTicks")):0;
             const auto curve=edit.contains("curve")?detail::signedInteger(edit.at("curve")):clip.curves[side];
@@ -145,7 +152,13 @@ bool fadeApply(OpContext& context,const Payload& payload,std::string& error) {
                 reset.bind(1,clip.id);reset.exec();
                 SQLite::Statement resetWarp(context.db,"UPDATE clip_warp_fade_domains SET "+prefix+"_begin_ticks=NULL,"+prefix+"_end_ticks=NULL WHERE clip_id=?");
                 resetWarp.bind(1,clip.id);resetWarp.exec();
-                if(start>0)pinFadeDomain(context,clip.id,side,ticks,start);
+                if(source!=edit.end()) {
+                    if(!source->is_object() || source->size()!=3 || edit.contains("startTicks") ||
+                        detail::signedInteger(source->at("base"))!=(clip.warp?0:1))
+                        throw std::runtime_error("fade source clock does not match its audio clip");
+                    writeFadeDomain(context.db,clip.id,side,clip.warp,detail::signedInteger(source->at("begin")),
+                                    detail::signedInteger(source->at("end")));
+                } else if(start>0)pinFadeDomain(context,clip.id,side,ticks,start);
             }
             if(!restoring && edit.contains("tension")) {
                 SQLite::Statement insert(context.db,"INSERT OR IGNORE INTO clip_playback_details(clip_id) VALUES(?)");insert.bind(1,clip.id);insert.exec();
