@@ -367,9 +367,9 @@ LinkFrame captured(std::int64_t audible, bool playing = true, double tempo = 120
     frame.hasLaunchTime = true; frame.launchMicros = audible;
     return frame;
 }
-std::unique_ptr<LinkSession> participant() {
+std::unique_ptr<LinkSession> participant(double tempo = 120) {
     std::string error;
-    auto result = LinkSession::create(120, error);
+    auto result = LinkSession::create(tempo, error);
     if (!result) throw std::runtime_error(error);
     return result;
 }
@@ -2172,12 +2172,44 @@ void fractionalPerformedRepair() {
           "both realtime slices and private map adoption preserve the device, persisted tempo and journal");
 }
 
-enum class AuthoredRestoreCase { Oversized, Locate, Stop };
+enum class AuthoredRestoreCase { Oversized, Locate, Stop, SdkRejoin };
 
 void authoredRestoreBeforeFirstSlice(AuthoredRestoreCase test) {
     const Content content{.loop=std::nullopt,.warpMode="complex",.signedRetrySource=true};
     Project actual(Precision::Float64,120,content), reference(Precision::Float64,120,content);
-    auto local=participant();
+    auto remote=test==AuthoredRestoreCase::SdkRejoin ? participant(140) : nullptr;
+    auto local=participant(remote ? 140 : 120);
+    const auto inspect = [](LinkSession& sdk,std::int64_t when,const LinkCommand& command=LinkCommand{}) {
+        audio::CallbackScope scope;
+        return sdk.process({when,0,4},command);
+    };
+    const auto waitForBoth = [&](std::optional<double> tempo,bool playing,std::int64_t until) {
+        LinkFrame here,there;
+        do {
+            const auto now=local->clockMicros();
+            here=inspect(*local,now);
+            there=inspect(*remote,now);
+            if (here.valid && there.valid && here.enabled && there.enabled && here.peers==1 && there.peers==1 &&
+                (!tempo || (std::abs(here.tempo-*tempo)<.001 && std::abs(there.tempo-*tempo)<.001)) &&
+                (!playing || (here.requestedPlaying && there.requestedPlaying))) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        } while (local->clockMicros()<until);
+        std::printf("Peer setup before deadline: raw BPM %.12f/%.12f, peers %zu/%zu, rolling %d/%d\n",
+                    here.tempo,there.tempo,static_cast<std::size_t>(here.peers),static_cast<std::size_t>(there.peers),
+                    here.requestedPlaying,there.requestedPlaying);
+        return false;
+    };
+    if (remote) {
+        if (!local->enableStartStopSync(true) || !remote->enableStartStopSync(true) ||
+            !local->enable(true) || !remote->enable(true)) throw std::runtime_error("open genuine Link peers at 140");
+        if (!waitForBoth(140,false,local->clockMicros()+8000000))
+            throw std::runtime_error("both genuine SDK peers did not discover at shared 140");
+        LinkCommand play;
+        play.transport=LinkTransport::Play;
+        (void)inspect(*local,local->clockMicros(),play);
+        if (!waitForBoth(140,true,local->clockMicros()+8000000))
+            throw std::runtime_error("shared 140 did not settle its initial Play");
+    }
     LinkPlayback adapter(actual.session,*local);
     Buffer output(Precision::Float64), expected(Precision::Float64);
     constexpr auto change=188*blockSize;
@@ -2227,6 +2259,23 @@ void authoredRestoreBeforeFirstSlice(AuthoredRestoreCase test) {
           "the actual played Complex graph is on its performed 140 clock and original held MIDI voice");
 
     if (!local->enable(false)) throw std::runtime_error("disable the actual Link SDK adapter");
+    if (remote) {
+        // Discovery changes asynchronously. Witness departure before starting
+        // the two-second restore clock so re-enable requires a real rejoin.
+        const auto departureDeadline=local->clockMicros()+8000000;
+        bool departed=false;
+        do {
+            const auto now=local->clockMicros();
+            const auto here=inspect(*local,now);
+            const auto there=inspect(*remote,now);
+            departed=here.valid && there.valid && !here.enabled && there.enabled && there.peers==0;
+            if (departed) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        } while (local->clockMicros()<departureDeadline);
+        if (!departed) throw std::runtime_error("the real remote SDK did not observe the local departure");
+        actual.prime();
+        reference.prime();
+    }
     const auto nativeSlice = [&](const AudioIo& io,const LinkCommand& command = {}) {
         audio::CallbackScope scope;
         return adapter.process(io,{local->clockMicros(),hardwareDelay,4},command);
@@ -2238,7 +2287,7 @@ void authoredRestoreBeforeFirstSlice(AuthoredRestoreCase test) {
         reference.session.transport().play(false);
     }
     const auto disabled=nativeSlice(output.io,disableCommand);
-    reference.prime();
+    if (!remote) reference.prime();
     referenceSlice();
     const auto restore=disabled.preparation;
     if (!disabled.valid || disabled.frame.enabled || !restore || restore.tempo ||
@@ -2295,11 +2344,74 @@ void authoredRestoreBeforeFirstSlice(AuthoredRestoreCase test) {
     if (!actual.session.readDriverClock(held) || !held.playing) throw std::runtime_error("capture the rolling physical sample");
     const auto prepared=adapter.prepare(*actual.store,restore,local->clockMicros());
     const auto* receipt=LinkPlaybackTestAccess::submitted(adapter);
-    check(prepared && receipt && receipt->state()==LinkFirstSlice::State::Waiting &&
+    const auto nominated=actual.session.graph().stats();
+    Session::DriverClock afterPrepare{};
+    const bool privateNomination=!remote ||
+        (nominated.published==oldStats.published+1 && nominated.blocks==oldStats.blocks &&
+         nominated.historyCarried==oldStats.historyCarried && actual.session.readDriverClock(afterPrepare) &&
+         afterPrepare.sample==held.sample && afterPrepare.revision==held.revision &&
+         afterPrepare.streamedFrames==held.streamedFrames);
+    check(prepared && privateNomination && receipt && receipt->state()==LinkFirstSlice::State::Waiting &&
           actual.session.spec().externalTempoBpm==140 && actual.session.clips()==oldClips &&
           actual.session.graph().stats().swaps==oldStats.swaps && heldMidi(),
           "successful rolling restoration remains private until a valid disabled slice is heard");
     if (!prepared) throw std::runtime_error("prepare the actual authored restoration: "+actual.session.error());
+    if (remote) {
+        actual.prime();
+        reference.prime();
+        std::int64_t expectedCut=0;
+        { const auto history=reference.session.beginRender(); expectedCut=history.tick(); }
+        const auto expires=restore.capturedMicros+maximumLinkPreparationAge;
+        if (!local->enable(true) || !waitForBoth(std::nullopt,false,expires-10000))
+            throw std::runtime_error("both genuine SDK participants failed to rediscover before restore expiry");
+        LinkCommand newerTempo;
+        newerTempo.tempo=160;
+        newerTempo.transport=LinkTransport::Play;
+        const auto remote160=inspect(*remote,remote->clockMicros(),newerTempo);
+        if (!remote160.valid || remote160.tempo!=160 ||
+            !waitForBoth(160,true,expires-10000))
+            throw std::runtime_error("genuine remote 160 did not converge before restoration expiry");
+        Audit audit;
+        const auto newer=nativeSlice(output.io);
+        referenceSlice();
+        const auto fresh=newer.preparation;
+        const auto stats=actual.session.graph().stats();
+        const auto age=newer.frame.capturedMicros.value_or(0)-restore.capturedMicros;
+        std::printf("Real SDK restore supersession: age %lld us, raw %.12f BPM, selected %.12f BPM, receipt %d\n",
+                    static_cast<long long>(age),newer.frame.tempo,fresh.tempo.value_or(0),
+                    receipt ? static_cast<int>(receipt->state()) : -1);
+        check(newer.valid && age>=0 && age<=maximumLinkPreparationAge && newer.frame.enabled &&
+              newer.frame.peers==1 && newer.frame.tempo==160 && newer.frame.startStopSync && newer.frame.requestedPlaying &&
+              !newer.stopped && newer.frame.capturedMicros &&
+              newer.frame.audibleMicros-*newer.frame.capturedMicros==hardwareDelay+microsForFrames(2048) &&
+              fresh && fresh.tempo && std::abs(*fresh.tempo-160)<=.801 && fresh.serial!=restore.serial &&
+              fresh.generation==restore.generation && fresh.boundaryTick==expectedCut && signedStereo() && heldMidi() &&
+              instrument->last.bpm==140 && audit.clean() && actual.session.spec().externalTempoBpm==140 &&
+              stats.swaps==oldStats.swaps && stats.historyCarried==oldStats.historyCarried &&
+              (!receipt || receipt->state()==LinkFirstSlice::State::Rejected),
+              "real peer 160 before any restored slice keeps exact old signed stereo and leaves the restoration unheard");
+        if (!fresh || !fresh.tempo || !adapter.prepare(*actual.store,fresh,local->clockMicros()) ||
+            !reference.session.setExternalTempoAt(*reference.store,fresh.tempo,expectedCut))
+            throw std::runtime_error("prepare the fresh peer and independent performed control");
+        actual.prime();
+        reference.prime();
+        const auto heard=nativeSlice(output.io);
+        referenceSlice();
+        check(heard.valid && signedStereo() && heldMidi() && instrument->last.bpm==*fresh.tempo,
+              "fresh physical 160 agrees with independent signed stereo and the same held MIDI");
+        {
+            auto history=actual.session.beginRender();
+            check(history.bpmAtTick(restore.boundaryTick)==140 && history.bpmAtTick(expectedCut-1)==140 &&
+                  history.bpmAtTick(expectedCut)==*fresh.tempo && history.sampleAtTick(expectedCut)==held.sample,
+                  "the 160 history retains the actual heard 140 and excludes the unheard 120 restoration");
+        }
+        (void)local->enable(false);
+        (void)remote->enable(false);
+
+        check(actual.unchanged() && reference.unchanged() && actual.sqlOnCallback==0 && reference.sqlOnCallback==0,
+              "restoration and peer election leave the authored Store and journal unchanged");
+        return;
+    }
 
     constexpr auto rejectedFrames=blockSize+1;
     std::array<double,2*rejectedFrames> oversized{};
@@ -2601,6 +2713,11 @@ void peers() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--authored-restore-peers") {
+            authoredRestoreBeforeFirstSlice(AuthoredRestoreCase::SdkRejoin);
+            std::printf("%d checks, %d failures\n",checks,failures);
+            return failures ? 1 : 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--authored-restore") {
             authoredRestoresBeforeFirstSlice();
             std::printf("%d checks, %d failures\n",checks,failures);
@@ -2651,6 +2768,7 @@ int main(int argc, char** argv) {
         performedHistoryLoopRepair(); backwardSeekRepair(); fractionalPerformedRepair(); fractionalPerformedPrefixPhase();
         if (argc == 2 && std::string_view(argv[1]) == "--peers") {
             retainedSdkPeers();
+            authoredRestoreBeforeFirstSlice(AuthoredRestoreCase::SdkRejoin);
             peers();
         }
     } catch (const std::exception& error) {
