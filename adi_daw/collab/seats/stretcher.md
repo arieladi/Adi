@@ -2,6 +2,7 @@ Codex took the stretcher seat on 27 November 2026.
 
 ## Still unbuilt
 
+- The Warp comparison still needs the actual Live 12 files, paired Release playback CPU and physical latency receipts. The exact benchmark commit is in its headless Windows MSVC `/WX` run. The ADI files and their unpaired measurements are below.
 - Production R3 handover for a continuing Session run under arbitrary tempo. Long R3 Legato can inherit Follow from an exact fixed-clock resident native raw loop or a fully retained checked native paged loop on an explicit None or Quarter grid. Other outgoing clocks and broader tempo-scene handovers still need proof. One exact forward Complex loop can now inherit phase into a 90 BPM Scene with a fully retained 18,667-frame target and matched adopted track delays. The tested raw-to-new-Complex two-track cuts commit on their actual bounded worker pages and adopted compensation, including the measured rounded samples, the paired saved Stop and an active paged No Stop under the adopted two-track overlay. Two disjoint aligned one-shot Linked cues can now share one fixed-clock callback. Direct immediate presses and Repeat require the cue pages to be ready at the due callback. A cold retry of the exact same Link packet can keep the existing forward native Complex worker in an unlooped Arrangement. It checks the actual opened WAV revision, selected path, Store preimage, graph, format and rolling transport before reuse. A matching authored Arrangement can now prepare that retained retry without touching the playing graph, then repeat those authority checks and the Link intent immediately before publication. Returning to the already-heard clock now revokes a pending tempo even when no new preparation is needed. Direct prepared Warp binds its input WAV hash and reader to the queued revision. Converted backing, mixed Session banks and general continuing worker reuse still need their own proof. The rolling no-loop owner now primes the actual compensated page. The retained plain Arrangement Link retry now checks the captured driver block before reserving its audible pages or selecting its clock. A rejected offer preserves the actual old graph, and owner history advances only after playback acknowledges the selected slice. The first owner attempt can now privately prepare the same direct native Arrangement path when the saved project has no brace or punch and the recording owner is idle. A rolling authored restoration now elects on a still-disabled valid capture and revokes a stale packet after Locate. A native SDK rejoin also withdrew the unheard restoration under a real newer capture. One plain Scene with up to two dormant saved resident raw Triggers can now share the captured Link election with its Arrangement. Preexisting launcher requests retain the old Quarter. One fully retained native raw paged Trigger with Start at frame zero can also share the election after the opened WAV and saved source image agree through publication. One active resident raw Trigger can keep physical phase through the elected callback. In one plain Scene, two independently routed Start-zero resident raw slots support either or both active Triggers when the full slice fits before every active End and the ingress is clear. One active native paged raw run can also keep its original checked reader and physical phase when it retains the whole Start-zero source and the elected slice fits before End. One longer active native raw one-shot can also keep its phase when all pages needed for the elected callback have checked opened-source PCM. Its exact native lease can now include a saved nonzero physical Start while preserving the old-grid Stop if one is queued. A captured request that already observes the tested active resident Re-Pitch run now keeps the heard clock and queued Stop. It also keeps the heard clock when Launch status has advanced ahead of the completed physical callback. Coherent rolling or stopped idle captures can still use ordinary preparation. Fractional Re-Pitch handover, late ingress during ordinary preparation, other paged shapes, timed Scenes, and continuing R3 phase still need production coverage. The live Re-Pitch prototype now covers signed continuation, live region and loop changes, independent Arrangement changes, and rolling and held Link return. A real 48→96 kHz grant now preserves the projected run in the direct and supplied Link prototypes, including a benign owner replacement before the first device slice. Production still needs native SDK replay and compatible disposition for other valid grants and non-benign pending publications. The short, non-looping splice and exact driver cut are in a separate scratch experiment. A quiet-join proof alone still admits late attacks 185 and 387 frames from the reference. A production suffix needs exact source/run ownership and a whole-suffix timing and energy certificate ready a full logical block before the scene cut.
 - Arrangement streaming for reversed R3 outside exact steady unity at 44.1, 48, and 96 kHz with default R3 controls. A saved 44.1 or 48 kHz Complex reverse audition at an exact 5:4, 7:5, 6:5 or 4:5 ratio can use one or two adjacent pages. Complex Pro uses the same four proved apertures at default transpose and formant. The two-block source budget is 8,192 frames. The 5:4 prefix reaches 5,857 output frames and 7:5 reaches 6,622. The 6:5 prefix reaches 5,376 and 4:5 reaches 3,081. The widened 6:5 and 7:5 paths require round-to-nearest output hops. Its cold Play, stopped seeks and the tested short loop rollover match prepared stereo. Some native reverse routes, longer nonunity regions and changing-clock R3 reverse still need prepared playback. The one- and two-page short startup comparisons match exact prepared PCM and reduce measured startup time. Readiness across longer nonunity trajectories remains open. Forward native Beats and Texture loops now follow the tested internal tempo step across up to three certified laps, including saved nonzero Loop Begin and Trim. Longer dynamic loops request every middle-lap page in a complete bounded union. Eligible true-rate native WAV Arrangement loops can use nine or ten slots within the per-generation memory budget. Ordinary read-ahead stays at eight unless current audio already needs more. A certified short Arrangement clip can now use one rendered worker page for a raw union that exceeds the cache slots, within the 4,096-frame visible and sixteen-page raw bounds. Larger apertures and unproved lap geometry stay unadmitted. Saved Beats and Texture both have exact twelve-page waveform proofs. Reversed 96 kHz Complex and Complex Pro use prepared playback while general paced throughput is open. An exact unity terminal crop of up to 4,096 frames across two pages can now switch to the separately prepared native pair on a plain default Session graph, after a checked owner exchange. A matching 96 kHz 5:4 Complex or Complex Pro terminal across two pages has the same exchange for up to 1,259 output frames from 8,192 raw frames. Both Complex modes can also exchange a natural terminal contained in one native page under the same unity and 5:4 bounds. The same 8,192 raw frames provide a 1,769-frame terminal for exact 7:5 in either mode. At 6:5 the same checked exchange now admits an exact 1,024-frame terminal in both modes. At exact 4:5 the optional owner uses a third 4,096-frame input and admits a 2,560-frame natural terminal. The ordinary generic streaming threshold is unchanged. The same default driver, signed PCM, pending Stop and Back and held Arrangement MIDI survive that exchange in the tested scope. The existing 96 kHz unity Tones one-shot waits for its immediate required successor on a cold start. At an active transport loop’s exact callback-end wrap, it waits for the actual loop-head page. A straight Arrangement clip loop likewise leases its actual authored head at an exact callback-end wrap, unless the visible Trim ends there. Combined authored and transport loops use the actual next transport sample at the tested callback boundaries, including an exact tie. With 4,096 frames of track delay, the adoption gate now uses the actual history to select that head. Cold local Play checks the first audible clip-loop wrap before advancing for the tested 257, 512, 1,024, 2,048 and 4,096-frame grants. It renders the full 4,096-frame silent lead-in after admission. The tested 512-frame transport-only wrap and coincident clip wrap now wait for their actual song head on both cold Play and re-seek. Other delay geometries and Link start keep their existing policy. Forward R3 at steady ±3, ±1, and ±0.25 semitone still exceeds the measured local level and waveform bands on specific material despite close aggregate results. Reversed Complex and Complex Pro isolate the selected input across the tested prepared, unity and bounded 5:4 routes. The checked exact-96 kHz unity terminal also isolates saved Left and Right on one or two pages. At exact 5:4 both selected lanes are now admitted to 1,259 frames in either mode. Selected 7:5, 6:5 and 4:5 at 96 kHz still need their own saved proofs. Prepared Tones now uses the same saved input selection in either direction, and bounded unity Tones keeps exact signed PCM at all three rates.
 - Long native paged Warp Legato still needs exact admission for other Repeat schedules, Follow from unsupported outgoing clocks, clock-bank transitions, and nonintegral callback cases beyond four projected wraps outside the certified linked third-sample and bounded half-sample Re-Pitch laps. A resident native Re-Pitch loop can now Follow to a long paged Re-Pitch one-shot at the tested exact authored step and explicit Quarter grid. The forecast and cut require the same actual media bank, run and source clip. Other clocks and replacing banks remain outside that admission. Direct fixed-clock Re-Pitch with Fade now has exact compact admission. Exact cropped native one-shots and loops under None admit repeated End fades when the reset period covers each Fade. A sole stereo render track can carry a leased End sample across the callback boundary. The carry also works in the tested stored two-track bank with one faded run or with two simultaneous scheduled Re-Pitch carries. The paired form requires two separately certified requests and opened readers, with no older surviving tail. The tested scheduled Beats and Texture End Fades use a complete callback tail. The tested scheduled Re-Pitch one-shot can also reserve its actual unrolled Fade continuation before a natural End, after an initial gap or when the inherited first Fade reaches the actual crop. A sole zero-delay scheduled Beats or Texture track carries its held endpoint through the full tested Fade range. Exact mixed playback still needs the separate saved body resident. A separately arriving immediate StopTrack at the exact End of the tested stored solo Re-Pitch, Beats or Texture run can carry its last rendered settled stereo sample through a cold Fade, including the tested non-unit live gains. The same exact Stop works for either faded track in a stored zero-delay pair with an independent dry peer. Two exact immediate Stops can now carry both signed Fades together in that stored zero-delay bank. A winning immediate Stop All can do the same when both tracks carry the same actual broadcast request. A competing old tail, differing End, mixed winning commands, or natural End keeps the ordinary path. Other faded schedules and genuinely advancing cold tails remain open. For the tested scheduled Re-Pitch Trigger, the ordinary lookahead gives an already-listed complete tail priority over an unrelated page. The Stop stays timely if the tail itself is genuinely cold. Exact PCM for that cold dependency still needs prior residency. Held nonloop Repeat can lease five or six resets on a saved subdivision grid, including six exact ties at its cropped one-shot End and six restarts after exact silent gaps in the tested unfaded Re-Pitch schedules. A shortened inherited body can leave the first gap while the later saved body covers a full subdivision. The scheduled cropped Re-Pitch case also handles Fade when every endpoint tail stays in the due callback, including a complete inherited Fade followed by silence before six exact saved End ties or the tested one through four and six shorter saved bodies with their own Fade and silence. A stored unpaired single track can carry its final leased endpoint across that callback boundary when no previous tail competes. The tested one through six natural End resets are also exact under the certified flat clock. With a None grid it can also lease exact held resets at a saved Loop End and resume the ordinary Loop Begin after Release. Fixed subdivision repeats can lease before that Loop End and admit the tested exact saved, inherited and later ordinary End ties on the held grid. The tested two through six grid resets also admit one exact ordinary wrap before the first grid. Five and six resets also have exact two-, four-, and six-wrap proofs under the same fixed clock. The aligned R3 worker and the physical Linked, immediate, and scheduled native paths now admit exact integral laps on a certified flat clock. Known musical outgoing sources also support short native loops with up to four projected wraps.
@@ -588,12 +589,137 @@ Live 12.4 reference measurements are tracked under Readings owed.
 | TM-WT-04 and TM-TT-01 whole primary gate after PR #849 | Build exact merged `bc323b1cd` headless and run all five validators and `ctest -LE performance`. The chain includes the published libc++ fixture repair. | All 369 headless suites pass in 742.30 seconds. The complete streaming and prepared Warp, real-time alignment, external tempo, device, launch, Link and queue suites pass. All five validators pass. | Exact primary `bc323b1cd`. The exact newer companion `1f87ebebf` is building. The next primary whole gate follows it and uses the latest pushed primary head. |
 | TM-TT-01 elapsed raw fades and source offsets across one saved seam | Extend the Warp-off fixture with both sides of one Linear or Bézier boundary at 44.1, 48 and 96 kHz. Shift the held lead by two ticks so absolute End lies independently above its half frame while the relative fade width lies below. | Exact preceding stock fails all 36 new musical Fade In, Fade Out and offset checks. The adjacent elapsed clock passes 74 of 74 focused and 908 of 908 complete Clip Playback checks. All 20 literal-time controls and older step, held and marker cases pass. Strict native and 53-bit syntax pass. | Test coverage pushed on primary `51a7f2ac8` and companion `22135c8eb`. The engine change is already on both chains. Whole gates follow the current exact companion gate. |
 | TM-WT-04 exact #849 primary real Link peers | Relink the sealed `bc323b1cd` core with its exact test object after the complete headless gate. Exercise the pinned SDK peers and the performed-clock offsets. | Normal process priority passes all 407 checks. Re-Pitch and dry remain exact and Complex stays within 37 frames. Real election, withdrawal and restore supersession pass. A deprioritized replay during the companion build had one retry-admission timeout, recorded separately. | Same exact primary `bc323b1cd` as the 369-test gate. |
+| 29 November Warp comparison against Live 12 | Export exact matching four-bar musical spans from the seeded drums, bass and stereo mix in Re-Pitch, Beats and Complex Pro. Use the real ADI queue, an independent varispeed oracle and a separate driver receipt. | All 54 ADI cycles land at the independent frame count. Re-Pitch has zero diagnostic integer lag on 36 channels and a worst labelled-window pitch error of 0.03570 cents. The detailed matrices preserve each measured onset, level, pitch, stereo value and CPU reading. Live pairing and physical measurements are pending. | Code and handoff pushed at `847c309f8`. The rendering archive uses already whole-tested Linux `bc323b1cd`. The exact native Windows `/WX` build and whole headless suite are in progress. [Windows run](https://github.com/arieladi/Adi/actions/runs/46260067027) |
 
 The exact primary `b365d79bc` passed all 165 checks in the real two-peer Link probe. The 120→140 BPM update left Re-Pitch and the dry track exact. Complex had a maximum 37-frame error. Strict syntax checks covered the new Warp and Play Quantize code with 53-bit `long double` and shadow warnings.
 
 The first slice touched `src/adi/engine/clip_playback.cpp` for source demand, page publication, physical delay and clip diagnostics. `CMakeLists.txt` registers the engines and tests. `docs/ENGINE-WARP.md` records the playback contract. The Warp work requires no format, operation or register reservation.
 
 `c3f023f8f` passed all 281 CTest suites and all five validators under GCC 14.2 Debug with `ADI_WERROR=ON`. Test binaries were linked with debug symbols stripped to fit the workspace disk. The first full run caught a source-phase change after nanosecond placement splits. The follow-up commit restores the canonical musical origin, and all 445 placement checks pass, including sample-exact Redo. In the Session latency proof the dry track received exactly 2,048 frames of delay. Complex was 22 frames (0.458 ms) from the dry landmark during the ramp and after stop/seek. The silent middle second measured zero RMS.
+
+## 29 November Warp comparison
+
+The Linux execution host has no reachable Live 12 installation. The table values are ADI measurements. Each of the 54 cells still needs the corresponding Live WAV and matching controls before a relative quality or CPU delta can be assigned. The Windows build of the exact benchmark commit is in progress. [Headless MSVC /WX run](https://github.com/arieladi/Adi/actions/runs/46260067027)
+
+The source files are four bars at 120 BPM and 48 kHz, with stereo drums and mix and mono bass. Their hashes and source attack and pitch labels are in the generated manifest. The target cases use 120, 114, 126, 84 and 156 BPM, and a straight musical 84→156 BPM ramp spanning the same 16 quarter beats. The percentages refer to the change in BPM from the source. Each export uses stereo Float32 WAV at 48 kHz with unity gain, neutral pitch, no normalizing, no dither and no plug-ins. The ADI queue resolves a saved four-bar cycle and independently checks the output length. All 54 WAVs match the output bytes of a separate sample-addressed rehearsal.
+
+The data below use the exact sealed `bc323b1cd` Linux Debug runtime, which passed `ctest -LE performance` 369/369 and all five validators. The headless probes use 512-frame grants. Their CPU percentages measure whole-process time over elapsed playback on one logical processor. The Complex Pro callbacks were audible with source misses under local load, so their numbers describe those degraded passes. Hardware roundtrip and cross-host CPU deltas remain pending. [Reproduction commands](https://github.com/arieladi/Adi/blob/847c309f8/adi_daw/tools/warp_bench/README.md)
+
+The onset P95 column is an absolute, unaligned error against the labelled musical grid for detected primary attacks. The attack value is the median 10 ms primary attack RMS after matching the predefined steady windows to −18 dBFS. Pitch P95 uses labelled frequency tracks and the intended pitch law for each mode. The dense mix analysis follows the labelled component and marks ambiguous windows unavailable. The independent Re-Pitch oracle also removes the analytic speed curve and uses a broader labelled window. Its 192 bass and mix pitch windows stay within 0.03570 cents. The bench recovers an injected +1 frame shift, rejects a pitch-preserving Re-Pitch substitute and exposes a same-duration wrong ramp. Re-Pitch ramp waveform residual below 6 kHz is at most 6.953e-7 relative RMS after a gain fit. The drum full-band residual reaches 5.585% and concentrates near the antialias band.
+
+The paced Re-Pitch and Beats paths report zero graph latency, first nonzero PCM at frame zero and zero missed source samples in all 36 runs. The standard Complex Pro probe reports 2,048 frames of graph compensation (42.67 ms). First audible PCM is at 3,072–8,704 frames (64.0–181.3 ms) and each run misses 1,024–56,832 source frames. One separate owner-primed Complex Pro unity/drums replay moves the first audible sample from 6,144 to 2,048 and removes all 7,168 misses. Its owner takes 242.06 ms to warm the page before Play.
+
+### First changes suggested by the ADI readings
+
+- For Complex Pro, make the initial R3 page ready before advancing the transport into the audible clip. Confirm the other ratios and the ramp with the same signed audio and graph compensation before changing the algorithm.
+- For Beats, start with the detector and slice placement on the bass and mix. The bass falls to 8 of 16 detected primary attacks and the mix to 9 of 16. The first paired run uses Preserve Transients, Loop Forward and Envelope 100 in both engines. Record Live’s observed factory default separately so the default-mode ruling stays measurable.
+- For Re-Pitch, keep the measured speed law and compare the high-frequency filter residual against Live if its renders show an audible difference. The independent ramp, pitch and zero-lag readings provide the control.
+
+### Files for win
+
+Use the immutable three `sources/*.wav` inputs and the generated manifest. Render Re-Pitch, then Beats, then Complex Pro in actual Live 12. Use Arrangement 1.1.1 through exclusive 5.1.1. Put the 54 WAVs under `live/{re-pitch,beats,complex-pro}/{unity,slow-05,fast-05,slow-30,fast-30,ramp}/{drums,bass,mix}.wav` inside the kit. Put the Live build, settings and export receipts, same-workstation Release CPU data and raw loopback captures under `live-receipts/`. The workstation instructions give the mode controls, ramp breakpoints, export flags and hardware measurements. [Windows Live 12 procedure](https://github.com/arieladi/Adi/blob/847c309f8/adi_daw/tools/warp_bench/WINDOWS-LIVE12-HANDOFF.md)
+
+### ADI export and callback matrices
+
+#### Re-Pitch · Drums
+
+| Case | Frames | Attacks observed | Onset P95 ms | Attack RMS dBFS | Pitch P95 cents | Stereo r | Export CPU ms | Callback CPU % | Source frames missed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| unity | 384,000 | 16/16 | 0.458 | -6.82 | — | 0.9988 | 4,194.9 | 54.4 | 0 |
+| slow-05 | 404,211 | 16/16 | 0.479 | -6.80 | — | 0.9988 | 4,383.2 | 53.1 | 0 |
+| fast-05 | 365,714 | 16/16 | 0.479 | -6.75 | — | 0.9989 | 4,150.8 | 53.6 | 0 |
+| slow-30 | 548,571 | 16/16 | 0.479 | -6.13 | — | 0.9988 | 5,919.5 | 54.4 | 0 |
+| fast-30 | 295,385 | 16/16 | 0.479 | -6.99 | — | 0.9993 | 4,307.3 | 67.4 | 0 |
+| ramp | 396,185 | 16/16 | 0.479 | -6.76 | — | 0.9989 | 4,899.4 | 59.5 | 0 |
+
+#### Re-Pitch · Bass
+
+| Case | Frames | Attacks observed | Onset P95 ms | Attack RMS dBFS | Pitch P95 cents | Stereo r | Export CPU ms | Callback CPU % | Source frames missed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| unity | 384,000 | 16/16 | 3.542 | -17.38 | 0.032 | 1.0000 | 2,877.5 | 39.8 | 0 |
+| slow-05 | 404,211 | 16/16 | 3.729 | -17.44 | 0.041 | 1.0000 | 3,494.1 | 37.1 | 0 |
+| fast-05 | 365,714 | 16/16 | 3.375 | -17.38 | 0.034 | 1.0000 | 2,889.8 | 39.3 | 0 |
+| slow-30 | 548,571 | 16/16 | 5.104 | -18.32 | 0.055 | 1.0000 | 4,011.4 | 38.7 | 0 |
+| fast-30 | 295,385 | 16/16 | 2.708 | -17.21 | 0.029 | 1.0000 | 2,940.8 | 46.5 | 0 |
+| ramp | 396,185 | 16/16 | 4.224 | -17.47 | 0.350 | 1.0000 | 3,528.4 | 44.8 | 0 |
+
+#### Re-Pitch · Stereo mix
+
+| Case | Frames | Attacks observed | Onset P95 ms | Attack RMS dBFS | Pitch P95 cents | Stereo r | Export CPU ms | Callback CPU % | Source frames missed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| unity | 384,000 | 16/16 | 0.438 | -12.24 | 0.101 | 0.9488 | 4,223.3 | 52.2 | 0 |
+| slow-05 | 404,211 | 16/16 | 0.438 | -12.08 | 0.149 | 0.9488 | 4,707.0 | 55.1 | 0 |
+| fast-05 | 365,714 | 16/16 | 0.438 | -12.33 | 0.087 | 0.9488 | 4,431.8 | 56.2 | 0 |
+| slow-30 | 548,571 | 16/16 | 0.438 | -12.14 | 0.325 | 0.9488 | 6,129.1 | 52.1 | 0 |
+| fast-30 | 295,385 | 16/16 | 0.438 | -12.48 | 0.050 | 0.9487 | 4,176.9 | 67.2 | 0 |
+| ramp | 396,185 | 16/16 | 0.438 | -12.44 | 0.112 | 0.9496 | 4,912.2 | 60.2 | 0 |
+
+#### Beats · Drums
+
+| Case | Frames | Attacks observed | Onset P95 ms | Attack RMS dBFS | Pitch P95 cents | Stereo r | Export CPU ms | Callback CPU % | Source frames missed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| unity | 384,000 | 16/16 | 0.458 | -6.83 | — | 0.9987 | 395.3 | 9.8 | 0 |
+| slow-05 | 404,211 | 16/16 | 3.234 | -7.11 | — | 0.9987 | 418.1 | 9.8 | 0 |
+| fast-05 | 365,714 | 16/16 | 0.458 | -7.02 | — | 0.9987 | 363.2 | 9.3 | 0 |
+| slow-30 | 548,571 | 16/16 | 0.458 | -6.99 | — | 0.9988 | 528.3 | 9.0 | 0 |
+| fast-30 | 295,385 | 16/16 | 0.458 | -7.56 | — | 0.9986 | 352.2 | 9.1 | 0 |
+| ramp | 396,185 | 16/16 | 0.458 | -7.23 | — | 0.9987 | 974.6 | 15.8 | 0 |
+
+#### Beats · Bass
+
+| Case | Frames | Attacks observed | Onset P95 ms | Attack RMS dBFS | Pitch P95 cents | Stereo r | Export CPU ms | Callback CPU % | Source frames missed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| unity | 384,000 | 16/16 | 3.542 | -17.38 | 0.032 | 1.0000 | 354.2 | 9.2 | 0 |
+| slow-05 | 404,211 | 8/16 | 10.458 | -17.21 | 42.996 | 1.0000 | 337.1 | 8.8 | 0 |
+| fast-05 | 365,714 | 16/16 | 3.526 | -17.53 | 57.613 | 1.0000 | 499.8 | 10.4 | 0 |
+| slow-30 | 548,571 | 10/16 | 11.594 | -17.48 | 34.243 | 1.0000 | 499.3 | 9.0 | 0 |
+| fast-30 | 295,385 | 14/16 | 11.768 | -17.88 | 17.925 | 1.0000 | 366.4 | 9.0 | 0 |
+| ramp | 396,185 | 12/16 | 11.384 | -17.48 | 31.255 | 1.0000 | 882.1 | 14.3 | 0 |
+
+#### Beats · Stereo mix
+
+| Case | Frames | Attacks observed | Onset P95 ms | Attack RMS dBFS | Pitch P95 cents | Stereo r | Export CPU ms | Callback CPU % | Source frames missed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| unity | 384,000 | 16/16 | 0.438 | -12.23 | 0.101 | 0.9488 | 497.1 | 10.8 | 0 |
+| slow-05 | 404,211 | 9/16 | 11.283 | -12.37 | 91.433 | 0.9506 | 394.6 | 10.9 | 0 |
+| fast-05 | 365,714 | 16/16 | 0.438 | -12.37 | 85.843 | 0.9502 | 396.2 | 11.3 | 0 |
+| slow-30 | 548,571 | 14/16 | 11.595 | -12.47 | 34.018 | 0.9531 | 663.5 | 10.3 | 0 |
+| fast-30 | 295,385 | 13/16 | 11.317 | -12.82 | 53.876 | 0.9551 | 380.3 | 9.6 | 0 |
+| ramp | 396,185 | 14/16 | 11.465 | -12.50 | 29.628 | 0.9529 | 965.2 | 14.7 | 0 |
+
+#### Complex Pro · Drums
+
+| Case | Frames | Attacks observed | Onset P95 ms | Attack RMS dBFS | Pitch P95 cents | Stereo r | Export CPU ms | Callback CPU % | Source frames missed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| unity | 384,000 | 16/16 | 0.458 | -6.97 | — | 0.9987 | 6,198.0 | 84.2 | 7,168 |
+| slow-05 | 404,211 | 16/16 | 0.714 | -7.05 | — | 0.9987 | 6,867.4 | 86.5 | 4,608 |
+| fast-05 | 365,714 | 16/16 | 0.427 | -6.97 | — | 0.9987 | 6,149.9 | 85.7 | 6,144 |
+| slow-30 | 548,571 | 16/16 | 3.297 | -7.67 | — | 0.9988 | 9,095.2 | 86.7 | 10,752 |
+| fast-30 | 295,385 | 16/16 | 0.677 | -8.25 | — | 0.9988 | 5,779.7 | 96.6 | 12,800 |
+| ramp | 396,185 | 16/16 | 1.547 | -7.59 | — | 0.9988 | 5,492.5 | 70.5 | 7,680 |
+
+#### Complex Pro · Bass
+
+| Case | Frames | Attacks observed | Onset P95 ms | Attack RMS dBFS | Pitch P95 cents | Stereo r | Export CPU ms | Callback CPU % | Source frames missed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| unity | 384,000 | 16/16 | 3.589 | -17.54 | 0.032 | 1.0000 | 3,448.6 | 47.7 | 1,024 |
+| slow-05 | 404,211 | 16/16 | 3.630 | -17.90 | 21.473 | 1.0000 | 3,710.8 | 48.6 | 1,024 |
+| fast-05 | 365,714 | 16/16 | 3.938 | -17.85 | 27.038 | 1.0000 | 3,450.3 | 50.2 | 1,024 |
+| slow-30 | 548,571 | 16/16 | 2.104 | -18.99 | 20.648 | 1.0000 | 4,926.1 | 48.2 | 1,024 |
+| fast-30 | 295,385 | 16/16 | 4.307 | -18.67 | 22.836 | 1.0000 | 3,102.4 | 56.2 | 2,048 |
+| ramp | 396,185 | 16/16 | 4.089 | -18.55 | 12.789 | 1.0000 | 2,980.4 | 40.7 | 2,560 |
+
+#### Complex Pro · Stereo mix
+
+| Case | Frames | Attacks observed | Onset P95 ms | Attack RMS dBFS | Pitch P95 cents | Stereo r | Export CPU ms | Callback CPU % | Source frames missed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| unity | 384,000 | 16/16 | 0.438 | -12.71 | 0.102 | 0.9486 | 6,317.6 | 83.8 | 7,168 |
+| slow-05 | 404,211 | 16/16 | 0.740 | -13.14 | 65.232 | 0.9485 | 7,050.0 | 90.3 | 8,192 |
+| fast-05 | 365,714 | 16/16 | 1.125 | -13.39 | 54.408 | 0.9487 | 6,929.6 | 87.4 | 4,608 |
+| slow-30 | 548,571 | 16/16 | 3.203 | -13.75 | 59.146 | 0.9482 | 9,749.2 | 87.3 | 7,680 |
+| fast-30 | 295,385 | 16/16 | 0.641 | -13.97 | 56.287 | 0.9485 | 6,046.7 | 105.3 | 56,832 |
+| ramp | 396,185 | 16/16 | 2.672 | -13.98 | 33.083 | 0.9498 | 5,717.4 | 74.6 | 7,680 |
+
 
 ## For win and remaining integration
 
