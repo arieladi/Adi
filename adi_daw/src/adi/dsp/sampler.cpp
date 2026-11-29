@@ -755,7 +755,7 @@ void Sampler::playLayer(const engine::NodeIo &io, OneShot &engine, const Zone &z
     const bool power = zonePower(initial, z);
     // SC-483, Scale: a fraction of a semitone per key (1, OneShot's own, exactly).
     travel.keyScale = z.scale / 100;
-    // SC-483: the Shaper (rows 87, 88): off, the voice as before.
+    // SC-483: the Shaper (rows 79, 80): off, the voice as before.
     if (realAt(initial, kShaper) >= .5) {
         travel.shaper = static_cast<OneShot::Shape>(
             1 + std::clamp(static_cast<int>(std::lround(realAt(initial, kShaper + 1))), 0,

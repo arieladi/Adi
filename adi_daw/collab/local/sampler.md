@@ -185,6 +185,91 @@ touch, so round 2 works on **`local/sampler-r2`**, made from `local/sampler` (28
 same way now; the code this round added is reached only by its own tests. Whoever lands the
 chain should run both on main on a quiet build PC.
 
+## Round 3 (29 November 2026, night)
+
+**Branch.** `local/sampler-r2` is checked out in round 2's worktree, so round 3 works on
+**`local/sampler-r3`**, made from `local/sampler-r2` (2767e8dcb): a fast-forward of it, and so
+of `local/sampler`. Whoever continues: take `local/sampler-r3`. `origin/main` had not moved
+(411b3a5ca, merged at 217c5598d).
+
+### What was done
+
+| Commit | What | Rows | Parameters |
+|---|---|---|---|
+| 7da7675e1 | The pitch and filter envelopes' A, D and R Slope; the Aux envelope with two destinations. | 83 (curves), 90, 91 (Aux) | 54 to 74 |
+| 8a9a7922e | Loop modes for the pitch, filter and Aux envelopes (first law; replaced by the next). | 85 | 75 to 83 |
+| 796a0b6aa | The Loop modes take OneShot's amp envelope laws (SC-482): one law for both devices. | 85 | 75 to 83 |
+| 454b2ecb0 | The Shaper: Soft, Hard, Sine, 4-bit, before or after the filter. | 79, 80 | 84 to 87 |
+
+(Row numbers as the chain's log counts them; in the list's own table these are the rows
+"Adjust envelope endpoint levels and the curvature", "Generate an independent loopable
+auxiliary envelope", "Send the auxiliary envelope to two ... destinations", "Repeat the ...
+envelope in Loop, Beat, Sync or Trigger modes", "Choose a Soft, Hard, Sine or 4-bit
+waveshaper curve" and "Route the waveshaper before or after the filter".)
+
+**In detail.** Every new parameter's default is the sound the Sampler had without it, so a
+project saved before them opens and sounds the same (the 26-probe sound test still passes);
+ids only added (54 to 87, the Sampler's own next ids, as rounds 1 and 2 took 52 and 53); no
+allocation or lock on the audio thread (`renderSlots` audits every block of every new test);
+no look changed (parameters only, no surface).
+
+- *Slopes* (`OneShot::sloped`): a segment at slope s (parameter / 100, -1..1) goes
+  `(1 - exp(-5 s t)) / (1 - exp(-5 s))` of its way at fraction t of its time; exactly t at
+  slope 0, so the envelopes are as before bit for bit. Halfway: 92.4 % at s = 1, 7.6 % at
+  s = -1 (one curve turned round). Parameters 54 to 56 (pitch: attack, decay, release),
+  57 to 59 (filter).
+- *Aux envelope*: on (60), attack, decay, sustain, release, initial, peak, end (61 to 67, the
+  ranges of the other two), its slopes (68 to 70), destination A and its amount (71, 72),
+  B and its amount (73, 74). Destinations: Off, Pitch, Cutoff, Volume, Pan
+  (`OneShot::AuxTo`); amounts -100..100 %. ADI's laws (`oneshot.hpp`): Pitch 48 a L semitones,
+  Cutoff 6 a L octaves, Volume times `1 - a (1 - L)` above 0 and `1 + a L` below, Pan + a L.
+  Unheard (and so exact: + 0 and * 1) unless on with a destination that has an amount.
+  Live has 29 destinations; the other 25 need the modulation to reach those parameters per
+  voice, which the voice engine does not have: not built.
+- *Loop modes* (`OneShot::EnvelopeLoop`), three parameters an envelope: the mode (None,
+  Trigger, Loop, Beat, Sync, Live's order), Loop time (.1..20000 ms, 100) and Repeat
+  (.0625..16 quarter notes, 1): the pitch envelope's 75 to 77, the filter's 78 to 80, the
+  Aux's 81 to 83. Trigger ignores note-off and releases after the decay; Loop goes back to
+  the initial level over the loop time at the end of the decay of a held note and attacks
+  again; Beat does the same at every Repeat from the note-on; Sync on the song's grid of
+  Repeat (Beat while the song is stopped). None is every envelope as before, line for line.
+- *Shaper*: on (84), type (85: Soft, Hard, Sine, 4-bit), amount (86, 0..100 %), after the
+  filter (87, off: before). ADI's curves on the signal times a drive `1 + 15 x amount`
+  (`OneShot::shaped`): `tanh`, clip to -1..1, `sin(y pi/2)` (folds above 1), clip and round
+  to 1/8. Per voice, per channel, after the loop crossfade.
+- Tests: `test_sampler.cpp` `slotEnvelopes` (slopes of all three segments, pitch and filter),
+  `slotAuxEnvelope`, `slotEnvelopeLoops`, `slotShaper`, and the declarations (87, each new id,
+  range and default); `test_builtin_devices.cpp` `samplerSession` counts 87 (comment says why).
+
+### Decisions taken here, and why
+
+- **The Loop modes are OneShot's (SC-482), not my first reading of Live's manual.** The OneShot
+  chain (`local/oneshot-r2`, 430c57852 and 1f252efca) had built the same chooser for OneShot's
+  envelopes. My first version (8a9a7922e) jumped back to the initial level at a repeat and put
+  Sync's first repeat on the nearest sixteenth note (the manual's sentence as I remember it).
+  Two laws for one Live control in two ADI devices would be a fault of their own, and choice D
+  (a) would redo the Sampler's envelopes on OneShot's anyway; so 796a0b6aa takes OneShot's
+  order, ranges, defaults and laws, and the difference from the manual is one reading owed
+  for both devices (For the director, 3).
+- **The Aux envelope's amounts are per destination, the envelope has none**: Live's Aux has
+  "A" and "B" amounts and no amount of its own.
+- **The Shaper's amount is a drive, not a dry/wet**: Live's Shaper has one Amount; how Live's
+  curve grows with it is a reading owed.
+- **The volume envelope is not touched.** Its slopes, its Initial, Peak and End levels, its
+  Loop modes, Time < Vel and the global Time and Time < Key all live in OneShot's own amp
+  envelope, which the OneShot chain has rebuilt (its amp Loop chooser) and which the zone
+  model spec's choice D unifies with the Sampler's `Envelope`. A third version of it here
+  would be a third thing to merge. They are the first work after D.
+
+### Checks (round 3)
+
+| Head | Mode | Result |
+|---|---|---|
+| 7da7675e1 | core, filter: the five Sampler suites (`adi_sampler`, `adi_builtin_devices`, `adi_oneshot`, `adi_oneshot_pd`, `adi_sample_slots`) | **5 of 5 passed.** Built clean, MSVC Debug, warnings as errors. |
+| 8a9a7922e | core, the same filter | 4 of 5 passed: `adi_sampler_tests` failed one check, the first Sync law's ("the first repeat on the song's sixteenth note"). Not chased: that law was replaced in the next commit, whose own Sync checks pass. |
+| 796a0b6aa | core, the same filter | **5 of 5 passed.** |
+| 796a0b6aa | **all** | (below, when it ends) |
+
 ## For the director
 
 1. **The spec's choices A to E are yours** (`ADI-local/zone-model-spec.md`, "For the
@@ -202,34 +287,45 @@ chain should run both on main on a quiet build PC.
    the played part) and the level it aims at (built: 0 dBFS peak); where Duplicate puts the
    copy (built: the lowest empty slot); how Distribute Around Root Key splits an odd gap
    (built: the lower layer takes the middle key).
+   Round 3 adds: the slope curve (built: `(1 - exp(-5 s t)) / (1 - exp(-5 s))`); the Aux
+   envelope's depth on each destination (built: 48 semitones, 6 octaves, full volume, full pan
+   at 100 %); the Shaper's four curves and how its Amount drives them (built: a drive of 1 to
+   16); the Loop modes' Loop time and Repeat ranges (built: OneShot's, .1..20000 ms and
+   .0625..16 quarter notes); and, for the Sampler and OneShot at once, what a Beat or Sync
+   repeat does (built: back to the initial level over Loop time, then the attack) and where
+   Sync's first repeat falls (built: on the song's grid of Repeat; Live's manual, as I read
+   it, says the nearest sixteenth note).
 4. **The layer list's surface** (rows 20, 26, 27: the list, the zoom, Show in Browser) waits for
    its sheet. The operations it will call are built and tested (round 2).
+5. **Choice D now gates the rest of the envelopes.** The volume envelope's slopes and levels,
+   its Loop modes, Time < Vel and the global Time and Time < Key are OneShot's amp envelope,
+   which the OneShot chain rebuilt. Recommendation, as the spec's: D (a), land OneShot first;
+   then the Sampler's `Envelope` (with this round's slopes, Loop modes and Aux) becomes the one
+   envelope both use, and the volume envelope's additions follow on it. This round's Loop
+   modes already have OneShot's laws, so that step moves code and decides nothing.
 
 ## Reserve
 
 - Nothing reserved. Not taken: no schema minor, no ADR number, no register id, no op name.
-  Parameters 52 and 53 are the Sampler's own next ids (as the chain took 25 to 51).
+  Parameters 52 and 53 are the Sampler's own next ids (as the chain took 25 to 51), and so
+  are round 3's 54 to 87.
 - If win wants it written down: `DeviceInstance::resetState` is a new host hook ("a device
   whose role has a value without a row returns to it when the row is cleared"); one ADR line
   could record it beside the `zones` stream's own (the chain's log, "Reserve").
 
 ## Next (in the mission's order)
 
-1. Done in round 2: `adi_library_tests` (times out on the merge too: not this work's) and the
-   layer list's operations. Not yet run anywhere: Linux GCC/Clang and macOS.
-2. Envelopes, the plan round 2 left (not started, no code written):
-   - **Slopes** (row 83) for the pitch and filter envelopes first: three parameters each
-     (attack, decay, release slope, -100..100 %, default 0), ids 54 to 59 at the end of
-     `sampler_declarations.hpp`; three fields in `OneShot::Envelope`; in
-     `EnvelopeState::advance` the segment's fraction `phase` becomes
-     `(1 - exp(-k phase)) / (1 - exp(-k))`, `k = 5 slope` (positive: fast first), and at slope
-     0 exactly `phase`, so a saved project sounds the same bit for bit. ADI's law; Live's is a
-     reading owed. Update `samplerSession`'s parameter count (53) with a comment.
-   - **The auxiliary envelope** (rows 90, 91): a third `OneShot::Envelope` in `Travel`, with
-     two destinations, each a menu and an amount; the voice-level destinations OneShot can
-     take today are pitch, cutoff, volume and pan (Live has 29: the rest need the modulation
-     to reach those parameters per voice). Ids after the slopes.
-   - **Loop modes** (row 85: Loop, Beat, Sync, Trigger) and **velocity to envelope time**
-     (row 84); then the volume envelope's slopes and end levels (OneShot's own volume
-     envelope, shared with the OneShot instrument: mind the spec's choice D).
-3. Zones still open: the spec's test 6 (needs the host's two publications), choice E.
+1. Not yet run anywhere: Linux GCC/Clang and macOS (warnings as errors). Round 3's code was
+   written for them (every narrowing spelled, no braced temporaries kept as views).
+2. Envelopes: done in round 3 for the pitch, filter and Aux envelopes (slopes, Loop modes, the
+   Aux's two destinations). Left, all on the volume envelope and so after choice D (For the
+   director, 5): its A, D and R Slope and Initial, Peak, End levels (row 83 for the volume
+   envelope), its Loop modes (row 85), Time < Vel (row 84) and the global Time and Time < Key
+   (row 87 in the chain's count: "Scale every envelope's timing globally").
+3. Not gated, in the list's order, each a voice addition behind `OneShot::Travel` (a fresh
+   Travel is OneShot's own sound): the modulation oscillator (rows 59 to 63: FM or AM, 21
+   waves, its envelope), LFOs 2 and 3 with their two targets (rows 92 to 101; LFO 1's
+   Attack, Retrigger, Offset and key tracking the OneShot chain built for OneShot: after D),
+   the MIDI tab's routings (rows 102 to 113). More Aux destinations need per-voice modulation
+   of those parameters first.
+4. Zones still open: the spec's test 6 (needs the host's two publications), choice E.

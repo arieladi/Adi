@@ -1106,7 +1106,7 @@ void slotEnvelopeLoops() {
               "Trigger: a note-off in the decay changes nothing; without Trigger it starts the release");
     }
 }
-// SC-483 round 3, Live's Shaper (rows 87, 88): its four curves on a steady
+// SC-483 round 3, Live's Shaper (rows 79, 80): its four curves on a steady
 // level, and its place before or after the filter.
 void slotShaper() {
     using S = device::Sampler;

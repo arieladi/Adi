@@ -158,7 +158,7 @@ class Sampler final : public DeviceInstance {
     /// envelope's 75 to 77, the filter envelope's 78 to 80, the Aux envelope's
     /// 81 to 83.
     static constexpr std::size_t kPitchLoop = 74, kFilterLoop = 77, kAuxLoop = 80;
-    /// SC-483, Live's Shaper (rows 87, 88): on (84), its curve (85: Soft,
+    /// SC-483, Live's Shaper (rows 79, 80): on (84), its curve (85: Soft,
     /// Hard, Sine, 4-bit, OneShot::Shape), its amount (86, 0..100 %) and
     /// after the filter (87; off: before it). Off by default.
     static constexpr std::size_t kShaper = 83;
