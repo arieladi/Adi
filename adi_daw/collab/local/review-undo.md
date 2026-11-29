@@ -98,7 +98,16 @@ when their causes are fixed.
   `adi_library_tests` (timeout at 120 s); `adi_clip_playback_tests` (one line, "two-point baseline is
   audible on both sides of both cuts", 348 s). UI: build OK, 3 of 4 passed, `adi_ui_document_tests` with
   the timing line only.
-- **The last three alone** at the next commit: below.
+- **The last three alone** at `e63873f0d`, slot 1, 29 Nov 02:31 to 02:43: build OK.
+  `adi_clip_playback_tests` and `adi_acceptance_wts01` **passed**, so both were load.
+  `adi_library_tests` timed out at 120 s again. It builds from nothing this chain changes (the library
+  index); it timed out in round 2's second full run too and passed in its first. My guess is a slow disk
+  scan under eight sessions; I did not look further.
+
+**Where the proof stands.** Every failure at the head is named: one suite fails on purpose
+(`adi_undo_declared_reads_tests`), and the rest pass alone except `adi_agent_log_tests` (child processes
+appending to one log) and `adi_library_tests` (a 120 s timeout), which build from nothing this chain
+touches and both passed in round 2's first full run.
 
 ## Found and fixed this round: Delete Clip left the clip's own lane behind
 
@@ -144,6 +153,9 @@ when their causes are fixed.
   to ask there.
 
 ## Unfinished
+
+- `adi_agent_log_tests` and `adi_library_tests` were never seen passing on this build PC tonight. Run
+  each alone on a quiet PC, and on origin/main, before you believe they are not this chain's.
 
 - A MIDI controller mapping (`controller_maps`, `target_kind='clip'`) that targets a deleted clip is still
   left behind; it needs `controller_maps` in `edit_rows.cpp`'s table list first.
