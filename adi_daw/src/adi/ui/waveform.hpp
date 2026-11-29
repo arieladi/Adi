@@ -148,13 +148,29 @@ class WaveformCache {
                                                        const std::string &stateHash, std::stop_token)>;
     using TransientBuild = std::function<std::vector<std::uint64_t>(std::int64_t mediaId,
                                                                    const std::string &contentHash, std::stop_token)>;
+    // A disengaged result defers a request until it is asked for again.
+    // In particular, an engaged empty onset vector is a successful result.
+    struct RetryableBuilders {
+        std::function<std::optional<media::PeakResult>(std::optional<std::int64_t> mediaId,
+                                                       const std::string& expectedHash, std::stop_token)> peaks;
+        std::function<std::optional<std::vector<std::uint64_t>>(std::int64_t mediaId,
+                                                               const std::string& expectedHash, std::stop_token)> transients;
+    };
     explicit WaveformCache(Build build)
         : WaveformCache([build = std::move(build)](std::optional<std::int64_t> mediaId, const std::string &,
                                                    std::stop_token stop) {
               return mediaId ? build(*mediaId, stop) : media::PeakResult{media::PeakProblem::invalidSource, {}, {}};
           }) {}
     explicit WaveformCache(BuildSource build, TransientBuild transientBuild = {})
-        : build_(std::move(build)), transientBuild_(std::move(transientBuild)) {}
+        : WaveformCache(RetryableBuilders{
+              [build = std::move(build)](std::optional<std::int64_t> id, const std::string& hash,
+                                         std::stop_token stop) {
+                  static const std::string noState;
+                  return build(id, id ? noState : hash, stop);
+              },
+              std::move(transientBuild)}) {}
+    explicit WaveformCache(RetryableBuilders builders)
+        : build_(std::move(builders.peaks)), transientBuild_(std::move(builders.transients)) {}
     WaveformCache(const WaveformCache &) = delete;
     WaveformCache &operator=(const WaveformCache &) = delete;
     ~WaveformCache() {
@@ -326,6 +342,14 @@ class WaveformCache {
         if (!worker_.joinable())
             worker_ = std::jthread([this](std::stop_token stop) { run(stop); });
     }
+    void makeRetryable(const Request& request) {
+        // A new generation may already have queued this hash while a prior
+        // attempt was running. Leave its request marker if it is queued.
+        const auto queued = std::any_of(queue_.begin(), queue_.end(), [&](const Request& pending) {
+            return pending.hash == request.hash && pending.transient == request.transient;
+        });
+        if (!queued) (request.transient ? transientAsked_ : asked_).erase(request.hash);
+    }
     void run(std::stop_token stop) {
         while (!stop.stop_requested()) {
             Request next;
@@ -340,22 +364,34 @@ class WaveformCache {
             }
             if (next.transient) {
                 std::shared_ptr<const std::vector<std::uint64_t>> built;
+                bool deferred = false;
                 try {
-                    if (next.mediaId)
-                        built = std::make_shared<const std::vector<std::uint64_t>>(
-                            transientBuild_(*next.mediaId, next.hash, stop));
+                    if (next.mediaId) {
+                        auto result = transientBuild_(*next.mediaId, next.hash, stop);
+                        if (result) built = std::make_shared<const std::vector<std::uint64_t>>(std::move(*result));
+                        else deferred = true;
+                    }
                 } catch (const std::bad_alloc &) {}
                 {
                     std::lock_guard lock(mutex_);
                     busy_ = false;
+                    if (deferred) makeRetryable(next);
                     if (built && !stop.stop_requested() && wanted_.contains(next.hash))
                         transients_.emplace(std::move(next.hash), std::move(built));
                     delivered_.fetch_add(1, std::memory_order_acq_rel);
                 }
                 continue;
             }
-            static const std::string noState;
-            auto result = build_(next.mediaId, next.mediaId ? noState : next.hash, stop);
+            auto attempt = build_(next.mediaId, next.hash, stop);
+            if (!attempt) {
+                builds_.fetch_add(1, std::memory_order_acq_rel);
+                std::lock_guard lock(mutex_);
+                busy_ = false;
+                makeRetryable(next);
+                delivered_.fetch_add(1, std::memory_order_acq_rel);
+                continue;
+            }
+            auto& result = *attempt;
             std::shared_ptr<WaveformPeaks> built;
             if (result && !stop.stop_requested()) {
                 try {
@@ -384,8 +420,8 @@ class WaveformCache {
             }
         }
     }
-    BuildSource build_;
-    TransientBuild transientBuild_;
+    decltype(RetryableBuilders::peaks) build_;
+    decltype(RetryableBuilders::transients) transientBuild_;
     mutable std::mutex mutex_;
     std::condition_variable_any wake_;
     std::deque<Request> queue_;
