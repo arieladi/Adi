@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "frozen_schema.hpp"
 #include "temp_directory.hpp"
 #include "adi/track_recording.hpp"
 #include "adi/engine/snapshot.hpp"
@@ -87,10 +88,13 @@ void inheritedDefaultsAndLegacy() {
     check(History(store).redo().ok,"new-track defaults replay as captured");
     const auto free=trackRecordingDefaults(4,"off",true);check(!free.front().payload.at("on").get<bool>(),"off registry default creates a Free track explicitly");
     bool refused=false;try{(void)trackRecordingDefaults(4,"unexpected",true);}catch(const std::exception&){refused=true;}check(refused,"unknown registry defaults refuse instead of guessing");
-    // This minor added only the optional table: removing it reconstructs the
-    // frozen predecessor, with no other native DDL changes.
-    {auto gone=adi::tablesAddedAfter(9);for(auto it=gone.rbegin();it!=gone.rend();++it) store.db().exec("DROP TABLE "+*it);} /* every table since 1.9 (chain) */store.db().exec("PRAGMA user_version=1009");store.db().exec("UPDATE adi_meta SET value='9' WHERE key='schema_minor'");
-    const auto path=store.path();project.store.reset();StoreError error{};
+    const auto path = project.directory.path() / "legacy.adi";
+    {
+        auto old = test::createFrozenProject(path, 9);
+        old.exec("INSERT INTO project(id,name) VALUES(1,'Legacy Recording');"
+                 "INSERT INTO tracks(id,kind,name) VALUES(1,'midi','Keys'),(2,'audio','Audio');");
+    }
+    StoreError error{};
     project.store=Store::open(path,error,true);
     check(project.store && project.store->schemaMinor()==9 && readTrackRecordingOptions(*project.store).empty() &&
         SnapshotBuilder::fromStore(*project.store)->findTrack(1)->recording==TrackRecordingOptions{},"read-only 1.9 file remains old and exposes policy defaults");

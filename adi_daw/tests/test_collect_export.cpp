@@ -8,6 +8,7 @@
 #include "adi/check.hpp"
 #include "adi/history.hpp"
 #include "adi/ui/project_document.hpp"
+#include "frozen_schema.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
@@ -16,6 +17,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <span>
 namespace {
 using namespace adi;
 namespace fs = std::filesystem;
@@ -26,7 +28,9 @@ std::string read(const fs::path& path) { std::ifstream in(path, std::ios::binary
 struct Fixture {
     adi::test::TempDirectory temp{"collect_export", "project"};
     std::unique_ptr<Store> store;
-    Fixture() {
+    explicit Fixture(bool createCurrent = true) {
+        if (!createCurrent)
+            return;
         StoreError error; store = Store::createEmpty(temp.path() / "song.adi", error);
         if (!store) throw std::runtime_error("fixture create");
         store->db().exec("INSERT INTO project(id,name) VALUES(1,'Export')");
@@ -382,46 +386,70 @@ void linkedOutputFolder() {
     StoreError error{};auto copy=Store::open(shortcut/"Linked.adi",error,true);
     check(copy && resolves(*copy,9),"a copy saved through a symlinked folder resolves its media");
 }
-void legacy(Fixture& f, bool upgraded, bool badSecond = false) {
-    auto& db = f.store->db();
-    db.exec("DROP TRIGGER media_never_embedded_insert; DROP TRIGGER media_never_embedded_update; DROP TRIGGER media_blobs_forbidden;");
+fs::path legacy(const Fixture& f, bool upgraded, bool badSecond = false) {
+    const auto path = f.temp.path() / "song.adi";
+    auto db = test::createFrozenProject(path, upgraded ? 1 : 0);
+    // Seed the media inherited from 1.0 before testing the 1.1 write guards.
+    int triggers = 0;
+    if (sqlite3_db_config(db.getHandle(), SQLITE_DBCONFIG_ENABLE_TRIGGER, 0, &triggers) != SQLITE_OK ||
+        triggers != 0)
+        throw std::runtime_error("could not suspend legacy fixture triggers");
+    db.exec("INSERT INTO project(id,name) VALUES(1,'Legacy Export')");
     for (const std::int64_t id : {10,11}) {
-        const auto name = std::to_string(id) + ".wav";
         const auto data = std::string(80000, id == 10 ? 'x' : 'y');
-        f.add(name, data, id);
-        SQLite::Statement mark(db,"UPDATE media_files SET embedded=?,rel_path=NULL,abs_path_hint=NULL,orig_name='same.wav' WHERE id=?");
-        mark.bind(1,id == 10 ? 1 : 0); mark.bind(2,id); mark.exec();
+        const auto hash = media::blake3Bytes(std::as_bytes(std::span(data.data(), data.size())));
+        if (!hash)
+            throw std::runtime_error("could not hash legacy fixture media");
+        SQLite::Statement file(db,
+            "INSERT INTO media_files(id,hash_blake3,orig_name,format,size_bytes,embedded) "
+            "VALUES(?,?,'same.wav','wav',?,?)");
+        file.bind(1,id);
+        file.bind(2,hash.hex);
+        file.bind(3,static_cast<std::int64_t>(data.size()));
+        file.bind(4,id == 10 ? 1 : 0);
+        file.exec();
         for (int chunk = 0; chunk < 2; ++chunk) {
             auto part = data.substr(static_cast<std::size_t>(chunk) * 40000,40000);
-            if (badSecond && id == 11 && chunk == 1) part.back() = 'z';
-            SQLite::Statement insert(db,"INSERT INTO media_blobs VALUES(?,?,?)"); insert.bind(1,id); insert.bind(2,chunk); insert.bind(3,part.data(),static_cast<int>(part.size())); insert.exec();
+            if (badSecond && id == 11 && chunk == 1)
+                part.back() = 'z';
+            SQLite::Statement insert(db, "INSERT INTO media_blobs VALUES(?,?,?)");
+            insert.bind(1,id);
+            insert.bind(2,chunk);
+            insert.bind(3,part.data(),static_cast<int>(part.size()));
+            insert.exec();
         }
-        fs::remove(f.temp.path() / name);
     }
-    // Match the declared old minor, not a modern schema with only its version
-    // number lowered: drop every table a later minor added (1.1 added only the
-    // triggers, dropped above), so a schema bump cannot leave one behind.
-    // Newest first: a later table may reference an earlier one (op_clocks -> op_clients).
-    const auto added = adi::tablesAddedAfter(1);
-    for (auto t = added.rbegin(); t != added.rend(); ++t) db.exec("DROP TABLE " + *t);
-    db.exec(upgraded ? "PRAGMA user_version=1001" : "PRAGMA user_version=1000");
-    if (upgraded) db.exec(
-        "CREATE TRIGGER media_never_embedded_insert BEFORE INSERT ON media_files WHEN NEW.embedded<>0 BEGIN SELECT RAISE(ABORT,'no embedded'); END;"
-        "CREATE TRIGGER media_never_embedded_update BEFORE UPDATE OF embedded ON media_files WHEN NEW.embedded<>0 BEGIN SELECT RAISE(ABORT,'no embedded'); END;"
-        "CREATE TRIGGER media_blobs_forbidden BEFORE INSERT ON media_blobs BEGIN SELECT RAISE(ABORT,'no blobs'); END;");
+    if (sqlite3_db_config(db.getHandle(), SQLITE_DBCONFIG_ENABLE_TRIGGER, 1, &triggers) != SQLITE_OK ||
+        triggers != 1)
+        throw std::runtime_error("could not restore legacy fixture triggers");
+    return path;
+}
+std::unique_ptr<Store> openLegacy(const fs::path& path, bool readOnly = false) {
+    StoreError error{};
+    auto store = Store::open(path, error, readOnly);
+    if (!store)
+        throw std::runtime_error(toString(error));
+    return store;
 }
 void extraction(bool upgraded) {
-    Fixture f; legacy(f, upgraded);
+    Fixture f(false);
+    const auto path = legacy(f, upgraded);
+    f.store = openLegacy(path, true);
     fs::create_directory(f.temp.path() / "audio"); write(f.temp.path() / "audio/same.wav", "keep existing");
     const auto original = digestProject(*f.store).text;
     const auto zip = f.temp.path() / "legacy.zip";
-    check(media::collectExport(f.store->path(), zip).ok, "collect legacy embedded data without upgrading source");
-    check(digestProject(*f.store).text == original, "legacy collection leaves original flags and chunks untouched");
+    check(media::collectExport(path, zip).ok, "collect legacy embedded data from a frozen source");
+    check(digestProject(*f.store).text == original &&
+          f.store->db().execAndGet("PRAGMA user_version").getInt() == (upgraded ? 1001 : 1000),
+          "legacy collection leaves the source minor, flags and chunks untouched");
     ZipReader reader(zip); check(reader.extract(f.temp.path() / "unpacked"), "legacy collected ZIP extracts");
     StoreError err; auto unpacked = Store::open(f.temp.path() / "unpacked/song.adi",err,true);
     check(unpacked && checkProject(*unpacked,true).clean(), "legacy collected copy has clean external media");
+    f.store.reset();
+    f.store = openLegacy(path);
+    check(f.store->upgradedFromMinor() == (upgraded ? 1 : 0), "writable open migrates the real legacy file");
     const auto extracted = media::extractMedia(*f.store);
-    check(extracted.ok, "extract embedded and unflagged chunks on 1.0 or locked 1.1");
+    check(extracted.ok, "extract inherited embedded and unflagged chunks after migration");
     check(f.store->db().execAndGet("SELECT COUNT(*) FROM media_blobs").getInt() == 0, "all blob chunks deleted after extraction");
     check(f.store->db().execAndGet("SELECT SUM(embedded) FROM media_files").getInt() == 0, "embedded flags cleared");
     check(read(f.temp.path() / "audio/same.wav") == "keep existing", "extraction never clobbers existing basename");
@@ -447,7 +475,8 @@ void resolution() {
           "existing wrong relative candidate stops before matching audio fallback");
 }
 void rollbackAndCli() {
-    Fixture f; legacy(f, true, true);
+    Fixture f(false);
+    f.store = openLegacy(legacy(f, true, true));
     const auto before = digestProject(*f.store).text;
     const auto extracted=media::extractMedia(*f.store);
     check(!extracted.ok, "bad second embedded hash aborts whole extraction");
@@ -458,11 +487,13 @@ void rollbackAndCli() {
     check(!extracted.warning.empty() && !fs::is_empty(f.temp.path()/"audio"), "failed extraction retains and reports public files on unsupported hosts");
 #endif
     check(f.store->db().execAndGet("SELECT COUNT(*) FROM media_blobs").getInt() == 4, "rollback retains original blobs");
-    Fixture good; legacy(good, false);
-    const auto path = good.store->path(); check(good.store->close(), "close legacy fixture for command"); good.store.reset();
+    Fixture good(false);
+    const auto path = legacy(good, false);
     check(cli("extract-media " + quote(path), good.temp.path() / "extract.log") == 0, "extract-media CLI succeeds on legacy file");
     check(cli("check " + quote(path), good.temp.path() / "check.log") == 0, "extracted legacy file passes CLI check");
-    Fixture gap; legacy(gap,false); gap.store->db().exec("DELETE FROM media_blobs WHERE media_id=10 AND chunk_index=0");
+    Fixture gap(false);
+    gap.store = openLegacy(legacy(gap,false));
+    gap.store->db().exec("DELETE FROM media_blobs WHERE media_id=10 AND chunk_index=0");
     check(!media::extractMedia(*gap.store).ok, "chunk index gap refused");
 }
 struct ReplacementAbort {
@@ -483,8 +514,8 @@ struct ReplacementAbort {
 };
 void replacementDuringRollback() {
     for(const bool extracting:{false,true}) {
-        Fixture f;
-        if(extracting)legacy(f,true);else f.add("source.bin","original owned bytes",10);
+        Fixture f(!extracting);
+        if(extracting)f.store=openLegacy(legacy(f,true));else f.add("source.bin","original owned bytes",10);
         const auto before=digestProject(*f.store).text;
         ReplacementAbort abort;abort.folder=f.temp.path();
         const auto installed=sqlite3_create_function_v2(f.store->db().getHandle(),"replace_and_abort",1,SQLITE_UTF8,

@@ -10,6 +10,7 @@
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
+#include "frozen_schema.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -493,41 +494,39 @@ void legacyCheckpoint() {
     p.name("4");
     auto state = history_detail::checkpointAt(*p.store, 2);
     state["schema_minor"] = 20;
-    // A 1.20 writer knew no table a later minor added, in its file or in its
-    // checkpoint. Named by the migration table (tablesAddedAfter), never by a
-    // literal list: a list of "the 1.21 tables" stops describing a 1.20 file
-    // the day a later minor adds one, and the upgrade then meets a table that
-    // already exists and refuses the file (1.22, routing_key_taps).
-    const auto later = tablesAddedAfter(20);
-    Payload known = Payload::array();
-    for (const auto &table : state.at("tables"))
-        if (std::find(later.begin(), later.end(), table.at("name").get<std::string>()) == later.end())
-            known.push_back(table);
-    state["tables"] = std::move(known);
-    const auto bytes = encodePayload(state);
+    const auto authored = p.store->path();
+    p.store.reset();
+    const auto path = p.folder.path() / "legacy.adi";
     {
-        SQLite::Transaction transaction(p.store->db());
-        p.store->db().exec("UPDATE ops SET parent_seq=NULL,inverse=NULL,sel_before=NULL WHERE "
-                           "seq=2; DELETE FROM ops WHERE seq<2");
-        SQLite::Statement insert(p.store->db(),
-                                 "INSERT INTO history_checkpoint(id,base_seq,state) VALUES(1,2,?)");
+        auto old = test::createFrozenProject(path, 20);
+        SQLite::Statement attach(old, "ATTACH DATABASE ? AS authored");
+        attach.bind(1, media::pathUtf8(authored));
+        attach.exec();
+
+        // Write the historical checkpoint and journal into the actual 1.20 tables.
+        Payload known = Payload::array();
+        for (const auto &table : state.at("tables"))
+            if (old.tableExists(table.at("name").get<std::string>()))
+                known.push_back(table);
+        state["tables"] = std::move(known);
+        const auto bytes = encodePayload(state);
+        SQLite::Transaction transaction(old);
+        old.exec("INSERT INTO project SELECT * FROM authored.project;"
+                 "INSERT INTO ops SELECT * FROM authored.ops ORDER BY seq;"
+                 "DELETE FROM op_branches; INSERT INTO op_branches SELECT * FROM authored.op_branches;"
+                 "INSERT INTO op_clients SELECT * FROM authored.op_clients;"
+                 "INSERT INTO op_clocks SELECT * FROM authored.op_clocks;"
+                 "INSERT INTO history_snapshots SELECT * FROM authored.history_snapshots;"
+                 "UPDATE ops SET parent_seq=NULL,inverse=NULL,sel_before=NULL WHERE seq=2;"
+                 "DELETE FROM ops WHERE seq<2;");
+        SQLite::Statement insert(old, "INSERT INTO history_checkpoint(id,base_seq,state) VALUES(1,2,?)");
         insert.bind(1, bytes.data(), static_cast<int>(bytes.size()));
         insert.exec();
-        const auto hash = history_detail::storeCheckpointContent(p.store->db(), state);
-        SQLite::Statement content(
-            p.store->db(), "INSERT INTO history_checkpoint_content(id,state_hash) VALUES(1,?)");
+        const auto hash = history_detail::storeCheckpointContent(old, state);
+        SQLite::Statement content(old, "INSERT INTO history_checkpoint_content(id,state_hash) VALUES(1,?)");
         content.bind(1, hash);
         content.exec();
         transaction.commit();
-    }
-    const auto path = p.store->path();
-    p.store.reset();
-    {
-        SQLite::Database db(path.string(), SQLite::OPEN_READWRITE);
-        // Newest first, so a table goes before the one it references.
-        for (auto table = later.rbegin(); table != later.rend(); ++table)
-            db.exec("DROP TABLE \"" + *table + "\"");
-        db.exec("PRAGMA user_version=1020; UPDATE adi_meta SET value='20' WHERE key='schema_minor'");
     }
     StoreError error{};
     p.store = Store::open(path, error);
