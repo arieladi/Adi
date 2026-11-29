@@ -209,17 +209,34 @@ struct Instrument final : device::DeviceInstance {
     }
 };
 
+struct LaunchClockGapGate {
+    std::atomic<bool> entered{false}, release{false}, expired{false};
+    void park() noexcept {
+        if (entered.exchange(true,std::memory_order_acq_rel)) return;
+        const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        while (!release.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now()>=until) {
+                expired.store(true,std::memory_order_release);
+                return;
+            }
+            std::this_thread::yield();
+        }
+    }
+};
+
 // Tap the real track-chain input before the mix, leaving the saved routing
 // and the driver's compensation unchanged.
 struct HeldLinkTrackProbe final : device::DeviceInstance {
     device::DeviceIdentity identity_;
     std::array<std::array<double,blockSize>,2> pcm{};
+    LaunchClockGapGate* launchClockGap = nullptr;
     const device::DeviceIdentity& identity() const noexcept override { return identity_; }
     bool loaded() const noexcept override { return true; }
     bool processesDouble() const noexcept override { return true; }
     void prepare(double,std::int32_t) override {}
     bool loadState(const std::string&,const std::vector<std::uint8_t>&) override { return true; }
     void process(const NodeIo& io) noexcept override {
+        if (launchClockGap) launchClockGap->park();
         for (std::int32_t channel=0; channel<io.channels; ++channel) {
             for (std::int32_t frame=io.blockOffset; frame<io.blockOffset+io.frames; ++frame) {
                 const double value=io.wide() ? (io.in64 ? io.in64[channel][frame] : 0.) :
@@ -2846,7 +2863,12 @@ void mixedActiveResidentPairLink(PairLinkCase arm) {
                 static_cast<long long>(peerEnd),exact);
 }
 
-void residentRePitchLinkFallback(bool dormant) {
+enum class ResidentRePitchRefusal { Rolling, Dormant, ClockGap, StoppedDormant };
+
+void residentRePitchLinkFallback(ResidentRePitchRefusal arm) {
+    const bool stopped=arm==ResidentRePitchRefusal::StoppedDormant;
+    const bool dormant=arm==ResidentRePitchRefusal::Dormant || stopped;
+    const bool clockGap=arm==ResidentRePitchRefusal::ClockGap;
     constexpr std::int64_t launch=144*blockSize, change=188*blockSize, cut=change+blockSize;
     constexpr std::int64_t anchor=31000000, clip=17, track=3;
     constexpr std::int64_t endTick=static_cast<std::int64_t>(heldRawFrames)*ppq/24000;
@@ -2859,7 +2881,11 @@ void residentRePitchLinkFallback(bool dormant) {
     LinkPlayback playback(project.session,*link);
     Buffer output(Precision::Float64);
     const auto capturedAt=[&](std::int64_t sample,double bpm) {
-        auto frame=captured(anchor+microsForFrames(sample),true,bpm);
+        auto frame=captured(anchor+microsForFrames(sample),!stopped,bpm);
+        if (stopped) {
+            frame.startStopSync=false;
+            return frame;
+        }
         const auto early=std::min(change,sample);
         frame.beat=(static_cast<double>(early)*120.+static_cast<double>(sample-early)*bpm)/(60.*rate);
         return frame;
@@ -2913,7 +2939,7 @@ void residentRePitchLinkFallback(bool dormant) {
     };
     const Audit audit;
     LinkPlayback::Result gathered;
-    for (std::int64_t sample=0; sample<=change; sample+=blockSize) {
+    for (std::int64_t sample=stopped ? change : 0; sample<=change; sample+=blockSize) {
         if (!dormant && sample==launch) post(LaunchRequestKind::SlotPress);
         if (!dormant && sample==change-2*blockSize) post(LaunchRequestKind::StopTrack);
         project.prime();
@@ -2930,9 +2956,9 @@ void residentRePitchLinkFallback(bool dormant) {
     const auto installedBpm=project.instrument->last.bpm;
     const auto oldError=dormant ? 0. : expectedError({static_cast<double>(change-launch)*oldStep,oldStep});
     const bool active=dormant ? before.run==0 : before.clip==clip && before.run!=0;
-    if (!packet || packet.tempo!=140 || !player || !extent || pcm->usesPages() ||
+    if (!packet || packet.reset || packet.tempo!=140 || !player || !extent || pcm->usesPages() ||
         extent->sourceFrame!=heldRawFrames || extent->tick!=endTick || !active ||
-        !project.instrument->active || installedBpm!=120 || oldError>1e-7 ||
+        (!stopped && !project.instrument->active) || installedBpm!=120 || oldError>1e-7 ||
         (!dormant && (before.queued.action!=LaunchQueuedAction::Stop || before.queued.tick!=ppq)))
         throw std::runtime_error("establish warmed signed linear Re-Pitch geometry, phase and held MIDI");
 
@@ -2940,17 +2966,61 @@ void residentRePitchLinkFallback(bool dormant) {
     const auto* graph=project.session.graph().currentGraph();
     const auto* clips=project.session.clips();
     const auto stats=project.session.graph().stats();
-    const auto prepared=playback.prepare(*project.store,packet,gathered.frame.audibleMicros);
+    LinkPlayback::Result inFlight;
+    const auto prepare=[&] {
+        if (!clockGap) return playback.prepare(*project.store,packet,gathered.frame.audibleMicros);
+        project.prime();
+        output.io.streamTimeSamples=cut;
+        LaunchClockGapGate gate;
+        project.rawProbe->launchClockGap=&gate;
+        std::jthread driver([&] { inFlight=render(playback,output,capturedAt(cut,140.)); });
+        struct ReleaseGate {
+            LaunchClockGapGate& gate;
+            ~ReleaseGate() { gate.release.store(true,std::memory_order_release); }
+        } release{gate};
+        const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(4);
+        while (!gate.entered.load(std::memory_order_acquire) && std::chrono::steady_clock::now()<until)
+            std::this_thread::yield();
+        Session::DriverClock first, last;
+        std::array<LaunchTrackStatus,5> rows{};
+        LaunchStatusHeader header;
+        const auto mismatched = gate.entered.load(std::memory_order_acquire) &&
+            project.session.readDriverClock(first) && project.session.readLaunchStatus(rows,header) &&
+            project.session.readDriverClock(last) && first.playing && last.playing &&
+            first.sample==cut && last.sample==cut && first.revision==last.revision &&
+            header.transportPlaying && header.endSample==cut+blockSize &&
+            std::ranges::any_of(std::span(rows).first(header.trackCount),[&](const auto& row) {
+                return row.track==track && row.clip==clip && row.run==before.run;
+            });
+        const auto changed = mismatched && playback.prepare(*project.store,packet,gathered.frame.audibleMicros);
+        gate.release.store(true,std::memory_order_release);
+        driver.join();
+        project.rawProbe->launchClockGap=nullptr;
+        if (!mismatched || gate.expired.load(std::memory_order_acquire) || !inFlight.valid)
+            throw std::runtime_error("hold launch status exactly one block ahead of the driver clock");
+        check(inFlight.preparation==packet,"the actual in-flight callback still carries the captured predecessor packet");
+        return changed;
+    };
+    const auto prepared=prepare();
     const auto* receipt=LinkPlaybackTestAccess::submitted(playback);
     if (dormant) {
         const auto stillDormant=status();
+        if (stopped) {
+            Session::DriverClock clock;
+            std::array<LaunchTrackStatus,5> tracks{};
+            LaunchStatusHeader header;
+            check(project.session.readDriverClock(clock) && project.session.readLaunchStatus(tracks,header) &&
+                  !clock.playing && !header.transportPlaying && clock.sample==0 && header.endSample==0,
+                  "a non-reset Link packet can own a coherently stopped and dormant Session");
+        }
         check(prepared && !receipt && project.session.spec().externalTempoBpm==140 &&
               project.session.graph().stats().published==stats.published+1 && stillDormant.run==0,
               "an idle saved resident Re-Pitch clip still permits ordinary external tempo preparation");
         output.io.streamTimeSamples=cut;
         const auto selected=render(playback,output,capturedAt(cut,140.));
         check(selected.valid && project.instrument->last.bpm==140 && status().run==0 && audit.clean() &&
-              project.unchanged(),"the original idle behavior selects the prepared clock on the next physical slice");
+              project.unchanged() && project.session.transport().playing()==!stopped,
+              "the original idle behavior selects the prepared clock without changing Play or Stop");
         return;
     }
     constexpr std::int64_t oldStop=24000;
@@ -2964,18 +3034,18 @@ void residentRePitchLinkFallback(bool dormant) {
     check(!prepared && !receipt && unchanged() &&
           project.session.error()=="captured tempo waits for the exact active resident Re-Pitch phase",
           "the original captured packet refuses before a new owner clock or replacement source is published");
-    auto maxDelta=0.;
+    auto maxDelta=clockGap ? expectedError({static_cast<double>(cut-launch)*oldStep,oldStep}) : 0.;
     std::int64_t firstRawSilence=-1;
     bool valid=true, fixed120=true, heldRun=true;
     auto* const instrument=project.instrument;
     const auto note=instrument->active;
-    for (auto sample=cut; sample<=oldStop+2048+blockSize; sample+=blockSize) {
+    for (auto sample=cut+(clockGap ? blockSize : 0); sample<=oldStop+2048+blockSize; sample+=blockSize) {
         project.prime();
         output.io.streamTimeSamples=sample;
         const auto result=render(playback,output,capturedAt(sample,140.));
         valid=valid && result.valid;
         fixed120=fixed120 && instrument->last.bpm==120;
-        if (sample==cut)
+        if (sample==cut+(clockGap ? blockSize : 0))
             heldRun=instrument==project.instrument && instrument->ons()==1 && instrument->offs()==0 &&
                 instrument->active==note && status().run==before.run && status().queued==before.queued;
         if (sample<oldStop)
@@ -4840,8 +4910,9 @@ void decodedPagedRefresh() {
 int main(int argc, char** argv) {
     try {
         if (argc==2 && std::string_view(argv[1])=="--mixed-link-resident-repitch-refusal") {
-            residentRePitchLinkFallback(false);
-            residentRePitchLinkFallback(true);
+            for (const auto arm : {ResidentRePitchRefusal::Rolling,ResidentRePitchRefusal::Dormant,
+                                   ResidentRePitchRefusal::ClockGap,ResidentRePitchRefusal::StoppedDormant})
+                residentRePitchLinkFallback(arm);
             std::printf("%d checks, %d failures\n",checks,failures);
             return failures ? 1 : 0;
         }

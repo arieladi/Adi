@@ -3828,12 +3828,14 @@ bool Session::applyPerformedTempoAt(const Store& store, std::optional<double> bp
         DriverClock before, after;
         std::array<LaunchTrackStatus,kMaximumStoredLaunchTracks> tracks{};
         LaunchStatusHeader status;
-        const bool current = readDriverClock(before) && before.playing && readLaunchStatus(tracks,status) &&
-            readDriverClock(after) && before.revision==after.revision && before.sample==after.sample &&
-            status.transportPlaying && status.endSample==after.sample &&
+        const bool current = readDriverClock(before) && readLaunchStatus(tracks,status) && readDriverClock(after) &&
+            before.revision==after.revision && before.sample==after.sample && before.playing==after.playing &&
+            status.transportPlaying==after.playing && status.endSample==after.sample &&
             status.incarnation==audible->launchAudio->incarnation() &&
             graph_.isAnnouncedCurrent(*audible,receipt->request.generation);
-        if (current && std::ranges::any_of(std::span(tracks).first(status.trackCount),
+        // Launch status is published before the physical callback completes.
+        // A mismatched snapshot cannot establish that the protected slot is idle.
+        if (!current || std::ranges::any_of(std::span(tracks).first(status.trackCount),
             [&](const LaunchTrackStatus& track) {
                 return track.source==LaunchTrackSource::Session && track.track==protectedSlot->track &&
                     track.clip==protectedSlot->clip && track.scene==protectedSlot->scene && track.run!=0;
