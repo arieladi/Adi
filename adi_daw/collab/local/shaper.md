@@ -12,7 +12,24 @@ controls and tests only, without the panel.
 
 ## Where the work stands (read this first if you continue it)
 
-Round 1 of this branch (28-29 November, unattended). Head: see the last row of "What was done".
+**Round 2 (29 November, unattended) is on the branch `local/shaper-r2`**, which starts at `local/shaper`'s head
+`261a69593` and adds this round's commits. Why a second name: `local/shaper` is still checked out in round 1's
+worktree, and git refuses to check one branch out twice; nothing of round 1 was changed. To continue, take
+`local/shaper-r2` (or fast-forward `local/shaper` to it once that worktree is gone: it is a plain descendant).
+
+Round 2 in short:
+
+1. `origin/main` is still `411b3a5ca`, already merged; `origin/basics/shaper-chain` is contained. Nothing to merge.
+2. The director has not answered A, B or C below (nobody answers tonight), so the pool's Pd declarations and the
+   switches were **not** added: they wait for "A a" or "A b".
+3. **Built**: the editor's remaining operations as plain functions with tests: horizontal flip, nudge (grid steps
+   and the pool's finest step), move, scale and skew a selection, the whole-curve vertical shift, height-match,
+   copy and paste with scale (`01e8ac2f5`). Built to the manual, not yet measured against the model. See "Round 2:
+   the further editor operations".
+4. **Scored again**: on `local/shaper`'s code the 178-row list moves 15 rows from missing to part. See "The score
+   on this branch".
+
+Round 1 of this branch (28-29 November, unattended), as it was written then:
 
 1. **Made certain.** `origin/main` merged (`294d2d1ae`). Full check (`all`) at that head: core build OK,
    290 of 295 core tests pass, all 4 window suites pass. The five that failed touch no shaper file (see
@@ -40,6 +57,7 @@ the notes into the device); then the rows the score still shows (`basics/shaper.
 | `257229435` | The drawn-Pan check compares level panning only (a held eight-point tap reads whole samples of delay; a drawn one moves). Test only. | Same check. |
 | `c13eda1df` | Two `int` indexes in the pool header spelled as `std::size_t` (GCC and Clang `-Wsign-conversion`). No value changes. | Full check below. |
 | `0498e529c` | Test: every stage on, a pool edit that leaves no point changes no sample, before and during playback. | Full check below. |
+| `01e8ac2f5` | Round 2. **The further editor operations** in `adi_shaper_draw.hpp/.cpp`, with five new test functions in `test_adi_shaper_draw.cpp`. No sound path changed. | `core`, filter `shaper`: 13/13 passed. Full check below. |
 
 ## The free curve (any number of points)
 
@@ -84,6 +102,73 @@ Built to the manual, not yet measured against the model.
 - **Tempo sync made certain by tests:** a synced contour gives the same samples in one 4,096-frame call and in
   64-frame calls told the exact position; after a tempo change both stay on the song position.
 
+## Round 2: the further editor operations
+
+Built to the manual, not yet measured against the model. All in namespace `adi::dsp::shaper_draw`, no window, each
+on a list of points (so the same function serves any band, stage or instance: read a curve with `readCurve`, edit,
+write it with `replaceCurve`).
+
+- **`flipHorizontal(points, x0, x1)`** (row 122, with `flipVertical` from round 1). A range of 0..1 is the whole
+  wave: it mirrors about the middle of the cycle, the segment across the cycle's turn included. Any other range
+  selects the points in it, which mirror about the middle between the first and the last of them, and the curve
+  outside them is kept exactly: the incoming segment still arrives at the
+  height it did, the outgoing one still leaves at its height. Lines, bends (the bend changes sign: a slow start
+  becomes a slow end) and held steps mirror exactly; a held step gains one point, where it must now end. Rounded
+  corners stay corners with their weights; the spline through them mirrors within 0.05 in the test (not exactly:
+  a corner at the cycle's start lands one pool position short of its end). Tested: the whole wave sample by sample
+  against the original read backwards, twice-flipped equals the original, a selection of steps, a selection of
+  lines (inside mirrored, outside unchanged), corners, one point.
+- **`nudge(points, x0, x1, dx)`** (row 119), with `gridStep(divisions, triplet)` and `fineStep` (one of the pool's
+  8,191 positions). The whole wave turns around the cycle (a point at the cycle's end counts as its start, so a
+  hard step at the turn stays a hard step in its order); a selection moves and stops at the point beside it, or at
+  the cycle's ends, never past. Tested: three turns played against the original shifted, a grid-step nudge, the
+  ramps' hard step across the turn, a selection stopping at its neighbour and at the end.
+- **`moveSelection`, `scaleSelection`, `skewSelection`** (row 115). Move by dx and dy; scale about an anchor (factors
+  0 or more), positions held between the points beside the selection; skew leans the heights across the selection,
+  the left end lowered and the right raised by half the amount. My reading: the manual's "skew" is this lean of
+  heights; if it is a horizontal shear of positions instead, it is a two-line change.
+- **`shiftVertical(points, x0, x1, amount)`** (row 1). The shape is kept until a point meets 0 or 1; that point
+  stays there. This is the edit; **the slider form is not built**: the manual's parameter slider moves the curve
+  without rewriting it, which needs one more control per stage and band in the render (Reserve, below).
+- **`matchHeight(points, reference)`** (row 103): the heights are scaled and moved so their lowest and highest match
+  the reference's; a flat wave takes the middle of the range. It reads the points' own heights; a rounded corner may
+  pass beyond them.
+- **`copyRange` and `pasteRange`** (row 123). A `Clip` keeps the copied points with positions 0..1 across the copied
+  part; a paste replaces the points in its range, stretched or squeezed to fill it, heights scaled and moved and
+  stopped at 0 and 1. Tested through the pool's words: a whole wave copied from curve 3 to curve 40 plays the same;
+  a scaled paste plays 0.25 + 0.5 x the heights; a part pasted into a wider range fills it and the points there make
+  way.
+
+## The score on this branch (the 178 rows)
+
+Starting point: the chain's score in `ADI-local/adi-shaper-against-the-chain.md` section 2 (**45 has, 46 part, 84
+missing, 3 out**). The rule is the parity list's: "has" needs a working path a user reaches and a test. Nothing on
+this branch reaches a user yet: the pool's words and the held shapes have no Pd ids and the device hears no notes.
+So no row becomes "has"; 15 rows move from **missing to part**, each with a working core path and a test:
+
+| # | Row (short) | Evidence on `local/shaper-r2` | What keeps it from "has" |
+|---|---|---|---|
+| 1 | slider shifts the whole curve | `shiftVertical`, test `shiftingAndMatching` | the edit only; the slider form needs a control (Reserve) |
+| 102 | nine waves held, tied to stage and band | `storeWave`/`recallWave`, test `heldShapesSwitchByNote` | no Pd ids, not saved (director's B) |
+| 103 | height-match a loaded wave | `matchHeight`, test `shiftingAndMatching` | no shape library to load from; no panel |
+| 104 | notes switch held waves; C still restarts | `useWaveNotes`/`noteOn`, test `heldShapesSwitchByNote` | the device hears no notes (director's C) |
+| 112 | arc pen | `arc`, test `lineArcAndS` | no panel; the pool's words not declared (A) |
+| 113 | S-curve pen | `sCurve`, test `lineArcAndS` | as 112 |
+| 114 | grid snap, straight and triplet | `snap`, `gridStep`, tests `snapping`, `nudging` | snapping while drawing is the panel's |
+| 115 | select, move, scale, skew | `moveSelection`, `scaleSelection`, `skewSelection`, test `movingScalingSkewing` | the selection gesture is the panel's |
+| 116 | delete points, clear the shape | `erase`, `replaceCurve` with no points, tests `lineArcAndS`, `emptyPoolChangesNothing` | as 112 |
+| 117 | randomise, keep the rhythm | `randomise`, test `randomising` | as 112 |
+| 118 | double and triple time | `repeat`, test `repeatAndFlip` | whole wave only, no selection form |
+| 119 | nudge by grid or smaller steps | `nudge`, `fineStep`, test `nudging` | as 112 |
+| 121 | snap existing points | `snap`, test `snapping` | as 112 |
+| 122 | flip horizontally or vertically | `flipHorizontal`, `flipVertical`, tests `horizontalFlip`, `repeatAndFlip` | as 112 |
+| 123 | copy between bands, stages, instances; scale on paste | `copyRange`, `pasteRange`, test `copyAndPaste` | as 112 |
+
+Rows 109-111 (free points, corner shapes, line pen) were already "part" on the chain and stay so; row 132 (a note
+restarts the contour) stays "part" though it now covers every stage. **On `local/shaper-r2`: 45 has, 61 part, 69
+missing, 3 out** (178). If the director answers "A a" and the Devices seat forwards notes ("C yes"), rows 102, 104 and
+132 can become "has" with a device test; the editor rows wait for the panel's sheet.
+
 ## Checks
 
 | Head | Mode, filter | Result |
@@ -106,8 +191,10 @@ Five validators pass at every head above.
   "wave notes" switch, and 27 "restart by note" switches (nine stages after Volume, three bands).
 - **The device cannot hear notes.** `adi_shaper_tilde.cpp` has no MIDI method (Devices-owned wrapper), so
   `noteOn` is reached only from the core's tests. Unchanged here.
-- Not built: the horizontal flip, nudge, copy and paste between bands, scale on paste, the whole-curve shift
-  by the parameter (row 1), height-matching a loaded wave (row 103), slot selection by automation (row 105).
+- Not built (after round 2): the whole-curve shift **by the parameter slider** (row 1: the edit is built, the
+  slider is not), slot selection by automation (row 105), double and triple time on a selection (row 118 has the
+  whole wave). Reserve: one "shift" control per stage, band and lane for the slider form (66 curves, or 33 if
+  only the first lane), and one "wave slot" control per target for row 105.
 - Not measured: everything in "The free curve" above. The note map (C# to A for slots 1 to 9) is this round's
   reading of the manual.
 - The panel stack (`clones/shaper-curve-edit`) is still not merged; its pool now is, unchanged but for two
@@ -115,7 +202,9 @@ Five validators pass at every head above.
 
 ## For the director
 
-Nothing here blocks the next round. Three choices only you can make:
+Still open after round 2 (no answer arrived; round 2 built only what needs none of them). With "A a" the next
+round appends the pool's 1,024 words to `ADI-Shaper.pd`; with "C yes" the held shapes and note restarts become
+testable in the device. Three choices only you can make:
 
 **A. How a drawn curve is saved.** The core plays 512 points through 1,024 words (ids 2049-3072).
 - a. Declare the 1,024 words in `ADI-Shaper.pd`, as the clones seat's panel stack did. **Recommended**: it is
