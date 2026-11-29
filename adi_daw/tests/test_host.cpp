@@ -1073,6 +1073,64 @@ void testTheCountIsOfWhatWasCarried() {
     eqi(host.stats().historyCarried, 0, "the matched line held nothing, so nothing is counted");
 }
 
+struct RateHistoryGraph {
+    explicit RateHistoryGraph(bool useChain) : chain(useChain) {}
+
+    bool rebuild(double rate) {
+        const auto delay = framesAt(rate);
+        latency.setLatency(chain ? -delay : delay);
+        RealizeOptions opts;
+        opts.devicesFor = [&](std::int64_t id) -> std::vector<Node*> {
+            if (chain && id == 1) return {&pulse,&latency,&through};
+            if (!chain && id == 1) return {&quiet,&latency};
+            if (!chain && id == 2) return {&pulse};
+            return {};
+        };
+        return host.rebuild(model,opts,rate,64);
+    }
+
+    static std::int32_t framesAt(double rate) { return rate == 48000.0 ? 17 : 34; }
+
+    bool chain;
+    ToneNode pulse{0.0f}, quiet{0.0f};
+    LatentNode latency{0}, through{0};
+    rows::Model model = twoTracks();
+    GraphHost host;
+};
+
+void testCompensationHistoryNeedsTheSameRate() {
+    section("ADR-0092 -- a keyed delay carries pending PCM on the same sample clock");
+    for (const bool chain : {false,true}) {
+        for (const auto& rates : {std::pair{48000.0,48000.0},std::pair{48000.0,96000.0},
+                                 std::pair{96000.0,48000.0}}) {
+            RateHistoryGraph graph(chain);
+            check(graph.rebuild(rates.first),"prepare initial compensation graph");
+            Out first(1), next(1), tail(64);
+            graph.pulse.set(.75f);
+            graph.host.process(makeIo(first,1));
+            check(first.l[0] == 0.0f && first.r[0] == 0.0f,"the old impulse is still pending in its keyed ring");
+
+            check(graph.rebuild(rates.second),"prepare the same keyed graph at the destination rate");
+            graph.pulse.set(-.25f);
+            graph.host.process(makeIo(next,1));
+            graph.pulse.set(0.0f);
+            graph.host.process(makeIo(tail,64));
+
+            const auto delay = RateHistoryGraph::framesAt(rates.second);
+            const bool sameRate = rates.first == rates.second;
+            const std::string edge = chain ? "chain " : "main ";
+            bool exact = next.l[0] == 0.0f && next.r[0] == 0.0f;
+            for (auto i = std::int32_t{0}; i < 64; ++i) {
+                const auto expected = i == delay-1 ? -.25f : i == delay-2 && sameRate ? .75f : 0.0f;
+                const auto index = static_cast<std::size_t>(i);
+                exact = exact && tail.l[index] == expected && tail.r[index] == expected;
+            }
+            check(exact,edge + "ring plays the fresh impulse at the new delay and carries the old impulse only at equal rate");
+            eqi(graph.host.stats().historyCarried,sameRate ? 1 : 0,edge + "history count agrees with the PCM");
+        }
+    }
+}
+
 void testASourceEdgeKeepsItsHistory() {
     section("ADR-0092 -- a source compensated against a later input carries its history");
 
@@ -1135,6 +1193,7 @@ int main() {
     testASourceEdgeKeepsItsHistory();
     testASourceBuiltAfreshKeepsItsHistoryByName();
     testTheCountIsOfWhatWasCarried();
+    testCompensationHistoryNeedsTheSameRate();
     std::printf("\n%s -- %d checks, %d failure(s)\n",
                 g_failures ? "FAILED" : "PASS", g_checks, g_failures);
     return g_failures ? 1 : 0;

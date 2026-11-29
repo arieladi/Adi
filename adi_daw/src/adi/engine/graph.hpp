@@ -989,6 +989,7 @@ public:
         precision_ = p;
     }
     [[nodiscard]] Precision precision() const noexcept { return precision_; }
+    [[nodiscard]] double sampleRate() const noexcept { return sampleRate_; }
 
     /// Build-time alignment policy. Intrinsic device latency and delayed dry
     /// bypass remain intact. Change by building/publishing a new graph.
