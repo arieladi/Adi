@@ -5,6 +5,7 @@
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/media/stem_publication_detail.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
@@ -201,7 +202,7 @@ StemImport prepareStemImport(Store &store, const fs::path &input, const StemImpo
                  imported.audio->sampleRate != movie.tracks[0].sampleRate || imported.audio->channels != 2))
                 throw std::runtime_error("decoded NI stem dimensions changed");
             const auto target = audioFolder / ("stems-" + content.hex + (i ? ".wav" : ".stem.mp4"));
-            Payload paths = {{"rel_path", pathUtf8(fs::relative(target, projectFolder(store)))},
+            Payload paths = {{"rel_path", pathUtf8(target.lexically_relative(projectFolder(store)))},
                              {"abs_path_hint", nullptr},
                              {"missing", 0}};
             if (op.opType == "media.import") {
@@ -259,6 +260,10 @@ StemImport prepareStemImport(Store &store, const fs::path &input, const StemImpo
 }
 CommitResult commitStemImport(Store &store, StemImport &prepared, std::uint64_t generation, Actor actor,
                               const CommitOptions &extra) {
+    return commitStemImport(store, prepared, generation, actor, extra, store.songTrashLedger());
+}
+CommitResult commitStemImport(Store &store, StemImport &prepared, std::uint64_t generation, Actor actor,
+                              const CommitOptions &extra, const MediaRetirementLedger *ledger) {
     CommitResult refused;
     auto data = prepared.data_;
     if (!prepared.ready()) {
@@ -274,7 +279,7 @@ CommitResult commitStemImport(Store &store, StemImport &prepared, std::uint64_t 
         tick(data->options);
         CommitOptions options;
         options.expectHead.emplace(data->head);
-        options.beforeCommit = [data, extra](SQLite::Database &db, std::int64_t txn, std::string &error) {
+        options.beforeCommit = [data, extra, ledger](SQLite::Database &db, std::int64_t txn, std::string &error) {
             for (auto &asset : data->assets) {
                 cancel(data->options);
                 if (!fs::is_directory(fs::symlink_status(asset.target.parent_path()))) {
@@ -308,6 +313,7 @@ CommitResult commitStemImport(Store &store, StemImport &prepared, std::uint64_t 
                     return false;
                 }
                 asset.published = true;
+                detail::enrollStemPublication(db, asset.target, asset.hash, published, data->options.stop, ledger);
             }
             cancel(data->options);
             return !extra.beforeCommit || extra.beforeCommit(db, txn, error);

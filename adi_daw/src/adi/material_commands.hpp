@@ -5,7 +5,9 @@
 #include "adi/audio/short_sample_warp.hpp"
 #include "adi/audio/warp.hpp"
 #include "adi/library/sample_warp_policy.hpp"
+#include "adi/media/publish_file.hpp"
 #include "adi/render/queue.hpp"
+#include <functional>
 namespace adi::library {class Index;}
 namespace adi::media {struct MediaResult;}
 namespace adi::clip_edit {
@@ -65,4 +67,16 @@ struct BounceOptions {
 /// only files this attempt created; private originals survive for same-job
 /// retry after late SQL failure. Successful undo retains imported media.
 [[nodiscard]] CommitResult commitMaterial(Store&,MaterialEdit&,Actor=Actor::User);
+struct MaterialPublication {
+    std::filesystem::path relativePath;
+    std::string blake3;
+    media::FileRevision revision;
+    media::PublishResult delivery;
+};
+// Optional enrollment in this same SQL transaction. Called only for a fresh
+// durable no-clobber publication verified at its destination. The observer
+// may write its metadata through this connection but must not commit or
+// change published files. A thrown exception vetoes the enclosing edit.
+using MaterialPublicationObserver = std::function<void(SQLite::Database&, const MaterialPublication&)>;
+[[nodiscard]] CommitResult commitMaterial(Store&,MaterialEdit&,Actor,MaterialPublicationObserver);
 }

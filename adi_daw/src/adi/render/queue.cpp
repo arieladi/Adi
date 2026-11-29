@@ -10,6 +10,8 @@
 #include "adi/engine/mixer.hpp"
 #include "adi/engine/plan.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/media/job_media_lease.hpp"
+#include "adi/media/referenced_files.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/store.hpp"
@@ -1095,6 +1097,25 @@ void sweepPinnedCopies(const fs::path& folder) noexcept {
 } // namespace
 
 std::shared_ptr<const PinnedProject> PinnedProject::capture(Store& live) {
+    return captureImpl(live, live.songTrashAdmissionDomain());
+}
+
+std::shared_ptr<const PinnedProject> PinnedProject::capture(Store& live, std::uint32_t admissionDomain) {
+    return captureImpl(live, admissionDomain);
+}
+
+std::shared_ptr<const PinnedProject> PinnedProject::captureImpl(Store& live,
+                                                              std::optional<std::uint32_t> admissionDomain) {
+    std::unique_ptr<media::ProjectJobAdmission> admission;
+    if (admissionDomain) {
+        const auto* ownerFile = live.boundFileLease();
+        if (!ownerFile) throw std::runtime_error("the export project has no bound native file identity");
+        std::error_code error;
+        admission = media::ProjectJobAdmission::acquire(ownerFile->path(), ownerFile->identity(), *admissionDomain,
+            media::ProjectJobAdmissionMode::shared, error);
+        if (!admission) throw fs::filesystem_error("admit the export before reading project media", ownerFile->path(), error);
+    }
+    auto mediaLease = std::make_shared<media::JobMediaLease>();
     const auto folder = media::projectFolder(live);
     sweepPinnedCopies(folder);
     static std::atomic<std::uint64_t> sequence{0};
@@ -1113,6 +1134,15 @@ std::shared_ptr<const PinnedProject> PinnedProject::capture(Store& live) {
         pinned->lease_ = std::move(lease);
     }
     if (!pinned) throw std::runtime_error("the song could not be copied for the export");
+    pinned->admission_ = std::move(admission);
+    pinned->mediaLease_ = std::move(mediaLease);
+    // Reading the media pool establishes the exact source revision copied by
+    // SQLite backup. Protect it before handing the copied snapshot to a job.
+    std::optional<SQLite::Transaction> snapshot;
+    if (sqlite3_get_autocommit(live.db().getHandle())) snapshot.emplace(live.db());
+    const auto inputs = media::referencedFiles(live, media::MediaReferenceScope::present);
+    if (!inputs) throw std::runtime_error("could not capture export media: " + inputs.error);
+    pinned->mediaLease_->publish(folder, inputs.references);
     const auto& path = pinned->path();
     {
         SQLite::Database copy(media::pathUtf8(path), SQLite::OPEN_READWRITE);
@@ -1124,6 +1154,7 @@ std::shared_ptr<const PinnedProject> PinnedProject::capture(Store& live) {
         // A rollback journal: the copy is only read, and leaves no WAL beside it.
         (void)copy.execAndGet("PRAGMA journal_mode=DELETE");
     }
+    if (snapshot) snapshot->commit();
     return pinned;
 }
 PinnedProject::~PinnedProject() {

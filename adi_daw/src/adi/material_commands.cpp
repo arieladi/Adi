@@ -535,7 +535,8 @@ MaterialEdit prepareBounce(Store& store,const BounceOptions& options,engine::Dev
     return result;
 }
 namespace {
-bool publishMaterialFile(MaterialFiles& files, SQLite::Database& db, std::string& error) {
+bool publishMaterialFile(MaterialFiles& files, SQLite::Database& db, std::string& error,
+                         const MaterialPublicationObserver& observePublication) {
     if (files.stop.stop_requested()) { error = "operation cancelled"; return false; }
     if (files.retained) {
         const auto row = media::mediaRow(db, files.retained->id);
@@ -576,10 +577,22 @@ bool publishMaterialFile(MaterialFiles& files, SQLite::Database& db, std::string
         return false;
     }
     files.published = true;
+    if (observePublication && published.durabilityConfirmed && published.identity) {
+        const auto verified = media::blake3FileWithRevision(files.target, files.stop);
+        const auto relative = files.target.lexically_relative(media::projectFolder(db));
+        if (verified.hash && verified.hash.hex == files.hash && verified.revision &&
+            verified.revision->identity == *published.identity && !relative.empty() &&
+            !relative.has_root_path() && *relative.begin() != ".." && relative != ".")
+            observePublication(db, {relative, files.hash, *verified.revision, published});
+    }
     return true;
 }
 } // namespace
 CommitResult commitMaterial(Store& store,MaterialEdit& material,Actor actor) {
+    return commitMaterial(store, material, actor, {});
+}
+CommitResult commitMaterial(Store& store,MaterialEdit& material,Actor actor,
+                            MaterialPublicationObserver observePublication) {
     auto prepared = material.edit;
     for (const auto& files : material.files) {
         CommitResult refused;
@@ -589,11 +602,11 @@ CommitResult commitMaterial(Store& store,MaterialEdit& material,Actor actor) {
     }
     if (!material.files.empty()) {
         const auto previous = prepared.options.beforeCommit;
-        prepared.options.beforeCommit = [files = material.files, previous](SQLite::Database& db,
-                                                std::int64_t transaction, std::string& error) {
+        prepared.options.beforeCommit = [files = material.files, previous, observePublication = std::move(observePublication)](
+            SQLite::Database& db, std::int64_t transaction, std::string& error) {
             if (previous && !previous(db, transaction, error)) return false;
             return std::all_of(files.begin(), files.end(), [&](const auto& file) {
-                return publishMaterialFile(*file, db, error);
+                return publishMaterialFile(*file, db, error, observePublication);
             });
         };
     }

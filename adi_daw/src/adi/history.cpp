@@ -2,10 +2,13 @@
 #include "adi/freeze_state.hpp"
 
 #include "adi/applied_batches_detail.hpp"
+#include "adi/gesture_capture_detail.hpp"
 #include "adi/gesture_navigation_detail.hpp"
 #include "adi/history.hpp"
 #include "adi/history_content.hpp"
 #include "adi/history_roots.hpp"
+#include "adi/media/retirement_ledger.hpp"
+#include "adi/media/retirement_plan.hpp"
 
 #include "adi/store.hpp"
 
@@ -327,6 +330,86 @@ void civilFromDays(std::int64_t z, std::int64_t& y, int& m, int& d) {
 
 }  // namespace
 
+std::set<std::int64_t> history_detail::retainedHistoryOperations(Store& store, std::stop_token stop) {
+    auto& db = store.db();
+    const auto checkStop = [stop] {
+        if (stop.stop_requested()) throw std::runtime_error("media reference inventory cancelled");
+    };
+    const auto tableExists = [&db](const char* name) {
+        SQLite::Statement table(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
+        table.bind(1, name);
+        return table.executeStep();
+    };
+    const auto readPoint = [](const SQLite::Column& column) -> std::optional<std::int64_t> {
+        if (column.isNull()) return {};
+        return column.getInt64();
+    };
+    std::set<std::optional<std::int64_t>> points;
+    {
+        SQLite::Statement branch(db, "SELECT head_seq FROM op_branches WHERE is_current=1");
+        if (!branch.executeStep()) throw std::runtime_error("history has no current branch");
+        const auto current = readPoint(branch.getColumn(0));
+        if (branch.executeStep()) throw std::runtime_error("history has multiple current branches");
+        points.insert(current);
+        points.insert(tipOf(db, current));
+    }
+    {
+        SQLite::Statement branches(db, "SELECT head_seq FROM op_branches b WHERE is_current=0 "
+                                      "AND NOT EXISTS(SELECT 1 FROM adi_meta WHERE "
+                                      "key='history.dropped_branch.' || b.id)");
+        while (branches.executeStep()) {
+            checkStop();
+            points.insert(readPoint(branches.getColumn(0)));
+        }
+    }
+    if (tableExists("history_snapshots")) {
+        SQLite::Statement snapshots(db, "SELECT op_seq FROM history_snapshots");
+        while (snapshots.executeStep()) {
+            checkStop();
+            points.insert(readPoint(snapshots.getColumn(0)));
+        }
+    }
+    if (const auto opening = store.openingHistory()) points.insert(opening->seq);
+    if (tableExists("history_origin_root")) {
+        if (const auto origin = originRoot(db)) points.insert(origin);
+    }
+    {
+        // Compaction names these legacy/unclaimed lines as branches. Keep them
+        // before they acquire a name, while honoring an explicit dropped tip.
+        SQLite::Statement tips(db, "SELECT o.seq FROM ops o WHERE o.tags<>'ephemeral' AND "
+                                   "o.op_type<>'history.root' AND NOT EXISTS(SELECT 1 FROM ops c "
+                                   "WHERE c.parent_seq=o.seq AND c.tags<>'ephemeral' AND "
+                                   "c.op_type<>'history.root') AND NOT EXISTS(SELECT 1 FROM adi_meta "
+                                   "WHERE key GLOB 'history.dropped_branch.*' AND value=CAST(o.seq AS TEXT))");
+        while (tips.executeStep()) {
+            checkStop();
+            points.insert(tips.getColumn(0).getInt64());
+        }
+    }
+
+    std::set<std::int64_t> retained;
+    SQLite::Statement parent(db, "SELECT parent_seq,op_type,tags FROM ops WHERE seq=?");
+    for (auto point : points) {
+        std::set<std::int64_t> ancestry;
+        while (point && !retained.contains(*point)) {
+            checkStop();
+            if (!ancestry.insert(*point).second) throw std::runtime_error("history ancestry loops");
+            parent.reset();
+            parent.bind(1, *point);
+            if (!parent.executeStep()) throw std::runtime_error("history point is missing");
+            const auto next = readPoint(parent.getColumn(0));
+            if (parent.getColumn(2).getString() == "ephemeral")
+                throw std::runtime_error("history point refers to an ephemeral operation");
+            if (parent.getColumn(1).getString() == "history.root" &&
+                (next || !storedRootHash(db, *point)))
+                throw std::runtime_error("history baseline is invalid");
+            point = next;
+        }
+        retained.merge(ancestry);
+    }
+    return retained;
+}
+
 History::History(Store& s) : store_(s), journal_(s) {}
 
 std::optional<std::int64_t> History::head() const { return journal_.headSeq(); }
@@ -474,26 +557,80 @@ History::Result History::undo(StoredRestore access) {
 }
 
 History::Result History::redo(StoredRestore access) {
+    return redoImpl(access, nullptr);
+}
+
+History::Result History::redoVerified(const RedoVerifier& verify, StoredRestore access) {
+    if (!verify) {
+        Result result;
+        result.error = "Redo verifier is unavailable";
+        return result;
+    }
+    return redoImpl(access, &verify);
+}
+
+History::Result History::redoImpl(StoredRestore access, const RedoVerifier* verify) {
     Result r;
     if (!mutationAllowed(store_, r.error)) return r;
     auto navigation = gesture::detail::beginNavigation(store_);
     if (!navigation.status.ok()) { r.error = navigation.status.message; return r; }
     if (store_.readOnly()) { r.error = "project is open read-only"; return r; }
 
-    const auto step = nextRedo();
-    if (!step) { r.error = "nothing to redo"; return r; }
-    r.sessionReloadRequired = step->sessionReloadRequired;
-    if (r.sessionReloadRequired && access != StoredRestore::SessionReloadPrepared) {
-        r.error = "this Redo step requires a prepared document reload";
-        return r;
-    }
-
-    auto& db = store_.db();
-    OpContext ctx{store_, db};
     try {
-        SQLite::Transaction txn(db);
+        std::optional<Step> step;
+        std::optional<std::int64_t> expectedHead;
+        std::optional<gesture::detail::StoreWriteStamp> expectedRevision;
+        AppliedSource owner;
+        if (verify) {
+            owner = appliedSource(store_);
+            SQLite::Transaction pin(store_.db(), SQLite::TransactionBehavior::DEFERRED);
+            expectedHead = head();
+            step = nextRedo();
+            expectedRevision = gesture::detail::storeWriteStamp(store_);
+            if (!expectedRevision) {
+                r.error = "could not capture the project revision for Redo verification";
+                return r;
+            }
+            pin.commit();
+        } else {
+            step = nextRedo();
+        }
+        if (!step) { r.error = "nothing to redo"; return r; }
+        r.sessionReloadRequired = step->sessionReloadRequired;
+        if (r.sessionReloadRequired && access != StoredRestore::SessionReloadPrepared) {
+            r.error = "this Redo step requires a prepared document reload";
+            return r;
+        }
+
+        if (verify) {
+            std::string rejection;
+            if (!(*verify)(RedoCandidate{expectedHead, *step}, rejection)) {
+                r.error = rejection.empty() ? "Redo verification was not approved" : std::move(rejection);
+                return r;
+            }
+            if (!owner.alive() || !owner.sameConnection(appliedSource(store_))) {
+                r.error = "project changed during Redo verification";
+                return r;
+            }
+        }
+
+        auto& db = store_.db();
+        OpContext ctx{store_, db};
+        SQLite::Transaction txn(db, verify ? SQLite::TransactionBehavior::IMMEDIATE
+                                          : SQLite::TransactionBehavior::DEFERRED);
+        const auto here = head();
+        if (verify) {
+            const auto current = nextRedo();
+            if (gesture::detail::storeWriteStamp(store_) != expectedRevision || here != expectedHead ||
+                !current || current->txnId != step->txnId || current->firstSeq != step->firstSeq ||
+                current->lastSeq != step->lastSeq || current->opCount != step->opCount ||
+                current->sessionReloadRequired != step->sessionReloadRequired) {
+                r.error = "history or project changed during Redo verification";
+                return r;
+            }
+        }
         detail::AppliedBatchBuilder applied(store_, r.sessionReloadRequired ? AppliedBatchKind::ReplayBaseReset
-                                                                            : AppliedBatchKind::Redo, head());
+                                                                            : AppliedBatchKind::Redo, here);
 
         const auto ops = txnOps(db, step->txnId);
         // Forward order, forward payloads -- redo replays what was originally
@@ -847,9 +984,14 @@ History::Result History::removeSnapshot(std::int64_t id) {
         result.error = "project is open read-only";
         return result;
     }
+    const auto* retirement = store_.songTrashLedger();
+    bool retirementStaged = false;
     try {
         auto &db = store_.db();
         SQLite::Transaction transaction(db);
+        const auto previous = retirement ? retirement->load(db) : media::MediaRetirementLedgerState{};
+        const auto before = previous.owned.empty() ? media::ReferencedFilesResult{} : media::referencedFiles(store_);
+        if (!before) throw std::runtime_error(before.error);
         SQLite::Statement remove(db, "DELETE FROM history_snapshots WHERE id=?");
         remove.bind(1, id);
         if (remove.exec() != 1) {
@@ -857,15 +999,34 @@ History::Result History::removeSnapshot(std::int64_t id) {
             return result;
         }
         history_detail::clearDailyReference(db, id);
+        if (retirement && !previous.owned.empty()) {
+            const auto after = media::referencedFiles(store_);
+            const auto plan = media::planMediaRetirement(before, after, previous.owned);
+            retirement->stage(db, plan);
+            if (!plan.candidates.empty())
+                retirementStaged = retirement->load(db).pending.size() > previous.pending.size();
+        }
         transaction.commit();
         result.ok = true;
     } catch (const std::exception &error) {
         result.error = error.what();
     }
+    if (result.ok && retirementStaged) (void)store_.dispatchSongTrash();
     return result;
 }
 
 History::Result History::dropBranch(std::int64_t branchId) {
+    const auto* retirement = store_.songTrashLedger();
+    auto result = dropBranchImpl(branchId, retirement);
+    if (result.ok && retirement) (void)store_.dispatchSongTrash();
+    return result;
+}
+
+History::Result History::dropBranch(std::int64_t branchId, const media::MediaRetirementLedger& retirement) {
+    return dropBranchImpl(branchId, &retirement);
+}
+
+History::Result History::dropBranchImpl(std::int64_t branchId, const media::MediaRetirementLedger* retirement) {
     Result result;
     if (!mutationAllowed(store_, result.error)) return result;
     if (store_.readOnly()) {
@@ -887,6 +1048,9 @@ History::Result History::dropBranch(std::int64_t branchId) {
         std::optional<std::int64_t> tip;
         if (!find.getColumn(0).isNull()) tip = find.getColumn(0).getInt64();
         find.reset();
+        const auto owned = retirement ? retirement->load(db).owned : std::vector<media::OwnedMediaRevision>{};
+        const auto before = owned.empty() ? media::ReferencedFilesResult{} : media::referencedFiles(store_);
+        if (!before) throw std::runtime_error(before.error);
         // Keep the branch id as provenance for any snapshots taken while it was
         // current. The dropped line has no live head or retained state of its own.
         SQLite::Statement mark(db, "INSERT INTO adi_meta(key,value) VALUES(?,?)");
@@ -920,6 +1084,10 @@ History::Result History::dropBranch(std::int64_t branchId) {
             db.exec("DELETE FROM agent_requests WHERE NOT EXISTS(SELECT 1 FROM ops WHERE ops.txn_id=agent_requests.txn_id)");
         }
         history_detail::pruneCheckpointContent(db, [] {});
+        if (retirement && !owned.empty()) {
+            const auto after = media::referencedFiles(store_);
+            retirement->stage(db, media::planMediaRetirement(before, after, owned));
+        }
         transaction.commit();
         result.ok = true;
     } catch (const std::exception &error) {
@@ -1080,25 +1248,26 @@ Payload checkpointAt(Store &store, std::optional<std::int64_t> seq) {
 }
 } // namespace history_detail
 UndoCompactionResult History::setUndoRetentionPolicy(const UndoRetentionPolicy &policy) {
-    UndoCompactionResult result;
-    if (!mutationAllowed(store_, result.error)) return result;
-    if (store_.readOnly()) {
-        result.error = "project is open read-only";
-        return result;
-    }
-    try {
-        SQLite::Transaction transaction(store_.db());
-        history_detail::writeUndoPolicy(store_.db(), policy);
-        result = history_detail::compactUndo(store_, policy);
-        if (result.ok)
-            transaction.commit();
-    } catch (const std::exception &error) {
-        result.ok = false;
-        result.error = error.what();
-    }
+    const auto* retirement = store_.songTrashLedger();
+    auto result = compactUndoImpl(&policy, retirement);
+    if (result.ok && result.removedOps > 0 && retirement) (void)store_.dispatchSongTrash();
     return result;
 }
+UndoCompactionResult History::setUndoRetentionPolicy(const UndoRetentionPolicy &policy,
+                                                      const media::MediaRetirementLedger& retirement) {
+    return compactUndoImpl(&policy, &retirement);
+}
 UndoCompactionResult History::compactUndo() {
+    const auto* retirement = store_.songTrashLedger();
+    auto result = compactUndoImpl(nullptr, retirement);
+    if (result.ok && result.removedOps > 0 && retirement) (void)store_.dispatchSongTrash();
+    return result;
+}
+UndoCompactionResult History::compactUndo(const media::MediaRetirementLedger& retirement) {
+    return compactUndoImpl(nullptr, &retirement);
+}
+UndoCompactionResult History::compactUndoImpl(const UndoRetentionPolicy* replacement,
+                                              const media::MediaRetirementLedger* retirement) {
     UndoCompactionResult result;
     if (!mutationAllowed(store_, result.error)) return result;
     if (store_.readOnly()) {
@@ -1106,8 +1275,12 @@ UndoCompactionResult History::compactUndo() {
         return result;
     }
     try {
-        SQLite::Transaction transaction(store_.db());
-        result = history_detail::compactUndo(store_, history_detail::undoPolicy(store_.db()));
+        auto& db = store_.db();
+        SQLite::Transaction transaction(db);
+        const auto policy = replacement ? *replacement : history_detail::undoPolicy(db);
+        if (replacement) history_detail::writeUndoPolicy(db, policy);
+        result = retirement ? history_detail::compactUndo(store_, policy, *retirement)
+                            : history_detail::compactUndo(store_, policy);
         if (result.ok)
             transaction.commit();
     } catch (const std::exception &error) {

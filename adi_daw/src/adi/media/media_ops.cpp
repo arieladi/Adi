@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "media_ops.hpp"
+#include "adi/media/referenced_files.hpp"
 #include "blake3.hpp"
 #include "publish_file.hpp"
 #include "adi/store.hpp"
@@ -271,6 +272,15 @@ fs::path resolveMedia(const fs::path& folder, const Payload& row, std::string& e
     if (resolved.empty() && error.empty() && !stop.stop_requested()) error = "missing media: " + name;
     return resolved;
 }
+std::vector<fs::path> mediaReferencePaths(const fs::path& folder, const MediaFileReference& reference) {
+    std::string error;
+    auto paths = mediaPaths(folder, reference.relativePath, reference.absoluteHint, reference.originalName, error);
+    if (!error.empty()) throw std::runtime_error(error);
+    for (const auto& path : paths.candidates)
+        if (path.empty()) throw std::runtime_error("abs_path_hint is not absolute");
+    return std::move(paths.candidates);
+}
+
 fs::path resolveMedia(const fs::path& folder, const fs::path& relative, const fs::path& hint,
                       const std::string& originalName, const std::string& expectedHash,
                       std::string& error, std::stop_token stop) {

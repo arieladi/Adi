@@ -9,6 +9,8 @@
 #include <string_view>
 namespace adi { class Store; }
 namespace adi::media {
+struct FileIdentity;
+class MediaRetirementLedger;
 namespace detail {
 std::string portableFilename(std::string name, std::string_view fallback);
 std::string portableFilenameKey(const std::filesystem::path& filename);
@@ -38,6 +40,7 @@ struct CollectionControl {
     std::filesystem::path originalFolder;
     std::stop_token stop;
     std::function<void(std::string_view)> preflight;
+    const MediaRetirementLedger* retirement = nullptr;
 };
 
 enum class ArchivePhase { Snapshot, CollectMedia, WriteArchive, Publish };
@@ -60,4 +63,8 @@ FileResult collectExport(const std::filesystem::path& input,
                          const std::filesystem::path& output,
                          const ArchiveControl& control = {},
                          bool keepUndoHistory = false);
+// The caller owns the source's native job admission for this entire call.
+FileResult collectExport(const std::filesystem::path& input, const std::filesystem::path& output,
+                         const ArchiveControl& control, bool keepUndoHistory,
+                         const FileIdentity* expectedSource);
 } // namespace adi::media

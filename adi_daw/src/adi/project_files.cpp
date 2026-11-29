@@ -10,8 +10,10 @@
 #include "adi/history_roots.hpp"
 #include "adi/media/history_owned_media.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/media/referenced_files.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/media/published_rollback.hpp"
+#include "adi/media/retirement_ledger.hpp"
 #include "adi/media/collect_export.hpp"
 #include "adi/media/blake3.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -274,7 +276,8 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
 using PathTransform=std::function<bool(Payload&,const std::string&,const std::string&)>;
 // Visit both sides of every captured media op, even on inactive branches.
 // Callers own the SQL transaction when writing; a read-only pass gathers files.
-void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,std::stop_token stop = {}) {
+void visitPaths(SQLite::Database& db, const PathTransform& transform, bool write, std::stop_token stop = {},
+                const std::set<std::int64_t>* selectedOps = nullptr, bool includeHistory = true) {
     {
         SQLite::Statement rows(db,"SELECT id,rel_path,abs_path_hint,orig_name,hash_blake3,missing FROM media_files WHERE embedded=0");
         SQLite::Statement update(db,"UPDATE media_files SET rel_path=?,abs_path_hint=?,missing=? WHERE id=?");
@@ -291,6 +294,7 @@ void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,s
             update.bind(4,rows.getColumn(0).getInt64());update.exec();
         }
     }
+    if (!includeHistory) return;
     history_detail::visitCheckpointState(db,[&](Payload& state){
         checkSaveCancellation(stop);
         bool changed=false;
@@ -312,10 +316,11 @@ void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,s
             }
         }
         return changed;
-    },write);
+    },write,selectedOps);
     SQLite::Statement rows(db,"SELECT seq,payload,inverse FROM ops WHERE op_type IN ('media.import','media.unlink','media.relink')");
     while(rows.executeStep()) {
         checkSaveCancellation(stop);
+        if (selectedOps && !selectedOps->contains(rows.getColumn(0).getInt64())) continue;
         for(int column=1;column<=2;++column) {
             const auto bytes=rows.getColumn(column);
             if(bytes.isNull())continue;
@@ -468,9 +473,13 @@ std::string joinedWarning(std::string first,const std::string& next) {
     if(!first.empty())first+="; ";
     first+=next;return first;
 }
-fs::path publishCollectedMedia(const fs::path& directory, const fs::path& stage, const fs::path& source,
-                               const std::string& original, const std::string& hash,
-                               media::detail::MediaNames& names, media::detail::PublishedRollback& owned) {
+struct CollectedMedia {
+    fs::path path;
+    std::optional<media::PublishResult> publication;
+};
+CollectedMedia publishCollectedMedia(const fs::path& directory, const fs::path& stage, const fs::path& source,
+                                     const std::string& original, const std::string& hash,
+                                     media::detail::MediaNames& names, media::detail::PublishedRollback& owned) {
     const auto filename = media::detail::portableMediaFilename(source, original, hash);
     const auto matches = [&](const fs::path& target) {
         if (!fs::is_regular_file(fs::symlink_status(target))) return false;
@@ -483,13 +492,13 @@ fs::path publishCollectedMedia(const fs::path& directory, const fs::path& stage,
         const auto key = media::detail::portableFilenameKey(leaf);
         if (const auto occupied = names.find(key); occupied != names.end()) {
             if (!occupied->second.empty() && matches(occupied->second))
-                return occupied->second;
+                return {occupied->second, {}};
             continue;
         }
         const auto target = directory / leaf;
         if (fs::symlink_status(target).type() != fs::file_type::not_found) {
             names.emplace(key, target);
-            if (matches(target)) return target;
+            if (matches(target)) return {target, {}};
             continue;
         }
         if (!fs::exists(staged)) {
@@ -501,19 +510,55 @@ fs::path publishCollectedMedia(const fs::path& directory, const fs::path& stage,
         if (result.status == media::PublishStatus::published) {
             owned.files.back().identity = result.identity;
             names.emplace(key, target);
-            return target;
+            return {target, result};
         }
         owned.files.pop_back();
         if (result.status != media::PublishStatus::exists) throw std::runtime_error("publish media: " + result.error);
         names.emplace(key, target);
         if (matches(target)) {
             fs::remove(staged);
-            return target;
+            return {target, {}};
         }
     }
     throw std::runtime_error("too many filename collisions for " + original);
 }
 }
+media::ReferencedFilesResult media::referencedFiles(Store& store, std::stop_token stop) {
+    return referencedFiles(store, MediaReferenceScope::reachableHistory, stop);
+}
+
+media::ReferencedFilesResult media::referencedFiles(Store& store, MediaReferenceScope scope, std::stop_token stop) {
+    try {
+        checkSaveCancellation(stop);
+        if (audio::onAudioThread) return {{}, "media inventory requires the project owner"};
+        if (!appliedSource(store).alive()) return {{}, "project is closed"};
+        if (store.schemaMajor() != kSchemaMajor || store.schemaMinor() > kSchemaMinor)
+            return {{}, "unsupported project schema for media inventory"};
+        auto& db = store.db();
+        std::optional<SQLite::Transaction> read;
+        if (sqlite3_get_autocommit(db.getHandle())) read.emplace(db);
+        const bool includeHistory = scope == MediaReferenceScope::reachableHistory;
+        const auto selectedOps = includeHistory ? history_detail::retainedHistoryOperations(store, stop)
+                                                : std::set<std::int64_t>{};
+        std::set<MediaFileReference> distinct;
+        visitPaths(db, [&](const Payload& paths, const std::string& original, const std::string& hash) {
+            const auto path = [&](const char* field) {
+                const auto& value = paths.at(field);
+                return value.is_null() ? fs::path{} : pathFromUtf8(value.get<std::string>());
+            };
+            distinct.insert({path("rel_path"), path("abs_path_hint"), original, hash});
+            return false;
+        }, false, stop, &selectedOps, includeHistory);
+        if (read) read->commit();
+        checkSaveCancellation(stop);
+        return {{distinct.begin(), distinct.end()}, {}};
+    } catch (const SaveCancelled&) {
+        return {{}, "media reference inventory cancelled"};
+    } catch (const std::exception& error) {
+        return {{}, error.what()};
+    }
+}
+
 struct Store::CopyState : StoreFileResult {
     std::optional<media::FileIdentity> identity;
     std::map<fs::path,media::FileIdentity> originalMedia;
@@ -994,24 +1039,51 @@ StoreFileResult Store::writeProjectBackup(const fs::path& project, std::int64_t 
     }
 }
 
-std::vector<ProjectBackup> Store::projectBackups(const fs::path& project, bool requireSourceIdentity) {
+namespace {
+std::vector<ProjectBackup> listProjectBackups(const fs::path& project, bool requireSourceIdentity, bool requireComplete) {
     std::vector<ProjectBackup> files;
     const auto generation = sourceBackupGeneration(project);
-    if (requireSourceIdentity && !generation.known()) return files;
+    if (requireSourceIdentity && !generation.known()) {
+        if (requireComplete) throw std::runtime_error("could not verify the song's generation for backup protection");
+        return files;
+    }
+    const auto report = [requireComplete](const fs::path& path, std::error_code failure) {
+        if (requireComplete) throw fs::filesystem_error("could not inspect project backup", path, failure);
+    };
     std::error_code error;
     const auto folder = fs::weakly_canonical(project, error).parent_path() / "Backup";
-    if (error || !fs::is_directory(fs::symlink_status(folder, error))) return files;
+    if (error) {
+        report(project, error);
+        return files;
+    }
+    const auto folderStatus = fs::symlink_status(folder, error);
+    if (folderStatus.type() == fs::file_type::not_found && (!error || error == std::errc::no_such_file_or_directory))
+        return files;
+    if (!fs::is_directory(folderStatus)) {
+        report(folder, error ? error : std::make_error_code(std::errc::not_a_directory));
+        return files;
+    }
     const auto prefix = backupBaseName(project) + " - ";
     const auto earlierPrefix = media::pathUtf8(project.stem()) + " [";
     for (fs::directory_iterator file(folder, error), end; !error && file != end; file.increment(error)) {
         std::error_code entryError;
         const auto& path = file->path();
         const auto name = media::pathUtf8(path.filename());
-        if (path.extension() != ".adi" || (!name.starts_with(prefix) && !name.starts_with(earlierPrefix)) ||
-            !fs::is_regular_file(file->symlink_status(entryError))) continue;
-        if (projectDestinationReady(path)) continue;
+        if (path.extension() != ".adi" || (!name.starts_with(prefix) && !name.starts_with(earlierPrefix))) continue;
+        const auto status = file->symlink_status(entryError);
+        if (!fs::is_regular_file(status)) {
+            report(path, entryError ? entryError : std::make_error_code(std::errc::invalid_argument));
+            continue;
+        }
+        if (const auto sidecars = projectDestinationReady(path)) {
+            report(path, sidecars);
+            continue;
+        }
         const auto revision = media::readFileRevision(path, entryError);
-        if (!revision) continue;
+        if (!revision) {
+            report(path, entryError);
+            continue;
+        }
         try {
             std::optional<BackupImageStamp> stamp;
             {
@@ -1019,17 +1091,34 @@ std::vector<ProjectBackup> Store::projectBackups(const fs::path& project, bool r
                 stamp = readOwnedBackup(reader, project, generation);
             }
             const auto collision = stamp ? ownedBackupCollision(path, *stamp) : std::nullopt;
-            if (collision && media::readFileRevision(path, entryError) == revision)
+            if (!collision) continue;
+            if (requireComplete) {
+                if (const auto sidecars = projectDestinationReady(path)) report(path, sidecars);
+            }
+            if (media::readFileRevision(path, entryError) == revision)
                 files.push_back({path, stamp->utcMicros, *revision, *collision});
+            else
+                report(path, entryError ? entryError : std::make_error_code(std::errc::state_not_recoverable));
         } catch (const std::exception&) {
             // An incomplete or unreadable file is not offered or rotated.
+            if (requireComplete) throw;
         }
     }
+    if (error) report(folder, error);
     std::ranges::sort(files, [](const auto& left, const auto& right) {
         return std::tie(left.createdUtc, left.collisionIndex, left.path) >
                std::tie(right.createdUtc, right.collisionIndex, right.path);
     });
     return files;
+}
+} // namespace
+
+std::vector<ProjectBackup> Store::projectBackups(const fs::path& project, bool requireSourceIdentity) {
+    return listProjectBackups(project, requireSourceIdentity, false);
+}
+
+std::vector<ProjectBackup> Store::projectBackupsForProtection(const fs::path& project) {
+    return listProjectBackups(project, true, true);
 }
 
 std::shared_ptr<media::ProjectFileLease> ProjectBackup::leaseForTrash() const {
@@ -1437,6 +1526,7 @@ StoreFileResult Store::switchToCopy(const fs::path& output, const CopyState& cop
     detail::invalidateAppliedDomain(*this,AppliedSourceInvalidation::Replaced);
     db_.swap(replacement->db_);path_.swap(replacement->path_);
     fileLease_.swap(replacement->fileLease_);
+    songTrash_.swap(replacement->songTrash_);
     appliedDomain_.swap(replacement->appliedDomain_);
     gestureDomain_.swap(replacement->gestureDomain_);
     detail::rebindAppliedDomain(*this);
@@ -1518,13 +1608,17 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
             SQLite::Database& db;bool committed=false;
             ~Transaction(){if(!committed)try{db.exec("ROLLBACK");}catch(...) {}}
         } transaction{*db_};
+        // Match retirement's history scope. A detached structural root can
+        // outlive its last snapshot without holding any media alive.
+        const auto retainedOps = history_detail::retainedHistoryOperations(*this, control.stop);
+        const auto* retirement = control.retirement ? control.retirement : songTrashLedger();
         std::map<std::string,std::vector<Payload>> candidates;
         visitPaths(*db_,[&](Payload& paths,const std::string& original,const std::string& hash){
             if(hash.size()!=64 || hash.find_first_not_of("0123456789abcdef")!=std::string::npos)
                 throw std::runtime_error("invalid media hash in pool or history");
             auto row=paths;row["orig_name"]=original;row["hash_blake3"]=hash;
             candidates[hash].push_back(std::move(row));return false;
-        },false,control.stop);
+        },false,control.stop,&retainedOps);
         const auto folder=media::projectFolder(*this),audio=folder/"audio";
         const auto physicalFolder=fs::canonical(folder);
         const auto originalFolder=fs::weakly_canonical(control.originalFolder.empty()?folder:control.originalFolder);
@@ -1635,8 +1729,16 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
             auto names = media::detail::occupiedMediaNames(audio);
             Stage stage(audio);
             for (const auto& [hash, path, original] : sources) {
-                const auto target = publishCollectedMedia(audio, stage.path, path, original, hash, names, files);
-                locations[hash] = media::pathUtf8(target.lexically_relative(folder));
+                const auto item = publishCollectedMedia(audio, stage.path, path, original, hash, names, files);
+                const auto relative = item.path.lexically_relative(folder);
+                if (retirement && item.publication && item.publication->durabilityConfirmed) {
+                    const auto verified = media::blake3FileWithRevision(item.path, control.stop);
+                    checkSaveCancellation(control.stop);
+                    if (!verified.hash || verified.hash.hex != hash || !verified.revision ||
+                        !retirement->recordPublication(*db_, {{relative, hash}, *verified.revision}, *item.publication))
+                        throw std::runtime_error("collected media changed before ownership could be captured: " + media::pathUtf8(item.path));
+                }
+                locations[hash] = media::pathUtf8(relative);
             }
         }
         // Copies were verified during publication. Kept files must still
@@ -1664,7 +1766,7 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
             paths["rel_path"]=locations.at(hash);paths["abs_path_hint"]=nullptr;paths["missing"]=0;
             if(paths.contains("embedded"))paths["embedded"]=0;
             return paths!=before;
-        },true);
+        },true,{},&retainedOps);
         db_->exec("COMMIT");transaction.committed=true;files.committed=true;
         const auto status=sqlite3_wal_checkpoint_v2(db_->getHandle(),nullptr,SQLITE_CHECKPOINT_PASSIVE,nullptr,nullptr);
         if (status!=SQLITE_OK) warning=joinedWarning(std::move(warning),"collection saved; WAL checkpoint is pending");
@@ -1672,10 +1774,30 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
     }catch(const SaveCancelled&){return {false,"collection cancelled",joinedWarning(std::move(warning),files.rollback())};}
     catch(const std::exception& e){return {false,e.what(),joinedWarning(std::move(warning),files.rollback())};}
 }
+std::unique_ptr<media::ProjectJobAdmission> Store::acquireCollectExportAdmission() const {
+    const auto domain = songTrashAdmissionDomain();
+    if (!domain) return {};
+    const auto* file = boundFileLease();
+    if (!file) throw std::runtime_error("Collect and Export needs a bound native project");
+    std::error_code error;
+    auto admission = media::ProjectJobAdmission::acquire(file->path(), file->identity(), *domain,
+        media::ProjectJobAdmissionMode::shared, error);
+    if (!admission) throw fs::filesystem_error("admit Collect and Export", file->path(), error);
+    return admission;
+}
+
 StoreFileResult Store::collectAndExport(const std::filesystem::path& output, bool keepUndoHistory) const {
     if(closed_ || !db_)return {false,"project is closed",{}};
     if(!sqlite3_get_autocommit(db_->getHandle()))return {false,"finish the current transaction before exporting",{}};
-    const auto result=media::collectExport(media::projectFolder(*this)/path_.filename(),output,{},keepUndoHistory);
-    return {result.ok,result.error,result.warning};
+    try {
+        const auto admission = acquireCollectExportAdmission();
+        const auto* file = admission ? boundFileLease() : nullptr;
+        const auto project = file ? file->path() : media::projectFolder(*this) / path_.filename();
+        const auto identity = file ? std::optional{file->identity()} : std::nullopt;
+        const auto result = media::collectExport(project, output, {}, keepUndoHistory, identity ? &*identity : nullptr);
+        return {result.ok, result.error, result.warning};
+    } catch (const std::exception& error) {
+        return {false, error.what(), {}};
+    }
 }
 }
