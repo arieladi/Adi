@@ -12,6 +12,7 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/auto_fades.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/store.hpp"
 #include "adi/ops.hpp"
@@ -25,6 +26,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <iterator>
 #include <numbers>
 #include <thread>
 #include <cstdlib>
@@ -2063,6 +2065,84 @@ void highRates() {
 }
 
 
+void automaticFades() {
+    Fixture f(48000, 2, 100000, -1.0);
+    f.add(1, 0, 600);
+    f.add(2, 400, 600);
+    f.add(3, 1000, 600);
+    check(!readAutoFades(*f.store).project.enabled(), "old projects default all three Auto Fades switches off");
+    std::ifstream sql(ADI_AUTO_FADES_SCHEMA_PATH);
+    if (!sql) throw std::runtime_error("cannot open staged Auto Fades schema");
+    f.store->db().exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
+
+    OpJournal journal(*f.store);
+    History history(*f.store);
+    AutoFadeSettings project;
+    project.crossfade = true;
+    check(journal.commit(setAutoFades({}, project)).ok, "enable the project's playback-only crossfade");
+    check(journal.commit(setAutoFades(1, AutoFadeSettings{})).ok &&
+              !readAutoFades(*f.store).forTrack(1).enabled(), "an explicit Off track overrides project settings");
+    check(history.undo().ok && readAutoFades(*f.store).forTrack(1) == project && history.redo().ok &&
+              !readAutoFades(*f.store).forTrack(1).enabled(), "Undo and Redo keep absence distinct from an Off override");
+    check(journal.commit(setAutoFades(1, {})).ok && readAutoFades(*f.store).forTrack(1) == project,
+          "clearing the track override restores inheritance");
+
+    f.load(2048);
+    const auto crossfaded = f.render(1600);
+    check(crossfaded[399] == 0.5f && crossfaded[400] == 0.5f && crossfaded[499] > 0.70f &&
+              crossfaded[499] < 0.71f && crossfaded[599] == 0.5f && crossfaded[600] == 0.5f &&
+              crossfaded[999] == 0.5f && crossfaded[1000] == 0.5f,
+          "equal-power playback crosses only the real overlap and leaves touching clips unchanged");
+    check(f.store->db().execAndGet("SELECT SUM(fade_in_ticks+fade_out_ticks) FROM clips").getInt64() == 0,
+          "automatic playback writes no authored clip fades");
+
+    Session offline;
+    offline.graph().setFadeFrames(0);
+    SessionSpec offlineSpec;
+    offlineSpec.maxFrames = 2048;
+    offlineSpec.performanceState = false;
+    offlineSpec.offline = true;
+    offlineSpec.synchronousClipReads = true;
+    if (!offline.load(*f.store, {}, offlineSpec)) throw std::runtime_error(offline.error());
+    offline.transport().play();
+    if (!offline.clips()->prime()) throw std::runtime_error("cannot prime offline Auto Fades witness");
+    std::array<float, 1600> left{}, right{};
+    float *output[]{left.data(), right.data()};
+    offline.process({output, nullptr, 2, 0, 1600, 0});
+    check(left[400] == 1.0f && left[499] == 1.0f && left[599] == 1.0f,
+          "offline rendering leaves the overlap unmixed by Auto Fades");
+
+    project.fadeIn = project.fadeOut = true;
+    project.law = AutoFadeLaw::EqualGain;
+    check(journal.commit(setAutoFades({}, project)).ok && f.session.refresh(*f.store),
+          "publish revised settings without reopening the project");
+    f.session.transport().locate(0);
+    const auto shaded = f.render(1600);
+    check(shaded[0] == 0.0f && shaded[239] == 0.5f && std::abs(shaded[499] - 0.5f) < 1e-6f &&
+              shaded[999] == 0.0f && shaded[1000] == 0.0f && shaded[1239] == 0.5f && shaded[1599] == 0.0f,
+          "equal-gain crossfade and independent 5 ms edge ramps follow refreshed settings");
+
+    f.store->db().exec("UPDATE audio_clips SET src_len_frames=300 WHERE clip_id=1");
+    project.fadeIn = project.fadeOut = false;
+    project.law = AutoFadeLaw::EqualPower;
+    check(journal.commit(setAutoFades({}, project)).ok && f.session.refresh(*f.store),
+          "publish a clip whose playable source ends before its visible edge");
+    f.session.transport().locate(0);
+    const auto sourceLimited = f.render(1600);
+    check(sourceLimited[299] == 0.5f && sourceLimited[300] == 0.0f && sourceLimited[400] == 0.5f,
+          "a visual overlap with a silent source tail cannot trigger an automatic crossfade");
+
+    project.fadeIn = true;
+    OpRequest authored;
+    authored.opType = "clip.setFades";
+    authored.payload = {{"id", 3}, {"in", {{"ticks", textproj::kPPQ / 50}}}};
+    check(journal.commit(setAutoFades({}, project)).ok && journal.commit(authored).ok && f.session.refresh(*f.store),
+          "publish an authored fade alongside the fallback policy");
+    f.session.transport().locate(0);
+    const auto withAuthored = f.render(1600);
+    check(std::abs(withAuthored[1239] - 0.5f * (239.0f / 480.0f)) < 1e-6f,
+          "an authored fade takes precedence over automatic fade-in");
+}
 }
 int main(int argc,char** argv) {
     std::setvbuf(stdout,nullptr,_IONBF,0);
@@ -2076,6 +2156,7 @@ int main(int argc,char** argv) {
         if(only=="all" || only=="take-lanes")takeLanePlayback();
         if(only=="all" || only=="properties"){properties();legacyUnwarpedLoopPastSource();legacyUnwarpedLoopRetainsEnd();}
         if(only=="all" || only=="fades"){editedFades();shortenedFade();resizeClampsFades();}
+        if(only=="all" || only=="auto-fades")automaticFades();
         if(only=="all" || only=="split"){splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
         if(only=="all" || only=="seeks")seeksAndStalls();
         if(only=="all" || only=="conversion"){conversion();stereoConversionMatchesSinc();}

@@ -60,7 +60,7 @@ public:
     enum class WarpPlayback { Streaming, Prepared, NativePages, AlignedR3 };
     ClipPlayback(std::shared_ptr<const ClipProject>, Transport&, double rate, std::int32_t channels,
                  std::int32_t maxFrames, audio::ProgressiveDecoder* = nullptr, bool synchronousReads = false,
-                 WarpPlayback = WarpPlayback::Streaming);
+                 WarpPlayback = WarpPlayback::Streaming, bool automaticFades = false);
     ~ClipPlayback();
     ClipPlayback(const ClipPlayback&) = delete;
     ClipPlayback& operator=(const ClipPlayback&) = delete;

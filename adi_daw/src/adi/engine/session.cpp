@@ -1832,7 +1832,8 @@ bool Session::rebuild() {
     try {
         nextClips = std::make_shared<ClipPlayback>(clipProject_, transport_, spec_.sampleRate,
                                                 spec_.channels, spec_.maxFrames, spec_.progressiveDecoder,
-                                                spec_.synchronousClipReads);
+                                                spec_.synchronousClipReads, ClipPlayback::WarpPlayback::Streaming,
+                                                spec_.performanceState && !spec_.offline && !spec_.exporting);
         prepareInputMonitors(*timing, model_, *nextClips);
         prepareLaunchAudio(*timing, model_, *nextClips);
     } catch (const std::exception& e) { error_ = e.what(); return false; }

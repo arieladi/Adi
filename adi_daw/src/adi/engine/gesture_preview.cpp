@@ -36,7 +36,8 @@ const std::set<std::string> materialTables{
     "event_streams","note_expression","automation_lanes","automation_data","automation_segment_ranges",
     "media_files","routing","plugin_refs","device_chains","devices","plugin_params","plugin_state",
     "device_panels","device_panel_params","device_expression_routes","markers","marker_details","remarks",
-    "frozen_renders","frozen_groups","return_send_taps","routing_send_taps","routing_key_taps","session_state","state_blobs"};
+    "frozen_renders","frozen_groups","return_send_taps","routing_send_taps","routing_key_taps","session_state","state_blobs",
+    "auto_fade_settings"};
 Tables readTables(const Store& store) {
     Tables result;
     SQLite::Statement tables(store.db(),"SELECT name FROM sqlite_master WHERE type IN ('table','view') UNION SELECT name FROM sqlite_temp_master WHERE type IN ('table','view') ORDER BY name");
@@ -561,7 +562,9 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             if (!owner->frozenSources_.empty() || !owner->frozenGroupChildren_.empty())
                 throw std::runtime_error("structural preview of frozen playback requires retained readers");
             out->clips=std::make_shared<ClipPlayback>(image->clips,owner->transport_,owner->spec_.sampleRate,
-                owner->spec_.channels,owner->spec_.maxFrames,owner->spec_.progressiveDecoder);
+                owner->spec_.channels,owner->spec_.maxFrames,owner->spec_.progressiveDecoder, false,
+                ClipPlayback::WarpPlayback::Streaming,
+                owner->spec_.performanceState && !owner->spec_.offline && !owner->spec_.exporting);
             out->midi=std::make_shared<MidiClips>(playback,owner->transport_,owner->spec_.sampleRate,owner->midiState_,
                                                  owner->eventPathFor(image->model, *timing),clipNoteExpressions(*image->clips),
                                                  owner->spec_.performanceState && !owner->spec_.exporting);

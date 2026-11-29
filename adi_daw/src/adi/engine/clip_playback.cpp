@@ -19,6 +19,7 @@
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/pitch_compare.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/auto_fades.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/edit_time.hpp"
@@ -37,6 +38,7 @@
 #include <numeric>
 #include <optional>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <stdexcept>
 #include <unordered_map>
@@ -55,6 +57,7 @@ struct DecodeProblem {
 }
 struct ClipProject {
     rows::Model rows;
+    AutoFadeConfiguration autoFades;
     fs::path folder;
     std::unordered_map<std::int64_t, fs::path> hints;
     NoteExpressionsRead noteExpressions;
@@ -126,6 +129,7 @@ std::shared_ptr<const ClipProject> readClipProject(const Store& store, const row
     SQLite::Statement q(store.db(), "SELECT id,abs_path_hint FROM media_files WHERE abs_path_hint IS NOT NULL");
     while (q.executeStep()) p->hints.emplace(q.getColumn(0).getInt64(), utf8Path(q.getColumn(1).getString()));
     p->noteExpressions=readNoteExpressions(store);
+    p->autoFades=readAutoFades(store);
     if (readSession) {
         p->session = launch::readLaunchData(store, rows);
         if (p->session) p->launchFiles = readLaunchFiles(*p);
@@ -330,6 +334,20 @@ struct PreparedSource {
         return reader;
     }
 };
+struct AutoFadeRamp {
+    std::int64_t begin = 0, end = 0;
+    AutoFadeLaw law = AutoFadeLaw::EqualPower;
+
+    template<class Value>
+    Value gain(std::int64_t time, bool incoming) const noexcept {
+        if (time <= begin) return incoming ? Value{0} : Value{1};
+        if (time >= end - 1) return incoming ? Value{1} : Value{0};
+        const auto elapsed = incoming ? time - begin : end - 1 - time;
+        const auto ratio = static_cast<Value>(elapsed) / static_cast<Value>(end - 1 - begin);
+        return law == AutoFadeLaw::EqualPower ? std::sqrt(ratio) : ratio;
+    }
+};
+
 struct Clip {
     std::int64_t clipId = 0, mediaId = 0;
     std::string storedBlake3;
@@ -338,6 +356,8 @@ struct Clip {
     std::int64_t inCurve = 1, outCurve = 1;
     std::optional<double> inTension,outTension;
     std::array<std::optional<std::int64_t>,4> fadeClock;
+    AutoFadeRamp automaticIn, automaticOut;
+    bool authoredIn = false, authoredOut = false;
     std::uint64_t sourceStart = 0, sourceLength = 0;
     std::uint32_t sourceRate = 0, rate = 0, preparedRate = 0;
     std::int64_t pageFrames = 8192;
@@ -407,8 +427,14 @@ struct Clip {
         else if(fadeOut>0)gainValue*=clipFadeShape(static_cast<V>(end-1-time)/static_cast<V>(fadeOut),outCurve,outTension);
         return gainValue;
     }
-    float envelope(std::int64_t time)const noexcept {return shaped(time,gain);}
-    double envelopeWide(std::int64_t time)const noexcept {return shaped(time,gainWide);}
+    template<class Value>
+    Value withAutomaticFades(std::int64_t time, Value value) const noexcept {
+        if (automaticIn.begin < automaticIn.end) value *= automaticIn.gain<Value>(time, true);
+        if (automaticOut.begin < automaticOut.end) value *= automaticOut.gain<Value>(time, false);
+        return value;
+    }
+    float envelope(std::int64_t time)const noexcept {return withAutomaticFades(time,shaped(time,gain));}
+    double envelopeWide(std::int64_t time)const noexcept {return withAutomaticFades(time,shaped(time,gainWide));}
     /// One output channel's sample of this clip at `sample` (a frame of the
     /// file), by the clip's channel mode. A fold of the channels is a sum, in
     /// double (ADR-0207 d2), rounded to `V` once.
@@ -1117,9 +1143,78 @@ struct ClipPlayback::Impl {
     ~Impl() { for(auto& worker:workers) worker.request_stop(); }
     std::uint32_t sampleRate = 0;
 };
+namespace {
+struct PlayableClip {
+    Clip *clip;
+    std::int64_t begin, end;
+};
+
+std::int64_t automaticFadeWidth(double milliseconds, double rate, std::int64_t available) noexcept {
+    const auto frames = milliseconds * (rate / 1000.0);
+    if (frames >= static_cast<double>(available)) return available;
+    return static_cast<std::int64_t>(std::llround(frames));
+}
+
+void prepareAutomaticFades(std::span<Clip* const> trackClips, const AutoFadeSettings &settings, double rate) {
+    if (!settings.enabled()) return;
+    std::vector<PlayableClip> playable;
+    playable.reserve(trackClips.size());
+    for (auto *clip : trackClips) {
+        if (clip->clipId <= 0) continue; // A frozen render substitutes an internal clip.
+        // A source can end before the clip's visible tail or start after its visible edge.
+        const auto begin = clip->start + std::max<std::int64_t>(0, -clip->offset);
+        const auto end = clip->loopLength > 0 ? clip->end
+            : std::min(clip->end, clip->start + clip->length - clip->offset);
+        if (end - begin >= 2) playable.push_back({clip, begin, end});
+    }
+
+    if (settings.crossfade) {
+        std::sort(playable.begin(), playable.end(), [](const auto &left, const auto &right) {
+            return std::tie(left.begin, left.end, left.clip->clipId) < std::tie(right.begin, right.end, right.clip->clipId);
+        });
+        std::int64_t earlierTail = 0;
+        for (std::size_t i = 1; i < playable.size(); ++i) {
+            const auto &[outgoing, leftBegin, leftEnd] = playable[i - 1];
+            const auto &[incoming, rightBegin, rightEnd] = playable[i];
+            const auto lastEarlierTail = earlierTail;
+            earlierTail = std::max(earlierTail, leftEnd);
+            // A genuine transition has two distinct edges and no competing third clip.
+            if (outgoing->authoredOut || incoming->authoredIn || leftBegin >= rightBegin ||
+                leftEnd > rightEnd || rightBegin < lastEarlierTail ||
+                (i + 1 < playable.size() && playable[i + 1].begin < leftEnd))
+                continue;
+            const auto overlap = leftEnd - rightBegin;
+            if (overlap < 2) continue;
+            const auto width = automaticFadeWidth(std::min(settings.inMilliseconds, settings.outMilliseconds), rate, overlap);
+            if (width < 2) continue;
+            const auto begin = rightBegin + (overlap - width) / 2;
+            const AutoFadeRamp shared{begin, begin + width, settings.law};
+            outgoing->automaticOut = shared;
+            incoming->automaticIn = shared;
+        }
+    }
+
+    for (const auto &[clip, begin, end] : playable) {
+        const bool needIn = settings.fadeIn && !clip->authoredIn && clip->automaticIn.end == 0;
+        const bool needOut = settings.fadeOut && !clip->authoredOut && clip->automaticOut.end == 0;
+        if (needIn) {
+            const auto edge = clip->automaticOut.end ? clip->automaticOut.begin : end;
+            const auto room = needOut ? (end - begin) / 2 : edge - begin;
+            const auto width = automaticFadeWidth(settings.inMilliseconds, rate, room);
+            if (width >= 2) clip->automaticIn = {begin, begin + width, settings.law};
+        }
+        if (needOut) {
+            const auto edge = clip->automaticIn.end ? clip->automaticIn.end : begin;
+            const auto width = automaticFadeWidth(settings.outMilliseconds, rate, end - edge);
+            if (width >= 2) clip->automaticOut = {end - width, end, settings.law};
+        }
+    }
+}
+} // namespace
+
 ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport& transport,
                            double rate,std::int32_t channels,std::int32_t maxFrames, audio::ProgressiveDecoder* decoder,
-                           bool synchronousReads, WarpPlayback warpPlayback)
+                           bool synchronousReads, WarpPlayback warpPlayback, bool automaticFades)
     :impl_(std::make_shared<Impl>(transport,maxFrames,channels,synchronousReads)) {
     if(!project) return;
     if(!std::isfinite(rate) || rate<44100 || rate>768000 || rate!=std::floor(rate) || channels<1 || channels>64 || maxFrames<1 || maxFrames>4096)
@@ -1438,6 +1533,8 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     clip->offset = 0;
             }
             configureClipFades(*clip, row, a->warpEnabled, tempo, origin, endTicks, sourceDuration);
+            clip->authoredIn = row.fadeInTicks > 0 || clip->fadeClock[0].has_value();
+            clip->authoredOut = row.fadeOutTicks > 0 || clip->fadeClock[2].has_value();
             if (stream) {
                 const auto tail = map.markers.back().tick;
                 const auto end = row.loopEnabled ? tail : std::min(tail,row.endMarkerTicks.value_or(tail));
@@ -1496,6 +1593,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
     }
     for(auto& t:impl_->tracks) {
         t->owner=impl_;
+        if (automaticFades) prepareAutomaticFades(t->clips, project->autoFades.forTrack(t->track), rate);
         for(auto* clip:t->clips) clip->playbackDelay=t->playbackDelay;
     }
     if(impl_->clips.empty() || impl_->synchronousReads) return;

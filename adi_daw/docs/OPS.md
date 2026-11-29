@@ -532,6 +532,7 @@ schema. The snapshot reads null on older schemas and preserves native role text
 | `clip.setFade` | e | S | sym | P0 |
 | `clip.setFades` | e | S | cap | P0 |
 | `arranger.splice` | e | G | cap | P0 |
+| `arranger.setAutoFades` | e | G | cap | P1 |
 | `clip.setAlias` | e | S | sym | P2 |
 | `clip.makeUnique` | e | S | cap | P2 |
 | `clip.consolidate` | e | S | cap | P2 |
@@ -625,6 +626,12 @@ commit and one Undo.
 The clip.duplicate op creates only one captured clip and its children; its inverse
 is clip.delete.
 Delete captures full native rows, opaque children and external alias links.
+`arranger.setAutoFades` saves zero or one Arrangement playback policy at project
+or track scope. Omit `track` for the project and omit `settings` to clear the row.
+An absent track inherits the project. An absent project row leaves all three
+switches off. The op captures the previous row for Undo. Its automatic gains
+are computed at playback without changing any clip's stored fades or render.
+
 The arranger.splice op applies arrangement-only captured row deltas; its inverse
 swaps them. Project changes are limited to length_ticks. Before-image mismatch,
 unknown/generated columns or uncaptured foreign-key effects refuse the edit.

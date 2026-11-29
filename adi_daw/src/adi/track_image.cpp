@@ -118,7 +118,7 @@ public:
   bool ignored(const std::string &name) const {
       return sourceRead && (name == "frozen_renders" || name == "frozen_groups" || name == "device_panels" ||
                             name == "device_panel_params" || name == "controller_maps" ||
-                            name == "clip_slots" || name == "clip_launch");
+                            name == "clip_slots" || name == "clip_launch" || name == "auto_fade_settings");
   }
     std::map<Identity,Row> rows;
     void remove(const std::string& name,const Payload& before) {
