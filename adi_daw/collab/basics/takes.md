@@ -1,6 +1,6 @@
 # Take lanes, 28 November 2026
 
-ADR-0269 decision 4 brings the audio take-lane engine and project data forward. The work is on `basics/takes-chain`, with CT-01 through CT-05 as the checklist. The MIDI recorder keeps its current behavior.
+ADR-0269 decision 4 brings the audio take-lane engine and project data forward. The work is on `basics/takes-chain`, with CT-01 through CT-05 as the checklist. The 29 November rulings govern additive MIDI loop recording and comp edges.
 
 ## Reservations for win
 
@@ -12,7 +12,6 @@ ADR-0269 decision 4 brings the audio take-lane engine and project data forward. 
 - Start from the ADR-0247 take-lanes sheet, including folded and expanded tracks, the lane count, lane names, speaker buttons and source highlights. Add the day-one whole-pass click target and show what remains selectable, editable and auditionable on a take lane.
 - Show range drag and swipe at normal and narrow zoom. Specify the hit areas, mode or modifiers, whether motion crosses lanes in one gesture, snapping, the preview and commit behavior, and what the ground beneath an incomplete take looks like. Show how selection and copied-source highlights differ, which matches remain highlighted after an independent comp edit, and how dragging a highlight edge behaves at a source boundary.
 - Give the comp and lane audition targets and feedback in the track header or lane headers, including how to return to the comp and how that feedback reads with the lanes folded. Show how audition differs from the saved comp choice and what the control says while a Session clip owns that track or the track is frozen.
-- Show the default short fades at outside edges and seams, or specify the zoom at which they appear. Confirm that an overlap crossfade is a separate action from the short default fades now required at every comp edge. Show what the UI does at short clips and boundaries without source handles.
 - Confirm the menu and keyboard paths, including Copy Selection to Main Lane and how to cancel a pending swipe. Show what remains visible after Undo, after a reopen, and while recording the next pass.
 
 ## Engine and data
@@ -21,9 +20,27 @@ ADR-0269 decision 4 brings the audio take-lane engine and project data forward. 
 |---|---|---|---|---|
 | CT-01 | `c88b44a3e`, tested in `fb053d1ee` | Take and comp audition select the Arrangement source on that track. The selection lives in the open session and can be read back. A refused graph rebuild restores the previous sources. Lane-only media already counts as referenced and stays in a collected project. | `adi_clip_playback_tests`, `adi_freeze_commands_tests`, `adi_take_lane_ops_tests`, `adi_media_ops_tests`, `adi_collect_export_tests`. The callback test pins a live block during a switch, and the archive test unlinks only after the final lane reference is gone. | Engine and data proved |
 | CT-02 | `9c83ae015`, tested in `fb053d1ee` | Each audio loop pass keeps its aligned source window in a separate take lane. Muted lanes are skipped when reusing an earlier lane. Stop places the latest pass on the main lane and retains the earlier material outside a partial pass. One shared WAV keeps the captured samples. | `adi_audio_recording_tests`, `adi_recording_commands_tests`, `adi_ui_document_tests`. The 3½-pass case checks alignment, one media row, reopen and one Undo or Redo per pass. | Engine and data proved |
-| CT-03 | `fb053d1ee` | ADR-0269 d4 keeps today's MIDI pass behavior. | The existing MIDI cases in `adi_recording_commands_tests` and `adi_ui_document_tests` passed. | Existing path verified |
-| CT-04 | `568c95dad` and `f6ab1e461`, tested in `fb053d1ee` | `prepareChooseTake` selects the whole pass by clip ID. `prepareTakeToMain` accepts a range in either direction for drag and swipe. Each action makes one captured `arranger.splice` and writes independent main-lane clips. The strict covered-range producer carries forward the held engine-win work at `2d911206a`. | `adi_edit_plan_tests`, `adi_edit_plan_playback_tests`, `adi_clip_edit_tests` and the document and collection suites. They verify stale-head refusal, exact Undo and Redo, mixed-clock placement, and audio and fades in a copy with a fresh history baseline. | Engine and data proved |
-| CT-05 | `9c83ae015`, tested in `fb053d1ee` | Explicit edits and the initial loop comp use 4 ms fades at new edges, limited to half the clip for short pieces. Existing authored fades at untouched edges are preserved. The raw lane clips stay available for audition. | The placement and recording suites compare PCM at the seams and short fades. The document test checks the 4 ms lengths on the recorded 90 BPM clock after Stop, whole-pass choice and a reverse swipe. | Engine and data proved |
+| CT-03 | `ae42c8cfa`, MIDI change `6e9e6c87d` | Each MIDI loop pass adds its notes to one clip per track, with one Undo per pass. | Recording-command and document fixtures check additive notes, held notes closing at the wrap, controllers, expression, mixed audio/MIDI grouping, Undo and Redo. | Additive loop recording |
+| CT-04 | `568c95dad` and `f6ab1e461`, tested in `fb053d1ee` | `prepareChooseTake` selects the whole pass by clip ID. `prepareTakeToMain` accepts a range in either direction for drag and swipe. Each action makes one captured `arranger.splice` and writes independent main-lane clips. The strict covered-range producer carries forward the held engine-win work at `2d911206a`. | `adi_edit_plan_tests`, `adi_edit_plan_playback_tests`, `adi_clip_edit_tests` and the document and collection suites. They verify stale-head refusal, exact Undo and Redo, mixed-clock placement, and source audio in a copy with a fresh history baseline. | Engine and data proved |
+| CT-05 | `ae42c8cfa`, dry-comp change `da146c932` | Whole-pass choice, range edits and the initial loop comp leave new edges dry. Authored fades at untouched edges retain their values. | Placement, driver, recording, document and collection fixtures check zero automatic fade lengths, exact PCM and retention of authored fades. | Comp behavior verified |
+
+### CT-03 under the 29 November ruling
+
+Each pass now adds notes, controllers and expression to the same MIDI clip on its track. Stop writes one
+Undo group per nonempty pass. A mixed recording puts the matching audio and MIDI in the same group.
+A compatible existing clip keeps its material and receives the additions. When that merge would alter
+unrelated material, the new passes share one take-lane clip. The live preview accumulates the notes.
+Playback of the accumulated clip begins after Stop. [ADR-0272 d4](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/docs/DECISIONS.md#L21492)
+
+### CT-05 under the 29 November rulings
+
+The former 4 ms default has been removed from comp edits and from the initial and recovered audio loop
+comp. Tests now require zero fade lengths at new edges and compare the PCM at the seams. Authored
+fades survive at untouched edges. Smooth Comp Edges belongs to the fade system on
+`basics/tracks-chain`. It applies short fades in one Undo step and uses a real crossfade where the
+audio allows. The approved take-lanes sheet also sets crossfades off by default. [ADR-0247 d1](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/docs/DECISIONS.md#L19173) · [ADR-0272 d1](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/docs/DECISIONS.md#L21474) ? [ADR-0273 d5](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/docs/DECISIONS.md#L21559)
+
+### Original take-lane verification
 
 The chain at `51c77654b` includes the 1128d landing stack at `74e4ba256` and `origin/main` at `411b3a5ca`. The latter merge changes only Markdown from the tested code. The landing stack's sample-swap test passed on Windows too. The two fixture corrections use the project copy's fresh history baseline and the current media hash constraint. Schema, operation, parity and CI validators passed.
 
@@ -36,8 +53,6 @@ The day-one range edit clears its chosen extent and copies the audio found in th
 Please review the engine and data chain for the combined landing stack. The whole-pass and swipe interactions in the window follow the sheet.
 
 ## 29 November — CT-02 and CT-04 take selection, save and names
-
-ADR-0272 d1 supersedes CT-05 above. New comps add no automatic edge fades. Authored fades use the existing trim and copy rules. Offline and driver fixtures check the PCM at the boundaries.
 
 Starting with the approved ADR-0247 take-lanes sheet, a primary click on a recorded audio clip
 chooses its full pass. A Draw Mode swipe previews the range while moving and installs it in the
@@ -75,3 +90,13 @@ including the history-free comp and take-only source. The existing symlink cases
 because this Windows account lacks the link privilege. All three acceptance tests passed in
 432.98 seconds. Schema, op, parity and CI validators passed. Linux with DISPLAY unset remains for
 the landing run because the existing Linux SSH host is unreachable.
+
+## CT-03 and CT-05 verification for landing
+
+The MSVC Debug build used warnings as errors and two jobs. The 28 focused MIDI loop checks,
+all 37 targeted headless Windows suites, and all three acceptance tests passed. The 1129d update
+from `ab9e4aabd` to `f320918f3` changed only shell fixtures. The shell was rebuilt and its full suite
+passed in 380.60 seconds on the proposed head. Schema, op, parity and CI validators passed. The
+Linux SSH host timed out, so the no-display Linux run remains for landing CI.
+
+**PR requested** for `basics/takes-chain` at `ae42c8cfa`, including main `17faaa0ea` and 1129d `f320918f3`.
