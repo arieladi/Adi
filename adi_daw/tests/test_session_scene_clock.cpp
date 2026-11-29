@@ -85,6 +85,64 @@ struct Render {
     }
 };
 
+void roundedSceneOwnerLead() {
+    struct Probe { int rate, bpm; std::int64_t cut; };
+    constexpr std::array probes{Probe{44100,127,83339}, Probe{48000,127,90709},
+                                Probe{96000,129,178605}, Probe{48000,129,89302}};
+    for (const auto& probe : probes) for (const int offset : {-1,0,1}) {
+        test::TempDirectory folder{"scene_clock","rounded_owner"};
+        const auto project = folder.path()/"clock.adi";
+        StoreError error{};
+        auto store = Store::createEmpty(project,error);
+        require(static_cast<bool>(store),"create the rounded lead scene project");
+        test::applySessionSchema(store->db());
+        store->db().exec(
+            "INSERT INTO project(id,name,sample_rate) VALUES(1,'Rounded scene owner',48000);"
+            "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Clock probe',0),(9,'master','Main',1);"
+            "INSERT INTO time_signature_map(id,pos_ticks,numerator,denominator) VALUES(1,0,4,4);"
+            "INSERT INTO scenes(id,ord,tempo_bpm,tempo_enabled) VALUES(10,0,143,1);");
+        store->db().exec("INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,"+std::to_string(probe.bpm)+")");
+        store.reset();
+        store = Store::open(project,error);
+        require(static_cast<bool>(store),"reopen the rounded lead scene project");
+        ClockProbe device;
+        Session session;
+        session.setSourcesFor([&](std::int64_t track) {
+            return track==1 ? std::vector<Node*>{&device} : std::vector<Node*>{};
+        });
+        session.graph().setFadeFrames(0);
+        if (!session.load(*store,{}, {2,static_cast<double>(probe.rate),blockSize}))
+            throw std::runtime_error(session.error());
+        const auto expected = offset<=0 ? probe.cut : (480LL*probe.rate+probe.bpm/2)/probe.bpm;
+        const auto expectedTick = offset<=0 ? 4*quarter : 8*quarter;
+        require(session.beginRender().sampleAtTick(4*quarter)==probe.cut,
+                "the saved Global bar agrees with the independent rounded sample");
+        const auto start = probe.cut-2*blockSize+offset;
+        session.transport().locate(start);
+        session.transport().play();
+        Render render{session};
+        render.runThrough(start);
+        require(session.transport().position()==probe.cut-blockSize+offset,"finish the callback before the owner press");
+        LaunchRequest request;
+        request.kind=LaunchRequestKind::ScenePress;
+        request.scene=10;
+        request.incarnation=session.launchIncarnation();
+        require(session.submitLaunchGesture(std::array{request}),"submit the persisted tempo Scene through its normal owner entry");
+        render.runThrough(expected);
+        std::printf("Owner scene at %d Hz, %d BPM, lead delta %d: receipt %lld expected %lld\n",
+                    probe.rate,probe.bpm,offset,
+                    static_cast<long long>(render.count ? render.scenes[0].sample : -1),static_cast<long long>(expected));
+        require(render.count==1 && render.scenes[0].scene==10 && render.scenes[0].sample==expected &&
+                render.scenes[0].tick==expectedTick && render.scenes[0].preparedToken!=0,
+                "the owner keeps the first Global grid sample with enough lead");
+        require(device.count==2 && device.changes[0].bpm==probe.bpm && device.changes[1].bpm==143 &&
+                device.changes[1].sample==expected &&
+                store->db().execAndGet("SELECT bpm FROM tempo_map WHERE pos_ticks=0").getInt()==probe.bpm &&
+                allocations==0 && audio::callbackFileIo==0,
+                "the same performed sample reaches the hosted device without changing the authored tempo or using callback I/O");
+    }
+}
+
 void exercise() {
     test::TempDirectory folder{"scene_clock", "project"};
     StoreError error{};
@@ -317,6 +375,7 @@ void audioHandover() {
 
 int main() {
     try {
+        roundedSceneOwnerLead();
         exercise();
         audioHandover();
         adi::test::runTimedRawSceneTests();

@@ -4779,10 +4779,15 @@ bool Session::submitLaunchGesture(std::span<const LaunchRequest> requests) {
     const auto lead = origin.playing ? timing->spec.maxFrames : 0;
     if (origin.sample > std::numeric_limits<std::int64_t>::max() - lead) return false;
     const auto earliest = origin.sample + lead;
-    auto tick = timing->tempo.secondsToTicks(static_cast<double>(earliest) / timing->sampleRate);
-    if (timing->sampleForTick(tick) < earliest && tick < std::numeric_limits<std::int64_t>::max()) ++tick;
     const auto grid = timing->settings.launchQuantization.value_or(timing->launchAudio->globalQuantization());
-    const auto boundary = launch_quantize::nextGridTick(tick, grid, timing->signatures);
+    if (grid == LaunchQuantization::None) {
+        auto tick = timing->tempoClock.secondsToTicks(static_cast<double>(earliest) / timing->sampleRate);
+        if (timing->sampleForTick(tick) < earliest && tick < std::numeric_limits<std::int64_t>::max()) ++tick;
+        return prepareSceneLaunch(*store, *clockRequest->scene, tick, clockRequest->velocity);
+    }
+    const auto boundary = launch_quantize::nextRoundedGridTick(earliest,grid,timing->signatures,
+        [&](std::int64_t frame) { return timing->tempoClock.secondsToTicks(static_cast<double>(frame) / timing->sampleRate); },
+        [&](std::int64_t tick) { return timing->sampleForTick(tick); });
     return boundary && prepareSceneLaunch(*store, *clockRequest->scene, *boundary, clockRequest->velocity);
 }
 

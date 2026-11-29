@@ -45,14 +45,9 @@ std::int32_t offsetAt(const LaunchBlock& block, std::int64_t tick) noexcept {
 
 std::int64_t gridAtOrAfterSample(const LaunchBlock& block, LaunchQuantization grid,
                                  std::int64_t sample) noexcept {
-    if (sample == lastTick) return lastTick;
-    // A grid tick can round onto this sample even when sample->tick is
-    // already past the grid. Start the search just after the previous sample.
-    const auto lowerTick = sample == 0 ? 0 : add(atSample(block,sample - 1),1);
-    auto target = launch_quantize::nextGridTick(lowerTick,grid,block.meters).value_or(lastTick);
-    if (target != lastTick && block.sampleAtTick(block.clock,target) < sample)
-        target = launch_quantize::nextGridTick(add(target,1),grid,block.meters).value_or(lastTick);
-    return target;
+    return launch_quantize::nextRoundedGridTick(sample,grid,block.meters,
+        [&](std::int64_t frame) { return atSample(block,frame); },
+        [&](std::int64_t tick) { return block.sampleAtTick(block.clock,tick); }).value_or(lastTick);
 }
 
 std::int64_t gridForPress(const LaunchBlock& block, LaunchQuantization grid,
