@@ -1393,6 +1393,43 @@ void loopFadeAndRegionStart() {
     set(d, OneShot::Mode, 1);
     check(std::abs(render(d, 64, 1024)[10] - .11) < 1e-6, "Start in region is Classic's alone");
 }
+// SC-482, the parity list's test for its One-Shot row ("a fixed region once
+// with one voice and without Classic's Loop, Length or Voices settings"):
+// Classic's three set against it, One-Shot plays the flagged region once to
+// its end and stops, and a second note replaces the first. Classic with the
+// same settings is the contrast: Length cuts it, and two notes sound together.
+void oneShotRegion() {
+    std::vector<float> ramp(1000);
+    for (std::size_t i = 0; i < ramp.size(); ++i)
+        ramp[i] = static_cast<float>(i) / 1000.f;
+    OneShot d;
+    configure(d);
+    set(d, OneShot::Sustain, 0);  // 0 dB: Classic's envelope holds full level
+    check(d.publishSample(ramp, 1, 48000), "One-Shot ramp publishes");
+    set(d, OneShot::Length, 25);
+    set(d, OneShot::LoopOn, 1);
+    set(d, OneShot::LoopLength, 50);
+    set(d, OneShot::Voices, 8);
+    const auto classicCut = render(d, 64, 1024);
+    check(std::abs(classicCut[200] - .2) < 1e-6 && classicCut[300] != 0,
+          "Classic: Loop on keeps a held note in the quarter Length leaves");
+    set(d, OneShot::Mode, 1);
+    const auto once = render(d, 64, 1100);
+    bool silentAfter = true;
+    for (std::size_t i = 1000; i < once.size(); ++i)
+        silentAfter = silentAfter && once[i] == 0;
+    check(std::abs(once[900] - .9) < 1e-6 && std::abs(once[999] - .999) < 1e-6 && silentAfter &&
+              !d.sounding(),
+          "One-Shot: Length and Loop are not its own: the whole region plays once and stops");
+    const auto replaced = playNotes(d, 700, {{0, 60}, {500, 72}});
+    // Key 72 reads at twice the rate: 100 samples after its note-on, frame 200.
+    check(std::abs(replaced[600] - .2) < 1e-6, "One-Shot: one voice, the second note replaces the first");
+    set(d, OneShot::Mode, 0);
+    set(d, OneShot::Length, 100);
+    set(d, OneShot::LoopOn, 0);
+    const auto together = playNotes(d, 700, {{0, 60}, {500, 72}});
+    check(std::abs(together[600] - .8) < 1e-6, "Classic with Voices 8: both notes sound (.6 + .2)");
+}
 // SC-482, the parity list's tests for rows OneShot already plays: Sample gain
 // apart from Volume in every mode; Transpose and Detune as frequency ratios;
 // Retrigger on and off on one key; the voice limit stealing the oldest; Snap
@@ -1782,6 +1819,7 @@ int main() {
     filterMorph();
     ampEnvelopeLoop();
     loopFadeAndRegionStart();
+    oneShotRegion();
     soundControls();
     modEnvelopeLoops();
     lfoControls();
