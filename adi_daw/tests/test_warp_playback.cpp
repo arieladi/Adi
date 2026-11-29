@@ -1223,6 +1223,116 @@ void steppedPreparedWarpProjection() {
           "prepared projection still refuses negative ticks, signed overflow and excessive sample distance");
 }
 
+void zeroOriginBezierEndpoint() {
+    constexpr auto sourceFrames = 24000u;
+    constexpr auto tailTicks = q/1024;
+    struct Reading { std::uint32_t rate; double bpm; std::int64_t before, end; };
+    // With +1 tension from b to 2b, x=2s-s² and F(s)=60*rate*(2*atan(s)-log(1+s²))/b.
+    // The preterminal marker uses s=1-sqrt(tailTicks/q); the exclusive End uses s=1.
+    constexpr std::array readings{Reading{44100,0x1.a4d2b64890dfbp+6,22061,22073},
+                                  Reading{48000,0x1.a535cd49f7b30p+6,23990,24003},
+                                  Reading{96000,0x1.a54228329711cp+6,47974,48001}};
+    constexpr std::array markers{WarpMarker{0,0},WarpMarker{sourceFrames-16,q-tailTicks},WarpMarker{sourceFrames,q}};
+    for (const auto& reading : readings) {
+        Fixture f(reading.rate);
+        std::vector<float> pcm(static_cast<std::size_t>(sourceFrames)*2);
+        for(std::size_t i=0; i<sourceFrames; ++i) {
+            pcm[i*2]=.375f+static_cast<float>(i%73)/1024;
+            pcm[i*2+1]=-.25f-static_cast<float>(i%37)/1024;
+        }
+        {
+            audio::WavWriter writer(f.temporary.path()/"source.wav",reading.rate,2,audio::WavFormat::Float32);
+            writer.write(pcm.data(),sourceFrames);
+            writer.close();
+        }
+        {
+            auto& db=f.store->db();
+            db.exec("DELETE FROM tempo_map; UPDATE clips SET length_ticks=6126120 WHERE id=7");
+            SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,?,2,1),(?,?,0,0)");
+            tempo.bind(1,reading.bpm);
+            tempo.bind(2,q);
+            tempo.bind(3,2*reading.bpm);
+            tempo.exec();
+            const auto map=audio::writeWarpMap(markers,sourceFrames);
+            if(!map) throw std::runtime_error("write the Bézier Warp terminal map");
+            SQLite::Statement audioRow(db,"UPDATE audio_clips SET warp_mode='re-pitch',src_len_frames=?,"
+                                         "warp_markers=?,formant_shift=1 WHERE clip_id=7");
+            audioRow.bind(1,sourceFrames);
+            audioRow.bind(2,map.bytes.data(),static_cast<int>(map.bytes.size()));
+            audioRow.exec();
+            SQLite::Statement end(db,"INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(7,?)");
+            end.bind(1,q);
+            end.exec();
+        }
+        const auto path=f.store->path();
+        if (!f.store->close()) throw std::runtime_error("close saved Warp terminal");
+        f.store.reset();
+        StoreError error{};
+        f.store=Store::open(path,error);
+        if(!f.store) throw std::runtime_error(toString(error));
+        const auto tempo=TempoMap::fromRows(rows::readModel(*f.store).tempo);
+        const WarpArrangementClock clock(tempo,reading.rate);
+        const auto legacy=projectWarpAnchors(markers,tempo,0,reading.rate);
+        auto anchors=projectWarpAnchors(markers,tempo,clock,0,reading.rate);
+        const auto anchor=anchors.back().outputFrame;
+        const auto duration=warpSourceSamples(clock,0,q,reading.rate);
+        check(legacy==anchors && anchor==static_cast<std::uint64_t>(reading.end) &&
+                  duration==reading.end && warpSourceSamples(tempo,0,q,reading.rate)==reading.end,
+              "zero-origin saved Warp duration and terminal anchor share the Arrangement sample");
+        const auto penultimate=anchors[anchors.size()-2];
+        check(penultimate==audio::WarpAnchor{sourceFrames-16,static_cast<std::uint64_t>(reading.before)},
+              "the rounded endpoint retains the independent preterminal anchor and chord subdivision");
+
+        constexpr auto audibleFrames=4;
+        audio::WarpRenderPlan reference;
+        reference.source=f.temporary.path()/"source.wav";
+        reference.workFolder=f.temporary.path();
+        reference.sourceFrames=sourceFrames;
+        reference.outputRate=reading.rate;
+        // Keep the earlier adaptive anchors. The tail's two seed anchors are
+        // the independent integral, with no subdivision below the 1/4-frame budget.
+        anchors.back().outputFrame=static_cast<std::uint64_t>(reading.end);
+        anchors[anchors.size()-2].outputFrame=static_cast<std::uint64_t>(reading.before);
+        reference.anchors=std::move(anchors);
+        reference.mode=audio::WarpMode::RePitch;
+        reference.formantScale=std::exp2(1./12);
+        const auto prepared=audio::prepareWarp(reference);
+        if(!prepared) throw std::runtime_error(prepared.detail);
+        audio::WavReader reader(prepared.prepared->file);
+        std::array<float,2*audibleFrames> expected{};
+        reader.seek(static_cast<std::uint64_t>(reading.end-audibleFrames));
+        if(reader.read(expected.data(),audibleFrames)!=audibleFrames)
+            throw std::runtime_error("read independent Bézier Warp terminal PCM");
+
+        SessionSpec spec{2,static_cast<double>(reading.rate),64};
+        f.session.graph().setFadeFrames(0);
+        if(!f.session.load(*f.store,{},spec)) throw std::runtime_error(f.session.error());
+        const auto driver=f.session.beginRender().sampleAtTick(q);
+        f.session.transport().locate(reading.end-audibleFrames);
+        f.session.transport().play();
+        const auto output=f.render(8,Precision::Float32);
+        std::printf("Zero-origin Bézier %u Hz: driver %lld, Warp anchor %llu, duration %lld, exclusive PCM %+.6f/%+.6f\n",
+                    static_cast<unsigned>(reading.rate),static_cast<long long>(driver),
+                    static_cast<unsigned long long>(anchor),static_cast<long long>(duration),output[8],output[9]);
+        check(driver==reading.end && expected[6]>.1f && expected[7]<-.1f &&
+                  std::equal(expected.begin(),expected.end(),output.begin()) &&
+                  std::all_of(output.begin()+8,output.end(),[](double x) {return x==0;}) &&
+                  f.session.problems().empty() && f.session.clips()->underrunSamples()==0,
+              "reopened Warp emits the independent signed tail and is silent from the driver endpoint");
+
+        if(reading.rate==48000) {
+            // Elapsed window 55.69407578... rounds to 56 although subtracting
+            // the two absolute placements would give 55.
+            constexpr auto width=q/256;
+            const std::array relative{WarpMarker{0,0},WarpMarker{64,width}};
+            check(clock.nearestSampleAtTick(q-width)==23948 &&
+                      warpSourceSamples(clock,q-width,width,reading.rate)==56 &&
+                      projectWarpAnchors(relative,tempo,clock,q-width,reading.rate).back().outputFrame==56,
+                  "the nonzero-origin Warp window keeps independent elapsed rounding");
+        }
+    }
+}
+
 void sourceRelativeHalfFrame() {
     steppedPreparedWarpProjection();
     struct Case { std::uint32_t rate; std::int64_t bpm,origin,tick,offset; };
@@ -4165,6 +4275,7 @@ int main(int argc,char** argv) {
         }
         else if(argc==3 && std::string_view(argv[1])=="--saved-reverse-affine-cold-time")timeSavedReverseAffineAudition(argv[2]);
         else if(argc==2 && std::string_view(argv[1])=="--long-warp-speed-only")longWarpResponse();
+        else if(argc==2 && std::string_view(argv[1])=="--zero-origin-bezier-only")zeroOriginBezierEndpoint();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-prepared-only")steppedPreparedWarpProjection();
         else if(argc==2 && std::string_view(argv[1])=="--source-revision-only")sameMtimeSourceInvalidatesRetainedWarp();
         else if(argc==2 && std::string_view(argv[1])=="--redundant-tempo-only")redundantTempoWarpBoundary();
@@ -4240,7 +4351,7 @@ int main(int argc,char** argv) {
         else {
             modesAndLoops();longWarpResponse();longWarpResponse(true);
             sharedBeatsOnsets();sourceRatesAndTempoBoundary();
-            redundantTempoWarpBoundary();sourceRelativeHalfFrame();nativeEndAtHeldHalfFrame();
+            redundantTempoWarpBoundary();sourceRelativeHalfFrame();zeroOriginBezierEndpoint();nativeEndAtHeldHalfFrame();
             nativeEndAfterIntegralTempoStep(SteppedNativeEnd::Crop);
             for (const auto precision : {Precision::Float32,Precision::Float64}) {
                 nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseCrop,precision);

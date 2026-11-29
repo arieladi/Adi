@@ -14,14 +14,18 @@ double seconds(const auto& tempo,std::int64_t ticks) noexcept {
     return ticks<0?static_cast<double>(ticks)/textproj::kPPQ*60/tempo.bpmAt(0):tempo.ticksToSeconds(ticks);
 }
 constexpr std::int64_t maxSourceFrames = std::int64_t{1} << 50;
-std::optional<std::int64_t> exactSourceDistance(const WarpArrangementClock& clock,
+std::optional<std::int64_t> roundedSourceDistance(const WarpArrangementClock& clock,
     std::int64_t origin, std::int64_t end, double rate) noexcept {
-    return clock.sampleRate() == rate ? clock.exactSampleDistance(origin,end) : std::nullopt;
+    if (clock.sampleRate() != rate) return std::nullopt;
+    // With no source offset, elapsed Waveform and Arrangement coordinates
+    // share the same origin and the same rounded sample.
+    if (origin == 0) return clock.nearestSampleAtTick(end,maxSourceFrames);
+    return clock.exactSampleDistance(origin,end);
 }
-std::optional<std::int64_t> exactSourceDistance(const TempoMap& tempo,
+std::optional<std::int64_t> roundedSourceDistance(const TempoMap& tempo,
     std::int64_t origin, std::int64_t end, double rate) {
     if (tempo.events.empty()) return std::nullopt;
-    return WarpArrangementClock(tempo,rate).exactSampleDistance(origin,end);
+    return roundedSourceDistance(WarpArrangementClock(tempo,rate),origin,end,rate);
 }
 TempoFrameProjection warpClockFrame(const auto& tempo, std::int64_t origin, std::int64_t tick, double rate,
                            const auto& fallbackFrame) {
@@ -35,7 +39,7 @@ TempoFrameProjection warpClockFrame(const auto& tempo, std::int64_t origin, std:
             if (const auto frame = projectFixedTempoFrame(tick,rate,bpm)) return *frame;
             throw std::runtime_error("warp source clock exceeds sample precision");
         }
-        if (origin >= 0) exact = exactSourceDistance(tempo,origin,end,rate);
+        if (origin >= 0) exact = roundedSourceDistance(tempo,origin,end,rate);
     }
     const auto value = fallbackFrame(end);
     if(!std::isfinite(value) || value<0 || value>static_cast<double>(maxSourceFrames))
