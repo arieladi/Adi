@@ -77,6 +77,7 @@
 | `d43d03ce` | ui | build OK, 4/4 passed |
 | `69f8be74` | core, filter: agent_log, warp_playback, ui_document, library | 2/4 passed; agent_log failed (main's), library timed out (120 s) |
 | `c2cbf510` | all | core build OK, 296/301 (agent_log, app_control, link_playback, library timeout; loudness_ffmpeg skipped); ui build OK, 3/4 (ui_document timing) |
+| `2dcbd2fb` | all (round 2) | core build OK, 295/301 (agent_log, app_control, link_playback, ui_document, clip_playback timeout, library timeout; loudness_ffmpeg skipped); ui build OK, **4/4** |
 
 Taken together, every core test except agent_log and library has passed on this chain at or after `39d7234a`
 (the four fixes after it touch tests and one refusal text only): the full core run on `39d7234a` (297 passed)
@@ -100,7 +101,20 @@ owed.
 - GCC, Clang and macOS have not built this chain (they run on push). The four fixes of this round use only
   plain C++ (static_cast on every narrowing).
 
-### Unfinished
+## Round 2 (2026-11-29, early morning)
+
+Started from `2dcbd2fb` (round 1's last commit). The branch `local/engine-win` is still checked out in round 1's
+worktree, and this session may not take a branch another worktree holds, so round 2 continues on
+**`local/engine-win-r2`**, made from `local/engine-win` at `2dcbd2fb`. Read the two as one branch: r2 is
+local/engine-win plus round 2's commits. origin/main had not moved (`411b3a5c`, already merged).
+
+- Validators (schema, ops, pd, ci, parity) pass at `2dcbd2fb`.
+- Mode all on `2dcbd2fb` (04:35 to 05:45; the PC was not quiet: the core tests took 45 minutes and
+  ui_document alone 695 s): core and ui **build OK**. UI **4 of 4 passed**. Core 295 of 301; failed agent_log
+  (main's, the same three checks), app_control "receive its WebSocket reply", link_playback (eight checks),
+  ui_document "opening yields to the owner between slow plug-in loads", clip_playback (timeout at 605 s),
+  library (timeout at 120 s, it ran last); loudness_ffmpeg skipped.
+- As round 1 asked, origin/main is checked on the same slot with the same six tests for comparison (below).
 
 ### For the director
 
