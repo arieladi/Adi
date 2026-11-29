@@ -168,6 +168,11 @@ struct FixedFrameParts {
     [[nodiscard]] std::int64_t ceiling() const noexcept {
         return whole + (remainder != 0 ? 1 : 0);
     }
+
+    [[nodiscard]] FixedFrameParts reduced() const noexcept {
+        const auto divisor = std::gcd(remainder,denominator);
+        return {whole,remainder/divisor,denominator/divisor};
+    }
 };
 
 std::optional<FixedFrameParts> fixedFrameParts(std::int64_t ticks, FixedTempoRatio ratio,
@@ -409,8 +414,7 @@ void WarpArrangementClock::prepareExactSampleAnchors() noexcept {
         if (!segment.exactHeld) break;
         const auto end = segment.exactHeld->at(segment.right.posTicks-nextTick);
         if (!end) break;
-        const auto divisor = std::gcd(end->remainder,end->denominator);
-        anchor = {end->whole,end->remainder/divisor,end->denominator/divisor};
+        anchor = end->reduced();
         nextTick = segment.right.posTicks;
     }
 }
@@ -528,6 +532,41 @@ std::optional<std::int64_t> WarpArrangementClock::exactHeldSampleAtTick(std::int
             return ceil ? sample->ceiling() : sample->rounded();
     }
     return std::nullopt;
+}
+
+std::optional<std::int64_t> WarpArrangementClock::exactSampleDistance(std::int64_t first,
+                                                                      std::int64_t last) const noexcept {
+    if (first < 0 || last < first) return std::nullopt;
+    if (first == 0) return exactSampleAtTick(last);
+    const auto phaseAt = [&](std::int64_t tick) -> std::optional<FixedFrameParts> {
+        const auto* segment = &segmentAtExactTick(tick);
+        if (segment->exactHeld) return segment->exactHeld->at(tick-segment->left.posTicks);
+        if (tick != segment->left.posTicks || segment == segments_.data()) return std::nullopt;
+        // A held interval still certifies its closing edge when an unsupported interval begins.
+        --segment;
+        if (segment->exactHeld) return segment->exactHeld->at(tick-segment->left.posTicks);
+        return std::nullopt;
+    };
+    const auto begin = phaseAt(first);
+    const auto end = phaseAt(last);
+    if (!begin || !end) return std::nullopt;
+
+    const auto left = begin->reduced();
+    const auto right = end->reduced();
+    const auto shared = std::gcd(left.denominator,right.denominator);
+    const auto endScale = left.denominator/shared;
+    if (endScale > std::numeric_limits<std::int64_t>::max()/right.denominator)
+        return std::nullopt;
+    const auto denominator = endScale*right.denominator;
+    const auto earlier = left.remainder*(right.denominator/shared);
+    const auto later = right.remainder*endScale;
+    const auto whole = right.whole-left.whole;
+    if (later >= earlier) {
+        const auto difference = later-earlier;
+        return whole + (difference >= denominator-difference ? 1 : 0);
+    }
+    const auto difference = earlier-later;
+    return whole - (difference > denominator-difference ? 1 : 0);
 }
 
 double WarpArrangementClock::frameAtTick(double tick) const noexcept {

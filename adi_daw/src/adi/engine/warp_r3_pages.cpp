@@ -109,14 +109,16 @@ WarpR3Pages::WarpR3Pages(const audio::WarpRenderPlan& plan, std::uint32_t source
     }
     originRounding_ = originFrame - static_cast<double>(firstOutputFrame_);
     // Steady one-shots advance from the rounded tile origin on their relative clock.
-    // At song zero that clock is also the absolute Arrangement clock, even through tempo steps.
+    // After a real step, subtract the exact unrounded authored phases before rounding the duration.
     std::optional<std::int64_t> relativeEnd;
     if (loopLengthTicks_ == 0 && endTick < 0x1p53 && endTick == std::trunc(endTick)) {
         const auto tick = static_cast<std::int64_t>(endTick);
         if (steadyFramesPerTick_ != 0)
             relativeEnd = tempo_.exactPrefixSample(tick);
-        else if (originTick_ == 0)
-            relativeEnd = tempo_.exactSampleAtTick(tick);
+        else if (originTick_ >= 0 && originTick_ < 0x1p53 && originTick_ == std::trunc(originTick_)) {
+            const auto first = static_cast<std::int64_t>(originTick_);
+            relativeEnd = tempo_.exactSampleDistance(first,first+tick);
+        }
     }
     endOutputFrame_ = checkedFrame(relativeEnd
         ? static_cast<double>(firstOutputFrame_ + *relativeEnd)
