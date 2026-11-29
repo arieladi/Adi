@@ -1601,23 +1601,28 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
         const bool sameCachedBank = storedLaunchSource_ == clipProject_ && rate == storedLaunchRate_ &&
             channels == storedLaunchChannels_ && storedLaunchTempo_ == timing.tempo.events &&
             storedLaunchPreparedBpm_ == preparedBpm && std::ranges::equal(storedLaunchWarmWarpClips_,warmWarpClips);
-        // A prepared width can be superseded before any callback sees it.
-        // Only that width publication may stand between the adopted larger
-        // clock and this candidate. Both actual banks already serve that clock.
-        const bool pendingWidth = prior && adopted && prior != adopted &&
+        // The intermediate format may never reach the driver. The earlier
+        // publication must already refer to this exact adopted mixer.
+        const bool pendingFormat = prior && adopted && prior != adopted &&
             prior->mixerFormatSourceGeneration == adopted->gestureGeneration && prior->timedCutSample < 0 &&
-            !prior->protectExternalSessionAudio && prior->spec.precision != adopted->spec.precision &&
-            prior->spec.precision == timing.spec.precision && prior->compatibleNativeClock(*adopted,true) &&
-            prior->timedCutLatency == adopted->timedCutLatency;
+            !prior->protectExternalSessionAudio && prior->timedCutLatency == adopted->timedCutLatency;
+        const bool pendingWidth = pendingFormat && prior->spec.precision != adopted->spec.precision &&
+            prior->spec.precision == timing.spec.precision && prior->compatibleNativeClock(*adopted,true);
+        const bool pendingShrink = pendingFormat && !prior->mixerFormatPendingGeneration &&
+            prior->spec.precision == adopted->spec.precision && prior->spec.precision != timing.spec.precision &&
+            prior->spec.maxFrames == timing.spec.maxFrames && prior->spec.maxFrames < adopted->spec.maxFrames &&
+            prior->sampleRate == adopted->sampleRate && prior->spec.channels == adopted->spec.channels &&
+            prior->spec.delayCompensation == adopted->spec.delayCompensation && prior->tempoRevision == adopted->tempoRevision;
         mixerShrink = !pendingScene && sameCachedBank && beforeClock && prior && adopted &&
-            (prior == adopted || pendingWidth) && prior->launchAudio && adopted->launchAudio &&
+            (prior == adopted || pendingWidth || pendingShrink) && prior->launchAudio && adopted->launchAudio &&
             prior->launchSource == clipProject_ && adopted->launchSource == clipProject_ && storedLaunchProject_ &&
             prior->launchAudio->mediaAt(clockSample-1) == beforeClock &&
             adopted->launchAudio->mediaAt(clockSample-1) == beforeClock &&
             prior->launchAudio->mediaAt(std::numeric_limits<std::int64_t>::max()) == storedLaunchProject_ &&
             adopted->launchAudio->mediaAt(std::numeric_limits<std::int64_t>::max()) == storedLaunchProject_ &&
             adopted->sampleRate == timing.sampleRate && adopted->spec.channels == timing.spec.channels &&
-            prior->spec.precision == timing.spec.precision && adopted->spec.delayCompensation == timing.spec.delayCompensation &&
+            (prior->spec.precision == timing.spec.precision || pendingShrink) &&
+            adopted->spec.delayCompensation == timing.spec.delayCompensation &&
             adopted->tempo.events == timing.tempo.events && timing.spec.maxFrames > 0 &&
             timing.spec.maxFrames < adopted->spec.maxFrames && timing.spec.maxFrames <= storedLaunchBlockFrames_ &&
             adopted->timedCutLatency.origin == TimedSceneLatency::Origin::Mixer && graph_.keepHistory() &&
@@ -1626,6 +1631,7 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
         sameBankSources = priorCompatible && sameStoredLaunchSources(*prior->launchSource,*clipProject_);
         if (mixerShrink) {
             timing.mixerFormatSourceGeneration = adopted->gestureGeneration;
+            if (pendingShrink) timing.mixerFormatPendingGeneration = prior->gestureGeneration;
         } else if (adoptedCompatible && adopted->spec.precision != timing.spec.precision &&
             adopted->timedCutLatency.origin == TimedSceneLatency::Origin::Mixer &&
             timedNativeContinuationTrack(model,timing.sampleRate,adopted->timedCutLatency,graph_.renderedLatency()) &&

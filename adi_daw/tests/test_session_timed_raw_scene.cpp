@@ -2887,13 +2887,15 @@ void exerciseFractionalNativeContinuation(std::string_view mode,bool mixerCompen
     const bool earlyCancel = mode=="reblock-early-cancel";
     const bool earlyLag = mode=="reblock-early-lag";
     const bool earlyPlay = mode=="reblock-early" || mode=="reblock-early-stop" || earlyLocate || earlyCancel || earlyLag;
-    const bool reblockCold = mode=="reblock-cold" || earlyPlay;
-    const bool reblock = mode=="reblock" || mode=="reblock-stop" || mode=="reblock-no-history" || reblockCold;
-    const bool reblockStop = mode=="reblock-stop" || mode=="reblock-early-stop";
+    const bool capacityFirstCold = mode == "capacity-first-cold-stop";
+    const bool capacityFirst = mode == "capacity-first" || capacityFirstCold;
+    const bool reblockCold = mode=="reblock-cold" || earlyPlay || capacityFirstCold;
+    const bool reblock = mode=="reblock" || mode=="reblock-stop" || mode=="reblock-no-history" || reblockCold || capacityFirst;
+    const bool reblockStop = mode=="reblock-stop" || mode=="reblock-early-stop" || capacityFirstCold;
     const bool widthChange = resumedWidth.has_value();
     const bool combined = reblock && widthChange;
     const bool formatChange = widthChange || reblock;
-    constexpr int nativeBlockFrames = 127;
+    const auto nativeBlockFrames = capacityFirst ? 193 : 127;
     const auto adoptFrames = reblock ? nativeBlockFrames : blockFrames;
     const bool interveningRefresh = mode == "intervening-refresh";
     const bool interveningRebuild = mode == "intervening-rebuild" || interveningRefresh;
@@ -3209,7 +3211,7 @@ void exerciseFractionalNativeContinuation(std::string_view mode,bool mixerCompen
         } unblock{coldPage,coldWindow ? &coldWindow->reader : nullptr};
         if (reblockCold) {
             require(coldWindow && !coldWindow->ready(nativeBlockFrames) && !coldWindow->reader.readErrors(),
-                    "remove the actual old native pages needed by the next 127 frames");
+                    "remove the actual old native pages needed by the next smaller callback");
             ClipPlayback::setWarpRequestSnapshotProbeForTest(coldWindow->reader,&coldPage.probe);
         }
         require(playback.first==(interveningRebuild ? holdAt : widthAdoptsAt) &&
@@ -3250,7 +3252,7 @@ void exerciseFractionalNativeContinuation(std::string_view mode,bool mixerCompen
                     "the precision candidate qualifies only a known pending generation of the same loaded sources");
         } else if (reblock) {
             const GraphTransportState* widthCandidate = nullptr;
-            if (combined) {
+            if (combined && !capacityFirst) {
                 require(session.setPrecision(targetWidth),"publish the target width before the negotiated DeviceCore prepare");
                 widthCandidate=session.graph().currentTransportState();
                 require(widthCandidate!=playingState && session.graph().adoptedTransportState()==playingState &&
@@ -3262,6 +3264,24 @@ void exerciseFractionalNativeContinuation(std::string_view mode,bool mixerCompen
                     core.reconfigurations()==1 && core.streamTime()==holdAt &&
                     session.deviceFormatReady(rate,nativeBlockFrames),
                     "the actual negotiated smaller capacity publishes with a continuous physical clock");
+            if (capacityFirst) {
+                widthCandidate = session.graph().currentTransportState();
+                require(widthCandidate && widthCandidate != playingState &&
+                        session.graph().adoptedTransportState() == playingState && session.graph().stats().swaps == swaps &&
+                        session.graph().current()->graph().precision() == sourceWidth &&
+                        TimedSceneOverlayTestAccess::declaredBank(session,cut-1) == historical &&
+                        TimedSceneOverlayTestAccess::declaredBank(session,holdAt) == activeBank &&
+                        core.streamTime() == holdAt && session.transport().revision() == heldRevision,
+                        "the physical shrink publishes both original banks before either candidate renders");
+                require(session.setPrecision(targetWidth) && session.deviceFormatReady(rate,nativeBlockFrames) &&
+                        core.streamTime() == holdAt && session.graph().stats().swaps == swaps,
+                        "publish the opposite width without a callback adopting the smaller same-width graph");
+                std::printf("capacity-first owner proof: Float%u/257 to Float%u/%d, both banks %d, adopted old %d\n",
+                            static_cast<unsigned>(sourceWidth),static_cast<unsigned>(targetWidth),nativeBlockFrames,
+                            TimedSceneOverlayTestAccess::declaredBank(session,cut-1) == historical &&
+                            TimedSceneOverlayTestAccess::declaredBank(session,holdAt) == activeBank,
+                            session.graph().adoptedTransportState() == playingState);
+            }
             require(TimedSceneOverlayTestAccess::declaredBank(session,cut-1)==historical &&
                     (combined || TimedSceneOverlayTestAccess::declaredBank(session,holdAt)==activeBank),
                     "the smaller graph retains its historical source bank");
@@ -3356,7 +3376,8 @@ void exerciseFractionalNativeContinuation(std::string_view mode,bool mixerCompen
             } else {
                 playback.through(resumeAt);
             }
-            std::printf("cold mixer reblock: older graph served 127 frames before the real page refill; early Play=%d\n",earlyPlay);
+            std::printf("cold mixer reblock: older graph served %d frames before the real page refill; early Play=%d\n",
+                        adoptFrames,earlyPlay);
         }
         const auto* widthState = session.graph().adoptedTransportState();
         const auto widthHeld = trackStates(session);
@@ -3382,7 +3403,7 @@ void exerciseFractionalNativeContinuation(std::string_view mode,bool mixerCompen
                         freshRaw->pageReader()==&raw,core.granted(),static_cast<long long>(core.streamTime()));
         if (combined)
             require(playback.selectedWidth==targetWidth && playback.selectedCapacity==adoptFrames,
-                    "the actual adopted physical graph has the requested opposite width and 127 grant");
+                    "the actual adopted physical graph has the requested opposite width and smaller grant");
         if (disableWidthHistory) {
             require(session.graph().stats().historyCarried==carried &&
                     heard(pulseAt,targetWidth)==std::array{0.0,0.0} && !leased(),
@@ -3558,6 +3579,9 @@ void runTimedRawSceneTests() {
     runMixerPausedWidthTests();
     runMixerFirstPausedWidthTests();
     runMixerWidthDuringRebuildTests();
+    for (const auto width : {Precision::Float64,Precision::Float32})
+        for (const auto mode : {"capacity-first","capacity-first-cold-stop"})
+            exerciseFractionalNativeContinuation(mode,true,width);
     for (const auto mode : {"reblock","reblock-stop","reblock-no-history","reblock-cold"})
         exerciseFractionalNativeContinuation(mode,true);
     for (const auto mode : {"reblock-early","reblock-early-stop","reblock-early-locate",
