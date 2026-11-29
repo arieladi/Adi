@@ -239,6 +239,11 @@ constexpr float heldLinkRawSample(std::size_t frame,std::size_t channel) {
                         .546875f+static_cast<float>((frame*43)%257)/2048.f;
 }
 
+constexpr float heldLinkPeerSample(std::size_t frame,std::size_t channel) {
+    return channel==0 ? .1328125f+static_cast<float>((frame*47+3)%137)/4096.f :
+                       -.1171875f-static_cast<float>((frame*31+9)%197)/4096.f;
+}
+
 struct Content {
     std::int64_t clipStart = 0;
     bool ramp = false;
@@ -255,7 +260,7 @@ struct Content {
     bool mixedRawPair = false;
     bool mixedRawPaged = false;
     bool mixedRawDecoded = false;
-    std::size_t mixedHeldRawFrames = 0;
+    std::size_t mixedHeldRawFrames = 0, mixedHeldPeerFrames = 0;
 };
 
 void addLandmark(std::vector<float>& pcm, std::size_t channel, std::size_t position) {
@@ -303,6 +308,7 @@ struct Project {
     Instrument* instrument = nullptr;
     HeldLinkTrackProbe* rawProbe = nullptr;
     HeldLinkTrackProbe* warpProbe = nullptr;
+    HeldLinkTrackProbe* rawPeerProbe = nullptr;
     unsigned instances = 0, sqlOnCallback = 0;
     std::string originalDigest;
     int originalChanges = 0;
@@ -517,6 +523,43 @@ struct Project {
                 grid.bind(1,std::to_string(static_cast<int>(LaunchQuantization::Quarter)));
                 grid.exec();
             }
+            if (content.mixedHeldPeerFrames) {
+                const auto peerFrames=content.mixedHeldPeerFrames;
+                const auto peerPath=directory.path()/"slot-peer.wav";
+                std::vector<float> pcm(peerFrames*2);
+                for (std::size_t frame=0; frame<peerFrames; ++frame)
+                    for (std::size_t channel=0; channel<2; ++channel)
+                        pcm[frame*2+channel]=heldLinkPeerSample(frame,channel);
+                audio::WavWriter writer(peerPath,48000,2,audio::WavFormat::Float32);
+                writer.write(pcm.data(),static_cast<std::uint32_t>(peerFrames));
+                writer.close();
+                const auto hash=media::blake3File(peerPath);
+                if (!hash) throw std::runtime_error("hash the second saved resident Trigger");
+                db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(4,'audio','Second held Trigger',4);"
+                        "INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames) "
+                        "VALUES(18,'peer','slot-peer.wav','wav',48000,2,1);"
+                        "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(18,4,'audio',1,0,1);"
+                        "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(18,18,1);"
+                        "INSERT INTO clip_playback_details(clip_id,content_offset_ns,source_end_ns) VALUES(18,0,1);"
+                        "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(4,10,18);"
+                        "INSERT INTO clip_launch(clip_id,ram_mode,launch_quant) VALUES(18,1,1);"
+                        "INSERT INTO device_chains(id,track_id) VALUES(4,4);"
+                        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(4,4,0,2,'Second raw PCM probe');");
+                const auto frames=static_cast<std::int64_t>(peerFrames);
+                const auto ns=frames*1'000'000'000/48'000;
+                SQLite::Statement media(db,"UPDATE media_files SET hash_blake3=?,frames=? WHERE id=18");
+                media.bind(1,hash.hex);
+                media.bind(2,frames);
+                media.exec();
+                const auto update=[&](const char* sql,std::int64_t value) {
+                    SQLite::Statement statement(db,sql);
+                    statement.bind(1,value);
+                    statement.exec();
+                };
+                update("UPDATE clips SET length_ns=? WHERE id=18",ns);
+                update("UPDATE audio_clips SET src_len_frames=? WHERE clip_id=18",frames);
+                update("UPDATE clip_playback_details SET source_end_ns=? WHERE clip_id=18",ns);
+            }
             if (content.mixedRawPair) {
                 const auto secondPath = directory.path()/"slot-right.wav";
                 for (std::size_t frame=0; frame<4800; ++frame) {
@@ -556,9 +599,11 @@ struct Project {
         SessionSpec spec{2, rate, blockSize}; spec.precision = precision; spec.externalTempoBpm = external;
         if (!session.load(*store, [this, position=content.fractional || content.interiorCurve.has_value(),
                                    delayFrames=content.transportStopSlot ? stopGraphDelay : 0](const DeviceRequest& request, std::string&) -> std::unique_ptr<device::DeviceInstance> {
-            if (request.device && (request.device->id==2 || request.device->id==3)) {
+            if (request.device && (request.device->id==2 || request.device->id==3 || request.device->id==4)) {
                 auto probe=std::make_unique<HeldLinkTrackProbe>();
-                (request.device->id==2 ? rawProbe : warpProbe)=probe.get();
+                if (request.device->id==2) rawProbe=probe.get();
+                else if (request.device->id==3) warpProbe=probe.get();
+                else rawPeerProbe=probe.get();
                 return probe;
             }
             auto value = std::make_unique<Instrument>();
@@ -2584,6 +2629,177 @@ void mixedDormantStreamingLink() {
           actual.unchanged(),"a dormant long pager keeps its existing ordinary external tempo path");
 }
 
+enum class PairLinkCase { Continue, QueuedStop, NaturalEnd };
+
+void mixedActiveResidentPairLink(PairLinkCase arm) {
+    constexpr std::int64_t change=188*blockSize, decisive=change+blockSize, anchor=30000000;
+    constexpr std::int64_t firstOn=144*blockSize, secondOn=firstOn+2*blockSize, oldQuarter=24000;
+    constexpr std::int64_t mainLatency=2048, firstTrack=3, secondTrack=4, firstClip=17, secondClip=18, scene=10;
+    const bool stop=arm==PairLinkCase::QueuedStop;
+    const bool naturalEnd=arm==PairLinkCase::NaturalEnd;
+    const auto peerFrames=naturalEnd ? static_cast<std::size_t>(decisive-secondOn+blockSize/2) : heldRawFrames;
+    const auto peerEnd=stop ? oldQuarter : secondOn+static_cast<std::int64_t>(peerFrames);
+    const Content material{.loop=std::nullopt,.warpMode="complex",.signedRetrySource=true,.mixedRawSlot=true,
+                           .mixedHeldRawFrames=heldRawFrames,.mixedHeldPeerFrames=peerFrames};
+    Project actual(Precision::Float64,120,material), reference(Precision::Float64,120,material);
+    if (!actual.rawProbe || !reference.rawProbe || !actual.rawPeerProbe || !reference.rawPeerProbe)
+        throw std::runtime_error("open both independent signed resident probes");
+    auto link=participant(), referenceLink=participant();
+    LinkPlayback playback(actual.session,*link), control(reference.session,*referenceLink);
+    Buffer output(Precision::Float64), expected(Precision::Float64);
+    auto* const instrument=actual.instrument;
+    const auto capturedAt=[&](std::int64_t sample,double bpm) {
+        auto frame=captured(anchor+microsForFrames(sample),true,bpm);
+        const auto early=bpm==120. ? sample : std::min(change,sample);
+        frame.beat=(static_cast<double>(early)*120.+static_cast<double>(sample-early)*bpm)/(60.*rate);
+        return frame;
+    };
+    const Audit audit;
+    const auto renderPair=[&](std::int64_t sample) {
+        actual.prime();
+        reference.prime();
+        output.io.streamTimeSamples=expected.io.streamTimeSamples=sample;
+        const auto result=render(playback,output,capturedAt(sample,sample<change ? 120. : 140.));
+        const auto old=render(control,expected,capturedAt(sample,120.));
+        if (!result.valid || !old.valid || actual.session.transport().position()!=sample+blockSize ||
+            reference.session.transport().position()!=sample+blockSize)
+            throw std::runtime_error("roll the two saved physical clocks");
+        return result;
+    };
+    const auto post=[&](Project& project,LaunchRequestKind kind,std::int64_t track,std::int64_t clip) {
+        const auto incarnation=project.session.launchIncarnation();
+        const auto start=kind==LaunchRequestKind::SlotPress;
+        const std::array actions{LaunchRequest{kind,track,start ? std::optional{scene} : std::nullopt,
+                                               start ? std::optional{clip} : std::nullopt,incarnation}};
+        if (!incarnation || !project.session.postLaunchGesture(actions))
+            throw std::runtime_error("enqueue the saved Trigger or the peer-only Stop");
+    };
+    const auto status=[&](const Project& project) {
+        std::array<LaunchTrackStatus,8> tracks{};
+        LaunchStatusHeader done;
+        if (!project.session.readLaunchStatus(tracks,done))
+            throw std::runtime_error("read the two completed resident runs");
+        const auto rows=std::span(tracks).first(done.trackCount);
+        const auto first=std::ranges::find(rows,firstTrack,&LaunchTrackStatus::track);
+        const auto second=std::ranges::find(rows,secondTrack,&LaunchTrackStatus::track);
+        if (first==rows.end() || second==rows.end()) throw std::runtime_error("find the two routed raw tracks");
+        return std::array{*first,*second};
+    };
+    const auto exactRaw=[&](std::int64_t sample) {
+        for (std::size_t frame=0; frame<blockSize; ++frame) {
+            const auto physical=sample+static_cast<std::int64_t>(frame);
+            for (std::size_t channel=0; channel<2; ++channel) {
+                const double first=physical<firstOn ? 0. : heldLinkRawSample(static_cast<std::size_t>(physical-firstOn),channel);
+                const double second=physical<secondOn || physical>=peerEnd ? 0. :
+                    heldLinkPeerSample(static_cast<std::size_t>(physical-secondOn),channel);
+                if (actual.rawProbe->pcm[channel][frame]!=first || reference.rawProbe->pcm[channel][frame]!=first ||
+                    actual.rawPeerProbe->pcm[channel][frame]!=second || reference.rawPeerProbe->pcm[channel][frame]!=second)
+                    return false;
+            }
+        }
+        return true;
+    };
+    LinkPlayback::Result offered;
+    for (std::int64_t sample=0; sample<=change; sample+=blockSize) {
+        for (auto* project : {&actual,&reference}) {
+            if (sample==firstOn) post(*project,LaunchRequestKind::SlotPress,firstTrack,firstClip);
+            if (sample==secondOn) post(*project,LaunchRequestKind::SlotPress,secondTrack,secondClip);
+            if (stop && sample==change-2*blockSize)
+                post(*project,LaunchRequestKind::StopTrack,secondTrack,secondClip);
+        }
+        offered=renderPair(sample);
+    }
+    const auto packet=offered.preparation;
+    const auto before=status(actual), controlBefore=status(reference);
+    const auto note=instrument->active;
+    const auto bank=TimedSceneOverlayTestAccess::adoptedBank(actual.session);
+    const auto* graph=actual.session.graph().currentGraph();
+    const auto* timing=TimedSceneOverlayTestAccess::adoptedTiming(actual.session);
+    const auto swaps=actual.session.graph().stats().swaps;
+    const auto heldNote=[&] {
+        return note && actual.instrument==instrument && actual.instances==1 && instrument->active==note &&
+            instrument->ons()==1 && instrument->offs()==0;
+    };
+    bool resident=bank && bank->view().scenes.size()==1 && bank->view().slots.size()==2;
+    if (resident) {
+        for (const auto& slot : bank->view().slots) {
+            const auto* pcm=bank->clip(slot.clip);
+            resident=resident && pcm && pcm->hasDirectPcm() && !pcm->usesPages() && slot.nativePcmClock &&
+                slot.physicalStartFrame==0 && !slot.physicalLoopEndFrame && !slot.fade &&
+                pcm->frames()==static_cast<std::uint64_t>(slot.physicalFrames);
+        }
+    }
+    if (!packet || packet.tempo!=140 || !resident || !graph || graph->latencySamples()!=mainLatency ||
+        !heldNote() || !exactRaw(change) || before!=controlBefore ||
+        before[0].clip!=firstClip || before[1].clip!=secondClip || !before[0].run || !before[1].run ||
+        before[0].remainingSamples!=static_cast<std::int64_t>(heldRawFrames)-(decisive-firstOn) ||
+        before[1].remainingSamples!=static_cast<std::int64_t>(peerFrames)-(decisive-secondOn))
+        throw std::runtime_error("establish two different active ages, independently signed stereo and held MIDI");
+    check(before[0].queued.action==LaunchQueuedAction::None &&
+          before[1].queued.action==(stop ? LaunchQueuedAction::Stop : LaunchQueuedAction::None) &&
+          (!stop || before[1].queued.tick==ppq),"only the second run owns the old Quarter Stop");
+
+    auto prepared=playback.prepare(*actual.store,packet,offered.frame.audibleMicros);
+    if (!prepared && LinkPlaybackTestAccess::privateSource(playback))
+        prepared=playback.prepare(*actual.store,packet,offered.frame.audibleMicros);
+    const auto* receipt=LinkPlaybackTestAccess::submitted(playback);
+    const auto adoptedBefore=[&] {
+        return actual.session.spec().externalTempoBpm==120 && actual.session.graph().stats().swaps==swaps &&
+            TimedSceneOverlayTestAccess::adoptedTiming(actual.session)==timing;
+    };
+    const bool privateOffer=prepared && receipt && receipt->state()==LinkFirstSlice::State::Waiting && adoptedBefore();
+    check(privateOffer,"a private Link offer keeps both active resident runs on the original owner until the physical cut");
+    const auto rendered=renderPair(decisive);
+    const auto after=status(actual);
+    const bool accepted=arm==PairLinkCase::Continue;
+    const auto exactMix=[&] {
+        if (!accepted) return output.wide==expected.wide;
+        // The new Arrangement clock changes the warp track immediately.
+        // Remove exactly that observed track contribution from each device
+        // mix to compare the compensated resident pair and held MIDI.
+        for (std::int32_t frame=0; frame<blockSize; ++frame) {
+            const auto index=static_cast<std::size_t>(frame);
+            for (std::size_t channel=0; channel<2; ++channel) {
+                const auto c=static_cast<std::int32_t>(channel);
+                if (output.sample(c,frame)-actual.warpProbe->pcm[channel][index] !=
+                    expected.sample(c,frame)-reference.warpProbe->pcm[channel][index]) return false;
+            }
+        }
+        return true;
+    };
+    const bool rawExact=exactRaw(decisive), mixExact=exactMix();
+    const auto audibleBpm=instrument->last.bpm;
+    check(receipt && receipt->state()==(accepted ? LinkFirstSlice::State::Rendered : LinkFirstSlice::State::Rejected) &&
+          audibleBpm==(accepted ? 140 : 120) && reference.instrument->last.bpm==120 &&
+          actual.session.graph().stats().swaps==swaps+(accepted ? 1u : 0u) &&
+          TimedSceneOverlayTestAccess::adoptedBank(actual.session)==bank && heldNote(),
+          "only two fully covered, uncontested resident runs admit the actual Link clock with the same bank and held MIDI");
+    check(rawExact && mixExact && after==status(reference) && after[0].run==before[0].run &&
+          (naturalEnd ? after[1].run==0 : after[1].run==before[1].run),
+          "the decisive stereo preserves both signed raw ages or the exact old-clock natural End");
+    if (receipt) (void)playback.prepare(*actual.store,packet,rendered.frame.audibleMicros);
+    check(accepted ? actual.session.spec().externalTempoBpm==140 :
+          adoptedBefore() && actual.session.graph().currentGraph()==graph,
+          "owner history settles only after an admitted physical slice");
+
+    bool exact=true;
+    const auto through=stop ? oldQuarter+mainLatency+blockSize : decisive+mainLatency;
+    for (auto sample=decisive+blockSize; sample<=through; sample+=blockSize) {
+        (void)renderPair(sample);
+        exact=exact && exactRaw(sample) && exactMix();
+    }
+    const auto final=status(actual);
+    check(exact && final[0].run==before[0].run &&
+          (accepted ? final[1].run==before[1].run : final[1].run==0) &&
+          final[1].queued.action==LaunchQueuedAction::None,
+          "the first run continues while the second stays at its exact phase or becomes silent at its old boundary");
+    check(audit.clean() && actual.sqlOnCallback==0 && reference.sqlOnCallback==0 &&
+          actual.unchanged() && reference.unchanged(),"both saved projects render without a callback allocation, lock or Store write");
+    std::printf("active resident pair: arm %d, private %d, BPM %.2f, raw %d mix %d, second end %lld, exact tail %d\n",
+                static_cast<int>(arm),privateOffer,audibleBpm,rawExact,mixExact,
+                static_cast<long long>(peerEnd),exact);
+}
+
 enum class MixedIngress {
     Idle, Slots, Gain, PagedStable, PagedRewrite, DecodedStable, DecodedRewrite,
     PagedIdle, PagedQueued, PagedReplaced, PagedLateReplace
@@ -4426,6 +4642,12 @@ void decodedPagedRefresh() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc==2 && std::string_view(argv[1])=="--mixed-link-active-resident-pair") {
+            for (const auto arm : {PairLinkCase::Continue,PairLinkCase::QueuedStop,PairLinkCase::NaturalEnd})
+                mixedActiveResidentPairLink(arm);
+            std::printf("%d checks, %d failures\n",checks,failures);
+            return failures ? 1 : 0;
+        }
         if (argc==2 && std::string_view(argv[1])=="--mixed-link-active-native") {
             mixedActiveNativeLink(false,HeldRawLinkBacking::Resident);
             mixedActiveNativeLink(true,HeldRawLinkBacking::Resident);

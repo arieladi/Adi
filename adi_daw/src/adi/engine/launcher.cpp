@@ -1226,30 +1226,35 @@ bool Launcher::freezeTimedScenePrefix(const LaunchBlock& block, std::uint64_t to
     return true;
 }
 
-bool Launcher::freezeIdleClock(const LaunchBlock& block,const LaunchSlot* physicalRaw,
+bool Launcher::freezeIdleClock(const LaunchBlock& block,std::span<const LaunchSlot* const> physicalRaw,
                                LinkRawRun* rawRun) noexcept {
-    if (!canProcessBlockRange(block)) return false;
+    if (!canProcessBlockRange(block) || physicalRaw.size()>2 || (rawRun && physicalRaw.size()!=1)) return false;
     if (rawRun) rawRun->frame = -1;
+    std::size_t continuing = 0;
     for (std::size_t i = 0; i < trackCount_; ++i) {
         const auto& track = activeTracks_[i];
         if (track.user || track.back || track.gateStop || track.follow || track.repeat ||
             track.sceneFollow || track.dueScene || track.regionEdit) return false;
         const auto& run = track.run;
         if (run.arrangement && !run.clip) continue;
-        if (!physicalRaw || physicalRaw->track != track.id || !run.serial ||
-            (rawRun && run.serial != rawRun->serial) ||
-            run.clip != physicalRaw->clip || run.scene != physicalRaw->scene || run.arrangement || run.fade ||
-            run.region || run.physicalRegion || run.nativePlacement || run.physicalCueFrame >= 0 ||
-            run.legacyRawAnchorFrame >= 0 || run.carryPhysicalFollowAt >= 0 ||
-            run.completedLoops || run.pcmAnchorFrame != 0 || run.pcmAnchorTick != physicalRaw->startTick ||
-            run.frames <= 0 || block.frames <= 0 || run.frames >= physicalRaw->physicalFrames - block.frames)
+        const auto found=std::ranges::find_if(physicalRaw,[&](const LaunchSlot* slot) { return slot->track==track.id; });
+        if (found==physicalRaw.end()) return false;
+        const auto& slot=**found;
+        if (!run.serial || (rawRun && run.serial!=rawRun->serial) ||
+            run.clip!=slot.clip || run.scene!=slot.scene || run.arrangement || run.fade ||
+            run.region || run.physicalRegion || run.nativePlacement || run.physicalCueFrame>=0 ||
+            run.legacyRawAnchorFrame>=0 || run.carryPhysicalFollowAt>=0 ||
+            run.completedLoops || run.pcmAnchorFrame!=0 || run.pcmAnchorTick!=slot.startTick ||
+            run.frames<=0 || run.frames>=slot.physicalFrames-block.frames)
             return false;
         // The saved physical lap supplies both PCM origin and source tick.
         // With no edge in this slice, the new timeline tick cannot move either.
-        if (run.sourceTick != physicalExtent(*physicalRaw).tickAt(run.frames)) return false;
-        if (rawRun) rawRun->frame = run.frames;
+        if (run.sourceTick!=physicalExtent(slot).tickAt(run.frames)) return false;
+        if (rawRun) rawRun->frame=run.frames;
+        ++continuing;
     }
-    return (!rawRun || rawRun->frame >= 0) && freezeTimedScenePrefix(block, 0);
+    if (physicalRaw.size()==2 && continuing==1) return false;
+    return (!rawRun || rawRun->frame>=0) && freezeTimedScenePrefix(block,0);
 }
 
 bool Launcher::idleClockFrozen(const LaunchBlock& block) const noexcept {
