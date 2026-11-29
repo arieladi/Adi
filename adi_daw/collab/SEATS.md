@@ -104,3 +104,11 @@ chains and the export-safety follow-ups, which fit together).
 | What | Where | Since |
 |---|---|---|
 | The source of the director's own plug-ins (the suite's EQ, limiter, clipper and spectral suppressor, and one synthesizer on hold) | a private repository of its own (ADR-0275 d14). The sessions that build those plug-ins commit and push there; nothing of it is added to this repository | 29 November 2026 |
+
+## 5. Prompts handed out
+
+| When | What | State |
+|---|---|---|
+| 29 November 2026, evening | Prompts 1 to 10, 12 to 14 and 16 to 18 of `collab/prompts/2026-11-29-audit-corrections.md` | Pasted by the director into the sessions named in each, the same evening (the Mix View seat's last, once its session was found; the four readings in Live to the session on the machine that has Live). The rows above describe the state before; each session's own log says what it did with its prompt |
+| 29 November 2026, evening | Prompt 15 (the Export page merges the export-safety follow-ups) | Waits for `land/basics-1129d` (#853) to be on main |
+
