@@ -15605,7 +15605,7 @@ void arrangementAudioCompGestures(AppCommands &commands, const std::filesystem::
             ordinal * ArrangementGeometry::takeLaneHeight + 5;
     };
     const auto point = [&](std::int64_t tick, int y) {
-        return juce::Point<float>{static_cast<float>(geometry.x(tick)), static_cast<float>(y)};
+        return juce::Point<float>{static_cast<float>(std::lround(geometry.x(tick))), static_cast<float>(y)};
     };
     const auto left = juce::ModifierKeys::leftButtonModifier;
     const auto head = [&] { return History(*store).head(); };
