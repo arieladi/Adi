@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "adi/media/media_ops.hpp"
 #include "adi/mix_preset_file.hpp"
 #include "adi/mix_preset_runtime.hpp"
 #include "adi/ui/project_document.hpp"
@@ -180,8 +181,8 @@ bool ProjectDocument::loadFunctionPreset(const DevicePanelData &expected,
                                                             renderLoader_, session_.spec(), error_);
         if (!canonical)
             return false;
-        return applyNativePreset(
-            mix::prepareFunctionPreset(*store_, expected.id, *canonical, &images[0].image));
+        return applyNativePreset(mix::prepareFunctionPreset(*store_, expected.id, *canonical,
+                                                            &images[0].image, media::pathUtf8(file.stem())));
     } catch (const std::exception &e) {
         error_ = e.what();
         return false;

@@ -142,7 +142,7 @@ void releasedPresetFixture(const std::filesystem::path &file, bool accepted, boo
     check(appliedCount == authored->set.functions.size(), "all fixture functions are present after recall");
     for (const auto &function : authored->set.functions) {
         const auto active = shown(*doc, function.kind);
-        check(active.enabled == function.enabled, "fixture preserves outer enable");
+        check(active.enabled == function.enabled.value_or(true), "fixture preserves outer enable");
         const auto *actual = doc->session().instanceFor(active.id);
         for (const auto &[id, normalized] : function.parameters)
             check(std::abs(actual->getParam(id).normalized - normalized) <= 0.000002,
@@ -183,6 +183,9 @@ void run() {
     // An independent fixture keeps a change to both writer and reader from masking a v1 break.
     std::ofstream(gain) << R"({"format":"adi.native-presets","version":1,"scope":"function","functions":[)"
                           R"({"uid":"org.adidaw.mix.limiter","enabled":true,"parameters":{"0":0.2},"states":{}}]})";
+    const auto presetCaption = [&] {
+        return doc->store().db().execAndGet("SELECT preset_name FROM devices WHERE id=" + std::to_string(l.id)).getString();
+    };
     const auto old = doc->session().instanceFor(l.id)->saveState("state");
     const auto headBeforeLoad = OpJournal(doc->store()).headSeq();
     auto stale = l;
@@ -198,16 +201,19 @@ void run() {
           "a future file version is refused before changing live state or adding an Undo step");
     check(doc->loadFunctionPreset(l, gain), "load via common prepared batch");
     doc->tick(1);
+    check(presetCaption() == "gain", "function recall stores the displayed library name");
     check(doc->session().instanceFor(l.id)->getParam("0").real == 6,
           "receipt updates running native");
     check(doc->session().instanceFor(eq.id)->saveState("state") == virgin,
           "other native is byte-unchanged");
     check(doc->ops().undo().ok && doc->synchronise(), "first-touch preset is one Undo");
     doc->tick(2);
+    check(presetCaption().empty(), "the same Undo restores the original preset name");
     check(doc->session().instanceFor(l.id)->saveState("state") == old,
           "Undo restores previously unstored exact state");
     check(doc->ops().redo().ok && doc->synchronise(), "one Redo restores preset");
     doc->tick(3);
+    check(presetCaption() == "gain", "Redo restores the recalled preset name and state together");
     check(doc->session().instanceFor(l.id)->getParam("0").real == 6, "Redo reaches actual runtime");
     const auto count = [&] {
         return doc->store().db().execAndGet("SELECT count(*) FROM devices").getInt();
@@ -251,6 +257,7 @@ void run() {
     check(doc->parameterGestureExpected(l.id, "0", K::End, .2, l.runtime, l.instance),
           "original owner remains finishable");
     check(doc->loadMixSetPreset(2, set), "load complete saved set");
+    check(presetCaption().empty(), "channel recall clears individual preset captions");
     doc->tick(5);
     check(doc->session().instanceFor(l.id)->getParam("0").real == 0, "set reset reaches limiter");
     std::filesystem::remove(one);

@@ -46,7 +46,8 @@ struct PreparedPresetLoad {
 // caller's responsibility before invoking these engine-owned edit preparers.
 [[nodiscard]] PreparedPresetLoad prepareFunctionPreset(Store &, std::int64_t device,
                                                        const FunctionPreset &,
-                                                       const FunctionPreset *baseline = nullptr);
+                                                       const FunctionPreset *baseline = nullptr,
+                                                       std::optional<std::string> presetName = {});
 // Replaces the whole native set in one batch. Matching kinds retain their
 // identity/position, omitted functions are removed, missing functions use the
 // root function tail. No ordinary device is deleted or has its state changed.

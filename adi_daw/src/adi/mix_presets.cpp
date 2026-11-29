@@ -144,13 +144,15 @@ struct Builder {
         }
     }
     void settings(std::int64_t id, const FunctionPreset &preset, bool existing, const char *label,
-                  const FunctionPreset *baseline = nullptr) {
+                  const FunctionPreset *baseline = nullptr, std::optional<std::string> name = {}) {
         openers(id, baseline, label);
         std::set<std::string> mirrored;
         if (existing) {
             row("devices", id);
             const auto device = detail::captureRow(store.db(), "devices", "id", id);
             require(device.has_value(), "preset target disappeared");
+            if (name && device->at("preset_name") != *name)
+                op("device.setPreset", {{"dev", id}, {"preset", *name}}, id, label);
             if (preset.enabled && device->at("enabled").get<int>() != (*preset.enabled ? 1 : 0))
                 op("device.setEnabled", {{"id", id}, {"enabled", *preset.enabled}}, id, label);
             rows("plugin_params", {{"device_id", id}});
@@ -267,7 +269,8 @@ bool validatePreset(const MixSetPreset &preset, std::string &error) {
 }
 PreparedPresetLoad prepareFunctionPreset(Store &store, std::int64_t device,
                                          const FunctionPreset &preset,
-                                         const FunctionPreset *baseline) {
+                                         const FunctionPreset *baseline,
+                                         std::optional<std::string> presetName) {
     PreparedPresetLoad failed;
     if (audio::onAudioThread) {
         failed.error = "preset preparation belongs off audio";
@@ -289,7 +292,7 @@ PreparedPresetLoad prepareFunctionPreset(Store &store, std::int64_t device,
         require(target.getColumn(3).getInt() == 0, "a rack cannot be a native preset function");
         builder.row("plugin_refs", target.getColumn(2).getInt64());
         require(!baseline || baseline->kind == preset.kind, "preset baseline has a different kind");
-        builder.settings(device, preset, true, "Load Function Preset", baseline);
+        builder.settings(device, preset, true, "Load Function Preset", baseline, std::move(presetName));
         return builder.finish();
     } catch (const std::exception &e) {
         failed.error = e.what();
@@ -348,7 +351,7 @@ PreparedPresetLoad prepareMixSetPreset(Store &store, std::int64_t track, const M
             const auto old = std::find_if(existing.begin(), existing.end(),
                                           [&](const auto &n) { return n.kind == info.kind; });
             if (old != existing.end()) {
-                builder.settings(old->id, *entry, true, "Load Mix Set", baselineFor(*old));
+                builder.settings(old->id, *entry, true, "Load Mix Set", baselineFor(*old), std::string{});
                 continue;
             }
             auto insertion = prepareFunctionInsert(store, info.kind, track, true);
