@@ -308,10 +308,10 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
     auto wraps = nativeCueRepeat(block,slot,position,frames,cue,scheduled);
     const auto singleEnd = !scheduled && wraps.bounded && wraps.count == 1;
     const auto looping = slot.loopEndTick > slot.loopStartTick;
-    // The integral saved-Start placement repeats the same local Beats slice
-    // frame and raw read range on the fixed clock.
+    // On the fixed clock, every integral saved Start gives Beats slices
+    // and Texture grains the same local frames and raw read ranges.
     const auto scheduledFadedEnd = scheduled && !looping && slot.fade &&
-        (pages.player().isRePitch() || pages.player().isBeats());
+        (pages.player().isRePitch() || pages.player().isBeats() || pages.player().isTexture());
     const auto fadedEndRepeat = scheduledFadedEnd || (slot.fade && !scheduled && (!singleEnd || allowCarriedFade));
     const auto ordinaryWrapCandidate = scheduled && looping && wraps.count == 0;
     const auto oneShotGap = scheduled && !looping && !slot.fade && wraps.count == 0 && pages.player().isRePitch();
