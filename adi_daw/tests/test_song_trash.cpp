@@ -223,9 +223,7 @@ void publicationRejectsAChangedRevision() {
     const auto original = acquire(temp.path, "old.wav");
     write(source, "other");
     fs::last_write_time(source, fs::file_time_type::clock::now() + seconds{2});
-    PublishHooks publication;
-    publication.expectedSource = original.revision;
-    const auto status = publishFile(source, destination, publication, PublishPolicy::AtomicOnly);
+    const auto status = publishVerifiedFile(source, destination, original.revision);
     check(status.status == PublishStatus::failed && fs::exists(source) && !fs::exists(destination),
           "publication under the native lease refuses an edited source with the same identity and size");
 }
