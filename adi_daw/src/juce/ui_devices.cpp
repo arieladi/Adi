@@ -1098,8 +1098,12 @@ DevicePanelView::DevicePanelView(DeviceChainStrip &s, const DevicePanelData &d, 
     functionPresetButton.setTitle("Function presets");
     functionPresetButton.setTooltip("Browse this function's presets in the User Library.");
     functionPresetButton.onClick = [this] {
-        if (data && validTarget() && strip.presetFile)
-            strip.presetFile(*data, data->track, false, functionPresetButton.getScreenBounds());
+        const SafePointer<DevicePanelView> owner(this);
+        if (!data || !validTarget() || !owner || !data || !strip.presetFile) return;
+        const auto expected = *data;
+        const auto anchor = functionPresetButton.getScreenBounds();
+        auto open = strip.presetFile;
+        open(expected, expected.track, false, anchor);
     };
     addChildComponent(wrench);
     wrench.setTitle("Plug-In Window");
@@ -2439,8 +2443,9 @@ juce::PopupMenu DevicePanelView::commands() {
         const auto preset = [safe, epoch, expected](bool save) {
             if (!safe || safe->menuEpoch_ != epoch) return;
             safe->endInteraction(Interaction::Menu);
-            if (safe && safe->validTarget() && safe->strip.validExpected(expected) && safe && safe->strip.presetFile)
-                safe->strip.presetFile(expected, expected.track, save, safe->getScreenBounds());
+            if (!safe || !safe->validTarget() || !safe || !safe->strip.validExpected(expected) || !safe) return;
+            if (auto open = safe->strip.presetFile)
+                open(expected, expected.track, save, safe->getScreenBounds());
         };
         m.addItem("Save Function Preset...", [preset] { preset(true); });
         m.addItem("Load Function Preset...", [preset] { preset(false); });
