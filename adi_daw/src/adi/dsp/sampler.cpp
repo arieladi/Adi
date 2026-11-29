@@ -51,18 +51,23 @@ nlohmann::json zoneJson(const Sampler::Zone &z, ZoneForm form) {
 // 0..127 returns false: the caller turns either into a refusal. A slot range
 // whose positions are out of order becomes widths that valid() refuses.
 bool zoneFrom(const nlohmann::json &a, Sampler::Zone &z, ZoneForm form) {
-    bool whole = true;
+    bool rangesValid = true;
     const auto range = [&](const char *name, Sampler::Range &r) {
         if (!a.contains(name)) {
             return;
         }
-        const auto v = a.at(name).get<std::array<double, 4>>();
+        const auto &saved = a.at(name);
+        if (form == ZoneForm::Slot && (!saved.is_array() || saved.size() != 4)) {
+            rangesValid = false;
+            return;
+        }
+        const auto v = saved.get<std::array<double, 4>>();
         if (form == ZoneForm::Bank) {
             r = {v[0], v[1], v[2], v[3]};
             return;
         }
         for (double p : v) {
-            whole = whole && std::isfinite(p) && p >= 0 && p <= 127 && p == std::floor(p);
+            rangesValid = rangesValid && std::isfinite(p) && p >= 0 && p <= 127 && p == std::floor(p);
         }
         r = {v[0], v[1], v[2] - v[0], v[1] - v[3]};
     };
@@ -89,7 +94,7 @@ bool zoneFrom(const nlohmann::json &a, Sampler::Zone &z, ZoneForm form) {
     z.loopDetune = a.value("loopDetune", z.loopDetune);
     z.releaseDetune = a.value("releaseDetune", z.releaseDetune);
     z.scale = a.value("scale", z.scale);
-    return whole;
+    return rangesValid;
 }
 // What an object holds beyond the names `known` has, as CBOR (empty if nothing).
 std::vector<std::uint8_t> unknownFields(const nlohmann::json &a, const nlohmann::json &known,
@@ -430,7 +435,11 @@ bool Sampler::loadSlotZones(std::span<const std::uint8_t> bytes) {
             if (!a.is_object()) {
                 return false;
             }
-            const auto slot = a.at("slot").get<std::int64_t>();
+            const auto &savedSlot = a.at("slot");
+            if (!savedSlot.is_number_integer()) {
+                return false;
+            }
+            const auto slot = savedSlot.get<std::int64_t>();
             if (slot < 1 || slot > static_cast<std::int64_t>(kSlots)) {
                 return false;
             }

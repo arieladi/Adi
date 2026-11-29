@@ -410,7 +410,8 @@ void slotZoneState() {
                   got.loopEnd == -1 && !got.pingPong && got.release == 0,
               "the loop end, the loop's direction and the release loop come back too");
         const auto note = std::array{on(0, 65, .8)};
-        check(renderSlots(*d, 1024, note, fill) == renderSlots(*copy, 1024, note, fill),
+        const auto expected = renderSlots(*d, 1024, note, fill);
+        check(expected == renderSlots(*copy, 1024, note, fill),
               "the loaded table plays exactly as the saved one");
         // Refusals keep the table that was there.
         const auto refuse = [&](Payload bad, const char *what) {
@@ -424,6 +425,8 @@ void slotZoneState() {
         refuse(bad, "slot 0 is refused");
         bad["zones"][0]["slot"] = 33;
         refuse(bad, "slot 33 is refused");
+        bad["zones"][0]["slot"] = 3.5;
+        refuse(bad, "a fractional slot identifier is refused");
         bad["zones"][0]["slot"] = 30;
         refuse(bad, "a slot listed twice is refused");
         bad = listed;
@@ -439,6 +442,11 @@ void slotZoneState() {
         bad["zones"][0]["key"] = std::array{36., 96., 40.5, 88.};
         refuse(bad, "a position that is not a whole number is refused");
         bad = listed;
+        bad["zones"][0]["key"] = std::array{36, 96, 40};
+        refuse(bad, "a range with only three positions is refused");
+        bad["zones"][0]["key"] = std::array{36, 96, 40, 88, 99};
+        refuse(bad, "a range with five positions is refused");
+        bad = listed;
         bad["zones"][0]["key"] = std::array{36., 96., 90., 88.};
         refuse(bad, "a rise that ends after the fall begins is refused");
         bad = listed;
@@ -450,6 +458,8 @@ void slotZoneState() {
         const std::vector<std::uint8_t> garbage{1, 2, 3};
         check(!copy->loadSlotZones(garbage) && !copy->loadSlotZones({}) && copy->saveSlotZones() == saved,
               "bytes that are not a table are refused");
+        check(renderSlots(*copy, 1024, note, fill) == expected,
+              "refused edits leave the playing table unchanged");
         // A zone that names only some fields takes a fresh zone's for the rest.
         const Payload partial = {{"version", 1}, {"zones", Payload::array({Payload{{"slot", 5}, {"root", 72}}})}};
         check(copy->loadSlotZones(Payload::to_cbor(partial)) && copy->slotZones()[4].root == 72 && copy->slotZones()[4].end == 1 &&
@@ -1645,6 +1655,18 @@ int main(int argc, char **argv) {
     check(copy.loadState("component", state), "multisample state restores");
     check(render(copy, 64, std::span(&attack, 1)) == render(d, 64, std::span(&attack, 1)),
           "state gives exact sample replay");
+    {
+        auto bankState = Payload::from_cbor(state);
+        const std::array legacyFade{10., 127., 20.5, 0.};
+        bankState.at("zones").at(0)["select"] = legacyFade;
+        check(copy.loadState("component", Payload::to_cbor(bankState)),
+              "legacy bank zones still accept fractional fade widths");
+        set(copy, "sample_select", 20.25);
+        const auto restored = Payload::from_cbor(copy.saveState("component"));
+        check(restored.at("zones").at(0).at("select") == Payload(legacyFade) &&
+                  std::abs(bin(render(copy, 64, std::span(&attack, 1)), 16) - .4 / std::sqrt(2.)) < 1e-6,
+              "the legacy width round-trips and blends at its expected midpoint");
+    }
     auto bad = z;
     bad.loopStart = 2;
     check(!d.publishZones(std::span(&bad, 1)) && d.saveState("component") == state,
