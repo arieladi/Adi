@@ -296,7 +296,8 @@ void OneShot::prepare(double rate, std::int32_t frames) {
 void OneShot::pumpMainThread() { publisher_.collect(); }
 std::shared_ptr<const OneShot::PreparedSample> OneShot::prepareSample(
     std::span<const float> audio, int channels, double rate,
-    std::span<const std::size_t> manual, std::span<const std::size_t> transientOverrides) {
+    std::span<const std::size_t> manual, std::span<const std::size_t> transientOverrides,
+    std::span<const WarpMarker> warpMarkers, std::int64_t warpStart) {
     if (channels < 1 || channels > 2 || !std::isfinite(rate) || rate < 1000 || rate > 768000 ||
         audio.empty() || audio.size() > 16 * 1024 * 1024 ||
         audio.size() % static_cast<std::size_t>(channels) || manual.size() > 64 ||
@@ -309,6 +310,21 @@ std::shared_ptr<const OneShot::PreparedSample> OneShot::prepareSample(
     s->data.assign(audio.begin(), audio.end());
     s->channels = channels;
     s->rate = rate;
+    if (!warpMarkers.empty()) {
+        if (warpMarkers.size() < 2 || warpStart < 0 || warpMarkers.front() != WarpMarker{} ||
+            warpMarkers.back().sourceFrame <= 0 || warpMarkers.back().tick <= 0 ||
+            static_cast<std::uint64_t>(warpStart) > s->frames() ||
+            static_cast<std::uint64_t>(warpMarkers.back().sourceFrame) > s->frames() - static_cast<std::uint64_t>(warpStart))
+            return {};
+        for (std::size_t marker = 1; marker < warpMarkers.size(); ++marker)
+            if (warpMarkers[marker].sourceFrame <= warpMarkers[marker - 1].sourceFrame ||
+                warpMarkers[marker].tick <= warpMarkers[marker - 1].tick)
+                return {};
+        if (warpMarkers.size() > 2) {
+            s->warpMarkers.assign(warpMarkers.begin(), warpMarkers.end());
+            s->warpStart = static_cast<double>(warpStart);
+        }
+    }
     s->manual = {0};
     for (auto m : manual) {
         if (m >= s->frames())
@@ -377,6 +393,29 @@ std::shared_ptr<const OneShot::PreparedSample> OneShot::prepareSample(
 }
 std::vector<std::size_t> OneShot::transientSlices(const PreparedSample &s, double sensitivity) {
     return s.transients[sensitivityStep(std::isfinite(sensitivity) ? sensitivity : 50.)];
+}
+double PreparedSample::warpCoordinate(double frame, bool virtualFrame) const noexcept {
+    if (warpMarkers.empty()) return frame;
+    const auto& lastMarker = warpMarkers.back();
+    const double relative = frame - warpStart, span = static_cast<double>(lastMarker.sourceFrame);
+    if (relative <= 0 || relative >= span) return frame;
+    // The two ends use the same coordinates as the sample. Between them
+    // the virtual position advances uniformly in ticks, including at loops.
+    const double ticksPerFrame = static_cast<double>(lastMarker.tick) / span;
+    const auto input = [virtualFrame](const WarpMarker& marker) {
+        return static_cast<double>(virtualFrame ? marker.sourceFrame : marker.tick);
+    };
+    const auto output = [virtualFrame](const WarpMarker& marker) {
+        return static_cast<double>(virtualFrame ? marker.tick : marker.sourceFrame);
+    };
+    const double at = virtualFrame ? relative : relative * ticksPerFrame;
+    const auto after = std::upper_bound(warpMarkers.begin(), warpMarkers.end(), at,
+        [&](double point, const WarpMarker& marker) { return point < input(marker); });
+    if (after == warpMarkers.end()) return warpStart + span;
+    const auto before = after - 1;
+    const double mapped = output(*before) + (at - input(*before)) *
+        (output(*after) - output(*before)) / (input(*after) - input(*before));
+    return warpStart + (virtualFrame ? mapped / ticksPerFrame : mapped);
 }
 bool OneShot::publishSample(std::span<const float> audio, int channels, double rate,
                             std::span<const std::size_t> manual) {
@@ -699,9 +738,16 @@ bool OneShot::slice(int key, const Sample &s, const std::array<double, Count> &p
     if (by < 2) {
         const double size = by == 0 ? (end - begin) / p[Regions]
                                     : s.rate * 60 / sourceTempo(s, p) * p[BeatDivision];
-        from = begin + key * size;
-        if (p[SlicePlayback] != 2)
-            to = std::min(end, from + size);
+        if (by == 1 && p[WarpMode] != 0 && !s.warpMarkers.empty()) {
+            const double sliceStart = s.warpCoordinate(begin, true) + key * size;
+            from = s.warpCoordinate(sliceStart, false);
+            if (p[SlicePlayback] != 2)
+                to = std::min(end, s.warpCoordinate(sliceStart + size, false));
+        } else {
+            from = begin + key * size;
+            if (p[SlicePlayback] != 2)
+                to = std::min(end, from + size);
+        }
     } else {
         const auto &slices = by == 2 ? s.transients[sensitivityStep(p[SliceSensitivity])] : s.manual;
         auto first = std::lower_bound(slices.begin(), slices.end(), static_cast<std::size_t>(begin));
@@ -1252,6 +1298,18 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                 const double voiceLfoStep =
                     lfoKeyAmount == 0 ? lfoStep
                                       : lfoStep * std::exp2((v.key - 60) / 12. * lfoKeyAmount);
+                const bool warpMapped = rePitch && !v.reversed && !s->warpMarkers.empty();
+                if (v.active && warpMapped != v.warpMapped) {
+                    v.position = s->warpCoordinate(v.position, warpMapped);
+                    v.position2 = s->warpCoordinate(v.position2, warpMapped);
+                    v.begin = s->warpCoordinate(v.begin, warpMapped);
+                    v.end = s->warpCoordinate(v.end, warpMapped);
+                    v.loop = s->warpCoordinate(v.loop, warpMapped);
+                    v.loopEnd = s->warpCoordinate(v.loopEnd, warpMapped);
+                    v.releaseLoop = s->warpCoordinate(v.releaseLoop, warpMapped);
+                    v.warpRemainder = v.warpRemainder2 = 0;
+                    v.warpMapped = warpMapped;
+                }
                 for (int k = 0; k < n && v.active; ++k) {
                     // DF-E37 (d): a Classic voice with Loop on keeps looping
                     // through its release (Live's manual for Sampler; reading 3
@@ -1501,7 +1559,9 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                     // The sample under a read position, both channels, through
                     // the loop's crossfade (a reversed voice reads mirrored).
                     const auto source = [&](double position, double *x) {
-                        readBoth(*s, v.reversed ? v.mirror - position : position, x, travel.interpolation);
+                        const auto sourceFrame = warpMapped ? s->warpCoordinate(position, false) :
+                            v.reversed ? v.mirror - position : position;
+                        readBoth(*s, sourceFrame, x, travel.interpolation);
                         if (fade > 0 && position > to - fade) {
                             const auto t = (position - (to - fade)) / fade;
                             const double entering = from + position - (to - fade);

@@ -13,7 +13,8 @@ struct PdOneShotSample final : PdSampleBuffer {
 
 [[nodiscard]] inline std::unique_ptr<PdSampleBuffer> prepareOneShotSample(
     std::unique_ptr<PdSampleBuffer> source, std::span<const std::size_t> slices = {},
-    std::span<const std::size_t> transientOverrides = {}) {
+    std::span<const std::size_t> transientOverrides = {},
+    std::span<const WarpMarker> warpMarkers = {}, std::int64_t warpStart = 0) {
     if (!source || source->id <= 0 || source->channels < 1 || source->channels > 2 ||
         source->frames <= 0 ||
         source->interleaved.size() % static_cast<std::size_t>(source->channels) != 0 ||
@@ -21,7 +22,7 @@ struct PdOneShotSample final : PdSampleBuffer {
             static_cast<std::uint64_t>(source->frames))
         return nullptr;
     auto prepared = OneShot::prepareSample(source->interleaved, source->channels,
-                                           source->sampleRate, slices, transientOverrides);
+                                           source->sampleRate, slices, transientOverrides, warpMarkers, warpStart);
     if (!prepared) return nullptr;
     auto result = std::make_unique<PdOneShotSample>();
     result->prepared = std::move(prepared);

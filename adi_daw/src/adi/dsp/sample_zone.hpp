@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "adi/audio/warp_map.hpp"
 #include <array>
 #include <cstddef>
 #include <vector>
@@ -18,6 +19,9 @@ class PreparedSample {
     int channels = 1;
     double rate = 48000;
     std::vector<std::size_t> manual, zeros;
+    std::vector<WarpMarker> warpMarkers;
+    double warpStart = 0;
+    double warpCoordinate(double frame, bool virtualFrame) const noexcept;
     /// SC-482: the transient slices at each step of Sensitivity; step 10
     /// (50 %, the default) is the one list OneShot found before
     /// Sensitivity existed, found the same way.

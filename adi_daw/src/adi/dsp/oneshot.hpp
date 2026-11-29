@@ -270,7 +270,8 @@ class OneShot final : public DeviceInstance {
     [[nodiscard]] static std::shared_ptr<const PreparedSample> prepareSample(
         std::span<const float> interleaved, int channels, double rate,
         std::span<const std::size_t> manualSlices = {},
-        std::span<const std::size_t> transientOverrides = {});
+        std::span<const std::size_t> transientOverrides = {},
+        std::span<const WarpMarker> warpMarkers = {}, std::int64_t warpStart = 0);
     /// SC-482, message thread: the transient slices a prepared sample plays at
     /// this Sensitivity (percent), including manually placed Transient markers.
     [[nodiscard]] static std::vector<std::size_t> transientSlices(const PreparedSample &,
@@ -376,6 +377,7 @@ class OneShot final : public DeviceInstance {
         bool backward2 = false;
         // Rounding remainders for the two read positions when tempo-warped.
         double warpRemainder = 0, warpRemainder2 = 0;
+        bool warpMapped = false;
         // SC-482 amp envelope loop: stage 4 is the return to 0 (its step a
         // sample). Beat counts quarter notes from note-on, Sync from the song's
         // position at note-on (NaN: the transport was stopped, so Sync counts

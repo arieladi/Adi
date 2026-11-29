@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "juce/builtin_samples.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/sampler_declarations.hpp"
@@ -108,6 +109,33 @@ OneShotSlices readOneShotSlices(const Payload& value) {
     if (const auto transient=value.find("transientFrames"); transient!=value.end())
         slices.transientFrames=positions(*transient);
     return slices;
+}
+Payload writeOneShotWarp(const OneShotWarp& warp) {
+    return {{"kind","adi.oneshot.warp"},{"version",1},{"mediaHash",warp.mediaHash},
+        {"sourceStart",warp.sourceStart},{"sourceLength",warp.sourceLength},
+        {"markers",Payload::binary(warp.encoded)}};
+}
+OneShotWarp readOneShotWarp(const Payload& value) {
+    const auto& kind=value.at("kind");
+    if (!kind.is_string() || kind.get_ref<const std::string&>()!="adi.oneshot.warp" || value.at("version")!=1 ||
+        !value.at("sourceStart").is_number_integer() || !value.at("sourceLength").is_number_integer())
+        throw std::runtime_error("unsupported OneShot Warp state");
+    OneShotWarp warp;
+    warp.mediaHash=value.at("mediaHash").get<std::string>();
+    warp.sourceStart=value.at("sourceStart").get<std::int64_t>();
+    warp.sourceLength=value.at("sourceLength").get<std::int64_t>();
+    const auto& bytes=value.at("markers").get_binary();
+    if (warp.mediaHash.empty() && warp.sourceStart==0 && warp.sourceLength==0 && bytes.empty())
+        return warp;
+    if (!hashValid(warp.mediaHash) || warp.sourceStart<0 || warp.sourceLength<=0 ||
+        static_cast<std::uint64_t>(warp.sourceStart)>=builtinSampleMaxFrames ||
+        static_cast<std::uint64_t>(warp.sourceLength)>builtinSampleMaxFrames-static_cast<std::uint64_t>(warp.sourceStart) ||
+        bytes.size()>kOneShotWarpMaxBytes)
+        throw std::runtime_error("invalid OneShot Warp state");
+    const auto map=audio::readWarpMap(std::as_bytes(std::span(bytes)),static_cast<std::uint64_t>(warp.sourceLength));
+    if (!map || map.futureLayout) throw std::runtime_error("invalid OneShot Warp markers");
+    warp.encoded.assign(bytes.begin(),bytes.end());
+    return warp;
 }
 BuiltinSampleInfo inspectBuiltinSample(const Payload& value) {
     const auto& kind=value.at("kind");
@@ -233,7 +261,8 @@ Payload captureBuiltinSample(std::string_view uid,std::int32_t slot,const std::f
     (void)source;(void)playable;(void)info;throw std::runtime_error("built-in sample backend is disabled");
 #endif
 }
-std::unique_ptr<PdSampleBuffer> restoreBuiltinSample(const Payload& value,double rate,const OneShotSlices* markers) {
+std::unique_ptr<PdSampleBuffer> restoreBuiltinSample(const Payload& value,double rate,
+                                                    const OneShotSlices* markers,const OneShotWarp* warp) {
     offThread();const auto info=inspectBuiltinSample(value);validRate(rate);
 #if ADI_WITH_PD
     if(info.uid==oneShotUid || info.uid==samplerUid) {
@@ -258,7 +287,14 @@ std::unique_ptr<PdSampleBuffer> restoreBuiltinSample(const Payload& value,double
             legacySlices=value.at("slices").get<std::vector<std::size_t>>();
             slices=legacySlices;
         }
-        auto prepared=prepareOneShotSample(std::move(raw),slices,transientOverrides);
+        audio::WarpMapRead map;
+        std::int64_t sourceStart=0;
+        if (info.uid==oneShotUid && warp && warp->mediaHash==info.mediaHash) {
+            map=audio::readWarpMap(std::as_bytes(std::span(warp->encoded)),static_cast<std::uint64_t>(warp->sourceLength));
+            if (!map || map.futureLayout) throw std::runtime_error("invalid OneShot Warp map");
+            sourceStart=warp->sourceStart;
+        }
+        auto prepared=prepareOneShotSample(std::move(raw),slices,transientOverrides,map.markers,sourceStart);
         if(!prepared)throw std::runtime_error("OneShot sample preparation refused");
         return prepared;
     }
@@ -306,6 +342,7 @@ std::unique_ptr<PdSampleBuffer> restoreBuiltinSample(const Payload& value,double
     std::copy(taps.begin(),taps.end(),result->design.kernel.taps.begin());return result;
 #else
     (void)markers;
+    (void)warp;
     (void)info;throw std::runtime_error("built-in sample backend is disabled");
 #endif
 }

@@ -101,15 +101,18 @@ PreparedSampleAssignment prepare(Store& store,std::int64_t deviceId,std::int32_t
         addState(result,state);
         if (stagedUid.empty() && uid==sampleInstrumentUid) {
             SQLite::Statement markers(db,"SELECT 1 FROM plugin_state WHERE device_id=? AND stream_role=?");
-            markers.bind(1,deviceId);
-            markers.bind(2,device::kOneShotSlicesRole);
-            if (markers.executeStep()) {
-                OpRequest reset;
-                reset.opType="device.loadState";
-                reset.targetKind="device";
-                reset.targetId=deviceId;
-                reset.payload={{"dev",deviceId},{"role",device::kOneShotSlicesRole},{"hash",nullptr}};
-                result.requests.push_back(std::move(reset));
+            for (const auto* role : {device::kOneShotSlicesRole,device::kOneShotWarpRole}) {
+                markers.bind(1,deviceId);
+                markers.bind(2,role);
+                if (markers.executeStep()) {
+                    OpRequest reset;
+                    reset.opType="device.loadState";
+                    reset.targetKind="device";
+                    reset.targetId=deviceId;
+                    reset.payload={{"dev",deviceId},{"role",role},{"hash",nullptr}};
+                    result.requests.push_back(std::move(reset));
+                }
+                markers.reset();
             }
         }
         for(auto& request:result.requests) {
@@ -222,10 +225,10 @@ PreparedSampleAssignment prepareOneShotClip(Store& store, std::int64_t deviceId,
         if (source.warpEnabled) {
             if (audio::parseWarpMode(source.warpMode) != audio::WarpMode::RePitch || !source.warpMarkers ||
                 usesPhysicalTime)
-                throw std::runtime_error("OneShot can load musical Re-Pitch clips with two Warp endpoints");
+                throw std::runtime_error("OneShot can load musical Re-Pitch clips with a Warp map");
             auto map = audio::readWarpMap(*source.warpMarkers, static_cast<std::uint64_t>(source.sourceLengthFrames));
-            if (!map || map.futureLayout || map.markers.size() != 2)
-                throw std::runtime_error("OneShot needs a valid two-endpoint Re-Pitch Warp map");
+            if (!map || map.futureLayout)
+                throw std::runtime_error("OneShot needs a valid Re-Pitch Warp map");
             warpMarkers = std::move(map.markers);
         }
         const ui::ClipSourceMap mapping(clip, tempo, sourceRate, std::span<const WarpMarker>{warpMarkers});
@@ -279,6 +282,18 @@ PreparedSampleAssignment prepareOneShotClip(Store& store, std::int64_t deviceId,
             return result;
         if (result.mediaId != source.mediaId)
             throw std::runtime_error("The clip's sample changed during assignment");
+        if (warpMarkers.size()>2) {
+            device::OneShotWarp warp;
+            warp.mediaHash=mediaRow.at("hash_blake3").get<std::string>();
+            warp.sourceStart=source.sourceStartFrames;
+            warp.sourceLength=source.sourceLengthFrames;
+            warp.encoded.reserve(source.warpMarkers->size());
+            for (const auto byte:*source.warpMarkers) warp.encoded.push_back(static_cast<std::uint8_t>(byte));
+            std::erase_if(result.requests,[](const OpRequest& request) {
+                return request.opType=="device.loadState" && request.payload.at("role")==device::kOneShotWarpRole;
+            });
+            addDeviceState(result,device::writeOneShotWarp(warp),device::kOneShotWarpRole,"adi.oneshot.warp.cbor.v1");
+        }
         const auto declarations = device::parsePdDeclarations(builtinDeclarations(sampleInstrumentUid));
         SQLite::Statement stored(store.db(), "SELECT 1 FROM plugin_params WHERE device_id=? AND param_id=?");
         const auto set = [&](std::string_view name, double value) {

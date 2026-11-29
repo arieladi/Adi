@@ -209,18 +209,19 @@ void rePitchClipAssignment() {
               storedParam(*store, device, "2") == .25 && storedParam(*store, device, "3") == .5,
           "a two-beat source window maps to the whole-file four-beat fit and explicit End");
 
-    const auto renderAt = [&](double bpm, int key) {
+    const auto renderAt = [&](double bpm, int key, double laterTempo = 0., bool beatSlice = false) {
         auto player = load("org.adidaw.builtin.oneshot");
         player->prepare(48000, 64);
-        SQLite::Statement state(db, "SELECT state_hash FROM plugin_state WHERE stream_role='sample:1' AND device_id=?");
+        SQLite::Statement state(store->db(), "SELECT stream_role,state_hash FROM plugin_state WHERE device_id=? ORDER BY stream_role");
         state.bind(1, device);
-        if (!state.executeStep()) throw std::runtime_error("missing OneShot sample state");
-        const auto blob = store->getStateBlob(state.getColumn(0).getString());
-        if (!blob) throw std::runtime_error("missing OneShot sample blob");
-        std::vector<std::uint8_t> bytes;
-        for (const auto byte : *blob) bytes.push_back(static_cast<std::uint8_t>(byte));
-        check(player->loadState("sample:1", bytes), "restore the imported Re-Pitch sample");
-        SQLite::Statement parameters(db, "SELECT param_id,normalized_value FROM plugin_params WHERE device_id=?");
+        while (state.executeStep()) {
+            const auto blob = store->getStateBlob(state.getColumn(1).getString());
+            if (!blob) throw std::runtime_error("missing OneShot source state");
+            std::vector<std::uint8_t> bytes;
+            for (const auto byte : *blob) bytes.push_back(static_cast<std::uint8_t>(byte));
+            check(player->loadState(state.getColumn(0).getString(), bytes), "restore the imported OneShot source state");
+        }
+        SQLite::Statement parameters(store->db(), "SELECT param_id,normalized_value FROM plugin_params WHERE device_id=?");
         parameters.bind(1, device);
         while (parameters.executeStep())
             check(player->setParam(parameters.getColumn(0).getString(),
@@ -228,6 +229,11 @@ void rePitchClipAssignment() {
                   "restore each imported OneShot control");
         player->setParam("18", ParamValue::fromNormalized(.5));
         player->setParam("27", ParamValue::fromNormalized(0.));
+        if (beatSlice) {
+            player->setParam("1", ParamValue::fromNormalized(1.));
+            player->setParam("12", ParamValue::fromNormalized(1. / 3.));
+            player->setParam("14", ParamValue::withReal(0., .5));
+        }
         std::array<float, 64> left{}, right{};
         float* out[]{left.data(), right.data()};
         const Event note{0, EventType::NoteOn, 0, static_cast<std::uint16_t>(key), 1, 0, 1};
@@ -237,7 +243,10 @@ void rePitchClipAssignment() {
         io.out = out; io.channels = 2; io.frames = 64; io.transport = &transport; io.events = {&note, 1};
         std::vector<float> rendered(24064);
         for (std::size_t at = 0; at < rendered.size(); at += left.size()) {
+            if (at == 6400 && laterTempo > 0.) transport.bpm = laterTempo;
+            countAllocations = true;
             player->process(io);
+            countAllocations = false;
             std::copy(left.begin(), left.end(), rendered.begin() + static_cast<std::ptrdiff_t>(at));
             io.events = {};
         }
@@ -261,10 +270,9 @@ void rePitchClipAssignment() {
     mismatched.audio->warpMarkers = audio::writeWarpMap(shortMap, 22000).bytes;
     const auto head = OpJournal(*store).headSeq();
     check(!prepareOneShotClip(*store, device, *instrument, unsupported, nullptr, 48000, 9).ok &&
-              !prepareOneShotClip(*store, device, *instrument, nonAffine, nullptr, 48000, 9).ok &&
               !prepareOneShotClip(*store, device, *instrument, mismatched, nullptr, 48000, 9).ok &&
               OpJournal(*store).headSeq() == head,
-          "other Warp modes, non-affine maps and mismatched source coverage refuse without changing the device");
+          "other Warp modes and mismatched source coverage refuse without changing the device");
     auto looped = clip;
     looped.loopEnabled = true;
     looped.loopStartTicks = 3 * quarter / 4;
@@ -275,15 +283,67 @@ void rePitchClipAssignment() {
                      std::abs(request.payload.at("real").template get<double>() - 75.) < 1e-9;
           }), "Re-Pitch preserves the loop's separate start inside the clip window");
 
+    const auto roleHash = [&](const char* role) {
+        SQLite::Statement saved(store->db(), "SELECT state_hash FROM plugin_state WHERE device_id=? AND stream_role=?");
+        saved.bind(1, device);
+        saved.bind(2, role);
+        return saved.executeStep() ? saved.getColumn(0).getString() : std::string{};
+    };
+    const auto originalSampleHash = roleHash("sample:1");
+    const auto mapped = prepareOneShotClip(*store, device, *instrument, nonAffine, nullptr, 48000, 9);
+    if (!mapped.ok) std::printf("piecewise Re-Pitch assignment: %s\n", mapped.error.c_str());
+    check(commitSampleAssignment(*store, mapped).ok && !roleHash(kOneShotWarpRole).empty() &&
+              roleHash("sample:1") == originalSampleHash,
+          "interior Warp markers persist separately without rewriting the sample");
+    const auto storedMap = store->getStateBlob(roleHash(kOneShotWarpRole));
+    std::vector<std::uint8_t> mapBytes;
+    if (storedMap)
+        for (const auto byte : *storedMap) mapBytes.push_back(static_cast<std::uint8_t>(byte));
+    if (mapBytes.empty()) throw std::runtime_error("the OneShot Warp fixture did not keep its map");
+    const auto decoded = readOneShotWarp(Payload::from_cbor(mapBytes));
+    check(decoded.sourceStart == 6000 && decoded.sourceLength == 24000 &&
+              audio::readWarpMap(std::as_bytes(std::span(decoded.encoded)), 24000).markers ==
+                  std::vector<WarpMarker>(interior.begin(), interior.end()),
+          "the saved source-relative map keeps its editable interior marker exactly");
+    const auto shaped = renderAt(120., 60);
+    const auto fastShape = renderAt(240., 72);
+    const auto atFrame = [](float value, double frame) {return std::abs(value - frame / 64000.) < 1.e-6;};
+    check(atFrame(shaped[400], 10650.) && atFrame(shaped[12000], 15000.) &&
+              atFrame(shaped[12400], 15250.) && shaped[24000] == 0.f &&
+              atFrame(fastShape[200], 10650.) && atFrame(fastShape[6200], 15250.) && fastShape[12000] == 0.f,
+          "Re-Pitch plays both sides of the interior anchor at their own tempo and rate");
+    const auto switched = renderAt(120., 60, 240.);
+    check(switched[6399] == shaped[6399] && switched[6400] == shaped[6400] &&
+              atFrame(switched[6500], 12975.) && switched[15199] > 0.f && switched[15200] == 0.f,
+          "changing song tempo during the note keeps the current source position and changes its ensuing rate");
+    const auto beatSlice = renderAt(120., 37, 0., true);
+    check(atFrame(beatSlice[400], 15250.) && beatSlice[12000] == 0.f,
+          "Beat Slice starts at the interior marker's mapped half-quarter rather than a source-frame division");
+    StoreError reopenedError{};
+    auto reopened = Store::open(directory.path() / "song.adi", reopenedError);
+    if (!reopened) throw std::runtime_error(toString(reopenedError));
+    store.swap(reopened);
+    check(renderAt(120., 60) == shaped && callbackAllocations == 0,
+          "reopening restores the non-affine voice exactly and playback allocates nothing");
+    looped.audio->warpMarkers = nonAffine.audio->warpMarkers;
+    const auto mappedLoop = prepareOneShotClip(*store, device, *instrument, looped, nullptr, 48000, 10);
+    check(commitSampleAssignment(*store, mappedLoop).ok, "the interior-marker loop assignment succeeds");
+    const auto repeated = renderAt(120., 60);
+    check(atFrame(repeated[24016], 12756.) && History(*store).undo().ok && renderAt(120., 60) == shaped,
+          "a piecewise loop wraps by musical position and Undo restores one-pass playback");
+
     auto unwarped = clip;
     unwarped.audio->warpEnabled = false;
     unwarped.contentOffsetTicks = 0;
     unwarped.lengthTicks = quarter;
     const auto plain = prepareOneShotClip(*store, device, *instrument, unwarped, nullptr, 48000, 10);
     check(commitSampleAssignment(*store, plain).ok && storedParam(*store, device, "81") == 0. &&
+              roleHash(kOneShotWarpRole).empty() &&
               History(*store).undo().ok && storedParam(*store, device, "81") == 1. &&
-              renderAt(120., 60) == normal,
-          "loading an unwarped clip switches Warp off and one Undo restores the prior warped sound");
+              renderAt(120., 60) == shaped,
+          "an unwarped import clears the independent map and one Undo restores the prior warped sound");
+    check(History(*store).undo().ok && roleHash(kOneShotWarpRole).empty() && renderAt(120., 60) == normal,
+          "Undo of the interior map restores the exact prior affine behavior");
     check(History(*store).undo().ok && storedParam(*store, device, "81") == -1.,
           "one Undo removes the imported map controls from the original device state");
 }

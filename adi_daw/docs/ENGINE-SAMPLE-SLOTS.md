@@ -37,6 +37,13 @@ frame list means all hand-placed markers were removed. When no matching marker
 state exists, OneShot reads the legacy `slices` field from the sample slot.
 Marker edits write only the `slices` role. Replacing, clearing, reversing or
 cropping the sample clears the role in the same undo step.
+
+OneShot holds a Re-Pitch clip's interior Warp markers in a separate `warp`
+role. Its version 1 CBOR has kind `adi.oneshot.warp`, the sample's media hash,
+the original source-window bounds and the canonical AWRP marker bytes.
+OneShot applies the map only to its matching sample. Two-endpoint imports
+keep the affine fit stored in the controls. Replacing or clearing a sample
+also clears its Warp role in the same undo step.
 The backup is limited to 8M input frames and 8M resampled frames; oversized,
 nonfinite, corrupt or unsupported state fails before publication. The source
 hash is verified against the captured import to catch changes during decode.

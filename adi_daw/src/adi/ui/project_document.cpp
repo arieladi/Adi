@@ -2176,6 +2176,7 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
         const bool oneShotPreset = presetValue.device.format == "internal" &&
                                    presetValue.device.uid == "org.adidaw.builtin.oneshot";
         std::optional<device::OneShotSlices> presetSlices;
+        std::optional<device::OneShotWarp> presetWarp;
         if (oneShotPreset) {
             const auto markerState = presetValue.state.find(device::kOneShotSlicesRole);
             if (markerState != presetValue.state.end()) {
@@ -2184,6 +2185,14 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
                     throw std::runtime_error("The preset has invalid OneShot slice state.");
                 const auto *data = reinterpret_cast<const std::uint8_t *>(bytes.data());
                 presetSlices = device::readOneShotSlices(Payload::from_cbor(data, data + bytes.size()));
+            }
+            const auto warpState = presetValue.state.find(device::kOneShotWarpRole);
+            if (warpState != presetValue.state.end()) {
+                const auto &warpBytes = warpState->second;
+                if (warpBytes.empty() || warpBytes.size() > device::kOneShotWarpMaxBytes)
+                    throw std::runtime_error("The preset has invalid OneShot Warp state.");
+                const auto *warpData = reinterpret_cast<const std::uint8_t *>(warpBytes.data());
+                presetWarp = device::readOneShotWarp(Payload::from_cbor(warpData, warpData + warpBytes.size()));
             }
         }
         auto add = [&](const char *type, Payload value) {
@@ -2206,7 +2215,8 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
                 if (info.uid != presetValue.device.uid || role != "sample:" + std::to_string(info.slot))
                     throw std::runtime_error("The preset contains a sample for a different device or slot.");
                 // Check the embedded PCM before marking the sample portable.
-                (void)device::restoreBuiltinSample(sample, engineRate_, presetSlices ? &*presetSlices : nullptr);
+                (void)device::restoreBuiltinSample(sample, engineRate_, presetSlices ? &*presetSlices : nullptr,
+                                                   presetWarp ? &*presetWarp : nullptr);
                 hint = device::kPresetSampleStateHint;
             }
             const auto hash = media::blake3Bytes(bytes);
@@ -2220,6 +2230,7 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
             add("device.setParam", {{"dev", device}, {"param", id}, {"norm", std::move(value)}});
         };
         bool clearPreviousSlices = false;
+        bool clearPreviousWarp = false;
         if (inPlace) {
             auto baseline = parameterOps_.readDevicePresetState(device, error_);
             if (!baseline)
@@ -2257,6 +2268,8 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
             // embedded markers. The old override could name the same source.
             clearPreviousSlices = oneShotPreset && !presetSlices && presetValue.state.contains("sample:1") &&
                                   recordedStates.contains(device::kOneShotSlicesRole);
+            clearPreviousWarp = oneShotPreset && !presetWarp && presetValue.state.contains("sample:1") &&
+                                recordedStates.contains(device::kOneShotWarpRole);
             for (const auto &[id, normalized] : presetValue.parameters)
                 if (!baseline->parameters.contains(id) || !std::isfinite(normalized) || normalized < 0 || normalized > 1)
                     throw std::runtime_error("The preset contains an unsupported parameter or value.");
@@ -2281,6 +2294,8 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
             addState(role, std::move(bytes));
         if (clearPreviousSlices)
             add("device.loadState", {{"dev", device}, {"role", device::kOneShotSlicesRole}, {"hash", nullptr}});
+        if (clearPreviousWarp)
+            add("device.loadState", {{"dev", device}, {"role", device::kOneShotWarpRole}, {"hash", nullptr}});
         for (const auto &[param, normalized] : presetValue.parameters)
             addParam(param, normalized);
         if (presetValue.panel)
