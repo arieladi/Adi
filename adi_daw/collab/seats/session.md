@@ -2,25 +2,25 @@ Session engine seat taken on 27 November 2026.
 
 ## Still unbuilt
 
-- TM-SV-02 needs the real 1.24 and 1.25 migrations and frozen schemas before production 1.26 can activate. The original older executable needs the essential-extension guard backported. An updated reader at the older compatibility level is already tested.
-- TM-SV-03 still needs durable PCM preparation from authored edits, prepared replacement for paged, Fade-enabled, mixed MIDI or tempo-bank sources, paged region changes outside fully retained source windows, and immediate Legato in cold ranges that exceed the cache. The explicit engine API has one same-shape resident source handoff. Continuous-tempo Warp is on the stretcher companion, with this chain's integration pending. Installed Live timing cases remain open.
-- TM-SV-04 still needs conditional clock-bearing Follow Actions, extended history for paged banks, tempo-scene Legato, No Stop outside the unchanged native resident one-shot case, and tempo changes inside an active Arrangement loop. Resident history tracks multiple performed tempo steps within the PCM budget. Paged playback retains the latest pair of banks. Clock-bearing launches still require one whole buffer for owner preparation. Capture and Insert without selection appends the scene and retains unrelated queued actions, pending the Live reading.
+- TM-SV-02 needs the production upgrade from 1.23 to the next minor under ADR-0272 decision 8 and a real-song round trip. Older releases built before the Session reader guard need that guard backported.
+- TM-SV-03 still needs durable PCM preparation from authored edits, prepared replacement for paged, Fade-enabled, mixed MIDI or tempo-bank sources, paged region changes outside fully retained source windows, and immediate Legato in cold ranges that exceed the cache. The explicit engine API has one same-shape resident source handoff. Main now carries the stretcher integration for continuous-tempo Warp, including retained No Stop and tempo-scene Legato cases. Installed Live timing cases remain open.
+- TM-SV-04 still needs conditional clock-bearing Follow Actions, extended history for paged banks, No Stop across incompatible source or gain changes, and tempo changes inside an active Arrangement loop. Resident history tracks multiple performed tempo steps within the PCM budget. Paged playback retains the latest pair of banks. Clock-bearing launches still require one whole buffer for owner preparation. Capture and Insert without selection appends the scene and retains unrelated queued actions, pending the Live reading.
 - Exact Arrangement capture still needs replay for outgoing Fade overlays, Warp beyond the verified authored fixed-tempo case, resampled or converted audio outside tested cases, clip envelopes, and gain or region edits outside the admitted native PCM cases. Fade-tail receipts now refuse unsupported takes before an edit. Moving, shared or order-dependent CC, pitch wheels that exit off-center, interpolated expression across loops, chase or reconstructed tempo, and rejected downstream events still need performed-event proofs.
+- Recording into a slot still needs the live driver and an owner start/stop API. The held model also needs scene-launch status and an owner capture snapshot.
 - Durable audio slot recovery needs a journal that carries scene identity and the performed tempo. The existing Arrangement recovery record is refused before arming a slot take.
 
 ## For win
 
 - 29 November, ADR-0272 decision 8. Reserve: schema minor for Session View's scenes, slots and launch settings. Main is at 1.23. Please move the Session reservation to the next contiguous minor and shift the two rack reservations in `RESERVATIONS.md`.
 
-- Win reserved format 1.26 and the requested operations in e300f1d86. The Session DDL is staged under that number. Activation waits for the actual 1.24 DEV-06 and 1.25 DEV-07 schemas and frozen history. The latest implementation on origin is 1.23.
-- An unmodified 1.23 build has no essential-extension warning path. The branch implements the guard and tests it at reader level 1023. Backport the guard to the supported older release to warn there before distributing 1.26 files with occupied Session slots.
-- The new reservations confirm 1.26–1.28 stay staged until both lower migrations are on main.
+- Win originally reserved format 1.26 and the requested operations in `e300f1d86`. The ledger still shows that order. ADR-0272 decision 8 puts Session ahead of the two rack reservations.
+- Main includes the essential-extension guard at reader level 1023. Backport that guard to older supported releases that precede it before distributing files with occupied Session slots.
 - Additional names used for Session data and playback are `scene.setSignature`, `scene.setEnabled`, `session.setStopButton`, `session.setLaunchSettings`, `session.cancelSceneLaunch`, `session.backToArrangement` and `session.setFollowActionsEnabled`, under the prefixes Win reserved.
 - The 12.4 Windows reading seat measured 120 BPM and 4/4 for a blank song. The Live Object Model returns -1 for disabled Scene values. An installed Live 12.4 reading is still needed for the raw dormant Scene fields and the fresh Audio/MIDI empty Stop-button defaults.
 
 - Clock-bearing scene Follow needs conditional publication of the prepared clock, meter, and source graph after the driver arbitrates manual launches and stops at the due sample. The current owner publication makes those clocks visible before that arbitration.
 
-- The stretcher companion already proves tempo-changing resident Warp, retained No Stop playback and Legato. It is based on an earlier Session head. At integration, keep the streamed Warp position on each split playback range and apply raw PCM capture only to prepared PCM. [Stretcher companion](https://github.com/arieladi/Adi/tree/seats/stretcher-session-integration)
+- Main merged the stretcher companion and Session engine, including realtime Warp, retained No Stop playback and Legato. The exact Arrangement capture limits remain listed above. [Stretcher companion](https://github.com/arieladi/Adi/tree/seats/stretcher-session-integration)
 
 ## Queue
 
@@ -72,6 +72,7 @@ Session engine seat taken on 27 November 2026.
 | TM-SV-04 integer stereo Float64 Fold | Shared one exact Fold check between authored and gain-edited takes. Native-rate stereo integer PCM qualifies for Float64 replay with the same folded samples (`fd6761970`). | The graph fixture covers PCM16 and PCM24 signed extremes and half-LSB averages through a gain change and reopen. It also catches the Float32-source mismatch with and without a PCM tape. | Pushed. Verified in the full run at `fd6761970`. |
 | TM-SV-04 resident history with an offline slot | Tracked the previously admitted PCM set independently of bank reuse. Required newly seen and previously playable slot audio to prepare successfully (`d93c1c214`). | The native fixture holds a known offline slot through an unrelated Arrangement clip create, then checks atomic refusal when a previously audible file goes offline. | Pushed. Verified in the full run at `539b3c501`. |
 | TM-SV-04 RAM mode with resident history | When a normal refresh creates paged audio, prepared the latest two clock banks first and trimmed the owner history after successful publication (`539b3c501`). | The native fixture journals RAM Off and On after three performed tempos and checks the saved setting, exact audio through seeks, and the original performed tempo map. | Pushed. Verified in the full run at `539b3c501`. |
+| 29 November baseline | Advanced the Session chain to `be815bcd4` after PR #849. Main already contains `wincheck/seats/session-chain` at `302bc8d76` and `libcxx/seats/session-chain` at `6ebcbd5ff`. | The Windows range-end shadow fix and stretcher integration are present in this tree. | Pushed. Full headless rerun pending. |
 
 ## Readings owed
 
