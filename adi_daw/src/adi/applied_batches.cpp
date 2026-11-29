@@ -32,6 +32,7 @@ struct AppliedDomain {
     std::shared_ptr<const AppliedIdentity> identity;
     std::vector<std::weak_ptr<AppliedObserverSlot>> slots;
     std::uint64_t sequence = 0;
+    std::uint64_t editSequence = 0;
     bool live = true;
     bool dispatching = false;
 };
@@ -197,6 +198,11 @@ void PreparedAppliedDelivery::publish() noexcept {
         return;
     }
     domain->sequence = data_->batch->sequence();
+    if (data_->batch->kind() != AppliedBatchKind::Commit ||
+        std::ranges::any_of(data_->batch->operations(), [](const auto& op) {
+            return !isEphemeralTransportNavigation(op.recordedType);
+        }))
+        domain->editSequence = domain->sequence;
     domain->dispatching = true;
     for (const auto& slot : data_->slots) {
         if (slot->state != AppliedSubscriptionState::Active) {
@@ -391,6 +397,10 @@ const std::string& AppliedSource::sourceFile() const noexcept {
 std::uint64_t AppliedSource::sequence() const noexcept {
     const auto domain = domain_.lock();
     return domain ? domain->sequence : 0;
+}
+std::uint64_t AppliedSource::editSequence() const noexcept {
+    const auto domain = domain_.lock();
+    return domain ? domain->editSequence : 0;
 }
 
 AppliedObserveResult AppliedSource::observe(const std::shared_ptr<AppliedObserver>& observer) const {

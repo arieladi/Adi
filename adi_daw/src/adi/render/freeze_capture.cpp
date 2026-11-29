@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/render/freeze_capture.hpp"
+#include "adi/render/background_budget.hpp"
+#include "adi/render/disk_admission.hpp"
+#include "adi/render/heavy_job.hpp"
 #include "adi/engine/timeline_clips.hpp"
+#include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/freeze_fingerprint.hpp"
 #include "adi/freeze_groups.hpp"
@@ -35,7 +39,7 @@ struct FreezeAudioCapture::Data {
     }
 };
 namespace {
-struct Cancelled {};
+using detail::Cancelled;
 void cancellation(const Control &control) {
     if (control.stop.stop_requested())
         throw Cancelled{};
@@ -62,7 +66,8 @@ std::string identity(Store &store) {
     throw std::runtime_error("freeze capture needs a file-backed project");
 }
 void backup(Store &source, const fs::path &path, const std::set<std::int64_t> &selected,
-            bool wholeGroups, std::stop_token stop) {
+            bool wholeGroups, std::stop_token stop, std::uint64_t outputBytes = 0,
+            std::uint64_t imageBytes = 0) {
     SQLite::Database copy(media::pathUtf8(path), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
     {
         SQLite::Backup capture(copy, source.db());
@@ -98,7 +103,8 @@ void backup(Store &source, const fs::path &path, const std::set<std::int64_t> &s
     SQLite::Statement unrelated(copy, "SELECT id FROM tracks WHERE frozen=0 "
                                        "AND id NOT IN (SELECT id FROM freeze_tracks)");
     SQLite::Statement mute(copy, "UPDATE clips SET muted=1 WHERE track_id=? "
-                                  "AND kind='audio' AND lane_id IS NULL AND muted=0");
+                                  "AND kind='audio' AND lane_id IS NULL AND muted=0" +
+                                  engine::excludeSlotClips(copy, "clips.id"));
     while (unrelated.executeStep()) {
         const auto id=unrelated.getColumn(0).getInt64();
         if (inactive.contains(id))
@@ -137,7 +143,8 @@ void backup(Store &source, const fs::path &path, const std::set<std::int64_t> &s
     SQLite::Statement clips(copy, "SELECT a.media_id,c.track_id FROM audio_clips a JOIN clips c ON "
                                   "c.id=a.clip_id JOIN tracks t ON t.id=c.track_id "
                                   "JOIN freeze_tracks s ON s.id=c.track_id "
-                                  "WHERE t.frozen=0 AND c.kind='audio' AND c.lane_id IS NULL AND c.muted=0");
+                                  "WHERE t.frozen=0 AND c.kind='audio' AND c.lane_id IS NULL AND c.muted=0" +
+                                  engine::excludeSlotClips(copy, "c.id"));
     while (clips.executeStep())
         if (!inactive.contains(clips.getColumn(1).getInt64()))
             assets.insert(clips.getColumn(0).getInt64());
@@ -147,6 +154,8 @@ void backup(Store &source, const fs::path &path, const std::set<std::int64_t> &s
         while (cached.executeStep())
             assets.insert(cached.getColumn(0).getInt64());
     }
+    std::uint64_t inputBytes = 0;
+    const auto imageOnDisk = outputBytes ? fs::file_size(path) : 0;
     for (const auto id : assets) {
         const auto row = media::mediaRow(copy, id);
         std::string error;
@@ -155,6 +164,14 @@ void backup(Store &source, const fs::path &path, const std::set<std::int64_t> &s
             throw std::runtime_error("freeze media: " + error);
         auto destination = path.parent_path() / ("asset-" + std::to_string(id));
         destination += sourcePath.extension();
+        if (outputBytes) {
+            const auto bytes = fs::file_size(sourcePath);
+            const auto prior = outputBytes + imageBytes + inputBytes;
+            const auto total = bytes > std::numeric_limits<std::uint64_t>::max() - prior ?
+                std::numeric_limits<std::uint64_t>::max() : prior + bytes;
+            detail::checkBackgroundDisk(path.parent_path(), total, total, imageOnDisk + inputBytes);
+            inputBytes += bytes;
+        }
         detail::copyPrivate(sourcePath, destination, stop);
         const auto hash = media::blake3File(destination, stop);
         if (!hash || hash.hex != row.at("hash_blake3").get<std::string>())
@@ -233,15 +250,33 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
         data->sourceFile = identity(store);
         data->generation = spec.documentGeneration;
         data->stop = control.stop;
-        data->directory = reserve(media::projectFolder(store));
-        const auto captured = data->directory / "snapshot.adi";
-        {
-            SQLite::Transaction read(store.db(), SQLite::TransactionBehavior::DEFERRED);
-            data->head = OpJournal(store).headSeq();
-            backup(store, captured, selected, spec.wholeGroups, control.stop);
-            read.commit();
+        const bool background = control.offlineAdmission == OfflineAdmission::Background;
+        const auto folder = media::projectFolder(store);
+        std::uint64_t outputBytes = 0;
+        if (background) {
+            detail::checkBackgroundTimeline(spec.endSample, rate);
+            outputBytes = 2u * spec.tracks.size() * detail::backgroundPcmBytes(
+                static_cast<std::uint64_t>(spec.endSample), spec.session.channels, spec.format);
         }
         StoreError error{};
+        std::unique_ptr<Store> commandPin;
+        if (control.pinnedProject) {
+            commandPin = Store::open(control.pinnedProject->path(), error, true);
+            if (!commandPin || error != StoreError::Ok)
+                throw std::runtime_error("cannot open the project's pinned freeze revision");
+        }
+        auto &source = commandPin ? *commandPin : store;
+        fs::path captured;
+        {
+            SQLite::Transaction read(source.db(), SQLite::TransactionBehavior::DEFERRED);
+            data->head = OpJournal(source).headSeq();
+            const auto imageBytes = background ? detail::backgroundImageBytes(source) : 0;
+            if (background) detail::checkBackgroundDisk(folder, outputBytes + imageBytes, outputBytes + imageBytes);
+            data->directory = reserve(folder);
+            captured = data->directory / "snapshot.adi";
+            backup(source, captured, selected, spec.wholeGroups, control.stop, outputBytes, imageBytes);
+            read.commit();
+        }
         auto snapshot = Store::open(captured, error, true);
         if (!snapshot)
             throw std::runtime_error("cannot open freeze project snapshot");
@@ -274,10 +309,22 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
         auto offlineSpec = spec.session;
         offlineSpec.offline = true;
         offlineSpec.performanceState = false;
-        onHost([&] {
-            if (!session.load(*snapshot, std::move(loader), offlineSpec))
-                throw std::runtime_error(session.error());
-        });
+        if (background) offlineSpec.synchronousClipReads = true;
+        std::vector<Source> sources;
+        if (background)
+            for (const auto track : spec.tracks)
+                sources.push_back({track, engine::OfflineTap::PreFader});
+        {
+            SQLite::Transaction pinned(snapshot->db(), SQLite::TransactionBehavior::DEFERRED);
+            detail::loadOfflineSession(session, *snapshot, std::move(loader), offlineSpec, control,
+                [&](const engine::Session &candidate) {
+                    if (background) {
+                        auto error = offlineAdmissionError(candidate.model(), sources, control.offlineAdmission);
+                        if (!error.empty()) throw std::runtime_error(std::move(error));
+                    }
+                });
+            pinned.commit();
+        }
         if (session.stats().placeholders || session.stats().skipped || !session.problems().empty()) {
             std::string why = "freeze requires a fully resolved project";
             for (const auto &problem : session.problems())
@@ -305,6 +352,7 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
             if (!wide.empty())
                 dp[c] = wide.data() + c * block;
         }
+        BackgroundBudget budget;
         std::vector<Sink> sinks;
         std::int64_t lastFrame = 0;
         for (std::size_t i = 0; i < spec.tracks.size(); ++i) {
@@ -337,13 +385,13 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
                     stream.contributors.push_back(*contributor);
                 }
                 for (const auto member : members) {
-                    const auto *source = member == id
+                    const auto *memberSource = member == id
                                              ? &stream.source
                                              : static_cast<const engine::OfflineSourceInfo *>(nullptr);
                     for (const auto &contributor : stream.contributors)
                         if (contributor.track == member)
-                            source = &contributor;
-                    const bool consumed = source && !source->prefixDevices.empty();
+                            memberSource = &contributor;
+                    const bool consumed = memberSource && !memberSource->prefixDevices.empty();
                     forwarded[member] =
                         !consumed &&
                         std::ranges::any_of(engine::timelineClips(model), [member](const auto &clip) {
@@ -358,13 +406,13 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
                         if (edge.bus != engine::Bus::Main || edge.kind == "send" || !members.contains(from) ||
                             !members.contains(to) || !forwarded[from])
                             continue;
-                        const auto *source = to == id
+                        const auto *targetSource = to == id
                                                  ? &stream.source
                                                  : static_cast<const engine::OfflineSourceInfo *>(nullptr);
                         for (const auto &contributor : stream.contributors)
                             if (contributor.track == to)
-                                source = &contributor;
-                        if (!source || source->prefixDevices.empty())
+                                targetSource = &contributor;
+                        if (!targetSource || targetSource->prefixDevices.empty())
                             forwarded[to] = true;
                     }
                 if (forwarded[id])
@@ -395,6 +443,7 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
                         sink.writer->write(interleaved.data(), n);
                         sink.written += n;
                         zeros -= n;
+                        if (background) budget.yieldIfNeeded();
                     }
                 }
                 sinks.push_back(std::move(sink));
@@ -435,7 +484,8 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
                 static_cast<std::int32_t>((std::min)(static_cast<std::int64_t>(block), lastFrame - at));
             engine::AudioIo io;
             io.frames = frames;
-            session.process(io);
+            if (auto blockError = session.renderOfflineBlock(io); !blockError.empty())
+                throw std::runtime_error(blockError);
             if (session.clips()->readErrors() || session.clips()->underrunSamples())
                 throw std::runtime_error("freeze clip read failed or underrun");
             for (auto &sink : sinks) {
@@ -470,11 +520,15 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
                 sink.written += count;
             }
             at += frames;
+            if (control.heavyJob)
+                control.heavyJob->setProgress(static_cast<double>(at) / static_cast<double>(lastFrame));
             if (control.progress)
                 control.progress(0, static_cast<std::uint64_t>(at), static_cast<std::uint64_t>(lastFrame));
             cancellation(control);
+            if (background) budget.yieldIfNeeded();
         }
         service();
+        if (control.heavyJob) control.heavyJob->setStage(HeavyJobPhase::finalizing);
         for (auto &sink : sinks) {
             if (sink.written != static_cast<std::uint64_t>(spec.endSample))
                 throw std::runtime_error("freeze source produced an incomplete range");

@@ -315,7 +315,8 @@ void checkHistory(Ctx& c) {
             }
             SQLite::Statement heads(
                 c.db,
-                "SELECT head_seq FROM op_branches UNION SELECT op_seq FROM history_snapshots");
+                "SELECT head_seq FROM op_branches b WHERE NOT EXISTS(SELECT 1 FROM adi_meta "
+                "WHERE key='history.dropped_branch.' || b.id) UNION SELECT op_seq FROM history_snapshots");
             while (heads.executeStep()) {
                 if (heads.getColumn(0).isNull())
                     throw std::runtime_error("stored history has null point");

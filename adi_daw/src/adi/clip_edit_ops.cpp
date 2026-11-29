@@ -9,8 +9,10 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <set>
 #include <stdexcept>
+#include <string>
 
 namespace adi {
 namespace {
@@ -35,13 +37,13 @@ FadeTarget target(OpContext& context,const Payload& payload,bool needSpan) {
         const auto begin=st.getColumn(2).getInt64(),length=st.getColumn(4).getInt64();
         if(begin<0 || length<0 || begin>std::numeric_limits<std::int64_t>::max()-length)throw std::runtime_error("linear fade time is outside range");
         engine::TempoMap tempo;
-        SQLite::Statement points(context.db,"SELECT pos_ticks,bpm,curve FROM tempo_map ORDER BY pos_ticks,id");
+        SQLite::Statement points(context.db,"SELECT pos_ticks,bpm,curve,tension FROM tempo_map ORDER BY pos_ticks,id");
         double fastest=120;
         while(points.executeStep()) {
             const auto position=points.getColumn(0).getInt64();const auto bpm=points.getColumn(1).getDouble();
             if(position<0 || !std::isfinite(bpm) || bpm<=0)throw std::runtime_error("fade tempo map is invalid");
             fastest=std::max(fastest,bpm);
-            tempo.events.push_back({position,bpm,points.getColumn(2).getInt()});
+            tempo.events.push_back({position,bpm,points.getColumn(2).getInt(),points.getColumn(3).getDouble()});
         }
         const long double bound=static_cast<long double>(begin+length)/1e9L*fastest*textproj::kPPQ/60;
         if(!std::isfinite(bound) || bound>static_cast<long double>(std::numeric_limits<std::int64_t>::max())-4096)
@@ -177,18 +179,26 @@ bool fadeApply(OpContext& context,const Payload& payload,std::string& error) {
         return true;
     } catch(const std::exception& exception){error=exception.what();return false;}
 }
-const std::set<std::string> clipTables={"clips","event_streams","note_expression","audio_clips","automation_data","automation_segment_ranges","clip_properties","clip_playback_details","clip_warp_fade_domains"};
+constexpr char pitchExtractions[]="clip_pitch_extractions";
+const std::set<std::string> clipTables={"clips","event_streams","note_expression","audio_clips","automation_data","automation_segment_ranges","clip_properties","clip_playback_details","clip_warp_fade_domains","clip_pitch_edits",pitchExtractions};
 void validDuplicate(const Payload& payload) {
     const auto id=detail::signedInteger(payload.at("id"));std::size_t roots=0;
+    bool midi=false,extraction=false;
     for(const auto& change:payload.at("changes")) {
         const auto table=change.at("table").get<std::string>();
         if(!clipTables.contains(table) || !change.at("before").is_null() || !change.at("after").is_object())
             throw std::runtime_error("duplicate can only create captured clip rows");
         const auto& row=change.at("after");
-        if(table=="clips"){if(detail::signedInteger(row.at("id"))!=id)throw std::runtime_error("duplicate clip id differs");++roots;}
-        else if(detail::signedInteger(row.at("clip_id"))!=id)throw std::runtime_error("duplicate child belongs to another clip");
+        if(table=="clips") {
+            if(detail::signedInteger(row.at("id"))!=id)throw std::runtime_error("duplicate clip id differs");
+            ++roots;midi=row.at("kind")=="midi";
+        } else {
+            if(detail::signedInteger(row.at("clip_id"))!=id)throw std::runtime_error("duplicate child belongs to another clip");
+            extraction|=table==pitchExtractions;
+        }
     }
     if(roots!=1)throw std::runtime_error("duplicate needs one new clip");
+    if(extraction && !midi)throw std::runtime_error("pitch extraction ownership requires a MIDI clip");
 }
 bool duplicateApply(OpContext& context,const Payload& payload,std::string& error) {
     try{validDuplicate(payload);return edit::applyRows(context,payload,error);}
@@ -238,6 +248,8 @@ void validSplit(const Payload& payload,bool joining) {
     for(const auto& change:payload.at("changes")) {
         const auto table=change.at("table").get<std::string>();
         if(!clipTables.contains(table))throw std::runtime_error("split cannot change unrelated tables");
+        if(table==pitchExtractions && sourceBefore->at("kind")!="midi")
+            throw std::runtime_error("pitch extraction ownership requires a MIDI clip");
         if(table=="clips")continue;
         for(const auto* row:{&change.at("before"),&change.at("after")})if(!row->is_null()) {
             const auto owner=detail::signedInteger(row->at("clip_id"));
@@ -261,24 +273,64 @@ bool splitInverse(OpContext& context,const Payload& payload,Payload& inverse,std
     try{validSplit(payload,Joining);return edit::inverseRows(context,payload,inverse,error);}
     catch(const std::exception& exception){error=exception.what();return false;}
 }
+// History moves the brace only when it still has the captured position. This
+// lets old sessions keep any brace placed later by a legacy transport command.
+// Replay also keeps the live legacy switch instead of writing an old flag.
+std::optional<Payload> replayedLoop(const Payload& stored,const Payload& expected,const Payload& after,
+                                   const Payload& region) {
+    try {
+        if(!stored.is_string() || !expected.is_string())return std::nullopt;
+        const auto now=Payload::parse(stored.get_ref<const std::string&>());
+        const auto left=Payload::parse(expected.get_ref<const std::string&>());
+        if(!now.is_object() || !left.is_object() || !now.at("on").is_boolean() ||
+           detail::signedInteger(now.at("start"))!=detail::signedInteger(left.at("start")) ||
+           detail::signedInteger(now.at("end"))!=detail::signedInteger(left.at("end")))
+            return std::nullopt;
+        if (after.is_null() || region.at("on") == now.at("on")) return after;
+        auto value=region;value["on"]=now.at("on");
+        return Payload(value.dump());
+    } catch(const std::exception&) {return std::nullopt;}
+}
 bool arrangerApply(OpContext& context,const Payload& payload,std::string& error) {
     try {
+        std::optional<Payload> loop;
         if(payload.contains("loop")) {
             const auto& change=payload.at("loop");
             SQLite::Statement read(context.db,"SELECT value FROM session_state WHERE key='transport.loop'");
             const Payload before=read.executeStep()?Payload(read.getColumn(0).getString()):Payload{};
-            if(before!=change.at("before"))throw std::runtime_error("loop changed after edit preparation");
+            const auto& expected=change.at("before");
             const auto& after=change.at("after");
-            if(!after.is_string())throw std::runtime_error("captured loop must retain its stored value");
-            const auto value=Payload::parse(after.get<std::string>());
-            const auto start=detail::signedInteger(value.at("start")),end=detail::signedInteger(value.at("end"));
-            if(!value.at("on").is_boolean() || start<0 || end<=start)throw std::runtime_error("captured loop is invalid");
+            Payload region;
+            if (after.is_string()) {
+                region = Payload::parse(after.get_ref<const std::string&>());
+                const auto start=detail::signedInteger(region.at("start")),end=detail::signedInteger(region.at("end"));
+                if(!region.at("on").is_boolean() || start<0 || end<=start)
+                    throw std::runtime_error("captured loop is invalid");
+            } else if (!after.is_null() || !expected.is_string() || !context.replay || !context.replay->asInverse) {
+                throw std::runtime_error("captured loop must retain its stored value");
+            }
+            if (context.replay) {
+                loop = replayedLoop(before, expected, after, region);
+            } else {
+                if (before != expected) throw std::runtime_error("loop changed after edit preparation");
+                const bool storedSwitch = before.is_string() &&
+                    Payload::parse(before.get_ref<const std::string&>()).at("on").get<bool>();
+                if (region.at("on").get<bool>() != storedSwitch)
+                    throw std::runtime_error("A time edit cannot change the Loop switch. Use transport.setLoopEnabled.");
+            }
+            if (!loop && before == expected) loop = after;
         }
         if(!payload.at("changes").empty() && !edit::applyRows(context,payload,error))return false;
         if(payload.at("changes").empty() && !payload.contains("loop"))throw std::runtime_error("arrangement edit is empty");
-        if(payload.contains("loop")) {
-            SQLite::Statement write(context.db,"UPDATE session_state SET value=? WHERE key='transport.loop'");
-            write.bind(1,payload.at("loop").at("after").get<std::string>());write.exec();
+        if(loop) {
+            if (loop->is_null()) {
+                context.db.exec("DELETE FROM session_state WHERE key='transport.loop'");
+            } else {
+                SQLite::Statement write(context.db, "INSERT INTO session_state(key,value) VALUES('transport.loop',?) "
+                                                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
+                write.bind(1, loop->get_ref<const std::string&>());
+                write.exec();
+            }
         }
         return true;
     } catch(const std::exception& exception){error=exception.what();return false;}

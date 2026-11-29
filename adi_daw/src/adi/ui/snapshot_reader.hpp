@@ -160,7 +160,7 @@ public:
     }
 
     /// The transport's saved state (#383, N19): the metronome, the Arrangement
-    /// Loop's switch and its brace, in ticks. Outside undo; saved with the
+    /// Loop's switch and its undoable brace, in ticks. Both are saved with the
     /// project. The defaults (off, the first four bars) when invalid.
     [[nodiscard]] const TransportSettings& transport() const noexcept {
         return snapshot_ ? snapshot_->transport : noTransport();

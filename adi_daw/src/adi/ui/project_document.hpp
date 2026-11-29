@@ -34,6 +34,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <span>
 #include <utility>
 namespace adi::recording { struct RecordingEdit; }
@@ -159,6 +160,13 @@ class ProjectDocument final : public engine::BlockProcessor {
     // mark it stale. A hard storage failure is reported separately in error().
     bool capturePluginState(std::optional<std::int64_t> deviceId = {});
     const std::string &pluginStateWarning() const noexcept { return pluginStateWarning_; }
+    // Stopped export holds the owner gate while awaiting Stop. Wait for the
+    // driver's acknowledgement before capturing the device state and pinning.
+    bool beginExport();
+    bool exportReady() const noexcept;
+    bool captureExportState();
+    void endExport() noexcept;
+    bool exporting() const noexcept { return store_->exportInProgress(); }
     // Structural edits require the device's live state before they proceed.
     bool requirePluginState();
     bool synchronise();
@@ -315,6 +323,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool bounceTrackToNewTrack(std::int64_t track);
     bool bounceTrackInPlace(std::int64_t track);
     bool trackRenderRunning() const noexcept { return trackRender_ != nullptr; }
+    void cancelTrackRender() noexcept;
     std::optional<std::string> takeTrackRenderStatus();
     // A device edit from the strip (enable, remove, panel), as one op.
     bool deviceAction(const std::string &op, Payload payload);
@@ -365,6 +374,11 @@ class ProjectDocument final : public engine::BlockProcessor {
                                const std::optional<rows::PluginRef> &installed = {});
     bool hotSwapSample(const DevicePanelData &, std::int32_t slot, const std::filesystem::path &,
                        std::int64_t nowUtc);
+    enum class SampleAssignmentResult { Applied, SourceChanged, Failed };
+    // The content hash identifies the indexed sound through import and decoding.
+    SampleAssignmentResult hotSwapIndexedSample(const DevicePanelData &, std::int32_t slot,
+                                                const std::filesystem::path &, std::int64_t nowUtc,
+                                                std::string_view expectedHash);
     // SC-325 (ADR-0134 d7): the expression route remembered for a plug-in (format, uid), the default of a
     // new instance `loadPlugin` makes; the project then keeps it on the device row. Unset: Auto.
     std::function<std::optional<engine::RouteChoice>(const std::string &, const std::string &)> pluginRouteDefault;
@@ -440,6 +454,8 @@ class ProjectDocument final : public engine::BlockProcessor {
         std::int64_t track = 0, clipId = 0, mediaId = 0, atTicks = 0, importedUtc = 0;
         ImportChoices choices;
         double rate = 48000.0;
+        // Capture the application's sample policy before dispatching the job.
+        std::optional<library::SampleWarpPolicy> shortSamplePolicy;
         edit_plan::EditPolicy placementPolicy;
     };
     MaterialJob materialJob(const std::string &utf8Path, std::int64_t track, std::int64_t atTicks,
@@ -463,11 +479,15 @@ class ProjectDocument final : public engine::BlockProcessor {
 
   private:
     bool commitSampleEdit(PreparedSampleAssignment);
+    SampleAssignmentResult assignSampleWithIdentity(std::int64_t device, std::int32_t slot,
+                                                    const std::filesystem::path &, std::int64_t nowUtc,
+                                                    std::string_view expectedHash);
     enum class TrackRenderKind { Freeze, BounceToNew, BounceInPlace };
     struct TrackRenderWork;
     bool startTrackRender(TrackRenderKind, std::int64_t track);
     void pollTrackRender();
     void stopTrackRender();
+    bool refuseDuringExport();
     enum class PresetLoad { Insert, InPlace, Default };
     std::optional<preset::Preset> captureDevicePreset(const DevicePanelData &);
     bool finishInsert(PreparedBuiltinInsert, const preset::Identity &);
@@ -606,6 +626,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::map<engine::ScopeSource, AnalysisSource> analysisSources_;
     std::shared_ptr<SharedAnalysis> analysis_;
     TransportMailbox mailbox_;
+    render::LivePlaybackReservation playbackActivity_;
+    render::LivePlaybackReservation recordingActivity_;
     std::uint64_t realisedGeneration_ = 0;
     std::string error_, warning_, pluginStateWarning_;
     // Last, so its worker stops before anything else goes; it touches nothing of the above.

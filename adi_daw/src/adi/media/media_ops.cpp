@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "media_ops.hpp"
 #include "blake3.hpp"
+#include "publish_file.hpp"
 #include "adi/store.hpp"
 #include "adi/audio/decode.hpp"
 #include "adi/audio/progressive_decode.hpp"
@@ -11,8 +12,10 @@
 #include <array>
 #include <algorithm>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <stdexcept>
+#include <unordered_map>
 namespace adi::media {
 namespace fs = std::filesystem;
 namespace {
@@ -181,21 +184,53 @@ MediaPaths mediaPaths(const fs::path& folder, const fs::path& relative, const fs
         paths.candidates.push_back(hint.is_absolute() ? hint : fs::path{});
     return paths;
 }
-} // namespace
-fs::path resolveMedia(const fs::path& folder, const Payload& row, std::string& error) {
-    const auto path = [&](const char* column) {
-        const auto& value = row.at(column);
-        return value.is_null() ? fs::path{} : pathFromUtf8(value.get<std::string>());
+
+class PlaybackDigests {
+  public:
+    HashResult operator()(const fs::path& path, std::stop_token stop) {
+        std::error_code error;
+        const auto revision = readFileRevision(path, error);
+        if (!revision)
+            return blake3File(path, stop);
+        {
+            const std::lock_guard lock(mutex_);
+            const auto found = entries_.find(path);
+            if (found != entries_.end() && found->second.revision == *revision) {
+                found->second.lastUse = ++use_;
+                return {found->second.hash};
+            }
+        }
+        auto verified = blake3FileWithRevision(path, stop);
+        if (!verified.revision)
+            return std::move(verified.hash);
+
+        const std::lock_guard lock(mutex_);
+        entries_.insert_or_assign(path, Entry{*verified.revision, verified.hash.hex, ++use_});
+        if (entries_.size() > capacity) {
+            const auto oldest = std::min_element(entries_.begin(), entries_.end(), [](const auto& a, const auto& b) {
+                return a.second.lastUse < b.second.lastUse;
+            });
+            entries_.erase(oldest);
+        }
+        return std::move(verified.hash);
+    }
+
+  private:
+    struct Entry {
+        FileRevision revision;
+        std::string hash;
+        std::uint64_t lastUse;
     };
-    const auto name = row.at("orig_name").get<std::string>();
-    const auto resolved = resolveMedia(folder, path("rel_path"), path("abs_path_hint"),
-                                       name, row.at("hash_blake3").get<std::string>(), error);
-    if (resolved.empty() && error.empty()) error = "missing media: " + name;
-    return resolved;
-}
-fs::path resolveMedia(const fs::path& folder, const fs::path& relative, const fs::path& hint,
-                      const std::string& originalName, const std::string& expectedHash,
-                      std::string& error, std::stop_token stop) {
+    static constexpr std::size_t capacity = 4096;
+    std::mutex mutex_;
+    std::unordered_map<fs::path, Entry> entries_;
+    std::uint64_t use_ = 0;
+};
+
+template<class ReadDigest>
+fs::path resolveMediaPaths(const fs::path& folder, const fs::path& relative, const fs::path& hint,
+                           const std::string& originalName, const std::string& expectedHash,
+                           std::string& error, std::stop_token stop, ReadDigest&& readDigest) {
     error.clear();
     const auto paths = mediaPaths(folder, relative, hint, originalName, error);
     for (const auto& path : paths.candidates) {
@@ -209,7 +244,7 @@ fs::path resolveMedia(const fs::path& folder, const fs::path& relative, const fs
         };
         if (ec) fail("cannot inspect " + pathUtf8(path));
         else {
-            const auto hash = blake3File(path, stop);
+            const auto hash = readDigest(path, stop);
             if (hash.error == HashError::cancelled) return {};
             if (hash && hash.hex == expectedHash) { error.clear(); return path; }
             fail((hash ? "hash mismatch: " : "cannot hash ") + pathUtf8(path));
@@ -217,6 +252,35 @@ fs::path resolveMedia(const fs::path& folder, const fs::path& relative, const fs
         if (!paths.distinctHint) return {};
     }
     return {};
+}
+} // namespace
+fs::path resolveMedia(const fs::path& folder, const Payload& row, std::string& error) {
+    return resolveMedia(folder, row, error, {});
+}
+fs::path resolveMedia(const fs::path& folder, const Payload& row, std::string& error,
+                      std::stop_token stop) {
+    error.clear();
+    if (stop.stop_requested()) return {};
+    const auto path = [&](const char* column) {
+        const auto& value = row.at(column);
+        return value.is_null() ? fs::path{} : pathFromUtf8(value.get<std::string>());
+    };
+    const auto name = row.at("orig_name").get<std::string>();
+    const auto resolved = resolveMedia(folder, path("rel_path"), path("abs_path_hint"),
+                                       name, row.at("hash_blake3").get<std::string>(), error, stop);
+    if (resolved.empty() && error.empty() && !stop.stop_requested()) error = "missing media: " + name;
+    return resolved;
+}
+fs::path resolveMedia(const fs::path& folder, const fs::path& relative, const fs::path& hint,
+                      const std::string& originalName, const std::string& expectedHash,
+                      std::string& error, std::stop_token stop) {
+    return resolveMediaPaths(folder, relative, hint, originalName, expectedHash, error, stop,
+                             [](const fs::path& path, std::stop_token token) { return blake3File(path, token); });
+}
+fs::path resolvePlaybackMedia(const fs::path& folder, const fs::path& relative, const fs::path& hint,
+                              const std::string& originalName, const std::string& expectedHash, std::string& error) {
+    static PlaybackDigests digests;
+    return resolveMediaPaths(folder, relative, hint, originalName, expectedHash, error, {}, digests);
 }
 fs::path mediaPathForBrowser(const Store& store, std::int64_t id, std::string& error) {
     error.clear();
@@ -351,7 +415,8 @@ MediaResult prepareImport(Store& store, const fs::path& path, std::int64_t id, s
     request = {};
     const auto name = pathUtf8(path.filename());
     try {
-        if (store.readOnly()) return {false, "project is read-only"};
+        // Capture only reads the media rows. The eventual journal commit
+        // still requires a writable Store.
         const auto source = path.is_absolute() ? path : projectFolder(store) / path;
         if(stop.stop_requested())throw std::runtime_error("media import cancelled");
         const auto hash = blake3File(source,stop);
@@ -401,6 +466,8 @@ MediaResult prepareImport(Store& store, const fs::path& path, std::int64_t id, s
     }
 }
 MediaResult importMedia(Store& store, const fs::path& path, std::int64_t id, std::int64_t time, Actor actor) {
+    if (audio::onAudioThread) return {};
+    if (store.readOnly()) return {false, "project is read-only"};
     OpRequest request;
     auto prepared=prepareImport(store,path,id,time,request);
     if (!prepared.ok || request.opType.empty()) return prepared;
