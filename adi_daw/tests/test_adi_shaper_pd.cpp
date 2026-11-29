@@ -1895,6 +1895,20 @@ void audioTriggerPd() {
     }
 }
 
+void detectorLatencyFollowsTheActiveBand() {
+    using Shaper = adi::dsp::AdiShaper;
+    auto rack = std::make_unique<Shaper>();
+    rack->prepare(48000);
+    rack->set(Shaper::restartParam(Shaper::Stage::Filter, 0), 2.f);
+    check(rack->latency() == 0, "an inactive stage cannot delay the programme");
+    rack->set(Shaper::FilterOn, 1.f);
+    check(rack->latency() == 0, "a full-range Filter does not listen to the low-band detector");
+    rack->set(static_cast<Shaper::Param>(Shaper::FilterOn + 1), 1.f);
+    check(rack->latency() == 672, "enabling the low band activates its detector");
+    rack->set(Shaper::FilterOn, 0.f);
+    check(rack->latency() == 0, "bypassing the final listener releases lookahead");
+}
+
 void stereoKeyAndMidiPd(const std::string& directory, bool crossed) {
     using Engine = adi::device::LibPdEngine;
     using S = adi::dsp::AdiShaper;
@@ -2330,6 +2344,7 @@ int main() try {
     check(device->loadState("state", adi::Payload::to_cbor(beforeFollower)) &&
           device->getParam("736").real == 0 && std::abs(device->getParam("753").real - 20) < 1e-4,
           "an old state restores the disabled follower and original release");
+    detectorLatencyFollowsTheActiveBand();
     audioTriggerPd();
     stereoKeyAndMidiPd(ADI_SHAPER_PATCH_DIR, false);
     automationKeepsTheClock();
