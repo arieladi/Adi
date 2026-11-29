@@ -283,21 +283,59 @@ double rampSecondsAtBeat(double beat) {
     return 60.0 / slope * std::log1p(slope * beat / 120.0);
 }
 
-void tempoRamp(std::string_view mode, Precision width, std::uint32_t rate, std::int64_t tolerance) {
+constexpr auto bezierWarpTension = .72;
+double bezierWarpSecondsAtBeat(double beat) {
+    // Integrate the parametric curve using numerical quadrature. The
+    // production clock uses its closed-form integral.
+    constexpr auto shape = static_cast<long double>(bezierWarpTension);
+    const auto position = static_cast<long double>(beat) / arrangementBeats;
+    const auto initial = 1 + shape;
+    const auto end = 2 * position / (initial + std::sqrt(initial * initial - 4 * shape * position));
+    const auto integrand = [=](long double t) {
+        const auto bpm = 120 + 20 * t * (1 - shape + shape * t);
+        return (initial - 2 * shape * t) * 60 * arrangementBeats / bpm;
+    };
+    constexpr int subdivisions = 1024;
+    const auto interval = end / subdivisions;
+    auto sum = integrand(0) + integrand(end);
+    for (int i=1; i<subdivisions; ++i)
+        sum += (i % 2 ? 4 : 2) * integrand(i * interval);
+    return static_cast<double>(sum * interval / 3);
+}
+
+void tempoRamp(std::string_view mode, Precision width, std::uint32_t rate, std::int64_t tolerance,
+               bool bezier = false) {
     Project project(mode);
-    project.tempo(1, arrangementBeats * quarter, 140);
+    project.tempo(bezier ? 2 : 1, arrangementBeats * quarter, 140, 120, bezier ? bezierWarpTension : 0);
+    if (bezier) {
+        const auto saved = project.temporary.path() / "ramp-reopened.adi";
+        if (!project.store->saveAs(saved).ok) throw std::runtime_error("save the curved Warp loop");
+        project.store.reset();
+        StoreError error{};
+        project.store = Store::open(saved,error);
+        if (!project.store) throw std::runtime_error(toString(error));
+    }
+    const auto secondsAt = bezier ? bezierWarpSecondsAtBeat : rampSecondsAtBeat;
     Session session;
     project.load(session, width, rate);
-    const auto frames = static_cast<std::size_t>(std::llround(rate * rampSecondsAtBeat(arrangementBeats))) + rate / 10;
+    if (bezier) {
+        auto block = session.beginRender();
+        for (std::uint32_t beat=0; beat<=arrangementBeats; ++beat) {
+            const auto expected = std::llround(rate * secondsAt(beat));
+            check(block.sampleAtTick(beat*quarter)==expected,
+                  "reopened Bézier loop uses the independently integrated sample at every beat");
+        }
+    }
+    const auto frames = static_cast<std::size_t>(std::llround(rate * secondsAt(arrangementBeats))) + rate / 10;
     std::vector<StereoFrame> heard(frames);
     render(session, width, heard, 257);
-    check(beatLandmarks(heard, rate, rampSecondsAtBeat, mode.data()) <= tolerance,
+    check(beatLandmarks(heard, rate, secondsAt, mode.data()) <= tolerance,
           "the warped loop follows the analytically integrated 120 to 140 BPM ramp");
-    const auto end = static_cast<std::size_t>(std::llround(rate * rampSecondsAtBeat(arrangementBeats)));
+    const auto end = static_cast<std::size_t>(std::llround(rate * secondsAt(arrangementBeats)));
     check(std::all_of(heard.begin() + static_cast<std::ptrdiff_t>(end), heard.end(),
                       [](const StereoFrame& sample) { return sample == StereoFrame{}; }),
           "the warped arrangement clip ends on its tempo-ramp boundary");
-    const auto loopEdge = static_cast<std::size_t>(std::llround(rate * rampSecondsAtBeat(sourceBeats)));
+    const auto loopEdge = static_cast<std::size_t>(std::llround(rate * secondsAt(sourceBeats)));
     constexpr std::size_t leadIn = 512;
     std::array<StereoFrame, 2048> sought{};
     session.transport().play(false);
@@ -1777,6 +1815,9 @@ int main() {
         // Texture moves individual grains on purpose. Its default 65 ms grain
         // and 25% fluctuation allow around 16 ms of displacement before stretch.
         tempoRamp("texture", Precision::Float32, sourceRate, 1024);
+        tempoRamp("beats", Precision::Float32, sourceRate, 4,true);
+        tempoRamp("re-pitch", Precision::Float64, 44100, 4,true);
+        tempoRamp("texture", Precision::Float32, 96000, 2048,true);
         typedTempo("beats", 4 * framesPerBeat, 4);
         typedTempo("complex", 12 * 8192 + 64, 160);
         forwardR3SelectedChannel();
