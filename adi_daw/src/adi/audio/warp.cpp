@@ -761,6 +761,12 @@ private:
             {
                 std::unique_lock lock(mutex_);
                 if (!wake_.wait(lock, stop, [&] { return !queue_.empty(); }) || stop.stop_requested()) return;
+                if (queue_.front().task.use_count() == 1) {
+                    // Destroy the unclaimed task under the request mutex so a
+                    // new request cannot inherit a job the worker will skip.
+                    queue_.pop_front();
+                    continue;
+                }
                 job = std::move(queue_.front());
                 queue_.pop_front();
             }
