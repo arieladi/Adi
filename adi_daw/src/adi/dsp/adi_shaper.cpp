@@ -1338,7 +1338,8 @@ void AdiShaper::render(StageData& stage, const float* inL, const float* inR,
             } else {
                 float holdHeight = band.secondary.at(p);
                 // A constant Hold contour may take the flat capture; a followed one moves.
-                bool flatHold = band.secondary.constant;
+                // A drawn curve whose points share one height is as flat as eight equal points.
+                bool flatHold = band.secondary.constant || (band.secondary.free && band.secondary.free->constant);
                 auto& follower = holdFollowers_[index];
                 if (follower.enabled()) {
                     flatHold = false;

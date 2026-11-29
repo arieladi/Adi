@@ -537,6 +537,42 @@ void drawnReturnClearsTails() {
     check(render(256, 120., 1e-4f, true) == render(256, 120., 1e-4f, false), "a positive lowest point keeps the tail");
 }
 
+// Crush: a drawn hold curve whose points share one height is as flat as eight
+// equal points, and takes the same flat capture (at the top it passes every frame).
+void drawnFlatHoldIsFlat() {
+    bool equal = true;
+    for (const float height : {1.f, .5f}) {
+        auto drawn = std::make_unique<Shaper>(), legacy = std::make_unique<Shaper>();
+        for (auto* rack : {drawn.get(), legacy.get()}) {
+            rack->prepare(48000);
+            rack->set(Shaper::CrushOn, 1.f);
+            for (int n = 0; n < 8; ++n)
+                rack->set(Shaper::modParam(Stage::Crush, Band::Mid, static_cast<Shaper::ModControl>(Shaper::Primary1 + n)),
+                          60.f);
+            rack->sync(0., false);
+        }
+        for (int n = 0; n < 8; ++n)
+            legacy->set(Shaper::modParam(Stage::Crush, Band::Mid, static_cast<Shaper::ModControl>(Shaper::Secondary1 + n)),
+                        100.f * height);
+        writeCurve(*drawn, Shaper::waveCurve(Stage::Crush, Band::Mid, 1),
+                   Points{{0.f, height, 0.f, Shape::Line}, {.5f, height, 0.f, Shape::Hold}});
+        std::uint32_t seed = 7;
+        for (int b = 0; b < 16; ++b) {
+            std::array<float, 128> l{}, r{};
+            for (std::size_t i = 0; i < l.size(); ++i) {
+                seed = seed * 1664525u + 1013904223u;
+                l[i] = static_cast<float>(seed >> 8) * 0x1p-24f - .5f;
+                r[i] = .25f * l[i];
+            }
+            auto l2 = l, r2 = r;
+            drawn->process(l.data(), r.data(), l.data(), r.data(), l.size());
+            legacy->process(l2.data(), r2.data(), l2.data(), r2.data(), l2.size());
+            for (std::size_t i = 0; i < l.size(); ++i) equal = equal && near(l[i], l2[i], 1e-6) && near(r[i], r2[i], 1e-6);
+        }
+    }
+    check(equal, "a flat drawn hold sounds as eight equal points");
+}
+
 void heldShapesSwitchByNote() {
     auto rack = std::make_unique<Shaper>();
     rack->prepare(48000);
@@ -706,6 +742,7 @@ int main() {
     drawnCurveIsHeard();
     emptyPoolChangesNothing();
     drawnReturnClearsTails();
+    drawnFlatHoldIsFlat();
     heldShapesSwitchByNote();
     restartByNote();
     noteGridHolds();
