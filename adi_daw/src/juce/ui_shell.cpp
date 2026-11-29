@@ -1738,6 +1738,21 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     };
     undoHistory.restoreOpening = [this] { return restoreHistoryHead(undoHistory.openingHead); };
     if (!submitter_.store().readOnly()) {
+        undoHistory.dropBranch = [this](std::int64_t id) {
+            const auto result = History(submitter_.store()).dropBranch(id);
+            if (!result.ok)
+                return fail(result.error);
+            say({});
+            commands_.manager.commandStatusChanged();
+            return true;
+        };
+        undoHistory.restoreKeptRedo = [this](std::int64_t id) {
+            return restoreHistory([this, id] {
+                return History(submitter_.store()).restoreKeptRedo(id);
+            }, [this, id] {
+                return restoreStoredHistory && restoreStoredHistory(HistoryKeptRedoTarget{id});
+            });
+        };
         undoHistory.revertSnapshot = [this](std::int64_t id) {
             return restoreHistory([this, id] {
                 return submitter_.revertSnapshot(id, juce::Time::currentTimeMillis() * 1000);
@@ -4807,7 +4822,7 @@ bool AdiRootComponent::toggleArm(std::optional<std::int64_t> clicked, bool add) 
     }
     if (!submitEdits(std::move(edit.ops)))
         return false;
-    // Publish after submission so Undo restores the selection from before the Arm click.
+    // An explicit Arm click also reveals its track without moving the insert marker.
     if (clicked && !::adi::ui::recordState(states, anchor).armed && selection.track != anchor) {
         if (const auto found = std::find(selected.begin(), selected.end(), anchor); found != selected.end())
             selected.erase(found);
@@ -5958,15 +5973,15 @@ bool AdiRootComponent::restoreHistoryHead(std::optional<std::int64_t> head) {
     });
 }
 bool AdiRootComponent::restoreStep(std::int64_t txnId) {
-    return restoreHistory([this, txnId] { return submitter_.restore(txnId); }, [this, txnId] {
-        if (!restoreStoredHistory)
-            return false;
-        const auto timeline = submitter_.timeline();
-        const auto step = std::find_if(timeline.steps.begin(), timeline.steps.end(), [txnId](const auto &entry) {
-            return entry.step.txnId == txnId;
-        });
-        return step != timeline.steps.end() && restoreStoredHistory(HistoryHeadTarget{step->step.lastSeq});
+    const auto timeline = submitter_.timeline();
+    if (!timeline.error.empty())
+        return fail(timeline.error);
+    const auto step = std::find_if(timeline.steps.begin(), timeline.steps.end(), [txnId](const auto &entry) {
+        return entry.step.txnId == txnId;
     });
+    if (step == timeline.steps.end())
+        return fail("That step is no longer in the history.");
+    return restoreHistoryHead(step->step.lastSeq);
 }
 bool AdiRootComponent::restoreHistory(const std::function<History::Result()> &restore,
                                      const std::function<bool()> &reload) {
@@ -5996,6 +6011,7 @@ bool AdiRootComponent::submitTransport(LoopEdit edit) {
         return fail(result.error);
     if (afterEdit)
         afterEdit();
+    commands_.manager.commandStatusChanged();
     error_.clear();
     dirty_.mark(DirtySet::All);
     return true;
@@ -6800,6 +6816,13 @@ bool AdiRootComponent::command(int id) {
         if (settleEdits && !settleEdits())
             return false;
         const auto result = id == AppCommands::Undo ? submitter_.undo() : submitter_.redo();
+        if (result.sessionReloadRequired && restoreStoredHistory) {
+            const bool undo = id == AppCommands::Undo;
+            const auto step = undo ? submitter_.nextUndo() : submitter_.nextRedo();
+            const auto direction = undo ? HistoryDirection::Undo : HistoryDirection::Redo;
+            if (step && restoreStoredHistory(HistoryStepTarget{direction, step->txnId}))
+                return true;
+        }
         if (!result.ok)
             return fail(result.error);
         commands_.manager.commandStatusChanged();

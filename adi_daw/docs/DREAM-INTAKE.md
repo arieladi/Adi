@@ -1,10 +1,10 @@
 # The Dream intake
 
-**Status:** win's reading for the director, 26 November 2026, as he read it. **Ruled the same day by
-ADR-0257:** the five choices of §5 as recommended (its d7 to d11). The plan rows are owed (DF-R2). It
-processes one day's discussion between the director and a panel of three outside models, who read a pack
-of ADI's public documents. It says what ADI already has for each idea and what win recommended. Nothing
-of it starts before the basics of `docs/SANITY-CHECK.md` (ADR-0257 d1).
+**Status:** win's reading for the director, 26 November 2026. **Nothing here is ruled.** It processes one
+day's discussion between the director and a panel of three outside models, who read a pack of ADI's
+public documents. It says what ADI already has for each idea, what win recommends, and what is the
+director's to decide. After his ruling it becomes one ADR and rows in `docs/PLAN.md`, as the mix suite
+intake did (ADR-0254). Nothing starts while the hold of ADR-0248 d2 lasts.
 
 ## 1. The short answer
 
