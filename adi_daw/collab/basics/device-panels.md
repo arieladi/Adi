@@ -10,6 +10,18 @@ The full Linux Debug headless run passed **385 of 385** with `ctest -LE performa
 
 The same source built the full ADI app and verification targets on Windows with MSVC Debug `/WX`, JUCE and Pd. [Windows verification](https://github.com/arieladi/Adi/actions/runs/46281994064)
 
+## Echo
+
+**PR requested** · `basics/device-panels-chain` · [`c36f6addad`](https://github.com/arieladi/Adi/commit/c36f6addad20493803d5c32d9acf93188491ed0a)
+
+Echo opens directly to the approved full panel. Time, filter, feedback and character follow the sheet. The panel keeps all 50 controls reachable, including the free and synced time variants. Its full width gives the lower modulation labels room.
+
+[Sheet 4](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/collab/window/design/proposals/devices-4.png)
+
+| Agreed sheet | Built panel |
+| --- | --- |
+| ![Approved echo-opened](device-panels/echo-opened-sheet.png) | ![Built echo-opened](device-panels/echo-opened.png) |
+
 ## Redux
 
 **PR requested** · `basics/device-panels-chain` · [`388dd0bddb`](https://github.com/arieladi/Adi/commit/388dd0bddb9a17283313193615498e583f4849dd)
