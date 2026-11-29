@@ -413,11 +413,12 @@ std::optional<std::uint32_t> unityR3PlanPageFrames(const WarpRenderPlan& plan,
 
 bool exactReverseTerminal(const ReverseTerminalSpan& span) noexcept {
     const auto shape = unityR3PageShape(96000,span.mode);
-    // The pinned 96 kHz R3 5:4 schedule emits 0 and 1,259 compensated
-    // frames from the first two nonfinal 4,096-frame input blocks.
+    // The pinned 96 kHz R3 schedule emits no PCM from the first input
+    // block and 1,259 (5:4) or 1,769 (7:5) from the second nonfinal block.
     const bool unity=span.outputFrames==span.sourceFrames;
-    const bool affine=span.sourceFrames<=maxFrames && span.sourceFrames%4==0 && span.outputFrames==span.sourceFrames/4*5 &&
-        span.frames<=1259 && std::fegetround()==FE_TONEAREST;
+    const bool affine=span.sourceFrames<=maxFrames && std::fegetround()==FE_TONEAREST &&
+        ((span.sourceFrames%4==0 && span.outputFrames==span.sourceFrames/4*5 && span.frames<=1259) ||
+         (span.sourceFrames%5==0 && span.outputFrames==span.sourceFrames/5*7 && span.frames<=1769));
     const bool terminal = (span.mode == WarpMode::Complex || span.mode == WarpMode::ComplexPro) && shape &&
         span.pageFrames == shape->pageFrames && validUnityR3Source(span.sourceStart,span.sourceFrames,2,*shape) &&
         (unity || affine) && span.outputFrames<=maxFrames && span.first<span.outputFrames &&

@@ -1041,6 +1041,7 @@ void requireUnity(bool condition,const char* failure) {
 }
 
 enum class UnityMarkerShape { Endpoints, IdentityInterior, ShiftedInterior };
+enum class TerminalRatio { Unity, FiveFour, SevenFive };
 constexpr std::uint32_t unityProbeMarker = 8393;
 constexpr std::size_t unityInteriorMarkers = 9;
 
@@ -1055,10 +1056,12 @@ struct SavedWindow {
 
     SavedWindow(std::uint32_t sampleRate,audio::WarpMode mode,
                 UnityMarkerShape shape=UnityMarkerShape::Endpoints,int channelMode=0,bool changedDiscarded=false,
-                bool signedTerminal=false,bool fiveFour=false,std::uint32_t terminalPageTail=0)
+                bool signedTerminal=false,TerminalRatio ratio=TerminalRatio::Unity,std::uint32_t terminalPageTail=0)
         : rate(sampleRate),pageFrames((8192u*rate+47999u)/48000u),
-          windowFrames((signedTerminal ? 4u : 8u)*pageFrames+(terminalPageTail != 0 ? terminalPageTail : (fiveFour ? 28u : 37u))),
-          renderedFrames(fiveFour ? windowFrames/4*5 : windowFrames) {
+          windowFrames((signedTerminal ? 4u : 8u)*pageFrames+(terminalPageTail != 0 ? terminalPageTail
+              : ratio==TerminalRatio::SevenFive ? 4684u : ratio==TerminalRatio::FiveFour ? 28u : 37u)),
+          renderedFrames(ratio==TerminalRatio::SevenFive ? windowFrames/5*7
+              : ratio==TerminalRatio::FiveFour ? windowFrames/4*5 : windowFrames) {
         const auto song = directory.path()/"unity.adi";
         StoreError error{};
         store = Store::createEmpty(song,error);
@@ -2714,14 +2717,15 @@ struct TerminalLatencyNode final : Node {
 
 enum class TerminalOwnerChange { Unchanged, ScheduledStop, ReplaceBacking, EmptyBacking, AddExternalSource };
 
-constexpr std::uint32_t terminalVisibleLimit=4096, terminalFiveFourLimit=1259;
+constexpr std::uint32_t terminalVisibleLimit=4096, terminalFiveFourLimit=1259, terminalSevenFiveLimit=1769;
 
 void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change,std::uint32_t visible=77,
-                              bool fiveFour=false,std::uint32_t terminalPageTail=0) {
+                              TerminalRatio ratio=TerminalRatio::Unity,std::uint32_t terminalPageTail=0) {
     constexpr std::int32_t grant=512;
     constexpr auto silent=[](const StereoFrame& frame) { return frame==StereoFrame{}; };
-    SavedWindow saved(96000,mode,UnityMarkerShape::Endpoints,0,false,true,fiveFour,terminalPageTail);
-    const auto limit = fiveFour ? terminalFiveFourLimit : terminalVisibleLimit;
+    SavedWindow saved(96000,mode,UnityMarkerShape::Endpoints,0,false,true,ratio,terminalPageTail);
+    const auto limit = ratio==TerminalRatio::SevenFive ? terminalSevenFiveLimit
+        : ratio==TerminalRatio::FiveFour ? terminalFiveFourLimit : terminalVisibleLimit;
     const auto first = placementFrame + saved.renderedFrames - visible;
     const std::array<std::int64_t,1> tracks{1};
     const auto scope=edit_plan::materialScope(tracks,edit_plan::PlacementClock::Ticks,
@@ -2802,7 +2806,7 @@ void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change,st
     } else if (visible==limit) {
         const auto seam=1+visible-(saved.renderedFrames%saved.pageFrames);
         requireUnity(seam>1 && seam<visible && (seam-1)/grant==seam/grant && !silent(reference[seam-1]) &&
-                     !silent(reference[seam]) && (fiveFour || captured%grant==2),
+                     !silent(reference[seam]) && (ratio!=TerminalRatio::Unity || captured%grant==2),
                      "one physical callback crosses both pages and the final slice observes last PCM and exclusive End");
     }
 
@@ -2941,19 +2945,26 @@ void reverseTerminalOwnerTicks() {
     reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::AddExternalSource);
     reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,terminalVisibleLimit);
     reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,terminalVisibleLimit+1);
-    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,terminalFiveFourLimit,true);
-    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,terminalFiveFourLimit,true);
-    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,terminalFiveFourLimit+1,true);
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,terminalFiveFourLimit,TerminalRatio::FiveFour);
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,terminalFiveFourLimit,TerminalRatio::FiveFour);
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,terminalFiveFourLimit+1,TerminalRatio::FiveFour);
     constexpr auto onePageTail=terminalVisibleLimit+117;
-    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,terminalVisibleLimit,false,onePageTail);
-    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::ReplaceBacking,terminalVisibleLimit,false,onePageTail);
-    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,terminalVisibleLimit,false,onePageTail);
-    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,terminalVisibleLimit+1,false,onePageTail);
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,terminalVisibleLimit,TerminalRatio::Unity,onePageTail);
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::ReplaceBacking,terminalVisibleLimit,TerminalRatio::Unity,onePageTail);
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,terminalVisibleLimit,TerminalRatio::Unity,onePageTail);
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,terminalVisibleLimit+1,TerminalRatio::Unity,onePageTail);
     // At 5:4, a 1,052-frame source tail puts 1,315 output frames on the last page.
     constexpr std::uint32_t affineSourceTail=1052;
-    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,terminalFiveFourLimit,true,affineSourceTail);
-    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,terminalFiveFourLimit,true,affineSourceTail);
-    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,terminalFiveFourLimit+1,true,affineSourceTail);
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,terminalFiveFourLimit,TerminalRatio::FiveFour,affineSourceTail);
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,terminalFiveFourLimit,TerminalRatio::FiveFour,affineSourceTail);
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,terminalFiveFourLimit+1,TerminalRatio::FiveFour,affineSourceTail);
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,
+                             terminalSevenFiveLimit,TerminalRatio::SevenFive);
+    constexpr std::uint32_t sevenFiveSourceTail=4;
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,
+                             terminalSevenFiveLimit,TerminalRatio::SevenFive,sevenFiveSourceTail);
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,
+                             terminalSevenFiveLimit+1,TerminalRatio::SevenFive,sevenFiveSourceTail);
 }
 }
 
