@@ -51,7 +51,30 @@ namespace adi::ui {
 // Where the document's file is now. The message thread moves it at Save As; the waveform worker
 // reads it at each build.
 struct WaveformSource {
-    explicit WaveformSource(std::filesystem::path file) : path(std::move(file)) {}
+    struct NativeTarget {
+        std::filesystem::path path;
+        media::FileIdentity identity;
+        std::uint32_t domain;
+        bool operator==(const NativeTarget&) const = default;
+    };
+    struct Target {
+        std::filesystem::path file;
+        std::optional<NativeTarget> native;
+        bool operator==(const Target&) const = default;
+    };
+
+    explicit WaveformSource(std::filesystem::path file) : target{std::move(file), {}} {}
+    void follow(const Store& owner) {
+        Target next{owner.path(), {}};
+        if (const auto domain = owner.songTrashAdmissionDomain()) {
+            // Store configuration requires this binding on the owner thread.
+            const auto& bound = *owner.boundFileLease();
+            next.native = NativeTarget{bound.path(), bound.identity(), *domain};
+        }
+        std::lock_guard lock(mutex);
+        idleReader.reset();
+        target = std::move(next);
+    }
     void waitForReader(const std::filesystem::path &retiredFile) {
         std::unique_lock lock(mutex);
         readerReleased.wait(lock, [&] { return activeReader != retiredFile; });
@@ -60,30 +83,50 @@ struct WaveformSource {
     struct Read {
         explicit Read(WaveformSource &owner) : source(owner) {
             std::lock_guard lock(source.mutex);
-            file = source.path;
-            source.activeReader = file;
+            target = source.target;
+            source.activeReader = target.file;
             store = std::move(source.idleReader);
         }
         ~Read() {
             {
                 std::lock_guard lock(source.mutex);
-                if (source.path == file)
+                if (source.target == target)
                     source.idleReader = std::move(store);
                 else
                     store.reset();
+                admission.reset();
                 source.activeReader.reset();
             }
             source.readerReleased.notify_all();
         }
 
+        bool open(StoreError& error) {
+            if (!target.native) {
+                if (!store) store = Store::open(target.file, error, true);
+                return bool(store);
+            }
+            const auto& binding = *target.native;
+            std::error_code admissionError;
+            admission = media::ProjectJobAdmission::acquire(binding.path, binding.identity, binding.domain,
+                media::ProjectJobAdmissionMode::shared, admissionError);
+            if (!admission) return false;
+            if (store) {
+                const auto* bound = store->boundFileLease();
+                if (!bound || bound->identity() != binding.identity) store.reset();
+            }
+            if (!store) store = Store::openBound(binding.path, binding.identity, error, true);
+            return bool(store);
+        }
+
         WaveformSource &source;
-        std::filesystem::path file;
+        Target target;
+        std::unique_ptr<media::ProjectJobAdmission> admission;
         std::unique_ptr<Store> store;
     };
 
     std::mutex mutex;
     std::condition_variable readerReleased;
-    std::filesystem::path path;
+    Target target;
     std::optional<std::filesystem::path> activeReader;
     std::unique_ptr<Store> idleReader;
 };
@@ -491,28 +534,28 @@ std::unique_ptr<library::Index> openSampleDefaults(const std::filesystem::path &
 // The waveform worker checks out its read-only store for a build. A Save As
 // can release the idle reader immediately, and an in-flight build hands it
 // back only if the document still uses its file.
-WaveformCache::BuildSource peaksFrom(std::shared_ptr<WaveformSource> source) {
-    return [source = std::move(source)](std::optional<std::int64_t> mediaId, const std::string &stateHash,
-                                       std::stop_token stop) {
+auto peaksFrom(std::shared_ptr<WaveformSource> source) {
+    return [source = std::move(source)](std::optional<std::int64_t> mediaId, const std::string &hash,
+                                       std::stop_token stop) -> std::optional<media::PeakResult> {
         WaveformSource::Read read(*source);
-        auto &reader = read.store;
-        if (!reader) {
-            StoreError error{};
-            reader = Store::open(read.file, error, true);
-            if (!reader) {
-                media::PeakResult refused;
-                refused.problem = media::PeakProblem::database;
-                refused.detail = "the project could not be read for its waveforms: " + std::string(toString(error));
-                return refused;
-            }
+        StoreError error{};
+        if (!read.open(error)) {
+            if (read.target.native) return {};
+            return media::PeakResult{media::PeakProblem::database,
+                "the project could not be read for its waveforms: " + std::string(toString(error)), {}};
         }
+        auto& reader = *read.store;
         constexpr std::uint32_t fineBinsPerChannel = 65536;
-        if (mediaId)
-            return media::buildMediaPeaks(*reader, *mediaId, fineBinsPerChannel, stop, nullptr,
-                                         media::PeakCacheResolution::PreferRequested);
+        if (mediaId) {
+            auto result = media::buildMediaPeaks(reader, *mediaId, fineBinsPerChannel, stop, nullptr,
+                                               media::PeakCacheResolution::PreferRequested);
+            if (read.target.native && (result.problem == media::PeakProblem::unknownMedia ||
+                                      (result && result.data->contentHash != hash))) return {};
+            return result;
+        }
         try {
             if (stop.stop_requested()) return media::PeakResult{media::PeakProblem::cancelled, {}, {}};
-            const auto bytes = reader->getStateBlob(stateHash);
+            const auto bytes = reader.getStateBlob(hash);
             if (!bytes || bytes->empty() || bytes->size() > 40u * 1024u * 1024u)
                 return media::PeakResult{media::PeakProblem::invalidSource, "The embedded sample state is unavailable.", {}};
             const auto *data = reinterpret_cast<const std::uint8_t *>(bytes->data());
@@ -522,22 +565,35 @@ WaveformCache::BuildSource peaksFrom(std::shared_ptr<WaveformSource> source) {
         }
     };
 }
+auto transientsFrom(std::shared_ptr<WaveformSource> source) {
+    return [source = std::move(source)](std::int64_t mediaId, const std::string& hash,
+                                        std::stop_token stop) -> std::optional<std::vector<std::uint64_t>> {
+        WaveformSource::Read read(*source);
+        StoreError error{};
+        if (!read.open(error)) {
+            if (read.target.native) return {};
+            return std::vector<std::uint64_t>{};
+        }
+        if (!read.target.native) return media::buildMediaTransients(*read.store, mediaId, hash, stop);
+        try {
+            auto& db = read.store->db();
+            SQLite::Transaction pin(db, SQLite::TransactionBehavior::DEFERRED);
+            SQLite::Statement identity(db, "SELECT hash_blake3 FROM media_files WHERE id=?");
+            identity.bind(1, mediaId);
+            if (!identity.executeStep() || identity.getColumn(0).getString() != hash) return {};
+            return media::buildMediaTransients(*read.store, mediaId, hash, stop);
+        } catch (const SQLite::Exception&) {
+            return {};
+        }
+    };
+}
 } // namespace
 ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
     : store_(std::move(s)), name_(std::move(name)), dailyHistory_(*store_),
       dailyHistorySource_(appliedSource(*store_)), dailyHistorySequence_(dailyHistorySource_.sequence()),
       ops_(*store_, view_), views_(*store_),
       sessionState_(*store_), waveformSource_(std::make_shared<WaveformSource>(store_->path())),
-      waveforms_(peaksFrom(waveformSource_), [source = waveformSource_](std::int64_t mediaId, const std::string &hash,
-                                                                      std::stop_token stop) {
-          WaveformSource::Read read(*source);
-          auto &reader = read.store;
-          if (!reader) {
-              StoreError error{};
-              reader = Store::open(read.file, error, true);
-          }
-          return reader ? media::buildMediaTransients(*reader, mediaId, hash, stop) : std::vector<std::uint64_t>{};
-      }) {
+      waveforms_(WaveformCache::RetryableBuilders{peaksFrom(waveformSource_), transientsFrom(waveformSource_)}) {
     configureFreezeRecipeReuse(true);
     // Every refresh the submitter makes carries the session's overridden lanes (N26); the set is
     // the session's own member, alive as long as this document.
@@ -759,6 +815,7 @@ ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRes
             if (opening) document->store_->retainOpeningHistory(opening->seq);
             document->songTrashFactory_ = songTrashFactory_;
             document->bindSongTrash();
+            document->waveformSource_->follow(*document->store_);
         }
         return document;
     };
@@ -860,6 +917,7 @@ void ProjectDocument::OpenJob::advance() {
         appendSharedStorageWarning(*doc.store_, doc.warning_);
         doc.songTrashFactory_ = std::move(songTrashFactory_);
         doc.bindSongTrash();
+        doc.waveformSource_->follow(*doc.store_);
         phase_ = Phase::ready;
     } catch (const std::exception &error) {
         fail(error.what());
@@ -958,11 +1016,8 @@ bool ProjectDocument::followSaveAs(const StoreFileResult &result, bool keptTake)
     // Said only of a take that landed; one that was not kept says so itself (`takeLanded`).
     if (keptTake)
         warning_ = std::string("Recording stopped, its take kept, before Save As.") + (warning_.empty() ? "" : " ") + warning_;
-    {
-        std::lock_guard lock(waveformSource_->mutex);
-        waveformSource_->idleReader.reset();
-        waveformSource_->path = store_->path();
-    }
+    bindSongTrash();
+    waveformSource_->follow(*store_);
     const auto stem = store_->path().stem().u8string();
     name_.assign(reinterpret_cast<const char *>(stem.data()), stem.size());
     // The same rows, read again from the new file: the generation moves, the session follows
@@ -983,7 +1038,6 @@ bool ProjectDocument::followSaveAs(const StoreFileResult &result, bool keptTake)
         warning_ += "Saved, but the session did not re-read the file: " + refreshError;
     }
     appendSharedStorageWarning(*store_, warning_);
-    bindSongTrash();
     error_.clear();
     return refreshError.empty();
 }
