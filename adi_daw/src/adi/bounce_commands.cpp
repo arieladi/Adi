@@ -92,8 +92,6 @@ TrackBounce prepareBounceToNewTrack(Store &store, const TrackBounceOptions &opti
                                     engine::DeviceLoader loader, render::Control control) {
     TrackBounce result;
     try {
-        if (store.readOnly())
-            throw std::runtime_error("bounce project is read-only");
         if (options.sourceTrack <= 0 || options.newTrack <= 0 || options.clipId <= 0 ||
             options.mediaId <= 0 || options.sourceTrack == options.newTrack)
             throw std::invalid_argument(
@@ -244,7 +242,7 @@ TrackBounce prepareBounceInPlace(Store &store, const InPlaceBounceOptions &optio
     TrackBounce result;
     try {
         const auto rate = options.job.session.sampleRate;
-        if (store.readOnly() || options.sourceTrack <= 0 || options.clipId <= 0 || options.mediaId <= 0 ||
+        if (options.sourceTrack <= 0 || options.clipId <= 0 || options.mediaId <= 0 ||
             options.job.beginSample != 0 || options.job.endSample <= 0 ||
             options.job.endSample > (std::int64_t{1} << 50) || !std::isfinite(rate) || rate < 8000 ||
             rate > 768000 || std::floor(rate) != rate)
@@ -318,6 +316,8 @@ TrackBounce prepareBounceInPlace(Store &store, const InPlaceBounceOptions &optio
                 add(devicesAfterBounce, "mixer.setInputGain", {{"id", options.sourceTrack}, {"db", 0.0}});
             if (track.getColumn(4).getInt() != 0)
                 add(devicesAfterBounce, "track.setArm", {{"id", options.sourceTrack}, {"armed", false}});
+            add(devicesAfterBounce, "session.clearTrackArmOverrides",
+                {{"id", options.sourceTrack}, {"armed", false}});
             capture.commit();
         }
         BounceOptions bounce;

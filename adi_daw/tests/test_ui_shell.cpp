@@ -15230,7 +15230,7 @@ void rangeSelection(AppCommands &commands, const std::filesystem::path &dir) {
     mailbox.drain(driver);
     check(driver.playing() && driver.position() == sampleAt(3 * bar), "SC-182: point playback uses the marker");
 }
-void dragTimeSelection(AppCommands &commands, const std::filesystem::path &dir) {
+void dragTimeSelection(AppCommands &commands, settings::AppSettings &settings, const std::filesystem::path &dir) {
     StoreError err{};
     auto store = Store::createEmpty(dir / "drag-time-selection.adi", err);
     check(store != nullptr, "the time-selection drag project opens");
@@ -15313,9 +15313,22 @@ void dragTimeSelection(AppCommands &commands, const std::filesystem::path &dir) 
     check(geo.selection == beforeCancel && submitter.nextUndo()->txnId == before,
           "motion and release after Escape keep the original selection and commit no edit");
 
+    const auto brace = [&] { return loopOf(readTransportSettings(*store)); };
+    const auto initialBrace = brace();
+    const auto wasLinked = commands.linkLoopToSelection();
+    std::string refusal;
+    check(settings.set("editing.linkLoopToSelection", true, {}, refusal), "enable Link Loop to Selection");
+    commands.reload();
+    selectRange();
+    const auto beforeMove = submitter.nextUndo()->txnId;
+    const LoopRange selectedBrace{bar, 3 * bar};
+    check(brace() == selectedBrace && beforeMove != before && root.undoTitle(false) == "Undo Set Loop Brace",
+          "selecting time with the link on creates its own brace undo step");
+
     canvas.mouseDown(pressAt(canvas, title));
     canvas.mouseDrag(dragAt(canvas, title, drop));
-    check(submitter.nextUndo()->txnId == before && geo.selection.clip == 0 && geo.selection.toTrack == 3,
+    check(submitter.nextUndo()->txnId == beforeMove && geo.selection.clip == 0 && geo.selection.toTrack == 3 &&
+              brace() == selectedBrace,
           "dragging a title inside the range keeps the three-track selection and previews without an edit");
     canvas.mouseUp(dragAt(canvas, title, drop));
     root.frame();
@@ -15341,13 +15354,18 @@ void dragTimeSelection(AppCommands &commands, const std::filesystem::path &dir) 
     check(details.clip && details.clip->contentOffsetTicks == bar, "the moved fragment retains its source offset");
     check(geo.selection.clip == 0 && geo.selection.start == 5 * bar && geo.selection.end == 7 * bar &&
               geo.selection.insert == 5 * bar && geo.selectedTracks(root.reader()) == std::vector<std::int64_t>{1, 2, 3} &&
-              root.undoTitle(false) == "Undo Move Material",
-          "the selection follows the material as a single move");
+              brace() == LoopRange{5 * bar, 7 * bar} && root.undoTitle(false) == "Undo Move Material",
+          "the selection and linked brace follow the material as a single move");
     check(root.command(AppCommands::Undo), "undo the time-selection drag");
     root.frame();
     check(spans(1) == std::vector<Span>{{0, 4 * bar}} && spans(2) == std::vector<Span>{{bar, bar}} &&
-              spans(3) == std::vector<Span>{{2 * bar, bar}, {4 * bar, bar}} && submitter.nextUndo()->txnId == before,
-          "one undo restores all three tracks");
+              spans(3) == std::vector<Span>{{2 * bar, bar}, {4 * bar, bar}} && brace() == selectedBrace &&
+              submitter.nextUndo()->txnId == beforeMove,
+          "one undo restores all three tracks and the previous brace");
+    check(root.command(AppCommands::Undo) && brace() == initialBrace && submitter.nextUndo()->txnId == before,
+          "a separate undo restores the brace from before the original selection");
+    settings.set("editing.linkLoopToSelection", wasLinked, {}, refusal);
+    commands.reload();
 }
 // Live's foot (Live 12 manual 6.1, its demo arrangement): the returns and Main pinned at the
 // bottom of the lanes, below the drop area, whatever the scroll.
@@ -16448,6 +16466,9 @@ void undoHistoryWindow(AppCommands &commands, const std::filesystem::path &dir) 
     check(root.keyPressed(juce::KeyPress('z', juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier, 0)),
           "Ctrl/Cmd+Alt+Z");
     const auto &rows = history.rows();
+    check(history.retentionSummary().contains("project start in 2 steps") &&
+              history.retentionSummary().contains("2000 steps or 1000 MB"),
+          "Undo History names the exact two-press boundary and the default soft caps");
     // New's project is the history's root (#307), listed last as Live lists "Open Live Set".
     check(rows.size() == 4 && rows[0].label == "Rename Drums" && rows[1].label == "Rename Pads" &&
               rows[2].label == "Rename Keys" && rows[3].root && rows[3].label == history.rootLabel && !rows[3].current,
@@ -16530,6 +16551,131 @@ void undoHistoryWindow(AppCommands &commands, const std::filesystem::path &dir) 
     check(root.setLocator() && located().size() == 1, "Set adds again after the restore");
     root.afterEdit = nullptr;
     document->release();
+}
+void undoHistoryKeptRedo() {
+    // A compacted timeline can retain captured Redo lines without any ordinary steps.
+    History::Timeline compacted;
+    compacted.baseSeq = 40;
+    compacted.originSeq = 40;
+    compacted.headSeq = 40;
+    compacted.branches.resize(3);
+    compacted.branches[0].id = 1;
+    compacted.branches[0].isCurrent = true;
+    compacted.branches[1].id = 2;
+    compacted.branches[1].name = "Earlier line";
+    compacted.branches[1].keptRedoStateHash = std::string(64, 'a');
+    compacted.branches[2].id = 3;
+    compacted.branches[2].name = "Later line";
+    compacted.branches[2].keptRedoStateHash = std::string(64, 'b');
+
+    UndoHistoryPanel panel;
+    panel.setSize(320, 420);
+    panel.read = [&] { return compacted; };
+    panel.refresh();
+    const auto &rows = panel.rows();
+    const bool durable = rows.size() == 3 && rows[0].keptRedoBranchId == 3 && rows[0].detail == "Later line" &&
+                         rows[1].keptRedoBranchId == 2 && rows[2].root && rows[2].current;
+    check(durable, "ADR-0269: each kept Redo line is listed after compaction, with Open Project last");
+    if (!durable)
+        return;
+
+    panel.list.selectRow(0);
+    check(panel.restoreKeptRedoButton.isVisible() && !panel.restoreKeptRedoButton.isEnabled(),
+          "ADR-0269: kept Redo stays visible even when restore is unavailable");
+    std::vector<std::int64_t> restored;
+    panel.restoreKeptRedo = [&](std::int64_t branch) {
+        restored.push_back(branch);
+        return true;
+    };
+    panel.refresh();
+    panel.list.selectRow(0);
+    check(restored.empty() && panel.restoreKeptRedoButton.isEnabled(),
+          "ADR-0269: selecting a line offers Restore without restoring it");
+    panel.restoreKeptRedoButton.onClick();
+    panel.list.selectRow(1);
+    const bool entered = panel.list.keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
+    check(entered && restored == std::vector<std::int64_t>{3, 2} && !panel.restoreKeptRedoButton.isVisible(),
+          "ADR-0269: Restore and Enter request the chosen branch and return to the current step");
+}
+void undoHistoryBudgetChoices() {
+    History::Timeline timeline;
+    timeline.retention.maxTransactions = 2;
+    timeline.retention.maxBytes = 1000000000;
+    timeline.retention.transactions = 2;
+    timeline.retention.protectedTransactions = 2;
+    timeline.branches = {{1, "Current Branch", 10, true}, {2, "Kept Redo Branch", 12}, {3, "Legacy Branch", 13}};
+    timeline.branches[1].keptRedoStateHash = std::string(64, 'a');
+    History::Snapshot snapshot;
+    snapshot.id = 83;
+    snapshot.name = "Named Snapshot";
+    timeline.snapshots.push_back(std::move(snapshot));
+
+    UndoHistoryPanel panel;
+    panel.setSize(320, 420);
+    panel.read = [&] { return timeline; };
+    std::vector<std::int64_t> dropped, removed;
+    panel.dropBranch = [&](std::int64_t id) {
+        dropped.push_back(id);
+        return std::erase_if(timeline.branches, [id](const auto &branch) { return branch.id == id; }) == 1;
+    };
+    panel.removeSnapshot = [&](std::int64_t id) {
+        removed.push_back(id);
+        timeline.retention.transactions = timeline.retention.protectedTransactions = 2;
+        return std::erase_if(timeline.snapshots, [id](const auto &stored) { return stored.id == id; }) == 1;
+    };
+    std::vector<juce::String> options;
+    std::function<void()> legacy;
+    panel.onDropBranchMenu = [&](juce::PopupMenu menu) {
+        options.clear();
+        legacy = {};
+        for (juce::PopupMenu::MenuItemIterator item(menu); item.next();) {
+            const auto &choice = item.getItem();
+            if (choice.isEnabled) options.push_back(choice.text);
+            if (choice.text == "Drop Legacy Branch") legacy = choice.action;
+        }
+    };
+
+    panel.refresh();
+    check(!panel.dropBranchButton.isVisible() && !panel.manageSnapshotsButton.isVisible() &&
+              !panel.allowGrowthButton.isVisible(),
+          "ADR-0269 d12: ordinary Undo History has no over-limit actions");
+    timeline.retention.transactions = timeline.retention.protectedTransactions = 4;
+    panel.refresh();
+    check(panel.dropBranchButton.isVisible() && panel.dropBranchButton.isEnabled() &&
+              panel.manageSnapshotsButton.isVisible() && panel.manageSnapshotsButton.isEnabled() &&
+              panel.allowGrowthButton.isVisible() && panel.retentionSummary().contains("Step limit"),
+          "ADR-0269 d12: protected history beyond the cap offers all three choices");
+    panel.dropBranchButton.onClick();
+    check(options == std::vector<juce::String>{"Drop Kept Redo Branch", "Drop Legacy Branch"} && legacy && dropped.empty(),
+          "ADR-0269 d12: a legacy branch and kept Redo can be chosen, while the current branch cannot be dropped");
+    panel.allowGrowthButton.onClick();
+    if (legacy) legacy();
+    panel.refresh();
+    check(!panel.dropBranchButton.isVisible() && !panel.manageSnapshotsButton.isVisible() &&
+              panel.allowGrowthButton.getButtonText() == "Review Limits" &&
+              panel.retentionSummary().contains("protected history") && dropped.empty() && removed.empty() &&
+              timeline.branches.size() == 3 && timeline.snapshots.size() == 1,
+          "ADR-0269 d12: allowing growth dismisses the choices, preserves all history and invalidates the open menu");
+
+    panel.allowGrowthButton.onClick();
+    panel.dropBranchButton.onClick();
+    if (legacy) legacy();
+    check(dropped == std::vector<std::int64_t>{3} && timeline.branches.size() == 2 && timeline.branches.front().isCurrent,
+          "ADR-0269 d12: selecting the legacy branch sends exactly its saved ID for removal");
+
+    panel.manageSnapshotsButton.onClick();
+    panel.list.selectRow(0);
+    check(panel.snapshotsTab.getToggleState() && panel.removeButton.isVisible() && panel.removeButton.isEnabled(),
+          "ADR-0269 d12: the snapshot choice leads to the existing Remove action");
+    panel.removeButton.onClick();
+    check(removed == std::vector<std::int64_t>{83} && !panel.dropBranchButton.isVisible() &&
+              !panel.allowGrowthButton.isVisible(),
+          "ADR-0269 d12: removing a snapshot refreshes the budget and hides choices when it is within the cap");
+    timeline.retention.bytes = timeline.retention.protectedBytes = timeline.retention.maxBytes + 1;
+    panel.refresh();
+    check(panel.dropBranchButton.isVisible() && panel.allowGrowthButton.getButtonText() == "Allow Growth" &&
+              panel.retentionSummary().contains("Byte limit"),
+          "ADR-0269 d12: a later protected byte overage offers a fresh choice");
 }
 void restoreReopenedProject(AppCommands &commands, const std::filesystem::path &dir) {
     const auto path = dir / "history-reopen.adi";
@@ -17084,11 +17230,13 @@ void locators(AppCommands &commands, const std::filesystem::path &dir) {
           "onto the other locator: it stays, and the Status Bar says why");
 
     // Loop to Next Locator: from it to the next.
+    const auto beforeBrace = step();
     check(root.loopToNextLocator(first.id), "Loop to Next Locator");
     root.frame();
     check(root.reader().transport().loopEnabled && root.reader().transport().loopStartTicks == 2 * bar &&
-              root.reader().transport().loopEndTicks == 5 * bar,
-          "the loop on from the locator to the next, outside undo");
+              root.reader().transport().loopEndTicks == 5 * bar && step() != beforeBrace &&
+              root.undoTitle(false) == "Undo Set Loop Brace",
+          "the loop turns on and moving the brace between locators adds an undo step");
 
     // Ctrl+arrows (Option on the Mac) step to the locators as well as the selected track's clip edges.
     arrangement.selectedLocator = 0;
@@ -19610,8 +19758,8 @@ void relinkMissingSample(AppCommands &commands, const std::filesystem::path &dir
 }
 // Live's metronome and Arrangement Loop (C2, N19; Live 12 manual 6.6, 19.4.1, §42.8, §42.16,
 // §42.20): O and the control bar's switches, Loop Selection, the brace dragged and moved by its keys,
-// the Loop Start and Loop Length fields, and editing.linkLoopToSelection. Each writes the transport's
-// saved state (#383) outside undo, and the session re-reads the project after it.
+// the Loop Start and Loop Length fields, and editing.linkLoopToSelection. Brace changes are undoable.
+// Switches preserve the undo head, and the session re-reads both changes.
 void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "loop.adi", true, {}, error);
@@ -19633,6 +19781,7 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     auto &sel = lanes.selection;
     const auto q = textproj::kPPQ, barTicks = 4 * q;
     const auto stored = [&] { return readTransportSettings(document->store()); };
+    const auto head = [&] { return History(document->store()).head(); };
     const auto undoTitle = root.undoTitle(false);
     check(!bar.metronome.getToggleState() && !bar.loop.getToggleState() && bar.loopStart.text == "1.  1.  1" &&
               bar.loopLength.text == "4.  0.  0" && root.reader().transport().loopEndTicks == 4 * barTicks,
@@ -19762,13 +19911,14 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     root.frame();
     check(stored().loopEnabled && stored().loopStartTicks == 2 * barTicks && stored().loopEndTicks == 4 * barTicks &&
               bar.loop.getToggleState() && bar.loopStart.text == "3.  1.  1" && bar.loopLength.text == "2.  0.  0" &&
-              root.undoTitle(false) == undoTitle,
-          "Ctrl/Cmd+L over bars 3 to 5 writes transport.setLoop with the selection's start and end, the loop on and "
-          "its fields reading them; no undo step");
+              root.undoTitle(false) == "Undo Set Loop Brace",
+          "Ctrl/Cmd+L over bars 3 to 5 enables Loop and places its brace in one history edit");
+    const auto selectionHead = head();
     check(root.command(AppCommands::LoopSelection), "again, the brace already there");
     root.frame();
-    check(!stored().loopEnabled && !bar.loop.getToggleState() && stored().loopStartTicks == 2 * barTicks,
-          "toggles the loop off, the brace kept");
+    check(!stored().loopEnabled && !bar.loop.getToggleState() && stored().loopStartTicks == 2 * barTicks &&
+              head() == selectionHead,
+          "toggles the loop off while keeping the brace and undo head");
     bar.loop.onClick();
     root.frame();
     check(stored().loopEnabled && bar.loop.getToggleState(), "the Loop switch clicked: on again");
@@ -19813,8 +19963,9 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     scrub.mouseUp(dragAt(scrub, grab, onto));
     root.frame();
     check(stored().loopEndTicks == expected && stored().loopStartTicks == 2 * barTicks && stored().loopEnabled &&
-              !scrub.braceMoving() && sel.end == expected && root.undoTitle(false) == undoTitle,
-          "let go: the loop ends on that grid line, its start kept, the selection with it, no undo step");
+              !scrub.braceMoving() && sel.end == expected && head() != selectionHead &&
+              root.undoTitle(false) == "Undo Set Loop Brace",
+          "releasing the dragged edge moves the brace one undo step and updates the selection");
 
     // Its keys while it is selected (manual 6.6, §42.8).
     const auto length = expected - 2 * barTicks;
@@ -19840,13 +19991,14 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     root.frame();
     check(stored().loopEndTicks == lanes.nextGridLine(endBefore, false) && stored().loopStartTicks == nudged + length,
           "Ctrl/Cmd+left shortens it by the grid, its start kept");
+    const auto beforeNudge = head();
     check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::downKey)) && canvas.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)),
           "down, then left");
     root.frame();
     const auto shortened = lanes.nextGridLine(endBefore, false) - (nudged + length);
     check(stored().loopStartTicks == lanes.nextGridLine(nudged + length - shortened, false) &&
-              stored().loopEndTicks - stored().loopStartTicks == shortened && root.undoTitle(false) == undoTitle,
-          "down moves it back by its (shortened) length and left nudges it back a grid line; none an undo step");
+              stored().loopEndTicks - stored().loopStartTicks == shortened && head() != beforeNudge,
+          "down moves it back by its shortened length and left nudges it back a grid line in history");
 
     // The Loop Start and Loop Length fields typed (manual 6.6).
     bar.loopLength.onClick();
@@ -19900,24 +20052,25 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::rightKey, juce::ModifierKeys::shiftModifier, 0)), "again, off");
     root.frame();
     check(stored().loopEndTicks != sel.end, "off: the brace stays where it was");
-    check(root.undoTitle(false) == undoTitle, "after all of it, the undo stack is as it was");
 
     constexpr auto selectionKey = "transport.loopSwitchTakesSelection";
     const auto oldBrace = loopOf(stored());
+    const auto beforeToggle = head();
     sel.start = 14 * barTicks;
     sel.end = 15 * barTicks;
     bar.loop.onClick();
     root.frame();
     check(settingAvailable(selectionKey) && settings.get(selectionKey) == false &&
-              !stored().loopEnabled && loopOf(stored()) == oldBrace,
+              !stored().loopEnabled && loopOf(stored()) == oldBrace && head() == beforeToggle,
           "DF-W65: the default Loop switch ignores the time selection and toggles the current brace");
 
     check(settings.set(selectionKey, true, {}, refusal), "enable the Loop switch's time selection setting");
     const LoopRange chosen{sel.start, sel.end};
     bar.loop.onClick();
     root.frame();
-    check(stored().loopEnabled && loopOf(stored()) == chosen && bar.loop.getToggleState(),
-          "the Loop switch moves the brace to the time selection and enables it");
+    const auto placedHead = head();
+    check(stored().loopEnabled && loopOf(stored()) == chosen && bar.loop.getToggleState() && placedHead != beforeToggle,
+          "the optional Loop switch moves the brace to the time selection in one history edit and enables it");
     bar.loop.onClick();
     root.frame();
     check(!stored().loopEnabled && loopOf(stored()) == chosen,
@@ -19932,7 +20085,7 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     sel.end += barTicks;
     bar.loop.onClick();
     root.frame();
-    check(!stored().loopEnabled && loopOf(stored()) == chosen && root.undoTitle(false) == undoTitle,
+    check(!stored().loopEnabled && loopOf(stored()) == chosen && head() == placedHead,
           "a clip selection's span is not a time selection for the Loop switch");
     check(settings.set(selectionKey, false, {}, refusal), "restore the standard Loop switch setting");
 
@@ -19966,6 +20119,88 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
           "SC-256: the menu resumes the saved rhythm in 4/4");
     root.afterEdit = nullptr;
     document->release();
+}
+void arrangementBraceHistory(AppCommands &commands, const std::filesystem::path &dir) {
+    const auto path = dir / "arrangement-brace-history.adi";
+    constexpr auto q = textproj::kPPQ;
+    constexpr LoopRange defaultBrace{0, 4 * textproj::kWhole};
+    constexpr LoopRange placedBrace{0, 2 * textproj::kWhole};
+    std::string error;
+    std::int64_t locator = 0;
+    {
+        auto document = ProjectDocument::open(path, true, {}, error);
+        check(document != nullptr, "a project for the shared brace and locator history");
+        if (!document)
+            return;
+        AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                              document->sessionState(), "arrangement-brace-history");
+        root.afterEdit = [&] { document->synchronise(); };
+        root.setSize(1440, 900);
+        root.frame();
+
+        auto &bar = root.transport;
+        bar.punchIn.onClick();
+        root.frame();
+        const auto &initial = root.reader().transport();
+        check(initial.punchIn && loopOf(initial) == defaultBrace && !root.canUndo(false),
+              "Punch-In uses the default start and leaves the undo stack empty");
+        bar.loopLength.onClick();
+        bar.fieldEditor.setText("2.0.0", false);
+        bar.fieldEditor.onReturnKey();
+        root.frame();
+        check(loopOf(root.reader().transport()) == placedBrace && root.undoTitle(false) == "Undo Set Loop Brace",
+              "the Control Bar's typed length edits both the Loop and Punch positions in one step");
+        const auto braceHead = History(document->store()).head();
+        bar.loop.onClick();
+        bar.punchOut.onClick();
+        bar.punchIn.onClick();
+        root.frame();
+        check(root.reader().transport().loopEnabled && !root.reader().transport().punchIn &&
+                  root.reader().transport().punchOut && History(document->store()).head() == braceHead,
+              "changing all three switches after a brace edit adds no history");
+
+        check(root.addLocatorAt(q), "add a locator alongside the brace");
+        locator = root.arrangement.selectedLocator;
+        check(locator != 0 && root.moveLocator(locator, 2 * q) && root.undoTitle(false) == "Undo Move Locator",
+              "moving an existing locator is independently undoable");
+        check(root.command(AppCommands::Undo) && root.canUndo(true), "leave a locator redo pending before closing");
+    }
+
+    auto document = ProjectDocument::open(path, false, {}, error);
+    check(document != nullptr, "reopen the saved brace, switches, and locator history");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "arrangement-brace-history");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    root.frame();
+    const auto locatorPosition = [&]() -> std::optional<std::int64_t> {
+        const auto locators = locatorsOf(*document->view().current());
+        if (const auto *entry = locatorById(locators, locator))
+            return entry->pos;
+        return std::nullopt;
+    };
+    const auto hasSwitches = [&] {
+        const auto &t = root.reader().transport();
+        return t.loopEnabled && !t.punchIn && t.punchOut;
+    };
+    check(hasSwitches() && loopOf(root.reader().transport()) == placedBrace && locatorPosition() == q &&
+              root.undoTitle(true) == "Redo Move Locator",
+          "reopening restores the current brace, locator and live switch values with the redo still available");
+    check(root.command(AppCommands::Redo) && locatorPosition() == 2 * q, "redo restores the moved locator");
+    check(root.command(AppCommands::Undo) && locatorPosition() == q && root.command(AppCommands::Undo) &&
+              !locatorPosition() && root.command(AppCommands::Undo),
+          "undo walks back the locator move, locator creation, and then the brace edit");
+    root.frame();
+    check(hasSwitches() && loopOf(root.reader().transport()) == defaultBrace && !root.canUndo(false),
+          "undo restores the default brace while retaining the current Loop and Punch switches");
+    root.transport.loop.onClick();
+    check(root.command(AppCommands::Redo), "redo the brace after another switch change");
+    root.frame();
+    check(loopOf(root.reader().transport()) == placedBrace && !root.reader().transport().loopEnabled &&
+              !root.reader().transport().punchIn && root.reader().transport().punchOut,
+          "redo restores both brace positions and keeps the latest switch choices");
 }
 // A track's recording options (C6, N31; MR V.2 §9; Live 12 manual 18.8): a MIDI track's Rec-Q and
 // Play-Q on its header, Keep Monitoring Latency from a right-click on In or Auto, each one undo step,
@@ -22024,6 +22259,16 @@ void armFollowsSelection(AppCommands &commands, const std::filesystem::path &dir
           "the Device View follows 2 MIDI before using another row's Arm");
     if (strip == root.mixer.strips().end())
         return;
+    const auto head = [&] { return OpJournal(document->store()).headSeq(); };
+    const auto trackName = [&] { return document->view().current()->findTrack(5)->name; };
+    const auto oldName = trackName();
+    const auto beforeRename = head();
+    check(root.submitEdit("track.rename", {{"id", 5}, {"name", "Rename available for redo"}}, "Rename Track"),
+          "ADR-0269 d13: an authored step precedes the Arm click");
+    const auto renamed = head();
+    check(root.command(AppCommands::Undo) && head() == beforeRename && trackName() == oldName,
+          "ADR-0269 d13: undo the edit to leave a redo line");
+    root.frame();
     auto *arm = &(*strip)->arm;
     arm->onClick();
     root.frame();
@@ -22032,13 +22277,15 @@ void armFollowsSelection(AppCommands &commands, const std::filesystem::path &dir
               selection.insert == before.insert && root.devices.panels.size() == 1 &&
               root.devices.panels.front()->id == audio.id,
           "arming 3 Audio selects it and shows its device without moving the insert marker [SC-264]");
-    check(root.command(AppCommands::Undo), "undo the Arm click");
+    check(head() == beforeRename && root.command(AppCommands::Redo) && head() == renamed && states().at(4).armed &&
+              trackName() == "Rename available for redo",
+          "ADR-0269 d13: Arm leaves the redo line reachable and Redo keeps the Arm switch");
+    check(root.command(AppCommands::Undo) && head() == beforeRename && states().at(4).armed && trackName() == oldName,
+          "ADR-0269 d13: Undo affects the previous edit and keeps the manual Arm switch");
     root.frame();
-    check(!states().at(4).armed && document->sessionState().selection() == before &&
-              root.devices.panels.size() == 1 && root.devices.panels.front()->id == midi.id,
-          "one Undo disarms 3 Audio and restores the prior Device View selection [SC-264]");
 
-    check(root.armTrack(4, true) && root.armTrack(5, true), "seed a mixed arm state with an armed outside track");
+    check(root.armTrack(5, true) && states().at(4).armed && states().at(5).armed && head() == beforeRename,
+          "ADR-0269 d13: a second additive Arm preserves the first arm and the history head");
     selection.track = 3;
     selection.toTrack = 4;
     selection.picked.clear();
@@ -22050,12 +22297,8 @@ void armFollowsSelection(AppCommands &commands, const std::filesystem::path &dir
     check(peer && peer->handleKeyPress(c) && states().at(3).armed && states().at(4).armed &&
               !states().at(5).armed && document->sessionState().selection() == pair,
           "C arms both selected tracks and disarms the outside track under Exclusive Arm [SC-264]");
-    check(root.command(AppCommands::Undo), "undo Arm Selected Tracks");
-    root.frame();
-    check(!states().at(3).armed && states().at(4).armed && states().at(5).armed,
-          "one Undo restores all three arm states [SC-264]");
-    check(peer && peer->handleKeyPress(c) && peer->handleKeyPress(c) &&
-              !states().at(3).armed && !states().at(4).armed && document->sessionState().selection() == pair,
+    check(head() == beforeRename && peer && peer->handleKeyPress(c) && !states().at(3).armed && !states().at(4).armed &&
+              document->sessionState().selection() == pair && head() == beforeRename,
           "C toggles the selected tracks together and keeps their selection [SC-264]");
 
     root.transport.keyboard.setToggleState(true, juce::dontSendNotification);
@@ -22363,6 +22606,12 @@ void recordWaitsForPlay(AppCommands &commands, settings::AppSettings &settings, 
     root.recording = [&] { return document->recording(); };
     root.setSize(1440, 900);
     root.frame();
+    const auto trackName = [&] {
+        return document->store().db().execAndGet("SELECT name FROM tracks WHERE id=4").getString();
+    };
+    const auto originalName = trackName();
+    check(root.submitEdit("track.rename", {{"id", 4}, {"name", "Waiting Record"}}, "Rename Track"),
+          "SC-258: seed an Undo step before arming for recording");
     check(root.armTrack(4, false) && root.setCountIn(1), "arm an audio track and set a one-bar Count-In");
 
     std::array<float, 64> left{}, right{}, outL{}, outR{};
@@ -22395,10 +22644,12 @@ void recordWaitsForPlay(AppCommands &commands, settings::AppSettings &settings, 
     block();
     check(starts == 0 && record.getToggleState() && !document->recording() && !mailbox.desiredPlaying(),
           "with the setting off, F9 only lights Record and doesn't prepare capture or play");
-    check(root.canUndo(false) && root.command(AppCommands::Undo) && !document->recordStates().at(4).armed,
-          "SC-258: Undo still takes back track Arm while Record is waiting for Play");
-    check(root.canUndo(true) && root.command(AppCommands::Redo) && document->recordStates().at(4).armed,
-          "SC-258: Redo still restores Arm while Record is waiting for Play");
+    check(root.canUndo(false) && root.command(AppCommands::Undo) && trackName() == originalName &&
+              document->recordStates().at(4).armed,
+          "SC-258: Undo takes back the edit and preserves Arm while Record is waiting for Play");
+    check(root.canUndo(true) && root.command(AppCommands::Redo) && trackName() == "Waiting Record" &&
+              document->recordStates().at(4).armed,
+          "SC-258: Redo restores the edit and preserves Arm while Record is waiting for Play");
     block();
     check(starts == 0 && record.getToggleState() && !mailbox.desiredPlaying(),
           "SC-258: Undo and Redo preserve waiting Record without starting capture or playback");
@@ -22734,7 +22985,7 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
     three->arm.onClick();
     frame();
     check(states().at(4).armed && three->arm.getToggleState() && root.error().empty(),
-          "a click on 3 Audio's Arm arms it (track.setArm), lit from the rows [P:recording#2]");
+          "a click on 3 Audio's Arm arms it and lights the switch [P:recording#2]");
     midi->arm.onClick();
     frame();
     check(states().at(3).armed && !states().at(4).armed && midi->arm.getToggleState() && !three->arm.getToggleState(),
@@ -23001,7 +23252,7 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
                   root.error().find("MIDI") != std::string::npos,
               "SC-27: loop recording explains why it cannot start with an armed MIDI track");
         OpRequest disarm;
-        disarm.opType = "track.setArm";
+        disarm.opType = "session.setTrackArm";
         disarm.payload = {{"id", 3}, {"armed", false}};
         check(document->ops().submit(disarm).ok && document->synchronise(), "disarm MIDI for the loop take");
         frame();
@@ -23281,6 +23532,14 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
           "outside the application it says where it runs");
     std::optional<ExportChoices> asked;
     root.exportAudio = [&](const ExportChoices &c) { asked = c; };
+    root.setEnabled(false); // ownership temporarily belongs to the render progress window
+    const auto transportBefore = document->mailbox().desiredPlaying();
+    const bool directExport = root.command(AppCommands::ExportAudio);
+    const bool directPlay = root.command(AppCommands::PlayStop);
+    commands.key(exportKey, root); // command keys also enter from detached windows
+    check(!directExport && !directPlay && !asked && document->mailbox().desiredPlaying() == transportBefore,
+          "audio export ownership blocks commands and shortcuts from the disabled project window");
+    root.setEnabled(true);
     // R36: leave the loop off and place the insert marker beyond a song longer than its brace.
     const auto songLength = 11 * textproj::kWhole;
     OpRequest clip;
@@ -23457,7 +23716,9 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
     progress.wavProgress = [&](render::JobId, double fraction) {
         page.showProgress(fraction);
         sawWork = sawWork || (fraction > 0 && fraction < 1);
-        disabledWhileRendering = disabledWhileRendering && !page.exportButton.isEnabled();
+        disabledWhileRendering = disabledWhileRendering && !page.exportButton.isEnabled() &&
+                                 !page.renderedTrack.isEnabled() && !page.length.isEnabled() &&
+                                 !page.sampleRate.isEnabled() && page.cancelButton.isEnabled();
     };
     const auto result = render::renderWav(job, {}, progress);
     if (result.state != render::JobState::Completed)
@@ -23465,9 +23726,17 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
     check(result.state == render::JobState::Completed && result.output == dir / "Song {mix}.wav" &&
               std::filesystem::exists(result.output) && result.framesWritten == static_cast<std::uint64_t>(expected),
           "the renderer writes the chosen file, the whole range [P:export#3]");
+    int cancelRequests = 0;
+    page.onCancel = [&] { ++cancelRequests; page.showCancelling(); };
+    page.cancelButton.onClick();
+    page.showProgress(0.9); // one last report can already be queued when Cancel is pressed
+    page.cancelButton.onClick();
+    check(cancelRequests == 1 && !page.cancelButton.isEnabled() && !page.exportButton.isEnabled(),
+          "Cancel locks the page until the in-flight render has actually finished");
     page.showDone("Exported.");
-    check(sawWork && disabledWhileRendering && page.exportButton.isEnabled(),
-          "render work updates the Export page and completion enables Export again");
+    check(sawWork && disabledWhileRendering && page.exportButton.isEnabled() && page.length.isEnabled() &&
+              page.cancelButton.isEnabled(),
+          "render work locks the Export choices but keeps Cancel active until completion");
     {
         ExportInterruption interruption;
         int proceeded = 0;
@@ -23566,6 +23835,32 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
         showFile.onClick();
         check(!showFile.isVisible() && reveals == 1 && root.status.messageText() == "The exported file is no longer on disk.",
               "SC-470: a removed file clears the action and shows why");
+
+        root.status.setTrackRenderProgress(juce::String::fromUTF8("Freeze Track · Rendering 50%"), true);
+        check(root.status.cancelTrackRender.isVisible() && root.status.cancelTrackRender.isEnabled() && root.isEnabled(),
+              "background Freeze offers Cancel while the project window remains usable");
+        root.status.setTrackRenderProgress(juce::String::fromUTF8("Freeze Track · Cancelling…"), false);
+        check(root.status.cancelTrackRender.isVisible() && !root.status.cancelTrackRender.isEnabled(),
+              "a background Cancel retains progress until its worker finishes");
+        root.status.setTrackRenderProgress({}, false);
+        check(!root.status.cancelTrackRender.isVisible(), "background completion clears Cancel");
+
+        auto modalPage = std::make_unique<ExportPage>(page.choices(), std::vector<ExportTrack>{{0, "Main"}},
+                                                      root.reader().meters());
+        auto &progressPage = *modalPage;
+        AudioExportWindow progressWindow(std::move(modalPage), &root, false);
+        int closeRequests = 0;
+        progressWindow.onClose = [&] { ++closeRequests; progressPage.showCancelling(); };
+        progressWindow.setVisible(true);
+        progressPage.showProgress(0.3);
+        progressWindow.enterModalState(false);
+        check(root.isCurrentlyBlockedByAnotherModalComponent() && progressWindow.isCurrentlyModal(),
+              "the foreground export window owns input across the project window");
+        check(progressWindow.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && closeRequests == 1 &&
+                  progressWindow.isVisible() && !progressPage.cancelButton.isEnabled(),
+              "Escape requests cancellation and leaves progress visible during cleanup");
+        progressWindow.exitModalState(0);
+        check(!root.isCurrentlyBlockedByAnotherModalComponent(), "cleanup returns input to the project window");
     }
     document->release();
 }
@@ -30846,6 +31141,11 @@ int main(int argc, char **argv) {
         fixture();
         std::fprintf(stderr, "[shell] end %s\n", name);
     };
+    if (argc == 2 && std::string(argv[1]) == "--audio-export-ui-only") {
+        exportPage(commands, temp.path());
+        std::printf("%d checks, %d failures (audio export UI)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--appearance-settings-only") {
         appearanceSettingsView(settings, commands, temp.path());
         settingsInfoView(temp.path());
@@ -34922,7 +35222,7 @@ int main(int argc, char **argv) {
     trace("colorCabTile", [&] { colorCabTile(commands, temp.path()); });
     trace("oneShotTile", [&] { oneShotTile(commands, temp.path()); });
     trace("rangeSelection", [&] { rangeSelection(commands, temp.path()); });
-    trace("dragTimeSelection", [&] { dragTimeSelection(commands, temp.path()); });
+    trace("dragTimeSelection", [&] { dragTimeSelection(commands, settings, temp.path()); });
     trace("selectionDurationAcrossTempo", [&] { selectionDurationAcrossTempo(commands, temp.path()); });
     trace("clipToTrack", [&] { clipToTrack(commands, temp.path()); });
     trace("clipCopyDrag", [&] { clipCopyDrag(commands, temp.path()); });
@@ -34952,6 +35252,8 @@ int main(int argc, char **argv) {
     trace("agentSettingsAvailability", [&] { agentSettingsAvailability(temp.path()); });
     trace("settingsAvailabilityAndTestTone", [&] { settingsAvailabilityAndTestTone(temp.path()); });
     trace("undoHistoryWindow", [&] { undoHistoryWindow(commands, temp.path()); });
+    trace("undoHistoryKeptRedo", undoHistoryKeptRedo);
+    trace("undoHistoryBudgetChoices", undoHistoryBudgetChoices);
     trace("restoreReopenedProject", [&] { restoreReopenedProject(commands, temp.path()); });
     trace("snapshotVersions", [&] { snapshotVersions(commands, temp.path()); });
     trace("undoHistoryReopenedProject", [&] { undoHistoryReopenedProject(commands, temp.path()); });
@@ -34968,6 +35270,7 @@ int main(int argc, char **argv) {
     trace("showcase", [&] { showcase(commands, temp.path()); });
     trace("returnInGroup", [&] { returnInGroup(commands, temp.path()); });
     trace("loopMetronome", [&] { loopMetronome(commands, settings, temp.path()); });
+    trace("arrangementBraceHistory", [&] { arrangementBraceHistory(commands, temp.path()); });
     trace("insertMarkerRevealsPosition", [&] { insertMarkerRevealsPosition(commands, temp.path()); });
     trace("locators", [&] { locators(commands, temp.path()); });
     trace("windowPlaces", [&] { windowPlaces(temp.path()); });

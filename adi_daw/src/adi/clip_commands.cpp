@@ -13,6 +13,7 @@
 #include "adi/note_stream_detail.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
+#include "adi/transport_settings.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <algorithm>
@@ -881,6 +882,40 @@ PreparedEdit prepareReverse(Store& store,std::span<const std::int64_t> clipIds,
     return result;
 }
 namespace {
+struct TimeEditLoop {
+    Payload stored, region;
+    std::int64_t start, end;
+};
+
+std::optional<TimeEditLoop> captureTimeEditLoop(Store &store) {
+    SQLite::Statement row(store.db(), "SELECT value FROM session_state WHERE key='transport.loop'");
+    if (row.executeStep()) {
+        auto stored = row.getColumn(0).getString();
+        auto region = Payload::parse(stored);
+        const auto start = detail::signedInteger(region.at("start"));
+        const auto end = detail::signedInteger(region.at("end"));
+        if (!region.at("on").is_boolean() || start < 0 || end <= start)
+            throw std::runtime_error("stored loop region is invalid");
+        return TimeEditLoop{std::move(stored), std::move(region), start, end};
+    }
+    const auto settings = readTransportSettings(store);
+    if (!settings.loopEnabled && !settings.punchIn && !settings.punchOut) return std::nullopt;
+    const auto start = settings.loopStartTicks, end = settings.loopEndTicks;
+    // Moving the active default authors a brace without changing the separate switches.
+    return TimeEditLoop{nullptr, {{"on", false}, {"start", start}, {"end", end}}, start, end};
+}
+
+void attachTimeEditLoop(PreparedEdit &result, Payload change, const char *label) {
+    if (result.requests.empty()) {
+        OpRequest request;
+        request.opType = "arranger.splice";
+        request.payload = {{"id", 0}, {"changes", Payload::array()}};
+        request.label = label;
+        result.requests.push_back(std::move(request));
+    }
+    result.requests.front().payload["loop"] = std::move(change);
+}
+
 PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t ticks,double referenceRate,
                               std::optional<std::int64_t> exactNanos,bool keepMeterAtStart=false) {
     PreparedEdit result;
@@ -952,20 +987,11 @@ PreparedEdit prepareInsertion(Store& store,std::int64_t atTicks,std::int64_t tic
             (*project)["length_ticks"]=edit::addTime(detail::signedInteger(project->at("length_ticks")),ticks);plan.set("project",1,project);
         }
         packet(store,result,"arranger.splice","Insert Silence",0,plan);
-        SQLite::Statement loop(db,"SELECT value FROM session_state WHERE key='transport.loop'");
-        if(loop.executeStep()) {
-            const auto before=loop.getColumn(0).getString();auto value=Payload::parse(before);
-            const auto first=detail::signedInteger(value.at("start")),last=detail::signedInteger(value.at("end"));
-            if(!value.at("on").is_boolean() || first<0 || last<=first)throw std::runtime_error("stored loop region is invalid");
-            if(first>=atTicks)value["start"]=edit::addTime(first,ticks);
-            if(last>atTicks || first>=atTicks)value["end"]=edit::addTime(last,ticks);
-            if(value!=Payload::parse(before)) {
-                if(result.requests.empty()) {
-                    OpRequest request;request.opType="arranger.splice";request.payload={{"id",0},{"changes",Payload::array()}};
-                    request.label="Insert Silence";result.requests.push_back(std::move(request));
-                }
-                result.requests[0].payload["loop"]={{"before",before},{"after",value.dump()}};
-            }
+        if (const auto loop = captureTimeEditLoop(store); loop && atTicks < loop->end) {
+            auto region = loop->region;
+            if (atTicks <= loop->start) region["start"] = edit::addTime(loop->start, ticks);
+            region["end"] = edit::addTime(loop->end, ticks);
+            attachTimeEditLoop(result, {{"before", loop->stored}, {"after", region.dump()}}, "Insert Silence");
         }
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
@@ -1087,24 +1113,22 @@ PreparedEdit prepareDeleteTime(Store& store,std::int64_t beginTicks,std::int64_t
             (*project)["length_ticks"]=collapse(detail::signedInteger(project->at("length_ticks")),beginTicks,endTicks);plan.set("project",1,project);
         }
         packet(store,result,"arranger.splice","Delete Time",0,plan);
-        SQLite::Statement loop(db,"SELECT value FROM session_state WHERE key='transport.loop'");
-        if(loop.executeStep()) {
-            const auto before=loop.getColumn(0).getString();auto value=Payload::parse(before);
-            const auto first=detail::signedInteger(value.at("start")),last=detail::signedInteger(value.at("end"));
-            if(!value.at("on").is_boolean() || first<0 || last<=first)throw std::runtime_error("stored loop region is invalid");
-            const auto mappedFirst=collapse(first,beginTicks,endTicks),mappedLast=collapse(last,beginTicks,endTicks);
-            value["start"]=mappedFirst;value["end"]=mappedLast;
-            if(mappedLast<=mappedFirst) {
-                // Until measured against Live: disable a fully removed loop,
-                // retaining a positive bracket so it can be enabled again.
-                value["on"]=false;value["end"]=edit::addTime(mappedFirst,last-first);
-            }
-            if(value!=Payload::parse(before)) {
-                if(result.requests.empty()) {
-                    OpRequest request;request.opType="arranger.splice";request.payload={{"id",0},{"changes",Payload::array()}};
-                    request.label="Delete Time";result.requests.push_back(std::move(request));
-                }
-                result.requests[0].payload["loop"]={{"before",before},{"after",value.dump()}};
+        if (const auto loop = captureTimeEditLoop(store)) {
+            const auto start = collapse(loop->start, beginTicks, endTicks);
+            const auto end = collapse(loop->end, beginTicks, endTicks);
+            const bool removed = end <= start;
+            auto region = loop->region;
+            region["start"] = start;
+            region["end"] = removed ? edit::addTime(start, loop->end - loop->start) : end;
+            if (region != loop->region)
+                attachTimeEditLoop(result, {{"before", loop->stored}, {"after", region.dump()}}, "Delete Time");
+            if (removed) {
+                // Keep the existing positive brace and disable the switch only on the original edit.
+                OpRequest disable;
+                disable.opType = "transport.setLoopEnabled";
+                disable.payload = {{"on", false}};
+                disable.label = "Delete Time";
+                result.requests.push_back(std::move(disable));
             }
         }
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
@@ -1490,7 +1514,7 @@ PreparedEdit preparePasteRange(Store& store,const RangeCopy& copy,const std::vec
             createImage(plan,image);
         }
         packet(store,result,"arranger.splice",insertTime?"Paste Time":"Paste Material",0,plan);
-        if(insertedLoop && !result.requests.empty())result.requests[0].payload["loop"]=*insertedLoop;
+        if (insertedLoop) attachTimeEditLoop(result, std::move(*insertedLoop), "Paste Time");
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }
@@ -1851,7 +1875,7 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
             (*project)["length_ticks"]=endTicks;plan.set("project",1,project);
         }
         packet(store,result,"arranger.splice","Paste Time",0,plan);
-        if(loop && !result.requests.empty())result.requests[0].payload["loop"]=*loop;
+        if (loop) attachTimeEditLoop(result, std::move(*loop), "Paste Time");
     } catch(const std::exception& exception){result.ok=false;result.error=exception.what();}
     return result;
 }

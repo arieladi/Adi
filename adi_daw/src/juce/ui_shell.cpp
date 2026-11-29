@@ -1300,8 +1300,12 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     if (active_ && (active_->mixViewPanel.stack.hasToolbarFocus() || active_->mixViewPanel.hasAnalyzerControlFocus() ||
                     active_->mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
         info.setActive(false);
+    if (active_ && !active_->isEnabled())
+        info.setActive(false);
 }
 bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, bool allowComputerMidi) {
+    if (!root.isEnabled())
+        return true;
     activate(root);
     const auto *mappings = manager.getKeyMappings();
     if (root.browser.list.hasKeyboardFocus(true)) {
@@ -1447,6 +1451,8 @@ StatusBar::StatusBar(AdiRootComponent &root) : root_(root) {
         else
             file.revealToUser();
     };
+    addChildComponent(cancelTrackRender);
+    cancelTrackRender.setTitle("Cancel Track Render");
 }
 void StatusBar::setAudioDeviceProblem(juce::String problem) {
     audioDeviceProblem_ = std::move(problem);
@@ -1507,6 +1513,10 @@ void StatusBar::resized() {
     auto actions = messageField().withY(11).withHeight(16).reduced(4, 0);
     if (showExportedFile.isVisible()) {
         showExportedFile.setBounds(actions.removeFromRight(64));
+        actions.removeFromRight(4);
+    }
+    if (cancelTrackRender.isVisible()) {
+        cancelTrackRender.setBounds(actions.removeFromRight(64));
         actions.removeFromRight(4);
     }
     const bool showAudio = audioSettings.isVisible(), showIssues = playbackIssues.isVisible();
@@ -1575,6 +1585,17 @@ void StatusBar::finishExport(std::string message, std::filesystem::path output) 
     setExportProgress(std::nullopt);
     setExportedFile(std::move(output));
     root_.say(std::move(message));
+}
+void StatusBar::setTrackRenderProgress(juce::String text, bool canCancel) {
+    if (trackRenderProgress_ == text && cancelTrackRender.isEnabled() == canCancel)
+        return;
+    const bool relayout = trackRenderProgress_.isEmpty() != text.isEmpty();
+    trackRenderProgress_ = std::move(text);
+    cancelTrackRender.setVisible(trackRenderProgress_.isNotEmpty());
+    cancelTrackRender.setEnabled(canCancel);
+    if (relayout)
+        resized();
+    repaint();
 }
 void StatusBar::setExportedFile(std::filesystem::path output) {
     if (!output.is_absolute())
@@ -1655,10 +1676,14 @@ void StatusBar::paint(juce::Graphics &g) {
     g.setFont(look::font(look::fontHeading));
     const auto actionWidth = (audioSettings.isVisible() ? audioSettings.getWidth() + 4 : 0) +
                              (playbackIssues.isVisible() ? playbackIssues.getWidth() + 4 : 0) +
-                             (showExportedFile.isVisible() ? showExportedFile.getWidth() + 4 : 0);
+                             (showExportedFile.isVisible() ? showExportedFile.getWidth() + 4 : 0) +
+                             (cancelTrackRender.isVisible() ? cancelTrackRender.getWidth() + 4 : 0);
     auto textArea = message.reduced(8, 0).withTrimmedRight(actionWidth);
     if (exportProgressText_.isNotEmpty())
         g.drawText(exportProgressText_, textArea.removeFromLeft(128), juce::Justification::centredLeft);
+    if (trackRenderProgress_.isNotEmpty())
+        g.drawText(trackRenderProgress_, textArea.removeFromLeft(std::max(250, textArea.getWidth() / 2)),
+                   juce::Justification::centredLeft);
     g.drawText(messageText(), textArea, juce::Justification::centredLeft);
     // The selected track's name, as Live shows it at the right.
     const auto rows = root_.arrangement.geometry.rows(root_.reader());
@@ -1713,6 +1738,21 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     };
     undoHistory.restoreOpening = [this] { return restoreHistoryHead(undoHistory.openingHead); };
     if (!submitter_.store().readOnly()) {
+        undoHistory.dropBranch = [this](std::int64_t id) {
+            const auto result = History(submitter_.store()).dropBranch(id);
+            if (!result.ok)
+                return fail(result.error);
+            say({});
+            commands_.manager.commandStatusChanged();
+            return true;
+        };
+        undoHistory.restoreKeptRedo = [this](std::int64_t id) {
+            return restoreHistory([this, id] {
+                return History(submitter_.store()).restoreKeptRedo(id);
+            }, [this, id] {
+                return restoreStoredHistory && restoreStoredHistory(HistoryKeptRedoTarget{id});
+            });
+        };
         undoHistory.revertSnapshot = [this](std::int64_t id) {
             return restoreHistory([this, id] {
                 return submitter_.revertSnapshot(id, juce::Time::currentTimeMillis() * 1000);
@@ -2136,6 +2176,8 @@ bool AdiRootComponent::locate(std::int64_t tick, bool fromInsertMarker) {
 }
 bool AdiRootComponent::playFrom(std::int64_t tick) {
     const bool start = !mailbox_.desiredPlaying();
+    if (start && mailbox_.playbackBlocked())
+        return fail("Wait for the background render before starting playback.");
     if (!mailbox_.hasRoom(start ? 2 : 1))
         return fail("Transport command queue is full");
     if (start) {
@@ -2155,8 +2197,8 @@ bool AdiRootComponent::playFrom(std::int64_t tick) {
             stopRecording();
         return fail("The project has no tempo map to locate in.");
     }
-    if (start)
-        mailbox_.post(TransportMailbox::Command::Play);
+    if (start && !mailbox_.post(TransportMailbox::Command::Play))
+        return fail("Playback could not start while the background render is running.");
     if (!requestedRecording || recordingFromHere)
         error_.clear();
     dirty_.mark(DirtySet::Transport | DirtySet::Status);
@@ -2482,6 +2524,8 @@ void AdiRootComponent::paintOverChildren(juce::Graphics &g) {
     }
 }
 bool AdiRootComponent::keyPressed(const juce::KeyPress &key) {
+    if (!isEnabled())
+        return true;
     // SC-377: Esc stops a drop whose files are still being read.
     if (capturing_ && key == juce::KeyPress(juce::KeyPress::escapeKey) && cancelCapture) {
         cancelCapture();
@@ -4778,7 +4822,7 @@ bool AdiRootComponent::toggleArm(std::optional<std::int64_t> clicked, bool add) 
     }
     if (!submitEdits(std::move(edit.ops)))
         return false;
-    // Publish after submission so Undo restores the selection from before the Arm click.
+    // An explicit Arm click also reveals its track without moving the insert marker.
     if (clicked && !::adi::ui::recordState(states, anchor).armed && selection.track != anchor) {
         if (const auto found = std::find(selected.begin(), selected.end(), anchor); found != selected.end())
             selected.erase(found);
@@ -4989,6 +5033,8 @@ bool AdiRootComponent::toggleRecord(bool alternate) {
         return true;
     }
     const bool rolling = mailbox_.desiredPlaying();
+    if (mailbox_.playbackBlocked())
+        return fail("Wait for the background render before recording.");
     if (!rolling && commands_.startPlaybackWithRecord() == alternate) {
         setRecordPending(true);
         return true;
@@ -5927,15 +5973,15 @@ bool AdiRootComponent::restoreHistoryHead(std::optional<std::int64_t> head) {
     });
 }
 bool AdiRootComponent::restoreStep(std::int64_t txnId) {
-    return restoreHistory([this, txnId] { return submitter_.restore(txnId); }, [this, txnId] {
-        if (!restoreStoredHistory)
-            return false;
-        const auto timeline = submitter_.timeline();
-        const auto step = std::find_if(timeline.steps.begin(), timeline.steps.end(), [txnId](const auto &entry) {
-            return entry.step.txnId == txnId;
-        });
-        return step != timeline.steps.end() && restoreStoredHistory(HistoryHeadTarget{step->step.lastSeq});
+    const auto timeline = submitter_.timeline();
+    if (!timeline.error.empty())
+        return fail(timeline.error);
+    const auto step = std::find_if(timeline.steps.begin(), timeline.steps.end(), [txnId](const auto &entry) {
+        return entry.step.txnId == txnId;
     });
+    if (step == timeline.steps.end())
+        return fail("That step is no longer in the history.");
+    return restoreHistoryHead(step->step.lastSeq);
 }
 bool AdiRootComponent::restoreHistory(const std::function<History::Result()> &restore,
                                      const std::function<bool()> &reload) {
@@ -5965,6 +6011,7 @@ bool AdiRootComponent::submitTransport(LoopEdit edit) {
         return fail(result.error);
     if (afterEdit)
         afterEdit();
+    commands_.manager.commandStatusChanged();
     error_.clear();
     dirty_.mark(DirtySet::All);
     return true;
@@ -6555,6 +6602,8 @@ juce::File AdiRootComponent::writeKeyboardReference() const {
     return file.replaceWithText(html, false, false, "\n") ? file : juce::File();
 }
 bool AdiRootComponent::command(int id) {
+    if (!isEnabled())
+        return false;
     if ((mixViewPanel.stack.hasToolbarFocus() || mixViewPanel.hasAnalyzerControlFocus() ||
          mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
         return false;
@@ -6664,6 +6713,8 @@ bool AdiRootComponent::command(int id) {
         const bool rewind = id == AppCommands::Stop && !wasPlaying;
         const bool play = id != AppCommands::Stop && !wasPlaying;
         const bool fromMarker = play && id == AppCommands::PlayStop;
+        if (play && mailbox_.playbackBlocked())
+            return fail("Wait for the background render before starting playback.");
         // Stop clears a waiting request even if the driver cannot accept another command.
         if (!play) {
             setRecordPending(false);
@@ -6696,7 +6747,8 @@ bool AdiRootComponent::command(int id) {
             locate(timeSelection ? std::min(sel.start, sel.end) : sel.insert);
         }
         using Command = TransportMailbox::Command;
-        mailbox_.post(!play ? Command::Stop : fromMarker ? Command::Play : Command::Continue);
+        if (!mailbox_.post(!play ? Command::Stop : fromMarker ? Command::Play : Command::Continue))
+            return fail("The transport could not accept the command.");
         if (rewind)
             arrangement.showInsertMarkerAt(0);
         break;
@@ -6764,6 +6816,13 @@ bool AdiRootComponent::command(int id) {
         if (settleEdits && !settleEdits())
             return false;
         const auto result = id == AppCommands::Undo ? submitter_.undo() : submitter_.redo();
+        if (result.sessionReloadRequired && restoreStoredHistory) {
+            const bool undo = id == AppCommands::Undo;
+            const auto step = undo ? submitter_.nextUndo() : submitter_.nextRedo();
+            const auto direction = undo ? HistoryDirection::Undo : HistoryDirection::Redo;
+            if (step && restoreStoredHistory(HistoryStepTarget{direction, step->txnId}))
+                return true;
+        }
         if (!result.ok)
             return fail(result.error);
         commands_.manager.commandStatusChanged();
@@ -7569,6 +7628,8 @@ void followTooltips(juce::Component &window, const AppCommands &commands,
     }
 }
 bool AdiWindow::keyPressed(const juce::KeyPress &key, juce::Component *) {
+    if (!root_->isEnabled())
+        return true;
 #if !JUCE_MAC
     // Alt and a menu's first letter opens it (§42.28); JUCE's menus then take the arrows,
     // to move through a menu and on to its neighbours, and Enter.

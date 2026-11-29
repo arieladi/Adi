@@ -32,6 +32,7 @@
 #include <limits>
 #include <cmath>
 #include <cstddef>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -353,6 +354,7 @@ struct Session::PendingLoad {
     std::uint64_t sequence = 0;
     std::vector<std::size_t> deviceRows;
     std::size_t next = 0;
+    bool borrowedSnapshot = false;
     bool failed = false;
 };
 
@@ -699,7 +701,19 @@ void Session::resolveOne(const Store& store, const rows::Device& row,
         rq.exporting = spec_.exporting;
         rq.offline = spec_.offline || spec_.exporting;
         rq.project = &store;
-        inst = loader_(rq, err);
+        if (spec_.exporting) {
+            // SC-479: the export's second set of plug-ins and samples may not
+            // fit beside the playing one. The export then stops and names the
+            // device, instead of ending with an allocator's word or leaving
+            // the device out of the file.
+            try {
+                inst = loader_(rq, err);
+            } catch (const std::bad_alloc &) {
+                throw std::runtime_error(e.name + ": there is not enough memory to load it for the export");
+            }
+        } else {
+            inst = loader_(rq, err);
+        }
         if (inst == nullptr && err.empty()) err = "the loader returned nothing";
     }
 
@@ -2084,6 +2098,7 @@ bool Session::readPlayback(const Store &store) {
         if (auto problem = store.essentialExtensionProblem(kSessionSchemaUserVersion); !problem.empty())
             throw std::runtime_error(problem);
         model_ = rows::readModel(store);
+        manualTrackArms_ = readManualTrackArms(db);
         transportSettings_ = readTransportSettings(store);
         cueSettings_ = readCueSettings(store);
         // A malformed/stale cache never falls back to a different live sound.
@@ -2391,17 +2406,21 @@ std::optional<bool> Session::refreshDeviceKeys(const Store& store, const std::sh
 }
 
 bool Session::load(const Store& store, DeviceLoader loader, SessionSpec spec) {
-    if (!prepareLoad(store, std::move(loader), spec, false)) return false;
+    if (!prepareLoad(store, std::move(loader), spec, LoadMode::synchronous)) return false;
     while (pendingLoad_->next < pendingLoad_->deviceRows.size())
         if (!loadNextDevice(store)) return false;
     return finishLoad(store);
 }
 
 bool Session::beginLoad(const Store& store, DeviceLoader loader, SessionSpec spec) {
-    return prepareLoad(store, std::move(loader), spec, true);
+    return prepareLoad(store, std::move(loader), spec, LoadMode::current);
 }
 
-bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec spec, bool staged) {
+bool Session::beginLoadFromSnapshot(const Store& store, DeviceLoader loader, SessionSpec spec) {
+    return prepareLoad(store, std::move(loader), spec, LoadMode::borrowedSnapshot);
+}
+
+bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec spec, LoadMode mode) {
     if(audio::onAudioThread)return false;
     error_.clear();
     if (loaded_ || pendingLoad_) {
@@ -2415,6 +2434,11 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
     if(spec.externalTempoBpm && (!spec.performanceState || !std::isfinite(*spec.externalTempoBpm) ||
        *spec.externalTempoBpm<20 || *spec.externalTempoBpm>999)) {
         error_="external tempo needs a performance generation and finite 20..999 BPM";
+        return false;
+    }
+    const bool borrowedSnapshot = mode == LoadMode::borrowedSnapshot;
+    if (borrowedSnapshot && (!store.readOnly() || sqlite3_get_autocommit(store.db().getHandle()) != 0)) {
+        error_ = "offline loading needs a read-only project snapshot transaction";
         return false;
     }
     if (spec.launchAudio && spec.performanceState && !spec.exporting) {
@@ -2437,8 +2461,8 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
     // A staged open may yield to another owner turn. Synchronous load uses
     // the coherent playback image read in readPlayback, including a caller's
     // pinned transaction when present.
-    const auto revision = staged ? gesture::detail::storeWriteStamp(store) : std::nullopt;
-    if (staged && !revision) {
+    const auto revision = mode == LoadMode::current ? gesture::detail::storeWriteStamp(store) : std::nullopt;
+    if (mode == LoadMode::current && !revision) {
         error_ = "cannot capture the project revision for opening";
         return false;
     }
@@ -2465,6 +2489,7 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
     pending->owner = std::this_thread::get_id();
     pending->stamp = revision;
     pending->sequence = sequence;
+    pending->borrowedSnapshot = borrowedSnapshot;
     pending->deviceRows.reserve(model_.devices.size());
     for (std::size_t index = 0; index < model_.devices.size(); ++index)
         if (!parkedDevice(model_.devices[index])) pending->deviceRows.push_back(index);
@@ -2494,6 +2519,11 @@ bool Session::checkLoadRevision(const Store& store) {
     }
     auto& pending = *pendingLoad_;
     if (pending.owner != std::this_thread::get_id() || pending.failed) return false;
+    if (pending.borrowedSnapshot && sqlite3_get_autocommit(store.db().getHandle()) != 0) {
+        pending.failed = true;
+        error_ = "the offline project snapshot ended during loading";
+        return false;
+    }
     if (pending.store != &store || !appliedSource_.sameConnection(adi::appliedSource(store)) ||
         (pending.stamp && (appliedSource_.sequence() != pending.sequence ||
                            gesture::detail::storeWriteStamp(store) != pending.stamp))) {
@@ -2509,8 +2539,8 @@ bool Session::loadNextDevice(const Store& store) {
     auto& pending = *pendingLoad_;
     if (pending.next == pending.deviceRows.size()) return true;
     try {
-        // SDK construction and state restoration stay on the owner. Leave
-        // no SQLite transaction open across a yield between devices.
+        // SDK construction and state restoration stay on the owner. Only
+        // offline loads hold a caller-owned read transaction across turns.
         resolveOne(store, model_.devices[pending.deviceRows[pending.next]]);
         if (!checkLoadRevision(store)) return false;
         ++pending.next;
