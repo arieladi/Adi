@@ -197,12 +197,13 @@ juce::AccessibilityRole componentRole(const juce::Component &component, const ju
 Json describe(const UiControl::Window &window, const Element &element) {
     auto &component = *element.component;
     auto *access = component.getAccessibilityHandler();
+    const auto &lookAndFeel = component.getLookAndFeel();
     Json description{
         {"id", element.id}, {"title", element.title}, {"type", componentType(typeid(component))},
         {"role", roleName(componentRole(component, access))}, {"bounds", rect(bounds(window, component))},
         {"visible", component.isShowing()}, {"enabled", component.isEnabled()},
         {"focused", component.hasKeyboardFocus(false)},
-        {"lookAndFeel", componentType(typeid(component.getLookAndFeel()))}, {"font", fontOf(component)}};
+        {"lookAndFeel", componentType(typeid(lookAndFeel))}, {"font", fontOf(component)}};
     if (auto *value = access ? access->getValueInterface() : nullptr)
         description["value"] = value->getCurrentValueAsString().toStdString();
     return description;
