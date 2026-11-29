@@ -4,15 +4,12 @@
 #include "adi/builtin_catalog.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
-#include "adi/dsp/oneshot.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/history.hpp"
+#include "adi/media/blake3.hpp"
 #include "adi/store.hpp"
 #include "juce/builtin_host.hpp"
 #include "juce/builtin_samples.hpp"
-#if ADI_WITH_PD
-#include "adi/pd_builtins/oneshot_sample.hpp"
-#endif
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
 #include <bit>
@@ -43,8 +40,8 @@ void check(bool ok,const char* text){++checks;if(!ok){++failures;std::printf("FA
 void writeSample(const std::filesystem::path& path) {
     std::vector<float> silence(256);audio::WavWriter writer(path,48000,1,audio::WavFormat::Float32);writer.write(silence.data(),256);writer.close();
 }
-std::unique_ptr<DeviceInstance> load() {
-    rows::PluginRef ref;ref.format="internal";ref.uid="org.adidaw.builtin.color-cab";
+std::unique_ptr<DeviceInstance> load(const char* uid="org.adidaw.builtin.color-cab") {
+    rows::PluginRef ref;ref.format="internal";ref.uid=uid;
     DeviceRequest request;request.ref=&ref;std::string error;auto result=makeBuiltinDevice(request,error);
     if(!result)throw std::runtime_error(error);
     return result;
@@ -221,24 +218,31 @@ void reverseAndCrop() {
     check(!prepareSampleReverse(*store, 999, 1, 48000, 10).ok, "a missing device refuses");
     // SC-482: slices placed by hand. Key 36 plays from 0, 37 from the first
     // marker; on the ramp a slice's first output sample is its frame / 400.
-    const auto playKey = [&](int key) {
-        // store->db(), not db: the project is closed and opened again below.
+    const auto stateHash = [&](const char* role) {
         SQLite::Statement row(store->db(),
-                              "SELECT state_hash FROM plugin_state WHERE device_id=? AND stream_role='sample:1'");
+                              "SELECT state_hash FROM plugin_state WHERE device_id=? AND stream_role=?");
         row.bind(1, device);
-        if (!row.executeStep()) return -1.f;
-        const auto blob = store->getStateBlob(row.getColumn(0).getString());
+        row.bind(2, role);
+        return row.executeStep() ? row.getColumn(0).getString() : std::string{};
+    };
+    const auto storedBytes = [&](const char* role) {
+        const auto blob = store->getStateBlob(stateHash(role));
         std::vector<std::uint8_t> bytes;
-        for (const auto b : *blob) bytes.push_back(static_cast<std::uint8_t>(b));
-        auto restored = restoreBuiltinSample(Payload::from_cbor(bytes), 48000);
-        const auto* sample = dynamic_cast<const PdOneShotSample*>(restored.get());
-        if (sample == nullptr) return -1.f;
-        OneShot voice;
+        if (blob)
+            for (const auto byte : *blob) bytes.push_back(static_cast<std::uint8_t>(byte));
+        return bytes;
+    };
+    const auto markerPlayer = [&] {
+        auto voice = load("org.adidaw.builtin.oneshot");
         // Slice by Manual, Mono; no snap, filter or fade in; full level.
-        const std::array<std::pair<const char*, double>, 7> settings{{{"mode", 1.}, {"slice_by", 1.}, {"snap", 0.},
-            {"filter_on", 0.}, {"fade_in", 0.}, {"vel_to_vol", 1.}, {"volume", .5}}};
-        for (const auto& [id, value] : settings) voice.setParam(id, ParamValue::fromNormalized(value));
-        voice.prepare(48000, 64);
+        const std::array<std::pair<const char*, double>, 7> settings{{
+            {"1", 1.}, {"12", 1.}, {"8", 0.}, {"27", 0.}, {"25", 0.}, {"41", 1.}, {"18", .5}}};
+        for (const auto& [id, value] : settings)
+            check(voice->setParam(id, ParamValue::fromNormalized(value)), "OneShot marker test controls");
+        voice->prepare(48000, 64);
+        return voice;
+    };
+    const auto renderKey = [](DeviceInstance& voice, int key) {
         std::array<float, 64> left{}, right{};
         float* out[]{left.data(), right.data()};
         const Event note{0, EventType::NoteOn, 0, static_cast<std::uint16_t>(key), 1, 0, 1};
@@ -247,16 +251,86 @@ void reverseAndCrop() {
         io.channels = 2;
         io.frames = 64;
         io.events = {&note, 1};
-        voice.processPrepared(io, sample->prepared.get(), 1);
-        return left[0];
+        audio::CallbackScope callback;
+        countAllocations = true;
+        voice.process(io);
+        const auto result = left[0];
+        io.events = {};
+        for (int block = 0; block < 7; ++block) voice.process(io);
+        countAllocations = false;
+        return result;
+    };
+    const auto playKey = [&](int key) {
+        auto voice = markerPlayer();
+        const auto markers = storedBytes(kOneShotSlicesRole);
+        // Session reads sample then slices on reopen. The opposite order is
+        // covered below with the same persisted bytes.
+        if (!voice->loadState("sample:1", storedBytes("sample:1")) ||
+            (!markers.empty() && !voice->loadState(kOneShotSlicesRole, markers))) return -1.f;
+        return renderKey(*voice, key);
+    };
+    // An older project authored its markers inside the sample's PCM payload.
+    // Install that payload as the earlier writer would and open it unchanged.
+    auto legacyState = Payload::from_cbor(storedBytes("sample:1"));
+    legacyState["slices"] = std::vector<std::size_t>{60};
+    auto legacyBytes = Payload::to_cbor(legacyState);
+    const auto legacyHash = media::blake3Bytes(std::as_bytes(std::span(legacyBytes)));
+    auto legacy = prepareSampleAssignment(*store, device, 1, file, 48000, 10);
+    if (!legacyHash || !legacy.ok || legacy.blobs.empty() || legacy.requests.empty())
+        throw std::runtime_error("cannot install the legacy OneShot fixture");
+    legacy.blobs.back() = {legacyHash.hex, std::move(legacyBytes)};
+    legacy.requests.back().payload["hash"] = legacyHash.hex;
+    check(commitSampleAssignment(*store, legacy).ok && playKey(37) == .15f,
+          "a project with embedded markers still plays its saved positions");
+    const auto legacySampleHash = stateHash("sample:1");
+    auto live = markerPlayer();
+    check(live->loadState("sample:1", storedBytes("sample:1")), "live player restores legacy sample");
+    ParamOps markerReplay;
+    check(markerReplay.attach(device, *live), "OneShot's separate state role attaches to the state delivery");
+    const auto deliver = [&](const PreparedSampleAssignment& assignment) {
+        for (const auto& request : assignment.requests)
+            if (request.opType == "device.loadState")
+                markerReplay.appliedState(*store, request.payload, 0);
+    };
+    const auto undoLive = [&](int count) {
+        const auto latest = OpJournal(*store).recent(count);
+        if (!History(*store).undo().ok) return false;
+        for (const auto& op : latest)
+            if (op.opType == "device.loadState" && op.inverse)
+                markerReplay.appliedState(*store, *op.inverse, 0);
+        return true;
     };
     const std::array<std::size_t, 3> marks{300, 100, 100};
     const auto placed = prepareSampleSlices(*store, device, 1, marks);
     if (!placed.ok) std::printf("slices: %s\n", placed.error.c_str());
-    check(placed.ok && commitSampleAssignment(*store, placed).ok && History(*store).nextUndo()->label == "Edit Slices",
-          "placing slices by hand is one Undo step");
+    check(placed.ok && placed.requests.size() == 1 && placed.blobs.size() == 1 &&
+              placed.blobs.front().bytes.size() <= kOneShotSlicesMaxBytes &&
+              placed.requests.front().payload.at("role") == kOneShotSlicesRole &&
+              commitSampleAssignment(*store, placed).ok && History(*store).nextUndo()->label == "Edit Slices" &&
+              stateHash("sample:1") == legacySampleHash,
+          "placing slices stores only a compact state role, in one Undo step");
+    deliver(placed);
+    check(renderKey(*live, 37) == .25f && undoLive(1) && stateHash(kOneShotSlicesRole).empty() &&
+              renderKey(*live, 37) == .15f,
+          "undo of the first role edit restores legacy sound on the live instance");
+    check(History(*store).redo().ok, "redo restores the separate role");
+    deliver(placed);
+    check(renderKey(*live, 37) == .25f, "redo returns the new marker without rewriting its sample");
+    auto reverseOrder = markerPlayer();
+    check(reverseOrder->loadState(kOneShotSlicesRole, storedBytes(kOneShotSlicesRole)) &&
+              reverseOrder->loadState("sample:1", storedBytes("sample:1")) &&
+              renderKey(*reverseOrder, 37) == .25f,
+          "the marker role also restores before its sample");
+    auto invalid = Payload::from_cbor(storedBytes(kOneShotSlicesRole));
+    invalid["frames"] = std::vector<std::size_t>{400};
+    check(!live->loadState(kOneShotSlicesRole, Payload::to_cbor(invalid)) && renderKey(*live, 37) == .25f,
+          "an invalid live marker role leaves the previous sample and markers in force");
     check(playKey(36) == 0.f && playKey(37) == .25f && playKey(38) == .75f && playKey(39) == 0.f,
           "Slice by Manual plays the markers placed, in order, each once");
+    const auto removed = prepareSampleSlices(*store, device, 1, {});
+    check(commitSampleAssignment(*store, removed).ok && playKey(37) == 0.f &&
+              stateHash("sample:1") == legacySampleHash && History(*store).undo().ok,
+          "an explicitly empty marker role clears embedded markers without changing the sample");
     const std::array<std::size_t, 2> moved{200, 300};
     check(commitSampleAssignment(*store, prepareSampleSlices(*store, device, 1, moved)).ok && playKey(37) == .5f,
           "moving a marker moves its slice");
@@ -266,6 +340,15 @@ void reverseAndCrop() {
     const std::array<std::size_t, 1> past{400};
     check(!prepareSampleSlices(*store, device, 1, past).ok, "a marker past the sample's end refuses");
     check(History(*store).undo().ok && playKey(37) == .5f, "Undo puts the deleted marker back");
+    check(stateHash("sample:1") == legacySampleHash, "moving, deleting and Undo keep the sample blob hash");
+    const auto replacement = prepareSampleAssignment(*store, device, 1, file, 48000, 11);
+    check(commitSampleAssignment(*store, replacement).ok && stateHash(kOneShotSlicesRole).empty() &&
+              playKey(37) == 0.f && History(*store).undo().ok && playKey(37) == .5f,
+          "same-source replacement clears the role in one undo step and Undo restores markers");
+    const auto cleared = prepareSampleClear(*store, device, 1);
+    check(commitSampleAssignment(*store, cleared).ok && stateHash(kOneShotSlicesRole).empty() &&
+              playKey(36) == 0.f && History(*store).undo().ok && playKey(37) == .5f,
+          "clearing the sample clears the role in the same Undo step");
     // The parity list's test for hand-placed slices: the project closed and
     // opened again plays each key from the marker stored for it.
     store.reset();
@@ -273,6 +356,8 @@ void reverseAndCrop() {
     if (!store) throw std::runtime_error(toString(error));
     check(playKey(36) == 0.f && playKey(37) == .5f && playKey(38) == .75f && playKey(39) == 0.f,
           "the hand-placed slices play from their markers after the project is opened again");
+    check(stateHash("sample:1") == legacySampleHash && callbackAllocations == 0,
+          "reopening keeps the old PCM blob and live marker playback allocates nothing");
     // SC-482: Normalize. The ramp's loudest sample is 399/400 (either
     // channel), so Sample gain (canvas id 17, -48..24 dB) rises to
     // -20 log10(0.9975) dB; the sample and every other control stay.

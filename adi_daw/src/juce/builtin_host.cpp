@@ -110,7 +110,8 @@ public:
         // Prepare every potentially throwing sample first; the old live slot remains
         // intact if a new rate cannot be prepared.
         std::vector<std::pair<std::int32_t,std::unique_ptr<PdSampleBuffer>>> preparedSamples;
-        for(const auto& [slot,state]:sampleStates_)preparedSamples.emplace_back(slot,restoreBuiltinSample(state,rate));
+        for(const auto& [slot,state]:sampleStates_)
+            preparedSamples.emplace_back(slot,restoreBuiltinSample(state,rate,&oneShotSlices_));
         native_->prepare(rate,frames);
         if(native_->usesTypedMidi())
             typedMidi_.resize(static_cast<std::size_t>(std::max(
@@ -206,11 +207,14 @@ public:
     std::vector<std::string> stateRoles()const override {
         std::vector<std::string> roles{"state"};
         for(const auto& declaration:declarations_.samples)roles.push_back("sample:"+std::to_string(declaration.id));
+        if (hasOneShotSlices()) roles.emplace_back(kOneShotSlicesRole);
         // SC-483: what the native keeps besides parameters and samples (the Sampler's zones).
         for(const auto own:native_->stateRoles())roles.emplace_back(own);
         return roles;
     }
     std::vector<std::uint8_t> saveState(const std::string& role)const override {
+        if (hasOneShotSlices() && role==kOneShotSlicesRole)
+            return Payload::to_cbor(writeOneShotSlices(oneShotSlices_));
         if(role!="state") {
             for(const auto own:native_->stateRoles())if(own==role)return native_->saveState(own);
             for(const auto& declaration:declarations_.samples)if(role=="sample:"+std::to_string(declaration.id)) {
@@ -228,11 +232,19 @@ public:
         return Payload::to_cbor(value);
     }
     bool resetState(const std::string& role)override {
+        if (hasOneShotSlices() && role==kOneShotSlicesRole)
+            return replaceOneShotSlices({});
         // SC-483: a native's own stream with no row is its fresh value.
         for(const auto own:native_->stateRoles())if(own==role)return native_->resetState(own);
         return false;
     }
     bool loadState(const std::string& role,const std::vector<std::uint8_t>& bytes)override {
+        if (hasOneShotSlices() && role==kOneShotSlicesRole) {
+            try {
+                if (bytes.size()>kOneShotSlicesMaxBytes) return false;
+                return replaceOneShotSlices(readOneShotSlices(Payload::from_cbor(bytes)));
+            } catch (const std::exception&) { return false; }
+        }
         if(role!="state") {
             for(const auto own:native_->stateRoles())if(own==role)return native_->loadState(own,bytes);
             try {
@@ -240,7 +252,7 @@ public:
                 const auto value=Payload::from_cbor(bytes);const auto metadata=inspectBuiltinSample(value);
                 if(metadata.uid!=info_.uid || role!="sample:"+std::to_string(metadata.slot) || !samples_.has(metadata.slot))return false;
                 const double rate=prepared_?rate_:(metadata.empty || !value.contains("derived")?48000:value.at("derived").at("rate").get<double>());
-                auto prepared=restoreBuiltinSample(value,rate);
+                auto prepared=restoreBuiltinSample(value,rate,&oneShotSlices_);
                 // Allocate/copy before publication; a failed state never half-applies.
                 auto pending=sampleStates_;pending[metadata.slot]=value;
                 if(!samples_.publish(metadata.slot,std::move(prepared)))return false;
@@ -285,6 +297,27 @@ public:
         }catch(const std::exception&){return false;}
     }
 private:
+    bool hasOneShotSlices() const noexcept {
+        return info_.uid=="org.adidaw.builtin.oneshot";
+    }
+    bool replaceOneShotSlices(OneShotSlices next) {
+        if (next==oneShotSlices_) return true;
+        try {
+            // A role may arrive before its sample (for example on Undo). A
+            // different source keeps its own markers across either order.
+            const auto slot=sampleStates_.find(1);
+            if (slot!=sampleStates_.end()) {
+                const auto sample=inspectBuiltinSample(slot->second);
+                if (!sample.empty &&
+                    (sample.mediaHash==oneShotSlices_.mediaHash || sample.mediaHash==next.mediaHash)) {
+                    auto prepared=restoreBuiltinSample(slot->second,prepared_?rate_:48000,&next);
+                    if (!samples_.publish(slot->first,std::move(prepared))) return false;
+                }
+            }
+            oneShotSlices_=std::move(next);
+            return true;
+        } catch (const std::exception&) { return false; }
+    }
     std::size_t findIndex(const std::string& id)const noexcept {
         for(std::size_t i=0;i<descriptors_.size();++i)if(descriptors_[i].id==id)return i;
         return descriptors_.size();
@@ -348,6 +381,7 @@ private:
     std::vector<engine::Event> typedMidi_;
     PdSampleSlots samples_;PdSampleBlock sampleBlock_;Payload extra_=Payload::object();
     std::map<std::int32_t,Payload> sampleStates_;
+    OneShotSlices oneShotSlices_;
 };
 #endif
 }

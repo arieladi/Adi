@@ -45,7 +45,7 @@ struct PreparedSampleAssignment {
 // sample (0 is always a slice and need not be given; at most 63 more, each
 // before the last frame). Adding, moving and deleting a marker are each this
 // command with the changed list; an empty list removes them all. One Undo step
-// that rewrites the slot's state (its optional `slices` field) and nothing else.
+// that writes the device's `slices` role. The sample slot is unchanged.
 [[nodiscard]] PreparedSampleAssignment prepareSampleSlices(Store&, std::int64_t device,
     std::int32_t slot, std::span<const std::size_t> frames);
 // SC-482: Simpler's Normalize for OneShot's sample: Sample gain set so the

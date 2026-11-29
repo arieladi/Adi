@@ -74,6 +74,31 @@ void validateDesign(const Payload& value) {
 Payload emptyBuiltinSample(std::string_view uid,std::int32_t slot) {
     return {{"kind","adi.builtin.sample"},{"version",1},{"uid",uid},{"slot",slot},{"empty",true}};
 }
+Payload writeOneShotSlices(const OneShotSlices& slices) {
+    return {{"kind","adi.oneshot.slices"},{"version",1},{"mediaHash",slices.mediaHash},{"frames",slices.frames}};
+}
+OneShotSlices readOneShotSlices(const Payload& value) {
+    const auto& kind=value.at("kind");
+    if (!kind.is_string() || kind.get_ref<const std::string&>()!="adi.oneshot.slices" || value.at("version")!=1)
+        throw std::runtime_error("unsupported OneShot slice state");
+    OneShotSlices slices;
+    slices.mediaHash=value.at("mediaHash").get<std::string>();
+    const auto& frames=value.at("frames");
+    if (!frames.is_array() || frames.size()>63 ||
+        (slices.mediaHash.empty() ? !frames.empty() : !hashValid(slices.mediaHash)))
+        throw std::runtime_error("invalid OneShot slice state");
+    std::size_t previous=0;
+    for (const auto& frame:frames) {
+        if (!frame.is_number_integer())
+            throw std::runtime_error("invalid OneShot slice frame");
+        const auto position=frame.get<std::uint64_t>();
+        if (position<=previous || position>=builtinSampleMaxFrames)
+            throw std::runtime_error("invalid OneShot slice frame");
+        previous=static_cast<std::size_t>(position);
+        slices.frames.push_back(previous);
+    }
+    return slices;
+}
 BuiltinSampleInfo inspectBuiltinSample(const Payload& value) {
     const auto& kind=value.at("kind");
     if(!kind.is_string() || kind.get_ref<const std::string&>()!="adi.builtin.sample" || value.at("version")!=1)throw std::runtime_error("unsupported built-in sample state");
@@ -198,7 +223,7 @@ Payload captureBuiltinSample(std::string_view uid,std::int32_t slot,const std::f
     (void)source;(void)playable;(void)info;throw std::runtime_error("built-in sample backend is disabled");
 #endif
 }
-std::unique_ptr<PdSampleBuffer> restoreBuiltinSample(const Payload& value,double rate) {
+std::unique_ptr<PdSampleBuffer> restoreBuiltinSample(const Payload& value,double rate,const OneShotSlices* markers) {
     offThread();const auto info=inspectBuiltinSample(value);validRate(rate);
 #if ADI_WITH_PD
     if(info.uid==oneShotUid || info.uid==samplerUid) {
@@ -211,10 +236,16 @@ std::unique_ptr<PdSampleBuffer> restoreBuiltinSample(const Payload& value,double
         auto raw=std::make_unique<PdSampleBuffer>();raw->id=info.slot;raw->channels=channels;raw->sampleRate=sourceRate;
         raw->frames=static_cast<std::int64_t>(interleaved.size()/static_cast<std::size_t>(channels));
         raw->interleaved=std::move(interleaved);raw->blake3=info.mediaHash;
-        // SC-482: the slices placed by hand (Slice by Manual), when the state
-        // holds them; preparation refuses a frame past the end or more than 64.
-        std::vector<std::size_t> slices;
-        if(value.contains("slices"))slices=value.at("slices").get<std::vector<std::size_t>>();
+        // SC-482: an authored slice role overrides the legacy embedded field
+        // only on its own source. An empty authored list is an override too.
+        std::vector<std::size_t> legacySlices;
+        std::span<const std::size_t> slices;
+        if (info.uid==oneShotUid && markers && markers->mediaHash==info.mediaHash) {
+            slices=markers->frames;
+        } else if (value.contains("slices")) {
+            legacySlices=value.at("slices").get<std::vector<std::size_t>>();
+            slices=legacySlices;
+        }
         auto prepared=prepareOneShotSample(std::move(raw),slices);
         if(!prepared)throw std::runtime_error("OneShot sample preparation refused");
         return prepared;
@@ -262,6 +293,7 @@ std::unique_ptr<PdSampleBuffer> restoreBuiltinSample(const Payload& value,double
     const auto taps=derived.at("kernel").get<std::vector<double>>();result->design.kernel.size=taps.size();
     std::copy(taps.begin(),taps.end(),result->design.kernel.taps.begin());return result;
 #else
+    (void)markers;
     (void)info;throw std::runtime_error("built-in sample backend is disabled");
 #endif
 }

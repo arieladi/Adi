@@ -45,14 +45,17 @@ void requireEditableInstrumentTrack(SQLite::Database& db, std::int64_t track) {
     row.bind(1, track);
     if (row.executeStep()) throw std::runtime_error("A sample cannot replace an instrument on a frozen or locked track.");
 }
-void addState(PreparedSampleAssignment& prepared,const Payload& state) {
+void addDeviceState(PreparedSampleAssignment& prepared,const Payload& state,std::string role,const char* hint) {
     auto bytes=Payload::to_cbor(state);const auto hash=media::blake3Bytes(std::as_bytes(std::span(bytes)));
     if(!hash)throw std::runtime_error("sample state hashing failed");
     prepared.blobs.push_back({hash.hex,std::move(bytes)});
     OpRequest request;request.opType="device.loadState";request.label="Assign device sample";request.targetKind="device";request.targetId=prepared.deviceId;
-    request.payload={{"dev",prepared.deviceId},{"role","sample:"+std::to_string(state.at("slot").get<std::int32_t>())},
-        {"hash",hash.hex},{"hint","adi.builtin.sample.cbor.v1"}};
+    request.payload={{"dev",prepared.deviceId},{"role",std::move(role)},{"hash",hash.hex},{"hint",hint}};
     prepared.requests.push_back(std::move(request));
+}
+void addState(PreparedSampleAssignment& prepared,const Payload& state) {
+    addDeviceState(prepared,state,"sample:"+std::to_string(state.at("slot").get<std::int32_t>()),
+                   "adi.builtin.sample.cbor.v1");
 }
 PreparedSampleAssignment prepare(Store& store,std::int64_t deviceId,std::int32_t slot,const std::filesystem::path* file,
     double rate,std::int64_t utc,audio::DecodeCache* cache,std::string_view stagedUid={}) {
@@ -92,6 +95,19 @@ PreparedSampleAssignment prepare(Store& store,std::int64_t deviceId,std::int32_t
             if(!existing.executeStep())addState(result,device::emptyBuiltinSample(uid,slot));
         }
         addState(result,state);
+        if (stagedUid.empty() && uid==sampleInstrumentUid) {
+            SQLite::Statement markers(db,"SELECT 1 FROM plugin_state WHERE device_id=? AND stream_role=?");
+            markers.bind(1,deviceId);
+            markers.bind(2,device::kOneShotSlicesRole);
+            if (markers.executeStep()) {
+                OpRequest reset;
+                reset.opType="device.loadState";
+                reset.targetKind="device";
+                reset.targetId=deviceId;
+                reset.payload={{"dev",deviceId},{"role",device::kOneShotSlicesRole},{"hash",nullptr}};
+                result.requests.push_back(std::move(reset));
+            }
+        }
         for(auto& request:result.requests) {
             request.label=file?"Assign device sample":"Clear device sample";
             if(request.targetKind.empty()){request.targetKind="media";request.targetId=result.mediaId;}
@@ -387,11 +403,13 @@ PreparedSampleAssignment prepareSampleSlices(Store& store, std::int64_t deviceId
         if (sqlite3_get_autocommit(db.getHandle()) != 0) read.emplace(db, SQLite::TransactionBehavior::DEFERRED);
         if (sampleDeviceUid(store, deviceId) != sampleInstrumentUid)
             throw std::runtime_error("slices by hand are OneShot's");
-        auto state = currentSampleState(store, deviceId, slot);
-        if (device::inspectBuiltinSample(state).empty) throw std::runtime_error("the sample slot holds no sample");
+        const auto state = currentSampleState(store, deviceId, slot);
+        const auto info = device::inspectBuiltinSample(state);
+        if (info.empty) throw std::runtime_error("the sample slot holds no sample");
         const auto channels = state.at("channels").get<int>();
         const auto& bytes = state.at("source_f32le").get_binary();
-        if (channels < 1 || channels > 2 || bytes.size() % (4 * static_cast<std::size_t>(channels)) != 0)
+        if (channels < 1 || channels > 2 || bytes.empty() ||
+            bytes.size() % (4 * static_cast<std::size_t>(channels)) != 0)
             throw std::runtime_error("the sample slot's audio is invalid");
         const std::size_t sampleFrames = bytes.size() / (4 * static_cast<std::size_t>(channels));
         std::vector<std::size_t> slices(frames.begin(), frames.end());
@@ -400,13 +418,10 @@ PreparedSampleAssignment prepareSampleSlices(Store& store, std::int64_t deviceId
         std::erase(slices, std::size_t{0});
         if (slices.size() > 63) throw std::runtime_error("a sample holds at most 64 slices");
         if (!slices.empty() && slices.back() >= sampleFrames) throw std::runtime_error("a slice lies past the sample's end");
-        if (slices.empty())
-            state.erase("slices");
-        else
-            state["slices"] = slices;
         result.sourceFile = media::pathUtf8(store.path());
         result.options.expectHead.emplace(OpJournal(store).headSeq());
-        addState(result, state);
+        addDeviceState(result, device::writeOneShotSlices({info.mediaHash, std::move(slices)}),
+                       device::kOneShotSlicesRole, "adi.oneshot.slices.cbor.v1");
         for (auto& request : result.requests) request.label = "Edit Slices";
         result.ok = true;
     } catch (const std::exception& error) {

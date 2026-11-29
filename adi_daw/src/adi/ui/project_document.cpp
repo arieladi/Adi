@@ -2173,6 +2173,19 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
         const auto device = prepared.deviceId;
         const auto source = appliedSource(*store_);
         OpTransactionInputs inputs;
+        const bool oneShotPreset = presetValue.device.format == "internal" &&
+                                   presetValue.device.uid == "org.adidaw.builtin.oneshot";
+        std::optional<device::OneShotSlices> presetSlices;
+        if (oneShotPreset) {
+            const auto markerState = presetValue.state.find(device::kOneShotSlicesRole);
+            if (markerState != presetValue.state.end()) {
+                const auto &bytes = markerState->second;
+                if (bytes.empty() || bytes.size() > device::kOneShotSlicesMaxBytes)
+                    throw std::runtime_error("The preset has invalid OneShot slice state.");
+                const auto *data = reinterpret_cast<const std::uint8_t *>(bytes.data());
+                presetSlices = device::readOneShotSlices(Payload::from_cbor(data, data + bytes.size()));
+            }
+        }
         auto add = [&](const char *type, Payload value) {
             OpRequest request;
             request.opType = type;
@@ -2193,7 +2206,7 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
                 if (info.uid != presetValue.device.uid || role != "sample:" + std::to_string(info.slot))
                     throw std::runtime_error("The preset contains a sample for a different device or slot.");
                 // Check the embedded PCM before marking the sample portable.
-                (void)device::restoreBuiltinSample(sample, engineRate_);
+                (void)device::restoreBuiltinSample(sample, engineRate_, presetSlices ? &*presetSlices : nullptr);
                 hint = device::kPresetSampleStateHint;
             }
             const auto hash = media::blake3Bytes(bytes);
@@ -2206,6 +2219,7 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
         const auto addParam = [&](const std::string &id, Payload value) {
             add("device.setParam", {{"dev", device}, {"param", id}, {"norm", std::move(value)}});
         };
+        bool clearPreviousSlices = false;
         if (inPlace) {
             auto baseline = parameterOps_.readDevicePresetState(device, error_);
             if (!baseline)
@@ -2239,6 +2253,10 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
                                                  "plugin_params", "param_id");
             const auto recordedStates = readRows("SELECT * FROM plugin_state WHERE device_id=? ORDER BY stream_role",
                                                  "plugin_state", "stream_role");
+            // A legacy OneShot preset that replaces the sample brings its own
+            // embedded markers. The old override could name the same source.
+            clearPreviousSlices = oneShotPreset && !presetSlices && presetValue.state.contains("sample:1") &&
+                                  recordedStates.contains(device::kOneShotSlicesRole);
             for (const auto &[id, normalized] : presetValue.parameters)
                 if (!baseline->parameters.contains(id) || !std::isfinite(normalized) || normalized < 0 || normalized > 1)
                     throw std::runtime_error("The preset contains an unsupported parameter or value.");
@@ -2261,6 +2279,8 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
         }
         for (auto &[role, bytes] : presetValue.state)
             addState(role, std::move(bytes));
+        if (clearPreviousSlices)
+            add("device.loadState", {{"dev", device}, {"role", device::kOneShotSlicesRole}, {"hash", nullptr}});
         for (const auto &[param, normalized] : presetValue.parameters)
             addParam(param, normalized);
         if (presetValue.panel)

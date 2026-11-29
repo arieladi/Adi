@@ -6,6 +6,8 @@
 #include <span>
 namespace adi::device {
 inline constexpr char kPresetSampleStateHint[] = "adi.device-preset/embedded-sample";
+inline constexpr char kOneShotSlicesRole[] = "slices";
+inline constexpr std::size_t kOneShotSlicesMaxBytes = 1024;
 inline constexpr std::size_t builtinSampleMaxFrames=8u*1024u*1024u;
 /// Whether a source of this many frames and channels fits a built-in's sample
 /// state: its float backup holds at most builtinSampleMaxFrames values, which
@@ -19,6 +21,13 @@ struct BuiltinSampleInfo {
     std::int32_t slot=0;
     bool empty=true;
 };
+struct OneShotSlices {
+    std::string mediaHash;
+    std::vector<std::size_t> frames;
+    bool operator==(const OneShotSlices&) const = default;
+};
+[[nodiscard]] Payload writeOneShotSlices(const OneShotSlices&);
+[[nodiscard]] OneShotSlices readOneShotSlices(const Payload&);
 [[nodiscard]] Payload emptyBuiltinSample(std::string_view uid,std::int32_t slot);
 // Off-thread only. Serialized source backup allows re-preparation at another
 // engine rate without the original file. No media bytes enter an op payload.
@@ -27,5 +36,6 @@ struct BuiltinSampleInfo {
 [[nodiscard]] BuiltinSampleInfo inspectBuiltinSample(const Payload&);
 // Preview the original-rate backup in a portable, fileless sample preset off the owner thread.
 [[nodiscard]] media::PeakResult buildBuiltinSamplePeaks(const Payload&, std::stop_token);
-[[nodiscard]] std::unique_ptr<PdSampleBuffer> restoreBuiltinSample(const Payload&,double rate);
+[[nodiscard]] std::unique_ptr<PdSampleBuffer> restoreBuiltinSample(
+    const Payload&,double rate,const OneShotSlices* slices=nullptr);
 }
