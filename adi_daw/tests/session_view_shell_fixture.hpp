@@ -14,6 +14,7 @@
 #include "../src/juce/ui_shell.hpp"
 #include "adi/engine/launch_ops.hpp"
 
+#include <cstdio>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -218,6 +219,20 @@ void sessionViewShellChecks(Check check, adi::ui::AppCommands &commands, const s
             } else if (shown->getX() == placed.mainColumn().x && shown->getWidth() == placed.mainColumn().w) {
                 ++mains;
             }
+        }
+        if (!(under && columns == 2 && mains == 1)) {
+            std::fprintf(stderr, "[sessionViewShell] mixer part %d at %d; mixer view %d,%d %dx%d visible %d; area y %d\n",
+                         placed.mixerHeight(), placed.mixerTop(), root.mixerView.getX(), root.mixerView.getY(),
+                         root.mixerView.getWidth(), root.mixerView.getHeight(), root.mixerView.isVisible() ? 1 : 0,
+                         root.sessionArea().getY());
+            for (const auto &shown : root.mixerView.strips())
+                std::fprintf(stderr, "[sessionViewShell] strip track %lld at %d,%d %dx%d visible %d\n",
+                             static_cast<long long>(shown->track()), shown->getX(), shown->getY(), shown->getWidth(),
+                             shown->getHeight(), shown->isVisible() ? 1 : 0);
+            for (std::size_t c = 0; c < model.columnCount(); ++c)
+                std::fprintf(stderr, "[sessionViewShell] column %zu track %lld x %d w %d\n", c,
+                             static_cast<long long>(model.column(c).track), placed.column(c).x, placed.column(c).w);
+            std::fprintf(stderr, "[sessionViewShell] main x %d w %d\n", placed.mainColumn().x, placed.mainColumn().w);
         }
         check(under && columns == 2 && mains == 1,
               "the mixer strips stand under the Session View's columns, Main's under the scenes");
