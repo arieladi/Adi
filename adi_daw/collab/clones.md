@@ -17,6 +17,14 @@ Window reviews the two loaned editor entry points. The director rules landing of
 
 The clones lane will compare the saved positions and corner weights against ADI. Its pen files are `adi_shaper_panel.cpp`, `adi_shaper_panel.hpp` and `adi_shaper_panel_tests.cpp`.
 
+## 29 November 2026 — Route notes and a stereo key to every stage
+
+`clones/shaper-routed-chain-1129` at `01926e8ca`. The registered device accepts timestamped MIDI notes and a separately routable stereo key. All eleven stages can restart from MIDI or detected audio. Programme and key stay separate. The non-Volume detector arms when a listening band enters the enabled layout. The editable stereo canvas receives its notes on the Pd tick. The built-in route handles events at their exact sample.
+
+The strict Release MSVC headless session exercised a saved pre-FX key on both stereo legs, silence after its track fader, a one-eighth Volume pump at 90 and 128 BPM, one stored shape reopened across three actual MIDI clips, and a Filter/Drive order change restored byte for byte by one journal undo. Both 256 and 2048 frames passed. Legacy two-input canvases retain their mono input mapping. The native and editable stereo renders passed the full 291-check adapter parity suite. The independent paired recordings found the three gate openings on the same frames. The drawn hard edge still differs around individual samples.
+
+PR requested — Route notes and stereo key to ADI-Shaper stage restarts.
+
 ## 29 November 2026 — Play cyclic Pitch on the common reader
 
 `clones/shaper-pitch-editor-1129` at `61b9bb36f` adds the three-band cyclic Pitch stage, its registered controls, stage order and saved Pd parameters. Pitch and the existing Shifter now use the same two-head stereo reader. A comparison over 3,127,711 reads preserved the existing Shifter output. The device and the reference report zero latency for the cyclic mode. At 48 kHz their impulse peaks occur at frame 625. The other three reference algorithms and independent formant, density and stereo-link controls remain open.
