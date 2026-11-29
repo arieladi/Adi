@@ -695,6 +695,73 @@ void steadyR3OriginAtHeldHalfFrame() {
         check(rolling==reference,"the authored half-sample R3 placement starts at the reference source frame zero");
     }
 }
+void r3OriginAfterIntegralTempoStep() {
+    constexpr std::uint32_t rate = 44100, sourceFrames = 22050;
+    constexpr std::int64_t step = 137280, stepFrame = 525, tie = 6292;
+    constexpr std::int64_t postStepDenominator = q * 55;
+    static_assert(step * 60 * rate == stepFrame * q * 120);
+    static_assert(tie * 60 * rate * 2 == 105 * postStepDenominator);
+    const auto render = [&](std::int64_t offset, bool cold) {
+        Fixture f(rate);
+        const auto authoredTick = step + offset;
+        const auto start = stepFrame + (offset * 60 * rate + postStepDenominator/2) / postStepDenominator;
+        {
+            std::vector<float> stereo(static_cast<std::size_t>(sourceFrames)*2);
+            for (std::size_t frame = 0; frame < sourceFrames; ++frame) {
+                stereo[frame*2] = static_cast<float>(0.36 * std::cos(0.061 * static_cast<double>(frame)));
+                stereo[frame*2+1] = static_cast<float>(-0.27 * std::cos(0.039 * static_cast<double>(frame)+0.19));
+            }
+            audio::WavWriter writer(f.temporary.path()/"source.wav",rate,2,audio::WavFormat::Float32);
+            writer.write(stereo.data(),sourceFrames);
+            writer.close();
+        }
+        {
+            auto& db = f.store->db();
+            db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),(137280,55)");
+            SQLite::Statement clip(db,"UPDATE clips SET pos_ticks=?,length_ticks=? WHERE id=7");
+            clip.bind(1,authoredTick); clip.bind(2,q/2); clip.exec();
+            const auto map = audio::writeWarpMap(std::array{WarpMarker{0,0},WarpMarker{sourceFrames,q/2}},sourceFrames);
+            if (!map) throw std::runtime_error("write the saved stepped R3 markers");
+            SQLite::Statement media(db,"UPDATE audio_clips SET src_len_frames=?,warp_markers=? WHERE clip_id=7");
+            media.bind(1,sourceFrames);
+            media.bind(2,map.bytes.data(),static_cast<int>(map.bytes.size()));
+            media.exec();
+        }
+        StoreError error{};
+        f.store.reset();
+        f.store = Store::open(f.temporary.path()/"song.adi",error);
+        if (!f.store) throw std::runtime_error(toString(error));
+        f.session.graph().setFadeFrames(0);
+        if (!f.session.load(*f.store,{}, {2,rate,1024})) throw std::runtime_error(f.session.error());
+        f.session.transport().locate(cold ? start : 0);
+        f.session.transport().play();
+        const auto prefix = cold ? std::size_t{} : static_cast<std::size_t>(start);
+        const auto allocations = callbackAllocations.load();
+        const auto reads = audio::callbackFileIo.load();
+        const auto pcm = f.render(prefix+320,Precision::Float32);
+        check(f.session.graph().renderedLatency()==2048 && !f.session.clips()->underrunSamples() &&
+                  f.session.problems().empty() && callbackAllocations.load()==allocations &&
+                  audio::callbackFileIo.load()==reads,
+              "the saved stepped clip uses its compensated R3 worker without callback allocation or source faults");
+        check(std::all_of(pcm.begin(),pcm.begin()+static_cast<std::ptrdiff_t>(prefix*2),
+                          [](double sample){return sample==0;}),
+              "the Arrangement stays silent before its exact stepped Start");
+        return std::vector<double>(pcm.begin()+static_cast<std::ptrdiff_t>(prefix*2),pcm.end());
+    };
+    const auto reference = render(0,false);
+    check(reference[0]>.03 && reference[1]<-.03,
+          "the independent integral-step Start has a signed stereo source head");
+    for (const int delta : {-1,0,1}) {
+        const auto rolling = render(tie+delta,false);
+        const auto cold = render(tie+delta,true);
+        const auto difference = std::mismatch(rolling.begin(),rolling.end(),reference.begin());
+        std::printf("Stepped R3 Start delta %d: head %.7f/%.7f, reference %.7f/%.7f, first differing sample %td\n",
+                    delta,rolling[0],rolling[1],reference[0],reference[1],difference.first-rolling.begin());
+        check(rolling==cold,"a fresh compensated seek to the stepped Start matches rolling stereo exactly");
+        check(rolling==reference,"the rounded stepped Start owns the reference source frame zero");
+    }
+}
+
 void steadyR3EndAtHeldHalfFrame() {
     constexpr std::uint32_t rate = 44100;
     constexpr std::int64_t tie = 3674528;
@@ -1080,9 +1147,10 @@ int main(int argc,char** argv) {
         else if(argc==2 && std::string_view(argv[1])=="--fixed-reverse-end-only")reverseNativeEndAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-native-wrap-only")nativeWrapAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-r3-origin-only")steadyR3OriginAtHeldHalfFrame();
+        else if(argc==2 && std::string_view(argv[1])=="--stepped-r3-origin-only")r3OriginAfterIntegralTempoStep();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-r3-end-only")steadyR3EndAtHeldHalfFrame();
         else {
-            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();redundantTempoWarpBoundary();sourceRelativeHalfFrame();nativeEndAtHeldHalfFrame();reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();steadyR3OriginAtHeldHalfFrame();steadyR3EndAtHeldHalfFrame();rampProjection();modelAndRefusals();workerFailure();
+            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();redundantTempoWarpBoundary();sourceRelativeHalfFrame();nativeEndAtHeldHalfFrame();reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();steadyR3OriginAtHeldHalfFrame();r3OriginAfterIntegralTempoStep();steadyR3EndAtHeldHalfFrame();rampProjection();modelAndRefusals();workerFailure();
             replacementSourceInvalidatesWarp();
             unwarpedPitch();compressedPitchAndRecordingWarp();
             trimmedMusicalOffset();trimAtWarpMarker();extendWarpWithStalePhysicalPin();warpedEditsKeepHeardFades();

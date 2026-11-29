@@ -103,8 +103,9 @@ WarpR3Pages::WarpR3Pages(const audio::WarpRenderPlan& plan, std::uint32_t source
     // Keep the worker tile origin aligned with the Arrangement placement.
     // The continuous phase is still needed by the variable-tempo reader.
     if (originTick_ >= 0 && originTick_ < 0x1p63 && originTick_ == std::trunc(originTick_)) {
-        if (const auto held = tempo_.exactPrefixSample(static_cast<std::int64_t>(originTick_)))
-            firstOutputFrame_ = checkedFrame(static_cast<double>(*held));
+        const auto tick = static_cast<std::int64_t>(originTick_);
+        const auto exact = originTick_ < 0x1p53 ? tempo_.exactSampleAtTick(tick) : tempo_.exactPrefixSample(tick);
+        if (exact) firstOutputFrame_ = checkedFrame(static_cast<double>(*exact));
     }
     originRounding_ = originFrame - static_cast<double>(firstOutputFrame_);
     // Steady one-shots advance from the rounded tile origin on their relative clock.
