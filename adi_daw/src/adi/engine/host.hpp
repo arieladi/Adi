@@ -288,8 +288,8 @@ public:
                                     std::uint64_t physicalBlock) noexcept;
     using AdmitPhysicalCandidate = bool (*)(const void*,const GraphTransportState*,const GraphTransportState*) noexcept;
     // Driver only, for a clock capture that has already used the old latency.
-    [[nodiscard]] static bool matchingPhysicalCompensation(const PublishedGraph&, const PublishedGraph&,
-                                                            std::uint64_t physicalBlock) noexcept;
+    [[nodiscard]] static Graph::PhysicalCompensation comparePhysicalCompensation(
+        const PublishedGraph&, const PublishedGraph&, std::uint64_t physicalBlock) noexcept;
     class RenderBlock final {
     public:
         ~RenderBlock();

@@ -326,14 +326,36 @@ const PublishedGraph* GraphHost::acquireRender(const void* context, AdmitPhysica
     return snap;
 }
 
-bool GraphHost::matchingPhysicalCompensation(const PublishedGraph& oldGraph, const PublishedGraph& newGraph,
-                                             std::uint64_t physicalBlock) noexcept {
-    auto& before = oldGraph.graph().graph();
-    auto& after = newGraph.graph().graph();
+Graph::PhysicalCompensation GraphHost::comparePhysicalCompensation(const PublishedGraph& oldGraph,
+                                                                      const PublishedGraph& newGraph,
+                                                                      std::uint64_t physicalBlock) noexcept {
+    using Result = Graph::PhysicalCompensation;
+    auto& old = oldGraph.graph();
+    auto& next = newGraph.graph();
+    auto& before = old.graph();
+    auto& after = next.graph();
     before.pinPhysicalPdc(physicalBlock);
     after.pinPhysicalPdc(physicalBlock);
-    return before.physicalPdcSettled() && after.physicalPdcSettled() &&
-        before.latencySamples() == after.latencySamples();
+    if (!before.physicalPdcSettled() || !after.physicalPdcSettled()) return Result::Settling;
+
+    // The slot comparison is positional. Check the same history identities
+    // used by handover before assigning a slot to the same physical route.
+    const auto sameEdges = [](const auto& left, const auto& right) noexcept {
+        if (left.size() != right.size()) return false;
+        for (std::size_t index = 0; index < left.size(); ++index) {
+            const auto& a = left.data()[index];
+            const auto& b = right.data()[index];
+            if (a.key < b.key || b.key < a.key || a.from != b.from || a.to != b.to || a.bus != b.bus)
+                return false;
+        }
+        return true;
+    };
+    const bool sameRoutes = before.latencySamples() == after.latencySamples() &&
+                            sameEdges(old.planEdges(),next.planEdges()) &&
+                            sameEdges(old.chainEdges(),next.chainEdges());
+    const auto result = sameRoutes ? before.comparePhysicalCompensation(after) : Result::Mismatch;
+    if (!before.physicalPdcSettled() || !after.physicalPdcSettled()) return Result::Settling;
+    return result;
 }
 
 void GraphHost::commitRenderSelection(const PublishedGraph& selected) noexcept {

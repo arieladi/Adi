@@ -880,6 +880,45 @@ void Graph::pinPhysicalPdc(std::uint64_t block) noexcept {
     glides_.fetch_add(1,std::memory_order_release);
 }
 
+Graph::PhysicalCompensation Graph::comparePhysicalCompensation(const Graph& other) const noexcept {
+    using Result = PhysicalCompensation;
+    const auto compare = [](const auto& left, const auto& right, const auto& equal) noexcept {
+        if (left.size() != right.size()) return false;
+        for (std::size_t index = 0; index < left.size(); ++index)
+            if (!equal(left.data()[index],right.data()[index])) return false;
+        return true;
+    };
+    const auto sameValue = [](auto left, auto right) noexcept { return left == right; };
+    if (sampleRate_ != other.sampleRate_ || channels_ != other.channels_ || precision_ != other.precision_ ||
+        output_ != other.output_ || slots_.size() != other.slots_.size() ||
+        !compare(pdcActiveLatency_,other.pdcActiveLatency_,sameValue) ||
+        !compare(pdcActiveArrival_,other.pdcActiveArrival_,sameValue))
+        return Result::Mismatch;
+
+    bool tapsSettling = false;
+    const auto sameTap = [&tapsSettling](const DelayLine& before, const DelayLine& after) noexcept {
+        const auto former = before.target();
+        const auto next = after.target();
+        if (former != next) return false;
+        // Applying a complete PDC version starts the tap glide. The tap that
+        // still reads the audible ring can lag behind that version.
+        tapsSettling |= before.busy() || after.busy() || before.delay() != former || after.delay() != next;
+        return true;
+    };
+    for (std::size_t index = 0; index < slots_.size(); ++index) {
+        const auto& before = slots_.data()[index];
+        const auto& after = other.slots_.data()[index];
+        if (!compare(before.inputs,after.inputs,sameValue) ||
+            !compare(before.sidechains,after.sidechains,sameValue) ||
+            before.hasBypass != after.hasBypass ||
+            (before.hasBypass && (before.node != after.node || !sameTap(before.dryDelay,after.dryDelay))) ||
+            !compare(before.inDelays,after.inDelays,sameTap) ||
+            !compare(before.sideDelays,after.sideDelays,sameTap))
+            return Result::Mismatch;
+    }
+    return tapsSettling ? Result::Settling : Result::Match;
+}
+
 std::size_t Graph::escalateLatency(Unresolved* left) {
     if (!prepared_) return 0;
     (void)computePdcOwner();publishPdcOwner();

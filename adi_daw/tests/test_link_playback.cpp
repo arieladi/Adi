@@ -120,6 +120,9 @@ struct Instrument final : device::DeviceInstance {
     bool positionDevice = false;
     unsigned stateLoads = 0, prepares = 0;
     std::int32_t delayFrames = 0;
+    std::int64_t pulseSample = -1;
+    unsigned pulseCount = 0;
+    std::uint64_t reportedLatencyEpoch = 0;
     std::array<double, 256> delay{};
     std::size_t delayAt = 0;
     const device::DeviceIdentity& identity() const noexcept override { return identity_; }
@@ -129,6 +132,11 @@ struct Instrument final : device::DeviceInstance {
     EventFlow eventFlow() const noexcept override { return EventFlow::Consume; }
     std::int64_t tailSamples() const noexcept override { return kInfiniteTail; }
     std::int32_t latencySamples() const noexcept override { return delayFrames; }
+    std::uint64_t latencyEpoch() const noexcept override { return reportedLatencyEpoch; }
+    void reportLatency(std::int32_t frames) {
+        delayFrames = frames;
+        ++reportedLatencyEpoch;
+    }
     void prepare(double,std::int32_t) override { ++prepares; }
     bool loadState(const std::string&, const std::vector<std::uint8_t>&) override {
         ++stateLoads; return true;
@@ -147,7 +155,10 @@ struct Instrument final : device::DeviceInstance {
                 if (event.type == EventType::NoteOn) active = event.noteId;
                 if (event.type == EventType::NoteOff && event.noteId == active) active = 0;
             }
-            const double input = active ? .125 : 0;
+            const bool pulse = active && pulseSample >= 0 && io.transport &&
+                               io.transport->timelineSample+at == pulseSample;
+            pulseCount += pulse;
+            const double input = !active ? 0 : pulse ? -.5 : .125;
             delay[delayAt] = input;
             const auto read = (delayAt + delay.size() - static_cast<std::size_t>(delayFrames)) % delay.size();
             const double delayed = delay[read];
@@ -687,7 +698,7 @@ void delayedPageAtLinkBoundary() {
                 std::abs(actual.pcm[0]-reference.pcm[0]));
 }
 
-enum class RetryAuthority { Same, Expired, Superseded, Store, Format, Rewrite, Replace, LateSerial, LateStore, WithdrawUnsubmitted, WithdrawCold, OfferPlays, OfferExpires, OfferWithdraws, OfferRefresh, FreshOversized, FreshSuperseded, FreshUnsupported };
+enum class RetryAuthority { Same, Expired, Superseded, Store, Format, Rewrite, Replace, LateSerial, LateStore, WithdrawUnsubmitted, WithdrawCold, OfferPlays, OfferExpires, OfferWithdraws, OfferRefresh, OfferSameRoute, OfferChangedRoute, FreshOversized, FreshSuperseded, FreshUnsupported };
 
 struct ColdRetryPage {
     std::binary_semaphore entered{0}, resume{0}, finished{0};
@@ -766,6 +777,10 @@ void privateLinkSourceRetry(RetryAuthority authority) {
          !referenceDriver.open(reference.session,rate,blockSize,blockSize).opened))
         throw std::runtime_error("initial real Link device grant");
     constexpr auto change = 188 * blockSize;
+    constexpr auto physicalCut = change+blockSize;
+    constexpr auto latencyDelta = 128;
+    const bool routeOffer = authority == RetryAuthority::OfferSameRoute || authority == RetryAuthority::OfferChangedRoute;
+    if (routeOffer) project.instrument->pulseSample = reference.instrument->pulseSample = physicalCut-(2048-latencyDelta);
     constexpr auto start = std::int64_t{28000000};
     LinkPlayback::Result result, referenceResult;
     for (int offset = 0; offset <= change; offset += blockSize) {
@@ -973,6 +988,91 @@ void privateLinkSourceRetry(RetryAuthority authority) {
 
     if (authority == RetryAuthority::WithdrawCold) {
         withdrawToHeardTempo(privateWorker);
+        return;
+    }
+    if (routeOffer) {
+        const bool moved = authority == RetryAuthority::OfferChangedRoute;
+        const auto beforeOffer = project.session.graph().stats();
+        const auto routeTap = [](const RealizedGraph& realized) {
+            const auto& edges = realized.planEdges();
+            const auto route = std::ranges::find_if(edges,[](const auto& edge) {
+                return edge.key.fromTrack == 2 && edge.key.toTrack == 9 && edge.bus == Bus::Main;
+            });
+            if (route == edges.end()) throw std::runtime_error("find the instrument-to-Main compensation route");
+            return realized.graph().compensationFor(route->from,route->to,route->bus);
+        };
+        const auto oldTap = routeTap(*project.session.graph().current());
+        const auto prepares = instrument->prepares;
+        const auto retaps = project.session.devices().coalescer().stats().retaps;
+        std::error_code mediaError;
+        const auto file = media::readFileRevision(project.directory.path()/"source.wav",mediaError);
+        check(held == physicalCut && oldTap == 2048 && graph->latencySamples() == 2048 &&
+              instrument->pulseCount == 1 && reference.instrument->pulseCount == 1 && heldMidi(),
+              "one signed landmark is already buffered on the settled instrument-to-Main route");
+
+        if (moved) {
+            instrument->reportLatency(latencyDelta);
+            reference.instrument->reportLatency(latencyDelta);
+        }
+        check(playback.prepare(*project.store,packet,stamp),
+              "the already authorized warm Complex worker nominates its actual graph");
+        const auto* receipt = LinkPlaybackTestAccess::submitted(playback);
+        if (!receipt) throw std::runtime_error("PDC test needs an actual deferred driver receipt");
+        const auto* prepared = project.session.graph().currentGraph();
+        if (!prepared || prepared == graph) throw std::runtime_error("PDC test needs two physical delay plans");
+        const auto newTap = routeTap(*project.session.graph().current());
+        check(graph->latencySamples() == 2048 && prepared->latencySamples() == 2048 &&
+              newTap == oldTap-(moved ? latencyDelta : 0) &&
+              receipt->state() == LinkFirstSlice::State::Waiting &&
+              beforeOffer.swaps == project.session.graph().stats().swaps && instrument->prepares == prepares &&
+              project.session.devices().coalescer().stats().retaps == retaps && project.unchanged(),
+              "the owner keeps equal total PDC and borrowed preparation while constructing the decisive route taps");
+        if (!moved && !referencePlayback.prepare(*reference.store,referenceResult.preparation,stamp))
+            throw std::runtime_error("prepare the independent same-route tempo control");
+
+        auto actualPulse = std::int64_t{-1}, controlPulse = std::int64_t{-1};
+        unsigned actualPulses = 0, controlPulses = 0;
+        bool exact = true, firstAccepted = false, audited = true;
+        for (auto sample = held; sample <= held+latencyDelta; sample += blockSize) {
+            project.prime();
+            reference.prime();
+            auto frame = captured(start+microsForFrames(sample),true,140);
+            frame.beat = static_cast<double>(sample)*120/(60*rate);
+            buffer.io.streamTimeSamples = expected.io.streamTimeSamples = sample;
+            Audit audit;
+            const auto actual = render(playback,buffer,frame);
+            const auto control = render(referencePlayback,expected,frame);
+            audited = audited && audit.clean();
+            exact = exact && actual.valid && control.valid &&
+                    std::memcmp(buffer.wide.data(),expected.wide.data(),sizeof(buffer.wide)) == 0;
+            if (sample == held)
+                firstAccepted = receipt->state() == LinkFirstSlice::State::Rendered;
+            for (auto offset = 0; offset < blockSize; ++offset) {
+                if (buffer.sample(1,offset) < -.65) {
+                    actualPulse = sample+offset;
+                    ++actualPulses;
+                }
+                if (expected.sample(1,offset) < -.65) {
+                    controlPulse = sample+offset;
+                    ++controlPulses;
+                }
+            }
+        }
+        const auto afterOffer = project.session.graph().stats();
+        std::printf("Link PDC %s route, total 2048/2048, tap %d/%d, signed pulse %lld/%lld, receipt %d, swaps %lld\n",
+                    moved ? "changed" : "same",oldTap,newTap,static_cast<long long>(actualPulse),
+                    static_cast<long long>(controlPulse),static_cast<int>(receipt->state()),
+                    static_cast<long long>(afterOffer.swaps-beforeOffer.swaps));
+        check(controlPulse == held+latencyDelta && controlPulses == 1 && heldMidi() &&
+              reference.instrument->ons() == 1 && reference.instrument->offs() == 0 && audited &&
+              project.sqlOnCallback == 0 && reference.sqlOnCallback == 0 && project.unchanged() &&
+              reference.unchanged() && file && file == media::readFileRevision(project.directory.path()/"source.wav",mediaError),
+              "the independent old route delivers one signed pulse on time while both actual notes and the source remain intact");
+        check(exact && actualPulses == 1 && actualPulse == controlPulse &&
+              firstAccepted == !moved && afterOffer.swaps == beforeOffer.swaps+(moved ? 0 : 1) &&
+              (!moved || afterOffer.historyCarried == beforeOffer.historyCarried) && instrument->prepares == prepares,
+              moved ? "physical Link refuses changed route timing at equal total PDC and preserves exact old history"
+                    : "physical Link elects a matching route once and preserves its exact signed history");
         return;
     }
     if (authority == RetryAuthority::OfferPlays || authority == RetryAuthority::OfferExpires ||
@@ -2650,6 +2750,11 @@ void suppliedLinkOffers() {
         privateLinkSourceRetry(authority);
 }
 
+void linkCompensationRoutes() {
+    privateLinkSourceRetry(RetryAuthority::OfferSameRoute);
+    privateLinkSourceRetry(RetryAuthority::OfferChangedRoute);
+}
+
 void retainedSdkPeers() {
     retainedSdkPeer(false);
     retainedSdkPeer(true);
@@ -2733,6 +2838,11 @@ int main(int argc, char** argv) {
             std::printf("%d checks, %d failures\n", checks, failures);
             return failures ? 1 : 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--equal-total-pdc") {
+            linkCompensationRoutes();
+            std::printf("%d checks, %d failures\n", checks, failures);
+            return failures ? 1 : 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--supplied-offer") {
             suppliedLinkOffers();
             std::printf("%d checks, %d failures\n", checks, failures);
@@ -2761,7 +2871,7 @@ int main(int argc, char** argv) {
         }
         launchStop(); preparation(); latencyBoundary(); continuity(); warpedLoopFollowsPeerTempo("re-pitch");
         warpedLoopFollowsPeerTempo("complex"); delayedPageAtLinkBoundary();
-        privateLinkSourceRetries(); suppliedLinkOffers(); freshLinkPrepares(); optOutAndValidation(); drift();
+        privateLinkSourceRetries(); suppliedLinkOffers(); linkCompensationRoutes(); freshLinkPrepares(); optOutAndValidation(); drift();
         pendingLaunchUpdates(); restartClearsPerformedHistory(); cancelPendingIntent();
         authoredRestoresBeforeFirstSlice(); captureTimeAdmission(); sdkCaptureExpiry(); slowOwnerAndLoops(); repeatedLocalPlay(); localPlayCancelsPendingPeerStop();
         distantLaunchReadiness();
