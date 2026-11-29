@@ -38,6 +38,10 @@ struct MidiLinearLanding {
     std::int64_t clip = 0, sourceStart = 0;
     std::vector<std::uint64_t> noteIds;
     bool inTakeLane = false;
+    std::int64_t track = 0;
+};
+struct MidiLoopOverdubPass {
+    std::span<const MidiLinearTake> takes;
 };
 struct RecordingEdit;
 enum class StagedRefresh { ready, restage, refused };
@@ -142,7 +146,9 @@ private:
     friend RecordingEdit prepareMidiLinearCommit(Store&,std::span<const MidiLinearTake>,double);
     friend RecordingEdit prepareSlotCommit(Store&,const engine::launch::SlotRecordingResult&,
         std::span<const ClipIds>,const engine::TempoMap&,const StagedTake*);
-    friend RecordingEdit prepareLoopCommit(Store&,const engine::AudioRecordingResult&,std::span<const LoopTrackIds>,std::span<const std::optional<Payload>>);
+    friend RecordingEdit prepareLoopCommit(Store&,const engine::AudioRecordingResult&,std::span<const LoopTrackIds>,
+        std::span<const std::optional<Payload>>,std::span<const MidiLoopOverdubPass>);
+    friend RecordingEdit prepareMidiLoopOverdub(Store&,std::span<const MidiLoopOverdubPass>,double);
     friend RecordingEdit prepareMidiLoopCommit(Store&,const MidiLoopPlacement&,std::span<const MidiTakePass>);
     friend CommitResult commit(Store&,RecordingEdit&,Actor);
 };
@@ -198,12 +204,14 @@ private:
 /// files no longer needed by history. Empty means there is no cleanup warning.
 [[nodiscard]] std::string cleanupStagedTake(RecordingEdit&);
 /// Complete pass log to eligible existing or new take lanes and main-lane copies.
-/// A pre-existing same-track take lane is eligible when every clip provably ends
+/// An unmuted, pre-existing same-track take lane is eligible when every clip provably ends
 /// at/before this pass's start. First visible (ord,id) wins; each is used once.
 /// Unknown extents refuse reuse, not the recording. New fallback lanes form a
 /// chronological group above existing lanes, whose relative order is retained. The
 /// last partial pass replaces only its captured interval; earlier audible
-/// material outside that interval survives. One source is imported per unique
+/// material outside that interval survives. Capture names each new lane and
+/// each unnamed pass by its ordinal. Comp edges stay unfaded by default.
+/// Raw take lanes keep their original playback. One source is imported per unique
 /// captured content, and all passes commit atomically with one Undo per pass.
 /// Does not write project rows during preparation. Existing lane identities,
 /// properties and clips are retained; only the new take is added to a reused lane.
@@ -212,7 +220,12 @@ private:
 /// automation unchanged. First-visible reuse is ADI's deterministic policy;
 /// exact reference-DAW selection among several eligible lanes remains unmeasured.
 [[nodiscard]] RecordingEdit prepareLoopCommit(Store&,const engine::AudioRecordingResult&,std::span<const LoopTrackIds>,
-    std::span<const std::optional<Payload>> selectionsBefore={});
+    std::span<const std::optional<Payload>> selectionsBefore={},std::span<const MidiLoopOverdubPass> midi={});
+/// Add each pass to one destination per track. Takes on a track share their
+/// candidate clip, timeline start and length. Notes and controls use that common
+/// start and have already been closed and quantized within their recorded pass.
+/// Each pass with changes across all tracks is one Undo step.
+[[nodiscard]] RecordingEdit prepareMidiLoopOverdub(Store&,std::span<const MidiLoopOverdubPass>,double sampleRate);
 /// Owner preparation for a new MIDI loop recording. Creates a real take lane
 /// and MIDI clip for every completed pass, including a final partial pass.
 /// The recorder supplies each pass's main image, including notes held across

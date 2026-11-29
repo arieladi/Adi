@@ -10,6 +10,9 @@ namespace color_cab_card {
 inline constexpr Control face[]{
     {"2", {70, 568, 218, 397}, Style::Main, "Dry / Wet"},
 };
+// SC-484's Size chooser and build status, in the sheet's Size row and rebuild note.
+inline constexpr Area sizeChooser{300, 632, 267, 65};
+inline constexpr Area buildStatus{559, 495, 422, 70};
 
 inline juce::String controlText(std::string_view id, const DevicePanelData &data, const Selection &) {
     return id == "2" ? sample_graphics::percentage(value(data, id)) : juce::String{};
