@@ -497,13 +497,13 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
             const auto lastReset = next-period;
             const auto lastFade = repeatedFadedGaps ? lastReset+(saved.endFrame-first) : lastReset;
             const auto spills = end-lastFade < fadeFrames;
-            // A cropped Texture End can hold up to two frames of its
-            // ordinary Fade. Beats keeps the one-frame bound.
+            // The exact old Texture End clamps its entire remaining
+            // Fade to one stereo sample. Beats keeps the one-frame bound.
             const auto heldFrames = fadeFrames-(end-lastFade);
             const auto exactNativeEndpointSpill = !spills || !scheduled ||
                 (!pages.player().isBeats() && !pages.player().isTexture()) ||
                 (gridAtEnd && !oneShotGap && !looping &&
-                (heldFrames == 1 || (heldFrames == 2 && pages.player().isTexture())) &&
+                (heldFrames == 1 || (pages.player().isTexture() && heldFrames > 0 && heldFrames < fadeFrames)) &&
                 position.anchorSourceTick == restart.sourceTick &&
                 position.anchorTick % tickUnits == 0 &&
                 position.anchorTick/tickUnits <= exactCueFrameLimit/frameUnits &&
