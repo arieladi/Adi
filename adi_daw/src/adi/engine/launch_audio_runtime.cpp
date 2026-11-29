@@ -1685,14 +1685,16 @@ bool LaunchAudioRuntime::hasIndependentIdleClockBank(bool allowStreamingRaw) con
             clip->followsTempo() || clip->legacyAperture() || clip->latencySamples() != 0) return false;
         if (!clip->usesPages()) return true;
         const auto* reader = clip->pageReader();
-        if (view.slots.size()!=1 || !reader || !slot.nativePcmClock || slot.physicalStartFrame!=0 ||
+        const auto start = slot.physicalStartFrame;
+        if (view.slots.size()!=1 || !reader || !slot.nativePcmClock ||
             slot.physicalLoopBeginFrame!=0 || slot.physicalLoopEndFrame!=0 ||
-            clip->frames()!=static_cast<std::uint64_t>(slot.physicalFrames) ||
-            reader->firstFrame(slot.clip)!=0 || reader->nativeRawEnd(slot.clip)!=slot.physicalFrames ||
-            !reader->hasPreparedNativeRawRevision(slot.clip)) return false;
+            start>std::numeric_limits<std::int64_t>::max()-slot.physicalFrames ||
+            reader->firstFrame(slot.clip)!=start || !reader->hasPreparedNativeRawRevision(slot.clip)) return false;
+        const auto end = start+slot.physicalFrames;
+        if (clip->frames()!=static_cast<std::uint64_t>(end) || reader->nativeRawEnd(slot.clip)!=end) return false;
         // Streaming pages are eligible only with a pinned active run and a
         // lease of checked PCM for the exact physical callback.
-        return (reader->allPhysicalPhasesPrimed(slot.clip) && reader->retainsRange(slot.clip,0,slot.physicalFrames)) ||
+        return (start==0 && reader->allPhysicalPhasesPrimed(slot.clip) && reader->retainsRange(slot.clip,0,end)) ||
             (allowStreamingRaw && reader->hasCheckedStreamingRawPages(slot.clip));
     });
 }
@@ -1741,7 +1743,8 @@ LaunchAudioRuntime::LinkFreeze LaunchAudioRuntime::freezeIdleClock(LaunchAudioDr
             const bool retained = reader && slot.physicalStartFrame==0 &&
                 reader->hasPreparedNativeRawRevision(slot.clip) && reader->allPhysicalPhasesPrimed(slot.clip) &&
                 reader->retainsRange(slot.clip,0,slot.physicalFrames);
-            const bool streaming = rawRun && reader && slot.physicalStartFrame==0 &&
+            const bool streaming = rawRun && reader && reader->firstFrame(slot.clip)==slot.physicalStartFrame &&
+                pcm->frames()==static_cast<std::uint64_t>(slot.physicalStartFrame+slot.physicalFrames) &&
                 reader->hasCheckedStreamingRawPages(slot.clip);
             if (!resident && !retained && !streaming) break;
             physicalRaw.data()[admitted++] = &slot;

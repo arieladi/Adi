@@ -45,8 +45,8 @@ LaunchPagedAudio::LaunchPagedAudio(std::shared_ptr<const ClipProject> project,
                 source.endFrame <= ClipPlayback::readAheadFrames(sampleRate);
             sources_.push_back({source, nodes.front(), latency, primesAll});
             if (certifyStreamingRaw && latency==0 && !source.warmPhysicalWindow && !source.legato && source.rawRevision &&
-                source.firstFrame==0 && source.loopBeginFrame==0 && source.loopEndFrame==0 &&
-                source.endFrame>3*ClipPlayback::readAheadFrames(sampleRate) &&
+                source.loopBeginFrame==0 && source.loopEndFrame==0 &&
+                source.endFrame-source.firstFrame>3*ClipPlayback::readAheadFrames(sampleRate) &&
                 ClipPlayback::nativeRawEnd(*nodes.front())==source.endFrame)
                 sources_.back().checksStreamingRawPages =
                     ClipPlayback::armCheckedRawPages(*nodes.front(),*source.rawRevision);
@@ -253,7 +253,7 @@ ClipPlayback::RawCue LaunchPagedAudio::reserveCheckedRawCue(std::int64_t clip,st
                                                             std::int32_t frames) noexcept {
     const auto* found = find(clip);
     if (!found || !found->preparedNativeRawRevision || !found->checksStreamingRawPages ||
-        frame<0 || frames<=0 || frames>blockFrames_ || frame>found->source.endFrame-frames)
+        frame<found->source.firstFrame || frames<=0 || frames>blockFrames_ || frame>found->source.endFrame-frames)
         return ClipPlayback::RawCue::Reject;
     Transport next;
     next.locate(frame);

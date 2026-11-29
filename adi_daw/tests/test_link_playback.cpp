@@ -281,6 +281,7 @@ struct Content {
     bool mixedRawDecoded = false;
     bool mixedHeldRePitch = false;
     std::size_t mixedHeldRawFrames = 0, mixedHeldPeerFrames = 0;
+    std::int64_t mixedHeldRawStart = 0;
 };
 
 void addLandmark(std::vector<float>& pcm, std::size_t channel, std::size_t position) {
@@ -531,8 +532,9 @@ struct Project {
                 SQLite::Statement source(db,"UPDATE audio_clips SET src_len_frames=? WHERE clip_id=17");
                 source.bind(1,count);
                 source.exec();
-                SQLite::Statement end(db,"UPDATE clip_playback_details SET source_end_ns=? WHERE clip_id=17");
+                SQLite::Statement end(db,"UPDATE clip_playback_details SET source_end_ns=?,content_offset_ns=? WHERE clip_id=17");
                 end.bind(1,lengthNs);
+                end.bind(2,content.mixedHeldRawStart*1'000'000'000/48'000);
                 end.exec();
                 // Relocating the saved cell cascades its old settings.
                 SQLite::Statement slot(db,"INSERT OR REPLACE INTO clip_launch(clip_id,ram_mode,launch_quant) VALUES(17,?,1)");
@@ -2201,7 +2203,7 @@ struct StreamingRawPageGate {
 };
 
 void mixedActiveNativeLink(bool queueStop,HeldRawLinkBacking backing,
-                           HeldRawLinkMutation mutation = HeldRawLinkMutation::None) {
+                           HeldRawLinkMutation mutation = HeldRawLinkMutation::None,std::int64_t savedStart = 0) {
     constexpr std::int64_t pageFrames=8192;
     constexpr std::int64_t oldQuarter=24000, anchor=28000000, track=3, clipId=17, scene=10;
     const bool paged=backing!=HeldRawLinkBacking::Resident;
@@ -2214,9 +2216,10 @@ void mixedActiveNativeLink(bool queueStop,HeldRawLinkBacking backing,
     const std::int64_t seam=streaming ? 2*pageFrames : pageFrames;
     const auto change=188*blockSize+(streaming ? pageFrames : 0);
     const auto held=change+blockSize;
-    const auto launch=paged ? held-seam+blockSize/2 : 144*blockSize;
+    const auto launch=paged ? held-seam+savedStart+blockSize/2 : 144*blockSize;
     const Content material{.loop=std::nullopt,.warpMode="complex",.signedRetrySource=true,
-                           .mixedRawSlot=true,.mixedRawPaged=paged,.mixedHeldRawFrames=rawFrames};
+                           .mixedRawSlot=true,.mixedRawPaged=paged,.mixedHeldRawFrames=rawFrames,
+                           .mixedHeldRawStart=savedStart};
     const bool edit=mutation!=HeldRawLinkMutation::None;
     const bool refuse=queueStop || edit;
     StreamingRawPageGate gate;
@@ -2293,7 +2296,7 @@ void mixedActiveNativeLink(bool queueStop,HeldRawLinkBacking backing,
             const auto physical=sample+frame;
             for (std::size_t channel=0; channel<heard.size(); ++channel) {
                 const double wanted=physical<onset || physical>=end ? 0. :
-                    heldLinkRawSample(static_cast<std::size_t>(physical-onset),channel);
+                    heldLinkRawSample(static_cast<std::size_t>(savedStart+physical-onset),channel);
                 if (heard[channel][static_cast<std::size_t>(frame)]!=wanted) return false;
             }
         }
@@ -2342,22 +2345,23 @@ void mixedActiveNativeLink(bool queueStop,HeldRawLinkBacking backing,
     const auto* raw=bank ? bank->clip(clipId) : nullptr;
     const auto* reader=raw ? raw->pageReader() : nullptr;
     const auto extent=static_cast<std::int64_t>(rawFrames);
+    const auto playable=extent-savedStart;
     const bool pageShape=!paged || (reader && reader->nativeRawEnd(clipId)==extent &&
         reader->hasPreparedNativeRawRevision(clipId) &&
         reader->allPhysicalPhasesPrimed(clipId)==!streaming && reader->retainsRange(clipId,0,extent)==!streaming);
-    const bool crossPage=!paged || (rawOnset==launch && (held-rawOnset)/pageFrames !=
-        (held-rawOnset+blockSize-1)/pageFrames);
+    const bool crossPage=!paged || (rawOnset==launch && (savedStart+held-rawOnset)/pageFrames !=
+        (savedStart+held-rawOnset+blockSize-1)/pageFrames);
     const auto* graph=actual.session.graph().currentGraph();
     const auto latency=graph ? graph->latencySamples() : -1;
     const auto* oldClips=actual.session.clips();
     const auto* adopted=TimedSceneOverlayTestAccess::adoptedTiming(actual.session);
     const auto swaps=actual.session.graph().stats().swaps;
-    const auto remain=extent-(held-launch);
-    const bool rawAtOldAge=rawOnset>=0 && pairedRaw(change,rawOnset,rawOnset+extent);
+    const auto remain=playable-(held-launch);
+    const bool rawAtOldAge=rawOnset>=0 && pairedRaw(change,rawOnset,rawOnset+playable);
     if (!packet || packet.tempo!=140 || packet.captureClock!=LinkPlayback::CaptureClock::Supplied ||
         !source || !launchFilesCurrent(*source) || slots.size()!=1 || !slots.front().nativePcmClock ||
-        slots.front().physicalStartFrame!=0 || slots.front().physicalLoopEndFrame!=0 || slots.front().fade ||
-        slots.front().physicalFrames!=extent || !crossPage ||
+        slots.front().physicalStartFrame!=savedStart || slots.front().physicalLoopEndFrame!=0 || slots.front().fade ||
+        slots.front().physicalFrames!=playable || !crossPage ||
         !raw || raw->usesPages()!=paged || raw->frames()!=rawFrames || latency!=2048 || raw->followsTempo() ||
         raw->latencySamples()!=0 || raw->legacyAperture() || !(paged ? pageShape : raw->hasDirectPcm()) ||
         before.clip!=clipId || oldRun.clip!=clipId || !before.run || !oldRun.run || before.remainingSamples!=remain ||
@@ -2485,7 +2489,7 @@ void mixedActiveNativeLink(bool queueStop,HeldRawLinkBacking backing,
             const auto next=renderPair(held+blockSize,140.);
             check(next.valid && receipt && receipt->state()==LinkFirstSlice::State::Rendered &&
                   actual.session.graph().stats().swaps==swaps+1 && instrument->last.bpm==140 &&
-                  pairedRaw(held+blockSize,rawOnset,rawOnset+extent) &&
+                  pairedRaw(held+blockSize,rawOnset,rawOnset+playable) &&
                   status(actual).run==before.run && heldMidi() &&
                   TimedSceneOverlayTestAccess::adoptedBank(actual.session)==bank &&
                   reader->underrunSamples()-oldMissing==blockSize/2,
@@ -2494,7 +2498,7 @@ void mixedActiveNativeLink(bool queueStop,HeldRawLinkBacking backing,
             check(actual.session.spec().externalTempoBpm==140,"only the first valid warm slice installs owner history");
         } else {
             if (receipt) (void)playback.prepare(*actual.store,packet,first.frame.audibleMicros);
-            const auto changedAt=rawOnset+revisedFrame;
+            const auto changedAt=rawOnset+revisedFrame-savedStart;
             auto sample=held+blockSize;
             while (sample+blockSize<=changedAt) {
                 (void)renderPair(sample,120.);
@@ -2505,7 +2509,7 @@ void mixedActiveNativeLink(bool queueStop,HeldRawLinkBacking backing,
             for (std::size_t frame=0; frame<blockSize; ++frame) {
                 const auto physical=sample+static_cast<std::int64_t>(frame);
                 for (std::size_t channel=0; channel<2; ++channel) {
-                    const auto prior=heldLinkRawSample(static_cast<std::size_t>(physical-rawOnset),channel);
+                    const auto prior=heldLinkRawSample(static_cast<std::size_t>(savedStart+physical-rawOnset),channel);
                     const auto current=physical>=changedAt ? -prior : prior;
                     signedEdit=signedEdit || current!=prior;
                     exact=exact && actual.rawProbe->pcm[channel][frame]==current &&
@@ -2545,7 +2549,7 @@ void mixedActiveNativeLink(bool queueStop,HeldRawLinkBacking backing,
         check(elected && sameBankVoice,
               "the decisive callback elects the new Complex clock while carrying the existing native raw bank and note");
     }
-    const auto audioEnd=queueStop ? oldQuarter+(rawOnset-launch) : rawOnset+extent;
+    const auto audioEnd=queueStop ? oldQuarter+(rawOnset-launch) : rawOnset+playable;
     const bool phase=pairedRaw(held,rawOnset,audioEnd);
     check(phase && after.run==before.run && oldAfter.run==oldRun.run && after.clip==clipId &&
           after.remainingSamples==remain-blockSize && after.remainingSamples==oldAfter.remainingSamples,
@@ -4934,6 +4938,9 @@ int main(int argc, char** argv) {
             mixedActiveNativeLink(true,HeldRawLinkBacking::StreamingPages);
             mixedActiveNativeLink(false,HeldRawLinkBacking::ColdStreamingPages);
             mixedActiveNativeLink(false,HeldRawLinkBacking::RewrittenStreamingPages);
+            mixedActiveNativeLink(false,HeldRawLinkBacking::StreamingPages,HeldRawLinkMutation::None,317);
+            mixedActiveNativeLink(true,HeldRawLinkBacking::StreamingPages,HeldRawLinkMutation::None,317);
+            mixedActiveNativeLink(false,HeldRawLinkBacking::StreamingPages,HeldRawLinkMutation::BeforePreparation,317);
             mixedDormantStreamingLink();
             std::printf("%d checks, %d failures\n",checks,failures);
             return failures ? 1 : 0;

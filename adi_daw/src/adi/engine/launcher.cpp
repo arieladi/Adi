@@ -1264,7 +1264,11 @@ bool Launcher::freezeIdleClock(const LaunchBlock& block,std::span<const LaunchSl
         // The saved physical lap supplies both PCM origin and source tick.
         // With no edge in this slice, the new timeline tick cannot move either.
         if (run.sourceTick!=physicalExtent(slot).tickAt(run.frames)) return false;
-        if (rawRun) rawRun->frame=run.frames;
+        if (rawRun) {
+            if (slot.physicalStartFrame<0 || slot.physicalStartFrame>lastTick-run.frames) return false;
+            // The reader leases absolute source frames, including saved Start.
+            rawRun->frame=slot.physicalStartFrame+run.frames;
+        }
     }
     return (!rawRun || rawRun->frame>=0) && freezeTimedScenePrefix(block,0);
 }
