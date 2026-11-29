@@ -222,6 +222,8 @@ if(ADI_WITH_JUCE)
         target_link_libraries(adi_sc313_foreground_probe PRIVATE adi_ui_shell user32)
         set_source_files_properties(tests/ui_scripts/sc313_windows_foreground.cpp PROPERTIES
             COMPILE_OPTIONS "$<TARGET_PROPERTY:adi_warnings,INTERFACE_COMPILE_OPTIONS>")
+        # Compile the probe alongside the Windows test kit. Running it still requires an explicit script invocation.
+        add_dependencies(adi_ui_shell_tests adi_sc313_foreground_probe)
     endif()
     # The three existing window CI legs build and select adi_ui_shell_tests.
     # CTest includes its fixtures even when that test is selected with -R.
