@@ -971,6 +971,120 @@ void effectiveHeldRelativeDurations() {
         }
     }
 }
+void unwarpedRampDistanceAfterLead() {
+    constexpr auto quarter=textproj::kPPQ;
+    constexpr auto lead=std::int64_t{65536};
+    constexpr auto rampStart=quarter*lead;
+    constexpr auto width=quarter/256;
+    constexpr std::int64_t rawSource=17;
+    struct Reading { std::uint32_t rate; int curve; double bpm; std::int64_t skip, onset, elapsed; };
+    // Evaluate the independent linear log(1+x) or the +1 Bézier integral
+    // 2*atan(s)-log(1+s*s), with s=1-sqrt(1-x), from skip/width to 1.
+    // All eight time distances are two hundred-millionths below a half frame.
+    constexpr std::array readings{
+        Reading{44100,1,0x1.d1f64a7e87768p+6,0,0,61},
+        Reading{48000,1,0x1.c75790d515bc6p+6,0,0,68},
+        Reading{96000,1,0x1.c9028d9b8c7aep+6,0,0,136},
+        Reading{44100,2,0x1.26fef6525f00ep+7,0,0,61},
+        Reading{48000,2,0x1.2045c3ab6ffbdp+7,0,0,68},
+        Reading{96000,2,0x1.215415f750bf6p+7,0,0,136},
+        Reading{48000,1,0x1.4fb8dc46f6783p+7,5630,15,31},
+        Reading{48000,2,0x1.4563632bdf555p+7,5630,17,43}};
+    enum class Use { FadeIn, MusicalOffset, LiteralOffset };
+    constexpr std::size_t frames=8;
+    constexpr auto literalLength=24;
+    constexpr std::uint32_t mediaFrames=512;
+    for(const auto& reading : readings) for(const auto use : {Use::FadeIn,Use::MusicalOffset,Use::LiteralOffset}) {
+        const auto startTick=rampStart+reading.skip;
+        const auto span=width-reading.skip;
+        const auto start=lead*reading.rate+reading.onset;
+        const bool fade=use==Use::FadeIn;
+        const bool literal=use==Use::LiteralOffset;
+        const auto nanos=[&](std::int64_t frame) {
+            return (frame*1'000'000'000+reading.rate/2)/reading.rate;
+        };
+        Fixture f(reading.rate,2,mediaFrames);
+        for(std::size_t channel=1;channel<f.media.size();channel+=2)f.media[channel]=-f.media[channel];
+        {
+            audio::WavWriter writer(f.dir.path()/"audio.wav",reading.rate,2,audio::WavFormat::Float32);
+            writer.write(f.media.data(),mediaFrames);
+            writer.close();
+        }
+        f.add(1,0,256,rawSource,mediaFrames-32);
+        {
+            auto& db=f.store->db();
+            db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,60,0)");
+            SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(?,?,?,1),(?,?,0,0)");
+            tempo.bind(1,rampStart);
+            tempo.bind(2,reading.bpm);
+            tempo.bind(3,reading.curve);
+            tempo.bind(4,rampStart+width);
+            tempo.bind(5,2*reading.bpm);
+            tempo.exec();
+            SQLite::Statement clip(db,"UPDATE clips SET time_base=0,pos_ns=NULL,length_ns=NULL,pos_ticks=?,"
+                                      "length_ticks=?,fade_in_ticks=?,fade_in_curve=1,content_offset_ticks=? WHERE id=1");
+            clip.bind(1,startTick);
+            clip.bind(2,span+width);
+            clip.bind(3,fade ? span : 0);
+            clip.bind(4,fade ? 0 : use==Use::LiteralOffset ? -span : span);
+            clip.exec();
+            if(literal) {
+                SQLite::Statement physical(db,"UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,"
+                                               "pos_ns=?,length_ns=? WHERE id=1");
+                physical.bind(1,nanos(start));
+                physical.bind(2,nanos(start+literalLength)-nanos(start));
+                physical.exec();
+                SQLite::Statement offset(db,"INSERT INTO clip_playback_details(clip_id,content_offset_ns) VALUES(1,?)");
+                offset.bind(1,nanos(reading.elapsed));
+                offset.exec();
+            }
+        }
+        const auto path=f.store->path();
+        if(!f.store->close())throw std::runtime_error("close saved unwarped relative source");
+        f.store.reset();
+        StoreError error{};
+        f.store=Store::open(path,error);
+        if(!f.store)throw std::runtime_error(toString(error));
+        f.load(64,reading.rate);
+        const auto local=fade ? reading.elapsed-4 : 0;
+        f.session.transport().locate(start+local);
+        const auto heard=f.render(frames);
+        std::array<float,2*frames> expected{};
+        for(std::size_t frame=0;frame<frames;++frame) {
+            const auto progress=local+static_cast<std::int64_t>(frame);
+            const auto raw=static_cast<std::size_t>(rawSource+progress+(fade ? 0 : reading.elapsed));
+            const auto gain=fade ? std::min(1.0f,static_cast<float>(progress)/static_cast<float>(reading.elapsed)) : 1.0f;
+            expected[frame]=gain*f.media[raw*2];
+            expected[frames+frame]=gain*f.media[raw*2+1];
+        }
+        bool literalEnd=true;
+        if(literal) {
+            f.session.transport().locate(start+literalLength-4);
+            const auto tail=f.render(frames);
+            std::array<float,2*frames> wanted{};
+            for(std::size_t frame=0;frame<4;++frame) {
+                const auto raw=static_cast<std::size_t>(rawSource+reading.elapsed+literalLength-4)+frame;
+                wanted[frame]=f.media[raw*2];
+                wanted[frames+frame]=f.media[raw*2+1];
+            }
+            literalEnd=std::equal(tail.begin(),tail.end(),wanted.begin(),wanted.end());
+        }
+        const std::size_t at=fade ? 3u : 0u;
+        std::printf("Unwarped relative %u Hz curve %d skip %lld mode %d: local span %lld; PCM %+.8f/%+.8f expected %+.8f/%+.8f\n",
+                    static_cast<unsigned>(reading.rate),reading.curve,static_cast<long long>(reading.skip),
+                    static_cast<int>(use),static_cast<long long>(reading.elapsed),static_cast<double>(heard[at]),
+                    static_cast<double>(heard[frames+at]),static_cast<double>(expected[at]),
+                    static_cast<double>(expected[frames+at]));
+        check(f.session.beginRender().sampleAtTick(startTick)==start &&
+                  std::equal(heard.begin(),heard.end(),expected.begin(),expected.end()) &&
+                  literalEnd && f.session.problems().empty() && f.session.clips()->underrunSamples()==0,
+              fade ? "saved unwarped fade becomes full strength at the independently integrated elapsed sample"
+                   : use==Use::MusicalOffset
+                       ? "saved unwarped musical offset starts at the independent signed stereo source frame"
+                       : "literal bounds and source offset keep their signed crop and exclusive End");
+    }
+}
+
 void steppedRelativeDurations() {
     constexpr std::int64_t quarter = textproj::kPPQ;
     constexpr std::int64_t begin = quarter - 600, steppedEnd = quarter + 1988;
@@ -2692,6 +2806,7 @@ int main(int argc,char** argv) {
         if(only=="all" || only=="fade-lead")editedFadesUseSavedTempoLeadIn();
         if(only=="all" || only=="fade-held")exactHeldFadeDurations();
         if(only=="all" || only=="held-redundant-interval"){activeRampClosesHeldInterval();effectiveHeldRelativeDurations();}
+        if(only=="all" || only=="unwarped-ramp-distance")unwarpedRampDistanceAfterLead();
         if(only=="all" || only=="stepped-relative")steppedRelativeDurations();
         if(only=="all" || only=="source-held")exactHeldLegacySourceRange();
         if(only=="all" || only=="split"){splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
