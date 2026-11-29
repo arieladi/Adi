@@ -1233,7 +1233,6 @@ bool Launcher::freezeIdleClock(const LaunchBlock& block,std::span<const LaunchSl
                                LinkRawRun* rawRun) noexcept {
     if (!canProcessBlockRange(block) || physicalRaw.size()>2 || (rawRun && physicalRaw.size()!=1)) return false;
     if (rawRun) rawRun->frame = -1;
-    std::size_t continuing = 0;
     for (std::size_t i = 0; i < trackCount_; ++i) {
         const auto& track = activeTracks_[i];
         if (track.user || track.back || track.gateStop || track.follow || track.repeat ||
@@ -1254,9 +1253,7 @@ bool Launcher::freezeIdleClock(const LaunchBlock& block,std::span<const LaunchSl
         // With no edge in this slice, the new timeline tick cannot move either.
         if (run.sourceTick!=physicalExtent(slot).tickAt(run.frames)) return false;
         if (rawRun) rawRun->frame=run.frames;
-        ++continuing;
     }
-    if (physicalRaw.size()==2 && continuing==1) return false;
     return (!rawRun || rawRun->frame>=0) && freezeTimedScenePrefix(block,0);
 }
 

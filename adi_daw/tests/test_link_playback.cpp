@@ -2647,14 +2647,22 @@ void mixedDormantStreamingLink() {
           actual.unchanged(),"a dormant long pager keeps its existing ordinary external tempo path");
 }
 
-enum class PairLinkCase { Continue, QueuedStop, NaturalEnd };
+enum class PairLinkCase { Continue, QueuedStop, NaturalEnd, FirstActive, SecondActive, LatePeer };
 
 void mixedActiveResidentPairLink(PairLinkCase arm) {
     constexpr std::int64_t change=188*blockSize, decisive=change+blockSize, anchor=30000000;
-    constexpr std::int64_t firstOn=144*blockSize, secondOn=firstOn+2*blockSize, oldQuarter=24000;
+    constexpr std::int64_t earlyFirst=144*blockSize, earlySecond=earlyFirst+2*blockSize, oldQuarter=24000;
+    constexpr std::int64_t later=decisive+3*blockSize;
     constexpr std::int64_t mainLatency=2048, firstTrack=3, secondTrack=4, firstClip=17, secondClip=18, scene=10;
     const bool stop=arm==PairLinkCase::QueuedStop;
     const bool naturalEnd=arm==PairLinkCase::NaturalEnd;
+    const bool latePeer=arm==PairLinkCase::LatePeer;
+    const bool firstDormant=arm==PairLinkCase::SecondActive;
+    const bool secondDormant=arm==PairLinkCase::FirstActive || latePeer;
+    const bool mixed=firstDormant || secondDormant;
+    const bool accepted=arm==PairLinkCase::Continue || (mixed && !latePeer);
+    const auto firstOn=firstDormant ? later : earlyFirst;
+    const auto secondOn=secondDormant ? (latePeer ? decisive : later) : earlySecond;
     const auto peerFrames=naturalEnd ? static_cast<std::size_t>(decisive-secondOn+blockSize/2) : heldRawFrames;
     const auto peerEnd=stop ? oldQuarter : secondOn+static_cast<std::int64_t>(peerFrames);
     const Content material{.loop=std::nullopt,.warpMode="complex",.signedRetrySource=true,.mixedRawSlot=true,
@@ -2747,12 +2755,17 @@ void mixedActiveResidentPairLink(PairLinkCase arm) {
                 pcm->frames()==static_cast<std::uint64_t>(slot.physicalFrames);
         }
     }
+    const auto settledVoice=[](const LaunchTrackStatus& track,bool dormant,std::int64_t clip,
+                               std::int64_t frames,std::int64_t age) {
+        return dormant ? track.source==LaunchTrackSource::Arrangement && track.clip==0 && track.run==0 :
+            track.source==LaunchTrackSource::Session && track.clip==clip && track.run &&
+            track.remainingSamples==frames-age;
+    };
     if (!packet || packet.tempo!=140 || !resident || !graph || graph->latencySamples()!=mainLatency ||
         !heldNote() || !exactRaw(change) || before!=controlBefore ||
-        before[0].clip!=firstClip || before[1].clip!=secondClip || !before[0].run || !before[1].run ||
-        before[0].remainingSamples!=static_cast<std::int64_t>(heldRawFrames)-(decisive-firstOn) ||
-        before[1].remainingSamples!=static_cast<std::int64_t>(peerFrames)-(decisive-secondOn))
-        throw std::runtime_error("establish two different active ages, independently signed stereo and held MIDI");
+        !settledVoice(before[0],firstDormant,firstClip,static_cast<std::int64_t>(heldRawFrames),decisive-firstOn) ||
+        !settledVoice(before[1],secondDormant,secondClip,static_cast<std::int64_t>(peerFrames),decisive-secondOn))
+        throw std::runtime_error("establish the exact active or dormant voices, signed stereo and held MIDI");
     check(before[0].queued.action==LaunchQueuedAction::None &&
           before[1].queued.action==(stop ? LaunchQueuedAction::Stop : LaunchQueuedAction::None) &&
           (!stop || before[1].queued.tick==ppq),"only the second run owns the old Quarter Stop");
@@ -2766,10 +2779,13 @@ void mixedActiveResidentPairLink(PairLinkCase arm) {
             TimedSceneOverlayTestAccess::adoptedTiming(actual.session)==timing;
     };
     const bool privateOffer=prepared && receipt && receipt->state()==LinkFirstSlice::State::Waiting && adoptedBefore();
-    check(privateOffer,"a private Link offer keeps both active resident runs on the original owner until the physical cut");
+    check(privateOffer,"a private Link offer keeps the resident bank on the original owner until the physical cut");
+    if (latePeer) {
+        post(actual,LaunchRequestKind::SlotPress,secondTrack,secondClip);
+        post(reference,LaunchRequestKind::SlotPress,secondTrack,secondClip);
+    }
     const auto rendered=renderPair(decisive);
     const auto after=status(actual);
-    const bool accepted=arm==PairLinkCase::Continue;
     const auto exactMix=[&] {
         if (!accepted) return output.wide==expected.wide;
         // The new Arrangement clock changes the warp track immediately.
@@ -2791,26 +2807,38 @@ void mixedActiveResidentPairLink(PairLinkCase arm) {
           audibleBpm==(accepted ? 140 : 120) && reference.instrument->last.bpm==120 &&
           actual.session.graph().stats().swaps==swaps+(accepted ? 1u : 0u) &&
           TimedSceneOverlayTestAccess::adoptedBank(actual.session)==bank && heldNote(),
-          "only two fully covered, uncontested resident runs admit the actual Link clock with the same bank and held MIDI");
+          "only covered, uncontested resident runs admit the actual Link clock with the same bank and held MIDI");
     check(rawExact && mixExact && after==status(reference) && after[0].run==before[0].run &&
-          (naturalEnd ? after[1].run==0 : after[1].run==before[1].run),
-          "the decisive stereo preserves both signed raw ages or the exact old-clock natural End");
+          (latePeer ? after[1].clip==secondClip && after[1].run &&
+                      after[1].remainingSamples==static_cast<std::int64_t>(peerFrames)-blockSize :
+           naturalEnd ? after[1].run==0 : after[1].run==before[1].run),
+          "the decisive stereo preserves signed raw ages and exact old-clock edges");
     if (receipt) (void)playback.prepare(*actual.store,packet,rendered.frame.audibleMicros);
     check(accepted ? actual.session.spec().externalTempoBpm==140 :
           adoptedBefore() && actual.session.graph().currentGraph()==graph,
           "owner history settles only after an admitted physical slice");
 
     bool exact=true;
-    const auto through=stop ? oldQuarter+mainLatency+blockSize : decisive+mainLatency;
+    const auto through=stop ? oldQuarter+mainLatency+blockSize :
+        (mixed ? std::max(firstOn,secondOn)+mainLatency+blockSize : decisive+mainLatency);
     for (auto sample=decisive+blockSize; sample<=through; sample+=blockSize) {
+        for (auto* project : {&actual,&reference}) {
+            if (sample==firstOn) post(*project,LaunchRequestKind::SlotPress,firstTrack,firstClip);
+            if (sample==secondOn) post(*project,LaunchRequestKind::SlotPress,secondTrack,secondClip);
+        }
         (void)renderPair(sample);
         exact=exact && exactRaw(sample) && exactMix();
     }
     const auto final=status(actual);
-    check(exact && final[0].run==before[0].run &&
-          (accepted ? final[1].run==before[1].run : final[1].run==0) &&
+    const auto endOfRead=through+blockSize;
+    const auto firstContinued=firstDormant ? settledVoice(final[0],false,firstClip,
+        static_cast<std::int64_t>(heldRawFrames),endOfRead-firstOn) : final[0].run==before[0].run;
+    const auto secondContinued=secondDormant ? settledVoice(final[1],false,secondClip,
+        static_cast<std::int64_t>(peerFrames),endOfRead-secondOn) :
+        accepted ? final[1].run==before[1].run : final[1].run==0;
+    check(exact && firstContinued && secondContinued && final==status(reference) && (!mixed || heldNote()) &&
           final[1].queued.action==LaunchQueuedAction::None,
-          "the first run continues while the second stays at its exact phase or becomes silent at its old boundary");
+          "signed raw ages and compensated mix stay exact through the later peer onset or old-clock stop");
     check(audit.clean() && actual.sqlOnCallback==0 && reference.sqlOnCallback==0 &&
           actual.unchanged() && reference.unchanged(),"both saved projects render without a callback allocation, lock or Store write");
     std::printf("active resident pair: arm %d, private %d, BPM %.2f, raw %d mix %d, second end %lld, exact tail %d\n",
@@ -4818,7 +4846,8 @@ int main(int argc, char** argv) {
             return failures ? 1 : 0;
         }
         if (argc==2 && std::string_view(argv[1])=="--mixed-link-active-resident-pair") {
-            for (const auto arm : {PairLinkCase::Continue,PairLinkCase::QueuedStop,PairLinkCase::NaturalEnd})
+            for (const auto arm : {PairLinkCase::Continue,PairLinkCase::QueuedStop,PairLinkCase::NaturalEnd,
+                                   PairLinkCase::FirstActive,PairLinkCase::SecondActive,PairLinkCase::LatePeer})
                 mixedActiveResidentPairLink(arm);
             std::printf("%d checks, %d failures\n",checks,failures);
             return failures ? 1 : 0;
