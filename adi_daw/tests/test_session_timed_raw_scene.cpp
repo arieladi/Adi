@@ -1032,9 +1032,10 @@ std::int64_t compensatedTrack(const RealizedGraph&);
 NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, Clock clock = {},
                              std::optional<std::int64_t> idleNativeFrame = {}, bool mixerCompensated = false,
                              FractionalProbe fractional = FractionalProbe::None,
-                             Precision targetWidth = Precision::Float64) {
+                             Precision targetWidth = Precision::Float64,bool skipPausedCallback = false) {
     const bool fractionalRun = fractional != FractionalProbe::None;
     const bool warmShrink = warmShrinkProbe(fractional);
+    const bool noPausedCallback = warmShrink && skipPausedCallback;
     const bool validPlay = fractional == FractionalProbe::WarmShrinkPlay;
     const auto reblockFrames = warmShrink ? 193 : nativeReblockFrames;
     const bool replacePath = fractional == FractionalProbe::ReplaceAndStop;
@@ -1047,7 +1048,8 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
     const bool coldReblock = fractional == FractionalProbe::ReblockCold || coldResume;
     const bool reblock = combined || coldReblock || warmShrink ||
         fractional == FractionalProbe::ReblockEnd || fractional == FractionalProbe::ReblockStop;
-    const auto pauseFrames = warmShrink ? blockFrames : coldResume ? blockFrames+reblockFrames : nativePrecisionPause;
+    const auto pauseFrames = warmShrink ? (noPausedCallback ? 0 : blockFrames) :
+        coldResume ? blockFrames+reblockFrames : nativePrecisionPause;
     const bool formatChange = widthChange || reblock;
     const auto sourceWidth = widthChange && targetWidth == Precision::Float32 ? Precision::Float64 : Precision::Float32;
     const auto adoptedPrecision = reblock && !combined ? sourceWidth : targetWidth;
@@ -1343,7 +1345,15 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
                 originalReader->underrunSamples() == 0 && !originalReader->readErrors(),
                 "settle the independent fractional read aperture before changing format");
         session.transport().play(false);
-        playback.through(holdAt+blockFrames);
+        if (!noPausedCallback) {
+            playback.through(holdAt+blockFrames);
+        } else {
+            std::array<LaunchTrackStatus,2> last{};
+            LaunchStatusHeader status;
+            require(session.readLaunchStatus(last,status) && status.transportPlaying && status.endSample == holdAt &&
+                    core.streamTime() == holdAt && playback.first == holdAt,
+                    "the last completed Session callback is genuinely rolling at the exact paused coordinate");
+        }
         const auto revision = session.transport().revision();
         const auto swaps = session.graph().stats().swaps;
         if (reblock) {
@@ -1452,7 +1462,7 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
                 const auto granted = core.changeBlockSize(rate,128,reblockFrames);
                 require(granted.opened && granted.granted == reblockFrames && granted.sizeMismatch() &&
                         session.deviceFormatReady(rate,reblockFrames) && session.graph().adoptedTransportState() == oldTiming &&
-                        session.graph().stats().swaps == swaps && core.streamTime() == holdAt+blockFrames &&
+                        session.graph().stats().swaps == swaps && core.streamTime() == holdAt+pauseFrames &&
                         session.transport().position() == holdAt && session.transport().revision() == revision,
                         "the real smaller DeviceCore grant publishes while the original run and clock are held");
                 if (fractional == FractionalProbe::WarmShrinkLocate) session.transport().locate(holdAt);
@@ -1479,7 +1489,7 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
                     require(!playback.deviceRendered && core.oversizeRefusals() == 1 &&
                             std::ranges::all_of(left,[](float value) {return value == 0.F;}) &&
                             std::ranges::all_of(right,[](float value) {return value == 0.F;}) &&
-                            core.streamTime() == holdAt+blockFrames && session.transport().position() == holdAt &&
+                            core.streamTime() == holdAt+pauseFrames && session.transport().position() == holdAt &&
                             session.graph().adoptedTransportState() == oldTiming && session.graph().stats().swaps == swaps &&
                             leased() == originalReader,
                             "the over-grant physical callback is muted before any processor or native lease change");
@@ -1520,8 +1530,8 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
             playback.through(holdAt+pauseFrames+firstResumedFrames);
             if (warmShrink) {
                 const auto index = static_cast<std::size_t>(holdAt+pauseFrames);
-                std::printf("warm shrink probe %d: held %lld, width %u/%d, old reader %d, PCM %.9g / %.9g, physical stream %lld\n",
-                            static_cast<int>(fractional),static_cast<long long>(holdAt),
+                std::printf("warm shrink probe %d, paused callback %d: held %lld, width %u/%d, old reader %d, PCM %.9g / %.9g, physical stream %lld\n",
+                            static_cast<int>(fractional),!noPausedCallback,static_cast<long long>(holdAt),
                             static_cast<unsigned>(playback.selectedWidth),playback.selectedCapacity,leased() == originalReader,
                             static_cast<double>(pcm.left[index]),static_cast<double>(pcm.right[index]),
                             static_cast<long long>(core.streamTime()));
@@ -1570,7 +1580,7 @@ NativeCutPcm renderNativeCut(NativeCut mode, bool reference, bool savedRawStop, 
                 afterWidth.remainingSamples == held.remainingSamples-firstResumedFrames,
                 "adopt exactly one zero-delay graph at the new format and continue the same musical state");
         const auto silent = [&](const auto& samples) {
-            const auto adoptedFirst=holdAt+blockFrames+static_cast<int>(combinedCold);
+            const auto adoptedFirst=holdAt+(noPausedCallback ? 0 : blockFrames)+static_cast<int>(combinedCold);
             return std::all_of(samples.begin()+adoptedFirst,samples.begin()+holdAt+pauseFrames,
                                [](double value) { return value == 0; });
         };
@@ -1791,9 +1801,9 @@ void exerciseRoundedNativeTimedCut(bool savedRawStop) {
 
 
 void exerciseFractionalNativeRun(bool savedRawStop, FractionalProbe probe = FractionalProbe::NaturalEnd,
-                                 Precision targetWidth = Precision::Float64) {
+                                 Precision targetWidth = Precision::Float64,bool skipPausedCallback = false) {
     constexpr Clock up{90709,127,143,true};
-    const auto actual = renderNativeCut(NativeCut::Warm,false,savedRawStop,up,{},false,probe,targetWidth);
+    const auto actual = renderNativeCut(NativeCut::Warm,false,savedRawStop,up,{},false,probe,targetWidth,skipPausedCallback);
     const bool replacePath = probe == FractionalProbe::ReplaceAndStop;
     const bool warmShrink = warmShrinkProbe(probe);
     const bool validPlay = probe == FractionalProbe::WarmShrinkPlay;
@@ -1804,8 +1814,8 @@ void exerciseFractionalNativeRun(bool savedRawStop, FractionalProbe probe = Frac
         probe == FractionalProbe::PrecisionStop;
     const bool reblock = warmShrink || probe == FractionalProbe::ReblockEnd || probe == FractionalProbe::ReblockStop ||
         probe == FractionalProbe::ReblockCold || probe == FractionalProbe::ReblockColdResume;
-    const auto pauseFrames = warmShrink ? blockFrames : probe == FractionalProbe::ReblockColdResume
-        ? blockFrames+nativeReblockFrames : nativePrecisionPause;
+    const auto pauseFrames = warmShrink ? (skipPausedCallback ? 0 : blockFrames) :
+        probe == FractionalProbe::ReblockColdResume ? blockFrames+nativeReblockFrames : nativePrecisionPause;
     const bool explicitStop = replacePath || probe == FractionalProbe::ExplicitStop ||
         probe == FractionalProbe::PrecisionStop || probe == FractionalProbe::ReblockStop ||
         probe == FractionalProbe::WidthReblockStop || validPlay;
@@ -3700,8 +3710,10 @@ void runTimedRawSceneTests() {
     exerciseFractionalNativeRun(true,FractionalProbe::ReblockColdResume);
     for (const auto probe : {FractionalProbe::WarmShrinkPlay,FractionalProbe::WarmShrinkLocate,
                             FractionalProbe::WarmShrinkCancel,FractionalProbe::WarmShrinkStop,
-                            FractionalProbe::WarmShrinkTrackStop,FractionalProbe::WarmShrinkCountIn})
+                            FractionalProbe::WarmShrinkTrackStop,FractionalProbe::WarmShrinkCountIn}) {
         exerciseFractionalNativeRun(true,probe);
+        exerciseFractionalNativeRun(true,probe,Precision::Float64,true);
+    }
     for (const auto precision : {Precision::Float64,Precision::Float32})
         for (const auto probe : {FractionalProbe::WidthReblockEnd,FractionalProbe::WidthReblockStop,
                                 FractionalProbe::WidthReblockCold,FractionalProbe::WidthReblockLarger})

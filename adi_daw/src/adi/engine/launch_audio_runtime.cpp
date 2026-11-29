@@ -1251,7 +1251,7 @@ bool LaunchAudioDriver::adoptPinnedRuns(const LaunchAudioRuntime* after,const Tr
         transport.playing() && nativeReblockResume_ && !nativeReblockResume_->mixer &&
         nativeReblockResume_->revision == transport.revision();
     bool explicitResume = false;
-    if (nativeReblockFrames > 0 && mixerNativeTrack == 0 && !wasPlaying_ && !resumedDeferredReblock &&
+    if (nativeReblockFrames > 0 && mixerNativeTrack == 0 && atRunBoundary && !resumedDeferredReblock &&
         retainedCount_ == 1 && transport.unadvancedExplicitPlay() && !transport.looping() && !transport.countInRemaining() &&
         transport.revision() == transportRevision_ + 2 && transport.lastLocateRevision() <= transportRevision_ &&
         !sourceEditReserved()) {
