@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Device panels MSVC verification
+
+on:
+  push:
+    branches: [verify/device-panels-msvc]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: device-panels-msvc-verification
+  cancel-in-progress: true
+
+jobs:
+  windows-device-panels:
+    name: Windows Device View / MSVC /WX
+    runs-on: windows-latest
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEVICE_PANELS_SOURCE: '8dc188a0f7fbb90c30196adeaba131a71d1e2f8d'
+      CXXFLAGS: /bigobj
+      MSYS2_ENV_CONV_EXCL: CXXFLAGS
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.DEVICE_PANELS_SOURCE }}
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Fetch pinned sources
+        run: bash adi_daw/tools/fetch_external.sh --with-juce
+      - name: Build the app and tests with JUCE, Pd and warnings as errors
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$DEVICE_PANELS_SOURCE"
+          build="C:/b/dp-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cmake -S adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_WERROR=ON -DADI_ACCEPTANCE=ON
+          cmake --build "$build" --parallel 2 --target \
+            adi_app adi_ui_shell_tests adi_ui_document_tests adi_builtin_devices_tests \
+            adi_device_presets_tests adi_acceptance_wts01
+          env -u DISPLAY ctest --test-dir "$build" -C Debug --output-on-failure --no-tests=error --timeout 600 \
+            -R '^adi_(ui_(shell|document)_tests|builtin_devices_tests|device_presets_tests|acceptance_wts01)$'
