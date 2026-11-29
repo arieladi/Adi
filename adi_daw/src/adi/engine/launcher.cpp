@@ -251,6 +251,12 @@ float launchVelocity(const LaunchSlot& slot, float velocity) noexcept {
 }
 } // namespace
 
+std::int64_t launchGridTick(const LaunchBlock& block, LaunchQuantization grid,
+                            std::int64_t earliestSample) noexcept {
+    if (grid == LaunchQuantization::None) return atSample(block, earliestSample);
+    return gridAtOrAfterSample(block, grid, earliestSample);
+}
+
 bool Launcher::Run::moveSource(std::int64_t source, std::int64_t tick) noexcept {
     if (source == sourceTick) return false;
     sourceTick = anchorSourceTick = pcmAnchorTick = source;

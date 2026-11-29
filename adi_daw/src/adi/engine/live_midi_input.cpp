@@ -225,7 +225,8 @@ void LiveMidiInput::drainPending(const GraphHost::RenderBlock& block, const Rout
 void LiveMidiInput::render(const GraphHost::RenderBlock& block, const AudioIo& io,
                           std::span<const Route> routes, std::span<const std::shared_ptr<History>> histories,
                           const Transport& transport, const PlayClock& clock,
-                          MidiInputCapture* capture, RecordingPunch punch, const RecordingPunchWindow& punchWindow) noexcept {
+                          MidiInputCapture* capture, RecordingPunch punch, const RecordingPunchWindow& punchWindow,
+                          const CaptureTap* slotTap) noexcept {
     const auto epoch = epoch_.load(std::memory_order_acquire);
     if (capture) capture->beginSlice(io, transport, epoch, punch, punchWindow);
     const auto generation = block.generation();
@@ -272,15 +273,17 @@ void LiveMidiInput::render(const GraphHost::RenderBlock& block, const AudioIo& i
         const auto& item = ring_[next % capacity];
         if (item.epoch < epoch) continue;
         if (item.epoch != epoch || item.sample >= end) break;
-        if (capture || !histories.empty()) {
+        if (capture || slotTap || !histories.empty()) {
             auto event = item.event;
             event.frame = eventFrame(item);
             if (capture) capture->record(item.sample, item.inputSample, event, item.port);
+            if (slotTap) slotTap->event(slotTap->context, item.sample, item.inputSample, event, item.port);
             for (const auto& history : histories)
                 if (history->filter.matches(item.port, event.channel))
                     history->memory.push(event, io.streamTimeSamples + event.frame);
         }
     }
+    if (slotTap) slotTap->finish(slotTap->context, epoch);
     for (const auto& history : histories) history->memory.advance(end);
     if (changesHistory) historyRevision_.fetch_add(1);
     // Only monitoring is gated. Recording above sees the original input regardless of the track's Monitor switch.

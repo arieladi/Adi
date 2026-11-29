@@ -50,6 +50,7 @@ struct SlotRecordingResult {
     std::vector<MidiCapturePacket> midi;
     MidiCaptureState midiState;
     std::string sourceProject;
+    double performedBpm = 0.0; // stamped by Session's driver, when it heard the first input
 };
 
 /// One quantized recording gesture at a time. Prepare the capture on the
@@ -64,6 +65,8 @@ public:
     bool start(AudioRecordingSpec format, std::span<const SlotRecordingTarget>, std::string& error);
     /// Owner only. Abandon the active or queued capture at the next driver call.
     void cancel() noexcept;
+    /// Driver or quiescent device owner. Keep the previously accepted prefix.
+    void interrupt(bool deviceStopped = false) noexcept;
 
     // Driver only. Call once per callback, including after the final window
     // for audio stop acknowledgement. A missing window waits while armed

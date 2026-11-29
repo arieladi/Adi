@@ -24,6 +24,8 @@
 #include "adi/engine/capture_scene.hpp"
 #include "adi/engine/launch_audio_runtime.hpp"
 #include "adi/engine/launch_ops.hpp"
+#include "adi/engine/launch_store.hpp"
+#include "adi/engine/session_slot_recording_detail.hpp"
 #include "adi/engine/launch_paged_audio.hpp"
 #include "adi/engine/midi_input_capture.hpp"
 #include "adi/gesture_capture_detail.hpp"
@@ -483,6 +485,64 @@ bool Session::startRecording(const AudioRecordingSpec& options,std::string& erro
     }
     auto captured=options;captured.sourceProject=recordingProject_;
     return recording_->start(captured,error);
+}
+
+bool Session::startSlotRecording(const Store& store, const AudioRecordingSpec& format,
+                                 std::span<const launch::SlotRecordingTarget> targets, std::string& error) {
+    try {
+        const auto refuse = [](const char* reason) { throw std::runtime_error(reason); };
+        if (audio::onAudioThread || !loaded_ || !live_ || !spec_.performanceState || spec_.exporting ||
+            store.readOnly() || !appliedSource_.sameConnection(adi::appliedSource(store)))
+            refuse("Slot recording needs the current writable performance session");
+        if (format.sampleRate != spec_.sampleRate || format.maxFrames != static_cast<std::uint32_t>(spec_.maxFrames) ||
+            format.loop || format.placementOffsetSamples != 0 || !format.targets.empty())
+            refuse("Slot recording format must match the device and name physical clip inputs");
+        const auto incarnation = launchIncarnation();
+        if (incarnation == 0 || targets.empty() || targets.size() > 256)
+            refuse("Slot recording needs a published Session and between 1 and 256 destinations");
+        DriverClock clock;
+        if (readDriverClock(clock) && clock.loopEnd > clock.loopBegin)
+            refuse("Slot recording needs an unlooped Arrangement transport");
+        auto resolved = std::vector<launch::SlotRecordingTarget>(targets.begin(), targets.end());
+        const auto data = launch::readLaunchData(store, model_);
+        for (auto& target : resolved) {
+            const auto track = std::ranges::find(model_.tracks, target.slot.trackId, &rows::Track::id);
+            if (track == model_.tracks.end() || !recordArmed(*track) || track->locked || track->frozen ||
+                !data.hasTrack(target.slot.trackId) || !data.findScene(target.slot.sceneId) || data.slot(target.slot).clipId)
+                refuse("Slot recording needs an empty destination on an armed, unlocked track");
+            if (target.audioChannels.empty()) {
+                if (track->kind != "midi" && track->kind != "instrument")
+                    refuse("A MIDI slot needs a MIDI or instrument track");
+                target.midiInput = midiInputFilter(track->inputRef);
+            } else if (track->kind != "audio" && track->kind != "midi") {
+                refuse("An audio slot needs a track that accepts physical audio input");
+            }
+        }
+        AudioRecordingSpec frozen = format;
+        frozen.sourceProject = recordingProject_;
+        if (!slotRecorder_) {
+            slotRecorder_ = std::make_unique<SlotRecorder>();
+            driverSlotRecorder_.store(slotRecorder_.get(), std::memory_order_release);
+        }
+        return slotRecorder_->arm(std::move(frozen), resolved, incarnation,
+                                  !playbackRunning_.load(std::memory_order_acquire), error);
+    } catch (const std::exception& failure) {
+        error = failure.what();
+        return false;
+    }
+}
+
+void Session::stopSlotRecording() noexcept {
+    if (slotRecorder_) slotRecorder_->stopRequested.store(true, std::memory_order_release);
+}
+void Session::cancelSlotRecording() noexcept {
+    if (slotRecorder_) slotRecorder_->cancelRequested.store(true, std::memory_order_release);
+}
+launch::SlotRecordingState Session::slotRecordingState() const noexcept {
+    return slotRecorder_ ? slotRecorder_->input.state() : launch::SlotRecordingState::Idle;
+}
+std::optional<launch::SlotRecordingResult> Session::pollSlotRecording() {
+    return slotRecorder_ ? slotRecorder_->poll() : std::nullopt;
 }
 
 // ---------------------------------------------------------------------------
@@ -3666,6 +3726,7 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
     const bool changed = (sampleRate != spec_.sampleRate) || (maxFrames != spec_.maxFrames);
     if (changed) {
         recording_->stop();
+        if (slotRecorder_) slotRecorder_->deviceStopped();
         midiInputCapture_->deviceStopped();
         resetMidiInput();
         clearMidiPreviewDevice();
@@ -4177,6 +4238,10 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         }
         return false;
     }
+    auto* slotRecorder = captureRecording && timing && timing->spec.performanceState && !timing->spec.exporting && !io.exporting
+        ? session_.driverSlotRecorder_.load(std::memory_order_acquire) : nullptr;
+    if (slotRecorder)
+        slotRecorder->maybeStart(session_.transport_, timing->launchAudio ? timing->launchAudio->incarnation() : 0);
     auto* launchAudio = timing ? timing->launchAudio.get() : nullptr;
     auto* launchDriver = session_.launchAudioDriver_.get();
     if (launchAudio && launchDriver)
@@ -4251,8 +4316,11 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         auto* capture = captureRecording && timing->spec.performanceState && !timing->spec.exporting
             ? session_.midiInputCapture_.get() : nullptr;
         const auto* playClock = timing->playQuantizeClock ? &*timing->playQuantizeClock : nullptr;
+        const auto* slotTap = slotRecorder ? slotRecorder->prepareTap(io, transport, *timing) : nullptr;
+        // The input ring invokes the slot recorder before the graph can write
+        // back into physically aliased output buffers.
         session_.midiInput_->render(graph_, io, timing->midiInputRoutes, timing->midiHistories, session_.transport_,
-                                    {{}, 0, playClock}, capture, punch, punchWindow);
+                                    {{}, 0, playClock}, capture, punch, punchWindow, slotTap);
         session_.midiInput_->renderPreview(graph_, io.frames, timing->midiPreviewRoutes, timing->sampleRate);
     }
     const auto* midiSink = timing && timing->spec.performanceState && !block.exporting && !io.exporting &&
@@ -4798,6 +4866,7 @@ void Session::release() {
         launchAudioDriver_->collectSourceEdit();
     }
     recording_->stop();
+    if (slotRecorder_) slotRecorder_->deviceStopped();
     midiInputCapture_->deviceStopped();
     resetMidiInput();
     clearMidiPreviewDevice();

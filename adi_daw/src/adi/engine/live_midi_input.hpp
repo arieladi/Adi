@@ -26,6 +26,13 @@ struct RecordingPunchWindow;
 /// fixed queue; per-device voice ownership stays on the audio driver.
 class LiveMidiInput {
 public:
+    static constexpr std::size_t maximumSliceEvents = 1024;
+    struct CaptureTap {
+        void* context = nullptr;
+        void (*event)(void*, std::int64_t scheduled, std::int64_t input,
+                      const Event&, std::uint64_t port) noexcept = nullptr;
+        void (*finish)(void*, std::uint64_t inputEpoch) noexcept = nullptr;
+    };
     struct PlayClock {
         std::span<const PlayTempoPoint> tempo;
         std::uint32_t sampleRate = 0;
@@ -96,7 +103,8 @@ public:
     void reset() noexcept;
     void render(const GraphHost::RenderBlock&, const AudioIo&, std::span<const Route>,
                 std::span<const std::shared_ptr<History>>, const Transport&, const PlayClock&,
-                MidiInputCapture*, RecordingPunch, const RecordingPunchWindow&) noexcept;
+                MidiInputCapture*, RecordingPunch, const RecordingPunchWindow&,
+                const CaptureTap* = nullptr) noexcept;
     [[nodiscard]] std::uint64_t historyRevision() const noexcept { return historyRevision_.load(); }
     // A separate owner-to-driver queue keeps audition out of Track input and recording.
     bool preview(const PreviewRoute&, int key, int velocity, bool held) noexcept;
@@ -113,7 +121,7 @@ private:
         Event event;
         std::uint64_t port = 0;
     };
-    static constexpr std::size_t capacity = 1024;
+    static constexpr std::size_t capacity = maximumSliceEvents;
     std::array<Timed, capacity> ring_{};
     std::atomic<std::size_t> read_{0}, written_{0};
     std::atomic<std::uint64_t> epoch_{1};

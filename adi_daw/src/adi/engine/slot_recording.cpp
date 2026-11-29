@@ -80,6 +80,14 @@ void SlotInputRecorder::cancel() noexcept {
     cancel_.store(true, std::memory_order_release);
 }
 
+void SlotInputRecorder::interrupt(bool deviceStopped) noexcept {
+    const auto current = state();
+    if (current == SlotRecordingState::Armed || current == SlotRecordingState::Recording) {
+        if (deviceStopped && hasMidi_) midi_.deviceStopped();
+        finish(cancel_.load(std::memory_order_acquire) ? SlotRecordingState::Cancelled : SlotRecordingState::Interrupted);
+    }
+}
+
 void SlotInputRecorder::finish(SlotRecordingState outcome) noexcept {
     clock_.play(false);
     if (hasAudio_) audio_.capture({}, clock_);

@@ -71,6 +71,10 @@ struct LaunchBlock {
     std::uint64_t graphGeneration = 0; // the Session render's pinned graph
 };
 
+/// Inclusive Global or clip launch boundary on this pinned sample clock.
+[[nodiscard]] std::int64_t launchGridTick(const LaunchBlock&, LaunchQuantization,
+                                          std::int64_t earliestSample) noexcept;
+
 struct LaunchSection {
     std::int64_t track = 0, clip = 0, sourceTick = 0, endSourceTick = 0;
     std::int32_t offset = 0, frames = 0;

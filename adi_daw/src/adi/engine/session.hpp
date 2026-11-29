@@ -107,6 +107,7 @@ class LaunchCaptureBuffer;
 struct PreparedSceneLaunch;
 class MidiInputCapture;
 struct RecordingTarget;
+namespace launch { struct SlotRecordingTarget; struct SlotRecordingResult; enum class SlotRecordingState : std::uint8_t; }
 
 /// The format the session is asked to run at. `load` takes the expected one;
 /// `prepare` replaces it with what the driver actually granted.
@@ -606,6 +607,14 @@ public:
                                                 std::optional<std::int64_t> playingSample) const noexcept;
     bool startRecording(const AudioRecordingSpec&,std::string& error);
     [[nodiscard]] AudioInputRecorder& recording() noexcept;
+    /// Owner only. The driver uses the published Global grid for the empty
+    /// destination. Audio routes are physical AudioIo input channel indices.
+    bool startSlotRecording(const Store&, const AudioRecordingSpec&, std::span<const launch::SlotRecordingTarget>,
+                            std::string& error);
+    void stopSlotRecording() noexcept;
+    void cancelSlotRecording() noexcept;
+    [[nodiscard]] launch::SlotRecordingState slotRecordingState() const noexcept;
+    [[nodiscard]] std::optional<launch::SlotRecordingResult> pollSlotRecording();
     // Selection arming is a live session choice. Explicit arms stay in the project.
     bool setSelectionArmedTrack(std::int64_t track);
     [[nodiscard]] bool recordArmed(const rows::Track& track) const noexcept {
@@ -936,6 +945,10 @@ private:
     bool loaded_ = false;
     bool presentationPending_=false; ///< graph already published; owner tick retries auxiliary Cue scene
     bool live_ = false;      ///< a graph is prepared and published for a device
+    struct SlotRecorder;
+    std::unique_ptr<SlotRecorder> slotRecorder_;  // owner; driver pointer stays valid for Session lifetime
+    static_assert(std::atomic<SlotRecorder*>::is_always_lock_free);
+    std::atomic<SlotRecorder*> driverSlotRecorder_{nullptr};
 };
 
 }  // namespace adi::engine

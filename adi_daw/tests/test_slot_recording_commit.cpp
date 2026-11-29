@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/controller_data.hpp"
+#include "adi/audio/wav_file.hpp"
 #include "adi/engine/slot_recording.hpp"
+#include "adi/engine/session.hpp"
+#include "adi/launch_quantization.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/history.hpp"
 #include "adi/media/blake3.hpp"
@@ -364,6 +367,243 @@ void routedMidiSlots() {
             "one Undo and Redo cover all routed slots and leave Arrangement alone");
 }
 
+void liveSlotDriver() {
+    Project project;
+    project.db().exec("INSERT INTO tracks(id,kind,name) VALUES(99,'master','Main');"
+        "UPDATE tracks SET record_armed=1 WHERE id IN(21,22);"
+        "UPDATE tracks SET input_ref='midi-input:3:live-keys' WHERE id=22;"
+        "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120) ON CONFLICT(pos_ticks) DO UPDATE SET bpm=120");
+    OpRequest grid;
+    grid.opType = "transport.setLaunchQuantization";
+    grid.payload = {{"code", static_cast<std::int64_t>(LaunchQuantization::Sixteenth)}};
+    require(OpJournal(*project.store).commit(grid).ok, "save the sixteenth Session launch grid");
+    const auto tick = [](std::int64_t sample) { return sample * 5765760 / 24000; };
+    OpRequest brace;
+    brace.opType = "transport.setLoop";
+    brace.payload = {{"on", false}, {"start", tick(5980)}, {"end", tick(6050)}};
+    OpRequest punch;
+    punch.opType = "transport.setPunch";
+    punch.payload = {{"in", true}, {"out", true}};
+    require(OpJournal(*project.store).commit(brace).ok && OpJournal(*project.store).commit(punch).ok,
+            "keep a separate Arrangement punch through the slot boundary");
+
+    Session session;
+    session.graph().setFadeFrames(0);
+    require(session.load(*project.store, {}, {1, 48000, 64}), "load the real slot recording graph");
+    session.transport().locate(5970);
+    session.transport().play();
+    const std::array<std::int64_t, 1> arrangementMidi{22};
+    std::string error;
+    require(session.startMidiInputCapture(arrangementMidi, error), "arm existing Arrangement MIDI in parallel");
+    AudioRecordingSpec format;
+    format.sampleRate = 48000;
+    format.maxFrames = 64;
+    format.workFolder = project.dir.path();
+    std::array selected{SlotRecordingTarget{{21, 11}, {0}}, SlotRecordingTarget{{22, 11}, {}}};
+    require(session.startSlotRecording(*project.store, format, selected, error),
+            error.empty() ? "arm mixed physical slots" : error.c_str());
+    require(!session.startSlotRecording(*project.store, format, selected, error), "only one slot take can arm");
+
+    constexpr std::int64_t streamStart = 2000;
+    constexpr auto liveKeys = midiInputKey("live-keys");
+    constexpr auto other = midiInputKey("other");
+    const auto event = [&](std::int64_t offset, EventType type, std::uint8_t channel, std::uint16_t key,
+                          std::uint64_t id, std::uint64_t port) {
+        return session.enqueueMidiInput(streamStart + offset, {0, type, channel, key, id, 0, 81.0 / 127},
+                                        streamStart + offset, port);
+    };
+    require(event(29, EventType::NoteOn, 2, 59, 1, liveKeys) &&
+            event(30, EventType::NoteOn, 2, 60, 2, liveKeys) &&
+            event(31, EventType::NoteOn, 2, 61, 3, other) &&
+            event(32, EventType::NoteOn, 3, 62, 4, liveKeys) &&
+            event(39, EventType::NoteOff, 2, 60, 2, liveKeys) &&
+            event(6029, EventType::NoteOn, 2, 65, 5, liveKeys) &&
+            event(6030, EventType::NoteOn, 2, 66, 6, liveKeys), "enqueue both accepted and excluded live MIDI");
+    const auto sourceSample = [](std::int64_t frame) { return static_cast<float>(frame % 128) / 128.0f; };
+    const auto block = [&](std::int64_t offset) {
+        alignas(64) std::array<float, 64> samples;
+        for (std::size_t index = 0; index < samples.size(); ++index)
+            samples[index] = sourceSample(offset + static_cast<std::int64_t>(index));
+        const float* input[]{samples.data()};
+        float* output[]{samples.data()};
+        AudioIo io;
+        io.in = input;
+        io.out = output;
+        io.numIn = io.numOut = 1;
+        io.frames = static_cast<std::int32_t>(samples.size());
+        io.streamTimeSamples = streamStart + offset;
+        auto render = session.beginRender();
+        require(render.process(io), "process actual aliased driver input and output");
+        if (offset == 0) require(samples[1] == 0.0f, "the graph really overwrote the aliased input");
+    };
+    block(0);
+    require(session.slotRecordingState() == SlotRecordingState::Recording, "Global start falls 30 frames inside first callback");
+    session.stopSlotRecording();
+    for (std::int64_t frame = 64; frame < 6144; frame += 64) {
+        block(frame);
+        if (frame < 6016) require(!session.pollSlotRecording(), "drain while waiting for the Global stop");
+    }
+    std::optional<SlotRecordingResult> take;
+    for (int attempt = 0; !take && attempt < 5000; ++attempt) {
+        take = session.pollSlotRecording();
+        if (!take) {
+            block(6144 + static_cast<std::int64_t>(attempt) * 64);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    require(take && take->state == SlotRecordingState::Complete && take->frames == 6000 &&
+            take->performedBpm == 120.0 && take->audio && take->audio->tracks.size() == 1,
+            "one Global interval captures 6000 physical frames at the performed tempo");
+    std::vector<float> heard(6000);
+    {
+        audio::WavReader wave(take->audio->tracks.front().file);
+        require(wave.read(heard.data(), static_cast<std::uint32_t>(heard.size())) == heard.size(),
+                "read every physically captured frame");
+    }
+    for (std::size_t index = 0; index < heard.size(); ++index)
+        require(heard[index] == sourceSample(30 + static_cast<std::int64_t>(index)),
+                "capture physical samples before aliased output and exclude the stop sample");
+
+    std::array<MidiCapturePacket, 256> arrangementPackets{};
+    const auto count = session.midiInputCapture().drain(arrangementPackets);
+    const auto raw = std::span(arrangementPackets).first(count);
+    require(std::ranges::count_if(raw, [](const auto& packet) {
+        return packet.kind == MidiCapturePacket::Kind::Event && packet.event.noteId == 1;
+    }) == 1 && std::ranges::none_of(raw, [](const auto& packet) {
+        return packet.kind == MidiCapturePacket::Kind::Event && packet.event.noteId >= 5;
+    }), "Arrangement MIDI retains its separate punch window while the slot continues beyond punch-out");
+    const TempoMap performed{{{0, take->performedBpm, 0}}};
+    auto edit = recording::prepareSlotCommit(*project.store, *take, ids, performed);
+    require(edit.ok && recording::commit(*project.store, edit).ok, "commit the actual driver take");
+    const auto notes = stream<NoteRecord>(project, "SELECT data FROM event_streams WHERE stream_kind='notes' AND clip_id=42",
+                                          FourCC::Notes);
+    require(notes.size() == 2 && notes[0].key == 60 && notes[0].start_ticks == 0 && notes[1].key == 65 &&
+            std::llround(performed.ticksToSeconds(notes[1].start_ticks) * 48000) == 5999,
+            "the actual driver keeps input port, channel, onset and exclusive stop");
+    require(History(*project.store).undo().ok && project.scalar("SELECT count(*) FROM clip_slots") == 0 &&
+            project.scalar("SELECT count(*) FROM clips WHERE id IN(31,32)") == 2,
+            "one Undo removes both live slots and retains both Arrangement clips");
+}
+
+void liveSlotQueuedGrid() {
+    Project project;
+    project.db().exec("INSERT INTO tracks(id,kind,name) VALUES(99,'master','Main');"
+        "UPDATE tracks SET record_armed=1 WHERE id=22;"
+        "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120) ON CONFLICT(pos_ticks) DO UPDATE SET bpm=120");
+    OpRequest grid;
+    grid.opType = "transport.setLaunchQuantization";
+    grid.payload = {{"code", static_cast<std::int64_t>(LaunchQuantization::Sixteenth)}};
+    require(OpJournal(*project.store).commit(grid).ok, "set the grid for the queued take");
+    Session session;
+    session.graph().setFadeFrames(0);
+    require(session.load(*project.store, {}, {1, 48000, 16}), "load graph for a queued take");
+    session.transport().locate(5950);
+    session.transport().play();
+    AudioRecordingSpec format;
+    format.sampleRate = 48000;
+    format.maxFrames = 16;
+    const std::array targets{SlotRecordingTarget{{22, 11}, {}}};
+    std::string error;
+    require(session.startSlotRecording(*project.store, format, targets, error), error.c_str());
+    std::array<float, 16> pcm{};
+    float* output[]{pcm.data()};
+    AudioIo io;
+    io.out = output;
+    io.numOut = 1;
+    io.frames = static_cast<std::int32_t>(pcm.size());
+    const auto block = [&](std::int64_t streamFrame) {
+        io.streamTimeSamples = streamFrame;
+        auto render = session.beginRender();
+        require(render.process(io), "render the pinned slot deadline");
+    };
+    block(0);
+    require(session.slotRecordingState() == SlotRecordingState::Armed, "take waits for the requested grid");
+    grid.payload = {{"code", static_cast<std::int64_t>(LaunchQuantization::None)}};
+    require(OpJournal(*project.store).commit(grid).ok && session.refresh(*project.store),
+            "publish immediate quantization after adopting the start request");
+    block(16);
+    block(32);
+    require(session.slotRecordingState() == SlotRecordingState::Armed, "a pending take keeps its original starting deadline");
+    block(48);
+    session.stopSlotRecording();
+    block(64);
+    const auto take = session.pollSlotRecording();
+    require(take && take->state == SlotRecordingState::Complete && take->frames == 14,
+            "a new stop uses the current immediate grid and keeps the original start");
+}
+
+void liveSlotDriverInterruptions() {
+    enum class Stop { Transport, Drop, InputEpoch, Device, CancelDevice, Ramp };
+    for (const auto stop : {Stop::Transport, Stop::Drop, Stop::InputEpoch, Stop::Device, Stop::CancelDevice, Stop::Ramp}) {
+        Project project;
+        project.db().exec("INSERT INTO tracks(id,kind,name) VALUES(99,'master','Main');"
+            "UPDATE tracks SET record_armed=1 WHERE id=22");
+        if (stop == Stop::Ramp)
+            project.db().exec("INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,1),(5765760,140,0) "
+                              "ON CONFLICT(pos_ticks) DO UPDATE SET bpm=excluded.bpm,curve=excluded.curve");
+        OpRequest grid;
+        grid.opType = "transport.setLaunchQuantization";
+        grid.payload = {{"code", static_cast<std::int64_t>(LaunchQuantization::None)}};
+        require(OpJournal(*project.store).commit(grid).ok, "save immediate Session launch");
+        Session session;
+        session.graph().setFadeFrames(0);
+        require(session.load(*project.store, {}, {1, 48000, 16}), "load graph for live interruption");
+        AudioRecordingSpec format;
+        format.sampleRate = 48000;
+        format.maxFrames = 16;
+        const std::array targets{SlotRecordingTarget{{22, 11}, {}}};
+        std::string error;
+        require(session.startSlotRecording(*project.store, format, targets, error), error.c_str());
+        std::array<float, 16> pcm{};
+        float* output[]{pcm.data()};
+        AudioIo io;
+        io.out = output;
+        io.numOut = 1;
+        io.frames = static_cast<std::int32_t>(pcm.size());
+        io.streamTimeSamples = 800;
+        require(session.enqueueMidiInput(800, {0, EventType::NoteOn, 0, 64, 50, 0, 80.0 / 127}),
+                "enqueue the start event while transport is stopped");
+        const auto render = [&] {
+            auto block = session.beginRender();
+            require(block.process(io), "run a native recording callback");
+        };
+        render();
+        if (stop == Stop::Ramp) {
+            const auto take = session.pollSlotRecording();
+            require(take && take->state == SlotRecordingState::Interrupted && take->frames == 0,
+                    "a linear opening tempo cannot become a constant-BPM slot take");
+            continue;
+        }
+        require(session.transport().playing() && session.slotRecordingState() == SlotRecordingState::Recording,
+                "a stopped transport starts on the driver's admitted slot request");
+        io.streamTimeSamples += io.frames;
+        switch (stop) {
+        case Stop::Transport: session.transport().play(false); break;
+        case Stop::Drop: ++io.streamTimeSamples; break;
+        case Stop::InputEpoch: session.resetMidiInput(); break;
+        case Stop::Device: session.release(); break;
+        case Stop::CancelDevice: session.cancelSlotRecording(); session.release(); break;
+        case Stop::Ramp: break;
+        }
+        if (stop != Stop::Device && stop != Stop::CancelDevice) render();
+        const auto take = session.pollSlotRecording();
+        require(take && take->frames == 16 && take->midi.size() == 2 &&
+                take->midi.back().event.noteId == 50, "keep only the prior admitted prefix and its typed MIDI");
+        if (stop == Stop::Transport)
+            require(take->state == SlotRecordingState::Complete, "Transport Stop closes the active take");
+        else if (stop == Stop::CancelDevice)
+            require(take->state == SlotRecordingState::Cancelled && take->midiState == MidiCaptureState::DeviceStopped,
+                    "a pending owner cancel wins over device stop");
+        else if (stop == Stop::InputEpoch)
+            require(take->state == SlotRecordingState::InputFailure && take->midiState == MidiCaptureState::InputReset,
+                    "resetting live input refuses a partial new epoch");
+        else
+            require(take->state == SlotRecordingState::Interrupted &&
+                    (stop != Stop::Device || take->midiState == MidiCaptureState::DeviceStopped),
+                    "device stop or a buffer gap interrupts the take with its original prefix");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -372,7 +612,10 @@ int main() {
         staleStage();
         midiOnly();
         routedMidiSlots();
-        std::printf("Session slot commit preserves 80 PCM frames, exact MIDI and one Undo.\n");
+        liveSlotDriver();
+        liveSlotQueuedGrid();
+        liveSlotDriverInterruptions();
+        std::printf("Session slot recording preserves literal PCM and routed MIDI with one Undo.\n");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
