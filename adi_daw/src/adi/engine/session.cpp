@@ -4258,7 +4258,8 @@ LaunchBlock Session::TimingView::launchBlock(std::int32_t frames) const noexcept
     };
     block.notePositionAtSample = [](const void* state, std::int64_t sample) noexcept {
         const auto& timing = *static_cast<const TimingView*>(state);
-        return midiNotePosition(timing.tempo, static_cast<double>(sample) / timing.sampleRate);
+        const auto position = timing.tempoClock.positionAtFrameExact(sample);
+        return MidiNotePosition{position.wholeTick, position.fraction};
     };
     block.clock = this;
     block.tickAtSample = [](const void* state, std::int64_t sample) noexcept {

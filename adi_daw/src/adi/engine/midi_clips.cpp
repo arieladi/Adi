@@ -4,6 +4,7 @@
 #include "adi/engine/curves.hpp"
 #include "adi/engine/launch_audio_runtime.hpp"
 #include "adi/engine/launch_midi.hpp"
+#include "adi/engine/midi_expression_clock.hpp"
 #include "adi/engine/timeline_clips.hpp"
 #include "adi/engine/timeline_samples.hpp"
 #include "adi/blob.hpp"
@@ -616,10 +617,10 @@ public:
                     return;
                 }
                 const LaunchMidiVoiceIds ids{state.get(), [](void* context) noexcept -> std::uint64_t {
-                    auto& owner = *static_cast<TrackState*>(context);
-                    if (owner.serial == std::numeric_limits<std::uint32_t>::max())
+                    auto& voiceIds = *static_cast<TrackState*>(context);
+                    if (voiceIds.serial == std::numeric_limits<std::uint32_t>::max())
                         return 0;
-                    return owner.prefix | ++owner.serial;
+                    return voiceIds.prefix | ++voiceIds.serial;
                 }};
                 const auto before = out.size();
                 const auto dropped = launched->droppedNotes();
@@ -785,6 +786,11 @@ void prepareExpression(Occurrence& note,const ExpressionCurves& curves,std::vect
     const auto step=static_cast<std::int64_t>(std::floor(rate/500.0));
     const auto sampleAt=[&](std::int64_t tick) { return projectSample(sourceStart+tick); };
     const auto noteTickAt=[&](std::int64_t sample) {
+        if (originSeconds == 0.0) {
+            // Session capture replays musical notes on the same sampled clock.
+            const auto position = tempo.positionAtFrameExact(sample);
+            return MidiNotePosition{position.wholeTick,position.fraction}.relativeTo(sourceStart);
+        }
         const auto tempoFrame=std::fma(-originSeconds,rate,static_cast<double>(sample));
         return tempo.tickAtFrame(tempoFrame)-static_cast<double>(sourceStart);
     };

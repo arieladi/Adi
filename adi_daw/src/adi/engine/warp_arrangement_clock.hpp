@@ -12,6 +12,11 @@ namespace adi { namespace rows { struct TempoEvent; } }
 namespace adi::engine {
 struct TempoMap;
 
+struct TempoTickPosition {
+    std::int64_t wholeTick;
+    double fraction;
+};
+
 struct TempoFrameProjection {
     double unrounded;
     std::int64_t rounded;
@@ -45,6 +50,8 @@ public:
     [[nodiscard]] std::optional<std::int64_t> exactSampleDistance(std::int64_t first,
                                                                   std::int64_t last) const noexcept;
     [[nodiscard]] double tickAtFrame(double frame) const noexcept;
+    /// Invert a driver sample without rounding the large whole tick into its fractional part.
+    [[nodiscard]] TempoTickPosition positionAtFrameExact(std::int64_t frame) const noexcept;
     /// Fractional inverse only on a ramp, for readers with an existing held clock.
     [[nodiscard]] std::optional<double> rampTickAtFrame(double frame) const noexcept;
     /// Preserve TempoMap's seconds projection where an existing caller

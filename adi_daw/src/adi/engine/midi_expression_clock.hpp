@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
-#include "adi/engine/snapshot.hpp"
-#include "adi/textproj.hpp"
+#include <cstdint>
 
 namespace adi::engine {
 
@@ -17,11 +16,5 @@ struct MidiNotePosition {
         return (elapsed - static_cast<double>(noteStart)) + fraction;
     }
 };
-
-[[nodiscard]] inline MidiNotePosition midiNotePosition(const TempoMap& tempo, double seconds) noexcept {
-    constexpr double ppq = static_cast<double>(textproj::kPPQ);
-    const auto tick = tempo.secondsToTicks(seconds);
-    return {tick, (seconds - tempo.ticksToSeconds(tick)) * tempo.bpmAt(tick) * ppq / 60.0};
-}
 
 } // namespace adi::engine

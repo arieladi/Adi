@@ -3246,6 +3246,102 @@ void expressionSamplesFollowTempoIntegral() {
     }
 }
 
+void storedSessionExpressionIntegral() {
+    constexpr double rate = 48000;
+    constexpr auto grid = std::int64_t{96};
+    constexpr auto rampTick = std::int64_t{4800};
+    constexpr double rampBegin = 95.995;
+    constexpr double tickFrames = rampBegin / static_cast<double>(rampTick);
+    constexpr double bpm = rate * 60 / (static_cast<double>(textproj::kPPQ) * tickFrames);
+    constexpr auto timbre = static_cast<std::uint16_t>(ExpressionDim::Timbre);
+    const auto normalizedTime = (static_cast<double>(grid) - rampBegin) / tickFrames;
+
+    // For full tension and doubled BPM, x = 2s - s² and BPM = BPM₀(1+s²).
+    double low = 0, high = 1;
+    for (int i = 0; i < 60; ++i) {
+        const auto s = (low + high) / 2;
+        if (2 * std::atan(s) - std::log1p(s * s) < normalizedTime) low = s;
+        else high = s;
+    }
+    const auto bezier = (low + high) / 2;
+    const std::array fractions{0.0, std::expm1(normalizedTime), 2 * bezier - bezier * bezier};
+    for (std::size_t shape = 0; shape < fractions.size(); ++shape) {
+        const bool steady = shape == 0;
+        Fixture f(rate,257);
+        auto& db = f.store->db();
+        test::applySessionSchema(db);
+        f.clip(11,steady ? 6006 : 4500,steady ? 240240 : 1200,steady ? 288288 : 6500);
+        db.exec("DELETE FROM tempo_map;"
+                "INSERT INTO scenes(id,ord,name) VALUES(100,0,'Expression');"
+                "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,100,11);"
+                "INSERT INTO clip_launch(clip_id,launch_quant) VALUES(11,1);");
+        test::seedSessionMarker(db);
+        if (steady) {
+            db.exec("INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0)");
+        } else {
+            SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) "
+                "VALUES(0,?,0,0),(4800,?,?,1),(4801,?,0,0)");
+            tempo.bind(1,bpm);
+            tempo.bind(2,bpm);
+            tempo.bind(3,static_cast<int>(shape));
+            tempo.bind(4,2*bpm);
+            tempo.exec();
+        }
+        const std::array<ExpressionPoint,2> points{{{0,.25f,0,1,0,{}},
+            {steady ? 120120 : 600,.75f,0,0,0,{}}}};
+        const auto bytes = writeStream<ExpressionPoint>(FourCC::Expression,points);
+        {
+            SQLite::Statement curve(db,"INSERT INTO note_expression(clip_id,note_id,dimension,data) VALUES(11,42,2,?)");
+            curve.bind(1,bytes.data(),static_cast<int>(bytes.size()));
+            curve.exec();
+        }
+        f.store.reset();
+        StoreError error{};
+        f.store = Store::open(f.dir.path()/"session.adi",error);
+        if (!f.store) throw std::runtime_error("reopen saved Session expression clip");
+        f.load();
+        LaunchRequest press;
+        press.track = 1;
+        press.scene = 100;
+        press.clip = 11;
+        press.incarnation = f.session.launchIncarnation();
+        check(f.session.problems().empty() && press.incarnation!=0 && f.session.postLaunchGesture(std::array{press}),
+              "launch the persisted native MIDI expression slot");
+        f.render(71);
+        f.render(27);
+        f.render(61);
+        if (steady) for (int i = 0; i < 4; ++i) f.render(257);
+
+        std::vector<Heard> events;
+        for (const auto& item : std::span(f.instrument->heard).first(f.instrument->count)) {
+            if (item.e.type == EventType::NoteOn || item.e.type == EventType::NoteOff ||
+                (item.e.type == EventType::NoteExpression && item.e.dim == timbre)) events.push_back(item);
+        }
+        const auto count = steady ? 9u : 5u;
+        check(events.size()==count,"the slot sends only its scheduled note, authored knots and 500 Hz events");
+        if (events.size()!=count) continue;
+        const auto sameVoice = [&](const Heard& event) { return event.e.noteId != 0 && event.e.noteId == events.front().e.noteId; };
+        check(std::ranges::all_of(events,sameVoice) && events.front().e.type==EventType::NoteOn &&
+              events.front().clock==(steady ? 25 : 90) && events[1].clock==events.front().clock && events[1].e.value==.25 &&
+              events[count-2].clock==(steady ? 525 : 99) && events[count-2].e.value==.75 &&
+              events.back().e.type==EventType::NoteOff && events.back().clock==(steady ? 1025 : 105),
+              "the stored note, exact expression knots and release keep their original samples and voice");
+        if (steady) {
+            for (std::size_t i = 0; i < 5; ++i) {
+                const auto at = grid * (1 + static_cast<std::int64_t>(i));
+                check(events[2+i].clock==at && std::abs(events[2+i].e.value-(.25 + static_cast<double>(at-25)/1000))<1e-12,
+                      "steady Session expression keeps the 500 Hz phase");
+            }
+        } else {
+            const auto expected = .25 + .5 * (rampTick - 4500 + fractions[shape]) / 600;
+            std::printf("slot expression integral shape %zu at %lld: %.12f expected %.12f\n",shape,
+                        static_cast<long long>(events[2].clock),events[2].e.value,expected);
+            check(events[2].clock==grid && std::abs(events[2].e.value-expected)<1e-10,
+                  "off-knot Session expression follows the integrated tempo at the driver sample");
+        }
+    }
+}
+
 void storedSessionSlots() {
     constexpr std::int64_t quarterTicks = 5765760;
     Fixture f(48000, 64);
@@ -3559,6 +3655,8 @@ int main(int argc,char** argv){
     try { if (only == "all" || only == "expression-held-prefix") expressionHeldPrefixKnots(); }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "expression-ramp") expressionSamplesFollowTempoIntegral(); }
+    catch (const std::exception& e) { check(false,e.what()); }
+    try { if (only == "all" || only == "session-expression-ramp") storedSessionExpressionIntegral(); }
     catch (const std::exception& e) { check(false,e.what()); }
     try { if (only == "all" || only == "session-slots") storedSessionSlots(); }
     catch (const std::exception& e) { check(false,e.what()); }
