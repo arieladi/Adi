@@ -503,12 +503,15 @@ those two days). The load lines assume a **net 10 engine PRs a working day** and
   ahead of the milestones below ("after the basics"). A row's own milestone line says which.
 - **Now.** PD-06 (the gate of long takes, DF-W60 (b)); PD-08 (before the default folder moves to the
   user's documents, ADR-0258 d7); WTS-07 (the dead-control sweep, ADR-0257 d13); the Session View,
-  TM-SV-02 to TM-SV-05 (ADR-0269 d1, ADR-0272 d8, ADR-0273 d23).
+  TM-SV-02 to TM-SV-05 (ADR-0269 d1, ADR-0272 d8, ADR-0273 d23); Undo's declared reads, HI-10 (ADR-0272
+  d5, built now). By win's placement, to strike: the one library query service, TM-MD-10 (the index of
+  SC-421 is its base), and the first launch, WIN-14 (ADR-0273 d11, d12).
 - **After the basics.** Take lanes and comping, CT-01 to CT-05 (ADR-0258 d14, ADR-0269 d4); beside
   them the fade system, ED-10 to ED-13, and the clip's volume curve, AU-07 (ADR-0272 d1, ADR-0273 d1
   to d9); the Dream's ground, PD-15, AGT-03, AGT-04 and AGT-06 (ADR-0257 d8), with Stop Agent
   (AGT-14, ADR-0259 d1); the view filters, WIN-12 and AGT-13, after the list's second wave and before
-  Track S (ADR-0257 d4).
+  Track S (ADR-0257 d4); the Jam's Mark and riff list, CT-08, then its grooves, MI-10, right after the
+  recording basics (ADR-0260 d2, d3).
 - **The Drum Rack** (DEV-04) moves to step R (ADR-0258 d15).
 - **The chains that wait.** ADR-0258 d20: the seats' branches marked "after 3 December" land from now
   in win's stacks, a `basics/*` branch ahead of them. Seven gathered chains of 28 November still wait:
@@ -815,6 +818,20 @@ those two days). The load lines assume a **net 10 engine PRs a working day** and
 - **He tries.** After S2: a Throw on one word, on a send and on a device's mix; a reverb that
   ducks; a clip turned into an instrument; a device's difference by ear.
 
+### Track D. The Dream (ADR-0257 d7 to d10; `docs/DREAM-INTAKE.md` §4)
+
+- **What it is.** Making new material in sessions the user starts and leaves running: templates,
+  samples, a song of editable parts. It is the Dream's, not the agent's (ADR-0273 d19). The agent works
+  in a copy of the project, never in the original; notes, instruments and settings first; one part per
+  track; ADI's own instruments. No neural audio generation in D1 to D3 (d10).
+- **D0, the ground.** PD-15, AGT-03, AGT-04 and AGT-06 right after the basics (d8), with Stop Agent
+  (AGT-14) and the real-window script (WTS-05, WTS-06, CTL-09; d11).
+- **D1, the Foundry.** DRM-01, no model; it starts now (ADR-0273 d19). Make Session, its second use, is
+  DRM-04 (ADR-0260 d4).
+- **D2, the small Dream.** DRM-02. **D3, scale.** DRM-03. A phase opens when the one before it has been
+  heard. D4 is a direction, not a plan.
+- **Who.** Engine and window; win opens each phase. DF-R2 owed these rows.
+
 ### After M7: P2 by priority, then P3
 
 All decided P2, unblocked now that the first-window gate has passed (XC-41: his remarks R1 to R7 on
@@ -849,6 +866,29 @@ and S6 give the order inside items 4 and 7 for AGT-05, AGT-07 and MX-21 (Track S
 
 P3: the Control Room in version 2 (MX-18), MIDI-CI (SRF-11), TUIO and touch (SRF-12).
 
+**P2 and P3 rulings that have no row yet.** Each is decided at its priority and gets a row when its
+step comes; until then this table is its place in the plan.
+
+| Ruling | Priority | Decision |
+|---|---|---|
+| A "Crosstalk" option in the analog summing, a new model | P2 | ADR-0203 d14 |
+| A transient designer on the envelope-follower plan | not given | ADR-0176 d4; ADR-0187 d3 |
+| The guitar suite, a sibling plug-in project after the DAW | not scheduled | ADR-0186 d6 |
+| OTT-style multiband, its behaviour cloned | not given | ADR-0187 d3 |
+| A drum rack tab with beatbox-to-MIDI | P3 | ADR-0187 d3 |
+| A pattern editor as another view of a clip's notes; the Logical Editor and Expression Maps | P3 | ADR-0203 d7 |
+| The chord track | P3 | ADR-0203 d7 |
+| ARA | P3 | ADR-0203 d8 |
+| Sound Designer II files | P3 | ADR-0203 d18 |
+| Third-party stores and cloud packs | P3 | ADR-0204 d5 |
+| The asynchronous AI workflows at P2 and P3 (FEATURES §10.5) | P2, P3 | ADR-0064 |
+| A read-only routing overview, editing nothing | not given | ADR-0113 d3 |
+| The overview's edge handles, after the parity rows pass | after parity | ADR-0129 d2 |
+| A view of which devices are suspended, with the always-process flag | not given | ADR-0043 d4 |
+| ADI Mobile, step 15, with what the desktop must not foreclose now | step 15 | ADR-0200 d5 |
+| Video clips and the Video Window, as Live (the Live 12 manual, ch. 27) | pending the director's answer, asked on 29 November 2026: P2 if he scores to picture, P3 if not | ADR-0203 d7 |
+| Hybrid tracks (one track holding audio and MIDI clips) | pending the director's answer, asked on 29 November 2026: a later addition at P2, tracks as Live's until then, or dropped | ADR-0045 |
+
 ### The lanes, milestone by milestone
 
 | | win | engine | window | devices | others |
@@ -867,7 +907,7 @@ P3: the Control Room in version 2 (MX-18), MIDI-CI (SRF-11), TUIO and touch (SRF
 
 ### Every row's place
 
-Each of the 257 rows has exactly one place: the milestone where its gate closes (a row's work may
+Each of the rows (257, and 306 since 29 November) has exactly one place: the milestone where its gate closes (a row's work may
 start earlier, as above). The cross-check placed them by script; this plan keeps that placement,
 except TU-01 (gate moved to M6: its pitch test cannot pass on the merged stack), and adds SRF-16
 and TM-WT-09 at P2 and DEV-31 at M6 (ADR-0247 d5, ADR-0248 d11). ADR-0249 d3 moves DEV-01, DEV-03 and
@@ -880,18 +920,20 @@ On 29 November the plan was brought up to ADR-0273: rows moved to "now" and "aft
 |---|---|---|
 | M0 | 5 | MX-34, PD-00, PD-10, CTL-01, AGT-09 |
 | M1 | 24 | AU-04, RE-01, DEV-08, DEV-09, DEV-25, DEV-26, MX-01, MX-02, MX-04, MX-05, MX-06, MX-07, MX-08, MX-10, MX-14, SRF-01, WIN-01, WIN-02, WIN-03, WIN-04, WIN-09, WTS-01, WTS-02, WTS-09 |
-| M2 | 17 | ED-01, ED-02, ED-03, ED-04, ED-05, ED-09, AU-01, AU-05, MI-01, MI-02, MI-03, HI-01, HI-02, HI-03, MX-11, MX-23, SRF-02 |
-| Now | 7 | PD-06, PD-08, WTS-07, TM-SV-02, TM-SV-03, TM-SV-04, TM-SV-05 |
-| After the basics | 11 | CT-01, CT-02, CT-03, CT-04, CT-05, ED-10, AU-07, PD-15, AGT-03, AGT-04, AGT-06 |
+| M2 | 23 | ED-01, ED-02, ED-03, ED-04, ED-05, ED-09, AU-01, AU-05, MI-01, MI-02, MI-03, HI-01, HI-02, HI-03, MX-11, MX-23, SRF-02, HI-05, HI-06, HI-07, HI-08, HI-09, HI-11 |
+| Now | 10 | PD-06, PD-08, WTS-07, TM-SV-02, TM-SV-03, TM-SV-04, TM-SV-05, HI-10, TM-MD-10, WIN-14 |
+| After the basics | 19 | CT-01, CT-02, CT-03, CT-04, CT-05, ED-10, AU-07, PD-15, AGT-03, AGT-04, AGT-06, ED-11, ED-12, ED-13, CT-08, MI-10, WIN-12, AGT-13, AGT-14 |
 | R | 6 | DEV-01, DEV-03, DEV-06, DEV-07, DEV-32, DEV-04 |
-| M3 | 21 | TM-SV-01, TM-TT-01, TM-LS-01, TM-MD-01, TM-MD-02, TM-MD-03, TM-MD-04, TM-MD-05, PD-01, PD-02, PD-03, PD-04, PD-11, EX-01, SRF-03, SRF-04, SRF-05, SRF-06, WIN-05, WIN-06, CT-06 |
-| M4 | 20 | DEV-05, DEV-28, DEV-30, MX-03, MX-09, MX-12, MX-13, MX-17, MX-22, MX-24, MX-25, MX-26, MX-27, MX-29, MX-30, MX-32, MX-33, MX-35, MX-36, WTS-11 |
-| M5 | 27 | ED-06, TM-FC-01, TM-FC-02, TM-FC-03, TM-FC-04, TM-IC-01, TM-IC-03, TM-IC-05, DEV-29, PD-05, PD-07, PD-09, PD-12, PD-13, PD-14, EX-02, EX-03, EX-04, EX-05, EX-06, EX-07, EX-08, EX-09, EX-10, EX-11, IC-01, AGT-10 |
-| M6 | 25 | TU-01, ED-07, ED-08, AU-02, AU-03, AU-06, AU-08, MI-04, MI-06, MI-08, RE-03, TU-02, TU-03, TM-WT-01, TM-WT-02, TM-WT-03, TM-WT-05, TM-WT-06, DEV-17, DEV-18, DEV-19, DEV-20, DEV-21, DEV-22, DEV-31 |
+| M3 | 25 | TM-SV-01, TM-TT-01, TM-LS-01, TM-MD-01, TM-MD-02, TM-MD-03, TM-MD-04, TM-MD-05, PD-01, PD-02, PD-03, PD-04, PD-11, EX-01, SRF-03, SRF-04, SRF-05, SRF-06, WIN-05, WIN-06, CT-06, CT-09, PD-16, PD-17, PD-18 |
+| M4 | 29 | DEV-05, DEV-28, DEV-30, MX-03, MX-09, MX-12, MX-13, MX-17, MX-22, MX-24, MX-25, MX-26, MX-27, MX-29, MX-30, MX-32, MX-33, MX-35, MX-36, WTS-11, MX-51, MX-43, MX-44, MX-45, MX-46, MX-47, MX-48, MX-49, MX-50 |
+| M5 | 31 | ED-06, TM-FC-01, TM-FC-02, TM-FC-03, TM-FC-04, TM-IC-01, TM-IC-03, TM-IC-05, DEV-29, PD-05, PD-07, PD-09, PD-12, PD-13, PD-14, EX-02, EX-03, EX-04, EX-05, EX-06, EX-07, EX-08, EX-09, EX-10, EX-11, IC-01, AGT-10, TM-FC-06, TM-FC-07, EX-13, EX-14 |
+| M6 | 28 | TU-01, ED-07, ED-08, AU-02, AU-03, AU-06, AU-08, MI-04, MI-06, MI-08, RE-03, TU-02, TU-03, TM-WT-01, TM-WT-02, TM-WT-03, TM-WT-05, TM-WT-06, DEV-17, DEV-18, DEV-19, DEV-20, DEV-21, DEV-22, DEV-31, TM-PE-01, TM-WT-10, DEV-36 |
 | M7 | 10 | DEV-10, DEV-11, DEV-12, DEV-13, DEV-14, DEV-15, DEV-23, DEV-24, DEV-27, MX-28 |
 | Track C | 14 | CTL-02, CTL-03, CTL-04, CTL-05, CTL-08, CTL-09, AGT-01, AGT-02, AGT-08, WTS-03, WTS-04, WTS-05, WTS-06, WTS-10 |
 | Track S | 19 | CT-07, AU-10, AU-11, TM-MD-06, TM-MD-07, TM-MD-08, TM-MD-09, TM-FC-05, DEV-33, DEV-34, DEV-35, MX-37, MX-38, MX-39, MX-40, MX-41, MX-42, AGT-11, AGT-12 |
-| P2 | 48 | AU-09, MI-05, MI-07, MI-09, HI-04, RE-02, TU-04, TM-WT-04, TM-WT-07, TM-WT-08, TM-WT-09, TM-LS-02, TM-LS-03, TM-IC-02, TM-IC-04, DEV-02, DEV-16, MX-15, MX-16, MX-19, MX-20, MX-21, MX-31, EX-12, IC-02, IC-03, CO-01, CO-02, CO-03, CO-04, CO-05, CTL-06, CTL-07, AGT-05, AGT-07, SRF-07, SRF-08, SRF-09, SRF-10, SRF-13, SRF-14, SRF-15, SRF-16, WIN-07, WIN-08, WIN-10, WTS-08, WIN-11 |
+| Track D | 4 | DRM-01, DRM-02, DRM-03, DRM-04 |
+| P2 | 54 | AU-09, MI-05, MI-07, MI-09, HI-04, RE-02, TU-04, TM-WT-04, TM-WT-07, TM-WT-08, TM-WT-09, TM-LS-02, TM-LS-03, TM-IC-02, TM-IC-04, DEV-02, DEV-16, MX-15, MX-16, MX-19, MX-20, MX-21, MX-31, EX-12, IC-02, IC-03, CO-01, CO-02, CO-03, CO-04, CO-05, CTL-06, CTL-07, AGT-05, AGT-07, SRF-07, SRF-08, SRF-09, SRF-10, SRF-13, SRF-14, SRF-15, SRF-16, WIN-07, WIN-08, WIN-10, WTS-08, WIN-11, ED-14, TM-WT-11, TM-LS-04, DEV-37, WIN-13, SRF-17 |
+| Release | 2 | REL-01, REL-02 |
 | P3 | 3 | MX-18, SRF-11, SRF-12 |
 
 For the pairs that are one need (XC-01 and XC-03 to XC-11), both ids sit in the same milestone and
@@ -901,7 +943,7 @@ the owner row does the work. In XC-02, XC-12 and XC-13 each row keeps a distinct
 
 ## 3. The decision matrix
 
-All 257 rows in one table, grouped by kind (decided, then refinement, then new choice) and within
+All 306 rows in one table (257 until 29 November), grouped by kind (decided, then refinement, then new choice) and within
 each kind by area. Each row carries what the research handoff asks for: the ADI need and the
 decision that governs it now, the relevant research IDs, the proposed contract, what to reuse,
 what to reject or defer, the evidence's strength, the unresolved test and the affected lane, plus
@@ -913,7 +955,11 @@ CTL-05 to refinement (XC-44); its revision moves it back to a new choice (Q-O), 
 refinement (its contract supersedes ADR-0037's comping wording under ADR-0203 d1, so an ADR is
 owed), and adds two decided rows, SRF-16 (the Windows MIDI Services backend, ADR-0188 d7's P2
 item) and TM-WT-09 (Live's audio-to-MIDI conversions, under d1). ADR-0248 adds one more decided row, DEV-31 (ADI-Shaper, ADR-0247 d5), and ADR-0249 another, DEV-32 (his own Live rack presets read, read-only). ADR-0254 adds 22 decided rows from the mix suite intake: CT-06, CT-07, AU-10, AU-11, TM-MD-06 to TM-MD-09, TM-FC-05, DEV-33 to DEV-35, MX-37 to MX-42, AGT-10 to AGT-12 and WIN-11. The six matrices counted 123, 91
-and 17.
+and 17. On 29 November the plan was brought up to ADR-0273: DEV-11 moved to decided (ADR-0215), and 49
+decided rows were added (MX-43 to MX-51, ED-11 to ED-14, CT-08, CT-09, MI-10, HI-05 to HI-11, TM-PE-01,
+TM-WT-10, TM-WT-11, TM-MD-10, TM-FC-06, TM-FC-07, TM-LS-04, DEV-36, DEV-37, PD-16 to PD-18, EX-13, EX-14,
+REL-01, REL-02, WIN-12 to WIN-14, AGT-13, AGT-14, SRF-17, DRM-01 to DRM-04): 199 decided, 92
+refinements, 15 new choices, 306 in all.
 
 **How to read a row.**
 - **Kind.** *Decided:* an ADR, SPEC or FEATURES row settles it; the work is to build it or fix a
@@ -936,11 +982,11 @@ and 17.
 - **M.** M0 to M7, R (racks, macros and modulation right after 3 December, ADR-0249 d3), C (Track C),
   S2 to S6 (Track S's waves, ADR-0254 d25), P2 or P3 (after M7); "now" (worked with the basics) and
   "after the basics" (right after them), as §2's section of that name says (ADR-0257 d1, d8); D1 to
-  D3 (Track D, the Dream, ADR-0257 d7).
+  D3 (Track D, the Dream, ADR-0257 d7); release (the first public releases, ADR-0204 d2, ADR-0203 d23).
 
 | ID | Need · ADR now | Research | Proposed contract | Reuse | Reject / defer | Ev. | Unresolved test (NOT RUN) | Lane | M |
 |---|---|---|---|---|---|---|---|---|---|
-| **DECIDED · Editing and the arrangement (28)** | | | | | | | | | |
+| **DECIDED · Editing and the arrangement (42)** | | | | | | | | | |
 | ED-01 | **Split, range commands and clipboards in the window** · 0203 d7 | A6C-083, A4-012, C-R01, C-R02, C-R03 +2 | The window calls the built producers, one undo step per command through OpSubmitter (worklist A2); a stale batch is refused, never rebased. A split of a selection inside one clip makes both cuts in one step; the left piece keeps the clip id, and a lone surviving piece keeps it (eraseRange's tail case changes). Main lane only until CT-01. | RE1, RE3, RE5 (d) | Cubase's Range Tool split preference and Delete Overlaps override; REAPER's split-every-track-with-nothing-selected as the default (the Live reading sets editing.splitAllWithNoSelection). | doc | M6-A6C-083; the M2-C-RANGE truth table for clips touching the boundary; Live 12.4: what Ctrl+E does with nothing selected. | engine, window | M2 |
 | ED-02 | **The ...Time commands and Insert Silence** · 0203 d6 | A4-012, A5C-035, C-R02, R11E-018, R11E-054 | As built: the whole Set over a musical span, linear objects moved by the integrated tempo, crossing clips split, the join keeping the old end's tempo, meter and key. The window adds the Edit-menu items and Live's keys; a Time copy shares ED-01's clipboard. | RM2, RE7 (d) | Ardour's and Qtractor's Insert/Remove Time option dialogs; per-track insertion of time belongs to ripple (ED-07). | doc | A loop wholly inside a deleted span; locators and signature markers exactly on a boundary (A4-012); completing or deleting a fragmentary bar (A5C-035). | window | M2 |
 | ED-09 | **Object snapping** · 0129 | A6C-077, A4-015, A6M-003 | Snap candidates from the snapshot (clip edges on any track, locators, signature changes) within a measured pixel threshold; the modifier inverts snapping; no engine change. | none | Snapping to zero crossings (ADR-0070). | doc | M6-A6C-077 (candidate priority, threshold, modifier effects). | window | M2 |
@@ -964,12 +1010,26 @@ and 17.
 | HI-04 | **Snapshots, revert, the historical tab and Save As** · 0128; 0140; 0111; 0203 d6, d13 | A4-010, A6H-068, R3-001 | As decided: Ctrl+S snapshots with a pre-filled name, revert keeping the left work as a branch. The daily snapshot is wired only with Q-A's rule. A historical state opens as the silent read-only case of PD-15's tab host; paste back is one transaction. [XC-02, XC-23] | HI2 | Automatic snapshots on export or open. | doc | AWAITING 13 (which file is open after Save As and after Save a Copy); HI2's eight version rows. | window, engine | P2 |
 | RE-01 | **Remarks shown in the window** · 0131 d1; 0139; 0203 d6 | DR-12-09, DR-12-10 | Pips from the snapshot on visible tracks, clips, devices and parameters; agent remarks in their own colour and glyph; the Info View shows the documentation above and the remark below; add, edit, resolve and remove. | RM5, RM8 (d) | Margin balloons in the Arrangement. | inf | The hover split; pips within 8 px merge into a count; his first look at the picture (an addition). | window | M1 |
 | RE-02 | **Remarks as Word's comments: threads and anchors (P2)** · 0203 d17; 0131; 0139; 0188 d5 | DR-12-09, DR-12-10, C3-030, R10H-029 | Whole tables (remark_replies, remark_anchors); Word's rules literally: a remark follows its object, Split keeps it on the left piece, Duplicate and Paste copy threads, deleting the object deletes its thread (captured for undo), Delete Time acts as Word on deleted text; every rule in the edit's transaction; the agent's brief bounded and propose-only. *[ADR-0263 d2, d7: a remark pinned to a part stands in for a claim; comments with times from people without ADI come in from a file as remarks.]* | RM1, RM2, RM3 (d), RM4 (d), RM6 (d), RM8 (d), RM9 (d) | The harvest's re-pin and collapse rules (they change Word's behaviour he named); nested threads. | inf | The remarks harvest's T1 and T4 to T11 under Word's delete rule; L-INFO-1 to -5; a Hebrew remark reads from the right. | win, engine, window | P2 |
-| TU-01 | **Land the tuning stack** · 0178; 0103; 0117 §3; 0203 d7 | A3-024, A6F-008, A6F-009, A6F-010, A6F-011 +1 | Merge #445 (rebased, retargeted to main after #421), then its siblings #444, #443 and #442, each retargeted to main; before the merge, a guard on #443's branch refuses any source whose reference pitch would move a degree off its 12-TET anchor, with a verdict naming the line, so no tuning plays flat until TU-02 stores the reference; OPS moves the six tuning and key ops to P1. [plan: merges M0, gate M6] | TU1 | Vendoring tuning-library (it is the test oracle only); the visible key and scale track (P2). | doc | The tuning6 fixtures give the proposed verdicts; 31-EDO degree 0 at 263.0921 Hz (fails on the merged stack by 9.677 cents; closes with TU-02). | win, engine | M6 |
+| TU-01 | **Land the tuning stack** · 0178; 0103; 0117 §3; 0203 d7 | A3-024, A6F-008, A6F-009, A6F-010, A6F-011 +1 | Merge #445 (rebased, retargeted to main after #421), then its siblings #444, #443 and #442, each retargeted to main; before the merge, a guard on #443's branch refuses any source whose reference pitch would move a degree off its 12-TET anchor, with a verdict naming the line, so no tuning plays flat until TU-02 stores the reference; OPS moves the six tuning and key ops to P1. [plan: merges M0, gate M6] *[ADR-0103 d4: ships with every 12-TET mode Live 12 offers, the standard maqamat as Scala files, 24-TET and 53-TET, and .scl import.]* | TU1 | Vendoring tuning-library (it is the test oracle only); the visible key and scale track (P2). | doc | The tuning6 fixtures give the proposed verdicts; 31-EDO degree 0 at 263.0921 Hz (fails on the merged stack by 9.677 cents; closes with TU-02). | win, engine | M6 |
 | CT-06 | **Capture wired: audio and MIDI, and a ring that follows its setting (P1)** · 0132 d9; 0203 d7; 0254 d15 | intake R30 | The audio memory, one RAM ring per armed or monitored input, is fed by the physical input adapters; the Capture command takes a range of it into a clip on its track through recording::captureMemory, one undo step. The ring's length follows record.retrospectiveSeconds (1 to 600 s) inside the memory cap, and the Record page says how many seconds the armed inputs get when the cap bites. The control bar's Capture MIDI button calls the MIDI memory and capture that are built, with Live's tempo and loop guess when stopped. | none (in tree: the audio memory, the MIDI memory and capture, captureMemory) | A ring on Main's or a track's output (EX-12, P2); the range strip (CT-07). | doc | A 600 s setting with two armed stereo inputs stays under the cap and states the seconds kept; a capture 40 s after arming holds the newest audio with nothing lost inside the ring; Capture MIDI in an empty stopped set finds a tempo only between 80 and 160 BPM, as Live was read; one undo removes the clip and its media row. | engine, window | M3 |
 | CT-07 | **The capture range strip** · 0254 d15; 0243 d1 | intake R30 | A strip that shows the ring's recent audio as a waveform; a range dragged from it lands on the timeline as a clip through CT-06's command, one undo step. Built after its sheet is agreed. | none | A ring on Main's output (EX-12); editing inside the strip. | inf | The strip's newest sample is the ring's newest; a dragged range gives the samples the ring held; nothing is drawn or fed while the strip is hidden. | window | S2 |
 | AU-10 | **The Throw: an effect opened over a time range, on a send or on a device's own mix** · 0254 d3; 0203 d2; 0069 | intake R24 | Over a time selection, one command writes a rise, a hold and a fall on the chosen target's lane, with guard points at both edges through AU-02's shared splice, so the lane outside the selection is unchanged; one undo step. Targets: a send to a return (the tail rings on), or, by the director's ruling, an inline device's own mix parameter or a rack's wet chain on the track itself (the tail closes with the mix; a release time holds it open). The device's mix parameter comes from SRF-14's role tags; the user picks it once for a hosted plug-in. | none new (AU-02's splice) | Effects owned by a clip (TM-FC-03, ADR-0069); a duplicate track; an effect slot on the strip. | inf | The lane outside the range and its release is unchanged within 1e-9; on a lane that already has automation the old curve returns at the edge; one undo removes every point; the rack form waits for DEV-01. | engine, window | S2 |
 | AU-11 | **Clip prep: a rider, faded gaps and trimmed breaths written into the clip volume curve** · 0254 d10; 0115 d1; 0203 d14; 0242 d1 | intake R27, R28 | One offline analyser on a worker reads the clip's audio and writes AU-07's clip volume curve in one undo step, after a preview: Ride moves the level toward a target inside a range; Gaps fades the silence between phrases, from Detect Silence's regions (DF-W15); Breaths lowers detected breaths by a set amount, by plain signal analysis. The result is an ordinary curve the user edits; the media is untouched. | none | A real-time rider (ADR-0203 d14); sibilance (DF-W42); a model. | inf | A voice fixture with 3 dB level steps gives a curve within 0.5 dB of the inverse; an even file gives a flat curve; undo restores the earlier curve; a cancelled run writes nothing. | engine, window | S4 |
-| **DECIDED · Session, clips, time and media (25)** | | | | | | | | | |
+| ED-11 | **Fades on several clips: two ways in, the drag and Shift, Alt's bend and the fade editor** · 0272 d1; 0273 d1, d2, d3; 0243 d1 | none in the bundle | Fades are off by default. Two ways in, both kept: by hand, a fade dragged on one of several selected clips is made on all; by choice, a right-click on the selection gives ready fades and "Set Fades" gives the numbers. A plain drag gives every selected clip the same fade. With Shift the fades are graded by the clips' place in time; whether Shift always means this, or a setting chooses what it does, is pending the director's answer, asked on 29 November 2026. The other relations (the same share of each clip, to the pointer, to the next clip) are chosen in the chooser at the pointer or in Set Fades. Alt bends a fade's curve, as on an automation line; no key moves one clip's fade alone. A double-click on a fade opens the fade editor, its shape and curve, with any number of points. Built from its sheets (fades-1 to fades-3). | none | a fade made by itself; a key for one clip's fade alone | doc | a drag on one of five selected clips gives five equal fades in one undo step; Alt bends without moving the length; the editor adds and deletes points. | engine, window | after the basics |
+| ED-12 | **Fades applied while playing, and Auto Fades as Cubase's** · 0273 d4, d6 | none in the bundle | A fade is always applied while playing. Writing fades into a new audio file is a separate command that keeps the original, never a switch on a fade. Auto Fades as Cubase's, off by default: three switches (fade in, fade out, crossfade), for the song or for one track, applied in playback and never stored on a clip. A punch while recording has its own short crossfade. | none | a fade switch that writes audio | doc | with Auto Fades on for one track, its clips play faded and their stored fades stay unchanged; the write command keeps the source file. | engine, window | after the basics |
+| ED-13 | **The crossfade rules and the fade commands** · 0273 d7, d20 | none in the bundle | A crossfade is never longer than what overlaps, and is never made silently where clips only touch or stand apart; one choice between equal power and equal gain. Fade in and fade out linked in length; separate commands to remove a fade in and a fade out; copy and paste of fades; repeat the last fade. Where no audio lies beyond a clip's edge, ADI says why no crossfade can be made (win's reading from the panel, to strike). | none | none | doc | a crossfade on two touching clips without handles is refused with its reason; equal power and equal gain null against their formulas. | engine, window | after the basics |
+| ED-14 | **Linked clips, with Make Unique and Select all similar (P2)** · 0160 d1, d2 | none in the bundle | Linked clips as Cubase's shared copies (clips.alias_of; clip.setAlias, a P2 op): an edit of one changes all. Make Unique (clip.makeUnique) ships with them, never after: it copies the source's content and settings into the clip and clears the link, an audio clip keeping its media file; its inverse restores the link. Select all similar selects every clip linked to the one selected. | none | linked clips without Make Unique | doc | edit one of three linked clips, all change; Make Unique on one, then an edit changes it alone; Undo restores the link. | engine, window | P2 |
+| CT-08 | **Mark, and the riff list** · 0260 d2, d5; 0259 d1, d8 | none in the bundle | One command, Mark, drops a named mark at the playhead while recording goes on, bound like any command (a key, a footswitch or controller, ADI's Stream Deck profile). After the jam a list shows the marks: each jumps to its place in the take and plays it, and takes a rating of Keep, Maybe or Skip. Nothing is cut: the take stays whole. With it the Jam's three templates (PD-14) and their Cue routing: backing goes to the Cue output where the interface has one, and a notice says so where it has none. | none | a Jam screen of its own (the Jam is three templates) | doc | a Mark during a take lands at the played position and its entry plays from there; an interface with no separate headphone output shows the notice and plays. | window, engine | after the basics |
+| CT-09 | **A take recorded at the audio device's rate** · 0271 d5, d13 | none in the bundle | A take is recorded at the audio device's rate, without loss, and converted for playback and in renders; renders are at the project's rate; samples that clipped at the input are marked. Before a recording starts ADI checks the free space; when space runs out it stops cleanly and says what was saved; a gap caused by a slow disk is written into the take and shown. | none | none | doc | a take at 44.1 kHz in a 48 kHz project is stored at 44.1 kHz and converted once from device rate to render; a full disk stops the take and keeps it. | engine | M3 |
+| MI-10 | **Rule-made drum grooves with a feel chooser** · 0260 d3 | none in the bundle | Grooves made by fixed rules onto an ordinary, editable MIDI track, with tap tempo and a choice of feel. A small addition, ahead of the full set of Live's generators (MI-07), which it does not replace; it comes with the Jam's templates. | none | a model; a pattern that is not editable notes | doc | a groove of each feel writes ordinary notes in one undo step and follows a tapped tempo. | engine, window | after the basics |
+| HI-05 | **One rule for Undo and for removing files** · 0271 d8, d9, d11; 0269 d12 | none in the bundle | A file is kept while the present state, a snapshot, a reachable branch of the history or a running job refers to it. When the history is compacted or a branch is dropped, what nothing refers to any more goes to a trash folder inside the song, its size shown; nothing is deleted at once, and an undone take stays in reach until then. Audio does not count toward the cap of Undo: the journal holds references, and the cap measures the journal. A hash is pending or verified; Redo checks it before it restores a reference. | none | none | doc | reachable files recomputed and compared with the disk after random edits, Undo, Redo, branches and compaction. | engine | M2 |
+| HI-06 | **One history for the whole project** · 0269 d7 | none in the bundle | One history for the whole project, as Live's and as ADI has. Views of that one list filtered by a track or by the mixer may be added; a second Undo with its own Ctrl+Z is not. | none | a second Undo for any panel, the Mix View's included | doc | Undo after edits in the Mix View and the Arrangement steps back through both in order. | engine, window | M2 |
+| HI-07 | **A hosted plug-in's own window is one step when it closes** · 0269 d8; 0272 d10 | none in the bundle | A move of a parameter the host can see is one step. What else is done inside the window becomes one step when the window closes, with the state before it taken when it opens; opening and closing with nothing changed makes no step. Saving while a window is open writes the plug-in's present state. Ctrl+Z inside the window is the plug-in's own. Undo in the project while a window is open first makes that window's step, then undoes. When this is built, Copy no longer adds a step after a change in the window (ADR-0272 d10). | none | none | doc | a preset change inside a plug-in's window, closed, is one step that Undo reverses byte for byte. | engine, window | M2 |
+| HI-08 | **The loop's and the punch's positions, and the locators, are undoable** · 0269 d9 | none in the bundle | Moving the loop, the punch or a locator is a step of Undo. Switching the loop or the punch on and off stays outside Undo, like Play. The cue output is no part of this. | none | none | doc | a loop move undone and redone restores the positions; the Loop switch makes no step. | engine, window | M2 |
+| HI-09 | **Kept Redo lines** · 0269 d11 | none in the bundle | A Redo line that a new edit leaves behind is kept, and the user is told: a notice with a way to restore it, and a lasting entry in the history list. Restoring a line is itself one named step that Undo reverses; a restored line brings back its recorded state and nothing is replayed against what has changed since. | none | none | doc | undo three steps, edit, restore the old line: the state equals the one before the undo; Undo returns to the edit. | engine, window | M2 |
+| HI-10 | **Declared reads: no undoable operation reads outside the journal** · 0272 d5; 0269 d10 | none in the bundle | Every undoable operation declares the tables it reads and changes, and a net in the database refuses a read that was not declared. Of the 141 undoable operations read on 28 November, one read outside the journal: the time edits reading the loop. Tests that fail on purpose until this is built stay out of the main run and go to whoever builds it. | none | none | doc | an operation that reads an undeclared table fails its test; the time edits read the loop through a declared read. | engine | now |
+| HI-11 | **Arm is never a step; Freeze un-arms in its own step; mute and solo after a reading** · 0272 d6; 0269 d13 | none in the bundle | A click on Arm is never a step of Undo, as in Live. Freezing an armed track un-arms it as part of the freeze, and undoing the freeze arms it again. Mute and solo are undoable, pending a look at Live itself (reading R47): win's reading, to confirm. | none | none | doc | freeze an armed track, Undo: the track is armed and unfrozen. | engine, window | M2 |
+| **DECIDED · Session, clips, time and media (32)** | | | | | | | | | |
 | TM-SV-03 | **The launch engine** · 0101 d4; 0117 §2; 0203 d1, d10; 0042 d2-d4; +3 | A3-001, A3-002, A5C-039, A5C-040, A6C-018 +14 | An engine launch lane drained on the driver in Live's per-block order; a pure press/release table (Trigger relaunches); Legato joins the old position; launch, stop and hand-over edges follow Live's per-clip Fade (the measured 176/192/384 samples until N8), Arrangement edges keep ADR-0151 d3; one tick-to-sample rule; voice identity survives rebuilds; zero callback allocations. [XC-25] *[ADR-0269 d1, ADR-0272 d8: in work now, with TM-SV-02.]* | SV1, SV2, SV4 (d) | Tracktion's runtime launcher; MAGDA's host and UI; openDAW's stop that returns to the timeline; warped Session clips under a changing tempo (TM-WT-04). | doc | M3-LAUNCH L1, L2; N2, N3, N5, N8, N10 to N12 on Live 12.4; MAGDA's launch suites restated in ticks and samples at 32 to 4,096 frames and 44.1 to 192 kHz. | engine | now |
 | TM-SV-04 | **Follow actions, scenes and capture** · 0101; 0117 §2; 0203 d1, d10; 0162; +1 | A3-003, A3-004, A3-005, A6C-043, A6C-044 +12 | Follow-action groups as runs of occupied slots; Live's ten actions written fresh; a fresh chance draw on every pass (seeded within one pass so a realtime pass and its render agree); a user launch outranks a due follow action; scene launch honours Stop buttons; scene tempo through the one effective-tempo path; capture.sessionPerformance as one changeset. [XC-29] *[ADR-0269 d1, ADR-0272 d8: in work now, with TM-SV-02.]* | SV3, SV1, SV6 (d) | A stateful random generator on the audio thread; the matrix's "same draw on every pass" (XC-29); the crossfader (MX-15). | doc | M3-LAUNCH L3, L4, L6; N6 (Previous at a group's top; Other alone; Chance coupling); N7; N9. | engine | now |
 | TM-SV-05 | **The Session View window** · 0117 §1; 0203 d6, d10; 0101 d3; 0063; +3 | DR-01-02, A5C-038, A5C-039, A5W-003, A5W-014 +2 | The window builds the grid on a stub provider once TM-SV-02's schema lands, reading the per-slot taps and run edges, never the store; a parity checklist from manual chapters 7 and 16; his signed side-by-side session. The crossfader is MX-15's. [XC-10, XC-41] *[ADR-0273 d23 (ADR-0101 d3, ADR-0117 §1, ADR-0203 d6, d10; ADR-0269 d1, d2): built now from sheet session-1, redrawn with what it left out: the Session View takes the centre of the main window, switched as Live switches, and detaches into a window of its own; F3 shows it; Tab switches the two views; the MixConsole view inside it, with its button, stands.]* | in tree / own | The MixConsole toggle (P3, last). | doc | The parity checklist side by side with Live 12.4; M5-A5C-039 (Track Status text and icons). | window, engine, win | now |
@@ -990,12 +1050,19 @@ and 17.
 | TM-IC-03 | **DAWproject both ways (P1) and the converter rules** · 0127 d7; 0144 d3; 0012; 0036 | E24, C4-018, DR-13-17, M3-EXPORT-INTERCHANGE, M4-C-EXPORT | A converter ADR: JUCE-free src/adi/interchange; prepare on a worker, commit as one step (actor import); a per-field loss report; unmapped XML parked and re-exported verbatim; nested clips flattened; VST3 matched by hashing its class UUID; colours to the 70 palette indexes; the missing ops first (extension.write, noteExpression.write, clip.createMidi); the devices lane maps the built-in EQ, Compressor, Gate and Limiter. [XC-11] | IC1, IC2, IC3, IC4, IC5 (v), IC6, IC12 (d), IC13 | Tracktion's JUCE glue and its random round trip as the fuzzer; a drop-frame column; .als and Pro Tools import (not raised). | doc | DP-1 (every export validates against the XSDs) to DP-6; DP-7, his Cubase 15 round trip with a VST3 insert, automation and notes. | engine, devices, window, win | M5 |
 | TM-IC-04 | **OTIO and AAF (P2), OMF read (P3)** · 0234 d2; 0127 d7; 0071; 0115 | C4-016, C4-017, R11X-023, R11X-024, DR-13-17 +3 | TM-IC-03's converter rules; AAF import through LibAAF (static, behind a mutex) with Ardour's mapping; AAF export through a clean-room compound-file writer lowered from rows::Model; separate essence files as export jobs that read the project when each job starts; OTIO as a JSON subset with integer time; the timecode and frame-rate ops rise to P2. [XC-11] | IC9 (v), IC10, IC8, IC11 | The AAF SDK; OTIO's C++ library; reading or writing .fcproj and .scraft. | doc | AAF-1 (65 files match their dumps); AAF-2 (an ADI file reads back through LibAAF and pyaaf2); AAF-3 (Pro Tools or Resolve, his gate); OTIO-1. | engine, win, window | P2 |
 | TM-IC-05 | **NI Stems import and export, and N-stem results (P1)** · 0205 d8; 0191 d4; 0204 d5; 0071 | DR-13-11, R11X-013, A11R-001, ERRATA-11 | Kept as built: the job reads its revision when it starts (ERRATA-11). After the macOS fix, prove the Windows Media Foundation path really runs rather than skipping; the NI reader becomes a strict filter over the general one; #453 (N-stem results) after. [XC-05] *[ADR-0254 d11: the separator that produces N-stem results is AGT-10.]* | MD2, MD1 | A container CDJs read (AWAITING 17). | meas | Both heavy macOS legs green on the AAC and NI suites at one headSha; a Windows run that shows the codec path executed. | win, engine | M5 |
-| TM-MD-06 | **The Browser's preview in time and in key, and the drop that lands as heard** · 0254 d17; 0214 d1; 0104 d2; 0203 d1, d12 | intake R46, R48 | With Sync on, the preview plays at the project's tempo through the real-time stretcher (TM-WT-04), with half, normal and double switches; it is transposed to the project's key from the file's analysed key (TM-MD-04); Raw plays the file as it is. By the director's ruling, while Sync is on a dropped sample lands warped to the tempo and transposed as heard; a setting turns that off, and then every drop is clean. With Sync off every drop is clean, as today. *[ADR-0261 d14, d16: no Sync or Raw button before this row; its switches sit in the preview row, which shows only with a previewable row selected (SC-429), and are kept with the program; "lands as heard" covers whatever is picked from ADI's own lists, by a drag, by Enter or from the floating search; Sync starts on, as Live's (his answer of 27 November); TM-WT-02 joins its "after".]* | none | Every drop conformed by default (ADR-0214 d1 stands); a classifier on drop. | doc | A Live 12 reading first (tempo sync, the raw switch, key, loudness). A 100 BPM loop previews in time at 120; dropped with Sync on, the clip has Warp on and plays as previewed; with the setting off, or Sync off, it is Warp off and the whole file, as today's drop tests hold. | engine, window | S4 |
+| TM-MD-06 | **The Browser's preview in time and in key, and the drop that lands as heard** · 0254 d17; 0214 d1; 0104 d2; 0203 d1, d12 | intake R46, R48 | With Sync on, the preview plays at the project's tempo through the real-time stretcher (TM-WT-04), with half, normal and double switches; it is transposed to the project's key from the file's analysed key (TM-MD-04); Raw plays the file as it is. By the director's ruling, while Sync is on a dropped sample lands warped to the tempo and transposed as heard; a setting turns that off, and then every drop is clean. With Sync off every drop is clean, as today. *[ADR-0261 d14, d16: no Sync or Raw button before this row; its switches sit in the preview row, which shows only with a previewable row selected (SC-429), and are kept with the program; "lands as heard" covers whatever is picked from ADI's own lists, by a drag, by Enter or from the floating search; Sync starts on, as Live's (his answer of 27 November); TM-WT-02 joins its "after".]* *[ADR-0273 d13: Warp is off by default. A file brought in from outside ADI lands unwarped, even with the Browser's sync on; ADI still analyses it behind (tempo, key, transients); switching Warp on brings the clip to the song's tempo and pitch at once. A file dragged from ADI's Browser with its sync on lands as it was heard; with sync off, unwarped. The modes are TM-WT-10.]* | none | Every drop conformed by default (ADR-0214 d1 stands); a classifier on drop. | doc | A Live 12 reading first (tempo sync, the raw switch, key, loudness). A 100 BPM loop previews in time at 120; dropped with Sync on, the clip has Warp on and plays as previewed; with the setting off, or Sync off, it is Warp off and the whole file, as today's drop tests hold. | engine, window | S4 |
 | TM-MD-07 | **Similarity Search and Similar Sample Swapping, by measured descriptors** · 0254 d12; 0203 d1; 0104 d1 | intake R36 | Per-file descriptors from the one analysis kernel set (spectral shape, envelope, onset density, loudness, length, and key and tempo where analysed) are stored in the library index. Show Similar ranks the Browser's files by descriptor distance; Swap replaces the sample in a slot with the next similar one, one undo step, while playing. No model; an embedding may come later as an option under ADR-0203 d8's service rules. *[ADR-0261 d10 to d12: the Browser's filters by measured properties are built with this row, on the same descriptors, in one filter panel; one answer per file for loop or one-shot; the one query service is read by the Browser and by the floating search.]* | MD10 (d) | A model runtime for similarity; Auto Tags (still a later row). | doc | A Live 12 reading first (the manual's Similarity Search and Similar Sample Swapping). In a fixture library a kick ranks other kicks ahead of hats; a swap is one undo step and survives a rescan; descriptors are recomputed when a file's hash changes. | engine, window | S3 |
 | TM-MD-08 | **Fits: samples that complement a loop** · 0254 d12 | intake R49 | For a chosen loop or clip, one more scorer on TM-MD-07's index ranks samples by a compatible key (TM-MD-04), energy where the loop is empty (the built masking measure) and hits in its gaps (onsets). No model. | none (in tree: the masking measure) | A model; category guesses beyond the file's own tags. | inf | Against a bass-heavy loop a hat ranks ahead of a second bass; a sample a tritone away ranks below one in key; the ranking is the same on every run. | engine, window | S3 |
 | TM-MD-09 | **The map of the samples** · 0254 d12; 0243 d1 | intake R37 | A two-dimensional view of the library in which near samples sit near: a projection of TM-MD-07's descriptors, computed off the audio thread and stored with the index. A click previews, a drag drops. Built with the Browser's sheet. | none | A cloud library; an embedding model as a requirement. | inf | The projection is the same on every run for the same index; 50,000 files draw without blocking the message thread; a click previews through MX-08's path. | window, engine | S5 |
 | TM-FC-05 | **Preverb: a reverse-reverb swell rendered into a clip on its own lane** · 0254 d4; 0069 d1, d2; 0059 | intake R25 | Over a selection, a job under TM-FC-03's recipe key reverses the audio, runs it through a chosen reverb, reverses it back and lands it as an ordinary clip that ends where the selection starts. The swell lives on a new lane kind under the track, one that plays along with the main lane (a format minor, reserved when the row starts). The source is untouched, the step is one undo, and redo does not render again. | none | A live reversed path; a duplicate track; a take lane for it (take lanes are heard only while auditioned, ADR-0225 d1). | inf | The swell's last sample meets the selection's first; the main lane's clips are unchanged; the same recipe reuses its file; a cancelled job never overwrites a newer edit. | engine, window | S4 |
-| **DECIDED · Devices and processing (19)** | | | | | | | | | |
+| TM-PE-01 | **Pitch editing of audio (P1)** · 0241 d1; 0242 d2; 0176 d5; 0144 d3 | none in the bundle | Segments of a monophonic recording on a piano roll over the waveform, each with its pitch, time, straightening, tilt, formant and volume; pitch quantized to the clip's scale; notes extracted to MIDI. An addition shown in the audio editor, under a name of ADI's own, with whole new tables, and a parity gate against Cubase. Its pitch tracker is the one TM-WT-09 needs. Its order: ADR-0241 d1 puts it after the Sample Editor's warp markers (TM-WT-02, TM-WT-06), on the same analysis; work may start earlier, and it lands after them unless the director moves it. | none | polyphonic editing in the first version | doc | a sung scale shows one segment per note within a semitone; a segment moved a tone renders without a click at its edges; notes extracted to MIDI match the segments. | engine, window, win | M6 |
+| TM-WT-10 | **Live's six warp modes, Beats by default, a fourth fill and a key-holding Re-Pitch** · 0273 d14, d20 | none in the bundle | The modes are Live's six by Live's names, each with one line saying what it is for. Switching Warp on gives the mode of the Default Warp Mode setting, Beats out of the box, as Live: no pick by analysis. Beats keeps Live's three ways of filling after a hit and gains one beside them: the hit's own tail carried on. Re-Pitch gains a labelled variant that holds the song's key. Formants are offered only where a mode shifts pitch; transpose, key and the pitch editor's changes are one pitch pass. A mode too heavy to play is frozen or rendered (the panel's line, his to strike). | none | none | doc | ADI's modes compared with Live's by measurement and by ear, Re-Pitch first; that comparison had not been run. | engine, devices, window | M6 |
+| TM-WT-11 | **Varispeed, tape stop and scrubbing through zero** · 0061 d1 | none in the bundle | Continuous rate change, zero and negative speed on Bungee, the engine pinned for them: scrubbing, varispeed and tape stop. Rubber Band serves warped clips, offline render and transposition. | none | none | doc | a tape stop reaches zero speed without a click; a scrub through zero plays backwards. | engine | P2 |
+| TM-MD-10 | **The Browser as one surface, and the one library query service** · 0261 d10, d11, d12, d18; 0262; 0259 d2 | none in the bundle | One query service over the one index, outside the Browser's panel, called by the Browser and by the floating search; one rule for samples on both, every word matched on its own, as Live; the floating search may order by its own score and finds the same set. A sample's row shows its length, tempo and key where the index knows them. One classifier answers "loop or one-shot", kept with the file's analysis and read by the filter, by Warp and by the preview. The filters by what a sound measures are built with TM-MD-07. A label is hidden while its feature is not built; Captures appears with its first source (ADR-0259 d2). The rows that touch the Browser: TM-MD-04, TM-MD-06 to TM-MD-09, AGT-05, WIN-06, WIN-10. | none | none | doc | the Browser and the floating search return the same set for the same words; a loop and a one-shot are classified the same everywhere. | engine, window | now |
+| TM-FC-06 | **Frozen and bounced audio are kept files** · 0271 d4 | none in the bundle | Frozen and bounced audio are kept files, never evicted. A frozen track plays where its plug-in is missing. The recipe key says two renders are the same; it is no licence to delete one. Only what can always be made again is evictable: decoded audio, analysis, overviews. | none | none | doc | a frozen track opened on a machine without its plug-in plays; collection never removes a frozen file. | engine | M5 |
+| TM-FC-07 | **Freeze goes stale when what it heard changes** · 0269 d3; 0273 d9 | none in the bundle | A frozen channel is marked stale when a channel its processing listened to changes (a sidechain key) and when one of its clips' volume curve changes. Stale is shown on the track and never re-renders by itself. | none | none | doc | change the key track of a frozen channel's compressor: the frozen channel shows stale; change its clip's curve: the same. | engine, window | M5 |
+| TM-LS-04 | **The LAN audio node (P2)** · 0126; 0203 d19, d11 | none in the bundle | A native send and receive pair built from SonoBus: a source on the receiving track and a device on the sending one, with a panel in the device view. The network never touches the audio thread; latency (jitter buffer plus codec frame) is declared, so compensation aligns it; the receive side resamples to ADI's rate. It sits on the Link tab, labelled as not Link Audio. After Q-F1, whose answer decides whether Link Audio is reopened beside it. | none | a floating window; a wait on the audio thread for a packet | doc | a dropped packet is counted silence; the receiving node's reported latency matches a loopback measurement. | engine, window | P2 |
+| **DECIDED · Devices and processing (21)** | | | | | | | | | |
 | DEV-02 | **Zones, chain select and note identity where chains rejoin (level 1)** · 0060; 0203 d1 | A6H-042, A6H-043, A3-026, A3-027, A8D-017 +2 | The zone BLOB is exactly 4 bytes (low, high, low_fade, high_fade; NULL is the full range); a note passes every applicable zone; the router runs in the transform phase; the selector is an automatable rack parameter; per-chain note ids where chains rejoin; both fade laws built, Live's measured law the default. | RK3, RK6, RK2 (d) | sfizz's normalized velocity offset in integer zones; Bitwig's Selector modes. | doc | sfizz's key-fade vectors under both laws; a note-off reaches its chain after the zones move; Live 12: the fade laws and the Filters MIDI Ctrl default (M6-A6H-042/043). | engine, win | P2 |
 | DEV-03 | **Rack structure: ops, exact undo, copy and paste (level 1)** · 0003; 0110; 0060; 0203 d10 | N11H-006, N11H-007, N11H-008, N11H-013, N11H-015 +2 | Every structural edit is one transaction with a captured inverse; device.remove and chain.delete capture the whole subtree (parameters, state, panels, routes, macros, mappings that target it); device.move refuses a cycle; Group, Ungroup and reparent are each one transaction; paste is a graph fragment with fresh ids (lifts #394's refusal); `src/adi/device_copy.*` is the engine's, `ProjectDocument::pasteDevice` stays the window's (ADR-0249 d8); right after 3 December (d3). [XC-22] | RK4 (d) | A universal move-modifier rule (ERRATA-11: Reason's chapters disagree); undo-manager command objects. | doc | Remove a populated rack, undo and redo: the digest is identical; a self-nest is refused; a rack paste gets fresh ids; OPS §6.3's lossy_undo threshold; hosts11 rack-relationship-rewrite. | engine, win | R |
 | DEV-04 | **Drum Rack (level 1)** · 0060; 0169 d4; 0177 | M8-A8D-001, A6H-044, A8D-004, A8D-007, A8D-010 | Drum mode of the rack router: Receive, then Play translation; choke as router-tagged events sorted before same-position note-ons, symmetric within a group; return chains as rack branches with post-fader sends to the rack or a Set return; pads show Receive notes; a pad swap rewrites mappings, never clips; a sample drop makes a OneShot chain. *[ADR-0258 d15: the Drum Rack moves up to the racks' step R (SC-295).]* | RK2 (d), RK3, RK4 (d) | sfizz's directed off_by; the beatbox drum tab (P3); kit instruments (Impulse). | doc | A8D-004 (choke release with OneShot and with a long-release plug-in); simultaneous hits; choke against a reverb inside the chain; A6H-045; M8-A8D-001 to -025. | engine, devices, window | R |
@@ -1004,7 +1071,7 @@ and 17.
 | DEV-09 | **Pd runtime safe and 64-bit capable (level 3)** · 0188 d8; 0203 d8; 0183 d18; 0010; +2 | A11N-009, A11N-010, A11N-011, PD-RACK-EXPORT-FIT-11, BITWIG-GRID-PD-FEASIBILITY | Native loading closed at the source (absolute, ../ and dynamic names refused, named on the console); quit, exit, open and path changes fenced; one trylock tick per Pd tick (skip and count, never wait); printing through a queue; SPSC sends; arrays read without the lock-leaking path; the #A overlay; the latency binding unbound on close; a PD_FLOATSIZE=64 build. [XC-39] | PD1 (v), PD2, MF4, PD4 | [pd~] out-of-process patches; a file and network policy for shared patches (noted for later). | inf | AR7 (planted library never loads; quit and exit fenced); AR8 (no waits or audio-thread allocations); AR17 (16 suites at PD_FLOATSIZE=64); AR18 (#A under ASan); #173's 40-cycle stress test. | devices, win | M1 |
 | DEV-16 | **`.amxd` translator and Live Suite's Max for Live devices (level 3, P2)** · 0203 d8 | manual ch. 31-32; the A7B and A7M rows | A pre-flight allowlist scan of the patcher's boxes; a full match converts into a user Pd patch device with Max's right-to-left order explicit; otherwise the AI proposes through the Propose tier and the result must pass the allowed-object walk; Suite's Envelope Follower becomes a native modulator on DEV-07's routes; the LFO and Shaper kernels are DEV-07's device side, in R (ADR-0249 d8). | PD4 | A Max application path. | unk | A corpus of simple .amxd devices (his own if he has some) converts and renders equal to Live within a stated tolerance; a device that cannot convert is refused, naming its boxes. | devices, engine | P2 |
 | DEV-19 | **Live's fourteen MIDI effects** · 0169 d1-d6; 0203 d7, d8 | A7M-001, A7M-053, A7M-122, A7M-128, A7M-130 +3 | Native midi_effect devices (org.adidaw.builtin.* uids) inserted before the instrument; kernels in src/adi/dsp with fixed state; randomness varies per pass by default, with a keep switch that stores the seed (one setParam, reseeded per note from seed, position and key); Use Current Scale from a published scale context; one ADR and one parity checklist per device; P1 first (Arpeggiator, Chord, Scale, Pitch, Velocity, Note Length, Random). [XC-25, XC-34] | MF1, MF5 (d) | Microtuner (parked); Expression Control, Envelope MIDI and Shaper MIDI until DEV-07; Groove until the groove pool; tracktion's MidiModifier. | doc | The A7M checklists side by side; A7M-130 (two renders differ with the switch off, match with it on); the devices7 MIDI probes; LM1 to LM8 on Live 12.4. | devices, engine, measurement seat, win | M6 |
-| DEV-21 | **OneShot and Sampler (the two authorized instruments)** · 0169 d4; 0203 d8; 0192 d4; 0127; +1 | A7M-058, A7M-131, A7M-127, A7R-008, A7R-009 | Catalogue kind instrument (consumes notes), native dispatch in makeBuiltinDevice, samples through #414's slot ops, idempotent prepare; Sampler's zones published immutably on OneShot's voices; Sample Selector and Offset latch at note-on (A7M-127). Land #278, then port #208 onto it. | MF2 | Live's other instruments (outside scope: Analog to Impulse). | doc | #278's suites and #208's 28 checks on main; A7M-127; the sampler MIDI probe; measured Live parity (#278's draft gate). | devices, engine | M6 |
+| DEV-21 | **OneShot and Sampler (the two authorized instruments)** · 0169 d4; 0203 d8; 0192 d4; 0127; +1 | A7M-058, A7M-131, A7M-127, A7R-008, A7R-009 | Catalogue kind instrument (consumes notes), native dispatch in makeBuiltinDevice, samples through #414's slot ops, idempotent prepare; Sampler's zones published immutably on OneShot's voices; Sample Selector and Offset latch at note-on (A7M-127). Land #278, then port #208 onto it. *[ADR-0272 d9: OneShot and Sampler use the joined version of the envelopes both had built, once it passes a full check; his condition: "we need to make sure our tools at least as good as ablton sampler and simpler"; the two lists of 28 November are the measure.]* | MF2 | Live's other instruments (outside scope: Analog to Impulse). | doc | #278's suites and #208's 28 checks on main; A7M-127; the sampler MIDI probe; measured Live parity (#278's draft gate). | devices, engine | M6 |
 | DEV-22 | **Live's audio effects: measured parity, the queue, Hybrid Reverb** · 5 Nov ruling; 0169; 0187 d1-d3; 0188 d8; 0203 d4; +2 | M7-A7A-001, M7-A7B-001, A7R-001, A5C-021 | Each device a canonical canvas with a native core and no adapter delay, fixed parameter ids, latency reported and kept while bypassed, accepted on a measured Live 12 render, one per PR; the queued effects in the manual's order, Compressor first, Glue Compressor, Gate and Limiter next (Live's Limiter is not built: #259 fixed ADI's own limiter core), Auto Pan (Live 12.4's "Auto Pan-Tremolo", its uid and browser name) and Tuner added 19 November, Auto Shift after Tuner sharing one pitch detector (20 November), External Audio Effect the engine's (routing, MX-24 and DEV-05's compensation; this lane gives its canvas and panel contract), Spectrum the Mix View's shared analyser (ADR-0183 d7) as a track device with this lane's canvas, the queue checked against the Live 12.4 manual's audio effects chapter; Live's Beat Repeat after Limiter, the first device for the director's glitch-effect racks: a bounded stereo history of its input (not a feedback delay), song position at its core, its Live readings on the lane's ONE list (capture direction, Grid changes while repeating, fractional slice phase, joins, a locate, the longest history at 20 BPM), "built, not verified" until a Live 12.4 render agrees; then the LFO and Shaper kernels (DEV-07's device side); the older device versions his rack presets name behind the current devices (ADR-0249 d2, d7, d8); Hybrid Reverb's native factory; the DJ Filter on Auto Filter's cores. [XC-27] *[ADR-0254 d6: Reverb and Delay gain a Duck control beyond Live's, off by default: DEV-33.]* | LD5 | Parity claims from synthetic oracles; instruments other than OneShot and Sampler. | doc | Live 12 renders of the 16 built effects (none made yet); AWAITING 9 (Shifter's latency) and 10 (Auto Filter side by side); the 358 M7 cases. | devices, measurement seat, win | M6 |
 | DEV-26 | **The director's plug-ins load as ordinary plug-ins** · 5 Nov ruling; 0204 d1, d3; 0209 d1; 0041; 0110; +2 | N11H-028, N11H-033, A5H-021, A11N-009, B3-005 +1 | His builds take the ordinary path: scanned in a child process and listed under Plug-ins; inserted in one undo step; edited in their own windows (one op per knob gesture, one per preset); state round-trips through save and reopen; ADI-L's lookahead compensated, also while bypassed; a missing build becomes a placeholder keeping its state. Nothing in ADI depends on their source until his list. [plan] *[ADR-0245 d8: his tempo-synced plug-ins need the transport, which no hosted plug-in is told on main; DF-E21.]* | none; in tree | Designing the unified feature, the native slot contract or any built-in that hosts the VST3; requiring a CLAP target. | inf | On the director's Windows workstation, never on his desktop: ADI-Q 0.3.17, ADI-L 0.1.6 and ADI-Clip 0.1.3 scan, load, edit as single undo steps and reopen with identical state hashes; ADI-L's lookahead nulls against a dry track; a missing build is a placeholder; AWAITING 11. | win, engine, window | M1 |
 | DEV-27 | **AudioGridder remote devices** · 0053; 0083; 0134 d3; 0145 d6; +1 | B3-009, B3-010, N11H-032 | A remote device is a DeviceInstance with remote_host_id (format unchanged); the network stays off the audio thread through an SPSC queue; pipelined one block behind with that latency declared; a missed deadline outputs silence and counts; an unreachable server loads the plug-in locally, else a placeholder; the LAN-only authentication posture stated before shipping. [XC-40] *[ADR-0261 d20 to d23: the whole integration is owed at M7 and this row no longer slips first; a spike comes before it (DF-E92); the window's half and the server's fork get rows of their own (DF-R3); a server's grant lives in the ledger; a server's plug-in has the local one's identity, the class ID; a save that cannot reach the server keeps the stored state.]* | none | A wrapper plug-in (ADR-0053); PTP until a measured need. | unk | A spike answering ADR-0083's open items (CLAP note expression on the wire; link latency); a remote Surge XT matches the local one within the declared block; losing the server mid-play never glitches another track. | engine | M7 |
@@ -1015,7 +1082,9 @@ and 17.
 | DEV-34 | **Clip to instrument: one command, and a sample dropped on a MIDI track** · 0254 d20; 0169 d4; 0203 d1 | intake R54 | A command on an audio clip, and a sample dropped on a MIDI track, make a OneShot holding that audio over the clip's range, on a new MIDI track or the target one, in one undo step, through the built sample-assignment ops; today's refusal of an audio file on a MIDI track becomes this. Root pitch is the middle key until a pitch detector is chosen (TM-WT-09); the stretched mode is OneShot's Warp, on its own parity work; macros come with DEV-06. | none | A new instrument; automatic macro mapping now; a loop-point finder. | doc | A Live 12 reading first (what a sample or clip dropped on a MIDI track makes, and Simpler's Warp). A clip trimmed to bars 2 and 3 gives a OneShot whose start and end are that range; one undo removes the track and the device; the source clip is unchanged. | window, engine, devices | S2 |
 | DEV-35 | **A Mid/Side rack made by one command** · 0254 d2, d23; 0253; 0212 | intake R17 | After racks play (DEV-01), one command wraps a device in an Audio Effect Rack of two chains, Mid and Side, encoded and decoded by Utility as a Live user builds it, with the device on the chosen chain or copied to both. Everything in it is ordinary rack content the user can open and change; delay compensation aligns the legs where they rejoin. | none | A wrapper around every insert (ADR-0212); Transient and Sustain legs (DF-E83). | inf | The rack with empty chains nulls against its input; a 64-sample device on the Mid chain stays aligned with Side; one undo restores the bare device. | engine, window | S5 |
 | DEV-11 | **The Pd patch editor's route (level 3)** *(was new-choice)* · 0215 d1, d4; 0188 d8; 0177 d4; 0203 d8 | B9G-003, B9G-004, B9G-005, PD-RACK-EXPORT-FIT-11 | Decided: his answer A to Q-K1 (ADR-0215 d1, which reverses ADR-0145 d8 and amends ADR-0203 d8 and ADR-0204 d5 for the editor window only). "Edit in Pd" attaches vanilla Pd's editor to the running instance; edits are heard at once; objects ADI cannot run draw dashed; Save re-reads, validates and writes one device.loadState; closing without saving reverts; Save updates every instance that shared the old hash. | PD3, PD1 (v), PD4, PD6 (v) | Route C (plugdata's canvas inside ADI, XL) unless its look is worth months; route B later, as an optional "Open in plugdata". | doc | AR12 (attach, hear before Save, one op with the text's BLAKE3, revert, refusal by name); LM-PD1 on Live 12.4; polling makes no audible gap. | engine, window | M7 |
-| **DECIDED · Mixer, routing, monitoring and the Mix View (29)** | | | | | | | | | |
+| DEV-36 | **The built-in devices' look, the name EQ, and presets found at the device** · 0267 d1, d3, d4, d7; 0258 d18 | none in the bundle | Panels are built from the agreed sheets: the third sheet's look, and sheets 4 to 8 after it (a card shows the controls reached for, an arrow opens the whole device, the main control large with its value inside, the signal behind a curve, every card with its meter). The EQ device is named EQ: Live's eight-band equaliser, only the name changes. A device's presets are files in the library, shown by the Browser; at the device a floating list finds them, with one button to the same place in the Browser; no device keeps a store of its own. The floating list's sheet is owed. | none | a preset store inside a device | doc | each built panel shown to the director against its sheet; a preset saved at the device appears in the Browser under it. | window, devices | M6 |
+| DEV-37 | **A multiband splitter rack (P2)** · 0062 d2, d3; 0113 | none in the bundle | A splitter into bands that host independent devices, needing several output buses from one node (DEV-01's rack and the N-bus work). It is not zero-latency and is never described so: its latency is declared, compensation aligns it and the user is told. | none | none | doc | three bands summed with nothing inserted null against the input at the declared latency. | engine, devices | P2 |
+| **DECIDED · Mixer, routing, monitoring and the Mix View (38)** | | | | | | | | | |
 | MX-01 | **Strip meters on the engine's scalar meter** · 0050 d4 | A5C-001, A5C-004, A-BASE-18.1, A-BASE-18.1.1, M5-A5C-001 | Each visible strip reads {peak, rms} relaxed per frame from the engine's StripMeter; ballistics and the Peak Level hold stay the window's; no ScopeTap per strip; while a track monitors its input the meter shows the input (MX-09). | Mix View program refs | The per-strip 0.1 s tap that never closes; K-meter, PPM and VU scales (additions not asked for). | doc | A new AWAITING row: Live 12's meter ballistics and when the MIDI meter lights; M5-A5C-001. | window | M1 |
 | MX-02 | **Split Stereo Pan** · 0203 d9 | A5C-003, A5C-023, A-BASE-18.1, M5-A5C-003 | The pan menu ticks from panMode and writes mixer.setPanMode (one step); a split strip draws Live's two sliders; each drag is one step of setPanLeft or setPanRight; double-click resets; the two pans' lanes come with the automation lanes. | none | Width or phase controls on the strip (Utility keeps them, ADR-0203 d9). | doc | A5C-023's split gains at the extremes; Live's lane names for the two pans. | window | M1 |
 | MX-03 | **Pan law, 64-bit summing and the Processing Precision switch, measured against Live** · 0163 d2; 0205 d6; 0207 d2 | A5C-023, A3-009, A6G-006, A6G-007, A6G-010 +5 | Keep the built pan law and 64-bit summing and close them with records: AWAITING 5's readings for a -6 dBFS sine at C, 25R and 50R; the precision cancellation cases; undithered render neutrality; Live's mono sum; a Live law that differs opens a new ADR, as ADR-0163 says. | MS1 (v), MS5 | Changing ADI's law before the readings; a 64-bit default (ADR-0207 d2). | doc | AWAITING 5; M-AUDIO-PRECISION; M6-A6G-006, -007, -010. | win | M4 |
@@ -1047,21 +1116,22 @@ and 17.
 | MX-42 | **EQ additions: the sketch, and bands that follow MIDI notes** · 0254 d9; 0195 d2; 0204 d1 | intake R7, R8 | Sketch: a curve drawn on the EQ's graph is fitted with bands, shown as a preview and applied as one undo step. Follow: a band's frequency follows the notes of a chosen MIDI track, exactly, with an offset in semitones; with no note it rests at its stored frequency. Both live in the EQ function's own window. | none | Following the pitch of audio until a pitch detector is chosen (DF-M72); bands on transients only (DF-M71). | inf | A drawn three-band curve is matched within 0.5 dB at third-octave points; a band following C3 sits at 130.81 Hz and moves on the note's own sample; undo of the sketch restores the earlier bands. | Mix View seat | S5 |
 | MX-43 | **One of each Mix View function per channel** · 0237 d1; 0236 d2; 0212 | none in the bundle | A channel holds at most one of each Mix View function; a second EQ or limiter on a channel is an ordinary plug-in (ADI-Q's VST3 or any other). The rule is checked in the operation, not only in the window's edit path, so a control client cannot add a second one (DF-C5). | none | slots reserved for the functions; hosting his VST3 inside a built-in | doc | device.insert of a second EQ on a channel is refused through the control API and through the window, with a reason. | Mix View seat | M4 |
 | MX-44 | **The functions: EQ with the unmasking, compressor, de-esser, gate, limiter with the clipper** · 0237 d2; 0236 d1, d5; 0203 d14 | none in the bundle | The EQ (ADI-Q) carries the unmasking (ADI-FUSE) inside its window; the compressor (ADI-C), the de-esser (ADI-DS) and the gate (ADI-G) each have a new design of their own; the limiter (ADI-L) carries the clipper (ADI-Clip) as a mode or tab. Default order at the chain's end: EQ first, the others between, the limiter with its clipper last. Written from his source, never hosting his VST3. First a complete compressor a user can add, then presets, then the other styles, the gate and the de-esser (DF-M28). ADI Still stays an ordinary plug-in (ADR-0240 d4). | none | the compressor or the gate on a channel by default (ADR-0203 d14: they exist only as opt-in functions) | doc | each function against the plug-in it comes from, in CPU and in sound (DF-M3): the pass mark is the director's bar of 4 November for a copy of a plug-in, "if on average we are 30% more efficient and no real bugs and spikes ... then we are good"; the granted window of 26 to 28 November (ADR-0255 d3) passed unused, and win runs the timing on the first night when no session builds; the order EQ, others, limiter on a fresh add. | Mix View seat | M4 |
-| MX-45 | **Functions added and removed like Live devices, in a movable place in the chain** · 0237 d3; 0269 d3; 0272 d7; 0236 d2 | none in the bundle | Nothing is enabled on a new track. A function is added from the Mix View or from the device area's add-tab control and starts at its reference's defaults (the clipper at KClip's); removing it is deleting a device, and Undo brings it back. A function that needs a second input is enabled and routed in the Mix View. The functions are ordinary devices: a new one goes after the track's devices and before its fader, and each can be moved, one step of Undo; there is no second, hidden chain. Freeze and export render up to that place as it plays. Audition, Unity, Delta and band Solo are heard only, never saved as the sound or rendered. | none | a second chain; anything enabled by default | doc | add, move between two VST3s, remove and Undo give identical digests; a freeze renders a moved function at its place. | Mix View seat | M4 |
+| MX-45 | **Functions added and removed like Live devices, in a movable place in the chain** · 0237 d3; 0269 d3; 0272 d7; 0236 d2 | none in the bundle | Nothing is enabled on a new track. A function is added from the Mix View or from the device area's add-tab control and starts at its reference's defaults; removing it is deleting a device, and Undo brings it back. A function that needs a second input is enabled and routed in the Mix View. The functions are ordinary devices: a new one goes after the track's devices and before its fader, and each can be moved, one step of Undo; there is no second, hidden chain. Freeze and export render up to that place as it plays. Audition, Unity, Delta and band Solo are heard only, never saved as the sound or rendered. | none | a second chain; anything enabled by default | doc | add, move between two VST3s, remove and Undo give identical digests; a freeze renders a moved function at its place. | Mix View seat | M4 |
 | MX-46 | **Mix View presets at two levels** · 0237 d4; 0240 d3 | none in the bundle | Presets for each function and for a channel's whole set. Loading a set replaces the channel's native functions in one undo step. | none | none | doc | a channel's set saved and loaded on another channel replaces its functions in one step; Undo restores them. | Mix View seat | M4 |
 | MX-47 | **Analysers in the Info box and on a Mix View tab, costing nothing unseen, and the hover** · 0237 d5, d6, d7; 0240 d4 | none in the bundle | Analysers and visualisers are never chain functions or device-area tabs. They run on Main mostly, and across channels only to compare; they live boxed in the Info box and on a tab of their own in the Mix View, with a master view and a compare view; a dock at the right of the rows is optional and off by default. When the Mix View and the analysers are not visible they use no CPU at all: no taps fed, no workers running. Hovering a function's tab shows its information, latency included, in the Info box while the pointer stays, then the box returns to its analyser. | none | analysers as chain positions | doc | with the Mix View hidden, its taps and workers cost nothing measurable; a hover shows the tab's latency and returns. | Mix View seat | M4 |
 | MX-48 | **A Mix View row folded like a device** · 0237 d8 | none in the bundle | A Mix View row shows what the device area shows for that track, without modulation, folded compact as a double-click folds a Live device: each device's name and its on and off switch. | none | none | doc | a row lists the track's devices in chain order with working switches. | Mix View seat | M4 |
 | MX-49 | **The analyser window that follows the channel** · 0237 d9 | none in the bundle | A window of ADI, possibly on a second screen, follows the channel the user is on and is that channel's full analyser suite; from it the user goes to the Mix View on the same channel and adds functions. Whether separate standalone apps are also wanted is the seat's to confirm with him. | none | none | doc | selecting another track moves the window to it; its button lands on that channel's row (DF-M25). | Mix View seat | M4 |
 | MX-50 | **One change across many channels** · 0237 d1; 0240 d4 | none in the bundle | One edit of a Mix View function applies to every selected channel at once (the VCA trick, clip-to-zero), as one undo step. Whether it is relative (each channel moves by the same amount) or absolute (all take the same value) is pending the director's answer, asked on 29 November 2026. | none | none | doc | one gesture on eight channels is one undo step. | Mix View seat | M4 |
-| **DECIDED · Project, export and data safety (22)** | | | | | | | | | |
+| MX-51 | **The sample-rate mismatch bar (P1)** · 0134 d9; 0145 d3 | none in the bundle | A non-blocking bar: "Project is 48 kHz, hardware is 44.1 kHz", with Switch Hardware and Resample Temporarily, and "Don't ask me again", which makes the choice silent from then on; a setting under Audio turns silent resampling on and off again. The project's rate stays in the file whatever is chosen. | none | none | doc | a 48 kHz project opened on a 44.1 kHz device shows the bar and plays; either choice leaves the file's rate unchanged. | window, engine | M4 |
+| **DECIDED · Project, export and data safety (29)** | | | | | | | | | |
 | PD-00 | **Main green on macOS for Save As, the ZIP and NI Stems** · 0203 d6, d23; 0205 d8 | DR-12-05, DR-13-11 | Relative media paths computed between folders spelled as SQLite spells them, so a rebased path resolves from the reopened copy (Save a Copy, Save As, Collect and the ZIP); CoreAudio's AAC priming read from its packet table; closed: #461 merged at 5a6ae08b, run 42012235250 green on all 20 jobs; ui.yml's cancel-in-progress still to come off for main (WTS-04). [plan] | none | Skipping or loosening the failing checks; striking N3 or N30 before macOS passes. | meas | Met at 5a6ae08b; a Save As through a symlinked folder plays the relocated audio. | win | M0 |
 | PD-01 | **Save As and Save a Copy** · 0203 d6; 0142 d9; 0147 d1 | A6H-068, A6H-069, DR-12-05 | The built semantics stand (a SQLite backup into a stage, media paths rebased on every branch, the WAL folded, no-clobber publication, saveAs switching the same Store). Added: every device snapshotted first (PD-03); the copy's session lock cleared (after PD-05); Live's "replace?" asked by the save dialog, then an atomic replace from the stage. Window: worklist A1 and A4. [XC-02] | R1 | Audacity's SafetyFileName and MoveProject; REAPER's copy-media-on-Save-As options. | doc | AWAITING 13 (which file you are left in); worklist A1's checks (the next edit lands in the new file; the old file unchanged; undo reaches back past Save As); a window-only plug-in edit survives in the copy. | window, engine | M3 |
-| PD-02 | **Collect All and Save; Collect and Export ZIP** · 0203 d6; 0127 d3-d4; 0143 d2-d3 | A5C-049, A6H-068, DR-12-05, DR-12-07 | The built semantics stand; each staged copy and the ZIP flushed and their folder synced before publication; Collect and Export on a worker with a read-only connection, progress and cancel; Live's Collect dialog choices on a location filter the store gains; Live's Unused Files with freeze-cache's collector. | R1 | Collect and Embed and .adibundle (superseded); any file copy of the live database. | doc | The publish order create, sync_file, rename, sync_dir for every collected file; a failed export leaves an existing ZIP byte-identical; the Live reading of the Collect dialog. | engine, window | M3 |
+| PD-02 | **Collect All and Save; Collect and Export ZIP** · 0203 d6; 0127 d3-d4; 0143 d2-d3 | A5C-049, A6H-068, DR-12-05, DR-12-07 | The built semantics stand; each staged copy and the ZIP flushed and their folder synced before publication; Collect and Export on a worker with a read-only connection, progress and cancel; Live's Collect dialog choices on a location filter the store gains; Live's Unused Files with freeze-cache's collector. *[ADR-0271 d6, ADR-0272 d3: Collect All and Save becomes the song's package: one command gathers a consistent copy of the project, every file it refers to, a list of hashes and facts, and the plug-ins it uses, and verifies it. The files Undo's reachable history needs are included by default, with the size shown and "the present state only" offered; what can be rebuilt on the other side is left out.]* | R1 | Collect and Embed and .adibundle (superseded); any file copy of the live database. | doc | The publish order create, sync_file, rename, sync_dir for every collected file; a failed export leaves an existing ZIP byte-identical; the Live reading of the Collect dialog. | engine, window | M3 |
 | PD-03 | **Ctrl+S Take Snapshot, the daily snapshot, plug-in state written** · 0203 d6, d12, d13; 0128; 0140; 0142 d4, d9; +1 | A4-010, A5C-048, R3-001, R10H-061, DR-12-02 +1 | ParamOps::snapshotAll writes one device.loadState per attached device whose chunk changed, before Take Snapshot, close, Save As, Save a Copy, Collect and any backup. DailyHistorySnapshots is built and polled only together with Q-A's rule. The silent plug-ins on his machine are counted for ADR-0038. [XC-02] | in tree / own | An autosave timer; a periodic quiet snapshot of silent plug-ins until the count shows a need. | doc | A fake device whose stateEpoch stays 0 while its chunk changes gets exactly one loadState at Take Snapshot and at close; an unchanged chunk writes nothing; the silent-plug-in count. | engine, window | M3 |
 | PD-04 | **Atomic, durable writes for every file beside the project** · 0143 d3; 0147 d1; 0152 d2; 0127 d5 | A11R-006, R11X-011, R11X-040, A5C-049 | One primitive pair in publish_file: publishFile (no-clobber) and replaceFile (rename-over); both flush the staged file before the rename (F_FULLFSYNC on Apple) and sync the folder after; Windows MoveFileExW with capped retries on sharing and lock errors; stages named .adi-<kind>-<session>-<n>, listed in the session marker and swept only after taking a dead session's lock; the settings bundle never truncates the user's file. [plan] | R1 | JUCE's TemporaryFile and ReplaceFileW; unflushed .tmp-then-rename (VCV Rack, Ardour); Tracktion's temp edit copy. | doc | The craft-atomic list on all seven ABIs; a failed bundle export leaves the old bundle byte-identical; a dead session's stages swept, a live one's kept; no bare std::filesystem::rename in src/adi. | engine | M3 |
 | PD-05 | **Crash detection, the recovery notice and reopening** · 0047 d3; 0003; 0203 d1 | A5C-048, A4-010, A5H-034, C5W-029, DR-12-01 | An OS-locked session marker per running instance (session.json: project path and UUID, stages, recordings in flight, clean exit); the session_lock row with a 20-30 s heartbeat; Store::open returns an OpenReport (unclean, ops since a clean close, WAL bytes, last op, writer); a live lock opens read-only naming host and PID; copies clear the lock; modified_by on every write; one launch question; holding Alt at launch skips the scan. [XC-24] | R2 | FilmCraft's snapshot journal (every op is already in the file); Live's version-specific replay. | doc | The crash fixture (three ops committed, copy reopened: unclean, three ops); a second writer refused naming host and PID; a heartbeat older than 60 s can be broken; Live's crash dialog read on a disposable Set (M5-A5C-048). | engine, window | M5 |
 | PD-08 | **Back up project to cloud, and a project kept in a sync folder** · 0182 d3; 0203 d13 | DR-12-16, A5H-014 | File > Back Up Project... asks for the folder each time, runs Collect and Export on a worker with progress and cancel, and writes "<name> [date time].zip" without replacing anything; a project kept inside a known sync folder gets one Status Bar line. *[ADR-0258 d7: PD-08 moves up and lands before the default folder moves to the user's documents (SC-100, SC-159). ADR-0271 d7, ADR-0273 d24: a song may sit in a synced folder or on a network drive; ADI refuses nothing there and warns only on a real fault (a write that fails or is slow enough to matter, a file changed under it, a lock it cannot take).]* | R1 | A scheduler or stored credentials (A6-08); S3 sync (that is collaboration). | doc | Sync-folder detection for OneDrive's known folders on Windows and iCloud Drive's path on macOS. | window, engine | now |
-| PD-14 | **Templates and the default Set** · 0203 d9; 0209 d10 | Live 12 manual ch. 5 (no bundle row) | A template is an .adi written by saveCopy into the User Library's Templates folder with a flag row in adi_meta (no schema change); New from a template starts at its state as the root, not as an undo step; Save as Default Set sets files.startTemplate. [XC-13] | in tree / own | REAPER's track and project templates as a separate system. | doc | The Live reading of Save Live Set As Template (what it keeps; where it goes); New from a template has no undo step and its relative media paths resolve. | engine, window | M5 |
+| PD-14 | **Templates and the default Set** · 0203 d9; 0209 d10 | Live 12 manual ch. 5 (no bundle row) | A template is an .adi written by saveCopy into the User Library's Templates folder with a flag row in adi_meta (no schema change); New from a template starts at its state as the root, not as an undo step; Save as Default Set sets files.startTemplate. [XC-13] *[ADR-0203 d11: Live's "Save as Default Audio/MIDI Track" is added, in place of a "New track" page. ADR-0260 d1: three Jam templates; a template carries its inputs and routing. ADR-0273 d12: a new song opens from the user's default template.]* | in tree / own | REAPER's track and project templates as a separate system. | doc | The Live reading of Save Live Set As Template (what it keeps; where it goes); New from a template has no undo step and its relative media paths resolve. | engine, window | M5 |
 | EX-01 | **One consistent revision per job, and media identity** · 0071 d1-d5; 0205 d5 | A11R-001, A11R-004, A11R-005, A11R-007, R10H-079 +5 | Keep ERRATA-11's four ownership moments (job values at enqueue, membership at Queue::run, one revision and the names at each job's start, publication last); add a run manifest with the journal head each job read; every referenced media file's BLAKE3 checked at job start and again before publication. [XC-20] | EX3, A4 | An enqueue-time project snapshot (R10H-079); MAGDA's revision policy as a second job system. | doc | A11R-001's case (edits to the project, a name and a region before and between jobs; record what each file used); a WAV rewritten after its job starts fails the job. | engine | M3 |
 | EX-02 | **Sources, routes and taps** · 0071 d1; 0203 d1, d3; 0205 d9, d10 | A4-001, A4-002, A4-008, R11X-001, R11X-002 +9 | Source {track, tap (PreFx, PostFx, PostFader, PostMixer), route (Direct, ViaMain, MainFxOnly at P2)}; ViaMain as an offline audibility override that keeps keys and sidechains live and never uses solo; batch expansion with a cardinality preview and unique names; the dependency closure as a preview, not a filter; impossible combinations refused at add. [XC-14, XC-15] | EX3 | Tracktion's useMasterPlugins read as Live's mode; stems by soloing each track; REAPER's parent-channel projection and automatic mono (P2). | doc | M2-HOST-EXPORT's probe across Direct, ViaMain, MainFxOnly and Main (linear stems sum to Main); Live readings of Include Return and Main Effects and of All Individual Tracks. | engine | M5 |
 | EX-03 | **Render as Loop, tails and gapless region batches** · 0070 d1-d4; 0071 d1; 0205 d9 | A4-002, A11R-003, R11X-006, R11X-007, R11X-036 +4 | Render as Loop is Live's two passes (one unwritten pass, latency-compensated); Job.tail is Off, Fixed or UntilSilent, its bounds stored apart; refused inside a gapless batch; the warm-up from zero stays and is not a tail; the gapless cycle-marker batch is P2 (EX-12). | EX3 | Tracktion's wrapRemainder fold as Render as Loop; REAPER's per-region take-FX reset (a comparison). | doc | An impulse before the range and a decaying effect beyond it, region jobs against a continuous pass; where Render as Loop's first pass starts in Live. | engine | M5 |
@@ -1076,12 +1146,19 @@ and 17.
 | CO-03 | **Incoming changes previewed; collisions kept both ways** · 0182; 0148 | DR-12-12, DR-12-13, DR-12-14 | Preview is CO-01's rebase run in a rolled-back transaction, returning the diff and the collisions; Apply commits the same rebase as one transaction; ghosts in a sync_ghosts table the engine never reads; Combine blends in the lane's own domain, then thins; "a clip becomes a take" waits for take lanes. *[ADR-0263 d3, d6, d7: no Combine for tempo in the first version; a batch is applied, rejected or put off whole; a tolerance for "different"; a ghost records what it collided with and is measured again when the local curve changes; the shared starting point shown; mine, theirs and the blend heard at one playhead, Keep commits; a region splits at a bar line; the blend on the control's own scale; a collaborator's device arrives switched off; the other author is told what became of their version; a count of waiting batches and a prompt on export.]* | C1, C2 (v), C9 (d) | Auto-applying incoming batches (against the directive). | doc | Two Stores flag the same collision; disjoint edits merge silently; the preview leaves the .adi's bytes unchanged; Combine at 0, 50 and 100 % equals Keep Mine, the dB mean and Adopt Theirs. | engine, window | P2 |
 | CO-05 | **Shared media and the bucket client** · 0182; 0032 | DR-12-11 | Objects media/<blake3> in the owner's bucket; ADR-0182 d4's selection (all, none, per file); an S3 client with SigV4 and a conditional-write probe; a keychain adapter per platform; a resumable upload queue that survives a crash. [XC-40] *[ADR-0263 d4, d8 to d10: a shared cloud folder for finished batches and media is studied beside the bucket; one storage per song, the owner's; everything shared is encrypted with a project key carried in the invitation; an optional helper in the owner's own account for invitations, arrival notices and a setup check, never holding the key.]* | C4, C7 | Git of the text projection as the carrier. | doc | The SigV4 vectors byte for byte; an upload resumes after a crash; conditional create against a MinIO job. | engine, window | P2 |
 | EX-10 | **NI Stems: normalization and macOS** *(was refinement)* · 0205 d8; 0191 d4; 0204 d5 | DR-13-11 | Refuse Peak and Loudness normalization on an NI Stems job now (one check, one test); later one gain measured on the premix for all five streams, checked after AAC; the macOS fix as PD-00. [XC-05, XC-04] | in tree / own | Writing a Pioneer stem container (none exists; AWAITING 17). | meas | An NI Stems job with Loudness normalization is refused; mac-probe on both AAC suites. | engine, win | M5 |
-| **DECIDED · Control, AI, surfaces and testing (27)** | | | | | | | | | |
+| PD-16 | **Trashed files leave only when the user empties the trash** · 0271 d1, d8 | none in the bundle | Files a song no longer refers to go to a trash folder inside the song, their size shown, and are removed only when the user empties it. A purge by age exists as a setting, off by default. | none | none | doc | nothing is deleted from a song's folder without the user emptying its trash. | engine, window | M3 |
+| PD-17 | **Imports copied into the song by default** · 0271 d2; 0272 d2 | none in the bundle | An imported file is copied into the song's folder by default, with an explicit "use in place" for large libraries; a file used in place is named in every check before a song is moved. Recordings and renders always go into the song's folder. The setting `files.copyImportedMedia` keeps "never" as a choice; its default changes. | none | none | doc | a dropped file is copied into the song; with "use in place" the move check names it. | engine, window | M3 |
+| PD-18 | **One copy for each song, by hash** · 0271 d3, d11 | none in the bundle | Inside a song a file used many times is stored once, by its hash. A store shared between songs may come later as an option behind the same interface; one song is one folder. A hash is pending or verified; finding a moved file uses verified hashes only. | none | none | doc | the same file imported three times is stored once. | engine | M3 |
+| EX-13 | **The Export page's advanced side** · 0273 d10, d21; 0070; 0071 | none in the bundle | Agreed from sheets export-1 to export-3: many sources, parts and formats in one run, a naming pattern, presets, and a line where a command typed by the user or an agent only fills the page. With it: a queue of several setups; what is written into each file (title, artist, ISRC and the like); an album cut, so that its tracks play on without a gap. One button after an export: whether it shows the file in ADI's Browser or opens the system's folder is pending the director's answer, asked on 29 November 2026. An album of several separate songs on one timeline is pending his answer too (DF-W68). | none | a command line that presses Export | doc | an album cut of four tracks plays gapless in a player that honours gapless; each file carries its title and ISRC. | engine, window | M5 |
+| EX-14 | **An export is written under a temporary name** · 0271 d12 | none in the bundle | An export is written under a temporary name and takes its real name only when it is whole. | none | none | doc | an export killed half-way leaves no file under the real name. | engine | M5 |
+| REL-01 | **The first Windows release, its tiered installer and the trademark check** · 0204 d2; 0191 d1 | none in the bundle | One installer with tiers: the base DAW; with tools; with ADI's plug-ins; with local AI features; with the AI features on another PC or server. The installer work starts with the Windows release. Before the first public release, a trademark search on "ADI" for audio software; a conflict renames the product then. | none | none | doc | each tier installs and uninstalls cleanly on a fresh Windows machine; the trademark search is recorded before the release. | win, engine | release |
+| REL-02 | **Mac and Linux right after Windows** · 0203 d23; 0204 d2 | none in the bundle | The Mac and Linux versions are built immediately after the Windows version works, and alongside it wherever that is easier; the installer is built for all three together where that is easier. macOS stays covered by CI builds meanwhile. | none | none | doc | the release gate of REL-01 passed on macOS and on Linux. | win, engine | release |
+| **DECIDED · Control, AI, surfaces and testing (37)** | | | | | | | | | |
 | CTL-02 | **The registry describes itself (JSON Schema export)** · 0016; 0025; 0039 d2; 0168 d5 | DR-14-01, DR-14-04 | Field gains optional description, enum values, bounds and item limits (existing initialisers stay valid); opInputSchema() emits closed objects with MAGDA's default bounds; validateSubmission enforces the same metadata at submission only (replay untouched); adi_tool ops --schema; descriptions first for the ops the agent may emit. | OS1 | A second validator (MAGDA's validateJson); hand-written tool schemas. | doc | AC-24 (a closed schema per op; a payload passes the schema exactly when validateSubmission accepts it; out-of-range input refused naming the key); every payload the shell suite submits still validates. | engine | C |
 | CTL-06 | **Feed subscriptions and the param and transport methods** · 0181 d1-d3, d5; 0188 d4; 0198; 0124; +2 | DR-11-05, DR-11-06, B3-013, A6P-003, A3-018 | param.subscribe {names} returns a snapshot then per-tick diffs (at most one per parameter per frame); a stalled client is dropped and resynced, and disconnected after 100 refused flushes; param.get, set, begin and end through parameterGesture into ParamOps (one undo per gesture); param.nudge through SRF-04; every write stamps lastTouchedBy; transport, history-head and selection subscriptions. | CA1 | A second feed; deltas in the log. | doc | AC-8, -9, -10, -12, -13 (a surface's set commits as user and surface:<name>; begin, twenty sets and end are one undo entry; a nudge at the top writes nothing); SF-8. | window, engine | P2 |
 | CTL-07 | **Visual array streams (P2)** · 0184 d4; 0188 d6; 0175 | DR-11-06 | streams.subscribe {name, points, rateHz} returns a stream id; binary frames with a 16-byte header (signed i64 timestamp) and float32 values; names track.<id>.meter and .spectrum, master.correlation, device.<id>.scope; producers serialise MX-30's worker outputs and run no FFT of their own; raw audio a capped stream, marked while held; ui.mixview.focus for the Stream Deck. [XC-19, XC-34] | CA1 | Arrays as JSON numbers; analysis on the audio thread for a client. | doc | AC-20 (the header decodes; frames no faster than the UI clock; raw audio capped and marked); the first consumer is his adi_visualizers_and_meters. | engine, window | P2 |
 | AGT-01 | **The changeset as a service, with the decided caps** · 0145 d9; 0148; 0203 d20; 0146 | DR-14-02, DR-14-12 | maxOps defaults to 6000 and follows agent.maxOpsPerRequest; agent.maxOpsPerMinute enforced on Apply commits; each changeset gets an id, a client and a request id (one queue entry per request id); an app-scoped ChangesetQueue, never in the .adi; Propose previews and queues; Apply applies unless an always-confirm rule fires; a stale changeset is refused, never rebased. | A4 | Silent rebase; per-op editing (open). | doc | test_changeset extended (the cap follows the setting; one entry per request id; the 6001st op in a minute refused at Apply); the preview's latency at 6000 ops on a 10,000-clip project (unmeasured). | engine | C |
-| AGT-05 | **The user's side: review, consent, chat and entry points** · 0148; 0115; 0104 d3 | DR-14-02, DR-14-03, DR-12-10 | A review panel (a unified diff and a per-op before and after list; Apply, Reject, a stale banner offering a fresh preview); the consent prompt; the conversation under the Browser's AI label, shown when ADI's agent can answer (ADR-0261 d1, d2; the tab is gone); entry points (the floating search's agent button, ADR-0261 d5, a marker's prompt run on the user's action, model-backed buttons producing ordinary changesets); agent remarks read as context only; no panel commits on its own. *[ADR-0254 d23: each proposed change shows its reason: a measure, the user's profile (AGT-11) or the Reference.]* *[ADR-0261 d6, d7: this row moves up beside AGT-06 and is the gate of the AI label; what the AI mode shows; the stale notice offers "Ask again", never the same ops on a moved head; its sheet first (DF-W61).]* *[ADR-0262: a proposal is a card in the conversation, and its full list opens in a floating window with the same Apply and Reject; choosing AI widens the column by itself; in the Mix View the column slides in for the agent.]* *[ADR-0263 d11: in a shared song each person has their own agent, with their own key; each collaborator's consent is recorded separately; shared proposals are labelled with whose agent, which model and the remark they answer.]* | none | Per-op editing (later); a chat box as the only interface. | unk | A 40-op arrangement changeset shown to him in an experiment build (diff rendering is AI-AGENT §9.3's open problem); Apply is one undo step; the stale banner appears when the head moves. | window | P2 |
+| AGT-05 | **The user's side: review, consent, chat and entry points** · 0148; 0115; 0104 d3 | DR-14-02, DR-14-03, DR-12-10 | A review panel (a unified diff and a per-op before and after list; Apply, Reject, a stale banner offering a fresh preview); the consent prompt; the conversation under the Browser's AI label, shown when ADI's agent can answer (ADR-0261 d1, d2; the tab is gone); entry points (the floating search's agent button, ADR-0261 d5, a marker's prompt run on the user's action, model-backed buttons producing ordinary changesets); agent remarks read as context only; no panel commits on its own. *[ADR-0254 d23: each proposed change shows its reason: a measure, the user's profile (AGT-11) or the Reference.]* *[ADR-0261 d6, d7: this row moves up beside AGT-06 and is the gate of the AI label; what the AI mode shows; the stale notice offers "Ask again", never the same ops on a moved head; its sheet first (DF-W61).]* *[ADR-0262: a proposal is a card in the conversation, and its full list opens in a floating window with the same Apply and Reject; choosing AI widens the column by itself; in the Mix View the column slides in for the agent.]* *[ADR-0263 d11: in a shared song each person has their own agent, with their own key; each collaborator's consent is recorded separately; shared proposals are labelled with whose agent, which model and the remark they answer.]* *[ADR-0273 d15, d16, d18: the agent in a song is for, in this order: finding why something is not heard; ordering a session and repeating a setup across tracks; finding sounds in the Browser and hearing them in place; setting up exports; cleaning takes and showing where a mix clashes, with the evidence. Every proposal says what it looked at (the project's data, a measurement, or listening), never claims to have heard what it only measured, and gives no invented confidence; a wide request becomes a few small proposals; each accepted proposal is its own step of Undo. It refuses finishing, mixing or mastering a song as one action, edits nobody asked for, work that goes on by itself, and watching sessions unasked. Making new material is the Dream's (Track D), not the agent's (d19).]* | none | Per-op editing (later); a chat box as the only interface. | unk | A 40-op arrangement changeset shown to him in an experiment build (diff rendering is AI-AGENT §9.3's open problem); Apply is one undo step; the stale banner appears when the head moves. | window | P2 |
 | AGT-06 | **The sidecar `adi-agent`, its budgets and its providers** · 0168 d1-d5; 0086; 0064 d1, d5; 0204 d2 | DR-14-05, DR-14-01, DR-14-13 | pi-agent-core, pi-ai and pi-mcp at exact pins; started on demand as a child process; JSON lines on stdio; tools from adi-mcp, run sequentially; a budget guard (8 steps, 32,000 tokens, 8 mutations, 2 minutes, at most 2 identical calls); a run that read remark text is tainted and queues even at Apply; local, cloud-key and LAN providers, all behind consent; credentials in the keychain. *[ADR-0257 d8: right after the basics. ADR-0259 d1: Stop Agent (AGT-14) exists before any agent job runs.]* | A5 (v), A6 (d), A7 | Forking OpenClaw; Docker as the default; MAGDA's in-process models and its one-tool-per-op MCP surface. | doc | vitest with the faux provider (a run completes; a repeated call stops; a parallel propose is refused; wall time completes calls with errors); one real-provider smoke per provider class, with consent. | sidecar seat, win | after the basics |
 | AGT-07 | **Analysis tools the agent can call** · 0168; 0064 d1 | DR-14-04, DR-14-08, DR-14-09 | analyze.loudness, spectrum, transients, key, tempo, harmony, groove, masking and headroom as jobs against a WAL snapshot, never blocking edits; per-file analyses read from ADIA (computed on a miss by the same analyser); project-level analyses on MX-30's kernels; output schemas described as ops are. [XC-19] *[ADR-0254 d12: the agent asking the sample index, for similar samples or for samples that fit, comes after TM-MD-07 and TM-MD-08 (DF-C7).]* | LD1, LD2, WT1 (v), WT3, MD6 (v) | Raw audio to a model by default (only under the leaves-the-machine confirmation). | inf | Each tool against a fixture with a known answer (a -14 LUFS file, a 120 BPM loop, a masking pair); the AGT-08 tasks that need each tool. | engine | P2 |
 | SRF-01 | **The strip's parameter drag is one undo step** · 0124; 0181 d2, d5 | DR-11-05, A6P-003 | parameterGesture calls ParamOps::uiEvent on the steady-clock milliseconds the drain uses, and commits everything appended even when this event was refused (an older gesture may have completed); ParameterFeed::touched(id, param, source) is called; the engine's two caveats stay named. | in tree / own | Committing only on release (Live sounds during the drag). | doc | Worklist A3's test (Begin, three Values and End are one undo step whose first op is the opener; undo restores); a refused event still commits a completed gesture; SF-9's device half. | window | M1 |
@@ -1101,9 +1178,19 @@ and 17.
 | WIN-08 | **Live's Second Window (P2)** · 0203 d1; 0063 d1; 0101; 0117 | A5W-001, A5W-002, A5W-003, A5W-004, DR-01-02 +1 | Ctrl/Cmd+Shift+W opens it; Tab swaps Session and Arrangement between the windows; Shift+Tab or F12 moves the Detail View; the Browser and the Info View stay in the main window; window.zoom keeps second@<display>; a normal window kind; a FEATURES row at P2. | WI1, WI2 | Before Session View. | doc | M5-A5W-001 to -004 in Live 12. | window, win | P2 |
 | WTS-11 | **The Live side: L01-L10 captured, never read from the manual** · 0108 d1, d4, d5 | L01-L10, M-LIVE-UI, SRC-TEXT-ONLY | The measurement seat captures L01 to L10 in Live 12.4 (Mac-only rows on his Mac); each L-row gets an ADI script; behaviour rows answered from ui.inspect; picture rows on side-by-side sheets at one scale with a 50 % overlay; win relays dated results into the window's "Measure on Live" lines and AWAITING by the relay rule. [XC-38] | none | Striking a row from a manual or a static controller palette. | unk | AT-23; all ten L-rows captured, each with its build, hash and operator. | measurement seat, window | M4 |
 | AGT-10 | **The built-in stem separator: the model, its process and its weights (P1)** · 0203 d8, d25; 0254 d11; 0086; 0064 | intake R31, R32, R33 | A helper process of its own, on the scanner's child-process pattern, with no Python and on the CPU only: it runs the four-stem model that ships in the installer, verified by its hash, resamples to the model's rate and back, and hands its result to the built gateway (one transaction: a group and a track per stem, Warp off) as a job under AGT-04. Optional downloads into a user model folder, each verified by hash: the 6-stem and high-quality models, and by the director's ruling a drum-kit model and voice isolation. Which inference runtime is an ADR owed before the row starts. | none (in tree: the separated-stems gateway) | A GPU runtime (ADR-0086; CPU only by ruling); Python; level and EQ per stem inside one clip (ADR-0254 d22). | doc | A Live 12 reading for the command's place. The helper killed mid-job leaves no rows; a model whose hash does not match is refused; a 48 kHz source returns stems of the same rate and frame count; a cancel is honoured within a second. | engine, win | M5 |
-| AGT-11 | **The mix profile: learning that stays on the machine** · 0254 d7; 0205 d7; 0064; 0168 | intake R43 | Off by default. When on, ADI takes plain statistics from the user's own projects at save: which devices sit on which kinds of track, usual EQ moves, levels and pans, repeated sequences of edits. No model. They are kept as one readable local file in the data folder, not in the project and not in the settings file; a page shows the file and erases it. The agent reads it only as a tool result under consent, and a proposal that used it says so. | none | A model that learns; anything leaving the machine; skills written by the agent (ADR-0168); a judgement of taste. | inf | With the switch off no file exists; after two projects the file lists both; erase removes it; the statistics are taken at save, because the journal is a window and not an archive (ADR-0213). | engine, window, win | S6 |
-| AGT-12 | **The agent's write scope, and its named undo step** · 0254 d18; 0148; 0145 d9; 0039 d3 | intake R51, R52 | A request may carry a scope: a list of track, group or clip ids and a time range, fixed when the request is made. The changeset's validation, at preview and again at apply, resolves each edit's target through the store and refuses the whole changeset if one edit falls outside; an edit with no single target (tempo, a route across the scope's edge) is refused under a narrow scope. No client widens its own scope. The undo step of an applied changeset is named from the request; that part may land first. | none | A scope of whatever is selected (OPS §7.1); partial apply of a changeset (still open, ADR-0148). | inf | One edit outside the scope refuses the changeset at preview and again at apply; a clip move whose destination is outside is refused; a tempo edit is refused under a one-track scope; the History list shows the request's name. | engine | S6 |
+| AGT-11 | **The mix profile: learning that stays on the machine** · 0254 d7; 0205 d7; 0064; 0168 | intake R43 | Off by default. When on, ADI takes plain statistics from the user's own projects at save: which devices sit on which kinds of track, usual EQ moves, levels and pans, repeated sequences of edits. No model. They are kept as one readable local file in the data folder, not in the project and not in the settings file; a page shows the file and erases it. The agent reads it only as a tool result under consent, and a proposal that used it says so. *[ADR-0273 d17 (amends ADR-0254 d7): learning the user's taste is off until switched on; it learns from what is accepted, rejected and changed afterwards, stays on the machine, and can be read, corrected and erased.]* | none | A model that learns; anything leaving the machine; skills written by the agent (ADR-0168); a judgement of taste. | inf | With the switch off no file exists; after two projects the file lists both; erase removes it; the statistics are taken at save, because the journal is a window and not an archive (ADR-0213). | engine, window, win | S6 |
+| AGT-12 | **The agent's write scope, and its named undo step** · 0254 d18; 0148; 0145 d9; 0039 d3 | intake R51, R52 | A request may carry a scope: a list of track, group or clip ids and a time range, fixed when the request is made. The changeset's validation, at preview and again at apply, resolves each edit's target through the store and refuses the whole changeset if one edit falls outside; an edit with no single target (tempo, a route across the scope's edge) is refused under a narrow scope. No client widens its own scope. The undo step of an applied changeset is named from the request; that part may land first. *[ADR-0273 d16 (amends ADR-0261 d7): each accepted proposal is its own step of Undo, also for a request that became several.]* | none | A scope of whatever is selected (OPS §7.1); partial apply of a changeset (still open, ADR-0148). | inf | One edit outside the scope refuses the changeset at preview and again at apply; a clip move whose destination is outside is refused; a tempo edit is refused under a one-track scope; the History list shows the request's name. | engine | S6 |
 | WIN-11 | **A REAPER key preset (P2, low priority)** · 0254 d21; 0125 d4; 0180 d6 | intake R56 | After WIN-05's tables: a reaper value of shortcuts.preset, its table taken from REAPER's documented default keys, with the same golden and no-clash check as the other presets. A command ADI lacks stays unbound; the user's own keys stay apart, as WIN-04 keeps them. | none | A preset named ADI Default; a first-run chooser (DF-W43). | doc | The preset's golden has no key on two commands; switching presets keeps the user's overrides; under REAPER's preset Space still plays. | window | P2 |
+| WIN-12 | **View filters: named filters, View Selected, the banner, Clear Filter, and filters that match clips** · 0257 d4, d5; 0112 d1, d2; 0203 d6; 0047 d1 | none in the bundle | Named filters over tracks, on the timeline and the mixer, applied through the one track order model, that never change routing or order. A View Selected command; a banner while a filter is on, saying who set it; Clear Filter. A filter may match clips: matching clips are highlighted and the rest dimmed, and nothing in the project changes. The three view states (all tracks fitted, the normal view, the detailed zoom; ADR-0047 d1, ADR-0112 d1) are, in win's reading and the director's to strike, given by Live's zoom keys (fit every track, zoom to the selection, zoom back), with zoom per window as in Live (ADR-0203 d6), and these filters: no extra mode is built. | none | a fourth view state; a filter that changes routing | doc | a filter hides and restores tracks without a history step; Clear Filter returns every track; a clip filter dims non-matching clips only. | window | after the basics |
+| WIN-13 | **The note editor in a window of its own, for a second screen (P2)** · 0063; 0240 | none in the bundle | The Clip View's note editor undocks into a free-floating window, reparented, never a second instance, with its own frame clock, as ADR-0063 rules for the mixer and the MIDI editor. Live's Clip View does not detach, so this is an addition. Win's placement at P2, beside the Second Window (WIN-08) and the Mix View's detaching (MX-14), to strike if wrong. | none | a second editor instance | doc | the editor detached to a second screen keeps its selection and redraws at that screen's rate. | window | P2 |
+| WIN-14 | **First launch: no onboarding, nothing that blocks, the default template** · 0273 d11, d12; 0258 d17 | none in the bundle | No welcome screen, tour, first-session tips or tutorial text. A new song opens from the user's default template; out of the box that is Live's layout; a fresh MIDI track is silent until it has an instrument. A first launch never waits on setup: an output is chosen at the device's own rate with a safe buffer, the plug-in scan runs behind, the microphone is asked for at the first recording. A failure is said in plain words with one thing to do. | none | any onboarding | doc | a first launch on a clean machine reaches a playing song without a dialog; a missing device is said in one line with one action. | window, engine | now |
+| AGT-13 | **The agent's view operations** · 0257 d6; 0112 d3 | none in the bundle | The view.* family changes what the window shows, not the project: no changeset and no undo step. Allowed from the Propose tier up; each call is written in the agent's log; the banner says who set the filter; one command clears it. Propose shows a view group's membership before it applies. | none | none | doc | an agent's view call leaves the history head unchanged and is listed in the log. | engine, window | after the basics |
+| AGT-14 | **Stop Agent** · 0259 d1; 0261 d6; 0265 d1, d2 | none in the bundle | One command. On the press the agent's writes are refused; its queued jobs are cancelled and a running one ends at its next safe point (ADI does not promise that a render ends at once); its pending proposals are rejected; the agent is read-only until the user re-arms it. Re-arming allows new writes only; nothing cancelled resumes. A fixed key in the window and on ADI's own Stream Deck profile; no control reserved on a controller ADI does not know. One log entry says what was rejected, with the actor user and the surface; it is not an undo step. It exists before any agent job runs, and stops a Foundry run too. | none | none | doc | Stop during a job and two pending proposals: both rejected, the job ends at its safe point, a write is refused until re-armed. | engine, window | after the basics |
+| SRF-17 | **Surfaces after ADR-0259: a lost device, who did it, the binding flags, OSC's boundary, the phone page's trial** · 0259 d3, d5, d6, d7, d8 | none in the bundle | A lost device: an abandoned gesture is cancelled, never committed at its last value; a lost controller ends an automation pass and keeps what was written. A hand on a controller is the actor user, the device named in the row's detail; a write over OSC or the phone page is the actor remote. Each command and parameter target a surface can bind declares whether it asks for confirmation and what it does on a frozen track. OSC stays off by default, on the interface the user picks, with its trust boundary documented. A phone page served on the local network is a direction only, after a trial of its trust flow with the surface host's work. A learned MIDI mapping stays in the project; surface profiles stay per user. | none | none | doc | a controller unplugged while automation records ends the pass and keeps what was written; an OSC write is logged as remote. | engine, window | P2 |
+| DRM-01 | **The Foundry: sounds made by rules, with their recipes (Dream D1)** · 0257 d7, d10; 0273 d19; 0259 d1 | none in the bundle | No AI model. A session takes one of the suite's synthesizers and walks its exposed parameters by seeded rules; it renders each result offline as a one-shot and writes its recipe beside it (the patch, the seed, the notes played, the engine build); it makes a template project that holds the kit; the Browser lists the session's output. The session works in its own folder after one consent (AGT-03), and Stop Agent stops it. First target: twelve one-shots with recipes and one template. It makes ADI's own starter sounds proper (ADR-0258 d10). | none | any model; another maker's samples | doc | the first target, heard by the director: twelve one-shots, each re-rendered from its recipe bit for bit. | engine, window, win | D1 |
+| DRM-02 | **The small Dream (Dream D2)** · 0257 d7, d9, d10 | none in the bundle | The agent works overnight in a copy of a project the user chose as the seed, never in the original. It writes a plan first (tempo, key, form, a role per track), then builds parts as notes, instruments, settings and automation, one part per track, with ADI's own devices and the Foundry's sounds. Each chunk is one changeset and one undo step, with a named snapshot after it; a budget for the whole run and a stop; a journal of what it tried. No neural audio generation. First target: an eight-bar loop with twelve parts; the director listens and decides whether to go on. | none | neural audio generation in D1 to D3 | doc | the first target, heard by the director. | engine, window, win | D2 |
+| DRM-03 | **Scale and comfort: hundreds of parts (Dream D3)** · 0257 d7, d10; 0273 d19 | none in the bundle | Hundreds of parts, folded into groups by role; parts frozen as the run goes, each showing whether it is live, frozen with its recipe, or audio only; parts ranked by what the mix loses without them; several directions in one night, each its own copy, chosen parts pasted back with their provenance; keep, reject and revisit recorded in the local profile, the user choosing which projects feed it; templates with inputs such as tempo and key. D4, worlds, is a direction only, each part needing its own ruling. | none | none | doc | a run of several hundred parts opens and plays on the director's machine. | engine, window, win | D3 |
+| DRM-04 | **Make Session, the Foundry's second use** · 0260 d4; 0257 d7 | none in the bundle | From the marked riffs of a jam (CT-08) it cuts candidate one-shots into the session's folder and makes a starting project. It runs to its end with no agent available. Its arrangement sketches are the Dream's and stay parked; an amplifier chain waits until ADI has the devices for one. | none | none | doc | Make Session runs to its end with no agent available. | engine, window | D1 |
 | **REFINEMENT · Editing and the arrangement (18)** | | | | | | | | | |
 | CT-01 | **Take lanes exist; only the main lane plays** *(was decided)* · 0203 d1 over 0037; 0182 d5 | A6H-027, A6H-029, R10H-020, R10H-021, R10H-022 +2 | A NULL lane_id is the main lane; a take-lane clip plays only while its lane is the track's auditioned lane (session state, one per track); lane.* ops plus clip.setLane; every producer takes its lane from EditScope; SPEC §6.2 reworded to Live's copies model and ADR-0037's "comping follows Cubase" recorded as superseded by ADR-0203 d1 in R-d's comping ADR (why this is a refinement, not decided work). No schema change. [XC-21] *[ADR-0246 d7: Show Take Lanes is Ctrl+Alt+U, per track; the director uses take lanes daily. The row's open readings (audition and the main lane, what is saved, the undo step, a new lane's name) are the Windows engine seat's to take, and the engine part is its to build.]* *[ADR-0258 d14, ADR-0269 d4: take lanes come right after the basics, beside loop recording (SC-27), moved from M6.]* | CP5 | REAPER's lane masking and play-all-lanes layering; Bitwig's comp-region sliding. | doc | M6-A6H-029 (does audition silence the main lane; is it saved; undoable); a new lane's name; lanes through the text projection. | win, engine, window | after the basics |
 | ED-03 | **One placement rule: EditScope and Live's overlap rule** · 0203 d1, d7; 0021 | A6C-077, C-R04, C5W-023, R11E-013, R11E-015 +3 | One engine planner (edit_plan): every placement clears the destination span on its track and lane with eraseRange, then places, in one arranger.splice step; describe() names what is split, removed and shifted; EditScope (tracks, lanes, range, flags) with Live's presets; the window stops sending raw clip.move and clip.resize. Undo restores rows byte for byte. [XC-33] | RE1, RE3, RE5 (d), RE7 (d) | Cubase's Shift override and Lock Event Attributes; REAPER's item-group lead/follow; razor areas (RE8) deferred; editing.mutedClipsAsDeleted stays an off option. | doc | Live 12.4 overlap cases (middle, start, end, whole; warped and unwarped; audio and MIDI); a seeded 40-edit fuzz on 3 tracks, overlap-free after every commit, undo-all back to the start digest; drop latency on a 100-track project. | win, engine, window | M2 |
@@ -1126,14 +1213,14 @@ and 17.
 | **REFINEMENT · Session, clips, time and media (10)** | | | | | | | | | |
 | TM-SV-01 | **Global Quantization and its Arrangement uses** · 0203 d1, d6, d10; 0133 d4; 0185 d7 | A6G-013, A6M-004, A6C-006, A6C-007, A6C-023 +4 | transport.launchQuantization in session_state (outside undo) in Live's code list; a pure nextGridTick in ADI_PPQ (values of one bar and above follow the bar lines; below a bar the grid counts from the song's start, as Live was measured: RESEARCH-INTAKE §6.2) resolved on the driver; a quantized locate at the grid sample with MIDI chase; with Link on it is the quantum. Window: the live menu, Ctrl+6 to 0, quantized scrub and locators. A FEATURES row at P1. It waits behind DEV-01, DEV-03, DEV-06 and DEV-07 in the engine's order (ADR-0249 d3), and behind DEV-32 by win's placement. | SV2, SV5, SV6 (d) | MAGDA's "strictly future" rule and its launch-while-stopped; storing ticks (1 Bar is not a fixed tick count in 3/4); per-clip launch quantization and the Launch rows (P2). | doc | N1 (a press on or just after a grid line); N4 (sub-bar values in 6/8 and 7/8); the installed chooser's codes; test_launch_quantize; a quantized-locate test. | engine, window, win | M3 |
 | TM-SV-02 | **Session data: scenes, slots and launch settings** · 0101 d2, d4; 0117 §1; 0203 d10; 0144 d3; +3 | A3-032, A6S-007, A6P-011, A6P-012, A5C-037 +3 | Whole new tables (scenes, clip_slots, clip_launch) in Live's code lists, with an essential extensions row so an older build warns instead of playing slot clips at 1.1.1; slot clips kept apart from timeline clips; the 14 edit ops and the ephemeral launch ops; amends ADR-0117 §2's wording (side tables, not columns). [XC-21, XC-37, XC-41] *[ADR-0269 d1, ADR-0272 d8: in work now; Session View takes the next step of the stored format and does not wait for the two kept for racks. The scenes and slot ownership are persisted on main, with their tests.]* | SV6 (d), IC2 | Rebuilding clips with a relaxed CHECK; scene-tempo application (TM-SV-04) and the DAWproject scene mapping (TM-IC-03) deferred. | doc | test_migrate to the new minor and check 9; an older build warns on the essential row; a project with slot clips renders, freezes and exports bit-identically to one without; Live: the Stop-button default and dormant scene values. | win, engine | now |
-| TM-WT-01 | **The analysis core behind Auto-Warp** · 0132 d7; 0203 d7; 0176 d4; 0188 d2; +2 | A-W01, A-W04, A6C-032, C3-001, C3-002 +9 | The warp-analysis ADR: spectral-flux onsets with strength (reading editing.transientSensitivity); beats, downbeat and tempo from qm-dsp at a fixed 44.1 kHz with Mixxx's TempoTrackV2; BeatUtils regions and snapping; results as versioned ADIA sections; replaces today's heuristic only if a labelled benchmark (beat_this as comparator) says so; amends ADR-0176 d4. The suite's tracker is Q-D. [XC-19] | WT1 (v), WT2, WT3, WT8, WT7 (d) | Upstream TempoTrackV2 (needs about 7.4 s); qm-dsp's maths/pca; a second AANL cache; the re-detection inside prepareWarp. | inf | The benchmark gate (no corpus assembled yet); M2-A-WARP 1 and 6; 48 and 96 kHz give identical results; 1.1.1 on the first downbeat after a pickup. | engine, win | M6 |
+| TM-WT-01 | **The analysis core behind Auto-Warp** · 0132 d7; 0203 d7; 0176 d4; 0188 d2; +2 | A-W01, A-W04, A6C-032, C3-001, C3-002 +9 | The warp-analysis ADR: spectral-flux onsets with strength (reading editing.transientSensitivity); beats, downbeat and tempo from qm-dsp at a fixed 44.1 kHz with Mixxx's TempoTrackV2; BeatUtils regions and snapping; results as versioned ADIA sections; replaces today's heuristic only if a labelled benchmark (beat_this as comparator) says so; amends ADR-0176 d4. The suite's tracker is Q-D. [XC-19] *[ADR-0273 d13: Warp is off by default. A file brought in from outside ADI lands unwarped, even with the Browser's sync on; ADI still analyses it behind (tempo, key, transients); switching Warp on brings the clip to the song's tempo and pitch at once. A file dragged from ADI's Browser with its sync on lands as it was heard; with sync off, unwarped. The modes are TM-WT-10.]* | WT1 (v), WT2, WT3, WT8, WT7 (d) | Upstream TempoTrackV2 (needs about 7.4 s); qm-dsp's maths/pca; a second AANL cache; the re-detection inside prepareWarp. | inf | The benchmark gate (no corpus assembled yet); M2-A-WARP 1 and 6; 48 and 96 kHz give identical results; 1.1.1 on the first downbeat after a pickup. | engine, win | M6 |
 | TM-WT-02 | **Warp ops, per-clip warp settings and Live's warp commands** · 0061; 0132 d7; 0203 d6; 0144 d3; +1 | A-W02, A-W03, A-W04, A-W06, A-W07 +15 | AWRP stays the one source-to-tick map; a minor of whole tables (clip_warp_settings, clip_transients); a clip origin for Set 1.1.1 Here (side table or AWRP v2, win picks); OPS §9.4's six ops plus setWarpSettings, setTransients and setOrigin; every Live warp command a prepared producer, one undo step, never a new analysis. *[ADR-0254 d24: a clip's transpose is stored, nothing sets it, and an unwarped clip that has one is silent: DF-E81, with a Live reading of Transpose on an unwarped clip.]* | WT6 (d) | Tracktion's code (design only); tempo leaders (TM-WT-07) and the streaming players (TM-WT-04). | doc | M2-A-WARP 1 to 5 and 7; M6-A6C-034, -037, -038; the rightmost-marker rule and the marker ratio limits on Live 12.4. | win, engine | M6 |
 | TM-WT-07 | **Tempo leaders, and the duplicate tempo-detection row** · 0203 d1 | A-W08, A6C-031, M2-A-WARP | Live's warped clips as tempo leaders (the bottom-most leader wins; Unfollow turns the result into tempo events in one step) as win's P2 placement; FEATURES' duplicate P2 "tempo detection" row is rewritten as this feature. | none | The Tempo Follower (ADR-0203 d9). | doc | M2-A-WARP 9 (two leaders, precedence, Unfollow, undo). | win, engine | P2 |
 | TM-MD-03 | **Relink by hash, automatic search, Offline and Replace** · 0127; 0143; 0147; 0005 | DR-12-07, A5H-016, A5H-017, A5H-018, A6C-026 +5 | resolveSession checks the stored path, the project's audio/, registered folders and search paths, BLAKE3-verified through a size and mtime memo; searchMissing asks the library's hash index, then walks size-filtered; exact matches relink as one step; a same-name file with other content is listed, never played; an Offline mark; Live's two Replace rules as two ops. *[ADR-0258 d13: a sample changed outside ADI, at its own path, plays its new content, with a notice (SC-213); this replaces "never played" for that case. A file found elsewhere by name and size is offered and never applied by itself (ADR-0271 d11).]* | in tree / own | Live's unverified manual repair (hash identity is stronger); collection and trash (TM-FC-03). | doc | A-M3-1 to -8; M3-MEDIA F4; L-MEDIA-4; adi_project_files_tests green on macOS first (PD-00). | engine, window, devices | M3 |
 | TM-MD-05 | **The long tail of formats** · 0132 d3; 0156 d1; 0203 d18; 0204 d2 | R11X-022, M10-INV-REX, A-M5 | A format Live imports never needs an outside tool: Ogg Opus (opusfile, with pre-skip) and ALAC decode in process; the rest decode through FFmpeg as a child process (validated ffprobe JSON, streamed floats), its path in files.ffmpegPath, shipped in the installer's tools tier (win's placement). | MD4 (v), MD5 (d) | Ardour's -map_channel; Audacity's wx-bound FFmpeg layer; Sound Designer II stays P3; REX (no usable path). | inf | A-M5-1 to -5 (Mixxx's .opus first sound; the WMA, WV, CAF, MKV, WebM, AVI and TS fixtures; no tool; a killed child; hostile ffprobe JSON). | engine, win | M3 |
 | TM-FC-01 | **Bounce to New Track and Bounce Track in Place as Live** · 0203 d1, d11; 0059 | A4-006, A4-007, A6H-023, A6H-024, C-E01 +4 | Render Tap::PostFx; copy the mixer settings (never input gain) in the same transaction; split at the selection and mute only the inner pieces; one new track per selected track, one step; Bounce in Place removes the devices (captured for undo); a frozen source bounces from its verified wet file; renders placed Warp off (d16). [XC-15, XC-33] | FC4 (d), FC2 | SoundCraft's deactivate-and-hide (that is Pro Tools' Commit, not Live). | doc | The A4-006 null (with the original muted, also with a track delay); which mixer settings Live copies; Bounce Track in Place on a MIDI track. | engine, window | M5 |
 | TM-FC-02 | **Consolidate, Paste Bounced Audio and group bounce** · 0203 d1, d16; 0059; 0132 d1 | A4-005, A4-008, A4-009, A5C-022, R11E-005 +7 | Consolidate renders PreFx per selected track through the one capture (XC-14), peak-normalizes with a compensating clip gain, and replaces the material through the planner in one step labelled "Consolidate", keyed by a position-relative recipe; MIDI merges with note ids kept; Paste Bounced Audio renders PostFx when pasted; group bounces after EX-02's ViaMain. Warp state: Q-H. [XC-01, XC-14, XC-34] | FC3 (d), FC4 (d), FC2 | Qtractor's merge (no clip envelopes). | doc | M5-A5C-022; Live's normalization target and the clip gain it writes; the consolidated clip's warp state in Live 12; A4-008, A4-009; test_consolidate. | engine, window, win | M5 |
-| TM-FC-03 | **The recipe key, reuse, collection and render folders** · 0059 d4-d5; 0069 d2, d4; 0038; 0127; +1 | DESIGN-IMPLICATIONS, C-D01, C-D16, A3-023, A6G-005 +4 | An ADR "freeze, bounce and consolidate are three contracts" with a recipe key (BLAKE3 over canonical CBOR of kind, fingerprint, identities, engine build, spec); only a current-recipe result becomes active; refs written as .part then renamed; one render in flight per key; collection only from an explicit Unused Files command; the mark covers every retained op on every branch; named stage prefixes; renders leave the project root (folder: win picks). [XC-32] *[ADR-0254 d4: Preverb (TM-FC-05) is the first user of the recipe-keyed clip render.]* | FC1 (d), FC2, FC3 (d) | FNV-1a and a weak media identity; Tracktion's purge on every render and delete on unfreeze; ADR-0069 clip chains until device_chains accepts a clip owner. | inf | test_render_key; test_freeze_commands (freeze, unfreeze, freeze renders once; undo and redo never render); collector tests; M3-MEDIA F6 in Live. | engine, window, win | M5 |
+| TM-FC-03 | **The recipe key, reuse, collection and render folders** · 0059 d4-d5; 0069 d2, d4; 0038; 0127; +1 | DESIGN-IMPLICATIONS, C-D01, C-D16, A3-023, A6G-005 +4 | An ADR "freeze, bounce and consolidate are three contracts" with a recipe key (BLAKE3 over canonical CBOR of kind, fingerprint, identities, engine build, spec); only a current-recipe result becomes active; refs written as .part then renamed; one render in flight per key; collection only from an explicit Unused Files command; the mark covers every retained op on every branch; named stage prefixes; renders leave the project root (folder: win picks). [XC-32] *[ADR-0254 d4: Preverb (TM-FC-05) is the first user of the recipe-keyed clip render.]* *[ADR-0271 d4: the recipe key says two renders are the same; it identifies a render and never evicts one. Frozen and bounced audio are kept files (TM-FC-06).]* | FC1 (d), FC2, FC3 (d) | FNV-1a and a weak media identity; Tracktion's purge on every render and delete on unfreeze; ADR-0069 clip chains until device_chains accepts a clip owner. | inf | test_render_key; test_freeze_commands (freeze, unfreeze, freeze renders once; undo and redo never render); collector tests; M3-MEDIA F6 in Live. | engine, window, win | M5 |
 | **REFINEMENT · Devices and processing (14)** | | | | | | | | | |
 | DEV-24 | **CPU Load Meter and Performance Impact** *(was decided)* · 0203 d1; 0125 | A5C-019, M5-A5C-019, M-CPU | The callback load from JUCE's AudioDeviceManager (getCpuUsage, getXRunCount) read raw so values above 100 % show; Average smoothed, Current and the overload warning as Live's; per-track Performance Impact from per-slot block timings summed per track at UI rate. [XC-08] | GT4, GT6 (v) | Ranking DAWs by their meters. | doc | GT-8 (the meter follows manual 37.1.1; freezing the heaviest track lowers it); Live 12 and ADI compared on the director's Windows workstation; confirm Live 12 has no Multicore switch. | engine, window | M7 |
 | DEV-01 | **Racks play (level 1)** · 0060 d1-d5; 0122 d8; 0203 d10; 0058; +1 | A11N-001, A6H-042, A8D-001, A8D-022, N11H-006 +5 | Racks spliced into the track's graph (a router, chain gates, serial chains, chain strips and a double rack sum), not a nested Graph; ADR-0060's other decisions stand; ChainKey gains Branch and Join legs; mute, solo and volume ramp 5 ms without a rebuild; an unknown latency is told apart from zero; ADR-0122 d8's skip retired; right after 3 December (ADR-0249 d3). [plan] | RK1 (d), RK2 (d), RK4 (d) | tracktion's shared buses and its audio-thread macro lock; wet/dry pin mapping; N-bus (ADR-0113) deferred. | doc | test_session's rack fixture inverted; two chains at 0 and 64 samples line up and the rack reports 64, nested too; an empty chain passes dry; M6-A6H-042 to -051. | win, engine | R |
@@ -1165,7 +1252,7 @@ and 17.
 | **REFINEMENT · Project, export and data safety (9)** | | | | | | | | | |
 | PD-09 | **File too new, and the next major** · 0144; 0136 d2; 0203 d1 | A6H-069 | A newer-major .adi opens read-only with a banner naming the writer and offering Save a Copy; 1.x to 2.0 follows Live (opens read-only, Save As writes the 2.x file); plugins.sqlite and library.sqlite adopt major.minor; every refusal names the version found, the version supported and the writer. | R4 | Mixxx's release-string upgrade chain. | doc | M6-A6H-069 on Live 12; the banner and Save a Copy; a newer-minor plugins.sqlite opens. | engine, window, win | M5 |
 | PD-10 | **Schema minors stay whole tables** · 0144 d3; 0007; 0234 d1; 0188 d5; +1 | none (beyond the governing texts.) | Every format change is a whole new table in a minor, classified for the digest and the text projection; anything that changes an existing object needs ADR-0144 d3's own mechanism and ADR; pending minors kept in one register by win, each number given when its engine PR opens. [XC-37] | none | A column added in a minor without that mechanism (the role column, a drop-frame column). | doc | validate_schema.py check 9 and adi_migrate_tests from every frozen minor, for each new minor. | win, engine | M0 |
-| PD-11 | **Settings file safety and migration** · 0152 d2-d6; 0125; 0203 d11 | C5W-029, C4-015, DR-12-18 | Saves through replaceFile with a .bak of the last good file, a re-read before writing (a hand edit is adopted), a 500 ms debounce and backoff on failure; reset() erases the key; a step migration runner; the bundle import checks its manifest; a newer schema shown but never written over (after reading how Live carries its Preferences). | R4 | toml_edit's comment preservation; Mixxx's upgrade chain. | doc | The craft settings tests ported (the backup holds the previous version; a newer schema is never overwritten); a step migration keeps the user's value; Live's Preferences across versions. | engine, window | M3 |
+| PD-11 | **Settings file safety and migration** · 0152 d2-d6; 0125; 0203 d11 | C5W-029, C4-015, DR-12-18 | Saves through replaceFile with a .bak of the last good file, a re-read before writing (a hand edit is adopted), a 500 ms debounce and backoff on failure; reset() erases the key; a step migration runner; the bundle import checks its manifest; a newer schema shown but never written over (after reading how Live carries its Preferences). *[ADR-0203 d11: settings can be saved and loaded as named profiles; the Find box also matches related words ("beat" finds "tempo"), an offline word list as the base, and the AI can help find a setting.]* | R4 | toml_edit's comment preservation; Mixxx's upgrade chain. | doc | The craft settings tests ported (the backup holds the previous version; a newer schema is never overwritten); a step migration keeps the user's value; Live's Preferences across versions. | engine, window | M3 |
 | PD-12 | **Durability under power loss** · 0047 d3; 0001; 0205 d10 | DR-12-01 | A BENCHMARKS row first: commit p50 and p99 on the owner thread with NORMAL and FULL and a near-full WAL, on the director's Windows workstation. FULL everywhere if it fits the frame budget; otherwise NORMAL stays and SPEC states the window. FULL on removable and network volumes now; checkpoint_fullfsync on Apple; DEFENSIVE on Store connections; a checkpoint thread only if p99 demands it. | R6 | Audacity's checkpoint thread (R6) before the measurement. | inf | The BENCHMARKS row; a pinned reader makes a PASSIVE checkpoint partial with SQLITE_OK, not BUSY. | engine, win | M5 |
 | PD-13 | **Salvage a damaged `.adi`** · 0033; 0001 | DR-12-01 | adi_tool salvage <in> <out>: open read-only, recover into a private stage, run checkProject, report the rows sent to lost_and_found, publish without replacing anything; a quickCheck after an unclean open; DEFENSIVE on ordinary connections; no window offer until he asks. | R5 (v) | Any repair in place (ADR-0033); a Salvage button now. | doc | A planted corrupt page in ops keeps every intact op; application_id and user_version kept; the output passes check or says why; it never overwrites. | engine | M5 |
 | PD-15 | **Project tabs and paste between projects** · 0068; 0111 | R3-002, A4-011, A6H-067, DR-12-04, DR-12-06 | As ADR-0068 d1 to d5: one Store per project, one active, paste between them as one transaction with remapped ids, blobs by hash; Live's import of tracks from another Set through the browser is the parity part; the historical read-only tab is this host's read-only case; a FEATURES row at P2 (win's placement). [XC-23, XC-22] *[ADR-0257 d8: the Dream's ground; right after the basics.]* | none | Keeping inactive tabs' engines warm (ADR-0111 d1); REAPER's subprojects. | doc | A cross-project paste of a track with a device and media: ids remapped, one undo step. | engine, window | after the basics |
@@ -1206,7 +1293,7 @@ and 17.
 | HI-02 | **An undo cap that holds** · 0203 d13; 0140 d5; 0111 d4 | R3-001, R10H-061, N10H-002, A4-010, A5C-048 | Inside authority now: compaction is best-effort (it reports and never fails a commit), runs down to a low-water mark and stores checkpoint rows by content hash. What may be compacted past is the director's (Q-A; recommended: every snapshot and dead end kept as a deduplicated stored state, so the cap always holds). [XC-02, XC-32] *[Answered (ADR-0213 d1), amended by ADR-0269 d12: the cap is soft for named snapshots and reachable branches; when they alone pass it, no edit fails and the user chooses; the list shows where step-by-step Undo ends.]* | HI3 | Reason's redo clearing; REAPER's preference-driven history. | inf | A 3,000-step project with a snapshot on day one stays under the cap; Ctrl+S on a new project does not stop compaction; the E7 history fuzz. | win, director, engine | M2 |
 | TU-04 | **Tunings for plug-ins beyond per-note pitch** · 0155 d4; 0097; 0099; 0134 d7 | A8P-018, A8P-019, B9M-069, A6F-014 | The director's Q-L. Recommended: an MTS-ESP master as a per-plug-in route beside CLAP note expression, MPE and plain MIDI, off by default, talking to the library already on the machine; CLAP's tuning extension for CLAP instruments; MTS SysEx for hardware later. | TU2, TU3, TU5, TU6 (d), TU8 | Any libMTS binary inside ADI (not usable); one machine-wide table applied to every plug-in. | doc | Surge XT follows 24-EDO with zero residual; a second master is refused with a status; per-track Bypass Tuning cannot reach MTS clients (recorded). | engine | P2 |
 | **NEW CHOICE FOR THE DIRECTOR · Session, clips, time and media (2)** | | | | | | | | | |
-| TM-WT-05 | **Short samples on drop** · 0132 d6, d7; 0203 d7, d12 | A-W01, A6C-008, A6C-032, DR-04-08 | The director's Q-E. Recommended: every drop arrives clean; Live's short-sample classifier runs when Warp is pressed and in the import prompt's Warp choice (a Warped Loop with two markers, or an Unwarped One Shot); record.shortSampleMode gets Live's four choices; the threshold provisional at 60 s until read. | WT4, WT5 | Audacity's "any whole number of bars is a loop" rule (Live assumes 1, 2, 4, 8 or 16 bars of 4/4). | doc | Live 12.4: the short/long threshold; what Auto does on a drop against a Warp press; synthetic loops of 1 to 8 bars at 70 to 180 BPM give exact bars. | win, engine | M6 |
+| TM-WT-05 | **Short samples on drop** · 0132 d6, d7; 0203 d7, d12 | A-W01, A6C-008, A6C-032, DR-04-08 | The director's Q-E. Recommended: every drop arrives clean; Live's short-sample classifier runs when Warp is pressed and in the import prompt's Warp choice (a Warped Loop with two markers, or an Unwarped One Shot); record.shortSampleMode gets Live's four choices; the threshold provisional at 60 s until read. *[ADR-0273 d13: Warp is off by default. A file brought in from outside ADI lands unwarped, even with the Browser's sync on; ADI still analyses it behind (tempo, key, transients); switching Warp on brings the clip to the song's tempo and pitch at once. A file dragged from ADI's Browser with its sync on lands as it was heard; with sync off, unwarped. The modes are TM-WT-10.]* | WT4, WT5 | Audacity's "any whole number of bars is a loop" rule (Live assumes 1, 2, 4, 8 or 16 bars of 4/4). | doc | Live 12.4: the short/long threshold; what Auto does on a drop against a Warp press; synthetic loops of 1 to 8 bars at 70 to 180 BPM give exact bars. | win, engine | M6 |
 | TM-LS-02 | **Link Audio** · 0204 d5; 0203 d19; 0126; 0185 d7 | A6I-001, A6I-002, A6I-003, A6I-004, A6I-005 +2 | The director's Q-F. If reopened: BasicLinkAudio on the same 4.1.1 pin, enabled only when used; a source node per peer channel into a track's input; a sink per track with audio; Latency and Sync to Incoming Audio as declared latency; peers named by peer and channel ids through input_ref's grammar. [XC-15] | LS3 (v) | If he keeps it closed, the 4.1.1 pin still stands, so no SDK swap follows. | doc | A6I-001 to -005 with Live 12 or a Push as a peer; AWAITING 15 (do Link Audio peers appear by themselves). | engine, window, win | P2 |
 | **NEW CHOICE FOR THE DIRECTOR · Devices and processing (2)** | | | | | | | | | |
 | DEV-12 | **Opening and editing a built-in device's patch (level 3)** · 0203 d4; 0187 d1; 0204 d5 | A11N-006, A11N-005, B9G-008 | The director's Q-K (C-3). Recommended: opening a built-in shows its canonical patch read-only; editing makes "<Device> (edited)" on the user-patch path, leaving the built-in native; the copy states which path runs and its delay. | in tree / own | Editing in place (it would silently change a familiar device's sound path and timing). | inf | AR6 (a canonical canvas with bare CRs takes the native path; an edited copy runs Pd and reports its delay). | director, engine, window | M7 |
@@ -3022,7 +3109,7 @@ Live reading named in a card is NOT RUN.
 - **Need:** Tunings that can be created and heard: a tuning per key change on the timeline, Scala .scl import, tuning and key-event ops, ScaleContext.
 - **Decision now:** ADR-0178, ADR-0103, ADR-0117 §3, ADR-0203 d7 (P1); FEATURES §4 scale row.
 - **On main (audited at ca0290c2):** Schema 1.8's tables and per-note tuning delivery (pitch expression to CLAP, VST3 and MPE, ADR-0155 d4) are on main; no op creates a tuning on main. Open: #442 (scale timeline), #443 (Scala import), #444 (tuning ops), #445 (ScaleContext). On that stack (tuning harvest): 31-EDO plays 9.677 cents flat for want of a reference pitch, and #443 refuses valid sources (negative cents, non-monotonic order, a zero count, sub-unison ratios such as 10/20, text after a value).
-- **Proposed contract:** Merge #445 (rebased; retargeted to main after #421), then its siblings #444, #443 and #442, each retargeted to main in that order (they are siblings on (its source file), not a chain); before the merge, a guard on #443's branch refuses any source whose reference pitch (an ASCL REFERENCE_PITCH that moves a degree off its 12-TET anchor) the stack cannot yet honour, with a verdict naming the line, so no tuning on main plays flat; OPS.md moves the six tuning and key ops from P2 to P1 (d7); refusals carry a verdict naming the physical line, and TU-02 replaces them with acceptance and the stored reference.
+- **Proposed contract:** Merge #445 (rebased; retargeted to main after #421), then its siblings #444, #443 and #442, each retargeted to main in that order (they are siblings on (its source file), not a chain); before the merge, a guard on #443's branch refuses any source whose reference pitch (an ASCL REFERENCE_PITCH that moves a degree off its 12-TET anchor) the stack cannot yet honour, with a verdict naming the line, so no tuning on main plays flat; OPS.md moves the six tuning and key ops from P2 to P1 (d7); refusals carry a verdict naming the physical line, and TU-02 replaces them with acceptance and the stored reference. *[ADR-0103 d4: ships with every 12-TET mode Live 12 offers, the standard maqamat as Scala files, 24-TET and 53-TET, and .scl import.]*
 - **Reuse:** TU1 (Surge's tuning-library as the test oracle; compileKeyTable written fresh).
 - **Reject or defer:** Reject vendoring tuning-library (ME2 superseded). Defer the visible key and scale track (FEATURES §1, P2; Dream §5: 'comes later'); key events exist as ops without it.
 - **Research IDs:** A3-024, A6F-008, A6F-009, A6F-010, A6F-011, A6M-084
@@ -3126,6 +3213,202 @@ Live reading named in a card is NOT RUN.
 - **Unresolved test (NOT RUN):** as the row in §3.
 - **Cross-check and this plan:** added on 25 November (ADR-0254 d10); Track S, wave 4, win's placement.
 
+#### ED-11 Fades on several clips: two ways in, the drag and Shift, Alt's bend and the fade editor
+
+*decided* · size L · evidence documented · lane engine, window · milestone after the basics · after: ED-10, CT-01
+
+- **Need:** Cubase's fade system, which the director called extremely important and which Live lacks.
+- **Decision now:** ADR-0272 d1 (his words; amends ADR-0269 d4); ADR-0273 d1 to d3, d20, d21 (Shift not yet confirmed in his own words); DF-W63, widened.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** a fade made by itself; a key for one clip's fade alone.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0272 d1, ADR-0273 d1 to d3); its milestone is win's placement, to strike if wrong.
+
+#### ED-12 Fades applied while playing, and Auto Fades as Cubase's
+
+*decided* · size M · evidence documented · lane engine, window · milestone after the basics · after: ED-11
+
+- **Need:** fades that never change the audio files, and Cubase's automatic fades as an addition.
+- **Decision now:** ADR-0273 d4, d6.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** a fade switch that writes audio.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0273 d4, d6); its milestone is win's placement, to strike if wrong.
+
+#### ED-13 The crossfade rules and the fade commands
+
+*decided* · size M · evidence documented · lane engine, window · milestone after the basics · after: ED-11
+
+- **Need:** crossfades that do what they say, with Cubase's fade commands.
+- **Decision now:** ADR-0273 d7; d20 (the panel's line, his to strike).
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0273 d7); its milestone is win's placement, to strike if wrong.
+
+#### ED-14 Linked clips, with Make Unique and Select all similar (P2)
+
+*decided* · size M · evidence documented · lane engine, window · milestone P2 · after: none
+
+- **Need:** shared copies of a clip, with the way out in the same release.
+- **Decision now:** ADR-0160 d1, d2 (Live has no linked clips; the feature is Cubase's shared copies).
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** linked clips without Make Unique.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0160); its milestone is win's placement, to strike if wrong.
+
+#### CT-08 Mark, and the riff list
+
+*decided* · size M · evidence documented · lane window, engine · milestone after the basics · after: the recording basics of the sanity check (SC-251, SC-247, SC-254, SC-36, SC-377, SC-23 with MX-25, SC-59)
+
+- **Need:** hours of playing captured with almost no use of the computer, and the good parts found afterwards.
+- **Decision now:** ADR-0260 d1, d2, d5; DF-W60 (with the director's yes of 27 November to its refinements); ADR-0259 d8 (a command a surface can bind).
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** a Jam screen of its own (the Jam is three templates).
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0260); its milestone is win's placement, to strike if wrong.
+
+#### CT-09 A take recorded at the audio device's rate
+
+*decided* · size M · evidence documented · lane engine · milestone M3 · after: CT-06
+
+- **Need:** no loss between the input and the file.
+- **Decision now:** ADR-0271 d5 (his "Z a"); d13 and d14 (win's readings, his to strike); ADR-0272 (an overflow today stops the take and keeps it; the gap written into the take is still to build).
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0271 d5); its milestone is win's placement, to strike if wrong.
+
+#### MI-10 Rule-made drum grooves with a feel chooser
+
+*decided* · size S · evidence documented · lane engine, window · milestone after the basics · after: CT-08
+
+- **Need:** drums to play along with, made in a click.
+- **Decision now:** ADR-0260 d3; DF-W60.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** a model; a pattern that is not editable notes.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0260 d3); its milestone is win's placement, to strike if wrong.
+
+#### HI-05 One rule for Undo and for removing files
+
+*decided* · size M · evidence documented · lane engine · milestone M2 · after: HI-02
+
+- **Need:** history and files that never disagree about what is kept.
+- **Decision now:** ADR-0271 d8, d9, d11 (win's readings, his to strike); ADR-0269 d12.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0271 d8, d9); its milestone is win's placement, to strike if wrong.
+
+#### HI-06 One history for the whole project
+
+*decided* · size S · evidence documented · lane engine, window · milestone M2 · after: none
+
+- **Need:** one Ctrl+Z the user can trust.
+- **Decision now:** ADR-0269 d7.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** a second Undo for any panel, the Mix View's included.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0269 d7); its milestone is win's placement, to strike if wrong.
+
+#### HI-07 A hosted plug-in's own window is one step when it closes
+
+*decided* · size M · evidence documented · lane engine, window · milestone M2 · after: HI-01
+
+- **Need:** what is done inside a plug-in's window is undoable.
+- **Decision now:** ADR-0269 d8; ADR-0272 d10.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0269 d8); its milestone is win's placement, to strike if wrong.
+
+#### HI-08 The loop's and the punch's positions, and the locators, are undoable
+
+*decided* · size S · evidence documented · lane engine, window · milestone M2 · after: none
+
+- **Need:** positions the user sets are not lost by an Undo.
+- **Decision now:** ADR-0269 d9.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0269 d9); its milestone is win's placement, to strike if wrong.
+
+#### HI-09 Kept Redo lines
+
+*decided* · size M · evidence documented · lane engine, window · milestone M2 · after: HI-03
+
+- **Need:** no work lost to an edit after an Undo.
+- **Decision now:** ADR-0269 d11.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0269 d11); its milestone is win's placement, to strike if wrong.
+
+#### HI-10 Declared reads: no undoable operation reads outside the journal
+
+*decided* · size M · evidence documented · lane engine · milestone now · after: none
+
+- **Need:** Undo that can never be refused for good.
+- **Decision now:** ADR-0272 d5 (built now); ADR-0269 d10.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0272 d5); its milestone is win's placement, to strike if wrong.
+
+#### HI-11 Arm is never a step; Freeze un-arms in its own step; mute and solo after a reading
+
+*decided* · size S · evidence documented · lane engine, window · milestone M2 · after: none
+
+- **Need:** Undo that matches Live on the track's switches.
+- **Decision now:** ADR-0272 d6 (amends ADR-0269 d13); ADR-0269 d13 (mute and solo pending the reading); ADR-0273 d21 (Freeze and Arm taken by his letter).
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0272 d6); its milestone is win's placement, to strike if wrong.
+
 ### A.2 Session, clips, time and media (37 rows; source the time-media matrix (win's working file))
 
 #### TM-SV-01 Global Quantization and its Arrangement uses
@@ -3198,7 +3481,7 @@ Live reading named in a card is NOT RUN.
 
 - **Need and current decision:** Pressing Warp runs Live's Auto-Warp: tempo with changes, transients, 1.1.1 on the first clear downbeat, a marker on each bar; an inline BPM field when no clear beat is found; one analysis per file, cached, never re-run on apply, undo or redo. ADR-0132 d7; ADR-0203 d7 (tempo detection P0), d12, d18; ADR-0176 d4; ADR-0188 d2; ADR-0205 d10; ADR-0145 d10 (Essentia for ADiJ).
 - **On main (audited at ca0290c2):** Partly built (landed through #430): `auto_warp.cpp` (134 lines: an inter-onset vote over 10-999 BPM, a greedy tempo-change path, no downbeat; with From First Beat the first onset is trimmed away); `transients.cpp` (51 lines, a 5 ms RMS energy-rise placeholder); `warp_commands.cpp` `prepareSetWarp` (clean, full-source clips only). The warp tests pass at `ca0290c2` on synthetic clicks and impulses only. The analysed cache is open PR #449.
-- **Proposed contract:** An ADR, "the warp analysis stack". Onsets from spectral flux on log bands, with strength and peak per onset, reading `editing.transientSensitivity` instead of the literal 50 four callers pass today. Beats, downbeat and tempo from qm-dsp at a fixed 44.1 kHz analysis rate, with Mixxx's `TempoTrackV2` (it works from about 1.5 s of audio). Constant-tempo regions and BPM snapping from BeatUtils. Results stored as versioned ADIA sections in #449's analysed cache, the configuration id carrying the analyser's parameters. Every edit captures literal AWRP bytes. It amends ADR-0176 d4. A benchmark gates it: a labelled local corpus (F-measure, CMLt and AMLt, Acc1 and Acc2, downbeat F, onset F at ±10 ms) with beat_this as the comparator; it replaces today's heuristic only if it beats it. Which tracker the whole suite uses is CH-TM-2.
+- **Proposed contract:** An ADR, "the warp analysis stack". Onsets from spectral flux on log bands, with strength and peak per onset, reading `editing.transientSensitivity` instead of the literal 50 four callers pass today. Beats, downbeat and tempo from qm-dsp at a fixed 44.1 kHz analysis rate, with Mixxx's `TempoTrackV2` (it works from about 1.5 s of audio). Constant-tempo regions and BPM snapping from BeatUtils. Results stored as versioned ADIA sections in #449's analysed cache, the configuration id carrying the analyser's parameters. Every edit captures literal AWRP bytes. It amends ADR-0176 d4. A benchmark gates it: a labelled local corpus (F-measure, CMLt and AMLt, Acc1 and Acc2, downbeat F, onset F at ±10 ms) with beat_this as the comparator; it replaces today's heuristic only if it beats it. Which tracker the whole suite uses is CH-TM-2. *[ADR-0273 d13: Warp is off by default. A file brought in from outside ADI lands unwarped, even with the Browser's sync on; ADI still analyses it behind (tempo, key, transients); switching Warp on brings the clip to the song's tempo and pitch at once. A file dragged from ADI's Browser with its sync on lands as it was heard; with sync off, unwarped. The modes are TM-WT-10.]*
 - **Reuse:** WT1 (qm-dsp at tag `qm-vamp-plugins-v1.8.0` `4d2a4a4e`, with Mixxx's `TempoTrackV2` fork, vendored as `adi_qmdsp` with its kissfft); WT2 (SoundCraft `detect_transients`, about 200 lines, and its six tests); WT3 (Mixxx BeatUtils); WT8 (beat_this as comparator in `tools/warp_bench`); WT7 (Essentia, design and comparator only, unless CH-TM-2 picks it).
 - **Reject or defer:** Reject upstream `TempoTrackV2` (it needs about 7.4 s), qm-dsp (its source file) ("used with permission"), PeakPicking and Polyfit, a RealFft shim for qm's tests, a second `AANL` cache format, and the re-detection inside `prepareWarp`. Defer Audio Alignment (TM-WT-08).
 - **Research IDs:** A-W01, A-W04, A6C-032, C3-001, C3-002, C3-003, C3-004, C3-005, R11E-027, R11E-028, R11E-029, DR-04-08, DR-04-09; M2-A-WARP 1, 6.
@@ -3260,7 +3543,7 @@ Live reading named in a card is NOT RUN.
 
 - **Need and current decision:** Live's Loop/Warp Short Samples (Unwarped One Shot, Warped One Shot, Warped Loop, Auto, with loops assumed to be 1, 2, 4, 8 or 16 bars of 4/4) collides with the director's "a dropped file arrives clean". ADR-0132 d6, d7; ADR-0203 d7, d12; SETTINGS-CATALOGUE:181 ("DECIDED parity").
 - **On main (audited at ca0290c2):** Not built. `record.shortSampleMode` offers {auto, on, off} (`registry.cpp:444-445`); `prepareImportAudio` has no classifier.
-- **Proposed contract:** Pending CH-TM-3. With the recommended answer: every drop stays clean whatever its length; the short-sample classifier runs when Warp is pressed and in the import prompt's Warp choice (a loop becomes a Warped Loop with two markers and the loop on; a single event becomes an Unwarped One Shot; anything else stays Warp off); `record.shortSampleMode` gets Live's four choices; the x2 or /2 proposal never changes the project tempo; the short/long threshold is provisional at 60 s until measured.
+- **Proposed contract:** Pending CH-TM-3. With the recommended answer: every drop stays clean whatever its length; the short-sample classifier runs when Warp is pressed and in the import prompt's Warp choice (a loop becomes a Warped Loop with two markers and the loop on; a single event becomes an Unwarped One Shot; anything else stays Warp off); `record.shortSampleMode` gets Live's four choices; the x2 or /2 proposal never changes the project tempo; the short/long threshold is provisional at 60 s until measured. *[ADR-0273 d13: Warp is off by default. A file brought in from outside ADI lands unwarped, even with the Browser's sync on; ADI still analyses it behind (tempo, key, transients); switching Warp on brings the clip to the song's tempo and pitch at once. A file dragged from ADI's Browser with its sync on lands as it was heard; with sync off, unwarped. The modes are TM-WT-10.]*
 - **Reuse:** WT4 (Audacity 3.7.9's loop-or-one-shot classifier, the decision only); WT5 (Ardour's minibpm estimate with whole-beat rounding and the 1/2/4/8/16-bar snap).
 - **Reject or defer:** Reject Audacity's rule that any whole number of bars in several meters is a loop (Live assumes 1/2/4/8/16 bars of 4/4).
 - **Research IDs:** A-W01, A6C-008, A6C-032, DR-04-08; manual §9.2.4.1.
@@ -3449,7 +3732,7 @@ Live reading named in a card is NOT RUN.
 
 - **Need and current decision:** Freeze, unfreeze, freeze must not render twice; undo must always find old renders; unreferenced renders are never collected, so the project folder only grows; private stages survive a crash; freeze files sit at the project root. ADR-0059 d4-d5; ADR-0069 d2, d4; ADR-0038 (collection only at compaction or on an explicit vacuum); ADR-0127; ADR-0205 d10; SPEC §7.2.
 - **On main (audited at ca0290c2):** Partly built: renders are BLAKE3 media rows and `media.unlink` never deletes a file, so undo and redo restore freezes and bounces without rendering (tests pass at `ca0290c2`); reuse is by output hash only, so a re-freeze renders again; nothing collects renders or state blobs (#419's compaction collects neither); `freeze-<hash>.wav` sits at the project root (`freeze_commands.cpp:155`); no stale-stage sweep.
-- **Proposed contract:** An ADR, "freeze, bounce and consolidate are three contracts", with a recipe key: BLAKE3 over canonical CBOR of {key version, kind, the freeze fingerprint, installed identities, engine build, render spec}, position-relative for clip renders. Only a result that matches the current recipe revision may become the active derivative; a cancelled or stale job never overwrites a newer edit. Refs are written as `.part` and renamed after commit; they are advisory, and every hit is verified by BLAKE3. One render in flight per key; a Render Again command bypasses the lookup. Collection runs only from an explicit command (an Unused Files dialog: list, then trash, then empty), never during undo, redo or replay. The mark is by reference: current rows and every retained op on every branch, `track.setFreeze`'s before and after and clip images included, plus whether a path is live. Disposable stage prefixes are named (`.adi-freeze-`, `.adi-edit-`, `.adi-render-`, `.adi-media-`, `.adi-stem-import-`, `.adi-ni-`); `.adi-record-*` is never swept. Renders leave the project root for Live's (its source file) or (its source file) sub-folders; win picks.
+- **Proposed contract:** An ADR, "freeze, bounce and consolidate are three contracts", with a recipe key: BLAKE3 over canonical CBOR of {key version, kind, the freeze fingerprint, installed identities, engine build, render spec}, position-relative for clip renders. Only a result that matches the current recipe revision may become the active derivative; a cancelled or stale job never overwrites a newer edit. Refs are written as `.part` and renamed after commit; they are advisory, and every hit is verified by BLAKE3. One render in flight per key; a Render Again command bypasses the lookup. Collection runs only from an explicit command (an Unused Files dialog: list, then trash, then empty), never during undo, redo or replay. The mark is by reference: current rows and every retained op on every branch, `track.setFreeze`'s before and after and clip images included, plus whether a path is live. Disposable stage prefixes are named (`.adi-freeze-`, `.adi-edit-`, `.adi-render-`, `.adi-media-`, `.adi-stem-import-`, `.adi-ni-`); `.adi-record-*` is never swept. Renders leave the project root for Live's (its source file) or (its source file) sub-folders; win picks. *[ADR-0271 d4: the recipe key says two renders are the same; it identifies a render and never evicts one. Frozen and bounced audio are kept files (TM-FC-06).]*
 - **Reuse:** FC1 (FilmCraft's render-preview cache, design; ADI's own code of about 150 lines); FC2 (Tracktion's prefix-hash render chain and single render per key, ported, with stage 0 folding the source media's hash); FC3 (Ardour's two-phase dead folder, design); ADI's own `visitPaths` (#411).
 - **Reject or defer:** Reject FNV-1a and a size-plus-first-and-last-MiB media identity, Tracktion's purge on every render and delete on unfreeze, Ardour's history clearing and Audacity's compaction. Defer ADR-0069 clip chains (offline processing on a clip) until `device_chains` accepts a clip owner and the M2-C-DOP readings return; DOP's editing contract belongs to the editing area.
 - **Research IDs:** DESIGN-IMPLICATIONS rows 1-3 (what an offline edit is, when its result may publish, what a render's identity holds); C-D01 to C-D16; A3-023, A6G-005, R10H-017, R10H-018; M5-A5C-018; M3-MEDIA F6.
@@ -3540,7 +3823,7 @@ Live reading named in a card is NOT RUN.
 - **Need:** a sample auditioned in the song's time and key, and dropped as it was heard when the user chose to hear it that way.
 - **Decision now:** ADR-0254 d17 (the director's ruling: with Sync on the drop lands warped and transposed, and a setting switches that off); ADR-0214 d1 (every drop arrives clean: still the rule); ADR-0104 d2 (the preview path); ADR-0203 d1 (Live's preview is the base).
 - **On main (read at `300efe611`):** the Browser draws a preview row with no player. No real-time stretcher (every warp mode is rendered offline) and no key detector. A drop makes a clip with Warp off, the whole file.
-- **Proposed contract:** as the row in §3. The half and double switches are ADI's addition; tempo sync, key and Raw follow the Live 12 reading.
+- **Proposed contract:** as the row in §3. The half and double switches are ADI's addition; tempo sync, key and Raw follow the Live 12 reading. *[ADR-0273 d13: Warp is off by default. A file brought in from outside ADI lands unwarped, even with the Browser's sync on; ADI still analyses it behind (tempo, key, transients); switching Warp on brings the clip to the song's tempo and pitch at once. A file dragged from ADI's Browser with its sync on lands as it was heard; with sync off, unwarped. The modes are TM-WT-10.]*
 - **Reuse:** none.
 - **Reject or defer:** every drop conformed by default; a classifier on drop.
 - **Research IDs:** none in the bundle; `docs/MIX-SUITE-INTAKE.md` R46, R48.
@@ -3602,6 +3885,104 @@ Live reading named in a card is NOT RUN.
 - **Research IDs:** none in the bundle; `docs/MIX-SUITE-INTAKE.md` R25.
 - **Unresolved test (NOT RUN):** as the row in §3.
 - **Cross-check and this plan:** added on 25 November (ADR-0254 d4); Track S, wave 4, win's placement. Its lane kind's minor is not reserved yet.
+
+#### TM-PE-01 Pitch editing of audio (P1)
+
+*decided* · size XL · evidence documented · lane engine, window, win · milestone M6 · after: TM-WT-02, TM-WT-06
+
+- **Need:** Cubase's pitch editing of audio, which Live lacks.
+- **Decision now:** ADR-0241 d1 (P1, was P3); ADR-0242 d2; DF-W13; the director's research on the source program first (`docs/CLIP-VIEW-ADDITIONS.md` §5).
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** polyphonic editing in the first version.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0241 d1); its milestone is win's placement, to strike if wrong.
+
+#### TM-WT-10 Live's six warp modes, Beats by default, a fourth fill and a key-holding Re-Pitch
+
+*decided* · size L · evidence documented · lane engine, devices, window · milestone M6 · after: TM-WT-01, TM-WT-03
+
+- **Need:** Live's warp, with two additions.
+- **Decision now:** ADR-0273 d14; d20.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0273 d14); its milestone is win's placement, to strike if wrong.
+
+#### TM-WT-11 Varispeed, tape stop and scrubbing through zero
+
+*decided* · size M · evidence documented · lane engine · milestone P2 · after: none
+
+- **Need:** the rate changes Bungee was pinned for.
+- **Decision now:** ADR-0061 d1; FEATURES (Bungee, P1: scrubbing, varispeed, zero and negative speed).
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0061 d1); its milestone is win's placement, to strike if wrong.
+
+#### TM-MD-10 The Browser as one surface, and the one library query service
+
+*decided* · size L · evidence documented · lane engine, window · milestone now · after: TM-MD-04
+
+- **Need:** one place to find sounds, with one search behind it.
+- **Decision now:** ADR-0261 d10 to d12, d18; ADR-0262; ADR-0259 d2; DF-R3 (the index of SC-421 is its base).
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0261, DF-R3); its milestone is win's placement, to strike if wrong.
+
+#### TM-FC-06 Frozen and bounced audio are kept files
+
+*decided* · size S · evidence documented · lane engine · milestone M5 · after: TM-FC-03
+
+- **Need:** frozen work that survives a missing plug-in.
+- **Decision now:** ADR-0271 d4.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0271 d4); its milestone is win's placement, to strike if wrong.
+
+#### TM-FC-07 Freeze goes stale when what it heard changes
+
+*decided* · size S · evidence documented · lane engine, window · milestone M5 · after: TM-FC-04, AU-07
+
+- **Need:** no frozen audio that silently no longer matches its source.
+- **Decision now:** ADR-0269 d3 (owed as a row of its own); ADR-0273 d9 ("W a").
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0269 d3, ADR-0273 d9); its milestone is win's placement, to strike if wrong.
+
+#### TM-LS-04 The LAN audio node (P2)
+
+*decided* · size L · evidence documented · lane engine, window · milestone P2 · after: TM-LS-01, Q-F1
+
+- **Need:** audio between machines on the network, beyond what Link carries.
+- **Decision now:** ADR-0126 d1 to d6; ADR-0203 d19 (P2, behind Link), d11 (its place in Settings).
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** a floating window; a wait on the audio thread for a packet.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0126); its milestone is win's placement, to strike if wrong.
 
 ### A.3 Devices and processing (35 rows; source the devices matrix (win's working file))
 
@@ -3722,7 +4103,7 @@ Live reading named in a card is NOT RUN.
 - **Need:** OneShot (Live's Simpler, P1) and Sampler (P2) as native instruments.
 - **Decision now:** ADR-0169 d4/d5; ADR-0203 d8; FEATURES "OneShot" P1 and "Sampler" P2; ADR-0192 d4 (sample slots); ADR-0127; ADR-0178.
 - **On main (audited at ca0290c2):** not on main. #278 is a draft, based on main and green on its branch per the state map. #208 sits on the stale #207. The catalogue has no instrument kind, and nothing dispatches instruments. *[Re-read at `300efe611`, 25 November (ADR-0254 d24): both are on main and loadable from the catalogue. OneShot has Classic, 1-Shot and Slice; Sampler has 32 zones. Neither has Warp yet.]*
-- **Proposed contract:** **Catalogue:** kind `instrument`, meaning `EventFlow::Consume`, fixed at construction. **Dispatch:** native, in `makeBuiltinDevice`. **Samples:** sample slots through #414's ops. **Prepare:** idempotent (ADR-0090 d5). **Sampler:** its zones are published immutably, on OneShot's voices. **A7M-127:** Sample Selector and Offset latch at note-on.
+- **Proposed contract:** **Catalogue:** kind `instrument`, meaning `EventFlow::Consume`, fixed at construction. **Dispatch:** native, in `makeBuiltinDevice`. **Samples:** sample slots through #414's ops. **Prepare:** idempotent (ADR-0090 d5). **Sampler:** its zones are published immutably, on OneShot's voices. **A7M-127:** Sample Selector and Offset latch at note-on. *[ADR-0272 d9: OneShot and Sampler use the joined version of the envelopes both had built, once it passes a full check; his condition: "we need to make sure our tools at least as good as ablton sampler and simpler"; the two lists of 28 November are the measure.]*
 - **Reuse:** MF2: land #278, then port #208 onto it, fixing idempotent prepare and the macOS assertion.
 - **Reject or defer:** Live's other instruments (Analog, Collision, Drift, Electric, Meld, Operator, Tension, Wavetable, Impulse) stay outside this matrix, because instruments are excluded except authorized scope, although LANES §4b lists them.
 - **Research IDs:** A7M-058..A7M-131 (Sampler/Simpler); A7M-127, A7M-131; A7R-008, A7R-009; devices7 `sampler-repeat-and-velocity-boundaries.mid`.
@@ -4098,6 +4479,34 @@ Live reading named in a card is NOT RUN.
 - **Research IDs:** none in the bundle; `docs/MIX-SUITE-INTAKE.md` R17.
 - **Unresolved test (NOT RUN):** as the row in §3.
 - **Cross-check and this plan:** added on 25 November (ADR-0254 d23); Track S, wave 5, win's placement.
+
+#### DEV-36 The built-in devices' look, the name EQ, and presets found at the device
+
+*decided* · size L · evidence documented · lane window, devices · milestone M6 · after: DEV-22
+
+- **Need:** the devices as the director agreed them, with presets where the device is.
+- **Decision now:** ADR-0267 d1, d3, d4, d7; ADR-0258 d18; ADR-0273 d25 (the sheets landed).
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** a preset store inside a device.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0267); its milestone is win's placement, to strike if wrong.
+
+#### DEV-37 A multiband splitter rack (P2)
+
+*decided* · size L · evidence documented · lane engine, devices · milestone P2 · after: DEV-01, MX-16
+
+- **Need:** independent processing per band, as racks with a crossover.
+- **Decision now:** ADR-0062 d2, d3; ADR-0113 (up to 64 buses per node).
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0062); its milestone is win's placement, to strike if wrong.
 
 ### A.4 Mixer, routing, monitoring and the Mix View (42 rows; source the mixer matrix (win's working file))
 
@@ -4752,6 +5161,20 @@ Live reading named in a card is NOT RUN.
 - **Unresolved test (NOT RUN):** as the row in §3.
 - **Cross-check and this plan:** added on 29 November from ADR-0237; its milestone is win's placement, to strike if wrong.
 
+#### MX-51 The sample-rate mismatch bar (P1)
+
+*decided* · size S · evidence documented · lane window, engine · milestone M4 · after: none
+
+- **Need:** a project and a device at different rates, never a refusal.
+- **Decision now:** ADR-0134 d9; ADR-0145 d3.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0134 d9, ADR-0145 d3); its milestone is win's placement, to strike if wrong.
+
 ### A.5 Project, export and data safety (36 rows; source the project-data matrix (win's working file))
 
 #### PD-00 Main green on macOS for Save As, the ZIP and NI Stems
@@ -4789,7 +5212,7 @@ Live reading named in a card is NOT RUN.
 - **Need:** Live's Collect All and Save (external media copied into the project folder) as the plain command and ADI's ZIP export beside it; every file verified by hash and on disk before the project refers to it; the ZIP built off the message thread.
 - **Decision now:** ADR-0203 d6; ADR-0127 d3-d4; ADR-0143 d2-d3 ("never committed references to unverified or unpublished data"); SPEC §3.8; FEATURES.md:247, 255; need N30.
 - **On main (audited at ca0290c2):** Built (#411): collects the pool and every branch's captured media, hash-verified, never overwrites, rolls back on failure (`project_files.cpp:171-239`); the ZIP goes through `saveCopy` and `collectAllAndSave` on a private copy (`collect_export.cpp:130-167`). `fs::copy_file`, then `publishFile`, then COMMIT, with the copied bytes never flushed (`:217-235`); `ZipWriter` only calls `ofstream::flush` (`zip_writer.cpp:119`). Collect All and Save's own checks pass on macOS; the ZIP's do not (PD-00). No window items.
-- **Proposed contract:** The built semantics stand. Added: 1. each staged copy and the ZIP are flushed and their folder synced before publication (PD-04), so a power cut after COMMIT cannot leave a committed reference to unwritten bytes; 2. Collect and Export runs on a worker on a read-only connection, with progress and cancel (worklist A4); 3. Live's Collect All and Save dialog chooses by location (Live 12 manual 5.7: files from elsewhere, the User Library, Packs) while the store collects everything, so the window builds Live's choices on a location filter the store gains (a needs-table row when the window gets there); 4. Live's Manage Project, Unused Files (manual 5.8) is the counterpart for crash debris and old renders, owned with freeze-cache's collector.
+- **Proposed contract:** The built semantics stand. Added: 1. each staged copy and the ZIP are flushed and their folder synced before publication (PD-04), so a power cut after COMMIT cannot leave a committed reference to unwritten bytes; 2. Collect and Export runs on a worker on a read-only connection, with progress and cancel (worklist A4); 3. Live's Collect All and Save dialog chooses by location (Live 12 manual 5.7: files from elsewhere, the User Library, Packs) while the store collects everything, so the window builds Live's choices on a location filter the store gains (a needs-table row when the window gets there); 4. Live's Manage Project, Unused Files (manual 5.8) is the counterpart for crash debris and old renders, owned with freeze-cache's collector. *[ADR-0271 d6, ADR-0272 d3: Collect All and Save becomes the song's package: one command gathers a consistent copy of the project, every file it refers to, a list of hashes and facts, and the plug-ins it uses, and verifies it. The files Undo's reachable history needs are included by default, with the size shown and "the present state only" offered; what can be rebuilt on the other side is left out.]*
 - **Reuse:** R1 (`sync_file` and the folder sync, inside `publishFile`); freeze-cache's collector for Unused Files.
 - **Reject or defer:** Collect and Embed and `.adibundle` (superseded, ADR-0127); any file copy of the live database (the backup API only).
 - **Research IDs:** A5C-049 (recovery must cover transactions and media together), A6H-068, DR-12-05, DR-12-07.
@@ -4857,7 +5280,7 @@ Live reading named in a card is NOT RUN.
 - **Need:** Live's templates: save a project as a template into the User Library, start from one, open on start with the template; the CTZ hierarchy ships as a bundled template beside Live's default Set.
 - **Decision now:** FEATURES.md:276 (Templates, P1, "a .adi with a flag"); ADR-0203 d9 (templates where Live keeps them, the User Library), d11 (open on start: the template, as Live); ADR-0209 d10; BUILD-BRIEF Phase D item 18.
 - **On main (audited at ca0290c2):** `files.openOnStart` and `files.startTemplate` exist in the registry; no template code (only a comment at `store.cpp:289`).
-- **Proposed contract:** A template is an `.adi` written by `saveCopy` into the User Library's Templates folder with a flag row in `adi_meta` (no schema change). New from a template copies it to a new file whose history starts at the template's state as its root, not as an undo step (as New's root does, #307). Save as Default Set sets `files.startTemplate`.
+- **Proposed contract:** A template is an `.adi` written by `saveCopy` into the User Library's Templates folder with a flag row in `adi_meta` (no schema change). New from a template copies it to a new file whose history starts at the template's state as its root, not as an undo step (as New's root does, #307). Save as Default Set sets `files.startTemplate`. *[ADR-0203 d11: Live's "Save as Default Audio/MIDI Track" is added, in place of a "New track" page. ADR-0260 d1: three Jam templates; a template carries its inputs and routing. ADR-0273 d12: a new song opens from the user's default template.]*
 - **Reuse:** `saveCopy` (#380); New's root (#307).
 - **Reject or defer:** REAPER's track templates and project templates as a separate system (Live parity only).
 - **Research IDs:** No bundle row was read for this need; the Live 12 manual's chapter 5 is the source.
@@ -5075,7 +5498,7 @@ Live reading named in a card is NOT RUN.
 - **Need:** `settings.json` survives crashes, hand edits, older and newer builds, and a renamed key keeps the user's value.
 - **Decision now:** ADR-0152 d2-d6; ADR-0125; ADR-0203 d11 (named profiles).
 - **On main (audited at ca0290c2):** A fixed `.tmp` and a bare rename with no flush or `.bak` ((its source file)); a newer schema is saved back with its number kept (`:144`); `reset()` writes today's default into the file; no migration mechanism; the window saves on every change.
-- **Proposed contract:** Saves go through `replaceFile` (PD-04) with a `.bak` of the last good file, a re-read before writing (a hand edit is adopted), a 500 ms debounce (`saveSoon`; `tick` from the window's timer; `flush` on quit) and backoff on failure; `reset()` erases the key; a step migration runner (empty today; the schema rises only for an incompatible change); the bundle import checks its manifest's schema. A newer schema is shown but never written over, after reading how Live 12 carries its Preferences across versions; this flips the last check of `testUnknownKeysSurvive`.
+- **Proposed contract:** Saves go through `replaceFile` (PD-04) with a `.bak` of the last good file, a re-read before writing (a hand edit is adopted), a 500 ms debounce (`saveSoon`; `tick` from the window's timer; `flush` on quit) and backoff on failure; `reset()` erases the key; a step migration runner (empty today; the schema rises only for an incompatible change); the bundle import checks its manifest's schema. A newer schema is shown but never written over, after reading how Live 12 carries its Preferences across versions; this flips the last check of `testUnknownKeysSurvive`. *[ADR-0203 d11: settings can be saved and loaded as named profiles; the Find box also matches related words ("beat" finds "tempo"), an offline word list as the base, and the AI can help find a setting.]*
 - **Reuse:** R4 (craft-libs (its source file): `store.rs`, `recovery.rs`, `migrate.rs`; (its source file)).
 - **Reject or defer:** `toml_edit`'s comment preservation (ADI writes JSON); Mixxx's upgrade chain.
 - **Research IDs:** C5W-029, C4-015, DR-12-18.
@@ -5245,6 +5668,104 @@ Live reading named in a card is NOT RUN.
 - **Unresolved test (NOT RUN):** A loopback host and two joiners (a resume keeps the client's space; a wrong token or schema refused; presence at or under 30 a second per peer); a follower starting within one block plus the measured transit.
 - **Cross-check and this plan:** XC-40: Q5's "first network listener" wording corrected; one network stack.
 
+#### PD-16 Trashed files leave only when the user empties the trash
+
+*decided* · size S · evidence documented · lane engine, window · milestone M3 · after: none
+
+- **Need:** no audio lost behind the user's back.
+- **Decision now:** ADR-0271 d1 ("V a"), d8.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0271 d1); its milestone is win's placement, to strike if wrong.
+
+#### PD-17 Imports copied into the song by default
+
+*decided* · size S · evidence documented · lane engine, window · milestone M3 · after: none
+
+- **Need:** a song that carries its own media.
+- **Decision now:** ADR-0271 d2; ADR-0272 d2 (confirms it against ADR-0203 d11's "never, as Live").
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0271 d2); its milestone is win's placement, to strike if wrong.
+
+#### PD-18 One copy for each song, by hash
+
+*decided* · size S · evidence documented · lane engine · milestone M3 · after: PD-17
+
+- **Need:** no duplicate media inside a song.
+- **Decision now:** ADR-0271 d3 ("X a"), d11.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0271 d3); its milestone is win's placement, to strike if wrong.
+
+#### EX-13 The Export page's advanced side
+
+*decided* · size L · evidence documented · lane engine, window · milestone M5 · after: EX-11
+
+- **Need:** REAPER's and Cubase's export depth on Live's page.
+- **Decision now:** ADR-0273 d10, d21, d22; ADR-0070; ADR-0071 (the queue fills the form and never presses the button).
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** a command line that presses Export.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0273 d10); its milestone is win's placement, to strike if wrong.
+
+#### EX-14 An export is written under a temporary name
+
+*decided* · size S · evidence documented · lane engine · milestone M5 · after: none
+
+- **Need:** no half-written file that looks finished.
+- **Decision now:** ADR-0271 d12 (win's reading, his to strike).
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0271 d12); its milestone is win's placement, to strike if wrong.
+
+#### REL-01 The first Windows release, its tiered installer and the trademark check
+
+*decided* · size L · evidence documented · lane win, engine · milestone release · after: none
+
+- **Need:** ADI in users' hands on Windows.
+- **Decision now:** ADR-0204 d2 (his end goal and directive); ADR-0191 d1 (the clearance is a release gate).
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0204 d2, ADR-0191 d1); its milestone is win's placement, to strike if wrong.
+
+#### REL-02 Mac and Linux right after Windows
+
+*decided* · size L · evidence documented · lane win, engine · milestone release · after: REL-01
+
+- **Need:** ADI on the other two desktops.
+- **Decision now:** ADR-0203 d23 (directive D-09); ADR-0204 d2.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0203 d23); its milestone is win's placement, to strike if wrong.
+
 ### A.6 Control, AI, surfaces and testing (59 rows; source the control matrix (win's working file))
 
 #### CTL-02 The registry describes itself (JSON Schema export)
@@ -5307,7 +5828,7 @@ Live reading named in a card is NOT RUN.
 - **Need:** The person sees and decides every changeset. The agent is reached from the places the Dream names.
 - **Decision now:** ADR-0148 (open: where the UI keeps a changeset); AI-AGENT §6.1 and §8 ("not a chatbot bolted to a sidebar"); ADR-0115 (marker prompts run only on the user's action); ADR-0104 d3; FEATURES l.288-289 (P2), l.588 (P1); Dream §2 and §14.
 - **On main (audited at ca0290c2):** an empty AI tab only. `aiChatOpen` toggles and reserves `chatArea_` (`ui_shell.cpp` l.577-794), and nothing is drawn there. *[27 November: #808 removed the tab (SC-110); `aiChatOpen` is read from an old project and ignored.]*
-- **Proposed contract:** **The review panel:** a unified diff, and a per-op before-and-after list built from each op's inverse; Apply and Reject; a stale banner offering a fresh preview. **The consent prompt** of AGT-03. **The conversation** under the Browser's AI label, shown when ADI's agent can answer (ADR-0261 d1, d2, d7; the tab is gone). **Entry points:** ; free text in the palette (WIN-10); a marker's prompt, run only when the user triggers it; model-backed buttons (fix the gain staging, match a groove) that produce ordinary changesets. **Agent remarks** are marked, and read as context only. **No panel commits on its own.** *[ADR-0263 d11: in a shared song each person has their own agent, with their own key; each collaborator's consent is recorded separately; shared proposals are labelled with whose agent, which model and the remark they answer.]*
+- **Proposed contract:** **The review panel:** a unified diff, and a per-op before-and-after list built from each op's inverse; Apply and Reject; a stale banner offering a fresh preview. **The consent prompt** of AGT-03. **The conversation** under the Browser's AI label, shown when ADI's agent can answer (ADR-0261 d1, d2, d7; the tab is gone). **Entry points:** ; free text in the palette (WIN-10); a marker's prompt, run only when the user triggers it; model-backed buttons (fix the gain staging, match a groove) that produce ordinary changesets. **Agent remarks** are marked, and read as context only. **No panel commits on its own.** *[ADR-0263 d11: in a shared song each person has their own agent, with their own key; each collaborator's consent is recorded separately; shared proposals are labelled with whose agent, which model and the remark they answer.]* *[ADR-0273 d15, d16, d18: the agent in a song is for, in this order: finding why something is not heard; ordering a session and repeating a setup across tracks; finding sounds in the Browser and hearing them in place; setting up exports; cleaning takes and showing where a mix clashes, with the evidence. Every proposal says what it looked at (the project's data, a measurement, or listening), never claims to have heard what it only measured, and gives no invented confidence; a wide request becomes a few small proposals; each accepted proposal is its own step of Undo. It refuses finishing, mixing or mastering a song as one action, edits nobody asked for, work that goes on by itself, and watching sessions unasked. Making new material is the Dream's (Track D), not the agent's (d19).]*
 - **Reuse:** none external. The panels stub against `adi_tool propose` output until CTL-08 exists (ADR-0210 d3).
 - **Reject or defer:** per-op editing (later, by analysing which ids each op creates); a chat box as the only interface.
 - **Research IDs:** DR-14-02, DR-14-03, DR-12-10.
@@ -5997,7 +6518,7 @@ Live reading named in a card is NOT RUN.
 - **Need:** an assistant that knows how this user mixes, without a model and without anything leaving the machine.
 - **Decision now:** ADR-0254 d7, which rules ADR-0205 d7; ADR-0064; ADR-0168.
 - **On main (read at `300efe611`):** nothing. The journal holds each gesture's final value and is trimmed by the undo cap.
-- **Proposed contract:** as the row in §3.
+- **Proposed contract:** as the row in §3. *[ADR-0273 d17 (amends ADR-0254 d7): learning the user's taste is off until switched on; it learns from what is accepted, rejected and changed afterwards, stays on the machine, and can be read, corrected and erased.]*
 - **Reuse:** none.
 - **Reject or defer:** a model that learns; anything leaving the machine; a judgement of taste.
 - **Research IDs:** none in the bundle; `docs/MIX-SUITE-INTAKE.md` R43.
@@ -6011,7 +6532,7 @@ Live reading named in a card is NOT RUN.
 - **Need:** an agent held to the tracks and the time range the user named, and one undo step that says what it was.
 - **Decision now:** ADR-0254 d18; ADR-0148 and ADR-0145 d9 (one changeset, one transaction, one undo step); ADR-0039 d3.
 - **On main (read at `300efe611`):** the allow-list is by kind of edit; nothing limits a request to a target. One changeset is already one undo step; it shows its first edit's name.
-- **Proposed contract:** as the row in §3.
+- **Proposed contract:** as the row in §3. *[ADR-0273 d16 (amends ADR-0261 d7): each accepted proposal is its own step of Undo, also for a request that became several.]*
 - **Reuse:** none.
 - **Reject or defer:** a scope of whatever is selected; partial apply.
 - **Research IDs:** none in the bundle; `docs/MIX-SUITE-INTAKE.md` R51, R52.
@@ -6031,6 +6552,146 @@ Live reading named in a card is NOT RUN.
 - **Research IDs:** none in the bundle; `docs/MIX-SUITE-INTAKE.md` R56.
 - **Unresolved test (NOT RUN):** as the row in §3.
 - **Cross-check and this plan:** added on 25 November (ADR-0254 d21); P2, win's placement.
+
+#### WIN-12 View filters: named filters, View Selected, the banner, Clear Filter, and filters that match clips
+
+*decided* · size M · evidence documented · lane window · milestone after the basics · after: the sanity check's second wave
+
+- **Need:** a hundred-track song shown a part at a time.
+- **Decision now:** ADR-0257 d4 (after the list's second wave, before Track S), d5; ADR-0112 d1, d2; ADR-0047 d1; ADR-0203 d6; DF-R2.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** a fourth view state; a filter that changes routing.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0257 d4, d5); its milestone is win's placement, to strike if wrong.
+
+#### WIN-13 The note editor in a window of its own, for a second screen (P2)
+
+*decided* · size M · evidence documented · lane window · milestone P2 · after: MI-03, WIN-08
+
+- **Need:** the note editor on a second screen.
+- **Decision now:** ADR-0063 d1 to d3 ("mixer and MIDI editor undockable"); ADR-0240 (the Clip View approved).
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** a second editor instance.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0063); its milestone is win's placement, to strike if wrong.
+
+#### WIN-14 First launch: no onboarding, nothing that blocks, the default template
+
+*decided* · size M · evidence documented · lane window, engine · milestone now · after: none
+
+- **Need:** ADI ready to play at once.
+- **Decision now:** ADR-0273 d11, d12 ("A a", "B a", "C a"); ADR-0258 d17.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** any onboarding.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0273 d11, d12); its milestone is win's placement, to strike if wrong.
+
+#### AGT-13 The agent's view operations
+
+*decided* · size S · evidence documented · lane engine, window · milestone after the basics · after: WIN-12, AGT-01
+
+- **Need:** the agent can show the user what it means.
+- **Decision now:** ADR-0257 d6; ADR-0112 d3.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0257 d6); its milestone is win's placement, to strike if wrong.
+
+#### AGT-14 Stop Agent
+
+*decided* · size M · evidence documented · lane engine, window · milestone after the basics · after: AGT-04
+
+- **Need:** one press that stops every agent at once.
+- **Decision now:** ADR-0259 d1; ADR-0261 d6 (before the AI label); ADR-0265 d1, d2 (outside programs included); DF-C8.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0259 d1); its milestone is win's placement, to strike if wrong.
+
+#### SRF-17 Surfaces after ADR-0259: a lost device, who did it, the binding flags, OSC's boundary, the phone page's trial
+
+*decided* · size M · evidence documented · lane engine, window · milestone P2 · after: SRF-05, SRF-08, SRF-09
+
+- **Need:** surfaces that fail safely and are named in the history.
+- **Decision now:** ADR-0259 d3, d5 to d8; DF-C8.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0259); its milestone is win's placement, to strike if wrong.
+
+#### DRM-01 The Foundry: sounds made by rules, with their recipes (Dream D1)
+
+*decided* · size L · evidence documented · lane engine, window, win · milestone D1 · after: PD-15, AGT-03, AGT-04, AGT-06, TM-FC-03
+
+- **Need:** the Dream's first step, proving offline rendering at scale, recipes, storage and the Browser's listing before any model.
+- **Decision now:** ADR-0257 d7 (the Dream's shape, `docs/DREAM-INTAKE.md` §4), d8, d10; ADR-0273 d19 (the Foundry starts now); DF-R2.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** any model; another maker's samples.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0257 d7; Track D); its milestone is win's placement, to strike if wrong.
+
+#### DRM-02 The small Dream (Dream D2)
+
+*decided* · size XL · evidence documented · lane engine, window, win · milestone D2 · after: DRM-01, AGT-05, AGT-14
+
+- **Need:** a song of editable parts made by a session the user starts.
+- **Decision now:** ADR-0257 d7, d9, d10; `docs/DREAM-INTAKE.md` §4 D2.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** neural audio generation in D1 to D3.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0257 d7; Track D); its milestone is win's placement, to strike if wrong.
+
+#### DRM-03 Scale and comfort: hundreds of parts (Dream D3)
+
+*decided* · size XL · evidence documented · lane engine, window, win · milestone D3 · after: DRM-02
+
+- **Need:** the director's several-hundred-channel idea.
+- **Decision now:** ADR-0257 d7, d10; ADR-0273 d19 (the correction of ADR-0268's sentence).
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0257 d7; Track D); its milestone is win's placement, to strike if wrong.
+
+#### DRM-04 Make Session, the Foundry's second use
+
+*decided* · size M · evidence documented · lane engine, window · milestone D1 · after: DRM-01, CT-08
+
+- **Need:** a jam's best riffs turned into project material.
+- **Decision now:** ADR-0260 d4; ADR-0257 d7.
+- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
+- **Proposed contract:** as the row in §3.
+- **Reuse:** none.
+- **Reject or defer:** none.
+- **Research IDs:** none in the bundle.
+- **Unresolved test (NOT RUN):** as the row in §3.
+- **Cross-check and this plan:** added on 29 November (ADR-0260 d4); its milestone is win's placement, to strike if wrong.
 
 
 ---
