@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The free-curve pool, from the clones seat's panel stack (clones/shaper-curve-edit,
-// tests/adi_shaper_wave_tests.cpp), joined to the ten-stage rack without the panel.
 #include "adi/dsp/adi_shaper.hpp"
 #include <array>
 #include <cmath>
@@ -28,13 +26,19 @@ void ringAndCurve() {
     std::array<float, 64> left, right;
     left.fill(.5f); right.fill(-.25f);
     core.sync(1, false); // quarter of a four-quarter cycle, midway through the rising bend
-    // The panel stack's scope checks stay with the panel (its scope tap is display, not sound).
+    auto* scope = core.shaperScope();
+    scope->select(0, 1);
     core.process(left.data(), right.data(), left.data(), right.data(), left.size());
     require(std::abs(left[0] - .125f) < .0001f && std::abs(right[63] + .0625f) < .0001f,
             "variable-time bent segment is heard on both channels");
+    adi::dsp::AdiShaperScope::Frame f;
+    require(scope->read(f) && std::abs(f.inputMax[128] - .125f) < .00001f &&
+            std::abs(f.outputMax[128] - .03125f) < .0001f && std::abs(f.peakRight - .0625f) < .0001f,
+            "capture separates pre- and post-gain signals under in-place processing");
+    scope->suspend();
     left.fill(1); right.fill(1); core.sync(3, false);
     core.process(left.data(), right.data(), left.data(), right.data(), 64);
-    require(std::abs(left[0] - .25f) < .00002f, "duplicate-X right limit");
+    require(std::abs(left[0] - .25f) < .00002f && !scope->read(f), "duplicate-X right limit and closed scope");
     for (int i = 0; i < 4; ++i) core.set(static_cast<Core::Param>(Bank::firstId - 1 + 2 * i), 0);
     left.fill(1); right.fill(1);
     core.process(left.data(), right.data(), left.data(), right.data(), 64);

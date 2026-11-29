@@ -731,11 +731,11 @@ void panDelayBlend(const std::string& directory, bool crossed) {
             left[0] = block == 0 ? .5f : 0.f;
             right[3] = block == 0 ? -.25f : 0.f;
             path.process(io);
-            const auto& far = crossed ? outR : outL;
+            const auto& delayedChannel = crossed ? outR : outL;
             const auto& nearChannel = crossed ? outL : outR;
             for (int i = 0; i < 64; ++i) {
                 const int frame = 64 * block + i;
-                check(std::abs(far[i] - (frame == range.frames ? .5f : 0.f)) < 1e-6f
+                check(std::abs(delayedChannel[i] - (frame == range.frames ? .5f : 0.f)) < 1e-6f
                       && std::abs(nearChannel[i] - (frame == 3 ? -.25f : 0.f)) < 1e-6f,
                       "the range message reaches the audible delay through the selected canvas");
             }
@@ -1603,6 +1603,7 @@ void combinedDeclarations(DeviceInstance& device) {
     for (int id = 853; id <= 855; ++id) next(id); // Sweep stereo offsets
     for (int id = 877; id <= 912; ++id) next(id); // the Crush hold follower
     for (int id = 865; id <= 876; ++id) next(id); // Crush bias, treble, jitter and prefilter
+    for (int id = 2049; id <= 3078; ++id) next(id); // free points and band trims
     check(ordinal == device.paramCount(), "all combined stage descriptors are accounted for");
     for (int id : {464, 500, 535, 724})
         check(!device.setParam(std::to_string(id), ParamValue::fromNormalized(1.)), "absent Pitch controls reject writes");
@@ -1858,7 +1859,7 @@ void audioTriggerPd() {
 int main() try {
     auto device = open();
     const auto* info = adi::findBuiltin(uid);
-    check(info && info->name == "ADI-Shaper" && device->paramCount() == 772, "device registration");
+    check(info && info->name == "ADI-Shaper" && device->paramCount() == 1802, "device registration");
     for (int id = 727; id <= 753; ++id) {
         const auto* control = device->paramAt(676 + id - 727);
         check(control && control->id == std::to_string(id), "Width follower follows the existing trigger declarations");
@@ -1881,7 +1882,7 @@ int main() try {
         check(descriptor && descriptor->id == std::to_string(id), "room descriptor keeps its saved ID");
     }
     // 855 became the high band's Sweep stereo offset; 860 is still a hole.
-    for (int id : {464, 535, 724, 860, 2049})
+    for (int id : {464, 535, 724, 860, 3079})
         check(!device->setParam(std::to_string(id), ParamValue::fromNormalized(1)), "undeclared ID rejected");
     for (int id = 416; id <= 463; ++id) {
         const auto* desc = device->paramAt(605 + id - 416);

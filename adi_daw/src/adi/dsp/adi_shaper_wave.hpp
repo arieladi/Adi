@@ -88,6 +88,7 @@ public:
         mutable std::array<float,4> heights{};
         AudioMemo* memo = nullptr;
         mutable AudioMemo::Page* page = nullptr;
+        mutable std::uint64_t pageBlock = 0;
         mutable std::array<double,4> coefficients{};
         mutable bool varying = false;
         bool empty() const noexcept { return nodes.empty(); }
@@ -273,8 +274,10 @@ private:
     static float sampled(const View& curve, double x, bool* moving) noexcept {
         const int cell = static_cast<int>(x);
         if (cell != curve.cell) {
-            if (curve.memo && (curve.cell < 0 || (curve.page && curve.page->key != curve.nodes.front().key)))
+            if (curve.memo && (curve.cell < 0 || curve.pageBlock != curve.memo->block)) {
                 curve.page = curve.memo->acquire(curve.nodes.front().key);
+                curve.pageBlock = curve.memo->block;
+            }
             auto read = [&](int xIndex) {
                 if (!curve.page) return geometry(curve,xIndex);
                 auto& valid = curve.page->valid[static_cast<unsigned>(xIndex) >> 6];

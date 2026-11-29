@@ -7,6 +7,8 @@
 #include <memory>
 #include <string_view>
 
+namespace adi::dsp { class AdiShaperScope; }
+
 namespace adi::engine {
 struct MpeOut;
 }
@@ -40,6 +42,7 @@ class NativePdDevice {
     // of crossing the Pd MIDI 1 wire and reconstructing note identities.
     [[nodiscard]] virtual bool usesTypedMidi() const noexcept { return false; }
     virtual void resetTypedMidi() noexcept {}
+    virtual dsp::AdiShaperScope* shaperScope() noexcept { return nullptr; }
     virtual void tempo(double) noexcept {}
     virtual void midi(const engine::MpeOut&) noexcept {}
 };

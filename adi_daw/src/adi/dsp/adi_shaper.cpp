@@ -135,9 +135,12 @@ void sanitizeStereo(const float* inL, const float* inR, float* outL, float* outR
         std::transform(inR, inR + frames, outR, shaper::finiteSample);
     }
 }
-void applyWidth(float width, float& left, float& right) noexcept {
-    if (width == 1.0f) return;
-    const float mid = 0.5f * left + 0.5f * right;
+void applyWidth(float width, float midGain, float& left, float& right) noexcept {
+    if (width == midGain) {
+        if (midGain != 1.f) { left *= midGain; right *= midGain; }
+        return;
+    }
+    const float mid = (0.5f * left + 0.5f * right) * midGain;
     const float side = (0.5f * left - 0.5f * right) * width;
     left = mid + side;
     right = mid - side;
@@ -650,10 +653,11 @@ void AdiShaper::updateTimeRanges() noexcept {
     }
 }
 
-AdiShaper::Gain AdiShaper::gain(Stage kind, float amount, float mix) noexcept {
+AdiShaper::Gain AdiShaper::gain(Stage kind, float amount, const CurveBand& band) noexcept {
+    const float mix = band.blend;
     const float dry = 1.0f - mix;
     if (kind != Stage::Pan) {
-        const float wet = dry + mix * amount;
+        const float wet = dry + band.wetGain * amount;
         return {wet, wet};
     }
     // With graph height on the vertical axis, the top pans left.
@@ -673,11 +677,13 @@ void AdiShaper::updateBand(Stage kind, CurveBand& band) const noexcept {
         band.active = kind != Stage::Sweep || band.type != static_cast<int>(AdiShaperSweep::Mode::Off);
         return;
     }
+    band.wetGain = band.blend * band.trim;
+    band.midGain = band.trim == 1.f ? 1.f : (1.f - band.blend) + band.wetGain;
     const auto neutral = kind == Stage::Pan ? 0.0f : 1.0f;
     for (std::size_t i = 0; i < band.primary.points.size(); ++i)
-        band.heldGains[i] = gain(kind, band.primary.points[i], band.blend);
+        band.heldGains[i] = gain(kind, band.primary.points[i], band);
     band.active = band.followWidth ||
-                  (band.blend != 0.0f && (!band.primary.constant || band.primary.points[0] != neutral));
+                  (band.blend != 0.0f && (!band.primary.constant || band.primary.points[0] != neutral || band.trim != 1.f));
 }
 
 void AdiShaper::updateActivity(StageData& stage) noexcept {
@@ -930,7 +936,17 @@ void AdiShaper::setTrigger(Param id, float value) noexcept {
 
 void AdiShaper::set(Param id, float value) noexcept {
     if (!hasParameter(id) || !std::isfinite(value)) return;
-    if (id >= WaveFirst) {
+    if (id >= VolumeLowTrim && id <= WidthHighTrim) {
+        const Stage kind = id >= WidthLowTrim ? Stage::Width : Stage::Volume;
+        auto& stage = stages_[static_cast<std::size_t>(kind)];
+        auto& band = stage.bands[static_cast<std::size_t>(id - trimParam(kind, Band::Low))];
+        const float limit = static_cast<float>(trimLimitDb(kind));
+        band.trim = std::exp2(std::clamp(value, -limit, limit) / 6.f);
+        updateBand(kind, band);
+        updateActivity(stage);
+        return;
+    }
+    if (id >= WaveFirst && id <= WaveLast) {
         // A point word: the curves are rebuilt at the start of the next process call.
         if (free_) {
             const auto word = static_cast<std::size_t>(id - WaveFirst);
@@ -1281,8 +1297,8 @@ void AdiShaper::render(StageData& stage, const float* inL, const float* inR,
     if constexpr (kind == Stage::Pan) {
         for (std::size_t i = 0; i < stage.bands.size(); ++i) {
             const auto& band = stage.bands[i];
-            if (band.active && band.primary.constant)
-                panHistory_[i].blockTap = panHistory_[i].tap(band.primary.points[0], sampleRate_, true);
+            if (band.active && (band.primary.constant || (band.primary.free && band.primary.free->constant)))
+                panHistory_[i].blockTap = panHistory_[i].tap(band.primary.at(0), sampleRate_, true);
         }
     }
     [[maybe_unused]] std::array<AdiShaperAudioTrigger::Clock, 3> clocks;
@@ -1290,9 +1306,9 @@ void AdiShaper::render(StageData& stage, const float* inL, const float* inR,
         for (std::size_t i = 0; i < clocks.size(); ++i)
             clocks[i] = trigger_.clock(i, stage.bands[i].phase, stage.bands[i].step);
     }
-    auto applyGain = [](Gain g, float& l, float& r) {
+    auto applyGain = [](Gain g, [[maybe_unused]] float midGain, float& l, float& r) {
         if constexpr (kind == Stage::Width) {
-            applyWidth(g.left, l, r);
+            applyWidth(g.left, midGain, l, r);
         } else {
             l *= g.left;
             r *= g.right;
@@ -1311,7 +1327,7 @@ void AdiShaper::render(StageData& stage, const float* inL, const float* inR,
             const float fade = trigger_.fade(index, i);
             if (fade < 1.f) {
                 const float level = std::lerp(previousVolume_[index], band.primary.at(p), fade);
-                applyGain(gain(kind, level, band.blend), l, r);
+                applyGain(gain(kind, level, band), band.midGain, l, r);
                 return;
             }
         }
@@ -1372,13 +1388,13 @@ void AdiShaper::render(StageData& stage, const float* inL, const float* inR,
                     const float sourceL = externalWidth_[index] ? (key.left ? shaper::finiteSample(key.left[i]) : 0.f) : l;
                     const float sourceR = externalWidth_[index] ? (key.right ? shaper::finiteSample(key.right[i]) : 0.f) : r;
                     const float width = 2.f * widthFollowers_[index].apply(sourceL, sourceR, .5f * band.primary.at(p));
-                    applyGain(gain(kind, width, band.blend), l, r);
+                    applyGain(gain(kind, width, band), band.midGain, l, r);
                     return;
                 }
             }
             if constexpr (kind == Stage::Pan) {
                 auto& history = panHistory_[index];
-                if (band.primary.constant) history.process(history.blockTap, l, r);
+                if (band.primary.constant || (band.primary.free && band.primary.free->constant)) history.process(history.blockTap, l, r);
                 else if (!band.primary.stepped()) history.process(history.tap(band.primary.at(p), sampleRate_, false), l, r);
                 else {
                     const double position = band.primary.heldPanAt(p);
@@ -1397,8 +1413,8 @@ void AdiShaper::render(StageData& stage, const float* inL, const float* inR,
                 Gain g;
                 if (band.primary.constant) g = band.heldGains[0];
                 else if (band.primary.stepped()) g = band.heldGains[static_cast<std::size_t>(p >> 61)];
-                else g = gain(kind, band.primary.at(p), band.blend);
-                applyGain(g, l, r);
+                else g = gain(kind, band.primary.at(p), band);
+                applyGain(g, band.midGain, l, r);
             }
         }
     };
@@ -1503,7 +1519,7 @@ bool AdiShaper::renderFixedWidth(StageData& stage, float* left, float* right, st
     std::array<float, 3> widths;
     for (std::size_t i = 0; i < widths.size(); ++i) {
         const auto& band = stage.bands[i];
-        if (band.followWidth || !band.primary.constant) return false;
+        if (band.followWidth || !band.primary.constant || band.midGain != 1.f) return false;
         widths[i] = band.active ? band.heldGains[0].left : 1.0f;
     }
     stage.low.rendered = true;
@@ -1514,7 +1530,7 @@ bool AdiShaper::renderFixedWidth(StageData& stage, float* left, float* right, st
         float sumL = 0.0f, sumR = 0.0f;
         const auto addBand = [&](const std::array<float, 2>& dry, float width) {
             float l = dry[0], r = dry[1];
-            applyWidth(width, l, r);
+            applyWidth(width, 1.f, l, r);
             sumL += l - dry[0];
             sumR += r - dry[1];
         };
@@ -1621,7 +1637,7 @@ bool AdiShaper::recallWave(int slot) noexcept {
 void AdiShaper::refreshFreeCurves() noexcept {
     auto& curves = *free_;
     curves.dirty = false;
-    curves.bank.prepareBlock();
+    curves.bank.prepareBlock(&curves.memo);
     for (const Stage kind : activeStages) {
         auto& stage = stages_[static_cast<std::size_t>(kind)];
         const bool twoLanes = kind >= Stage::Filter && kind != Stage::Drive && kind != Stage::Time;
@@ -1631,7 +1647,7 @@ void AdiShaper::refreshFreeCurves() noexcept {
                 auto& contour = lane == 0 ? band.primary : band.secondary;
                 const auto key = static_cast<std::size_t>(waveCurve(kind, static_cast<Band>(b), lane));
                 auto& view = curves.views[key];
-                view = curves.bank.view(static_cast<int>(key));
+                view = curves.bank.view(static_cast<int>(key), &curves.memo);
                 contour.free = view.empty() || (lane == 1 && !twoLanes) ? nullptr : &view;
                 // Heights 0..1: Width reads 0..2 (natural width at the middle), Pan -1..1.
                 contour.freeScale = lane == 0 && (kind == Stage::Width || kind == Stage::Pan) ? 2.f : 1.f;
@@ -1645,13 +1661,24 @@ void AdiShaper::refreshFreeCurves() noexcept {
 
 void AdiShaper::process(const float* inL, const float* inR, float* outL, float* outR,
                         std::size_t frames) noexcept {
-    process(inL, inR, outL, outR, frames, {});
+    processWithScope(inL, inR, outL, outR, frames, {}, shaperScope());
 }
 
 void AdiShaper::process(const float* inL, const float* inR, float* outL, float* outR,
                         std::size_t frames, KeyInput key) noexcept {
+    processWithScope(inL, inR, outL, outR, frames, key, shaperScope());
+}
+
+void AdiShaper::process(const float* inL, const float* inR, float* outL, float* outR,
+                        std::size_t frames, AdiShaperScope* scope) noexcept {
+    processWithScope(inL, inR, outL, outR, frames, {}, scope ? scope : shaperScope());
+}
+
+void AdiShaper::processWithScope(const float* inL, const float* inR, float* outL, float* outR,
+                                 std::size_t frames, KeyInput key, AdiShaperScope* scope) noexcept {
     if (!frames) return;
     if (free_ && free_->dirty) refreshFreeCurves();
+    else if (free_) free_->memo.beginBlock(nullptr);
     if (notePending_) {
         notePending_ = false;
         restartNoteBands();
@@ -1659,8 +1686,15 @@ void AdiShaper::process(const float* inL, const float* inR, float* outL, float* 
     // Replace a bad upstream sample before it reaches any recursive or delayed
     // stage. A finite sample, including signed zero, is passed through intact.
     sanitizeStereo(inL, inR, outL, outR, frames);
+    const int selected = scope ? scope->selection() : -1;
+    const bool capture = selected >= 0 && static_cast<std::size_t>(selected / 3) < stages_.size();
+    if (capture) {
+        const auto& band = stages_[static_cast<std::size_t>(selected / 3)].bands[static_cast<std::size_t>(selected % 3)];
+        scope->begin(selected, outL, outR, frames, band.phase, band.step, sampleRate_);
+    }
     if (!trigger_.latency()) {
         processStages(outL, outR, frames, key);
+        if (capture) scope->end(outL, outR, frames);
         return;
     }
     std::size_t start = 0;
@@ -1678,6 +1712,7 @@ void AdiShaper::process(const float* inL, const float* inR, float* outL, float* 
         start = i;
     }
     processStages(outL + start, outR + start, frames - start, key.advanced(start));
+    if (capture) scope->end(outL, outR, frames);
 }
 
 void AdiShaper::processStages(float* outL, float* outR, std::size_t frames, KeyInput key) noexcept {

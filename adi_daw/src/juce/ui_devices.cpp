@@ -1604,9 +1604,9 @@ void DevicePanelView::present(const DevicePanelData &d) {
     const bool swapVisible = !strip.folded(id) && canHotSwap();
     if (hotSwapButton.isVisible() != swapVisible)
         resized();
-    // Only a plug-in has a window of its own (parity-7.5 row 1).
-    if (wrench.isVisible() != (d.plugin && !strip.folded(id))) {
-        wrench.setVisible(d.plugin && !strip.folded(id));
+    const bool showWrench = !strip.folded(id) && (d.plugin || d.uid == "org.adidaw.builtin.adi-shaper");
+    if (wrench.isVisible() != showWrench) {
+        wrench.setVisible(showWrench);
         resized();
     }
     // Native EQ uses its declared stable band/section metadata, not the ordinary
@@ -1728,7 +1728,7 @@ void DevicePanelView::layoutTitle(bool isFolded) {
     enabled.setBounds(2, 1, 16, 15);
     title.setVisible(!isFolded);
     configureButton.setVisible(!mixCard_ && !isFolded && !eqPresentation());
-    wrench.setVisible(!isFolded && data != nullptr && data->plugin);
+    wrench.setVisible(!isFolded && data != nullptr && (data->plugin || data->uid == "org.adidaw.builtin.adi-shaper"));
     hotSwapButton.setVisible(!isFolded && canHotSwap());
     // Live's order (manual 23.3's figure): the activator, the fold switch, the wrench, the name.
     const int nameLeft = wrench.isVisible() ? 50 : 32;

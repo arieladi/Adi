@@ -9,6 +9,7 @@
 #include "juce/builtin_samples.hpp"
 #include <map>
 #if ADI_WITH_PD
+#include "adi/dsp/adi_shaper_scope.hpp"
 #include "adi/pd_builtins/native_devices.hpp"
 #include "adi/pd_builtins/sample_bridge.hpp"
 #include "adi/sampler_declarations.hpp"
@@ -36,7 +37,7 @@ std::unique_ptr<NativePdDevice> nativeFor(const BuiltinInfo& info) {
     }
     return makeNativePdDevice(builtinCanvas(info.uid), info.inputs, 2);
 }
-class BuiltinDevice final:public DeviceInstance {
+class BuiltinDevice final:public DeviceInstance,public dsp::AdiShaperScopeSource {
 public:
     BuiltinDevice(const BuiltinInfo& info,const rows::PluginRef& reference)
         :info_(info),declarations_(parsePdDeclarations(builtinDeclarations(info.uid))),
@@ -71,6 +72,10 @@ public:
         return info_.instrument?engine::EventFlow::Consume:engine::EventFlow::Through;
     }
     bool wantsDeviceTransport()const noexcept override{return info_.usesTransportPosition;}
+    dsp::AdiShaperScope* shaperScope() noexcept override { return native_->shaperScope(); }
+    std::uint64_t shaperParameterRevision() const noexcept override {
+        return parameterRevision_.load(std::memory_order_acquire);
+    }
     bool loaded()const noexcept override{return native_!=nullptr;}
     std::int32_t paramCount()const noexcept override{return static_cast<std::int32_t>(descriptors_.size());}
     const ParamDescriptor* paramAt(std::int32_t index)const noexcept override {

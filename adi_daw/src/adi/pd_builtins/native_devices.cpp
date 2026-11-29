@@ -242,6 +242,10 @@ template <class Core> using PositionHandler = void (*)(Core&, const engine::Node
 
 template <class Core> class NativeDevice final : public NativePdDevice {
   public:
+    dsp::AdiShaperScope* shaperScope() noexcept override {
+        if constexpr (requires { core_.shaperScope(); }) return core_.shaperScope();
+        return nullptr;
+    }
     NativeDevice(int inputs, PositionHandler<Core> position) : inputs_(inputs), position_(position) {}
     void prepare(double sampleRate, int maxFrames) override {
         capacity_ = static_cast<std::size_t>(std::max(1, maxFrames));

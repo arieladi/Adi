@@ -405,9 +405,9 @@ void panDelayRange() {
         rack.set(Shaper::PanHighDelayRange, 3.f);
         constexpr std::size_t marker = 16381;
         std::vector<float> left(marker + 16384), right(left.size());
-        auto& far = row.pan > 0.f ? right : left;
+        auto& delayedChannel = row.pan > 0.f ? right : left;
         auto& nearChannel = row.pan > 0.f ? left : right;
-        far[marker] = -.625f;
+        delayedChannel[marker] = -.625f;
         nearChannel[marker + 19] = .375f;
         for (std::size_t first = 0; first < left.size(); first += 733) {
             const auto count = std::min<std::size_t>(733, left.size() - first);
@@ -415,7 +415,7 @@ void panDelayRange() {
         }
         bool aligned = true;
         for (std::size_t i = 0; i < left.size(); ++i) {
-            aligned &= near(far[i], i == marker + row.age ? -.625f : 0.f)
+            aligned &= near(delayedChannel[i], i == marker + row.age ? -.625f : 0.f)
                     && near(nearChannel[i], i == marker + 19 ? .375f : 0.f);
         }
         check(aligned, "per-band Pan range scales the far delay and drains cleanly beyond a history wrap");
@@ -530,15 +530,15 @@ void panDelayBlend() {
         shaper.set(Shaper::PanHighDelayBlend, 0.f);
         shaper.set(Shaper::PanLowDelayBlend, 0.f);
         std::array<float, 160> l{}, r{};
-        auto& far = reading.pan < 0.f ? l : r;
-        far[19] = -.5f;
+        auto& delayedChannel = reading.pan < 0.f ? l : r;
+        delayedChannel[19] = -.5f;
         shaper.process(l.data(), r.data(), l.data(), r.data(), 31);
         shaper.process(l.data()+31, r.data()+31, l.data()+31, r.data()+31, l.size()-31);
         bool matches = true;
         for (std::size_t i = 0; i < l.size(); ++i) {
             const float expected = i == 19 ? -.5f * reading.direct :
                                    i == 19+reading.age ? -.5f * reading.tailGain : 0.f;
-            matches &= near(far[i], expected);
+            matches &= near(delayedChannel[i], expected);
         }
         check(matches, "stationary Pan delay scales across rates and survives an uneven callback edge");
     }
@@ -2820,11 +2820,172 @@ void holdFollowerOracle(bool split, bool on, bool fullBase, unsigned sourceMask 
         if (split) check(excursion[0] > .1 && excursion[2] > .1, "low Add and high Multiply both move the split fixture");
     }
 }
+void bandTrims() {
+    constexpr std::array sets{std::array{.375f,.25f}, std::array{-.25f,.5f}};
+    constexpr double octaveDb = 6.0;
+    for (auto stage : {Stage::Volume, Stage::Width}) {
+        Shaper rack;
+        flat(rack, stage, Band::Mid, stage == Stage::Volume ? 25.f : 0.f);
+        for (double u : {0.,.25,.5,.75,1.}) {
+            const double gain = std::exp2((u-.5) * (stage == Stage::Volume ? 8. : 4.));
+            rack.set(Shaper::trimParam(stage,Band::Mid), static_cast<float>((2*u-1)*Shaper::trimLimitDb(stage)));
+            for (float mix : {0.f,50.f,100.f}) for (float master : {0.f,50.f,100.f}) {
+                rack.set(Shaper::MasterMix,master);
+                rack.set(Shaper::bandParam(stage,Band::Mid,Shaper::Mix),mix);
+                for (const auto& input : sets) {
+                    const auto out = one(rack,input[0],input[1]);
+                    for (std::size_t ch=0;ch<2;++ch) {
+                        const double wet = stage == Stage::Volume ? input[ch]*.25 : (input[0]+input[1])*.5;
+                        const double expected = input[ch] + master*mix*.0001*(gain*wet-input[ch]);
+                        check(near(out[ch],expected), "band trim applies to wet signal before both mixes");
+                    }
+                }
+            }
+        }
+        // A neutral contour with a non-unity trim remains audible. With
+        // unity trim, the flat full-band stage keeps samples bit-exact.
+        flat(rack,stage,Band::Mid,100);
+        for (float db : {0.f,static_cast<float>(octaveDb)}) {
+            rack.set(Shaper::trimParam(stage,Band::Mid),db);
+            const auto out=one(rack,-.375f,.3125f);
+            const float g=db==0.f ? 1.f : 2.f;
+            check(out[0]==-.375f*g && out[1]==.3125f*g,"flat contour still applies active trim");
+        }
+    }
+    using Bank = adi::dsp::AdiShaperWaveBank;
+    for (auto stage : {Stage::Volume, Stage::Width}) {
+        Shaper rack;
+        const auto key = Bank::key(static_cast<int>(stage),1,0);
+        const Bank::Point start{0.f,1.f,0.f,Bank::Shape::Hold};
+        const Bank::Point half{.5f,0.f,0.f,Bank::Shape::Hold};
+        const auto put = [&](int slot, Bank::Point p) {
+            const int index = Bank::firstId - 1 + 2*slot;
+            rack.set(static_cast<Shaper::Param>(index),static_cast<float>(Bank::address(key,p)));
+            rack.set(static_cast<Shaper::Param>(index+1),static_cast<float>(Bank::value(p)));
+        };
+        put(0,start);
+        rack.set(Shaper::trimParam(stage,Band::Mid),static_cast<float>(octaveDb));
+        rack.set(Shaper::bandParam(stage,Band::Mid,Shaper::Mix),50);
+        for (const bool twoPoints : {false,true}) {
+            if (twoPoints) put(1,half);
+            for (const double phase : {.25,.75}) {
+                rack.sync(phase*4);
+                const bool high = !twoPoints || phase < .5;
+                const auto out=one(rack);
+                const double wetL = stage==Stage::Volume ? (high ? .375 : 0) : .3125 + (high ? .125 : 0);
+                const double wetR = stage==Stage::Volume ? (high ? .25 : 0) : .3125 - (high ? .125 : 0);
+                check(near(out[0],.1875+wetL) && near(out[1],.125+wetR),
+                      "constant and changing drawn curves use the same trim and dry signal");
+            }
+        }
+    }
+    // Compare neutral trimmed bands to the existing per-band volume law for
+    // every layout. Each channel contains independent highs and transients.
+    for (auto stage : {Stage::Volume,Stage::Width}) for (int layout=0;layout<=3;++layout) {
+        Shaper rack, expected;
+        rack.set(stage==Stage::Volume ? Shaper::VolumeBands : Shaper::WidthBands,static_cast<float>(layout));
+        expected.set(Shaper::VolumeBands,static_cast<float>(layout));
+        for (auto band : {Band::Low,Band::Mid,Band::High}) {
+            constexpr std::array gains{.25f,.75f,.5f};
+            const float g=gains[static_cast<std::size_t>(band)];
+            rack.set(Shaper::trimParam(stage,band),static_cast<float>(octaveDb*std::log2(g)));
+            flat(expected,Stage::Volume,band,100.f*g);
+        }
+        for (int i=0;i<512;++i) {
+            const float l=static_cast<float>(std::sin(i*.09))+(i==11 ? .5f : 0.f);
+            const float r=static_cast<float>(std::cos(i*.57))-(i==19 ? .3f : 0.f);
+            const auto wet=one(rack,l,r), ref=one(expected,l,r);
+            check(near(wet[0],ref[0]) && near(wet[1],ref[1]),"trims select only participating bands");
+        }
+    }
+}
+
+void drawnPanAndSplitWidth() {
+    using Bank = adi::dsp::AdiShaperWaveBank;
+    const auto setPoint = [](Shaper& rack, Stage stage, Band band, float height) {
+        const auto slot = static_cast<int>(band);
+        const auto key = Bank::key(static_cast<int>(stage), slot, 0);
+        const Bank::Point point{0.f, height, 0.f, Bank::Shape::Hold};
+        const int id = Bank::firstId - 1 + 2 * slot;
+        rack.set(static_cast<Shaper::Param>(id), static_cast<float>(Bank::address(key, point)));
+        rack.set(static_cast<Shaper::Param>(id + 1), static_cast<float>(Bank::value(point)));
+    };
+    Shaper pan;
+    setPoint(pan, Stage::Pan, Band::Mid, .25f);
+    pan.set(Shaper::PanMidDelayBlend, 100.f);
+    std::array<float, 64> left{}, right{};
+    left[2] = .5f;
+    right[7] = -.25f;
+    pan.process(left.data(), right.data(), left.data(), right.data(), left.size());
+    for (std::size_t i = 0; i < left.size(); ++i)
+        check(left[i] == (i == 23 ? .5f : 0.f) && right[i] == (i == 7 ? -.25f : 0.f),
+              "a drawn Pan contour uses the selected far-ear delay");
+
+    Shaper width;
+    width.set(Shaper::WidthBands, 3);
+    for (auto band : {Band::Low, Band::Mid, Band::High})
+        setPoint(width, Stage::Width, band, 0.f);
+    left.fill(0.f);
+    right.fill(0.f);
+    left[2] = .5f;
+    right[7] = -.25f;
+    width.process(left.data(), right.data(), left.data(), right.data(), left.size());
+    for (std::size_t i = 0; i < left.size(); ++i) {
+        const float mid = i == 2 ? .25f : i == 7 ? -.125f : 0.f;
+        check(near(left[i], mid) && near(right[i], mid),
+              "three drawn Width bands apply their mono curves over unchanged legacy controls");
+    }
+}
+
+void continuousPointEdits() {
+    using Bank = adi::dsp::AdiShaperWaveBank;
+    constexpr int key = Bank::key(0, 1, 0);
+    constexpr auto corner = Bank::Shape::SourceCorner;
+    std::array<Bank::Point, 5> points{{{0.f,.25f,-1.f,corner}, {.17f,.82f,1.f,corner},
+        {.43f,.12f,0.f,corner}, {.69f,.71f,-1.f,corner}, {.88f,.38f,-1.f,corner}}};
+    auto write = [&](Bank& bank) {
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            const int id = Bank::firstId + 2 * static_cast<int>(i);
+            bank.set(id, static_cast<float>(Bank::address(key, points[i])));
+            bank.set(id+1, static_cast<float>(Bank::value(points[i])));
+        }
+    };
+    Bank bank;
+    auto memo = std::make_unique<Bank::AudioMemo>();
+    for (int edit = 0; edit < 64; ++edit) {
+        points[1].y = static_cast<float>((37 * edit) % 61) / 60.f;
+        if (edit == 16) points[4].x = points[3].x;
+        if (edit == 20) points[4].y = points[3].y;
+        if (edit == 24) points[4].y = 1.f;
+        if (edit == 32) for (auto& point : points) point.y = .375f;
+        if (edit == 48) points[4].x = .88f;
+        write(bank);
+        bank.prepareBlock(memo.get());
+        Bank rebuilt;
+        write(rebuilt);
+        rebuilt.prepareBlock();
+        const auto actual = bank.view(key, memo.get()), expected = rebuilt.view(key);
+        std::uint64_t phase = static_cast<std::uint64_t>(edit) << 56;
+        for (int frame = 0; frame < 256; ++frame, phase += 0x104321123456789ULL) {
+            bool moving = false, expectedMoving = false;
+            const auto a = Bank::at(actual, phase, &moving), b = Bank::at(expected, phase, &expectedMoving);
+            if (std::bit_cast<std::uint32_t>(a) != std::bit_cast<std::uint32_t>(b) || moving != expectedMoving) {
+                check(false, "continuous edits match a fully rebuilt uncached contour at every sample");
+                return;
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     filterStereoOffsets();
     endpoints();
+    bandTrims();
+    drawnPanAndSplitWidth();
+    continuousPointEdits();
+
     sweepStereoOffsets();
     balanceSweep();
     stereoPanTransfer();

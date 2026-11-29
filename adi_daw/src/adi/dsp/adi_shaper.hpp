@@ -8,6 +8,7 @@
 #include "adi/dsp/adi_shaper_reverb.hpp"
 #include "adi/dsp/adi_shaper_follower.hpp"
 #include "adi/dsp/adi_shaper_follower_filter.hpp"
+#include "adi/dsp/adi_shaper_scope.hpp"
 #include "adi/dsp/adi_shaper_sweep.hpp"
 #include "adi/dsp/adi_shaper_time.hpp"
 #include "adi/dsp/adi_shaper_wave.hpp"
@@ -76,14 +77,19 @@ class AdiShaper {
                  DriveLowPower, DriveMidPower, DriveHighPower,
                  DriveLowFold, DriveMidFold, DriveHighFold,
                  // The free curves' point pool: two words per point (AdiShaperWaveBank).
-                 WaveFirst = AdiShaperWaveBank::firstId - 1, WaveLast = AdiShaperWaveBank::lastId - 1, Count };
+                 WaveFirst = AdiShaperWaveBank::firstId - 1, WaveLast = AdiShaperWaveBank::lastId - 1,
+                 VolumeLowTrim, VolumeMidTrim, VolumeHighTrim, WidthLowTrim, WidthMidTrim, WidthHighTrim, Count };
     using StageRanks = std::array<std::uint8_t, stageSlots>;
+    enum class Band { Low, Mid, High };
+    static constexpr double trimLimitDb(Stage stage) noexcept { return stage == Stage::Width ? 12.0 : 24.0; }
+    static constexpr Param trimParam(Stage stage, Band band) noexcept {
+        return static_cast<Param>((stage == Stage::Width ? WidthLowTrim : VolumeLowTrim) + static_cast<int>(band));
+    }
     using StageOrder = std::array<Stage, stageCount>;
     static constexpr Param orderParam(Stage stage) noexcept {
         return static_cast<Param>(VolumeOrder + static_cast<int>(stage));
     }
     [[nodiscard]] static StageOrder orderFor(const StageRanks& ranks) noexcept;
-    enum class Band { Low, Mid, High };
     enum FollowerControl { FollowerOn, FollowerMode, FollowerAmount, FollowerDepth, FollowerOffset,
                            FollowerThreshold, FollowerAttack, FollowerHold, FollowerRelease };
     static constexpr Param followerParam(Band band, FollowerControl control) noexcept {
@@ -149,7 +155,7 @@ class AdiShaper {
             || (id >= PanLowDelayBlend && id <= PanHighDelayBlend)
             || (id >= PanLowTransfer && id <= PanHighGainLaw)
             || (id >= DriveLowRounded && id <= DriveHighFold)
-            || (id >= WaveFirst && id <= WaveLast);
+            || (id >= WaveFirst && id <= WidthHighTrim);
     }
     // The free curve of a stage's band: lane 0 is the primary contour, lane 1
     // the secondary. A curve with any point replaces that contour's eight points.
@@ -211,6 +217,9 @@ class AdiShaper {
                  std::size_t frames) noexcept;
     void process(const float* inL, const float* inR, float* outL, float* outR,
                  std::size_t frames, KeyInput key) noexcept;
+    void process(const float* inL, const float* inR, float* outL, float* outR,
+                 std::size_t frames, AdiShaperScope* scope) noexcept;
+    AdiShaperScope* shaperScope() noexcept { return free_ ? &free_->scope : nullptr; }
     [[nodiscard]] int latency() const noexcept {
         return trigger_.latency() + (stages_[static_cast<std::size_t>(Stage::Drive)].enabled ? AdiShaperDrive::latencySamples : 0);
     }
@@ -235,6 +244,7 @@ class AdiShaper {
         std::uint64_t phase = 0, step = 0;
         double beats = 4.0, hz = 1.0;
         float mix = 1.0f, blend = 1.0f, returnDry = 0.0f, returnWet = 1.0f;
+        float trim = 1.0f, wetGain = 1.0f, midGain = 1.0f;
         int type = 0;
         bool hertz = false, active = false, followWidth = false;
         // Restart by note: a synced band counts its cycles from the note's song position.
@@ -316,7 +326,7 @@ class AdiShaper {
     };
     std::array<PanHistory, 3> panHistory_;
     struct ReverbSettings { float size = .5f, decay = 1.f, predelay = 0.f; bool gate = false; };
-    static Gain gain(Stage kind, float amount, float mix) noexcept;
+    static Gain gain(Stage kind, float amount, const CurveBand& band) noexcept;
     void updateBand(Stage kind, CurveBand& band) const noexcept;
     void updateActivity(StageData& stage) noexcept;
     void updateStage(Stage kind) noexcept;
@@ -334,6 +344,8 @@ class AdiShaper {
     void updateTimeRanges() noexcept;
     void restart(Stage kind) noexcept;
     void resetKernels(Stage kind) noexcept;
+    void processWithScope(const float* inL, const float* inR, float* outL, float* outR,
+                          std::size_t frames, KeyInput key, AdiShaperScope* scope) noexcept;
     void processStages(float* outL, float* outR, std::size_t frames, KeyInput key) noexcept;
     void setTrigger(Param id, float value) noexcept;
     template <Stage kind, bool moving, bool triggered = false> void render(StageData& stage, const float* inL, const float* inR,
@@ -343,10 +355,11 @@ class AdiShaper {
         std::size_t count = 0;
         std::array<AdiShaperWaveBank::Point, AdiShaperWaveBank::slots> points{};
     };
-    // Heap-held (about 140 KiB): the point pool, the words it was given, one
-    // view per curve and the nine held shapes. Allocated with the rack.
+    // The point pool, held waves, evaluator pages and scope are allocated with the rack.
     struct FreeCurves {
         AdiShaperWaveBank bank;
+        AdiShaperWaveBank::AudioMemo memo;
+        AdiShaperScope scope;
         std::array<int, 2 * AdiShaperWaveBank::slots> words{};
         std::array<AdiShaperWaveBank::View, AdiShaperWaveBank::curves> views{};
         std::array<HeldWave, waveSlots> held{};
