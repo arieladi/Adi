@@ -472,6 +472,7 @@ add_library(adi_core STATIC
     src/adi/engine/param_automation.cpp
     src/adi/engine/play_quantize.cpp
     src/adi/engine/param_ops.cpp
+    src/adi/plugin_editor_save.cpp
     src/adi/engine/param_edits.cpp
     src/adi/engine/mpe_input.cpp
     src/adi/engine/mpe_output.cpp

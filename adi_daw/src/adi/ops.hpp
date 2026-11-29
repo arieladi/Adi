@@ -342,6 +342,8 @@ public:
                                std::span<const std::size_t> groupEnds, const CommitOptions& = {});
     CommitResult commitCaptured(std::span<const OpRequest>, const AppliedSource&,
                                const CommitOptions&, const OpTransactionInputs&);
+    CommitResult commitGroupedCaptured(std::span<const OpRequest>, std::span<const std::size_t> groupEnds,
+                                      const AppliedSource&, const CommitOptions&, const OpTransactionInputs&);
     CommitResult commit(const OpRequest& one) { return commit({&one, 1}); }
 
     /// Ops in the log, newest first. For audit and for tests.

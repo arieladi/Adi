@@ -564,7 +564,8 @@ class AdiRootComponent final : public juce::Component,
         if (recordingHoldsHistory())
             return false;
         const bool held = editsHeld && editsHeld();
-        return redo ? submitter_.canRedo() && !held : submitter_.canUndo() || held;
+        return redo ? submitter_.canRedo() && !held
+                    : submitter_.canUndo() || held || (pluginEditorStateHeld && pluginEditorStateHeld());
     }
     // What Live's Edit menu shows: "Undo" and the step's own label, or "Nothing to Undo" with no
     // step (Live 12's menu, the director's LK-02 capture; Readings M1-16a); the same for Redo.
@@ -794,8 +795,12 @@ class AdiRootComponent final : public juce::Component,
         // Whether the plug-in says its editor can be resized: its window then is, from its edges and
         // corner, and the plug-in is asked for each size (SC-328).
         bool resizable = false;
+        // A successful window runs this once after editor teardown. A refused install
+        // calls it with false to release the opening state without publishing an edit.
+        std::function<void(bool opened)> onClose;
     };
     std::function<PluginEditorView(std::int64_t device, std::string &error)> pluginEditor;
+    std::function<bool()> pluginEditorStateHeld;
     FloatingHost *pluginHost = nullptr;
     bool openPluginWindow(std::int64_t device);
     bool togglePluginWindow(std::int64_t device, bool several);
@@ -1202,6 +1207,7 @@ class AdiRootComponent final : public juce::Component,
     std::optional<SnapshotReader> reader_;
     std::uint64_t generation_ = 0;
     bool pluginWindowsShown_ = true;
+    bool openingPluginWindow_ = false;
     std::int64_t autoOpen_ = 0; // a plug-in added, its window to open (WIN-03)
     int autoOpenFrames_ = 0;
     bool vblankFrame_ = false; // the frame running is the window's vblank clock's (A28)

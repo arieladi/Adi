@@ -237,9 +237,14 @@ bool installOpResources(Store& store, std::span<const OpRequest> requests,
     try {
         std::set<std::string> referenced, seen;
         std::vector<const OpStateBlob*> missing;
-        for (const auto& request : requests)
-            if (request.opType == "device.loadState" && request.payload.contains("hash") && request.payload.at("hash").is_string())
-                referenced.insert(request.payload.at("hash").get<std::string>());
+        for (const auto& request : requests) {
+            if (request.opType != "device.loadState") continue;
+            for (const auto* key : {"hash", "undoLiveHash"}) {
+                const auto field = request.payload.find(key);
+                if (field != request.payload.end() && field->is_string())
+                    referenced.insert(field->get<std::string>());
+            }
+        }
         for (const auto& blob : inputs.stateBlobs) {
             if (blob.hash.size() != 64 || !std::all_of(blob.hash.begin(), blob.hash.end(), [](char ch) {
                     return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'); }) ||

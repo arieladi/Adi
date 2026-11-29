@@ -159,6 +159,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     // Save, Export and Quit keep stored state for an unreadable plug-in and
     // mark it stale. A hard storage failure is reported separately in error().
     bool capturePluginState(std::optional<std::int64_t> deviceId = {});
+    bool beginPluginEditorState(std::int64_t deviceId);
+    bool endPluginEditorState(std::int64_t deviceId);
+    void abandonPluginEditorState(std::int64_t deviceId) noexcept;
+    [[nodiscard]] bool hasPluginEditorState(std::optional<std::int64_t> deviceId = {}) const noexcept;
     const std::string &pluginStateWarning() const noexcept { return pluginStateWarning_; }
     // Stopped export holds the owner gate while awaiting Stop. Wait for the
     // driver's acknowledgement before capturing the device state and pinning.
@@ -501,7 +505,16 @@ class ProjectDocument final : public engine::BlockProcessor {
     // The clock the capture's timers run on: steady milliseconds, the same for the timer's drain
     // and for a gesture, so a gesture's quiet timer and its End agree.
     static std::int64_t captureNowMs() noexcept;
-    bool capturePluginStateImpl(std::optional<std::int64_t> deviceId, bool bestEffort);
+    bool capturePluginStateImpl(std::optional<std::int64_t> deviceId, bool bestEffort,
+                                std::vector<engine::ParamOps::PluginEditorState>* fileEditors = nullptr,
+                                engine::ParamOps::EditorCapture = engine::ParamOps::EditorCapture::Settle);
+    bool settlePluginEditors();
+    std::unique_ptr<device::DeviceInstance> clonePluginEditorDevice(std::int64_t deviceId, std::string &error);
+    bool saveOpenPluginEditorStates(std::span<const engine::ParamOps::PluginEditorState>);
+    bool recoverOpenPluginEditorStates();
+    void clearOpenPluginEditorSave(std::int64_t);
+    StoreFileResult prepareFileSaveWithOpenEditors(const std::filesystem::path&, StoreSaveKind, StoreFileSave&,
+        StoreFileCollision, const media::FileIdentity*, StoreCopyPolicy = StoreCopyPolicy::share);
     bool markStalePluginStates(std::span<const std::int64_t> stale, bool complete);
     // What the drain and a gesture both do with the requests the capture appended: the state
     // blobs first (ADR-0142), then ONE transaction, then the session follows. Nothing appended

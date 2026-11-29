@@ -12,6 +12,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/media/blake3.hpp"
+#include "adi/plugin_editor_save.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include <SQLiteCpp/Backup.h>
@@ -1121,8 +1122,11 @@ std::shared_ptr<const PinnedProject> PinnedProject::capture(Store& live) {
             if (backup.executeStep() != SQLITE_DONE)
                 throw std::runtime_error("the song could not be copied for the export");
         }
-        // A rollback journal: the copy is only read, and leaves no WAL beside it.
+        // Use a rollback journal so the detached render leaves no WAL beside it.
         (void)copy.execAndGet("PRAGMA journal_mode=DELETE");
+        SQLite::Transaction transaction(copy);
+        plugin_editor_save::materialize(copy);
+        transaction.commit();
     }
     return pinned;
 }

@@ -11,9 +11,11 @@
 #include "adi/render/host_dispatch.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/history.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/ops.hpp"
+#include "adi/plugin_editor_save.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -130,6 +132,7 @@ struct Probe {
     std::atomic<std::int64_t> stateBytes{0}, peakBytes{0};
     std::atomic<bool> exportOnLiveThread{false}, liveOffLiveThread{false};
     std::thread::id liveThread = std::this_thread::get_id();
+    bool gainFromState = false;
 };
 struct Delay : device::DeviceInstance {
     Probe& probe;
@@ -162,13 +165,14 @@ struct Delay : device::DeviceInstance {
         const bool live = std::this_thread::get_id() == probe.liveThread;
         if (exporting && live) probe.exportOnLiveThread = true;
         if (!exporting && !live) probe.liveOffLiveThread = true;
+        const double gain = probe.gainFromState && held.size() == 1 ? held.front() * 0.25 : 1.0;
         for (int i = 0; i < io.frames; ++i) {
             for (int c = 0; c < io.channels; ++c) {
                 const auto channel = static_cast<std::size_t>(c);
                 const auto index = static_cast<std::size_t>(io.blockOffset+i);
                 const double x = io.wide() ? io.in64[c][index] : static_cast<double>(io.in[c][index]);
                 const double y = ring[channel][static_cast<std::size_t>((at+256-77)%256)];
-                ring[channel][static_cast<std::size_t>(at)] = x;
+                ring[channel][static_cast<std::size_t>(at)] = x * gain;
                 if (io.wide()) io.out64[c][index] = y;
                 else io.out[c][index] = static_cast<float>(y);
             }
@@ -272,6 +276,39 @@ void staleCopies() {
     held.reset();
     second.reset();
     check(f.clean(), "both exports' copies are removed when they end");
+}
+
+void openEditorState() {
+    Fixture f;
+    f.effect();
+    f.state(1, 1);
+    auto& db = f.store->db();
+    db.exec("INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(1,'level',0.25)");
+    const auto originalHash = db.execAndGet("SELECT state_hash FROM plugin_state WHERE device_id=1").getString();
+    const auto originalHead = head(*f.store);
+    const auto originalOps = OpJournal(*f.store).count();
+    const engine::ParamOps::PluginEditorState pending{
+        1, {{{"level", 0.25}}, {{"state", {std::byte{1}}}}},
+           {{{"level", 0.75}}, {{"state", {std::byte{2}}}}}};
+    const auto capture = plugin_editor_save::prepare(*f.store, std::span(&pending, 1));
+    const auto saved = History(*f.store).takeSnapshot("Open editor", 100, 0, false, {}, &capture);
+    if (!saved.ok) throw std::runtime_error(saved.error);
+    auto pinned = PinnedProject::capture(*f.store);
+    {
+        SQLite::Database snapshot(media::pathUtf8(pinned->path()), SQLite::OPEN_READONLY);
+        check(snapshot.execAndGet("SELECT normalized_value FROM plugin_params WHERE device_id=1").getDouble() == 0.75 &&
+              plugin_editor_save::hasSnapshot(snapshot, saved.id),
+              "the private render uses the open editor's mirror and preserves its named snapshot");
+    }
+    Probe probe;
+    probe.gainFromState = true;
+    const auto result = renderWav(f.job("open-editor", pinned->path()), loaderFor(probe));
+    check(matches(read(result, 866), 137, 0.5), "offline audio uses the open editor's current opaque chunk");
+    check(head(*f.store) == originalHead && OpJournal(*f.store).count() == originalOps &&
+          db.execAndGet("SELECT state_hash FROM plugin_state WHERE device_id=1").getString() == originalHash &&
+          db.execAndGet("SELECT normalized_value FROM plugin_params WHERE device_id=1").getDouble() == 0.25 &&
+          db.execAndGet("SELECT count(*) FROM session_state WHERE key='devices.saved_open_editor.1'").getInt() == 1,
+          "render preparation leaves the source editor pending with its original Undo history and saved baseline");
 }
 
 // A plug-in that plays but cannot be loaded a second time is named.
@@ -524,6 +561,7 @@ int main() {
     try {
         editDuringExport();
         staleCopies();
+        openEditorState();
         secondInstance();
         stateRestoreOutOfMemory();
         twoEngines();

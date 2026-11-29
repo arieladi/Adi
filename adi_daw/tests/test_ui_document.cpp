@@ -2,6 +2,7 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/automation_lanes.hpp"
 #include "adi/controller_lanes.hpp"
+#include "adi/digest.hpp"
 #include "adi/blob.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/clip_commands.hpp"
@@ -21,6 +22,7 @@
 #include "adi/ui/arrangement_geometry.hpp"
 #include "adi/ui/automation_mode.hpp"
 #include "knobs_device.hpp"
+#include "plugin_window_undo_fixture.hpp"
 #include "temp_directory.hpp"
 #include "return_project_fixture.hpp"
 #include "scoped_environment.hpp"
@@ -32,6 +34,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -217,7 +220,7 @@ class SurfaceKnobs : public device::DeviceInstance {
     engine::EventFlow flow_;
 };
 
-class SilentStateKnobs final : public SurfaceKnobs {
+class SilentStateKnobs : public SurfaceKnobs {
   public:
     explicit SilentStateKnobs(std::string cutoffId = "cutoff")
         : SurfaceKnobs(0, engine::EventFlow::Through, std::move(cutoffId)) {}
@@ -241,6 +244,10 @@ class SilentStateKnobs final : public SurfaceKnobs {
         controls.setParam(paramAt(index)->id, device::ParamValue::fromNormalized(value));
         broadcastParam(index, engine::ParamEventKind::Value, value);
     }
+    void nativeDrag(double value, std::int32_t index = 1) {
+        nativeDragWithoutEnd(value, index);
+        broadcastParam(index, engine::ParamEventKind::End, value);
+    }
     void signalChangedState() {
         const auto announced = beginStateSignal();
         ++epoch_;
@@ -250,6 +257,28 @@ class SilentStateKnobs final : public SurfaceKnobs {
     mutable std::function<void()> onSave;
   private:
     std::uint64_t epoch_ = 0;
+};
+
+class WindowStateKnobs final : public SilentStateKnobs {
+  public:
+    std::vector<std::uint8_t> saveState(const std::string &role) const override {
+        auto bytes = SilentStateKnobs::saveState(role);
+        if (!bytes.empty()) {
+            const auto value = getParam(paramAt(1)->id).normalized;
+            const auto scalar = std::bit_cast<Scalar>(value);
+            bytes.insert(bytes.end(), scalar.begin(), scalar.end());
+        }
+        return bytes;
+    }
+    bool loadState(const std::string &role, const std::vector<std::uint8_t> &bytes) override {
+        if (bytes.size() != 1 + sizeof(double) || !SilentStateKnobs::loadState(role, {bytes.front()}))
+            return false;
+        Scalar scalar{};
+        std::copy(bytes.begin() + 1, bytes.end(), scalar.begin());
+        return setParam(paramAt(1)->id, device::ParamValue::fromNormalized(std::bit_cast<double>(scalar)));
+    }
+  private:
+    using Scalar = std::array<std::uint8_t, sizeof(double)>;
 };
 
 void keptRedoReload(const std::filesystem::path &path) {
@@ -1757,6 +1786,297 @@ void hotSwapLiveState(const std::filesystem::path &dir) {
         auto *restored = dynamic_cast<SilentStateKnobs *>(doc->session().instanceFor(id));
         check(undone && restored && restored->patch == 9,
               "Hot-Swap capture: one Undo restores the latest live opaque state");
+    }
+}
+
+void pluginWindowStateUndo(const std::filesystem::path &dir) {
+    const auto loader = [](const engine::DeviceRequest &request, std::string &)
+        -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref && request.ref->uid == "test.plugin-window-undo"
+            ? std::make_unique<WindowStateKnobs>() : nullptr;
+    };
+    rows::PluginRef ref;
+    ref.format = "clap";
+    ref.uid = "test.plugin-window-undo";
+    ref.name = "Window state fixture";
+    ref.subtype = "effect";
+    constexpr std::int64_t track = 4;
+    const auto fixtureId = [&](ui::ProjectDocument &document) {
+        const auto panel = document.parameterFeed().current();
+        const auto device = std::find_if(panel->begin(), panel->end(), [&](const auto &item) {
+            return item.name == ref.name && item.track == track;
+        });
+        return device == panel->end() ? std::int64_t{0} : device->id;
+    };
+    const auto start = [&](const char *name) -> std::unique_ptr<ui::ProjectDocument> {
+        std::string error;
+        auto document = ui::ProjectDocument::open(dir / name, true, loader, error);
+        if (document && document->insertPlugin(ref, track) && document->capturePluginState() && fixtureId(*document))
+            return document;
+        check(false, "HI-07: prepare a project with a saved opaque plug-in baseline");
+        return {};
+    };
+    const auto live = [](ui::ProjectDocument &doc, std::int64_t id) {
+        return dynamic_cast<SilentStateKnobs *>(doc.session().instanceFor(id));
+    };
+    const auto patch = [&](ui::ProjectDocument &doc, std::int64_t id) {
+        const auto *state = live(doc, id);
+        return state ? static_cast<int>(state->patch) : -1;
+    };
+    const auto begin = [](ui::ProjectDocument &doc, std::int64_t id) { return doc.beginPluginEditorState(id); };
+    const auto end = [](ui::ProjectDocument &doc, std::int64_t id) { return doc.endPluginEditorState(id); };
+    const auto undo = [](ui::ProjectDocument &doc) {
+        const bool ok = doc.ops().undo().ok && doc.synchronise();
+        doc.tick(1);
+        return ok;
+    };
+    const auto redo = [](ui::ProjectDocument &doc) {
+        const bool ok = doc.ops().redo().ok && doc.synchronise();
+        doc.tick(1);
+        return ok;
+    };
+
+    if (auto doc = start("unchanged.adi")) {
+        const auto id = fixtureId(*doc);
+        const auto before = History(doc->store()).head();
+        const auto digest = digestProject(doc->store()).text;
+        check(begin(*doc, id) && end(*doc, id) && History(doc->store()).head() == before &&
+                  digestProject(doc->store()).text == digest,
+              "HI-07: opening and closing an unchanged editor writes nothing");
+    }
+    if (auto doc = start("grouped-close.adi")) {
+        const auto id = fixtureId(*doc);
+        const auto before = History(doc->store()).head();
+        const auto digest = test::pluginEditorProjectDigest(doc->store());
+        auto *plugin = live(*doc, id);
+        check(plugin && begin(*doc, id), "HI-07: opening captures the editor's original opaque state");
+        if (plugin) {
+            plugin->patch = 8;
+            doc->tick(1);
+            plugin->patch = 22;
+            check(History(doc->store()).head() == before && end(*doc, id) &&
+                      History(doc->store()).head() != before && patch(*doc, id) == 22,
+                  "HI-07: several silent editor changes become one step when its window closes");
+            const auto edited = History(doc->store()).head();
+            const auto editedDigest = test::pluginEditorProjectDigest(doc->store());
+            check(undo(*doc) && History(doc->store()).head() == before && patch(*doc, id) == 1 &&
+                      test::pluginEditorProjectDigest(doc->store()) == digest,
+                  "HI-07: exactly one Undo restores opening chunk and project state");
+            check(redo(*doc) && History(doc->store()).head() == edited && patch(*doc, id) == 22 &&
+                      test::pluginEditorProjectDigest(doc->store()) == editedDigest,
+                  "HI-07: Redo restores the exact closing chunk and project state");
+        }
+    }
+    if (auto doc = start("opening-baseline.adi")) {
+        const auto id = fixtureId(*doc);
+        auto *plugin = live(*doc, id);
+        const auto before = History(doc->store()).head();
+        if (plugin) {
+            plugin->patch = 9;
+            check(begin(*doc, id) && History(doc->store()).head() == before,
+                  "HI-07: the editor begins at the live opening chunk even when the saved chunk is older");
+            plugin->patch = 21;
+            check(end(*doc, id) && undo(*doc) && History(doc->store()).head() == before && patch(*doc, id) == 9,
+                  "HI-07: Undo restores the actual live opening chunk from a stale saved baseline");
+        } else {
+            check(false, "HI-07: load a plug-in with an older saved chunk");
+        }
+    }
+    if (auto doc = start("save-open.adi")) {
+        const auto id = fixtureId(*doc);
+        auto *plugin = live(*doc, id);
+        const auto before = History(doc->store()).head();
+        if (plugin && begin(*doc, id)) {
+            plugin->patch = 15;
+            const auto copyPath = dir / "saved-while-open.adi";
+            std::string error;
+            auto saved = doc->saveCopy(copyPath) ? ui::ProjectDocument::open(copyPath, false, loader, error) : nullptr;
+            check(saved && patch(*saved, id) == 15,
+                  "HI-07: Save while open writes the actual live opaque chunk to the file");
+            check(History(doc->store()).head() == before,
+                  "HI-07: Save while open keeps the editor's history step pending");
+            plugin->patch = 31;
+            check(end(*doc, id) && undo(*doc) && patch(*doc, id) == 1 && History(doc->store()).head() == before &&
+                      redo(*doc) && patch(*doc, id) == 31,
+                  "HI-07: after saving, editor Undo still reaches its original opening state in one step");
+        } else {
+            check(false, "HI-07: open a real document editor state scope before saving");
+        }
+    }
+    if (auto doc = start("save-as-open.adi")) {
+        const auto id = fixtureId(*doc);
+        auto *plugin = live(*doc, id);
+        const auto before = History(doc->store()).head();
+        if (plugin && begin(*doc, id)) {
+            plugin->patch = 19;
+            const auto newPath = dir / "adopted-while-open.adi";
+            check(doc->saveAs(newPath) && doc->store().path() == newPath && patch(*doc, id) == 19 &&
+                      History(doc->store()).head() == before,
+                  "HI-07: Save As adopts the file with the current chunk while the window step stays pending");
+            plugin = live(*doc, id);
+            if (plugin) plugin->patch = 29;
+            check(plugin && end(*doc, id) && undo(*doc) && patch(*doc, id) == 1 &&
+                      History(doc->store()).head() == before && redo(*doc) && patch(*doc, id) == 29,
+                  "HI-07: the open editor keeps its original Undo baseline across Save As adoption");
+        } else {
+            check(false, "HI-07: open an editor before adopting a new project file");
+        }
+    }
+    if (auto doc = start("snapshot-open.adi")) {
+        const auto id = fixtureId(*doc);
+        auto* plugin = live(*doc, id);
+        const auto before = History(doc->store()).head();
+        if (plugin && begin(*doc, id)) {
+            plugin->patch = 14;
+            const auto first = doc->takeSnapshot("First open patch", 100, 0);
+            plugin->patch = 25;
+            const auto second = doc->takeSnapshot("Second open patch", 200, 0);
+            check(first.ok && second.ok && first.id != second.id && History(doc->store()).head() == before,
+                  "HI-07: two named saves with an open editor leave its Undo step pending");
+            const auto path = doc->store().path();
+            doc.reset(); // Simulate leaving the process before the editor can seal its window step.
+            std::string error;
+            auto reopened = ui::ProjectDocument::open(path, false, loader, error);
+            check(reopened && patch(*reopened, id) == 25 && History(reopened->store()).head() != before &&
+                      undo(*reopened) && patch(*reopened, id) == 1 && History(reopened->store()).head() == before,
+                  "HI-07: reopening recovers the latest saved editor and its opening state in one Undo step");
+            if (reopened && first.ok && second.ok) {
+                auto firstReload = reopened->reopenAtStoredHistory(ui::HistorySnapshotTarget{first.id}, 300);
+                check(firstReload.document && patch(*firstReload.document, id) == 14,
+                      "HI-07: restoring a named save at the current head loads its own open editor chunk");
+                if (firstReload.document) {
+                    reopened.reset();
+                    auto secondReload = firstReload.document->reopenAtStoredHistory(ui::HistorySnapshotTarget{second.id}, 400);
+                    check(secondReload.document && patch(*secondReload.document, id) == 25,
+                          "HI-07: a second named save at the same head restores its distinct editor chunk");
+                }
+            }
+        } else {
+            check(false, "HI-07: open an editor before taking named saves");
+        }
+    }
+    if (auto doc = start("undo-open.adi")) {
+        const auto id = fixtureId(*doc);
+        auto *plugin = live(*doc, id);
+        const auto before = History(doc->store()).head();
+        if (plugin && begin(*doc, id)) {
+            plugin->patch = 17;
+            check(undo(*doc) && History(doc->store()).head() == before && patch(*doc, id) == 1 &&
+                      History(doc->store()).nextRedo() && redo(*doc) && patch(*doc, id) == 17,
+                  "HI-07: project Undo while open first captures the window step and immediately undoes it");
+            const auto redone = History(doc->store()).head();
+            check(end(*doc, id) && History(doc->store()).head() == redone,
+                  "HI-07: closing after undo and redo does not write the editor step again");
+        } else {
+            check(false, "HI-07: open a real document editor state scope before Undo");
+        }
+    }
+    if (auto doc = start("copy-open.adi")) {
+        const auto id = fixtureId(*doc);
+        auto *plugin = live(*doc, id);
+        OpRequest rename;
+        rename.opType = "project.setName";
+        rename.payload = {{"name", "Existing Redo"}};
+        const bool haveRedo = doc->ops().submit(rename).ok && doc->ops().undo().ok && doc->synchronise();
+        if (plugin && haveRedo && begin(*doc, id)) {
+            const auto redoStep = History(doc->store()).nextRedo();
+            const auto before = History(doc->store()).head();
+            const auto digest = digestProject(doc->store()).text;
+            plugin->patch = 24;
+            DeviceCopy single;
+            const bool copied = doc->copyDevice(id, single);
+            auto keptRedo = History(doc->store()).nextRedo();
+            check(copied && redoStep && keptRedo && keptRedo->txnId == redoStep->txnId &&
+                      History(doc->store()).head() == before && digestProject(doc->store()).text == digest,
+                  "HI-07: Copy after a silent live edit leaves project state, Undo and existing Redo unchanged");
+            const auto panel = doc->parameterFeed().current();
+            const auto selected = std::find_if(panel->begin(), panel->end(), [id](const auto &p) { return p.id == id; });
+            plugin->patch = 26;
+            std::vector<DeviceCopy> range;
+            const bool copiedRange = selected != panel->end() &&
+                                     doc->copyDevices(std::span{&*selected, 1}, range) && range.size() == 1;
+            keptRedo = History(doc->store()).nextRedo();
+            check(copiedRange && redoStep && keptRedo && keptRedo->txnId == redoStep->txnId &&
+                      History(doc->store()).head() == before && digestProject(doc->store()).text == digest,
+                  "HI-07: the chain Copy action also preserves history while taking a fresh state image");
+            const auto countPatch = [&](int expected) {
+                const auto current = doc->parameterFeed().current();
+                return std::count_if(current->begin(), current->end(), [&](const auto &item) {
+                    return item.id != id && patch(*doc, item.id) == expected;
+                });
+            };
+            check(copied && doc->pasteDevice(single, track, {}) && countPatch(24) == 1 &&
+                      copiedRange && doc->pasteDevices(range, track, {}) && countPatch(26) == 1,
+                  "HI-07: each detached clipboard image pastes the chunk heard at its own Copy time");
+        } else {
+            check(false, "HI-07: prepare a redo line and editor before copying");
+        }
+    }
+    if (auto doc = start("hot-swap-open.adi")) {
+        const auto id = fixtureId(*doc);
+        auto *plugin = live(*doc, id);
+        const auto panel = doc->parameterFeed().current();
+        const auto selected = std::find_if(panel->begin(), panel->end(), [id](const auto &p) { return p.id == id; });
+        if (plugin && selected != panel->end() && begin(*doc, id)) {
+            plugin->patch = 9;
+            preset::Preset replacement;
+            replacement.device = {ref.format, ref.uid, {}};
+            replacement.name = "Window state replacement";
+            auto bytes = plugin->saveState("chunk");
+            bytes.front() = 41;
+            for (auto byte : bytes)
+                replacement.state["chunk"].push_back(static_cast<std::byte>(byte));
+            check(doc->hotSwapPreset(*selected, std::move(replacement)) == id && patch(*doc, id) == 41 &&
+                      undo(*doc) && patch(*doc, id) == 9,
+                  "HI-07: one Undo of an in-place Hot-Swap with its window open restores the latest live chunk");
+            if (auto *restored = live(*doc, id)) restored->patch = 23;
+            const auto afterSwapUndo = History(doc->store()).head();
+            check(end(*doc, id) && History(doc->store()).head() != afterSwapUndo && undo(*doc) &&
+                      History(doc->store()).head() == afterSwapUndo && patch(*doc, id) == 9,
+                  "HI-07: further edits in the same window still create a single close step after Hot-Swap Undo");
+        } else {
+            check(false, "HI-07: open a same-device preset Hot-Swap target");
+        }
+    }
+    if (auto doc = start("parameter.adi")) {
+        const auto id = fixtureId(*doc);
+        auto *plugin = live(*doc, id);
+        const auto before = History(doc->store()).head();
+        if (plugin && begin(*doc, id)) {
+            const auto parameter = plugin->paramAt(1)->id;
+            const auto original = plugin->getParam(parameter).normalized;
+            plugin->nativeDrag(.71);
+            const bool settled = doc->settleParameters();
+            const auto moved = History(doc->store()).head();
+            check(settled && moved != before && end(*doc, id) && History(doc->store()).head() == moved &&
+                      undo(*doc) && History(doc->store()).head() == before &&
+                      std::abs(plugin->getParam(parameter).normalized - original) < 1e-6,
+                  "HI-07: one host-visible native parameter move remains exactly one step");
+        } else {
+            check(false, "HI-07: open an editor for the host-visible gesture");
+        }
+    }
+    if (auto doc = start("parameter-and-opaque.adi")) {
+        const auto id = fixtureId(*doc);
+        auto *plugin = live(*doc, id);
+        const auto before = History(doc->store()).head();
+        if (plugin && begin(*doc, id)) {
+            const auto parameter = plugin->paramAt(1)->id;
+            const auto original = plugin->getParam(parameter).normalized;
+            plugin->patch = 33;
+            plugin->nativeDrag(.63);
+            const bool settled = doc->settleParameters();
+            const auto gesture = History(doc->store()).head();
+            check(settled && gesture != before && end(*doc, id) && History(doc->store()).head() != gesture &&
+                      undo(*doc) && History(doc->store()).head() == gesture && patch(*doc, id) == 1 &&
+                      std::abs(plugin->getParam(parameter).normalized - .63) < 1e-6,
+                  "HI-07: reversing an opaque chunk preserves its separate host-visible gesture from the same chunk");
+            check(undo(*doc) && History(doc->store()).head() == before && patch(*doc, id) == 1 &&
+                      std::abs(plugin->getParam(parameter).normalized - original) < 1e-6,
+                  "HI-07: the host-visible gesture is still independently undone once");
+        } else {
+            check(false, "HI-07: open an editor with a chunk that also carries a host-visible control");
+        }
     }
 }
 
@@ -6853,6 +7173,13 @@ int main(int argc, char **argv) {
         trackRenderLifecycle(directory.path());
         return failures != 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--plugin-window-state-only") {
+        test::TempDirectory directory("ui_document", "plugin-window-state");
+        hotSwapLiveState(directory.path());
+        pluginWindowStateUndo(directory.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 3 && std::string(argv[1]) == "--fixture") {
         std::string error;
         auto doc = ui::ProjectDocument::open(ui::pathFromUtf8(argv[2]), true, {}, error);
@@ -8024,6 +8351,10 @@ int main(int argc, char **argv) {
     {
         test::TempDirectory hotSwapStateDir("ui_document", "hot-swap-state");
         hotSwapLiveState(hotSwapStateDir.path());
+    }
+    {
+        test::TempDirectory pluginWindowStateDir("ui_document", "plugin-window-state");
+        pluginWindowStateUndo(pluginWindowStateDir.path());
     }
     builtinDeviceControls(temp.path());
     deviceDefaultPresets(temp.path());
