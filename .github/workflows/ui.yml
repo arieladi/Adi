@@ -74,7 +74,11 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$ADI_VERIFY_JUCE" == ON ]]; then
-            cmake --build "$ADI_VERIFY_BUILD" --target adi_app adi_play adi_play_render_tests --parallel 2 2>&1 | tee "$RUNNER_TEMP/server-build.log"
+            targets=(adi_app adi_play adi_play_render_tests)
+            if grep -Fq adi_play_plugin_server_seed "$ADI_VERIFY_BUILD/build.ninja"; then
+              targets+=(adi_play_plugin_server_seed)
+            fi
+            cmake --build "$ADI_VERIFY_BUILD" --target "${targets[@]}" --parallel 2 2>&1 | tee "$RUNNER_TEMP/server-build.log"
           else
             cmake --build "$ADI_VERIFY_BUILD" --parallel 3 2>&1 | tee "$RUNNER_TEMP/server-build.log"
           fi
@@ -82,7 +86,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$ADI_VERIFY_JUCE" == ON ]]; then
-            test_args=(-R '^adi_(play_render|remote_player)_tests$')
+            test_args=(-R '^adi_(play_render|play_plugin_server)_tests$')
           else
             test_args=(-LE performance --parallel 2)
           fi
