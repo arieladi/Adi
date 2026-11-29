@@ -159,7 +159,7 @@ SC-70 above is the first of them.
 | SC-P2 | Every "open" row of a parity sheet is a plan or register row, or is struck; stale rows corrected | win, with the window lane |
 | SC-P3 | Each parity sheet gains a part "what the screen shows", and each walk checks it | win |
 | SC-P4 | The dead-control sweep (WTS-07) moves up: every control works or says why | win |
-| SC-P5 | The repeatable real-window script (WTS-05, WTS-06) starts when the hold ends | the control seat |
+| SC-P5 | The repeatable real-window script (WTS-05, WTS-06) starts when the hold ends | ~~the control seat~~ one seat of its own (ADR-0257 d11), named in `collab/SEATS.md` |
 
 ## To read in Live 12 before building
 
