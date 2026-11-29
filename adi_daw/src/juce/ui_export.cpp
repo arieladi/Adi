@@ -35,13 +35,14 @@ ExportCompletion exportCompletion(const std::vector<render::Entry> &entries, boo
     return {std::move(message), {}};
 }
 ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks,
-                       std::vector<textproj::Meter> meters)
-    : choices_(std::move(initial)), tracks_(std::move(tracks)), meters_(std::move(meters)) {
+                       std::vector<textproj::Meter> meters, AdmissionCheck admission)
+    : choices_(std::move(initial)), tracks_(std::move(tracks)), meters_(std::move(meters)),
+      admission_(std::move(admission)) {
     renderedTrack.addItem("Main", 1);
     renderedTrack.addItem("All Individual Tracks", 2);
     renderedTrack.addItem("Selected Tracks Only", 3);
     renderedTrack.setItemEnabled(3, std::any_of(tracks_.begin(), tracks_.end(), [](const ExportTrack &track) {
-        return track.selected && track.hasAudio;
+        return track.selected && (track.hasAudio || track.hardwareMidi);
     }));
     int currentTrack = choices_.tracks == ExportTracks::All ? 2 : 1;
     if (choices_.tracks == ExportTracks::Selected && renderedTrack.isItemEnabled(3))
@@ -143,10 +144,16 @@ void ExportPage::read() {
     choices_.tracks = source == 2 ? ExportTracks::All : source == 3 ? ExportTracks::Selected : ExportTracks::One;
     choices_.track = track < 0 || track >= static_cast<int>(tracks_.size()) ? 0 : tracks_[static_cast<std::size_t>(track)].id;
     choices_.stemTracks.clear();
-    if (choices_.tracks != ExportTracks::One)
-        for (const auto &stem : tracks_)
-            if (stem.hasAudio && (choices_.tracks == ExportTracks::All || stem.selected))
+    choices_.batchAdmissionTracks.clear();
+    if (choices_.tracks != ExportTracks::One) {
+        for (const auto &stem : tracks_) {
+            if (choices_.tracks == ExportTracks::Selected && !stem.selected)
+                continue;
+            choices_.batchAdmissionTracks.push_back(stem.id);
+            if (stem.hasAudio)
                 choices_.stemTracks.push_back(stem.id);
+        }
+    }
     if (const auto at = parsePosition(start.getText().toStdString()))
         if (const auto tick = tickOf(*at, meters_)) {
             choices_.startTicks = *tick;
@@ -183,7 +190,7 @@ void ExportPage::read() {
 }
 void ExportPage::judge() {
     includeReturnAndMain.setEnabled(!rendering_ && (choices_.tracks != ExportTracks::One || choices_.track != 0));
-    refusals_ = exportRefusals(choices_);
+    refusals_ = exportRefusals(choices_, !rendering_ && admission_ ? admission_(choices_) : std::string{});
     if (!startOk_)
         refusals_.insert(refusals_.begin(), "Render Start is not a position in the song (bar.beat.sixteenth).");
     if (!lengthOk_)

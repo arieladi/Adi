@@ -1640,6 +1640,69 @@ void hotSwapLiveState(const std::filesystem::path &dir) {
     }
 }
 
+void devicePresetExportGate(const std::filesystem::path &dir) {
+    const auto loader = [](const engine::DeviceRequest &request, std::string &)
+        -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref && request.ref->uid == "test.export-preset" ? std::make_unique<SilentStateKnobs>("7") : nullptr;
+    };
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "export-preset.adi", true, loader, error);
+    rows::PluginRef plugin;
+    plugin.format = "vst3";
+    plugin.uid = "test.export-preset";
+    plugin.name = "Export preset fixture";
+    plugin.subtype = "effect";
+    if (!doc || !doc->insertPlugin(plugin, 4)) {
+        check(false, "export gate: prepare a hosted plug-in for preset save");
+        return;
+    }
+    const auto &devices = doc->session().model().devices;
+    const auto device = std::find_if(devices.begin(), devices.end(), [&](const auto &row) { return row.name == plugin.name; });
+    if (device == devices.end()) {
+        check(false, "export gate: find the inserted plug-in");
+        return;
+    }
+    const auto id = device->id;
+    doc->setParameterDemand(doc.get(), {id});
+    doc->tick(0);
+    if (!doc->beginExport() || !doc->exportReady() || !doc->captureExportState()) {
+        check(false, ("export gate: enter a stopped export before saving a preset. " + doc->error()).c_str());
+        return;
+    }
+    const auto published = doc->parameterFeed().current();
+    if (!published) {
+        check(false, "export gate: publish the preset target");
+        return;
+    }
+    const auto panel = std::find_if(published->begin(), published->end(), [id](const auto &entry) { return entry.id == id; });
+    auto *knobs = dynamic_cast<SilentStateKnobs *>(doc->session().instanceFor(id));
+    if (!knobs || panel == published->end()) {
+        check(false, "export gate: find the live preset target");
+        return;
+    }
+
+    int stateReads = 0;
+    knobs->onSave = [&] { ++stateReads; };
+    const auto head = OpJournal(doc->store()).headSeq();
+    const auto library = dir / "Export Preset Library";
+    const auto sentinel = dir / "unchanged-preset-result";
+    auto saved = sentinel;
+    const bool wroteDuringExport = doc->saveDevicePreset(*panel, library, "While Exporting", saved);
+    check(!wroteDuringExport && doc->error().find("export") != std::string::npos,
+          "export gate: public Save Preset refuses while the document is locked");
+    check(stateReads == 0 && saved == sentinel && !std::filesystem::exists(library) &&
+              OpJournal(doc->store()).headSeq() == head,
+          "export gate: refused Save Preset leaves SDK state, the library and the project untouched");
+
+    doc->endExport();
+    knobs->onSave = [&] { ++stateReads; };
+    const bool savedAfterExport = doc->saveDevicePreset(*panel, library, "After Export", saved);
+    knobs->onSave = {};
+    check(savedAfterExport && saved != sentinel && std::filesystem::is_regular_file(saved) && stateReads > 0 &&
+              OpJournal(doc->store()).headSeq() == head,
+          "export gate: the same device can capture and write a preset after unlocking");
+}
+
 void devicePresetRoundTrip(const std::filesystem::path &dir) {
     constexpr auto oneShot = "org.adidaw.builtin.oneshot";
     constexpr std::int64_t track = 2;
@@ -3153,6 +3216,77 @@ void loopClockAdmission(const std::filesystem::path &dir) {
           "SC-27: the restored authored clock provides the published loop bounds and immutable map");
     doc->release();
 }
+void deviceRecordingGap(const std::filesystem::path &dir, bool oversized) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "gap.adi", true, {}, error);
+    if (!doc)
+        throw std::runtime_error(error);
+    OpRequest arm;
+    arm.opType = "track.setArm";
+    arm.payload = {{"id", 4}, {"armed", true}};
+    if (!doc->ops().submit(arm).ok || !doc->synchronise())
+        throw std::runtime_error("could not arm the recording gap fixture");
+
+    constexpr std::int32_t granted = 64;
+    constexpr std::uint64_t rate = 48000;
+    device::DeviceCore driver;
+    if (!driver.open(*doc, static_cast<double>(rate), granted, granted).opened)
+        throw std::runtime_error("could not open the synthetic recording device");
+    doc->setInputChannels(1);
+    if (!doc->startRecording(0, 1, false))
+        throw std::runtime_error(doc->error());
+
+    std::array<float, granted + 1> input{}, left{}, right{};
+    const float *inputs[]{input.data()};
+    float *outputs[]{left.data(), right.data()};
+    const auto block = [&](float signal, std::int32_t frames, std::uint64_t start, int xruns) {
+        input.fill(signal);
+        const auto time = 1'000'000'000 + (start * 1'000'000'000 + rate / 2) / rate;
+        driver.process(outputs, 2, inputs, 1, frames, {}, {{time}, xruns});
+    };
+    block(0.125f, granted, 0, 0);
+    const auto missing = oversized ? granted + 1 : granted;
+    if (oversized) {
+        block(0.25f, missing, granted, 0);
+        check(driver.oversizeRefusals() == 1 &&
+                  std::all_of(left.begin(), left.end(), [](float value) { return value == 0.0f; }),
+              "a refused oversized driver block silences its entire output");
+    }
+    // In the xrun case there was no callback for B. The device reports the
+    // hardware start time of C and the incremented counter with its first PCM.
+    block(0.375f, granted, static_cast<std::uint64_t>(granted + missing), oversized ? 0 : 1);
+    doc->stopRecording();
+    driver.close();
+    const bool settled = doc->settleRecording();
+    const auto take = doc->takeLanded();
+    check(settled && take && take->ok && take->clips.size() == 1,
+          "the driver gap leaves one usable take including the later block");
+    if (!take || !take->ok || take->clips.size() != 1)
+        return;
+
+    SQLite::Statement path(doc->store().db(), "SELECT m.rel_path FROM audio_clips a JOIN media_files m "
+                                              "ON m.id=a.media_id WHERE a.clip_id=?");
+    path.bind(1, take->clips.front());
+    if (!path.executeStep())
+        throw std::runtime_error("recording gap take has no media");
+    audio::WavReader saved(media::projectFolder(doc->store()) / media::pathFromUtf8(path.getColumn(0).getString()));
+    std::array<float, granted * 3 + 1> pcm{};
+    const auto expected = static_cast<std::uint32_t>(granted * 2 + missing);
+    const auto frames = saved.read(pcm.data(), static_cast<std::uint32_t>(pcm.size()));
+    const bool exact = frames == expected && saved.frames() == expected &&
+        std::all_of(pcm.begin(), pcm.begin() + granted, [](float value) { return value == 0.125f; }) &&
+        std::all_of(pcm.begin() + granted, pcm.begin() + granted + missing, [](float value) { return value == 0.0f; }) &&
+        std::all_of(pcm.begin() + granted + missing, pcm.begin() + expected, [](float value) { return value == 0.375f; });
+    if (!exact)
+        std::printf("%s: WAV has %llu frames, sample %d is %.3f, status \"%s\"\n",
+                    oversized ? "oversized B" : "missing B", static_cast<unsigned long long>(saved.frames()),
+                    granted, static_cast<double>(pcm[granted]), take->message.c_str());
+    check(exact, oversized ? "oversized B is replaced by 65 frames of silence between A and C"
+                           : "missing B is replaced by 64 frames of silence between A and C");
+    check(take->message.find(std::to_string(missing) + " frames") != std::string::npos &&
+              take->message.find("take frame 64") != std::string::npos,
+          "the recording reports the exact missing length and take position");
+}
 void loopRecord(const std::filesystem::path &dir, bool retimeBeforeLanding = false) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "loop.adi", true, {}, error);
@@ -4263,6 +4397,124 @@ void arrangementMidiAutoTiming(const std::filesystem::path &path, bool overdub) 
                   *read.clip->posTicks + lanes.lanes[1].points.front().timeTicks == tick(144 - upstream),
               "CC retains its audible or raw time, and pitch follows monitoring when the clip ends under a held note");
     }
+}
+void arrangementMidiLoopRecord(const std::filesystem::path &path, bool mixed) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true,
+        [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            if (request.ref->uid == "record.test.keys")
+                return std::make_unique<SurfaceKnobs>(0, engine::EventFlow::Consume);
+            return nullptr;
+        }, error);
+    check(doc != nullptr, "a project for MIDI loop recording");
+    if (!doc)
+        return;
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    constexpr std::int64_t beatFrames = 24000; // one beat at 120 BPM and 48 kHz
+    constexpr auto beat = textproj::kPPQ;
+    doc->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES"
+                          "(31,'clap','record.test.keys','Keys','instrument')");
+    check(set("chain.create", {{"id", 20}, {"track", 2}, {"ord", 0}, {"name", "Devices"}}) &&
+              set("device.insert", {{"id", 21}, {"chain", 20}, {"ord", 0}, {"ref", 31}, {"name", "Keys"}, {"latency", 0}}) &&
+              set("track.setRecordQuantize", {{"id", 2}, {"on", mixed}, {"grid", "1/16"}}) &&
+              set("track.setArm", {{"id", 2}, {"armed", true}}) &&
+              set("track.setMonitorMode", {{"id", 2}, {"mode", 1}}) &&
+              (!mixed || set("track.setArm", {{"id", 4}, {"armed", true}})) &&
+              set("transport.setLoop", {{"on", true}, {"start", 0}, {"end", beat}}) && doc->synchronise(),
+          "an armed instrument track, a one-beat loop and optionally an armed audio track");
+    doc->prepare(48000, 64);
+    const auto clipCount = [&] { return doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt(); };
+    const auto audioPasses = [&] {
+        return doc->store().db().execAndGet(
+            "SELECT count(*) FROM clips WHERE kind='audio' AND lane_id IS NOT NULL").getInt();
+    };
+    const auto before = clipCount();
+    if (!doc->startRecording(0, mixed ? 1 : 0, false, 0, {}, audio::WavFormat::Float32, mixed)) {
+        check(false, "Arrangement Record starts when an armed MIDI track is in the loop");
+        std::printf("loop record: %s\n", doc->error().c_str());
+        return;
+    }
+    std::array<float, 64> input{}, left{}, right{};
+    input.fill(0.25f);
+    const float *channels[]{input.data()};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io{outputs, mixed ? channels : nullptr, 2, mixed ? 1 : 0, 64, 0};
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    bool sent = true;
+    const auto play = [&](std::int64_t sample, engine::Event event) {
+        while (io.streamTimeSamples + io.frames <= sample)
+            block();
+        sent = doc->session().enqueueMidiInput(sample, event, sample) && sent;
+    };
+    using engine::EventType;
+    play(4800, {0, EventType::NoteOn, 1, 60, 1, 0, .8});
+    play(4800, {0, EventType::Controller, 1, 0, 0, 64, 1.});
+    // MIDI-only holds the first note across the wrap. Its recorded duration ends at the brace.
+    play(mixed ? 9600 : beatFrames + 64, {0, EventType::NoteOff, 1, 60, 1, 0, 0});
+    play(beatFrames + 12000, {0, EventType::NoteOn, 1, 60, 2, 0, .7});
+    play(beatFrames + 13000, {0, EventType::Controller, 1, 0, 0, 64, 0.});
+    play(beatFrames + 14000, {0, EventType::NoteExpression, 1, 0, 2, 0, 1.5});
+    play(beatFrames + 16800, {0, EventType::NoteOff, 1, 60, 2, 0, 0});
+    while (io.streamTimeSamples < 2 * beatFrames + (mixed ? 0 : 2048))
+        block();
+    const auto live = doc->liveMidiTakes();
+    check(sent && live.size() == 1 && live.front().start == 0 && live.front().end == beat &&
+              live.front().notes.size() == 2 && clipCount() == before,
+          "the pending clip draws both passes inside the loop while capture is running");
+    doc->stopRecording();
+    block();
+    doc->release();
+    check(doc->settleRecording(), "the loop capture settles");
+    const auto landed = doc->takeLanded();
+    check(landed && landed->ok && doc->liveMidiTakes().empty(), "the loop take lands");
+    if (!landed || !landed->ok) {
+        if (landed)
+            std::printf("loop record: %s\n", landed->message.c_str());
+        return;
+    }
+    const auto count = doc->store().db().execAndGet("SELECT count(*) FROM clips WHERE track_id=2 AND kind='midi'").getInt();
+    check(count == 1, "both passes land in a single MIDI clip");
+    if (count != 1)
+        return;
+    const auto clipId = doc->store().db().execAndGet("SELECT id FROM clips WHERE track_id=2 AND kind='midi'").getInt64();
+    const auto read = [&] { return engine::readClipDetails(doc->store(), clipId, true, true).clip; };
+    const auto recorded = read();
+    check(recorded && !recorded->laneId && recorded->posTicks == 0 && recorded->lengthTicks == beat &&
+              recorded->notes.size() == 2 && recorded->notes[0].key == 60 && recorded->notes[1].key == 60 &&
+              recorded->notes[0].id != recorded->notes[1].id &&
+              recorded->notes[0].startTicks == (mixed ? beat / 4 : beat / 5) &&
+              recorded->notes[1].startTicks == beat / 2 &&
+              recorded->noteExpressions.curves.size() == 1 &&
+              recorded->noteExpressions.curves.front().points.front().value == 1.5f,
+          "the main clip covers the brace and retains additive notes, their times and their expression");
+    check(mixed || (recorded && recorded->notes.size() == 2 &&
+                     recorded->notes[0].startTicks + recorded->notes[0].durationTicks == beat),
+          "a held note closes at its original pass end while a later same-key note keeps its own identity");
+    const auto pedalPoints = [&] {
+        const auto controls = controllers::readLanes(doc->store(), clipId);
+        return controls.ok && !controls.lanes.empty() ? controls.lanes.front().points.size() : std::size_t{};
+    };
+    check(pedalPoints() == 2 && audioPasses() == (mixed ? 2 : 0), "both pedal changes and any audio passes are saved");
+    check(doc->ops().undo().ok && audioPasses() == (mixed ? 1 : 0), "one Undo removes the second pass on all armed tracks");
+    const auto first = read();
+    check(first && first->notes.size() == 1 && first->notes.front().key == 60 && pedalPoints() == 1,
+          "the first pass stays in the same clip after Undo");
+    check(doc->ops().undo().ok && clipCount() == before, "one more Undo removes the first pass");
+    check(doc->ops().redo().ok && doc->ops().redo().ok && audioPasses() == (mixed ? 2 : 0),
+          "two Redos restore both passes");
+    doc.reset();
+    auto reopened = ui::ProjectDocument::open(path, false, {}, error);
+    const auto saved = reopened ? engine::readClipDetails(reopened->store(), clipId, true, true).clip : decltype(recorded){};
+    check(saved && saved->notes.size() == 2, "the additive clip survives reopening the project");
 }
 void mixedPunchKeepsMidi(const std::filesystem::path &dir, bool keepSecondAudio = false) {
     std::string error;
@@ -6377,9 +6629,29 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--midi-loop-only") {
+        test::TempDirectory directory("ui_document", "midi-loop");
+        arrangementMidiLoopRecord(directory.path() / "midi-only.adi", false);
+        arrangementMidiLoopRecord(directory.path() / "mixed.adi", true);
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--recording-gap-only") {
+        try {
+            test::TempDirectory xrun("ui_document", "recording-gap-xrun");
+            test::TempDirectory oversized("ui_document", "recording-gap-oversized");
+            deviceRecordingGap(xrun.path(), false);
+            deviceRecordingGap(oversized.path(), true);
+        } catch (const std::exception &error) {
+            check(false, error.what());
+        }
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--export-gate-only") {
         test::TempDirectory directory("ui_document", "export-gate");
         exportDocumentGate(directory.path());
+        devicePresetExportGate(directory.path());
         return failures != 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--track-render-only") {
@@ -6472,6 +6744,9 @@ int main(int argc, char **argv) {
         arrangementMidiRecord(quantizedRecordingDir.path() / "quantized-mixed.adi", true, true);
         arrangementMidiAutoTiming(recordDir.path() / "midi-auto.adi", false);
         arrangementMidiAutoTiming(recordDir.path() / "midi-auto-overdub.adi", true);
+        test::TempDirectory midiLoopDir("ui_document", "midi-loop");
+        arrangementMidiLoopRecord(midiLoopDir.path() / "midi-only.adi", false);
+        arrangementMidiLoopRecord(midiLoopDir.path() / "mixed.adi", true);
         test::TempDirectory punchRecoveryDir("ui_document", "mixed-punch-recovery");
         mixedPunchKeepsMidi(punchRecoveryDir.path());
         test::TempDirectory partialPunchDir("ui_document", "mixed-punch-partial");
@@ -6484,6 +6759,10 @@ int main(int argc, char **argv) {
         refusedRecordingKeepsAudio(refusedPublicationDir.path());
         test::TempDirectory loopClockDir("ui_document", "loop-clock-admission");
         loopClockAdmission(loopClockDir.path());
+        test::TempDirectory xrunDir("ui_document", "recording-gap-xrun");
+        deviceRecordingGap(xrunDir.path(), false);
+        test::TempDirectory oversizedDir("ui_document", "recording-gap-oversized");
+        deviceRecordingGap(oversizedDir.path(), true);
         test::TempDirectory loopDir("ui_document", "loop");
         loopRecord(loopDir.path());
         test::TempDirectory changedLoopClockDir("ui_document", "changed-loop-clock");
@@ -7546,6 +7825,7 @@ int main(int argc, char **argv) {
     dropDeviceOnNewTrack(temp.path());
     dropSampleInstrument(temp.path());
     devicePresetRoundTrip(temp.path());
+    devicePresetExportGate(temp.path());
     {
         test::TempDirectory hotSwapStateDir("ui_document", "hot-swap-state");
         hotSwapLiveState(hotSwapStateDir.path());
