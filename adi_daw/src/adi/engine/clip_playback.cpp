@@ -2387,11 +2387,14 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
                                         unchanged.endMarkerTicks = clip->endMarkerTicks;
                                     }
                                     unchanged.sourceEndNs = clip->sourceEndNs;
-                                    // The absolute pin can differ below the resolution of both the
-                                    // physical reader aperture and the projected musical boundary.
+                                    // Each absolute pin must preserve the reader aperture and its
+                                    // projected musical boundary before it can share the old source.
                                     if (physicalLoop && old->physicalFrames == prepared.physicalFrames &&
-                                        old->loopEndTick == prepared.loopEndTick && oldRow->sourceEndNs == clip->sourceEndNs)
+                                        old->loopEndTick == prepared.loopEndTick && oldRow->sourceEndNs == clip->sourceEndNs) {
+                                        if (old->loopStartTick == prepared.loopStartTick)
+                                            unchanged.loopBeginNs = clip->loopBeginNs;
                                         unchanged.loopEndNs = clip->loopEndNs;
+                                    }
                                 } else if (!physicalLoop && unchangedSettings && oldRow->contentOffsetNs &&
                                          old->physicalStartFrame >= 0 && old->physicalStartFrame < startFrame &&
                                          old->physicalFrames - (startFrame-old->physicalStartFrame) == prepared.physicalFrames &&

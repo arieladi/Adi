@@ -2182,23 +2182,28 @@ void pausedPinnedLoopEnd() {
     require(all,"paused pinned Loop source End edits keep the same native reader and linked Follow boundary");
 }
 
-void pausedPhysicalLoopEndEdit() {
+void pausedPhysicalLoopEdit() {
     constexpr auto start = 2400, loopBegin = 6000, loopEnd = 144000, sourceEnd = 194400;
-    constexpr auto trimmedEnd = 132000, heldFrame = 102400;
+    constexpr auto trimmedBegin = 7200, trimmedEnd = 132000, heldFrame = 102400;
     constexpr auto elapsed = loopEnd - start + heldFrame - loopBegin;
-    constexpr auto rekeyedFrame = loopBegin + (elapsed - (trimmedEnd - start)) % (trimmedEnd - loopBegin);
+    constexpr auto rekeyedBeginFrame = trimmedBegin + (elapsed - (loopEnd - start)) % (loopEnd - trimmedBegin);
+    constexpr auto rekeyedEndFrame = loopBegin + (elapsed - (trimmedEnd - start)) % (trimmedEnd - loopBegin);
     constexpr auto oldWrap = elapsed + loopEnd - heldFrame;
     constexpr auto ns = [](std::int64_t frame) { return (frame * 1000000000 + rate / 2) / rate; };
     struct Case {
         const char* name;
-        std::int64_t endNs;
-        int endFrame;
-        bool equivalent;
+        std::int64_t beginNs, endNs;
+        int beginFrame, endFrame;
+        bool sameBeginTick, sameEndTick;
     };
     constexpr auto cases = std::array{
-        Case{"same-frame-and-tick", ns(loopEnd) + 1, loopEnd, true},
-        Case{"same-frame-new-tick", ns(loopEnd) + 1000, loopEnd, false},
-        Case{"revised-physical-end", ns(trimmedEnd), trimmedEnd, false}
+        Case{"equivalent-begin", ns(loopBegin) + 1, ns(loopEnd), loopBegin, loopEnd, true, true},
+        Case{"different-begin-tick", ns(loopBegin) + 1000, ns(loopEnd), loopBegin, loopEnd, false, true},
+        Case{"different-begin-frame", ns(trimmedBegin), ns(loopEnd), trimmedBegin, loopEnd, false, true},
+        Case{"equivalent-end", ns(loopBegin), ns(loopEnd) + 1, loopBegin, loopEnd, true, true},
+        Case{"different-end-tick", ns(loopBegin), ns(loopEnd) + 1000, loopBegin, loopEnd, true, false},
+        Case{"different-end-frame", ns(loopBegin), ns(trimmedEnd), loopBegin, trimmedEnd, true, false},
+        Case{"equivalent-both", ns(loopBegin) + 1, ns(loopEnd) + 1, loopBegin, loopEnd, true, true}
     };
     std::vector<float> source(240000);
     for (std::size_t frame = 0; frame < source.size(); ++frame) {
@@ -2206,11 +2211,13 @@ void pausedPhysicalLoopEndEdit() {
         source[frame] = frame % 2u == 0 ? value : -value;
     }
     source[heldFrame] = .625f;
-    source[rekeyedFrame] = -.375f;
+    source[rekeyedBeginFrame] = -.375f;
+    source[rekeyedEndFrame] = -.375f;
+    source[trimmedBegin] = .875f;
     source[loopBegin] = -.75f;
 
     for (const auto& testCase : cases) {
-        test::TempDirectory folder{"paused-physical-loop-end",testCase.name};
+        test::TempDirectory folder{"paused-physical-loop",testCase.name};
         auto store = residentLegacyRawSlot(folder,source,false,false);
         pinUnwarpedOneShot(*store,ns(start),ns(sourceEnd-start));
         {
@@ -2253,32 +2260,40 @@ void pausedPhysicalLoopEndEdit() {
         const auto swaps = session.graph().stats().swaps;
         require(heard[elapsed]==0 && trackState(session).run==before.run,"ordinary Pause is silent and keeps the run");
 
-        // The public loop command clears both pins. Edit the stored physical
-        // End in isolation so this fixture holds all other geometry fixed.
-        SQLite::Statement update(store->db(),"UPDATE clip_playback_details SET loop_end_ns=? WHERE clip_id=101");
-        update.bind(1,testCase.endNs);
+        // The public loop command clears both absolute pins. Keep the
+        // remainder of the authored geometry fixed in the saved model.
+        SQLite::Statement update(store->db(),"UPDATE clip_playback_details "
+                                             "SET loop_begin_ns=?,loop_end_ns=? WHERE clip_id=101");
+        update.bind(1,testCase.beginNs);
+        update.bind(2,testCase.endNs);
         update.exec();
-        require(session.refresh(*store),"prepare the sole saved Loop End edit at the same clock");
+        require(session.refresh(*store),"prepare the saved physical loop edit at the same clock");
         const auto* pending = TimedSceneOverlayTestAccess::loopEditBank(session,elapsed,true);
         const auto* pendingClip = pending ? pending->clip(101) : nullptr;
         require(pendingClip && pendingClip->pageReader() && pending->view().slots.size()==1,
                 "build the real pending paged candidate");
         const auto nextSlot = pending->view().slots.front();
         require(nextSlot.physicalStartFrame==start && nextSlot.physicalFrames==sourceEnd-start &&
-                nextSlot.physicalLoopBeginFrame==loopBegin && nextSlot.physicalLoopEndFrame==testCase.endFrame &&
-                (nextSlot.loopEndTick==originalSlot.loopEndTick)==testCase.equivalent,
-                "distinguish a true shrink, a different projected tick, and an equivalent physical End edit");
-        require((pendingClip->pageReader()==reader)==testCase.equivalent,
-                "only the equivalent frame and tick can reuse the original opened reader");
-
+                nextSlot.physicalLoopBeginFrame==testCase.beginFrame && nextSlot.physicalLoopEndFrame==testCase.endFrame &&
+                (nextSlot.loopStartTick==originalSlot.loopStartTick)==testCase.sameBeginTick &&
+                (nextSlot.loopEndTick==originalSlot.loopEndTick)==testCase.sameEndTick,
+                "distinguish changed physical bounds, different projected ticks, and equivalent loop edits");
+        const bool equivalent = testCase.sameBeginTick && testCase.sameEndTick &&
+            testCase.beginFrame == loopBegin && testCase.endFrame == loopEnd;
+        const bool sameReader = pendingClip->pageReader()==reader;
         playback.through(playback.first+1);
         const auto paused = trackState(session);
         const auto* adopted = TimedSceneOverlayTestAccess::loopEditBank(session,elapsed);
-        require((session.graph().stats().swaps>swaps)==testCase.equivalent &&
+        const bool handover = session.graph().stats().swaps>swaps;
+        if (sameReader!=equivalent || handover!=equivalent)
+            std::fprintf(stderr,"%s pending original reader %d, paused graph adoption %d\n",
+                         testCase.name,sameReader,handover);
+        require(sameReader==equivalent,"only the equivalent frame and tick can reuse the original opened reader");
+        require(handover==equivalent &&
                 adopted && adopted->clip(101) && adopted->clip(101)->pageReader()==reader &&
                 session.transport().position()==elapsed && paused.run==before.run &&
                 paused.completedLoops==1 && paused.sourceTick==before.sourceTick,
-                "equivalent Loop End publishes during Pause, preserving the run and its original reader");
+                "equivalent loop pins publish during Pause, preserving the run and its original reader");
 
         session.transport().play();
         const auto resumed = playback.first;
@@ -2308,12 +2323,13 @@ void pausedPhysicalLoopEndEdit() {
         require(playback.count==3 && trackState(session).run!=before.run && trackState(session).completedLoops==1 &&
                 heard[static_cast<std::size_t>(fresh)]==source[start] &&
                 heard[static_cast<std::size_t>(fresh+freshLap-1)]==source[static_cast<std::size_t>(testCase.endFrame-1)] &&
-                heard[static_cast<std::size_t>(fresh+freshLap)]==source[loopBegin],
-                "the fresh run wraps at the saved physical Loop End");
-        require(callbackAllocations==0 && audio::callbackFileIo.load()==0,"physical Loop End paths allocate and read off callback");
-        std::printf("Paused physical Loop End %s frame %d, tick delta %lld, %d exact resumed samples\n",
-                    testCase.name,testCase.endFrame,static_cast<long long>(nextSlot.loopEndTick-originalSlot.loopEndTick),
-                    oldWrap-elapsed+1);
+                heard[static_cast<std::size_t>(fresh+freshLap)]==source[static_cast<std::size_t>(testCase.beginFrame)],
+                "the fresh run wraps to the saved Loop Begin at the saved Loop End");
+        require(callbackAllocations==0 && audio::callbackFileIo.load()==0,"physical loop paths allocate and read off callback");
+        std::printf("Paused physical loop %s frames %d..%d, tick deltas %lld / %lld, %d exact resumed samples\n",
+                    testCase.name,testCase.beginFrame,testCase.endFrame,
+                    static_cast<long long>(nextSlot.loopStartTick-originalSlot.loopStartTick),
+                    static_cast<long long>(nextSlot.loopEndTick-originalSlot.loopEndTick),oldWrap-elapsed+1);
     }
 }
 
@@ -5584,7 +5600,7 @@ int main(int argc, char** argv) {
         pausedPinnedStart();
         pausedPinnedStartChain();
         pausedPinnedLoopEnd();
-        pausedPhysicalLoopEndEdit();
+        pausedPhysicalLoopEdit();
         pausedSupersessionReturnsToSameClock(false);
         pausedSupersessionReturnsToSameClock(true);
         pausedSupersessionAdoptsChangedClock(1.0f,false);
