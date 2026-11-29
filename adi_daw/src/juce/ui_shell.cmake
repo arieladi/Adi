@@ -1,6 +1,10 @@
 # Step 7.2: persistence has no GUI dependency; the window tier is optional.
 target_sources(adi_core PRIVATE src/adi/ui/window_state.cpp src/adi/ui/theme.cpp src/adi/ui/density.cpp src/adi/ui/project_document.cpp src/adi/ui/plugin_hold_off.cpp src/adi/ui/parameter_feed.cpp src/adi/ui/session_state.cpp src/adi/ui/stack_model.cpp src/adi/ui/shared_analysis.cpp)
 target_sources(adi_core PRIVATE src/adi/ui/analysis_comparison.cpp)
+if(MSVC)
+    # The document's Debug template instantiations exceed the COFF section limit.
+    set_property(SOURCE src/adi/ui/project_document.cpp APPEND PROPERTY COMPILE_OPTIONS /bigobj)
+endif()
 add_executable(adi_ui_analysis_comparison_tests tests/test_analysis_comparison.cpp)
 target_link_libraries(adi_ui_analysis_comparison_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_ui_analysis_comparison_tests COMMAND adi_ui_analysis_comparison_tests)
@@ -200,6 +204,12 @@ if(ADI_WITH_JUCE)
     add_test(NAME adi_ui_export_drop_tests
         COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:adi_app>" "-DFIXTURE=$<TARGET_FILE:adi_ui_document_tests>"
                 -DPROBE_AUDIO_DROP=ON -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_quit_export_probe.cmake")
+    add_test(NAME adi_ui_export_doors_tests
+        COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:adi_app>" "-DFIXTURE=$<TARGET_FILE:adi_ui_document_tests>"
+                -DPROBE_EXPORT_DOORS=ON -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_quit_export_probe.cmake")
+    add_test(NAME adi_ui_export_batch_midi_tests
+        COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:adi_app>" "-DFIXTURE=$<TARGET_FILE:adi_ui_document_tests>"
+                -DPROBE_EXPORT_BATCH=ON -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_quit_export_probe.cmake")
     if(_adi_proc_incs)
         target_include_directories(adi_app SYSTEM PRIVATE ${_adi_proc_incs})
     endif()

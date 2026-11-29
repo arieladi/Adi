@@ -49,6 +49,7 @@ class ExportPreferences {
             last_->track = 0;
             last_->tracks = ExportTracks::One;
             last_->stemTracks.clear();
+            last_->batchAdmissionTracks.clear();
         }
     }
 
