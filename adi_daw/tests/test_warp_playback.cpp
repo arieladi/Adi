@@ -180,7 +180,8 @@ struct SavedReverseAudition {
     const std::uint32_t rate;
     SavedReverseAudition(std::int64_t offset, std::int64_t duration, std::uint32_t sourceLength, int channelMode = 0,
                          bool changedDiscarded = false, std::uint32_t sampleRate = 48000,
-                         ReverseRatio ratio = reverseFiveToFour)
+                         ReverseRatio ratio = reverseFiveToFour, const char* warpMode = "complex",
+                         double transpose = 0, double formantShift = 0)
         : begin(reverseOrigin+offset), end(begin+duration), rate(sampleRate) {
         const auto rendered = static_cast<std::int64_t>(sourceLength/ratio.source*ratio.output);
         const auto wav = files.path()/"source.wav";
@@ -230,12 +231,15 @@ struct SavedReverseAudition {
                 std::array{WarpMarker{0,0},WarpMarker{sourceLength,tick(rendered)}},sourceLength);
             if (!markers) throw std::runtime_error("write the endpoint-only reverse map");
             SQLite::Statement audioRow(db,"INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames,"
-                                         "warp_enabled,warp_mode,warp_markers,reverse,channel_mode) "
-                                         "VALUES(7,1,?,?,1,'complex',?,1,?)");
+                                         "warp_enabled,warp_mode,warp_markers,reverse,channel_mode,transpose_semis,formant_shift) "
+                                         "VALUES(7,1,?,?,1,?,?,1,?,?,?)");
             audioRow.bind(1,reverseSourceStart);
             audioRow.bind(2,sourceLength);
-            audioRow.bind(3,markers.bytes.data(),static_cast<int>(markers.bytes.size()));
-            audioRow.bind(4,channelMode);
+            audioRow.bind(3,warpMode);
+            audioRow.bind(4,markers.bytes.data(),static_cast<int>(markers.bytes.size()));
+            audioRow.bind(5,channelMode);
+            audioRow.bind(6,transpose);
+            audioRow.bind(7,formantShift);
             audioRow.exec();
         }
         const std::array<std::int64_t,1> tracks{1};
@@ -260,8 +264,11 @@ struct SavedReverseAudition {
         store.reset();
         store = Store::open(saved,error);
         if (!store) throw std::runtime_error(toString(error));
-        check(store->db().execAndGet("SELECT channel_mode FROM audio_clips WHERE clip_id=7").getInt()==channelMode,
-              "Save As reopens the exact saved reverse channel mode");
+        SQLite::Statement settings(store->db(),"SELECT channel_mode,warp_mode,transpose_semis,formant_shift FROM audio_clips WHERE clip_id=7");
+        check(settings.executeStep() && settings.getColumn(0).getInt()==channelMode &&
+                  settings.getColumn(1).getString()==warpMode && settings.getColumn(2).getDouble()==transpose &&
+                  settings.getColumn(3).getDouble()==formantShift,
+              "Save As reopens the exact saved channel, Warp, transpose and formant settings");
         SQLite::Statement row(store->db(),"SELECT pos_ticks,length_ticks,content_offset_ticks FROM clips WHERE id=7");
         check(row.executeStep() && row.getColumn(0).getInt64()==tick(reverseOrigin)+tick(offset) &&
                   row.getColumn(1).getInt64()==tick(offset+duration)-tick(offset) &&
@@ -399,12 +406,34 @@ void savedReverseAffineAudition() {
         plan.anchors.back() = {plan.sourceFrames,end};
         check(!accepts(rate),"a fractional five-frame source group cannot enter the exact ratio route");
     }
+    audio::WarpRenderPlan pro;
+    pro.outputRate = 48000;
+    pro.sourceFrames = 32780;
+    pro.mode = audio::WarpMode::ComplexPro;
+    const auto admitsPro = [&](ReverseRatio ratio, std::uint32_t rate = 48000, std::uint16_t channels = 2) {
+        const auto end = pro.sourceFrames/ratio.source*ratio.output;
+        pro.anchors = {{0,0},{pro.sourceFrames,end}};
+        return audio::canRenderReversedAffineR3Prefix(pro,rate,channels,end-192,192);
+    };
+    check(admitsPro(reverseFiveToFour) && admitsPro(reverseSevenToFive) &&
+              !admitsPro(reverseSixToFive) && !admitsPro(reverseFourToFive) && !admitsPro(reverseFiveToFour,48000,1),
+          "Complex Pro admits the certified stereo ratios");
+    pro.outputRate = 96000;
+    check(!admitsPro(reverseFiveToFour,96000), "the affine Complex Pro route refuses 96 kHz");
+    pro.outputRate = 48000;
+    pro.transposeSemis = 3;
+    check(!admitsPro(reverseFiveToFour), "custom Complex Pro transpose uses the prepared route");
+    pro.transposeSemis = 0;
+    pro.formantScale = 1.25;
+    check(!admitsPro(reverseFiveToFour), "custom Complex Pro formant uses the prepared route");
     struct Case {
         std::int64_t offset, duration;
         bool bounded;
         std::uint32_t sourceLength = reverseSourceFrames;
         std::uint32_t rate = 48000;
         ReverseRatio ratio = reverseFiveToFour;
+        const char* warpMode = "complex";
+        double transpose = 0, formantShift = 0;
     };
     const auto silent = [](const ReverseStereo& sample) { return sample[0]==0 && sample[1]==0; };
     for (const auto& c : {Case{40897,63,true},Case{38912,192,true},Case{40585,257,true},
@@ -424,8 +453,17 @@ void savedReverseAffineAudition() {
                         Case{31010,6622,true,26880,44100,reverseSevenToFive},
                         Case{34335,6622,true,29255,48000,reverseSevenToFive},
                         Case{31142,6623,false,26975,44100,reverseSevenToFive},
-                        Case{34467,6623,false,29350,48000,reverseSevenToFive}}) {
-        SavedReverseAudition fixture(c.offset,c.duration,c.sourceLength,0,false,c.rate,c.ratio);
+                        Case{34467,6623,false,29350,48000,reverseSevenToFive},
+                        Case{31643,5857,true,30000,44100,reverseFiveToFour,"complexPro"},
+                        Case{35103,5857,true,32768,48000,reverseFiveToFour,"complexPro"},
+                        Case{32142,5858,false,30400,44100,reverseFiveToFour,"complexPro"},
+                        Case{31010,6622,true,26880,44100,reverseSevenToFive,"complexPro"},
+                        Case{34335,6622,true,29255,48000,reverseSevenToFive,"complexPro"},
+                        Case{34467,6623,false,29350,48000,reverseSevenToFive,"complexPro"},
+                        Case{38912,192,false,32768,48000,reverseFiveToFour,"complexPro",3},
+                        Case{38912,192,false,32768,44100,reverseFiveToFour,"complexPro",0,3}}) {
+        SavedReverseAudition fixture(c.offset,c.duration,c.sourceLength,0,false,c.rate,c.ratio,
+                                     c.warpMode,c.transpose,c.formantShift);
         const auto pageFrames = fixture.pageFrames();
         const auto first = fixture.begin-8;
         const bool fullCrop = c.duration<pageFrames;
@@ -528,6 +566,7 @@ void savedReverseAffineSeam() {
         int channelMode;
         std::uint32_t rate = 48000;
         ReverseRatio ratio = reverseFiveToFour;
+        const char* warpMode = "complex";
     };
     constexpr auto firstPage = std::uint64_t{1}<<4;
     constexpr auto secondPage = std::uint64_t{1}<<5;
@@ -549,8 +588,12 @@ void savedReverseAffineSeam() {
                           Case{34919,3081,47500,0,44100,reverseFourToFive},
                           Case{38119,3081,51500,0,48000,reverseFourToFive},
                           Case{31143,6622,26975,0,44100,reverseSevenToFive},
-                          Case{34468,6622,29350,0,48000,reverseSevenToFive}}) {
-        SavedReverseAudition fixture(c.offset,c.count,c.sourceFrames,c.channelMode,false,c.rate,c.ratio);
+                          Case{34468,6622,29350,0,48000,reverseSevenToFive},
+                          Case{32143,5857,30400,0,44100,reverseFiveToFour,"complexPro"},
+                          Case{35393,5857,33000,0,48000,reverseFiveToFour,"complexPro"},
+                          Case{31143,6622,26975,0,44100,reverseSevenToFive,"complexPro"},
+                          Case{34468,6622,29350,0,48000,reverseSevenToFive,"complexPro"}}) {
+        SavedReverseAudition fixture(c.offset,c.count,c.sourceFrames,c.channelMode,false,c.rate,c.ratio,c.warpMode);
         const auto seam = reverseOrigin+fixture.pageFrames()*5;
         Session reference;
         fixture.load(reference,fixture.begin,true);
@@ -653,20 +696,29 @@ void savedReverseAffineSeam() {
 }
 
 void savedReverseSelectedAffine() {
-    struct Case { std::int64_t offset, duration; std::uint32_t sourceFrames; };
+    struct Case {
+        std::int64_t offset, duration;
+        std::uint32_t sourceFrames;
+        std::uint32_t rate = 48000;
+        ReverseRatio ratio = reverseFiveToFour;
+        const char* warpMode = "complex";
+    };
     const auto same = [](std::span<const ReverseStereo> a, std::span<const ReverseStereo> b) {
         return std::ranges::equal(a,b,sameReverseStereo);
     };
     for (const auto& c : {Case{40897,63,32768},Case{38912,192,32768},
-                          Case{40950,50,32800},Case{40920,80,33584}}) {
+                          Case{40950,50,32800},Case{40920,80,33584},
+                          Case{37595,75,30136,44100,reverseFiveToFour,"complexPro"},
+                          Case{40950,140,29350,48000,reverseSevenToFive,"complexPro"}}) {
         const auto end = static_cast<std::size_t>(c.duration);
         const auto count = static_cast<std::int32_t>(c.duration+4);
-        const auto firstPage = c.offset/reversePageFrames;
-        const auto lastPage = (c.offset+c.duration-1)/reversePageFrames;
+        const auto pageFrames = (reversePageFrames*c.rate+47999)/48000;
+        const auto firstPage = c.offset/pageFrames;
+        const auto lastPage = (c.offset+c.duration-1)/pageFrames;
         const auto expectedPages = (std::uint64_t{1}<<firstPage)|(std::uint64_t{1}<<lastPage);
         for (const int mode : {0,1,2}) {
             const auto audition = [&](bool changed) {
-                SavedReverseAudition fixture(c.offset,c.duration,c.sourceFrames,mode,changed);
+                SavedReverseAudition fixture(c.offset,c.duration,c.sourceFrames,mode,changed,c.rate,c.ratio,c.warpMode);
                 Session prepared;
                 fixture.load(prepared,fixture.begin,true);
                 prepared.transport().play();
