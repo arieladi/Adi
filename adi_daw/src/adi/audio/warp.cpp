@@ -19,6 +19,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <stop_token>
 #include <thread>
 
 namespace adi::audio {
@@ -652,7 +653,7 @@ public:
         if (!recipeHash) throw std::runtime_error("cannot hash the Warp recipe");
         const auto key = std::pair{plan.source, recipeHash.hex};
 
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
         if (++requests_ == 64) {
             requests_ = 0;
             std::erase_if(recent_, [](const auto& entry) { return entry.second.task.expired(); });
@@ -660,14 +661,24 @@ public:
         auto& recent = recent_[key];
         if (recent.revision == revision) {
             if (const auto task = recent.task.lock()) {
+                const bool stopping = active_ && active_->cancelling && active_->task.lock() == task;
                 const auto result = task->result();
-                if (!result || *result) return task;
+                if (!stopping && (!result || *result)) return task;
             }
         }
         std::erase_if(queue_, [](const Queued& entry) { return entry.task.use_count() == 1; });
         auto task = std::make_shared<WarpTask>();
         queue_.push_back({std::move(plan), std::move(recipe), revision, selectedChannel, task});
         recent = {revision, task};
+        std::stop_source abandoned(std::nostopstate);
+        if (active_ && !active_->cancelling && active_->task.use_count() == 1) {
+            active_->cancelling = true;
+            abandoned = active_->stop;
+        }
+        lock.unlock();
+        // The stopping state is visible to new requests before a stop
+        // callback can run. Avoid running another component under the mutex.
+        (void)abandoned.request_stop();
         wake_.notify_one();
         return task;
     }
@@ -683,6 +694,11 @@ private:
         media::FileRevision revision;
         std::optional<WarpInputChannel> selectedChannel;
         std::shared_ptr<WarpTask> task;
+    };
+    struct Active {
+        std::weak_ptr<WarpTask> task;
+        std::stop_source stop;
+        bool cancelling = false;
     };
 
     std::shared_ptr<const PreparedWarp> pinLocked(const std::string& key, const WarpRenderPlan& plan,
@@ -758,6 +774,7 @@ private:
     void work(std::stop_token stop) {
         for (;;) {
             Queued job;
+            std::stop_source renderStop(std::nostopstate);
             {
                 std::unique_lock lock(mutex_);
                 if (!wake_.wait(lock, stop, [&] { return !queue_.empty(); }) || stop.stop_requested()) return;
@@ -769,13 +786,21 @@ private:
                 }
                 job = std::move(queue_.front());
                 queue_.pop_front();
+                active_.emplace(Active{job.task, std::stop_source{}});
+                renderStop = active_->stop;
             }
+            const std::stop_callback stopWithWorker(stop,[&renderStop] { (void)renderStop.request_stop(); });
             WarpResult result;
-            try { result = render(job, stop); }
+            try { result = render(job, renderStop.get_token()); }
             catch (const Failure& failure) { result = {failure.code, failure.text, {}}; }
             catch (const std::exception& failure) { result = {WarpError::Io, failure.what(), {}}; }
-            job.task->result_ = std::make_shared<const WarpResult>(std::move(result));
-            job.task->ready_.store(true, std::memory_order_release);
+            auto complete = std::make_shared<const WarpResult>(std::move(result));
+            {
+                const std::lock_guard lock(mutex_);
+                job.task->result_ = std::move(complete);
+                job.task->ready_.store(true, std::memory_order_release);
+                active_.reset();
+            }
         }
     }
 
@@ -783,6 +808,7 @@ private:
     std::mutex mutex_;
     std::condition_variable_any wake_;
     std::deque<Queued> queue_;
+    std::optional<Active> active_;
     std::map<std::pair<fs::path, std::string>, Recent> recent_;
     unsigned requests_ = 0;
     std::jthread worker_;
