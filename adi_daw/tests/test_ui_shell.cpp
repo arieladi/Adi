@@ -19245,15 +19245,15 @@ void clipFades(AppCommands &commands, const std::filesystem::path &dir) {
     // For the picture beside Live 12's: a curved fade in, a crossfade at the boundary, a fade out,
     // the handles shown by F, the waveforms drawn.
     if (const auto folder = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {}); folder.isNotEmpty()) {
-        std::vector<OpRequest> fades;
+        std::vector<OpRequest> parityFades;
         for (const auto &[id, in, out, tension] :
              {std::tuple{first, bar / 3, bar / 4, 0.6}, std::tuple{second, bar / 4, bar / 2, 0.0}}) {
             OpRequest r;
             r.opType = "clip.setFades";
             r.payload = {{"id", id}, {"in", {{"ticks", in}, {"tension", tension}, {"curve", kBentFadeCurve}}}, {"out", {{"ticks", out}}}};
-            fades.push_back(std::move(r));
+            parityFades.push_back(std::move(r));
         }
-        document->ops().submit(std::move(fades));
+        document->ops().submit(std::move(parityFades));
         document->synchronise();
         sel = {};
         sel.track = 2;
