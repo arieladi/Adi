@@ -63,7 +63,7 @@ private:
     Preparation pending_;
     std::int64_t launchTick_=0,lastChange_=0,launchMicros_=0,stopMicros_=0;
     bool linked_=false,haveChange_=false,pendingStart_=false,pendingStop_=false,anchored_=false,pendingLocal_=false;
-    bool haveEnd_=false;
+    bool haveEnd_=false, havePhysicalEnd_=false;
     std::int64_t expectedSample_=0;
     std::optional<std::int64_t> repairTick_;
     std::uint64_t expectedRevision_=0,lastGeneration_=0;
