@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/audio/io_audit.hpp"
+#include "adi/engine/clip_playback.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/engine/warp_arrangement_clock.hpp"
+#include "adi/media/media_ops.hpp"
 #include "adi/textproj.hpp"
 #include "adi/ui/project_document.hpp"
 #include "juce/device_core.hpp"
@@ -28,6 +30,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -46,7 +49,7 @@ struct Options {
     std::int64_t quarters=16,repeat=1;
     std::optional<std::int64_t> expectedFrames,markerFrame;
     float markerLevel=.75F;
-    bool smoke=false,header=true,waitForWarp=false;
+    bool smoke=false,header=true,waitForWarp=false,primeStartPages=false;
 };
 
 void require(bool condition,std::string_view reason) {
@@ -61,20 +64,21 @@ template<class Number> Number number(std::string_view input,std::string_view opt
     return parsed;
 }
 
-Options parse(int argc,char** argv) {
-    require(argc>=5,"usage: adi_warp_callback_receipt PROJECT MODE CASE SOURCE [--block N] [--quarters N] [--expected-frames N] [--repeat N] [--host-version SHA] [--marker-frame N] [--marker-level X] [--data-only] [--smoke] [--wait-for-warp]");
-    const std::string pathText=argv[1];
+template<class Char>
+Options parse(int argc,Char** argv) {
+    require(argc>=5,"usage: adi_warp_callback_receipt PROJECT MODE CASE SOURCE [--block N] [--quarters N] [--expected-frames N] [--repeat N] [--host-version SHA] [--marker-frame N] [--marker-level X] [--data-only] [--smoke] [--wait-for-warp] [--prime-start-pages]");
+    const auto argument=[&](int position) { return adi::media::pathUtf8(std::filesystem::path(argv[position])); };
     Options result;
-    result.project=std::filesystem::path(std::u8string(pathText.begin(),pathText.end()));
-    result.mode=argv[2];
-    result.caseId=argv[3];
-    result.source=argv[4];
+    result.project=std::filesystem::path(argv[1]);
+    result.mode=argument(2);
+    result.caseId=argument(3);
+    result.source=argument(4);
     result.hostVersion=ADI_VERSION_STRING;
     for (int index=5;index<argc;++index) {
-        const std::string_view option=argv[index];
+        const auto option=argument(index);
         const auto value=[&] {
             require(index+1<argc,option);
-            return std::string_view(argv[++index]);
+            return argument(++index);
         };
         if (option=="--block") result.blockFrames=number<std::int32_t>(value(),option);
         else if (option=="--quarters") result.quarters=number<std::int64_t>(value(),option);
@@ -86,7 +90,8 @@ Options parse(int argc,char** argv) {
         else if (option=="--data-only") result.header=false;
         else if (option=="--smoke") result.smoke=true;
         else if (option=="--wait-for-warp") result.waitForWarp=true;
-        else throw std::runtime_error("unknown option "+std::string(option));
+        else if (option=="--prime-start-pages") result.primeStartPages=true;
+        else throw std::runtime_error("unknown option "+option);
     }
     require(result.blockFrames>=1 && result.blockFrames<=4096, "device grant must be 1 to 4096 frames");
     require(result.quarters>=1 && result.quarters<=256 && result.repeat>=1,"quarters or repeat outside the supported range");
@@ -150,7 +155,7 @@ struct Receipt {
     std::int32_t graphDelay=0;
     std::uint32_t underruns=0,readErrors=0;
     std::optional<std::int64_t> firstNonzero,markerObserved;
-    std::optional<double> workingCpu,wholeProcessCpu,startupMilliseconds,warpPreparationMilliseconds;
+    std::optional<double> workingCpu,wholeProcessCpu,startupMilliseconds,warpPreparationMilliseconds,pagePreparationMilliseconds;
     std::array<std::optional<double>,3> quantiles;
     double peak=0;
     std::string savedModes;
@@ -194,6 +199,19 @@ Receipt run(const Options& options) {
 
     Receipt result;
     if (options.waitForWarp) result.warpPreparationMilliseconds=waitForWarp(*session.clips());
+    if (options.primeStartPages) {
+        // The virtual driver is stopped and has no callback yet. Prime its
+        // first real rolling request without advancing the live transport.
+        auto first=session.transport();
+        first.play();
+        const auto start=Clock::now();
+        const bool ready=session.clips()->primeAt(first,std::chrono::seconds(10));
+        if (!ready) {
+            for (const auto& problem:session.clips()->decodeProblems()) std::cerr << problem << '\n';
+            require(ready,"could not prime the saved comparison's initial callback pages");
+        }
+        result.pagePreparationMilliseconds=Micros(Clock::now()-start).count()/1000.;
+    }
     const auto tempo=TempoMap::fromRows(session.model().tempo);
     const WarpArrangementClock clock(tempo,sampleRate);
     const auto endTick=options.quarters*textproj::kPPQ;
@@ -280,9 +298,10 @@ Receipt run(const Options& options) {
         std::this_thread::sleep_until(timedStop);
         const auto wallSeconds=Seconds(Clock::now()-firstRolling).count();
         const auto cpuEnd=processSeconds();
-        if (cpuAtRolling && cpuEnd && wallSeconds>0)
+        if (result.firstNonzero && cpuAtRolling && cpuEnd && wallSeconds>0)
             result.wholeProcessCpu=100.*(*cpuEnd-*cpuAtRolling)/wallSeconds;
-        result.workingCpu=100.*callbackSeconds/(static_cast<double>(result.processedFrames)/sampleRate);
+        if (result.firstNonzero)
+            result.workingCpu=100.*callbackSeconds/(static_cast<double>(result.processedFrames)/sampleRate);
         require(!timings.empty(),"no rolling callbacks were measured");
         std::sort(timings.begin(),timings.end());
         const auto nearestRank=[&](std::size_t percentile) {
@@ -295,7 +314,7 @@ Receipt run(const Options& options) {
     result.deviceRefusals=driver.oversizeRefusals();
     if (!result.firstNonzero) {
         for (const auto& problem:session.clips()->decodeProblems()) std::cerr << problem << '\n';
-        require(result.firstNonzero.has_value(),"saved comparison produced no audible output");
+        std::cerr << "saved comparison produced no audible output\n";
     }
     if (options.markerFrame)
         require(markerMatches==1 && result.markerObserved==*options.markerFrame+result.graphDelay,
@@ -311,7 +330,7 @@ void writeReceipt(const Options& options,const Receipt& result) {
                      "callback_mean_budget_percent,read_errors,startup_held_callbacks,first_nonzero_frame,"
                      "dry_marker_frame,dry_marker_observed_frame,clock_span_frames,measured_frames,rolling_callbacks,"
                      "device_refusals,peak_fs,saved_warp_modes,play_wait_ms,build,cpu_scope,measurement_scope,"
-                     "warp_start_policy,warp_preparation_wait_ms\n";
+                     "warp_start_policy,warp_preparation_wait_ms,page_start_policy,page_preparation_wait_ms,audible_pcm\n";
     std::cout << std::setprecision(9) << "adi,";
     for (const auto value:{std::string_view(options.mode),std::string_view(options.caseId),std::string_view(options.source)}) {
         csvText(value);
@@ -347,16 +366,27 @@ void writeReceipt(const Options& options,const Receipt& result) {
     csvText(options.waitForWarp?"processor prepared before Play":"cold owner open then Play");
     std::cout << ',';
     optionalField(result.warpPreparationMilliseconds);
+    std::cout << ',';
+    csvText(options.primeStartPages?"owner primed initial read-ahead":"callback requested pages");
+    std::cout << ',';
+    optionalField(result.pagePreparationMilliseconds);
+    std::cout << ',' << (result.firstNonzero?"true":"false");
     std::cout << '\n';
 }
-}
-
-int main(int argc,char** argv) try {
+template<class Char>
+int runCommand(int argc,Char** argv) try {
     const auto options=parse(argc,argv);
     const auto result=run(options);
     writeReceipt(options,result);
-    return result.readErrors || result.deviceRefusals ? 2 : 0;
+    return result.readErrors || result.deviceRefusals || !result.firstNonzero ? 2 : 0;
 } catch (const std::exception& error) {
     std::cerr << "adi_warp_callback_receipt: " << error.what() << '\n';
     return 1;
 }
+}
+
+#ifdef _WIN32
+int wmain(int argc,wchar_t** argv) { return runCommand(argc,argv); }
+#else
+int main(int argc,char** argv) { return runCommand(argc,argv); }
+#endif

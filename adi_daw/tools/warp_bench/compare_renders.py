@@ -357,7 +357,8 @@ def receipt(rows, fields, expected_rate, expected_frames, actual_frames=None):
                 return {"status": "metadata_mismatch", "measurements": dict.fromkeys(fields),
                         "mismatch_field": field, "raw": rows}
     context_fields = ("os", "host_version", "device", "buffer_frames", "clock", "cpu_basis",
-                      "machine", "build_type", "build", "cpu_scope", "measurement_scope", "warp_start_policy")
+                      "machine", "build_type", "build", "cpu_scope", "measurement_scope", "warp_start_policy",
+                      "page_start_policy")
     if any(len({row[field] for row in rows if row.get(field)}) > 1 for field in context_fields):
         return {"status": "multiple_contexts", "measurements": dict.fromkeys(fields), "raw": rows}
     means = {}

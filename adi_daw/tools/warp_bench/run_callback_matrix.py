@@ -76,6 +76,8 @@ def main():
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--wait-for-warp", action="store_true",
                         help="Finish Warp processor preparation before submitting normal Play")
+    parser.add_argument("--prime-start-pages", action="store_true",
+                        help="Prime the initial read-ahead on the stopped owner before Play")
     parser.add_argument("--block", type=int, default=512)
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--host-version", required=True)
@@ -88,6 +90,7 @@ def main():
     options.output.parent.mkdir(parents=True, exist_ok=True)
     total = len(selected) * options.repeats
     completed = 0
+    captured = 0
     failures = []
     receipt_fields = None
     writer = None
@@ -107,10 +110,12 @@ def main():
                     args += ["--quarters", "1", "--smoke"]
                 if options.wait_for_warp:
                     args.append("--wait-for-warp")
+                if options.prime_start_pages:
+                    args.append("--prime-start-pages")
                 try:
                     result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
-                                            env=env, timeout=expected / 48000 + 45, check=False)
-                    if result.returncode:
+                                            env=env, timeout=expected / 48000 + 55, check=False)
+                    if result.returncode and not result.stdout:
                         raise ValueError(result.stderr.strip() or f"Callback runner exit {result.returncode}")
                     fields, row = read_receipt(result, key, expected, options.block)
                     if writer is None:
@@ -121,6 +126,9 @@ def main():
                         raise ValueError("Callback receipt columns changed between cases")
                     writer.writerow(row)
                     output.flush()
+                    captured += 1
+                    if result.returncode:
+                        raise ValueError(result.stderr.strip() or f"Callback runner exit {result.returncode}")
                     completed += 1
                     print(f"{completed}/{total} {mode}/{case}/{source}, repeat {repeat}, "
                           f"graph {row['graph_pdc_frames']} frames, missing source frames {row['underruns']}",
@@ -128,7 +136,7 @@ def main():
                 except (ValueError, subprocess.TimeoutExpired) as error:
                     failures.append((key, repeat, str(error)))
                     print(f"FAILED {mode}/{case}/{source}, repeat {repeat}. {error}", file=sys.stderr, flush=True)
-    print(f"{completed}/{total} callback receipts in {options.output}", file=sys.stderr)
+    print(f"{completed}/{total} cases completed, {captured} callback receipts in {options.output}", file=sys.stderr)
     if failures:
         print(f"{len(failures)} failed cases", file=sys.stderr)
         return 2

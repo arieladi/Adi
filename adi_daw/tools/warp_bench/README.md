@@ -163,6 +163,9 @@ python3 tools/warp_bench/compare_renders.py --kit /path/to/warp-kit \
 
 Optional `--live-export-csv` and `--callback-csv` can be supplied once per
 receipt file. Callback inputs specify `host`, `mode`, `case` and `source`.
+For a second Complex Pro callback run, add `--wait-for-warp --prime-start-pages`
+and use a separate CSV. The owner wait, startup arrival and rolling CPU remain
+separate fields. Score baseline and primed passes in separate invocations.
 The scorer keeps raw onset offsets and one global alignment for
 paired audio, one reference level per file, primary attack RMS, pitch errors,
 stereo correlation and original WAV hashes. Missing Live sources or device
