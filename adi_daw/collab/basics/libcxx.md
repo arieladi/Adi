@@ -36,6 +36,14 @@ Kept the active libc++ build at `/tmp/l20` (6.9 GiB), its warm cache at `/worksp
 
 ## Results
 
+### 29 November 2026, 11:37 IST — main `4cd64a9bea65f20b83aa27b1a6f45c5bb18f9bf0`
+
+Headless Debug built with Clang 20, libc++, Pd and the strict warning flags. All 365 registered non-performance CTest suites passed with `ctest -LE performance`.
+
+JUCE Debug also built and linked libc++ and libc++abi. The three offscreen window suites passed.
+
+The change from `2c25924b` is limited to documentation and design proposals. The Scala source that fails the macOS 14 SDK check is unchanged. The verified correction remains on `libcxx/main` at `90f6c695`.
+
 ### 29 November 2026, 11:29 IST — libcxx/seats/stretcher-chain `e0a9ffc28c14af2f0caa5ad7c3e749766f93ca0b`
 
 The strict Linux Clang 20 and libc++ headless build succeeded. The first full `ctest -LE performance` run passed 364 of 365 suites. Link Playback failed in the existing authored restore setup at `adi_daw/tests/test_link_playback.cpp:2345–2348`, then passed both its targeted authored restore invocation and the complete isolated Link Playback suite. The exact same binaries passed all 365 suites on a full serial rerun.
