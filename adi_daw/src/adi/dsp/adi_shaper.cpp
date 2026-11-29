@@ -1155,7 +1155,7 @@ void AdiShaper::Contour::update() noexcept {
         differences[i] = points[(i + 1) % points.size()] - points[i];
         if (differences[i] != 0.0f) constant = false;
     }
-    // A free curve always takes the per-sample paths, flat or not.
+    // Drawn contours have their own constant flag and their own stored heights.
     if (free) constant = false;
 }
 
@@ -1338,11 +1338,20 @@ void AdiShaper::render(StageData& stage, const float* inL, const float* inR,
             r *= g.right;
         }
     };
-    [[maybe_unused]] auto timeDistance = [&](std::size_t bandIndex, float height) {
+    [[maybe_unused]] auto timeDistance = [&](std::size_t bandIndex, float height, bool stationary) {
         const double framesBack = (1.0 - static_cast<double>(height)) * timeSpans_[bandIndex];
-        return stage.bands[bandIndex].type >= static_cast<int>(DelayRange::Short2_5ms)
-                ? std::max(0.0, framesBack - 1.0) : framesBack;
+        if (stage.bands[bandIndex].type < static_cast<int>(DelayRange::Short2_5ms)) return framesBack;
+        // A stationary short tap reads the last whole frame strictly before the distance.
+        return std::max(0.0, (stationary ? std::ceil(framesBack) : framesBack) - 1.0);
     };
+    [[maybe_unused]] std::array<double, 3> fixedTime{-1., -1., -1.};
+    if constexpr (kind == Stage::Time) {
+        for (std::size_t b = 0; b < stage.bands.size(); ++b) {
+            const auto& contour = stage.bands[b].primary;
+            if (contour.constant || (contour.free && contour.free->constant))
+                fixedTime[b] = timeDistance(b, contour.at(0), true);
+        }
+    }
     auto applyBand = [&](std::size_t index, std::size_t i, float& l, float& r, [[maybe_unused]] float& dryL, [[maybe_unused]] float& dryR) {
         const auto& band = stage.bands[index];
         auto p = band.phase + band.step * static_cast<std::uint64_t>(i);
@@ -1356,7 +1365,8 @@ void AdiShaper::render(StageData& stage, const float* inL, const float* inR,
             }
         }
         if constexpr (kind >= Stage::Filter) {
-            const float primary = band.primary.at(p);
+            [[maybe_unused]] float primary = 0.f;
+            if constexpr (kind != Stage::Time) primary = band.primary.at(p);
             if constexpr (kind == Stage::Drive) {
                 driveDry_[index].advance(dryL, dryR);
                 drives_[index].process(l, r, primary);
@@ -1373,10 +1383,15 @@ void AdiShaper::render(StageData& stage, const float* inL, const float* inR,
                 const float ret = room.clearsTails() ? band.secondary.returnAt(p, band.step) : band.secondary.at(p);
                 room.processStereo(l, r, primary, ret, band.blend != 0.f);
             } else if constexpr (kind == Stage::Time) {
-                bool movingCurve = band.primary.linear && !band.primary.constant;
-                // A free curve says itself whether it moves here (a hard step does not glide).
-                if (band.primary.free) (void)AdiShaperWaveBank::at(*band.primary.free, p, &movingCurve);
-                times_[index].processStereo(l, r, timeDistance(index, primary), movingCurve);
+                if (fixedTime[index] >= 0.) {
+                    times_[index].processStereo(l, r, fixedTime[index]);
+                } else {
+                    bool movingCurve = band.primary.linear;
+                    // A free curve says whether it moves here (a hard step does not glide).
+                    const float height = band.primary.free ? AdiShaperWaveBank::at(*band.primary.free, p, &movingCurve)
+                                                           : band.primary.at(p);
+                    times_[index].processStereo(l, r, timeDistance(index, height, false), movingCurve);
+                }
             } else {
                 float holdHeight = band.secondary.at(p);
                 // A constant Hold contour may take the flat capture; a followed one moves.
@@ -1451,8 +1466,8 @@ void AdiShaper::render(StageData& stage, const float* inL, const float* inR,
                 noise_[1].processWhiteBlock(inL, inR, outL, outR, frames, band.primary.points[0])) return;
         } else if constexpr (kind == Stage::Time) {
             const auto& band = stage.bands[1];
-            if (band.primary.constant && band.blend == 1.0f
-                && times_[1].processFixedBlock(inL, inR, outL, outR, frames, timeDistance(1, band.primary.points[0]))) return;
+            if (fixedTime[1] >= 0. && band.blend == 1.0f
+                && times_[1].processFixedBlock(inL, inR, outL, outR, frames, fixedTime[1])) return;
         }
         if constexpr (kind == Stage::Volume) {
             const auto& band = stage.bands[1];
