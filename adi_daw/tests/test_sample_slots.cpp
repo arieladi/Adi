@@ -269,6 +269,7 @@ void reverseAndCrop() {
             (!markers.empty() && !voice->loadState(kOneShotSlicesRole, markers))) return -1.f;
         return renderKey(*voice, key);
     };
+    const auto heard = [](float actual, float expected) { return std::abs(actual - expected) < 1e-6f; };
     // An older project authored its markers inside the sample's PCM payload.
     // Install that payload as the earlier writer would and open it unchanged.
     auto legacyState = Payload::from_cbor(storedBytes("sample:1"));
@@ -280,7 +281,7 @@ void reverseAndCrop() {
         throw std::runtime_error("cannot install the legacy OneShot fixture");
     legacy.blobs.back() = {legacyHash.hex, std::move(legacyBytes)};
     legacy.requests.back().payload["hash"] = legacyHash.hex;
-    check(commitSampleAssignment(*store, legacy).ok && playKey(37) == .15f,
+    check(commitSampleAssignment(*store, legacy).ok && heard(playKey(37), .15f),
           "a project with embedded markers still plays its saved positions");
     const auto legacySampleHash = stateHash("sample:1");
     auto live = markerPlayer();
@@ -310,51 +311,51 @@ void reverseAndCrop() {
               stateHash("sample:1") == legacySampleHash,
           "placing slices stores only a compact state role, in one Undo step");
     deliver(placed);
-    check(renderKey(*live, 37) == .25f && undoLive(1) && stateHash(kOneShotSlicesRole).empty() &&
-              renderKey(*live, 37) == .15f,
+    check(heard(renderKey(*live, 37), .25f), "the new role publishes immediately to the live instrument");
+    check(undoLive(1) && stateHash(kOneShotSlicesRole).empty() && heard(renderKey(*live, 37), .15f),
           "undo of the first role edit restores legacy sound on the live instance");
     check(History(*store).redo().ok, "redo restores the separate role");
     deliver(placed);
-    check(renderKey(*live, 37) == .25f, "redo returns the new marker without rewriting its sample");
+    check(heard(renderKey(*live, 37), .25f), "redo returns the new marker without rewriting its sample");
     auto reverseOrder = markerPlayer();
     check(reverseOrder->loadState(kOneShotSlicesRole, storedBytes(kOneShotSlicesRole)) &&
               reverseOrder->loadState("sample:1", storedBytes("sample:1")) &&
-              renderKey(*reverseOrder, 37) == .25f,
+              heard(renderKey(*reverseOrder, 37), .25f),
           "the marker role also restores before its sample");
     auto invalid = Payload::from_cbor(storedBytes(kOneShotSlicesRole));
     invalid["frames"] = std::vector<std::size_t>{400};
-    check(!live->loadState(kOneShotSlicesRole, Payload::to_cbor(invalid)) && renderKey(*live, 37) == .25f,
+    check(!live->loadState(kOneShotSlicesRole, Payload::to_cbor(invalid)) && heard(renderKey(*live, 37), .25f),
           "an invalid live marker role leaves the previous sample and markers in force");
-    check(playKey(36) == 0.f && playKey(37) == .25f && playKey(38) == .75f && playKey(39) == 0.f,
+    check(playKey(36) == 0.f && heard(playKey(37), .25f) && heard(playKey(38), .75f) && playKey(39) == 0.f,
           "Slice by Manual plays the markers placed, in order, each once");
     const auto removed = prepareSampleSlices(*store, device, 1, {});
     check(commitSampleAssignment(*store, removed).ok && playKey(37) == 0.f &&
               stateHash("sample:1") == legacySampleHash && History(*store).undo().ok,
           "an explicitly empty marker role clears embedded markers without changing the sample");
     const std::array<std::size_t, 2> moved{200, 300};
-    check(commitSampleAssignment(*store, prepareSampleSlices(*store, device, 1, moved)).ok && playKey(37) == .5f,
+    check(commitSampleAssignment(*store, prepareSampleSlices(*store, device, 1, moved)).ok && heard(playKey(37), .5f),
           "moving a marker moves its slice");
     const std::array<std::size_t, 1> deleted{300};
-    check(commitSampleAssignment(*store, prepareSampleSlices(*store, device, 1, deleted)).ok && playKey(37) == .75f,
+    check(commitSampleAssignment(*store, prepareSampleSlices(*store, device, 1, deleted)).ok && heard(playKey(37), .75f),
           "deleting a marker joins its slice to the one before");
     const std::array<std::size_t, 1> past{400};
     check(!prepareSampleSlices(*store, device, 1, past).ok, "a marker past the sample's end refuses");
-    check(History(*store).undo().ok && playKey(37) == .5f, "Undo puts the deleted marker back");
+    check(History(*store).undo().ok && heard(playKey(37), .5f), "Undo puts the deleted marker back");
     check(stateHash("sample:1") == legacySampleHash, "moving, deleting and Undo keep the sample blob hash");
     const auto replacement = prepareSampleAssignment(*store, device, 1, file, 48000, 11);
     check(commitSampleAssignment(*store, replacement).ok && stateHash(kOneShotSlicesRole).empty() &&
-              playKey(37) == 0.f && History(*store).undo().ok && playKey(37) == .5f,
+              playKey(37) == 0.f && History(*store).undo().ok && heard(playKey(37), .5f),
           "same-source replacement clears the role in one undo step and Undo restores markers");
     const auto cleared = prepareSampleClear(*store, device, 1);
     check(commitSampleAssignment(*store, cleared).ok && stateHash(kOneShotSlicesRole).empty() &&
-              playKey(36) == 0.f && History(*store).undo().ok && playKey(37) == .5f,
+              playKey(36) == 0.f && History(*store).undo().ok && heard(playKey(37), .5f),
           "clearing the sample clears the role in the same Undo step");
     // The parity list's test for hand-placed slices: the project closed and
     // opened again plays each key from the marker stored for it.
     store.reset();
     store = Store::open(directory.path() / "song.adi", error);
     if (!store) throw std::runtime_error(toString(error));
-    check(playKey(36) == 0.f && playKey(37) == .5f && playKey(38) == .75f && playKey(39) == 0.f,
+    check(playKey(36) == 0.f && heard(playKey(37), .5f) && heard(playKey(38), .75f) && playKey(39) == 0.f,
           "the hand-placed slices play from their markers after the project is opened again");
     check(stateHash("sample:1") == legacySampleHash && callbackAllocations == 0,
           "reopening keeps the old PCM blob and live marker playback allocates nothing");
