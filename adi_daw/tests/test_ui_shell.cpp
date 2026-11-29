@@ -15542,6 +15542,162 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     }
 }
 
+void arrangementAudioCompGestures(AppCommands &commands, const std::filesystem::path &dir) {
+    StoreError error{};
+    auto store = Store::createEmpty(dir / "arrangement-audio-comp.adi", error);
+    check(store != nullptr, "CT-04: open an audio take-lane fixture");
+    if (!store)
+        return;
+    constexpr auto bar = 4 * textproj::kPPQ;
+    constexpr int passFrames = 96000;
+    {
+        audio::WavWriter writer(dir / "comp-passes.wav", 48000, 1, audio::WavFormat::Float32);
+        std::array<float, 480> samples{};
+        for (int pass = 0; pass < 3; ++pass) {
+            samples.fill(static_cast<float>(pass + 1) * .125f);
+            for (int frame = 0; frame < passFrames; frame += static_cast<int>(samples.size()))
+                writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        }
+        writer.close();
+    }
+    auto &db = store->db();
+    db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Audio Comp',48000);"
+            "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
+            "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Vocal',0),(2,'midi','Keys',1);"
+            "INSERT INTO lanes(id,track_id,ord,kind,name) VALUES(31,1,0,'take','Earlier'),(32,1,1,'take','Latest'),"
+            "(33,2,0,'take','MIDI Take');"
+            "INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames) "
+            "VALUES(1,'comp-passes','comp-passes.wav','wav',48000,1,288000)");
+    const auto addClip = [&](std::int64_t id, std::int64_t track, std::optional<std::int64_t> lane,
+                             const char *kind, const char *name) {
+        SQLite::Statement row(db, "INSERT INTO clips(id,track_id,lane_id,kind,name,pos_ticks,length_ticks) "
+                                  "VALUES(?,?,?,?,?,0,?)");
+        row.bind(1, id);
+        row.bind(2, track);
+        if (lane) row.bind(3, *lane);
+        row.bind(4, kind);
+        row.bind(5, name);
+        row.bind(6, bar);
+        row.exec();
+    };
+    addClip(11, 1, {}, "audio", "Initial");
+    addClip(12, 1, 31, "audio", "Earlier");
+    addClip(13, 1, 32, "audio", "Latest");
+    addClip(14, 2, 33, "midi", "MIDI Take");
+    db.exec("INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) "
+            "VALUES(11,1,0,96000),(12,1,96000,96000),(13,1,192000,96000)");
+    engine::ProjectView view;
+    view.refresh(*store);
+    OpSubmitter submitter(*store, view);
+    TransportMailbox mailbox;
+    ViewStateStore persistence(*store);
+    SessionState session(*store);
+    auto root = std::make_unique<AdiRootComponent>(view, submitter, mailbox, commands, persistence, session,
+                                                   "arrangement-audio-comp");
+    root->setBounds(0, 0, 1200, 740);
+    auto &arrangement = root->arrangement;
+    auto &canvas = arrangement.canvas;
+    auto &geometry = arrangement.geometry;
+    check(arrangement.toggleTakeLanes(1) && arrangement.toggleTakeLanes(2), "CT-04: reveal audio and MIDI take lanes");
+    root->frame();
+    const auto laneY = [&](std::int64_t track, int ordinal) {
+        return geometry.rowTop(root->reader(), track) + geometry.stackHeightFor(track) +
+            ordinal * ArrangementGeometry::takeLaneHeight + 5;
+    };
+    const auto point = [&](std::int64_t tick, int y) {
+        return juce::Point<float>{static_cast<float>(geometry.x(tick)), static_cast<float>(y)};
+    };
+    const auto left = juce::ModifierKeys::leftButtonModifier;
+    const auto head = [&] { return History(*store).head(); };
+    const auto initial = [&] {
+        root->frame();
+        const auto *track = root->reader().findTrack(1);
+        return track && track->clips.size() == 1 && track->clips.front()->id == 11 && track->takeClips.size() == 2;
+    };
+    const auto hasComp = [&](const char *name, std::int64_t source, std::int64_t begin, std::int64_t end) {
+        SQLite::Statement row(db, "SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                                  "WHERE c.track_id=1 AND c.lane_id IS NULL AND c.name=? AND a.src_start_frames=? "
+                                  "AND c.pos_ticks=? AND c.length_ticks=?");
+        row.bind(1, name);
+        row.bind(2, source);
+        row.bind(3, begin);
+        row.bind(4, end - begin);
+        return row.executeStep() && row.getColumn(0).getInt() == 1;
+    };
+    const auto oneEdit = [&] {
+        const auto undo = History(*store).nextUndo();
+        return undo && undo->opCount == 1;
+    };
+    std::vector<std::pair<std::int64_t, std::int64_t>> auditions;
+    root->setTakeLaneAudition = [&](std::int64_t track, std::int64_t lane) {
+        auditions.emplace_back(track, lane);
+        return true;
+    };
+    const auto original = head();
+    const auto earlier = point(bar / 2, laneY(1, 0));
+    check(arrangement.toggleTakeAudition(1, 32), "CT-04: begin with the other pass auditioned");
+    canvas.mouseDown(pressAt(canvas, earlier, left));
+    check(head() == original, "CT-04: the whole-pass gesture waits to distinguish a click from a drag");
+    canvas.mouseUp(pressAt(canvas, earlier));
+    check(head() != original && oneEdit() && hasComp("Earlier", passFrames, 0, bar) &&
+              auditions == std::vector<std::pair<std::int64_t, std::int64_t>>{{1, 32}, {1, 0}},
+          "CT-04: one click chooses the whole audio pass and restores the comp audition");
+    check(root->command(AppCommands::Undo) && head() == original && initial(),
+          "CT-04: one Undo restores the comp and leaves both take sources");
+
+    const auto from = point(bar / 4, laneY(1, 1));
+    const auto to = point(3 * bar / 4, laneY(1, 1));
+    const auto begin = geometry.tick(from.x), end = geometry.tick(to.x);
+    canvas.mouseDown(pressAt(canvas, from, left));
+    canvas.mouseDrag(dragAt(canvas, from, to, left));
+    canvas.mouseUp(dragAt(canvas, from, to));
+    check(head() == original && arrangement.takeSelection && arrangement.takeSelection->start == begin &&
+              arrangement.takeSelection->end == end,
+          "CT-04: ordinary drag selects its take range without committing");
+    check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::returnKey)) && oneEdit() &&
+              hasComp("Latest", 2 * passFrames, begin, end),
+          "CT-04: Enter copies the ordinary drag range in one edit");
+    check(root->command(AppCommands::Undo) && head() == original && initial(),
+          "CT-04: one Undo restores the comp after Enter");
+
+    check(root->command(AppCommands::DrawMode) && root->drawMode(), "CT-04: enter Draw Mode from the existing command");
+    canvas.mouseDown(pressAt(canvas, to, left));
+    canvas.mouseDrag(dragAt(canvas, to, point(bar / 2, laneY(1, 1)), left));
+    canvas.mouseDrag(dragAt(canvas, to, from, left));
+    check(head() == original, "CT-04: multiple swipe drag events only preview");
+    canvas.mouseUp(dragAt(canvas, to, from));
+    check(head() != original && oneEdit() && hasComp("Latest", 2 * passFrames, begin, end),
+          "CT-04: a reverse Draw Mode swipe writes only that range in one Undo step");
+    check(root->command(AppCommands::Undo) && head() == original && initial(),
+          "CT-04: one Undo restores the comp after a swipe");
+    canvas.mouseDown(pressAt(canvas, from, left));
+    canvas.mouseDrag(dragAt(canvas, from, to, left));
+    check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)), "CT-04: Escape cancels a live swipe");
+    canvas.mouseUp(dragAt(canvas, from, to));
+    canvas.mouseDown(pressAt(canvas, from, left));
+    const auto vertical = from.translated(0, 4);
+    canvas.mouseDrag(dragAt(canvas, from, vertical, left));
+    canvas.mouseUp(dragAt(canvas, from, vertical));
+    check(head() == original, "CT-04: a cancelled swipe and a zero-time swipe both leave the comp unchanged");
+
+    const auto midiFrom = point(bar / 4, laneY(2, 0));
+    const auto midiTo = point(3 * bar / 4, laneY(2, 0));
+    canvas.mouseDown(pressAt(canvas, midiFrom, left));
+    canvas.mouseDrag(dragAt(canvas, midiFrom, midiTo, left));
+    canvas.mouseUp(dragAt(canvas, midiFrom, midiTo));
+    check(head() == original && arrangement.takeSelection && arrangement.takeSelection->track == 2,
+          "CT-03: Draw Mode on a MIDI take still only selects a range");
+
+    canvas.mouseDown(pressAt(canvas, from, left));
+    canvas.mouseDrag(dragAt(canvas, from, to, left));
+    check(root->submitEdit("track.rename", {{"id", 1}, {"name", "Lead Vocal"}}, "Rename Track"),
+          "CT-04: another edit refreshes the project during the gesture");
+    const auto renamed = head();
+    canvas.mouseUp(dragAt(canvas, from, to));
+    check(renamed != original && head() == renamed && initial(),
+          "CT-04: releasing a swipe captured against an earlier project generation makes no comp edit");
+}
+
 void trackRenderMenu(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "track-render-menu.adi", true, {}, error);
@@ -31154,6 +31310,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--arrangement-components-only") {
         // These fixtures render components in software and do not create a native peer.
+        trace("arrangementAudioCompGestures", [&] { arrangementAudioCompGestures(commands, temp.path()); });
         trace("arrangementRulerAndGrid", [&] { arrangementRulerAndGrid(commands, temp.path()); });
         trace("liveParity", [&] { liveParity(commands, temp.path(), false); });
         trace("controlBarAdjustments", [&] { controlBarAdjustments(commands, temp.path()); });
@@ -35135,6 +35292,7 @@ int main(int argc, char **argv) {
     trace("groupTracks", [&] { groupTracks(commands, temp.path()); });
     trace("groupCommandContext", [&] { groupCommandContext(commands, temp.path()); });
     trace("arrangementTakeLanes", [&] { arrangementTakeLanes(commands, temp.path()); });
+    trace("arrangementAudioCompGestures", [&] { arrangementAudioCompGestures(commands, temp.path()); });
     trace("trackRenderMenu", [&] { trackRenderMenu(commands, temp.path()); });
     trace("footRows", [&] { footRows(commands, temp.path()); });
     trace("newProject", [&] { newProject(commands, temp.path()); });
