@@ -1399,12 +1399,22 @@ void steppedNativeBeatsAndTexture(bool cropped, bool reverse = false) {
     }
 }
 
-void steppedHeldNativeLoops(int control = 0) {
-    constexpr std::uint32_t rate = 44100, frames = 6000;
+void steppedHeldNativeLoops(int control = 0, bool trimmed = false) {
+    constexpr std::uint32_t rate = 44100;
+    constexpr std::size_t loopBeginFrame = 7000;
+    const std::uint32_t frames = trimmed ? 24000 : 6000;
     constexpr std::int64_t step = 137280, stepFrame = 525, tie = 6292, denominator = q*55;
-    const auto headTick=(control==2 ? 13 : 41)*tie;
+    const auto sourceTick=(control==2 ? 13 : 41)*tie + (trimmed ? tie : 0);
     constexpr auto sourceEnd=40*tie;
-    constexpr auto loopTicks=21*tie, audibleEnd=4*loopTicks;
+    constexpr auto loopTicks=21*tie;
+    const auto loopBegin=trimmed ? 7*tie : 0;
+    const auto contentOffset=trimmed ? 9*tie : 0;
+    const auto headTick=sourceTick+contentOffset;
+    const auto audibleEnd=loopBegin+4*loopTicks-contentOffset;
+    const auto futureTempoOffset=(control==3 ? 13 : 4)*tie;
+    const std::array markers{WarpMarker{0,0},
+        trimmed ? WarpMarker{loopBeginFrame,loopBegin} : WarpMarker{3000,loopTicks},
+        WarpMarker{frames,sourceEnd}};
     static_assert(step*60*rate==stepFrame*q*120);
     static_assert(tie*60*rate*2==105*denominator);
     const auto heldFrame = [](std::int64_t tick) {
@@ -1413,7 +1423,8 @@ void steppedHeldNativeLoops(int control = 0) {
     for (const std::string_view mode : {"beats","texture"}) {
         for (const auto width : {Precision::Float32,Precision::Float64}) {
             for (const int delta : {-1,0,1}) {
-                if (control != 0 && (delta != 0 || width != Precision::Float32 || (control==2 && mode=="beats"))) continue;
+                if (control != 0 && (delta != 0 || width != Precision::Float32)) continue;
+                if ((control==2 && mode=="beats") || (control==3 && mode=="texture")) continue;
                 const auto start = heldFrame(headTick+delta), end = heldFrame(headTick+delta+audibleEnd);
                 const auto hear = [&](bool stepped) {
                     Fixture f(rate);
@@ -1425,6 +1436,10 @@ void steppedHeldNativeLoops(int control = 0) {
                         }
                         stereo[0]=.65f; stereo[1]=-.51f;
                         stereo[2]=-.38f; stereo[3]=.27f;
+                        if (trimmed) {
+                            stereo[loopBeginFrame*2]=.65f; stereo[loopBeginFrame*2+1]=-.51f;
+                            stereo[loopBeginFrame*2+2]=-.38f; stereo[loopBeginFrame*2+3]=.27f;
+                        }
                         audio::WavWriter writer(f.temporary.path()/"source.wav",rate,2,audio::WavFormat::Float32);
                         writer.write(stereo.data(),frames);
                         writer.close();
@@ -1437,15 +1452,15 @@ void steppedHeldNativeLoops(int control = 0) {
                             "DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),(137280,55)" :
                             "DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,55)");
                         SQLite::Statement row(db,"UPDATE clips SET pos_ticks=?,length_ticks=?,loop_enabled=1,"
-                                                  "loop_start_ticks=0,loop_len_ticks=? WHERE id=7");
-                        row.bind(1,tick); row.bind(2,audibleEnd); row.bind(3,loopTicks); row.exec();
-                        if (stepped && control==1) {
+                                                  "loop_start_ticks=?,loop_len_ticks=?,content_offset_ticks=? WHERE id=7");
+                        row.bind(1,tick); row.bind(2,audibleEnd); row.bind(3,loopBegin);
+                        row.bind(4,loopTicks); row.bind(5,contentOffset); row.exec();
+                        if (stepped && (control==1 || control==3)) {
                             SQLite::Statement future(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,110)");
-                            future.bind(1,tick+audibleEnd+4*tie);
+                            future.bind(1,tick+audibleEnd+futureTempoOffset);
                             future.exec();
                         }
-                        const auto map = audio::writeWarpMap(std::array{
-                            WarpMarker{0,0},WarpMarker{3000,21*tie},WarpMarker{frames,sourceEnd}},frames);
+                        const auto map = audio::writeWarpMap(markers,frames);
                         if (!map) throw std::runtime_error("write the saved native Warp map");
                         SQLite::Statement media(db,"UPDATE audio_clips SET src_len_frames=?,warp_mode=?,"
                                                    "warp_markers=? WHERE clip_id=7");
@@ -1478,9 +1493,11 @@ void steppedHeldNativeLoops(int control = 0) {
                     check(native(f.session),"the saved native mode renders without delay, preparation notices or source faults");
                     if (stepped) {
                         bool seeksMatch=true;
-                        const auto wrap=heldFrame(headTick+delta+loopTicks);
-                        const auto another=heldFrame(headTick+delta+3*loopTicks);
-                        for (const auto boundary : {start,wrap,another,end}) for (const int offset : {-1,0,1}) {
+                        const auto wrapTick=sourceTick+delta+loopBegin;
+                        const auto firstWrap=heldFrame(wrapTick+loopTicks);
+                        const auto secondWrap=heldFrame(wrapTick+2*loopTicks);
+                        const auto thirdWrap=heldFrame(wrapTick+3*loopTicks);
+                        for (const auto boundary : {start,firstWrap,secondWrap,thirdWrap,end}) for (const int offset : {-1,0,1}) {
                             Session cold;
                             load(cold);
                             const auto at=shift+boundary+offset;
@@ -1504,23 +1521,23 @@ void steppedHeldNativeLoops(int control = 0) {
                             }
                             seeksMatch=seeksMatch && native(cold);
                         }
-                        check(seeksMatch,"cold native seeks around Start, both wraps and End match rolling stereo");
+                        check(seeksMatch,"cold native seeks around Start, all three wraps and End match rolling stereo");
                     }
-                    if (stepped && control != 0) {
+                    if (stepped && (control==1 || control==2)) {
                         TempoMap map;
                         map.events = {{0,120,0},{step,55,0}};
-                        if (control==1) map.events.push_back({tick+audibleEnd+4*tie,110,0});
+                        if (control==1) map.events.push_back({tick+audibleEnd+futureTempoOffset,110,0});
                         const WarpArrangementClock clock(map,rate);
                         audio::WarpRenderPlan plan;
                         plan.source=f.temporary.path()/"source.wav";
                         plan.sourceFrames=frames;
                         plan.outputRate=rate;
                         plan.mode=mode=="beats" ? audio::WarpMode::Beats : audio::WarpMode::Texture;
-                        const std::vector<WarpMarker> markers{{0,0},{3000,21*tie},{frames,sourceEnd}};
                         // Independent projection through the dynamic processor.
                         // This reader receives no held Arrangement certificate.
-                        WarpClipPlayer dynamic(clock,std::move(plan),markers,rate,2,static_cast<double>(tick),
-                                               static_cast<double>(sourceEnd),0,static_cast<double>(loopTicks));
+                        WarpClipPlayer dynamic(clock,std::move(plan),{markers.begin(),markers.end()},rate,2,
+                                               static_cast<double>(tick-contentOffset),static_cast<double>(sourceEnd),
+                                               static_cast<double>(loopBegin),static_cast<double>(loopTicks));
                         const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
                         while (!dynamic.prepare()) {
                             if (std::chrono::steady_clock::now()>=deadline)
@@ -1549,7 +1566,7 @@ void steppedHeldNativeLoops(int control = 0) {
                 const auto first=static_cast<std::size_t>(start)*2, exclusive=static_cast<std::size_t>(end)*2;
                 const auto mismatch=std::mismatch(actual.begin(),actual.end(),reference.begin());
                 const auto differing=static_cast<std::size_t>(mismatch.first-actual.begin());
-                const auto reset=static_cast<std::size_t>(heldFrame(headTick+delta+3*loopTicks))*2;
+                const auto reset=static_cast<std::size_t>(heldFrame(sourceTick+delta+loopBegin+3*loopTicks))*2;
                 if (mismatch.first!=actual.end())
                     std::printf("Loop %s delta %d width %d first difference at %zu.%zu: %.8f vs %.8f\n",
                                 mode.data(),delta,static_cast<int>(width),differing/2,differing%2,
@@ -1570,7 +1587,7 @@ void steppedHeldNativeLoops(int control = 0) {
                             actual[first],actual[first+1],reference[first],reference[first+1],
                             actual[exclusive-2],actual[exclusive],reference[exclusive-2],reference[exclusive]);
                 check(exact(reference),"the independent held native reference preserves signed boundaries and outside silence");
-                if (control == 0)
+                if (control==0 || control==3)
                     check(exact(actual) && actual==reference,
                           "the stepped native loop consumes the same full waveform as the shifted 55 BPM reference");
             }
@@ -2575,6 +2592,12 @@ int main(int argc,char** argv) {
             steppedNativeBeatsAndTexture(true,true);
         }
         else if(argc==2 && std::string_view(argv[1])=="--stepped-held-native-loop")steppedHeldNativeLoops();
+        else if(argc==2 && std::string_view(argv[1])=="--stepped-held-trimmed-native-loop")steppedHeldNativeLoops(0,true);
+        else if(argc==2 && std::string_view(argv[1])=="--stepped-held-trimmed-loop-guards") {
+            steppedHeldNativeLoops(1,true);
+            steppedHeldNativeLoops(2,true);
+            steppedHeldNativeLoops(3,true);
+        }
         else if(argc==2 && std::string_view(argv[1])=="--stepped-held-loop-guards") {
             steppedHeldNativeLoops(1);
             steppedHeldNativeLoops(2);
@@ -2611,6 +2634,10 @@ int main(int argc,char** argv) {
             steppedHeldNativeLoops();
             steppedHeldNativeLoops(1);
             steppedHeldNativeLoops(2);
+            steppedHeldNativeLoops(0,true);
+            steppedHeldNativeLoops(1,true);
+            steppedHeldNativeLoops(2,true);
+            steppedHeldNativeLoops(3,true);
             reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();
             steppedNativeWarpLoops();
             nativeWarpLoopCrossesStep(false);nativeWarpLoopCrossesStep(true);

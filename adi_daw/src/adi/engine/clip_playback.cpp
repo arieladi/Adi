@@ -1243,10 +1243,11 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     const bool nativeOneShot = !row.loopEnabled && end <= endTicks-sourceOrigin &&
                         ((texture && !reverseSynthesis) ||
                             (beats && sourceOrigin <= std::numeric_limits<std::int64_t>::max()-tail));
+                    const auto loopBeginTicks = row.loopStartTicks;
                     const auto lapTicks = row.loopLenTicks.value_or(0);
                     const bool forwardNativeLoop = row.loopEnabled && !reverseSynthesis && (beats || texture) &&
-                        row.contentOffsetTicks == 0 && row.loopStartTicks == 0 && lapTicks > 0 &&
-                        lapTicks <= tail && endTicks > sourceOrigin;
+                        loopBeginTicks >= 0 && loopBeginTicks < tail && lapTicks > 0 &&
+                        lapTicks <= tail-loopBeginTicks && endTicks > sourceOrigin;
                     if (row.timeBase == 0 && sourceOrigin >= 0 && warpClock.constantFramesPerTick() == 0 &&
                         (rePitch || nativeOneShot || forwardNativeLoop)) {
                         // A one-shot needs the clock only through its audible End.
@@ -1258,8 +1259,9 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                             // Include the next Beats slice as far as the tail of
                             // the final audible lap. Texture can read grain centers
                             // on either side of the audible window.
-                            const auto beatsOrigin = beats && forwardNativeLoop ?
-                                sourceOrigin + ((clockEnd-sourceOrigin-1)/lapTicks)*lapTicks : sourceOrigin;
+                            const auto throughLoop = forwardNativeLoop ? clockEnd-sourceOrigin-loopBeginTicks : 0;
+                            const auto beatsOrigin = beats && throughLoop > 0 ?
+                                sourceOrigin + ((throughLoop-1)/lapTicks)*lapTicks : sourceOrigin;
                             const bool boundedBeats = !beats || beatsOrigin <= std::numeric_limits<std::int64_t>::max()-tail;
                             const auto phaseEnd = beats && boundedBeats ? beatsOrigin+tail : clockEnd;
                             const auto lookaround = texture ? std::ceil((std::ceil(spec.grainSeconds*rate/2) + 2) / slope) : 0;
