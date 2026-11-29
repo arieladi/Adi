@@ -107,6 +107,18 @@ jobs:
           ctest --test-dir "$ADI_BENCH_BUILD" -LE performance --timeout 600 --parallel 2 \
             --output-on-failure --output-log "$RUNNER_TEMP/adi-ctest.log" \
             --output-junit "$RUNNER_TEMP/adi-ctest.xml"
+      - name: Stage detailed CTest logs beside the other receipts
+        if: always()
+        run: |
+          set -euo pipefail
+          if [[ -n "${ADI_BENCH_BUILD:-}" ]]; then
+            for log_name in LastTest.log LastTestsFailed.log; do
+              source_log="$ADI_BENCH_BUILD/Testing/Temporary/$log_name"
+              if [[ -f "$source_log" ]]; then
+                cp -- "$source_log" "$RUNNER_TEMP/adi-$log_name"
+              fi
+            done
+          fi
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -119,8 +131,8 @@ jobs:
             ${{ runner.temp }}/adi-ctest.log
             ${{ runner.temp }}/adi-ctest-inventory.json
             ${{ runner.temp }}/adi-ctest.xml
-            D:/b/adi-msvc-bench-${{ github.run_id }}/Testing/Temporary/LastTest.log
-            D:/b/adi-msvc-bench-${{ github.run_id }}/Testing/Temporary/LastTestsFailed.log
+            ${{ runner.temp }}/adi-LastTest.log
+            ${{ runner.temp }}/adi-LastTestsFailed.log
             ${{ runner.temp }}/adi-smoke.log
             ${{ runner.temp }}/adi-callback-smoke.csv
             ${{ runner.temp }}/adi-primed-pro.csv
