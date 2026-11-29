@@ -13,7 +13,8 @@ class UiHeadlessPeer : public juce::ComponentPeer {
 #if JUCE_LINUX || JUCE_BSD
         // X11 defines the cursor as part of synthetic mouse dispatch. Give it an unmapped handle
         // while leaving the fixture's component tree, focus and input on this software peer.
-        if (!juce::Desktop::getInstance().isHeadless()) {
+        if (juce::SystemStats::getEnvironmentVariable("DISPLAY", {}).isNotEmpty() &&
+            !juce::Desktop::getInstance().isHeadless()) {
             cursorTarget = std::make_unique<juce::Component>();
             cursorTarget->setSize(1, 1);
             cursorTarget->addToDesktop(windowIsTemporary | windowIgnoresMouseClicks | windowIgnoresKeyPresses);
@@ -82,5 +83,42 @@ class UiHeadlessRoot final : public juce::Component {
 #else
     juce::ComponentPeer *createNewPeer(int, void *) override { return new UiHeadlessPeer(*this); }
 #endif
+};
+
+// Menus triggered by software peers stay in those peers. In particular JUCE
+// must never try to create an X11 window when it has no display.
+inline juce::Component *headlessMenuParent(const juce::PopupMenu::Options &options) {
+    if (auto *parent = options.getParentComponent())
+        return parent;
+    if (auto *target = options.getTopLevelTargetComponent())
+        if (auto *peer = dynamic_cast<UiHeadlessPeer *>(target->getPeer())) {
+            if (auto *window = target->findParentComponentOfClass<juce::DocumentWindow>())
+                return window;
+            return &peer->getComponent();
+        }
+    return nullptr;
+}
+
+// JUCE's menu placement needs display geometry even for a child menu. The
+// array belongs to the Desktop and is exposed by a read-only accessor.
+inline void supplyHeadlessDisplay() {
+    auto &desktop = juce::Desktop::getInstance();
+    if (!desktop.isHeadless())
+        return;
+    juce::Displays::Display display{};
+    display.isMain = true;
+    display.physicalBounds = {0, 0, 1920, 1200};
+    display.logicalBounds = display.physicalBounds.toFloat();
+    display.userBounds = display.logicalBounds;
+    display.scale = 1.;
+    display.dpi = 96.;
+    const_cast<juce::Displays &>(desktop.getDisplays()).displays.add(display);
+}
+
+class UiHeadlessLookAndFeel final : public juce::LookAndFeel_V4 {
+  public:
+    juce::Component *getParentComponentForMenuOptions(const juce::PopupMenu::Options &options) override {
+        return headlessMenuParent(options);
+    }
 };
 } // namespace adi::ui

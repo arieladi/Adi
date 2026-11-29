@@ -457,6 +457,9 @@ class AdiApplication final : public juce::JUCEApplication,
                 if (project != juce::File{})
                     project = scriptProjectCopy(project);
                 makeScriptSample();
+                supplyHeadlessDisplay();
+                scriptMenuLook_ = std::make_unique<UiHeadlessLookAndFeel>();
+                juce::LookAndFeel::setDefaultLookAndFeel(scriptMenuLook_.get());
             } catch (const std::exception &failure) {
                 std::fprintf(stderr, "UI script setup: %s\n", failure.what());
                 setApplicationReturnValue(2);
@@ -1855,6 +1858,11 @@ class AdiApplication final : public juce::JUCEApplication,
         closeProject(takeSettled);
         commands_.reset();
         settings_.reset();
+        if (scriptMenuLook_) {
+            closeExport();
+            juce::LookAndFeel::setDefaultLookAndFeel(nullptr);
+            scriptMenuLook_.reset();
+        }
     }
     // Every edit is already in the file (ADR-0203 d13). Keep the window
     // responsive while an archive finishes before quitting.
@@ -4536,6 +4544,7 @@ class AdiApplication final : public juce::JUCEApplication,
     juce::File scriptFile_, scriptOutput_;
     std::map<std::string, juce::File> scriptChoices_;
     std::string scriptSnapshotName_;
+    std::unique_ptr<UiHeadlessLookAndFeel> scriptMenuLook_;
     std::unique_ptr<UiHeadlessRoot> scriptMainPeer_, scriptExportPeer_;
     std::unique_ptr<UiControl> scriptControl_;
     std::shared_ptr<UiScript> script_;

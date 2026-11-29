@@ -178,6 +178,14 @@ int run(const std::filesystem::path& folder) {
               [&](const Json&, const juce::Image&) { return !document->mailbox().desiredPlaying(); },
               "stop before arrangement edits");
 
+    suite.add("ui.invoke", [] { return Json{{"target", "transport.play"}}; },
+              [&](const Json &result, const juce::Image &) {
+                  return result.value("handled", false) && document->mailbox().desiredPlaying();
+              }, "invoke Play even when the peer has no platform accessibility backend");
+    suite.add("ui.click", [] { return Json{{"target", "transport.stop"}}; },
+              [&](const Json &, const juce::Image &) { return !document->mailbox().desiredPlaying(); },
+              "stop after invoking Play");
+
     const auto coordinate = [&](std::int64_t tick, int yOffset) {
         return Json{{"track", trackId}, {"tick", tick}, {"yOffset", yOffset}};
     };

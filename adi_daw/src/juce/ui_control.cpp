@@ -177,12 +177,29 @@ Box bounds(const UiControl::Window &window, const juce::Component &component) {
     return window.component->getLocalArea(&component, component.getLocalBounds());
 }
 
+juce::AccessibilityRole componentRole(const juce::Component &component, const juce::AccessibilityHandler *access) {
+    using Role = juce::AccessibilityRole;
+    if (access)
+        return access->getRole();
+    // A software peer may have no platform accessibility backend.
+    if (!component.isAccessible()) return Role::ignored;
+    if (dynamic_cast<const juce::ToggleButton *>(&component)) return Role::toggleButton;
+    if (dynamic_cast<const juce::Button *>(&component)) return Role::button;
+    if (dynamic_cast<const juce::Slider *>(&component)) return Role::slider;
+    if (dynamic_cast<const juce::ComboBox *>(&component)) return Role::comboBox;
+    if (dynamic_cast<const juce::TextEditor *>(&component)) return Role::editableText;
+    if (dynamic_cast<const juce::Label *>(&component)) return Role::label;
+    if (dynamic_cast<const juce::ListBox *>(&component)) return Role::list;
+    if (dynamic_cast<const juce::DocumentWindow *>(&component)) return Role::window;
+    return Role::unspecified;
+}
+
 Json describe(const UiControl::Window &window, const Element &element) {
     auto &component = *element.component;
     auto *access = component.getAccessibilityHandler();
     Json description{
         {"id", element.id}, {"title", element.title}, {"type", componentType(typeid(component))},
-        {"role", access ? roleName(access->getRole()) : "ignored"}, {"bounds", rect(bounds(window, component))},
+        {"role", roleName(componentRole(component, access))}, {"bounds", rect(bounds(window, component))},
         {"visible", component.isShowing()}, {"enabled", component.isEnabled()},
         {"focused", component.hasKeyboardFocus(false)},
         {"lookAndFeel", componentType(typeid(component.getLookAndFeel()))}, {"font", fontOf(component)}};
@@ -469,6 +486,15 @@ struct Result {
     Json data = Json::object();
     juce::Image image;
 };
+
+struct RestoreInputClock {
+    juce::Component::SafePointer<AdiRootComponent> root;
+    InputClock saved;
+    ~RestoreInputClock() {
+        if (root)
+            root->input = std::move(saved);
+    }
+};
 } // namespace
 
 struct UiControl::State {
@@ -594,14 +620,14 @@ struct UiControl::State {
             if (holdMs < 0 || holdMs > 5000)
                 throw std::runtime_error("Key hold cap exceeded");
             auto *root = window.root;
-            const auto saved = root ? root->input : InputClock{};
-            auto releaseTime = saved.ms();
+            RestoreInputClock original{root, root ? root->input : InputClock{}};
+            auto releaseTime = original.saved.ms();
             bool down = true;
-            const juce::Component::SafePointer<AdiRootComponent> safeRoot(root);
             if (root) {
                 root->input.now = [&releaseTime] { return releaseTime; };
-                root->input.keyDown = [&down, code, &saved](int candidate) {
-                    return (candidate == code && down) || (saved.keyDown && saved.keyDown(candidate));
+                root->input.keyDown = [&down, code, &original](int candidate) {
+                    return (candidate == code && down) ||
+                           (original.saved.keyDown && original.saved.keyDown(candidate));
                 };
             }
             const auto usedDown = peer->handleKeyUpOrDown(true);
@@ -613,8 +639,6 @@ struct UiControl::State {
             down = false;
             releaseTime += holdMs;
             const auto usedUp = safeWindow && safeWindow->getPeer() == peer && peer->handleKeyUpOrDown(false);
-            if (safeRoot)
-                safeRoot->input = saved;
             data["handled"] = usedDown || usedPress || usedUp;
         } else if (method == "ui.text") {
             const auto text = juce::String(params.at("text").get<std::string>());
@@ -658,18 +682,24 @@ struct UiControl::State {
         } else if (method == "ui.invoke") {
             auto &target = findElement(window, params);
             auto *access = target.getAccessibilityHandler();
-            if (!target.isShowing() || !target.isEnabled() || !access)
+            if (!target.isShowing() || !target.isEnabled())
                 throw std::runtime_error("Element has no available accessibility action");
             const auto action = params.value("action", std::string("press"));
-            const auto &actions = access->getActions();
-            if (action == "press")
-                data["handled"] = actions.invoke(juce::AccessibilityActionType::press);
-            else if (action == "toggle")
-                data["handled"] = actions.invoke(juce::AccessibilityActionType::toggle);
-            else if (action == "showMenu")
-                data["handled"] = actions.invoke(juce::AccessibilityActionType::showMenu);
-            else
-                throw std::runtime_error("Unknown accessibility action");
+            using Action = juce::AccessibilityActionType;
+            auto actionType = Action::press;
+            if (action == "toggle") actionType = Action::toggle;
+            else if (action == "showMenu") actionType = Action::showMenu;
+            else if (action != "press") throw std::runtime_error("Unknown accessibility action");
+            if (access && access->getActions().invoke(actionType)) {
+                data["handled"] = true;
+            } else if (dynamic_cast<juce::Button *>(&target) || dynamic_cast<juce::ComboBox *>(&target)) {
+                auto click = params;
+                if (actionType == Action::showMenu)
+                    click["button"] = "right";
+                data["handled"] = dispatchInput(window, "ui.click", click, data);
+            } else {
+                data["handled"] = false;
+            }
         } else if (method == "ui.command") {
             if (!window.root)
                 throw std::runtime_error("This window has no command target");
@@ -724,7 +754,8 @@ struct UiControl::State {
                 result.data["uncaptured"] = Json::array();
                 for (const auto &element : elements(window))
                     if (auto *peer = element.component->getPeer();
-                        peer && peer != window.component->getPeer() && peer->getNativeHandle())
+                        element.component->getProperties().contains("ui.nativeContent") ||
+                        (peer && peer != window.component->getPeer() && peer->getNativeHandle()))
                         result.data["uncaptured"].push_back(element.id);
             } else if (method.starts_with("ui.arrangement.")) {
                 result.data = arrangement(window, method, params);

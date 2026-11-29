@@ -72,6 +72,7 @@ class LiveLook final : public juce::LookAndFeel_V4 {
     void fillTextEditorBackground(juce::Graphics &, int w, int h, juce::TextEditor &) override;
     void drawTextEditorOutline(juce::Graphics &, int w, int h, juce::TextEditor &) override;
     juce::Font getPopupMenuFont() override;
+    juce::Component *getParentComponentForMenuOptions(const juce::PopupMenu::Options &) override;
     void drawPopupMenuBackground(juce::Graphics &, int w, int h) override;
     void drawScrollbar(juce::Graphics &, juce::ScrollBar &, int x, int y, int w, int h,
                        bool vertical, int thumbStart, int thumbSize, bool over,

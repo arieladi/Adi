@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_look.hpp"
+#include "ui_headless_peer.hpp"
 #include "ui_controls.hpp"
 #include <array>
 namespace adi::ui::look {
@@ -277,6 +278,9 @@ void LiveLook::fillTextEditorBackground(juce::Graphics &g, int w, int h, juce::T
 void LiveLook::drawTextEditorOutline(juce::Graphics &g, int w, int h, juce::TextEditor &e) {
     g.setColour(e.hasKeyboardFocus(true) ? accent : outline);
     g.drawRect(0, 0, w, h, 1);
+}
+juce::Component *LiveLook::getParentComponentForMenuOptions(const juce::PopupMenu::Options &options) {
+    return headlessMenuParent(options);
 }
 juce::Font LiveLook::getPopupMenuFont() { return font(fontField); }
 void LiveLook::drawPopupMenuBackground(juce::Graphics &g, int w, int h) {

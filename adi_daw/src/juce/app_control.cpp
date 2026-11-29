@@ -165,8 +165,8 @@ public:
         if (listener) listener->stop();
         listener.reset();
         activeSession.reset();
-        for (const auto& [id, scopes] : approved)
-            for (const auto& scope : scopes)
+        for (const auto& approval : approved)
+            for (const auto& scope : approval.second)
                 (void)ledger.revoke(scope);
         approved.clear();
         std::lock_guard lock(questionMutex);

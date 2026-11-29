@@ -5,6 +5,8 @@ namespace adi::device {
 PluginEditorComponent::PluginEditorComponent(std::shared_ptr<DeviceEditor> editor):editor_(std::move(editor)) {
     if(!editor_ || !editor_->valid())return;
     content_=editor_->component();
+    if(!content_)
+        getProperties().set("ui.nativeContent",true);
     if(content_) {addAndMakeVisible(content_.getComponent());content_->addComponentListener(this);}
     const auto size=editor_->size();setSize(size.width,size.height);
 }

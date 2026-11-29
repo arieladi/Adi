@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 string(RANDOM LENGTH 10 ALPHABET 0123456789abcdef run_id)
+if(DEFINED SCRIPT)
+    set(output "${CMAKE_CURRENT_BINARY_DIR}/ui-script-session-${run_id}")
+    execute_process(COMMAND "${RUNNER}" --new "${SCRIPT}" --out "${output}"
+                    RESULT_VARIABLE passed TIMEOUT 165)
+    if(NOT passed STREQUAL "0" OR NOT EXISTS "${output}/09-exported.png" OR NOT EXISTS "${output}/Walk.wav")
+        message(FATAL_ERROR "The nine-step session failed (${passed}), see ${output}/transcript.jsonl")
+    endif()
+    return()
+endif()
 set(output "${CMAKE_CURRENT_BINARY_DIR}/ui-script-at13-${run_id}")
 file(MAKE_DIRECTORY "${output}")
 file(WRITE "${output}/pass.jsonl" [=[

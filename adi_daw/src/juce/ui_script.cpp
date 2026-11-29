@@ -116,7 +116,7 @@ void UiScript::next() {
     } catch (const std::exception &error) {
         std::fprintf(stderr, "UI script line %u: %s\n", lineNumber_, error.what());
         if (transcript_)
-            record({{"error", error.what()}});
+            transcript_ << Json{{"line", lineNumber_}, {"error", error.what()}}.dump() << '\n';
         finish_(1);
     }
 }
@@ -151,7 +151,7 @@ void UiScript::perform(Json line, int attempts) {
                 } catch (const std::exception &error) {
                     std::fprintf(stderr, "UI script line %u: %s\n", script->lineNumber_, error.what());
                     if (script->transcript_)
-                        script->record({{"error", error.what()}});
+                        script->transcript_ << Json{{"line", script->lineNumber_}, {"error", error.what()}}.dump() << '\n';
                     script->finish_(1);
                 }
             }

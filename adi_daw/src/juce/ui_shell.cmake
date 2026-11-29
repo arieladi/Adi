@@ -221,6 +221,15 @@ if(ADI_WITH_JUCE)
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_ui_script.cmake")
     set_tests_properties(adi_ui_script_runner_tests PROPERTIES FIXTURES_SETUP ui_script TIMEOUT 60)
     set_tests_properties(adi_ui_shell_tests PROPERTIES FIXTURES_REQUIRED "ui_control;ui_script")
+    if(ADI_WITH_PD)
+        # OneShot is a Pd device. The smoke above also runs in Pd-free window builds.
+        add_test(NAME adi_ui_script_session_tests
+            COMMAND "${CMAKE_COMMAND}" "-DRUNNER=$<TARGET_FILE:adi_ui_script>"
+                    "-DSCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/tests/ui_scripts/one-usable-session.jsonl"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_ui_script.cmake")
+        set_tests_properties(adi_ui_script_session_tests PROPERTIES FIXTURES_SETUP ui_script_session TIMEOUT 180)
+        set_property(TEST adi_ui_shell_tests APPEND PROPERTY FIXTURES_REQUIRED ui_script_session)
+    endif()
     if(WIN32)
         target_link_libraries(adi_app PRIVATE ole32 shell32)
     endif()

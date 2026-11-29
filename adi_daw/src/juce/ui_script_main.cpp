@@ -2,8 +2,34 @@
 #include <juce_core/juce_core.h>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 
 namespace {
+int finishedStatus(const juce::File &output, int childStatus) {
+    if (childStatus != 0)
+        return childStatus;
+    // JUCE's POSIX child status can be zero when a signal killed the process.
+    // Success requires the terminal transcript record written by the runner.
+    juce::FileInputStream transcript(output.getChildFile("transcript.jsonl"));
+    if (transcript.openedOk()) {
+        const auto length = transcript.getTotalLength();
+        if (transcript.setPosition(std::max<juce::int64>(0, length - 512))) {
+            auto lines = juce::StringArray::fromLines(transcript.readEntireStreamAsString());
+            lines.removeEmptyStrings();
+            if (!lines.isEmpty()) {
+                const auto terminal = juce::JSON::parse(lines[lines.size() - 1]);
+                if (auto *record = terminal.getDynamicObject()) {
+                    const auto &exitValue = record->getProperty("exit");
+                    if (exitValue.isInt() && static_cast<int>(exitValue) == 0)
+                        return 0;
+                }
+            }
+        }
+    }
+    std::fprintf(stderr, "ADI exited before the UI script completed.\n");
+    return 1;
+}
+
 int run(const juce::StringArray &args) {
     juce::File project, script, output;
     bool create = false;
@@ -64,7 +90,7 @@ int run(const juce::StringArray &args) {
         std::fprintf(stderr, "ADI script instance timed out.\n");
         return 1;
     }
-    return static_cast<int>(child.getExitCode());
+    return finishedStatus(output, static_cast<int>(child.getExitCode()));
 }
 } // namespace
 
