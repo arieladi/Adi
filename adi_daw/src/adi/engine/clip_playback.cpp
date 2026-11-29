@@ -3088,7 +3088,7 @@ ClipPlayback::Readiness ClipPlayback::readiness(ReadinessScope scope) const {
         // Keep the same bounded first-audible window for that device grant.
         const auto runway=held->maxFrames;
         const bool localRunway=intent==ReadinessIntent::LocalPlay && !delayedOnly &&
-            target.playing() && target.streamedFrames()==0 && runway<=257 && !target.looping();
+            target.playing() && target.streamedFrames()==0 && runway<=4096 && !target.looping();
         // No checked vector iterators on the callback (MSVC Debug can lock
         // their shared proxy). Source generations have a fixed clip count.
         const auto included = [delayedOnly](const Clip& clip) { return !delayedOnly || clip.playbackDelay > 0; };

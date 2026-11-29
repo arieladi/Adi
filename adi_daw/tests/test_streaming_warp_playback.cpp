@@ -1658,14 +1658,17 @@ struct DelayedTonesDevice {
     Session session;
     DelayedTonesDriver driver{session};
     device::DeviceCore core;
-    explicit DelayedTonesDevice(Store& source) {
+    const std::int32_t grant;
+    std::vector<float> left,right;
+    explicit DelayedTonesDevice(Store& source,std::int32_t frames=delayedFrames)
+        : grant(frames),left(static_cast<std::size_t>(frames)),right(left.size()) {
         session.graph().setFadeFrames(0);
-        requireUnity(session.load(source,{},SessionSpec{2,96000,delayedFrames}),"open positive-delay saved session");
-        requireUnity(core.open(driver,96000,512,delayedFrames,DelayedTonesDriver::ready).opened,"open exact DeviceCore grant");
+        requireUnity(session.load(source,{},SessionSpec{2,96000,grant}),"open positive-delay saved session");
+        requireUnity(core.open(driver,96000,std::max(512,grant),grant,DelayedTonesDriver::ready).opened,"open exact DeviceCore grant");
     }
     ~DelayedTonesDevice() { core.close(); }
     void render(std::span<StereoFrame> output) {
-        std::array<float,delayedFrames> left{},right{};
+        requireUnity(output.size()<=left.size(),"test callback fits the actual DeviceCore grant");
         float* channels[]{left.data(),right.data()};
         driver.rendered=false;
         {
@@ -1677,7 +1680,7 @@ struct DelayedTonesDevice {
     }
     void renderRange(std::span<StereoFrame> output) {
         for (std::size_t n=0;n<output.size();) {
-            const auto frames=std::min<std::size_t>(delayedFrames,output.size()-n);
+            const auto frames=std::min(left.size(),output.size()-n);
             render(output.subspan(n,frames));
             n+=frames;
         }
@@ -1689,12 +1692,16 @@ struct TonesRunwayShape {
     std::uint32_t origin,head,visibleAfter;
 };
 
-void reverseTonesColdRunway() {
+void reverseTonesColdRunway(std::int32_t grant) {
     using Command=ui::TransportMailbox::Command;
     SavedWindow source(96000,audio::WarpMode::Tones);
-    constexpr auto offset=57399u, loopEnd=118784u, suffix=64u, quiet=17u;
-    constexpr std::array shapes{
-        TonesRunwayShape{7,placementFrame,47785,12325},
+    constexpr auto offset=57399u, suffix=64u, quiet=17u;
+    const auto width=static_cast<std::uint32_t>(grant);
+    // At wide grants both the earlier control and exact initial tail
+    // fit entirely in page 7, even at the 4096-frame upper bound.
+    const auto loopEnd=grant==delayedFrames ? 118784u : 122880u;
+    const std::array shapes{
+        TonesRunwayShape{7,placementFrame,47785,grant==delayedFrames ? 12325u : 8192u},
         TonesRunwayShape{8,200000,65573,suffix},
     };
     constexpr std::uint64_t tailBit=1u<<7;
@@ -1733,12 +1740,12 @@ void reverseTonesColdRunway() {
     std::array<std::vector<StereoFrame>,shapes.size()> golden;
     for (std::size_t i=0;i<shapes.size();++i) {
         Session dry;
-        source.load(dry,true,shapes[i].origin+loopEnd-delayedFrames);
+        source.load(dry,true,shapes[i].origin+loopEnd-width);
         requireUnity(dry.graph().currentGraph()->latencySamples()==0,"prepared control has zero track latency");
         const auto extra=i==0 ? 0 : quiet;
-        golden[i]=compensatedPlayback(dry,delayedFrames+suffix+extra,delayedFrames);
-        requireUnity(!silent(golden[i][delayedFrames-1]) && !silent(golden[i][delayedFrames]) &&
-                     !silent(golden[i][delayedFrames+suffix-1]),"independent signed prepared stereo runs through the exact wrap");
+        golden[i]=compensatedPlayback(dry,width+suffix+extra,std::min(grant,maxFrames));
+        requireUnity(!silent(golden[i][width-1]) && !silent(golden[i][width]) &&
+                     !silent(golden[i][width+suffix-1]),"independent signed prepared stereo runs through the exact wrap");
         if (i==1) requireUnity(std::ranges::all_of(std::span(golden[i]).last(quiet),silent),
                                "second saved visible End emits no physical successor");
     }
@@ -1756,7 +1763,7 @@ void reverseTonesColdRunway() {
     source.store=Store::open(saved,problem);
     requireUnity(static_cast<bool>(source.store),"reopen delayed stereo project");
     TonesPageHold first{2},second{4};
-    DelayedTonesDevice device(*source.store);
+    DelayedTonesDevice device(*source.store,grant);
     ReleaseTonesPageWorker releaseFirst{first},releaseSecond{second};
     auto& session=device.session;
     auto& t=session.transport();
@@ -1767,15 +1774,15 @@ void reverseTonesColdRunway() {
         auto& hold=i==0 ? first : second;
         const auto headPage=static_cast<std::int64_t>(shape.head/source.pageFrames);
         const auto headBit=std::uint64_t{1}<<headPage;
-        const auto resume=shape.origin+loopEnd-delayedFrames;
+        const auto resume=shape.origin+loopEnd-width;
         clips->setRequestSnapshotProbeForTest(&hold.probe);
-        std::array<StereoFrame,delayedFrames> block{};
+        std::vector<StereoFrame> block(width);
         if (i==0) {
-            requireUnity(mailbox.post(Command::Locate,resume-delayedFrames) && mailbox.post(Command::Play),
+            requireUnity(mailbox.post(Command::Locate,resume-width) && mailbox.post(Command::Play),
                          "start earlier with the same cold page farther in ordinary read-ahead");
             device.render(block);
             waitForTonesPages([&]{return hold.waiting.load()==headPage;});
-            requireUnity(t.playing() && t.streamedFrames()==delayedFrames && t.position()==resume &&
+            requireUnity(t.playing() && t.streamedFrames()==grant && t.position()==resume &&
                          std::ranges::all_of(block,silent),"the later held page stays optional and playback begins silently");
             requireUnity(mailbox.post(Command::Stop),"stop the later-wrap control during silent lead-in");
             device.render(block);
@@ -1801,7 +1808,7 @@ void reverseTonesColdRunway() {
             auto ready=session.beginRender();
             auto target=t;
             target.play();
-            requireUnity(ready.sourcesReady(target,delayedFrames,true),
+            requireUnity(ready.sourcesReady(target,grant,true),
                          "the ordinary range readiness used by Link still treats this physical slice as silence-ready");
         }
         if (i==1) {
@@ -1833,14 +1840,14 @@ void reverseTonesColdRunway() {
         device.render(shortBlock);
         requireUnity(mailbox.post(Command::Play),"exercise duplicate Play while the actual graph is rolling");
         device.render(std::span(block).subspan(shortFrames));
-        requireUnity(t.playing() && bitEqual(block,pcm.first(delayedFrames)),
+        requireUnity(t.playing() && bitEqual(block,pcm.first(width)),
                      "the already rolling graph and split callbacks match the prepared signed tail");
-        std::vector<StereoFrame> after(pcm.size()-delayedFrames);
+        std::vector<StereoFrame> after(pcm.size()-width);
         device.render(std::span(after).first(1));
         device.render(std::span(after).subspan(1));
         const auto total=static_cast<std::int64_t>(latency)+static_cast<std::int64_t>(pcm.size());
         requireUnity(t.playing() && t.streamedFrames()==total && t.position()==resume+total &&
-                     bitEqual(after,pcm.subspan(delayedFrames)) && !clips->underrunSamples() && !clips->readErrors(),
+                     bitEqual(after,pcm.subspan(width)) && !clips->underrunSamples() && !clips->readErrors(),
                      "Device advances without drift or early audio and matches the real head and exclusive End");
         requireUnity(mailbox.post(Command::Stop),"post actual Stop after wrapped samples");
         device.render(block);
@@ -1852,6 +1859,11 @@ void reverseTonesColdRunway() {
             requireUnity(clips->primeAt(oldTarget,std::chrono::seconds(5),false),"drain the first reader before attaching the re-seek probe");
         }
     }
+}
+
+void reverseTonesColdRunway() {
+    for (const auto grant:{delayedFrames,512,1024,2048,4096})
+        reverseTonesColdRunway(grant);
 }
 
 enum class DelayedTonesWrap { Authored, VisibleEnd, Transport, CombinedTie };
