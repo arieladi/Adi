@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+name: HI-07 native MSVC and JUCE verification
+on:
+  push:
+    branches: [verify/plugin-window-undo-msvc]
+permissions:
+  contents: read
+concurrency:
+  group: plugin-window-undo-msvc-verification
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      HI07_SOURCE: f961c39201fab2395f0f4486bd2f78af6752f593
+      CXXFLAGS: /bigobj
+      MSYS2_ENV_CONV_EXCL: CXXFLAGS
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HI07_SOURCE }}
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Verify source and fetch pinned dependencies
+        run: |
+          set -euo pipefail
+          [[ "$HI07_SOURCE" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$HI07_SOURCE"
+          printf 'HI-07 source: %s\n' "$HI07_SOURCE"
+          where.exe cl
+          bash adi_daw/tools/fetch_external.sh --with-juce
+      - name: Configure native Debug with MSVC warnings as errors
+        run: |
+          set -euo pipefail
+          build="C:/b/hi07-$GITHUB_RUN_ID"
+          echo "ADI_HI07_BUILD=$build" >> "$GITHUB_ENV"
+          cmake -S adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DADI_WITH_JUCE=ON -DADI_WITH_PD=OFF -DADI_WERROR=ON \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON 2>&1 | tee "$RUNNER_TEMP/hi07-configure.log"
+          grep -F 'The CXX compiler identification is MSVC' "$RUNNER_TEMP/hi07-configure.log"
+          grep -Fx 'ADI_WITH_JUCE:BOOL=ON' "$build/CMakeCache.txt"
+          grep -Fx 'ADI_WERROR:BOOL=ON' "$build/CMakeCache.txt"
+          configured=$(sed -n 's/^CMAKE_CXX_FLAGS:STRING=//p' "$build/CMakeCache.txt")
+          [[ "$configured" == *'/bigobj'* && "$configured" == *'/EHsc'* ]]
+          python - "$build/compile_commands.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          commands = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          for suffix in ("/src/juce/ui_shell.cpp", "/tests/test_ui_shell.cpp", "/tests/test_plugin_editor_juce.cpp"):
+              compiled = [entry for entry in commands if entry["file"].replace("\\", "/").endswith(suffix)]
+              assert compiled and any("/WX" in entry["command"] for entry in compiled), suffix
+              print(f"/WX verified for {suffix}")
+          PY
+      - name: Build full native ADI and plug-in editor fixtures
+        id: build
+        run: |
+          set -euo pipefail
+          cmake --build "$ADI_HI07_BUILD" --parallel 3 --target \
+            adi_app adi_ui_shell_tests adi_ui_document_tests adi_plugin_editor_tests adi_vst3_probe adi_test_vst3 \
+            2>&1 | tee "$RUNNER_TEMP/hi07-build.log"
+          test -f "$ADI_HI07_BUILD/adi_app_artefacts/Debug/ADI.exe"
+      - name: Run the window and document Undo suites
+        run: |
+          set -euo pipefail
+          ctest --test-dir "$ADI_HI07_BUILD" -C Debug -R '^adi_(ui_shell|ui_document|plugin_editor)_tests$' \
+            --parallel 1 --timeout 300 --output-on-failure --no-tests=error \
+            --output-log "$RUNNER_TEMP/hi07-ctest.log" --output-junit "$RUNNER_TEMP/hi07-ctest.xml"
+      - name: Run real JUCE editor and bundled VST3 fixtures
+        if: ${{ always() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          export ADI_HOME="$RUNNER_TEMP/hi07-home"
+          mkdir -p "$ADI_HOME" "$RUNNER_TEMP/hi07-fixture"
+          test -f "$ADI_HI07_BUILD/fixtures/ADI Expression Test.vst3/Contents/x86_64-win/ADI Expression Test.vst3"
+          probe=$(find "$ADI_HI07_BUILD" -type f -name adi_vst3_probe.exe -print -quit)
+          test -n "$probe"
+          (cd "$RUNNER_TEMP/hi07-fixture" && "$probe" --fixture) 2>&1 | tee "$RUNNER_TEMP/hi07-juce-fixture.log"
+          grep -F 'JUCE editor:' "$RUNNER_TEMP/hi07-juce-fixture.log"
+          grep -F 'PASS --' "$RUNNER_TEMP/hi07-juce-fixture.log"
+      - name: Upload compiler and fixture proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hi07-native-msvc-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/hi07-configure.log
+            ${{ runner.temp }}/hi07-build.log
+            ${{ runner.temp }}/hi07-ctest.log
+            ${{ runner.temp }}/hi07-ctest.xml
+            ${{ runner.temp }}/hi07-juce-fixture.log
+          if-no-files-found: warn
