@@ -1834,7 +1834,7 @@ split into single choices: **seven now (six choices, Q-A1 to Q-E, and the gate G
 later (Q-F1 to Q-P).** The letters keep the cross-check's grouping (Q-A is its D1 with Q1; Q-K its
 C-1 to C-3; Q-N its Q4 and Q5).
 
-*[State on 29 November: answered are Q-A1, Q-A2, Q-B, Q-C, Q-D, Q-E, G-1, Q-G, Q-I, Q-J, Q-K1 to Q-K3, Q-N1, Q-N2 and Q-O, each marked "Answered" below with its ADR. Still open and due now: Q-F1 and Q-F2 (with M3; Link is on main) and Q-H (before Consolidate). Not yet due: Q-L, Q-M and Q-P.]*
+*[State on 29 November: answered are Q-A1, Q-A2, Q-B, Q-C, Q-D, Q-E, G-1, Q-G, Q-I, Q-J, Q-K1 to Q-K3, Q-N1, Q-N2 and Q-O, each marked "Answered" below with its ADR. Still open and due now: Q-F1 and Q-F2 (with M3; Link is on main) and Q-H (before Consolidate). Not yet due: Q-L, Q-M and Q-P. Before asking anything, the record is searched: `docs/DECIDED.md` indexes the decisions by topic.]*
 
 ### 6.1 Now
 
