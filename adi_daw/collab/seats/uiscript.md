@@ -1,5 +1,23 @@
 # Real-window script seat
 
+## 29 November 2026 — CTL-09
+
+Finished the app host’s Clients page. The listener stays off by default. The page shows the
+loopback address and masked pairing token, offers the existing show or owner-only discovery-file
+setting, lists the grants and recent refusals, and has Revoke, Disconnect and Rotate. A read
+disclosure names the connected client and the kinds and sizes of data it asked for. Approval is
+required before it reads the project. Revoke also removes existing disclosures for the client.
+The pairing code uses the existing session bearer.
+
+Proved over real loopback that `system.describe` answers with a generic project label, reads need
+consent, a queued request and the very next request see Revoke, and restoring a grant requires
+fresh consent. Disconnect leaves a second socket intact. Rotation retires the old token and
+replaces the owner-only discovery file. Removing the actual revocation made the targeted check
+fail. A separate headless two-window fixture shows both AdiWindow frames see an API edit.
+
+**PR requested** — CTL-09 at `a1c811e7fddd8ff2d1aac05d544e5b0e1b2420fa` on
+`seats/uiscript-chain`.
+
 ## 29 November 2026 — WTS-06
 
 Built `adi_ui_script` over the application’s AdiWindow and fake peer. It creates an ADI_HOME per
