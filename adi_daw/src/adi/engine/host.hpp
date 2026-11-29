@@ -71,6 +71,8 @@ public:
     // An ordinary paused format change can ask the host to prove the Mixer
     // route before transporting the retained native run to the new width.
     [[nodiscard]] virtual TimedSceneLatency pausedMixerFormatLatency(const GraphTransportState*) const noexcept { return {}; }
+    enum class DriverOfferState { Outstanding, Rejected, Rendered };
+    [[nodiscard]] virtual DriverOfferState driverOfferState() const noexcept { return DriverOfferState::Outstanding; }
 };
 class PublishedGraph final : public Sequenced {
 public:
@@ -101,6 +103,8 @@ private:
     const std::int64_t cutSample;
     static_assert(std::atomic<Cut>::is_always_lock_free);
     mutable std::atomic<Cut> cut;
+    bool requiresDriverOffer_ = false;
+    bool withdrawn_ = false; // serialized owner only
 };
 
 /// Holds the live graph, replaces it, and renders through whichever one is
@@ -163,7 +167,13 @@ public:
         double sampleRate, std::int32_t maxFrames,
         const std::function<void(GraphPlan&)>& transformPlan,
         std::shared_ptr<const GraphTransportState> transportState, NodePreparePolicy);
+    enum class Selection { OnAcquire, DriverFirstSlice };
     bool publishCandidate(PreparedGraph&, const std::function<bool()>& admit, std::string& error);
+    bool publishCandidate(PreparedGraph&, const std::function<bool()>& admit, std::string& error, Selection);
+    [[nodiscard]] bool isAnnouncedCurrent(const GraphTransportState&, std::uint64_t seq) const noexcept;
+    bool withdrawDriverCandidate(const GraphTransportState&, std::uint64_t previousSeq, std::string& error);
+    [[nodiscard]] static bool matchingPhysicalCompensation(const PublishedGraph&,const PublishedGraph&,
+                                                           std::uint64_t physicalBlock) noexcept;
 
     /// Owner only. A timed offer cannot open a device format fence before its cut.
     [[nodiscard]] std::pair<double,std::int32_t> publishedFormat() const noexcept {
@@ -298,6 +308,8 @@ public:
     /// publication did not change. Keep it on the single driver's stack; owner
     /// publication/collection is allowed throughout its lifetime.
     using AdmitPhysicalCandidate = bool (*)(const void*,const GraphTransportState*,const GraphTransportState*) noexcept;
+    using AdmitDriverCandidate = bool (*)(const void*,const PublishedGraph&,const PublishedGraph&,
+                                          std::uint64_t physicalBlock) noexcept;
     class RenderBlock final {
     public:
         ~RenderBlock();
@@ -314,6 +326,8 @@ public:
             std::uint64_t renderSerial;
         };
         [[nodiscard]] std::optional<TimedCut> pendingTimedCut() const noexcept;
+        // On the same physical handle that pinned the audible predecessor.
+        [[nodiscard]] bool offerDriverCandidate(const void*,AdmitDriverCandidate) noexcept;
         void rejectTimedCut(const TimedCut&) noexcept;
         // The caller has validated eligibility and pinned every source needed by the suffix.
         [[nodiscard]] bool commitTimedCut(const TimedCut&, std::int64_t sample,
@@ -368,7 +382,7 @@ private:
     const PublishedGraph* acquireRender(const void*,AdmitPhysicalCandidate) noexcept;
     const PublishedGraph* selectRenderGraph(const PublishedGraph*, bool timed = false,
                                             bool carryTimedHistory = false,const void* context=nullptr,
-                                            AdmitPhysicalCandidate admit=nullptr) noexcept;
+                                            AdmitPhysicalCandidate admit=nullptr,bool driverOffer=false) noexcept;
     [[nodiscard]] const PublishedGraph* currentTimedCut(const RenderBlock::TimedCut&) const noexcept;
 
     void fadeIn(const AudioIo& io) noexcept;
@@ -377,7 +391,11 @@ private:
     /// one merge walk over two sorted edge lists. Returns edges carried.
     std::int32_t handover(const PublishedGraph& from, const PublishedGraph& to) noexcept;
 
-    std::shared_ptr<const void> identity_ = std::make_shared<const int>(0);
+    struct Identity {
+        // Preserve a rejected snapshot through every earlier physical handle.
+        std::atomic<std::uint64_t> withdrawn{0}, observedWithdrawal{0};
+    };
+    std::shared_ptr<Identity> identity_ = std::make_shared<Identity>();
     Pub pub_;
     std::uint64_t configuration_ = 0, formatEpoch_ = 0;
     double publishedSampleRate_ = 0.0;

@@ -177,6 +177,8 @@ struct OfflineSourceInfo {
     std::vector<std::int64_t> prefixDevices; // through the last MIDI consumer
 };
 
+class LinkFirstSlice;
+struct LinkDriverOffer;
 class Session final : public BlockProcessor {
     struct PhysicalInputAdmission {
         const AudioIo& io;
@@ -398,8 +400,11 @@ public:
         bool process(const AudioIo&, bool captureRecording = true) noexcept;
     private:
         friend class Session;
+        friend class LinkPlayback;
         explicit RenderBlock(Session&) noexcept;
         RenderBlock(Session&,const PhysicalInputAdmission*) noexcept;
+        void offerLink(const LinkDriverOffer&) noexcept;
+        [[nodiscard]] const LinkFirstSlice* linkReceipt() const noexcept { return linkReceipt_; }
         [[nodiscard]] bool admitSources(const Transport&,std::int32_t,bool,
                                         ClipPlayback::ReadinessIntent) const noexcept;
         bool processSlice(const AudioIo&, bool captureRecording, bool timedCut) noexcept;
@@ -407,6 +412,9 @@ public:
         audio::CallbackScope callback_;
         Session& session_;
         GraphHost::RenderBlock graph_;
+        LinkFirstSlice* linkReceipt_ = nullptr;
+        std::int64_t linkStreamSample_ = 0;
+        std::int32_t linkFrames_ = 0;
         void* launchObserverContext_ = nullptr;
         void (*launchObserver_)(void*, const LaunchTransition&, std::int64_t) noexcept = nullptr;
         void* sceneObserverContext_ = nullptr;
@@ -684,17 +692,22 @@ private:
         std::optional<Key> key;
         std::shared_ptr<ClipPlayback> clips;
     };
+    struct ExternalTempoDraft;
+    bool settleDeferredLinkDraft(bool revokeWaiting,const Store* = nullptr);
+    void installExternalTempoDraft(ExternalTempoDraft&,const Store*);
     [[nodiscard]] std::optional<LinkSourceRetry::Key> linkSourceRetryKey(const Store&) const;
     bool stageExternalTempo(const Store&, std::optional<double>, std::vector<rows::TempoEvent>,
                             std::optional<std::int64_t> authoredResume, std::int64_t primeTick, bool followDriver,
                             const std::function<bool()>& publishGuard, LinkSourceRetry&,
-                            const ClipPlayback::RequestSnapshotProbeForTest*);
+                            const ClipPlayback::RequestSnapshotProbeForTest*,std::shared_ptr<LinkFirstSlice>);
     bool setExternalTempoAt(const Store&, std::optional<double> bpm, std::int64_t tick,
                             const std::function<bool()>& publishGuard, LinkSourceRetry*,
-                            const ClipPlayback::RequestSnapshotProbeForTest*);
+                            const ClipPlayback::RequestSnapshotProbeForTest*,
+                            std::shared_ptr<LinkFirstSlice> = {},bool* submitted = nullptr);
     bool applyPerformedTempoAt(const Store&, std::optional<double>, std::int64_t,
                                const std::function<bool()>& publishGuard, LinkSourceRetry* = nullptr,
-                               const ClipPlayback::RequestSnapshotProbeForTest* = nullptr);
+                               const ClipPlayback::RequestSnapshotProbeForTest* = nullptr,
+                               std::shared_ptr<LinkFirstSlice> = {},bool* submitted = nullptr);
     // The tempo this Session plays a model at: performed history (with its
     // authored resume), else the external tempo, else the model's map.
     [[nodiscard]] std::vector<rows::TempoEvent> playbackTempo(const rows::Model&) const;
@@ -793,6 +806,12 @@ private:
         double lastTickSeconds = 0.0;
         SessionSpec spec;
         std::optional<AuthoredPreimage> authoredPreimage; // preparation owner only
+        std::shared_ptr<LinkFirstSlice> linkFirstSlice;
+        std::shared_ptr<ClipPlayback> deferredLinkClips;
+        std::uint64_t linkBaseTiming = 0, linkBaseTransport = 0;
+        [[nodiscard]] DriverOfferState driverOfferState() const noexcept override;
+        [[nodiscard]] static bool admitLink(const void*,const PublishedGraph&,const PublishedGraph&,
+                                            std::uint64_t physicalBlock) noexcept;
         [[nodiscard]] std::int64_t sampleForTick(std::int64_t tick) const noexcept;
         void setBraceSamples(std::int64_t begin, std::int64_t end) noexcept;
         void prepareDeviceClockChanges();
@@ -1010,6 +1029,7 @@ private:
         const ClipPlayback::RequestSnapshotProbeForTest* probeForTest;
     };
     const ActiveLinkSourceRetry* activeLinkSourceRetry_ = nullptr;
+    std::unique_ptr<ExternalTempoDraft> deferredLinkDraft_;
 };
 
 }  // namespace adi::engine

@@ -119,10 +119,32 @@ public:
         return true;
     }
 
+    /// Owner only. Withdraw an unannounced candidate when its external
+    /// admission handshake has already made later announcement impossible.
+    /// A reader that peeked the withdrawn candidate can finish rejecting it.
+    template<class Prepare>
+    T* restoreUnannounced(const T* candidate, std::uint64_t previousSeq, Prepare&& prepare) {
+        std::lock_guard lock(retiredMutex_);
+        T* current = current_.load(std::memory_order_relaxed);
+        if (!candidate || retired_.empty() || current != candidate || retired_.back()->seq != previousSeq ||
+            inUse_.load(std::memory_order_acquire) != previousSeq)
+            return nullptr;
+        T* previous = retired_.back();
+        prepare(*previous, *current);
+        // Both remain owned even if the driver already peeked the candidate.
+        retired_.back() = current_.exchange(previous, std::memory_order_release);
+        return previous;
+    }
+
     /// Frees every retired snapshot the audio thread has demonstrably moved
     /// past. Call it on a timer; it is never urgent and never blocks audio.
     /// Returns how many were freed.
-    std::size_t collect() {
+    std::size_t collect() { return collectIf([](const T&) noexcept { return false; }); }
+
+    /// Owner-only additional proof for withdrawn candidates whose driver
+    /// borrow has expired. Normal retired snapshots still use strict inUse.
+    template<class EndedBorrow>
+    std::size_t collectIf(EndedBorrow&& endedBorrow) {
         // Acquire: pairs with the reader's release-store. Anything the reader
         // did before publishing this value happens-before what we do after.
         const std::uint64_t inUse = inUse_.load(std::memory_order_acquire);
@@ -138,7 +160,7 @@ public:
             for (auto it = retired_.begin(); it != retired_.end();) {
                 // STRICTLY greater. See the comment at the top of this file --
                 // >= frees a snapshot the audio thread is inside.
-                if (inUse > (*it)->seq) {
+                if (inUse > (*it)->seq || endedBorrow(**it)) {
                     freeable.push_back(*it);
                     it = retired_.erase(it);
                 } else {

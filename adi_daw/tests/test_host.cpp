@@ -1162,6 +1162,59 @@ void testASourceEdgeKeepsItsHistory() {
     eqi(carried, 1, "and the source's line is the one carried");
 }
 
+
+void testAWithdrawnDriverOfferIsReclaimedAtTheNextPhysicalBlock() {
+    section("A withdrawn offer expires with the physical handle that could borrow it");
+    struct Timing final : GraphTransportState {
+        const TransportInfo* beginBlock() const noexcept override { return nullptr; }
+        DriverOfferState driverOfferState() const noexcept override { return state; }
+        DriverOfferState state = DriverOfferState::Outstanding;
+    };
+    GraphHost host;
+    const auto model = twoTracks();
+    const auto base = std::make_shared<Timing>();
+    check(host.rebuild(model, {}, 48000, 64, {}, base), "publish the ordinary base graph");
+    auto physical = host.beginRender();
+    const auto baseSequence = physical.generation();
+    const auto swaps = host.stats().swaps;
+    auto rejected = std::make_shared<Timing>();
+    const std::weak_ptr<Timing> lifetime = rejected;
+    auto pending = host.prepare(model, {}, 48000, 64, {}, rejected);
+    auto successor = host.prepare(model, {}, 48000, 64, {}, std::make_shared<Timing>());
+    std::string error;
+    if (!pending.ok() || !successor.ok()) {
+        check(false, "prepare both candidate generations");
+        return;
+    }
+    check(host.publishCandidate(*pending.graph, {}, error, GraphHost::Selection::DriverFirstSlice),
+          "the owner can nominate a candidate after this physical handle opened");
+    const auto reject = [](const void*, const PublishedGraph&, const PublishedGraph&, std::uint64_t) noexcept {
+        return false;
+    };
+    check(!physical.offerDriverCandidate(nullptr, reject) && physical.transportState() == base.get(),
+          "a late offer can be examined without adopting it");
+    check(!host.publishCandidate(*successor.graph, {}, error, GraphHost::Selection::DriverFirstSlice),
+          "the owner cannot replace the unannounced candidate");
+    rejected->state = GraphTransportState::DriverOfferState::Rejected;
+    check(host.withdrawDriverCandidate(*rejected, baseSequence, error),
+          "withdraw the rejected candidate to its exact announced predecessor");
+    rejected.reset();
+    check(host.currentTransportState() == base.get() && host.stats().swaps == swaps && host.collect() == 0 &&
+              !lifetime.expired(), "a live physical handle keeps its possible late borrow alive");
+    check(!host.publishCandidate(*successor.graph, {}, error, GraphHost::Selection::DriverFirstSlice),
+          "one unresolved withdrawal bounds retention when callbacks stop");
+    auto next = host.beginRender();
+    check(!physical.valid() && next.generation() == baseSequence && host.collect() == 1 && lifetime.expired(),
+          "the next physical handle releases the rejected candidate without a new graph swap");
+    check(host.publishCandidate(*successor.graph, {}, error, GraphHost::Selection::DriverFirstSlice),
+          "the owner can nominate again after physical acknowledgement");
+    const auto accept = [](const void*, const PublishedGraph&, const PublishedGraph&, std::uint64_t) noexcept {
+        return true;
+    };
+    check(next.offerDriverCandidate(nullptr, accept) && next.generation() == baseSequence + 2 &&
+              host.stats().swaps == swaps + 1, "only the separately admitted successor takes a new sequence");
+}
+
 }  // namespace
 
 int main() {
@@ -1179,6 +1232,7 @@ int main() {
     testHostPolicyAndStatsWhileRendering();
     testTheAudioThreadAllocatesNothingAcrossASwap();
     testTheRetiredGraphIsFreedOnlyOnceTheReaderHasMovedPast();
+    testAWithdrawnDriverOfferIsReclaimedAtTheNextPhysicalBlock();
     testTheCoalescerSurvivesARebuild();
     testRebuildNeededFinallyHasAnAnswer();
     testProblemsSurviveWithoutHoldingTheGraph();

@@ -12,6 +12,7 @@
 // mechanics. ADR-0122.
 
 #include "adi/engine/session.hpp"
+#include "adi/engine/link_first_slice.hpp"
 #include "adi/engine/midi_expression_clock.hpp"
 #include "adi/engine/project_view.hpp"
 
@@ -486,6 +487,22 @@ struct Session::ScopeRuntime {
             port.store(nullptr, std::memory_order_release);
         }
     }
+};
+
+struct Session::ExternalTempoDraft {
+    SessionSpec spec;
+    std::vector<rows::TempoEvent> history;
+    std::optional<std::int64_t> authoredResume;
+    rows::Model playback;
+    std::shared_ptr<const ClipProject> project;
+    std::shared_ptr<ClipPlayback> clips;
+    std::shared_ptr<MidiClips> midi;
+    std::shared_ptr<MidiClipState> midiState;
+    std::shared_ptr<StripAutomation> strips;
+    std::shared_ptr<DeviceAutomationBinding> deviceAutomation;
+    std::shared_ptr<const TimingView> timing;
+    device::DeviceHost::RebuildSpec rebuild;
+    std::chrono::steady_clock::time_point stagedAt;
 };
 
 struct Session::PendingLoad {
@@ -2071,6 +2088,7 @@ bool Session::rebuild() {
 }
 
 bool Session::rebuildWithPreimage(std::optional<AuthoredPreimage> preimage) {
+    if (!settleDeferredLinkDraft(true)) return false;
     if (const auto* store = adi::detail::appliedSourceStore(appliedSource_))
         if (const auto settled = reconcileTimedSceneOwner(*store,true)) return *settled;
     if (const auto preview = rebuildGestureRuntime(gestureRuntime_)) {
@@ -2684,6 +2702,7 @@ bool Session::beginLoad(const Store& store, DeviceLoader loader, SessionSpec spe
 }
 
 bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec spec, bool staged) {
+    if (!settleDeferredLinkDraft(true)) return false;
     if(audio::onAudioThread)return false;
     error_.clear();
     if (loaded_ || pendingLoad_) {
@@ -2990,6 +3009,7 @@ std::optional<bool> Session::refreshLocalEdit(const Store& store, const ProjectV
 }
 
 bool Session::refresh(const Store& store) {
+    if (!settleDeferredLinkDraft(true,&store)) return false;
     if (const auto settled = reconcileTimedSceneOwner(store,true)) return *settled;
     if(const auto handled=refreshGestureRuntime(gestureRuntime_,store))return *handled;
     error_.clear();
@@ -3113,13 +3133,16 @@ bool Session::auditionTakeLane(const Store& store, std::int64_t track, std::int6
 bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
                                  std::vector<rows::TempoEvent> history, std::optional<std::int64_t> authoredResume,
                                  std::int64_t primeTick, bool followDriver, const std::function<bool()>& publishGuard,
-                                 LinkSourceRetry& retry, const ClipPlayback::RequestSnapshotProbeForTest* probeForTest) {
+                                 LinkSourceRetry& retry, const ClipPlayback::RequestSnapshotProbeForTest* probeForTest,
+                                 std::shared_ptr<LinkFirstSlice> receipt) {
     error_.clear();
     try {
         auto rebuild = devices_.rebuildSpec();
         const auto previous = std::dynamic_pointer_cast<const TimingView>(rebuild.transportState);
+        const auto predecessor = receipt ? std::optional{receipt->request.generation} : std::nullopt;
         const auto samePreimage = [&] {
-            if (!previous || !previous->authoredPreimage || graph_.currentTransportState() != previous.get())
+            if (!previous || !previous->authoredPreimage || graph_.currentTransportState() != previous.get() ||
+                (predecessor && !graph_.isAnnouncedCurrent(*previous, *predecessor)))
                 return false;
             const auto& expected = *previous->authoredPreimage;
             const auto current = authoredPreimage(store);
@@ -3127,7 +3150,8 @@ bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
                    current->source.sameConnection(expected.source) && appliedSource_.sameConnection(expected.source) &&
                    current->stamp == expected.stamp;
         };
-        if (!frozenSources_.empty() || !frozenGroupChildren_.empty() || gestureClips(gestureRuntime_) ||
+        if ((receipt && (launchAudioDriver_ || (previous && previous->timedCutSample>=0))) ||
+            !frozenSources_.empty() || !frozenGroupChildren_.empty() || gestureClips(gestureRuntime_) ||
             !samePreimage()) {
             error_ = "external tempo requires the current authored Arrangement generation";
             return false;
@@ -3153,6 +3177,9 @@ bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
         timing->gestureAudio = gestureAudio_;
         timing->gestureGeneration = gestureAudio_->reserveGeneration();
         timing->authoredPreimage = previous->authoredPreimage;
+        timing->linkFirstSlice = std::move(receipt);
+        timing->linkBaseTiming = previous->gestureGeneration;
+        timing->linkBaseTransport = retry.key->transportRevision;
         timing->inputSlice.resize(64);
         timing->outputSlice.resize(static_cast<std::size_t>(std::max(64, spec.channels)));
         timing->outputSlice64.resize(timing->outputSlice.size());
@@ -3166,6 +3193,7 @@ bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
             return key && retry.key && key->matches(*retry.key) && retry.clips && retry.clips->currentRetryBacking();
         };
         auto clips = retry.clips;
+        if (timing->linkFirstSlice) timing->deferredLinkClips = clips;
         clips->setRequestSnapshotProbeForTest(probeForTest);
         prepareInputMonitors(*timing, model_, *clips);
         timing->midiHardware = previous->midiHardware;
@@ -3238,6 +3266,10 @@ bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
             error_ = std::move(ready.error);
             return false;
         }
+        ExternalTempoDraft draft{spec, std::move(history), authoredResume, std::move(playback),
+            std::move(project), std::move(clips), std::move(midi), std::move(midiState), std::move(strips),
+            std::move(deviceAutomation), timing, std::move(rebuild), std::chrono::steady_clock::now()};
+        auto pending = timing->linkFirstSlice ? std::make_unique<ExternalTempoDraft>(std::move(draft)) : nullptr;
         bool changed = false, sourceChanged = false, stale = false;
         const auto admit = [&] {
             changed = !samePreimage();
@@ -3247,7 +3279,8 @@ bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
             stale = !publishGuard();
             return !stale;
         };
-        if (!graph_.publishCandidate(*ready.graph, admit, error_)) {
+        const auto selection = pending ? GraphHost::Selection::DriverFirstSlice : GraphHost::Selection::OnAcquire;
+        if (!graph_.publishCandidate(*ready.graph, admit, error_, selection)) {
             retry = {};
             if (changed) error_ = "authored Arrangement changed while preparing an external tempo";
             if (sourceChanged) error_ = "external tempo source authority changed while preparing playback";
@@ -3255,32 +3288,9 @@ bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
             return false;
         }
 
-        // All candidate owners are already retained by the published graph or
-        // this stack until these moves finish.
-        spec_ = spec;
-        performedTempo_ = std::move(history);
-        authoredResumeAt_ = authoredResume;
-        playbackModel_ = std::move(playback);
-        clipProject_ = std::move(project);
-        clips_ = std::move(clips);
         retry = {};
-        midi_ = std::move(midi);
-        midiState_ = std::move(midiState);
-        stripAutomation_ = std::move(strips);
-        deviceAutomation_ = std::move(deviceAutomation);
-        devices_.attachHost(graph_, std::move(rebuild));
-        gestureAudio_->publishedGeneration(timing->gestureGeneration);
-        ++stats_.rebuilds;
-        collectMidiClipVersions(*midiState_);
-        try {
-            (void)refreshGestureRuntime(gestureRuntime_, store);
-            presentationPending_ = !cueMonitor_.publish(cueSettings_, spec.sampleRate, spec.maxFrames,
-                                                        spec.channels, spec.performanceState, graph_.currentGraph());
-            attachTaps();
-            refreshProblems();
-        } catch (...) {
-            presentationPending_ = true;
-        }
+        if (pending) deferredLinkDraft_ = std::move(pending);
+        else installExternalTempoDraft(draft, &store);
         return true;
     } catch (const std::exception& failure) {
         error_ = failure.what();
@@ -3290,9 +3300,63 @@ bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
     return false;
 }
 
+void Session::installExternalTempoDraft(ExternalTempoDraft& draft, const Store* store) {
+    spec_ = draft.spec;
+    performedTempo_ = std::move(draft.history);
+    authoredResumeAt_ = draft.authoredResume;
+    playbackModel_ = std::move(draft.playback);
+    clipProject_ = std::move(draft.project);
+    clips_ = std::move(draft.clips);
+    midi_ = std::move(draft.midi);
+    midiState_ = std::move(draft.midiState);
+    stripAutomation_ = std::move(draft.strips);
+    deviceAutomation_ = std::move(draft.deviceAutomation);
+    devices_.attachHost(graph_, std::move(draft.rebuild));
+    gestureAudio_->publishedGeneration(draft.timing->gestureGeneration);
+    ++stats_.rebuilds;
+    collectMidiClipVersions(*midiState_);
+    try {
+        if (store) (void)refreshGestureRuntime(gestureRuntime_, *store);
+        presentationPending_ = !cueMonitor_.publish(cueSettings_, spec_.sampleRate, spec_.maxFrames,
+                                                    spec_.channels, spec_.performanceState, graph_.currentGraph());
+        attachTaps();
+        refreshProblems();
+    } catch (...) {
+        presentationPending_ = true;
+    }
+}
+
+bool Session::settleDeferredLinkDraft(bool revokeWaiting, const Store* store) {
+    if (!deferredLinkDraft_) return true;
+    auto& draft = *deferredLinkDraft_;
+    auto& receipt = *draft.timing->linkFirstSlice;
+    // No driver callback is needed to expire a published private draft.
+    if (revokeWaiting || std::chrono::steady_clock::now() - draft.stagedAt >
+        std::chrono::microseconds(maximumLinkPreparationAge))
+        (void)receipt.reject();
+    switch (receipt.state()) {
+    case LinkFirstSlice::State::Waiting:
+    case LinkFirstSlice::State::Rendering:
+        return false;
+    case LinkFirstSlice::State::Rendered: {
+        auto rendered = std::move(deferredLinkDraft_);
+        installExternalTempoDraft(*rendered, store);
+        return true;
+    }
+    case LinkFirstSlice::State::Rejected:
+        break;
+    }
+
+    if (graph_.currentTransportState() == draft.timing.get() &&
+        !graph_.withdrawDriverCandidate(*draft.timing, receipt.request.generation, error_))
+        return false;
+    deferredLinkDraft_.reset();
+    return true;
+}
+
 bool Session::setExternalTempo(const Store& store, std::optional<double> bpm,
                                const std::function<bool()>& publishGuard, std::int64_t primeTick) {
-    if (audio::onAudioThread) return false;
+    if (audio::onAudioThread || !settleDeferredLinkDraft(true,&store)) return false;
     if (!loaded_ || !spec_.performanceState || primeTick < 0 ||
         (bpm && (!std::isfinite(*bpm) || *bpm < 20 || *bpm > 999))) {
         error_ = "external tempo needs a loaded performance session and finite 20..999 BPM";
@@ -3356,22 +3420,25 @@ std::optional<Session::LinkSourceRetry::Key> Session::linkSourceRetryKey(const S
 
 bool Session::setExternalTempoAt(const Store& store, std::optional<double> bpm, std::int64_t tick,
                                  const std::function<bool()>& publishGuard, LinkSourceRetry* retry,
-                                 const ClipPlayback::RequestSnapshotProbeForTest* probeForTest) {
-    if (audio::onAudioThread) return false;
+                                 const ClipPlayback::RequestSnapshotProbeForTest* probeForTest,
+                                 std::shared_ptr<LinkFirstSlice> receipt,bool* submitted) {
+    if (submitted) *submitted = false;
+    if (audio::onAudioThread || !settleDeferredLinkDraft(true,&store)) return false;
     if (const auto settled = reconcileTimedSceneOwner(store,false); settled && !*settled) return false;
     if (sceneClockPending()) {
         error_ = "external tempo waits for the committed Session scene boundary";
         return false;
     }
     auto previousBanks = std::exchange(sceneTempoBanks_, std::nullopt);
-    if (applyPerformedTempoAt(store, bpm, tick, publishGuard, retry, probeForTest)) return true;
+    if (applyPerformedTempoAt(store,bpm,tick,publishGuard,retry,probeForTest,std::move(receipt),submitted)) return true;
     sceneTempoBanks_ = std::move(previousBanks);
     return false;
 }
 
 bool Session::applyPerformedTempoAt(const Store& store, std::optional<double> bpm, std::int64_t tick,
                                     const std::function<bool()>& publishGuard, LinkSourceRetry* retry,
-                                    const ClipPlayback::RequestSnapshotProbeForTest* probeForTest) {
+                                    const ClipPlayback::RequestSnapshotProbeForTest* probeForTest,
+                                    std::shared_ptr<LinkFirstSlice> receipt,bool* submitted) {
     if (!loaded_ || !spec_.performanceState || tick < 0 ||
         (bpm && (!std::isfinite(*bpm) || *bpm < 20 || *bpm > 999))) {
         error_ = "performed tempo needs a loaded performance session, nonnegative tick and finite 20..999 BPM";
@@ -3413,8 +3480,11 @@ bool Session::applyPerformedTempoAt(const Store& store, std::optional<double> bp
             mark->source.sameConnection(selected->authoredPreimage->source) &&
             mark->sequence == selected->authoredPreimage->sequence && mark->stamp == selected->authoredPreimage->stamp &&
             !gestureClips(gestureRuntime_) && !selected->settings.loopEnabled && retry->clips->currentRetryBacking()) {
-            return stageExternalTempo(store, bpm, std::move(candidate), bpm ? std::nullopt : std::optional{tick},
-                                     tick, true, publishGuard, *retry, probeForTest);
+            const bool deferred = static_cast<bool>(receipt);
+            const bool ready = stageExternalTempo(store,bpm,std::move(candidate),bpm ? std::nullopt : std::optional{tick},
+                                                 tick,true,publishGuard,*retry,probeForTest,std::move(receipt));
+            if (submitted) *submitted = deferred && ready;
+            return ready;
         }
         *retry = {};
     }
@@ -4116,7 +4186,8 @@ bool Session::overrideDeviceAutomation(std::int64_t deviceId, const std::string&
 }
 
 bool Session::tick(std::int64_t nowMs) {
-    if(presentationPending_ && cueMonitor_.publish(cueSettings_,spec_.sampleRate,spec_.maxFrames,spec_.channels,spec_.performanceState,graph_.currentGraph())) {
+    const bool ownerCurrent = settleDeferredLinkDraft(false);
+    if(ownerCurrent && presentationPending_ && cueMonitor_.publish(cueSettings_,spec_.sampleRate,spec_.maxFrames,spec_.channels,spec_.performanceState,graph_.currentGraph())) {
         presentationPending_=false;error_.clear();
     }
     collectScopeTaps();
@@ -4129,7 +4200,7 @@ bool Session::tick(std::int64_t nowMs) {
     pumpGestureCoordinator(*this,nowMs);
     if (auto* playback = clips(); playback && playback->pollDecodeProblems())
         refreshProblems();
-    return devices_.tick(nowMs);
+    return ownerCurrent && devices_.tick(nowMs);
 }
 
 // ---------------------------------------------------------------------------
@@ -4222,6 +4293,7 @@ bool Session::deviceFormatReady(double sampleRate, std::int32_t maxFrames) const
 
 void Session::prepareWithGraphWorkers(double sampleRate, std::int32_t maxFrames,
                                      std::uint32_t workers, std::int32_t minimumFrames) {
+    if (!settleDeferredLinkDraft(true)) return;
     constexpr std::uint32_t minimumNodes = 2;
     const auto revision = graph_.configurationRevision();
     const bool configured = graph_.setParallelRendering(workers, minimumFrames, minimumNodes);
@@ -4231,6 +4303,7 @@ void Session::prepareWithGraphWorkers(double sampleRate, std::int32_t maxFrames,
 
 bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool workerPolicyChanged,
                             std::optional<std::int32_t> serialFallback) {
+    if (!settleDeferredLinkDraft(true)) return false;
     ++stats_.prepares;
     const bool changed = (sampleRate != spec_.sampleRate) || (maxFrames != spec_.maxFrames);
     // A same-format live restart keeps the existing graph and its state.
@@ -4642,6 +4715,55 @@ bool Session::TimingView::admitPhysicalCandidate(const void* object,const GraphT
     return !physical.refused;
 }
 
+GraphTransportState::DriverOfferState Session::TimingView::driverOfferState() const noexcept {
+    if (linkFirstSlice) {
+        const auto state = linkFirstSlice->state();
+        if (state==LinkFirstSlice::State::Rendered) return DriverOfferState::Rendered;
+        if (state==LinkFirstSlice::State::Rejected) return DriverOfferState::Rejected;
+    }
+    return DriverOfferState::Outstanding;
+}
+
+bool Session::TimingView::admitLink(const void* context, const PublishedGraph& oldGraph,
+                                     const PublishedGraph& newGraph, std::uint64_t physicalBlock) noexcept {
+    const auto* next = dynamic_cast<const TimingView*>(newGraph.transportState());
+    if (!next || !next->linkFirstSlice || !next->deferredLinkClips) return false;
+    const auto* current = dynamic_cast<const TimingView*>(oldGraph.transportState());
+    if (!current || current->session != next->session || !next->session ||
+        next->session->launchAudioDriver_ || current->launchAudio || next->launchAudio ||
+        current->timedCutSample>=0 || next->timedCutSample>=0) return false;
+    auto& receipt = *next->linkFirstSlice;
+    const auto& offer = *static_cast<const LinkDriverOffer*>(context);
+    const auto state = receipt.state();
+    if (state == LinkFirstSlice::State::Rejected) offer.noteRejection(receipt.request);
+    if (state != LinkFirstSlice::State::Waiting) return false;
+    const auto& transport = next->session->transport_;
+    const auto& io = offer.io;
+    if (io.exporting || io.frames <= 0 || io.frames > newGraph.maxFrames() || io.frames > oldGraph.maxFrames() ||
+        io.numIn < 0 || io.numOut < 0 || static_cast<std::size_t>(io.numIn) > next->inputSlice.size() ||
+        static_cast<std::size_t>(io.numOut) > next->outputSlice.size() || io.streamTimeSamples < 0 ||
+        io.streamTimeSamples > std::numeric_limits<std::int64_t>::max() - io.frames)
+        return false;
+    const LinkDeferredIdentity identity{receipt.request,
+        {receipt.request.generation, next->linkBaseTiming, next->linkBaseTransport}};
+    const auto decision = offer.decide(identity, {oldGraph.seq, current->gestureGeneration, transport.revision()});
+    if (decision == LinkDriverDecision::Reject && receipt.reject()) offer.noteRejection(receipt.request);
+    if (decision != LinkDriverDecision::Admit || !transport.playing() || transport.looping() ||
+        transport.countInRemaining() != 0 || next->settings.punchIn || next->settings.punchOut ||
+        current->spec.sampleRate != next->spec.sampleRate || current->spec.channels != next->spec.channels ||
+        current->spec.maxFrames != next->spec.maxFrames || current->spec.precision != next->spec.precision ||
+        current->spec.delayCompensation != next->spec.delayCompensation ||
+        next->session->recording_->armedOnDriver() ||
+        next->session->recordingForDevices_.load(std::memory_order_acquire) ||
+        !GraphHost::matchingPhysicalCompensation(oldGraph, newGraph, physicalBlock))
+        return false;
+    if (!next->sourceReadiness(transport, io.frames)) return false;
+    if (receipt.claim()) return true;
+    next->deferredLinkClips->releaseReadiness();
+    offer.noteRejection(receipt.request);
+    return false;
+}
+
 bool Session::TimingView::readyToAdopt(const GraphTransportState* before, bool zeroDelay,
                                       std::int64_t mixerNativeTrack) const noexcept {
     const auto* previous = dynamic_cast<const TimingView*>(before);
@@ -4787,6 +4909,14 @@ Session::RenderBlock::RenderBlock(Session& session,const PhysicalInputAdmission*
     session_.publishDriverClock();
 }
 
+void Session::RenderBlock::offerLink(const LinkDriverOffer& offer) noexcept {
+    if (!graph_.offerDriverCandidate(&offer, TimingView::admitLink)) return;
+    const auto* timing = static_cast<const TimingView*>(graph_.transportState());
+    linkReceipt_ = timing->linkFirstSlice.get();
+    linkStreamSample_ = offer.io.streamTimeSamples;
+    linkFrames_ = offer.io.frames;
+}
+
 double Session::RenderBlock::sampleRate() const noexcept {
     const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
     return timing ? timing->sampleRate : 0;
@@ -4929,7 +5059,10 @@ CountInPosition Session::RenderBlock::countInPosition() const noexcept {
             static_cast<int>(step % divisions) + 1};
 }
 bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noexcept {
-    return processSlice(io,captureRecording,true);
+    const bool rendered = processSlice(io,captureRecording,true);
+    if (rendered && linkReceipt_ && io.frames==linkFrames_ && io.streamTimeSamples==linkStreamSample_)
+        (void)linkReceipt_->completed();
+    return rendered;
 }
 
 bool Session::RenderBlock::processSlice(const AudioIo& io, bool captureRecording, bool timedCut) noexcept {
@@ -5606,6 +5739,8 @@ void Session::renderMetronome(const TimingView& timing, const AudioIo& io, bool 
 }
 
 void Session::release() {
+    // The device driver is already quiescent here.
+    (void)settleDeferredLinkDraft(true);
     publishDeviceFormat(0.0,0);
     ++runtimeEpoch_;
     recording_->stop();

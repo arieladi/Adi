@@ -1112,6 +1112,10 @@ public:
     /// callback boundary. Repeated logical slices with this ID retain that plan.
     /// Prepared storage only, bounded reads, no locks/allocation/refcounting.
     void pinPhysicalPdc(std::uint64_t renderBlock) noexcept;
+    [[nodiscard]] bool physicalPdcSettled() const noexcept {
+        const auto version = pdcSequence_.load(std::memory_order_acquire);
+        return (version & 1u) == 0 && version == pdcApplied_;
+    }
 
     /// ADR-0085. Allocate insufficient edge capacity here, on the owner. Audio
     /// admits offers at a physical boundary, carries the current audible tap
