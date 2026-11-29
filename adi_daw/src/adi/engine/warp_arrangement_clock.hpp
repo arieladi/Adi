@@ -40,7 +40,7 @@ public:
     [[nodiscard]] double frameAtTick(double tick) const noexcept;
     // Only for a held integral interval from zero, including its closing edge.
     [[nodiscard]] std::optional<std::int64_t> exactPrefixSample(std::int64_t tick) const noexcept;
-    // Exact nearest sample on a held span with a proved integral absolute origin.
+    // Exact nearest sample on a held span with a bounded rational absolute origin.
     [[nodiscard]] std::optional<std::int64_t> exactSampleAtTick(std::int64_t tick) const noexcept;
     [[nodiscard]] double tickAtFrame(double frame) const noexcept;
     /// Invert a driver sample without rounding the large whole tick into its fractional part.
