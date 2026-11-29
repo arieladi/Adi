@@ -683,7 +683,7 @@ void delayedPageAtLinkBoundary() {
                 std::abs(actual.pcm[0]-reference.pcm[0]));
 }
 
-enum class RetryAuthority { Same, Expired, Superseded, Store, Format, Rewrite, Replace, LateSerial, LateStore };
+enum class RetryAuthority { Same, Expired, Superseded, Store, Format, Rewrite, Replace, LateSerial, LateStore, WithdrawUnsubmitted, WithdrawCold };
 
 struct ColdRetryPage {
     std::binary_semaphore entered{0}, resume{0}, finished{0};
@@ -790,6 +790,60 @@ void privateLinkSourceRetry(RetryAuthority authority) {
           project.session.readDriverClock(before) && before.sample == held && before.playing,
           "Link retry starts from real compensated forward Complex WAV stereo and a held note");
 
+    const auto withdrawToHeardTempo = [&](const std::weak_ptr<void>& abandoned) {
+        const auto oldPublished = project.session.graph().stats().published;
+        const auto oldSwaps = project.session.graph().stats().swaps;
+        const auto hadPrivateWorker = !abandoned.expired();
+        const auto capture120 = [&](std::int64_t sample) {
+            auto frame = captured(start+microsForFrames(sample),true,120);
+            frame.beat = static_cast<double>(sample)*120/(60*rate);
+            return frame;
+        };
+        project.prime();
+        reference.prime();
+        const auto returnedFrame = capture120(held);
+        Audit audit;
+        const auto returned = render(playback,buffer,returnedFrame);
+        const auto control = render(referencePlayback,expected,returnedFrame);
+        check(returned.valid && control.valid && !returned.preparation && !returned.waiting &&
+              sameStereo() && heldMidi() && instrument->last.bpm == 120 && audit.clean() &&
+              project.session.transport().position() == held+blockSize &&
+              project.session.transport().revision() == before.revision,
+              "return to the already heard 120 needs no packet and renders exact old stereo and MIDI");
+        check(!hadPrivateWorker || !abandoned.expired(),
+              "driver cancellation leaves destruction of the parked source to the owner");
+
+        const auto accepted = playback.prepare(*project.store,packet,returnedFrame.audibleMicros);
+        LinkPlaybackTestAccess::setRetryProbe(playback,nullptr);
+        check(!accepted && abandoned.expired() && project.session.spec().externalTempoBpm == 120 &&
+              project.session.graph().currentGraph() == graph && project.session.clips() == clips &&
+              project.session.graph().stats().published == oldPublished && project.unchanged(),
+              "owner refuses the withdrawn 140 packet, disposes its draft and keeps the installed graph");
+
+        bool exactPcm = true, exactClockAndNote = true;
+        const auto end = held+2048+2*blockSize;
+        for (auto sample = held+blockSize; sample < end; sample += blockSize) {
+            project.prime();
+            reference.prime();
+            const auto frame = capture120(sample);
+            const auto actual = render(playback,buffer,frame);
+            const auto oldReference = render(referencePlayback,expected,frame);
+            exactPcm = exactPcm && sameStereo();
+            exactClockAndNote = exactClockAndNote && actual.valid && oldReference.valid &&
+                !actual.preparation && instrument->last.bpm == 120 && heldMidi() &&
+                project.session.graph().stats().swaps == oldSwaps;
+        }
+        check(exactPcm && exactClockAndNote && project.session.transport().position() == end,
+              "after owner refusal the old stereo and held MIDI stay exact past the compensation aperture");
+        std::printf("return to heard 120, %s 140 serial %llu, stale exchange %s, old stereo %d\n",
+                    hadPrivateWorker ? "cold retained" : "unsubmitted",
+                    static_cast<unsigned long long>(packet.serial),accepted ? "accepted" : "refused",exactPcm);
+    };
+    if (authority == RetryAuthority::WithdrawUnsubmitted) {
+        withdrawToHeardTempo({});
+        return;
+    }
+
     // The real worker finishes page one before reaching this gate on the
     // lookahead page. Every normal owner wait sees the same cold aperture.
     LinkPlaybackTestAccess::setRetryProbe(playback,&cold.probe);
@@ -812,6 +866,10 @@ void privateLinkSourceRetry(RetryAuthority authority) {
           project.session.spec().externalTempoBpm == 120 && heldMidi() && project.unchanged(),
           "a cold retry keeps the installed source, position, performed tempo, MIDI and authored Store");
 
+    if (authority == RetryAuthority::WithdrawCold) {
+        withdrawToHeardTempo(privateWorker);
+        return;
+    }
     if (authority == RetryAuthority::LateSerial) {
         const auto oldPublished = project.session.graph().stats().published;
         const auto oldSwaps = project.session.graph().stats().swaps;
@@ -1071,7 +1129,8 @@ void privateLinkSourceRetry(RetryAuthority authority) {
 void privateLinkSourceRetries() {
     for (const auto authority : {RetryAuthority::Same, RetryAuthority::Expired, RetryAuthority::Superseded,
                                  RetryAuthority::Store, RetryAuthority::Format, RetryAuthority::Rewrite,
-                                 RetryAuthority::LateSerial, RetryAuthority::LateStore})
+                                 RetryAuthority::LateSerial, RetryAuthority::LateStore,
+                                 RetryAuthority::WithdrawUnsubmitted, RetryAuthority::WithdrawCold})
         privateLinkSourceRetry(authority);
 #ifndef _WIN32
     // The Windows CRT reader permits other reads and writes, but its open
@@ -1953,6 +2012,12 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--late-retained-serial") {
             privateLinkSourceRetry(RetryAuthority::LateSerial);
+            std::printf("%d checks, %d failures\n", checks, failures);
+            return failures ? 1 : 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--withdraw-to-heard") {
+            privateLinkSourceRetry(RetryAuthority::WithdrawUnsubmitted);
+            privateLinkSourceRetry(RetryAuthority::WithdrawCold);
             std::printf("%d checks, %d failures\n", checks, failures);
             return failures ? 1 : 0;
         }
