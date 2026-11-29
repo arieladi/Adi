@@ -2424,6 +2424,10 @@ constexpr auto savedComplexStart = std::int64_t{280280};
 constexpr auto complexMapEnd = 10 * textproj::kPPQ;
 constexpr auto roundedComplexStart = std::int64_t{286286};
 constexpr auto roundedComplexEnd = std::int64_t{7157150};
+// At the selected 143 BPM, 70,000 output frames extend past the eight
+// 8,192-frame pages the short Legato path can retain. The cue itself stays
+// on the last frame of the ordinary third prefilled page.
+constexpr auto roundedColdComplexEnd = 70 * roundedComplexStart;
 
 struct RoundedComplexCut {
     Clock clock;
@@ -2502,7 +2506,7 @@ void exerciseComplexTarget(std::string_view mode,std::optional<RoundedComplexCut
     const auto startA = clock.cut - (rounded ? rounded->elapsed : cold ? 27504 : 17947);
     const auto startB = clock.cut - 6000;
     const auto savedStart = rounded ? roundedComplexStart : savedComplexStart;
-    const auto savedEnd = rounded ? roundedComplexEnd : complexMapEnd;
+    const auto savedEnd = !rounded ? complexMapEnd : cold ? roundedColdComplexEnd : roundedComplexEnd;
     const auto cue = rounded ? rounded->frame : std::int64_t{cold ? 24575 : 16383};
     const auto cueTick = rounded ? rounded->tick : savedComplexStart + (clock.cut-startA)*textproj::kPPQ/(rate/2);
     const auto aImpulse = clock.cut - 39, bImpulse = clock.cut - 17;
@@ -2564,8 +2568,12 @@ void exerciseComplexTarget(std::string_view mode,std::optional<RoundedComplexCut
     const auto suffix = blockFrames-static_cast<std::int32_t>(clock.cut-clock.crossingStart());
     const auto firstReady = readyComplex(targetPages,cue,1);
     const auto completeReady = readyComplex(targetPages,cue,suffix);
+    require(!cold || !targetPages.retainsRange(complexTarget,cue+1,cue+suffix),
+            "the cold Complex suffix is outside the permanently retained window");
     require(firstReady && completeReady==!cold,
             "the actual candidate first page is ready, with precisely the mandatory next page cold when requested");
+    if (cold) require(!readyComplex(targetPages,cue+1,1),
+                      "the first sample of the mandatory next page has no lease");
     verifyDormantCompensation(*session.graph().current());
     if (stop || back) {
         playback.through(clock.crossingStart());
@@ -3512,8 +3520,8 @@ void runTimedRawSceneTests() {
     constexpr RoundedComplexCut downWarm{{89302,129,143},17053,16383,4690359,97919,97919,23062955,23062955};
     exerciseComplexTarget("warm",upWarm);
     exerciseComplexTarget("warm",downWarm);
-    exerciseComplexTarget("cold",RoundedComplexCut{{90709,127,143},26545,24575,7035458,91134,91134,23063126,23063136});
-    exerciseComplexTarget("cold",RoundedComplexCut{{89302,129,143},26134,24575,7035600,89727,89727,23062955,23062955});
+    exerciseComplexTarget("cold",RoundedComplexCut{{90709,127,143},26545,24575,7035458,136134,136134,23063126,23063136});
+    exerciseComplexTarget("cold",RoundedComplexCut{{89302,129,143},26134,24575,7035600,134727,134727,23062955,23062955});
     exerciseComplexTarget("wrong-end",RoundedComplexCut{{90709,127,143},17319,16381,4689711,99327,99328,23063126,23063136});
     exerciseComplexTarget("wrong-end",RoundedComplexCut{{89302,129,143},17052,16383,4690101,97920,97919,23062955,23062955});
     exerciseComplexTarget("stop",upWarm);
