@@ -1,0 +1,68 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>ADI Export sheet 2</title>
+<style>html,body{margin:0;background:#101010}svg{display:block}text{font-family:"Segoe UI",Arial,sans-serif}</style></head>
+<body><div id="o"></div><script src="../src/lib.js"></script><script src="../src/lib2.js"></script>
+<script>
+// ADI, the Export page, proposal 2 (28 November 2026): the advanced side. Many sources, many ranges and many
+// formats in one run, named by a pattern, saved as a preset, and a command line that an agent can also fill.
+const W=1920,H=1080;let s=R(0,0,W,H,'#0f1012');
+s+=T(24,34,'Export, the advanced side',{z:19,w:700})+T(24,54,'The simple page of sheet 1 stays as it is. "Advanced" opens this: what Cubase and REAPER can do in one run, in ADI\'s look.',{z:12,f:C.dim});
+s+=R(1716,14,186,22,C.acc,{r:5})+T(1809,30,'EXPORT SHEET  ·  proposal 2',{z:11.5,w:700,a:'middle',f:C.ink});
+const x0=24,y0=76,PW=W-48,PH=H-76-24;
+s+=R(x0,y0,PW,PH,C.panel,{r:8,s:'#404044'})+R(x0+1,y0+1,PW-2,34,C.head,{r:7})+T(x0+14,y0+23,'Export Audio',{z:13.5,w:700});
+// simple / advanced, presets
+{let x=x0+130;s+=grp(x,y0+7,150,22)+R(x+77,y0+9,71,18,C.acc,{r:4})+T(x+38,y0+22,'Simple',{z:11,a:'middle',w:700,f:C.dim})+T(x+112,y0+22,'Advanced',{z:11,a:'middle',w:700,f:C.ink});
+ x=x0+PW-470;s+=T(x,y0+22,'Preset',{z:11,f:C.dim})+chooser(x+46,y0+7,230,22,'Stems for mastering',{z:11})+btn(x+282,y0+7,58,22,'Save',{z:11})+btn(x+346,y0+7,110,22,'Save as new...',{z:11})}
+const head=(x,y,t,sub)=>T(x,y,t,{z:11,f:'#d0d0d0',w:700,ls:0.6})+(sub?T(x,y+16,sub,{z:10.5,f:C.faint}):'');
+const tick=(x,y,on)=>R(x,y,14,14,on?C.acc:'#1a1b1e',{r:3,s:on?null:'#55565c'})+(on?P(`M${x+3} ${y+7}l3 3l5 -6`,{s:C.ink,sw:2}):'');
+const colY=y0+58,colH=560;
+// ---- column 1: sources
+{const x=x0+16,w=420;s+=R(x,colY,w,colH,'#232326',{r:6})+head(x+12,colY+22,'WHAT TO EXPORT','One file for each ticked line.');
+ s+=R(x+12,colY+48,w-24,24,C.well,{r:5,s:'#3a3a3a'})+T(x+22,colY+64,'Filter by name, colour or kind',{z:11,f:C.faint});
+ let y=colY+84;const line=(t,c,on,ind,kind)=>{s+=tick(x+14+ind*16,y,on)+R(x+36+ind*16,y+1,10,12,c,{r:2})+T(x+52+ind*16,y+11,t,{z:11.5,f:on?C.text:'#9a9a9a'})+T(x+w-14,y+11,kind,{z:10,f:C.faint,a:'end'});y+=24};
+ line('Main','#e8e8ee',1,0,'the mix');line('Drums','#f08a5d',1,0,'group');line('Kick','#ff6f61',0,1,'audio');line('Percussion','#e8b04a',0,1,'group');line('Breaks','#f2cf5a',0,2,'audio');
+ line('Bass','#f2e15a',1,0,'MIDI');line('Keys','#8f8cff',1,0,'MIDI');line('Pads','#c479ff',1,0,'MIDI');line('Lead Vocals','#5ec8ff',1,0,'audio');line('Backing Vox','#5eb4ff',1,0,'audio');line('FX','#ff6fb1',0,0,'audio');
+ line('A Reverb','#b7b7c2',0,0,'return');line('B Delay','#b7b7c2',0,0,'return');
+ y+=6;s+=L(x+12,y,x+w-12,y,'#3a3a3e');y+=14;
+ [['Each track as it reaches the mix (with its sends, group and Main processing)',1],['Each track dry, before the fader',0],['Returns printed into the tracks that feed them',0],['Frozen tracks as they are',1]].forEach(([t,on])=>{s+=R(x+14,y+1,24,12,on?C.acc:'#33343a',{r:6})+CI(x+14+(on?18:6),y+7,4.2,on?C.ink:'#8a8a8a')+T(x+46,y+11,t,{z:11,f:'#bdbdbd'});y+=22});
+ s+=btn(x+12,colY+colH-34,76,22,'All',{z:10.5})+btn(x+94,colY+colH-34,76,22,'None',{z:10.5})+btn(x+176,colY+colH-34,110,22,'Groups only',{z:10.5})+btn(x+292,colY+colH-34,116,22,'Selected tracks',{z:10.5})}
+// ---- column 2: ranges
+{const x=x0+452,w=380;s+=R(x,colY,w,colH,'#232326',{r:6})+head(x+12,colY+22,'WHICH PARTS OF THE SONG','One file for each ticked part.');
+ let y=colY+56;const line=(t,a,b,on)=>{s+=tick(x+14,y,on)+T(x+36,y+11,t,{z:11.5,f:on?C.text:'#9a9a9a'})+T(x+w-110,y+11,a,{z:10.5,f:C.dim,a:'end'})+T(x+w-14,y+11,b,{z:10.5,f:C.faint,a:'end'});y+=24};
+ line('Whole song','1. 1. 1','3:12',0);line('The loop','9. 1. 1','0:32',0);line('The time selection','—','',0);
+ y+=4;s+=T(x+14,y+10,'Between locators',{z:10.5,f:C.faint,w:700});y+=20;
+ line('Intro','1. 1. 1','0:16',1);line('Verse 1','5. 1. 1','0:32',1);line('Chorus','13. 1. 1','0:32',1);line('Verse 2','21. 1. 1','0:32',0);line('Bridge','37. 1. 1','0:20',0);line('Outro','45. 1. 1','0:24',1);
+ y+=8;s+=L(x+12,y,x+w-12,y,'#3a3a3e');y+=16;
+ [['Include the tail of reverbs and delays',1],['Render as Loop (the tail folded into the start)',0],['Count-in bar of silence before each part',0]].forEach(([t,on])=>{s+=R(x+14,y+1,24,12,on?C.acc:'#33343a',{r:6})+CI(x+14+(on?18:6),y+7,4.2,on?C.ink:'#8a8a8a')+T(x+46,y+11,t,{z:11,f:'#bdbdbd'});y+=22});
+ s+=T(x+14,colY+colH-18,'Locators are made in the Arrangement; a part runs to the next one.',{z:10.5,f:C.faint})}
+// ---- column 3: formats
+{const x=x0+848,w=400;s+=R(x,colY,w,colH,'#232326',{r:6})+head(x+12,colY+22,'IN WHICH FORMATS','One file for each format.');
+ let y=colY+52;const card=(on,t,l1,l2)=>{s+=R(x+12,y,w-24,74,on?'#2c2d32':'#26262a',{r:6,s:on?'#5a5b62':'#38383d'})+tick(x+22,y+10,on)+T(x+44,y+22,t,{z:12,w:700,f:on?C.text:'#9a9a9a'})+T(x+44,y+42,l1,{z:11,f:C.dim})+T(x+44,y+60,l2,{z:11,f:C.faint})+T(x+w-24,y+22,'Edit',{z:10.5,f:C.val,a:'end'});y+=84};
+ card(1,'WAV for mastering','48 kHz  ·  24 bit  ·  no dither','as it plays, no loudness change');
+ card(1,'MP3 to listen','320 kbps','loudness -14 LUFS, true peak -1.0 dBTP');
+ card(0,'FLAC archive','the project\'s rate  ·  24 bit','as it plays');
+ card(0,'WAV 16 bit','44.1 kHz  ·  16 bit  ·  dither Pow-r 1','as it plays');
+ s+=btn(x+12,y+2,140,24,'+  Add a format',{z:11});
+ y+=44;s+=T(x+14,y,'Also write',{z:10.5,f:C.faint,w:700});y+=14;
+ [['A mono file beside each',0],['A text file listing what was exported, from which state of the song',1]].forEach(([t,on])=>{s+=R(x+14,y+1,24,12,on?C.acc:'#33343a',{r:6})+CI(x+14+(on?18:6),y+7,4.2,on?C.ink:'#8a8a8a')+T(x+46,y+11,t,{z:11,f:'#bdbdbd'});y+=22})}
+// ---- column 4: names and the list of files
+{const x=x0+1264,w=PW-1264-16;s+=R(x,colY,w,colH,'#232326',{r:6})+head(x+12,colY+22,'NAMES, AND WHAT WILL BE WRITTEN','');
+ s+=T(x+14,colY+56,'Folder',{z:11,f:C.dim})+R(x+70,colY+42,w-170,22,C.well,{r:4,s:'#3a3a3a'})+T(x+78,colY+57,'Norway / Exports / 2026-11-28',{z:11})+btn(x+w-92,colY+42,78,22,'Choose...',{z:10.5});
+ s+=T(x+14,colY+86,'Name',{z:11,f:C.dim});let px=x+70;[['Song',1],['_',0],['Part',1],['_',0],['Track',1]].forEach(([t,tok])=>{const tw=tok?16+t.length*6.6:14;s+=tok?R(px,colY+72,tw,22,'#3f5866',{r:11})+T(px+tw/2,colY+87,t,{z:10.5,a:'middle',w:600}):T(px+tw/2,colY+87,t,{z:11,a:'middle',f:C.dim});px+=tw+4});
+ s+=T(x+70,colY+112,'Add:',{z:10.5,f:C.faint});px=x+100;['Date','Tempo','Key','Number','Format','Preset'].forEach(t=>{const tw=14+t.length*6.2;s+=R(px,colY+99,tw,18,'#2e2f34',{r:9,s:'#45464d'})+T(px+tw/2,colY+112,t,{z:10,a:'middle',f:C.dim});px+=tw+4});
+ s+=T(x+14,colY+140,'If a file exists',{z:11,f:C.dim})+chooser(x+110,colY+126,170,22,'Add a number',{z:10.5});
+ s+=L(x+12,colY+160,x+w-12,colY+160,'#3a3a3e');
+ s+=T(x+14,colY+180,'56 files  ·  about 1.9 GB  ·  about 2 minutes',{z:11.5,w:700})+T(x+w-14,colY+180,'7 sources × 4 parts × 2 formats',{z:10.5,f:C.faint,a:'end'});
+ let y=colY+196;['Norway_Intro_Main.wav','Norway_Intro_Main.mp3','Norway_Intro_Drums.wav','Norway_Intro_Drums.mp3','Norway_Intro_Bass.wav','Norway_Intro_Bass.mp3','Norway_Intro_Keys.wav','Norway_Intro_Keys.mp3','Norway_Intro_Pads.wav','Norway_Intro_Pads.mp3','Norway_Intro_Lead Vocals.wav','Norway_Intro_Lead Vocals.mp3','Norway_Intro_Backing Vox.wav'].forEach((n,k)=>{s+=R(x+12,y,w-24,20,k%2?'#27272b':'#2b2b2f',{r:3})+T(x+20,y+14,n,{z:10.5,f:'#c4c6cc'})+T(x+w-20,y+14,k%2?'0.6 MB':'4.6 MB',{z:10,f:C.faint,a:'end'});y+=21});
+ s+=T(x+20,y+14,'… and 43 more',{z:10.5,f:C.faint});
+ s+=R(x+12,colY+colH-66,w-24,54,'#2a2416',{r:6,s:'#6b5a2a'})+T(x+22,colY+colH-46,'Before it starts',{z:11,w:700,f:'#f0d28a'})+T(x+22,colY+colH-28,'• "Keys" plays through a hardware MIDI output: its 8 files are left out.',{z:10.5,f:'#e6dcc2'})}
+// ---- the command line
+{const y=colY+colH+16,x=x0+16,w=PW-32;s+=R(x,y,w,150,'#1d1e22',{r:8,s:'#3d3e44'});
+ s+=T(x+14,y+22,'SAY WHAT YOU WANT',{z:11,f:'#d0d0d0',w:700,ls:0.6})+T(x+170,y+22,'A command you type, or an agent types for you. It only fills this page: nothing is exported until you press Export.',{z:11,f:C.faint});
+ s+=R(x+14,y+36,w-28,26,'#26272c',{r:6})+T(x+26,y+53,'you',{z:10.5,f:C.val,w:700})+T(x+62,y+53,'every group and the main as 24 bit wav for mastering, plus an mp3 of each to send, one file per section, skip the returns',{z:11.5,f:'#d8d8d8'});
+ s+=R(x+14,y+66,w-28,26,'#22262a',{r:6})+T(x+26,y+83,'ADI',{z:10.5,f:C.acc,w:700})+T(x+62,y+83,'Ticked Main and 6 tracks and groups, 4 sections, 2 formats: 56 files, about 1.9 GB. "Keys" cannot be exported (hardware MIDI output). Changed 14 choices.',{z:11.5,f:'#c4c6cc'})+T(x+w-26,y+83,'Undo these changes',{z:10.5,f:C.val,a:'end'});
+ s+=R(x+14,y+104,w-250,32,C.well,{r:6,s:'#4a4b52'})+T(x+28,y+124,'Type a command, or ask...',{z:12,f:C.faint})+T(x+w-262,y+124,'Ctrl + K',{z:10.5,f:C.faint,a:'end'});
+ s+=btn(x+w-226,y+104,96,32,'Cancel',{z:12})+btn(x+w-122,y+104,108,32,'Export 56 files',{on:1,z:12})}
+s+=T(24,H-8,'',{z:1});
+finish(W,H,s);
+</script></body></html>

@@ -11,6 +11,7 @@
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/render/heavy_job.hpp"
 #include "adi/settings/store.hpp"
 #include "adi/ui/playback_problems.hpp"
 #include "adi/ui/plugin_hold_off.hpp"
@@ -417,6 +418,10 @@ void capturedPluginState(const std::filesystem::path &dir) {
           "SC-430: a structural per-device capture still refuses unreadable state");
     sampler->signalChangedState();
     second->patch = 7;
+    check(document->beginExport() && document->exportReady() && document->captureExportState() &&
+              namesStaleSampler(document->pluginStateWarning()) && markedStale(document->store()),
+          "a stopped export captures healthy state and retains the unreadable plug-in's saved state");
+    document->endExport();
     check(document->takeSnapshot("Sampler did not answer", 4'000'000, 0).ok &&
           namesStaleSampler(document->pluginStateWarning()) && markedStale(document->store()),
           "SC-430: a signalled but unreadable plug-in does not hold Take Snapshot");
@@ -5120,6 +5125,123 @@ void manualArmHistory(const std::filesystem::path &file) {
           "ADR-0269 d13: an undone track's manual Arm cannot leak into a new track with the same ID");
 }
 
+void exportDocumentGate(const std::filesystem::path &dir) {
+    std::string error;
+    const auto project = dir / "export-gate.adi";
+    auto doc = ui::ProjectDocument::open(project, true, {}, error);
+    if (!doc) {
+        check(false, "export gate: open the project");
+        return;
+    }
+    const auto exportingError = [](const std::string &why) { return why.find("export") != std::string::npos; };
+    OpRequest rename;
+    rename.opType = "track.rename";
+    rename.payload = {{"id", 4}, {"name", "Captured"}};
+    check(doc->ops().submit(rename).ok && doc->synchronise(), "export gate: establish a durable edit to protect");
+    constexpr int frames = 64;
+    doc->prepare(48000, frames);
+    std::array<float, frames> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = frames;
+    const auto drive = [&] { doc->process(io); io.streamTimeSamples += io.frames; };
+    check(doc->mailbox().post(ui::TransportMailbox::Command::Play), "export gate: queue Play");
+    drive();
+    check(doc->mailbox().playing(), "export gate: the driver's transport is rolling");
+    check(doc->beginExport() && doc->exporting() && !doc->exportReady(),
+          "export gate: begin excludes other operations before waiting for the driver's Stop");
+    check(!doc->captureExportState(), "export gate: no state capture before the driver's Stop");
+    check(!doc->beginExport(), "export gate: reject a second export");
+    check(!doc->mailbox().post(ui::TransportMailbox::Command::Play), "export gate: block new Play commands");
+    drive();
+    check(doc->exportReady() && !doc->mailbox().playing() && doc->captureExportState(),
+          "export gate: the driver stops before best-effort capture and pinning");
+    const auto head = History(doc->store()).head();
+    auto attempted = rename;
+    attempted.payload["name"] = "During Export";
+    const auto edited = doc->ops().submit(attempted);
+    check(!edited && exportingError(edited.error), "export gate: reject a new project edit");
+    const auto direct = OpJournal(doc->store()).commit(attempted);
+    check(!direct.ok && exportingError(direct.error), "export gate: refuse a direct journal write too");
+    const auto undone = doc->ops().undo();
+    check(!undone.ok && exportingError(undone.error), "export gate: reject Undo");
+    bool preparedRan = false;
+    const auto prepared = doc->ops().commitPrepared([&](Store &, Actor) {
+        preparedRan = true;
+        return CommitResult{};
+    });
+    check(!prepared && !preparedRan && exportingError(prepared.error), "export gate: refuse prepared edits before their side effects");
+    const auto save = dir / "refused-save-as.adi";
+    check(!doc->startSave(save, ui::ProjectDocument::SaveKind::as) && exportingError(doc->error()),
+          "export gate: refuse staged Save As");
+    check(!doc->saveAs(dir / "refused-sync-save-as.adi") && exportingError(doc->error()),
+          "export gate: refuse synchronous Save As");
+    check(!doc->startRecording(0, 1, false) && exportingError(doc->error()), "export gate: refuse Record");
+    check(!doc->freezeTrack(4) && exportingError(doc->error()), "export gate: refuse Freeze");
+    check(!doc->bounceTrackToNewTrack(4) && exportingError(doc->error()), "export gate: refuse Bounce");
+    check(!doc->bounceTrackInPlace(4) && exportingError(doc->error()), "export gate: refuse Bounce in Place");
+    check(History(doc->store()).head() == head && doc->store().path() == project && !std::filesystem::exists(save),
+          "export gate: the guarded edit set and active project stay fixed");
+    doc->endExport();
+    doc->endExport();
+    check(!doc->exporting() && !doc->exportReady(), "export gate: release is safe after completion or cancellation");
+    attempted.payload["name"] = "After Export";
+    check(doc->ops().submit(attempted).ok && doc->synchronise(), "export gate: editing resumes after release");
+    doc->release();
+    doc.reset();
+    doc = ui::ProjectDocument::open(project, false, {}, error);
+    const auto snapshot = doc ? doc->view().current() : nullptr;
+    const auto *track = snapshot ? snapshot->findTrack(4) : nullptr;
+    check(track && track->name == "After Export", "export gate: reopening retains the edit made after release");
+    if (!doc)
+        return;
+    check(doc->beginExport() && doc->exportReady() && doc->captureExportState(),
+          "export gate: a detached device needs no callback acknowledgement");
+    doc->endExport();
+
+    OpRequest arm;
+    arm.opType = "track.setArm";
+    arm.payload = {{"id", 4}, {"armed", true}};
+    doc->prepare(48000, frames);
+    if (doc->ops().submit(arm).ok && doc->synchronise() && doc->startRecording(0, 1, false)) {
+        const bool admitted = doc->beginExport();
+        check(!admitted && doc->recording() && !doc->exporting(), "export gate: keep an existing recording running");
+        if (admitted)
+            doc->endExport();
+        doc->stopRecording();
+        doc->release();
+        check(doc->settleRecording(), "export gate: settle the recording fixture");
+        check(doc->beginExport() && doc->exportReady() && doc->captureExportState(),
+              "export gate: a released device can export from stored plug-in state");
+        doc->endExport();
+    } else {
+        check(false, "export gate: start a recording before export admission");
+        doc->release();
+    }
+    doc.reset();
+    doc = ui::ProjectDocument::open(project, false, {}, error);
+    if (!doc) {
+        check(false, ("export gate: reopen for the Save fixture. " + error).c_str());
+        return;
+    }
+    using SavePhase = ui::ProjectDocument::SaveProgress::Phase;
+    const bool saveStarted = doc->startSave(dir / "pending-save.adi", ui::ProjectDocument::SaveKind::copy);
+    const auto progress = doc->saveProgress();
+    const bool saveActive = saveStarted && progress && progress->phase != SavePhase::failed &&
+                            progress->phase != SavePhase::cancelled && progress->phase != SavePhase::succeeded;
+    check(saveActive, ("export gate: prepare an active Save job. " + doc->error()).c_str());
+    if (!saveActive)
+        return;
+    const bool admitted = doc->beginExport();
+    check(!admitted && !doc->exporting() && doc->error().find("project save") != std::string::npos,
+          "export gate: refuse an existing Save job by name");
+    if (admitted)
+        doc->endExport();
+    doc->cancelSave();
+}
+
 void trackRenderLifecycle(const std::filesystem::path &dir) {
     const auto project = dir / "freeze-document.adi";
     {
@@ -5175,16 +5297,51 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
         }
         return doc->takeTrackRenderStatus();
     };
+    const auto hostPending = [&] {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!hostRequested.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return hostRequested.load(std::memory_order_acquire);
+    };
+    const auto preDragHead = OpJournal(doc->store()).headSeq();
+    const gesture::RelativeScalarSelection fader{gesture::ScalarKind::TrackVolume, 2, {}, {-70, 6, -150}};
+    const bool dragging = doc->beginMixerDrag(fader, -12, "Change Track Volume");
+    const auto dragPreview = doc->view().current();
+    check(dragging && doc->mixerDragging() && dragPreview->findTrack(2)->volumeDb == -12,
+          "track render admission: a stopped source has an active fader preview");
+    if (dragging) {
+        for (auto startRender : {&ui::ProjectDocument::freezeTrack, &ui::ProjectDocument::bounceTrackInPlace,
+                                 &ui::ProjectDocument::bounceTrackToNewTrack}) {
+            const bool admitted = ((*doc).*startRender)(2);
+            check(!admitted && doc->error().find("Finish") != std::string::npos &&
+                      doc->error().find("edit") != std::string::npos && doc->mixerDragging() &&
+                      doc->view().current() == dragPreview && OpJournal(doc->store()).headSeq() == preDragHead &&
+                      db.execAndGet("SELECT volume_db FROM mixer_strip WHERE track_id=2").getDouble() == 0 &&
+                      !render::currentHeavyJob(),
+                  "track render admission: finish-edit refusal keeps the held fader preview and Undo head");
+            if (admitted) {
+                doc->cancelTrackRender();
+                finish();
+                return;
+            }
+        }
+        check(doc->mixerDrag(-15) && doc->view().current()->findTrack(2)->volumeDb == -15,
+              "track render admission: the held fader still moves after the refusal");
+        doc->cancelMixerDrag();
+        check(OpJournal(doc->store()).headSeq() == preDragHead && doc->view().current()->findTrack(2)->volumeDb == 0,
+              "track render admission: cancelling the editor restores the original committed fader");
+    }
     if (!doc->freezeTrack(2)) {
         check(false, ("start asynchronous Freeze: " + doc->error()).c_str());
         return;
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (!hostRequested.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    check(hostRequested.load(std::memory_order_acquire) && doc->trackRenderRunning() &&
-              !doc->takeTrackRenderStatus(),
+    check(hostPending() && doc->trackRenderRunning() && !doc->takeTrackRenderStatus(),
           "the render reaches its host handoff before it can land");
+    check(!render::tryStartHeavyJob("Competing render"), "the track render holds the shared heavy-job slot");
+    const bool exportAdmitted = doc->beginExport();
+    check(!exportAdmitted && doc->trackRenderRunning(), "export gate: an existing track render can finish");
+    if (exportAdmitted)
+        doc->endExport();
     check(!doc->bounceTrackToNewTrack(2) && doc->error().find("already rendering") != std::string::npos,
           "a second track render cannot replace the pending one");
     OpRequest mute;
@@ -5209,6 +5366,75 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
     mute.payload["muted"] = false;
     mute.label = "Unmute Source Clip";
     check(doc->ops().submit(mute).ok && doc->synchronise(), "restore the sample for a fresh Freeze");
+    OpRequest monitor;
+    monitor.opType = "track.setMonitorMode";
+    monitor.payload = {{"id", 2}, {"mode", 1}};
+    if (doc->ops().submit(monitor).ok && doc->synchronise() && doc->freezeTrack(2)) {
+        const auto rejected = finish();
+        check(rejected && rejected->find("Source monitors live audio input") != std::string::npos &&
+                  db.execAndGet("SELECT frozen FROM tracks WHERE id=2").getInt() == 0,
+              "background Freeze names the track that needs live audio input");
+    } else {
+        check(false, ("start a Freeze on the live input fixture: " + doc->error()).c_str());
+    }
+    monitor.payload["mode"] = 0;
+    check(doc->ops().submit(monitor).ok && doc->synchronise(), "disable live monitoring for the fresh renders");
+    constexpr int frames = 128;
+    std::array<float, frames> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = frames;
+    const auto drive = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+    };
+    const auto audible = [&] { return std::ranges::any_of(left, [](float value) { return std::abs(value) > .01f; }); };
+    const auto command = [&](ui::TransportMailbox::Command transport, const char *type) {
+        OpRequest audit;
+        audit.opType = type;
+        audit.payload = Payload::object();
+        return doc->ops().submit(audit).ok && doc->mailbox().post(transport);
+    };
+    check(command(ui::TransportMailbox::Command::Play, "transport.play"), "queue Play before Freeze");
+    for (int block = 0; block != 16 && !audible(); ++block) {
+        drive();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(doc->mailbox().playing() && audible(), "the source track is audible in the real driver callback");
+    struct TrackAction {
+        bool (ui::ProjectDocument::*start)(std::int64_t);
+        const char *name;
+    };
+    const auto before = OpJournal(doc->store()).headSeq();
+    for (const auto &action : {TrackAction{&ui::ProjectDocument::freezeTrack, "Freeze"},
+                               TrackAction{&ui::ProjectDocument::bounceTrackInPlace, "Bounce Track in Place"},
+                               TrackAction{&ui::ProjectDocument::bounceTrackToNewTrack, "Bounce to New Track"}}) {
+        const bool admitted = ((*doc).*action.start)(2);
+        check(!admitted && doc->error().find("playback") != std::string::npos &&
+                  !doc->trackRenderRunning() && !render::currentHeavyJob() &&
+                  OpJournal(doc->store()).headSeq() == before,
+              (std::string("stopped-only render: refuse ") + action.name + " while the source is sounding").c_str());
+        if (admitted) {
+            doc->cancelTrackRender();
+            finish();
+        }
+    }
+    check(doc->mailbox().playing() && doc->mailbox().desiredPlaying(),
+          "stopped-only render: a refusal leaves playback running");
+    check(command(ui::TransportMailbox::Command::Stop, "transport.stop"),
+          "stopped-only render: request a real Stop");
+    const bool beforeAck = doc->freezeTrack(2);
+    check(!beforeAck && !doc->trackRenderRunning(),
+          "stopped-only render: a queued Stop does not yet permit rendering");
+    if (beforeAck) {
+        doc->cancelTrackRender();
+        finish();
+    }
+    drive();
+    check(!doc->mailbox().playing() && doc->mailbox().settled(),
+          "stopped-only render: the driver acknowledged Stop");
     if (!doc->freezeTrack(2)) {
         check(false, ("start the new Freeze: " + doc->error()).c_str());
         return;
@@ -5223,6 +5449,16 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
               doc->ops().nextUndo() && doc->ops().nextUndo()->label == "Freeze Tracks",
           "a new Freeze publishes its cache and configured tail in one step");
     if (track && track->frozen) {
+        check(command(ui::TransportMailbox::Command::Play, "transport.play"), "play the frozen track");
+        for (int block = 0; block != 16 && !doc->mailbox().playing(); ++block) {
+            drive();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(doc->mailbox().playing() && !doc->bounceTrackInPlace(2) &&
+                  doc->error().find("playback") != std::string::npos && doc->view().current()->findTrack(2)->frozen,
+              "Bounce in Place applies the stopped-transport rule even when it reuses frozen audio");
+        check(command(ui::TransportMailbox::Command::Stop, "transport.stop"), "stop the frozen track");
+        drive();
         check(doc->ops().undo().ok && doc->synchronise() && !doc->view().current()->findTrack(2)->frozen,
               "one Undo gives back the original unfrozen track");
         auto arm = OpRequest{};
@@ -5233,6 +5469,128 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
                   !doc->recordStates().at(2).armed && !doc->ops().submit(arm).ok &&
                   doc->ops().undo().ok && doc->synchronise() && doc->recordStates().at(2).armed,
               "ADR-0269 d13: a manual Arm cannot stale Freeze redo and is suppressed while frozen");
+        arm.payload["armed"] = false;
+        check(doc->ops().submit(arm).ok && doc->synchronise() && !doc->recordStates().at(2).armed,
+              "restore the unarmed source before the remaining Bounce checks");
+    }
+
+    for (auto bounce : {&ui::ProjectDocument::bounceTrackToNewTrack, &ui::ProjectDocument::bounceTrackInPlace}) {
+        hostRequested.store(false, std::memory_order_release);
+        const auto tracks = db.execAndGet("SELECT count(*) FROM tracks").getInt64();
+        const auto media = db.execAndGet("SELECT count(*) FROM media_files").getInt64();
+        if (!((*doc).*bounce)(2)) {
+            check(false, ("start the stale Bounce test: " + doc->error()).c_str());
+            continue;
+        }
+        check(hostPending(), "the background Bounce starts loading from its pin before the source edit");
+        mute.payload["muted"] = true;
+        check(doc->ops().submit(mute).ok, "the user can edit the track while its Bounce is running");
+        const auto authored = OpJournal(doc->store()).headSeq();
+        const auto rejected = finish();
+        check(rejected && rejected->find("project changed") != std::string::npos &&
+                  authored == OpJournal(doc->store()).headSeq() &&
+                  tracks == db.execAndGet("SELECT count(*) FROM tracks").getInt64() &&
+                  media == db.execAndGet("SELECT count(*) FROM media_files").getInt64(),
+              "a stale Bounce publishes no track, file row or Undo step");
+        mute.payload["muted"] = false;
+        check(doc->ops().submit(mute).ok && doc->synchronise(), "restore the source after stale Bounce");
+    }
+    hostRequested.store(false, std::memory_order_release);
+    const auto rawEditHead = OpJournal(doc->store()).headSeq();
+    if (doc->bounceTrackToNewTrack(2)) {
+        check(hostPending(), "the Bounce holds its pin before an external SQL edit");
+        SQLite::Database external(media::pathUtf8(project), SQLite::OPEN_READWRITE);
+        external.exec("UPDATE clips SET muted=1 WHERE track_id=2");
+        check(OpJournal(doc->store()).headSeq() == rawEditHead,
+              "an external raw edit changes the source without advancing its Undo head");
+        const auto rejected = finish();
+        check(rejected && rejected->find("project changed") != std::string::npos &&
+                  OpJournal(doc->store()).headSeq() == rawEditHead &&
+                  db.execAndGet("SELECT count(*) FROM tracks WHERE name='Source (Bounce)'").getInt() == 0,
+              "a raw source edit from another connection invalidates the pinned Bounce");
+        external.exec("UPDATE clips SET muted=0 WHERE track_id=2");
+        check(doc->synchronise(), "restore the source after the external SQL edit");
+    } else {
+        check(false, ("start the raw edit test: " + doc->error()).c_str());
+    }
+    OpRequest arm;
+    arm.opType = "track.setArm";
+    arm.payload = {{"id", 2}, {"armed", true}};
+    check(doc->ops().submit(arm).ok && doc->synchronise(), "stopped-only render: arm a valid recording target");
+    const auto beforeBounce = OpJournal(doc->store()).headSeq();
+    hostRequested.store(false, std::memory_order_release);
+    check(doc->bounceTrackToNewTrack(2), "start Bounce to New Track in the background");
+    const auto commandsRefused = [&] {
+        using Command = ui::TransportMailbox::Command;
+        const bool play = doc->mailbox().post(Command::Play);
+        const bool resume = doc->mailbox().post(Command::Continue);
+        const bool record = doc->startRecording(0, 1, false);
+        const bool recordCommand = doc->mailbox().post(Command::Record);
+        check(!play && !resume && !recordCommand && !doc->mailbox().desiredPlaying() && doc->mailbox().settled(),
+              "stopped-only render: Play, Continue and the Record mailbox command do not enqueue");
+        check(!record && !doc->recording() && !doc->landingTake() && doc->error().find("render") != std::string::npos,
+              "stopped-only render: Record is refused before opening a take");
+        if (record)
+            doc->stopRecording();
+    };
+    check(hostPending() && doc->trackRenderRunning() && render::currentHeavyJob(),
+          "stopped-only render: the Bounce waits for actual owner host work");
+    commandsRefused();
+    drive();
+    check(!doc->mailbox().playing(), "stopped-only render: playback stays stopped with a held render");
+    doc->cancelTrackRender();
+    check(doc->trackRenderRunning() && render::currentHeavyJob(),
+          "stopped-only render: a Cancel request keeps the gate during worker cleanup");
+    commandsRefused();
+    const auto cancelled = finish();
+    check(cancelled && cancelled->find("cancelled") != std::string::npos &&
+              OpJournal(doc->store()).headSeq() == beforeBounce && !render::currentHeavyJob(),
+          "cancelling the Bounce leaves the project unchanged and releases the heavy-job slot");
+    drive();
+    check(!doc->mailbox().playing() && !doc->mailbox().desiredPlaying() && !doc->recording(),
+          "stopped-only render: cancellation does not replay a rejected transport command");
+    check(doc->mailbox().post(ui::TransportMailbox::Command::Play), "queue Play before a different job wins admission");
+    auto other = render::tryStartHeavyJob("Different render", render::HeavyJobPlayback::stoppedOnly);
+    drive();
+    check(other && doc->mailbox().settled() && !doc->mailbox().desiredPlaying(),
+          "a queued Play that loses admission is consumed without starting playback");
+    other.reset();
+    drive();
+    check(!doc->mailbox().playing(), "the lost Play is never replayed when the job releases admission");
+    arm.payload["armed"] = false;
+    check(doc->ops().submit(arm).ok && doc->synchronise(), "stopped-only render: disarm the recording target");
+    check(command(ui::TransportMailbox::Command::Continue, "transport.play"),
+          "stopped-only render: submit a fresh Continue after cleanup");
+    drive();
+    check(doc->mailbox().playing(), "stopped-only render: the new Continue reaches the driver");
+    check(command(ui::TransportMailbox::Command::Stop, "transport.stop"),
+          "stopped-only render: stop again before successful Bounce checks");
+    drive();
+    if (doc->bounceTrackToNewTrack(2)) {
+        const auto bounced = finish();
+        check(bounced && *bounced == "Bounce to New Track complete." &&
+                  db.execAndGet("SELECT count(*) FROM tracks WHERE name='Source (Bounce)'").getInt() == 1 &&
+                  doc->ops().nextUndo() && doc->ops().nextUndo()->label == "Bounce to New Track",
+              "Bounce to New Track applies automatically as one step");
+        if (bounced && *bounced == "Bounce to New Track complete.")
+            check(doc->ops().undo().ok && doc->synchronise() &&
+                      db.execAndGet("SELECT count(*) FROM tracks WHERE name='Source (Bounce)'").getInt() == 0,
+                  "one Undo removes the Bounced track");
+    } else {
+        check(false, ("start a fresh Bounce to New Track: " + doc->error()).c_str());
+    }
+    if (doc->bounceTrackInPlace(2)) {
+        const auto bounced = finish();
+        check(bounced && *bounced == "Bounce Track in Place complete." &&
+                  db.execAndGet("SELECT count(*) FROM clips WHERE track_id=2 AND name='Source (Bounce)'").getInt() == 1 &&
+                  doc->ops().nextUndo() && doc->ops().nextUndo()->label == "Bounce in Place",
+              "Bounce Track in Place applies automatically as one step");
+        if (bounced && *bounced == "Bounce Track in Place complete.")
+            check(doc->ops().undo().ok && doc->synchronise() &&
+                      std::ranges::any_of(doc->view().current()->findTrack(2)->clips, [clip](const auto &item) { return item->id == clip; }),
+                  "one Undo restores the original clip in place");
+    } else {
+        check(false, ("start Bounce Track in Place: " + doc->error()).c_str());
     }
     doc->release();
 }
@@ -6019,6 +6377,16 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--export-gate-only") {
+        test::TempDirectory directory("ui_document", "export-gate");
+        exportDocumentGate(directory.path());
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--track-render-only") {
+        test::TempDirectory directory("ui_document", "track-render");
+        trackRenderLifecycle(directory.path());
+        return failures != 0;
+    }
     if (argc == 3 && std::string(argv[1]) == "--fixture") {
         std::string error;
         auto doc = ui::ProjectDocument::open(ui::pathFromUtf8(argv[2]), true, {}, error);
@@ -6150,6 +6518,8 @@ int main(int argc, char **argv) {
         trackRenderLifecycle(renderDir.path());
         test::TempDirectory armDir("ui_document", "manual-arm-history");
         manualArmHistory(armDir.path() / "manual-arm.adi");
+        test::TempDirectory exportDir("ui_document", "export-gate");
+        exportDocumentGate(exportDir.path());
     }
     test::TempDirectory temp("ui_document", "lifetime");
     std::string error;

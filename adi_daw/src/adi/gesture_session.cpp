@@ -164,6 +164,8 @@ Status usable(const std::shared_ptr<Domain>& domain, bool allowBusy = false) {
     if (audio::onAudioThread) return {Error::WrongThread, {}};
     if (!domain || domain->closed || !domain->source.alive() || !domain->store) return fail(Error::SourceLost, "gesture source is closed");
     if (domain->thread != std::this_thread::get_id()) return fail(Error::WrongThread, "gesture operation requires source owner thread");
+    if (domain->store->exportInProgress() && !domain->store->exportCaptureActive())
+        return fail(Error::Busy, kExportEditRefusal);
     if (adi::detail::appliedDispatchActive(*domain->store)) return fail(Error::Reentrant, "gesture operation during applied-batch notification");
     if (domain->busy && !allowBusy) return fail(Error::Reentrant, "reentrant gesture operation");
     if (domain->store->readOnly()) return fail(Error::Closed, "gesture source is read-only");
@@ -278,6 +280,8 @@ NavigationResult beginNavigation(Store& store) {
 }
 NavigationResult beginSourceChange(Store& store) {
     if (audio::onAudioThread) return {{Error::WrongThread, {}}, {}};
+    if (store.exportInProgress())
+        return {fail(Error::Busy, kExportEditRefusal), {}};
     NavigationResult result;
     try {
         const auto domain = domainFor(store);
@@ -304,6 +308,10 @@ Status finishSourceChange(NavigationPermit& permit) {
 }
 bool mutationAllowed(const Store& store, std::string& error) {
     if (audio::onAudioThread) return false;
+    if (store.exportInProgress() && !store.exportCaptureActive()) {
+        error = kExportEditRefusal;
+        return false;
+    }
     const auto domain = DomainAccess::stored(store);
     if (!domain) return true;
     if (domain->closed || (domain->busy && !domain->journalAdmission) || domain->thread != std::this_thread::get_id()) {

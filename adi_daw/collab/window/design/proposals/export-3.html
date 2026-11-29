@@ -1,0 +1,66 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>ADI Export sheet 3</title>
+<style>html,body{margin:0;background:#101010}svg{display:block}text{font-family:"Segoe UI",Arial,sans-serif}</style></head>
+<body><div id="o"></div><script src="../src/lib.js"></script><script src="../src/lib2.js"></script>
+<script>
+// ADI, the Export page, proposal 3 (28 November 2026): three additions to the advanced side of sheet 2.
+// An album cut so that its tracks play on without a gap; what is written into each file; a queue of setups.
+const W=1920,H=1080;let s=R(0,0,W,H,'#0f1012');
+s+=T(24,34,'Export: an album, the files\' details, and a queue',{z:19,w:700})+T(24,54,'Three additions to the advanced side of sheet 2. Each is a part of that page, drawn large here.',{z:12,f:C.dim});
+s+=R(1716,14,186,22,C.acc,{r:5})+T(1809,30,'EXPORT SHEET  ·  proposal 3',{z:11.5,w:700,a:'middle',f:C.ink});
+const pan=(x,y,w,h,t,sub)=>R(x,y,w,h,C.panel,{r:8,s:'#404044'})+R(x+1,y+1,w-2,32,C.head,{r:7})+T(x+14,y+22,t,{z:13,w:700})+T(x+w-14,y+22,sub,{z:11,f:C.dim,a:'end'});
+const tgl=(x,y,on,t)=>R(x,y+1,24,12,on?C.acc:'#33343a',{r:6})+CI(x+(on?18:6),y+7,4.2,on?C.ink:'#8a8a8a')+T(x+32,y+11,t,{z:11,f:'#bdbdbd'});
+// ================= 1. the album =================
+{const x=24,y=76,w=1872,h=430;s+=pan(x,y,w,h,'1  ·  An album','in "Which parts of the song"');
+ s+=T(x+16,y+58,'How the parts are cut',{z:11.5,f:C.dim});let bx=x+170;s+=grp(bx,y+44,470,22)+R(bx+236,y+46,232,18,C.acc,{r:4})+T(bx+118,y+59,'Each part alone, with its tail',{z:11,a:'middle',w:700,f:C.dim})+T(bx+352,y+59,'An album: cut exactly, no gap',{z:11,a:'middle',w:700,f:C.ink});
+ s+=T(x+660,y+59,'The files play on from one to the next exactly as the song does. A fade or a mix across a cut stays in the sound: the cut only says where the next track begins.',{z:11,f:C.faint});
+ // the timeline
+ const tx=x+16,ty=y+88,tw=w-32,th=150;s+=R(tx,ty,tw,th,'#1a1a1c',{r:6});
+ const cuts=[0,0.19,0.4,0.58,0.8,1],names=['Dawn','Norway','Fjord','Night Drive','Home'],cols=['#f08a5d','#8f8cff','#5ec8ff','#c479ff','#7fd36b'];
+ const r=rng(11);
+ names.forEach((n,i)=>{const a=tx+cuts[i]*tw,b=tx+cuts[i+1]*tw,ov=i<4?(i===1?90:i===3?56:0):0,fi=i>0?(i===2?90:i===4?56:0):0;
+  // each song's audio, reaching past the cut where it is mixed into the next
+  const x0=a-fi,x1=b+ov,row=ty+34+(i%2)*46;let up='',dn='';const n2=Math.floor((x1-x0)/3),mid=row+18;
+  for(let k=0;k<=n2;k++){const u=k/n2,px=x0+k*3;let env=1;if(fi&&px<a+fi)env=Math.min(1,(px-x0)/(2*fi));if(ov&&px>b-ov)env=Math.min(env,(x1-px)/(2*ov));if(!fi&&u<0.02)env=u/0.02;if(!ov&&u>0.97)env=(1-u)/0.03;
+   const v=(0.35+0.6*Math.abs(Math.sin(k/9+i)+0.4*Math.sin(k/3.1)))*(0.6+0.4*r())*env;up+=(k?'L':'M')+px.toFixed(1)+' '+(mid-15*v).toFixed(1);dn=`L${px.toFixed(1)} ${(mid+15*v).toFixed(1)}`+dn}
+  s+=R(x0,row,x1-x0,36,cols[i],{r:3,op:0.22})+P(up+dn+'Z',{f:cols[i],op:0.9})});
+ // the cuts and the track numbers
+ cuts.forEach((c,i)=>{const cx=tx+c*tw;if(i>0&&i<5){s+=L(cx,ty+6,cx,ty+th-6,'#ffffff',1.4)+P(`M${cx-6} ${ty+6}h12l-6 8z`,{f:'#ffffff'})}
+  if(i<5){s+=T(cx+10,ty+20,(i+1)+'  '+names[i],{z:11.5,w:700})+T(tx+cuts[i+1]*tw-10,ty+20,['4:12','5:03','3:48','6:20','4:55'][i],{z:10.5,f:C.dim,a:'end'})}});
+ s+=T(tx+cuts[2]*tw+10,ty+th-10,'"Norway" is still fading while "Fjord" has begun: both are in each file up to the cut',{z:10.5,f:'#d8d8d8'});
+ s+=T(tx+cuts[3]*tw+10,ty+th-28,'a hard cut: silence of 2 s kept at the end of track 3',{z:10.5,f:C.faint});
+ // options
+ let oy=y+262;s+=T(x+16,oy,'Where the tracks begin',{z:11.5,f:C.dim})+chooser(x+170,oy-14,250,22,'At locators named with a number',{z:11})+T(x+434,oy,'or drag the cuts on this picture; a cut snaps to a zero crossing only if you ask',{z:11,f:C.faint});oy+=32;
+ s+=tgl(x+16,oy,1,'One long file of the whole album as well');s+=tgl(x+360,oy,1,'A cue sheet (the track list with their start times)');s+=tgl(x+760,oy,0,'A disc image for a pressing plant (DDP)');s+=tgl(x+1120,oy,1,'Check: the files joined again equal the long file, sample for sample');oy+=30;
+ s+=tgl(x+16,oy,0,'A pause before each track (kept in the file before it)');s+=tgl(x+360,oy,1,'Loudness measured for the album as one, and for each track');s+=tgl(x+760,oy,0,'Bring every track to the same loudness (off: an album keeps its own balance)');oy+=34;
+ s+=T(x+16,oy,'Each song can also be a separate project placed on this timeline; that is drawn on another sheet.',{z:10.5,f:C.faint})}
+// ================= 2. what is written into each file =================
+{const x=24,y=522,w=1090,h=534;s+=pan(x,y,w,h,'2  ·  What is written into each file','a tab beside "Names"');
+ const cols=[['#',40],['Title',190],['Artist',160],['Album',150],['Year',60],['Genre',110],['ISRC',150],['Comment',190]];let cx=x+16;const hy=y+50;
+ s+=R(x+12,hy,w-24,24,'#333338',{r:4});cols.forEach(([t,cw])=>{s+=T(cx+6,hy+16,t,{z:10.5,w:700,f:'#d0d0d0'});cx+=cw});
+ const rows=[['1','Dawn','Ariel','Norway','2026','Trance','IL-A1B-26-00001',''],['2','Norway','Ariel','Norway','2026','Trance','IL-A1B-26-00002',''],['3','Fjord','Ariel','Norway','2026','Trance','IL-A1B-26-00003','radio edit to follow'],['4','Night Drive','Ariel feat. M.','Norway','2026','Trance','IL-A1B-26-00004',''],['5','Home','Ariel','Norway','2026','Trance','IL-A1B-26-00005','']];
+ rows.forEach((rw,k)=>{const ry=hy+28+k*26;s+=R(x+12,ry,w-24,24,k%2?'#27272b':'#2b2b2f',{r:3});let c2=x+16;rw.forEach((t,j)=>{const edit=(k===3&&j===2);if(edit)s+=R(c2+2,ry+2,cols[j][1]-6,20,C.well,{r:3,s:C.acc});s+=T(c2+6,ry+16,t,{z:11,f:j===0?C.dim:'#d8d8d8'});c2+=cols[j][1]})});
+ let oy=hy+28+5*26+22;
+ s+=T(x+16,oy,'Fill a whole column',{z:11.5,f:C.dim})+btn(x+150,oy-15,150,22,'From the song\'s details',{z:10.5})+btn(x+306,oy-15,150,22,'From the locators\' names',{z:10.5})+btn(x+462,oy-15,120,22,'Number the ISRCs',{z:10.5})+btn(x+588,oy-15,110,22,'Paste a table',{z:10.5});oy+=36;
+ s+=T(x+16,oy,'Cover picture',{z:11.5,f:C.dim})+R(x+150,oy-16,64,64,'#1a1b1e',{r:4,s:'#55565c'})+T(x+182,oy+20,'drop',{z:10,f:C.faint,a:'middle'})+T(x+230,oy,'Written into MP3, FLAC and M4A. WAV and AIFF carry the text fields in their own tags.',{z:11,f:C.faint});oy+=74;
+ s+=tgl(x+16,oy,1,'Tempo and key of the song, where the format has a place for them');oy+=24;
+ s+=tgl(x+16,oy,1,'For stems: which song, which part and which track a file is, so a set of stems explains itself');oy+=24;
+ s+=tgl(x+16,oy,0,'Who exported it and with which version of ADI (off unless asked: a file should say nothing about you that you did not choose)');oy+=34;
+ s+=R(x+12,oy,w-24,44,'#2a2416',{r:6,s:'#6b5a2a'})+T(x+22,oy+18,'Before it starts',{z:11,w:700,f:'#f0d28a'})+T(x+140,oy+18,'• Track 4\'s ISRC is the same as an earlier export of another song. ',{z:10.5,f:'#e6dcc2'})+T(x+140,oy+34,'• WAV cannot carry a cover picture: it is left out of the 5 WAV files.',{z:10.5,f:'#e6dcc2'})}
+// ================= 3. the queue =================
+{const x=1130,y=522,w=766,h=534;s+=pan(x,y,w,h,'3  ·  The queue','several setups, run one after another');
+ s+=T(x+16,y+56,'"Add to queue" beside Export puts the page\'s present setup here. The queue runs top to bottom, the song stopped throughout.',{z:11,f:C.faint});
+ const items=[['Album for release','5 tracks  ·  WAV 24 bit and MP3  ·  cue sheet','11 files  ·  620 MB','done',1],['Stems for mastering','7 sources × 4 parts  ·  WAV 24 bit','28 files  ·  1.7 GB','running',0.42],['Instrumental','Main without Lead Vocals and Backing Vox  ·  WAV, MP3','2 files  ·  52 MB','waiting',0],['Radio edit of "Fjord"','between two locators  ·  WAV, MP3  ·  -14 LUFS','2 files  ·  40 MB','waiting',0]];
+ items.forEach(([n,d,sz,st,pr],k)=>{const iy=y+74+k*84;s+=R(x+12,iy,w-24,74,st==='running'?'#2c2d32':'#26262a',{r:6,s:st==='running'?C.acc:'#38383d'});
+  s+=P(`M${x+22} ${iy+26}h8M${x+22} ${iy+32}h8M${x+22} ${iy+38}h8`,{s:'#6a6a70',sw:1.6})+T(x+42,iy+24,n,{z:12,w:700})+T(x+42,iy+44,d,{z:11,f:C.dim})+T(x+42,iy+62,sz,{z:10.5,f:C.faint});
+  if(st==='done'){s+=CI(x+w-150,iy+22,8,'none',{s:C.grn,sw:1.8})+P(`M${x+w-154} ${iy+22}l3 3l5 -6`,{s:C.grn,sw:1.8})+T(x+w-136,iy+26,'done',{z:11,f:C.grn})+T(x+w-24,iy+62,'Show in folder',{z:10.5,f:C.val,a:'end'})}
+  else if(st==='running'){s+=R(x+w-260,iy+18,200,8,'#0d0d0f',{r:4})+R(x+w-260,iy+18,200*pr,8,C.acc,{r:4})+T(x+w-24,iy+26,'42 %',{z:11,a:'end'})+T(x+w-24,iy+62,'Stop this one',{z:10.5,f:C.val,a:'end'})}
+  else{s+=T(x+w-24,iy+26,'waiting',{z:11,f:C.dim,a:'end'})+T(x+w-24,iy+62,'Edit  ·  Remove',{z:10.5,f:C.val,a:'end'})}});
+ let oy=y+74+4*84+12;
+ s+=tgl(x+16,oy,1,'If one fails, go on with the next and say which failed');oy+=24;
+ s+=tgl(x+16,oy,0,'Save the queue with the song');oy+=24;
+ s+=tgl(x+16,oy,0,'When it ends: close ADI');oy+=34;
+ s+=T(x+16,oy,'The queue is also what an agent fills when you ask for several exports at once: it adds setups, you run them.',{z:11,f:C.faint});
+ s+=btn(x+w-346,y+h-46,110,30,'Clear done',{z:11.5})+btn(x+w-230,y+h-46,100,30,'Stop all',{z:11.5})+btn(x+w-124,y+h-46,110,30,'Run the queue',{on:1,z:11.5})}
+finish(W,H,s);
+</script></body></html>
