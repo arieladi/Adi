@@ -21532,3 +21532,123 @@ had and says so. Writing a gap into the take and going on (ADR-0271 d13) is stil
 | `docs/DEFERRED.md` | DF-W63 is widened to the whole fade system and moves beside take lanes |
 | `collab/README.md` | ADR 0272 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0273 |
+
+## ADR-0273 — The rulings of 29 November: the fade system and the clip's volume curve, the Export page, no onboarding, Warp off by default and its modes, and what the agent in a song is for — `DECIDED` (2026-11-29) — **DIRECTOR'S ANSWERS OF 29 NOVEMBER; AMENDS ADR-0261 d7, ADR-0254 d7 AND ADR-0272 d1; CORRECTS A SENTENCE OF ADR-0268**
+
+**What this records.** On 29 November the director ruled on five subjects, each after win had drawn it or
+put it to his outside panel. Until this entry the rulings stood only in win's own notes and in the
+prompts handed to the seats: that is itself a fault this entry closes. His letters answer win's lettered
+choices of that day; his own words are quoted where he added to them.
+
+### Fades (sheets `proposals/fades-1`, `fades-2`, `fades-3`; widens ADR-0272 d1)
+
+1. **Two ways in, both kept.** By hand: drag a fade on one of several selected clips and all take it. By
+   choice: a right-click on the selection gives ready fades, and "Set Fades" gives the numbers. His
+   words: "i think having both options are the best, a predetermine and a manual move yourself with or
+   without shift".
+2. **A plain drag gives every selected clip the same fade. With Shift the fades are graded ("P a"):** by
+   the clips' place in time, the earliest the smallest when a fade out is dragged to the right, the other
+   way round to the left; clips that start together get the same. Shift always means this. The other
+   relations (the same share of each clip, to the pointer, to the next clip) are chosen in the chooser at
+   the pointer or in Set Fades.
+3. **Alt bends a fade's curve,** as on an automation line ("S a"). There is no key for moving one clip's
+   fade alone ("T a"). In the fade editor a curve takes any number of points: his words, "i should be able
+   to make and delete as many point i want".
+4. **A fade is always applied while playing ("R a").** Writing fades into a new audio file is a separate
+   command that keeps the original; it is never a switch on a fade.
+5. **"Smooth Comp Edges" ("Q a"):** one command puts a short fade on every cut of a comp, a real
+   crossfade where the audio allows, in one step of Undo. Nothing fades by itself.
+6. **Auto Fades as Cubase's,** off by default: three switches (fade in, fade out, crossfade), for the song
+   or for one track; applied in playback and never stored on a clip. A punch while recording has its own
+   short crossfade.
+7. **Crossfades:** never longer than what overlaps; never made silently where clips only touch or stand
+   apart; one choice between equal power and equal gain. Also: fade in and fade out linked in length,
+   separate commands to remove a fade in and a fade out, copy and paste of fades, repeat the last fade.
+
+### The clip's volume curve ("U a")
+
+8. **Built with the fade system, as Cubase's event volume curve.** A level line on an audio clip that
+   belongs to the clip, drawn on it in the Arrangement, with the waveform redrawn as it will sound. His
+   words: "Cubase can let you automate the gain what in Ableton would require to put utility and make
+   automation on the gain, and in Cubase that gain automation is directly showing the volume change live
+   in the waveform". It replaces PLAN AU-07's later place: AU-07 moves up beside the fades.
+9. **Its rules.** After the clip's warp and before the track's devices; up to +12 dB ("X a"); any number
+   of points with a simple bend that never overshoots; the clip's plain gain stays a separate number. The
+   fades keep their own handles and are a ramp laid over the curve, so shaping the curve never moves a
+   fade ("V a"). A split keeps each part's share with a point at the cut; trimming hides points and
+   brings them back; warp stretches the line with the audio; copying lays it from the clip's start, or
+   fits it on request. A frozen track whose clip curve changes is marked stale ("W a"). A selection snaps
+   from one detected hit to the next. Above 0 dB is drawn as overshoot, not as clipping.
+
+### The Export page (sheets `proposals/export-1`, `export-2`, `export-3`)
+
+10. **Agreed.** His words: "design looks good", "it all looks very good". One "Show in folder", in the
+    Status Bar's line. The advanced side: many sources, parts and formats in one run, a naming pattern,
+    presets, and a line where a command typed by the user or by an agent only fills the page. With it, by
+    his word: a queue of several setups, what is written into each file (title, artist, ISRC and the
+    like), and an album cut so that its tracks play on without a gap ("i know reaper known for it while a
+    lot of daw leave that out").
+
+### How ADI starts
+
+11. **No onboarding of any kind.** His words: "i dont want any pointless stuff in adi that is only for
+    beginers and only for the first session". No welcome screen, tour, first-session tips or tutorial
+    text. Learning material is for whoever looks for it (ADR-0264).
+12. **ADI opens a new song from the user's default template ("A a"); out of the box that is Live's layout
+    ("B a"); a fresh MIDI track is silent until it has an instrument ("C a", as ADR-0258).** A first
+    launch never waits on setup: an output is chosen at the device's own rate with a safe buffer, the
+    plug-in scan runs behind, the microphone is asked for at the first recording. A failure is said in
+    plain words with one thing to do.
+
+### Warp
+
+13. **Warp is off by default.** A file brought in from outside ADI lands unwarped, even when the
+    Browser's sync is on. ADI still analyses it behind (tempo, key, transients). Switching Warp on for a
+    clip brings it to the song's tempo and pitch at once. A file dragged from ADI's Browser with the
+    Browser's sync on lands as it was heard; with sync off, unwarped. His words: "if somthing in the
+    browser is taken when sync on browser is on, than do bring it already wrapped to time and pitch".
+14. **The modes are Live's six by Live's names ("A a"),** each with one line saying what it is for.
+    Switching Warp on gives the mode of the Default Warp Mode setting, Beats out of the box, as Live: no
+    pick by analysis ("B b"). Beats keeps Live's three ways of filling after a hit, and gains one beside
+    them: the hit's own tail carried on ("C a"). Re-Pitch gains a labelled variant that holds the song's
+    key ("D a"). Formants are offered only where a mode shifts pitch; transpose, key and the Pitch
+    Editor's changes are one pitch pass. ADI's modes are compared with Live's by measurement and by ear,
+    Re-Pitch first: that comparison had not been run.
+
+### The agent in a song
+
+15. **What it is for ("A a").** In this order: finding why something is not heard; ordering a session and
+    repeating a setup across tracks; finding sounds in the Browser and hearing them in place; setting up
+    exports; cleaning takes and showing where a mix clashes, with the evidence. Every proposal says what
+    it looked at: the project's data, a measurement of the audio, or listening. It never claims to have
+    heard what it only measured, and gives no invented confidence. A wide request becomes a few small
+    proposals.
+16. **Each accepted proposal is its own step of Undo ("B a"; amends ADR-0261 d7 for a request that became
+    several).**
+17. **Learning the user's taste is off until switched on ("C a"; amends ADR-0254 d7).** It learns from what
+    is accepted, rejected and changed afterwards, stays on the machine, and can be read, corrected and
+    erased.
+18. **What it refuses ("D a"):** finishing, mixing or mastering a song as one action; edits nobody asked
+    for, or work that goes on by itself; watching sessions unasked.
+19. **Making new material is the Dream's, not the agent's.** Templates, samples, packs, a song of
+    editable parts, made in sessions the user starts and leaves running: decided on 26 November
+    (ADR-0257 d7 to d10, `docs/DREAM-INTAKE.md`). Win put this to him on 29 November as if it were open;
+    he had to say "i though we already discuss abut this topic in length and arrived at decisions". The
+    Foundry, the Dream's first step, starts now.
+    - **Correction.** ADR-0268 says his idea of generating into several hundred channels "has no entry of
+      its own". It has: ADR-0257 d7 and the intake's step D3, hundreds of parts. ADR-0268's sentence is
+      wrong and is struck by this one.
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0272 d1 | the fade system in full (d1 to d7) |
+| PLAN AU-07 | the clip's volume curve moves up beside the fades (d8, d9) |
+| ADR-0261 d7 | each accepted proposal is its own step of Undo (d16) |
+| ADR-0254 d7 | learning is off until switched on (d17) |
+| ADR-0268 | its sentence on the several-hundred-channel idea is struck (d19) |
+| ADR-0257 d7 to d10 | stand; the Foundry starts (d19) |
+| ADR-0243 | the Export page and the fade system are settled from their sheets (d1 to d10) |
+| `collab/README.md` | ADR 0273 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0274 |
