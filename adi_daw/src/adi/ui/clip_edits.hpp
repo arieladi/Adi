@@ -37,6 +37,11 @@ inline TrackEdit insertMidiClips(const engine::Snapshot &snapshot, const std::ve
     for (const auto &t : snapshot.tracks) {
         if (!t || std::find(tracks.begin(), tracks.end(), t->id) == tracks.end() || !isMidiTrack(*t))
             continue;
+        if (id == 0) {
+            edit = {};
+            edit.refusal = "The project has no clip identities left for this edit.";
+            return edit;
+        }
         for (const auto &c : t->clips)
             if (c && c->posTicks < end && c->posTicks + c->lengthTicks > start) {
                 edit.ops.clear();
@@ -58,7 +63,7 @@ inline TrackEdit insertMidiClips(const engine::Snapshot &snapshot, const std::ve
             edit.select = t->id;
             edit.clip = id;
         }
-        ++id;
+        id = audio_drop_detail::clipIdAfter(id);
     }
     if (edit.ops.empty())
         edit.refusal = "Insert Empty MIDI Clip needs a MIDI track.";

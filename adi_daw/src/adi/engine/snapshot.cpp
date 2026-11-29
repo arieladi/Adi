@@ -171,6 +171,9 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     std::optional<SQLite::Transaction> readSnapshot;
     if(sqlite3_get_autocommit(db.getHandle())!=0)
         readSnapshot.emplace(db,SQLite::TransactionBehavior::DEFERRED);
+    if (db.tableExists("clip_slots"))
+        snap->maxSlotClipId = std::max<std::int64_t>(0,
+            db.execAndGet("SELECT COALESCE(MAX(clip_id),0) FROM main.clip_slots").getInt64());
     const auto returnTaps=readReturnSendTaps(store);
     const auto individualTaps = readIndividualSendTaps(db);
     std::optional<SQLite::Transaction> transaction;

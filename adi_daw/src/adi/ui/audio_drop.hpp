@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -48,16 +49,22 @@ inline std::int64_t pastRemarks(const engine::Snapshot &snapshot, std::string_vi
             id = std::max(id, r->targetId + 1);
     return id;
 }
-// Every row's clips, the takes too (DF-E35): ids are the project's, so a take's is never given again.
+inline std::int64_t clipIdAfter(std::int64_t id) noexcept {
+    return id < std::numeric_limits<std::int64_t>::max() ? id + 1 : 0;
+}
+// Clip IDs cover the Arrangement, takes and occupied Session slots. Zero signals exhaustion.
 inline std::int64_t newClipId(const engine::Snapshot &snapshot) noexcept {
-    std::int64_t id = 1;
+    auto highest = snapshot.maxSlotClipId;
     for (const auto &t : snapshot.tracks)
         if (t)
             for (const auto *row : {&t->clips, &t->takeClips})
                 for (const auto &c : *row)
                     if (c)
-                        id = std::max(id, c->id + 1);
-    return pastRemarks(snapshot, "clip", id);
+                        highest = std::max(highest, c->id);
+    for (const auto &r : snapshot.remarks)
+        if (r && r->targetKind == "clip")
+            highest = std::max(highest, r->targetId);
+    return clipIdAfter(highest);
 }
 inline std::int64_t newTrackId(const engine::Snapshot &snapshot) noexcept {
     std::int64_t id = 1;
@@ -117,6 +124,11 @@ inline AudioDropEdit dropAudio(const engine::Snapshot &snapshot, std::int64_t tr
         edit.refusal = "The project has no tempo yet.";
         return edit;
     }
+    const auto firstClip = audio_drop_detail::newClipId(snapshot);
+    if (firstClip == 0 || std::cmp_greater(files.size() - 1, std::numeric_limits<std::int64_t>::max() - firstClip)) {
+        edit.refusal = "The project has no clip identities left for this drop.";
+        return edit;
+    }
     pos = std::max<std::int64_t>(0, pos);
     const auto &tempo = *snapshot.tempo;
     for (auto &f : files)
@@ -135,10 +147,10 @@ inline AudioDropEdit dropAudio(const engine::Snapshot &snapshot, std::int64_t tr
     };
     if (track == 0)
         track = newTrack();
-    auto clip = audio_drop_detail::newClipId(snapshot);
     std::int64_t at = pos;
     for (std::size_t i = 0; i < files.size(); ++i) {
         const auto &f = files[i];
+        const auto clip = firstClip + static_cast<std::int64_t>(i);
         const auto on = separate && i > 0 ? newTrack() : track;
         const auto start = separate ? pos : at;
         std::int64_t length;
@@ -170,7 +182,7 @@ inline AudioDropEdit dropAudio(const engine::Snapshot &snapshot, std::int64_t tr
             edit.select = on;
             edit.clip = clip;
         }
-        edit.lastClip = clip++;
+        edit.lastClip = clip;
         at = start + length;
         if (on == track)
             edit.endOnTarget = at;

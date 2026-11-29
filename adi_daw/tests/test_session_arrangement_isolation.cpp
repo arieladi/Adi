@@ -13,6 +13,8 @@
 #include "adi/render/queue.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
+#include "adi/ui/audio_drop.hpp"
+#include "adi/ui/clip_edits.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
@@ -21,7 +23,10 @@
 #include <bit>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
+#include <memory>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -193,8 +198,72 @@ void checkRows(Store& store) {
     const auto track = std::ranges::find_if(snapshot->tracks, [](const auto& row) { return row->id == 1; });
     require(track != snapshot->tracks.end() && (*track)->clips.size() == 1 && (*track)->clips.front()->id == 1,
         "Arrangement snapshot cannot place a slotted audio clip at zero");
+    require(ui::audio_drop_detail::newClipId(*snapshot) == 104,
+        "the next project clip identity includes occupied Session slots");
+    const auto insert = ui::insertMidiClips(*snapshot, {2}, 0, textproj::kPPQ);
+    require(insert.refusal.empty() && insert.clip == 104,
+        "Arrangement MIDI insertion uses the same free ID without a Session time span");
     const auto range = clip_edit::copyRange(store, {{1}, {1, 0}, {1, 5000000}}, rate);
     require(range.ok && range.images.size() == 1, "Arrangement range does not copy slots: " + range.error);
+}
+
+void clipIdentityBounds(Store& store) {
+    constexpr auto quarter = textproj::kPPQ;
+    const auto original = SnapshotBuilder::fromStore(store);
+    auto slot = ui::insertMidiClips(*original, {2}, 0, quarter);
+    require(slot.refusal.empty() && slot.clip == 104, "allocate a fresh identity for a second MIDI slot");
+    OpRequest assign;
+    assign.opType = "session.setSlotClip";
+    assign.payload = {{"track", 2}, {"scene", 20}, {"clip", slot.clip}};
+    slot.ops.push_back(std::move(assign));
+    require(OpJournal(store).commit(slot.ops).ok, "create the second Session MIDI clip atomically");
+    const auto filled = SnapshotBuilder::fromStore(store, *original);
+    const auto arrangement = ui::insertMidiClips(*filled, {2}, 0, quarter);
+    require(arrangement.refusal.empty() && arrangement.clip == 105 && OpJournal(store).commit(arrangement.ops).ok,
+        "the next Arrangement clip keeps a distinct ID after the new slot is stored");
+
+    constexpr auto maximum = std::numeric_limits<std::int64_t>::max();
+    store.db().exec(
+        "INSERT INTO scenes(id,ord) VALUES(30,2),(40,3);"
+        "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES"
+        "(9223372036854775806,2,'midi',0,5765760);"
+        "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(2,30,9223372036854775806)");
+    const auto last = SnapshotBuilder::fromStore(store);
+    require(ui::audio_drop_detail::newClipId(*last) == maximum, "preserve the final available 64-bit identity");
+    ui::DroppedAudio file{};
+    file.name = "Last Clip";
+    file.import.mediaId = 1;
+    file.import.sampleRate = rate;
+    file.import.frames = frames;
+    const auto one = ui::dropAudio(*last, 1, 0, {file});
+    const auto two = ui::dropAudio(*last, 1, 0, {file, file});
+    require(one.refusal.empty() && one.lastClip == maximum && !two.refusal.empty() && two.ops.empty(),
+        "one audio file fits the last ID and a two-file drop refuses the entire range");
+    const auto midi = ui::insertMidiClips(*last, {2}, quarter, 2 * quarter);
+    require(midi.refusal.empty() && midi.clip == maximum, "leave the last valid ID usable for MIDI insertion");
+
+    store.db().exec(
+        "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(9223372036854775807,2,'midi',0,5765760);"
+        "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(2,40,9223372036854775807)");
+    const auto full = SnapshotBuilder::fromStore(store, *last);
+    require(ui::audio_drop_detail::newClipId(*full) == 0 &&
+            !ui::insertMidiClips(*full, {2}, quarter, 2 * quarter).refusal.empty(),
+        "a full slot ID reports exhaustion instead of overflowing");
+
+    Snapshot manual;
+    auto track = std::make_shared<TrackNode>();
+    auto take = std::make_shared<ClipNode>();
+    take->id = 521;
+    track->takeClips.push_back(take);
+    manual.tracks.push_back(track);
+    require(ui::audio_drop_detail::newClipId(manual) == 522,
+        "manually assembled snapshots still derive identity from takes");
+    auto remark = std::make_shared<RemarkNode>();
+    remark->targetKind = "clip";
+    remark->targetId = maximum;
+    manual.remarks.push_back(remark);
+    require(ui::audio_drop_detail::newClipId(manual) == 0,
+        "a retained remark anchored at the ceiling also exhausts clip IDs");
 }
 
 void tempoChangesOnlyArrangement(Store& store) {
@@ -244,6 +313,7 @@ int main() {
         tempoChangesOnlyArrangement(*fixture.owner);
         fixture.owner->db().exec("DELETE FROM clip_slots WHERE track_id=1 AND scene_id=10");
         require(!equalPcm(baseline, play(*session)), "the same PCM leaks into Arrangement when it loses slot ownership");
+        clipIdentityBounds(*fixture.owner);
         std::printf("PASS -- %u stereo frames bit-identical through player, both freeze taps and export\n", frames);
     } catch (const std::exception& failure) {
         std::fprintf(stderr, "FAIL -- %s\n", failure.what());

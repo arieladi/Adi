@@ -255,6 +255,9 @@ struct Snapshot : Sequenced {
     // Sorted by routing id for stable identity, not by the window's return
     // order. Unchanged rows share nodes across rebuilds, as tracks/clips do.
     std::vector<std::shared_ptr<const SendRoute>> sends;
+    // Session clips reserve their project-wide identity without entering
+    // the Arrangement clip lists. Zero when there are no occupied slots.
+    std::int64_t maxSlotClipId = 0;
 
     [[nodiscard]] const TrackNode* findTrack(std::int64_t id) const noexcept;
     [[nodiscard]] bool anySoloed() const noexcept;
