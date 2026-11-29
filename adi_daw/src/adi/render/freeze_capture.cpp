@@ -385,13 +385,13 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
                     stream.contributors.push_back(*contributor);
                 }
                 for (const auto member : members) {
-                    const auto *source = member == id
+                    const auto *memberSource = member == id
                                              ? &stream.source
                                              : static_cast<const engine::OfflineSourceInfo *>(nullptr);
                     for (const auto &contributor : stream.contributors)
                         if (contributor.track == member)
-                            source = &contributor;
-                    const bool consumed = source && !source->prefixDevices.empty();
+                            memberSource = &contributor;
+                    const bool consumed = memberSource && !memberSource->prefixDevices.empty();
                     forwarded[member] =
                         !consumed &&
                         std::ranges::any_of(engine::timelineClips(model), [member](const auto &clip) {

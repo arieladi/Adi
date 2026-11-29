@@ -1202,11 +1202,11 @@ void backgroundDiskAdmission() {
     check(preroll.state == JobState::Failed && preroll.error.find("timeline limit") != std::string::npos && loads == 0,
           "the background timeline limit includes the preroll of a short late slice");
 
-    auto small = f.job("allowed-background");
-    small.normalization.mode = NormalizeMode::Peak;
+    auto shortJob = f.job("allowed-background");
+    shortJob.normalization.mode = NormalizeMode::Peak;
     const auto beforeAllowed = loads;
     const DeviceLoader loader = [&](const DeviceRequest&, std::string&) { ++loads; return std::make_unique<Delay>(); };
-    const auto allowed = renderWav(small, loader, background);
+    const auto allowed = renderWav(shortJob, loader, background);
     check(allowed.state == JobState::Completed && allowed.normalization && allowed.framesWritten == 866 &&
           loads == beforeAllowed + 1 && fs::exists(allowed.output) && f.noStage(),
           "an ordinary background render still loads once, normalizes and publishes the complete range");
