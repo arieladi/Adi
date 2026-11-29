@@ -38,6 +38,7 @@ std::string_view toString(JobState state) {
     switch (state) {
         case JobState::Pending: return "pending";
         case JobState::Running: return "running";
+        case JobState::AwaitingReview: return "awaiting_review";
         case JobState::Completed: return "completed";
         case JobState::Failed: return "failed";
         case JobState::Cancelled: return "cancelled";
@@ -152,28 +153,47 @@ bool JobBook::progress(std::string_view id, double fraction) {
     return true;
 }
 
-std::optional<JobInfo> JobBook::complete(std::string_view id,
-                                          const std::function<bool(const JobReadSet&)>& matchesReadSet,
-                                          const std::function<bool()>& publish) {
+std::optional<JobInfo> JobBook::complete(std::string_view id) {
+    return resolve(Action::Complete, id, {}, {}, {});
+}
+
+std::optional<JobInfo> JobBook::offer(std::string_view id,
+                                      const std::function<bool(const JobReadSet&)>& matchesReadSet) {
+    return resolve(Action::Offer, id, {}, matchesReadSet, {});
+}
+
+std::optional<JobInfo> JobBook::accept(std::string_view owner, std::string_view id,
+                                       const std::function<bool(const JobReadSet&)>& matchesReadSet,
+                                       const std::function<bool()>& publish) {
+    if (!publish) return std::nullopt;
+    return resolve(Action::Accept, id, owner, matchesReadSet, publish);
+}
+
+std::optional<JobInfo> JobBook::resolve(Action action, std::string_view id, std::string_view owner,
+                                        const std::function<bool(const JobReadSet&)>& matchesReadSet,
+                                        const std::function<bool()>& publish) {
     if (audio::onAudioThread) return std::nullopt;
     JobReadSet readSet;
     {
         std::lock_guard lock(mutex_);
         auto* entry = find(id);
-        if (!entry || entry->info.state != JobState::Running || entry->completion != Completion::Open)
+        const auto expected = action == Action::Accept ? JobState::AwaitingReview : JobState::Running;
+        const auto policy = action == Action::Complete ? JobRevisionPolicy::CheckAtStartOnly
+                                                       : JobRevisionPolicy::StableUntilCompletion;
+        if (!entry || entry->info.state != expected || entry->info.spec.revision != policy ||
+            entry->completion != Completion::Open || (action == Action::Accept && entry->owner != owner))
             return std::nullopt;
         if (entry->info.cancelRequested) return settle(*entry, JobState::Cancelled);
-        if (entry->info.spec.revision == JobRevisionPolicy::StableUntilCompletion) {
-            if (!matchesReadSet) return settle(*entry, JobState::Failed, "the job has no input check");
-            readSet = entry->readSet;
-        }
+        if (action == Action::Complete) return settle(*entry, JobState::Completed);
+        if (!matchesReadSet) return settle(*entry, JobState::Failed, "the job has no input check");
+        readSet = entry->readSet;
         entry->completion = Completion::Checking;
     }
 
     bool matches = true;
     bool checked = true;
     try {
-        if (!readSet.empty()) matches = matchesReadSet(readSet);
+        matches = matchesReadSet(readSet);
     } catch (...) {
         checked = false;
     }
@@ -183,12 +203,19 @@ std::optional<JobInfo> JobBook::complete(std::string_view id,
         if (entry.info.cancelRequested) return settle(entry, JobState::Cancelled);
         if (!checked) return settle(entry, JobState::Failed, "could not check the job's inputs");
         if (!matches) return settle(entry, JobState::Failed, "the job's declared inputs changed", true);
+        if (action == Action::Offer) {
+            entry.completion = Completion::Open;
+            entry.info.state = JobState::AwaitingReview;
+            entry.info.progress = 1.0;
+            emit(entry);
+            return entry.info;
+        }
         entry.completion = Completion::Publishing;
     }
 
     bool published = true;
     try {
-        if (publish) published = publish();
+        published = publish();
     } catch (...) {
         published = false;
     }
@@ -202,11 +229,12 @@ std::optional<JobInfo> JobBook::fail(std::string_view id, std::string error) {
     return workerFinished(id, JobState::Failed, std::move(error));
 }
 
-std::optional<JobInfo> JobBook::workerFinished(std::string_view id, JobState state, std::string error) {
-    if (audio::onAudioThread || !terminal(state)) return std::nullopt;
+std::optional<JobInfo> JobBook::workerFinished(std::string_view id, JobState state, std::string error, bool conflict) {
+    if (audio::onAudioThread || !terminal(state) || (conflict && state != JobState::Failed)) return std::nullopt;
     std::lock_guard lock(mutex_);
     auto* entry = find(id);
-    if (!entry || terminal(entry->info.state) || entry->completion != Completion::Open)
+    if (!entry || terminal(entry->info.state) || entry->info.state == JobState::AwaitingReview ||
+        entry->completion != Completion::Open)
         return std::nullopt;
     if (state == JobState::Completed &&
         (entry->info.state != JobState::Running ||
@@ -214,7 +242,7 @@ std::optional<JobInfo> JobBook::workerFinished(std::string_view id, JobState sta
         return std::nullopt;
     if (state == JobState::Cancelled || (state == JobState::Failed && entry->info.cancelRequested))
         return settle(*entry, JobState::Cancelled);
-    return settle(*entry, state, std::move(error));
+    return settle(*entry, state, std::move(error), conflict);
 }
 
 std::optional<JobInfo> JobBook::get(std::string_view owner, std::string_view id) {
@@ -247,7 +275,8 @@ bool JobBook::requestCancellation(Entry& entry, std::stop_source& toStop) {
     if (terminal(entry.info.state) || entry.info.cancelRequested ||
         entry.completion == Completion::Publishing) return false;
     entry.info.cancelRequested = true;
-    if (entry.info.state == JobState::Pending) {
+    if (entry.info.state == JobState::Pending ||
+        (entry.info.state == JobState::AwaitingReview && entry.completion == Completion::Open)) {
         (void)settle(entry, JobState::Cancelled);
     } else {
         emit(entry);
