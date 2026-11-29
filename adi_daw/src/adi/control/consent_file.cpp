@@ -34,6 +34,7 @@ struct PrivateFileLock {
 #if defined(_WIN32)
     PrivateFileLock(HANDLE folder, HANDLE guard) : folder_(folder), guard_(guard) {}
     ~PrivateFileLock() {
+        (void)UnlockFile(guard_, 0, 0, 1, 0);
         CloseHandle(guard_);
         CloseHandle(folder_);
     }
@@ -258,7 +259,29 @@ bool eraseFile(const fs::path& file) {
     return DeleteFileW(file.c_str()) || missing(GetLastError());
 }
 
-PrivateFileLockAttempt tryLock(const fs::path& file, bool create) {
+bool waitForExclusiveLock(HANDLE guard, DWORD timeoutMs) {
+    const auto handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!handle) return false;
+    const NativeFile event(handle);
+    OVERLAPPED range{};
+    range.hEvent = event.handle;
+    // Keep a single pending request in the filesystem's lock queue. A
+    // releasing writer cannot win a retry race against a sleeping waiter.
+    if (LockFileEx(guard, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &range)) return true;
+    if (GetLastError() != ERROR_IO_PENDING) return false;
+
+    DWORD transferred = 0;
+    if (WaitForSingleObject(event.handle, timeoutMs) == WAIT_OBJECT_0)
+        return GetOverlappedResult(guard, &range, &transferred, FALSE) != FALSE;
+
+    // CancelIoEx may race with a grant. Drain the request before returning so
+    // the OVERLAPPED and event stay alive. Closing the guard releases a late grant.
+    (void)CancelIoEx(guard, &range);
+    (void)GetOverlappedResult(guard, &range, &transferred, TRUE);
+    return false;
+}
+
+PrivateFileLockAttempt tryLock(const fs::path& file, bool create, DWORD timeoutMs = 0) {
     const auto folder = file.parent_path();
     PrivateSecurity security;
     if (!security.init() || (create && !makeDirectory(folder, security))) return {};
@@ -267,14 +290,18 @@ PrivateFileLockAttempt tryLock(const fs::path& file, bool create) {
 
     auto lock = file;
     lock += ".lock";
+    const DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT | (timeoutMs == 0 ? 0u : FILE_FLAG_OVERLAPPED);
     NativeFile guard(CreateFileW(lock.c_str(), GENERIC_READ | GENERIC_WRITE,
                                   FILE_SHARE_READ | FILE_SHARE_WRITE, security.attributes(),
-                                  create ? OPEN_ALWAYS : OPEN_EXISTING,
-                                  FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+                                  create ? OPEN_ALWAYS : OPEN_EXISTING, flags, nullptr));
     if (!guard || !security.verifies(guard.handle, false)) return {};
-    OVERLAPPED range{};
-    if (!LockFileEx(guard.handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                    0, 1, 0, &range)) return {nullptr, GetLastError() == ERROR_LOCK_VIOLATION};
+    if (timeoutMs != 0) {
+        if (!waitForExclusiveLock(guard.handle, timeoutMs)) return {};
+    } else {
+        OVERLAPPED range{};
+        if (!LockFileEx(guard.handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                        0, 1, 0, &range)) return {nullptr, GetLastError() == ERROR_LOCK_VIOLATION};
+    }
     auto held = std::make_shared<PrivateFileLock>(directory.handle, guard.handle);
     directory.handle = guard.handle = INVALID_HANDLE_VALUE;
     return {std::move(held), false};
@@ -482,6 +509,18 @@ PrivateFileLockAttempt lockPrivateFile(const fs::path& file, bool create) {
     }
     return {};
 }
+
+#if defined(_WIN32)
+std::shared_ptr<PrivateFileLock> waitForPrivateFileLock(const fs::path& file, bool create,
+                                                       std::chrono::milliseconds timeout) {
+    if (audio::onAudioThread || timeout.count() <= 0 || timeout >= std::chrono::milliseconds{INFINITE}) return {};
+    try {
+        if (usablePath(file)) return tryLock(file, create, static_cast<DWORD>(timeout.count())).lock;
+    } catch (...) {
+    }
+    return {};
+}
+#endif
 
 bool removePrivateFile(const fs::path& file) {
     if (audio::onAudioThread) return false;
