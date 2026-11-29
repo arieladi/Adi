@@ -198,6 +198,7 @@ struct Content {
     std::optional<LaunchQuantization> stopTriggerGrid{};
     bool signedRetrySource = false;
     bool mixedRawSlot = false;
+    bool mixedRawPair = false;
 };
 
 void addLandmark(std::vector<float>& pcm, std::size_t channel, std::size_t position) {
@@ -378,7 +379,7 @@ struct Project {
             std::vector<float> raw(9600);
             for (std::size_t frame=0; frame<4800; ++frame) {
                 raw[frame*2]=-.75f;
-                raw[frame*2+1]=.75f;
+                raw[frame*2+1]=content.mixedRawPair ? 0.f : .75f;
             }
             const auto rawPath=directory.path()/"slot.wav";
             {
@@ -400,6 +401,35 @@ struct Project {
                 SQLite::Statement hash(db,"UPDATE media_files SET hash_blake3=? WHERE id=17");
                 hash.bind(1,rawHash.hex);
                 hash.exec();
+            }
+            if (content.mixedRawPair) {
+                const auto secondPath = directory.path()/"slot-right.wav";
+                for (std::size_t frame=0; frame<4800; ++frame) {
+                    raw[frame*2]=0.f;
+                    raw[frame*2+1]=.75f;
+                }
+                {
+                    audio::WavWriter writer(secondPath,48000,2,audio::WavFormat::Float32);
+                    writer.write(raw.data(),4800);
+                    writer.close();
+                }
+                const auto secondHash = media::blake3File(secondPath);
+                if (!secondHash) throw std::runtime_error("hash saved right-channel Trigger");
+                db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(3,'audio','Right Trigger',3);"
+                        "INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames) "
+                        "VALUES(18,'raw-right','slot-right.wav','wav',48000,2,4800);"
+                        "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(18,3,'audio',1,0,100000000);"
+                        "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(18,18,4800);"
+                        "INSERT INTO clip_playback_details(clip_id,content_offset_ns,source_end_ns) VALUES(18,0,100000000);"
+                        "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(3,10,18);"
+                        "INSERT INTO clip_launch(clip_id,ram_mode,launch_quant) VALUES(18,1,8)");
+                SQLite::Statement hash(db,"UPDATE media_files SET hash_blake3=? WHERE id=18");
+                hash.bind(1,secondHash.hex);
+                hash.exec();
+                SQLite::Statement grid(db,"INSERT OR REPLACE INTO session_state(key,value) "
+                                          "VALUES('transport.launchQuantization',?)");
+                grid.bind(1,std::to_string(static_cast<int>(LaunchQuantization::Quarter)));
+                grid.exec();
             }
             store.reset();
             store=Store::open(directory.path()/"song.adi",error);
@@ -1845,11 +1875,17 @@ void privateLinkSourceRetry(RetryAuthority authority) {
     }
 }
 
-void mixedFirstLink(bool queued) {
+enum class MixedIngress { Idle, Slots, Gain };
+
+void mixedFirstLink(MixedIngress ingress, bool paired = false) {
     constexpr std::int64_t change = 188 * blockSize;
     constexpr std::int64_t start = 28000000;
     constexpr std::int64_t oldQuarter = 24000;
-    const Content material{.loop=std::nullopt,.warpMode="complex",.signedRetrySource=true,.mixedRawSlot=true};
+    const Content material{.loop=std::nullopt,.warpMode="complex",.signedRetrySource=true,
+                           .mixedRawSlot=true,.mixedRawPair=paired};
+    constexpr std::array addresses{std::pair{std::int64_t{1},std::int64_t{17}},
+                                   std::pair{std::int64_t{3},std::int64_t{18}}};
+    const auto slots=std::span(addresses).first(paired ? 2u : 1u);
     Project actual(Precision::Float64,120,material), reference(Precision::Float64,120,material);
     auto link = participant(), referenceLink = participant();
     LinkPlayback playback(actual.session,*link), control(reference.session,*referenceLink);
@@ -1867,6 +1903,11 @@ void mixedFirstLink(bool queued) {
         output.io.streamTimeSamples = sample;
         expected.io.streamTimeSamples = sample;
         return std::pair{render(playback,output,clock(sample,bpm)),render(control,expected,clock(sample,referenceBpm))};
+    };
+    const Audit callbackAudit;
+    const auto verifyRealtime = [&] {
+        check(callbackAudit.clean() && actual.sqlOnCallback==0 && reference.sqlOnCallback==0,
+              "mixed physical callbacks do no allocations, frees, locks, file I/O or SQLite work");
     };
     LinkPlayback::Result heard, heardControl;
     for (std::int64_t sample=0; sample<=change; sample+=blockSize) {
@@ -1889,28 +1930,66 @@ void mixedFirstLink(bool queued) {
     const auto* oldClips = actual.session.clips();
     const auto oldSwaps = actual.session.graph().stats().swaps;
     const auto oldLatency = oldGraph ? oldGraph->latencySamples() : 0;
-    const auto* savedSlot = TimedSceneOverlayTestAccess::adoptedClip(actual.session,17);
-    const auto status = [](const Project& project) {
+    const auto bank = [paired](const Project& project) {
+        return std::array{TimedSceneOverlayTestAccess::adoptedClip(project.session,17),
+                          paired ? TimedSceneOverlayTestAccess::adoptedClip(project.session,18) : nullptr};
+    };
+    const auto savedBank = bank(actual);
+    const auto isPhysical = [](const LaunchAudioClip* slot) {
+        return slot && !slot->usesPages() && !slot->followsTempo() && slot->latencySamples()==0 && slot->frames()==4800;
+    };
+    const auto status = [](const Project& project, std::int64_t track) {
         std::array<LaunchTrackStatus,3> tracks{};
         LaunchStatusHeader header;
-        if (!project.session.readLaunchStatus(tracks,header) || header.trackCount==0 || tracks.front().track!=1)
-            throw std::runtime_error("read actual mixed Session track status");
-        return tracks.front();
+        if (project.session.readLaunchStatus(tracks,header)) {
+            const auto available = std::span(tracks).first(header.trackCount);
+            const auto item = std::ranges::find(available,track,&LaunchTrackStatus::track);
+            if (item!=available.end()) return *item;
+        }
+        throw std::runtime_error("read actual mixed Session track status");
     };
-    check(held==change+blockSize && oldLatency==2048 && savedSlot && !savedSlot->usesPages() &&
-          !savedSlot->followsTempo() && savedSlot->latencySamples()==0 &&
-          savedSlot->frames()==4800 && sameStereo() && output.sample(0,0)>.2 && output.sample(1,0)<-.2 &&
-          heldMidi() && status(actual).source==LaunchTrackSource::Arrangement,
-          "reopened signed Complex Arrangement and idle saved resident raw Trigger share the real graph");
-    const auto post = [](Project& project) {
-        return project.session.postLaunchGesture(std::array{LaunchRequest{
-            LaunchRequestKind::SlotPress,1,10,17,project.session.launchIncarnation()}});
+    const auto arrangement = [&](const Project& project) {
+        return std::ranges::all_of(slots,[&](const auto& address) {
+            const auto row = status(project,address.first);
+            return row.source==LaunchTrackSource::Arrangement && row.run==0 && row.queued.action==LaunchQueuedAction::None;
+        });
     };
-    if (queued) {
-        check(post(actual) && post(reference) && status(actual).queued.action==LaunchQueuedAction::None &&
-              status(reference).queued.action==LaunchQueuedAction::None,
-              "actual preexisting slot ingress is invisible in both completed idle status rows");
+    check(held==change+blockSize && oldLatency==2048 && isPhysical(savedBank.front()) &&
+          (!paired || isPhysical(savedBank.back())) && sameStereo() && output.sample(0,0)>.2 && output.sample(1,0)<-.2 &&
+          heldMidi() && arrangement(actual) && arrangement(reference),
+          "reopened signed Complex Arrangement and dormant resident raw Triggers share the real graph");
+    const auto post = [&](Project& project, bool scene) {
+        const auto incarnation = project.session.launchIncarnation();
+        if (scene) return project.session.submitLaunchGesture(std::array{LaunchRequest{
+            LaunchRequestKind::ScenePress,std::nullopt,10,std::nullopt,incarnation}});
+        std::array<LaunchRequest,2> requests{};
+        for (std::size_t index=0; index<slots.size(); ++index)
+            requests[index]={LaunchRequestKind::SlotPress,slots[index].first,10,slots[index].second,incarnation};
+        return project.session.postLaunchGesture(std::span(requests).first(slots.size()));
+    };
+    if (ingress==MixedIngress::Slots) {
+        check(post(actual,false) && post(reference,false) && arrangement(actual) && arrangement(reference),
+              "actual preexisting slot ingress is invisible in each completed idle status row");
+    } else if (ingress==MixedIngress::Gain) {
+        check(paired && actual.session.postLaunchClipGainEdit({3,18,actual.session.launchIncarnation(),1,
+                                                              0.5f,ClipUpdateRate::None}) && arrangement(actual),
+              "the real gain mailbox queues a stale right-slot run stamp outside completed status");
     }
+    const auto queuedTogether = [&] {
+        return std::ranges::all_of(slots,[&](const auto& address) {
+            const auto request = status(actual,address.first).queued;
+            return request.action==LaunchQueuedAction::Start && request.clip==address.second && request.tick==ppq &&
+                   request==status(reference,address.first).queued;
+        });
+    };
+    const auto runningTogether = [&] {
+        return std::ranges::all_of(slots,[&](const auto& address) {
+            const auto a = status(actual,address.first);
+            const auto b = status(reference,address.first);
+            return a.source==LaunchTrackSource::Session && b.source==LaunchTrackSource::Session &&
+                   a.clip==address.second && b.clip==address.second && a.run!=0 && b.run!=0 && a.sourceTick==b.sourceTick;
+        });
+    };
     if (LinkPlaybackTestAccess::privateSource(playback))
         throw std::runtime_error("first mixed owner must have no previous candidate worker");
     bool prepared = playback.prepare(*actual.store,packet,heard.frame.audibleMicros);
@@ -1923,21 +2002,38 @@ void mixedFirstLink(bool queued) {
                                    actual.session.graph().stats().swaps==oldSwaps;
     check(prepared && ownerStillPrivate && receipt && receipt->state()==LinkFirstSlice::State::Waiting,
           "warm first mixed preparation keeps owner history private before a valid electing slice");
-    std::printf("mixed %s owner prepared %d, previous adopted %d, owner bpm %.9g, receipt %d\n",
-                queued ? "queued" : "idle",prepared,TimedSceneOverlayTestAccess::adoptedTiming(actual.session)==adopted,
+    const auto intent = ingress==MixedIngress::Idle ? "idle" : ingress==MixedIngress::Slots ? "queued" : "gain";
+    std::printf("mixed %zu slots %s owner prepared %d, previous adopted %d, owner bpm %.9g, receipt %d\n",
+                slots.size(),intent,prepared,TimedSceneOverlayTestAccess::adoptedTiming(actual.session)==adopted,
                 ownerTempo.value_or(0.),receipt!=nullptr);
 
-    const auto sawRaw = [](const Buffer& signal,std::int64_t sample,std::int64_t& onset) {
-        if (onset>=0) return;
+    const auto sawRaw = [paired](const Buffer& signal,std::int64_t sample,std::array<std::int64_t,2>& onsets) {
         for (std::int32_t frame=0; frame<blockSize; ++frame) {
-            if (signal.sample(0,frame)<-.3 && signal.sample(1,frame)>.3) {
-                onset=sample+frame;
-                return;
-            }
+            const bool left = signal.sample(0,frame)<-.3;
+            const bool right = signal.sample(1,frame)>.3;
+            if (onsets.front()<0 && left && (paired || right)) onsets.front()=sample+frame;
+            if (paired && onsets.back()<0 && right) onsets.back()=sample+frame;
         }
     };
+    const auto exactOnsets = [paired](const auto& actualOnsets,const auto& referenceOnsets,std::int64_t wanted) {
+        return actualOnsets==referenceOnsets && actualOnsets.front()==wanted &&
+               (!paired || actualOnsets.back()==wanted);
+    };
 
-    if (!queued) {
+    if (ingress==MixedIngress::Gain) {
+        const auto first = audition(held,140.,120.);
+        check(first.first.valid && first.second.valid && sameStereo() && heldMidi() && instrument->last.bpm==120 &&
+              actual.session.graph().stats().swaps==oldSwaps && receipt && receipt->state()==LinkFirstSlice::State::Rejected,
+              "a preexisting second-track gain command rejects election and retains exact old signed stereo");
+        const auto restored = !playback.prepare(*actual.store,packet,heard.frame.audibleMicros);
+        check(restored && actual.session.graph().currentGraph()==oldGraph && actual.session.clips()==oldClips &&
+              bank(actual)==savedBank && arrangement(actual) && actual.unchanged(),
+              "gain rejection restores the exact predecessor with both raw slots dormant");
+        verifyRealtime();
+        return;
+    }
+
+    if (ingress==MixedIngress::Idle) {
         if (!reference.session.setExternalTempoAt(*reference.store,140,heardControl.preparation.boundaryTick))
             throw std::runtime_error("prepare independent ordinary mixed 140 reference");
         const auto result = audition(held,140.,140.);
@@ -1946,55 +2042,46 @@ void mixedFirstLink(bool queued) {
               (receipt && receipt->state()==LinkFirstSlice::State::Rendered),
               "the first idle 140 slice matches the independent reference signed stereo and keeps its held voice");
         if (receipt) (void)playback.prepare(*actual.store,packet,heard.frame.audibleMicros);
-        const auto* heardSlot = TimedSceneOverlayTestAccess::adoptedClip(actual.session,17);
-        check(actual.session.spec().externalTempoBpm==140 && heardSlot && heardSlot->frames()==4800 &&
-              heardSlot==savedSlot && status(actual).source==LaunchTrackSource::Arrangement && actual.unchanged(),
-              "owner settlement keeps the saved raw bank and authored Store intact");
+        check(actual.session.spec().externalTempoBpm==140 && bank(actual)==savedBank &&
+              arrangement(actual) && actual.unchanged(),
+              "owner settlement keeps the exact saved raw bank and authored Store intact");
 
         std::int64_t quarter = 0;
         {
             auto referenceClock = reference.session.beginRender();
             quarter = referenceClock.sampleAtTick(ppq);
         }
-        if (quarter<=held+blockSize || quarter>=oldQuarter || !post(actual) || !post(reference))
-            throw std::runtime_error("post the actual saved Trigger after both 140 clocks settled");
+        if (quarter<=held+blockSize || quarter>=oldQuarter || !post(actual,paired) || !post(reference,paired))
+            throw std::runtime_error("post the saved Trigger or plain Scene after both 140 clocks settled");
         const auto accepted = audition(held+blockSize,140.,140.);
-        const auto queuedActual = status(actual).queued;
-        check(accepted.first.valid && accepted.second.valid && sameStereo() && heldMidi() &&
-              queuedActual.clip==17 && queuedActual.action==LaunchQueuedAction::Start &&
-              queuedActual.tick==ppq && queuedActual==status(reference).queued,
-              "the post-election saved Trigger arms the same 140 Quarter as the independent control");
+        check(accepted.first.valid && accepted.second.valid && sameStereo() && heldMidi() && queuedTogether(),
+              "post-election launch arms each saved Trigger at the same independent 140 Quarter");
 
-        std::int64_t onset=-1, referenceOnset=-1;
+        std::array<std::int64_t,2> onsets{-1,-1}, referenceOnsets{-1,-1};
         bool exact = sameStereo();
         for (auto sample=held+2*blockSize; sample<=quarter+oldLatency+blockSize; sample+=blockSize) {
             const auto rendered = audition(sample,140.,140.);
             if (!rendered.first.valid || !rendered.second.valid)
                 throw std::runtime_error("render both 140 clocks through the saved raw onset");
             exact = exact && sameStereo();
-            sawRaw(output,sample,onset);
-            sawRaw(expected,sample,referenceOnset);
+            sawRaw(output,sample,onsets);
+            sawRaw(expected,sample,referenceOnsets);
         }
-        const auto run = status(actual);
-        const auto referenceRun = status(reference);
-        check(exact && onset==quarter+oldLatency && onset==referenceOnset && run.run!=0 &&
-              run.source==LaunchTrackSource::Session && run.clip==17 &&
-              referenceRun.source==LaunchTrackSource::Session && referenceRun.clip==17 &&
-              TimedSceneOverlayTestAccess::adoptedClip(actual.session,17)==heardSlot &&
-              heardSlot==savedSlot && actual.unchanged() && reference.unchanged(),
-              "the reused saved bank plays exact signed stereo at the independent compensated 140 onset");
-        std::printf("mixed idle post-election Quarter %lld, signed onset %lld vs 140 reference %lld\n",
-                    static_cast<long long>(quarter),static_cast<long long>(onset),
-                    static_cast<long long>(referenceOnset));
+        check(exact && exactOnsets(onsets,referenceOnsets,quarter+oldLatency) && runningTogether() &&
+              bank(actual)==savedBank && actual.unchanged() && reference.unchanged() &&
+              actual.sqlOnCallback==0 && reference.sqlOnCallback==0,
+              "the reused bank plays the saved Trigger channels at the simultaneous compensated 140 onset");
+        std::printf("mixed idle post-election Quarter %lld, signed onsets %lld/%lld vs 140 reference %lld/%lld\n",
+                    static_cast<long long>(quarter),static_cast<long long>(onsets.front()),
+                    static_cast<long long>(onsets.back()),static_cast<long long>(referenceOnsets.front()),
+                    static_cast<long long>(referenceOnsets.back()));
+        verifyRealtime();
         return;
     }
 
     const auto first = audition(held,140.,120.);
-    const auto actualQueue = status(actual).queued;
-    const auto referenceQueue = status(reference).queued;
-    check(first.first.valid && first.second.valid && heldMidi() &&
-          actualQueue.action==LaunchQueuedAction::Start && actualQueue.clip==17 && actualQueue.tick==ppq &&
-          actualQueue==referenceQueue && sameStereo() && instrument->last.bpm==120 &&
+    check(first.first.valid && first.second.valid && heldMidi() && queuedTogether() &&
+          sameStereo() && instrument->last.bpm==120 &&
           actual.session.graph().stats().swaps==oldSwaps && receipt &&
           receipt->state()==LinkFirstSlice::State::Rejected,
           "the actual ingress arms one identical musical Quarter while the qualified path preserves old signed audio");
@@ -2006,24 +2093,25 @@ void mixedFirstLink(bool queued) {
     check(electedQuarter==oldQuarter && !playback.prepare(*actual.store,packet,heard.frame.audibleMicros) &&
           actual.session.graph().currentGraph()==oldGraph && actual.session.clips()==oldClips,
           "preexisting ingress keeps its physical Quarter and restores the exact old owner graph");
-    std::int64_t heardAt=-1, oldHeardAt=-1;
+    std::array<std::int64_t,2> onsets{-1,-1}, referenceOnsets{-1,-1};
     bool exact=sameStereo();
     for (auto sample=held+blockSize; sample<=oldQuarter+oldLatency+blockSize; sample+=blockSize) {
         const auto result = audition(sample,140.,120.);
         if (!result.first.valid || !result.second.valid) throw std::runtime_error("render mixed cue through raw onset");
         exact = exact && sameStereo();
-        sawRaw(output,sample,heardAt);
-        sawRaw(expected,sample,oldHeardAt);
+        sawRaw(output,sample,onsets);
+        sawRaw(expected,sample,referenceOnsets);
     }
-    check(status(actual).source==LaunchTrackSource::Session && status(reference).source==LaunchTrackSource::Session &&
-          heardAt==electedQuarter+oldLatency && oldHeardAt==oldQuarter+oldLatency &&
-          exact && heardAt==oldHeardAt,
-          "actual raw signed onset exposes the physical deadline and the unchanged old-clock oracle");
+    check(runningTogether() && exact && exactOnsets(onsets,referenceOnsets,oldQuarter+oldLatency) &&
+          bank(actual)==savedBank,
+          "exact signed Trigger channels retain the simultaneous old-clock physical onset");
     check(actual.unchanged() && reference.unchanged() && actual.sqlOnCallback==0 && reference.sqlOnCallback==0,
           "mixed Link and launch playback write no authored history or callback SQL");
-    std::printf("mixed queued Quarter %lld vs old %lld, signed onset %lld vs old %lld\n",
+    verifyRealtime();
+    std::printf("mixed queued Quarter %lld vs old %lld, signed onsets %lld/%lld vs old %lld/%lld\n",
                 static_cast<long long>(electedQuarter),static_cast<long long>(oldQuarter),
-                static_cast<long long>(heardAt),static_cast<long long>(oldHeardAt));
+                static_cast<long long>(onsets.front()),static_cast<long long>(onsets.back()),
+                static_cast<long long>(referenceOnsets.front()),static_cast<long long>(referenceOnsets.back()));
 }
 
 void freshLinkPrepares() {
@@ -3394,9 +3482,15 @@ void peers() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--mixed-link-two") {
+            for (const auto ingress : {MixedIngress::Idle,MixedIngress::Slots,MixedIngress::Gain})
+                mixedFirstLink(ingress,true);
+            std::printf("%d checks, %d failures\n",checks,failures);
+            return failures ? 1 : 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--mixed-link-election") {
-            mixedFirstLink(false);
-            mixedFirstLink(true);
+            mixedFirstLink(MixedIngress::Idle);
+            mixedFirstLink(MixedIngress::Slots);
             std::printf("%d checks, %d failures\n",checks,failures);
             return failures ? 1 : 0;
         }
@@ -3449,8 +3543,8 @@ int main(int argc, char** argv) {
         transportStopPriority();
         transportStopKeepsUnheardTrigger();
         transportStopSettlesDueQuarterFade();
-        mixedFirstLink(false);
-        mixedFirstLink(true);
+        mixedFirstLink(MixedIngress::Idle);
+        mixedFirstLink(MixedIngress::Slots);
         launchStop(); preparation(); latencyBoundary(); continuity(); warpedLoopFollowsPeerTempo("re-pitch");
         warpedLoopFollowsPeerTempo("complex"); delayedPageAtLinkBoundary();
         privateLinkSourceRetries(); suppliedLinkOffers(); freshLinkPrepares(); optOutAndValidation(); drift();

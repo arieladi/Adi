@@ -1575,16 +1575,18 @@ void LaunchAudioRuntime::attachPairedStopEndpoints(LaunchAudioDriver& driver) no
 bool LaunchAudioRuntime::hasIndependentIdleClockBank() const noexcept {
     if (!project_->stored() || beforeClock_ || !timedRawPlan_.empty()) return false;
     const auto view = project_->view();
-    if (view.slots.size() != 1 || view.scenes.size() != 1 || tracks_.empty()) return false;
-    const auto& slot = view.slots.front();
+    if (view.slots.empty() || view.slots.size() > 2 || view.scenes.size() != 1 || tracks_.empty()) return false;
     const auto* clock = project_->sceneClock(view.scenes.front());
+    if (clock && (clock->bpm || clock->signature)) return false;
     const auto* follow = project_->followPlayer();
-    const auto* clip = project_->clip(slot.clip);
-    return clip && (!clock || (!clock->bpm && !clock->signature)) &&
-        (!follow || !follow->hasClipOrSceneActions(slot.clip)) && slot.mode == LaunchMode::Trigger &&
-        !slot.legato && !slot.fade && slot.loopEndTick <= slot.loopStartTick && slot.physicalStartFrame >= 0 &&
-        slot.physicalFrames > 0 && !project_->isMidiTrack(slot.track) && hasTrack(slot.track) &&
-        !clip->usesPages() && !clip->followsTempo() && !clip->legacyAperture() && clip->latencySamples() == 0;
+    // The stored catalog admits at most one cell per track in a Scene.
+    return std::ranges::all_of(view.slots, [&](const LaunchSlot& slot) {
+        const auto* clip = project_->clip(slot.clip);
+        return clip && (!follow || !follow->hasClipOrSceneActions(slot.clip)) && slot.mode == LaunchMode::Trigger &&
+            !slot.legato && !slot.fade && slot.loopEndTick <= slot.loopStartTick && slot.physicalStartFrame >= 0 &&
+            slot.physicalFrames > 0 && !project_->isMidiTrack(slot.track) && hasTrack(slot.track) &&
+            !clip->usesPages() && !clip->followsTempo() && !clip->legacyAperture() && clip->latencySamples() == 0;
+    });
 }
 
 std::shared_ptr<LaunchAudioRuntime> LaunchAudioRuntime::cloneIdleClockBank() const {
