@@ -17,6 +17,18 @@ Window reviews the two loaned editor entry points. The director rules landing of
 
 The clones lane will compare the saved positions and corner weights against ADI. Its pen files are `adi_shaper_panel.cpp`, `adi_shaper_panel.hpp` and `adi_shaper_panel_tests.cpp`.
 
+## 29 November 2026 — Measure all eleven stages and correct short stationary Time
+
+`clones/shaper-measured-chain-1129` at `19dafe6b1`. The gathered branch's `adi_daw/collab/local/shaper.md` records all eleven stages against the installed model, including fixed and moving curves, MIDI, independent stereo key, reported delay, the three acceptance setups and callback cost. The reference audio, states and test inputs stay private.
+
+At 48 kHz the fixed short Time reader now matches all 42 measured positions on both channels at 256 and 2048 frames. Its 144,000-frame fixed kick-and-bass render matched byte for byte. Moving Time remains roughly one frame early. Other open differences include the three unbuilt Pitch algorithms and formants, sharp gate edges, moving Sweep and Drive, and the generated Room response.
+
+For moving Filter followed by Drive, median / p99 were 73.6 / 134.9 microseconds at 256 frames and 589.1 / 1228.4 at 2048. The model returned 143.5 / 227.2 and 1052.5 / 1590.6. Every trial's p99 was below its deadline. Out of 20,480 calls per setting, ADI missed two at each size, and the model missed three and zero. The model had the lower worst-trial p99 at 2048.
+
+The final Release MSVC build with warnings as errors passed 17 of 17 suites at 32-bit Pd precision and seven of seven at 64-bit Pd precision. Five validators passed and all 1912 declared parameter IDs and wires checked.
+
+PR requested — Correct stationary Time and record the full ADI-Shaper stage comparison.
+
 ## 29 November 2026 — Route notes and a stereo key to every stage
 
 `clones/shaper-routed-chain-1129` at `01926e8ca`. The registered device accepts timestamped MIDI notes and a separately routable stereo key. All eleven stages can restart from MIDI or detected audio. Programme and key stay separate. The non-Volume detector arms when a listening band enters the enabled layout. The editable stereo canvas receives its notes on the Pd tick. The built-in route handles events at their exact sample.
