@@ -859,20 +859,24 @@ void r3OriginAfterIntegralTempoStep() {
     }
 }
 
-void steadyR3EndAtHeldHalfFrame() {
+void r3EndAtHeldHalfFrame(bool stepped = false) {
     constexpr std::uint32_t rate = 44100;
-    constexpr std::int64_t tie = 3674528;
-    constexpr std::int64_t sourceFrames = 12288;
-    static_assert(tie * 60 * rate * 2 == 28105 * q * 120);
+    constexpr std::int64_t steadyTie = 3674528, steppedTie = 6292;
+    constexpr std::int64_t step = 137280, stepFrame = 525;
+    static_assert(steadyTie * 60 * rate * 2 == 28105 * q * 120);
+    static_assert(step * 60 * rate == stepFrame * q * 120);
+    static_assert(steppedTie * 60 * rate * 2 == 105 * q * 55);
+    const std::int64_t sourceFrames = stepped ? 768 : 12288;
     enum class End { Natural, Crop, Extended };
     for (const int delta : {-1, 0, 1}) {
-        const auto tick = tie + delta;
-        const auto exclusive = (tick * 60 * rate + q * 60) / (q * 120);
-        const auto render = [&](End end) {
+        const auto tick = (stepped ? step + steppedTie : steadyTie) + delta;
+        const auto exclusive = stepped ? stepFrame + ((steppedTie+delta)*60*rate + q*55/2) / (q*55)
+                                       : (tick*60*rate + q*60) / (q*120);
+        const auto render = [&](End end, bool cold = false) {
             Fixture f(rate);
             const auto storedFrames = static_cast<std::uint32_t>(end == End::Natural ? sourceFrames : 2 * sourceFrames);
             std::vector<float> stereo(static_cast<std::size_t>(storedFrames) * 2,0.0f);
-            for (std::size_t frame = 0; frame < sourceFrames; ++frame) {
+            for (std::size_t frame = 0; frame < static_cast<std::size_t>(sourceFrames); ++frame) {
                 const auto sample = static_cast<float>(0.42 * std::sin(
                     2 * std::numbers::pi * 233 * static_cast<double>(frame) / rate + 1.1));
                 stereo[frame * 2] = sample;
@@ -886,11 +890,12 @@ void steadyR3EndAtHeldHalfFrame() {
             {
                 auto& db = f.store->db();
                 db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+                if (stepped) db.exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(137280,55)");
                 std::vector<WarpMarker> markers{{0,0},{sourceFrames,tick}};
                 // Continue through physical zeros at exactly the same stretch ratio.
                 if (end != End::Natural) markers.push_back({2 * sourceFrames,2 * tick});
                 const auto map = audio::writeWarpMap(markers,storedFrames);
-                if (!map) throw std::runtime_error("write collinear steady R3 test markers");
+                if (!map) throw std::runtime_error("write collinear R3 test markers");
                 SQLite::Statement media(db,"UPDATE audio_clips SET src_len_frames=?,warp_markers=? WHERE clip_id=7");
                 media.bind(1,storedFrames);
                 media.bind(2,map.bytes.data(),static_cast<int>(map.bytes.size()));
@@ -907,14 +912,15 @@ void steadyR3EndAtHeldHalfFrame() {
             if (!f.store) throw std::runtime_error(toString(error));
             f.session.graph().setFadeFrames(0);
             if (!f.session.load(*f.store,{}, {2,rate,1024})) throw std::runtime_error(f.session.error());
+            if (cold) f.session.transport().locate(exclusive-1);
             f.session.transport().play();
             const auto allocations = callbackAllocations.load();
             const auto reads = audio::callbackFileIo.load();
-            auto pcm = f.render(static_cast<std::size_t>(exclusive + 32),Precision::Float32);
+            auto pcm = f.render(static_cast<std::size_t>(cold ? 33 : exclusive + 32),Precision::Float32);
             check(f.session.graph().renderedLatency()==2048 && !f.session.clips()->underrunSamples() &&
                       f.session.problems().empty() && callbackAllocations.load()==allocations &&
                       audio::callbackFileIo.load()==reads,
-                  "the saved clip uses its compensated steady R3 pages without callback work or source faults");
+                  "the saved clip uses its compensated R3 pages without callback work or source faults");
             return pcm;
         };
         auto reference = render(End::Extended);
@@ -925,10 +931,15 @@ void steadyR3EndAtHeldHalfFrame() {
         std::fill(reference.begin()+static_cast<std::ptrdiff_t>(ending),reference.end(),0.0);
         for (const auto end : {End::Natural, End::Crop}) {
             const auto heard = render(end);
-            std::printf("Steady R3 End delta %d, crop %d, exclusive %lld: final %.7f/%.7f, reference %.7f/%.7f\n",
-                        delta,end==End::Crop,static_cast<long long>(exclusive),
+            std::printf("R3 End stepped %d, delta %d, crop %d, exclusive %lld: final %.7f/%.7f, reference %.7f/%.7f\n",
+                        stepped,delta,end==End::Crop,static_cast<long long>(exclusive),
                         heard[ending-2],heard[ending-1],reference[ending-2],reference[ending-1]);
-            check(heard==reference,"steady R3 includes the final signed stereo frame and then exactly falls silent");
+            check(heard==reference,"R3 includes the final signed stereo frame and then exactly falls silent");
+            if (stepped) {
+                const auto seek = render(end,true);
+                check(std::equal(seek.begin(),seek.end(),reference.begin()+static_cast<std::ptrdiff_t>(ending)-2),
+                      "a cold seek to End−1 preserves the exact signed last frame of the stepped R3 clip");
+            }
         }
     }
 }
@@ -1246,9 +1257,9 @@ int main(int argc,char** argv) {
         else if(argc==2 && std::string_view(argv[1])=="--fixed-native-wrap-only")nativeWrapAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-r3-origin-only")steadyR3OriginAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-r3-origin-only")r3OriginAfterIntegralTempoStep();
-        else if(argc==2 && std::string_view(argv[1])=="--fixed-r3-end-only")steadyR3EndAtHeldHalfFrame();
+        else if(argc==2 && std::string_view(argv[1])=="--fixed-r3-end-only")r3EndAtHeldHalfFrame();
         else {
-            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();redundantTempoWarpBoundary();sourceRelativeHalfFrame();nativeEndAtHeldHalfFrame();nativeCropAfterIntegralTempoStep();reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();steadyR3OriginAtHeldHalfFrame();r3OriginAfterIntegralTempoStep();steadyR3EndAtHeldHalfFrame();rampProjection();modelAndRefusals();workerFailure();
+            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();redundantTempoWarpBoundary();sourceRelativeHalfFrame();nativeEndAtHeldHalfFrame();nativeCropAfterIntegralTempoStep();reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();steadyR3OriginAtHeldHalfFrame();r3OriginAfterIntegralTempoStep();r3EndAtHeldHalfFrame();r3EndAtHeldHalfFrame(true);rampProjection();modelAndRefusals();workerFailure();
             replacementSourceInvalidatesWarp();
             unwarpedPitch();compressedPitchAndRecordingWarp();
             trimmedMusicalOffset();trimAtWarpMarker();extendWarpWithStalePhysicalPin();warpedEditsKeepHeardFades();
