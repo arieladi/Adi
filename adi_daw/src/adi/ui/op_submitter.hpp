@@ -78,6 +78,7 @@
 #include "adi/history.hpp"
 #include "adi/note_diff.hpp"
 #include "adi/ops.hpp"
+#include "adi/store.hpp"
 
 #include <concepts>
 #include <variant>
@@ -153,6 +154,7 @@ public:
 
     /// One op, one undo step.
     SubmitResult submit(OpRequest request) {
+        if (store_.exportInProgress()) return exportRefusal<SubmitResult>();
         stamp(request);
         const auto edit = view_.prepareLocalEdit(store_, request);
         return run(OpJournal(store_).commit(request), edit);
@@ -163,6 +165,7 @@ public:
     /// `selBefore` comes back untouched: restoring the selection is the view's
     /// business and ignoring it is always correct.
     History::Result undo() {
+        if (store_.exportInProgress()) return exportRefusal<History::Result>();
         if (atRoot()) {
             History::Result none;
             none.error = "Nothing to undo";
@@ -174,6 +177,7 @@ public:
     }
 
     History::Result redo() {
+        if (store_.exportInProgress()) return exportRefusal<History::Result>();
         auto r = History(store_).redo();
         if (r.ok) view_.refresh(store_, overrides());
         return r;
@@ -185,6 +189,7 @@ public:
 
     // The opening uses its durable history boundary. An empty head selects the original state.
     History::Result restoreHistoryHead(std::optional<std::int64_t> head, std::int64_t nowUtc) {
+        if (store_.exportInProgress()) return exportRefusal<History::Result>();
         auto result = History(store_).moveTo(head, nowUtc);
         if (result.ok && result.opsApplied != 0)
             view_.refresh(store_, overrides());
@@ -192,6 +197,7 @@ public:
     }
 
     History::Result revertSnapshot(std::int64_t id, std::int64_t nowUtc) {
+        if (store_.exportInProgress()) return exportRefusal<History::Result>();
         auto result = History(store_).revertToSnapshot(id, nowUtc);
         if (result.ok && result.opsApplied != 0)
             view_.refresh(store_, overrides());
@@ -205,6 +211,7 @@ public:
     /// `txnId` 0 is the history's retained root: every step on the current
     /// line undone, down to the protected root where there is one.
     History::Result restore(std::int64_t txnId) {
+        if (store_.exportInProgress()) return exportRefusal<History::Result>();
         History history(store_);
         History::Result last;
         if (txnId == 0) {
@@ -285,8 +292,8 @@ public:
     /// What the undo and redo menu items show and whether they are enabled.
     /// Passed through rather than wrapped: `History::Step::label` is already
     /// "what the undo menu shows".
-    [[nodiscard]] bool canUndo() const { return nextUndo().has_value(); }
-    [[nodiscard]] bool canRedo() const { return History(store_).canRedo(); }
+    [[nodiscard]] bool canUndo() const { return !store_.exportInProgress() && nextUndo().has_value(); }
+    [[nodiscard]] bool canRedo() const { return !store_.exportInProgress() && History(store_).canRedo(); }
     [[nodiscard]] std::optional<History::Step> nextUndo() const {
         auto step = History(store_).nextUndo();
         return step && isRoot(*step) ? std::nullopt : step;
@@ -316,6 +323,7 @@ public:
             return none;
         }
         if (requests.size() == 1) return submit(std::move(requests.front()));
+        if (store_.exportInProgress()) return exportRefusal<SubmitResult>();
         for (auto& r : requests) stamp(r);
         if (auto gesture = notes::commitScalarGesture(store_, requests)) return run(std::move(*gesture));
         return run(OpJournal(store_).commit(std::span<const OpRequest>(requests)));
@@ -347,6 +355,7 @@ public:
                  std::is_invocable_r_v<CommitResult, Helper&, Store&, Prepared&, Actor>
     SubmitResult commitPrepared(Prepared prepared, Helper helper,
                                 std::optional<OpRequest> appended = std::nullopt) {
+        if (store_.exportInProgress()) return exportRefusal<SubmitResult>();
         for (auto& r : prepared.requests) stamp(r);
         if (appended) {
             stamp(*appended);
@@ -376,6 +385,7 @@ public:
     template <class Helper>
         requires std::is_invocable_r_v<CommitResult, Helper&, Store&, Actor>
     SubmitResult commitPrepared(std::vector<OpRequest>& requests, Helper helper) {
+        if (store_.exportInProgress()) return exportRefusal<SubmitResult>();
         for (auto& r : requests) stamp(r);
         return run(helper(store_, actor_));
     }
@@ -389,6 +399,7 @@ public:
     template <class Helper>
         requires std::is_invocable_r_v<CommitResult, Helper&, Store&, Actor>
     SubmitResult commitPrepared(Helper helper) {
+        if (store_.exportInProgress()) return exportRefusal<SubmitResult>();
         return run(helper(store_, actor_));
     }
 
@@ -400,6 +411,12 @@ public:
     Store& store() noexcept { return store_; }
 
 private:
+    template <class Result> static Result exportRefusal() {
+        Result refused;
+        refused.error = kExportEditRefusal;
+        return refused;
+    }
+
     /// Fills in who is acting, without overwriting a caller that said so. A UI
     /// component should not have to name the actor on every edit, and an agent
     /// submitting through its own submitter must not be relabelled User.

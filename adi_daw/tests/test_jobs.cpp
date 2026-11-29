@@ -69,9 +69,8 @@ void ownershipAndTransitions() {
     check(runningCancel && runningCancel->state == JobState::Running &&
               runningCancel->cancelRequested && callbackRan && stop->stop_requested(),
           "running cancellation posts a cooperative stop outside the book lock");
-    bool calledPublisher = false;
-    const auto stopped = book.complete(render->id, {}, [&] { calledPublisher = true; return true; });
-    check(stopped && stopped->state == JobState::Cancelled && !calledPublisher &&
+    const auto stopped = book.complete(render->id);
+    check(stopped && stopped->state == JobState::Cancelled &&
               !book.progress(render->id, 1.0) && !book.fail(render->id, "too late"),
           "the worker settles a cancelled job without publishing and its terminal status stands");
 }
@@ -105,16 +104,23 @@ void revisionPolicies() {
     };
     int publications = 0;
     const auto publish = [&] { ++publications; return true; };
-    const auto late = book.complete(stale->id, matches, publish);
+    check(!book.complete(stale->id) && !book.accept("owner", stale->id, matches, publish),
+          "a running committing job cannot publish before review");
+    const auto late = book.offer(stale->id, matches);
     check(late && late->state == JobState::Failed && late->conflict && publications == 0,
           "a changed declared input fails with conflict before publication");
-    const auto ready = book.complete(current->id, matches, publish);
+    const auto offered = book.offer(current->id, matches);
+    check(offered && offered->state == JobState::AwaitingReview && offered->progress == 1.0 && publications == 0 &&
+              !book.accept("someone-else", current->id, matches, publish),
+          "a ready result waits for the owning user's decision");
+    const auto ready = book.accept("owner", current->id, matches, publish);
     check(ready && ready->state == JobState::Completed && ready->progress == 1.0 &&
               unrelated == 1 && publications == 1,
           "an unrelated edit leaves the current input set eligible to publish");
-    const auto rendered = book.complete(render->id, [](const JobReadSet&) { return false; }, publish);
-    check(rendered && rendered->state == JobState::Completed && publications == 2,
-          "a render uses CheckAtStartOnly and skips the completion read check");
+    check(!book.accept("owner", current->id, matches, publish), "acceptance publishes at most once");
+    const auto rendered = book.complete(render->id);
+    check(rendered && rendered->state == JobState::Completed && publications == 1,
+          "a render uses CheckAtStartOnly and finishes without a project publication");
 }
 
 void completionSafePoint() {
@@ -131,14 +137,17 @@ void completionSafePoint() {
     check(checkingStop && publishingStop && renderStop, "completion fixtures are running");
     if (!checkingStop || !publishingStop || !renderStop) return;
 
+    const auto matches = [](const JobReadSet&) { return true; };
+    check(book.offer(checking->id, matches).has_value() && book.offer(publishing->id, matches).has_value(),
+          "committing jobs are ready for review before deciding");
     bool wrote = false;
-    const auto cancelled = book.complete(checking->id, [&](const JobReadSet&) {
+    const auto cancelled = book.accept("owner", checking->id, [&](const JobReadSet&) {
         check(book.cancel("owner", checking->id).has_value(), "cancel can reach a job during its input check");
         return true;
     }, [&] { wrote = true; return true; });
     check(cancelled && cancelled->state == JobState::Cancelled && !wrote && checkingStop->stop_requested(),
           "cancel wins until the publication safe point");
-    const auto finished = book.complete(publishing->id, [](const JobReadSet&) { return true; }, [&] {
+    const auto finished = book.accept("owner", publishing->id, matches, [&] {
         const auto late = book.cancel("owner", publishing->id);
         return late && !late->cancelRequested && !publishingStop->stop_requested();
     });
@@ -153,7 +162,7 @@ void completionSafePoint() {
     auto pollRight = std::async(std::launch::async, [&] { return book.poll("owner"); });
     const auto left = pollLeft.get();
     const auto right = pollRight.get();
-    check(left.size() + right.size() == 11 && (left.empty() || right.empty()),
+    check(left.size() + right.size() == 13 && (left.empty() || right.empty()),
           "concurrent polls hand each queued event to exactly one poll");
 }
 
@@ -167,24 +176,31 @@ void stopAgentJobs() {
     const auto agent = enqueue(JobOwnership::Agent, "agent");
     const auto foundry = enqueue(JobOwnership::Foundry, "foundry");
     const auto ordinary = book.enqueue("ordinary", {"render", "project"});
-    const auto publishing = enqueue(JobOwnership::Agent, "agent");
-    check(queued && agent && foundry && ordinary && publishing, "the assorted job owners are registered");
-    if (!queued || !agent || !foundry || !ordinary || !publishing) return;
+    const auto publishing = book.enqueue("agent", {"stems", "project", JobRevisionPolicy::StableUntilCompletion,
+                                                 JobOwnership::Agent});
+    const auto reviewing = book.enqueue("agent", {"stems", "project", JobRevisionPolicy::StableUntilCompletion,
+                                                JobOwnership::Agent});
+    check(queued && agent && foundry && ordinary && publishing && reviewing, "the assorted job owners are registered");
+    if (!queued || !agent || !foundry || !ordinary || !publishing || !reviewing) return;
 
     const auto agentStop = book.start(agent->id);
     const auto foundryStop = book.start(foundry->id);
     const auto ordinaryStop = book.start(ordinary->id);
-    const auto publishingStop = book.start(publishing->id);
+    const JobReadSet reviewReads{{"clip", "1"}};
+    const auto publishingStop = book.start(publishing->id, reviewReads);
     check(agentStop && foundryStop && ordinaryStop && publishingStop, "the workers have their own stop tokens");
     if (!agentStop || !foundryStop || !ordinaryStop || !publishingStop) return;
+    const auto matches = [](const JobReadSet&) { return true; };
+    check(book.offer(publishing->id, matches) && book.start(reviewing->id, reviewReads) && book.offer(reviewing->id, matches),
+          "the agent's completed proposals are awaiting review");
 
     bool callbackRan = false;
     std::stop_callback callback(*agentStop, [&] {
         const auto status = book.get("agent", agent->id);
         callbackRan = status && status->cancelRequested;
     });
-    const auto admitted = book.complete(publishing->id, {}, [&] {
-        check(book.stopAgentJobs() == 3, "Stop counts the one queued and two stoppable running jobs");
+    const auto admitted = book.accept("agent", publishing->id, matches, [&] {
+        check(book.stopAgentJobs() == 4, "Stop counts pending, running and awaiting-review jobs");
         return !publishingStop->stop_requested();
     });
     check(admitted && admitted->state == JobState::Completed,
@@ -192,6 +208,10 @@ void stopAgentJobs() {
     const auto queuedStatus = book.get("agent", queued->id);
     check(queuedStatus && queuedStatus->state == JobState::Cancelled && !book.start(queued->id),
           "the queued agent job is cancelled immediately and cannot start");
+    const auto reviewStatus = book.get("agent", reviewing->id);
+    check(reviewStatus && reviewStatus->state == JobState::Cancelled &&
+              !book.accept("agent", reviewing->id, matches, [] { return true; }),
+          "Stop discards an unaccepted proposal");
     check(agentStop->stop_requested() && foundryStop->stop_requested() && callbackRan,
           "running Agent and Foundry jobs get cooperative stop callbacks outside the book lock");
     check(!ordinaryStop->stop_requested() && book.enqueue("ordinary", {"render", "project"}),

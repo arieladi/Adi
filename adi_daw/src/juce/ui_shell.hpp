@@ -442,6 +442,8 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     void finishExport(std::string message, std::filesystem::path output = {});
     juce::TextButton showExportedFile{"Show File"};
     std::function<void(const std::filesystem::path &)> revealExportedFile;
+    void setTrackRenderProgress(juce::String text, bool canCancel);
+    juce::TextButton cancelTrackRender{"Cancel"};
     juce::Rectangle<float> clipViewFrame() const;
     juce::Rectangle<int> secondField() const noexcept { return {getWidth() - 376, 8, 206, 22}; }
     // Live 12's arrow beside the Mixer View Control: its options menu (manual 18.1).
@@ -461,6 +463,7 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     std::optional<int> exportPercent_;
     juce::String exportProgressText_;
     std::filesystem::path exportedFile_;
+    juce::String trackRenderProgress_;
 };
 // The browser's inner edge follows it from one side of the window to the other.
 class BrowserResizer final : public juce::Component {
