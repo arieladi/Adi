@@ -93,6 +93,20 @@ public:
         registerControlMethods(service, context);
     }
 
+    ProposalCard reviewCard(QueuedProposalSummary summary) const {
+        ProposalCard card;
+        card.id = std::move(summary.id);
+        card.request = std::move(summary.request);
+        card.fromAdiAgent = summary.credential == agentCredential;
+        card.client = card.fromAdiAgent ? std::string("ADI agent") : std::move(summary.clientLabel);
+        card.origin = summary.origin;
+        card.whyWaits = summary.reviewReasons.empty() ? std::vector<std::string>{"tier"}
+                                                     : std::move(summary.reviewReasons);
+        card.changeCount = summary.changeCount;
+        card.freshness = live->freshness(summary.baseHead);
+        return card;
+    }
+
     void ask(ConsentRequest question) {
         std::lock_guard lock(questionMutex);
         if (questions.size() < 64) questions.push_back(std::move(question));
@@ -423,30 +437,28 @@ std::optional<std::vector<AgentLogEntry>> AppControl::agentHistory(
     return impl_->history.read(active->projectUuid(), afterSequence, maximum);
 }
 
+std::vector<std::string> AppControl::reviewIds(std::string_view project) const {
+    if (!impl_->live || impl_->live->handle() != project) return {};
+    impl_->queue.expire(impl_->service.now());
+    return impl_->queue.reviewIds(*impl_->live);
+}
+
 std::vector<ProposalCard> AppControl::reviewCards(std::string_view project) const {
+    if (!impl_->live || impl_->live->handle() != project) return {};
+    impl_->queue.expire(impl_->service.now());
+    auto summaries = impl_->queue.reviewSummaries(*impl_->live);
     std::vector<ProposalCard> cards;
-    const auto bound = impl_->projects.find(project);
-    if (!bound) return cards;
-    for (const auto& entry : proposals()) {
-        const auto attached = entry.projectAccess.lock();
-        if (attached != bound) continue;
-        ProposalCard card;
-        card.id = entry.id;
-        card.request = entry.changeset.request;
-        card.fromAdiAgent = entry.credential == impl_->agentCredential;
-        card.client = card.fromAdiAgent ? std::string("ADI agent") : entry.clientLabel;
-        card.origin = entry.origin;
-        card.whyWaits = entry.reviewReasons.empty() ? std::vector<std::string>{"tier"} : entry.reviewReasons;
-        card.changeCount = entry.changeset.ops.size();
-        if (const auto changes = entry.proposal.find("changes"); changes != entry.proposal.end())
-            card.changes = *changes;
-        card.changesTruncated = entry.proposal.value("changesTruncated", false);
-        if (const auto diff = entry.proposal.find("diff"); diff != entry.proposal.end() && diff->is_string())
-            card.diff = diff->get_ref<const std::string&>();
-        card.freshness = attached->freshness(entry.changeset.baseHead);
-        cards.push_back(std::move(card));
-    }
+    cards.reserve(summaries.size());
+    for (auto& summary : summaries) cards.push_back(impl_->reviewCard(std::move(summary)));
     return cards;
+}
+
+std::optional<ProposalReview> AppControl::reviewDetails(std::string_view project, std::string_view id) const {
+    if (!impl_->live || impl_->live->handle() != project) return std::nullopt;
+    impl_->queue.expire(impl_->service.now());
+    auto details = impl_->queue.reviewDetails(*impl_->live, id);
+    if (!details) return std::nullopt;
+    return ProposalReview{impl_->reviewCard(std::move(details->summary)), std::move(details->preview)};
 }
 
 AgentRunResult AppControl::askAgain(const AgentLaunch& launch, std::string_view id) {

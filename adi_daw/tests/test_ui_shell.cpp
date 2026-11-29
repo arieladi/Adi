@@ -4411,6 +4411,59 @@ void browserAgentMode(AppCommands &commands, const std::filesystem::path &dir) {
     check(reopened->browser.agentChosen() && reopened->browserArea().getWidth() == 462,
           "the AI width is remembered after reopening the window, independently of entering AI");
 }
+void agentProposalWindow(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "agent-proposal-window.adi", true, {}, error);
+    check(document != nullptr, "AGT-05: a project for the floating proposal view");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands,
+                          document->views(), document->sessionState(), "agent-proposal-window");
+    root.setSize(1280, 880);
+    FloatingHost host(root, commands, document->views(), document->view(), [](std::int64_t) { return true; }, false);
+    using Card = BrowserPanel::AgentCard;
+    Card card{"proposal", "Tighten the drums", 2, Card::Moved::No, 0, true};
+    const juce::String details{"Rename\nBefore  Kick\nAfter   Tight kick\n\nMove note\nBefore  0\nAfter   1"};
+    std::vector<std::pair<std::string, bool>> decisions;
+    bool acceptDecision = false;
+    const auto decide = [&](const std::string &id, bool approve) {
+        decisions.emplace_back(id, approve);
+        return acceptDecision;
+    };
+    root.browser.setAgentMode({false, {}, {card}});
+    const auto &labels = root.browser.sidebar();
+    const auto aiLabel = std::ranges::find_if(labels, [](const auto &entry) { return entry.name == "AI"; });
+    check(aiLabel != labels.end(), "AGT-05: a waiting proposal exposes the AI label");
+    if (aiLabel == labels.end()) return;
+    root.browser.choose(static_cast<int>(aiLabel - labels.begin()));
+    root.browser.onOpenCardList = [&](const std::string &id) {
+        check(id == card.id && showAgentProposal(host, card, details, decide), "AGT-05: Open list opens its own window");
+    };
+    check(root.browser.pressAgentButton(0, BrowserPanel::CardButton::OpenList), "AGT-05: the card opens its full list");
+    auto *pane = host.content(kAgentProposalWindow);
+    check(pane && host.count() == 1 && host.shown(kAgentProposalWindow), "AGT-05: one project-owned window");
+    if (!pane) return;
+    auto *changes = dynamic_cast<juce::TextEditor *>(pane->findChildWithID("changes"));
+    auto *apply = dynamic_cast<juce::TextButton *>(pane->findChildWithID("apply"));
+    auto *reject = dynamic_cast<juce::TextButton *>(pane->findChildWithID("reject"));
+    check(changes && changes->getText() == details && apply && reject,
+          "AGT-05: both changes and their before and after values are in the review window");
+    if (!apply || !reject) return;
+    apply->onClick();
+    check(decisions == std::vector<std::pair<std::string, bool>>{{card.id, true}} && host.shown(kAgentProposalWindow),
+          "AGT-05: a refused Apply keeps the current proposal open");
+    card.moved = Card::Moved::Behind;
+    card.steps = 1;
+    syncAgentProposal(host, std::span{&card, 1});
+    apply->onClick();
+    check(!apply->isEnabled() && reject->isEnabled() && decisions.size() == 1,
+          "AGT-05: moving the head disables Apply in the floating window");
+    acceptDecision = true;
+    reject->onClick();
+    check(decisions.size() == 2 && decisions.back() == std::pair{card.id, false} && !host.shown(kAgentProposalWindow),
+          "AGT-05: Reject forwards its exact proposal and closes on success");
+    host.collect();
+    check(!host.contains(kAgentProposalWindow), "AGT-05: the application can collect the closed review window");
+}
 void browserEdgeResize(AppCommands &commands, const std::filesystem::path &dir) {
     std::string why;
     const auto document = ProjectDocument::open(dir / "browser-width.adi", true, {}, why);
@@ -35373,6 +35426,7 @@ int main(int argc, char **argv) {
     trace("deviceOutputMeters", [&] { deviceOutputMeters(commands, temp.path()); });
     trace("browserSidebarScroll", [&] { browserSidebarScroll(commands, temp.path()); });
     trace("browserAgentMode", [&] { browserAgentMode(commands, temp.path()); });
+    trace("agentProposalWindow", [&] { agentProposalWindow(commands, temp.path()); });
     trace("browserEdgeResize", [&] { browserEdgeResize(commands, temp.path()); });
     trace("splitAndRangeEdits", [&] { splitAndRangeEdits(commands, settings, temp.path()); });
     trace("deleteArrangementSelection", [&] { deleteArrangementSelection(commands, temp.path()); });
