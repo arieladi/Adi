@@ -2796,6 +2796,144 @@ void captureDuringAutomation(const std::filesystem::path &dir) {
     }
 }
 
+// The Undo review's "suspected 2": one Arrangement Record of an audio take with
+// automation armed, while two plug-in knobs are touched (one released during the
+// take, one still held at Stop). This counts what the recording leaves in the
+// Undo list and proves every step by ADR-0269's method: the stored rows at each
+// step on the way down by Undo are the rows found again on the way up by Redo,
+// and Undo of them all leaves no clip, lane or stream the recording made. By
+// reading, `closeAutomationWrites` commits one step per touched parameter and
+// the take lands after them, so the count today is three: the take, then one
+// "Record Automation" step per knob. Whether Live makes one step of a whole
+// recording is not read here; the review log asks the director.
+void recordedAutomationSteps(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "automation-steps.adi", true, test::knobsLoader("7"), error);
+    check(doc != nullptr, "recorded steps: a project");
+    if (!doc)
+        return;
+    doc->prepare(48000, 64);
+    auto &db = doc->store().db();
+    const auto next = [&](const char *table) {
+        return db.execAndGet(std::string("SELECT coalesce(max(id),0)+1 FROM ") + table).getInt64();
+    };
+    const auto ref = next("plugin_refs"), chain = next("device_chains"), first = next("devices"), second = first + 1;
+    db.exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(" + std::to_string(ref) + ",'vst3','" +
+            test::kKnobsUid + "','UI knobs')");
+    std::vector<OpRequest> make(3);
+    make[0].opType = "chain.create";
+    make[0].payload = {{"id", chain}, {"track", 2}, {"ord", 0}, {"name", "Devices"}};
+    make[1].opType = "device.insert";
+    make[1].payload = {{"id", first}, {"chain", chain}, {"ord", 0}, {"ref", ref}, {"name", "UI knobs"}, {"latency", 0}};
+    make[2].opType = "device.insert";
+    make[2].payload = {{"id", second}, {"chain", chain}, {"ord", 1}, {"ref", ref}, {"name", "UI knobs 2"}, {"latency", 0}};
+    OpRequest arm;
+    arm.opType = "track.setArm";
+    arm.payload = {{"id", 4}, {"armed", true}};
+    check(doc->ops().submit(make).ok && doc->synchronise() && doc->ops().submit(arm).ok && doc->synchronise(),
+          "recorded steps: two hosted devices and an armed audio track");
+    doc->setInputChannels(1);
+    doc->setAutomationArmed(true);
+    // Every stored row but the content stores (media and plug-in states stay as
+    // content after an Undo, ADR-0038).
+    const auto rowsNow = [&] {
+        const auto text = digestProject(doc->store()).text;
+        std::string kept;
+        bool content = false;
+        std::size_t at = 0;
+        while (at < text.size()) {
+            const auto end = text.find('\n', at);
+            const auto line = text.substr(at, end == std::string::npos ? std::string::npos : end - at + 1);
+            at = end == std::string::npos ? text.size() : end + 1;
+            if (!line.empty() && line.front() == '[')
+                content = line.rfind("[state_blobs]", 0) == 0 || line.rfind("[media_files]", 0) == 0;
+            if (!content)
+                kept += line;
+        }
+        return kept;
+    };
+    const auto count = [&](const char *table) {
+        return db.execAndGet(std::string("SELECT count(*) FROM ") + table).getInt();
+    };
+    const auto head = [&] { return History(doc->store()).head(); };
+    const auto before = head();
+    const auto clips = count("clips"), lanes = count("automation_lanes"), streams = count("automation_data");
+
+    std::array<float, 64> in{}, l{}, r{};
+    const float *inputs[]{in.data()};
+    float *outputs[]{l.data(), r.data()};
+    engine::AudioIo io;
+    io.in = inputs;
+    io.numIn = 1;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+    std::int64_t stream = 0;
+    const auto block = [&](int blocks) {
+        for (int b = 0; b < blocks; ++b) {
+            for (int i = 0; i < 64; ++i)
+                in[static_cast<std::size_t>(i)] = static_cast<float>((stream + i) % 13) / 32.f - .2f;
+            io.streamTimeSamples = stream;
+            doc->process(io);
+            stream += 64;
+        }
+    };
+    check(doc->startRecording(0, 1, false) && doc->recording(), "recorded steps: Arrangement Record starts");
+    block(4);
+    using Event = engine::ParamEventKind;
+    const bool touched = doc->parameterGesture(first, "7", Event::Begin, .5) &&
+                         doc->parameterGesture(first, "7", Event::Value, .7);
+    block(2);
+    const bool released = doc->parameterGesture(first, "7", Event::End, .7);
+    const bool held = doc->parameterGesture(second, "7", Event::Begin, .5) &&
+                      doc->parameterGesture(second, "7", Event::Value, .3);
+    block(4);
+    check(touched && released && held, "recorded steps: one knob touched and released, another still held");
+    doc->stopRecording();
+    std::optional<ui::ProjectDocument::TakeLanded> landed;
+    for (int i = 0; i < 5000 && !landed; ++i) {
+        block(1);
+        doc->tick(i);
+        landed = doc->takeLanded();
+        if (!landed)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(landed && landed->ok && landed->clips.size() == 1 && count("clips") == clips + 1 &&
+              db.execAndGet("SELECT count(*) FROM automation_lanes WHERE owner_kind='device' AND owner_id IN (" +
+                            std::to_string(first) + "," + std::to_string(second) + ")").getInt() == 2,
+          "recorded steps: the take lands, and both knobs have an envelope");
+    if (!landed || !landed->ok)
+        return;
+
+    // Down by Undo to the head before Record, remembering each step.
+    std::vector<std::string> down, labels;
+    while (head() != before && down.size() < 10) {
+        const auto step = doc->ops().nextUndo();
+        labels.push_back(step ? step->label : std::string("(none)"));
+        down.push_back(rowsNow());
+        const bool undone = doc->ops().undo().ok && doc->synchronise();
+        doc->tick(1);
+        if (!undone)
+            break;
+    }
+    check(head() == before && count("clips") == clips && count("automation_lanes") == lanes &&
+              count("automation_data") == streams,
+          "recorded steps: Undo of every step leaves no clip, lane or stream the recording made");
+    check(down.size() == 3 && labels[0] != "Record Automation" && labels[1] == "Record Automation" &&
+              labels[2] == "Record Automation",
+          ("recorded steps: proved, one recording is three Undo steps (the take, then one per touched knob); "
+           "found " + std::to_string(down.size())).c_str());
+    // Up by Redo: each step finds the rows it had on the way down.
+    bool exact = true;
+    for (std::size_t i = down.size(); i-- > 0;) {
+        exact = exact && doc->ops().redo().ok && doc->synchronise();
+        doc->tick(1);
+        exact = exact && rowsNow() == down[i];
+    }
+    check(exact, "recorded steps: every Redo finds the rows that step had, row for row");
+    doc->release();
+}
+
 void arrangementAutomation(const std::filesystem::path &dir) {
     std::string error;
     auto doc=ui::ProjectDocument::open(dir/"automation-record.adi",true,test::knobsLoader("7"),error);
@@ -7061,6 +7199,10 @@ int main(int argc, char **argv) {
     {
         test::TempDirectory stateStepDir("ui_document", "state-step");
         hostedStateStepBeforeRemoveAndCopy(stateStepDir.path());
+    }
+    {
+        test::TempDirectory recordedStepsDir("ui_document", "recorded-steps");
+        recordedAutomationSteps(recordedStepsDir.path());
     }
     deviceDefaultPresets(temp.path());
     mixSurfacePublication(temp.path() / "mix-surface.adi");
