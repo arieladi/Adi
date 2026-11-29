@@ -12,6 +12,8 @@
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 
+#include <SQLiteCpp/SQLiteCpp.h>
+
 #include <array>
 #include <atomic>
 #include <chrono>

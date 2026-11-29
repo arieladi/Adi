@@ -17,6 +17,8 @@
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 
+#include <SQLiteCpp/SQLiteCpp.h>
+
 #include <algorithm>
 #include <array>
 #include <cstdio>
