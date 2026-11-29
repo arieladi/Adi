@@ -581,6 +581,84 @@ void clipEnvelopeHeldLoopHalfFrame() {
     }
 }
 
+void clipEnvelopeMixedStepHalfFrame() {
+    constexpr auto rate = 44'100;
+    constexpr std::int64_t originFrame = 22'050, localTie = 134'992, first = 23'083, lap = 2065;
+    static_assert(2*localTie*rate==(2*(first-originFrame)-1)*kQuarter);
+    static_assert(2*localTie*rate==lap*kQuarter);
+    for (const auto neighbor : {-1,0,1}) {
+        const auto tick = localTie+neighbor;
+        const auto at = first-(neighbor<0 ? 1 : 0);
+        const test::TempDirectory scratch("automation","clip-mixed-step");
+        const auto path = scratch.path()/"mixed.adi";
+        StoreError error{};
+        auto store = Store::createEmpty(path,error);
+        if (!store) throw std::runtime_error("create the mixed-step clip envelope project");
+        auto& db=store->db();
+        db.exec("DELETE FROM tempo_map;"
+                "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0),(5765760,60,0);"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'midi','Knot',0),"
+                "(2,'midi','Start',1),(3,'midi','End',2),(4,'midi','Wrap',3),(5,'midi','Recurring knot',4)");
+        {
+            SQLite::Statement lane(db,"INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain,default_value)"
+                                      " VALUES(?,'track',?,'volume',0,'real',0)");
+            SQLite::Statement clip(db,"INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks,"
+                                      "loop_enabled,loop_start_ticks,loop_len_ticks) VALUES(?,?,'midi',0,?,?,?,0,?)");
+            const auto add = [&](int id, std::int64_t begin, std::int64_t length, std::int64_t loop = 0) {
+                lane.bind(1,id); lane.bind(2,id); lane.exec(); lane.reset();
+                clip.bind(1,id); clip.bind(2,id); clip.bind(3,begin); clip.bind(4,length);
+                clip.bind(5,loop>0 ? 1 : 0);
+                if (loop>0) clip.bind(6,loop);
+                else clip.bind(6);
+                clip.exec(); clip.reset();
+            };
+            add(1,kQuarter,kQuarter);
+            add(2,kQuarter+tick,kQuarter);
+            add(3,kQuarter,tick);
+            add(4,kQuarter,kQuarter,tick);
+            add(5,kQuarter,kQuarter,2*localTie);
+        }
+        const auto flat = stream({pt(0,-6,0)},false);
+        const auto knot = stream({pt(0,0,0),pt(tick,-6,0)},false);
+        const auto middle = stream({pt(0,0,0),pt(localTie/2,-6,0)},false);
+        if (!store->putAutomationData(1,1,knot) || !store->putAutomationData(2,2,flat) ||
+            !store->putAutomationData(3,3,flat) || !store->putAutomationData(4,4,middle) ||
+            !store->putAutomationData(5,5,knot))
+            throw std::runtime_error("save the mixed-step envelope boundaries and recurring points");
+        if (!store->close()) throw std::runtime_error("close the mixed-step clip envelope project");
+        store.reset();
+        store=Store::open(path,error);
+        if (!store) throw std::runtime_error("reopen the mixed-step clip envelope project");
+
+        const auto program = compileAutomation(rows::readModel(*store),rate);
+        const auto* one = program->lane(1);
+        const auto* start = program->lane(2);
+        const auto* end = program->lane(3);
+        const auto* wrap = program->lane(4);
+        const auto* repeating = program->lane(5);
+        if (!one || !start || !end || !wrap || !repeating || !program->problems().empty())
+            throw std::runtime_error("compile the reopened mixed-step envelopes");
+        const auto change = [&](const auto& lane) { return automationBoundaryAfter(lane,at-2); };
+        const auto held = [](const auto& lane,std::int64_t sample) { return heldValueAt(lane,sample,0); };
+        std::printf("Mixed-step envelope tick %lld: knot %lld start %lld end %lld wrap %lld repeated knot %lld expected %lld\n",
+            static_cast<long long>(kQuarter+tick),static_cast<long long>(change(*one)),static_cast<long long>(change(*start)),
+            static_cast<long long>(change(*end)),static_cast<long long>(change(*wrap)),
+            static_cast<long long>(change(*repeating)),static_cast<long long>(at));
+        check(change(*one)==at && held(*one,at-1)==0 && held(*one,at)==-6,
+              "the reopened musical knot publishes its held value at the exact mixed-step sample");
+        check(change(*start)==at && held(*start,at-1)==0 && held(*start,at)==-6,
+              "the reopened clip envelope starts on the exact mixed-step sample");
+        check(change(*end)==at && held(*end,at-1)==-6 && held(*end,at)==0,
+              "the reopened clip envelope gives up its exclusive mixed-step end");
+        check(change(*wrap)==at && held(*wrap,at-1)==-6 && held(*wrap,at)==0,
+              "the reopened looping envelope resets its value at the exact mixed-step wrap");
+        check(change(*repeating)==at && held(*repeating,at-1)==0 && held(*repeating,at)==-6 &&
+              automationBoundaryAfter(*repeating,originFrame+lap)==at+lap &&
+              held(*repeating,at+lap-1)==0 && held(*repeating,at+lap)==-6,
+              "the reopened musical envelope publishes the exact mixed-step knot on both laps");
+    }
+}
+
 void clipEnvelopeFractionalTempoLoop() {
     constexpr double rate=48000.0, firstBpm=.005, lastBpm=.025, delta=lastBpm-firstBpm;
     constexpr double timePerTick=60.0/static_cast<double>(kQuarter);
@@ -717,20 +795,26 @@ void concurrent() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
-        placement();
-        savedMusicalHalfFrame();
-        evaluation();
-        refusals();
-        notPlayedYet();
-        throughTheStore();
-        clipClockBeforeLateTempo();
-        clipEnvelopeHeldHalfFrame();
-        clipEnvelopeHeldLoopHalfFrame();
-        clipEnvelopeFractionalTempoLoop();
-        concurrent();
+        const auto mixedOnly = argc==2 && std::string(argv[1])=="--mixed-clip-only";
+        if (mixedOnly) {
+            clipEnvelopeMixedStepHalfFrame();
+        } else {
+            placement();
+            savedMusicalHalfFrame();
+            evaluation();
+            refusals();
+            notPlayedYet();
+            throughTheStore();
+            clipClockBeforeLateTempo();
+            clipEnvelopeHeldHalfFrame();
+            clipEnvelopeHeldLoopHalfFrame();
+            clipEnvelopeMixedStepHalfFrame();
+            clipEnvelopeFractionalTempoLoop();
+            concurrent();
+        }
     } catch (const std::exception& ex) {
         check(false, std::string("unexpected exception: ") + ex.what());
     }
