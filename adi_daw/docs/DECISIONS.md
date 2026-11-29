@@ -21639,6 +21639,40 @@ choices of that day; his own words are quoted where he added to them.
       its own". It has: ADR-0257 d7 and the intake's step D3, hundreds of parts. ADR-0268's sentence is
       wrong and is struck by this one.
 
+### Win's readings, what is not confirmed, and what is still open
+
+The audit the director ordered on 29 November laid his own words beside this entry. Three kinds of
+thing in it are not his word, and are marked so that nobody takes them for it.
+
+20. **Taken from his panel's answers without a letter of his, and already in the seats' prompts.** His to
+    strike. Fades: while a fade is dragged every clip that will change shows it, with a count, and Escape
+    cancels; where no audio lies beyond a clip's edge ADI says why no crossfade can be made. The clip's
+    curve: a clip with an edited curve carries a small badge. Warp: a mode too heavy to play is frozen or
+    rendered. The agent: several proposals are heard in a few synchronised slots matched in loudness; its
+    own words are short; it never deletes a thing because it looks unused. The rules of d7, d9, d12 and
+    d14 that carry no letter are of the same kind.
+21. **Not confirmed in his own words.**
+    - *Shift (d2).* He asked twice that a setting decide what Shift does, answered "P a" to win's choice
+      that it always means graded, then asked "what we decided in the end?". Win explained and offered
+      "P b"; he went on to the next thing without a letter. It is put to him once more before it is built.
+    - *"Show in folder" (d10).* His words were "if there is shown in browser i think we then don't need
+      the shown in folder no need twice the same". Win read: one button, in the Status Bar. He may have
+      meant showing the file in ADI's Browser. He was asked and did not answer that point.
+    - *Freeze and Arm (ADR-0272 d6).* He leaned to the other choice ("B sounds like more better no ?"),
+      win argued for "a", and he answered "F a". That freezing un-arms a track is win's proposal that he
+      took by a letter.
+    - *ADR-0272 d7.* That the Mix View's Audition, Unity, Delta and Solo become listening-only was win's
+      own step, told to him as done; it is not part of his "G".
+22. **Asked of him and not answered.** Each is a row of `docs/DEFERRED.md` until he answers: how the clip's
+    curve is shown (a button on the clip or a key, always or only when asked) and whether Session View's
+    clips have it (DF-W67); an album made of several separate songs on one album timeline (DF-W68); the one
+    sentence that says what the agent is, offered from his panel (DF-C10).
+
+**The plan does not yet say what these entries decide.** `docs/PLAN.md` still places the clip's volume
+curve (AU-07) and take lanes (CT-01 to CT-05) late, and has no rows for the fade system, the Export
+page's advanced side, the Foundry or the rows drafted from the three devices' lists. Bringing the plan up
+to ADR-0257 through this entry is owed by win and is the next records work.
+
 ### Amendments, in one place
 
 | Entry | What this entry does to it |
@@ -21650,5 +21684,6 @@ choices of that day; his own words are quoted where he added to them.
 | ADR-0268 | its sentence on the several-hundred-channel idea is struck (d19) |
 | ADR-0257 d7 to d10 | stand; the Foundry starts (d19) |
 | ADR-0243 | the Export page and the fade system are settled from their sheets (d1 to d10) |
+| `docs/DEFERRED.md` | DF-W67, DF-W68, DF-C10 |
 | `collab/README.md` | ADR 0273 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0274 |
