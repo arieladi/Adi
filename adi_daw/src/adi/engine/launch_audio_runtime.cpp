@@ -1716,8 +1716,7 @@ void LaunchAudioRuntime::begin(LaunchAudioDriver& driver, LaunchBlock block,
             const auto stableClock = !call.runtime.beforeClock_ && !call.arrangementLoop;
             const auto fixedScheduled = scheduled && stableClock;
             const auto scheduledOneShotFade = target.fade && nativeRepeat && fixedScheduled &&
-                target.loopEndTick <= target.loopStartTick && call.media->stored() &&
-                call.runtime.tracks_.size() == 1 && nativePages->player().isRePitch();
+                target.loopEndTick <= target.loopStartTick && call.media->stored() && nativePages->player().isRePitch();
             const auto canCarryFade = target.fade && (cueAdmission == LaunchCueAdmission::HeldRepeat || scheduledOneShotFade) &&
                 pcm->stereoOutput() && stableClock && call.offset == 0 && call.block.frames == call.frames &&
                 call.runtime.hasCarriedFadeCapacity(call.driver,*rendered);
