@@ -2453,6 +2453,109 @@ void builtinDeviceControls(const std::filesystem::path &dir) {
 #endif
 }
 
+void builtinEqPairedGesture(const std::filesystem::path &dir) {
+#if ADI_WITH_PD
+    using engine::ParameterPair;
+    using engine::ParameterPairEvent;
+    constexpr auto frequency = "13", gain = "14";
+    std::string error;
+    auto document = ui::ProjectDocument::open(dir / "eq-pair.adi", true, device::withBuiltinDevices(), error);
+    const bool inserted = document && document->insertBuiltin(std::string(kBuiltinEqUid), 4, {});
+    check(inserted, "DEV-36: insert a canonical EQ for a graph gesture");
+    if (!inserted) return;
+    const auto publication = document->parameterFeed().current();
+    const auto target = std::find_if(publication->begin(), publication->end(), [](const auto &entry) {
+        return entry.uid == kBuiltinEqUid && entry.available;
+    });
+    auto *runtime = target == publication->end() ? nullptr : document->session().instanceFor(target->id);
+    check(runtime != nullptr, "DEV-36: the graph gesture has a guarded EQ runtime");
+    if (!runtime) return;
+
+    const auto originalFrequency = runtime->getParam(frequency).normalized;
+    const auto originalGain = runtime->getParam(gain).normalized;
+    const ParameterPair stepped{{{frequency, .22}, {"12", .5}}};
+    const ParameterPair invalid{{{frequency, .22}, {gain, 1.25}}};
+    const ParameterPair duplicate{{{frequency, .22}, {frequency, .4}}};
+    check(!runtime->supportsParameterPair(stepped) && !runtime->supportsParameterPair(duplicate) &&
+              !runtime->setParameterPair(stepped) && !runtime->setParameterPair(duplicate) &&
+              !runtime->setParameterPair(invalid) && runtime->getParam(frequency).normalized == originalFrequency &&
+              runtime->getParam(gain).normalized == originalGain,
+          "DEV-36: stepped, duplicate and invalid pair requests change neither EQ control");
+
+    const ParameterPair input{{{frequency, originalFrequency}, {gain, originalGain}}};
+    constexpr double draggedFrequency = .68, draggedGain = .81;
+    const ParameterPair dragged{{{frequency, draggedFrequency}, {gain, draggedGain}}};
+    std::shared_ptr<const gesture::OwnerToken> owner;
+    const auto sendGesture = [&](ParameterPairEvent event, const ParameterPair &values) {
+        return document->parameterPairGestureExpected(target->id, values, event, target->runtime, target->instance, owner);
+    };
+    const bool moved = sendGesture(ParameterPairEvent::Begin, input) && sendGesture(ParameterPairEvent::Value, dragged) &&
+                       sendGesture(ParameterPairEvent::End, dragged);
+    const auto valuesAre = [&](double expectedFrequency, double expectedGain) {
+        const auto *live = document->session().instanceFor(target->id);
+        return live && std::abs(live->getParam(frequency).normalized - expectedFrequency) < 1.e-6 &&
+               std::abs(live->getParam(gain).normalized - expectedGain) < 1.e-6;
+    };
+    check(moved && valuesAre(draggedFrequency, draggedGain), "DEV-36: dragging the EQ node takes both values");
+    if (!moved) return;
+    const auto undone = document->ops().undo();
+    document->tick(1);
+    check(undone.ok && valuesAre(originalFrequency, originalGain),
+          "DEV-36: one Undo restores both values of the EQ node");
+#else
+    (void)dir;
+#endif
+}
+
+void builtinEqNameOnReopen(const std::filesystem::path &dir) {
+#if ADI_WITH_PD
+    constexpr std::int64_t audioTrack = 4;
+    const auto file = dir / "legacy-eq-name.adi";
+    std::string error;
+    auto legacy = ui::ProjectDocument::open(file, true, {}, error);
+    check(legacy != nullptr, "DEV-36: create the legacy EQ project fixture");
+    if (!legacy) return;
+
+    const auto insert = [&](const std::string &name) {
+        auto prepared = prepareBuiltinInsert(legacy->store(), kBuiltinEqUid, audioTrack);
+        if (!prepared.ok) return std::int64_t{};
+        for (auto &request : prepared.requests) {
+            if (request.opType == "pluginRef.register") request.payload.at("row").at("name") = "EQ Eight";
+            if (request.opType == "device.insert") request.payload.at("name") = name;
+            request.label = "Insert EQ Eight";
+        }
+        return commitBuiltinInsert(legacy->store(), prepared).ok ? prepared.deviceId : std::int64_t{};
+    };
+    const auto legacyId = insert("EQ Eight");
+    const auto customId = insert("Bass EQ");
+    check(legacyId != 0 && customId != 0, "DEV-36: save old default and custom EQ names under the original UID");
+    if (!legacyId || !customId) return;
+    legacy.reset();
+
+    auto document = ui::ProjectDocument::open(file, false, device::withBuiltinDevices(), error);
+    check(document != nullptr, "DEV-36: reopen the legacy EQ project");
+    if (!document) return;
+    document->tick(0);
+    const auto publication = document->parameterFeed().current();
+    const auto shows = [&](std::int64_t id, std::string_view name) {
+        return std::ranges::any_of(*publication, [&](const auto &panel) {
+            return panel.id == id && panel.name == name && panel.uid == kBuiltinEqUid && panel.available && !panel.plugin;
+        });
+    };
+    check(shows(legacyId, "EQ"), "DEV-36: the reopened built-in uses its EQ title and existing identity");
+    check(shows(customId, "Bass EQ"), "DEV-36: the reopened built-in keeps its custom title");
+    check(document->store().db().execAndGet("SELECT count(*) FROM devices WHERE name='EQ Eight'").getInt() == 1 &&
+              document->store().db().execAndGet("SELECT count(*) FROM plugin_refs WHERE name='EQ Eight'").getInt() == 1,
+          "DEV-36: reopening leaves the saved legacy rows untouched");
+    check(document->insertBuiltin(std::string(kBuiltinEqUid), audioTrack, {}) &&
+              document->store().db().execAndGet("SELECT count(*) FROM devices WHERE name='EQ'").getInt() == 1 &&
+              document->ops().nextUndo() && document->ops().nextUndo()->label == "Insert EQ",
+          "DEV-36: a new insertion uses EQ and can reuse the saved reference");
+#else
+    (void)dir;
+#endif
+}
+
 void deviceDefaultPresets(const std::filesystem::path &dir) {
     constexpr auto utilityUid = "org.adidaw.builtin.utility";
     constexpr auto utilityGain = "11";
@@ -8498,6 +8601,8 @@ int main(int argc, char **argv) {
         pluginWindowStateUndo(pluginWindowStateDir.path());
     }
     builtinDeviceControls(temp.path());
+    builtinEqPairedGesture(temp.path());
+    builtinEqNameOnReopen(temp.path());
     deviceDefaultPresets(temp.path());
     mixSurfacePublication(temp.path() / "mix-surface.adi");
     capturedPluginState(temp.path());

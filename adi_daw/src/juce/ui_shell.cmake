@@ -112,9 +112,10 @@ if(ADI_WITH_JUCE)
     set_target_properties(adi_scope_skin PROPERTIES POSITION_INDEPENDENT_CODE ON)
     set(classic_widgets src/juce/smexoscope/widgets)
     target_sources(adi_ui_shell PRIVATE src/juce/ui_scope_classic.cpp
+        src/juce/ui_builtin_cards.cpp
         ${classic_widgets}/WaveDisplay.cpp ${classic_widgets}/TextElement.cpp
         ${classic_widgets}/MultiStateButton.cpp ${classic_widgets}/CustomKnob.cpp ${classic_widgets}/CustomSlider.cpp)
-    set_source_files_properties(src/juce/ui_scope_classic.cpp PROPERTIES
+    set_source_files_properties(src/juce/ui_scope_classic.cpp src/juce/ui_builtin_cards.cpp PROPERTIES
         COMPILE_OPTIONS "$<TARGET_PROPERTY:adi_warnings,INTERFACE_COMPILE_OPTIONS>")
     target_link_libraries(adi_ui_shell PRIVATE adi_scope_skin)
     target_link_libraries(adi_ui_shell PUBLIC adi_settings juce::juce_gui_basics juce::juce_gui_extra)

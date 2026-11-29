@@ -3,6 +3,7 @@
 #include "../src/juce/app_midi_ports.hpp"
 #include "../src/juce/builtin_host.hpp"
 #include "../src/juce/device_bridge.hpp"
+#include "../src/juce/pd_declarations.hpp"
 #include "../src/juce/ui_diagnostic_log.hpp"
 #include "../src/juce/ui_export.hpp"
 #include "../src/juce/ui_controls.hpp"
@@ -491,7 +492,7 @@ void arrangementRulerAndGrid(AppCommands &commands, const std::filesystem::path 
     }
 }
 // Live parity (ADR-0203 d5): Live 11's default set as the director's capture shows it
-// (collab/window/look-live11.md): four tracks, the fourth selected with EQ Eight and
+// (collab/window/look-live11.md): four tracks, the fourth selected with an EQ and
 // Auto Filter on it, at 1440 x 900 points. The golden is this scene; ADI_UI_PARITY
 // names a folder for a 2x render to lay beside the capture.
 void liveParity(AppCommands &commands, const std::filesystem::path &dir, bool write) {
@@ -522,7 +523,7 @@ void liveParity(AppCommands &commands, const std::filesystem::path &dir, bool wr
         double value;
     };
     const std::array<std::pair<const char *, std::vector<Knob>>, 2> devices{
-        {{"EQ Eight", {{"Freq", "10.0 Hz", 0}, {"Gain", "0.00 dB", .5}, {"Q", "0.71", .25}}},
+        {{"EQ", {{"Freq", "10.0 Hz", 0}, {"Gain", "0.00 dB", .5}, {"Q", "0.71", .25}}},
          {"Auto Filter",
           {{"Freq", "12.5 kHz", .9}, {"Res", "14 %", .14}, {"Attack", "6.00 ms", .2},
            {"Release", "200 ms", .5}, {"Amount", "0.00", 0}, {"Rate", "0.11 Hz", .1},
@@ -4101,6 +4102,149 @@ void mixerSendOverflow(AppCommands &commands, const std::filesystem::path &dir) 
     wheel({12.f, 8.f}, 0.f, -1.f);
     check(leftColumn() != leftmost, "vertical wheel outside Sends still scrolls the Mixer sideways");
 }
+int captureBuiltinCard(AppCommands &commands, const std::filesystem::path &dir, const std::string &uid,
+                       const juce::File &output, bool opened) {
+    const auto failCapture = [](const std::string &reason) {
+        std::fprintf(stderr, "Cannot capture built-in card: %s\n", reason.c_str());
+        return 1;
+    };
+    try {
+        const auto *info = findBuiltin(uid);
+        if (!info || !info->available)
+            return failCapture("device is unknown or its backend is unavailable");
+        std::string error;
+        auto document = ProjectDocument::open(dir / "device-card.adi", true, device::withBuiltinDevices(), error);
+        const std::int64_t track = info->instrument ? 2 : 4;
+        if (!document || !document->insertBuiltin(uid, track, {}))
+            return failCapture(document ? document->error() : error);
+        const auto devices = document->parameterFeed().current();
+        const auto entry = std::ranges::find(*devices, uid, &DevicePanelData::uid);
+        if (entry == devices->end() || !entry->available)
+            return failCapture("device failed to load");
+        const auto deviceId = entry->id;
+
+        // A generated sample exercises the real waveform, DSP and analyser paths.
+        constexpr std::uint32_t rate = 48000;
+        constexpr int blockSize = 256;
+        const auto sample = dir / "Panel sample.wav";
+        {
+            std::array<float, rate / 2> samples{};
+            for (std::size_t index = 0; index < samples.size(); ++index) {
+                constexpr double tau = 6.283185307179586;
+                const auto seconds = static_cast<double>(index) / rate;
+                const auto fade = std::min(1., seconds * 100.) * std::min(1., (.5 - seconds) * 12.);
+                const auto dynamics = .75 + .23 * std::sin(tau * 6. * seconds);
+                samples[index] = static_cast<float>(fade * dynamics *
+                    (.32 * std::sin(tau * 130.8 * seconds) + .15 * std::sin(tau * 392.4 * seconds) +
+                     .08 * std::sin(tau * 1046.4 * seconds) + .03 * std::sin(tau * 3120. * seconds)));
+            }
+            audio::WavWriter writer(sample, rate, 1, audio::WavFormat::Float32);
+            writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+            writer.close();
+        }
+        const auto declarations = device::parsePdDeclarations(builtinDeclarations(uid));
+        if (!declarations.samples.empty() &&
+            !document->assignSample(deviceId, declarations.samples.front().id, sample, 7))
+            return failCapture(document->error());
+        if (!info->instrument) {
+            AudioImport imported;
+            if (!document->prepareImport(media::pathUtf8(sample), 8, imported))
+                return failCapture(document->error());
+            auto drop = adi::ui::dropAudio(*document->view().current(), track, 0, {{"Panel sample", std::move(imported)}});
+            if (!drop.refusal.empty())
+                return failCapture(drop.refusal);
+            const auto committed = document->ops().submit(std::move(drop.ops));
+            if (!committed.ok || !document->synchronise())
+                return failCapture(committed.ok ? document->error() : committed.error);
+        }
+        document->prepare(rate, blockSize);
+
+        UiPeerRoot peer;
+        AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                              document->sessionState(), "builtin-card-capture");
+        peer.setSize(1920, 1000);
+        peer.addAndMakeVisible(root);
+        peer.setVisible(true);
+        peer.addToDesktop(0);
+        root.setBounds(peer.getLocalBounds());
+        root.devices.publication = [&] { return document->parameterFeed().current(); };
+        root.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
+            document->setParameterDemand(owner, ids);
+        };
+        root.sharedAnalysis = document->analysis();
+        root.arrangement.waveforms = &document->waveforms();
+        root.input.now = [] { return std::int64_t{1000}; };
+        if (!root.setDetailViews(false, true))
+            return failCapture(root.error());
+        constexpr int cardHeight = 247;
+        root.resizeDevices(cardHeight + 2 * look::border);
+        root.arrangement.geometry.selection.track = track;
+        root.publishSelection();
+        const auto refresh = [&] {
+            document->tick(1000);
+            root.frame();
+        };
+        refresh();
+        refresh();
+        if (root.devices.panels.size() != 1 || root.devices.panels.front()->id != deviceId)
+            return failCapture("Device View did not present the requested device");
+        auto &panel = *root.devices.panels.front();
+        if (opened && !panel.setBuiltinCardOpened(true))
+            return failCapture("the device has no opened view");
+        refresh();
+
+        (void)document->mailbox().post(TransportMailbox::Command::Play);
+        if (info->instrument)
+            (void)document->session().previewMidiNote(track, 48, 105, true);
+        std::array<float, blockSize> left{}, right{};
+        float *outputs[]{left.data(), right.data()};
+        engine::AudioIo block;
+        block.out = outputs;
+        block.numOut = 2;
+        block.frames = blockSize;
+        constexpr int playingBlocksRequired = 72;
+        int playingBlocks = 0;
+        for (int attempt = 0; attempt < 400 && playingBlocks < playingBlocksRequired; ++attempt) {
+            document->process(block);
+            block.streamTimeSamples += blockSize;
+            // The owner publishes deferred tap bindings after the audio side
+            // adopts the earlier plan. Both sides must advance before capture.
+            if (attempt % 8 == 0)
+                document->tick(1000);
+            if (document->mailbox().playing())
+                ++playingBlocks;
+            else
+                std::this_thread::sleep_for(std::chrono::milliseconds(2)); // allow the source to become ready
+        }
+        if (playingBlocks < playingBlocksRequired)
+            return failCapture("the fixture audio did not start");
+        for (int pass = 0; pass < 8; ++pass)
+            document->analysis()->pump();
+        for (int step = 0; step < 100 && !document->waveforms().idle(); ++step)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        refresh();
+        const auto picture = panel.createComponentSnapshot(panel.getLocalBounds(), true, 2.f, juce::SoftwareImageType{});
+        if (!picture.isValid() || picture.getWidth() == 0 || picture.getHeight() == 0)
+            return failCapture("the panel did not render");
+        if (output.getParentDirectory().createDirectory().failed())
+            return failCapture("could not create the output directory");
+        juce::TemporaryFile temporary(output);
+        {
+            auto file = temporary.getFile().createOutputStream();
+            if (!file || !juce::PNGImageFormat().writeImageToStream(picture, *file))
+                return failCapture("could not write the PNG");
+            file->flush();
+            if (file->getStatus().failed())
+                return failCapture("could not finish writing the PNG");
+        }
+        if (!temporary.overwriteTargetFileWithTemporary())
+            return failCapture("could not move the finished PNG into place");
+        std::printf("%s %d x %d\n", uid.c_str(), picture.getWidth(), picture.getHeight());
+        return 0;
+    } catch (const std::exception &exception) {
+        return failCapture(exception.what());
+    }
+}
 void deviceOutputMeters(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "device-meters.adi", true, {}, error);
@@ -5564,9 +5708,9 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     // In front of the device chosen in the strip, though the browser now has the focus.
     if (!root.devices.panels.empty())
         root.devices.chose(root.devices.panels[0]->id);
-    check(browser.load(find("EQ Eight")), "EQ Eight with Utility chosen");
+    check(browser.load(find("EQ")), "DEV-36: load EQ from the Browser with Utility chosen");
     refresh();
-    check(chainOf(4) == std::vector<std::string>{"EQ Eight", "Utility"}, "goes in front of it");
+    check(chainOf(4) == std::vector<std::string>{"EQ", "Utility"}, "EQ goes in front of Utility");
     // A drag: into the chain past the last device, and onto another track's lane.
     const juce::DragAndDropTarget::SourceDetails reverb(
         BrowserPanel::deviceDescription(*findBuiltin("org.adidaw.builtin.reverb")), nullptr,
@@ -5584,7 +5728,7 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     }
     root.devices.itemDropped(reverb);
     refresh();
-    check(chainOf(4) == std::vector<std::string>{"EQ Eight", "Utility", "Reverb"}, "dropped past the last device: at the end");
+    check(chainOf(4) == std::vector<std::string>{"EQ", "Utility", "Reverb"}, "dropped past the last device: at the end");
     auto &canvas = root.arrangement.canvas;
     const juce::DragAndDropTarget::SourceDetails onLane(
         BrowserPanel::deviceDescription(*findBuiltin("org.adidaw.builtin.delay")), nullptr,
@@ -6332,8 +6476,10 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
               panels[0]->sample->slotName == "Impulse" && panels[0]->sample->state() == SampleTile::State::Empty &&
               !panels[0]->sample->clear.isVisible() && !panels[0]->wrench.isVisible(),
           "Color Cab's panel draws its Impulse tile, empty, with no Clear and no wrench");
-    check(panels[0]->sample->getTooltip().contains("Drop a sample") &&
-              panels[0]->sample->getX() >= (panels[0]->controls.empty() ? 0 : panels[0]->controls.back()->getRight()),
+    check(panels[0]->sample->getTooltip().contains("Drop a sample") && !panels[0]->controls.empty() &&
+              std::none_of(panels[0]->controls.begin(), panels[0]->controls.end(), [&](const auto &control) {
+                  return control->isVisible() && control->getBounds().intersects(panels[0]->sample->getBounds());
+              }),
           "the empty tile hints where to drop, and stands beside the controls, not over them");
     const auto wav = dir / "cab-impulse.wav";
     {
@@ -6349,6 +6495,13 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
     const auto *buildStatus = panels[0]->colorCabBuildStatus();
     check(size && buildStatus, "SC-484: Color Cab has a Size chooser and a build status");
     if (!size || !buildStatus) return;
+    check(size->isVisible() && !size->getBounds().intersects(panels[0]->sample->getBounds()) &&
+              !buildStatus->getBounds().intersects(size->getBounds()) &&
+              std::none_of(panels[0]->controls.begin(), panels[0]->controls.end(), [&](const auto &control) {
+                  return control->isVisible() && (control->getBounds().intersects(size->getBounds()) ||
+                                                  control->getBounds().intersects(buildStatus->getBounds()));
+              }),
+          "SC-484: Size and its build status sit clear of the tile and the controls");
     check(size->getSelectedId() == 256 && size->getNumItems() == 5 &&
               size->getItemText(0).contains(juce::String::fromUTF8("1× work")) &&
               size->getItemText(4).contains(juce::String::fromUTF8("16× work")) &&
@@ -6493,19 +6646,18 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
         return;
     }
     auto &tile = *panels[0]->sample;
-    int controlsRight = 0;
-    for (const auto &control : panels[0]->controls)
-        if (control->isVisible())
-            controlsRight = std::max(controlsRight, control->getRight());
+    const auto overlapsControl = std::ranges::any_of(panels[0]->controls, [&](const auto &control) {
+        return control->isVisible() && control->getBounds().intersects(tile.getBounds());
+    });
     check(tile.isVisible() && tile.slot == 1 && tile.slotName == "Sample" && tile.state() == SampleTile::State::Empty &&
-              tile.getX() >= controlsRight && tile.getRight() <= panels[0]->getWidth() && tile.getHeight() >= 40,
-          "the tile is OneShot's declared slot 1, \"Sample\", empty, beside the controls and inside the panel");
+              !overlapsControl && panels[0]->getLocalBounds().contains(tile.getBounds()) && tile.getHeight() >= 40,
+          "OneShot's declared Sample tile is empty and fits inside the card without covering controls");
     check(!tile.slotChooser.isVisible() && tile.hotSwapButton.isVisible(), "a single slot offers Hot-Swap without a chooser");
     tile.hotSwapButton.onClick();
     check(swappingDevice == dev && swappingSlot == 1, "the sample tile opens the Browser for its exact slot");
     const auto wav = dir / "oneshot-sample.wav";
     {
-        std::array<float, 256> samples{};
+        std::array<float, 2048> samples{};
         for (std::size_t i = 0; i < samples.size() / 2; ++i)
             samples[i] = i % 2 == 0 ? .75f : -.75f;
         audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
@@ -6526,11 +6678,16 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
               document->ops().nextUndo()->label == "Assign device sample",
           "a file dropped from the desktop loads OneShot's slot 1, one undo step; the tile shows it loaded");
     const auto wave = tile.waveformBounds();
-    check(tile.getWidth() == 90 && tile.getHeight() == 84 && tile.fileName() == "oneshot-sample.wav" &&
-              tile.getTooltip() == tile.fileName() && tile.fileNameBounds() == juce::Rectangle<int>(6, 20, 78, 14) &&
-              wave == juce::Rectangle<int>(6, 35, 78, 29) && tile.reveal.getBounds() == juce::Rectangle<int>(26, 66, 17, 15) &&
-              tile.hotSwapButton.getBounds() == juce::Rectangle<int>(4, 66, 17, 15) &&
-              tile.clear.getBounds() == juce::Rectangle<int>(50, 67, 36, 13) && tile.reveal.isVisible() && tile.reveal.isEnabled(),
+    const std::array regions{wave, tile.fileNameBounds(), tile.reveal.getBounds(),
+                             tile.hotSwapButton.getBounds(), tile.clear.getBounds()};
+    bool fits = true;
+    for (std::size_t region = 0; region < regions.size(); ++region) {
+        fits &= !regions[region].isEmpty() && tile.getLocalBounds().contains(regions[region]);
+        for (std::size_t other = 0; other < region; ++other)
+            fits &= !regions[region].intersects(regions[other]);
+    }
+    check(fits && tile.fileName() == "oneshot-sample.wav" && tile.getTooltip() == tile.fileName() &&
+              tile.reveal.isVisible() && tile.reveal.isEnabled(),
           "SC-291: the loaded tile fits the full filename tooltip, waveform and folder action beside Hot-Swap and Clear");
     tile.reveal.onClick();
     check(revealedSamples.size() == 1 && std::filesystem::equivalent(revealedSamples.front(), wav),
@@ -32473,6 +32630,18 @@ int main(int argc, char **argv) {
     engine::Transport driver;
     settings::AppSettings settings(appdata::App::Daw, temp.path() / "settings.json");
     AppCommands commands(settings);
+    if (argc >= 2 && std::string_view(argv[1]) == "--builtin-card") {
+        if (argc < 4 || argc > 5 || (argc == 5 && std::string_view(argv[4]) != "opened")) {
+            std::fprintf(stderr, "Usage: adi_ui_shell_tests --builtin-card UID output.png [opened]\n");
+            return 2;
+        }
+        const auto output = juce::File::getCurrentWorkingDirectory().getChildFile(juce::String::fromUTF8(argv[3]));
+        const auto result = captureBuiltinCard(commands, temp.path(), argv[2], output, argc == 5);
+#if JUCE_LOG_ASSERTIONS
+        if (assertions.count() != 0) return 1;
+#endif
+        return result;
+    }
     const auto trace = [](const char *name, const auto &fixture) {
         std::fprintf(stderr, "[shell] begin %s\n", name);
         fixture();
