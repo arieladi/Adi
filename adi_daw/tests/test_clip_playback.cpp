@@ -846,8 +846,8 @@ void effectiveHeldRelativeDurations() {
                 const auto indexed = warpSourceSamples(clock,origin,duration,rate);
                 if (completedRamp) {
                     check(tempo.bpmAt(rampEnd/2)==105 && tempo.bpmAt(rampEnd)==120 &&
-                          !tempo.fixedBpmForInterval(rampEnd-1,origin) &&
-                          !clock.fixedBpmForInterval(rampEnd-1,origin),
+                          tempo.fixedBpmForInterval(rampEnd - 1, origin) == 0.0 &&
+                          clock.fixedBpmForInterval(rampEnd - 1, origin) == 0.0,
                           "an actual saved incoming ramp still excludes the held proof");
                 }
                 if (interval != Interval::RealStep) {
