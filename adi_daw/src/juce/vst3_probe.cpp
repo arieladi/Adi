@@ -1030,16 +1030,28 @@ void fixtureWindowStateUndo(adi::device::Vst3Host& host) {
         const auto* plugin = doc.session().instanceFor(id);
         return plugin ? plugin->saveState("chunk") : std::vector<std::uint8_t>{};
     };
-    const auto send = [](adi::ui::ProjectDocument& doc, std::int64_t id, Steinberg::Vst::ParamID param, double value) {
+    const auto editController = [](adi::ui::ProjectDocument& doc, std::int64_t id) -> Steinberg::Vst::IEditController* {
         auto* plugin = dynamic_cast<adi::device::Vst3Device*>(doc.session().instanceFor(id));
         auto* component = plugin ? static_cast<Steinberg::Vst::IComponent*>(plugin->rawComponent()) : nullptr;
         Steinberg::Vst::IEditController* controller = nullptr;
         if (component == nullptr || component->queryInterface(Steinberg::Vst::IEditController::iid,
                 reinterpret_cast<void**>(&controller)) != Steinberg::kResultOk || controller == nullptr)
-            return false;
+            return nullptr;
+        return controller;
+    };
+    const auto send = [&](adi::ui::ProjectDocument& doc, std::int64_t id, Steinberg::Vst::ParamID param, double value) {
+        auto* controller = editController(doc, id);
+        if (!controller) return false;
         const bool accepted = controller->setParamNormalized(param, value) == Steinberg::kResultOk;
         controller->release();
         return accepted;
+    };
+    const auto patch = [&](adi::ui::ProjectDocument& doc, std::int64_t id) {
+        auto* controller = editController(doc, id);
+        if (!controller) return -1;
+        const auto value = controller->getParamNormalized(4004 /* kPatch */);
+        controller->release();
+        return static_cast<int>(std::lround(value * 127));
     };
     const auto drive = [](adi::ui::ProjectDocument& doc, std::int64_t id) {
         const auto* plugin = doc.session().instanceFor(id);
@@ -1115,18 +1127,32 @@ void fixtureWindowStateUndo(adi::device::Vst3Host& host) {
         check(end(*doc, id) && adi::History(doc->store()).head() == after,
               "closing the native editor after project Undo/Redo writes no duplicate step");
     }
+    if (auto doc = start("visible-only.adi")) {
+        const auto id = fixtureId(*doc);
+        const auto before = adi::History(doc->store()).head();
+        check(begin(*doc, id) && send(*doc, id, nativeGesture, 1) && doc->settleParameters() &&
+              std::fabs(drive(*doc, id) - .7) < 1e-6 && adi::History(doc->store()).head() != before,
+              "a native Drive gesture inside an editor makes one host-visible step");
+        const auto gesture = adi::History(doc->store()).head();
+        check(end(*doc, id) && adi::History(doc->store()).head() == gesture &&
+              undo(*doc) && adi::History(doc->store()).head() == before && std::fabs(drive(*doc, id) - .2) < 1e-6 &&
+              redo(*doc) && adi::History(doc->store()).head() == gesture && std::fabs(drive(*doc, id) - .7) < 1e-6,
+              "closing after only a native Drive gesture adds no step and that gesture still undoes and redoes once");
+    }
     if (auto doc = start("gesture.adi")) {
         const auto id = fixtureId(*doc);
         const auto before = adi::History(doc->store()).head();
-        check(begin(*doc, id) && send(*doc, id, silentPatch, .61) && send(*doc, id, nativeGesture, 1) &&
+        check(patch(*doc, id) == 0 && begin(*doc, id) && send(*doc, id, silentPatch, .61) &&
+              patch(*doc, id) == 77 && send(*doc, id, nativeGesture, 1) &&
               doc->settleParameters() && std::fabs(drive(*doc, id) - .7) < 1e-6 &&
               adi::History(doc->store()).head() != before,
               "a host-visible native Drive gesture commits its own step while the silent patch stays pending");
         const auto gesture = adi::History(doc->store()).head();
         check(end(*doc, id) && undo(*doc) && adi::History(doc->store()).head() == gesture &&
-              std::fabs(drive(*doc, id) - .7) < 1e-6,
+              patch(*doc, id) == 0 && std::fabs(drive(*doc, id) - .7) < 1e-6,
               "undoing the opaque editor step preserves the separate latest native Drive gesture");
-        check(undo(*doc) && adi::History(doc->store()).head() == before && std::fabs(drive(*doc, id) - .2) < 1e-6,
+        check(undo(*doc) && adi::History(doc->store()).head() == before && patch(*doc, id) == 0 &&
+              std::fabs(drive(*doc, id) - .2) < 1e-6,
               "one further Undo reverses the single host-visible Drive gesture");
     }
     if (auto doc = start("preset.adi")) {

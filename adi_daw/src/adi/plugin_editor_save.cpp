@@ -359,7 +359,7 @@ void discardSnapshot(SQLite::Database& db, std::int64_t snapshot) {
     erasePrefix(db, snapshotPrefix(snapshot));
 }
 
-void materializeShared(SQLite::Database& db) {
+void materialize(SQLite::Database& db) {
     const auto seq = head(db);
     for (const auto& saved : read(db)) {
         const auto base = baseline(db, saved.id);
@@ -367,6 +367,10 @@ void materializeShared(SQLite::Database& db) {
             stageState(db, saved, *base);
         consume(db, saved);
     }
+}
+
+void materializeShared(SQLite::Database& db) {
+    materialize(db);
     erasePrefix(db, snapshots);
 }
 
