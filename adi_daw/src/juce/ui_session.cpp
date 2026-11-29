@@ -378,10 +378,16 @@ void SessionViewPanel::paintStatus(juce::Graphics &g, std::size_t c) const {
         const float cx = static_cast<float>(box.x + 13), cy = static_cast<float>(box.y + 10);
         g.setColour(look::display);
         g.fillEllipse(cx - 6.f, cy - 6.f, 12.f, 12.f);
-        juce::Path arc;
-        arc.addCentredArc(cx, cy, 3.f, 3.f, 0.f, 0.f, juce::MathConstants<float>::twoPi * 250.f / 360.f, true);
-        g.setColour(look::play);
-        g.strokePath(arc, juce::PathStrokeType(6.f));
+        // The pie fills clockwise from the top as the loop plays; a clip that does not loop keeps the
+        // sheet's drawing (250 degrees) until Live's one-shot reading is in.
+        const auto fraction = live.loopFraction();
+        const float sweep = juce::MathConstants<float>::twoPi * (fraction ? static_cast<float>(*fraction) : 250.f / 360.f);
+        if (sweep > 0.f) {
+            juce::Path arc;
+            arc.addCentredArc(cx, cy, 3.f, 3.f, 0.f, 0.f, sweep, true);
+            g.setColour(look::play);
+            g.strokePath(arc, juce::PathStrokeType(6.f));
+        }
         text(g, juce::String(static_cast<juce::int64>(live.completedLoops)), {box.x + 22, box.y, 14, box.h}, 10.f, true,
              look::play, juce::Justification::centred);
     }

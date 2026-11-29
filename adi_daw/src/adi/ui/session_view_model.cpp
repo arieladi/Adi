@@ -235,6 +235,8 @@ bool Model::publish() noexcept {
         t.completedLoops = s.completedLoops;
         t.loopLengthTicks = s.loopLengthTicks;
         t.remainingSamples = s.remainingSamples;
+        t.sourceTick = s.sourceTick;
+        t.loopStartTick = s.loopStartTick;
         const auto playingRow = s.clip != 0 ? rowOf(s.scene) : std::nullopt;
         if (playingRow) {
             nextLive_[at(c, *playingRow)].playing = true;

@@ -172,6 +172,24 @@ template <typename Check> void sessionViewWindowChecks(Check check) {
         check(boxChanged(plain, playing, l.status(cA)) && boxChanged(plain, playing, l.scene(0)),
               "session view: the Track Status shows the playing clip and the scene its playing track");
         check(!boxChanged(plain, playing, l.slot(cD, 2)), "session view: a slot that did not change is painted as it was");
+        {
+            // The pie follows where the loop stands (manual 7.3): a quarter and three quarters differ there.
+            auto quarter = playingRow(A, 100, 10);
+            quarter.sourceTick = 960;
+            std::array one{quarter};
+            f.panel.model.applyStatus(one, header());
+            f.panel.refresh();
+            const auto atQuarter = f.picture();
+            quarter.sourceTick = 2880;
+            std::array three{quarter};
+            f.panel.model.applyStatus(three, header());
+            f.panel.refresh();
+            const auto atThree = f.picture();
+            check(boxChanged(atQuarter, atThree, l.status(cA)) && !boxChanged(atQuarter, atThree, l.slot(cA, 0)),
+                  "session view: the Track Status pie follows the loop's position, nothing else changes");
+            f.panel.model.applyStatus(rows, header());
+            f.panel.refresh();
+        }
 
         auto queued = playingRow(B, 0, 0);
         queued.source = adi::engine::LaunchTrackSource::Arrangement;

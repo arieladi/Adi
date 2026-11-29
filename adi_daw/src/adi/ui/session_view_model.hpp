@@ -143,7 +143,19 @@ struct TrackLive {
     engine::LaunchQueuedAction queued = engine::LaunchQueuedAction::None;
     std::uint64_t completedLoops = 0;
     std::int64_t loopLengthTicks = 0, remainingSamples = 0;
+    // Where the playing clip stands in its source and where its loop starts, for the pie (manual 7.3).
+    std::int64_t sourceTick = 0, loopStartTick = 0;
     bool stopQueued = false; // the Clip Stop button blinks
+    /// How far through its loop the playing clip is, from 0 up to 1; none for a clip that does not loop.
+    /// Before the loop's start (a clip launched ahead of it) it is 0.
+    [[nodiscard]] std::optional<double> loopFraction() const noexcept {
+        if (loopLengthTicks <= 0)
+            return std::nullopt;
+        const auto into = sourceTick - loopStartTick;
+        if (into <= 0)
+            return 0.0;
+        return static_cast<double>(into % loopLengthTicks) / static_cast<double>(loopLengthTicks);
+    }
     bool operator==(const TrackLive&) const = default;
 };
 

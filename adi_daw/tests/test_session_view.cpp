@@ -229,6 +229,21 @@ void slotStates() {
     check(m.trackLive(cB).completedLoops == 3 && m.trackLive(cB).loopLengthTicks == 4 * 5765760 &&
               m.trackLive(cA).remainingSamples == 48000,
           "the Track Status carries a loop's count and length and a one-shot's time left (7.3)");
+    check(!m.trackLive(cA).loopFraction() && m.trackLive(cB).loopFraction() == 0.0,
+          "a one-shot has no loop position; a loop at its start stands at 0");
+    loop.loopStartTick = 960;
+    loop.sourceTick = 960 + 4 * 5765760 + 5765760; // into the second pass, a quarter of the loop
+    shot.sourceTick = 480;
+    std::array moved{shot, loop};
+    (void)m.applyStatus(moved, header());
+    check(m.trackLive(cB).sourceTick == loop.sourceTick && m.trackLive(cB).loopStartTick == 960 &&
+              m.trackLive(cB).loopFraction() == 0.25,
+          "the Track Status carries where the loop stands, for the pie (7.3)");
+    loop.sourceTick = 0; // launched ahead of its loop's start
+    std::array ahead{shot, loop};
+    (void)m.applyStatus(ahead, header());
+    check(m.trackLive(cB).loopFraction() == 0.0, "before the loop's start the pie is empty");
+    (void)m.applyStatus(status, header());
 
     (void)m.applyStatus(status, header(), 30);
     check(m.pendingScene() == 30 && m.sceneLive(2).triggered && !m.sceneLive(1).triggered,
