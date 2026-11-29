@@ -21677,6 +21677,16 @@ thing in it are not his word, and are marked so that nobody takes them for it.
     the detaching and the MixConsole view, and is redrawn with them. The question a session of win's left
     in its log on the same point, whether F3 stands beside Tab, is answered by ADR-0203 d6: it does.
 
+24. **A song may sit in a synced folder: said again.** The audit found that ADR-0271 d7 stands against
+    earlier entries (ADR-0182, ADR-0263 d4) and the plan's PD-08, none of which it amended. Told of it, he
+    said: "a song may sit in a synced folder if we want , giving more options usually more better". So far
+    as those entries forbid it, ADR-0271 d7 amends them: ADI refuses nothing there and warns only on a
+    real fault.
+25. **The agreed look of the devices was never on main.** Sheets `proposals/devices-2` and `devices-3`, the
+    third being the look he agreed (ADR-0267 d1), were committed on the wrong local branch on 28 November
+    and reached neither the sheets' branch nor main, while ADR-0267 pointed at them. The audit found it.
+    They land with this entry.
+
 **The plan does not yet say what these entries decide.** `docs/PLAN.md` still places the clip's volume
 curve (AU-07) and take lanes (CT-01 to CT-05) late, and has no rows for the fade system, the Export
 page's advanced side, the Foundry or the rows drafted from the three devices' lists. Bringing the plan up
@@ -21691,6 +21701,8 @@ to ADR-0257 through this entry is owed by win and is the next records work.
 | ADR-0261 d7 | each accepted proposal is its own step of Undo (d16) |
 | ADR-0254 d7 | learning is off until switched on (d17) |
 | ADR-0268 | its sentence on the several-hundred-channel idea is struck (d19) |
+| ADR-0182; ADR-0263 d4; PLAN PD-08 | amended so far as they forbid a song in a synced folder (d24, ADR-0271 d7) |
+| ADR-0267 d1 | the sheets it points at, `devices-2` and `devices-3`, land here (d25) |
 | ADR-0257 d7 to d10 | stand; the Foundry starts (d19) |
 | ADR-0243 | the Export page and the fade system are settled from their sheets (d1 to d10) |
 | `docs/DEFERRED.md` | DF-W67, DF-W68, DF-C10 |
