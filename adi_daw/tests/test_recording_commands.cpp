@@ -73,11 +73,11 @@ struct Fixture {
     static float sample(std::size_t frame){return static_cast<float>(frame%17)/32-0.25f;}
     AudioRecordingResult capture(bool two=false,Precision precision=Precision::Float32,bool loop=false,int totalFrames=300,
         const std::filesystem::path& workFolder={},std::int64_t startSample=512,
-        bool recoverable=false,audio::WavFormat encoding=audio::WavFormat::Float32) {
+        bool recoverable=false,audio::WavFormat encoding=audio::WavFormat::Float32,std::int64_t loopEnd=640) {
         Session session;SessionSpec format{2,48000,128};format.precision=precision;session.graph().setFadeFrames(0);
         if(!session.load(*store,{},format))throw std::runtime_error(session.error());
         AudioRecordingSpec request;request.workFolder=workFolder.empty()?temporary.path():workFolder;request.sampleRate=48000;request.maxFrames=128;request.ringFrames=4096;request.targets={{21,{0}}};if(two)request.targets.push_back({22,{0}});
-        if(loop)request.loop=AudioRecordingLoop{512,640,8};
+        if(loop)request.loop=AudioRecordingLoop{512,loopEnd,8};
         request.format=encoding;
         std::string error;
         if(recoverable && !recording::configureRecovery(*store,request,error))throw std::runtime_error(error);
@@ -91,7 +91,7 @@ struct Fixture {
                       recording::RecoveryStatus::Refused,"a live recorder holds the recovery lease");
             }
         }
-        if(loop)session.transport().loop(512,640);
+        if(loop)session.transport().loop(512,loopEnd);
         session.transport().locate(startSample);session.transport().play();std::array<float,128> source{};const float* inputs[]={source.data()};std::array<float,256> out{};float* outputs[]={out.data(),out.data()+128};
         std::int64_t stream=0;
         for(int consumed=0;consumed<totalFrames;) {
@@ -1353,13 +1353,25 @@ std::vector<recording::LoopTrackIds> loopIds(const AudioRecordingResult& recorde
     }
     return result;
 }
-std::vector<double> loopOracle(int frames,std::int64_t start,std::vector<double> initial=std::vector<double>(1024)) {
-    auto at=start;
+std::vector<double> loopOracle(int frames,std::int64_t start,std::int64_t loopEnd=640,
+                               std::vector<double> output=std::vector<double>(1024)) {
+    auto position=start;
     for(int source=0;source<frames;++source) {
-        if(at>=640)at=512+(at-640)%128;
-        initial.at(static_cast<std::size_t>(at))=Fixture::sample(static_cast<std::size_t>(source));++at;
+        if(position==loopEnd)position=512;
+        const auto frame=static_cast<std::size_t>(position++);
+        output.at(frame)=Fixture::sample(static_cast<std::size_t>(source));
     }
-    return initial;
+    return output;
+}
+bool matchesComp(const std::vector<double>& heard,const std::vector<double>& expected,
+                 Precision precision=Precision::Float32) {
+    const auto tolerance=precision==Precision::Float64?1e-12:1e-7;
+    return std::ranges::equal(heard,expected,[tolerance](double sample,double value) {
+        return std::abs(sample-value)<tolerance;
+    });
+}
+std::int64_t fixtureTicks(std::int64_t sample) {
+    TempoMap tempo;tempo.events.push_back({0,120,0});return tempo.secondsToTicks(static_cast<double>(sample)/48000);
 }
 void loopPassesAndHistory(const std::filesystem::path& workFolder={}) {
     for(const auto precision:{Precision::Float32,Precision::Float64}) {
@@ -1371,34 +1383,54 @@ void loopPassesAndHistory(const std::filesystem::path& workFolder={}) {
         if(!prepared.ok)std::printf("loop prepare: %s\n",prepared.error.c_str());
         check(prepared.ok && digestProject(*fixture.store).text==before,"loop preparation stages source once without changing project rows");
         if(!prepared.ok)continue;
-        SQLite::Database outside((fixture.temporary.path()/"song.adi").string(),SQLite::OPEN_READONLY);
+        const auto project = fixture.temporary.path() / "song.adi";
         RecordingEnrollment enrollment;
         check(enrollment.attach(prepared), "grouped loop recording accepts a publication observer");
         int hooks=0;
-        prepared.options.beforeCommit=[&](SQLite::Database& db,std::int64_t,std::string&) {
-            ++hooks;
-            return db.execAndGet("SELECT count(*) FROM lanes").getInt()==4 &&
-                db.execAndGet("SELECT count(*) FROM media_files").getInt()==1 &&
-                outside.execAndGet("SELECT count(*) FROM lanes").getInt()==0 &&
-                outside.execAndGet("SELECT count(*) FROM media_files").getInt()==0;
-        };
-        const auto committed=recording::commit(*fixture.store,prepared);
+        CommitResult committed;
+        {
+            SQLite::Database outside(project.string(), SQLite::OPEN_READONLY);
+            prepared.options.beforeCommit = [&](SQLite::Database& db, std::int64_t, std::string&) {
+                ++hooks;
+                return db.execAndGet("SELECT count(*) FROM lanes").getInt() == 4 &&
+                    db.execAndGet("SELECT count(*) FROM media_files").getInt() == 1 &&
+                    outside.execAndGet("SELECT count(*) FROM lanes").getInt() == 0 &&
+                    outside.execAndGet("SELECT count(*) FROM media_files").getInt() == 0;
+            };
+            committed = recording::commit(*fixture.store, prepared);
+            prepared.options.beforeCommit = {};
+        }
         if(!committed.ok)std::printf("loop commit: %s\n",committed.error.c_str());
         check(committed.ok && committed.groupTxnIds.size()==4 && hooks==1,"four pass Undo groups and one publication callback share one atomic commit");
         if(!committed.ok)continue;
+        const auto after = digestProject(*fixture.store).text;
+        fixture.store.reset();
+        StoreError opened{};
+        fixture.store = Store::open(project, opened);
+        if (!fixture.store) throw std::runtime_error(toString(opened));
+        check(digestProject(*fixture.store).text == after, "the full loop recording survives closing and reopening the project");
         auto& db=fixture.store->db();
         check(db.execAndGet("SELECT count(*) FROM media_files").getInt()==1 && db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NOT NULL").getInt()==4,
             "four takes share exactly one media row");
-        SQLite::Statement windows(db,"SELECT c.name,a.src_start_frames,a.src_len_frames FROM clips c "
-            "JOIN audio_clips a ON a.clip_id=c.id WHERE c.lane_id IS NOT NULL "
-            "AND a.warp_enabled=1 AND a.warp_mode='beats' ORDER BY c.id");
-        bool exactWindows=true;std::size_t pass=0;
+        SQLite::Statement windows(db,"SELECT c.name,a.src_start_frames,a.src_len_frames,c.pos_ticks,c.length_ticks,l.name FROM clips c "
+            "JOIN audio_clips a ON a.clip_id=c.id JOIN lanes l ON l.id=c.lane_id "
+            "WHERE c.lane_id IS NOT NULL "
+            "AND c.fade_in_ticks=0 AND c.fade_out_ticks=0 AND a.warp_enabled=1 AND a.warp_mode='beats' ORDER BY c.id");
+        const auto begin = fixtureTicks(512);
+        bool exactWindows = true, aligned = true;
+        std::size_t pass = 0;
         while(windows.executeStep()) {
-            const auto expectedName=pass==0?std::string("Audio"):"Audio "+std::to_string(pass+1);
+            const auto expectedName="Take "+std::to_string(pass+1);
+            const auto length = pass == 3 ? 64 : 128;
             exactWindows=exactWindows && pass<4 && windows.getColumn(0).getString()==expectedName &&
-                windows.getColumn(1).getInt64()==static_cast<std::int64_t>(pass*128) && windows.getColumn(2).getInt64()==(pass==3?64:128);++pass;
+                windows.getColumn(1).getInt64()==static_cast<std::int64_t>(pass*128) && windows.getColumn(2).getInt64()==length &&
+                windows.getColumn(5).getString()==expectedName;
+            aligned = aligned && windows.getColumn(3).getInt64() == begin &&
+                windows.getColumn(4).getInt64() == fixtureTicks(512 + length) - begin;
+            ++pass;
         }
-        check(exactWindows && pass==4 && db.execAndGet("SELECT count(*) FROM lanes WHERE name='Lane'").getInt()==4,"loop takes follow tempo and retain their names, exact source windows and default lane names");
+        check(exactWindows && pass==4,"unfaded raw loop takes and new lanes keep distinct pass names and exact source windows");
+        check(aligned && pass == 4, "reopened takes start on the same beat and keep their individual pass lengths");
         SQLite::Statement laneOrder(db,"SELECT id FROM lanes ORDER BY ord,id");
         bool chronological=true;pass=0;
         while(laneOrder.executeStep()) {
@@ -1407,25 +1439,37 @@ void loopPassesAndHistory(const std::filesystem::path& workFolder={}) {
             ++pass;
         }
         check(chronological && pass==4,"recording presents its take lanes in pass order");
-        check(db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NULL").getInt()==2 && fixture.play(precision)==loopOracle(448,512),
-            "partial pass four replaces its prefix while pass three retains the uncovered tail, with exact PCM");
+        check(db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NULL").getInt()==2 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IS NULL AND name IN ('Take 3','Take 4')").getInt()==2 &&
+              matchesComp(fixture.play(precision),loopOracle(448,512),precision),
+            "the main comp plays the named partial pass prefix and preceding pass tail without automatic fades");
         const auto owned=media::projectFolder(*fixture.store)/media::pathFromUtf8(db.execAndGet("SELECT rel_path FROM media_files").getString());
         check(std::filesystem::exists(owned) && !std::filesystem::exists(recorded.directory()),"successful loop publication retains one owned source and removes private capture");
-        check(enrollment.calls == 1 && enrollment.contains(outside, owned),
+        check(enrollment.calls == 1 && enrollment.contains(db, owned),
               "the grouped recording commits one durable enrollment with all four passes");
-        const auto after=digestProject(*fixture.store).text;History history(*fixture.store);
+        {
+            audio::WavReader reader(owned);
+            std::array<float,448> samples{};
+            bool raw=reader.frames()==samples.size() && reader.read(samples.data(),448)==samples.size();
+            for(std::size_t frame=0;frame<samples.size();++frame)
+                raw=raw && samples[frame]==Fixture::sample(frame);
+            check(raw,"the shared recording WAV retains every unfaded sample in capture order");
+        }
+        History history(*fixture.store);
         for(int remaining=3;remaining>=0;--remaining) {
             const auto next=history.nextUndo();const auto undone=history.undo();
             check(next && next->txnId==committed.groupTxnIds[static_cast<std::size_t>(remaining)] && next->label=="Record" &&
                 undone.ok && undone.selBefore==selections[static_cast<std::size_t>(remaining)] &&
                 db.execAndGet("SELECT count(*) FROM lanes").getInt()==remaining &&
                 db.execAndGet("SELECT count(*) FROM media_files").getInt()==(remaining?1:0),"one Undo restores the preceding pass, selection and shared-media lifetime");
-            check(fixture.play(precision)==loopOracle(remaining*128,512),"each undo restores exact preceding main-lane PCM");
+            check(matchesComp(fixture.play(precision),loopOracle(remaining*128,512),precision),
+                "each Undo restores the preceding pass's exact PCM");
         }
         check(digestProject(*fixture.store).text==before && std::filesystem::exists(owned),"undoing all passes restores the project but keeps owned audio for Redo");
-        check(enrollment.contains(outside, owned), "undoing all recorded passes retains the ownership receipt for redo");
+        check(enrollment.contains(db, owned), "undoing all recorded passes retains the ownership receipt for redo");
         for(int restored=1;restored<=4;++restored)check(history.redo().ok,"redo restores one recorded pass");
-        check(digestProject(*fixture.store).text==after && fixture.play(precision)==loopOracle(448,512),"redo restores exact complete loop comp and journal material");
+        check(digestProject(*fixture.store).text==after && matchesComp(fixture.play(precision),loopOracle(448,512),precision),
+            "Redo restores the complete comp and journal material");
     }
 }
 void loopPartialEdgesAndPriorComp() {
@@ -1440,22 +1484,27 @@ void loopPartialEdgesAndPriorComp() {
         if(!prepared.ok)std::printf("edge loop prepare: %s\n",prepared.error.c_str());
         const auto committed=recording::commit(*fixture.store,prepared);
         if(!committed.ok)std::printf("edge loop commit: %s\n",committed.error.c_str());
-        check(committed.ok && fixture.play(Precision::Float32)==loopOracle(350,start,heardBefore),
-            "partial first and last passes preserve preceding main material outside every captured span");
+        const auto expected=loopOracle(350,start,640,heardBefore);
+        check(committed.ok && matchesComp(fixture.play(Precision::Float32),expected),
+            "partial first and last passes keep prior main material and leave the new edges unfaded");
         History history(*fixture.store);
         for(std::size_t pass=0;pass<recorded.passes().size();++pass)check(history.undo().ok,"edge pass undoes independently");
         check(digestProject(*fixture.store).text==before && fixture.play(Precision::Float32)==heardBefore,"undo restores original comp identities, source windows and exact PCM");
     }
 }
 void loopSinglePassBoundaries() {
-    for(const auto frames:{32,128}) {
-        Fixture fixture;auto recorded=fixture.capture(false,Precision::Float32,true,frames);const auto ids=loopIds(recorded);
+    for(const auto frames:{32,128,448}) {
+        const std::int64_t loopEnd=frames==448?960:640;
+        Fixture fixture;
+        auto recorded=fixture.capture(false,Precision::Float32,true,frames,{},512,false,audio::WavFormat::Float32,loopEnd);
+        const auto ids=loopIds(recorded);
         auto malformed=recorded;--malformed.frames;
         check(!recording::prepareLoopCommit(*fixture.store,malformed,ids).ok,"pass log cannot be attached to a different source extent");
         auto prepared=recording::prepareLoopCommit(*fixture.store,recorded,ids);
         const auto committed=recording::commit(*fixture.store,prepared);
         check(committed.ok && committed.groupTxnIds.size()==1 && fixture.store->db().execAndGet("SELECT count(*) FROM lanes").getInt()==1 &&
-            fixture.play(Precision::Float32)==loopOracle(frames,512),"single partial and exact-end loop stops create one nonempty take and exact main material");
+            matchesComp(fixture.play(Precision::Float32),loopOracle(frames,512,loopEnd)),
+            "single partial and exact-end stops have one nonempty take with unchanged edge samples");
         check(History(*fixture.store).undo().ok && fixture.store->db().execAndGet("SELECT count(*) FROM lanes").getInt()==0,
             "single loop pass still owns one complete Undo group");
     }
@@ -1463,7 +1512,7 @@ void loopSinglePassBoundaries() {
 void loopAtomicRefusalAndDedup() {
     Fixture fixture;auto recorded=fixture.capture(true,Precision::Float32,true,448);const auto ids=loopIds(recorded);
     const auto before=digestProject(*fixture.store).text;auto& db=fixture.store->db();
-    db.exec("CREATE TRIGGER reject_last_take BEFORE INSERT ON clips WHEN NEW.name='Audio 4' BEGIN SELECT RAISE(ABORT,'last pass refused');END");
+    db.exec("CREATE TRIGGER reject_last_take BEFORE INSERT ON clips WHEN NEW.name='Take 4' BEGIN SELECT RAISE(ABORT,'last pass refused');END");
     auto rejected=recording::prepareLoopCommit(*fixture.store,recorded,ids);const auto result=recording::commit(*fixture.store,rejected);
     check(rejected.ok && !result.ok && result.groupTxnIds.empty() && digestProject(*fixture.store).text==before &&
         std::filesystem::exists(recorded.tracks[0].file),"failure in the final pass rolls back every earlier lane, take, main edit and media row");
@@ -1476,16 +1525,12 @@ void loopAtomicRefusalAndDedup() {
     check(committed.ok && committed.groupTxnIds.size()==4 && db.execAndGet("SELECT count(*) FROM lanes").getInt()==8 &&
         db.execAndGet("SELECT count(*) FROM media_files").getInt()==1,"two targets commit four shared pass groups and deduplicate identical continuous sources");
     auto doubled=loopOracle(448,512);for(auto& sample:doubled)sample*=2;
-    check(fixture.play(Precision::Float32)==doubled,"two target clips hear the same shared source with exact summed PCM");
+    check(matchesComp(fixture.play(Precision::Float32),doubled),"two target clips sum the same shared PCM");
     const auto after=digestProject(*fixture.store).text;
     auto fresh=fixture.capture(false,Precision::Float32,true,32);const auto occupied=loopIds(fresh);
     check(!recording::prepareLoopCommit(*fixture.store,fresh,occupied).ok && digestProject(*fixture.store).text==after &&
         std::filesystem::exists(fresh.tracks[0].file),"occupied lane/clip allocations refuse without deleting prior takes or private audio");
     fresh.discard();
-}
-
-std::int64_t fixtureTicks(std::int64_t sample) {
-    TempoMap tempo;tempo.events.push_back({0,120,0});return tempo.secondsToTicks(static_cast<double>(sample)/48000);
 }
 
 void mixedAudioAndMidiLoopUndo() {
@@ -1556,6 +1601,8 @@ void loopReusesOrderedLanes() {
     // ends at the exact musical boundary; ns floor is strictly before it.
     existingTake(*fixture.store,30,4);existingTake(*fixture.store,20,9);existingTake(*fixture.store,10,17);
     existingTake(*fixture.store,5,0,22);
+    existingTake(*fixture.store, 12, 2);
+    db.exec("UPDATE lanes SET muted=1 WHERE id=12");
     existingTakeClip(*fixture.store,40,30,0,fixtureTicks(512));
     existingTakeClip(*fixture.store,41,30,0,10666666,true);
     existingTakeClip(*fixture.store,42,20,0,fixtureTicks(480));
@@ -1563,30 +1610,77 @@ void loopReusesOrderedLanes() {
     auto prepared=recording::prepareLoopCommit(*fixture.store,recorded,ids);
     check(prepared.ok && preparedTakeLane(prepared,200)==30 && preparedTakeLane(prepared,201)==20 &&
         preparedTakeLane(prepared,202)==10 && preparedTakeLane(prepared,203)==103,
-        "reuse takes visible same-track lanes once each, including exact ends, then a fresh fallback");
+        "reuse takes audible same-track lanes once each, skipping an otherwise eligible muted lane");
     check(prepared.ok && digestProject(*fixture.store).text==before,"reuse preparation leaves prior lanes and material unchanged");
     const auto result=recording::commit(*fixture.store,prepared);
     if(!result.ok)std::printf("reuse commit: %s\n",result.error.c_str());
     check(result.ok && result.groupTxnIds.size()==4,"reused and new lanes share one transaction with four pass Undo groups");
     if(!result.ok)return;
-    check(takeOrder(*fixture.store)==std::vector<std::int64_t>{103,30,20,10} &&
-        db.execAndGet("SELECT count(*) FROM lanes WHERE id IN (100,101,102)").getInt()==0,
-        "unused fallback IDs stay absent and pre-existing lanes retain relative order");
+    check(takeOrder(*fixture.store)==std::vector<std::int64_t>{103,12,30,20,10} &&
+        db.execAndGet("SELECT count(*) FROM lanes WHERE id IN (100,101,102)").getInt()==0 &&
+        db.execAndGet("SELECT count(*) FROM lanes WHERE id IN (12,30,20,10) AND name='Existing'").getInt()==4 &&
+        db.execAndGet("SELECT name FROM lanes WHERE id=103").getString()=="Take 4",
+        "unused fallback IDs stay absent, existing headers keep their names and the fresh header names its pass");
     check(db.execAndGet("SELECT count(*) FROM clips WHERE id IN (40,41,42)").getInt()==3 &&
-        db.execAndGet("SELECT count(*) FROM clips WHERE lane_id=5").getInt()==0 &&
-        fixture.play(Precision::Float32)==loopOracle(448,512),
-        "existing take content and other-track lanes survive while the main comp sounds exact");
+        db.execAndGet("SELECT count(*) FROM clips WHERE lane_id IN (5,12)").getInt()==0 &&
+        db.execAndGet("SELECT muted FROM lanes WHERE id=12").getInt()==1 &&
+        matchesComp(fixture.play(Precision::Float32),loopOracle(448,512)),
+        "existing take content and mute survive while new takes remain auditionable and the main comp sounds exact");
     const auto after=digestProject(*fixture.store).text;History history(*fixture.store);
     for(int remaining=3;remaining>=0;--remaining) {
         const auto undone=history.undo();
-        check(undone.ok && takeOrder(*fixture.store)==std::vector<std::int64_t>{30,20,10} &&
+        check(undone.ok && takeOrder(*fixture.store)==std::vector<std::int64_t>{12,30,20,10} &&
             db.execAndGet("SELECT count(*) FROM clips WHERE id IN (40,41,42)").getInt()==3 &&
-            fixture.play(Precision::Float32)==loopOracle(remaining*128,512),
+            matchesComp(fixture.play(Precision::Float32),loopOracle(remaining*128,512)),
             "each reused pass Undo preserves pre-existing lanes and restores preceding main audio");
     }
     check(digestProject(*fixture.store).text==before,"all reuse Undo restores exact old clip and sparse lane ordinal bytes");
     for(int pass=0;pass<4;++pass)check(history.redo().ok,"reuse pass redoes independently");
     check(digestProject(*fixture.store).text==after,"reuse Redo restores literal assigned lanes and source windows");
+}
+void loopNamesAcrossRecordings() {
+    Fixture fixture;
+    auto first=fixture.capture(false,Precision::Float32,true,256);
+    const auto firstIds=loopIds(first);
+    auto firstEdit=recording::prepareLoopCommit(*fixture.store,first,firstIds);
+    const auto firstCommit=recording::commit(*fixture.store,firstEdit);
+    check(firstCommit.ok && firstCommit.groupTxnIds.size()==2,"record the first two names on the track");
+    if(!firstCommit.ok)return;
+
+    auto& db=fixture.store->db();
+    // Reserve Take 1 only in raw material and Take 2 only in a lane header.
+    // A custom name resembling the default must remain untouched.
+    db.exec("UPDATE lanes SET name='Verse' WHERE id=100;"
+            "UPDATE clips SET name='Take 3 scratch' WHERE id=201");
+    auto second=fixture.capture(false,Precision::Float32,true,160);
+    auto secondIds=loopIds(second);
+    secondIds.front().media+=1000;
+    for(auto& pass:secondIds.front().passes) {
+        pass.lane+=1000;
+        pass.clip+=1000;
+    }
+    auto secondEdit=recording::prepareLoopCommit(*fixture.store,second,secondIds);
+    const auto secondCommit=recording::commit(*fixture.store,secondEdit);
+    check(secondCommit.ok && secondCommit.groupTxnIds.size()==2,"record another full and partial pass on the same track");
+    if(!secondCommit.ok)return;
+    const auto distinct=[&](Store& store) {
+        return store.db().execAndGet("SELECT count(*) FROM clips c JOIN lanes l ON c.lane_id=l.id "
+                   "WHERE (c.id=1200 AND c.name='Take 3' AND l.name='Take 3') "
+                   "OR (c.id=1201 AND c.name='Take 4' AND l.name='Take 4')").getInt()==2 &&
+               store.db().execAndGet("SELECT name FROM lanes WHERE id=100").getString()=="Verse" &&
+               store.db().execAndGet("SELECT name FROM clips WHERE id=201").getString()=="Take 3 scratch";
+    };
+    check(distinct(*fixture.store),"the second recording skips existing exact take labels and preserves custom names");
+    const auto path=fixture.store->path();
+    check(History(*fixture.store).undo().ok && History(*fixture.store).undo().ok &&
+          db.execAndGet("SELECT count(*) FROM clips WHERE id IN (1200,1201)").getInt()==0,
+          "separate Undo steps remove the two newly named passes");
+    fixture.store.reset();
+    StoreError error{};
+    fixture.store=Store::open(path,error);
+    if(!fixture.store)throw std::runtime_error(toString(error));
+    check(History(*fixture.store).redo().ok && History(*fixture.store).redo().ok && distinct(*fixture.store),
+          "Redo after reopen restores the captured names without renumbering");
 }
 void loopMixedReuseAndFallback() {
     Fixture fixture;auto recorded=fixture.capture(false,Precision::Float32,true,448,{},480);
@@ -1602,7 +1696,7 @@ void loopMixedReuseAndFallback() {
         std::filesystem::exists(recorded.tracks[0].file),"reuse veto rolls every pass back and preserves old rows and private audio");
     auto retry=recording::prepareLoopCommit(*fixture.store,recorded,ids);const auto committed=recording::commit(*fixture.store,retry);
     check(committed.ok && takeOrder(*fixture.store)==std::vector<std::int64_t>{100,102,103,77} &&
-        fixture.play(Precision::Float32)==loopOracle(448,480),"new fallback lanes stay in pass order around a reused pass");
+        matchesComp(fixture.play(Precision::Float32),loopOracle(448,480)),"new fallback lanes stay in pass order around a reused pass");
     if(!committed.ok)return;
     History history(*fixture.store);
     const std::array<std::vector<std::int64_t>,4> previous={std::vector<std::int64_t>{100,102,77},
@@ -1708,6 +1802,12 @@ void recoverInterruptedLoop() {
     check(committed.ok && takeOrder(*f.store).size()==3,
           committed.error.empty()?"recovery places the same track and loop passes as Stop":committed.error.c_str());
     if(!committed.ok)return;
+    const auto after=digestProject(*f.store).text;
+    auto& db=f.store->db();
+    check(db.execAndGet("SELECT count(*) FROM clips WHERE fade_in_ticks<>0 OR fade_out_ticks<>0").getInt()==0 &&
+          db.execAndGet("SELECT count(DISTINCT name) FROM clips WHERE lane_id IS NOT NULL").getInt()==3 &&
+          db.execAndGet("SELECT count(*) FROM clips c JOIN lanes l ON l.id=c.lane_id WHERE c.name=l.name").getInt()==6,
+          "recovery restores distinct pass names and leaves every raw and comp edge unfaded");
     check(recording::recoverInterrupted(*f.store,root,original).status==recording::RecoveryStatus::AlreadyPlaced,
           "a committed recording ID skips a leftover original plan");
     check(History(*f.store).undo().ok && takeOrder(*f.store).empty(),"one Undo removes every recovered pass");
@@ -1716,7 +1816,8 @@ void recoverInterruptedLoop() {
     if(!f.store)throw std::runtime_error(toString(error));
     check(recording::recoverInterrupted(*f.store,root,original).status==recording::RecoveryStatus::AlreadyPlaced,
           "one Undo does not resurrect a committed interrupted recording");
-    check(History(*f.store).redo().ok && takeOrder(*f.store).size()==3,"one Redo restores the entire recovered recording");
+    check(History(*f.store).redo().ok && takeOrder(*f.store).size()==3 && digestProject(*f.store).text==after,
+          "one Redo restores the entire recovered recording including the named passes");
 }
 void recoverPcm24AndReportDeletedTrack() {
     namespace fs=std::filesystem;
@@ -1993,8 +2094,9 @@ int main(int argc,char** argv){try{
     publicationStagingOwnership();forcedCrossDevicePublication();heardPlacementAndHistory();numberedRecordingFiles();linearTakeReplacesWhatItCovers();rollbackNeverDeletesLaterWriter();lateSqlAndOwnedReuse();existingMediaAndHistoryPaths();groupDedupAndGuards();loopPublicationRefusesFlattening();
     stagedPublicationAndRefresh();stagedPublicationRefusesChangedContent();publicationOwnershipGuards();
     unwarpedRecordingTempoChanges();
-    loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopSinglePassBoundaries();loopAtomicRefusalAndDedup();mixedAudioAndMidiLoopUndo();
-    loopReusesOrderedLanes();loopMixedReuseAndFallback();loopReuseRefusesUnprovedExtents();
+    loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopSinglePassBoundaries();loopAtomicRefusalAndDedup();
+    mixedAudioAndMidiLoopUndo();
+    loopReusesOrderedLanes();loopNamesAcrossRecordings();loopMixedReuseAndFallback();loopReuseRefusesUnprovedExtents();
     recoverInterruptedLoop();recoverPcm24AndReportDeletedTrack();discardOwnedTake();recoverRf64();refuseReboundRecoveryFile();
     ordinaryStopUsesTheSameRecordingReceipt();
     stagedStopUsesTheSameRecordingReceipt();

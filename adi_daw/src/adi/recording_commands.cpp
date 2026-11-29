@@ -1566,6 +1566,8 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
         std::vector<std::vector<std::int64_t>> laneOrders(ids.size());
         std::vector<std::vector<ReusableLane>> reusable(ids.size());
         std::vector<std::size_t> newLaneCounts(ids.size());
+        std::vector<std::set<std::string>> takeNames(ids.size());
+        std::vector<std::size_t> nextTakeNumbers(ids.size(),1);
         for(std::size_t track=0;track<ids.size();++track) {
             const auto& wanted=ids[track];const auto trackId=recorded.tracks[track].trackId;
             if(wanted.passes.size()!=passes.size() || !tracks.insert(trackId).second)
@@ -1576,15 +1578,22 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
                     throw std::runtime_error("loop materialization needs unoccupied distinct positive lane and clip ids");
                 allocated.reserve("clips",pass.clip);
                 allocated.reserve("lanes",pass.lane);
+                if(!pass.name.empty())takeNames[track].insert(pass.name);
             }
             sources.push_back({wanted.passes.front().clip,wanted.media,{},wanted.trackName});trackIds.push_back(trackId);
-            SQLite::Statement existing(store.db(),"SELECT id FROM lanes WHERE track_id=? AND kind='take' ORDER BY ord,id");
+            SQLite::Statement existing(store.db(),"SELECT id,muted,name FROM lanes WHERE track_id=? AND kind='take' ORDER BY ord,id");
             existing.bind(1,trackId);
             while(existing.executeStep()) {
                 const auto id=existing.getColumn(0).getInt64();
                 laneOrders[track].push_back(id);
-                reusable[track].push_back(inspectReusableLane(store.db(),id,trackId));
+                takeNames[track].insert(existing.getColumn(2).getString());
+                if (existing.getColumn(1).getInt() == 0)
+                    reusable[track].push_back(inspectReusableLane(store.db(),id,trackId));
             }
+            SQLite::Statement named(store.db(),"SELECT c.name FROM clips c JOIN lanes l ON l.id=c.lane_id "
+                "WHERE l.kind='take' AND l.track_id=c.track_id AND c.track_id=? AND c.name GLOB 'Take [1-9]*'");
+            named.bind(1,trackId);
+            while(named.executeStep())takeNames[track].insert(named.getColumn(0).getString());
         }
         // Legacy direct recorder callers use the playback convention even
         // when the first authored tempo event occurs after song start.
@@ -1592,6 +1601,7 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
         if(loop->tempo && loop->tempo->events!=authoredTempo.events)
             throw std::runtime_error("the project tempo changed after the loop recording started");
         const auto& tempo=loop->tempo ? *loop->tempo : authoredTempo;
+        const edit::TimeMap placementClock(tempo);
         for(const auto& pass:passes) {
             (void)tickAt(tempo,pass.timelineStartSample,recorded.sampleRate);
             (void)tickAt(tempo,pass.timelineEndSample,recorded.sampleRate);
@@ -1622,11 +1632,14 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
             const auto startNanos=captureStartNanos(captured.timelineStartSample,recorded.sampleRate);
             for(std::size_t track=0;track<ids.size();++track) {
                 const auto& wanted=ids[track].passes[pass];const auto trackId=recorded.tracks[track].trackId;
-                const auto name=wanted.name.empty()?(pass==0?std::string("Audio"):"Audio "+std::to_string(pass+1)):wanted.name;
+                std::string passName;
+                do {passName="Take "+std::to_string(nextTakeNumbers[track]++);}
+                while(!takeNames[track].insert(passName).second);
+                const auto& name=wanted.name.empty()?passName:wanted.name;
                 const auto reused=takeReusableLane(reusable[track],startTick,startNanos);
                 const auto laneId=reused.value_or(wanted.lane);
                 if(!reused) {
-                    result.requests.push_back(createTakeLane(store,laneId,trackId));
+                    result.requests.push_back(createTakeLane(store,laneId,trackId,passName));
                     auto& lanesInOrder=laneOrders[track];auto& created=newLaneCounts[track];
                     lanesInOrder.insert(lanesInOrder.begin()+static_cast<std::ptrdiff_t>(created),laneId);
                     if(created!=0) {
@@ -1645,7 +1658,7 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
                 for(const auto& piece:main[track])batch.incoming.push_back(recordedImage(store,tempo,piece,trackId,sourceEdits[track].mediaId,recorded.sampleRate));
                 batch.clear.push_back({{trackId,std::nullopt},{first,last}});
             }
-            auto prepared=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),placement,allocated,"Record");
+            auto prepared=edit_plan::detail::prepareCaptured(store,scope,std::move(batch),placement,allocated,"Record",&placementClock);
             if(!prepared.ok)throw std::runtime_error(prepared.error);
             Payload cumulative=Payload::array();
             for(const auto& request:prepared.requests) {

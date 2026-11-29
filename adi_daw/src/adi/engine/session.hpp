@@ -252,8 +252,11 @@ public:
     bool presentPendingArrangementClip(const Store&, std::shared_ptr<const PendingArrangementClip>);
     bool clearPendingArrangementClip(const PendingArrangementClip&);
     [[nodiscard]] bool ownsPendingArrangementClip(const PendingArrangementClip&) const noexcept;
-    /// Owner-thread audition, exclusive per track. Zero restores the main lane.
+    /// Owner-thread audition, exclusive per track in a live performance session.
+    /// Zero auditions the main lane (the comp). Selection is session-only.
     bool auditionTakeLane(const Store&, std::int64_t track, std::int64_t lane);
+    /// The live take selection for the track; empty means the main lane plays.
+    [[nodiscard]] std::optional<std::int64_t> auditionedTakeLane(std::int64_t track) const noexcept;
     /// Apply a single material edit admitted by the document's current view.
     /// Empty means the ordinary refresh path must handle the edit.
     std::optional<bool> refreshLocalEdit(const Store&, const ProjectView&);

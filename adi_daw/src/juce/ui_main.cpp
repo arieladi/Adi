@@ -628,9 +628,28 @@ class AdiApplication final : public juce::JUCEApplication,
         if (settingsWindow_) settingsWindow_->panel().refreshValues();
         if (!settings_->save(error)) report(error);
     }
-    void chooseBrowserFolder() {
+    // SC-142: a Place that has gone is located again; its entry in the settings takes the new folder.
+    void relocateBrowserFolder(const std::filesystem::path &gone, const std::filesystem::path &found) {
+        const auto current = settings_->get(kContentFolders);
+        const auto updated = relocateContentFolder(current, gone, found);
+        if (current == updated) {
+            // A restored drive can put the Place back at its original path.
+            startLibrary();
+            return;
+        }
+        std::string error;
+        if (!settings_->set(kContentFolders, updated, {settings::Actor::User, {}, juce::Time::currentTimeMillis() * 1000}, error)) {
+            report(error);
+            return;
+        }
+        startLibrary();
+        if (settingsWindow_) settingsWindow_->panel().refreshValues();
+        if (!settings_->save(error)) report(error);
+    }
+    void chooseBrowserFolder(std::optional<std::filesystem::path> gone = std::nullopt) {
         if (chooser_) {
-            report("Close the current file chooser before adding a folder.");
+            report(gone ? "Close the current file chooser before locating a folder."
+                        : "Close the current file chooser before adding a folder.");
             return;
         }
         auto start = juce::File::getSpecialLocation(juce::File::userHomeDirectory);
@@ -642,16 +661,24 @@ class AdiApplication final : public juce::JUCEApplication,
                 if (previous.isDirectory()) start = previous;
             }
         }
-        chooser_ = std::make_unique<juce::FileChooser>("Add a sample folder", start);
+        // Locating starts beside where the folder was, when that still exists.
+        if (gone) {
+            if (const auto beside = fileFromPath(gone->parent_path()); beside.isDirectory())
+                start = beside;
+        }
+        chooser_ = std::make_unique<juce::FileChooser>(gone ? "Locate the sample folder" : "Add a sample folder", start);
         const int flags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories;
-        chooser_->launchAsync(flags, [this](const juce::FileChooser &chooser) {
+        chooser_->launchAsync(flags, [this, gone](const juce::FileChooser &chooser) {
             const auto picked = chooser.getResult();
-            juce::MessageManager::callAsync([this, picked] {
+            juce::MessageManager::callAsync([this, picked, gone] {
                 if (juce::JUCEApplicationBase::getInstance() != this) return;
                 chooser_.reset();
                 if (!picked.isDirectory()) return;
                 const auto path = pathFromUtf8(picked.getFullPathName().toStdString());
-                editBrowserFolders(std::span{&path, 1}, ContentFolderEdit::Add);
+                if (gone)
+                    relocateBrowserFolder(*gone, path);
+                else
+                    editBrowserFolders(std::span{&path, 1}, ContentFolderEdit::Add);
             });
         });
     }
@@ -1869,6 +1896,8 @@ class AdiApplication final : public juce::JUCEApplication,
             delete presetPrompt_.getComponent();
         manager_.removeChangeListener(this);
         detachAudio();
+        if (colorCabEdit_)
+            colorCabEdit_->result.wait();
         // A take still recording or landing goes into its project before the project closes (MX-09).
         const bool takeSettled = !document_ || document_->settleRecording(); // Quit: nothing is left to tell
         mainMeterSource_.reset();
@@ -2176,6 +2205,7 @@ class AdiApplication final : public juce::JUCEApplication,
         root->browser.removeFolder = [this](const std::filesystem::path &folder) {
             editBrowserFolders(std::span{&folder, 1}, ContentFolderEdit::Remove);
         };
+        root->browser.locateFolder = [this](const std::filesystem::path &folder) { chooseBrowserFolder(folder); };
         refreshDevicePresets();
         root->browser.loadDevicePreset = [this](const std::filesystem::path &path) {
             return loadDevicePreset(path);
@@ -2358,6 +2388,65 @@ class AdiApplication final : public juce::JUCEApplication,
             if ((!registry || !registry->remember(target.format, target.uid, route, now, why)) && root_)
                 root_->say("The choice is kept in this project, not for the plug-in's next instance: " + why);
         };
+        // SC-329: a plug-in's own programs and preset files, from its device menu. The plug-in's state change
+        // is a capture boundary: the parameter glue records it as one undo step at its next drain.
+        const auto pluginOf = [this](const DevicePanelData &target) -> device::DeviceInstance * {
+            if (!document_)
+                return nullptr;
+            auto *instance = document_->session().instanceFor(target.id);
+            return instance != nullptr && instance->loaded() ? instance : nullptr;
+        };
+        root->devices.programsOf = [pluginOf](const DevicePanelData &target) {
+            std::pair<std::vector<std::string>, std::int32_t> out{{}, -1};
+            if (auto *instance = pluginOf(target)) {
+                out.first = instance->programNames();
+                out.second = instance->currentProgram();
+            }
+            return out;
+        };
+        root->devices.selectProgram = [this, pluginOf](const DevicePanelData &target, std::int32_t index) {
+            auto *instance = pluginOf(target);
+            const bool ok = instance != nullptr && instance->selectProgram(index);
+            if (!ok && root_)
+                root_->say("The plug-in did not change its program.");
+            return ok;
+        };
+        root->devices.loadsPresetFiles = [pluginOf](const DevicePanelData &target) {
+            auto *instance = pluginOf(target);
+            return instance != nullptr && instance->loadsPresetFiles();
+        };
+        root->devices.loadPresetFile = [this, pluginOf](const DevicePanelData &target) {
+            auto *instance = pluginOf(target);
+            if (instance == nullptr)
+                return;
+            const auto pattern = juce::String::fromUTF8(instance->presetFilePattern().c_str());
+            presetChooser_ = std::make_unique<juce::FileChooser>("Load Preset File", juce::File(), pattern);
+            const auto installed = installGeneration_;
+            presetChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                                        [this, target, installed](const juce::FileChooser &chooser) {
+                const auto presetFile = chooser.getResult();
+                auto *presetDocument = document_.get();
+                if (presetFile == juce::File() || installGeneration_ != installed || !presetDocument)
+                    return;
+                const bool targetCurrent = presetDocument->deviceTargetCurrent(target.id, target.runtime, target.instance);
+                if (installGeneration_ != installed || document_.get() != presetDocument)
+                    return;
+                if (!targetCurrent) {
+                    if (root_)
+                        root_->say("That device changed. Open its menu again.");
+                    return;
+                }
+                auto *plugin = presetDocument->session().resolveDevice(target.runtime);
+                std::string why;
+                if (plugin == nullptr || !plugin->loaded() ||
+                    !plugin->loadPresetFile(presetFile.getFullPathName().toStdString(), why)) {
+                    if (root_)
+                        root_->say(why.empty() ? std::string("The preset file was not loaded.") : why);
+                } else if (root_) {
+                    root_->say("Loaded " + presetFile.getFileName().toStdString() + ".");
+                }
+            });
+        };
         root->retainedDeviceId = [this] { return document_->retainedDeviceId(); };
         root->devices.savePreset = [this](const DevicePanelData &target) { promptDevicePreset(target); };
         root->devices.saveDefaultPreset = [this](const DevicePanelData &target) { saveDefaultPreset(target); };
@@ -2376,7 +2465,10 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
                                  std::chrono::system_clock::now().time_since_epoch())
                                  .count();
-            const bool ok = document_->assignSample(device, slot, pathFromUtf8(path), now);
+            const auto samplePath = pathFromUtf8(path);
+            if (isColorCabDevice(device))
+                return startColorCabEdit(device, [&] { return document_->sampleEditJob(device, slot, samplePath, now); });
+            const bool ok = document_->assignSample(device, slot, samplePath, now);
             if (!ok && root_)
                 root_->say(document_->error());
             return ok;
@@ -2386,6 +2478,14 @@ class AdiApplication final : public juce::JUCEApplication,
             if (!ok && root_)
                 root_->say(document_->error());
             return ok;
+        };
+        root->devices.resizeColorCab = [this](const DevicePanelData &target, std::size_t taps) {
+            if (!document_->deviceTargetCurrent(target.id, target.runtime, target.instance))
+                return false;
+            return startColorCabEdit(target.id, [&] { return document_->colorCabSizeJob(target.id, taps); });
+        };
+        root->devices.colorCabBuilding = [this](std::int64_t device) {
+            return colorCabEdit_ && colorCabEdit_->device == device && colorCabEditCurrent(*colorCabEdit_);
         };
         root->loadSampleInstrument = [this](std::int64_t track, const std::filesystem::path &samplePath,
                                             std::string &why) {
@@ -3137,6 +3237,74 @@ class AdiApplication final : public juce::JUCEApplication,
         return {};
     }
 
+    bool isColorCabDevice(std::int64_t id) const {
+        const auto *entry = document_ ? document_->session().entryFor(id) : nullptr;
+        return entry && entry->resolvedFormat == "internal" && entry->resolvedUid == "org.adidaw.builtin.color-cab";
+    }
+
+    struct ColorCabEdit {
+        ProjectDocument::SampleEditJob job;
+        std::future<PreparedSampleAssignment> result;
+        engine::DeviceRuntimeToken runtime;
+        std::uint64_t generation = 0;
+        std::int64_t device = 0;
+        bool hotSwap = false;
+    };
+
+    bool colorCabEditCurrent(const ColorCabEdit &edit) const {
+        if (!document_ || edit.generation != installGeneration_)
+            return false;
+        const auto *entry = document_->session().entryFor(edit.device);
+        const auto expected = edit.runtime.claimIdentity();
+        return entry && !entry->retired && !expected.expired() &&
+               !expected.owner_before(entry->runtimeIdentity) && !entry->runtimeIdentity.owner_before(expected);
+    }
+
+    bool startColorCabEdit(std::int64_t id, const auto &makeJob, bool hotSwap = false) {
+        if (!root_ || !document_) return false;
+        if (colorCabEdit_) {
+            root_->say("A Color Cab colour is already being built.");
+            return false;
+        }
+        try {
+            auto job = makeJob();
+            auto result = std::async(std::launch::async, [job] { return ProjectDocument::captureSampleEdit(job); });
+            colorCabEdit_.emplace(ColorCabEdit{std::move(job), std::move(result),
+                document_->session().deviceRuntimeToken(id), installGeneration_, id, hotSwap});
+            return true;
+        } catch (const std::exception &error) {
+            root_->say(error.what());
+            return false;
+        }
+    }
+
+    void pollColorCabEdit() {
+        if (!colorCabEdit_ || colorCabEdit_->result.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            return;
+        auto edit = std::move(*colorCabEdit_);
+        colorCabEdit_.reset();
+        if (!root_ || !document_ || edit.generation != installGeneration_)
+            return;
+        if (!colorCabEditCurrent(edit)) {
+            root_->say("The Color Cab changed while its colour was being built.");
+            return;
+        }
+        try {
+            if (!document_->applySampleEdit(edit.result.get(), edit.job)) {
+                root_->say(document_->error());
+                return;
+            }
+            if (edit.hotSwap && hotSwap_ && hotSwap_->expected.id == edit.device &&
+                edit.runtime.sameInstance(hotSwap_->expected.runtime)) {
+                leaveHotSwap();
+                root_->devices.chose(edit.device);
+            }
+            root_->say({});
+        } catch (const std::exception &error) {
+            root_->say(error.what());
+        }
+    }
+
     void leaveHotSwap() {
         hotSwap_.reset();
         if (root_)
@@ -3194,6 +3362,11 @@ class AdiApplication final : public juce::JUCEApplication,
                 break;
             }
             case Kind::Sample:
+                if (hotSwap_->slot && isColorCabDevice(target.id)) {
+                    const auto slot = *hotSwap_->slot;
+                    const auto now = juce::Time::currentTimeMillis() * 1000;
+                    return startColorCabEdit(target.id, [&] { return document_->sampleEditJob(target.id, slot, choice.path, now); }, true);
+                }
                 if (hotSwap_->slot && document_->hotSwapSample(target, *hotSwap_->slot, choice.path,
                                                                juce::Time::currentTimeMillis() * 1000))
                     device = target.id;
@@ -4471,6 +4644,7 @@ class AdiApplication final : public juce::JUCEApplication,
         reloadStoredHistory();
         if (std::exchange(quitAfterHistoryReload_, false))
             systemRequestedQuit();
+        pollColorCabEdit();
         if (!document_) {
             pollBackgroundRender();
             pollCollectAndExport();
@@ -4676,6 +4850,7 @@ class AdiApplication final : public juce::JUCEApplication,
     // loader holds off.
     ProjectPluginLoad projectPlugins_;
     ScanStatusLine scanLine_; // SC-330: the scan's progress in the Status Bar
+    std::unique_ptr<juce::FileChooser> presetChooser_; // SC-329: Load Preset File
     bool userChoseDevice_ = false, holdingDevice_ = false; // SC-378
     bool inputOpenedForArm_ = false, inputForArm_ = false; // SC-381
     bool audioEngineOff_ = false;                           // SC-385
@@ -4710,6 +4885,7 @@ class AdiApplication final : public juce::JUCEApplication,
     std::thread import_;
     std::shared_ptr<std::atomic<bool>> importing_;
     std::stop_source importStop_;
+    std::optional<ColorCabEdit> colorCabEdit_;
     // Moves with every install, so a worker's result finds the document it was for, or nothing.
     std::uint64_t installGeneration_ = 0;
     // Live's device clipboard (manual 23.2.1): the app's, so a copy outlives the document it came

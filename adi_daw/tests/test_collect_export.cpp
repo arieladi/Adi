@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "adi/clip_commands.hpp"
 #include "adi/media/collect_export.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/media/retirement_ledger.hpp"
@@ -17,6 +18,7 @@
 #include "adi/check.hpp"
 #include "adi/history.hpp"
 #include "adi/history_compaction.hpp"
+#include "adi/take_lane_ops.hpp"
 #include "adi/ui/project_document.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -441,6 +443,64 @@ void collectEnrolsOnlyNewOwnedMedia() {
     check(original.revision && media::readFileRevision(library.path() / "new.bin", pathError) == original.revision &&
               reused.revision && media::readFileRevision(audio / "reused.bin", pathError) == reused.revision,
           "ordinary Collect preserves the outside original and the already present copy");
+}
+void collectTakeLaneMedia() {
+    Fixture f;
+    auto& store = *f.store;
+    store.db().exec("INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Audio')");
+    OpJournal journal(store);
+    fs::create_directory(f.temp.path() / "recordings");
+    const auto otherFile = f.temp.path() / "recordings/pass.wav";
+    const auto chosenFile = f.temp.path() / "recordings/chosen.wav";
+    constexpr std::uint32_t frames = 480;
+    for (const auto& file : {otherFile, chosenFile}) {
+        std::array<float, frames> samples{};
+        samples.fill(file == otherFile ? 0.25f : 0.5f);
+        audio::WavWriter writer(file, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), frames);
+    }
+    if (!media::importMedia(store, otherFile, 1, 123).ok || !media::importMedia(store, chosenFile, 2, 123).ok ||
+        !journal.commit(createTakeLane(store, 2, 1, "Alternate pass")).ok ||
+        !journal.commit(createTakeLane(store, 4, 1, "Chosen pass")).ok)
+        throw std::runtime_error("take-lane fixture setup failed");
+    store.db().exec("INSERT INTO clips(id,track_id,lane_id,kind,time_base,pos_ns,length_ns) "
+                    "VALUES(3,1,2,'audio',1,0,10000000),(5,1,4,'audio',1,0,10000000);"
+                    "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(3,1,0,480);"
+                    "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(5,2,0,480)");
+    const auto choose = clip_edit::prepareChooseTake(store, 5, 48000);
+    check(clip_edit::commitPrepared(store, choose).ok, "CT-04: choose one pass before collection");
+
+    OpRequest unlink;
+    unlink.opType = "media.unlink";
+    unlink.payload = {{"id",1}};
+    const auto head = History(store).head();
+    check(!journal.commit(unlink).ok && History(store).head() == head && resolves(store, 1),
+          "CT-01: a take lane alone keeps its media in use and refusing unlink makes no edit");
+
+    const auto zip = f.temp.path() / "take.zip";
+    check(media::collectExport(store.path(), zip).ok, "CT-01: collect take lane without Undo history");
+    const auto extracted = f.temp.path() / "extracted";
+    ZipReader archive(zip);
+    check(archive.extract(extracted), "CT-01: extract collected take lane");
+    StoreError error;
+    const auto copy = Store::open(extracted / "song.adi", error, true);
+    check(copy && !History(*copy).canUndo() && !History(*copy).canRedo() &&
+          copy->db().execAndGet("SELECT count(*) FROM ops WHERE op_type <> 'history.root'").getInt() == 0,
+          "CT-04: the collected project has a fresh baseline with no editable history");
+    check(copy && copy->db().execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                                "WHERE c.lane_id=2 AND a.media_id=1").getInt() == 1 && resolves(*copy, 1),
+          "CT-01: project data and bytes for the take lane survive collection without its journal");
+    check(copy && copy->db().execAndGet("SELECT count(*) FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                                      "WHERE c.lane_id IS NULL AND a.media_id=2 AND c.length_ns=10000000 "
+                                      "AND c.fade_in_ticks=0 AND c.fade_out_ticks=0").getInt() == 1 && resolves(*copy, 2),
+          "CT-04: the chosen comp stays dry in a collected project with no history");
+
+    OpRequest remove;
+    remove.opType = "lane.delete";
+    remove.payload = {{"id",2}};
+    check(journal.commit(remove).ok && journal.commit(unlink).ok &&
+          fs::exists(otherFile),
+          "CT-01: the last take reference releases the pool row and leaves the source file");
 }
 std::string identities(Store& store) {
     std::string result;
@@ -1428,7 +1488,7 @@ int main() {
     try {
         publication(); collection(); moveNamesFilesUsedInPlace(); moveReportsPhysicalOutsideLocation();
         archiveEstimatesMediaBeforeCopying();
-        moveReportsOutsideHistoryForOwnedBytes(); collectionCancellation(); collectActiveAndHistory();
+        moveReportsOutsideHistoryForOwnedBytes(); collectionCancellation(); collectTakeLaneMedia(); collectActiveAndHistory();
         collectKeepsOwnedMedia(); collectReusesOwnedHistoryLocation(); collectRevalidatesOwnedMedia();
         collectEnrolsOnlyNewOwnedMedia();
         collectionRefusals(); collectRelink();

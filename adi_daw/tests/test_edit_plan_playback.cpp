@@ -258,6 +258,19 @@ void activeResizeFade(Precision width,bool musical,bool warped) {
     check(exact,"authored fade-out reanchors its captured 100-sample duration at the new end, with an exact zero last sample");
     f.undoRedo(before,after);
 }
+void takeCompKeepsAuthoredFades(Precision width,bool musical) {
+    Fixture f(48000,width,musical,false,true);
+    f.add(1,0,1200,0);f.add(2,0,1200,1200);
+    f.store->db().exec("INSERT INTO lanes(id,track_id,kind) VALUES(31,1,'take');UPDATE clips SET lane_id=31 WHERE id=2;"
+                       "UPDATE clips SET fade_in_ticks=9609,fade_out_ticks=9609,fade_in_curve=2,fade_out_curve=4 WHERE id=1");
+    if(!f.load())return;
+    const auto before=f.render(1300);
+    if(!f.apply(clip_edit::prepareTakeToMain(*f.store,1,31,f.point(400),f.point(800),48000),
+        "prepare comp swipe with existing outer fades"))return;
+    const auto after=f.render(1300);
+    check(after==before,"a comp swipe adds no default seam fade and preserves the existing outer fades sample-for-sample");
+    f.undoRedo(before,after);
+}
 void setAppData(const std::filesystem::path& path) {
 #if defined(_WIN32)
     if(_wputenv_s(L"ADI_HOME",path.wstring().c_str())!=0)throw std::runtime_error("set placement app data");
@@ -276,6 +289,7 @@ int main() {
             groupMovePcm(sourceRate,width,musical);
         for(const auto width:{Precision::Float32,Precision::Float64})for(const bool musical:{false,true}) {
             warpDestinationTrim(width,musical);
+            takeCompKeepsAuthoredFades(width,musical);
             for(const bool warped:{false,true}) {
                 for(const bool incomingFade:{false,true})inheritedResizeFade(width,musical,warped,incomingFade);
                 activeResizeFade(width,musical,warped);
