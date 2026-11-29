@@ -930,6 +930,13 @@ if(WIN32)
     target_link_libraries(adi_control PRIVATE bcrypt ws2_32)
 endif()
 
+add_library(adi_foundry STATIC src/adi/foundry/session.cpp)
+target_link_libraries(adi_foundry PUBLIC adi_control PRIVATE adi_warnings)
+
+add_executable(adi_foundry_session_tests tests/test_foundry_session.cpp)
+target_link_libraries(adi_foundry_session_tests PRIVATE adi_foundry adi_warnings)
+add_test(NAME adi_foundry_session_tests COMMAND adi_foundry_session_tests)
+
 add_executable(adi_mcp tools/adi-mcp/main.cpp)
 target_link_libraries(adi_mcp PRIVATE adi_control adi_settings adi_changeset adi_core adi_warnings)
 set_target_properties(adi_mcp PROPERTIES OUTPUT_NAME adi-mcp)
@@ -2655,7 +2662,7 @@ endforeach()
 # Step 7: headless state and the optional JUCE window shell.
 include(src/juce/ui_shell.cmake)
 if(TARGET adi_app)
-    target_link_libraries(adi_app PRIVATE adi_control)
+    target_link_libraries(adi_app PRIVATE adi_control adi_foundry)
 endif()
 include(cmake/stereo_envelope_meter.cmake)
 include(cmake/triggered_scope.cmake)

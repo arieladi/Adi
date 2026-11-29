@@ -67,14 +67,15 @@ private:
 }  // namespace
 #endif
 
-namespace adi::backup {
+namespace {
 
-bool moveToTrash(const juce::File& file) {
+bool recycle(const juce::File& file, bool directory) {
 #if JUCE_WINDOWS
     const auto name = file.getFullPathName();
     const auto path = name.toWideCharPointer();
     const auto attributes = GetFileAttributesW(path);
-    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) != directory)
         return false;
 
     // Network and removable paths need not provide a Recycle Bin at all.
@@ -102,8 +103,26 @@ bool moveToTrash(const juce::File& file) {
     BOOL aborted = FALSE;
     return SUCCEEDED(operation->GetAnyOperationsAborted(&aborted)) && aborted == FALSE && progress->movedToBin();
 #else
+    if (directory && (file.isSymbolicLink() || !file.isDirectory()))
+        return false;
     return file.moveToTrash();
 #endif
 }
 
+}  // namespace
+
+namespace adi::backup {
+
+bool moveToTrash(const juce::File& file) { return recycle(file, false); }
+
 }  // namespace adi::backup
+
+namespace adi::foundry {
+
+bool moveSessionToTrash(const std::filesystem::path& path) {
+    if (!path.is_absolute()) return false;
+    const auto utf8 = path.u8string();
+    return recycle(juce::File(juce::String::fromUTF8(reinterpret_cast<const char*>(utf8.c_str()))), true);
+}
+
+}  // namespace adi::foundry
