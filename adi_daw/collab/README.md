@@ -358,6 +358,7 @@ subject, say so in your log instead of writing it twice.
 | 0269 | win | `win/adr-0269` | the Session View's sheet, the Mix View's place in a chain, take lanes brought forward, and Undo: a plug-in's window, the loop's positions, kept Redo lines, a soft cap | used |
 | 0270 | win | `win/adr-0269` | an export stops the song; rendering in the background stays for jobs that end as a proposal, with seven stops and a proof | used |
 | 0271 | win | `win/adr-0269` | a song's audio files: what is kept, the trash, imports, frozen audio, the recording rate, a package to move a song, no ban on sync folders | used |
+| 0272 | win | `win/adr-0269` | after the night of 28 November: fades off by default and a system of their own, four rulings set against earlier ones, Undo's declared reads, what of the night's chains lands | used |
 
 `tools/validate_schema.py` check 8 enforces it: a number that exists in
 `DECISIONS.md` while its row still says `reserved` is a row someone forgot, a

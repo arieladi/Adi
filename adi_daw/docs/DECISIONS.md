@@ -21460,3 +21460,75 @@ file; a check of the files against their hashes while ADI is idle.
 | PLAN PD-02 | Collect All and Save becomes the package of d6 |
 | `collab/README.md` | ADR 0271 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0272 |
+
+## ADR-0272 — After the night of 28 November: fades are a system of their own and off by default, four rulings set against earlier ones, Undo's declared reads go to the engine, and what of the night's chains lands — `DECIDED` (2026-11-29) — **DIRECTOR'S ANSWERS OF 29 NOVEMBER; AMENDS ADR-0269 d4 AND d13, ADR-0271 d2 AND d6; ADDS TO ADR-0269 d3, d8 AND d10**
+
+**What this records.** While GitHub was closed to the account for a night, win's sessions read the code and
+tonight's chains and wrote ten files of design and gaps, and eight sessions built on local branches. Their
+reading found four places where the rulings of 28 November stand against earlier ones, and several
+choices. Win put fourteen to the director. His answers: "A = ... b", "B = A", "C = A", "D = A", "E = A",
+"G = A", "H = A", "I = A", "J = A", "L = A", then "k = A", then "F a, M a, N a".
+
+### Decisions
+
+1. **No fade is made by itself at the edge of a comp, and fades are a system of their own (his A, "b";
+   amends ADR-0269 d4).** His words: "No fade, by default, we need advance fading system like Cubase have
+   remember?! it is extremely important! fades should off by default if i select multiple clips and fade i
+   want to be able to control all of them in the same time drawing fades on all of the selected clip at
+   once with advance relationship on starching the fade can strech evenly across all selected or uneven by
+   the distance with few options, including the dabble click on a fade on the clip to open the Cubase
+   style fade menu that is very missing from Ableton!" So:
+   - a comp's edges have no fade until the user makes one, as ruled on 19 November;
+   - several clips selected take a fade together: drawn or dragged on one, made on all;
+   - stretching fades across a selection has a chosen relation: the same on all, or each by its own
+     distance, with a few such options;
+   - a double-click on a clip's fade opens a fade editor with its shape and curve.
+   This is DF-W63, widened, and it is built beside take lanes. Its sheet comes first (ADR-0243 d1).
+2. **An imported file is copied into the song by default (his B; confirms ADR-0271 d2).** The setting keeps
+   "never" as a choice; its default changes.
+3. **A package carries the files Undo's history needs, by default (his C; confirms ADR-0271 d6).** With the
+   size shown and "the present state only" offered. The earlier ruling on what a song's folder holds is
+   read with this.
+4. **MIDI is recorded in a loop as Live does (his D; amends ADR-0269 d4's "MIDI passes stay as today").**
+   Today ADI refuses it. Each pass adds its notes into the clip.
+5. **The declared reads of Undo are built now (his E; ADR-0269 d10).** Win's sessions read all 141 undoable
+   operations: one reads outside the journal, the time edits reading the loop. Each operation declares the
+   tables it touches, and a net in the database refuses a read that was not declared. Tests that fail on
+   purpose until this is built stay out of the main run and go to whoever builds it (his M).
+6. **Freeze deals with Arm inside its own step (his F, "a"; amends ADR-0269 d13's "to confirm").** Freezing
+   an armed track un-arms it as part of the freeze; undoing the freeze arms it again. A click on Arm is
+   never a step of Undo, as in Live.
+7. **The Mix View's functions stay ordinary devices, each movable (his G; adds to ADR-0269 d3).** That is
+   how they are built: no second chain exists. "One place" becomes where a new one is put by default,
+   after the track's devices and before its fader. The Limiter's Audition and Unity and the Clip's Delta
+   and band Solo become things that are only heard: never saved as part of the sound, never rendered.
+8. **Session View takes the next step of the stored format (his H).** It does not wait for the two steps
+   kept for racks.
+9. **Of the night's chains (his I, J, K, L):** the engine-win seat's gathered work lands after one full
+   check on a quiet build PC; the twenty-five gathered Live effects land, in today's plain cards until
+   their own are built; OneShot and Sampler use the joined version of the envelopes both had built, once
+   it passes a full check; ADI-Shaper takes the clones seat's curve editor into its chain and then builds
+   the pitch stage on the Shifter's kernel.
+   - His condition on K, in his words: "we need to make sure our tools at least as good as ablton sampler
+     and simpler". The two lists of 28 November are the measure, scored again against the joined version.
+10. **Copying a plug-in after a change in its own window is left as it is (his N).** It adds a step of Undo
+    today though Copy changes nothing; ADR-0269 d8 removes it when it is built.
+
+**Not pursued.** The export chain of the night, which kept the song playing during an export: ADR-0270
+overturned it before it was read.
+
+**Two alarms that were false,** said here so nobody chases them: the timed backup is the database's own
+backup from a pinned read, checked; and an overflow of the recorder's buffer stops the take, keeps what it
+had and says so. Writing a gap into the take and going on (ADR-0271 d13) is still to build.
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0269 d4 | no fade by itself at a comp's edge (d1); MIDI loop recording as Live (d4) |
+| ADR-0269 d13 | Arm is not undoable; Freeze carries it (d6) |
+| ADR-0269 d3 | the functions stay separate devices; the listening-only tools named (d7) |
+| ADR-0271 d2, d6 | confirmed against the earlier setting and ruling (d2, d3) |
+| `docs/DEFERRED.md` | DF-W63 is widened to the whole fade system and moves beside take lanes |
+| `collab/README.md` | ADR 0272 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0273 |
