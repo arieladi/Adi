@@ -18,10 +18,13 @@
 #include "adi/audio/decode.hpp"
 #include "adi/audio/progressive_decode.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/audio/pitch_compare.hpp"
 #include "adi/audio/wav_file.hpp"
-#include "adi/media/publish_file.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/media/publish_file.hpp"
 #include "adi/edit_time.hpp"
+#include "adi/media/clip_pitch_render.hpp"
+#include "adi/pitch_edit_store.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <samplerate.h>
@@ -40,6 +43,7 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>
 
 namespace adi::engine {
 namespace fs = std::filesystem;
@@ -58,7 +62,63 @@ struct ClipProject {
     NoteExpressionsRead noteExpressions;
     std::optional<launch::LaunchData> session;
     std::vector<std::int64_t> audibleSlotClipIds;
+    std::optional<std::map<std::int64_t,std::optional<media::FileRevision>>> launchFiles;
+    clip_edit::ProjectPitchEditsRead pitchEdits;
 };
+
+namespace {
+struct RelocatedSource { fs::path path; std::string error; };
+
+fs::path clipMediaPath(const ClipProject& project, const rows::Media& source,
+                       std::unordered_map<std::int64_t,RelocatedSource>& relocated) {
+    const auto hint = project.hints.find(source.id);
+    if (source.relPath) {
+        const auto relative = utf8Path(*source.relPath);
+        const auto path = project.folder / relative;
+        if (hint != project.hints.end() && !relative.empty() && *relative.begin() == ".." &&
+            path.lexically_normal() != hint->second.lexically_normal()) {
+            auto [found, inserted] = relocated.try_emplace(source.id);
+            auto& resolved = found->second;
+            if (inserted) resolved.path = media::resolvePlaybackMedia(project.folder,relative,hint->second,
+                source.origName,source.hashBlake3,resolved.error);
+            if (resolved.path.empty()) {
+                if (resolved.error.empty()) throw MissingClipMedia("missing media: " + source.origName);
+                throw std::runtime_error(resolved.error);
+            }
+            return resolved.path;
+        }
+        return path;
+    }
+    if (hint != project.hints.end()) return hint->second;
+    throw MissingClipMedia("no media path");
+}
+
+decltype(ClipProject::launchFiles) readLaunchFiles(const ClipProject& project) {
+    std::map<std::int64_t,std::optional<media::FileRevision>> files;
+    std::unordered_map<std::int64_t,RelocatedSource> relocated;
+    for (const auto& clip : project.rows.slotClips) {
+        if (clip.kind != "audio" || clip.muted) continue;
+        const auto audio = std::ranges::find(project.rows.audioClips,clip.id,&rows::AudioClip::clipId);
+        if (audio == project.rows.audioClips.end()) continue;
+        const auto source = std::ranges::find(project.rows.media,audio->mediaId,&rows::Media::id);
+        if (source == project.rows.media.end() || source->embedded) continue;
+        auto [entry, inserted] = files.try_emplace(source->id);
+        if (!inserted) continue;
+        try {
+            std::error_code error;
+            // Playback follows symlinks. Read the resolved regular file's stamp.
+            const auto path = fs::canonical(clipMediaPath(project,*source,relocated),error);
+            if (!error) entry->second = media::readFileRevision(path,error);
+            if (error && error != std::errc::no_such_file_or_directory && error != std::errc::not_a_directory)
+                return std::nullopt;
+        } catch (const MissingClipMedia&) {
+            // Playback also treats this source as unavailable.
+        } catch (const std::runtime_error&) { return std::nullopt; }
+    }
+    return files;
+}
+} // namespace
+
 std::shared_ptr<const ClipProject> readClipProject(const Store& store, const rows::Model& rows, bool readSession) {
     auto p = std::make_shared<ClipProject>(); p->rows = rows;
     // SQLite resolves its filename when opening. Store::path() can remain
@@ -74,7 +134,9 @@ std::shared_ptr<const ClipProject> readClipProject(const Store& store, const row
         for (const auto& clip : rows.slotClips)
             if (clip.kind == "audio" && !clip.muted) p->audibleSlotClipIds.push_back(clip.id);
         std::sort(p->audibleSlotClipIds.begin(),p->audibleSlotClipIds.end());
+        if (p->session) p->launchFiles = readLaunchFiles(*p);
     }
+    p->pitchEdits=clip_edit::readProjectPitchEdits(store);
     return p;
 }
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject& project) noexcept {
@@ -121,6 +183,27 @@ bool sameStoredWarpSource(const ClipProject& a, const ClipProject& b, std::int64
     const auto right = std::ranges::find(b.rows.slotClips,id,&rows::Clip::id);
     return left != a.rows.slotClips.end() && right != b.rows.slotClips.end() && left->gainDb == right->gainDb &&
         sameStoredAudioBacking(a,b,id);
+}
+
+bool sameLaunchSource(const ClipProject& a, const ClipProject& b) noexcept {
+    if (!a.launchFiles || !b.launchFiles || a.launchFiles != b.launchFiles) return false;
+    if (&a == &b) return true;
+    if (!a.session || !b.session || a.folder != b.folder || a.hints != b.hints ||
+        a.rows.slotClips != b.rows.slotClips || a.rows.audioClips != b.rows.audioClips || a.rows.media != b.rows.media)
+        return false;
+    if (!std::ranges::equal(a.rows.tracks,b.rows.tracks,[](const auto& left, const auto& right) {
+            return left.id == right.id && left.kind == right.kind;
+        }) || !std::ranges::equal(a.rows.clips,b.rows.clips,[](const auto& left, const auto& right) {
+            return left.trackId == right.trackId && left.kind == right.kind;
+        })) return false;
+    return std::ranges::equal(a.session->tracks(),b.session->tracks()) &&
+        std::ranges::equal(a.session->scenes(),b.session->scenes()) &&
+        std::ranges::equal(a.session->slots(),b.session->slots()) &&
+        std::ranges::equal(a.session->settingsRows(),b.session->settingsRows());
+}
+
+bool launchFilesCurrent(const ClipProject& project) {
+    return project.launchFiles && project.launchFiles == readLaunchFiles(project);
 }
 namespace {
 constexpr std::size_t slots = 8;
@@ -256,23 +339,45 @@ struct SourceReaders {
     bool refusedNative = false;
     bool refusedCheckedNative = false;
 };
-struct WarpSource {
+std::string_view preparationDetail(const audio::WarpResult& result) { return result.detail; }
+std::string_view preparationDetail(const media::ClipPitchRenderResult& result) {
+    return result.detail ? std::string_view(*result.detail) : std::string_view{};
+}
+struct PreparedSource {
+    using Task = std::variant<std::shared_ptr<const audio::WarpTask>,
+                              std::shared_ptr<const media::ClipPitchRenderTask>>;
+    struct State {
+        bool ready = false;
+        const fs::path* file = nullptr;
+        std::string_view detail;
+    };
     // The task retains the prepared file. Close the shared WAV reader before
     // dropping this lease so the file can be removed on Windows.
-    const std::shared_ptr<const audio::WarpTask> task;
+    const Task task;
     std::atomic<bool> pending;
     std::mutex mutex;
     std::shared_ptr<WavSource> reader;
 
-    explicit WarpSource(std::shared_ptr<const audio::WarpTask> value)
-        : task(std::move(value)), pending(!task->result()) {}
+    explicit PreparedSource(Task value) : task(std::move(value)), pending(!state().ready) {}
+    State state() const {
+        return std::visit([](const auto& job) -> State {
+            const auto result = job->result();
+            if (!result) return {};
+            if (*result) return {true, &result->prepared->file, {}};
+            return {true, nullptr, preparationDetail(*result)};
+        }, task);
+    }
+    const char* failure() const noexcept {
+        return std::holds_alternative<std::shared_ptr<const audio::WarpTask>>(task)
+            ? "cannot prepare Warp source" : "cannot prepare pitch edits";
+    }
     std::shared_ptr<WavSource> open() {
-        const auto result = task->result();
-        if (!result) return {};
+        const auto result = state();
+        if (!result.ready) return {};
         pending.store(false, std::memory_order_release);
-        if (!*result) throw std::runtime_error("cannot prepare Warp source");
+        if (!result.file) throw std::runtime_error(failure());
         const std::lock_guard lock(mutex);
-        if (!reader) reader = std::make_shared<WavSource>(result->prepared->file);
+        if (!reader) reader = std::make_shared<WavSource>(*result.file);
         return reader;
     }
 };
@@ -295,7 +400,7 @@ struct Clip {
     std::optional<double> inTension,outTension;
     std::array<std::optional<std::int64_t>,4> fadeClock;
     std::uint64_t sourceStart = 0, sourceLength = 0;
-    std::uint32_t sourceRate = 0, rate = 0;
+    std::uint32_t sourceRate = 0, rate = 0, preparedRate = 0;
     std::int64_t pageFrames = 8192;
     std::int64_t warmStartFrame = 0;
     std::int32_t warmStartFrames = 0;
@@ -304,10 +409,11 @@ struct Clip {
     float gain = 1;
     double gainWide = 1;   ///< the same gain unrounded, for a graph at 64
     fs::path path;
-    std::shared_ptr<WarpSource> warp;
     std::unique_ptr<WarpClipPlayer> streamingWarp;
     std::unique_ptr<WarpR3Pages> r3Warp;
     std::int32_t playbackDelay = 0;
+    std::shared_ptr<PreparedSource> prepared;
+    std::optional<media::ClipPitchRenderPlan> pitchComparisonPlan;
     std::shared_ptr<audio::ProgressiveFile> progressive;
     bool reverse = false;
     bool retryWav = false;
@@ -316,7 +422,7 @@ struct Clip {
     bool monitorInputOnly = false;
     bool failed = false; // page worker only
     // Open streams and cache pins die with the generation off the callback.
-    // Keep this after warp so the rendered stream closes before its file.
+    // Keep this after prepared so the rendered stream closes before its file.
     std::shared_ptr<WavSource> reader;
     Clip(const Clip&) = delete;
     Clip& operator=(const Clip&) = delete;
@@ -332,6 +438,10 @@ struct Clip {
     // worker must not even temporarily claim a page until rendering releases
     // or supersedes it. No callback allocation or shared ownership operation.
     std::span<Page*> admitted{ordinaryCache.admitted};
+    // Established before a private Session source publishes. The worker
+    // reads only requests, so replacing callback requests with this set keeps
+    // every reachable phase available without adding cache slots.
+    std::optional<std::array<std::int64_t,slots>> retainedPages;
     bool planSparseSegments = false; // audio consumer only
     // Set once before publication. The paired source is the same parsed
     // native WAV and the processor is the placement clock of this generation.
@@ -360,9 +470,11 @@ struct Clip {
         nativeLoopCache=std::move(cache);
         remainingBytes-=extraBytes;
     }
-    bool warpPending() const noexcept {
-        return (warp && warp->pending.load(std::memory_order_acquire)) ||
-            (streamingWarp && !streamingWarp->ready());
+    bool preparationPending() const noexcept {
+        return prepared && prepared->pending.load(std::memory_order_acquire);
+    }
+    bool sourcePreparationPending() const noexcept {
+        return preparationPending() || (streamingWarp && !streamingWarp->ready());
     }
     std::int64_t pageSourceEnd() const noexcept {
         if (r3Warp) return end;
@@ -512,7 +624,19 @@ struct Clip {
         }
         return out;
     }
+    void retainUnrolledPages(std::int64_t firstFrame) noexcept {
+        const auto frames = std::min(end,length);
+        if (start != 0 || offset != 0 || loopLength != 0 || firstFrame < 0 || firstFrame >= frames) return;
+        const auto firstPage = firstFrame / pageFrames;
+        const auto lastPage = (frames - 1) / pageFrames;
+        if (lastPage - firstPage >= static_cast<std::int64_t>(slots)) return;
+        auto& retained = retainedPages.emplace();
+        retained.fill(-1);
+        for (auto page = firstPage; page <= lastPage; ++page)
+            retained[static_cast<std::size_t>(page - firstPage)] = page;
+    }
     void request(std::span<const std::int64_t> wanted) noexcept {
+        if (retainedPages) wanted=std::span<const std::int64_t>{*retainedPages};
         // Keep an in-flight worker snapshot valid if the requested slots
         // have not changed. Shorter private requests leave the rest empty.
         const auto requestAt=[&](std::size_t i) { return i<wanted.size() ? wanted[i] : -1; };
@@ -832,13 +956,13 @@ struct Clip {
                 return false;
             }
         }
-        if(warp && !reader) {
+        if(prepared && !reader) {
             try {
-                reader = warp->open();
+                reader = prepared->open();
                 if(!reader)return false;
                 const auto& wav = reader->wav;
-                if(wav.channels()!=channels || wav.sampleRate()!=sourceRate || wav.frames()!=sourceLength)
-                    throw std::runtime_error("prepared Warp source dimensions changed");
+                if(wav.channels()!=channels || wav.sampleRate()!=preparedRate || wav.frames()!=sourceLength)
+                    throw std::runtime_error("prepared clip source dimensions changed");
             } catch(...) {
                 failed=true;
                 errors.fetch_add(1,std::memory_order_relaxed);
@@ -927,6 +1051,51 @@ struct Clip {
         return worked;
     }
 };
+struct PitchComparison : Sequenced {
+    const Clip* clip = nullptr;
+    mutable audio::PitchComparePlayback playback;
+
+    PitchComparison(const Clip* target, std::shared_ptr<const audio::PitchComparePcm> pcm,
+                    std::uint32_t fadeFrames)
+        : clip(target), playback(std::move(pcm), fadeFrames) {}
+
+    bool renderRePitch(std::int64_t time, std::span<float> output) const noexcept {
+        using Side = audio::PitchCompareSide;
+        const auto render = [&](Side side, std::span<float> frame) {
+            struct Input {
+                std::span<const float> pcm;
+                std::uint16_t channels;
+
+                audio::WarpStreamPcm run(std::int64_t position) const noexcept {
+                    if (position < 0 || static_cast<std::uint64_t>(position) >= pcm.size() / channels)
+                        return {};
+                    const auto index = static_cast<std::size_t>(position) * channels;
+                    return {pcm.data() + index, static_cast<std::uint32_t>((pcm.size() - index) / channels)};
+                }
+            } input{playback.source(side), clip->channels};
+            const audio::WarpStreamInput reader{
+                &input,
+                [](void* context, std::int64_t position, std::uint16_t channel) noexcept {
+                    const auto run = static_cast<const Input*>(context)->run(position);
+                    return run.data ? run.data[channel] : 0.0f;
+                },
+                [](void* context, std::int64_t position) noexcept {
+                    return static_cast<const Input*>(context)->run(position);
+                }};
+            return clip->streamingWarp->renderFrame(time, reader, frame);
+        };
+        const auto mix = playback.nextMix();
+        if (mix == 0.0f) return render(Side::Original, output);
+        if (mix == 1.0f) return render(Side::Corrected, output);
+        std::array<float, 64> corrected;
+        if (!render(Side::Original, output) ||
+            !render(Side::Corrected, std::span(corrected.data(), output.size()))) return false;
+        for (std::size_t channel = 0; channel < output.size(); ++channel)
+            output[channel] = std::lerp(output[channel], corrected[channel], mix);
+        return true;
+    }
+};
+
 class TrackSource final : public Node {
 public:
     Transport& transport;
@@ -942,6 +1111,7 @@ public:
     std::vector<float> launchNarrow;
     std::vector<double> launchWide;
     std::vector<std::uint8_t> launchReplaces;
+    SnapshotPublisher<PitchComparison>& pitchComparisons;
     // ADR-0207 d2: the clips of one track are a mix point, summed in double
     // and converted once. Sized here, on the message thread, at the shape the
     // session builds this rebuild's graph at, and never resized after.
@@ -949,8 +1119,9 @@ public:
     std::shared_ptr<void> sourceLifetime() const override { return owner.lock(); }
     /// ADR-0092: new at every rebuild, the same track's clips all the same.
     std::uint64_t historyName() const noexcept override { return 1; }
-    TrackSource(Transport& t,std::int32_t f,std::int32_t ch,std::int64_t id)
-        :transport(t),maxFrames(f),channels(ch),track(id),
+    TrackSource(Transport& t,std::int32_t f,std::int32_t ch,std::int64_t id,
+                SnapshotPublisher<PitchComparison>& comparisonPublisher)
+        :transport(t),maxFrames(f),channels(ch),track(id),pitchComparisons(comparisonPublisher),
          wide(static_cast<std::size_t>(ch)*static_cast<std::size_t>(f),0.0){}
     bool processesDouble() const noexcept override { return true; }
     std::int32_t latencySamples() const noexcept override { return playbackDelay; }
@@ -1005,6 +1176,8 @@ public:
     }
     template <typename T>
     void play(const NodeIo& io, T* const* out) noexcept {
+        SnapshotPublisher<PitchComparison>::AudioRead comparison(pitchComparisons);
+        const auto* activeComparison = io.exporting ? nullptr : comparison.get();
         for(std::int32_t c=0;c<io.channels;++c) std::fill_n(out[c]+io.blockOffset,io.frames,T{0});
         const bool recording = recordingTracks && !recordingTracks->empty() &&
             std::binary_search(recordingTracks->data(), recordingTracks->data() + recordingTracks->size(), track);
@@ -1058,6 +1231,7 @@ public:
         // Raw indices avoid MSVC Debug vector-iterator ownership locks.
         for(std::size_t clipIndex=0;clipIndex<clips.size();++clipIndex) {
             auto* clip=clips[clipIndex];
+            const auto* compare = activeComparison && activeComparison->clip == clip ? activeComparison : nullptr;
             auto* nativeOutput=clip->leasedNativeOutput();
             if(io.blockOffset==0){
                 bool complete;
@@ -1092,7 +1266,7 @@ public:
                     }
                 }
             }
-            if(clip->warpPending() ||
+            if((!compare && clip->sourcePreparationPending()) ||
                (!intersects(*clip, firstSample, firstFrames) && !intersects(*clip, wrappedSample, wrappedFrames))) {
                 if (nativeOutput) clip->release(nativeOutput);
                 continue;
@@ -1102,6 +1276,8 @@ public:
             const auto streamInput=streamReader.input();
             std::array<float,64> warpedFrame;
             WarpClipPlayer::RenderCursor warpCursor;
+            std::array<float,64> comparisonFrame;
+            const std::span<float> comparisonSamples{comparisonFrame.data(),clip->channels};
             for(std::int32_t i=offset-io.blockOffset;i<io.frames;++i) {
                 const auto time=playbackSample(transport,io.blockOffset+i,playbackDelay);
                 const float* sample = nullptr;
@@ -1112,8 +1288,10 @@ public:
                 } else if (clip->streamingWarp) {
                     if (time < clip->start || time >= clip->end) continue;
                     streamReader.missing = false;
-                    if (!clip->streamingWarp->renderFrame(warpCursor,time,streamInput,
-                                                         std::span(warpedFrame.data(),clip->channels))) {
+                    const std::span warpedSamples(warpedFrame.data(), clip->channels);
+                    const bool rendered = compare ? compare->renderRePitch(time, warpedSamples)
+                        : clip->streamingWarp->renderFrame(warpCursor, time, streamInput, warpedSamples);
+                    if (!rendered) {
                         if (!clip->invalidWarpRate.exchange(true,std::memory_order_relaxed))
                             clip->errors.fetch_add(1,std::memory_order_relaxed);
                         continue;
@@ -1123,12 +1301,20 @@ public:
                 } else {
                     const auto n=clip->sourceAt(time);
                     if(n<0) continue;
-                    if(n/clip->pageFrames!=number) {
-                        if(page) clip->release(page);
-                        number=n/clip->pageFrames; page=clip->acquire(number);
+                    if(compare) {
+                        const auto frame = clip->reverse && clip->pitchComparisonPlan->warp
+                            ? clip->sourceLength - 1 - static_cast<std::uint64_t>(n)
+                            : static_cast<std::uint64_t>(n);
+                        if(!compare->playback.readAt(frame,comparisonSamples)) continue;
+                        sample=comparisonFrame.data();
+                    } else {
+                        if(n/clip->pageFrames!=number) {
+                            if(page) clip->release(page);
+                            number=n/clip->pageFrames; page=clip->acquire(number);
+                        }
+                        if(!page) { ++missing; continue; }
+                        sample=page->data.get()+static_cast<std::size_t>(n%clip->pageFrames)*clip->channels;
                     }
-                    if(!page) { ++missing; continue; }
-                    sample=page->data.get()+static_cast<std::size_t>(n%clip->pageFrames)*clip->channels;
                 }
                 if constexpr (std::is_same_v<T,float>) {
                     const float gain=clip->envelope(time);
@@ -1159,6 +1345,7 @@ struct ClipPlayback::Impl {
     const bool synchronousReads;
     std::optional<WarpArrangementClock> warpClock;
     std::vector<std::unique_ptr<Clip>> clips;
+    SnapshotPublisher<PitchComparison> pitchComparisons;
     std::vector<ClipMediaSource> externalSources;
     std::vector<std::unique_ptr<TrackSource>> tracks;
     std::vector<std::string> problems;
@@ -1194,37 +1381,16 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
     impl_->warpClock.emplace(tempo,rate);
     const auto& warpClock = *impl_->warpClock;
     std::unordered_map<fs::path, SourceReaders> readers;
-    std::unordered_map<const audio::WarpTask*, std::weak_ptr<WarpSource>> warpedReaders;
-    struct RelocatedSource { fs::path path; std::string error; };
+    if (!project->pitchEdits.error.empty()) throw std::runtime_error(project->pitchEdits.error);
+    std::unordered_map<const audio::WarpTask*, std::weak_ptr<PreparedSource>> warpedReaders;
     std::unordered_map<std::int64_t, RelocatedSource> relocatedSources;
     const auto mediaRow = [&](std::int64_t id) -> const rows::Media* {
         const auto found = std::find_if(project->rows.media.begin(), project->rows.media.end(),
                                        [id](const auto& media) { return media.id == id; });
         return found == project->rows.media.end() ? nullptr : &*found;
     };
-    const auto mediaPath = [&](const rows::Media& source) -> fs::path {
-        const auto hint = project->hints.find(source.id);
-        if (source.relPath) {
-            const auto relative = utf8Path(*source.relPath);
-            const auto path = project->folder / relative;
-            // In the ordinary case both stored locations name the same file.
-            // Verify differing candidates once per media asset, not per clip.
-            if (hint != project->hints.end() && !relative.empty() && *relative.begin() == ".." &&
-                path.lexically_normal() != hint->second.lexically_normal()) {
-                auto [found, inserted] = relocatedSources.try_emplace(source.id);
-                auto& resolved = found->second;
-                if (inserted) resolved.path = media::resolveMedia(project->folder, relative, hint->second,
-                    source.origName, source.hashBlake3, resolved.error);
-                if (resolved.path.empty()) {
-                    if (resolved.error.empty()) throw MissingClipMedia("missing media: " + source.origName);
-                    throw std::runtime_error(resolved.error);
-                }
-                return resolved.path;
-            }
-            return path;
-        }
-        if (hint != project->hints.end()) return hint->second;
-        throw MissingClipMedia("no media path");
+    const auto mediaPath = [&](const rows::Media& source) {
+        return clipMediaPath(*project,source,relocatedSources);
     };
     std::unordered_map<std::int64_t, bool> skippedMediaAvailable;
     const auto checkSkippedMedia = [&](std::int64_t clipId, std::int64_t mediaId) {
@@ -1250,6 +1416,17 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
         bool openingMedia = false;
         try {
             if(a==project->rows.audioClips.end()) throw std::runtime_error("no audio row");
+            const auto* source = mediaRow(a->mediaId);
+            const clip_edit::ClipPitchEdits* pitch = nullptr;
+            if (source && !source->embedded && project->pitchEdits.clips) {
+                const auto& pitches = *project->pitchEdits.clips;
+                if (const auto found = pitches.find(row.id); found != pitches.end()) {
+                    if (found->second.blocksSource(source->hashBlake3)) throw std::runtime_error(found->second.error);
+                    const auto& authored = found->second.edits;
+                    if (authored && authored->sourceHash == source->hashBlake3 && !authored->rows.empty())
+                        pitch = &*authored;
+                }
+            }
             if(!a->warpEnabled && a->formantShift!=0) {
                 checkSkippedMedia(row.id, a->mediaId);
                 throw std::runtime_error("unwarped formant shift unsupported");
@@ -1257,11 +1434,15 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             const auto warpMode = a->warpEnabled ? audio::parseWarpMode(a->warpMode) : std::nullopt;
             if (a->warpEnabled && !warpMode) throw std::runtime_error("warp mode is not available");
             const bool arrangementStreaming = warpPlayback == WarpPlayback::Streaming;
-            const bool nativeWarp = (arrangementStreaming || warpPlayback == WarpPlayback::NativePages) &&
+            // Re-Pitch reads the same native-rate window before and after
+            // flattening. Other edited Warp modes still prepare the composite.
+            const bool nativePitchRePitch = pitch && arrangementStreaming && warpMode == audio::WarpMode::RePitch;
+            const bool nativeWarp = (!pitch || nativePitchRePitch) &&
+                (arrangementStreaming || warpPlayback == WarpPlayback::NativePages) &&
                 warpMode && a->formantShift == 0 && (!a->reverse || arrangementStreaming) &&
                 (*warpMode == audio::WarpMode::Beats || *warpMode == audio::WarpMode::Texture ||
                  *warpMode == audio::WarpMode::RePitch);
-            const bool r3Mode = (arrangementStreaming || warpPlayback == WarpPlayback::AlignedR3) &&
+            const bool r3Mode = !pitch && (arrangementStreaming || warpPlayback == WarpPlayback::AlignedR3) &&
                 warpMode && !a->reverse &&
                 (*warpMode==audio::WarpMode::Tones || *warpMode==audio::WarpMode::Complex ||
                  *warpMode==audio::WarpMode::ComplexPro);
@@ -1270,7 +1451,6 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             if(row.fadeInCurve<0 || row.fadeInCurve>5 || row.fadeOutCurve<0 || row.fadeOutCurve>5) throw std::runtime_error("fade curve unsupported");
             if(a->channelMode<0 || a->channelMode>3) throw std::runtime_error("unknown channel mode");
             openingMedia = true;
-            const auto* source = mediaRow(a->mediaId);
             if (!source) throw MissingClipMedia("missing media");
             if (source->embedded) throw std::runtime_error("embedded media; extract first");
             auto clip=std::make_unique<Clip>();
@@ -1313,13 +1493,13 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     throw MissingClipMedia("missing audio file");
                 if(!opened.compressedInfo) opened.compressedInfo=audio::inspectPcm(clip->path);
                 const auto& info=*opened.compressedInfo;
-                if(a->warpEnabled) {
+                if(a->warpEnabled || pitch) {
                     if(info.channels<1 || info.channels>64)
                         throw std::runtime_error("source channel count outside supported bounds");
                     clip->channels=static_cast<std::uint16_t>(info.channels);
                     clip->sourceRate=info.sampleRate;
                     sourceFrames=info.frames;
-                    if ((nativeWarp || r3Mode) && info.frames && *info.frames) {
+                    if (!pitch && (nativeWarp || r3Mode) && info.frames && *info.frames) {
                         auto& service=decoder?*decoder:audio::defaultProgressiveDecoder();
                         clip->progressive=service.openSaved(clip->path,info,source->hashBlake3);
                     }
@@ -1331,7 +1511,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     sourceFrames=*clip->progressive->info().frames;
                 }
             }
-            if(!clip->reader && !clip->progressive && !a->warpEnabled) {
+            if(!clip->reader && !clip->progressive && !a->warpEnabled && !pitch) {
                 clip->reader = opened.decoded.lock();
                 if (!clip->reader) {
                     clip->reader = std::make_shared<WavSource>(clip->path, true);
@@ -1350,6 +1530,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             if(sourceFrames && (clip->sourceStart>*sourceFrames || clip->sourceLength>*sourceFrames-clip->sourceStart))
                 throw std::runtime_error("source window outside audio");
             openingMedia = false;
+            clip->preparedRate=clip->sourceRate;
             if(!a->warpEnabled)
                 clip->sourceRate=static_cast<std::uint32_t>(audio::pitchedSampleRate(clip->sourceRate,a->transposeSemis));
             clip->length=samples(static_cast<double>(clip->sourceLength)/clip->sourceRate,rate);
@@ -1396,6 +1577,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             if(row.contentOffsetTicks<0 && (a->warpEnabled || !row.contentOffsetNs))
                 throw std::runtime_error("negative clip content offset needs an unwarped source clock");
             const auto sourceOrigin=a->warpEnabled?origin-row.contentOffsetTicks:origin;
+            std::optional<audio::WarpRenderPlan> pitchWarp;
             std::int64_t endTicks=origin;
             if(row.timeBase==0) {
                 const auto ticks=row.lengthTicks.value_or(0);
@@ -1424,7 +1606,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             }
             const bool r3 = r3Mode && audio::RealtimeWarpR3::supports(spec,clip->sourceRate,clip->channels) &&
                 supportsR3Ratios(map.markers,warpClock,static_cast<double>(sourceOrigin),r3EndTick);
-            const bool stream = (nativeWarp || r3) && (clip->reader || clip->progressive);
+            const bool stream = (nativeWarp || r3) && (clip->reader || clip->progressive || nativePitchRePitch);
             if (warpPlayback == WarpPlayback::NativePages && !stream)
                 throw std::runtime_error("raw Session Warp pages need a native mode and readable source");
             if (warpPlayback == WarpPlayback::NativePages && warpMode == audio::WarpMode::RePitch &&
@@ -1470,8 +1652,8 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     // Unity pages reproduce the offline render through the
                     // same zero-latency source clock. A variable-tempo
                     // generation still prepares the full Warp result.
-                    if (!impl_->synchronousReads && clip->reverse && clip->reader && a->formantShift == 0 &&
-                        warpClock.constantFramesPerTick() > 0) {
+                    if (arrangementStreaming && !pitch && !impl_->synchronousReads && clip->reverse &&
+                        clip->reader && a->formantShift==0 && warpClock.constantFramesPerTick()>0) {
                         if (const auto width = audio::reversedUnityR3PageFrames(spec,clip->sourceRate,clip->channels)) {
                             clip->pageFrames = *width;
                             clip->reversedUnityR3 = spec.mode;
@@ -1495,24 +1677,29 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     }
                     if (!nativeIdentity && !clip->reversedUnityR3 && !clip->reversedAffineR3) {
                         clip->sourceStart=0;clip->sourceLength=spec.anchors.back().outputFrame;clip->sourceRate=clip->rate;
+                        clip->preparedRate=clip->rate;
                         clip->length=static_cast<std::int64_t>(clip->sourceLength);
-                        std::optional<audio::WarpInputChannel> selectedChannel;
-                        if (clip->channels == 2 &&
-                            (spec.mode == audio::WarpMode::Tones || spec.mode == audio::WarpMode::Complex ||
-                             spec.mode == audio::WarpMode::ComplexPro)) {
-                            if (a->channelMode == 1) selectedChannel = audio::WarpInputChannel::Left;
-                            else if (a->channelMode == 2) selectedChannel = audio::WarpInputChannel::Right;
+                        if (pitch) {
+                            pitchWarp = std::move(spec);
+                        } else {
+                            std::optional<audio::WarpInputChannel> selectedChannel;
+                            if (clip->channels == 2 &&
+                                (spec.mode == audio::WarpMode::Tones || spec.mode == audio::WarpMode::Complex ||
+                                 spec.mode == audio::WarpMode::ComplexPro)) {
+                                if (a->channelMode == 1) selectedChannel = audio::WarpInputChannel::Left;
+                                else if (a->channelMode == 2) selectedChannel = audio::WarpInputChannel::Right;
+                            }
+                            auto task = audio::requestWarp(std::move(spec),selectedChannel);
+                            if(!task)throw std::runtime_error("cannot request Warp preparation here");
+                            auto& shared = warpedReaders[task.get()];
+                            clip->prepared = shared.lock();
+                            if(!clip->prepared) {
+                                clip->prepared = std::make_shared<PreparedSource>(std::move(task));
+                                shared = clip->prepared;
+                            }
+                            clip->reader.reset();
+                            clip->progressive.reset();
                         }
-                        auto task = audio::requestWarp(std::move(spec),selectedChannel);
-                        if(!task)throw std::runtime_error("cannot request Warp preparation here");
-                        auto& shared = warpedReaders[task.get()];
-                        clip->warp = shared.lock();
-                        if(!clip->warp) {
-                            clip->warp = std::make_shared<WarpSource>(std::move(task));
-                            shared = clip->warp;
-                        }
-                        clip->reader.reset();
-                        clip->progressive.reset();
                     }
                 }
             }
@@ -1706,12 +1893,27 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                 }
             }
             if(!std::isfinite(row.gainDb) || std::abs(row.gainDb)>120) throw std::runtime_error("invalid clip gain");
-            clip->retryWav = backing == Backing::CheckRetry && clip->reader && !clip->reverse &&
+            clip->retryWav = backing == Backing::CheckRetry && !pitch && clip->reader && !clip->reverse &&
                 !row.loopEnabled && !relocatedSources.contains(source->id) &&
                 (!warpMode || (*warpMode == audio::WarpMode::Complex && clip->r3Warp));
             clip->gain=static_cast<float>(std::pow(10.0,row.gainDb/20)); clip->gainWide=std::pow(10.0,row.gainDb/20); clip->mode=static_cast<int>(a->channelMode); clip->track=row.trackId;
+            if (pitch) {
+                media::ClipPitchRenderPlan plan{clip->path, fs::temp_directory_path()/"adi-pitch",
+                    std::make_shared<const clip_edit::ClipPitchEdits>(*pitch),
+                    static_cast<std::uint64_t>(a->srcStartFrames), static_cast<std::uint64_t>(a->srcLenFrames),
+                    false, std::move(pitchWarp), a->warpEnabled ? 0u : clip->sourceRate};
+                auto task = media::requestClipPitchRender(plan);
+                if (!task) throw std::runtime_error("cannot request pitch preparation");
+                clip->pitchComparisonPlan = std::move(plan);
+                clip->prepared = std::make_shared<PreparedSource>(std::move(task));
+                clip->sourceStart = 0;
+                clip->reader.reset();
+            }
             auto track=std::find_if(impl_->tracks.begin(),impl_->tracks.end(),[&](const auto& x){return x->track==row.trackId;});
-            if(track==impl_->tracks.end()) { impl_->tracks.push_back(std::make_unique<TrackSource>(transport,maxFrames,channels,row.trackId)); track=impl_->tracks.end()-1; }
+            if(track==impl_->tracks.end()) {
+                impl_->tracks.push_back(std::make_unique<TrackSource>(transport,maxFrames,channels,row.trackId,impl_->pitchComparisons));
+                track=impl_->tracks.end()-1;
+            }
             if (clip->r3Warp && warpPlayback == WarpPlayback::Streaming)
                 (*track)->playbackDelay=std::max((*track)->playbackDelay,clip->r3Warp->latencySamples());
             if (nativeLoopCacheEligible) {
@@ -1738,7 +1940,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
     impl_->fatalProblemCount = impl_->problems.size();
     impl_->externalSources.reserve(impl_->clips.size());
     for(auto& clip:impl_->clips) {
-        if (clip->warp)
+        if (clip->prepared && (!clip->pitchComparisonPlan || clip->pitchComparisonPlan->warp))
             impl_->problems.push_back("clips#"+std::to_string(clip->clipId)+
                                       ": tempo changes need a new prepared Warp render");
         impl_->externalSources.push_back({clip->clipId,clip->mediaId,fs::absolute(clip->path),std::move(clip->storedBlake3)});
@@ -2213,14 +2415,17 @@ static LaunchAudioClip prepareLaunchClipAudio(const ClipProject& original, const
     }
     if (playback.readErrors() || playback.underrunSamples())
         throw std::runtime_error("Session clip playback preparation could not read all pages");
-    return LaunchAudioClip::fromSamples(authored.id, rate, channels, std::move(pcm));
+    const auto& audio = project->rows.audioClips.front();
+    const bool directPcm = !audio.warpEnabled && !audio.reverse && audio.transposeSemis == 0 && audio.formantShift == 0 &&
+        playback.readsNativePcm(authored.id);
+    return LaunchAudioClip::fromSamples(authored.id, rate, channels, std::move(pcm), directPcm);
 }
 
-std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipProject& original,
+static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const ClipProject& original,
     const TempoMap& clock, std::uint32_t rate, std::uint16_t channels, std::int32_t maxFrames, std::uint64_t incarnation,
     std::vector<std::string>& problems, std::uint64_t residentBudget, std::optional<double> preparedBpm,
     std::span<const std::int64_t> warmWarpClips, StoredLaunchPageReuse priorPinnedPages,
-    bool allowColdPinnedPages, StoredLaunchPageReuse adoptedRawBank) {
+    bool allowColdPinnedPages, StoredLaunchPageReuse adoptedRawBank, bool fixedProjection) {
     if (audio::onAudioThread) throw std::logic_error("prepare Session clips off the callback");
     if (!original.session || original.session->scenes().empty()) return {};
     const auto& data = *original.session;
@@ -2233,8 +2438,8 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
         std::ranges::all_of(clock.events,[bpm](const TempoEvent& event) {
             return event.curve == 0 && event.bpm >= bpm;
         });
-    const bool useNativeWarp = !steadyWarp ||
-        std::ranges::any_of(data.scenes(), [](const auto& scene) { return scene.tempoEnabled; });
+    const bool useNativeWarp = !fixedProjection && (!steadyWarp ||
+        std::ranges::any_of(data.scenes(), [](const auto& scene) { return scene.tempoEnabled; }));
     TempoMap fixedClock;
     fixedClock.events.push_back({0, bpm, 0});
     TempoMap nativeReferenceClock;
@@ -2300,7 +2505,7 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
         paged.push_back({clip.id,clip.id,first,
             pinned ? slot.physicalLoopBeginFrame : fixedFrame(slot.loopStartTick),
             pinned ? slot.physicalLoopEndFrame : fixedFrame(slot.loopEndTick),extent,
-            pinned && warmPhysicalWindow, pinned || legacy.aperture.has_value(),nativeFileFrames});
+            pinned && warmPhysicalWindow, pinned || legacy.aperture.has_value(),nativeFileFrames,slot.legato});
         pagedApertures.push_back(std::move(legacy));
     };
     const auto sameRawSlotSource = [&](const StoredLaunchPageReuse& prior, const rows::Clip& clip) {
@@ -2373,13 +2578,18 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
         if (clip == original.rows.slotClips.end()) continue; // the persisted reader has already validated this
         const auto audioRow = std::ranges::find(original.rows.audioClips, *cell.clipId, &rows::AudioClip::clipId);
         const bool warped = audioRow != original.rows.audioClips.end() && audioRow->warpEnabled;
-        const auto mode = warped && useNativeWarp ? nativeLaunchWarpMode(*audioRow) : std::nullopt;
+        const auto nativeMode = warped ? nativeLaunchWarpMode(*audioRow) : std::nullopt;
+        // Arrangement streams Re-Pitch. Use the same interpolation at a steady
+        // Session tempo so an authored Warp capture replays the performed PCM.
+        const auto mode = nativeMode && !fixedProjection && (useNativeWarp || *nativeMode == audio::WarpMode::RePitch)
+            ? nativeMode : std::nullopt;
         const auto& slotClock = mode ? nativeReferenceClock : fixedClock;
         const auto setting = data.settings(clip->id).value_or(launch::ClipLaunchSettings{});
         slot.clip = clip->id;
         slot.mode = setting.mode;
         slot.legato = setting.legato;
         slot.fade = setting.clipFade;
+        slot.nativePcmClock = clip->kind == "audio" && !warped;
         slot.velocityAmount = static_cast<float>(setting.velocityAmount);
         if (setting.quantization != 0) slot.quantization = launch::resolveClipQuantization(setting.quantization,
             LaunchQuantization::Bar);
@@ -2708,6 +2918,84 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
         std::make_shared<const LaunchFollowPlayer>(data), incarnation, std::move(midiTracks), true, std::move(sceneClocks));
 }
 
+std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipProject& original,
+    const TempoMap& clock, std::uint32_t rate, std::uint16_t channels, std::int32_t maxFrames, std::uint64_t incarnation,
+    std::vector<std::string>& problems, std::uint64_t residentBudget, std::optional<double> preparedBpm,
+    std::span<const std::int64_t> warmWarpClips, StoredLaunchPageReuse priorPinnedPages,
+    bool allowColdPinnedPages, StoredLaunchPageReuse adoptedRawBank) {
+    return prepareStoredLaunchBank(original,clock,rate,channels,maxFrames,incarnation,problems,residentBudget,
+                                   preparedBpm,warmWarpClips,priorPinnedPages,allowColdPinnedPages,adoptedRawBank,false);
+}
+
+std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchHistoryBank(const ClipProject& original,
+    const TempoMap& clock, std::uint32_t rate, std::uint16_t channels, std::int32_t maxFrames, std::uint64_t incarnation,
+    std::vector<std::string>& problems, std::uint64_t residentBudget) {
+    return prepareStoredLaunchBank(original,clock,rate,channels,maxFrames,incarnation,problems,residentBudget,
+                                   {},{},{},false,{},true);
+}
+
+bool ClipPlayback::preparePitchComparison(std::int64_t id, audio::PitchCompareSide initial,
+                                          std::string& error, std::uint32_t crossfadeFrames,
+                                          std::stop_token stop) {
+    if(audio::onAudioThread) return false;
+    error.clear();
+    const auto clip = std::find_if(impl_->clips.begin(),impl_->clips.end(),
+                                   [id](const auto& item) { return item->clipId == id; });
+    if(clip==impl_->clips.end() || !(*clip)->pitchComparisonPlan) {
+        error="no prepared recipe for an edited audio clip";
+        return false;
+    }
+    try {
+        impl_->pitchComparisons.collect();
+        if(impl_->pitchComparisons.retainedCount()>=2) {
+            error="audio driver has not released previous pitch comparisons";
+            return false;
+        }
+        auto plan = *(*clip)->pitchComparisonPlan;
+        // The ordinary Warp page reader reverses its prepared result. The
+        // comparison uses mirrored output addresses for the same Warp result.
+        // At native rate, reverse before resampling the comparison sides.
+        if (!plan.warp) plan.reverse = (*clip)->reverse;
+        const bool nativeRePitch = (*clip)->streamingWarp != nullptr;
+        const auto comparisonRate = nativeRePitch ? (*clip)->sourceRate : (*clip)->rate;
+        const auto comparisonFrames = nativeRePitch ? (*clip)->sourceLength
+            : static_cast<std::uint64_t>((*clip)->length);
+        auto ready=media::prepareClipPitchCompare(plan,stop,comparisonRate);
+        if(!ready) {
+            error=ready.detail.value_or("cannot prepare pitch comparison");
+            return false;
+        }
+        if(ready.prepared->channels()!=(*clip)->channels || ready.prepared->rate()!=comparisonRate ||
+           ready.prepared->frames()<comparisonFrames) {
+            error="prepared pitch comparison disagrees with the clip clock";
+            return false;
+        }
+        auto next=std::make_unique<PitchComparison>(clip->get(),std::move(ready.prepared),crossfadeFrames);
+        next->playback.select(initial);
+        impl_->pitchComparisons.publish(std::move(next));
+        return true;
+    } catch(const std::exception& failure) {
+        error=failure.what();
+        return false;
+    }
+}
+bool ClipPlayback::selectPitchComparison(std::int64_t id, audio::PitchCompareSide side) noexcept {
+    if(audio::onAudioThread) return false;
+    const auto* comparison=impl_->pitchComparisons.peek();
+    if(!comparison || !comparison->clip || comparison->clip->clipId!=id) return false;
+    comparison->playback.select(side);
+    return true;
+}
+void ClipPlayback::endPitchComparison() {
+    if(audio::onAudioThread) return;
+    const auto* current=impl_->pitchComparisons.peek();
+    if(current && current->clip)
+        impl_->pitchComparisons.publish(std::make_unique<PitchComparison>(nullptr,nullptr,0));
+}
+void ClipPlayback::collectPitchComparisons() {
+    if(!audio::onAudioThread) impl_->pitchComparisons.collect();
+}
+
 std::vector<Node*> ClipPlayback::sourcesFor(std::int64_t id) {
     for(auto& t:impl_->tracks) if(t->track==id) return {t.get()};
     return {};
@@ -2718,7 +3006,8 @@ std::int64_t ClipPlayback::nativeRawEnd(const Node& node, std::optional<std::uin
     const auto* track = dynamic_cast<const TrackSource*>(&node);
     if (!track || track->clips.size() != 1) return -1;
     const auto& clip = *track->clips[0];
-    if (clip.warp || clip.r3Warp || clip.streamingWarp || clip.reversedUnityR3 || clip.progressive ||
+    if (clip.prepared || clip.r3Warp || clip.streamingWarp || clip.reversedUnityR3 || clip.reversedAffineR3 ||
+        clip.progressive ||
         !clip.reader || clip.rate != clip.sourceRate || clip.rate != clip.reader->wav.sampleRate() ||
         clip.reverse || clip.start != 0 || clip.offset != 0 || clip.loopLength != 0 ||
         (expectedFileFrames && clip.reader->wav.frames() != *expectedFileFrames)) return -1;
@@ -2933,7 +3222,8 @@ void ClipPlayback::attachLaunchAudio(std::int64_t id, std::shared_ptr<const Laun
         }
     }
     if (!createIfMissing) return;
-    auto track = std::make_unique<TrackSource>(impl_->transport, impl_->maxFrames, impl_->channels, id);
+    auto track = std::make_unique<TrackSource>(impl_->transport, impl_->maxFrames, impl_->channels, id,
+                                               impl_->pitchComparisons);
     track->owner = impl_;
     track->attachLaunch(std::move(runtime), before);
     impl_->tracks.push_back(std::move(track));
@@ -2977,7 +3267,7 @@ bool ClipPlayback::hasRetryBackingShape() const {
     if (audio::onAudioThread || !fatalProblems().empty() || !impl_->unavailableMedia.empty()) return false;
     bool complex = false;
     for (const auto& clip : impl_->clips) {
-        if (!clip->retryWav || clip->reader->file.path != clip->path) return false;
+        if (!clip->retryWav || !clip->reader || clip->reader->file.path != clip->path) return false;
         complex |= clip->r3Warp != nullptr;
     }
     return complex;
@@ -2987,6 +3277,15 @@ bool ClipPlayback::currentRetryBacking() const {
     return std::all_of(impl_->clips.begin(), impl_->clips.end(), [](const auto& clip) {
         return !clip->errors.load(std::memory_order_relaxed) && clip->reader->currentRetryBacking();
     });
+}
+bool ClipPlayback::readsNativePcm(std::int64_t clipId) const noexcept {
+    if (audio::onAudioThread) return false;
+    const auto found = std::ranges::find_if(impl_->clips, [&](const auto& clip) { return clip->clipId == clipId; });
+    if (found == impl_->clips.end()) return false;
+    const auto& clip = **found;
+    return !clip.prepared && !clip.streamingWarp && !clip.r3Warp && !clip.progressive &&
+        !clip.reversedUnityR3 && !clip.reversedAffineR3 && clip.sourceRate==clip.rate &&
+        clip.reader && !clip.reader->file.pinned;
 }
 void ClipPlayback::stallForTest(bool v) noexcept { impl_->stalled.store(v,std::memory_order_release); }
 void ClipPlayback::setRequestSnapshotProbeForTest(const RequestSnapshotProbeForTest* probe) noexcept {
@@ -3000,6 +3299,7 @@ std::uint64_t ClipPlayback::pageBytesCeiling() const noexcept {
         bytes += clip->pageCapacity() * static_cast<std::uint64_t>(clip->pageFrames) * clip->channels * sizeof(float);
     return bytes;
 }
+
 namespace {
 std::optional<DecodeProblem> decodeFailure(const Clip& clip) {
     if (clip.progressive) {
@@ -3010,10 +3310,10 @@ std::optional<DecodeProblem> decodeFailure(const Clip& clip) {
             return DecodeProblem{std::move(detail),true};
         }
     }
-    if (clip.warp) {
-        const auto result = clip.warp->task->result();
-        if (result && !*result)
-            return DecodeProblem{result->detail.empty() ? "cannot prepare Warp source" : result->detail,false};
+    if (clip.prepared) {
+        const auto state = clip.prepared->state();
+        if (state.ready && !state.file)
+            return DecodeProblem{state.detail.empty() ? clip.prepared->failure() : std::string(state.detail),false};
     }
     if (clip.invalidWarpRate.load(std::memory_order_relaxed))
         return DecodeProblem{"Re-Pitch Warp rate exceeds the streaming resampler range",false};
@@ -3022,8 +3322,9 @@ std::optional<DecodeProblem> decodeFailure(const Clip& clip) {
         return DecodeProblem{"cannot render a real-time Warp output page at this rate or source position",false};
     if (clip.streamingWarp)
         return DecodeProblem{"cannot prepare or read streaming Warp source",false};
-    if (clip.warp)
-        return DecodeProblem{"cannot read prepared Warp source",false};
+    if (clip.prepared)
+        return DecodeProblem{clip.pitchComparisonPlan ? "cannot read prepared clip source"
+                                                      : "cannot read prepared Warp source",false};
     return DecodeProblem{"cannot read audio source",true};
 }
 }
@@ -3060,12 +3361,12 @@ bool ClipPlayback::waitForWarp(std::stop_token stop) const {
     while(!stop.stop_requested()) {
         bool ready=true;
         for(const auto& clip:impl_->clips) {
-            if (!clip->warp && !clip->streamingWarp && !clip->r3Warp) continue;
+            if (!clip->prepared && !clip->streamingWarp && !clip->r3Warp) continue;
             if(clip->errors.load(std::memory_order_relaxed))return false;
-            if (clip->warp) {
-                const auto state=clip->warp->task->result();
-                if(state && !*state)return false;
-                if(!state)ready=false;
+            if (clip->prepared) {
+                const auto state=clip->prepared->state();
+                if(state.ready && !state.file)return false;
+                if(!state.ready)ready=false;
             }
             if (clip->streamingWarp && !clip->streamingWarp->ready()) {
                 if (impl_->synchronousReads) (void)clip->service(nullptr,false);
@@ -3129,7 +3430,7 @@ ClipPlayback::Readiness ClipPlayback::readiness(ReadinessScope scope) const {
                 releaseAll();
                 return false;
             }
-            if (clip->warpPending()) {
+            if (clip->sourcePreparationPending()) {
                 if (allowFailedSources) continue;
                 if (clip->streamingWarp) { releaseAll(); return false; }
             }
@@ -3237,17 +3538,30 @@ bool ClipPlayback::primeAt(const Transport& snapshot,const Transport& alternate,
     return primeTargets(snapshot,&alternate,timeout,waitForPendingWarp);
 }
 bool ClipPlayback::primeTrackAt(std::int64_t track, const Transport& first, const Transport& loop,
-                                std::chrono::milliseconds timeout) {
+                                std::chrono::milliseconds timeout, std::optional<std::int64_t> retainFromFrame) {
+    if (audio::onAudioThread || timeout.count() < 0) return false;
+    if (retainFromFrame)
+        for (auto& clip : impl_->clips)
+            if (clip->track == track) clip->retainUnrolledPages(*retainFromFrame);
     return primeTargets(first, &loop, timeout, true, {}, track);
 }
 bool ClipPlayback::primeTrackWindow(std::int64_t track, const Transport& first, std::int32_t frames,
                                     std::chrono::milliseconds timeout) {
     // A private unwarped source uses output-rate pages. This range can cover
     // at most seven of the existing eight pages, even with an unaligned start.
-    if (frames <= 0) return false;
+    if (audio::onAudioThread || timeout.count() < 0 || frames <= 0) return false;
     for (const auto& clip : impl_->clips)
         if (clip->track == track && frames > 3 * readAheadFrames(clip->rate)) return false;
+    for (auto& clip : impl_->clips)
+        if (clip->track == track) clip->retainUnrolledPages(first.sampleAt(0));
     return primeTargets(first, nullptr, timeout, true, {}, track, frames);
+}
+std::optional<ClipPlayback::SampleRange> ClipPlayback::retainedTrackRange(std::int64_t track) const noexcept {
+    for (const auto& clip : impl_->clips) {
+        if (clip->track == track && clip->retainedPages)
+            return SampleRange{clip->retainedPages->front() * clip->pageFrames, std::min(clip->end, clip->length)};
+    }
+    return {};
 }
 bool ClipPlayback::primeTargets(const Transport& snapshot,const Transport* alternate,std::chrono::milliseconds timeout,
                                 bool waitForPendingWarp,std::stop_token stop,std::optional<std::int64_t> track,
@@ -3260,6 +3574,11 @@ bool ClipPlayback::primeTargets(const Transport& snapshot,const Transport* alter
     const bool synchronous=impl_->synchronousReads;
     const auto selected = [track](const Clip& clip) { return !track || clip.track == *track; };
     auto wanted=[&](const Clip& clip,RequestedPages& pages) {
+        if (clip.retainedPages) {
+            pages.fill(-1);
+            std::copy(clip.retainedPages->begin(),clip.retainedPages->end(),pages.begin());
+            return true;
+        }
         const bool lookAhead=!synchronous && (!alternate || !clip.needsCompleteNativeWindows());
         bool complete;
         pages=clip.wanted(target,windowFrames > 0 ? windowFrames : impl_->maxFrames,
@@ -3292,7 +3611,8 @@ bool ClipPlayback::primeTargets(const Transport& snapshot,const Transport* alter
     RequestedPages pages;
     // Refuse the complete preparation before posting any partial union.
     for(const auto& clip:impl_->clips)
-        if (selected(*clip) && (alternate || clip->sparseNativePagePlan()) && !wanted(*clip,pages)) return false;
+        if (selected(*clip) && (alternate || windowFrames>0 || clip->needsCompleteNativeWindows()) &&
+            !wanted(*clip,pages)) return false;
     const auto releaseAll=[&]()noexcept{for(auto& clip:impl_->clips)if(selected(*clip))clip->releaseAdmission();};
     if(!synchronous)releaseAll();
     for(auto& clip:impl_->clips) {
@@ -3311,11 +3631,11 @@ bool ClipPlayback::primeTargets(const Transport& snapshot,const Transport* alter
         for(auto& clip:impl_->clips) {
             if(!selected(*clip) || clip->monitorInputOnly)continue;
             if(clip->errors.load(std::memory_order_relaxed)) {
-                if(!waitForPendingWarp && (clip->warp || clip->streamingWarp))continue;
+                if(!waitForPendingWarp && (clip->prepared || clip->streamingWarp))continue;
                 releaseAll();
                 return false;
             }
-            if(!waitForPendingWarp && clip->warpPending())continue;
+            if(!waitForPendingWarp && clip->sourcePreparationPending())continue;
             if (clip->streamingWarp && !clip->streamingWarp->ready()) {
                 if (synchronous && !impl_->stalled.load(std::memory_order_acquire))
                     (void)clip->service(impl_->requestProbe.load(std::memory_order_acquire),false);

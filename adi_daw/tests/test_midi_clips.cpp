@@ -3246,7 +3246,6 @@ void expressionSamplesFollowTempoIntegral() {
     }
 }
 
-
 void storedSessionExpressionIntegral() {
     constexpr double rate = 48000;
     constexpr auto grid = std::int64_t{96};

@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 namespace adi { class Store; }
-namespace adi::audio { class ProgressiveDecoder; }
+namespace adi::audio { class ProgressiveDecoder; enum class PitchCompareSide; }
 namespace adi::engine {
 struct ClipProject;
 struct NoteExpressionsRead;
@@ -28,6 +28,8 @@ struct ClipMediaSource {
 };
 // Read the media hints and immutable rows off the callback. No Store survives.
 std::shared_ptr<const ClipProject> readClipProject(const Store&, const rows::Model&, bool readSession = false);
+[[nodiscard]] bool sameLaunchSource(const ClipProject&, const ClipProject&) noexcept;
+[[nodiscard]] bool launchFilesCurrent(const ClipProject&);
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject&) noexcept;
 bool sameStoredLaunchSources(const ClipProject&, const ClipProject&);
 /// Driver-safe saved declaration even when a candidate had no valid PCM.
@@ -47,6 +49,10 @@ std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipP
     std::uint64_t residentBudget = kSessionResidentPcmBudget, std::optional<double> preparedBpm = {},
     std::span<const std::int64_t> warmWarpClips = {}, StoredLaunchPageReuse priorPinnedPages = {},
     bool allowColdPinnedPages = false, StoredLaunchPageReuse adoptedRawBank = {});
+/// Each retained scene period needs a fixed audio projection on its own clock.
+std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchHistoryBank(const ClipProject&, const TempoMap&,
+    std::uint32_t rate, std::uint16_t channels, std::int32_t maxFrames, std::uint64_t incarnation,
+    std::vector<std::string>& problems, std::uint64_t residentBudget);
 class ClipPlayback {
 public:
     enum class WarpPlayback { Streaming, Prepared, NativePages, AlignedR3 };
@@ -117,11 +123,23 @@ public:
     // a promise about plugin-owned samples. Muted/unopened clips are absent.
     // Immutable for this generation's lifetime; callback use returns empty.
     [[nodiscard]] std::span<const ClipMediaSource> externalSources() const noexcept;
+    /// Owner-only check of the original native-rate WAV reader.
+    [[nodiscard]] bool readsNativePcm(std::int64_t clipId) const noexcept;
+
+    // Off-callback owner controls. One edited clip can be compared at a time
+    // in this source generation. Preparation leaves an existing comparison
+    // intact on failure. Both sides use the live Arrangement transport.
+    bool preparePitchComparison(std::int64_t clipId, audio::PitchCompareSide initial,
+                                std::string& error, std::uint32_t crossfadeFrames = 0,
+                                std::stop_token stop = {});
+    bool selectPitchComparison(std::int64_t clipId, audio::PitchCompareSide) noexcept;
+    void endPitchComparison();
+    void collectPitchComparisons();
     // Offline/test driver support ONLY, between callbacks: request the next
     // block and wait for disk. Session::process NEVER calls this.
     bool prime(std::chrono::milliseconds timeout = std::chrono::seconds(10), std::stop_token stop = {});
     // Wait for preparation independently of the page-read timeout. Offline
-    // renders use this before reading their first block of a cold Warp clip.
+    // renders use this before reading their first block of a cold Warp or pitch-edited clip.
     bool waitForWarp(std::stop_token stop = {}) const;
     // Owner only, BEFORE publishing a candidate source generation: request and
     // wait for the pages selected by an immutable, owner-owned transport value.
@@ -142,11 +160,15 @@ public:
                  bool waitForPendingWarp = true);
     /// Owner, before publishing a private paged source bank. Admit just this
     /// private track's initial/loop window without replacing other requests.
+    /// An unrolled Legato source can retain its whole reachable range if it
+    /// fits the existing page slots, starting at retainFromFrame.
     bool primeTrackAt(std::int64_t track, const Transport& first, const Transport& loop,
-                      std::chrono::milliseconds timeout);
+                      std::chrono::milliseconds timeout, std::optional<std::int64_t> retainFromFrame = {});
     // Prime the entire bounded physical window of a private one-shot source.
     bool primeTrackWindow(std::int64_t track, const Transport& first, std::int32_t frames,
                           std::chrono::milliseconds timeout);
+    /// Owner query after successfully priming a private unrolled clip.
+    [[nodiscard]] std::optional<SampleRange> retainedTrackRange(std::int64_t track) const noexcept;
     enum class ReadinessIntent { CurrentBlock, LocalPlay };
     struct Readiness {
         std::function<bool(const Transport&,std::int32_t,bool,ReadinessIntent)> check;

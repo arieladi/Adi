@@ -364,7 +364,7 @@ void importOnFastLeadIn(const fs::path& folder, const fs::path& container,
     }
 }
 void integration() {
-    if (!audio::aacCodecAvailable()) {
+    if (!audio::aacEncoderAvailable()) {
         std::puts("NI Stems native codec unavailable; metadata tests still run");
         return;
     }

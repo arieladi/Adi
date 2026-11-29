@@ -52,6 +52,7 @@ public:
     [[nodiscard]] LaunchView view() const noexcept { return {tracks_, slots_, scenes_}; }
     [[nodiscard]] bool supportsRate(double rate) const noexcept;
     [[nodiscard]] std::uint64_t residentBytes() const noexcept;
+    [[nodiscard]] bool hasPagedAudio() const noexcept;
     [[nodiscard]] const LaunchAudioClip* clip(std::int64_t id) const noexcept;
     [[nodiscard]] const LaunchFollowPlayer* followPlayer() const noexcept { return follow_.get(); }
     [[nodiscard]] std::uint64_t followSeed() const noexcept { return followSeed_; }
@@ -88,6 +89,46 @@ struct LaunchRenderSlice {
     std::int32_t baseOffset = 0; // Arrangement-loop slice origin within the logical callback
 };
 
+/// A prepared resident source revision for one still-running clip.
+struct LaunchClipSourceEdit {
+    std::int64_t track = 0, clip = 0;
+    std::uint64_t incarnation = 0, run = 0;
+    ClipUpdateRate rate = ClipUpdateRate::Sixteenth;
+};
+
+namespace detail {
+/// An owner may stage a buffer while idle. Its exact rolling token must
+/// still match when it publishes. A stop closes both roles in one update.
+class LaunchSourceEditLease {
+public:
+    [[nodiscard]] std::optional<std::uint64_t> idleToken() const noexcept {
+        const auto state = state_.load(std::memory_order_acquire);
+        return (state & flags) == rolling ? std::optional{state} : std::nullopt;
+    }
+    [[nodiscard]] bool publish(std::uint64_t token) noexcept {
+        return (token & flags) == rolling && state_.compare_exchange_strong(token,token | reserved,
+            std::memory_order_release,std::memory_order_relaxed);
+    }
+    [[nodiscard]] bool held() const noexcept {
+        return (state_.load(std::memory_order_acquire) & reserved) != 0;
+    }
+    void resume() noexcept {
+        const auto state = state_.load(std::memory_order_relaxed);
+        if ((state & rolling) == 0) state_.store((state + generationStep) | rolling,std::memory_order_release);
+    }
+    void suspend() noexcept {
+        if ((state_.load(std::memory_order_relaxed) & rolling) != 0)
+            state_.fetch_and(~flags,std::memory_order_release);
+    }
+    void release() noexcept { state_.fetch_and(~reserved,std::memory_order_release); }
+
+private:
+    static constexpr std::uint64_t rolling = 1, reserved = 2, flags = rolling | reserved, generationStep = 4;
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+    std::atomic<std::uint64_t> state_{0};
+};
+} // namespace detail
+
 /// Session-owned state that survives graph replacement. The gesture and gain
 /// mailboxes carry live commands from the owner to the driver.
 class LaunchAudioDriver {
@@ -121,13 +162,43 @@ public:
     // been announced. If its suffix could not emit a Scene receipt, consume
     // the offer without reporting a performed launch or permitting replay.
     void abandonSelectedScene(std::uint64_t token) noexcept;
+    [[nodiscard]] bool regionEditsSettled(const LaunchStatusHeader& header,
+                                          std::span<const std::int64_t> tracks) const noexcept {
+        return launcher_.regionEditsSettled(header,tracks);
+    }
     [[nodiscard]] std::uint64_t performedSceneToken() const noexcept {
         return resolvedScene_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] bool sourceEditReserved() const noexcept {
+        return sourceLease_.held();
+    }
+    /// Driver or quiescent owner. Close source admission after the last callback.
+    void suspendSourceEdits() noexcept;
+    /// Owner only. Reclaim an edited buffer whose last callback has ended.
+    void collectSourceEdit() noexcept;
 
 private:
     friend class LaunchAudioRuntime;
     friend struct TimedSceneOverlayTestAccess;
+    enum class SourceEditPhase : std::uint8_t { Idle, Pending, Applied, Retiring };
+    struct SourceEdit {
+        LaunchClipSourceEdit address;
+        std::uint64_t baseline = 0;
+        std::unique_ptr<LaunchAudioClip> clip;
+    };
+    struct SourceRange {
+        std::int32_t beforeFrames;
+        const LaunchAudioClip* replacement = nullptr;
+    };
+    [[nodiscard]] bool postSource(const LaunchClipSourceEdit&, std::uint64_t baseline,
+                                  std::unique_ptr<LaunchAudioClip>&) noexcept;
+    void releaseSourceEdit() noexcept;
+    void beginSourceCallback() noexcept;
+    void beginSourceSlice(const LaunchBlock&, const LaunchAudioProject&, std::span<const std::int64_t>) noexcept;
+    void trackSourceStatus(const LaunchTrackStatus&) noexcept;
+    [[nodiscard]] SourceRange sourceRange(const LaunchBlock&, const LaunchSection&, std::uint64_t baseline) noexcept;
+    [[nodiscard]] bool hasSourceEdit() const noexcept;
+
     struct Tail {
         std::int64_t track, clip, sourceFrame, elapsed, fadeInAtExit;
         float velocity;
@@ -157,6 +228,12 @@ private:
                                                     std::int64_t sample) noexcept;
     Launcher launcher_;
     LaunchClipGainEdits gains_;
+    // The owner writes and reclaims the prepared clip only while available.
+    // The driver keeps the lease until the callback after the last raw use.
+    detail::LaunchSourceEditLease sourceLease_;
+    SourceEdit sourceEdit_;
+    SourceEditPhase sourcePhase_ = SourceEditPhase::Idle;
+    std::optional<ClipUpdateBoundary> sourceBoundary_;
     std::vector<Tail> tails_;
     std::size_t tailCount_ = 0;
     std::vector<Retained> retained_;
@@ -177,6 +254,8 @@ private:
     bool wasPlaying_ = false;
     std::int64_t nextTimelineSample_ = -1, loopBegin_ = -1, loopEnd_ = -1;
     std::uint64_t transportRevision_ = 0;
+    double lastMediaBpm_ = 0.0;
+    std::uint64_t lastMediaRevision_ = 0;
     static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
     std::atomic<std::uint64_t> resolvedScene_{0};
     struct DeferredNativeReblock {
@@ -191,6 +270,11 @@ private:
     std::optional<DeferredNativeReblock> nativeReblockResume_; // driver only
 };
 
+struct LaunchTempoBank {
+    std::int64_t startSample;
+    std::shared_ptr<const LaunchAudioProject> media;
+};
+
 /// Scratch belonging to one published graph. The driver fills the current
 /// slice before rendering, then each track source reads its own ranges.
 class LaunchAudioRuntime {
@@ -200,6 +284,10 @@ public:
                        std::shared_ptr<const LaunchAudioProject> beforeClock = {},
                        std::int64_t clockSample = 0, std::uint64_t compatibleGainRevision = 0,
                        LaunchAudioDriver* owner = nullptr, bool timedRawScene = false);
+    LaunchAudioRuntime(std::shared_ptr<const LaunchAudioProject>, std::vector<std::int64_t> tracks,
+                       std::int32_t maxFrames, std::vector<LaunchTempoBank>,
+                       std::uint64_t compatibleGainRevision = 0, LaunchAudioDriver* owner = nullptr,
+                       bool timedRawScene = false);
 
     void startIfQueued(LaunchAudioDriver&, LaunchBlock, Transport&) const noexcept;
     [[nodiscard]] LaunchQuantization globalQuantization() const noexcept {
@@ -233,7 +321,14 @@ public:
     [[nodiscard]] bool hasScene(std::int64_t scene) const noexcept;
     [[nodiscard]] bool postGainEdit(LaunchAudioDriver&, const LaunchClipGainEdit&) const noexcept;
     [[nodiscard]] bool postRegionEdit(LaunchAudioDriver&, const LaunchClipRegionEdit&, std::int64_t sample) const noexcept;
+    /// One prepared replacement can be pending or active. The replacement
+    /// belongs to the exact addressed run and current unchanging source bank.
+    /// A rejected post leaves ownership with the caller.
+    [[nodiscard]] bool postSourceEdit(LaunchAudioDriver&, const LaunchClipSourceEdit&,
+                                      std::unique_ptr<LaunchAudioClip>&) const noexcept;
     [[nodiscard]] const std::shared_ptr<const LaunchAudioProject>& mediaAt(std::int64_t sample) const noexcept;
+    [[nodiscard]] std::shared_ptr<const LaunchAudioProject> bankAtTempo(double bpm) const noexcept;
+    [[nodiscard]] std::size_t tempoBankCount() const noexcept { return tempoBanks_.size(); }
     [[nodiscard]] bool hasTrack(std::int64_t track) const noexcept;
     [[nodiscard]] bool dropsWorkerWarp(const LaunchAudioRuntime* after, std::int64_t sample,
                                        std::int64_t track, std::int64_t clip) const noexcept;
@@ -254,6 +349,8 @@ private:
     };
     [[nodiscard]] const Candidate* pinnedCandidate(std::int64_t sample, std::int64_t track,
                                                    std::int64_t clip) const noexcept;
+    [[nodiscard]] const Candidate* pinnedCandidate(const LaunchAudioProject&, std::int64_t track,
+                                                   std::int64_t clip) const noexcept;
     struct Range {
         std::int32_t offset, frames;
         const LaunchAudioClip* pcm;
@@ -263,6 +360,7 @@ private:
         LaunchWarpPosition warp;
         std::int64_t sourceEndFrame = -1;
         LaunchPcmPlacement exact{};
+        bool useAuthoredLoop = true;
     };
     struct TrackRanges {
         std::vector<Range> items;
@@ -302,15 +400,25 @@ private:
     [[nodiscard]] std::size_t stopCaptureIndex(std::int64_t track) const noexcept;
     void attachPairedStopEndpoints(LaunchAudioDriver&) noexcept;
     [[nodiscard]] bool addTail(LaunchAudioDriver::Tail&, std::int32_t offset,
-                               std::int32_t frames) noexcept;
+                               std::int32_t frames, LaunchCaptureBuffer*) noexcept;
     void fadeOut(LaunchAudioDriver&, const LaunchAudioProject&, const LaunchTransition&, std::int32_t offset,
-                 std::int32_t blockFrames) noexcept;
+                 std::int32_t blockFrames, LaunchCaptureBuffer*) noexcept;
     void add(LaunchAudioDriver&, const LaunchAudioProject&, const LaunchSection&, const LaunchBlock&,
              std::int32_t blockOffset, LaunchCaptureBuffer*) noexcept;
+    [[nodiscard]] const LaunchAudioProject* mediaByRevision(std::uint64_t) const noexcept;
+
     std::shared_ptr<const LaunchAudioProject> project_;
-    std::shared_ptr<const LaunchAudioProject> beforeClock_;
-    std::int64_t clockSample_;
-    std::vector<Candidate> pinned_, beforePinned_;
+    std::vector<LaunchTempoBank> tempoBanks_;
+    // The immediate before/cut of the latest prepared handover. The full
+    // history above owns all banks, including this one.
+    const LaunchAudioProject* beforeClock_ = nullptr;
+    std::int64_t clockSample_ = 0;
+    std::vector<const LaunchAudioProject*> bankRevisions_;
+    struct PinnedBank {
+        const LaunchAudioProject* media;
+        std::vector<Candidate> candidates;
+    };
+    std::vector<PinnedBank> pinnedBanks_;
     std::vector<std::int64_t> tracks_;
     std::vector<TrackRanges> ranges_;
     std::int32_t maxFrames_;

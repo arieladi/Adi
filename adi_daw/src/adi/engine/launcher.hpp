@@ -33,6 +33,8 @@ struct LaunchSlot {
     // A tick-only raw reader can keep its old flat aperture until its
     // run actually renders on a different clock.
     double legacyRawFixedBpm = 0;
+    bool liveRegionSupported = true; // the prepared bank can render an entire authored source window
+    bool nativePcmClock = false; // Warp-off audio advances in physical source frames
 };
 
 struct LaunchView {
@@ -74,6 +76,9 @@ struct LaunchBlock {
     MidiNotePosition (*notePositionAtSample)(const void*, std::int64_t) noexcept = nullptr;
     // Present for the unlooped Arrangement transport during a driver render.
     std::optional<std::uint64_t> transportRevision{};
+    // Continuing runs rebase their PCM frame on the new tempo bank at the
+    // first rendered sample. Same-sample outgoing edges keep the old anchor.
+    bool reanchorAudioSources = false;
 };
 
 struct LaunchSection {
@@ -175,6 +180,7 @@ struct LaunchTrackStatus {
     LaunchTrackSource source = LaunchTrackSource::Arrangement;
     LaunchQueuedStatus queued;
     std::int64_t loopStartTick = 0, loopLengthTicks = 0, remainingSamples = 0;
+    bool hasLiveRegion = false; // a pending or applied edit to the current run
     bool operator==(const LaunchTrackStatus&) const = default;
 };
 
@@ -183,6 +189,7 @@ struct LaunchStatusHeader {
     std::int64_t endSample = 0, endTick = 0;
     std::size_t trackCount = 0;
     bool transportPlaying = false, backToArrangement = false;
+    std::uint64_t regionEditsRead = 0;
 };
 
 enum class LaunchCueAdmission : std::uint8_t { None, Scheduled, Linked, MusicalLinked, ReadyOnly, HeldRepeat };
@@ -226,6 +233,8 @@ struct LaunchSink {
     void (*stagePairedScheduledCarry)(void*,std::span<const LaunchScheduledCarryCandidate,2>) noexcept = nullptr;
     // Resolve the actual media bank in this forecast/deadline callback.
     bool (*currentNativeFollowBank)(void*,std::uint64_t pcmRevision) noexcept = nullptr;
+    std::optional<std::int64_t> (*rawSourceTickAfterBankChange)(void*, std::int64_t clip,
+        std::int64_t oldAnchorTick, std::int64_t framesSinceAnchor) noexcept = nullptr;
 };
 
 enum class TimedSceneActionKind { Start, Stop, Continue, KeepIdle };
@@ -255,6 +264,10 @@ public:
     }
     /// Owner only. Queue playback bounds for a single active prepared run.
     [[nodiscard]] bool postRegionEdit(const LaunchClipRegionEdit&, const LaunchSlot* prepared = nullptr) noexcept;
+    /// Owner only. Check for newer region edits on the specified tracks
+    /// that the supplied completed status has yet to account for.
+    [[nodiscard]] bool regionEditsSettled(const LaunchStatusHeader&,
+                                         std::span<const std::int64_t> tracks) const noexcept;
     /// Returns false on an invalid block or a view larger than prepared.
     // Freeze an empty ingress at an exact old-clock cut, then resolve only
     // uncontested Scene actions. Commands seen before freezing use the normal path.
@@ -269,6 +282,9 @@ public:
         const PreparedSceneLaunch&, std::span<TimedSceneAction>, std::int64_t workerTarget = 0) const noexcept;
     bool process(const LaunchBlock&, const LaunchView&, LaunchSink = {},
                  std::span<const LaunchFollowRequest> = {}) noexcept;
+    /// Driver only, before draining the next block's launch requests.
+    [[nodiscard]] bool matchesRunningClip(std::int64_t track, std::int64_t clip,
+                                          std::uint64_t run) noexcept;
     /// Driver only. Drain a stopped block's valid gestures. A surviving fresh
     /// launch asks the caller to roll the clock; process() then runs it. Fresh
     /// stops and Back to Arrangement can settle even while the clock is held.
@@ -331,6 +347,8 @@ private:
         std::int64_t carryPhysicalFollowAt = -1;
         std::uint64_t carryPhysicalFollowRevision = 0;
         LaunchPcmPlacement nativePlacement{};
+
+        bool moveSource(std::int64_t source, std::int64_t tick, const LaunchSink&) noexcept;
     };
     struct RegionRequest {
         LaunchClipRegionEdit edit;

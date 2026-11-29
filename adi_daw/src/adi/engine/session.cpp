@@ -275,6 +275,36 @@ bool samePreparedWarpWindow(const LaunchAudioClip* beforeAudio, const LaunchSlot
         beforeAudio->latencySamples() == afterAudio->latencySamples() && sameLogicalWarpWindow(before,after);
 }
 
+const LaunchSlot* sceneCell(const LaunchView& view, std::int64_t track, std::int64_t scene) noexcept {
+    const auto key = std::pair{track,scene};
+    const auto address = [](const LaunchSlot& slot) { return std::pair{slot.track,slot.scene}; };
+    const auto it = std::ranges::lower_bound(view.slots,key,{},address);
+    return it != view.slots.end() && address(*it) == key ? &*it : nullptr;
+}
+
+bool retainsTrack(const LaunchView& view, std::int64_t track, std::int64_t scene) noexcept {
+    const auto* cell = sceneCell(view,track,scene);
+    return cell && !cell->clip && !cell->hasStop;
+}
+
+bool unpinnedNativeOneShot(const LaunchAudioProject& media, const LaunchSlot& slot) noexcept {
+    if (!slot.nativePcmClock || slot.physicalFrames > 0 || slot.legato || slot.loopEndTick > slot.loopStartTick)
+        return false;
+    const auto* pcm = media.clip(slot.clip);
+    return pcm && pcm->hasDirectPcm();
+}
+
+bool sameNativeOneShotWindow(const LaunchAudioProject& before, const LaunchSlot& oldSlot,
+                             const LaunchAudioProject& after, const LaunchSlot* newSlot) noexcept {
+    if (!newSlot || newSlot->clip != oldSlot.clip || !unpinnedNativeOneShot(before,oldSlot) ||
+        !unpinnedNativeOneShot(after,*newSlot)) return false;
+    const auto* oldPcm = before.clip(oldSlot.clip);
+    const auto* newPcm = after.clip(newSlot->clip);
+    return oldPcm->sameResidentSourceShape(*newPcm) &&
+        oldPcm->frameForTick(oldSlot.startTick,before.bpm()) == newPcm->frameForTick(newSlot->startTick,after.bpm()) &&
+        oldPcm->frameForTick(oldSlot.endTick,before.bpm()) == newPcm->frameForTick(newSlot->endTick,after.bpm());
+}
+
 std::string deviceRef(const rows::Device& row) {
     std::string s = "devices#" + std::to_string(row.id);
     if (!row.name.empty()) s += " (" + row.name + ")";
@@ -832,6 +862,7 @@ void Session::resolveOne(const Store& store, const rows::Device& row,
     e.deviceId = row.id;
     e.runtimeIdentity=std::make_shared<const int>(0);
     e.resolvedPluginRef = row.pluginRefId;
+    e.resolvedRemoteHost = row.remoteHostId;
     if(ref!=nullptr) {e.resolvedFormat=ref->format;e.resolvedUid=ref->uid;}
     e.trackId = chain->trackId.value_or(0);
     e.name = !row.name.empty() ? row.name
@@ -854,6 +885,8 @@ void Session::resolveOne(const Store& store, const rows::Device& row,
         rq.maxFrames = spec_.maxFrames;
         rq.channels = spec_.channels;
         rq.exporting = spec_.exporting;
+        rq.offline = spec_.offline || spec_.exporting;
+        rq.project = &store;
         inst = loader_(rq, err);
         if (inst == nullptr && err.empty()) err = "the loader returned nothing";
     }
@@ -864,6 +897,7 @@ void Session::resolveOne(const Store& store, const rows::Device& row,
         inst = makePlaceholder(store, row, ref);
         ++stats_.placeholders;
     } else {
+        if (row.remoteHostId && !err.empty()) sessionProblems_.push_back(deviceRef(row) + ": " + err);
         inst->setOffline(spec_.offline || spec_.exporting);
         restoreState(store, row, *inst);
         ++stats_.loaded;
@@ -901,6 +935,7 @@ void Session::resolveNewRows(const Store& store) {
         }
         const auto compatible = [&](const Entry& candidate) {
             return candidate.deviceId == row.id && candidate.resolvedPluginRef == row.pluginRefId &&
+                candidate.resolvedRemoteHost == row.remoteHostId &&
                 (ref ? candidate.resolvedFormat == ref->format && candidate.resolvedUid == ref->uid
                      : candidate.resolvedFormat.empty() && candidate.resolvedUid.empty());
         };
@@ -969,6 +1004,8 @@ std::size_t Session::retryPlaceholders(const Store& store) {
         rq.maxFrames = spec_.maxFrames;
         rq.channels = spec_.channels;
         rq.exporting = spec_.exporting;
+        rq.offline = spec_.offline || spec_.exporting;
+        rq.project = &store;
         std::string err;
         auto inst = loader_(rq, err);
         if (inst == nullptr) {
@@ -1323,6 +1360,103 @@ bool Session::canPrepareTimedRawScene(const TimingView& timing, const rows::Mode
     return latency == 0 || (latency > 0 && graph_.keepHistory() && compensation.frames == latency);
 }
 
+bool Session::sceneTempoBanksFit(const TempoMap& clock) const noexcept {
+    if (!sceneTempoBanks_ || sceneTempoBanks_->periods.empty()) return false;
+    const auto& periods = sceneTempoBanks_->periods;
+    for (std::size_t i = 0; i < periods.size(); ++i) {
+        const auto& period = periods[i];
+        const auto next = i+1 < periods.size() ? periods[i+1].posTicks : std::numeric_limits<std::int64_t>::max();
+        if (clock.bpmAt(period.posTicks) != period.bpm || std::ranges::any_of(clock.events,[&](const TempoEvent& event) {
+                return event.posTicks > period.posTicks && event.posTicks < next && event.bpm != period.bpm;
+            })) return false;
+    }
+    return true;
+}
+
+std::vector<LaunchTempoBank> Session::prepareSceneTempoBanks(const TimingView& timing, const rows::Model& model) {
+    auto periods = std::span<const TempoEvent>{sceneTempoBanks_->periods};
+    const auto* previous = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    if (!previous || previous->sampleRate != timing.sampleRate || previous->spec.channels != timing.spec.channels ||
+        previous->spec.maxFrames != timing.spec.maxFrames)
+        throw std::runtime_error("a prepared Session tempo handover needs its original audio format");
+    const bool reuse = previous->launchAudio && previous->launchSource &&
+        sameLaunchSource(*previous->launchSource,*clipProject_);
+    if (!reuse && sceneClockPending())
+        throw std::runtime_error("a Session scene clock needs its current launch source image");
+    // Rebuilding the prepared banks still tolerates known unavailable cells.
+    // A new cell or one that previously played must have PCM in each bank.
+    std::set<std::pair<std::int64_t,std::int64_t>> unavailable;
+    if (previous->launchAudio) {
+        const auto& lastBank = previous->launchAudio->mediaAt(std::numeric_limits<std::int64_t>::max());
+        for (const auto& slot : lastBank->view().slots)
+            if (slot.clip != 0 && !lastBank->clip(slot.clip)) unavailable.emplace(slot.track,slot.clip);
+    }
+    const auto rate = static_cast<std::uint32_t>(timing.sampleRate);
+    const auto channels = static_cast<std::uint16_t>(timing.spec.channels);
+    auto budget = kSessionResidentPcmBudget;
+    auto diagnostics = model.slotProblems;
+    std::map<double,std::shared_ptr<const LaunchAudioProject>> prepared;
+    const auto prepareBank = [&](const TempoEvent& period) -> const std::shared_ptr<const LaunchAudioProject>& {
+        auto& bank = prepared[period.bpm];
+        if (!bank) {
+            if (reuse) bank = previous->launchAudio->bankAtTempo(period.bpm);
+            // A native Warp source uses absolute timeline frames. A flattened
+            // period clock is suitable only for fixed source projections.
+            if (bank && std::ranges::any_of(bank->view().slots,[&](const LaunchSlot& slot) {
+                    const auto* pcm = bank->clip(slot.clip);
+                    return pcm && pcm->followsTempo();
+                })) bank.reset();
+            if (!bank) {
+                const TempoMap clock{{{0,period.bpm,0}}};
+                bank = prepareStoredLaunchHistoryBank(*clipProject_,clock,rate,channels,timing.spec.maxFrames,
+                    storedLaunchIncarnation_,diagnostics,budget);
+            }
+            if (!bank || bank->residentBytes() > budget || std::ranges::any_of(model.slotClips,[&](const rows::Clip& clip) {
+                    return clip.kind == "audio" && !clip.muted && !bank->clip(clip.id) &&
+                        !unavailable.contains({clip.trackId,clip.id});
+                })) throw std::runtime_error("cannot prepare the complete Session media banks within the resident audio budget");
+            if (bank->view().tracks.size() > kMaximumStoredLaunchTracks)
+                throw std::runtime_error("Session launch track capacity exceeded");
+            budget -= bank->residentBytes();
+        }
+        return bank;
+    };
+    // An ordinary RAM Off refresh needs only the preceding and current page
+    // banks. Probe the current bank before preparing any earlier periods.
+    if (periods.size() > 2 && !sceneClockPending() && prepareBank(periods.back())->hasPagedAudio())
+        periods = periods.last(2);
+    std::vector<LaunchTempoBank> result;
+    result.reserve(periods.size());
+    for (std::size_t i = 0; i < periods.size(); ++i) {
+        const auto& period = periods[i];
+        const auto sample = i == 0 ? 0 : timing.sampleForTick(period.posTicks);
+        if ((!result.empty() && sample <= result.back().startSample) || sample == std::numeric_limits<std::int64_t>::max())
+            throw std::runtime_error("Session tempo bank boundaries need distinct samples");
+        const auto& bank = prepareBank(period);
+        if (periods.size() > 2 && bank->hasPagedAudio())
+            throw std::runtime_error("retained Session tempo history needs resident audio banks");
+        result.push_back({sample,bank});
+    }
+    if (sceneClockPending() && result.size() >= 2 && periods.back().posTicks == preparedScene_->tick) {
+        const auto& before = *result[result.size()-2].media;
+        const auto& after = *result.back().media;
+        const auto from = before.view();
+        const auto to = after.view();
+        for (const auto& clip : model.slotClips) {
+            if (clip.kind != "audio" || clip.muted || !retainsTrack(from,clip.trackId,preparedScene_->scene))
+                continue;
+            const auto oldSlot = std::ranges::find(from.slots,clip.id,&LaunchSlot::clip);
+            if (oldSlot == from.slots.end())
+                throw std::runtime_error("a retained Session clip needs a prepared source window");
+            if (!sameNativeOneShotWindow(before,*oldSlot,after,sceneCell(to,clip.trackId,oldSlot->scene)))
+                throw std::runtime_error("a retained Session clip needs the same native frame window across tempo banks");
+        }
+    }
+    if (!launchFilesCurrent(*clipProject_))
+        throw std::runtime_error("Session media changed during tempo bank preparation");
+    return result;
+}
+
 void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, ClipPlayback& clips) {
     const bool pendingScene = sceneClockPending();
     const auto requiredWorkerPair = pendingScene ? preparedScene_->requiredWorkerPair : std::nullopt;
@@ -1333,7 +1467,9 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
         if (requiredPair) throw std::runtime_error(pairCutError);
         return;
     }
+    launchAudioDriver_->collectSourceEdit();
     auto project = timing.spec.launchAudio;
+    std::vector<LaunchTempoBank> banks;
     std::shared_ptr<const LaunchAudioProject> beforeClock;
     std::int64_t clockSample = 0;
     bool timedRaw = false;
@@ -1342,13 +1478,21 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
     const auto* prior = dynamic_cast<const TimingView*>(graph_.currentTransportState());
     bool sameBankSources = false;
     bool mixerShrink = false;
-    if (!project && clipProject_ && storedLaunchIncarnation_ != 0) {
+    if (!project && clipProject_ && storedLaunchIncarnation_ != 0 && sceneTempoBanksFit(timing.tempo)) {
+        banks = prepareSceneTempoBanks(timing,model);
+        project = banks.back().media;
+        timing.launchSource = clipProject_;
+        sameBankSources = prior && prior->launchSource && sameStoredLaunchSources(*prior->launchSource,*clipProject_);
+    } else if (!project && clipProject_ && storedLaunchIncarnation_ != 0) {
+        if (sceneTempoBanks_ && !sceneTempoBanks_->periods.empty() && sceneClockPending())
+            throw std::runtime_error("a committed Session scene needs its prepared tempo map");
         const auto rate = static_cast<std::uint32_t>(timing.sampleRate);
         const auto channels = static_cast<std::uint16_t>(timing.spec.channels);
         std::optional<double> preparedBpm;
         std::span<const std::int64_t> warmWarpClips;
         auto budget = kSessionResidentPcmBudget;
-        if (sceneTempoBanks_ && timing.tempo.bpmAt(sceneTempoBanks_->tick) == sceneTempoBanks_->bpm &&
+        if (sceneTempoBanks_ && sceneTempoBanks_->before &&
+            timing.tempo.bpmAt(sceneTempoBanks_->tick) == sceneTempoBanks_->bpm &&
             std::ranges::none_of(timing.tempo.events, [&](const TempoEvent& event) {
                 return event.posTicks > sceneTempoBanks_->tick && event.bpm != sceneTempoBanks_->bpm;
             })) {
@@ -1559,7 +1703,7 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
             }
         }
         project = storedLaunchProject_;
-        timing.launchSource = clipProject_;
+        if (launchFilesCurrent(*clipProject_)) timing.launchSource = clipProject_;
     }
     const bool timedScenePending = requiredPair || sceneClockPending();
     if (!project || !project->supportsRate(timing.sampleRate) || (!project->stored() &&
@@ -1591,8 +1735,13 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
     timing.timedCutLatency = timedSceneLatency(timing,model,project.get());
     if (requiredPair && (!timedRaw || tracks.size() != 2 || timing.timedCutLatency != requiredPairLatency))
         throw std::runtime_error(pairCutError);
-    timing.launchAudio = std::make_shared<LaunchAudioRuntime>(project, tracks, timing.spec.maxFrames, beforeClock,
-                                                            clockSample, gainRevision, launchAudioDriver_.get(), timedRaw);
+    if (banks.empty()) {
+        timing.launchAudio = std::make_shared<LaunchAudioRuntime>(project, tracks, timing.spec.maxFrames, beforeClock,
+                                                                 clockSample, gainRevision, launchAudioDriver_.get(), timedRaw);
+    } else {
+        timing.launchAudio = std::make_shared<LaunchAudioRuntime>(project, tracks, timing.spec.maxFrames, std::move(banks),
+                                                                 gainRevision, launchAudioDriver_.get());
+    }
     if (mixerShrink) storedLaunchBlockFrames_ = timing.spec.maxFrames;
     if (timedScenePending) {
         if (!timing.launchAudio->hasScene(preparedScene_->scene))
@@ -2015,19 +2164,26 @@ std::shared_ptr<DeviceAutomationBinding> Session::bindResolvedDeviceAutomation(
     std::shared_ptr<const AutomationProgram> program, const std::set<std::int64_t>& suspended,
     const rows::Model& model) {
     return bindDeviceAutomation(std::move(program), suspended, transport_, spec_.sampleRate,
-        [&](std::int64_t id, std::uint32_t parameter) -> DeviceParameterSteps {
+        [&](std::int64_t id, std::uint32_t parameter) -> std::optional<DeviceParameterSteps> {
             const auto* instance = resolvedAutomationDevice(id, model);
-            if (!instance) return {};
+            if (!instance) return DeviceParameterSteps{};
             const auto native = entryFor(id)->resolvedFormat == "clap" ? device::ClapDevice::paramIdToText(parameter)
                                                                      : std::to_string(parameter);
             const auto* descriptor = instance->findParam(native);
-            if (!descriptor || descriptor->missing || !descriptor->automatable)
-                return {};
+            if (!descriptor) return DeviceParameterSteps{};
+            if (!descriptor->automatable) return std::nullopt;
+            if (descriptor->missing) return DeviceParameterSteps{};
             if (descriptor->shape == device::ParamShape::Switch)
-                return {true, 2};
+                return DeviceParameterSteps{true, 2};
             const bool stepped = descriptor->shape == device::ParamShape::Menu || descriptor->stepCount > 1;
-            return {stepped, descriptor->stepCount};
-        }, [&](std::int64_t id) { return resolvedAutomationDevice(id, model, true) != nullptr; });
+            return DeviceParameterSteps{stepped, descriptor->stepCount};
+        }, [&](std::int64_t id) {
+            const auto* entry = entryFor(id);
+            if (entry && entry->placeholder && !entry->retired && !entry->parked)
+                return DeviceActivatorTarget::WaitingForPlugin;
+            return resolvedAutomationDevice(id, model, true) ? DeviceActivatorTarget::Available
+                                                              : DeviceActivatorTarget::Unsupported;
+        });
 }
 
 bool Session::primeExternalSources(ClipPlayback& clips, const TimingView& timing,
@@ -2123,7 +2279,6 @@ bool Session::rebuildWithPreimage(std::optional<AuthoredPreimage> preimage) {
     timing->signatures = playbackSignatures(model_);
     timing->prepareDeviceClockChanges();
     std::shared_ptr<ClipPlayback> nextClips;
-    std::shared_ptr<MidiClips> nextMidi;
     const auto* retry = timing->settings.loopEnabled ? nullptr : activeLinkSourceRetry_;
     const auto retryStillCurrent = [&] {
         if (!retry) return false;
@@ -2251,13 +2406,15 @@ bool Session::rebuildWithPreimage(std::optional<AuthoredPreimage> preimage) {
             dynamic_cast<const TimingView*>(devices_.rebuildSpec().transportState.get());
         prepareMidiHardware(*timing, model_, previousTiming);
         const auto eventPath = eventPathFor(model_, *timing);
-        nextMidi = std::make_shared<MidiClips>(playbackModel_, transport_, spec_.sampleRate, midiState_,
+        auto nextMidi = std::make_shared<MidiClips>(playbackModel_, transport_, spec_.sampleRate, midiState_,
                                               eventPath, clipNoteExpressions(*clipProject_),
                                               spec_.performanceState && !spec_.exporting);
         if (timing->launchAudio) nextMidi->attachLaunchPlayback(timing->launchAudio);
         midi_ = std::move(nextMidi);
     } catch (const std::exception& e) { error_ = e.what(); return false; }
     prepareMidiInput(*timing, model_, *midi_);
+    const auto retainedSceneBanks = timing->launchAudio && sceneTempoBanks_ && !sceneTempoBanks_->periods.empty()
+        ? timing->launchAudio->tempoBankCount() : 0;
     attach(std::move(timing)); // publish the matching clock with this graph
     gestureAudio_->stageReset(gestureGeneration); // tagged, inert until this graph is adopted
     ++stats_.rebuilds;
@@ -2265,6 +2422,17 @@ bool Session::rebuildWithPreimage(std::optional<AuthoredPreimage> preimage) {
     if (!ok) error_ = devices_.lastRebuildError();
     else {
         publishPreparedDeviceFormat(); // durable publication precedes auxiliary work
+        if (sceneTempoBanks_ && !sceneTempoBanks_->periods.empty()) {
+            if (retainedSceneBanks) {
+                auto& periods = sceneTempoBanks_->periods;
+                if (retainedSceneBanks < periods.size())
+                    periods.erase(periods.begin(),periods.end()-static_cast<std::ptrdiff_t>(retainedSceneBanks));
+                storedLaunchProject_.reset();
+                storedLaunchSource_.reset();
+            } else {
+                sceneTempoBanks_.reset();
+            }
+        }
         gestureAudio_->publishedGeneration(gestureGeneration);
         presentationPending_=!cueMonitor_.publish(cueSettings_,spec_.sampleRate,spec_.maxFrames,spec_.channels,spec_.performanceState,graph_.currentGraph());
     }
@@ -2286,7 +2454,11 @@ void Session::refreshProblems() {
 }
 
 std::vector<std::string> Session::exportBlockingProblems() {
-    return collectProblems(false);
+    auto problems = collectProblems(false);
+    // A range of leading silence can finish without rendering a graph block.
+    if (auto remote = offlineRemoteIssue(); !remote.empty())
+        problems.push_back(std::move(remote));
+    return problems;
 }
 
 std::vector<std::string> Session::collectProblems(bool includeUnavailable) {
@@ -2316,7 +2488,10 @@ std::vector<std::string> Session::collectProblems(bool includeUnavailable) {
         append(stripAutomation_->program->problems());
         append(stripAutomation_->problems);
     }
-    if (deviceAutomation_) append(deviceAutomation_->problems);
+    if (deviceAutomation_) {
+        append(deviceAutomation_->problems);
+        if (includeUnavailable) append(deviceAutomation_->waitingForPlugins);
+    }
     append(deviceSourceProblems_);
     if (includeUnavailable) append(placeholderAutomationProblems_);
     append(graph_.problems());
@@ -3154,7 +3329,7 @@ bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
                    current->stamp == expected.stamp;
         };
         if ((receipt && previous && (previous->timedCutSample>=0 ||
-                (launchAudioDriver_ && !canStageIdleLinkBank(*previous)))) ||
+                (previous->launchAudio && !canStageIdleLinkBank(*previous)))) ||
             !frozenSources_.empty() || !frozenGroupChildren_.empty() || gestureClips(gestureRuntime_) ||
             !samePreimage()) {
             error_ = "external tempo requires the current authored Arrangement generation";
@@ -3171,7 +3346,7 @@ bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
         std::shared_ptr<const ClipProject> project;
         {
             SQLite::Transaction read(const_cast<SQLite::Database&>(store.db()), SQLite::TransactionBehavior::DEFERRED);
-            project = readClipProject(store, playback);
+            project = readClipProject(store, playback, storedLaunchIncarnation_ != 0);
             read.commit();
         }
         auto clips = retry.clips;
@@ -3443,10 +3618,8 @@ std::optional<Session::LinkSourceRetry::Key> Session::linkSourceRetryKey(const S
     if (spec_.offline || spec_.exporting || spec_.synchronousClipReads || !live_ ||
         selectionArmedTrack_ || !monitorInputs_.empty() || sqlite3_get_autocommit(store.db().getHandle()) == 0)
         return std::nullopt;
-    if (launchAudioDriver_) {
-        const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
-        if (!timing || !canStageIdleLinkBank(*timing)) return std::nullopt;
-    }
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    if (!timing || (timing->launchAudio && !canStageIdleLinkBank(*timing))) return std::nullopt;
     DriverClock clock;
     if (!readDriverClock(clock) || !clock.playing || clock.loopEnd != 0) return std::nullopt;
     const auto preimage = authoredPreimage(store);
@@ -3467,7 +3640,8 @@ bool Session::setExternalTempoAt(const Store& store, std::optional<double> bpm, 
         return false;
     }
     auto previousBanks = std::exchange(sceneTempoBanks_, std::nullopt);
-    if (applyPerformedTempoAt(store,bpm,tick,publishGuard,retry,probeForTest,std::move(receipt),submitted)) return true;
+    if (applyPerformedTempoAt(store, bpm, tick, publishGuard, retry, probeForTest, std::move(receipt), submitted))
+        return true;
     sceneTempoBanks_ = std::move(previousBanks);
     return false;
 }
@@ -3475,7 +3649,7 @@ bool Session::setExternalTempoAt(const Store& store, std::optional<double> bpm, 
 bool Session::applyPerformedTempoAt(const Store& store, std::optional<double> bpm, std::int64_t tick,
                                     const std::function<bool()>& publishGuard, LinkSourceRetry* retry,
                                     const ClipPlayback::RequestSnapshotProbeForTest* probeForTest,
-                                    std::shared_ptr<LinkFirstSlice> receipt,bool* submitted) {
+                                    std::shared_ptr<LinkFirstSlice> receipt, bool* submitted) {
     if (!loaded_ || !spec_.performanceState || tick < 0 ||
         (bpm && (!std::isfinite(*bpm) || *bpm < 20 || *bpm > 999))) {
         error_ = "performed tempo needs a loaded performance session, nonnegative tick and finite 20..999 BPM";
@@ -3572,7 +3746,7 @@ bool Session::applyPerformedTempoAt(const Store& store, std::optional<double> bp
 }
 
 bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::int64_t tick, float velocity) {
-    if (audio::onAudioThread) return false;
+    if (audio::onAudioThread || !settleDeferredLinkDraft(true, &store)) return false;
     if (const auto settled = reconcileTimedSceneOwner(store,false); settled && !*settled) return false;
     const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
     const auto* clock = timing && timing->launchAudio ? timing->launchAudio->sceneClock(scene) : nullptr;
@@ -3622,6 +3796,10 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
     std::vector<std::int64_t> continuingWarp;
     std::vector<std::int64_t> retainedWarp;
     std::vector<std::int64_t> retainedPinned;
+    std::vector<std::int64_t> retainedNative;
+    std::vector<std::int64_t> nativeTracks;
+    bool changedNative = false;
+    bool missingNative = false;
     std::optional<std::int64_t> missingWarp;
     std::optional<std::int64_t> changedWarp;
     std::optional<std::int64_t> missingPin;
@@ -3689,6 +3867,11 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
                             retainedPinned.push_back(clip.id);
                             return false;
                         }
+                        if (old != view.slots.end() && unpinnedNativeOneShot(*before,*old)) {
+                            retainedNative.push_back(clip.id);
+                            nativeTracks.push_back(clip.trackId);
+                            return false;
+                        }
                         if (!continuesWarp(clip.id)) return true;
                         retainedWarp.push_back(clip.id);
                         return false;
@@ -3731,10 +3914,43 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
                     return false;
                 }
                 std::ranges::sort(continuingWarp);
-                const auto duplicates = std::ranges::unique(continuingWarp);
-                continuingWarp.erase(duplicates.begin(),duplicates.end());
-                mixedBefore = before.get();
-                nextBanks = SceneTempoBanks{before, tick, *bpm, continuingWarp};
+                const auto uniqueEnd = std::unique(continuingWarp.begin(),continuingWarp.end());
+                continuingWarp.erase(uniqueEnd,continuingWarp.end());
+                // Retain clock history for ordinary resident clips. A paged,
+                // continuing Warp, worker, or physical Legato run instead
+                // needs the exact outgoing source and phase across the cut.
+                const bool retainHistory = (!timedRaw || (nextBanks && !nextBanks->periods.empty())) &&
+                    !before->hasPagedAudio() && continuingWarp.empty() &&
+                    workerLegatoTargets.empty() && retainedPinned.empty() &&
+                    std::ranges::none_of(view.slots, [&](const LaunchSlot& slot) { return pinnedLegatoTarget(slot,scene); });
+                if (!nativeTracks.empty()) {
+                    if (launchAudioDriver_->sourceEditReserved()) {
+                        error_ = "a tempo scene cannot retain a clip while a live source replacement is reserved";
+                        return false;
+                    }
+                    LaunchStatusHeader status;
+                    if (!launchAudioDriver_->regionEditsSettled(status,nativeTracks)) {
+                        std::vector<LaunchTrackStatus> tracks(kMaximumStoredLaunchTracks);
+                        if (!readLaunchStatus(tracks,status) || status.incarnation != before->incarnation() ||
+                            !launchAudioDriver_->regionEditsSettled(status,nativeTracks) ||
+                            std::ranges::any_of(std::span(tracks).first(status.trackCount),[&](const auto& track) {
+                                return track.hasLiveRegion && before->clip(track.clip) &&
+                                    std::ranges::find(nativeTracks,track.track) != nativeTracks.end();
+                            })) {
+                            error_ = "a tempo scene needs unedited playback bounds on retained Session clips";
+                            return false;
+                        }
+                    }
+                }
+                if (retainHistory) {
+                    auto periods = nextBanks && !nextBanks->periods.empty() && nextBanks->periods.front().posTicks == 0
+                        ? nextBanks->periods : std::vector<TempoEvent>{{since,before->bpm(),0}};
+                    periods.push_back({tick,*bpm,0});
+                    nextBanks = SceneTempoBanks{{},tick,*bpm,{},std::move(periods)};
+                } else {
+                    mixedBefore = before.get();
+                    nextBanks = SceneTempoBanks{before,tick,*bpm,continuingWarp,{}};
+                }
             }
         }
     } else if (bpm) {
@@ -3759,6 +3975,21 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
             if (!target || !target->allWarpPhasesPrimed()) {
                 missingWarp = id;
                 return false;
+            }
+        }
+        if (mixedBefore && !retainedNative.empty()) {
+            changedNative = !timing->launchSource || !storedLaunchSource_ ||
+                !sameLaunchSource(*timing->launchSource,*storedLaunchSource_) || !launchFilesCurrent(*storedLaunchSource_);
+            if (changedNative || !storedLaunchProject_) return false;
+            const auto from = mixedBefore->view();
+            const auto to = storedLaunchProject_->view();
+            for (const auto id : retainedNative) {
+                const auto oldSlot = std::ranges::find(from.slots,id,&LaunchSlot::clip);
+                if (oldSlot == from.slots.end() || !sameNativeOneShotWindow(*mixedBefore,*oldSlot,*storedLaunchProject_,
+                        sceneCell(to,oldSlot->track,oldSlot->scene))) {
+                    missingNative = true;
+                    return false;
+                }
             }
         }
         if (mixedBefore && (!retainedWarp.empty() || !retainedPinned.empty())) {
@@ -3840,6 +4071,8 @@ bool Session::prepareSceneLaunch(const Store& store, std::int64_t scene, std::in
         preparedScene_ = previousScene;
         sceneTempoBanks_ = previousBanks;
         if (missingWorkerLegato) error_ = legatoReadinessError;
+        else if (changedNative) error_ = "a Session scene clock needs its current launch source image";
+        else if (missingNative) error_ = "a retained Session clip needs the same native frame window across tempo banks";
         else if (missingWarp) error_ = "Session clips#" + std::to_string(*missingWarp) +
                                        ": a continuing tempo scene needs the same Warp region and warm source pages";
         else if (changedWarp) error_ = "Session clips#" + std::to_string(*changedWarp) +
@@ -4241,7 +4474,9 @@ bool Session::tick(std::int64_t nowMs) {
         presentationPending_=false;error_.clear();
     }
     collectScopeTaps();
+    if (launchAudioDriver_) launchAudioDriver_->collectSourceEdit();
     if(gestureAudio_)gestureAudio_->collect();
+    if(auto* playback=clips())playback->collectPitchComparisons();
     mainLoudness_.collect();
     cueMonitor_.collect();
     const auto clients=runtimeClients_;
@@ -4324,6 +4559,15 @@ void Session::publishPreparedDeviceFormat() noexcept {
                 }
             }
         }
+        publishDriverClock();
+    } else if (installedCursorRate_ > 0.0 && sampleRate > 0.0 && installedCursorRate_ != sampleRate) {
+        // SC-382: carry song time across a successful rate change. The
+        // hardware grant stays closed while the cursor is still in old frames.
+        const auto position = reprojectCursor(transport_.position(), installedCursorRate_, sampleRate);
+        if (position != transport_.position())
+            transport_.locate(position);
+        if (const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState()))
+            timing->applyLoop();
         publishDriverClock();
     }
     installedCursorRate_ = sampleRate;
@@ -4781,9 +5025,9 @@ bool Session::TimingView::admitLink(const void* context, const PublishedGraph& o
     const auto* current = dynamic_cast<const TimingView*>(oldGraph.transportState());
     if (!current || current->session != next->session || !next->session ||
         current->timedCutSample>=0 || next->timedCutSample>=0) return false;
-    auto* launcher = next->session->launchAudioDriver_.get();
+    auto* launcher = next->launchAudio ? next->session->launchAudioDriver_.get() : nullptr;
     if (static_cast<bool>(current->launchAudio) != static_cast<bool>(next->launchAudio) ||
-        static_cast<bool>(next->launchAudio) != (launcher != nullptr)) return false;
+        (next->launchAudio && !launcher)) return false;
     auto& receipt = *next->linkFirstSlice;
     const auto& offer = *static_cast<const LinkDriverOffer*>(context);
     const auto state = receipt.state();
@@ -5458,8 +5702,34 @@ bool Session::postLaunchClipRegionEdit(const LaunchClipRegionEdit& edit) noexcep
     if (audio::onAudioThread) return false;
     const auto* timing = launchTimingForOwner();
     DriverClock clock;
-    return launchAudioDriver_ && timing && timing->launchAudio && readDriverClock(clock) &&
-        timing->launchAudio->postRegionEdit(*launchAudioDriver_, edit, clock.sample);
+    if (!launchAudioDriver_ || !timing || !timing->launchAudio || !readDriverClock(clock)) return false;
+    const auto& audio = *timing->launchAudio;
+    if (timing->preparedScene && sceneClockPending() && timing->preparedScene->tempoBpm > 0) {
+        const auto cut = timing->sampleForTick(timing->preparedScene->tick);
+        if (cut > 0) {
+            const auto& before = audio.mediaAt(cut-1);
+            const auto& after = audio.mediaAt(cut);
+            const auto view = before->view();
+            const auto slot = std::ranges::find(view.slots,edit.clip,&LaunchSlot::clip);
+            if (before->bpm() != after->bpm() && slot != view.slots.end() && slot->track == edit.track &&
+                unpinnedNativeOneShot(*before,*slot) && retainsTrack(view,edit.track,timing->preparedScene->scene))
+                return false;
+        }
+    }
+    return audio.postRegionEdit(*launchAudioDriver_,edit,clock.sample);
+}
+
+bool Session::postLaunchClipSourceEdit(const LaunchClipSourceEdit& edit,
+                                       std::unique_ptr<LaunchAudioClip>& replacement) noexcept {
+    if (audio::onAudioThread) return false;
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    DriverClock clock;
+    return launchAudioDriver_ && timing && timing->launchAudio && readDriverClock(clock) && clock.playing &&
+        timing->launchAudio->postSourceEdit(*launchAudioDriver_, edit, replacement);
+}
+
+bool Session::launchSourceEditReserved() const noexcept {
+    return launchAudioDriver_ && launchAudioDriver_->sourceEditReserved();
 }
 
 std::uint64_t Session::launchIncarnation() const noexcept {
@@ -5804,6 +6074,10 @@ void Session::release() {
     (void)settleDeferredLinkDraft(true);
     publishDeviceFormat(0.0,0);
     ++runtimeEpoch_;
+    if (launchAudioDriver_) {
+        launchAudioDriver_->suspendSourceEdits();
+        launchAudioDriver_->collectSourceEdit();
+    }
     recording_->stop();
     midiInputCapture_->deviceStopped();
     resetMidiInput();

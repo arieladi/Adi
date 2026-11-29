@@ -6,10 +6,10 @@
 #include "adi/engine/recording_recovery_plan.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/engine/snapshot.hpp"
+#include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/engine/warp_arrangement_clock.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/engine/clip_details.hpp"
-#include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
@@ -95,6 +95,7 @@ struct RecordingEdit::Files {
     std::shared_ptr<media::detail::PublishedRollback> publications;
     ~Files(){if(!publicationDirectory.empty()){std::error_code ignored;fs::remove_all(publicationDirectory,ignored);}}
     bool committed=false,keepPrivate=false;
+    bool slotPlacement = false;
 };
 struct RecordingEdit::PreparedSource {
     std::int64_t mediaId;
@@ -1006,6 +1007,7 @@ std::vector<std::int64_t> RecordingEdit::prepareSlotFiles(Store& store, std::str
         result.options.expectHead.emplace(OpJournal(store).headSeq());
         result.files_ = std::make_shared<Files>();
     }
+    result.files_->slotPlacement = true;
     return media;
 }
 
@@ -1015,10 +1017,10 @@ std::int64_t RecordingEdit::slotTickAt(const engine::TempoMap& clock, std::int64
 
 Payload RecordingEdit::slotAudioImage(Store& store, const engine::TempoMap& clock, const ClipIds& ids,
     std::int64_t track, std::int64_t media, std::int64_t frames, std::int64_t ticks, std::uint32_t rate) {
+    const engine::WarpArrangementClock projection(clock, rate);
     const RecordedPiece piece{ids.clip, 0, frames, 0, ids.name.empty() ? "Recording" : ids.name,
                               std::pair<std::int64_t, std::int64_t>{0, ticks}};
-    const engine::WarpArrangementClock sampleClock(clock,rate);
-    auto image = recordedImage(store, clock, sampleClock, piece, track, media, rate);
+    auto image = recordedImage(store, clock, projection, piece, track, media, rate);
     if (image.at("children").at("audio_clips").front().at("warp_enabled") == 1) {
         auto& row = image.at("row");
         row["loop_enabled"] = 1;
@@ -1627,6 +1629,8 @@ StagedRefresh refreshStagedCommit(Store& store,const StagedTake& staged,Recordin
         if (edit.owner_ != &store || edit.client_ != store.clientId() || identity(store) != edit.sourceProject)
             throw std::runtime_error("recording project changed during publication");
         if (edit.options.expectHead && *edit.options.expectHead == OpJournal(store).headSeq()) return StagedRefresh::ready;
+        if (published->slotPlacement)
+            return refuse(StagedRefresh::refused, "Session slot recording needs fresh preparation after a project edit during publication");
         auto current = prepareStagedCommit(store, staged, ids, midi, placementOffsetSamples);
         if (!current.ok) {
             edit.audioOutsidePunch = current.audioOutsidePunch;
