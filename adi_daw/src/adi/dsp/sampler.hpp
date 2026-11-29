@@ -14,31 +14,14 @@ class Sampler final : public DeviceInstance {
     struct Range {
         double low = 0, high = 127, fadeLow = 0, fadeHigh = 0;
     };
-    struct Zone {
+    struct Zone : SampleZone::Settings {
         Range key{}, velocity{}, select{};
-        int root = 60, channels = 1;
-        double sampleRate = 48000, start = 0, end = 1, loopStart = 0, crossfade = 0;
-        double gainDb = 0, pan = 0, detune = 0;
+        int channels = 1;
+        double sampleRate = 48000;
         /// The bank mode's zone-fade law. In slot mode the law is the
         /// instrument's, parameter 52 (Live has one switch for all zones), and
         /// this field is neither read nor saved.
-        bool loop = false, constantPower = true;
-        /// SC-483, Live's Scale of a sample: the percent of a semitone each
-        /// key away from the root moves the pitch (100, as every sample before).
-        double scale = 100;
-        // SC-483, Live's Sustain Mode and Release Mode. All are fractions of
-        // the whole sample, as start, end and loopStart are.
-        double loopEnd = -1;       ///< where the sustain loop ends; below 0, at the zone's end
-        bool pingPong = false;     ///< the sustain loop runs forward and back
-        /// After note-off, when the sustain loop is on: 0 stay in it, 1 play
-        /// on to the end, 2 play on and loop from releaseLoop to the end,
-        /// 3 that loop forward and back.
-        int release = 0;
-        double releaseLoop = 0;    ///< where the release loop starts
-        double releaseFade = 0;    ///< its crossfade, as crossfade is the sustain loop's
-        /// Live's Detune of each loop, in cents (-50 to 50): the pitch a voice
-        /// plays at inside the sustain loop, and inside the release loop.
-        double loopDetune = 0, releaseDetune = 0;
+        bool constantPower = true;
         std::vector<float> samples;
         // A layer's name (SC-483, row 23) is the stream field "name", written
         // by the layer list (src/adi/sampler_layers.hpp). It is not sound, so

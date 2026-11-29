@@ -671,15 +671,16 @@ bool OneShot::slice(int key, const Sample &s, const std::array<double, Count> &p
     end = to;
     return true;
 }
-void OneShot::noteOn(const engine::Event &e, const Sample &s,
+void OneShot::noteOn(const engine::Event &e, const SampleZone &zone,
                      const std::array<double, Count> &p) noexcept {
     if(e.dim>127 || e.channel>=midiChannels_.size() || !std::isfinite(e.value) || e.value<=0)return;
     const int mode = static_cast<int>(p[Mode]);
     // The region this note plays is decided BEFORE a voice is chosen (DF-E46
     // a): in Slice mode a key with no slice plays nothing and steals nothing.
+    const auto &s = *zone.sample;
     const double frames = static_cast<double>(s.frames());
-    double begin = std::min(frames - 1, frames * p[Start] / 100.);
-    double end = std::max(begin + 1, frames * p[End] / 100.);
+    double begin = std::min(frames - 1, frames * zone.startPercent / 100.);
+    double end = std::max(begin + 1, frames * zone.endPercent / 100.);
     if (mode == 0 && p[RegionStart] > 0) {
         // SC-482: Start in region, then Length from there, within the flags.
         const double flagEnd = end, span = end - begin;
@@ -782,7 +783,7 @@ void OneShot::noteOn(const engine::Event &e, const Sample &s,
     }
     v.begin = begin;
     v.end = end;
-    v.loop = v.end - (v.end - v.begin) * p[LoopLength] / 100.;
+    v.loop = v.end - (v.end - v.begin) * zone.loopLengthPercent / 100.;
     const auto snap = [&](double x) {
         auto it = std::lower_bound(s.zeros.begin(), s.zeros.end(), static_cast<std::size_t>(x));
         if (it == s.zeros.end())
@@ -799,13 +800,13 @@ void OneShot::noteOn(const engine::Event &e, const Sample &s,
     // SC-483: the Sampler's own loop points. With a fresh Travel the sustain
     // loop ends where the region does, as it always did.
     v.loopEnd = v.end;
-    if (travel_.loopEnd >= 0)
-        v.loopEnd = std::clamp(frames * travel_.loopEnd, v.loop + 1, v.end);
-    v.releaseLoop = std::clamp(frames * travel_.releaseLoop, v.begin, v.end - 1);
+    if (zone.loops.loopEnd >= 0)
+        v.loopEnd = std::clamp(frames * zone.loops.loopEnd, v.loop + 1, v.end);
+    v.releaseLoop = std::clamp(frames * zone.loops.releaseLoop, v.begin, v.end - 1);
     if (p[Snap] > 0) {
         // The Sampler's own loop points snap as the others do (a fresh Travel
         // has none: its loop ends at the snapped end).
-        if (travel_.loopEnd >= 0)
+        if (zone.loops.loopEnd >= 0)
             v.loopEnd = std::clamp(snap(v.loopEnd), v.loop + 1, v.end);
         v.releaseLoop = std::clamp(snap(v.releaseLoop), v.begin, v.end - 1);
     }
@@ -912,7 +913,16 @@ void OneShot::ModEnvelope::runLooped(double attackSamples, double decaySamples, 
         }
     }
 }
-void OneShot::event(const engine::Event &e, const Sample *s,
+void OneShot::updateSampleZone(SampleZone &zone, const std::array<double, Count> &p) const noexcept {
+    zone.tone = {rootKey_, p[Detune], p[Gain], p[Pan] / 50.};
+    zone.startPercent = p[Start];
+    zone.endPercent = p[End];
+    zone.loopLengthPercent = p[LoopLength];
+    zone.crossfadePercent = p[Fade];
+    zone.looping = p[LoopOn] > 0;
+    zone.linearFade = p[LoopFadePower] == 0 || travel_.linearFade;
+}
+void OneShot::event(const engine::Event &e, SampleZone &zone,
                     std::array<double, Count> &p) noexcept {
     if ((e.type == engine::EventType::ParamValue || e.type == engine::EventType::ParamMod) &&
         e.paramId < Count && std::isfinite(e.value)) {
@@ -923,9 +933,10 @@ void OneShot::event(const engine::Event &e, const Sample *s,
             values_[e.paramId].store(normal(id, real(id, e.value)), std::memory_order_relaxed);
         p[e.paramId] = real(id, values_[e.paramId].load(std::memory_order_relaxed) +
                                   modulation_[e.paramId]);
-    } else if (e.type == engine::EventType::NoteOn && s)
-        noteOn(e, *s, p);
-    else if (e.type == engine::EventType::NoteOff) {
+    } else if (e.type == engine::EventType::NoteOn && zone.sample) {
+        updateSampleZone(zone, p);
+        noteOn(e, zone, p);
+    } else if (e.type == engine::EventType::NoteOff) {
         for (auto &v : voices_)
             if (v.active && v.held && (e.noteId ? v.id == e.noteId : v.channel == e.channel && v.key == e.dim)) {
                 if (p[Mode] != 0 && p[Gate] == 0)
@@ -970,6 +981,10 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
         p[static_cast<std::size_t>(i)] =
             real(i, values_[static_cast<std::size_t>(i)].load(std::memory_order_relaxed) +
                         modulation_[static_cast<std::size_t>(i)]);
+    SampleZone zone;
+    zone.sample = s;
+    zone.loops = travel_;
+    updateSampleZone(zone, p);
     // SC-482: the song's position at this block's frame 0, for the amp
     // envelope's Sync (a note latches it at its own frame), and the tempo's
     // quarter notes a sample. The device clock is this segment's own; the
@@ -1012,7 +1027,7 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
     if (!sounding && !noteComing) {
         const int last = io.blockOffset + io.frames - 1;
         while (next < io.events.count && io.events.first[next].frame <= last) {
-            event(io.events.first[next], s, p);
+            event(io.events.first[next], zone, p);
             ++next;
         }
         // The free-running LFO runs on through silence (SC-482).
@@ -1054,8 +1069,6 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
     // SC-482: the amp envelope's Loop mode, Loop time in samples, Repeat.
     int ampLoop = LoopNone;
     double ampLoopSamples = 1, ampRepeat = 1;
-    // SC-482: the loop crossfade's curve, linear when Constant-power is off.
-    bool linearFade = false;
     // SC-482: the filter and pitch envelopes' Loop modes, Loop times and
     // releases in samples, and Repeats.
     int feLoop = LoopNone, peLoop = LoopNone;
@@ -1077,7 +1090,7 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
     const auto settle = [&] {
         sustain = std::pow(10., p[Sustain] / 20.);
         velocityAmount = p[VelToVol] / 100.;
-        level = std::pow(10., (p[Gain] + p[Volume]) / 20.);
+        level = std::pow(10., (zone.tone.gainDb + p[Volume]) / 20.);
         classic = p[Mode] == 0;
         lfoHeard = p[LfoPitch] != 0 || p[LfoVolume] != 0 || p[LfoPan] != 0 || p[LfoFilter] != 0;
         filterEnvHeard = p[FilterEnvAmount] != 0;
@@ -1111,7 +1124,6 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
         ampLoop = static_cast<int>(p[AmpLoopMode]);
         ampLoopSamples = std::max(1., rate_ * p[AmpLoopTime] * .001);
         ampRepeat = std::max(1e-3, p[AmpRepeat]);
-        linearFade = p[LoopFadePower] == 0;
         feLoop = static_cast<int>(p[FilterEnvLoopMode]);
         peLoop = static_cast<int>(p[PitchEnvLoopMode]);
         feLoopSamples = std::max(1., rate_ * p[FilterEnvLoopTime] * .001);
@@ -1147,12 +1159,14 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
         const int frame = io.blockOffset + i;
         bool moved = false;
         while (next < io.events.count && io.events.first[next].frame <= frame) {
-            event(io.events.first[next], s, p);
+            event(io.events.first[next], zone, p);
             ++next;
             moved = true;
         }
-        if (moved)
+        if (moved) {
+            updateSampleZone(zone, p);
             settle();
+        }
         int n = std::min(io.frames - i, kStretch);
         if (next < io.events.count)
             n = std::clamp(io.events.first[next].frame - frame, 1, n);
@@ -1170,22 +1184,22 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                     // through its release (Live's manual for Sampler; reading 3
                     // in the devices log for Simpler) and ends when the release
                     // reaches zero, not at the loop's end with a click.
-                    const bool looping = classic && p[LoopOn] > 0 && (v.held || v.stage == 3);
+                    const bool looping = classic && zone.looping && (v.held || v.stage == 3);
                     // SC-483 (the Sampler's layers; a fresh Travel changes
                     // nothing here): after note-off a voice may leave its
                     // sustain loop for the rest of the sample.
-                    if (looping && v.stage == 3 && travel.release != 0 && !v.tail) {
+                    if (looping && v.stage == 3 && zone.loops.release != 0 && !v.tail) {
                         v.tail = true;
                         v.backward = false;
                         v.backward2 = false;
                     }
                     const bool sustainLoop = looping && !v.tail;
-                    const bool tailLoop = looping && v.tail && travel.release >= 2;
+                    const bool tailLoop = looping && v.tail && zone.loops.release >= 2;
                     // The loop the voice is in, if it is in one: from..to.
                     const double from = sustainLoop ? v.loop : v.releaseLoop;
                     const double to = sustainLoop ? v.loopEnd : v.end;
-                    const double fadePercent = sustainLoop ? p[Fade] : travel.releaseFade * 100;
-                    const bool turns = sustainLoop ? travel.pingPong : travel.release == 3;
+                    const double fadePercent = sustainLoop ? zone.crossfadePercent : zone.loops.releaseFade * 100;
+                    const bool turns = sustainLoop ? zone.loops.pingPong : zone.loops.release == 3;
                     // One read position through the loop it is in: false when
                     // it has run past the end with no loop to hold it (it is
                     // left there). A fresh Travel's loop is OneShot's own.
@@ -1320,7 +1334,7 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                     // that loop; the instrument's Detune; a Spread voice's own
                     // (a fresh Travel and ticket add 0, which changes no pitch).
                     const double loopCents = (sustainLoop || tailLoop) && v.position >= from
-                                                 ? (sustainLoop ? travel.loopCents : travel.releaseCents)
+                                                 ? (sustainLoop ? zone.loops.loopDetune : zone.loops.releaseDetune)
                                                  : 0.;
                     // SC-483: the pitch and filter envelopes, in semitones (0 unheard).
                     const bool released = v.stage == 3;
@@ -1359,8 +1373,8 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                     }
                     // SC-483: a Sampler zone's Scale times the keys from the
                     // root (a fresh Travel's 1 changes nothing).
-                    double pitch = (p[Mode] == 2 ? 0. : (v.key - rootKey_) * travel.keyScale) + p[Transpose] +
-                                   p[Detune] / 100. + v.tuning + midi.bend + lfo * p[LfoPitch] * midi.modulation +
+                    double pitch = (p[Mode] == 2 ? 0. : (v.key - zone.tone.root) * travel.keyScale) + p[Transpose] +
+                                   zone.tone.detune / 100. + v.tuning + midi.bend + lfo * p[LfoPitch] * midi.modulation +
                                    (loopCents + travel.cents + v.spreadCents) / 100. + pitchEnvelope + auxPitch;
                     // SC-482: OneShot's own pitch envelope and Glide, after the
                     // Sampler's terms (each + 0 when unheard, so either chain
@@ -1395,7 +1409,6 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                         (sustainLoop || tailLoop) && !turns ? (to - from) * fadePercent / 200. : 0;
                     // SC-482 / SC-483: linear when Constant-power is off or the
                     // Sampler's zone says so; constant power (cos, sin) else.
-                    const bool linear = linearFade || travel.linearFade;
                     // The sample under a read position, both channels, through
                     // the loop's crossfade (a reversed voice reads mirrored).
                     const auto source = [&](double position, double *x) {
@@ -1403,8 +1416,8 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                         if (fade > 0 && position > to - fade) {
                             const auto t = (position - (to - fade)) / fade;
                             const double entering = from + position - (to - fade);
-                            const double out = linear ? 1 - t : std::cos(t * pi * .5),
-                                         in = linear ? t : std::sin(t * pi * .5);
+                            const double out = zone.linearFade ? 1 - t : std::cos(t * pi * .5),
+                                         in = zone.linearFade ? t : std::sin(t * pi * .5);
                             for (int c = 0; c < 2; ++c)
                                 x[c] = x[c] * out +
                                        read(*s, v.reversed ? v.mirror - entering : entering, c,
@@ -1420,7 +1433,7 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                         if (filterEnvHeard)
                             octaves += v.filterEnv.value * p[FilterEnvAmount] / 12.;
                         if (filterKeyAmount != 0)
-                            octaves += (p[Mode] == 2 ? 0 : v.key - rootKey_) / 12. * filterKeyAmount;
+                            octaves += (p[Mode] == 2 ? 0 : v.key - zone.tone.root) / 12. * filterKeyAmount;
                         if (filterVelAmount != 0)
                             octaves += v.velocity * filterVelAmount;
                         // SC-483: the Sampler's filter and Aux envelopes (+ 0 unheard).
@@ -1480,8 +1493,8 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                         if (travel.shaper != Shape::Off && travel.shaperAfterFilter)
                             x = shaped(travel.shaper, x, travel.shaperDrive);
                         double pan = lfo * p[LfoPan] * midi.modulation / 100. + v.pan + auxPan;
-                        if (p[Pan] != 0 || v.randomPan != 0)
-                            pan += p[Pan] / 50. + v.randomPan;
+                        if (zone.tone.pan != 0 || v.randomPan != 0)
+                            pan += zone.tone.pan + v.randomPan;
                         // sqrt(1) is exactly 1: no pan, no square root.
                         acc[c][k] += x * amplitude *
                                      (pan == 0 ? 1. : std::sqrt(std::clamp(1 + (c == 0 ? -pan : pan), 0., 2.)));

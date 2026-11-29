@@ -4,6 +4,7 @@
 #pragma once
 #include "adi/engine/publisher.hpp"
 #include "juce/device_model.hpp"
+#include "sample_zone.hpp"
 #include <algorithm>
 #include <array>
 #include <filesystem>
@@ -12,31 +13,7 @@
 namespace adi::device {
 class OneShot final : public DeviceInstance {
   public:
-    // Opaque immutable preparation. Construction/copying/analysis happens only
-    // in prepareSample(), never when the audio thread adopts a sample slot.
-    class PreparedSample {
-      public:
-        /// SC-482: Sensitivity's steps, 0 % to 100 % in 5 % steps.
-        static constexpr int kSensitivitySteps = 21;
-      private:
-        friend class OneShot;
-        PreparedSample() = default;
-        std::vector<float> data;
-        int channels = 1;
-        double rate = 48000;
-        std::vector<std::size_t> manual, zeros;
-        /// SC-482: the transient slices at each step of Sensitivity; step 10
-        /// (50 %, the default) is the one list OneShot found before
-        /// Sensitivity existed, found the same way.
-        std::array<std::vector<std::size_t>, kSensitivitySteps> transients;
-        std::size_t frames() const noexcept {
-            return data.size() / static_cast<std::size_t>(channels);
-        }
-      public:
-        ~PreparedSample() = default;
-        PreparedSample(const PreparedSample&) = delete;
-        PreparedSample& operator=(const PreparedSample&) = delete;
-    };
+    using PreparedSample = adi::device::PreparedSample;
     enum Param {
         Mode,
         Start,
@@ -215,18 +192,8 @@ class OneShot final : public DeviceInstance {
     /// SC-483, for the Sampler's layers: how a voice travels its sample beyond
     /// OneShot's own controls. Positions are fractions of the whole sample. A
     /// fresh Travel is OneShot's own behaviour, bit for bit.
-    struct Travel {
-        double loopEnd = -1;    ///< where the sustain loop ends; below 0, at the region's end
-        bool pingPong = false;  ///< the sustain loop runs forward and back
-        /// After note-off: 0 stay in the sustain loop, 1 play on to the end,
-        /// 2 play on and loop from releaseLoop to the end, 3 that loop forward and back.
-        int release = 0;
-        double releaseLoop = 0; ///< where the release loop starts
-        double releaseFade = 0; ///< its crossfade, 0..1 of half its length, as Fade is the sustain loop's
+    struct Travel : SampleZone::Loops {
         bool linearFade = false; ///< loop crossfades are linear instead of constant-power
-        /// Live's loop Detune: cents a voice plays at while it is inside the
-        /// sustain loop, and inside the release loop after note-off.
-        double loopCents = 0, releaseCents = 0;
         /// The instrument's Detune, in cents, for every voice.
         double cents = 0;
         /// Live's Scale of a Sampler zone, as a fraction: the semitones a key
@@ -433,10 +400,11 @@ class OneShot final : public DeviceInstance {
     std::array<NoteTicket, 256> noteGains_{};
     std::size_t noteGainHead_ = 0, noteGainCount_ = 0;
     Travel travel_{};
-    void event(const engine::Event &, const Sample *, std::array<double, Count> &) noexcept;
+    void updateSampleZone(SampleZone &, const std::array<double, Count> &) const noexcept;
+    void event(const engine::Event &, SampleZone &, std::array<double, Count> &) noexcept;
     static bool slice(int key, const Sample &s, const std::array<double, Count> &p, double &begin,
                       double &end) noexcept;
-    void noteOn(const engine::Event &, const Sample &, const std::array<double, Count> &) noexcept;
+    void noteOn(const engine::Event &, const SampleZone &, const std::array<double, Count> &) noexcept;
     void releaseVoice(Voice &, const std::array<double, Count> &) noexcept;
     double read(const Sample &, double, int, int quality = 1) const noexcept;
     void readBoth(const Sample &, double position, double *x, int quality = 1) const noexcept;

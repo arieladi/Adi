@@ -472,23 +472,7 @@ void Sampler::resetVoices() noexcept {
     }
 }
 void Sampler::configure(Layer &l) {
-    auto set = [&](int i, double real) {
-        const auto *p = l.engine->paramAt(i);
-        l.engine->setParam(
-            p->id, ParamValue::fromNormalized((real - p->minReal) / (p->maxReal - p->minReal)));
-    };
-    const auto &z = l.zone;
-    l.engine->setRootKey(z.root);
-    set(OneShot::Mode, 0);
-    set(OneShot::Snap, 0); // a zone's points are exact; Live's per-zone Snap is unread
-    set(OneShot::Start, z.start * 100);
-    set(OneShot::End, z.end * 100);
-    set(OneShot::Length, 100);
-    set(OneShot::LoopOn, z.loop ? 1 : 0);
-    set(OneShot::LoopLength, 100 * (z.end - z.loopStart) / (z.end - z.start));
-    set(OneShot::Fade, z.crossfade * 100);
-    set(OneShot::Detune, z.detune);
-    set(OneShot::Gain, 0);
+    applyZone(*l.engine, l.zone);
     l.engine->prepare(rate_, maxFrames_);
 }
 void Sampler::publish(std::unique_ptr<Bank> bank) {
@@ -725,14 +709,8 @@ void Sampler::playLayer(const engine::NodeIo &io, OneShot &engine, const Zone &z
     // loops and the loop fades' law are this block's for the layer's voices.
     double reverse = initial[kReverse], reverseMod = modulation_[kReverse];
     OneShot::Travel travel;
-    travel.loopEnd = z.loopEnd;
-    travel.pingPong = z.pingPong;
-    travel.release = z.release;
-    travel.releaseLoop = z.releaseLoop;
-    travel.releaseFade = z.releaseFade;
+    static_cast<SampleZone::Loops&>(travel) = z;
     travel.linearFade = initial[kLoopFadePower] + modulation_[kLoopFadePower] < .5;
-    travel.loopCents = z.loopDetune;
-    travel.releaseCents = z.releaseDetune;
     travel.interpolation = std::clamp(
         static_cast<int>(real(params_[kInterpolation], initial[kInterpolation] + modulation_[kInterpolation])), 0, 2);
     travel.cents = real(params_[kDetune], initial[kDetune] + modulation_[kDetune]);
