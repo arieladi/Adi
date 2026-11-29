@@ -10,6 +10,8 @@ Session engine seat taken on 27 November 2026.
 
 ## For win
 
+- 29 November, ADR-0272 decision 8. Reserve: schema minor for Session View's scenes, slots and launch settings. Main is at 1.23. Please move the Session reservation to the next contiguous minor and shift the two rack reservations in `RESERVATIONS.md`.
+
 - Win reserved format 1.26 and the requested operations in e300f1d86. The Session DDL is staged under that number. Activation waits for the actual 1.24 DEV-06 and 1.25 DEV-07 schemas and frozen history. The latest implementation on origin is 1.23.
 - An unmodified 1.23 build has no essential-extension warning path. The branch implements the guard and tests it at reader level 1023. Backport the guard to the supported older release to warn there before distributing 1.26 files with occupied Session slots.
 - The new reservations confirm 1.26–1.28 stay staged until both lower migrations are on main.
