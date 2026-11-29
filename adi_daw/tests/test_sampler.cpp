@@ -537,7 +537,8 @@ void slotLoops() {
     const auto off = [](int frame) { return engine::Event{frame, engine::EventType::NoteOff, 0, 60, 1, 0, 0}; };
     // The sustain loop of every case: frames 2048 to 4096 of 8192.
     const auto looped = [] {
-        Table table{};
+        // GCC 14 drops Zone defaults when this returned array uses aggregate initialization.
+        Table table;
         table[2].loop = true;
         table[2].loopStart = .25;
         table[2].loopEnd = .5;
