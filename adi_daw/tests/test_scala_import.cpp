@@ -112,6 +112,10 @@ void examples() {
               close.definition->degrees[1].cents > 0 && close.definition->degrees[1].cents < 1e-10,
           "close exact-integer ratios survive through log1p rather than disappearing into rounded "
           "division");
+    const auto tiny = parsed("Subnormal interval\n2\n4.9406564584124654e-324\n2/1\n");
+    check(tiny.definition && tiny.definition->degrees.size() > 1 &&
+              tiny.definition->degrees[1].cents == std::numeric_limits<double>::denorm_min(),
+          "a positive representable subnormal cent interval survives decimal parsing");
     std::string source = "Owned\n2\n123.45678901234567\n1200.0\n";
     auto owned = parsed(source);
     source.assign(source.size(), 'x');

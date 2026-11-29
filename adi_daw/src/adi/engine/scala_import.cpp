@@ -4,7 +4,10 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <locale>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 namespace adi::engine {
 namespace {
 constexpr std::size_t byteLimit = 8 * 1024 * 1024, lineLimit = 65536, degreeLimit = 65536;
@@ -23,6 +26,21 @@ std::string_view token(std::string_view line) noexcept {
     while (count < line.size() && !space(line[count]) && line[count] != '!')
         ++count;
     return line.substr(0, count);
+}
+std::optional<double> decimal(std::string_view value) {
+    if (value.empty() || value.front() == '+' || value.find_first_not_of("-+eE.0123456789") != value.npos)
+        return {};
+    std::istringstream input{std::string(value)};
+    input.imbue(std::locale::classic());
+    double number = 0;
+    input >> std::noskipws >> number;
+    // Some standard libraries set failbit for representable subnormal values.
+    if (!input.eof() || (input.fail() && std::fpclassify(number) != FP_SUBNORMAL))
+        return {};
+    // A nonzero significand rounded to zero is out of range.
+    if (number == 0 && value.substr(0, value.find_first_of("eE")).find_first_of("123456789") != value.npos)
+        return {};
+    return number;
 }
 // Only this safety-relevant directive is interpreted here. The full ASCL
 // reader/source representation is TU-02; other comments retain SCL semantics.
@@ -71,7 +89,6 @@ void validateReference(const TuningDefinition &definition, std::string_view argu
     const auto values = referenceTokens(arguments);
     int octave = 0;
     std::uint64_t degree = 0;
-    double frequency = 0;
     auto oct = values[0];
     auto index = values[1];
     auto hz = values[2];
@@ -85,12 +102,10 @@ void validateReference(const TuningDefinition &definition, std::string_view argu
         throw std::runtime_error("ASCL REFERENCE_PITCH has an empty numeric argument");
     const auto o = std::from_chars(oct.data(), oct.data() + oct.size(), octave);
     const auto d = std::from_chars(index.data(), index.data() + index.size(), degree);
-    const auto f =
-        std::from_chars(hz.data(), hz.data() + hz.size(), frequency, std::chars_format::general);
+    const auto frequency = decimal(hz);
     if (o.ec != std::errc{} || o.ptr != oct.data() + oct.size() || octave < -2 || octave > 8 ||
         d.ec != std::errc{} || d.ptr != index.data() + index.size() ||
-        degree >= definition.degrees.size() || f.ec != std::errc{} ||
-        f.ptr != hz.data() + hz.size() || !std::isfinite(frequency) || frequency <= 0)
+        degree >= definition.degrees.size() || !frequency || !std::isfinite(*frequency) || *frequency <= 0)
         throw std::runtime_error("ASCL REFERENCE_PITCH needs octave -2..8, an existing degree and "
                                  "positive finite hertz");
     if (std::abs(definition.periodCents - 1200.0) > 1e-9)
@@ -102,7 +117,7 @@ void validateReference(const TuningDefinition &definition, std::string_view argu
     const double cents = static_cast<double>(midiC - 69) * 100.0 +
                          definition.degrees[static_cast<std::size_t>(degree)].cents;
     const double expected = 440.0 * std::exp2(cents / 1200.0);
-    const double shift = 1200.0 * (std::log2(frequency) - std::log2(expected));
+    const double shift = 1200.0 * (std::log2(*frequency) - std::log2(expected));
     if (!std::isfinite(expected) || expected <= 0 || !std::isfinite(shift) ||
         std::abs(shift) > 1e-4)
         throw std::runtime_error(
@@ -167,10 +182,10 @@ double interval(std::string_view value) {
     if (value.find('.') != std::string_view::npos) {
         if (!value.empty() && value.front() == '+')
             value.remove_prefix(1);
-        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), cents,
-                                            std::chars_format::general);
-        if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size())
+        const auto parsed = decimal(value);
+        if (!parsed)
             throw std::runtime_error("invalid decimal cent interval");
+        cents = *parsed;
     } else {
         const auto slash = value.find('/');
         const auto numerator = positiveInteger(value.substr(0, slash));
