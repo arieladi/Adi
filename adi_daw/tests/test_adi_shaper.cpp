@@ -1918,6 +1918,51 @@ void timeHeight(Shaper& rack, Band band, float height) {
         rack.set(Shaper::timeParam(band, static_cast<Shaper::TimeControl>(Shaper::Time1 + i)), height);
 }
 
+void shortTimeStationaryTaps() {
+    using Bank = adi::dsp::AdiShaperWaveBank;
+    struct Reading { int range; float height; std::size_t eightAge, drawnAge; };
+    constexpr float fraction = 47185.f / 65535.f;
+    constexpr Reading readings[]{
+        {5, 0.f, 239, 239}, {5, .5f, 119, 119}, {6, .5f, 479, 479}, {7, .5f, 959, 959},
+        {6, .25f, 719, 719}, {6, .75f, 239, 240}, {6, 1.f, 0, 0},
+        {5, fraction, 67, 67}, {6, fraction, 268, 268}, {7, fraction, 537, 537},
+        {5, 65211.f / 65535.f, 1, 1}};
+    constexpr auto curve = Shaper::waveCurve(Stage::Time, Band::Mid);
+    constexpr std::size_t length = 6144;
+    std::vector<float> left(length), right(length), actualL(length), actualR(length);
+    left[13] = .5f;
+    left[2061] = -.75f;
+    right[91] = -.25f;
+    right[2761] = .125f;
+    Shaper rack;
+    rack.prepare(48000);
+    for (const auto& row : readings) {
+        rack.set(Shaper::timeParam(Band::Mid, Shaper::TimeRange), static_cast<float>(row.range));
+        for (bool drawn : {false, true}) {
+            timeHeight(rack, Band::Mid, 100.f * row.height);
+            // The drawn form stores 16-bit height. Three quarters encodes just below .75.
+            for (int slot = 0; slot < 2; ++slot) {
+                const Bank::Point node{.5f * static_cast<float>(slot), row.height, -1.f, Bank::Shape::SourceCorner};
+                const auto address = Shaper::WaveFirst + slot * 2;
+                rack.set(static_cast<Shaper::Param>(address), drawn ? static_cast<float>(Bank::address(curve, node)) : 0.f);
+                rack.set(static_cast<Shaper::Param>(address + 1), static_cast<float>(Bank::value(node)));
+            }
+            const auto age = drawn ? row.drawnAge : row.eightAge;
+            for (const std::size_t block : {256u, 2048u}) {
+                rack.set(Shaper::TimeOn, 0);
+                rack.set(Shaper::TimeOn, 1);
+                for (std::size_t at = 0; at < length; at += block)
+                    rack.process(left.data() + at, right.data() + at, actualL.data() + at, actualR.data() + at, block);
+                bool exact = rack.latency() == 0;
+                for (std::size_t i = 0; i < length; ++i)
+                    exact &= actualL[i] == (i < age ? 0.f : left[i - age])
+                          && actualR[i] == (i < age ? 0.f : right[i - age]);
+                check(exact, "stationary short Time matches integer and fractional stereo impulse ages at both block sizes");
+            }
+        }
+    }
+}
+
 void timeRanges() {
     Shaper rack;
     rack.prepare(12000);
@@ -3028,6 +3073,7 @@ int main() {
     reverbReturnMix();
     reverbReturnCrossings();
     timeRanges();
+    shortTimeStationaryTaps();
     finiteStereoHistory();
     timeBandHistory();
     timeWetMixExtremes();
