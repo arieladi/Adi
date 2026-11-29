@@ -49,7 +49,7 @@ struct Fixture {
             audio::WavWriter writer(temp.path() / path, 48000, 1, audio::WavFormat::Float32);
             std::array<float, 128> pcm{};
             pcm.fill(static_cast<float>(id) / 100.0f);
-            writer.write(pcm.data(), pcm.size());
+            writer.write(pcm.data(), static_cast<std::uint32_t>(pcm.size()));
         }
         const auto imported = media::importMedia(*store, temp.path() / path, id, 0);
         require(imported.ok, "import: " + imported.error);

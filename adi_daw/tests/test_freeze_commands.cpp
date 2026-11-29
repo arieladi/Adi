@@ -379,7 +379,7 @@ void keptAudioSurvivesCleanupAndReopen() {
             1,0,1,0,0x80,0xbb,0,0,0x80,0xbb,0,0,1,0,8,0,
             'd','a','t','a',4,0,0,0,0,64,128,255};
         std::ofstream output(encoded, std::ios::binary);
-        output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         output.close();
         if (!output) throw std::runtime_error("cannot create the decode fixture");
     }
