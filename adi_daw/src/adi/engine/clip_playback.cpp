@@ -1283,6 +1283,23 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                                 if (!row.loopEnabled) exactArrangementOrigin = exactStart;
                             } else {
                                 exactSteppedLaps = rePitch && row.loopEnabled;
+                                const auto lastLap = forwardNativeLoop && throughLoop > 0 ? (throughLoop-1)/lapTicks : 0;
+                                // Page planning visits the first, last and one complete middle lap.
+                                // A changed slope can require different raw support in a later full lap.
+                                // The inverse lookup adds half a sample to an absolute double frame.
+                                if (lastLap > 0 && lastLap <= 2 && clip->end <= limit &&
+                                    clockEnd <= (std::int64_t{1} << 53) &&
+                                    warpClock.fixedBpmForInterval(origin,clockEnd) == 0) {
+                                    exactSteppedLaps = true;
+                                    for (std::int64_t lap=1; lap<=lastLap; ++lap) {
+                                        const auto lapOrigin = sourceOrigin + lap*lapTicks;
+                                        if (!warpClock.exactSampleAtTick(lapOrigin) ||
+                                            !warpClock.exactSampleAtTick(lapOrigin+loopBeginTicks)) {
+                                            exactSteppedLaps = false;
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
