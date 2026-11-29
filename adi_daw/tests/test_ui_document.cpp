@@ -480,15 +480,17 @@ void slowProjectOpen(const std::filesystem::path &dir) {
     check(job && job->phase() == Phase::preparing && trace.attempts == 0, "opening starts before any device is loaded");
     if (!job) return;
     double longestTurn = elapsed(start);
-    int turns = 0;
+    int turns = 0, mostLoadsInATurn = trace.attempts;
     std::size_t lastCompleted = 0;
     bool monotonic = true, sawDevices = false, sawGraph = false;
     while (active(*job) && turns < 4 * deviceCount) {
         sawDevices = sawDevices || job->phase() == Phase::loadingDevices;
         sawGraph = sawGraph || job->phase() == Phase::buildingGraph;
         const auto turn = Clock::now();
+        const int attemptsBefore = trace.attempts;
         job->advance();
         longestTurn = std::max(longestTurn, elapsed(turn));
+        mostLoadsInATurn = std::max(mostLoadsInATurn, trace.attempts - attemptsBefore);
         ++turns;
         const auto completed = job->completedDevices();
         monotonic = monotonic && completed >= lastCompleted && completed <= job->totalDevices();
@@ -511,7 +513,13 @@ void slowProjectOpen(const std::filesystem::path &dir) {
     check(trace.ownerOnly && trace.created == deviceCount - 1 && trace.restored == trace.created &&
               trace.prepared >= trace.created && trace.destroyed == trace.created,
           "plug-in creation, state restore, DSP preparation and destruction stay with the document owner");
-    check(longestTurn < wall / 3, "opening yields to the owner between slow plug-in loads");
+    // The claim is that the owner gets its turn back between two plug-in loads, so it is
+    // counted, not timed: no turn makes more than one loader call. This line used to
+    // compare the longest turn with a third of the wall time; the longest turn is the
+    // project's opening or its graph, not a load, and on a loaded build PC it ran over
+    // (474 ms of a 1220 ms wall, every load still in its own turn). The times are
+    // printed above.
+    check(mostLoadsInATurn <= 1, "opening yields to the owner between slow plug-in loads");
 
     trace = {};
     auto cancelled = ui::ProjectDocument::startOpen(file, false, loader);
