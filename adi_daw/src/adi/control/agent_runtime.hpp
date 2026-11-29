@@ -30,6 +30,8 @@ struct AgentLaunch {
     AgentProvider provider;
 };
 
+[[nodiscard]] bool sameAgentLaunch(const AgentLaunch&, const AgentLaunch&) noexcept;
+
 enum class AgentReadiness { Unconfigured, ConsentRequired, Unavailable, Ready };
 struct AgentCheck {
     AgentReadiness state = AgentReadiness::Unconfigured;
@@ -47,6 +49,9 @@ struct AgentRunResult {
 
 using AgentTool = std::function<Outcome(std::string_view method, const Json& args, const RequestMeta&,
                                         std::stop_token)>;
+/// An owner-side admission step after consent and before the helper starts.
+/// Return an empty string to proceed or a stable refusal reason.
+using AgentPrelaunch = std::function<std::string_view(std::stop_token)>;
 
 /// One instance per application launch. Probe and run are called on ordinary
 /// workers. The injected tool dispatcher is responsible for the document hop.
@@ -54,11 +59,11 @@ class AgentRuntime {
 public:
     AgentRuntime(ConsentLedger&, JobBook&, std::function<void(ConsentRequest)> ask = {}, AgentLog* = nullptr);
 
-    [[nodiscard]] AgentCheck check(const AgentLaunch&, std::string projectUuid);
-    [[nodiscard]] AgentCheck readiness(std::string_view projectUuid) const;
+    [[nodiscard]] AgentCheck check(const AgentLaunch&, std::string projectUuid, std::stop_token = {});
+    [[nodiscard]] AgentCheck readiness(std::string_view projectUuid, const AgentLaunch* expected = nullptr) const;
     [[nodiscard]] AgentRunResult run(const AgentLaunch&, std::string owner, std::string projectUuid,
                                      std::string projectHandle, std::string request, RunOrigin,
-                                     const AgentTool&);
+                                     const AgentTool&, std::stop_token = {}, const AgentPrelaunch& = {});
 
 private:
     struct Checked {
@@ -72,7 +77,7 @@ private:
     std::function<void(ConsentRequest)> ask_;
     AgentLog* log_;
     mutable std::mutex mutex_;
-    std::condition_variable laneReady_;
+    std::condition_variable_any laneReady_;
     std::unordered_map<std::string, Checked> checked_;
     std::unordered_map<std::string, std::deque<std::string>> lanes_;
 };

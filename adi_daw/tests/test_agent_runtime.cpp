@@ -329,6 +329,38 @@ void testStop(const fs::path& executable) {
           "the run returns cancelled and leaves no answer");
 }
 
+void testOwnerStop(const fs::path& executable) {
+    std::puts("[the app worker can cancel its own run and release its pipe]");
+    Fixture fixture("owner_stop");
+    const auto launch = fixtureLaunch(executable, "hold");
+    if (!ready(fixture, launch)) return;
+    const auto unrelated = fixture.jobs.enqueue("someone else", {"agent", "another project",
+        JobRevisionPolicy::CheckAtStartOnly, JobOwnership::Agent});
+
+    std::stop_source ownerStop;
+    std::promise<void> entered;
+    auto observed = entered.get_future();
+    auto running = std::async(std::launch::async, [&] {
+        const AgentTool reply = [&](std::string_view, const Json&, const RequestMeta&, std::stop_token) {
+            entered.set_value();
+            return Outcome::ok(Json::object());
+        };
+        return fixture.runtime.run(launch, std::string(kOwner), std::string(kProject), std::string(kHandle),
+                                   "a synthetic request", RunOrigin::Direct, reply, ownerStop.get_token());
+    });
+    check(observed.wait_for(4s) == std::future_status::ready, "the helper is waiting on its original pipe");
+    ownerStop.request_stop();
+    const auto interrupted = running.wait_for(3s) == std::future_status::ready;
+    check(interrupted, "stopping one owner interrupts its actual helper before shutdown");
+    if (!interrupted) (void)fixture.jobs.stopAgentJobs(); // Reap the fixture even if the assertion fails.
+    const auto result = running.get();
+    const auto job = fixture.jobs.get(kOwner, result.job);
+    const auto other = unrelated ? fixture.jobs.get("someone else", unrelated->id) : std::optional<JobInfo>{};
+    check(result.reason == "cancelled" && result.answer.empty() && job && job->state == JobState::Cancelled &&
+              other && other->state == JobState::Pending,
+          "a scoped stop cancels the one run and leaves unrelated jobs alone");
+}
+
 void testNodeHelper(const fs::path& node, const fs::path& helper) {
     std::puts("[the native runtime can check and run the Node helper]");
     Fixture fixture("node_helper");
@@ -357,6 +389,7 @@ int entry(int argc, const std::vector<fs::path>& args) {
         testTrustedDispatch(executable);
         testBounds(executable);
         testStop(executable);
+        testOwnerStop(executable);
         if (argc == 4 && args[1] == "--node-helper") testNodeHelper(args[2], args[3]);
     } catch (const std::exception& error) {
         check(false, error.what());

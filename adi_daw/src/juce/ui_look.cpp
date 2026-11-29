@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_look.hpp"
 #include "ui_controls.hpp"
+#include <algorithm>
 #include <array>
 namespace adi::ui::look {
 juce::Colour trackColour(std::size_t position) {
@@ -29,6 +30,23 @@ void triangle(juce::Graphics &g, juce::Rectangle<float> r, float angle, juce::Co
     p.addTriangle(r.getX(), r.getY(), r.getRight(), r.getCentreY(), r.getX(), r.getBottom());
     g.setColour(c);
     g.fillPath(p, juce::AffineTransform::rotation(angle, r.getCentreX(), r.getCentreY()));
+}
+void agentSpark(juce::Graphics &g, juce::Rectangle<float> r, juce::Colour colour) {
+    const float x = r.getCentreX(), y = r.getCentreY();
+    const float reach = std::min(r.getWidth(), r.getHeight()) / 2.f - 1.f;
+    constexpr float waist = 1.6f;
+    juce::Path spark;
+    spark.startNewSubPath(x, y - reach);
+    spark.lineTo(x + waist, y - waist);
+    spark.lineTo(x + reach, y);
+    spark.lineTo(x + waist, y + waist);
+    spark.lineTo(x, y + reach);
+    spark.lineTo(x - waist, y + waist);
+    spark.lineTo(x - reach, y);
+    spark.lineTo(x - waist, y - waist);
+    spark.closeSubPath();
+    g.setColour(colour);
+    g.fillPath(spark);
 }
 LiveLook::LiveLook() { setColours(); }
 void LiveLook::setColours() {

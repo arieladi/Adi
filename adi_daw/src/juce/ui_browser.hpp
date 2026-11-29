@@ -110,6 +110,9 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     class AskField final : public juce::TextEditor {
       public:
         std::function<void()> onSubmit;
+        void setDraft(const juce::String &);
+        void syncDraft();
+        void focusGained(FocusChangeType) override;
         bool keyPressed(const juce::KeyPress &) override;
         void paintOverChildren(juce::Graphics &) override;
     } ask;
@@ -169,6 +172,15 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
 
     // Activates the row (double-click or Enter).
     bool load(int row);
+    enum class SearchKind { Samples, Devices };
+    struct SearchItem {
+        // Library and scan publications can be replaced while the search is open.
+        // Values stay valid until the user runs a row. Builtins are static.
+        std::variant<LibraryFile, const BuiltinInfo *, PluginEntry, preset::Entry> value;
+        std::string label, hint, unavailableReason;
+    };
+    [[nodiscard]] std::vector<SearchItem> searchItems(std::string_view, SearchKind, std::size_t maximum) const;
+    bool loadSearchItem(const SearchItem &);
     void setDevicePresets(std::vector<preset::Entry>);
     std::function<bool(const std::filesystem::path &)> loadDevicePreset;
     struct HotSwapFilter {
@@ -242,9 +254,17 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     };
     // The root calls this when the queue, the head or the agent's readiness changes, never from a paint.
     void setAgentMode(AgentMode);
-    const AgentMode &agentMode() const noexcept { return agentMode_; }
+    void mirrorAgentMode(const BrowserPanel &source);
+    const AgentMode &agentMode() const noexcept { return *agentMode_; }
     // Whether the AI label is chosen, so the content pane shows the conversation and the cards.
     bool agentChosen() const noexcept;
+    bool chooseAgentPane();
+    struct AgentOverlayState {
+        std::string label, pendingLabel;
+        double sidebarScroll;
+    };
+    [[nodiscard]] std::optional<AgentOverlayState> beginAgentOverlay();
+    void endAgentOverlay(AgentOverlayState);
     // The root owns the column's width and updates it when the pane changes.
     std::function<void()> onAgentPaneChanged;
     // Called only for an enabled Ask field's Enter. A refusal keeps the draft.
@@ -263,7 +283,8 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     bool pressAgentButton(std::size_t card, CardButton);
 
   private:
-    AgentMode agentMode_;
+    void updateAgentMode(std::shared_ptr<const AgentMode>, bool ownsDraft);
+    std::shared_ptr<const AgentMode> agentMode_ = std::make_shared<const AgentMode>();
     bool agentConnected_ = false;
     std::vector<juce::String> agentRequests_, agentDetails_; // built in setAgentMode, drawn by paint
     juce::String agentHead_;
@@ -313,6 +334,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     bool loadPluginEntry(const PluginEntry &, std::int64_t track, std::optional<std::int64_t> before);
     bool cancelHotSwap();
     bool loadHotSwap(const Row &);
+    bool loadEntry(const Row &);
     std::string labelKey(int) const;
     int findLabel(std::string_view) const;
     // The list's rows for the label chosen and the search typed.

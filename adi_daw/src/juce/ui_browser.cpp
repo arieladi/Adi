@@ -212,27 +212,26 @@ void icon(juce::Graphics &g, int kind, juce::Rectangle<float> r, std::optional<j
         g.fillRect(r.getCentreX() - 3, r.getCentreY() - 0.6f, 6.f, 1.2f);
         g.fillRect(r.getCentreX() - 0.6f, r.getCentreY() - 3, 1.2f, 6.f);
         break;
-    case Ai: {
+    case Ai:
         // The sheet's four-pointed spark, in the accent; dark on the lit label.
-        g.setColour(ink.value_or(look::accent));
-        const float cx = r.getCentreX(), cy = r.getCentreY(), reach = w / 2.f - 1.f, waist = 1.6f;
-        p.startNewSubPath(cx, cy - reach);
-        p.lineTo(cx + waist, cy - waist);
-        p.lineTo(cx + reach, cy);
-        p.lineTo(cx + waist, cy + waist);
-        p.lineTo(cx, cy + reach);
-        p.lineTo(cx - waist, cy + waist);
-        p.lineTo(cx - reach, cy);
-        p.lineTo(cx - waist, cy - waist);
-        p.closeSubPath();
-        g.fillPath(p);
+        look::agentSpark(g, r, ink.value_or(look::accent));
         break;
-    }
     default:
         break;
     }
 }
 } // namespace
+void BrowserPanel::AskField::setDraft(const juce::String &draft) {
+    getTextValue() = draft;
+    setText(draft, false);
+}
+void BrowserPanel::AskField::syncDraft() {
+    setText(getTextValue().toString(), false);
+}
+void BrowserPanel::AskField::focusGained(FocusChangeType cause) {
+    syncDraft();
+    juce::TextEditor::focusGained(cause);
+}
 bool BrowserPanel::AskField::keyPressed(const juce::KeyPress &key) {
     if (key.isKeyCode(juce::KeyPress::returnKey) && !key.getModifiers().isAnyModifierKeyDown()) {
         if (onSubmit) onSubmit();
@@ -283,7 +282,7 @@ BrowserPanel::BrowserPanel(AdiRootComponent &root) : root_(root) {
     ask.setColour(juce::TextEditor::focusedOutlineColourId, look::accent);
     ask.onTextChange = [this] { if (agentChosen()) syncSearchClearButton(); };
     ask.onEscapeKey = [this] {
-        ask.setText({}, false);
+        ask.setDraft({});
         if (agentChosen()) syncSearchClearButton();
     };
     ask.onSubmit = [this] { submitAsk(); };
@@ -349,8 +348,8 @@ void BrowserPanel::searchEdited() {
 }
 bool BrowserPanel::clearSearch() {
     if (agentChosen()) {
-        if (!ask.isEnabled() || ask.isEmpty()) return false;
-        ask.setText({}, false);
+        if (!ask.isEnabled() || ask.getTextValue().toString().isEmpty()) return false;
+        ask.setDraft({});
         syncSearchClearButton();
         return true;
     }
@@ -1411,6 +1410,55 @@ bool BrowserPanel::load(int row) {
         return loadHotSwap(entry);
     if (entry.folder != nullptr)
         return toggleFolder(row);
+    return loadEntry(entry);
+}
+std::vector<BrowserPanel::SearchItem> BrowserPanel::searchItems(std::string_view words, SearchKind kind,
+                                                               std::size_t maximum) const {
+    std::vector<SearchItem> rows;
+    if (maximum == 0)
+        return rows;
+    const LibraryQuery query(words);
+    LibraryQueryResults matches;
+    if (kind == SearchKind::Samples) {
+        // The Samples label uses this same index, filter and name query.
+        if (library_)
+            library_->appendSamples(query, nullptr, matches.files);
+        rows.reserve(std::min(maximum, matches.files.size()));
+        for (const auto *file : matches.files) {
+            if (rows.size() == maximum)
+                break;
+            rows.push_back({*file, file->name, {}, {}});
+        }
+        return rows;
+    }
+    queryLibrary(query, {nullptr, builtinCatalog(), pluginScan_.listing.plugins, &devicePresets_}, matches);
+    for (const auto *device : matches.builtins) {
+        if (rows.size() == maximum)
+            return rows;
+        rows.push_back({device, std::string(device->name), std::string(device->category), unavailable(*device)});
+    }
+    for (const auto *plugin : matches.plugins) {
+        if (rows.size() == maximum)
+            return rows;
+        rows.push_back({*plugin, plugin->name, plugin->vendor, {}});
+    }
+    for (const auto *entry : matches.presets) {
+        if (rows.size() == maximum)
+            return rows;
+        rows.push_back({*entry, entry->name, "Preset", {}});
+    }
+    return rows;
+}
+bool BrowserPanel::loadSearchItem(const SearchItem &item) {
+    Row row;
+    row.file = std::get_if<LibraryFile>(&item.value);
+    row.plugin = std::get_if<PluginEntry>(&item.value);
+    row.savedPreset = std::get_if<preset::Entry>(&item.value);
+    if (const auto *device = std::get_if<const BuiltinInfo *>(&item.value))
+        row.device = *device;
+    return loadEntry(row);
+}
+bool BrowserPanel::loadEntry(const Row &entry) {
     if (const auto *saved = entry.savedPreset) {
         if (!loadDevicePreset) {
             root_.say("Loading a device preset needs the application.");
@@ -1735,7 +1783,10 @@ void BrowserPanel::revealSidebarSelection() {
 void BrowserPanel::mouseDown(const juce::MouseEvent &e) {
     if (e.mods.isLeftButtonDown() && !e.mods.isPopupMenu()) {
         if (hideButtonArea().contains(e.getPosition())) {
-            root_.command(AppCommands::ToggleBrowser);
+            if (root_.isAgentConversationBrowser(*this))
+                root_.closeAgentConversation();
+            else
+                root_.command(AppCommands::ToggleBrowser);
             return;
         }
         if (!hotSwap_ && nameHeaderArea().contains(e.getPosition())) {
@@ -1753,8 +1804,8 @@ void BrowserPanel::mouseDown(const juce::MouseEvent &e) {
         return;
     }
     if (agentChosen() && !e.mods.isPopupMenu() && contentArea_.contains(e.getPosition())) {
-        for (std::size_t i = 0; i < agentMode_.cards.size(); ++i)
-            for (const auto b : cardButtons(agentMode_.cards[i]))
+        for (std::size_t i = 0; i < agentMode().cards.size(); ++i)
+            for (const auto b : cardButtons(agentMode().cards[i]))
                 if (agentButtonArea(i, b).contains(e.getPosition())) {
                     pressAgentButton(i, b);
                     return;
@@ -1793,6 +1844,7 @@ void BrowserPanel::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWh
 }
 void BrowserPanel::sidebarClick(int row, const juce::MouseEvent &e) {
     if (hotSwap_ || row < 0 || row >= static_cast<int>(sidebar_.size())) return;
+    if (e.mods.isPopupMenu() && root_.isAgentConversationBrowser(*this)) return;
     if (!e.mods.isPopupMenu()) {
         choose(row);
         return;
@@ -1891,6 +1943,14 @@ void BrowserPanel::searchAll() {
 void BrowserPanel::choose(int i) {
     if (hotSwap_)
         return;
+    if (root_.isAgentConversationBrowser(*this)) {
+        if (i >= 0 && i < static_cast<int>(sidebar_.size())) {
+            const auto &row = sidebar_[static_cast<std::size_t>(i)];
+            if (!row.heading && row.glyph != Ai)
+                root_.closeAgentConversation();
+        }
+        return;
+    }
     if (i >= 0 && i < static_cast<int>(sidebar_.size()) && !sidebar_[static_cast<std::size_t>(i)].heading) {
         if (sidebar_[static_cast<std::size_t>(i)].glyph == AddFolder) {
             if (requestAddFolder) requestAddFolder();
@@ -2008,6 +2068,31 @@ bool BrowserPanel::agentChosen() const noexcept {
     return !hotSwap_ && selected_ >= 0 && static_cast<std::size_t>(selected_) < sidebar_.size() &&
            sidebar_[static_cast<std::size_t>(selected_)].glyph == Ai;
 }
+bool BrowserPanel::chooseAgentPane() {
+    if (const auto ai = findLabel(kAiLabel); ai >= 0)
+        choose(ai);
+    return agentChosen();
+}
+std::optional<BrowserPanel::AgentOverlayState> BrowserPanel::beginAgentOverlay() {
+    const auto ai = findLabel(kAiLabel);
+    if (hotSwap_ || ai < 0)
+        return std::nullopt;
+    AgentOverlayState restore{labelKey(selected_), pendingLabel_, sidebarScroll_};
+    selected_ = ai;
+    pendingLabel_.clear();
+    setPreviewRowShown(false);
+    revealSidebarSelection();
+    refill();
+    return restore;
+}
+void BrowserPanel::endAgentOverlay(AgentOverlayState restore) {
+    selected_ = findLabel(restore.label);
+    if (selected_ < 0)
+        selected_ = findLabel(kAllLabel);
+    pendingLabel_ = std::move(restore.pendingLabel);
+    setSidebarScroll(restore.sidebarScroll);
+    refill();
+}
 bool BrowserPanel::setAgentLabelVisible(bool visible) {
     const int ai = findLabel(kAiLabel);
     if (visible == (ai >= 0))
@@ -2058,23 +2143,30 @@ juce::String BrowserPanel::agentCardDetail(const AgentCard &card) {
     return changes;
 }
 void BrowserPanel::setAgentMode(AgentMode mode) {
+    updateAgentMode(std::make_shared<const AgentMode>(std::move(mode)), true);
+}
+void BrowserPanel::mirrorAgentMode(const BrowserPanel &source) {
+    if (agentMode_ != source.agentMode_)
+        updateAgentMode(source.agentMode_, false);
+}
+void BrowserPanel::updateAgentMode(std::shared_ptr<const AgentMode> mode, bool ownsDraft) {
     const bool wasChosen = agentChosen();
-    const bool projectChanged = agentMode_.project != mode.project;
+    const bool projectChanged = agentMode().project != mode->project;
     const bool followEnd = projectChanged || agentScroll_ >= agentMaxScroll();
     agentMode_ = std::move(mode);
-    if (projectChanged) ask.setText({}, false);
-    ask.setEnabled(agentMode_.canAnswer);
-    agentConnected_ = agentConnected_ || agentMode_.canAnswer;
-    agentHead_ = agentMode_.head.empty() && agentConnected_ && !agentMode_.canAnswer
-        ? juce::String("Agent unavailable") : juce::String::fromUTF8(agentMode_.head.c_str());
+    if (projectChanged && ownsDraft) ask.setDraft({});
+    ask.setEnabled(agentMode().canAnswer);
+    agentConnected_ = agentConnected_ || agentMode().canAnswer;
+    agentHead_ = agentMode().head.empty() && agentConnected_ && !agentMode().canAnswer
+        ? juce::String("Agent unavailable") : juce::String::fromUTF8(agentMode().head.c_str());
     agentRequests_.clear();
     agentDetails_.clear();
-    for (const auto &card : agentMode_.cards) {
+    for (const auto &card : agentMode().cards) {
         agentRequests_.push_back(juce::String::fromUTF8(card.request.c_str()));
         agentDetails_.push_back(agentCardDetail(card));
     }
     rebuildAgentRows();
-    const bool removed = setAgentLabelVisible(agentConnected_ || agentMode_.shown());
+    const bool removed = setAgentLabelVisible(agentConnected_ || agentMode().shown());
     if (removed || wasChosen != agentChosen())
         refill();
     syncSearchClearButton();
@@ -2082,21 +2174,21 @@ void BrowserPanel::setAgentMode(AgentMode mode) {
     repaint();
 }
 void BrowserPanel::submitAsk() {
-    if (!agentChosen() || !ask.isEnabled() || !agentMode_.canAnswer || !onSubmitAsk) return;
-    const auto draft = ask.getText();
+    if (!agentChosen() || !ask.isEnabled() || !agentMode().canAnswer || !onSubmitAsk) return;
+    const auto draft = ask.getTextValue().toString();
     const auto request = draft.trim();
     if (request.isEmpty()) return;
-    const auto project = agentMode_.project;
+    const auto project = agentMode().project;
     const auto submit = onSubmitAsk;
     const SafePointer<BrowserPanel> alive(this);
-    if (submit(request.toStdString()) && alive && agentMode_.project == project && ask.getText() == draft) {
-        ask.setText({}, false);
+    if (submit(request.toStdString()) && alive && agentMode().project == project && ask.getTextValue().toString() == draft) {
+        ask.setDraft({});
         if (agentChosen()) syncSearchClearButton();
     }
 }
 void BrowserPanel::rebuildAgentRows() {
     agentRows_.clear();
-    agentCardRows_.assign(agentMode_.cards.size(), std::nullopt);
+    agentCardRows_.assign(agentMode().cards.size(), std::nullopt);
     const auto addCard = [this](std::size_t index) {
         if (agentCardRows_[index]) return;
         agentCardRows_[index] = agentRows_.size();
@@ -2104,7 +2196,7 @@ void BrowserPanel::rebuildAgentRows() {
         row.card = index;
         agentRows_.push_back(std::move(row));
     };
-    for (const auto &item : agentMode_.timeline) {
+    for (const auto &item : agentMode().timeline) {
         if (const auto *message = std::get_if<AgentMessage>(&item)) {
             if (message->text.empty()) continue;
             AgentRow row;
@@ -2113,12 +2205,12 @@ void BrowserPanel::rebuildAgentRows() {
             agentRows_.push_back(std::move(row));
         } else {
             const auto &id = std::get<AgentCardReference>(item).id;
-            const auto at = std::ranges::find(agentMode_.cards, id, &AgentCard::id);
-            if (at != agentMode_.cards.end())
-                addCard(static_cast<std::size_t>(at - agentMode_.cards.begin()));
+            const auto at = std::ranges::find(agentMode().cards, id, &AgentCard::id);
+            if (at != agentMode().cards.end())
+                addCard(static_cast<std::size_t>(at - agentMode().cards.begin()));
         }
     }
-    for (std::size_t i = 0; i < agentMode_.cards.size(); ++i) addCard(i);
+    for (std::size_t i = 0; i < agentMode().cards.size(); ++i) addCard(i);
 }
 juce::Rectangle<int> BrowserPanel::agentViewport() const noexcept {
     return contentArea_.withTrimmedTop(nameHeaderArea().getHeight()).withTrimmedRight(kAgentScrollWidth);
@@ -2138,7 +2230,7 @@ void BrowserPanel::layoutAgentRows(bool followEnd) {
         const auto width = std::max(0, viewport.getWidth() - 2 * kCardPad - indent);
         auto height = 0;
         if (row.card) {
-            height = cardHeight(agentMode_.cards[*row.card]);
+            height = cardHeight(agentMode().cards[*row.card]);
         } else {
             juce::AttributedString text;
             text.append(row.text, look::font(look::fontField), row.fromUser ? look::text : look::textDim);
@@ -2183,7 +2275,7 @@ juce::Rectangle<int> BrowserPanel::agentButtonArea(std::size_t card, CardButton 
     const auto area = agentCardBounds(card);
     int x = area.getX() + 8;
     const int y = area.getBottom() - kCardPad - kCardButtons;
-    for (const auto b : cardButtons(agentMode_.cards[card])) {
+    for (const auto b : cardButtons(agentMode().cards[card])) {
         const int width = cardButtonWidth(b);
         if (b == which)
             return juce::Rectangle<int>{x, y, width, kCardButtons}.getIntersection(area)
@@ -2196,7 +2288,7 @@ bool BrowserPanel::pressAgentButton(std::size_t card, CardButton which) {
     if (agentButtonArea(card, which).isEmpty())
         return false;
     // A copy: the seam may hand the pane new cards before it returns.
-    const std::string id = agentMode_.cards[card].id;
+    const std::string id = agentMode().cards[card].id;
     const auto &seam = which == CardButton::Apply      ? onApplyCard
                        : which == CardButton::Reject   ? onRejectCard
                        : which == CardButton::OpenList ? onOpenCardList
@@ -2239,7 +2331,7 @@ void BrowserPanel::paintAgentPane(juce::Graphics &g) {
             continue;
         }
         const auto i = *row.card;
-        const auto &card = agentMode_.cards[i];
+        const auto &card = agentMode().cards[i];
         const bool current = card.moved == AgentCard::Moved::No;
         // A proposed change is a card (note 7), outlined in the accent while Apply can write it.
         g.setColour(look::browserEdge);

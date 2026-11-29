@@ -107,6 +107,22 @@ public:
         return card;
     }
 
+    AgentRunResult runAgent(const AgentLaunch& launch, const std::shared_ptr<ProjectAccess>& project,
+                            std::string request, RunOrigin origin, std::uint64_t epoch,
+                            std::stop_token callerStop, const AgentPrelaunch& prelaunch = {}) {
+        if (callerStop.stop_requested()) return {{}, {}, "cancelled"};
+        if (!project || !projects.contains(project)) return {{}, {}, "project_unavailable"};
+        if (agentCredential.empty()) return {{}, {}, "unavailable"};
+        const Principal who{agentCredential, "ADI agent"};
+        return agent.run(launch, "adi-agent", project->projectUuid(), project->handle(), std::move(request),
+                         origin, [&](std::string_view method, const Json& args, RequestMeta meta,
+                                     std::stop_token stop) {
+            meta.receivedAgentEpoch = epoch;
+            meta.boundProject = project;
+            return agentTool(who, method, args, meta, stop);
+        }, callerStop, prelaunch);
+    }
+
     void ask(ConsentRequest question) {
         std::lock_guard lock(questionMutex);
         if (questions.size() < 64) questions.push_back(std::move(question));
@@ -404,9 +420,9 @@ void AppControl::rearmAgent() {
 
 bool AppControl::agentStopped() const { return impl_->agentWrites.stopped(); }
 
-AgentCheck AppControl::checkAgent(const AgentLaunch& launch, std::string_view project) {
+AgentCheck AppControl::checkAgent(const AgentLaunch& launch, std::string_view project, std::stop_token stop) {
     const auto active = impl_->projects.find(project);
-    return active ? impl_->agent.check(launch, active->projectUuid()) : AgentCheck{};
+    return active ? impl_->agent.check(launch, active->projectUuid(), stop) : AgentCheck{};
 }
 
 AgentCheck AppControl::agentReadiness(std::string_view project) const {
@@ -415,19 +431,9 @@ AgentCheck AppControl::agentReadiness(std::string_view project) const {
 }
 
 AgentRunResult AppControl::runAgent(const AgentLaunch& launch, std::string_view project,
-                                     std::string request, RunOrigin origin) {
+                                     std::string request, RunOrigin origin, std::stop_token stop) {
     const auto epoch = impl_->agentWrites.generation();
-    const auto active = impl_->projects.find(project);
-    if (!active) return {{}, {}, "project_unavailable"};
-    if (impl_->agentCredential.empty()) return {{}, {}, "unavailable"};
-    const Principal who{impl_->agentCredential, "ADI agent"};
-    return impl_->agent.run(launch, "adi-agent", active->projectUuid(), active->handle(), std::move(request),
-                           origin, [&](std::string_view method, const Json& args, RequestMeta meta,
-                                       std::stop_token stop) {
-        meta.receivedAgentEpoch = epoch;
-        meta.boundProject = active;
-        return impl_->agentTool(who, method, args, meta, stop);
-    });
+    return impl_->runAgent(launch, impl_->projects.find(project), std::move(request), origin, epoch, stop);
 }
 
 std::optional<std::vector<AgentLogEntry>> AppControl::agentHistory(
@@ -461,7 +467,11 @@ std::optional<ProposalReview> AppControl::reviewDetails(std::string_view project
     return ProposalReview{impl_->reviewCard(std::move(details->summary)), std::move(details->preview)};
 }
 
-AgentRunResult AppControl::askAgain(const AgentLaunch& launch, std::string_view id) {
+AgentRunResult AppControl::askAgain(const AgentLaunch& launch, std::string_view id,
+                                   std::string_view boundProject, std::stop_token stop) {
+    if (stop.stop_requested()) return {{}, {}, "cancelled"};
+    const auto epoch = impl_->agentWrites.generation();
+    if (!impl_->agentWrites.stillAdmitted(epoch)) return {{}, {}, "agent_stopped_or_busy"};
     auto entries = proposals();
     const auto entry = std::find_if(entries.begin(), entries.end(), [id](const QueuedChangeset& e) {
         return e.id == id;
@@ -470,16 +480,30 @@ AgentRunResult AppControl::askAgain(const AgentLaunch& launch, std::string_view 
     if (impl_->agentCredential.empty() || entry->credential != impl_->agentCredential)
         return {{}, {}, "not_adi_agent"};
     const auto project = entry->projectAccess.lock();
-    if (!project || !impl_->projects.contains(project)) return {{}, {}, "project_unavailable"};
-    // Any thread: the read-only connection's head. One that cannot be read
-    // leaves the card alone.
-    std::string headError;
-    const auto headNow = project->head(headError);
-    if (!headError.empty()) return {{}, {}, "project_unavailable"};
-    if (headNow == entry->changeset.baseHead) return {{}, {}, "current"};
-    if (!impl_->queue.rejectAwaiting(entry->id, entry->credential, "user", "ask again"))
-        return {{}, {}, "not_waiting"};
-    return runAgent(launch, project->handle(), entry->changeset.request, entry->origin);
+    const auto refusalBeforeRetry = [&](std::stop_token retryStop) -> std::string_view {
+        if (retryStop.stop_requested()) return "cancelled";
+        if (!impl_->agentWrites.stillAdmitted(epoch)) return "agent_stopped_or_busy";
+        if (!project || !impl_->projects.contains(project) ||
+            (!boundProject.empty() && impl_->projects.find(boundProject) != project))
+            return "project_unavailable";
+        // The read-only connection can check freshness on this worker.
+        std::string headError;
+        const auto headNow = project->head(headError);
+        if (!headError.empty()) return "project_unavailable";
+        if (headNow == entry->changeset.baseHead) return "current";
+        return {};
+    };
+    if (const auto refusal = refusalBeforeRetry(stop); !refusal.empty())
+        return {{}, {}, std::string(refusal)};
+    if (!impl_->agent.readiness(project->projectUuid(), &launch).canAnswer()) return {{}, {}, "not_ready"};
+    const AgentPrelaunch replace = [&](std::stop_token retryStop) -> std::string_view {
+        if (const auto refusal = refusalBeforeRetry(retryStop); !refusal.empty()) return refusal;
+        if (retryStop.stop_requested()) return "cancelled";
+        if (!impl_->agentWrites.stillAdmitted(epoch)) return "agent_stopped_or_busy";
+        return impl_->queue.rejectAwaiting(entry->id, entry->credential, "user", "ask again")
+                   ? std::string_view{} : "not_waiting";
+    };
+    return impl_->runAgent(launch, project, entry->changeset.request, entry->origin, epoch, stop, replace);
 }
 
 agent::ApplyResult AppControl::review(std::string_view id, bool approve) {
