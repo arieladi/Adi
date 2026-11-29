@@ -228,6 +228,8 @@ struct SampleSlotNode {
     std::string name,uid,mediaHash,stateHash,problem,fileName;
     std::optional<std::int64_t> mediaId;
     bool empty=true,missing=false,hasDerivedState=false,filePresent=false;
+    // Display-only, logarithmic 20 Hz to 20 kHz bins of the stored colour target.
+    std::vector<float> colorCabResponse;
     friend bool operator==(const SampleSlotNode&,const SampleSlotNode&)=default;
 };
 
