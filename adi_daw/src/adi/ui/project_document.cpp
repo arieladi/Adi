@@ -1866,6 +1866,10 @@ bool ProjectDocument::freezeTrack(std::int64_t track) {
     return startTrackRender(TrackRenderKind::Freeze, track);
 }
 
+bool ProjectDocument::freezeTrackAgain(std::int64_t track) {
+    return startTrackRender(TrackRenderKind::Freeze, track, true);
+}
+
 bool ProjectDocument::unfreezeTrack(std::int64_t track) {
     const auto result = ops_.commitPrepared([&](Store &s, Actor) {
         return freeze::unfreeze(s, std::span<const std::int64_t>(&track, 1));
@@ -1902,7 +1906,7 @@ bool ProjectDocument::bounceTrackInPlace(std::int64_t track) {
     return startTrackRender(TrackRenderKind::BounceInPlace, track);
 }
 
-bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track) {
+bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track, bool bypassFreezeRecipe) {
     if (refuseDuringExport()) return false;
     try {
         if (trackRender_)
@@ -1977,6 +1981,7 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
                 freezeSpec.endSample = job.endSample;
                 freezeSpec.session = job.session;
                 freezeSpec.documentGeneration = work->generation;
+                freezeSpec.bypassRecipeLookup = bypassFreezeRecipe;
             } else if (kind == TrackRenderKind::BounceToNew) {
                 newTrack.job = job;
                 newTrack.sourceTrack = track;

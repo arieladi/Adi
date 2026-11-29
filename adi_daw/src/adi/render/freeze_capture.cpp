@@ -496,7 +496,7 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
         if (data->memo && !data->projectUuid.empty()) {
             data->recipe = freezeRecipeKey(spec, data->streams);
             std::optional<FreezeRecipeMemo::Record> entry;
-            {
+            if (!spec.bypassRecipeLookup) {
                 const std::scoped_lock lock(data->memo->mutex_);
                 const auto &record = data->memo->last_;
                 if (record && record->key == *data->recipe && record->sourceFile == data->sourceFile &&
