@@ -53,7 +53,7 @@ struct Fixture {
         audio::WavWriter writer(dir / path, 48000, 1, audio::WavFormat::Float32);
         std::array<float, 128> pcm{};
         pcm.fill(value);
-        writer.write(pcm.data(), pcm.size());
+        writer.write(pcm.data(), static_cast<std::uint32_t>(pcm.size()));
     }
 
     OwnedMediaRevision ownership(const fs::path& path) {
