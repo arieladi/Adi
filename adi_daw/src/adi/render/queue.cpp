@@ -4,6 +4,7 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/engine/timeline_samples.hpp"
 #include "adi/engine/warp_arrangement_clock.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/store.hpp"
@@ -178,13 +179,8 @@ std::int64_t positiveEnd(std::int64_t begin, std::int64_t length) {
         throw std::invalid_argument("invalid export region bounds");
     return begin+length;
 }
-std::int64_t nsSample(std::int64_t ns, std::int64_t rate) {
-    // Integer nearest-sample rounding, avoiding overflow even at INT64_MAX ns.
-    constexpr std::int64_t billion=1000000000;
-    return (ns/billion)*rate + ((ns%billion)*rate+billion/2)/billion;
-}
 std::int64_t tickSample(std::int64_t ticks, const engine::WarpArrangementClock& tempo, double rate) {
-    if (const auto held = tempo.exactPrefixSample(ticks)) return *held;
+    if (const auto held = tempo.exactSampleAtTick(ticks)) return *held;
     const double sample=tempo.ticksToSeconds(ticks)*rate;
     if (!std::isfinite(sample) || sample < 0 || sample >= static_cast<double>(std::numeric_limits<std::int64_t>::max()))
         throw std::invalid_argument("export region exceeds the supported timeline");
@@ -202,8 +198,8 @@ void resolveRegion(Job& job, const rows::Model& model, const engine::WarpArrange
     } else if (region->timeBase==1 && region->posNs && region->lengthNs) {
         const auto end=positiveEnd(*region->posNs,*region->lengthNs);
         const auto rate=static_cast<std::int64_t>(job.session.sampleRate);
-        job.beginSample=nsSample(*region->posNs,rate);
-        job.endSample=nsSample(end,rate);
+        job.beginSample=engine::nearestSampleAtNanoseconds(*region->posNs,rate);
+        job.endSample=engine::nearestSampleAtNanoseconds(end,rate);
     } else throw std::invalid_argument("export region has no length in its time base");
     if (job.endSample<=job.beginSample) throw std::invalid_argument("export region is shorter than one output sample");
     names.region=region->name;
