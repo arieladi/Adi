@@ -1701,14 +1701,15 @@ void BrowserResizer::mouseDown(const juce::MouseEvent &event) {
     if (!event.mods.isLeftButtonDown() || root_.browserArea().isEmpty()) return;
     const auto &panels = root_.state().panels;
     const int direction = panels.slotOf(Panel::Browser) == 0 ? 1 : -1;
-    drag_ = Drag{root_.browserArea().getWidth() + look::gap, panels.find(Panel::Browser)->width, direction};
+    const bool agent = root_.browser.agentChosen();
+    drag_ = Drag{root_.browserArea().getWidth() + look::gap, root_.browserWidthPreference(agent), direction, agent};
 }
 void BrowserResizer::mouseDrag(const juce::MouseEvent &event) {
-    if (drag_)
+    if (drag_ && drag_->agent == root_.browser.agentChosen())
         root_.resizeBrowser(drag_->visibleWidth + drag_->direction * event.getDistanceFromDragStartX());
 }
 void BrowserResizer::mouseUp(const juce::MouseEvent &) {
-    if (drag_ && root_.state().panels.find(Panel::Browser)->width != drag_->storedWidth)
+    if (drag_ && root_.browserWidthPreference(drag_->agent) != drag_->storedWidth)
         (void)root_.persist();
     drag_.reset();
 }
@@ -1725,6 +1726,7 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
     // Live's look for everything this window holds (ui_look.hpp).
     setLookAndFeel(&look::liveLook());
     browser.syncPreviewToggle();
+    browser.onAgentPaneChanged = [this] { resized(); };
     undoHistory.setLookAndFeel(&look::liveLook());
     auto& store = submitter_.store();
     const auto opening = store.openingHistory();
@@ -2214,7 +2216,14 @@ double AdiRootComponent::bpm() const noexcept {
                        tempo->secondsToTicks(rate > 0 ? static_cast<double>(position_) / rate : 0))
                  : 120.;
 }
+int AdiRootComponent::browserWidthPreference(bool agent) const noexcept {
+    constexpr int agentColumnWidth = 420; // Browser sheet 2, state D (ADR-0262 d1).
+    return agent ? state_.agentBrowserWidth.value_or(agentColumnWidth + look::gap)
+                 : state_.panels.find(Panel::Browser)->width;
+}
 int AdiRootComponent::shownPanelWidth(const PanelGeometry &panel) const noexcept {
+    if (panel.panel == Panel::Browser && !panel.collapsed && browser.agentChosen())
+        return browserWidthPreference(true);
     const int width = state_.panels.occupied(panel);
     const bool roomForInOut = width >= MixerPanel::kInOutWidth + MixerPanel::kControlsWidth + MixerPanel::kRightStrip;
     return panel.panel == Panel::Mixer && !state_.inOut && roomForInOut ? width - MixerPanel::kInOutWidth : width;
@@ -2638,6 +2647,14 @@ void AdiRootComponent::resizeBrowser(int width) {
     const int maximum = available - panels.arrangementMinWidth() - panels.occupied(mixerPanel);
     if (browserPanel.collapsed || maximum < browserPanel.minWidth) return;
     width = std::clamp(width, browserPanel.minWidth, maximum);
+    if (browser.agentChosen()) {
+        width = std::min(width, 10000);
+        if (width != browserWidthPreference(true)) {
+            state_.agentBrowserWidth = width;
+            resized();
+        }
+        return;
+    }
     if (width != browserPanel.width && !panels.setWidth(Panel::Browser, width, available))
         resized();
 }

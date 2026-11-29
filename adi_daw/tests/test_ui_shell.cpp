@@ -4263,7 +4263,8 @@ void browserAgentMode(AppCommands &commands, const std::filesystem::path &dir) {
     auto root = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
                                                   document->views(), document->sessionState(), "browser-agent");
     auto &browser = root->browser;
-    browser.setSize(308, 443);
+    const auto normalWidth = root->browserArea().getWidth();
+    const auto normalPreference = root->state().panels.find(Panel::Browser)->width;
     const auto labelIndex = [&browser](const char *name) {
         for (std::size_t i = 0; i < browser.sidebar().size(); ++i)
             if (!browser.sidebar()[i].heading && browser.sidebar()[i].name == name)
@@ -4294,12 +4295,12 @@ void browserAgentMode(AppCommands &commands, const std::filesystem::path &dir) {
     reviewOnly.cards.push_back(card("external", "An outside proposal", 1, Card::Moved::No, 0, false));
     browser.setAgentMode(reviewOnly);
     browser.choose(labelIndex("AI"));
-    check(browser.agentChosen() && !browser.agentMode().canAnswer,
-          "ADR-0261 d2: an outside proposal exposes review while the agent cannot answer");
+    check(browser.agentChosen() && !browser.agentMode().canAnswer && root->browserArea().getWidth() == 420,
+          "ADR-0261 d2: an outside proposal exposes the widened AI review while the agent cannot answer");
     browser.setAgentMode({});
     check(labelIndex("AI") < 0 && browser.list.isVisible() && chosenName() == "All" &&
-              browser.sidebar().size() == rosterBefore,
-          "ADR-0261 d2: a label shown only for review goes when its last proposal is gone");
+              browser.sidebar().size() == rosterBefore && root->browserArea().getWidth() == normalWidth,
+          "ADR-0261 d2: losing the transient review label restores All and the ordinary width");
     BrowserPanel::AgentMode ready;
     ready.canAnswer = true;
     ready.head = "Agent \xc2\xb7 asks first \xc2\xb7 local model";
@@ -4311,6 +4312,29 @@ void browserAgentMode(AppCommands &commands, const std::filesystem::path &dir) {
     browser.choose(ai);
     check(browser.agentChosen() && !browser.list.isVisible() && browser.agentCardArea(0).isEmpty(),
           "AGT-05: choosing AI shows its pane in the list's place; with nothing waiting, no card");
+    check(root->browserArea().getWidth() == 420 && root->state().panels.find(Panel::Browser)->width == normalPreference,
+          "ADR-0262 d1: choosing AI widens the visible column to state D without changing the normal width");
+
+    auto &edge = root->browserResizer;
+    const auto grip = edge.getLocalBounds().getCentre().toFloat();
+    const juce::ModifierKeys down(juce::ModifierKeys::leftButtonModifier);
+    edge.mouseDown(pressAt(edge, grip, down));
+    edge.mouseDrag(dragAt(edge, grip, grip.translated(42.f, 0.f), down));
+    edge.mouseUp(pressAt(edge, grip));
+    const auto remembered = document->views().load("browser-agent");
+    check(root->browserArea().getWidth() == 462 &&
+              remembered.panels.find(Panel::Browser)->width == normalPreference,
+          "ADR-0262 d1: an AI drag keeps only the AI column's own preferred width");
+    browser.choose(labelIndex("Samples"));
+    check(root->browserArea().getWidth() == normalWidth, "leaving AI gives the normal column its width back");
+    browser.choose(ai);
+    check(root->browserArea().getWidth() == 462, "returning to AI restores its dragged width");
+    browser.setHotSwap(BrowserPanel::HotSwapFilter{"instrument", "Hot-Swap target"});
+    check(!browser.agentChosen() && root->browserArea().getWidth() == normalWidth,
+          "Hot-Swap uses the normal Browser width");
+    browser.setHotSwap(std::nullopt);
+    check(browser.agentChosen() && root->browserArea().getWidth() == 462,
+          "leaving Hot-Swap restores the selected AI pane's width");
     const auto lit = browser.sidebarRowBounds(ai);
     check(renderedPixel(browser, {lit.getRight() - 2, lit.getY() + 1}) == look::accent,
           "AGT-05: the chosen AI label is lit in the accent, as the sheet draws it");
@@ -4371,8 +4395,21 @@ void browserAgentMode(AppCommands &commands, const std::filesystem::path &dir) {
 
     browser.setAgentMode({});
     check(labelIndex("AI") >= 0 && browser.agentChosen() && !browser.agentMode().canAnswer &&
-              !browser.list.isVisible() && chosenName() == "AI",
+              !browser.list.isVisible() && chosenName() == "AI" && root->browserArea().getWidth() == 462,
           "ADR-0261 d2: after a successful check the AI label stays when the agent drops");
+
+    root.reset();
+    auto reopened = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(), commands,
+                                                      document->views(), document->sessionState(), "browser-agent");
+    reopened->browser.setAgentMode(ready);
+    check(!reopened->browser.agentChosen() && reopened->browserArea().getWidth() == normalWidth,
+          "a fresh window opens at the normal Browser width");
+    const auto &labels = reopened->browser.sidebar();
+    const auto aiAgain = std::ranges::find_if(labels, [](const auto &label) { return label.name == "AI"; });
+    if (aiAgain != labels.end())
+        reopened->browser.choose(static_cast<int>(aiAgain - labels.begin()));
+    check(reopened->browser.agentChosen() && reopened->browserArea().getWidth() == 462,
+          "the AI width is remembered after reopening the window, independently of entering AI");
 }
 void browserEdgeResize(AppCommands &commands, const std::filesystem::path &dir) {
     std::string why;

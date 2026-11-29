@@ -837,7 +837,9 @@ struct BrowserListPosition {
 } // namespace
 void BrowserPanel::refill(int selectRow, bool keepListPosition) {
     // The AI mode's pane takes the list's place.
-    list.setVisible(!agentChosen());
+    const bool showAgent = agentChosen();
+    const bool paneChanged = list.isVisible() == showAgent;
+    list.setVisible(!showAgent);
     std::optional<BrowserListPosition> previous;
     if (keepListPosition) {
         auto &position = previous.emplace();
@@ -892,6 +894,8 @@ void BrowserPanel::refill(int selectRow, bool keepListPosition) {
             list.selectRow(selectRow);
     }
     list.repaint();
+    if (paneChanged && onAgentPaneChanged)
+        onAgentPaneChanged();
 }
 void BrowserPanel::refillRows() {
     shown_.clear();

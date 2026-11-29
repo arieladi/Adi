@@ -227,6 +227,8 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     const AgentMode &agentMode() const noexcept { return agentMode_; }
     // Whether the AI label is chosen, so the content pane shows the conversation and the cards.
     bool agentChosen() const noexcept;
+    // The root owns the column's width and updates it when the pane changes.
+    std::function<void()> onAgentPaneChanged;
     enum class CardButton { Apply, Reject, OpenList, AskAgain };
     // A card, and one of its buttons where a click finds it; empty when it is off the pane or the card
     // does not offer that button.
