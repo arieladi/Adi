@@ -3513,6 +3513,30 @@ void runMixerWidthDuringRebuildTests() {
     exerciseFractionalNativeContinuation("intervening-refresh",true,Precision::Float64);
 }
 
+void checkRawClockBank(const engine::Session& session,std::int64_t sample,double bpm,
+                       std::int64_t start,bool physical) {
+    const auto* bank=engine::TimedSceneOverlayTestAccess::declaredBank(session,sample);
+    require(bank && bank->bpm()==bpm,"inspect the actual published clock bank for the raw one-shot");
+    const auto slots=bank->view().slots;
+    const auto slot=std::ranges::find(slots,std::int64_t{101},&engine::LaunchSlot::clip);
+    const auto* pcm=bank->clip(101);
+    if (slot!=slots.end() && pcm) {
+        std::printf("Raw Scene bank %.0f at %lld: native/direct/pages %d/%d/%d, PCM extent %llu, "
+                    "ticks %lld/%lld, projected %lld/%lld, physical %lld+%lld, expected Start %lld\n",
+                    bpm,static_cast<long long>(sample),slot->nativePcmClock,pcm->hasDirectPcm(),pcm->usesPages(),
+                    static_cast<unsigned long long>(pcm->frames()),static_cast<long long>(slot->startTick),
+                    static_cast<long long>(slot->endTick),static_cast<long long>(pcm->frameForTick(slot->startTick,bpm)),
+                    static_cast<long long>(pcm->frameForTick(slot->endTick,bpm)),static_cast<long long>(slot->physicalStartFrame),
+                    static_cast<long long>(slot->physicalFrames),static_cast<long long>(start));
+    }
+    require(slot!=slots.end() && slot->nativePcmClock && pcm && pcm->hasDirectPcm() && !pcm->usesPages() &&
+            pcm->frames()==48000 &&
+            (physical ? slot->physicalStartFrame==start && slot->physicalFrames==48000-start
+                      : slot->physicalStartFrame<0 && slot->physicalFrames==0 &&
+                        pcm->frameForTick(slot->startTick,bpm)==start && pcm->frameForTick(slot->endTick,bpm)==48000),
+            "the saved raw source uses the expected native Start, End and physical aperture in the published bank");
+}
+
 void runTimedRawSceneTests() {
     // These exact witnesses round the old four-second raw window to the
     // inherited tick and compare the independent clock and worker Ends.

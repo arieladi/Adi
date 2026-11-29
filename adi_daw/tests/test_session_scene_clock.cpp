@@ -25,6 +25,7 @@ void countReplacedNew() noexcept { if (adi::audio::onAudioThread) ++allocations;
 unsigned sceneClockCallbackAllocations() noexcept { return allocations.load(std::memory_order_relaxed); }
 void runTimedRawSceneTests();
 void runThreeTrackTimedRawSceneTests();
+void checkRawClockBank(const engine::Session&,std::int64_t sample,double bpm,std::int64_t start,bool physical);
 } // namespace adi::test
 
 namespace {
@@ -528,7 +529,8 @@ enum class RawClockCase { Seek, Retain, Stop };
 
 void rawAudioClockBank(RawClockCase variant) {
     constexpr std::int64_t cut = 96'000;
-    constexpr std::int64_t offsetFrames = 240;
+    const bool retain = variant != RawClockCase::Seek;
+    const std::int64_t offsetFrames = retain ? 1 : 240;
     constexpr auto sampleValue = [](std::int64_t frame) { return static_cast<float>(frame) / 16384.0f; };
     test::TempDirectory folder{"scene_clock_raw", "project"};
     StoreError error{};
@@ -557,8 +559,14 @@ void rawAudioClockBank(RawClockCase variant) {
         "INSERT INTO clip_playback_details(clip_id,content_offset_ns,source_end_ns) VALUES(101,5000000,1000000000);"
         "INSERT INTO clip_slots(track_id,scene_id,clip_id,has_stop) VALUES(1,10,101,1);"
         "INSERT INTO clip_launch(clip_id,launch_quant,clip_fade,ram_mode) VALUES(101,1,0,1);");
-    const bool retain = variant != RawClockCase::Seek;
-    if (retain) store->db().exec("INSERT INTO clip_slots(track_id,scene_id,clip_id,has_stop) VALUES(1,20,NULL,0)");
+    if (retain) {
+        // The retained Stop and edit checks exercise the unpinned resident
+        // path. At both 120 and 140 BPM, 240 local ticks round to frame one.
+        // The saved physical End still projects to one second in each bank.
+        store->db().exec("UPDATE clips SET content_offset_ticks=240 WHERE id=101;"
+                         "UPDATE clip_playback_details SET content_offset_ns=NULL WHERE clip_id=101;"
+                         "INSERT INTO clip_slots(track_id,scene_id,clip_id,has_stop) VALUES(1,20,NULL,0)");
+    }
     Session session;
     session.graph().setFadeFrames(0);
     if (!session.load(*store, {}, {2,48000,blockSize})) throw std::runtime_error(session.error());
@@ -566,6 +574,7 @@ void rawAudioClockBank(RawClockCase variant) {
     Render render{session};
     if (retain) session.transport().locate(cut - 4096);
     render.runThrough(session.transport().position());
+    test::checkRawClockBank(session,cut-1,120,offsetFrames,!retain);
     const auto stamp = session.launchIncarnation();
     const std::array launch{LaunchRequest{LaunchRequestKind::SlotPress, 1, 10, 101, stamp}};
     OpRequest change;
@@ -596,6 +605,8 @@ void rawAudioClockBank(RawClockCase variant) {
         const auto run = status[0].run;
         const auto beforeEdges = render.clipCount;
         require(OpJournal(*store).commit(change).ok, "admit the tempo scene with an explicit No Stop cell");
+        test::checkRawClockBank(session,cut-1,120,offsetFrames,false);
+        test::checkRawClockBank(session,cut,140,offsetFrames,false);
         const LaunchClipRegionEdit edit{1,101,stamp,run,{quarter/4,quarter},ClipUpdateRate::None};
         require(!session.postLaunchClipRegionEdit(edit), "protect the retained source window until the tempo handover");
         render.runThrough(cut - blockSize);
@@ -634,6 +645,8 @@ void rawAudioClockBank(RawClockCase variant) {
         return;
     }
     require(OpJournal(*store).commit(change).ok, "audit the prepared tempo scene on the live owner");
+    test::checkRawClockBank(session,cut-1,120,offsetFrames,true);
+    test::checkRawClockBank(session,cut,140,offsetFrames,true);
     render.runThrough(cut);
     require(render.count == 1 && render.scenes[0].sample == cut && render.scenes[0].tempoBpm == 140,
         "clock scene already performed before the transport seeks");
