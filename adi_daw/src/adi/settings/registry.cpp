@@ -748,10 +748,25 @@ void catalogueSettings(std::vector<Setting>& r) {
                        "Ops per minute the agent may commit at Apply tier (AI-AGENT 6). Default "
                        "6000 (ADR-0203).",
                        6000, 1, 100000));
-    r.push_back(make("agent.endpoint", Type::Text, "AI", "Model endpoint",
-                     "Which model service, local RPC or remote. The key is kept in the OS "
-                     "keychain, never here.",
-                     ""));
+    const auto addAgentLaunchSetting = [&](Setting setting) {
+        setting.portable = false;
+        r.push_back(std::move(setting));
+    };
+    addAgentLaunchSetting(make(kNativeAgentEnabledKey, Type::Bool, "AI", "Enable native agent",
+                               "Allow the native agent to use the helper and model you set here.", false));
+    addAgentLaunchSetting(make(kAgentNodeExecutableKey, Type::Path, "AI", "Node executable",
+                               "Absolute path to the trusted Node executable.", ""));
+    addAgentLaunchSetting(make(kAgentHelperEntryKey, Type::Path, "AI", "Agent helper",
+                               "Absolute path to the installed agent helper entry file.", ""));
+    addAgentLaunchSetting(make(kAgentModelKey, Type::Text, "AI", "Model",
+                               "The model ID served by the endpoint.", ""));
+    addAgentLaunchSetting(choice(kAgentProviderLocationKey, "AI", "Model location",
+                                 "Local uses a loopback address. Select Remote for a service on another machine.",
+                                 {"local", "remote"}, "local"));
+    addAgentLaunchSetting(make(kAgentEndpointKey, Type::Text, "AI", "Model endpoint",
+                               "HTTP or HTTPS base URL of the OpenAI-compatible service.", ""));
+    addAgentLaunchSetting(make(kAgentCredentialAccountKey, Type::Text, "AI", "Keychain account",
+                               "Optional account name for the org.adidaw.agent entry in the OS keychain.", ""));
     r.push_back(choice("agent.asyncServices", "AI", "Stem separation and other services",
                        "Stem separation runs built in, offline, in its own process (Live 12's "
                        "four stems); or a named service on this machine or network, or a cloud "

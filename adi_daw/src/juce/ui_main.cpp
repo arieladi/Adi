@@ -38,6 +38,9 @@
 #include "app_audio_page.hpp"
 #include "adi/control/agent_runtime.hpp"
 #include "app_control.hpp"
+#include "agent_launch_settings.hpp"
+#include "agent_worker.hpp"
+#include "adi/control/project_access.hpp"
 #include "app_midi_ports.hpp"
 #include "ui_backup_trash.hpp"
 #include "ui_diagnostic_log.hpp"
@@ -56,6 +59,8 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <atomic>
 #include <condition_variable>
+#include <deque>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <semaphore>
@@ -603,6 +608,7 @@ class AdiApplication final : public juce::JUCEApplication,
         try {
             auto entries = preset::list(userLibraryPath());
             root_->browser.setDevicePresets(entries);
+            root_->refreshFloatingSearchSources();
             if (appControl_) appControl_->setCataloguePresets(entries);
         } catch (const std::exception &e) {
             root_->say(e.what());
@@ -773,6 +779,7 @@ class AdiApplication final : public juce::JUCEApplication,
                         libraryReady_ = true;
                         if (root_) {
                             root_->browser.setLibrarySnapshot(library_, true);
+                            root_->refreshFloatingSearchSources();
                             const auto &problem = found ? found->listing().error : error;
                             if (!problem.empty())
                                 root_->say(problem);
@@ -1210,6 +1217,7 @@ class AdiApplication final : public juce::JUCEApplication,
                 return;
             const auto &state = catalogue_->state();
             root_->browser.setPluginScan(state);
+            root_->refreshFloatingSearchSources();
             if (appControl_) appControl_->setCataloguePlugins(state);
             // SC-330: the scan's progress stands in the Status Bar while it runs, wherever the Browser is,
             // unless another message holds it; at its end the line goes, or says what went wrong.
@@ -1773,6 +1781,9 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     void shutdown() override {
         stopTimer();
+        detachTrustedAgent();
+        agentWorker_.reset();
+        if (agentHistoryRead_.valid()) agentHistoryRead_.wait();
         appControl_.reset();
         clearProjectOpen();
         stopProjectSave();
@@ -2008,6 +2019,7 @@ class AdiApplication final : public juce::JUCEApplication,
             }
             return false;
         }
+        detachTrustedAgent();
         if (appControl_) appControl_->attach(nullptr);
         // A worker preparing for the document going is stopped; its result is dropped.
         ++installGeneration_;
@@ -3677,6 +3689,26 @@ class AdiApplication final : public juce::JUCEApplication,
         return true;
     }
     bool applicationCommand(int id) {
+        if (id == AppCommands::StopAgent || id == AppCommands::RearmAgent) {
+            if (!appControl_ || !root_ || appControl_->liveProject().empty())
+                return false;
+            const bool stopping = id == AppCommands::StopAgent;
+            if (stopping == appControl_->agentStopped())
+                return false;
+            if (stopping) {
+                (void)appControl_->stopAgent("window");
+                if (agentWorker_) agentWorker_->cancel();
+                agentWasStopped_ = true;
+                agentOutstanding_ = 0;
+            } else {
+                appControl_->rearmAgent();
+            }
+            root_->setAgentCommandState(true, stopping);
+            root_->say(stopping ? "Agent stopped." : "Agent re-armed.");
+            agentModeCheckedMs_ = 0;
+            syncAgentMode();
+            return true;
+        }
         if (audioExport_ && id != AppCommands::Quit)
             return false;
         if (id == AppCommands::AudioEngine) {
@@ -3855,6 +3887,9 @@ class AdiApplication final : public juce::JUCEApplication,
                     refreshDiagnosticLog();
                     commands_->reload();
                     syncControlHost();
+                    if (root_ && appControl_)
+                        syncTrustedAgent(appControl_->liveProject());
+                    agentModeCheckedMs_ = 0;
                     // The Audio page's Delay Compensation row is the Options menu's switch.
                     if (root_ && root_->applyDelayCompensation)
                         root_->applyDelayCompensation(commands_->delayCompensation());
@@ -4065,9 +4100,232 @@ class AdiApplication final : public juce::JUCEApplication,
         return shown;
     }
 
-    // The Browser's AI mode (ADR-0261 d2 and d7, ADR-0262): its label and cards follow the agent's
-    // readiness, the waiting proposals and the song's head. The cards are read (one history read each)
-    // only when one of those changed, at most four times a second, never from a paint.
+    struct AgentHistoryScope {
+        std::uint64_t generation;
+        std::filesystem::path file;
+        std::string project;
+        bool operator==(const AgentHistoryScope &) const = default;
+    };
+    struct AgentHistoryPage {
+        AgentHistoryScope scope;
+        std::int64_t after;
+        std::optional<std::vector<control::AgentLogEntry>> entries;
+    };
+
+    struct AgentHistoryRow {
+        BrowserPanel::AgentTimelineItem item;
+        std::size_t bytes;
+        std::string answerId;
+    };
+
+    void appendAgentHistory(control::AgentLogEntry entry) {
+        using Kind = control::AgentLogKind;
+        using Message = BrowserPanel::AgentMessage;
+        auto &event = entry.event;
+        std::size_t bytes = 0;
+        if ((event.kind == Kind::Request || event.kind == Kind::Answer) && !event.text.empty()) {
+            const auto speaker = event.kind == Kind::Request ? Message::Speaker::User : Message::Speaker::Agent;
+            bytes = event.text.size();
+            auto answerId = event.kind == Kind::Answer ? std::move(event.id) : std::string{};
+            agentTimeline_.push_back({Message{speaker, std::move(event.text)}, bytes, std::move(answerId)});
+        } else if (event.kind == Kind::Proposal && !event.id.empty()) {
+            bytes = event.id.size();
+            agentTimeline_.push_back({BrowserPanel::AgentCardReference{std::move(event.id)}, bytes, {}});
+        } else {
+            return;
+        }
+        constexpr std::size_t maxRows = 128, maxBytes = 512 * 1024;
+        agentTimelineBytes_ += bytes;
+        // Keep the newest whole message even when it alone exceeds the recent-history budget.
+        while (agentTimeline_.size() > 1 && (agentTimeline_.size() > maxRows || agentTimelineBytes_ > maxBytes)) {
+            agentTimelineBytes_ -= agentTimeline_.front().bytes;
+            agentTimeline_.pop_front();
+        }
+        agentTimelineSequence_ = entry.sequence;
+    }
+
+    void refreshAgentHistory(const std::string &project, juce::uint32 now) {
+        constexpr juce::uint32 pollMs = 1000;
+        std::optional<AgentHistoryScope> scope;
+        if (!project.empty())
+            scope = AgentHistoryScope{installGeneration_, document_->store().path(), project};
+        if (scope != agentHistoryScope_) {
+            agentHistoryScope_ = std::move(scope);
+            agentHistorySequence_ = agentTimelineSequence_ = 0;
+            agentTimeline_.clear();
+            agentTimelineBytes_ = 0;
+            agentHistoryReadMs_ = now - pollMs;
+            agentModeStamp_.clear();
+        }
+        if (agentHistoryRead_.valid()) {
+            if (agentHistoryRead_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+                return;
+            try {
+                auto page = agentHistoryRead_.get();
+                if (agentHistoryScope_ == page.scope && page.after == agentHistorySequence_ &&
+                    page.entries && !page.entries->empty()) {
+                    // The byte cap can make a nonterminal page short. Continue until an empty page.
+                    for (auto &entry : *page.entries) {
+                        const auto sequence = entry.sequence;
+                        appendAgentHistory(std::move(entry));
+                        agentHistorySequence_ = sequence;
+                    }
+                    agentHistoryReadMs_ = now - pollMs;
+                }
+            } catch (const std::exception &) {
+                // Keep the confirmed conversation and retry the log on a later tick.
+            }
+        }
+        if (!agentHistoryScope_ || !root_->browser.agentChosen() || now - agentHistoryReadMs_ < pollMs)
+            return;
+        agentHistoryReadMs_ = now;
+        try {
+            auto *control = appControl_.get(); // shutdown waits for this read before destroying AppControl
+            agentHistoryRead_ = std::async(std::launch::async,
+                [control, scope = *agentHistoryScope_, after = agentHistorySequence_]() mutable {
+                    auto entries = control->agentHistory(scope.project, after, 32);
+                    return AgentHistoryPage{std::move(scope), after, std::move(entries)};
+                });
+        } catch (const std::exception &) {
+            // A read can be retried if the process cannot start a worker now.
+        }
+    }
+
+    void detachTrustedAgent() {
+        if (agentWorker_)
+            agentWorker_->bind(std::nullopt);
+        agentBinding_.reset();
+        ++agentConsentEpoch_;
+        agentConsentPrompt_.reset();
+        agentConsentRequests_.clear();
+        agentOutstanding_ = 0;
+        agentAnswerWaiting_.clear();
+    }
+    void syncTrustedAgent(const std::string &project) {
+        if (!appControl_ || project.empty()) {
+            if (agentBinding_) detachTrustedAgent();
+            return;
+        }
+        const auto launch = control::resolveAgentLaunch(*settings_, agentConfigProblem_);
+        if (!launch) {
+            if (agentBinding_) detachTrustedAgent();
+            return;
+        }
+        if (!agentWorker_)
+            agentWorker_ = std::make_unique<control::AgentWorker>(*appControl_);
+        const bool stopped = appControl_->agentStopped();
+        if (!agentBinding_ || agentBinding_->project != project || agentBinding_->attachment != installGeneration_ ||
+            !control::sameAgentLaunch(agentBinding_->launch, *launch)) {
+            detachTrustedAgent();
+            agentBinding_ = control::AgentWorkerBinding{project, installGeneration_, *launch};
+            agentWorker_->bind(agentBinding_);
+            if (!stopped) (void)agentWorker_->check();
+        }
+        if (stopped && !agentWasStopped_) {
+            agentWorker_->cancel();
+            agentOutstanding_ = 0;
+        } else if (!stopped && agentWasStopped_ && !agentWorker_->readiness().canAnswer()) {
+            (void)agentWorker_->check();
+        }
+        agentWasStopped_ = stopped;
+        for (const auto &completion : agentWorker_->takeCompletions()) {
+            if (agentOutstanding_ != 0) --agentOutstanding_;
+            if (completion.result.reason == "completed") {
+                if (!completion.result.answer.empty()) agentAnswerWaiting_ = completion.result.job;
+                root_->say("The agent answered.");
+            } else if (completion.result.reason == "consent_required") {
+                if (completion.consentRetryText && root_->browser.ask.getTextValue().toString().isEmpty())
+                    root_->browser.ask.setDraft(juce::String::fromUTF8(completion.consentRetryText->c_str()));
+                root_->say("The agent needs permission to continue.");
+            } else if (completion.result.reason != "cancelled" && !completion.result.reason.empty()) {
+                root_->say("The agent could not finish the request.");
+            }
+        }
+        if (!agentWorker_->readiness().canAnswer()) agentOutstanding_ = 0;
+    }
+    bool agentRequestAdmitted() const {
+        if (!agentBinding_ || !agentWorker_ || !appControl_ || appControl_->agentStopped() ||
+            agentBinding_->attachment != installGeneration_ || agentBinding_->project != appControl_->liveProject())
+            return false;
+        std::string ignored;
+        const auto currentLaunch = control::resolveAgentLaunch(*settings_, ignored);
+        return currentLaunch && control::sameAgentLaunch(agentBinding_->launch, *currentLaunch);
+    }
+    bool sendAgentRequest(std::string line, bool fromMixView) {
+        if (!agentRequestAdmitted() || !agentWorker_->ask(std::move(line))) {
+            if (root_) root_->say("The agent is unavailable.");
+            return false;
+        }
+        root_->say(agentOutstanding_++ == 0 ? "The agent is working." : "The request is queued.");
+        root_->showAgentConversation(fromMixView);
+        return true;
+    }
+    void syncAgentConsent() {
+        if (!appControl_ || !window_ || !document_)
+            return;
+        for (auto &question : appControl_->takeConsentQuestions()) {
+            if (agentConsentRequests_.size() >= 64)
+                break;
+            agentConsentRequests_.push_back(std::move(question));
+        }
+        if (agentConsentPrompt_)
+            return;
+        const auto uuid = document_->store().projectUuid();
+        while (!agentConsentRequests_.empty() && (agentConsentRequests_.front().projectUuid != uuid ||
+               (appControl_->agentStopped() && agentConsentRequests_.front().capability ==
+                                                control::ConsentCapability::ModelProvider)))
+            agentConsentRequests_.pop_front();
+        if (agentConsentRequests_.empty())
+            return;
+        auto question = std::move(agentConsentRequests_.front());
+        agentConsentRequests_.pop_front();
+
+        constexpr std::array<const char *, 19> dataNames{
+            "Project information", "Track names", "Routing", "Devices", "Parameters", "Markers", "Clips",
+            "Automation", "Notes", "Remarks", "Tunings", "Diagnostics", "Prompt", "Audio",
+            "Plug-in state", "Project graph", "Telemetry", "Changeset preview", "Browser catalogue"
+        };
+        juce::String disclosure = "Destination  " + juce::String::fromUTF8(question.destination.endpoint.c_str()) + "\n\n";
+        for (const auto &item : question.data) {
+            const auto index = static_cast<std::size_t>(item.kind);
+            if (index >= dataNames.size()) continue;
+            disclosure << dataNames[index] << "  (" << juce::String(std::to_string(item.bytes)) << " bytes)\n";
+        }
+        const auto options = juce::MessageBoxOptions()
+            .withIconType(juce::MessageBoxIconType::QuestionIcon)
+            .withTitle("Allow this data to be sent?")
+            .withMessage(disclosure)
+            .withButton(juce::MessageBoxButtonOptions("Decline", 0).withRole(juce::MessageBoxButtonRole::cancel))
+            .withButton(juce::MessageBoxButtonOptions("Allow Once", 1))
+            .withButton(juce::MessageBoxButtonOptions("Allow for an Hour", 2))
+            .withAssociatedComponent(window_.get());
+        const auto generation = installGeneration_;
+        const auto consentEpoch = ++agentConsentEpoch_;
+        agentConsentPrompt_.emplace(juce::AlertWindow::showScopedAsync(options, [this, question, generation, consentEpoch](int answer) {
+            juce::MessageManager::callAsync([this, question, generation, consentEpoch, answer] {
+                if (juce::JUCEApplicationBase::getInstance() != this || generation != installGeneration_ ||
+                    consentEpoch != agentConsentEpoch_ || !appControl_)
+                    return;
+                agentConsentPrompt_.reset();
+                if (answer != 1 && answer != 2) return;
+                if (appControl_->agentStopped() && question.capability == control::ConsentCapability::ModelProvider)
+                    return;
+                const auto term = answer == 1 ? control::ConsentTerm::ThisTime : control::ConsentTerm::OneHour;
+                if (!appControl_->answerConsent(question, term)) {
+                    if (root_) root_->say("The permission could not be saved.");
+                    return;
+                }
+                if (agentWorker_ && question.capability == control::ConsentCapability::ModelProvider &&
+                    agentWorker_->readiness().state == control::AgentReadiness::ConsentRequired) {
+                    (void)agentWorker_->check();
+                } else if (root_) {
+                    root_->say("Permission saved. Ask again to continue.");
+                }
+            });
+        }));
+    }
+
+    // Update the Browser's readiness, proposal and conversation snapshot outside paint.
     void syncAgentMode() {
         if (!root_ || !document_)
             return;
@@ -4076,25 +4334,57 @@ class AdiApplication final : public juce::JUCEApplication,
             return;
         agentModeCheckedMs_ = now;
         const auto project = appControl_ ? appControl_->liveProject() : std::string{};
-        const auto readiness = project.empty() ? control::AgentCheck{} : appControl_->agentReadiness(project);
+        root_->setAgentCommandState(!project.empty(), appControl_ && appControl_->agentStopped());
+        refreshAgentHistory(project, now);
+        syncTrustedAgent(project);
+        syncAgentConsent();
+        auto readiness = agentWorker_ ? agentWorker_->readiness() : control::AgentCheck{};
+        if (appControl_ && appControl_->agentStopped())
+            readiness = {control::AgentReadiness::Unavailable, "Agent stopped"};
+        else if (!agentBinding_ && !agentConfigProblem_.empty())
+            readiness.detail = agentConfigProblem_;
+        root_->setFloatingSearchAgentAvailable(readiness.canAnswer());
+        const auto waitingIds = project.empty() ? std::vector<std::string>{} : appControl_->reviewIds(project);
+        if (!agentAnswerWaiting_.empty() && root_->agentConversationVisible() &&
+            std::any_of(agentTimeline_.begin(), agentTimeline_.end(), [this](const AgentHistoryRow &row) {
+                return agentAnswerWaiting_ == row.answerId;
+            }))
+            agentAnswerWaiting_.clear();
+        root_->status.setAgentNotice(!agentAnswerWaiting_.empty(), !waitingIds.empty());
+        std::string readyHead;
+        if (readiness.canAnswer() && agentBinding_) {
+            const auto ceiling = control::tierFromString(settings_->get("agent.tier").get<std::string>())
+                                     .value_or(control::Tier::Propose);
+            const auto tier = std::min(ceiling, control::readProjectAgentTier(document_->store()).value_or(ceiling));
+            const char *scope = tier == control::Tier::Observe ? "reads only" :
+                                tier == control::Tier::Apply ? "can apply" : "asks first";
+            const auto &provider = agentBinding_->launch.provider;
+            readyHead = "Agent \xc2\xb7 " + std::string(scope) + " \xc2\xb7 " + provider.model +
+                        (provider.kind == control::AgentProviderKind::Local ? " (local)" : " (remote)");
+        }
         std::string stamp;
         if (!project.empty()) {
-            stamp = project + " " + std::to_string(static_cast<int>(readiness.state)) + " " + readiness.detail;
-            for (const auto &id : appControl_->reviewIds(project))
+            stamp = project + " " + std::to_string(static_cast<int>(readiness.state)) + " " + readiness.detail +
+                    " " + readyHead;
+            for (const auto &id : waitingIds)
                 stamp += " " + id;
             const auto head = History(document_->store()).head();
             stamp += " @" + (head ? std::to_string(*head) : std::string("-"));
+            stamp += " #" + std::to_string(agentTimelineSequence_);
         }
-        if (stamp == agentModeStamp_)
+        if (stamp == agentModeStamp_ && root_->browser.agentMode().project == project)
             return;
         agentModeStamp_ = stamp;
         BrowserPanel::AgentMode mode;
+        mode.project = project;
+        mode.timeline.reserve(agentTimeline_.size());
+        for (const auto &entry : agentTimeline_) mode.timeline.push_back(entry.item);
         if (!project.empty()) {
             mode.canAnswer = readiness.canAnswer();
             for (const auto &card : appControl_->reviewCards(project))
                 mode.cards.push_back(agentBrowserCard(card));
             if (mode.canAnswer)
-                mode.head = "Agent \xc2\xb7 asks first";
+                mode.head = std::move(readyHead);
             else if (!readiness.detail.empty())
                 mode.head = readiness.detail;
             else
@@ -4102,6 +4392,13 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         auto &browser = root_->browser;
         if (!browser.onApplyCard) {
+            root_->onAskAgent = [this](std::string line, bool fromMixView) {
+                return sendAgentRequest(std::move(line), fromMixView);
+            };
+            root_->setFloatingSearchAgentAvailable(readiness.canAnswer());
+            browser.onSubmitAsk = [this](std::string line) {
+                return sendAgentRequest(std::move(line), root_ && root_->isAgentConversationBrowser(root_->browser));
+            };
             const auto review = [this](const std::string &id, bool approve) {
                 if (!appControl_ || !root_)
                     return false;
@@ -4139,13 +4436,17 @@ class AdiApplication final : public juce::JUCEApplication,
                 if (!showAgentProposal(*floating_, agentBrowserCard(proposal->card), std::move(changes), review))
                     root_->say("The proposal window could not open.");
             };
-            browser.onAskAgain = [this](const std::string &) {
-                root_->say("Ask again comes with the agent's conversation in a later build; Reject it and ask anew.");
+            browser.onAskAgain = [this](const std::string &id) {
+                if (!agentRequestAdmitted() || !agentWorker_->askAgain(id)) {
+                    root_->say("The agent is unavailable.");
+                    return;
+                }
+                root_->say(agentOutstanding_++ == 0 ? "The agent is working." : "The request is queued.");
             };
         }
         if (floating_)
             syncAgentProposal(*floating_, mode.cards);
-        browser.setAgentMode(std::move(mode));
+        root_->setAgentMode(std::move(mode));
     }
 
     void reloadStoredHistory() {
@@ -4210,6 +4511,7 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->undoHistory.refresh();
             root_->say(result.error.empty() ? "Restored project version." : result.error);
         } else {
+            detachTrustedAgent();
             if (appControl_) appControl_->attach(nullptr);
             mainMeterSource_.reset();
             floating_.reset();
@@ -4361,9 +4663,24 @@ class AdiApplication final : public juce::JUCEApplication,
     bool testLaunch() const { return smokeOutput_ != juce::File{} || controlTest_; }
     std::unique_ptr<settings::AppSettings> settings_;
     std::unique_ptr<control::AppControl> appControl_;
+    std::unique_ptr<control::AgentWorker> agentWorker_;
+    std::optional<control::AgentWorkerBinding> agentBinding_;
+    std::string agentConfigProblem_;
+    std::size_t agentOutstanding_ = 0;
+    bool agentWasStopped_ = false;
+    std::string agentAnswerWaiting_;
+    std::deque<control::ConsentRequest> agentConsentRequests_;
+    std::optional<juce::ScopedMessageBox> agentConsentPrompt_;
+    std::uint64_t agentConsentEpoch_ = 0;
     std::string controlSettings_;
     std::string agentModeStamp_;
     juce::uint32 agentModeCheckedMs_ = 0;
+    std::optional<AgentHistoryScope> agentHistoryScope_;
+    std::future<AgentHistoryPage> agentHistoryRead_;
+    juce::uint32 agentHistoryReadMs_ = 0;
+    std::int64_t agentHistorySequence_ = 0, agentTimelineSequence_ = 0;
+    std::deque<AgentHistoryRow> agentTimeline_;
+    std::size_t agentTimelineBytes_ = 0;
     std::optional<DiagnosticLog> diagnosticLog_;
     audio::DecodeCacheLimits cacheLimits_;
     std::unique_ptr<AppCommands> commands_;

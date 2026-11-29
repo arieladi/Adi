@@ -153,3 +153,6 @@
 29080 Open Backup...: 
 29081 Consolidate: Cmd+J
 29082 Audio Engine On/Off: Cmd+Alt+Shift+E
+29083 Floating Search...: Cmd+P
+29084 Stop Agent: Shift+F12
+29085 Re-arm Agent: 

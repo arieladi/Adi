@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <vector>
 
 namespace adi::ui {
@@ -96,18 +97,19 @@ public:
     /// old proposal is rejected by the user (source "ask again") and the same
     /// request, with its origin, runs again on a fresh read; never the same
     /// ops on a moved head (ADR-0148 d4). Refused, with nothing changed, as
-    /// reason "not_waiting", "not_adi_agent", "project_unavailable" or
-    /// "current" (Apply it instead).
-    [[nodiscard]] AgentRunResult askAgain(const AgentLaunch&, std::string_view id);
+    /// reason "not_waiting", "not_adi_agent", "project_unavailable", "not_ready"
+    /// or "current" (Apply it instead). The worker supplies its bound project.
+    [[nodiscard]] AgentRunResult askAgain(const AgentLaunch&, std::string_view id,
+                                         std::string_view boundProject = {}, std::stop_token = {});
     [[nodiscard]] JobBook& jobs();
     [[nodiscard]] AgentStopReport stopAgent(std::string surface);
     void rearmAgent();
     [[nodiscard]] bool agentStopped() const;
     /// Trusted worker seams. The application owns the worker lifetime.
-    [[nodiscard]] AgentCheck checkAgent(const AgentLaunch&, std::string_view project);
+    [[nodiscard]] AgentCheck checkAgent(const AgentLaunch&, std::string_view project, std::stop_token = {});
     [[nodiscard]] AgentCheck agentReadiness(std::string_view project) const;
     [[nodiscard]] AgentRunResult runAgent(const AgentLaunch&, std::string_view project,
-                                         std::string request, RunOrigin = RunOrigin::Direct);
+                                         std::string request, RunOrigin = RunOrigin::Direct, std::stop_token = {});
     /// Local history seam. The project argument is a handle for an open project.
     [[nodiscard]] std::optional<std::vector<AgentLogEntry>> agentHistory(
         std::string_view project, std::int64_t afterSequence = 0, std::size_t maximum = 256) const;

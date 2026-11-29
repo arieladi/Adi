@@ -46,6 +46,7 @@ juce::Font font(float height = fontBody, bool bold = false);
 // --- drawing helpers ------------------------------------------------------------------
 void box(juce::Graphics &, juce::Rectangle<float>, juce::Colour fill, bool outlined = true);
 void triangle(juce::Graphics &, juce::Rectangle<float>, float angle, juce::Colour);
+void agentSpark(juce::Graphics &, juce::Rectangle<float>, juce::Colour);
 // Live's flat look for every JUCE control, installed once for the application.
 class LiveLook final : public juce::LookAndFeel_V4 {
   public:

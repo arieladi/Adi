@@ -331,6 +331,22 @@ void testReviewCards(const std::filesystem::path& executable) {
     require(submit("track.rename", {{"id", 101}, {"name", "User three"}}) &&
                 cardsNow().at(0).freshness.state == Freshness::Behind,
             "a new edit on a fresh branch moves the song on again");
+    auto remote = launch;
+    remote.provider.kind = AgentProviderKind::Lan;
+    remote.provider.endpoint = "https://ask-again.example.invalid/v1";
+    require(app.checkAgent(remote, uuid).state == AgentReadiness::ConsentRequired,
+            "checking the remote configuration asks before the helper launches");
+    const auto checks = app.takeConsentQuestions();
+    require(checks.size() == 1 && checks.front().capability == ConsentCapability::ModelProvider &&
+                app.answerConsent(checks.front(), ConsentTerm::ThisTime) && app.checkAgent(remote, uuid).canAnswer(),
+            "owner can approve exactly the remote helper's Check");
+    const auto blocked = owner.roundTrip([&] { return app.askAgain(remote, first.id); });
+    const auto questions = app.takeConsentQuestions();
+    require(blocked.reason == "consent_required" && questions.size() == 1 &&
+                questions.front().disclosureFingerprint != checks.front().disclosureFingerprint &&
+                app.reviewIds(uuid) == std::vector<std::string>{first.id},
+            "a separate request grant is needed and the stale proposal still waits for the owner");
+    require(app.checkAgent(launch, uuid).canAnswer(), "restore the local provider for the original retry");
     const auto again = owner.roundTrip([&] { return app.askAgain(launch, first.id); });
     require(again.reason == "completed", "Ask again runs the same request on a fresh read");
     cards = cardsNow();

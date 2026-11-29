@@ -58,6 +58,8 @@ struct Setting {
     /// ADR-0125 d2: on the agent's whitelist. Off unless someone set it on
     /// purpose -- a new setting is never agent-writable by default.
     bool agentMayChange = false;
+    /// False for settings that require a direct choice on this installation.
+    bool portable = true;
 };
 
 /// ADR-0157's ladder, the only rates a sample-rate chooser offers: 44.1 / 48,
@@ -77,6 +79,14 @@ inline constexpr char kBrowserPreviewEnabledKey[] = "browser.previewEnabled";
 inline constexpr bool kBrowserPreviewStartsEnabled = false;
 inline constexpr char kStandalonePreviewLevelKey[] = "audio.standalonePreviewLevelDb";
 inline constexpr double kStandalonePreviewLevelDb = -12.;
+
+inline constexpr char kNativeAgentEnabledKey[] = "agent.enabled";
+inline constexpr char kAgentNodeExecutableKey[] = "agent.nodeExecutable";
+inline constexpr char kAgentHelperEntryKey[] = "agent.helperEntry";
+inline constexpr char kAgentModelKey[] = "agent.model";
+inline constexpr char kAgentProviderLocationKey[] = "agent.providerLocation";
+inline constexpr char kAgentEndpointKey[] = "agent.endpoint";
+inline constexpr char kAgentCredentialAccountKey[] = "agent.credentialAccount";
 
 /// Every setting, including internal preferences. Displayed rows keep their
 /// page order and display order.

@@ -221,7 +221,7 @@ BundleReport exportBundle(const AppSettings& store, const std::vector<Preset>& p
         Value out = Value::object();
         for (const auto& [key, v] : values.items()) {
             const Setting* s = find(key);
-            if (!s || s->scope != Scope::App) continue;   // unknown or not ours: not exported
+            if (!s || s->scope != Scope::App || !s->portable) continue;
             std::string why;
             if (!validate(*s, v, why)) continue;
             if (s->type == Type::Path || s->type == Type::PathList) {
@@ -361,7 +361,7 @@ BundleReport importBundle(const std::filesystem::path& zipFile, AppSettings& tar
         Value out = Value::object();
         for (const auto& [key, v] : values.items()) {
             const Setting* s = find(key);
-            if (!s || s->scope != Scope::App) { rep.skipped.push_back(key); continue; }
+            if (!s || s->scope != Scope::App || !s->portable) { rep.skipped.push_back(key); continue; }
             if (s->type == Type::Path || s->type == Type::PathList) {
                 Value local;
                 if (localise(*s, v, local)) out[key] = local;

@@ -100,18 +100,24 @@ std::string field(const Json& event, const char* key) {
 
 }  // namespace
 
+bool sameAgentLaunch(const AgentLaunch& a, const AgentLaunch& b) noexcept {
+    return a.command.executable == b.command.executable && a.command.arguments == b.command.arguments &&
+           a.provider == b.provider;
+}
+
 AgentRuntime::AgentRuntime(ConsentLedger& ledger, JobBook& jobs, std::function<void(ConsentRequest)> ask,
                            AgentLog* log)
     : ledger_(ledger), jobs_(jobs), ask_(std::move(ask)), log_(log) {}
 
-AgentCheck AgentRuntime::check(const AgentLaunch& launch, std::string projectUuid) {
-    if (audio::onAudioThread) return {};
+AgentCheck AgentRuntime::check(const AgentLaunch& launch, std::string projectUuid, std::stop_token stop) {
+    if (audio::onAudioThread || stop.stop_requested()) return {};
     AgentCheck result;
     if (!configured(launch) || projectUuid.empty()) {
         result.detail = "configure the helper and its model";
     } else {
         auto request = disclosure(projectUuid, launch.provider, "helper check");
         const auto consent = ledger_.authorize(request, wallSeconds());
+        if (stop.stop_requested()) return {};
         if (consent != ConsentDecision::Allowed) {
             if (consent == ConsentDecision::ConsentRequired && ask_) ask_(std::move(request));
             result = {AgentReadiness::ConsentRequired, "the provider needs consent"};
@@ -120,10 +126,10 @@ AgentCheck AgentRuntime::check(const AgentLaunch& launch, std::string projectUui
             const auto id = makeSessionToken();
             AgentProcess child;
             std::string error;
-            if (!id.empty() && child.start(launch.command, error) &&
+            if (!stop.stop_requested() && !id.empty() && child.start(launch.command, error) &&
                 child.send(dumpJson({{"type", "check"}, {"id", id}, {"provider", providerJson(launch.provider)}}),
-                           kProbeBudget, error)) {
-                const auto reply = eventFrom(child.read(kProbeBudget, error));
+                           kProbeBudget, error, stop)) {
+                const auto reply = eventFrom(child.read(kProbeBudget, error, stop));
                 if (reply && field(*reply, "type") == "ready" && field(*reply, "id") == id &&
                     reply->contains("ok") && reply->at("ok") == true) {
                     result = {AgentReadiness::Ready, {}};
@@ -132,15 +138,17 @@ AgentCheck AgentRuntime::check(const AgentLaunch& launch, std::string projectUui
         }
     }
     std::lock_guard lock(mutex_);
+    if (stop.stop_requested()) return {};
     checked_.insert_or_assign(std::move(projectUuid), Checked{launch, result});
     return result;
 }
 
-AgentCheck AgentRuntime::readiness(std::string_view projectUuid) const {
+AgentCheck AgentRuntime::readiness(std::string_view projectUuid, const AgentLaunch* expected) const {
     if (audio::onAudioThread) return {};
     std::lock_guard lock(mutex_);
     const auto found = checked_.find(std::string(projectUuid));
-    return found == checked_.end() ? AgentCheck{} : found->second.result;
+    if (found == checked_.end() || (expected && !sameAgentLaunch(found->second.launch, *expected))) return {};
+    return found->second.result;
 }
 
 void AgentRuntime::releaseLane(const std::string& project) {
@@ -157,12 +165,17 @@ void AgentRuntime::releaseLane(const std::string& project) {
 
 AgentRunResult AgentRuntime::run(const AgentLaunch& launch, std::string owner, std::string projectUuid,
                                   std::string projectHandle, std::string request, RunOrigin origin,
-                                  const AgentTool& tool) {
+                                  const AgentTool& tool, std::stop_token callerStop,
+                                  const AgentPrelaunch& prelaunch) {
     if (audio::onAudioThread) return {};
     AgentRunResult result;
     result.reason = "unavailable";
     if (!tool || request.empty() || request.size() > 64 * 1024 || projectHandle.empty()) return result;
-    const auto queued = jobs_.enqueue(std::move(owner), {"agent", projectUuid,
+    if (callerStop.stop_requested()) {
+        result.reason = "cancelled";
+        return result;
+    }
+    const auto queued = jobs_.enqueue(owner, {"agent", projectUuid,
         JobRevisionPolicy::CheckAtStartOnly, JobOwnership::Agent});
     const auto historyId = queued ? queued->id : (log_ ? makeSessionToken() : std::string{});
     const auto source = origin == RunOrigin::MarkerPrompt ? "marker" : "agent";
@@ -179,37 +192,71 @@ AgentRunResult AgentRuntime::run(const AgentLaunch& launch, std::string owner, s
     result.job = queued->id;
     {
         std::unique_lock lock(mutex_);
-        lanes_[projectUuid].push_back(result.job);
-        laneReady_.wait(lock, [&] { return lanes_.at(projectUuid).front() == result.job; });
+        auto& lane = lanes_[projectUuid];
+        lane.push_back(result.job);
+        if (!laneReady_.wait(lock, callerStop, [&] { return lane.front() == result.job; })) {
+            std::erase(lane, result.job);
+            if (lane.empty()) lanes_.erase(projectUuid);
+            lock.unlock();
+            (void)jobs_.cancel(owner, result.job);
+            result.reason = "cancelled";
+            return finish();
+        }
     }
     struct ReleaseLane {
         AgentRuntime& runtime;
         const std::string& project;
         ~ReleaseLane() { runtime.releaseLane(project); }
     } lane{*this, projectUuid};
-    {
-        std::lock_guard lock(mutex_);
-        const auto entry = checked_.find(projectUuid);
-        if (entry == checked_.end() || !entry->second.result.canAnswer() ||
-            entry->second.launch.command.executable != launch.command.executable ||
-            entry->second.launch.command.arguments != launch.command.arguments ||
-            entry->second.launch.provider != launch.provider) {
-            (void)jobs_.fail(result.job, "check the helper at this launch before asking");
-            return finish();
-        }
-    }
-    const auto stop = jobs_.start(result.job);
-    if (!stop) {
+    if (callerStop.stop_requested()) {
+        (void)jobs_.cancel(owner, result.job);
         result.reason = "cancelled";
+        return finish();
+    }
+    if (!readiness(projectUuid, &launch).canAnswer()) {
+        (void)jobs_.fail(result.job, "check the helper at this launch before asking");
+        return finish();
+    }
+    const auto jobStop = jobs_.start(result.job);
+    if (!jobStop) {
+        result.reason = "cancelled";
+        return finish();
+    }
+    std::stop_source stopSource;
+    const auto forwardStop = [&stopSource] { stopSource.request_stop(); };
+    const std::stop_callback stopFromJob(*jobStop, forwardStop);
+    const std::stop_callback stopFromCaller(callerStop, forwardStop);
+    const auto stop = stopSource.get_token();
+    if (stop.stop_requested()) {
+        result.reason = "cancelled";
+        (void)jobs_.workerFinished(result.job, JobState::Cancelled);
         return finish();
     }
     auto question = disclosure(projectUuid, launch.provider, request);
     const auto consent = ledger_.authorize(question, wallSeconds());
+    if (stop.stop_requested()) {
+        result.reason = "cancelled";
+        (void)jobs_.workerFinished(result.job, JobState::Cancelled);
+        return finish();
+    }
     if (consent != ConsentDecision::Allowed) {
         if (consent == ConsentDecision::ConsentRequired && ask_) ask_(std::move(question));
         result.reason = "consent_required";
         (void)jobs_.fail(result.job, "the provider needs consent");
         return finish();
+    }
+    if (prelaunch) {
+        const auto refusal = prelaunch(stop);
+        if (stop.stop_requested()) {
+            result.reason = "cancelled";
+            (void)jobs_.workerFinished(result.job, JobState::Cancelled);
+            return finish();
+        }
+        if (!refusal.empty()) {
+            result.reason = refusal;
+            (void)jobs_.fail(result.job, result.reason);
+            return finish();
+        }
     }
     const auto destination = std::make_shared<const ConsentDestination>(destinationOf(launch.provider));
     RequestMeta meta;
@@ -224,10 +271,10 @@ AgentRunResult AgentRuntime::run(const AgentLaunch& launch, std::string owner, s
         return std::max(std::chrono::duration_cast<std::chrono::milliseconds>(end - SteadyClock::now()), 0ms);
     };
     const auto send = [&](const Json& frame) {
-        return child.send(dumpJson(frame), remaining(), error, *stop);
+        return child.send(dumpJson(frame), remaining(), error, stop);
     };
     const auto settle = [&] {
-        if (stop->stop_requested()) {
+        if (stop.stop_requested()) {
             result.reason = "cancelled";
             (void)jobs_.workerFinished(result.job, JobState::Cancelled);
         } else if (result.reason == "completed") {
@@ -240,7 +287,7 @@ AgentRunResult AgentRuntime::run(const AgentLaunch& launch, std::string owner, s
             if (failed && failed->state == JobState::Cancelled) result.reason = "cancelled";
         }
     };
-    if (!stop->stop_requested() && child.start(launch.command, error) &&
+    if (!stop.stop_requested() && child.start(launch.command, error) &&
         send({{"type", "run"}, {"id", result.job}, {"request", request}, {"project", projectHandle},
               {"provider", providerJson(launch.provider)}})) {
         int calls = 0;
@@ -248,8 +295,8 @@ AgentRunResult AgentRuntime::run(const AgentLaunch& launch, std::string owner, s
         bool proposed = false;
         Json head = nullptr;
         std::unordered_map<std::string, int> repeats;
-        while (!stop->stop_requested() && remaining() > 0ms) {
-            const auto event = eventFrom(child.read(remaining(), error, *stop));
+        while (!stop.stop_requested() && remaining() > 0ms) {
+            const auto event = eventFrom(child.read(remaining(), error, stop));
             if (!event || field(*event, "id") != result.job) break;
             const auto type = field(*event, "type");
             if (type == "answer") {
@@ -296,10 +343,10 @@ AgentRunResult AgentRuntime::run(const AgentLaunch& launch, std::string owner, s
                 result.reason = "repeated_tool_call";
                 break;
             }
-            if (stop->stop_requested()) break;
+            if (stop.stop_requested()) break;
             if (proposes) meta.idempotencyKey = result.job + ":" + callId;
             else meta.idempotencyKey.reset();
-            const auto outcome = tool(method, args, meta, *stop);
+            const auto outcome = tool(method, args, meta, stop);
             Json response = {{"type", "tool_result"}, {"call", callId}};
             if (outcome.error) {
                 response["error"] = {{"code", outcome.error->code}, {"message", outcome.error->message}};
@@ -324,7 +371,7 @@ AgentRunResult AgentRuntime::run(const AgentLaunch& launch, std::string owner, s
     if (result.reason == "unavailable" || result.reason == "provider_error") {
         std::lock_guard lock(mutex_);
         const auto found = checked_.find(projectUuid);
-        if (found != checked_.end() && found->second.launch.provider == launch.provider)
+        if (found != checked_.end() && sameAgentLaunch(found->second.launch, launch))
             found->second.result = {AgentReadiness::Unavailable, "the configured helper stopped answering"};
     }
     return finish();

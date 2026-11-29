@@ -987,6 +987,15 @@ target_compile_definitions(adi_loopback_listener_tests PRIVATE
 target_link_libraries(adi_loopback_listener_tests PRIVATE adi_control adi_warnings)
 add_test(NAME adi_loopback_listener_tests COMMAND adi_loopback_listener_tests)
 
+target_sources(adi_control PRIVATE src/juce/agent_worker.cpp)
+add_executable(adi_agent_worker_tests tests/test_agent_worker.cpp)
+target_link_libraries(adi_agent_worker_tests PRIVATE adi_control adi_warnings)
+add_test(NAME adi_agent_worker_tests COMMAND adi_agent_worker_tests)
+
+add_executable(adi_agent_launch_settings_tests tests/test_agent_launch_settings.cpp src/juce/agent_launch_settings.cpp)
+target_link_libraries(adi_agent_launch_settings_tests PRIVATE adi_control adi_settings adi_miniz adi_warnings)
+add_test(NAME adi_agent_launch_settings_tests COMMAND adi_agent_launch_settings_tests)
+
 add_executable(adi_app_control_tests tests/test_app_control.cpp)
 target_include_directories(adi_app_control_tests SYSTEM PRIVATE "${ADI_THIRD_PARTY}/cpp-httplib")
 target_compile_definitions(adi_app_control_tests PRIVATE
@@ -2656,6 +2665,7 @@ endforeach()
 # Step 7: headless state and the optional JUCE window shell.
 include(src/juce/ui_shell.cmake)
 if(TARGET adi_app)
+    target_sources(adi_app PRIVATE src/juce/agent_launch_settings.cpp)
     target_link_libraries(adi_app PRIVATE adi_control)
 endif()
 include(cmake/stereo_envelope_meter.cmake)

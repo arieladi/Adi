@@ -132,6 +132,8 @@ struct FloatingHost::Entry {
             return style;
         }
         bool keyPressed(const juce::KeyPress &k, juce::Component *) override {
+            if (k == AppCommands::stopAgentKey())
+                return h.commands_.key(k, h.root_, false);
             // Esc closes an owned window, when it reaches the window: a plug-in that takes the key
             // keeps it (WIN-03).
             if (e.ownedKind && k == juce::KeyPress(juce::KeyPress::escapeKey)) {
@@ -144,6 +146,13 @@ struct FloatingHost::Entry {
                 h.zoom(e.key, id == AppCommands::ZoomIn);
                 return true;
             }
+            if (e.component.getComponent() == &h.root_.mixViewPanel) {
+                if (id == AppCommands::CommandPalette)
+                    return h.root_.openFloatingSearch(h.root_.mixViewPanel);
+                if ((id == AppCommands::ToggleBrowser || k == juce::KeyPress(juce::KeyPress::escapeKey)) &&
+                    h.root_.closeAgentConversation())
+                    return true;
+            }
             if (e.key == "Mix View" && (id == AppCommands::FocusBrowser || id == AppCommands::SearchBrowser))
                 return h.root_.mixViewPanel.focusChannelSearch();
             return h.commands_.key(k, h.root_, !e.ownedKind);
@@ -152,8 +161,10 @@ struct FloatingHost::Entry {
         bool keyStateChanged(bool isKeyDown, juce::Component *) override { return h.root_.keyStateChanged(isKeyDown); }
         void closeButtonPressed() override {
             e.closing = true;
-            if (e.component.getComponent() == &h.root_.mixViewPanel)
+            if (e.component.getComponent() == &h.root_.mixViewPanel) {
+                h.root_.closeAgentConversation(false);
                 h.root_.mixViewPanel.stack.suspendParameters(true);
+            }
             setVisible(false);
         }
         // WIN-02: saved once it stands still after a move, so it keeps its place after a kill; kept on a
@@ -524,8 +535,10 @@ void FloatingHost::frame(const std::string &key) {
     auto &e = *it->second;
     if (!alive_(e.device)) {
         e.closing = true;
-        if (e.component.getComponent() == &root_.mixViewPanel)
+        if (e.component.getComponent() == &root_.mixViewPanel) {
+            root_.closeAgentConversation(false);
             root_.mixViewPanel.stack.suspendParameters(true);
+        }
         e.window->setVisible(false);
         return;
     }
@@ -587,8 +600,10 @@ void FloatingHost::close(const std::string &key) {
     auto &e = *it->second;
     e.window->place.save = nullptr; // closed: its last place is the one saved now
     save(e, false);
-    if (e.component.getComponent() == &root_.mixViewPanel)
+    if (e.component.getComponent() == &root_.mixViewPanel) {
+        root_.closeAgentConversation(false);
         root_.mixViewPanel.stack.suspendParameters(true);
+    }
     // Gone before its content leaves it: an empty window never shows (the director's R3).
     e.window->setVisible(false);
     e.window->clearContentComponent();
@@ -629,8 +644,10 @@ void FloatingHost::closeAll(bool remember) {
     while (!entries_.empty()) {
         auto &e = *entries_.begin()->second;
         save(e, remember);
-        if (e.component.getComponent() == &root_.mixViewPanel)
+        if (e.component.getComponent() == &root_.mixViewPanel) {
+            root_.closeAgentConversation(false);
             root_.mixViewPanel.stack.suspendParameters(true);
+        }
         e.window->setVisible(false);
         e.window->clearContentComponent();
         if (e.dock && e.component) {

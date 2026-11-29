@@ -387,7 +387,7 @@ Preset makePreset(const AppSettings& store, std::string name, std::vector<std::s
     p.name = std::move(name);
     p.pages = std::move(pages);
     for (const auto& s : registry()) {
-        if (s.scope != Scope::App) continue;
+        if (s.scope != Scope::App || !s.portable) continue;
         if (std::find(p.pages.begin(), p.pages.end(), s.page) == p.pages.end()) continue;
         p.values[s.key] = store.get(s.key);
     }
@@ -400,7 +400,7 @@ PresetResult applyPreset(AppSettings& store, const Preset& p, const ChangeContex
         const Setting* s = find(key);
         // A partial preset changes ITS pages and nothing else: a key from a
         // page it does not hold is skipped, even if the file carries it.
-        if (!s || std::find(p.pages.begin(), p.pages.end(), s->page) == p.pages.end()) {
+        if (!s || !s->portable || std::find(p.pages.begin(), p.pages.end(), s->page) == p.pages.end()) {
             r.skipped.push_back(key);
             continue;
         }
