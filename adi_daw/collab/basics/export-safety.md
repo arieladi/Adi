@@ -98,3 +98,30 @@ Item 1 is **PR requested** at `2b99a171c`. The Linux Debug build compiled with w
 - The saved-state allocation fixture reproduced two failures in sixty checks. Export and Freeze now name the plug-in when allocating memory for restoreState or its saved blob fails. The fixture checks that the device never processes PCM and no output is published.
 
 Item 2 is **PR requested** at `e446bcd2a`. The five focused headless suites passed. The routing probe passed 10/10, batch admission 20/20, direct Freeze 33/33, and saved-state restore 60/60. The complete Linux Debug build compiled with warnings as errors. With `DISPLAY` unset, `ctest -LE performance` passed 385/385 in 435.36 seconds, including the window suites.
+
+### Item 3 · Cancel, rollback, and the settled result
+
+The test-only baseline at `e446bcd2a` ran as an unprivileged Linux user with `DISPLAY` unset. The destination suite reproduced five failures in 44 checks. An exception after final rename and an exception while preparing the completion both left the replacement behind. A reader stranded the first output of a failed batch. The next export left an ordinary abandoned stage and abandoned render data in a recovery stage. The app probe reproduced two failures in ten checks. A cancelled owner action still moved the former file, and stopping after an actual delivery reported cancellation.
+
+- Delivery now binds ownership to a native file handle before any output becomes visible. All output paths stay reversible while the app prepares the completion. A late failure or cancellation clears the batch, restores the former export when its destination is still available, and preserves a foreign replacement.
+- The owner rechecks Cancel immediately before calling Trash. The normal timer and the forced stop path consume the same worker completion. Once delivery settles, the status keeps the delivered filename and the Show File action.
+- A later export claims abandoned marked stages before sweeping disposable render files. The subprocess fixture preserves an active stage, a foreign same-prefix folder, and former output bytes. Markerless stages from older builds stay untouched because an older process could still own them.
+
+The focused Linux Debug run at `e727360df` passed all nine suites, including 53/53 destination checks and 10/10 app admission, cancellation, and status checks. The Windows-only native reader case awaits Win validation.
+
+Item 3 is **PR requested** at `e727360df`. The complete Linux Debug build compiled with warnings as errors. With `DISPLAY` unset, `ctest -LE performance` passed 384/385 in 615.75 seconds, including all 21 window suites. The Link playback fixture's Complex Warp preparation missed the deadline in the parallel run at 1,563.72 ms and on its first isolated run at 1,005.12 ms. The isolated prior-revision control at `e446bcd2a` passed 157/157 checks at 609.01 ms. Restoring the final revision reproduced the original Link binary byte for byte. Its isolated rerun passed 157/157 checks at 835.52 ms.
+
+### Item 4 · Playback while Freeze renders
+
+Measured on 28 November. Overlap failed the deadline check. The matched Linux Release runs used four pinned logical CPUs, 12 tracks, 48 kHz audio in 256-frame blocks, 220,000 synthetic DSP iterations per node, and 240 callbacks per run. A callback counted late when it completed after the next absolute block deadline. The gate required overlap to match or beat its playback-only late count.
+
+| Freeze build | Late callbacks with playback alone | Late callbacks with Freeze running |
+|---|---:|---:|
+| Stock, `e7623bee32` | 65/240 | 166/240 |
+| Lowered-priority and yielding candidate, `bf6bfae14` | 1/240 | 33/240 |
+
+The stock and candidate runs processed 1,906 and 2,061 offline device blocks during playback, with zero clip-underrun frames. Scheduling varied between the playback-only controls. Each within-build comparison exceeded its own control. The candidate's later Freeze publication hit a false-stale error after the measured interval. The read-only worker fix addressed that database checkpoint separately.
+
+The historical [overlap fixture](https://github.com/arieladi/Adi/blob/bf6bfae145e4d3c5bda72ffc599a5ce42eb1fd42/adi_daw/tests/test_background_render_budget.cpp) precedes the [stopped-transport policy](https://github.com/arieladi/Adi/commit/40593a09d5e3299f1afd1e06136b03828377af9b). The current fixture exercises refusal during playback and completion after Stop. [Original measurement report](https://github.com/arieladi/Adi/blob/023615f8f065be067fe93ff013c1374cc5fa38a9/adi_daw/collab/basics/export-safety.md#L19-L32)
+
+The stopped-transport fixture passed on `e727360df`, including its 100 admission races. That is the chain head for this review.
