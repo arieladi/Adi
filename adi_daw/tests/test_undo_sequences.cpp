@@ -710,7 +710,21 @@ void seededWalk(std::uint64_t seed, int steps, std::int64_t budget) {
                 if (targets.empty()) { logStep("(no point to move to)"); continue; }
                 const auto target = pick(targets);
                 what = "a move to " + std::to_string(target);
-                moved = History(*song.store).moveTo(target < 0 ? std::nullopt : std::optional<std::int64_t>(target));
+                const auto seq = target < 0 ? std::nullopt : std::optional<std::int64_t>(target);
+                // A move across a compacted baseline restores a stored point,
+                // which the caller must be ready to reload for (history.hpp,
+                // moveTo). Asked without that readiness it must refuse and change
+                // nothing; the walk has no player or window, so it is that ready
+                // caller and asks again, as test_history_retention_fuzz.cpp does.
+                const auto head = headKey(*song.store);
+                const auto before = digestProject(*song.store).text;
+                moved = History(*song.store).moveTo(seq);
+                if (!moved.ok && moved.error.find("prepared document reload") != std::string::npos) {
+                    verify(headKey(*song.store) == head && digestProject(*song.store).text == before,
+                           what + " refused for want of a reload changes nothing");
+                    what += " (a stored point)";
+                    moved = History(*song.store).moveTo(seq, 0, History::StoredRestore::SessionReloadPrepared);
+                }
             }
             logStep(what);
             ++moves;
