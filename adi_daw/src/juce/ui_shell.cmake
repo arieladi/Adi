@@ -204,6 +204,12 @@ if(ADI_WITH_JUCE)
     add_test(NAME adi_ui_export_drop_tests
         COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:adi_app>" "-DFIXTURE=$<TARGET_FILE:adi_ui_document_tests>"
                 -DPROBE_AUDIO_DROP=ON -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_quit_export_probe.cmake")
+    add_test(NAME adi_ui_export_doors_tests
+        COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:adi_app>" "-DFIXTURE=$<TARGET_FILE:adi_ui_document_tests>"
+                -DPROBE_EXPORT_DOORS=ON -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_quit_export_probe.cmake")
+    add_test(NAME adi_ui_export_batch_midi_tests
+        COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:adi_app>" "-DFIXTURE=$<TARGET_FILE:adi_ui_document_tests>"
+                -DPROBE_EXPORT_BATCH=ON -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_quit_export_probe.cmake")
     if(_adi_proc_incs)
         target_include_directories(adi_app SYSTEM PRIVATE ${_adi_proc_incs})
     endif()

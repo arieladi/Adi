@@ -1640,6 +1640,69 @@ void hotSwapLiveState(const std::filesystem::path &dir) {
     }
 }
 
+void devicePresetExportGate(const std::filesystem::path &dir) {
+    const auto loader = [](const engine::DeviceRequest &request, std::string &)
+        -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref && request.ref->uid == "test.export-preset" ? std::make_unique<SilentStateKnobs>("7") : nullptr;
+    };
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "export-preset.adi", true, loader, error);
+    rows::PluginRef plugin;
+    plugin.format = "vst3";
+    plugin.uid = "test.export-preset";
+    plugin.name = "Export preset fixture";
+    plugin.subtype = "effect";
+    if (!doc || !doc->insertPlugin(plugin, 4)) {
+        check(false, "export gate: prepare a hosted plug-in for preset save");
+        return;
+    }
+    const auto &devices = doc->session().model().devices;
+    const auto device = std::find_if(devices.begin(), devices.end(), [&](const auto &row) { return row.name == plugin.name; });
+    if (device == devices.end()) {
+        check(false, "export gate: find the inserted plug-in");
+        return;
+    }
+    const auto id = device->id;
+    doc->setParameterDemand(doc.get(), {id});
+    doc->tick(0);
+    if (!doc->beginExport() || !doc->exportReady() || !doc->captureExportState()) {
+        check(false, ("export gate: enter a stopped export before saving a preset. " + doc->error()).c_str());
+        return;
+    }
+    const auto published = doc->parameterFeed().current();
+    if (!published) {
+        check(false, "export gate: publish the preset target");
+        return;
+    }
+    const auto panel = std::find_if(published->begin(), published->end(), [id](const auto &entry) { return entry.id == id; });
+    auto *knobs = dynamic_cast<SilentStateKnobs *>(doc->session().instanceFor(id));
+    if (!knobs || panel == published->end()) {
+        check(false, "export gate: find the live preset target");
+        return;
+    }
+
+    int stateReads = 0;
+    knobs->onSave = [&] { ++stateReads; };
+    const auto head = OpJournal(doc->store()).headSeq();
+    const auto library = dir / "Export Preset Library";
+    const auto sentinel = dir / "unchanged-preset-result";
+    auto saved = sentinel;
+    const bool wroteDuringExport = doc->saveDevicePreset(*panel, library, "While Exporting", saved);
+    check(!wroteDuringExport && doc->error().find("export") != std::string::npos,
+          "export gate: public Save Preset refuses while the document is locked");
+    check(stateReads == 0 && saved == sentinel && !std::filesystem::exists(library) &&
+              OpJournal(doc->store()).headSeq() == head,
+          "export gate: refused Save Preset leaves SDK state, the library and the project untouched");
+
+    doc->endExport();
+    knobs->onSave = [&] { ++stateReads; };
+    const bool savedAfterExport = doc->saveDevicePreset(*panel, library, "After Export", saved);
+    knobs->onSave = {};
+    check(savedAfterExport && saved != sentinel && std::filesystem::is_regular_file(saved) && stateReads > 0 &&
+              OpJournal(doc->store()).headSeq() == head,
+          "export gate: the same device can capture and write a preset after unlocking");
+}
+
 void devicePresetRoundTrip(const std::filesystem::path &dir) {
     constexpr auto oneShot = "org.adidaw.builtin.oneshot";
     constexpr std::int64_t track = 2;
@@ -6658,6 +6721,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--export-gate-only") {
         test::TempDirectory directory("ui_document", "export-gate");
         exportDocumentGate(directory.path());
+        devicePresetExportGate(directory.path());
         return failures != 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--track-render-only") {
@@ -7831,6 +7895,7 @@ int main(int argc, char **argv) {
     dropDeviceOnNewTrack(temp.path());
     dropSampleInstrument(temp.path());
     devicePresetRoundTrip(temp.path());
+    devicePresetExportGate(temp.path());
     {
         test::TempDirectory hotSwapStateDir("ui_document", "hot-swap-state");
         hotSwapLiveState(hotSwapStateDir.path());

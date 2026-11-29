@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "adi/media/publication_receipt.hpp"
 #include "adi/render/queue.hpp"
 #include <functional>
+#include <memory>
 
 namespace adi::ui {
 
@@ -26,22 +28,26 @@ public:
     void prepare(std::vector<render::Job>&, const std::optional<ConfirmedExportDestination>&,
                  const std::function<bool(const std::filesystem::path&)>& moveToTrash,
                  std::stop_token = {});
-    // All jobs must have succeeded. On error call rollback() and report its
-    // warning. On success paths in entries name the delivered files.
+    // All jobs must have succeeded. On return entries name their deliveries.
+    // Keep them reversible until the owner has prepared the completion.
     [[nodiscard]] std::string publish(std::vector<render::Entry>&, std::stop_token = {},
-                                      media::PublishHooks = {});
+                                      media::PublicationReceiptHooks = {});
+    [[nodiscard]] bool commit(std::stop_token = {}, std::error_code* cleanupError = nullptr) noexcept;
     [[nodiscard]] std::string rollback();
 
 private:
+    [[nodiscard]] std::error_code cleanOwnedStage(bool keepRecovery) noexcept;
     struct Publication {
-        std::filesystem::path path;
-        std::optional<media::FileRevision> revision;
+        std::filesystem::path path, recovery;
+        media::PublicationReceipt receipt;
+        std::error_code rollbackError{};
     };
     std::filesystem::path directory_, stage_, recovery_;
+    std::shared_ptr<media::ProjectFileLease> stageOwner_;
     std::optional<ConfirmedExportDestination> replacement_;
     std::vector<std::filesystem::path> jobDirectories_;
     std::vector<Publication> published_;
-    bool settled_ = false;
+    bool readyToCommit_ = false, settled_ = false;
 };
 
 } // namespace adi::ui

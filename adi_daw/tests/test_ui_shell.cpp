@@ -21096,6 +21096,70 @@ void deviceClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     host.removeChildComponent(&root);
     document->release();
 }
+void pluginEditorsDuringExport(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "plugin-editor-export.adi", true, {}, error);
+    check(document != nullptr, "a project for the Export editor lock");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "plugin-editor-export");
+    root.setSize(1200, 720);
+    root.frame();
+    FloatingHost host(root, commands, document->views(), document->view(), [](std::int64_t) { return true; }, false);
+    root.pluginHost = &host;
+    const auto visible = AdiRootComponent::pluginWindowKey(101);
+    const auto hidden = AdiRootComponent::pluginWindowKey(102);
+    const auto unopened = AdiRootComponent::pluginWindowKey(103);
+    int opened = 0;
+    const auto makeEditor = [] {
+        auto editor = std::make_unique<juce::Component>();
+        editor->setSize(320, 200);
+        return editor;
+    };
+    root.pluginEditor = [&](std::int64_t, std::string &) {
+        ++opened;
+        AdiRootComponent::PluginEditorView editor;
+        editor.view = makeEditor();
+        return editor;
+    };
+    check(host.openView(visible, 101, makeEditor(), {}, false) &&
+              host.openView(hidden, 102, makeEditor(), {}, false), "two software editor windows open");
+    auto *window = host.window(visible);
+    auto *hiddenWindow = host.window(hidden);
+    if (!window || !hiddenWindow)
+        return;
+    auto *content = host.content(visible);
+    window->setVisible(true); // Exercise visibility of the same wrapper used by a native editor.
+    host.show(hidden, false);
+    check(window->getPeer() == nullptr && hiddenWindow->getPeer() == nullptr,
+          "the editor windows have no native peer");
+
+    root.setEnabled(false); // Foreground Export owns input.
+    check(host.contains(visible) && host.content(visible) == content && !window->isVisible() && !window->isEnabled(),
+          "Export hides and disables the open editor without destroying it");
+    const bool focused = root.openPluginWindow(101);
+    const bool openedWhileLocked = root.togglePluginWindow(103, true);
+    check(!focused && !openedWhileLocked && opened == 0 && !host.contains(unopened),
+          "editor show requests are refused before opening or focusing plug-in content");
+    if (openedWhileLocked)
+        host.close(unopened);
+    check(!host.openView(AdiRootComponent::pluginWindowKey(104), 104, makeEditor(), {}, false),
+          "the host itself refuses another plug-in editor during Export");
+    host.show(visible, true);
+    host.ownerMinimised(true);
+    host.ownerMinimised(false);
+    check(!window->isVisible() && !host.shown(visible) && !host.shown(hidden),
+          "visibility and owner restoration cannot reveal an editor during Export");
+
+    root.setEnabled(true);
+    check(host.contains(visible) && host.content(visible) == content && window->isEnabled() && window->isVisible() &&
+              host.shown(visible) && host.contains(hidden) && !host.shown(hidden),
+          "after Export the same visible editor returns and the user-hidden one stays hidden");
+    const auto openedBefore = opened;
+    check(root.openPluginWindow(103) && opened == openedBefore + 1 && host.contains(unopened),
+          "a fresh editor request works again after Export");
+}
 // D3: a plug-in's own window (Live 12 manual 23.3, 23.3.1.1, 41.4; N8, #391), with a fake opener in
 // the app's place: the wrench on plug-in devices only; a click opens the editor in a floating window
 // at its own size, never scaled, and a second closes it; one window at a time unless Ctrl/Cmd or
@@ -25602,6 +25666,30 @@ void automationMode(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-87: Alt writes off-grid linear points and Shift reduces the vertical change");
     check(root.command(AppCommands::Undo) && laneOf().data && laneOf().data->points == beforeFreehand,
           "SC-87: one Undo restores an existing envelope after a freehand stroke");
+    // SC-347: a stroke takes the grid key of every other Arrangement gesture, Alt (Cmd on the Mac,
+    // where Option is the curve key): with the grid off, holding it draws steps on the grid.
+#if JUCE_MAC
+    const juce::ModifierKeys strokeGridKey(juce::ModifierKeys::commandModifier);
+#else
+    const juce::ModifierKeys strokeGridKey(juce::ModifierKeys::altModifier);
+#endif
+    auto &strokeGrid = root.arrangement.geometry.grid;
+    const bool strokeGridWasOn = strokeGrid.snap;
+    strokeGrid.snap = false;
+    canvas.mouseDown(pressAt(canvas, freeBegin, strokeGridKey));
+    canvas.mouseDrag(dragAt(canvas, freeBegin, freeEnd, strokeGridKey));
+    canvas.mouseUp(dragAt(canvas, freeBegin, freeEnd, strokeGridKey));
+    strokeGrid.snap = strokeGridWasOn;
+    const auto strokeCell = root.arrangement.geometry.snap(rawBegin, false);
+    const auto *gridStroke = laneOf().data;
+    check(strokeCell != rawBegin && gridStroke != nullptr &&
+              std::ranges::any_of(gridStroke->points, [&](const auto &p) {
+                  return p.time == strokeCell && p.curve == 0;
+              }) &&
+              std::ranges::none_of(gridStroke->points, [&](const auto &p) { return p.time == rawBegin; }),
+          "SC-347: with the grid off, the grid key held draws a stepped stroke on the grid");
+    check(root.command(AppCommands::Undo) && laneOf().data && laneOf().data->points == beforeFreehand,
+          "SC-347: one Undo restores the envelope after the held-key stroke");
     root.command(AppCommands::DrawMode);
     root.arrangement.geometry.selection.track = 4;
     const auto trackMenu = root.arrangement.headerMenu();
@@ -30207,7 +30295,7 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     check(sampleEditorOpens && available(sampleEditorOpens->key) && panel.change(*sampleEditorOpens, "copy") &&
               settings.get(sampleEditorOpens->key) == "copy",
           "SC-213: the sample editor can be set to open a copy");
-    panel.defaults.onClick();
+    panel.restoreDefaults();
     check(recordFolder && settings.get(recordFolder->key) == recordFolder->defaultValue,
           "File & Folder Restore Defaults resets the recording folder");
     check(sampleEditor && sampleEditorOpens && settings.get(sampleEditor->key) == sampleEditor->defaultValue &&
@@ -30218,7 +30306,7 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     check(freezeTail && available(freezeTail->key) && panel.change(*freezeTail, 7.0) &&
               settings.get(freezeTail->key) == 7.0,
           "the freeze tail is editable on Devices");
-    panel.defaults.onClick();
+    panel.restoreDefaults();
     check(freezeTail && settings.get(freezeTail->key) == freezeTail->defaultValue,
           "Devices Restore Defaults resets the freeze tail");
     panel.showPage("Licenses & Updates");
@@ -31199,6 +31287,12 @@ void untitledProjects(const std::filesystem::path &dir) {
     check(nextUntitledProject(fresh) == file(dir / "projects" / "Untitled" / "Untitled.adi") &&
               std::filesystem::is_directory(dir / "projects" / "Untitled"),
           "with no projects folder chosen, the first Untitled reserves its own project folder");
+    // SC-100, ADR-0258 d7: unset, projects live in the user's documents; this suite's ADI_HOME passes none.
+    check(defaultProjectsFolder(fresh, file(dir / "Documents")) == file(dir / "Documents" / "ADI" / "Projects") &&
+              !std::filesystem::exists(dir / "Documents"),
+          "the default projects folder is ADI/Projects under the user's documents, not made until used");
+    check(defaultProjectsFolder(fresh, {}) == file(dir / "projects") && projectsFolder(fresh) == file(dir / "projects"),
+          "with no documents folder, as under ADI_HOME, projects stay beside the settings");
     const auto folder = dir / "untitled";
     std::string why;
     check(fresh.set("files.projectsFolder", media::pathUtf8(folder), {}, why), "the projects folder is chosen");
@@ -31292,6 +31386,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--audio-export-ui-only") {
         exportPage(commands, temp.path());
         std::printf("%d checks, %d failures (audio export UI)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--export-plugin-editors-only") {
+        pluginEditorsDuringExport(commands, temp.path());
+        std::printf("%d checks, %d failures (Export plug-in editors)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--appearance-settings-only") {
@@ -35098,8 +35197,26 @@ int main(int argc, char **argv) {
             check(button && settings.get(flag->key) == !wasOn && reread.get(flag->key) == !wasOn &&
                       button->getButtonText() == (wasOn ? "Off" : "On"),
                   "a switch applies at once and is written at once, with no OK button");
+            // SC-162: the button asks first; nothing changes until the answer is yes.
+            int asked = 0;
+            std::string askedPage;
+            std::function<void()> answerYes;
+            panel.onAskRestoreDefaults = [&](const std::string &page, std::function<void()> restore) {
+                ++asked;
+                askedPage = page;
+                answerYes = std::move(restore);
+            };
             panel.defaults.onClick();
-            check(settings.get(flag->key) == flag->defaultValue && button &&
+            check(asked == 1 && askedPage == panel.page() && answerYes && settings.get(flag->key) == !wasOn &&
+                      settings::AppSettings(appdata::App::Daw, settings.file()).get(flag->key) == !wasOn,
+                  "SC-162: Restore Defaults asks before it resets the page, and a question unanswered changes nothing");
+            answerYes = nullptr; // no: the question is dropped
+            check(settings.get(flag->key) == !wasOn, "SC-162: answering no leaves the page as it was");
+            panel.defaults.onClick();
+            if (answerYes)
+                answerYes();
+            panel.onAskRestoreDefaults = nullptr;
+            check(asked == 2 && settings.get(flag->key) == flag->defaultValue && button &&
                       button->getToggleState() == flag->defaultValue.get<bool>(),
                   "Restore Defaults puts the page back");
         } else
@@ -35174,7 +35291,7 @@ int main(int argc, char **argv) {
             std::string restoreReason;
             const bool kept = !toggle->defaultValue.get<bool>();
             settings.set(toggle->key, kept, {}, restoreReason);
-            panel.defaults.onClick();
+            panel.restoreDefaults();
             check(settings.get(toggle->key) == kept, "Restore Defaults preserves the value of a dimmed setting");
             settings.set(toggle->key, was, {}, restoreReason);
             settings.save(restoreReason);
@@ -35210,7 +35327,7 @@ int main(int argc, char **argv) {
                                settings.get(flag->key) == !initial &&
                                button->getButtonText() == (initial ? "Off" : "On");
             check(up && down && enter, "with the focus, either arrow or Enter switches a switch, at once");
-            panel.defaults.onClick();
+            panel.restoreDefaults();
         }
         if (auto *row = rowFor(ranged)) {
             auto *box = dynamic_cast<juce::Slider *>(row->control.get());
@@ -35297,6 +35414,7 @@ int main(int argc, char **argv) {
     trace("stripParamUndo", [&] { stripParamUndo(commands, temp.path()); });
     trace("deviceClipboard", [&] { deviceClipboard(commands, temp.path()); });
     trace("pluginWindows", [&] { pluginWindows(commands, settings, temp.path()); });
+    trace("pluginEditorsDuringExport", [&] { pluginEditorsDuringExport(commands, temp.path()); });
     trace("builtinPanelWithoutConfigure", [&] { builtinPanelWithoutConfigure(commands, temp.path()); });
     trace("pluginConfigureTouches", [&] { pluginConfigureTouches(commands, temp.path()); });
     trace("automationArm", [&] { automationArm(commands, temp.path()); });
