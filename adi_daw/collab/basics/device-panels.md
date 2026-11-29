@@ -10,6 +10,19 @@ The full Linux Debug headless run passed **385 of 385** with `ctest -LE performa
 
 The same source built the full ADI app and verification targets on Windows with MSVC Debug `/WX`, JUCE and Pd. [Windows verification](https://github.com/arieladi/Adi/actions/runs/46281994064)
 
+## OneShot
+
+**PR requested** · `basics/device-panels-chain` · [`eb0fe1cdb5`](https://github.com/arieladi/Adi/commit/eb0fe1cdb540a291024759cbe4c31b07816880f8)
+
+Classic and 1-Shot use the agreed card and open editor, including the actual waveform, trim and loop markers and the extended controls. Slice uses its existing panel.
+
+[Sheet 7](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/collab/window/design/proposals/devices-7.png)
+
+| Agreed sheet | Built panel |
+| --- | --- |
+| ![Approved oneshot](device-panels/oneshot-sheet.png) | ![Built oneshot](device-panels/oneshot.png) |
+| ![Approved oneshot-opened](device-panels/oneshot-opened-sheet.png) | ![Built oneshot-opened](device-panels/oneshot-opened.png) |
+
 ## ADI-Shaper
 
 **PR requested** · `basics/device-panels-chain` · [`a0393141f7`](https://github.com/arieladi/Adi/commit/a0393141f75d135275f69c3f3a6b12b24bab4fd9)
