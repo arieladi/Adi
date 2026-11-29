@@ -57,6 +57,11 @@ repository).
 | r2: mixer | `95e4e86bb`, `1dc0587bf` | `MixerPanel::placement`: the Mixer View's strips under the Session View's columns; the store read once, on the first frame; a check that says where the strips stand when it fails. | slot 7, ui (at `b18f527f9`, the log after them); validators passed | 3 of 4 passed; both allocation checks pass again. `adi_ui_shell_tests`: one FAIL, "the mixer strips stand under the Session View's columns, Main's under the scenes": the two track strips stood under their columns, Main had none. `adi_ui_document_tests` passed this time (its round 1 failures were the load). |
 | r2: Main | `3cef02cda` | The placed strips come from the project's tracks, Main among them (I took the missing strip for the lanes' rows leaving Main out). | slot 7, all; validators passed | core built; 307 of 314 passed. Failed, none touching this round (round 2 changes nothing in `adi_core`): `adi_agent_log_tests` (the three writer checks, main's, see "main alone"), `adi_link_playback_tests` (tempo checks, main's), `adi_scan_cache_tests` and `adi_ui_document_tests` (the load, as in round 1), and three new to this log: `adi_recording_commands_tests` ("prime recorded clip"), `adi_project_files_tests` ("a busy external writer refuses promptly"), `adi_app_control_tests` ("receive its WebSocket reply"); rerun alone below. ui built; 2 of 4: `adi_ui_document_tests` (slow plug-in loads, the load) and `adi_ui_shell_tests` with the same one FAIL: still no Main strip. The cause was the check, not the code: the check's song (`Store::create` in this suite) has no Main track at all. |
 | r2: test's Main | `16022c5a9` | The check's song gets its Main track (as a new song has one), so Main's strip under the scenes is really checked; a title drag in the Session mixer part moves nothing until the drop reads the placed boxes (Unfinished 3). | slot 7, all, core filter of the five suites above that are not main's, and `adi_session_view_tests` | core built; 5 of 6 passed: alone, `adi_recording_commands_tests`, `adi_project_files_tests`, `adi_app_control_tests` and `adi_scan_cache_tests` pass (their failures above were the load), and `adi_session_view_tests`. `adi_ui_document_tests` failed on one check, "opening yields to the owner between slow plug-in loads" (452 s; a timing check, failing in every run tonight under eight sessions, passing alone in round 1). ui built; 3 of 4 passed: **`adi_ui_shell_tests` passed whole, every Session View check with it**; `adi_ui_document_tests` the same one timing check. |
+| r3: start | `b70e3a0b3` | Round 3. `origin/main` has not moved since `411b3a5ca` (already merged), so no merge. | slot 7, **"all", unfiltered**; five validators passed | core built; 309 of 314 passed. Failed: `adi_agent_log_tests` (the three writer checks, main's), `adi_library_tests` (timeout at 121 s, main's), `adi_scan_cache_tests` ("cancellation reaps the child", 304 s: load), `adi_ui_document_tests` (slow plug-in loads: load), and new to this log `adi_acceptance_wts01` (2a: "the input came faster than it could be written, and the take was stopped": the recorder's disk writer fell behind under eight sessions; nothing of this chain records). ui built; **4 of 4 passed**. |
+| r3: drop | `d75a4eac8` | `MixerPanel::trackDropAt` reads the placed strips (Unfinished 3 of round 2): a title drag in the Session mixer moves the track. | with the next row | |
+| r3: capture | `7c3c66d27` | Capture and Insert Scene in the window (Unfinished 1 of round 2); the shell checks for the drop and the capture. | with the next rows | |
+| r3: pie | `738283198` | The Track Status pie follows the loop's position (gaps note W3; Unfinished 5 of round 2). | with the next row | |
+| r3: double-click | `2fcbd28ca` | A double-click on an empty MIDI slot inserts a MIDI clip there (gaps note G4). | slot 7, "all", core filter `adi_session_view_tests\|adi_acceptance_wts01\|adi_scan_cache_tests\|adi_ui_document_tests\|adi_session` (11 suites); validators passed | core built; 9 of 11 passed, `adi_session_view_tests` (the pie's checks) and every `adi_session*` suite and `adi_scan_cache_tests` among them. Failed: `adi_acceptance_wts01` (2a, the same recorder overrun, and 6a, which measures the gain over that cut-short take) and `adi_ui_document_tests` ("first save names the active project", load as in round 1). ui built; 3 of 4 passed: **`adi_ui_shell_tests` passed whole** (the drop, the capture, the pie and the double-click checks with it); `adi_ui_document_tests` the slow plug-in loads timing check. |
 
 
 ## What was built
@@ -158,7 +163,48 @@ selection in view.
   launcher and makes no step; the launcher's status frame reaches the view; the mixer strips under the
   columns and Main's under the scenes; back in the Arrangement everything where it was.
 
+**Round 3:**
+
+- **A title drag in the Session mixer** (`ui_mixer.cpp`, `MixerPanel::trackDropAt`): each row's strip is
+  read from `placement` when another view stands the strips, so a drop lands before or after the track
+  whose column it is over, into a group on a group title's middle, at the foot past the last track, as in
+  the Mixer View. The sheet's 2 px gap between two columns belongs to the column on its left; the drop
+  line fills the gap (`TitleDrop::width` outlines a group's title at its placed width). The guard of
+  round 2 is gone. `trackDropAt` and `TitleDrop` are public, for the checks.
+- **Capture and Insert Scene** (Ctrl+Shift+I, `captureAndInsertScene` in `ui_shell_session.cpp`): the
+  root reads the launcher's status (once more when the tracks grew), takes the launcher's
+  `publication` (the Session's realised applied sequence and the journal head) and the incarnation,
+  prepares with `engine::prepareCaptureAndInsertScene` below the selected scene, and commits through the
+  OpSubmitter (one step of Undo, "Capture and Insert Scene") with the launcher's `commitCapture`
+  (`engine::commitCaptureAndInsertScene` with the Session: the playing clips move to their copies
+  without a retrigger); unset, the edit lands alone. The new scene is selected. Refusals in the Status
+  Bar: no engine; nothing playing in the Session View; the engine has a change still to take. The
+  application (`ui_main.cpp`) gives both doors.
+- **The pie** (`TrackLive::sourceTick`, `loopStartTick`, `loopFraction()`): sweeps clockwise from the top
+  as far as the loop has played; 0 before the loop's start; a clip that does not loop keeps the sheet's
+  fixed 250 degrees.
+- **A double-click on an empty slot of a MIDI track** (`SessionViewPanel::doubleClick`): selects it and
+  runs Insert MIDI Clip there (one bar). On an audio track's empty slot, a clip or a Stop square: nothing.
+  A new Session MIDI clip is one bar of the song's first meter (`context.barTicks`, from the
+  arrangement's meters), no longer always 4/4.
+- **The checks**: `session_view_shell_fixture.hpp` (the drop places at the gap and past the last column; a
+  real title drag of Keys onto Bass's right half moves Keys after Bass, the columns follow, Undo; the
+  capture refused without the publication and with a stale one, then a copy of the playing clip in a new
+  scene below the selected one, the new scene selected, one step of Undo, Undo); `test_session_view.cpp`
+  (the loop position and fraction); `session_view_window_fixture.hpp` (the pie changes with the position
+  and nothing else; the double-click cases).
+
 ## Decisions taken (and why)
+
+- **Round 3: the head of the publication is the journal's head now.** The Session keeps no head of its
+  own; it realises the project's applied batches in order, so when its realised sequence is the
+  project's (which the preparation checks) the graph is the song at the journal's present head. When the
+  engine still has a change to take, the preparation refuses and the Status Bar says to wait.
+- **Round 3: the capture's refusals in plain words**, matched from the engine's reasons (a reason not
+  matched is shown as the engine gives it), so nothing technical reaches the Status Bar for the two
+  common cases.
+- **Round 3: the gap between columns is the left column's for a drop.** Some column must own it; the
+  left one gives "after this track" there, the same drop the right one's left half gives.
 
 - **The layout is its own drawing-free class in `adi_core`**, beside the model, so every measure is checked
   on every platform without JUCE, and the panel only paints what it says.
@@ -204,33 +250,38 @@ the shell checks). Linux and macOS not run (no CI tonight).
 
 ## Unfinished
 
-1. **Capture and Insert Scene in the window**: `prepareCaptureAndInsertScene` needs the launcher's
-   publication sequence and head (`SceneCaptureSnapshot`); the application should hand them over beside
-   `sessionLauncher`. Until then the Status Bar says it is not wired.
+1. Done in round 3 (Capture and Insert Scene). Not proved: the application's `commitCapture` with a real
+   engine Session (the handover); the engine's own suite `adi_capture_scene_tests` proves the helper,
+   the shell check proves the window's path without the engine.
 2. **The name editor** (Ctrl+R, a double-click) and **Session Record into a slot**: their looks are not on
    the sheet (held log, items 19 and 33 to 38); the outcome says so in the Status Bar.
-3. **Dragging a title in the Session View's mixer part**: `MixerPanel::trackDropAt` still reckons the
-   Mixer View's 95 px columns side by side, so with `placement` set a title drag there now previews and
-   moves nothing (guarded in `MixerStrip::mouseDrag`/`mouseUp`). Live moves the track: the drop should
-   read the placed boxes (a small change in `ui_mixer.cpp`), with a check.
-4. Rubber band, drags of clips and scenes, double-clicks, context menus: the commands exist (`rubberBand`,
+3. Done in round 3 (the title drop in the Session mixer).
+4. Rubber band, drags of clips and scenes, context menus: the commands exist (`rubberBand`,
    `dropSlots`, `dropScenes`, `recolour`, `renameTo`); their looks are on the sheet's list and not drawn.
-5. The pie's play position (the gaps note, W3): `TrackLive` keeps no `sourceTick`; drawn at the sheet's
-   fixed angle.
+   Of the double-clicks, round 3 built the empty MIDI slot's (G4); **a clip's double-click** (G3: Live
+   opens it in the Clip View) is not built: the Clip View follows the Arrangement's selected clip
+   (`chosenClip` in `ui_shell.cpp`, a clip span on a track's lane), and a Session clip has no lane; the
+   Clip View needs a way to show a clip by id first (gaps note W5, G2).
+5. Done in round 3 (the pie). A one-shot's time left (`remainingSamples`) is carried but not drawn: Live
+   shows it as text; the reading is owed (gaps note M6).
 6. **The main view is not saved** with the window's state: a song opens in the Arrangement. Live saves the
    view with the Set. Saving it is a `WindowState` field (`window_state.hpp`, its JSON), left for when the
    storage is active; see "For the director", L.
 7. The Control Bar's quantization item still reads "Unavailable until Session View can launch clips"; it
    should become the same Global Quantization chooser as the strip's once a saved song can hold a Session.
+   Round 3 looked: the Arrangement's frame may not read the store (the shell's "generation-change frame
+   allocates zero" check), and the setting is not in the engine's snapshot; it needs
+   `launchQuantization` in the snapshot (engine side) before the bar can show it in the Arrangement.
 8. Linux and macOS have not built round 2 (no CI tonight): it was written for `-Wconversion`, `-Wshadow`
    and `-Wsign-conversion` (no local named after a member function, casts spelled), unproved there.
 
 ## Next round
 
-Start with: an unfiltered "all" on the head (slot 7); then Unfinished 3 (the title drop from the placed
-strips, with a check in `session_view_shell_fixture.hpp`) and 1 (Capture and Insert Scene: the
-application hands the launcher's publication sequence and head beside `sessionLauncher`); then merge
-`origin/main` again if it moved.
+Start with: an unfiltered "all" on the head of `local/session-window-r3` (slot 7); merge `origin/main`
+if it moved. Then, of what needs no new look: the Clip View showing a Session clip by id (for a slot's
+selection and its double-click, gaps note G2, G3); the Control Bar's Launch Quantization once the
+snapshot carries the setting (Unfinished 7, an engine field first: write "Reserve" if it needs a
+schema change).
 
 ## Reserve
 
@@ -271,3 +322,13 @@ M. **A scrolled track's strip**: a track partly scrolled under the returns shows
    is wholly in view (Live clips it). Reply "M yes" or "M clip it as Live".
 N. **Switching to the Session View closes a docked Mix View** (both take the same place; Live has no Mix
    View). Reply "N yes" or "N refuse instead".
+O. **(Round 3) A title dropped on the 2 px gap between two Session columns** goes after the left track (the
+   same place as the right track's left half); the drop line fills the gap. Reply "O yes".
+P. **(Round 3) Capture and Insert Scene selects the new scene** (as Insert Scene does in Live, as far as
+   known; a reading is owed), and refuses with a word in the Status Bar when nothing plays in the Session
+   View. Reply "P yes" or Live's reading.
+Q. **(Round 3) The pie**: it fills clockwise from twelve o'clock as the loop plays; a clip that does not
+   loop keeps the sheet's drawing until Live's one-shot display is read. Reply "Q yes" or Live's reading.
+R. **(Round 3) A double-clicked empty MIDI slot** gets a one-bar clip in the song's first meter, looped
+   (Live's, as far as known: one bar; the length is a reading owed, gaps note G4). Reply "R yes" or the
+   length.
