@@ -21240,6 +21240,30 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
     refuse = "This VST3 has no editor";
     check(!root.togglePluginWindow(3, false) && root.error() == refuse && !host.contains(key3),
           "an opener's refusal reaches the Status Bar, and no window opens");
+    refuse.clear();
+    check(root.openPluginWindow(3), "ADR-0269 d8: open a hosted editor for keyboard isolation");
+    OpRequest rename;
+    rename.opType = "project.setName";
+    rename.payload = {{"name", "Plug-in keyboard isolation"}};
+    check(document->ops().submit(std::move(rename)).ok && document->synchronise(),
+          "ADR-0269 d8: the project has an undoable edit while the hosted editor is open");
+    const auto undoStep = document->ops().nextUndo();
+    auto *editorWindow = host.window(key3);
+    auto *editorKeys = dynamic_cast<juce::KeyListener *>(editorWindow);
+    const juce::KeyPress undo('z', juce::ModifierKeys::commandModifier, 0);
+    const bool editorConsumedUndo = editorKeys != nullptr && editorKeys->keyPressed(undo, editorWindow);
+    const auto afterEditorKey = document->ops().nextUndo();
+    check(editorConsumedUndo && undoStep && afterEditorKey && undoStep->txnId == afterEditorKey->txnId,
+          "ADR-0269 d8: the hosted editor's unhandled Ctrl/Cmd+Z never undoes the project's edit");
+    if (undoStep && afterEditorKey && undoStep->txnId == afterEditorKey->txnId) {
+        const auto afterProjectKey = [&] {
+            check(root.keyPressed(undo), "ADR-0269 d8: Ctrl/Cmd+Z in the project still invokes Undo");
+            return document->ops().nextRedo();
+        }();
+        check(afterProjectKey && undoStep->txnId == afterProjectKey->txnId,
+              "ADR-0269 d8: the same shortcut from the project undoes its edit");
+    }
+    host.closeAll(false);
     commands.detach(root);
     root.pluginHost = nullptr;
     document->release();

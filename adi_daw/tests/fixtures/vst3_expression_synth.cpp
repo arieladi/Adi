@@ -119,6 +119,7 @@ constexpr ParamID kDrive = 4000, kGestureTrigger = 4001, kDeferredEcho = 4002;
 constexpr ParamID kPresetTrigger = 4003, kPatch = 4004, kDeferredRestart = 4005;   // ADR-0142
 constexpr ParamID kSlowBlock = 4006;   // ADR-0089 d4: this process call stays 300 ms
 constexpr ParamID kRefuseBlock = 4007; // ADR-0207: this process call fails, once
+constexpr ParamID kSilentPatch = 4008; // ADR-0269 d8: an opaque editor change with no notification
 constexpr int32 kExtraParams = 8;
 constexpr auto kSlowBlockFor = std::chrono::milliseconds(300);
 
@@ -482,6 +483,10 @@ public:
                 hasPendingEcho_ = true;
                 if (handler_ != nullptr) handler_->performEdit(kDrive, v);
             }
+            return kResultOk;
+        }
+        if (id == kSilentPatch) {
+            patch_ = static_cast<int32>(std::lround(std::clamp(v, 0.0, 1.0) * 127.0));
             return kResultOk;
         }
         if (id == kPresetTrigger && v > 0.5) {
