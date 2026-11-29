@@ -6,10 +6,9 @@ knows nothing of the audit. A prompt is in force only once he has pasted it; `co
 were. ADR-0273 and ADR-0274 are on the branch `win/adr-0273` until they land; every other entry named is
 in `adi_daw/docs/DECISIONS.md` on main.
 
-Prompts 1 and 2 go to the same session. Prompt 6a holds one choice of the director's, marked before its
-block. Prompts 6a and 6b wait for his answer on the chains of new work, prompt 10 for his answer on the
-button after an export, and the second point of prompt 8 for his answer on Shift (all asked on
-29 November, ADR-0274 d18).
+Prompts 1 and 2 go to the same session. The director answered the audit's choices the same evening (ADR-0275): prompts 6a, 6b, 8 and 10
+are written to his answers and wait for nothing. Prompt 6a keeps one choice of his, marked before
+its block. Prompt 15 waits for the stack `land/basics-1129d` to be on main.
 
 ---
 
@@ -265,11 +264,10 @@ fade sheets.
    "applied while playing" and "written into the audio" (a fade is always applied while playing; writing
    is a separate command that keeps the original, d4), and a setting that changes what Shift does. The
    redrawn sheets come with #850. Follow ADR-0273.
-2. Shift is not confirmed (ADR-0273 d21). He answered that Shift always means graded by the clips' place
-   in time, then asked "what we decided in the end?" and gave no letter after the explanation. Build the
-   plain drag (the same fade on every selected clip), the right-click ready fades and Set Fades first.
-   Build graded Shift behind one function so it can be changed in one place, and do not land it before
-   win says the director confirmed it.
+2. Shift is confirmed (ADR-0275 d2, his answer of 29 November): a plain drag gives every selected clip
+   the same fade, and Shift always means graded by the clips' place in time. The other relations are
+   chosen in the menu. He was told a setting for Shift is possible and has not taken it; keep graded
+   Shift behind one function so that such a setting could be added in one place.
 3. Some rules in your prompt were the lead's readings of his panel, not his letters (ADR-0273 d20): the
    count of clips shown while dragging with Escape to cancel, the message where no audio lies beyond an
    edge, and the badge on a clip with an edited curve. Build them, but keep each separable, and mark them
@@ -305,19 +303,20 @@ Say in the log which of the four are done, and hand each result to the seat name
 the register row SC-478, the stretcher seat for the renders). One push per finished reading.
 ```
 
-## 10. For the Claude window seat (the Export page): "Show in folder" is not confirmed
+## 10. For the Claude window seat (the Export page): the button after an export shows the file in ADI's Browser
 
 ```text
-One note on the Export page you are building (basics/export-page-chain). "One Show in folder, in the
-Status Bar's line" is the lead's reading of the director's words, not confirmed (ADR-0273 d21). His
-words were: "if there is shown in browser i think we then don't need the shown in folder no need twice
-the same". He may have meant showing the exported file in ADI's own Browser. He was asked and has not
-answered that point.
+One change on the Export page you are building (basics/export-page-chain). The director answered on
+29 November (ADR-0275 d3, which amends ADR-0273 d10): after an export, the one button shows the file in
+ADI's own Browser. There is no "Show in folder" button. His words of 28 November read that way from the
+start: "if there is shown in browser i think we then don't need the shown in folder no need twice the
+same".
 
-Keep the one button in the Status Bar as you built it, but put its action behind one function so that it
-can become "Show in Browser" without touching the page. Write in your log, under "For the director", the
-one question: "After an export, should the button show the file in the system's folder, or in ADI's
-Browser?". Everything else in sheet 1 and sheet 2 stands (ADR-0273 d10).
+What to do: the button in the Status Bar's line becomes "Show in Browser". It opens ADI's Browser at the
+exported file's folder with the file selected (several files: the folder, with the first selected). The
+Done state's note on the page says the same. The system's folder is reached from the Browser's own
+right-click, as Live's Browser offers it; if ADI's Browser lacks that command, say so in your log under
+"For win" and do not build it here. Everything else in sheets 1 and 2 stands.
 
 Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
 ```

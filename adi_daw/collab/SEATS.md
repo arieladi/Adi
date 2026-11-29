@@ -81,11 +81,11 @@ or job nobody continues).
 | The real-window script (ADR-0257 d11; SC-P5; WTS-05, WTS-06, CTL-09) | Was to start on a seat of its own the day the hold ended (26 Nov); never started; nothing of it is on main | A new session, "Real-window script", on `seats/uiscript-chain` with `seats/uiscript-log` (prompt 16) |
 | `held/agent-chain` | Published by the lead's own session on 28 Nov; the Codex seat that owned the agent work was stood down for it and has since been given the Foundry | Hand it back to "Follow ADI agent chain", or name another seat; the director chooses whether it comes before or after Foundry D1 (prompt 6a) |
 | `held/server-chain` | Published by the lead's own session on 28 Nov; the Codex server seat was stood down for it and given nothing since | Hand it back to the server seat (prompt 6b) |
-| `held/session-window-chain` | The Session View window, held; its log asked the director whether F3 opens the Session View, which is ruled; win struck the question on 29 Nov | Whether it lands with the gathered chains was put to the director on 29 Nov; then a window seat is named for it |
+| `held/session-window-chain` | The Session View window, held; its log asked the director whether F3 opens the Session View, which is ruled; win struck the question on 29 Nov | It lands behind the basics after a full check (ADR-0275 d13); a window seat is named for what it still lacks, after the sheet is redrawn |
 | `basics/midi-chain` | See MIDI loop recording above | Taken over by the recording session (prompt 2) |
 | `basics/project-chain` | SC-100 (Documents) and SC-162, proved on Windows, not landed | Put it in the lead's next landing stack, or name a session |
-| `held/suite-s2-chain` | Track S, wave S2, built ahead of its wave | Put to the director on 29 Nov with the other chains of new work |
-| `held/engine-chain`, `held/mixview-chain`, `held/window-chain` | The three seats' branches that waited for the hold's end, gathered on 28 Nov. ADR-0258 d20 says such branches land in win's stacks, a basics branch ahead of them; win had held them back on 28 Nov as a caution of its own | Win lands them one at a time, each after a full check. Whether the four chains of new work (Session View's window, the agent, the plug-in server, the suite's second wave) land with them or stay parked was put to the director on 29 Nov |
+| `held/suite-s2-chain` | Track S, wave S2, built ahead of its wave | Lands behind the basics after a full check (ADR-0275 d13); win's landing |
+| `held/engine-chain`, `held/mixview-chain`, `held/window-chain` | The three seats' branches that waited for the hold's end, gathered on 28 Nov. ADR-0258 d20 says such branches land in win's stacks, a basics branch ahead of them; win had held them back on 28 Nov as a caution of its own | Win lands them one at a time, each after a full check. The director answered on 29 Nov that all seven gathered chains land, the four of new work included (ADR-0275 d13) |
 | `basics/automation-chain`, `basics/clips-chain` | Nothing left to build without answers. The clips queue waited on format reservations: TM-WT-02's minor is reserved (1.30); the others are listed in `collab/RESERVATIONS.md`. Both logs hold readings owed in Live and a few small questions | Not orphans: the readings go to the Ableton session, the questions to the director in win's next round |
 
 ## 3. Chains that no longer fit main
@@ -98,3 +98,9 @@ chains and the export-safety follow-ups, which fit together).
 | `basics/device-chain`, `basics/browser-chain`, `basics/plugins-chain`, `basics/test-chain-2` | main, in the window's shared files (`ui_shell`, `ui_main`, `project_document`, the keymap fixtures) | the integrator (prompt 14) |
 | `basics/export-page-chain` | the export-safety follow-ups, in eleven places of the Export page's code | the Claude window seat, after `land/basics-1129d` is on main (prompt 15) |
 | `basics/takes-chain` | not checked: it is corrected first (prompt 1) | the recording session |
+
+## 4. Outside this repository
+
+| What | Where | Since |
+|---|---|---|
+| The source of the director's own plug-ins (the suite's EQ, limiter, clipper and spectral suppressor, and one synthesizer on hold) | a private repository of its own (ADR-0275 d14). The sessions that build those plug-ins commit and push there; nothing of it is added to this repository | 29 November 2026 |

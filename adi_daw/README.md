@@ -5,6 +5,9 @@ project format — combining Ableton Live's device model and screen layout with
 Cubase's arrangement, editing and mixing depth, and an AI agent that can only act
 through the same undoable operations a human uses.
 
+In one sentence (ADR-0275 d12): **a DAW whose entire project state is understandable and
+editable by both humans and machines, without giving either one a hidden mutation path.**
+
 **Status:** format specified, reference implementation building.
 **15554 checks across 188 suites**, green on 7 ABIs. Nothing is frozen.
 **Language:** C++ with JUCE (ADR-0014) · **Licence:** AGPLv3, all of it (ADR-0203 d25, the
