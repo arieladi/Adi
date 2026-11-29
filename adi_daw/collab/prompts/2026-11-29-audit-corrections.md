@@ -6,7 +6,7 @@ knows nothing of the audit. A prompt is in force only once he has pasted it; `co
 were. ADR-0273 and ADR-0274 are on the branch `win/adr-0273` until they land; every other entry named is
 in `adi_daw/docs/DECISIONS.md` on main.
 
-Prompts 1 and 2 go to the same session. The director answered the audit's choices the same evening (ADR-0275): prompts 6a, 6b, 8 and 10
+Prompts 1 and 2 go to the same session. The director answered the audit's choices the same evening (ADR-0275, ADR-0276): prompts 6a, 6b, 8 and 10
 are written to his answers and wait for nothing. Prompt 6a keeps one choice of his, marked before
 its block. Prompt 15 waits for the stack `land/basics-1129d` to be on main.
 
@@ -264,10 +264,11 @@ fade sheets.
    "applied while playing" and "written into the audio" (a fade is always applied while playing; writing
    is a separate command that keeps the original, d4), and a setting that changes what Shift does. The
    redrawn sheets come with #850. Follow ADR-0273.
-2. Shift is confirmed (ADR-0275 d2, his answer of 29 November): a plain drag gives every selected clip
-   the same fade, and Shift always means graded by the clips' place in time. The other relations are
-   chosen in the menu. He was told a setting for Shift is possible and has not taken it; keep graded
-   Shift behind one function so that such a setting could be added in one place.
+2. Shift is settled (ADR-0276 d2, his answer of 29 November): a plain drag gives every selected clip
+   the same fade. What Shift does is a setting. Out of the box it means graded by the clips' place in
+   time; the setting can give Shift one of the other relations instead (the same share of each clip,
+   to the pointer, to the next clip). All relations stay in the menu whatever the setting says. Ask
+   win, under "For win" in your log, for the setting's name before you add it to the registry.
 3. Some rules in your prompt were the lead's readings of his panel, not his letters (ADR-0273 d20): the
    count of clips shown while dragging with Escape to cancel, the message where no audio lies beyond an
    edge, and the badge on a clip with an edited curve. Build them, but keep each separable, and mark them
