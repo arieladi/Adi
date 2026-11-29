@@ -36,6 +36,16 @@ Kept the active libc++ build at `/tmp/l20` (6.9 GiB), its warm cache at `/worksp
 
 ## Results
 
+### 29 November 2026, 11:29 IST — libcxx/seats/stretcher-chain `e0a9ffc28c14af2f0caa5ad7c3e749766f93ca0b`
+
+The strict Linux Clang 20 and libc++ headless build succeeded. The first full `ctest -LE performance` run passed 364 of 365 suites. Link Playback failed in the existing authored restore setup at `adi_daw/tests/test_link_playback.cpp:2345–2348`, then passed both its targeted authored restore invocation and the complete isolated Link Playback suite. The exact same binaries passed all 365 suites on a full serial rerun.
+
+JUCE Debug built and linked libc++ and libc++abi. All three offscreen window suites passed.
+
+**PR requested** at `e0a9ffc28c14af2f0caa5ad7c3e749766f93ca0b` for the two-line BPM conversion fix. The affected assertions are unchanged on the newer Stretcher source tip `914d4dac`.
+
+The exact corrected `test_clip_playback.cpp` passed strict Clang 20 Apple Silicon macOS 14 syntax with the macOS 26.1 SDK, and strict Linux GCC/libstdc++ syntax. Both assertions compare the result to the documented zero BPM sentinel.
+
 ### 29 November 2026, 10:37 IST — seats/stretcher-chain `d360c87b8f26817fc14d726b4d7f82a0bd2f5a82`
 
 The strict headless Linux build compiled the Warp cache code and stopped at `adi_daw/tests/test_clip_playback.cpp:849:34` and `:850:34`. Both `!fixedBpmForInterval(...)` expressions implicitly convert a `double` to `bool` under `-Wfloat-conversion`. Comparing the return values with `0.0` keeps the test's existing meaning. Both interval APIs return zero when the requested interval has no fixed BPM.
