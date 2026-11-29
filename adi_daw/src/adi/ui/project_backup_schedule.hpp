@@ -2,6 +2,7 @@
 #pragma once
 
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <sqlite3.h>
 
 #include <chrono>
 #include <cstdint>
@@ -52,14 +53,11 @@ private:
 // The revision of the open project on its owner's connection. A selection, Play or Stop writes to the project
 // too (the session state, ephemeral transport entries), but changes none of these, so listening and clicking
 // start no new backup: ten kept copies of one unchanged song would push the distinct ones out.
+// PROOF ONLY, never to land: the revision as the window computed it before N3's fix
+// (every change on the connection plus the data version).
 [[nodiscard]] inline Schedule::Revision revisionOf(SQLite::Database &db) {
-    SQLite::Statement read(db, "SELECT (SELECT COALESCE(MAX(seq),0) FROM ops WHERE tags<>'ephemeral'),"
-                               "(SELECT COALESCE(MAX(head_seq),0) FROM op_branches WHERE is_current=1)");
     Schedule::Revision revision;
-    if (read.executeStep()) {
-        revision.journal = read.getColumn(0).getInt64();
-        revision.head = read.getColumn(1).getInt64();
-    }
+    revision.journal = static_cast<std::int64_t>(sqlite3_total_changes64(db.getHandle()));
     revision.dataVersion = db.execAndGet("PRAGMA data_version").getInt64();
     return revision;
 }
