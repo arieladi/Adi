@@ -406,13 +406,13 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
                         if (edge.bus != engine::Bus::Main || edge.kind == "send" || !members.contains(from) ||
                             !members.contains(to) || !forwarded[from])
                             continue;
-                        const auto *source = to == id
+                        const auto *targetSource = to == id
                                                  ? &stream.source
                                                  : static_cast<const engine::OfflineSourceInfo *>(nullptr);
                         for (const auto &contributor : stream.contributors)
                             if (contributor.track == to)
-                                source = &contributor;
-                        if (!source || source->prefixDevices.empty())
+                                targetSource = &contributor;
+                        if (!targetSource || targetSource->prefixDevices.empty())
                             forwarded[to] = true;
                     }
                 if (forwarded[id])
