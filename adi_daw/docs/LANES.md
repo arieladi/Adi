@@ -16,11 +16,11 @@ milestones win (BUILD-BRIEF §6.0).
 
 | Lane | Account and session | Owns | Never |
 |---|---|---|---|
-| **win** (this one) | Claude, the "ADI Suite Project" session on the director's lead PC | coordination: ADRs, FEATURES, the Master Reference, reviews and merges of every PR, the README count, the collab tables, the drone's missions, measurements against Live and the measurement harness (MX-33; `src/adi/measure/**` with the engine), the Windows build the director opens | engine or UI code of its own beyond small fixes and one-hunk merge conflicts; it reviews |
+| **win** (this one) | Claude, the "ADI Suite Project" session on the director's lead PC | coordination: ADRs, FEATURES, the Master Reference (last rebuilt on 1 and 2 November; whether win rebuilds it or the repository's texts replace it waits for the director's word, a row of `docs/DEFERRED.md`), reviews and merges of every PR, the README count, the collab tables, the drone's missions, measurements against Live and the measurement harness (MX-33; `src/adi/measure/**` with the engine), the Windows build the director opens | engine or UI code of its own beyond small fixes and one-hunk merge conflicts; it reviews |
 | **engine** | Claude Max or Codex, its own session ("ADI engine lane") | the graph, the hosts, the format and export code: `src/adi/engine/**`, `src/adi/*.cpp` store and ops, `src/juce/*host*`, `src/juce/play*`, `src/juce/device_model*`, `docs/format/**`; `src/adi/sync/**` (MIDI clock and timecode decoding, the clock-out scheduler), the engine's MIDI queues and the Track tap, `src/adi/surfaces/**` (codecs, the resolver, profiles), `src/adi/measure/**` (with win), `src/juce/net_*` (the one network stack), `src/adi/collab/**` (P2), and `src/juce/pd_patch_host.*` with the patch device's dispatch; **first the window's needs table (ADR-0210 d2)**, then the milestones of `docs/PLAN.md` §2 in order; queue §3. **On loan while the devices seat is silent (XC-46, from 5 November):** `src/adi/dsp/loudness` and `src/adi/dsp/limiter` (the line in the devices row) | ADR numbers (asks win), `docs/FEATURES.md`, the README count, the Master Reference, the UI, the device tier, `plugins/`, `src/adi/control/**` and `tools/adi-mcp` (the control seat's) |
 | **window** (ADR-0208) | a Claude work seat of its own ("ADI window lane") | the window: `src/adi/ui/**`, `src/juce/ui_*`, `src/juce/app*`, their tests, `docs/STEP-7-PLAN.md`, `docs/UI-ARCHITECTURE.md`, `collab/window.md` and its needs table; `src/juce/app_midi_ports.*` (the one MIDI port host, on JUCE's UMP API; the Windows MIDI Services backend stays off until SRF-16), `src/juce/app_control.*`, `src/juce/app_surfaces.*`, `src/juce/ui_control.*` (the one component model for tests and the API); the Mix View (ADR-0209 d11: the shell, STACK as the director answered Q-B, and the ★ Reference at P1); queue §3b | the engine, the device tier, `plugins/`, ADR numbers; **waiting** (ADR-0210 d3) |
 | **devices** (ADR-0208) | a Codex work seat of its own ("ADI devices lane"), re-seated with the prompt of 5 November (XC-46: it had not logged since 28 October) | Live's devices as ADI's built-ins: `pd/**`, `src/adi/dsp/**`, `src/adi/pd_builtins/**`, `cmake/devices/**`, their tests; `src/juce/pd_*`: the Pd runtime (`pd_engine.*`, `pd_device.*`, `pd_declarations.*`, `pd_loader_fix.cmake`) and the zero-delay adapter; the engine owns `pd_patch_host.*` and dispatch; queue §4b. **On loan while the devices seat is silent (XC-46, from 5 November):** `src/adi/dsp/loudness` and `src/adi/dsp/limiter` are the engine seat's, and the Pd safety overlays (DEV-09) go to the seat that is running; the loan ends the day the devices seat logs again, and win strikes this line then | the graph, the UI, `plugins/`, ADR numbers |
-| **clones** | Codex Pro, the director's own programmer and reverse-engineer session | the director's plug-ins, built from measurements as ordinary VST3 and CLAP plug-ins under his names. Nothing in ADI waits for them and no slot is reserved; when he declares them all finished and sends his list, their source becomes one unified built-in feature, designed then (the ruling of 5 November); the FilmCraft contribution; then the reference reading | everything outside `plugins/`; ADR numbers |
+| **clones** | Codex Pro, the director's own programmer and reverse-engineer session | the director's plug-ins, built from measurements as ordinary VST3 and CLAP plug-ins under his names. Nothing in ADI waits for them and no slot is reserved; ~~when he declares them all finished and sends his list, their source becomes one unified built-in feature, designed then (the ruling of 5 November)~~ his list came in on 12 November, and the Mix View seat builds the unified feature from their source (ADR-0236 d1, d3); ~~the FilmCraft contribution~~ (cancelled, ADR-0234); then the reference reading | everything outside `plugins/`; ADR numbers |
 | **control** (Track C; Q-C, answered (a) on 5 November: now, on a seat of its own) | a work seat of its own ("ADI control seat", Claude or Codex), in parallel with the lanes | the control core: `src/adi/control/**`, `tools/adi-mcp/**`, their tests, `collab/control.md`; `src/juce/app_control.*` (the app host, named in Q-C's answer) as a PR of its own that the window lane reads before win merges, since `src/juce/app*` is the window's ground; the window's test kit with the window (the WTS rows of Track C); queue §3c | the UI beyond that one file pair (`src/juce/ui_control.*` and the Clients page are the window's), the engine's graph and store, the device tier, `plugins/`, ADR numbers, the registry rows and the `third_party` pins (win's, proposed in its PR); **the director's desktop** (never ADI.exe there) |
 | **mixview** (ADR-0236) | Codex Pro, a local session of its own on the director's PC ("ADI Mix View seat"), because his plug-in source and research exist only there | the Mix View end to end: the unified built-in feature made from his plug-ins (ADR-0212), its device-area tabs, the Mix View window, the control methods the Mix View needs, and the standalones; branches `mixview/…`, log `collab/mixview.md` on `mixview/log`; where an item touches another lane's paths it says so in its log and the two seats coordinate | ADiJ (ADR-0235); his private research or reference observations in public sources or tests (his roadmap's research-preservation rule); merging its own PR |
 | **measurement seat** (G-1, answered 5 November) | the director himself, with a Claude session on the second Windows machine (Live 12.4), from Sunday 9 November; his brief is in his private `Live12-readings` folder | the Live 12 readings through `tools/measure/**` and the interaction logger, each delivered as a dated record labelled with the Live build; factory-default readings from a fresh profile only (an existing account's settings are not defaults); win relays records into AWAITING and the parity rows (the relay rule, MX-33) | ADI.exe on his desktop; a reading from the manual, a palette or memory called measured |
@@ -28,6 +28,9 @@ milestones win (BUILD-BRIEF §6.0).
 | **Stream Deck seat** (P2) | a seat named when the surfaces start | `adi_daw/tools/streamdeck/**` | everything else; ADR numbers |
 
 The drone (a local LLM) keeps summarising files and manuals; win feeds it.
+
+**Who holds what today** (each session, its branch and its log, the published branches without an owner
+among them) is kept in one table, `collab/SEATS.md`, updated with each paste.
 
 ## 2. Rules that keep the lanes apart (all existing rules, collected)
 
@@ -77,8 +80,9 @@ Standing prompt: `collab/prompts/2026-11-01-engine-lane.md` (the Codex seat's is
 2. **ADR-0209's engine part, ruled 1 November (§10):** at P1, with the needs above, `tracks.role`
    with `reference` and its op, and the exclusive reference route on the cue path (N23); at P2,
    after the first-window gate, the other roles, the Quick Kick's routing half (a compensated
-   sidechain from the chosen tap, Pre FX by default; what the button engages waits for the
-   director's list), multi-track tap subscription batching.
+   sidechain from the chosen tap, Pre FX by default; ~~what the button engages waits for the
+   director's list~~ his list came on 12 November (ADR-0236 d1), and a function keyed from the kick is
+   enabled and routed in the Mix View, ADR-0237 d3), multi-track tap subscription batching.
 3. **M0, now** (`docs/PLAN.md` §2): the NI Stems refusal (EX-10: a job with normalization is
    refused until the after-AAC check exists); #456 re-pinned to `Link-4.1.1` inside the same
    stack, Link Audio off (XC-31); held notes keyed by the stored note identity (XC-25); the rebases
@@ -179,14 +183,15 @@ Standing prompt: `collab/prompts/2026-11-01-window-lane.md` (resumed through
    VST3s as ordinary plug-ins, with the fisheye, navigator, search and pins; no slot and no Q or L
    switch is built, and the drawn slot columns stay off (the ruling of 5 November). The other four
    tabs, the CTZ navigator, the Info View switcher and the device strip's pinned analyser are P2;
-   [⚡ Kick] waits for his list; OVERVIEW, SCOPE & PHASE and SPECTROGRAM from the existing analyser
+   ~~[⚡ Kick] waits for his list~~ what [⚡ Kick] engages comes with the Mix View's functions, the EQ's unmasking keyed from the kick enabled and routed in the Mix View (ADR-0236 d1, ADR-0237 d2, d3); OVERVIEW, SCOPE & PHASE and SPECTROGRAM from the existing analyser
    and Scope (d12). One PR per tab or part. **The window's own texts that go with it, in the first
    Mix View PR** (ADR-0212 d2 and its amendments table; `docs/PLAN.md` §8.4, MX-34; win does not
    edit `docs/UI-ARCHITECTURE.md` or `collab/window/**`, §1): UI-ARCHITECTURE §12 and the two parity
    checklists, `collab/window/parity-7.6-mixer.md` row 11 and `collab/window/parity-mix-view.md`
    row 6, say that the slot drawings (the two slots on every mixer row, STACK's dormant slots, the
    sidechain-slot and ADI-L drawers, the pinned slot's ADI-Q / RMSC curve, `CascadeTab`'s ADI-L
-   state) stay as drawn and off, unremoved, until his list; that STACK's rows are his Q-B answer
+   state) stay as drawn and off, unremoved, ~~until his list~~ (his list came on 12 November, ADR-0236 d1;
+   the Mix View seat removes them, DF-M26); that STACK's rows are his Q-B answer
    above; and that nothing of the unified feature is designed or hosted there.
 3. **The Settings window's pages** in Live's ten tab names and order, then ADI's own (ADR-0203
    d11, Master Reference Part V); then the window parts of phase C (the worklist's E1 to E6: split
@@ -222,25 +227,28 @@ table, never its own edit.
 3. **`adi-mcp`, headless first** (CTL-08's headless backend over the core), then its app-host
    backend through the discovery record; **where the secrets live is the director's Q-O**, so the
    first PR that needs it writes the discovery mechanism as he answers, and nothing before.
-4. **The test kit with the window** (WTS-03 to WTS-06, WTS-10: the goldens, the render review job,
-   `UiControl`, the headless script runner, the running app over the API) and the test grant; the
+4. **The test kit with the window** (WTS-03, WTS-04, WTS-10: the goldens, the render review job,
+   `UiControl`) and the test grant. The headless script runner and the running app over the API (WTS-05,
+   WTS-06, with CTL-09) are not this seat's: they are one seat of their own, from the day the hold
+   ended (ADR-0257 d11), named in `collab/SEATS.md`; the
    app host (`src/juce/app_control.*`) as its own PR read by the window lane; the Clients page is
    the window's (CTL-09).
 5. **The changeset as a service and the Observe tier** (AGT-01 with the 6,000-op cap of ADR-0203
    d20, AGT-02's stable project identity); the evaluation corpus (AGT-08) is win's.
 
-Consumers of the API (the agent's user side, the surfaces, visual streams, scripts, the ArtCraft
-bridge) stay P2 in their own lanes.
+Consumers of the API (the agent's user side, the surfaces, visual streams, scripts) stay P2 in their
+own lanes. ~~The ArtCraft bridge~~ is cancelled (ADR-0234).
 
 ## 4. The clones lane's queue (Codex Pro), in order
 
 1. **His plug-ins** (ADI-Q, ADI-L, ADI-C, ADI Still, ADI Prism, ADI Spacer, ADI Fuser): finished in
    his tree as ordinary VST3 and CLAP plug-ins, measured against their references. ADI loads them
-   like any plug-in (DEV-26). Nothing in ADI waits for them. When he declares them all finished and
+   like any plug-in (DEV-26). Nothing in ADI waits for them. ~~When he declares them all finished and
    sends his list, their source becomes one unified built-in feature with a device-like window; its
-   design starts then (the ruling of 5 November).
+   design starts then (the ruling of 5 November).~~ His list came in on 12 November; the Mix View seat
+   builds the unified feature from their source (ADR-0236 d1, d3).
 2. **Reading the references** in `adi_daw/reference/` (the DAWs: Ardour, Zrythm, Tracktion, Helio,
-   magda; SoundCraft and FilmCraft for ADR-0206; the DSP references of the plug-in line): each a
+   magda; ~~SoundCraft and FilmCraft for ADR-0206~~, cancelled by ADR-0234; the DSP references of the plug-in line): each a
    short report in `collab/clones.md` naming what ADI should copy (behaviour) and what it already
    does better; the drone's summaries in its private missions folder are the starting point.
 3. **Withdrawn (ADR-0234).** ~~**The FilmCraft contribution**~~ (the stale-waveform PR 1, `collab/prompts/2026-10-25-codex-filmcraft-pr1-waveforms.md`), on the director's own Linux box for the Linux gate, so no new machine is needed.
@@ -287,7 +295,7 @@ Standing prompt: `collab/prompts/2026-11-05-devices-lane-codex.md` (it replaces
 |---|---|---|
 | ~~Rust toolchain on the director's Linux box for the FilmCraft work~~ (withdrawn, ADR-0234) | approved 2026-10-25 | the box has 8 GB of RAM and a 3rd-gen i5 with its iGPU; builds are slow but unattended (`CARGO_BUILD_JOBS=2`, the target dir on its disk); no discrete GPU needed (Mesa's software Vulkan, as FilmCraft's own CI) |
 | ~~Open the FilmCraft PR~~ (withdrawn, ADR-0234) | when the clones lane reports PR 1 green on Linux | "go", then the PR is opened from his GitHub account |
-| His list of plug-ins to rework | when he declares all his plug-ins finished | sends the list; the unified feature's design starts then |
+| ~~His list of plug-ins to rework~~ | done 12 November (ADR-0236 d1) | his list came in; the Mix View seat builds the unified feature (ADR-0236, ADR-0237) |
 | The first window | passed 2 November on build `add5102` (ADR-0210 d6; R1 to R7 in `collab/director.md`); every later Windows build win hands him the same way | open it, say what is wrong; each remark becomes a window-lane item |
 | Live measurements | any time | `docs/AWAITING.md` rows 6 to 17, on his Mac (Live 11) and the PC (Live 12) |
 | The Live 12 measurement seat | answered 5 November (G-1) | he runs the readings himself with a Claude session on the second Windows machine from Sunday 9 November; the records reach win dated and labelled with the Live build |
@@ -302,7 +310,7 @@ Standing prompt: `collab/prompts/2026-11-05-devices-lane-codex.md` (it replaces
 same day in stack order (a one-hunk conflict between lanes is merged main-into-branch by win and
 noted in `collab/win.md`), open the PRs a seat without the API requested, measure main and update
 the README count, build main on Windows and tell the director where the executable is, re-queue
-the drone, fold rulings into the ADR log and the Master Reference, and bring the director only the
+the drone, fold rulings into the ADR log and the Master Reference (on hold: rebuild it, or let the repository's texts replace it, waits for the director's word), and bring the director only the
 gates above. The lanes never wait for each other: the engine reserves nothing for his plug-ins
 and the window draws no slot for them (the ruling of 5 November); the window builds on stubs and
 logs the need; the clones lane tests its plug-ins in any CLAP host until ADI's window exists.

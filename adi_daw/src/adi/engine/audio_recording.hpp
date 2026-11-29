@@ -41,6 +41,11 @@ struct RecordedPass {
     std::uint64_t sourceStartFrame=0,frames=0;
     std::int64_t timelineStartSample=0,timelineEndSample=0; // half-open
 };
+struct RecordedGap {
+    std::uint64_t sourceStartFrame = 0;
+    std::uint64_t frames = 0;
+    bool operator==(const RecordedGap&) const = default;
+};
 // Subtract the signed correction from the captured timeline position and clamp
 // at song zero. An unrepresentable sample position cannot be placed.
 [[nodiscard]] std::optional<std::int64_t> recordingPlacementStart(std::int64_t startSample,
@@ -62,7 +67,7 @@ struct AudioRecordingSpec {
     // Empty keeps transient callers and custom recorder sinks unchanged.
     std::string recoveryProjectUuid{};
 };
-enum class RecordingFailure : std::uint8_t {None,Overflow,MissingInput,BlockSize,Discontinuity,Cancelled,Io,NoFrames,InvalidCapture,PassLimit};
+enum class RecordingFailure : std::uint8_t {None,Overflow,MissingInput,BlockSize,Discontinuity,Cancelled,Io,NoFrames,InvalidCapture,PassLimit,UnmeasuredInputGap};
 struct RecordedTrack {
     std::int64_t trackId=0;
     std::uint16_t channels=0;
@@ -109,6 +114,9 @@ public:
     [[nodiscard]] const std::optional<AudioRecordingLoop>& loopSpec()const noexcept{return loop_;}
     [[nodiscard]] const RecordingPunchWindow& punchWindow()const noexcept{return punchWindow_;}
     [[nodiscard]] std::span<const RecordedPass> passes()const noexcept{return passes_;}
+    // Coalesced, half-open take-file ranges whose unavailable PCM was replaced
+    // with silence. A physical-input gap does not replace valid resampling PCM.
+    [[nodiscard]] std::span<const RecordedGap> gaps()const noexcept{return gaps_;}
     [[nodiscard]] bool hasAttachableAudio()const noexcept;
     [[nodiscard]] const std::string& recordingId()const noexcept{return recordingId_;}
     [[nodiscard]] const std::string& recoveryProjectUuid()const noexcept{return recoveryProjectUuid_;}
@@ -136,6 +144,7 @@ private:
     std::optional<AudioRecordingLoop> loop_;
     RecordingPunchWindow punchWindow_;
     std::vector<RecordedPass> passes_;
+    std::vector<RecordedGap> gaps_;
     bool finalizedPrefix_=false;
     std::string recordingId_,recoveryProjectUuid_,recoveryWarning_;
     std::filesystem::path recoverySource_;
@@ -175,6 +184,10 @@ public:
                                          RecordingPunch=RecordingPunch::Within,
                                          const RecordingPunchWindow& = {}, const TempoMap* clock=nullptr,
                                          std::uint64_t clockGeneration=0)noexcept;
+    // Callback only. Advances a known unavailable interval without reading
+    // input pointers or touching the PCM ring. The interval may exceed maxFrames.
+    void captureDropout(const AudioIo&, const Transport&, RecordingPunch,
+                        const RecordingPunchWindow&, const TempoMap*, std::uint64_t clockGeneration) noexcept;
     struct RenderSlice {
         void* context = nullptr;
         // Main output, when requested, is copied in stereo from the just-rendered graph.

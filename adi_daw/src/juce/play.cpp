@@ -83,6 +83,9 @@ public:
     explicit MeteredSession(adi::engine::Session& s) : s_(&s) {}
     void prepare(double sampleRate, std::int32_t maxFrames) override { s_->prepare(sampleRate, maxFrames); }
     void release() override { s_->release(); }
+    void processDropout(std::int64_t streamStart, std::int32_t frames) noexcept override {
+        s_->processDropout(streamStart, frames);
+    }
     void process(const adi::engine::AudioIo& io) noexcept override {
         s_->process(io);
         float pk = 0.0f;
