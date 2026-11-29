@@ -1518,6 +1518,199 @@ void soundControls() {
               "Slice by Transient stops at 64 slices");
     }
 }
+// One held C3 at frame 0, 64-sample blocks, both channels. `events` are
+// placed at their frames (sorted, each block's own); `tempo(at)` gives the
+// block's transport tempo, and `device`, if set, is the segment's own clock.
+struct Stereo {
+    std::vector<float> l, r;
+};
+Stereo holdNote(OneShot &d, int count, std::initializer_list<engine::Event> events = {},
+                double (*tempo)(int) = nullptr, const engine::DeviceTransport *device = nullptr) {
+    d.release();
+    d.prepare(48000, 64);
+    Stereo out{std::vector<float>(static_cast<std::size_t>(count)),
+               std::vector<float>(static_cast<std::size_t>(count))};
+    std::array<float, 64> l{}, r{};
+    float *ptrs[]{l.data(), r.data()};
+    for (int at = 0; at < count; at += 64) {
+        engine::Event block[8]{};
+        int size = 0;
+        if (at == 0)
+            block[size++] = {0, engine::EventType::NoteOn, 0, 60, 1, 0, 1};
+        for (const auto &e : events)
+            if (e.frame >= at && e.frame < at + 64 && size < 8) {
+                block[size] = e;
+                block[size++].frame = e.frame - at;
+            }
+        engine::TransportInfo transport{};
+        if (tempo)
+            transport.bpm = tempo(at);
+        engine::NodeIo io{};
+        io.out = ptrs;
+        io.channels = 2;
+        io.frames = std::min(64, count - at);
+        io.events = {block, size};
+        io.transport = &transport;
+        io.deviceTransport = device;
+        allocations = 0;
+        audit = true;
+        d.process(io);
+        audit = false;
+        if (allocations) {
+            ++failures;
+            std::printf("FAIL process allocated %u\n", allocations);
+        }
+        std::copy_n(l.begin(), io.frames, out.l.begin() + at);
+        std::copy_n(r.begin(), io.frames, out.r.begin() + at);
+    }
+    return out;
+}
+// SC-482, the parity list's tests for the LFO rows OneShot already plays
+// (sync to the song's tempo, pan, filter) and for Transpose automated.
+void lfoTargets() {
+    // Sync: a full-depth square on the volume of a 0.5 sample, so the output
+    // is 0.5 while the LFO is up and 0 while it is down. 1/16 note at 120 BPM
+    // is 32 Hz, 1,500 samples a cycle; at 240 BPM, 750.
+    const auto downEdges = [](const std::vector<float> &x) {
+        std::vector<int> at;
+        for (std::size_t i = 1; i < x.size(); ++i)
+            if (x[i - 1] > .25f && x[i] < .25f)
+                at.push_back(static_cast<int>(i));
+        return at;
+    };
+    const auto period = [](const std::vector<int> &edges, int after) {
+        for (std::size_t k = 1; k < edges.size(); ++k)
+            if (edges[k - 1] > after)
+                return edges[k] - edges[k - 1];
+        return -1;
+    };
+    {
+        OneShot d;
+        configure(d);
+        check(d.publishSample(std::vector<float>(16384, .5f), 1, 48000), "LFO sync sample publishes");
+        set(d, OneShot::LfoOn, 1);
+        set(d, OneShot::LfoShape, 1);
+        set(d, OneShot::LfoVolume, 100);
+        set(d, OneShot::LfoSync, 1);
+        set(d, OneShot::LfoBeat, .0625);
+        // The song's tempo doubles at frame 3008, during the note.
+        const auto doubled = holdNote(d, 8192, {}, [](int at) { return at < 3008 ? 120. : 240.; });
+        const auto edges = downEdges(doubled.l);
+        const int before = period(edges, 0), after = period(edges, 3100);
+        std::printf("METRIC LFO sync: period %d samples at 120 BPM, %d at 240 BPM\n", before, after);
+        check(std::abs(before - 1500) <= 1 && std::abs(after - 750) <= 1,
+              "a synced LFO's period halves when the song's tempo doubles during the note");
+        check(!edges.empty() && std::abs(edges.front() - 750) <= 1,
+              "and its first cycle is the division at the note's tempo");
+        // The segment's own clock (the engine splits a block where the tempo
+        // changes) wins over the block's first sample's tempo.
+        engine::DeviceTransport clock{};
+        clock.playing = true;
+        clock.bpm = 240;
+        const auto segment = holdNote(d, 4096, {}, [](int) { return 120.; }, &clock);
+        check(std::abs(period(downEdges(segment.l), 0) - 750) <= 1,
+              "a synced LFO follows the device clock's tempo while the song plays");
+        // Free: 20 Hz, 2,400 samples a cycle, whatever the tempo does.
+        set(d, OneShot::LfoSync, 0);
+        set(d, OneShot::LfoRate, 20);
+        const auto hz = holdNote(d, 8192, {}, [](int at) { return at < 3008 ? 120. : 240.; });
+        const auto freeEdges = downEdges(hz.l);
+        check(std::abs(period(freeEdges, 0) - 2400) <= 1 && std::abs(period(freeEdges, 3100) - 2400) <= 1,
+              "an LFO in Hz keeps its period when the tempo doubles");
+    }
+    {
+        // Pan: a 10 Hz sine at full pan depth on a centred 0.5 sample. Left
+        // sqrt(1 - pan), right sqrt(1 + pan): hard right a quarter cycle in,
+        // hard left at three quarters, the power the same everywhere.
+        OneShot d;
+        configure(d);
+        check(d.publishSample(std::vector<float>(16384, .5f), 1, 48000), "LFO pan sample publishes");
+        set(d, OneShot::LfoOn, 1);
+        set(d, OneShot::LfoShape, 0);
+        set(d, OneShot::LfoRate, 10);  // 4,800 samples a cycle
+        set(d, OneShot::LfoPan, 100);
+        const auto x = holdNote(d, 9600);
+        const double full = .5 * std::sqrt(2.);
+        bool power = true;
+        for (std::size_t i = kAttackFrames; i < x.l.size(); ++i)
+            power &= std::abs(x.l[i] * x.l[i] + x.r[i] * x.r[i] - .5) < 1e-5;
+        check(std::abs(x.l[1200]) < 1e-5 && std::abs(x.r[1200] - full) < 1e-5 &&
+                  std::abs(x.l[3600] - full) < 1e-5 && std::abs(x.r[3600]) < 1e-5 &&
+                  std::abs(x.l[6000]) < 1e-5,
+              "LFO pan swings a centred note right, left and right again with its sine");
+        check(std::abs(x.l[2400] - .5) < 1e-4 && std::abs(x.r[2400] - .5) < 1e-4,
+              "and through the centre at the half cycle");
+        check(power, "at the same power all the way");
+        set(d, OneShot::LfoPan, 0);
+        const auto still = holdNote(d, 4800);
+        check(still.l[1200] == .5f && still.r[1200] == .5f, "LFO pan at 0 leaves the note centred");
+    }
+    {
+        // Filter: a square LFO at one octave on a 12 dB low-pass at fc holds
+        // the cutoff at 2 fc for its first half cycle and at fc / 2 for its
+        // second (a square, not the list's triangle, so each half is a steady
+        // response to read exactly). The tone sits at fc; the response is the
+        // state-variable filter's bilinear one, Q 1/sqrt(2) at Res 0.
+        constexpr double fc = 100 * 48000. / 4096;  // bin 100
+        const auto response = [&](double cutoff) {
+            const double w = std::tan(3.141592653589793 * fc / 48000) /
+                             std::tan(3.141592653589793 * cutoff / 48000);
+            const double q = .7071067811865476;
+            return 1 / std::sqrt((1 - w * w) * (1 - w * w) + (w / q) * (w / q));
+        };
+        OneShot d;
+        configure(d);
+        check(d.publishSample(binTone(100, .4, 40960), 1, 48000), "LFO filter tone publishes");
+        set(d, OneShot::FilterOn, 1);
+        set(d, OneShot::FilterType, 0);
+        set(d, OneShot::Slope, 0);
+        set(d, OneShot::Cutoff, fc);
+        set(d, OneShot::Resonance, 0);
+        set(d, OneShot::LfoOn, 1);
+        set(d, OneShot::LfoShape, 1);
+        set(d, OneShot::LfoRate, 48000. / 32768);  // half a cycle: 16,384 samples
+        set(d, OneShot::LfoFilter, 1);
+        const auto x = holdNote(d, 32768);
+        const auto at = [&](std::size_t from) {
+            return bin(std::vector<float>(x.l.begin() + static_cast<std::ptrdiff_t>(from),
+                                          x.l.begin() + static_cast<std::ptrdiff_t>(from + 4096)),
+                       100) / .4;
+        };
+        const double up = at(8192), down = at(24576);
+        std::printf("METRIC LFO filter: %.4f at 2 fc (want %.4f), %.4f at fc/2 (want %.4f)\n", up,
+                    response(2 * fc), down, response(fc / 2));
+        check(std::abs(up - response(2 * fc)) < .01 && std::abs(down - response(fc / 2)) < .01,
+              "the LFO moves the cutoff an octave either side, as its depth says");
+        set(d, OneShot::LfoFilter, 0);
+        const auto still = holdNote(d, 32768);
+        const double fixed = bin(std::vector<float>(still.l.begin() + 24576, still.l.begin() + 28672), 100) / .4;
+        check(std::abs(fixed - response(fc)) < .01, "LFO filter at 0 leaves the cutoff where it is");
+    }
+    {
+        // Transpose automated: on a ramp the output's step is the read
+        // increment. A clip envelope's value at 1,000 (+12 st: 60 / 96 of
+        // -48..48) doubles it; a mapped control's modulation at 2,000 (-12 st
+        // on top: -12 / 96) brings it back; its end at 3,000 doubles it again.
+        std::vector<float> ramp(16384);
+        for (std::size_t i = 0; i < ramp.size(); ++i)
+            ramp[i] = static_cast<float>(i) / 16384.f;
+        OneShot d;
+        configure(d);
+        check(d.publishSample(ramp, 1, 48000), "Transpose ramp publishes");
+        const auto x = holdNote(d, 4096,
+                                {{1000, engine::EventType::ParamValue, 0, 0, 0, OneShot::Transpose, 60. / 96.},
+                                 {2000, engine::EventType::ParamMod, 0, 0, 0, OneShot::Transpose, -12. / 96.},
+                                 {3000, engine::EventType::ParamMod, 0, 0, 0, OneShot::Transpose, 0.}});
+        const auto step = [&](std::size_t i) { return (x.l[i] - x.l[i - 1]) * 16384.; };
+        std::printf("METRIC Transpose automated: step %.4f, %.4f, %.4f, %.4f\n", step(500), step(1500),
+                    step(2500), step(3500));
+        check(std::abs(step(500) - 1) < 2e-3 && std::abs(step(1500) - 2) < 2e-3,
+              "an automated Transpose moves the held note's pitch at its frame");
+        check(std::abs(step(2500) - 1) < 2e-3 && std::abs(step(3500) - 2) < 2e-3,
+              "a mapped control's modulation moves it and lets it go");
+        check(d.getParam("transpose").normalized == 60. / 96., "the automated value is the stored one");
+    }
+}
 } // namespace
 int main() {
     sliceKeys();
@@ -1534,6 +1727,7 @@ int main() {
     soundControls();
     modEnvelopeLoops();
     lfoControls();
+    lfoTargets();
     glideModes();
     panControls();
     spreadVoices();

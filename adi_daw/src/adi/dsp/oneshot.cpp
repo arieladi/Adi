@@ -864,10 +864,13 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
     if (s)
         for (int k = 0; k < io.events.count; ++k)
             noteComing = noteComing || io.events.first[k].type == engine::EventType::NoteOn;
-    const auto lfoHz = [&] {
-        return p[LfoSync] > 0 ? (io.transport ? io.transport->bpm : 120.) / 60 / p[LfoBeat]
-                              : p[LfoRate];
-    };
+    // SC-482: a synced LFO follows the tempo of this segment, as the amp
+    // envelope's Beat and Sync do: the device clock's while it plays (the
+    // engine splits segments where the tempo changes), else the block's.
+    const double lfoBpm = io.deviceTransport && io.deviceTransport->playing ? io.deviceTransport->bpm
+                          : io.transport                                     ? io.transport->bpm
+                                                                             : 120.;
+    const auto lfoHz = [&] { return p[LfoSync] > 0 ? lfoBpm / 60 / p[LfoBeat] : p[LfoRate]; };
     if (!sounding && !noteComing) {
         const int last = io.blockOffset + io.frames - 1;
         while (next < io.events.count && io.events.first[next].frame <= last) {
