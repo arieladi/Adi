@@ -18,6 +18,14 @@ The Focus entry and unsolo rules are confirmed by ADR-0248. ADR-0247 keeps the f
 
 ## For win
 
+### 29 November — preset proposal for DF-M23
+
+- Save one file in the configured User Library. Use `Presets/<deviceKey>/<name>.adifunction` for a native function and `Presets/Channel Mix Sets/<name>.adimixset` for a channel. The card shows the preset name and opens a floating list filtered to that device. One button opens the same place in the Browser. The channel offers the equivalent list for sets. Both read the same files.
+- Keep the 16 November UTF-8 JSON carrier, format `adi.native-presets`, version 1. Read compatible older v1 files, including files copied from the old location. Missing controls take their restored-state or factory values. Unknown versions, malformed files and unsupported contents fail before any edit or Undo entry.
+- A Function Preset holds one native kind's UID, enabled state, normalized values by stable parameter ID and named state blobs (hex), including page settings. Apply it only to the chosen function. A Channel Mix Set holds zero or one entry per native kind and replaces the entire native set in one Undo. Neither scope carries project identities, automation, sidechain routes, ordinary plug-ins or processing history.
+- Keep matching functions in place. Remove omitted functions. Insert missing functions in the trailing native run after the last ordinary plug-in, using the default order Gate, EQ, Compressor, De-esser, Clip/Limiter. Existing functions and ordinary plug-ins keep their relative order. Undo restores the previous set and placement.
+- Recovered build `69f03e2092e0` implements both scopes, validation, runtime preflight, replacement and undo. Its insertion rule puts EQ first and Limiter last in the trailing run. It saves through a system file chooser, defaulting to the configuration folder's `Presets/MixView`. It lacks the shared User Library listing, card preset name, floating list and Browser button required by ADR-0258 d18 and ADR-0267 d7.
+
 ### 29 November 2026 â€” Recovery of the November Mix View branches
 
 Audited 364 local Mix View heads against every fetched remote ref and cross-checked their tips against all 1,864 branches advertised by the remote at the start. 123 local branches reached 431 distinct commits outside that history. Counts below are per branch **before** publication and overlap. Each listed tip is now verified on its identically named remote branch. The branches were published as recorded, in 25 groups of up to five with at least one minute between pushes. All qualifying local branches were published.
