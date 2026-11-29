@@ -103,13 +103,13 @@ std::int64_t roundedSample(long double seconds,double rate) noexcept {
     if(!std::isfinite(value))return INT64_MAX;
     return static_cast<std::int64_t>(std::llround(value));
 }
-std::optional<std::int64_t> exactMusicalSampleAt(const WarpArrangementClock& tempo,long double tick) noexcept {
+std::optional<std::int64_t> musicalSampleAt(const WarpArrangementClock& tempo,long double tick) noexcept {
     if(tick>=0 && tick<0x1p53L && tick==std::trunc(tick))
-        return tempo.exactSampleAtTick(static_cast<std::int64_t>(tick));
+        return tempo.nearestSampleAtTick(static_cast<std::int64_t>(tick));
     return std::nullopt;
 }
 std::int64_t integratedSampleAt(const AutomationClock& clock,long double tick) noexcept {
-    if(const auto exact=exactMusicalSampleAt(*clock.tempo,tick))return *exact;
+    if(const auto sample=musicalSampleAt(*clock.tempo,tick))return *sample;
     return roundedSample(clock.integratedSecondsAt(tick),clock.rate);
 }
 long double cycleAt(const ClipEnvelope& e,const AutomationClock& clock,std::int64_t sample,long double tick) noexcept {
@@ -208,7 +208,7 @@ void changesFor(const ClipEnvelope& e,const AutomationClock& clock,std::vector<s
             e.loopLength-std::fmod(e.offsetTicks-e.loopStart,e.loopLength);
         for(auto local=first;local<elapsedEnd;local+=e.loopLength) {
             const auto tick=e.originTick+local;
-            if(const auto exact=exactMusicalSampleAt(*clock.tempo,tick))addSample(*exact);
+            if(const auto sample=musicalSampleAt(*clock.tempo,tick))addSample(*sample);
             else add(clock.integratedSecondsAt(tick));
         }
     }
@@ -278,10 +278,15 @@ void compileClipEnvelopes(AutomationLaneProgram& lane,const rows::AutomationLane
                     *c->posTicks>INT64_MAX-*c->lengthTicks)throw std::runtime_error("invalid musical placement");
                 e.originTick=static_cast<long double>(*c->posTicks);e.originSeconds=clock.secondsAt(e.originTick);
                 if(*c->posTicks==0)e.originNanos=0;
-                const auto exactBegin=tempo->exactSampleAtTick(*c->posTicks);
-                const auto exactEnd=tempo->exactSampleAtTick(*c->posTicks+*c->lengthTicks);
-                e.begin=exactBegin ? *exactBegin : sampleAt(e.originSeconds,rate);
-                e.end=exactEnd ? *exactEnd : sampleAt(clock.secondsAt(e.originTick+static_cast<long double>(*c->lengthTicks)),rate);
+                const auto clipBoundary=[&](std::int64_t tick) {
+                    if(const auto rounded=tempo->nearestSampleAtTick(tick,static_cast<std::int64_t>(maxTime)))
+                        return *rounded;
+                    // Retain the existing exact-held exception to the fallback range.
+                    if(const auto held=tempo->exactSampleAtTick(tick))return *held;
+                    throw std::runtime_error("clip time outside supported range");
+                };
+                e.begin=clipBoundary(*c->posTicks);
+                e.end=clipBoundary(*c->posTicks+*c->lengthTicks);
             } else if(c->timeBase==1) {
                 if(!c->posNs || !c->lengthNs || *c->posNs<0 || *c->lengthNs<=0 || *c->posNs>INT64_MAX-*c->lengthNs)
                     throw std::runtime_error("invalid linear placement");
