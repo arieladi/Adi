@@ -14,6 +14,9 @@ rounds 1 and 2 whole and origin/main (`411b3a5ca`); nothing needed merging. Whoe
 | `94340466f` | The walk was wrong in one place, found by its first run: a move in the history list across a compacted baseline is refused unless the caller says it is ready to reload ("stored history point requires a prepared document reload", seeds 9 and 12). That is the documented contract (`History::moveTo`, `StoredRestore`), and `test_history_retention_fuzz.cpp` passes `SessionReloadPrepared` for the same reason. The walk now asks plainly first, proves that the refusal changed nothing (head and every row), and then asks again as the ready caller it is (no player, no window). Comment in the test. |
 | `b1d26df28` | Widened again: a new track (audio or MIDI), **Delete Track** of any track but the Main one (the walk's own two take the device, its lanes, the takes and the clips with them), a clip move to either track, a clip resize, **Duplicate Time**, **Reverse** of an audio clip. 27 kinds of edit in all. The walk prints its time and the project check's share (seen only when it fails, since ctest keeps a passing test's output to itself). |
 | `d91b4dd6f` | `adi_undo_sequence_tests` took 395 s alone on a loaded PC, so it now runs as three ctest entries of the same executable (`CMakeLists.txt`): `adi_undo_sequence_tests` (the mixed sequences, the net, walks 1 to 4), `adi_undo_walk_tests` (5 to 8) and `adi_undo_walk_budget_tests` (9 to 12, budget 6). With no argument the executable runs everything. |
+| `2c4fcc88a` | **Failing test for the inventory's item 7 (its W3)**, `guardsOnTheTablesEditsRead` in `adi_undo_declared_reads_tests`: a captured edit guarded by an unchanged row of a note stream (`event_streams`), a take lane (`lanes`), a locator (`markers`), a media row (`media_files`) or an audio attachment (`audio_clips`) must commit, and the same guard on a changed row must refuse because the row changed. Today every one is refused as "unsupported transaction guard table": the guard table list in `op_transaction_resources.cpp` (`shape()`) is a fixed list that names eleven tables that do not exist and leaves out those, so no gesture on notes or a take lane can be guarded. |
+| `ae2aa1aeb` | **Fix (W3):** a guard may name any table the project digest covers (`digestedTables`, `digest.cpp`), which leaves out the log, the history and the session layer just as the old list did. No producer guards any other table (read: the only guarded tables in `src/` are `tracks`, `devices`, `plugin_params`, `plugin_state`, `plugin_refs`), so nothing that was admitted is refused now. Comment at the place. |
+| `28ed2b727` | `cascadeSeenByTheAuthorizer` (in the "sequences" part): **the inventory's open question 2**, does SQLite call the authorizer for the rows a foreign-key cascade deletes? W7 (the authorizer net in the journal) relies on it for `track.delete` and `clip.delete`. Settled on a bare in-memory database; the result is below under the checks. |
 
 ### Round 3 checks
 
@@ -39,6 +42,22 @@ rounds 1 and 2 whole and origin/main (`411b3a5ca`); nothing needed merging. Whoe
   the active project", the background-save timing line round 2 saw pass and fail). **The three walk parts
   passed** (`adi_undo_sequence_tests`, `adi_undo_walk_tests`, `adi_undo_walk_budget_tests`), and so did
   `adi_agent_log_tests` and `adi_link_playback_tests` this time. UI: build OK, **4 of 4 passed**.
+- **The W3 test before its fix** (`2c4fcc88a`), slot 1, 07:53 to 08:02: build OK;
+  `adi_undo_declared_reads_tests` failed the fifteen intended lines and **the ten new ones**, each
+  "unsupported transaction guard table: event_streams" (and `lanes`, `markers`, `media_files`,
+  `audio_clips`), the admitted case and the changed case of each. **The fault proved before its fix.**
+- **The fix and its neighbours** at `789028bd6` (the fix `ae2aa1aeb`, the cascade test, the log), slot 1,
+  filter: the declared-reads suite, the sequences, the gesture suites (the only other users of guards),
+  device copy, clip edits, live parameter replay, warp playback; 08:03 to 08:09. Build OK; **6 of 8
+  passed**: `adi_gesture_tests`, `adi_gesture_playback_tests`, `adi_device_copy_tests`,
+  `adi_clip_edit_tests`, `adi_param_live_replay_tests`, `adi_undo_sequence_tests` (with
+  `cascadeSeenByTheAuthorizer`). `adi_undo_declared_reads_tests` failed **only the fifteen intended lines:
+  the ten W3 lines are gone, the fault is fixed.** `adi_warp_playback_tests` failed "prime warped project"
+  again: `prime(std::chrono::seconds(5))` gave up while seven suites ran beside it (its own line: a cold
+  first PCM of 12.6 s); nothing in this chain reaches warp decoding, and it passed alone in round 2.
+- **Open question 2 answered: yes.** SQLite calls the authorizer with `SQLITE_DELETE` for the child table
+  a foreign-key cascade deletes from (`cascadeSeenByTheAuthorizer` passed: "delete child" is seen, and the
+  child row is gone). So W7's net will see what `track.delete` and `clip.delete` remove by cascade.
 
 ### What the widened walk proves, and what it does not
 
@@ -355,12 +374,17 @@ touches and both passed in round 2's first full run.
 - Reserve (round 2): a `docs/SANITY-CHECK.md` row for "Delete Time over the whole loop moves the Loop
   switch with history" (U3), and one for "a drag's edit refused after a Loop, metronome or punch click"
   (inventory item 6, W4; failing test `dragCommitAfterAStepFreeClick`).
+- Reserve (round 3): a `docs/SANITY-CHECK.md` row for "a gesture cannot guard a note stream, take lane,
+  locator, media row or audio attachment" (inventory item 7, W3; fixed in `ae2aa1aeb`, test
+  `guardsOnTheTablesEditsRead`).
 
 ## For whoever merges
 
 - Files outside tests: `src/adi/clip_edit_ops.cpp` (F1, earlier rounds), `src/adi/clip_image.cpp`,
   `src/adi/edit_rows.cpp` (round 2: `controller_maps` in the table list) and `src/adi/ops_catalog.cpp`
-  (`clipDeleteApply` only), `docs/OPS.md` (one paragraph), `CMakeLists.txt` (two test targets). The engine
-  seat owns those source files; the changes are small and commented.
-- Take the branch `local/review-undo-r2` (round 2); it holds `local/review-undo` whole.
+  (`clipDeleteApply` only), `docs/OPS.md` (one paragraph), `CMakeLists.txt` (two test targets; round 3:
+  the first runs as three ctest entries), and round 3's `src/adi/op_transaction_resources.cpp` (`shape()`,
+  the guard tables, W3). The engine seat owns those source files; the changes are small and commented.
+- Take the branch `local/review-undo-r3` (round 3); it holds `local/review-undo-r2` and
+  `local/review-undo` whole.
 - `adi_undo_declared_reads_tests` fails on purpose ("For the director" 1).
