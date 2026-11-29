@@ -55,7 +55,6 @@ struct Project {
         StoreError error{};
         store = Store::createEmpty(file, error);
         require(static_cast<bool>(store), "create Session performance project");
-        test::applySessionSchema(store->db());
         test::seedSessionMarker(store->db());
         media("arrangement.wav", 1, 0.125f);
         media("first.wav", 2, 0.25f);

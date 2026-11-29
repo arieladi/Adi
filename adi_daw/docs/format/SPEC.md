@@ -78,7 +78,7 @@ is merely advisory is a trap. See ADR-0029.
 
 ```sql
 PRAGMA application_id = 1094994225;
-PRAGMA user_version   = 1023;          -- schema 1.23
+PRAGMA user_version   = 1024;          -- schema 1.24
 PRAGMA page_size      = 4096;          -- set before the first write; see §3.4
 PRAGMA encoding       = 'UTF-8';
 PRAGMA foreign_keys   = ON;
@@ -642,11 +642,11 @@ Readers stride by rec_size, retaining future record tails and stream trailer
 bytes in the original BLOB; a producer that needs to rewrite unknown fields
 must refuse rather than discard them.
 
-### 6.5 Session scenes, slots and clip launch settings (reserved schema 1.26)
+### 6.5 Session scenes, slots and clip launch settings (schema 1.24)
 
 Through schema 1.23, clips are placed on the Arrangement timeline. ADR-0101 and
-ADR-0117 restore the Session matrix in reserved schema 1.26. The migration adds
-three tables after the rack-macro and modulation minors land.
+ADR-0117 restore the Session matrix. ADR-0272 d8 assigns it schema 1.24.
+The migration adds three empty tables and preserves existing Arrangement clips.
 
 - `scenes` stores a stable ID and unique nonnegative ordinal for every scene. It
   stores the name, optional palette index, the authored tempo and time signature
@@ -671,7 +671,7 @@ those relationships. Deferred references allow history to restore the records
 in table order and check referential integrity at commit.
 
 Writing a slot with clip material records the essential project extension
-`org.adidaw.session/clip_slots` with minimum reader `1026` (§9.1).
+`org.adidaw.session/clip_slots` with minimum reader `1024` (§9.1).
 
 ### 6.6 Devices, chains, racks and macros
 

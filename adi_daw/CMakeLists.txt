@@ -282,16 +282,6 @@ add_custom_command(
     COMMENT "Embedding schema.sql"
     VERBATIM)
 
-set(ADI_SESSION_SCHEMA_SQL "${CMAKE_CURRENT_SOURCE_DIR}/docs/format/schema-session-1.26.sql")
-set(ADI_SESSION_SCHEMA_HPP "${CMAKE_CURRENT_BINARY_DIR}/generated/adi/session_schema_sql.hpp")
-add_custom_command(
-    OUTPUT "${ADI_SESSION_SCHEMA_HPP}"
-    COMMAND "${CMAKE_COMMAND}" -DIN=${ADI_SESSION_SCHEMA_SQL} -DOUT=${ADI_SESSION_SCHEMA_HPP}
-            -DSYMBOL=kSessionSchemaSql -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_schema.cmake"
-    DEPENDS "${ADI_SESSION_SCHEMA_SQL}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_schema.cmake"
-    COMMENT "Embedding reserved Session schema"
-    VERBATIM)
-
 add_library(adi_core STATIC
     src/adi/applied_batches.cpp
     src/adi/appdata.cpp
@@ -479,7 +469,6 @@ add_library(adi_core STATIC
     src/adi/store_rows.cpp
     src/adi/textproj_store.cpp
     "${ADI_SCHEMA_HPP}"
-    "${ADI_SESSION_SCHEMA_HPP}"
 )
 target_sources(adi_core PRIVATE src/adi/split_pan_ops.cpp src/adi/device_key_routes.cpp src/adi/device_key_edit.cpp)
 include(cmake/mix_cores.cmake)

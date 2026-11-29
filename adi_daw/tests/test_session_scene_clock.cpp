@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "replace_operator_new.hpp"
-#include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 
 #include "adi/audio/io_audit.hpp"
@@ -86,7 +85,6 @@ void exercise() {
     StoreError error{};
     auto store = Store::createEmpty(folder.path() / "clock.adi", error);
     require(static_cast<bool>(store), "create scene clock project");
-    test::applySessionSchema(store->db());
     store->db().exec(
         "INSERT INTO project(id,name,sample_rate) VALUES(1,'Scene clock',48000);"
         "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Clock probe',0),(9,'master','Main',1);"
@@ -413,7 +411,6 @@ void audioHandover() {
     StoreError error{};
     auto store = Store::createEmpty(folder.path() / "clock.adi", error);
     require(static_cast<bool>(store), "create actual scene audio project");
-    test::applySessionSchema(store->db());
     const auto media = [&](const char* name, std::uint32_t frames, float first, float late) {
         std::vector<float> pcm(frames, first);
         std::fill(pcm.begin() + frames / 2, pcm.end(), late);
@@ -455,7 +452,6 @@ void rawAudioClockBank(RawClockCase variant) {
     StoreError error{};
     auto store = Store::createEmpty(folder.path() / "raw.adi", error);
     require(static_cast<bool>(store), "create fixed-source tempo scene project");
-    test::applySessionSchema(store->db());
     const auto pcm = [&] {
         std::vector<float> result(48000);
         for (std::size_t index = 0; index < result.size(); ++index)

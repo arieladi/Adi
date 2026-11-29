@@ -7,7 +7,6 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/recording_commands.hpp"
 #include "adi/store.hpp"
-#include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -41,7 +40,6 @@ struct Project {
         StoreError error{};
         store = Store::create(dir.path() / "Song.adi", error);
         require(store != nullptr, "create recording project");
-        test::applySessionSchema(db());
         db().exec("INSERT INTO tracks(id,kind,name) VALUES(21,'audio','Audio'),(22,'midi','MIDI');"
                   "INSERT INTO scenes(id,ord,name) VALUES(11,0,'Capture');"
                   "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES"

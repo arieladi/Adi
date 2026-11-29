@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
-#include "adi/session_schema_sql.hpp"
+#include "adi/schema_sql.hpp"
 
 #include <array>
 #include <string_view>
@@ -19,14 +19,14 @@ namespace adi::detail {
         if (name != allowed)
             continue;
         constexpr std::string_view prefix = "CREATE TRIGGER ";
-        const auto startName = kSessionSchemaSql.find(name);
+        const auto startName = kSchemaSql.find(name);
         if (startName < prefix.size() || startName == std::string_view::npos)
             return false;
         const auto start = startName - prefix.size();
-        const auto end = kSessionSchemaSql.find("END;", startName);
+        const auto end = kSchemaSql.find("END;", startName);
         return end != std::string_view::npos &&
-            kSessionSchemaSql.substr(start, prefix.size()) == prefix &&
-            sql == kSessionSchemaSql.substr(start, end + 3 - start);
+            kSchemaSql.substr(start, prefix.size()) == prefix &&
+            sql == kSchemaSql.substr(start, end + 3 - start);
     }
     return false;
 }

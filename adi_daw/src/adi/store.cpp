@@ -191,8 +191,7 @@ const std::vector<MigrationStep>& migrationSteps() {
     // One entry per minor, in order, each naming what that minor ADDED. A new
     // minor appends a row here and freezes the previous schema.sql under
     // docs/format/history/ -- validate_schema check 9 fails until both exist.
-    static const std::vector<MigrationStep> steps = [] {
-        std::vector<MigrationStep> released = {
+    static const std::vector<MigrationStep> steps = {
         // 1.1 (ADR-0136): the lock on embedded media. The triggers refuse NEW
         // writes only; a 1.0 file's embedded rows stay until extracted.
         {1, {"media_never_embedded_insert", "media_never_embedded_update",
@@ -233,18 +232,12 @@ const std::vector<MigrationStep>& migrationSteps() {
         {21, {"history_roots", "history_origin_root"}},
         {22, {"routing_key_taps"}},
         {23, {"routing_send_taps"}}, // ADR-0245 d10: a tap on an individual send
-        };
-        // The Session branch stages the exact 1.26 DDL over 1.23 in tests.
-        // Only the real format bump activates this step. The contiguous
-        // registry and frozen-history checks still require 1.24 and 1.25.
-        if constexpr (kUserVersion >= kSessionSchemaUserVersion)
-            released.push_back({kSessionSchemaUserVersion % 1000,
-                {"scenes", "clip_slots", "idx_clip_slots_scene", "clip_launch",
-                 "clip_slots_validate_insert", "clip_slots_validate_update",
-                 "clips_validate_session_insert", "clips_validate_session_update",
-                 "scenes_delete_clips"}});
-        return released;
-    }();
+        // 1.24 (ADR-0272 d8): Session View.
+        {24, {"scenes", "clip_slots", "idx_clip_slots_scene", "clip_launch",
+              "clip_slots_validate_insert", "clip_slots_validate_update",
+              "clips_validate_session_insert", "clips_validate_session_update",
+              "scenes_delete_clips"}},
+    };
     return steps;
 }
 

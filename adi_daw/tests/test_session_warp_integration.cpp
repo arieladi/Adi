@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "replace_operator_new.hpp"
-#include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 
 #include "adi/audio/io_audit.hpp"
@@ -66,7 +65,6 @@ std::unique_ptr<Store> sceneProject(const std::filesystem::path& folder) {
     StoreError error{};
     auto store = Store::createEmpty(folder/"song.adi", error);
     require(static_cast<bool>(store), "create project");
-    test::applySessionSchema(store->db());
     store->db().exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Session Warp',48000);"
         "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Slots',0),(9,'master','Main',1);"
         "INSERT INTO scenes(id,ord) VALUES(10,0),(20,1);");

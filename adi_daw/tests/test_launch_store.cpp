@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/engine/launch_store.hpp"
+#include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
 
 #include "session_schema_fixture.hpp"
@@ -10,6 +11,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <exception>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <string_view>
 
@@ -39,13 +43,26 @@ bool refuses(const Store& store, const rows::Model& model, std::string_view diag
 
 void legacy() {
     test::TempDirectory root("launch-store", "legacy");
-    StoreError error;
-    auto store = Store::createEmpty(root.path() / "legacy.adi", error);
-    check(store && error == StoreError::Ok, "legacy storage opened");
+    const auto file = root.path() / "legacy.adi";
+    {
+        const auto schema = std::filesystem::path(__FILE__).parent_path().parent_path() /
+            "docs" / "format" / "history" / "schema-1.23.sql";
+        std::ifstream input(schema, std::ios::binary);
+        if (!input)
+            throw std::runtime_error("could not open frozen schema 1.23");
+        const std::string ddl{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+        SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+        old.exec(ddl);
+        old.exec("INSERT INTO project(id,name) VALUES(1,'Legacy song');"
+                 "INSERT INTO tracks(id,kind) VALUES(1,'midi');"
+                 "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(2,1,'midi',0,100);");
+    }
+    StoreError error{};
+    auto store = Store::open(file, error, true);
+    check(store && error == StoreError::Ok && store->schemaMinor() == 23,
+          "a frozen 1.23 song opens without an upgrade in read-only mode");
     if (!store)
         return;
-    store->db().exec("INSERT INTO tracks(id,kind) VALUES(1,'midi');"
-                     "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(2,1,'midi',0,100);");
     const auto model = rows::readModel(*store);
     const auto data = readLaunchData(*store, model);
     check(data.scenes().empty() && data.slots().empty() && data.settingsRows().empty() &&
@@ -53,21 +70,25 @@ void legacy() {
     check(model.slotClips.empty() && model.clips.size() == 1 && model.clips.front().id == 2,
           "an Arrangement clip at zero stays in the Arrangement");
 
-    if constexpr (kUserVersion < kSessionSchemaUserVersion) {
-        store->db().exec("CREATE TABLE scenes(id INTEGER PRIMARY KEY) STRICT");
-        check(refuses(*store, model, "incomplete Session schema"), "partial staging reports a named error");
+    check(store->close(), "the read-only legacy store closes");
+    {
+        SQLite::Database damaged(media::pathUtf8(file), SQLite::OPEN_READWRITE);
+        damaged.exec("CREATE TABLE scenes(id INTEGER PRIMARY KEY) STRICT");
     }
+    store = Store::open(file, error, true);
+    check(store && refuses(*store, model, "incomplete Session schema"),
+          "a partial Session schema reports a named error");
 }
 
-void staged() {
-    test::TempDirectory root("launch-store", "staged");
-    const auto file = root.path() / "staged.adi";
+void persisted() {
+    test::TempDirectory root("launch-store", "persisted");
+    const auto file = root.path() / "persisted.adi";
     StoreError error;
     auto store = Store::createEmpty(file, error);
-    check(store && error == StoreError::Ok, "staged storage opened");
+    check(store && error == StoreError::Ok && store->schemaMinor() == kSchemaMinor,
+          "a fresh project opens with the current Session schema");
     if (!store)
         return;
-    test::applySessionSchema(store->db());
     store->db().exec(
         "INSERT INTO tracks(id,kind) VALUES(10,'midi'),(20,'audio');"
         "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) "
@@ -131,10 +152,10 @@ void staged() {
           "invalid stored enum refuses before narrowing to the launch type");
     store->db().exec("UPDATE clip_launch SET launch_mode=2 WHERE clip_id=100;"
                      "PRAGMA ignore_check_constraints=OFF;");
-    check(store->close(), "staged fixture closes");
+    check(store->close(), "persisted Session fixture closes");
 
     auto reopened = Store::open(file, error, true);
-    check(reopened && error == StoreError::Ok, "staged fixture reopens read-only");
+    check(reopened && error == StoreError::Ok, "persisted Session fixture reopens read-only");
     if (!reopened)
         return;
     const auto data = readLaunchData(*reopened, rows::readModel(*reopened));
@@ -148,7 +169,7 @@ void staged() {
 int main() {
     try {
         legacy();
-        staged();
+        persisted();
     } catch (const std::exception& error) {
         std::printf("FAIL unexpected exception: %s\n", error.what());
         return 1;

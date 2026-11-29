@@ -14,6 +14,7 @@ byte for byte, taken from git history:
 | `schema-1.6.sql` | `35ebce8` | op clients and clocks (ADR-0161) |
 | `schema-1.7.sql` | `7585a9c` | group summing (ADR-0174) |
 | `schema-1.9.sql` | `61eb28d` | 44.1 kHz project default (ADR-0203 d18); frozen before undo checkpoint |
+| `schema-1.23.sql` | `be815bcd4` | individual send taps (ADR-0245 d10) |
 
 They are test inputs, never edited. `tests/test_migrate.cpp` builds real 1.N
 files from them and upgrades each one. `tools/validate_schema.py` check 9 proves
@@ -23,11 +24,3 @@ give the current schema (ADR-0144).
 **Bumping the minor:** first copy the current `schema.sql` here as
 `schema-1.<old minor>.sql`, then add the new minor's objects to
 `migrationSteps()` in `src/adi/store.cpp`. Check 9 fails until the copy exists.
-
-Session's reserved `../schema-session-1.26.sql` is tested over the current
-schema. Once the real 1.24 and 1.25 migrations land, freeze 1.25 and append
-the Session statements to `schema.sql`. Update `user_version`,
-`adi_meta.schema_minor`, `kSchemaMinor`, `SPEC_USER_VERSION`, and SPEC §3.1
-together. The 1.26 registry entry activates at that bump. Check 9 and
-`adi_migrate_tests` then verify the complete migration chain and the
-Session schema against fresh and upgraded projects.

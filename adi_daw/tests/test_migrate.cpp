@@ -10,7 +10,6 @@
 
 #include "adi/media/media_ops.hpp"
 #include "temp_directory.hpp"
-#include "session_schema_fixture.hpp"
 
 #include "adi/check.hpp"
 #include "adi/history.hpp"
@@ -450,38 +449,56 @@ void testOrder() {
     check(!migrateToCurrent(db, kSchemaMinor, err), "there is nothing to upgrade at the current minor");
 }
 
-void testReservedSessionSchema() {
-    section("reserved Session 1.26 additive objects");
+void testSessionMigration() {
+    section("Session 1.24 migration");
     adi::test::TempDirectory temp("migrate", "session");
     const auto file = temp.path() / "session.adi";
+    std::set<Object> before;
+    {
+        SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+        old.exec(readFile(fs::path(ADI_SCHEMA_HISTORY_DIR) / "schema-1.23.sql"));
+        old.exec("INSERT INTO project(id,name) VALUES(1,'Session migration song');"
+                 "INSERT INTO tracks(id,kind) VALUES(10,'midi'),(20,'audio');"
+                 "INSERT INTO lanes(id,track_id) VALUES(1,10);"
+                 "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) "
+                 "VALUES(1,10,'midi',0,500),(2,10,'midi',20,500),(3,10,'midi',0,500);"
+                 "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) "
+                 "VALUES(10,20,'audio',1,0,2000);");
+        before = objectsOf(old);
+    }
     StoreError error = StoreError::Ok;
-    auto project = Store::createEmpty(file, error);
-    check(project && error == StoreError::Ok, "base project created for pending Session migration");
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok, "open a frozen 1.23 song for writing");
     if (!project)
         return;
+    check(project->upgradedFromMinor() == 23 &&
+          !project->upgradeBackupPath().empty() &&
+          userVersion(project->upgradeBackupPath()) == 1023,
+          "migration retains a 1.23 safety copy");
     auto& db = project->db();
-    db.exec("INSERT INTO tracks(id,kind) VALUES(10,'midi'),(20,'audio');"
-            "INSERT INTO lanes(id,track_id) VALUES(1,10);"
-            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) "
-            "VALUES(1,10,'midi',0,500),(2,10,'midi',20,500),(3,10,'midi',0,500);"
-            "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(10,20,'audio',1,0,2000);");
-    const auto before = objectsOf(db);
-    adi::test::applySessionSchema(db, fs::path(ADI_SCHEMA_HISTORY_DIR).parent_path() /
-                                       "schema-session-1.26.sql");
     const auto after = objectsOf(db);
     check(std::includes(after.begin(), after.end(), before.begin(), before.end()),
           "Session objects do not rewrite an existing SQLite definition");
     check(db.execAndGet("PRAGMA user_version").getInt() == kUserVersion &&
+          db.execAndGet("SELECT value FROM adi_meta WHERE key='schema_minor'").getString() ==
+              std::to_string(kSchemaMinor) &&
           db.execAndGet("SELECT count(*) FROM clips").getInt() == 4,
-          "staged migration preserves version bookkeeping and old clips");
+          "migration advances both version fields and preserves the Arrangement clips");
     check(db.execAndGet("SELECT count(*) FROM scenes").getInt() == 0 &&
           db.execAndGet("SELECT count(*) FROM clip_slots").getInt() == 0 &&
           db.execAndGet("SELECT count(*) FROM clip_launch").getInt() == 0,
           "old arrangement upgrades with an empty Session");
 
     db.exec("INSERT INTO scenes(id,ord,name,tempo_bpm,signature_numerator,signature_denominator) "
-            "VALUES(1,0,'first',128.25,7,8),(2,1,'second',140,4,4),(3,2,'third',120,4,4);"
-            "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(10,1,1),(20,2,10);"
+            "VALUES(1,0,'first',128.25,7,8),(2,1,'second',140,4,4),(3,2,'third',120,4,4);");
+    OpRequest assign;
+    assign.opType = "session.setSlotClip";
+    assign.payload = {{"track",10},{"scene",1},{"clip",1}};
+    const auto assignment = OpJournal(*project).commit(assign);
+    check(assignment.ok, "first occupied slot journals the native reader requirement: " + assignment.error);
+    if (!assignment.ok)
+        return;
+    db.exec("INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(20,2,10);"
             "INSERT INTO clip_slots(track_id,scene_id,has_stop) VALUES(10,2,0),(10,3,1);"
             "INSERT INTO clip_launch(clip_id,launch_mode,launch_quant,follow_a,follow_a_scene_id) "
             "VALUES(1,3,14,9,3);");
@@ -537,19 +554,18 @@ void testReservedSessionSchema() {
     check(SQLite::Statement(db, "PRAGMA foreign_key_check").executeStep() == false,
           "Session foreign keys are clean");
 
-    adi::test::seedSessionMarker(db);
     const auto outdated = project->essentialExtensionProblem(1023);
     check(outdated.find("org.adidaw.session/clip_slots") != std::string::npos &&
-          outdated.find("minimum reader 1.26") != std::string::npos,
+          outdated.find("minimum reader 1.24") != std::string::npos,
           "protected reader names the Session marker and required minor");
-    check(project->essentialExtensionProblem(kSessionSchemaUserVersion).empty(),
-          "1.26 reader recognizes the Session marker");
+    check(project->essentialExtensionProblem().empty(),
+          "the current reader recognizes the Session marker");
     db.exec("INSERT INTO extensions(ns,key,criticality) VALUES('example.addon','metadata','advisory')");
-    check(project->essentialExtensionProblem(kSessionSchemaUserVersion).empty(),
+    check(project->essentialExtensionProblem().empty(),
           "advisory rows do not block playback");
     db.exec("INSERT INTO extensions(ns,key,criticality,min_reader) "
             "VALUES('example.addon','performance','essential',1020)");
-    check(project->essentialExtensionProblem(kSessionSchemaUserVersion).find("example.addon/performance") !=
+    check(project->essentialExtensionProblem().find("example.addon/performance") !=
               std::string::npos,
           "unknown essential data stays unknown even when its minimum version is older");
     check(project->close(), "Session fixture closes");
@@ -577,7 +593,7 @@ int runAll() {
     testUpgradeRequiresSafetyCopy();
 #endif
     testOrder();
-    testReservedSessionSchema();
+    testSessionMigration();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
     return g_failures ? 1 : 0;

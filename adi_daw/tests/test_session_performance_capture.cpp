@@ -60,7 +60,6 @@ struct Project {
         StoreError error{};
         store = Store::create(path, error);
         require(store != nullptr, "create test project");
-        test::applySessionSchema(db());
         db().exec("DELETE FROM tempo_map; INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
                   "INSERT INTO tracks(id,kind,name) VALUES(21,'midi','Notes'),(22,'midi','Unaffected'),(23,'audio','Samples');"
                   "INSERT INTO lanes(id,track_id,ord,name) VALUES(11,21,0,'Take');"

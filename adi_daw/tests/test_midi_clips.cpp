@@ -2171,7 +2171,6 @@ void expressionKnotFollowsNoteClock() {
 void storedSessionSlots() {
     constexpr std::int64_t quarterTicks = 5765760;
     Fixture f(48000, 64);
-    test::applySessionSchema(f.store->db());
     f.clip(1, 0, 2 * quarterTicks, 4 * quarterTicks, 60);
     f.clip(11, 0, 480480, quarterTicks, 64);
     f.clip(12, 0, 480480, quarterTicks, 67);
@@ -2262,7 +2261,6 @@ void storedSessionMidiCurves() {
     const std::array<ExpressionPoint,2> points{{{0,1.0f,0,1,0,{}},{knotTicks,3.0f,0,0,0,{}}}};
     for (const auto width : {257,4096}) {
         Fixture f(48000,width);
-        test::applySessionSchema(f.store->db());
         f.clip(11,0,2*quarter,4*quarter,64);
         auto& db = f.store->db();
         db.exec("INSERT INTO scenes(id,ord,name) VALUES(100,0,'Native data');"
@@ -2340,7 +2338,6 @@ void storedSessionMidiCurves() {
 
 void storedSessionMidiPitchBend() {
     Fixture f(48000,257);
-    test::applySessionSchema(f.store->db());
     f.clip(11,0,2*textproj::kPPQ,4*textproj::kPPQ,64);
     const std::array bends{controllers::Point{0,0,.75,0,1,0}, controllers::Point{0,48048,.25}};
     const auto pitch = controllers::prepareWrite(*f.store,11,15,kCtrlPitchBend,bends);

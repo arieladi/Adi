@@ -200,7 +200,6 @@ void dropsIgnoreSessionSlots() {
         Project project;
         auto& store = *project.store;
         auto& db = store.db();
-        test::applySessionSchema(db);
         db.exec("INSERT INTO scenes(id,ord) VALUES(1,0);"
                 "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(101,21,'midi',0,5765760);"
                 "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(21,1,101);"
