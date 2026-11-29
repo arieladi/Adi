@@ -6,6 +6,7 @@
 #include "adi/engine/launch_midi.hpp"
 #include "adi/engine/midi_expression_clock.hpp"
 #include "adi/engine/timeline_clips.hpp"
+#include "adi/engine/timeline_samples.hpp"
 #include "adi/blob.hpp"
 #include "adi/engine/midi_controllers.hpp"
 #include "adi/engine/warp_arrangement_clock.hpp"
@@ -25,6 +26,7 @@ namespace {
 constexpr std::size_t maxActive = 128;
 constexpr std::size_t maxOccurrences = 1000000;
 constexpr std::size_t maxExpressionSamples = 1000000;
+constexpr std::int64_t sampleLimit = std::int64_t{1} << 50;
 constexpr auto expressionDimensions = kStandardExpressionDimensionCount;
 struct ExpressionSample {std::int64_t time;double value;};
 struct ExpressionRange {std::size_t first=0,last=0;};
@@ -756,7 +758,7 @@ public:
 };
 std::int64_t checkedSample(double seconds,double rate) {
     const double n=seconds*rate;
-    if(!std::isfinite(n)||n<0||n>static_cast<double>(std::int64_t{1}<<50))throw std::runtime_error("MIDI time outside supported range");
+    if(!std::isfinite(n)||n<0||n>static_cast<double>(sampleLimit))throw std::runtime_error("MIDI time outside supported range");
     return static_cast<std::int64_t>(std::llround(std::nextafter(n,std::numeric_limits<double>::infinity())));
 }
 void mixExpressionKey(std::uint64_t& key,std::uint64_t value) noexcept {
@@ -879,6 +881,7 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
                      const MidiClips* previous,const std::set<std::int64_t>& changedTracks)
     :impl_(std::make_shared<Impl>()) {
     if(!std::isfinite(rate)||rate<44100||rate>768000)throw std::runtime_error("MIDI session rate outside 44.1-768 kHz");
+    const auto nanosecondRate = rate == std::trunc(rate) ? static_cast<std::int64_t>(rate) : 0;
     impl_->state=state;
     impl_->transport=&transport;
     impl_->rate=rate;
@@ -1049,12 +1052,21 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
             auto origin = clip.posTicks.value_or(0);
             auto length = clip.lengthTicks.value_or(0);
             double startSeconds = tempo.ticksToSeconds(origin), endSeconds = startSeconds;
+            std::optional<std::int64_t> literalStart, literalEnd;
             if (clip.timeBase == 1) {
                 const auto begin = clip.posNs.value_or(-1);
                 const auto extent = clip.lengthNs.value_or(0);
                 if (begin < 0 || extent <= 0 || begin > INT64_MAX - extent)
                     throw std::runtime_error("invalid linear MIDI clip time; silent");
                 const auto end = begin + extent;
+                if (nanosecondRate != 0) {
+                    // Use the stored clock at each literal edge and keep the
+                    // tempo clock for the ticks inside the clip.
+                    literalStart = nearestSampleAtNanoseconds(begin, nanosecondRate);
+                    literalEnd = nearestSampleAtNanoseconds(end, nanosecondRate);
+                    if (*literalEnd > sampleLimit)
+                        throw std::runtime_error("MIDI time outside supported range");
+                }
                 startSeconds = static_cast<double>(begin) * 1e-9;
                 endSeconds = static_cast<double>(end) * 1e-9;
                 origin = tempo.storedNanosecondsToTicks(begin);
@@ -1073,13 +1085,16 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
             const auto sampleAt = [&](std::int64_t tick, bool clampNegative) {
                 if (clip.timeBase == 0) {
                     if (const auto held = tempo.exactSampleAtTick(tick)) return *held;
+                } else if (literalStart && tick == origin) {
+                    return *literalStart;
                 }
                 const auto seconds = startSeconds + tempo.ticksToSeconds(tick) - tempoAtOrigin;
                 return checkedSample(clampNegative ? std::max(0.0,seconds) : seconds,rate);
             };
             const auto at = [&](std::int64_t local) { return sampleAt(origin+local,false); };
             const auto expressionAt = [&](std::int64_t tick) { return sampleAt(tick,true); };
-            const auto clipEnd=clip.timeBase==0?at(length):checkedSample(endSeconds,rate);
+            const auto clipEnd = literalEnd ? *literalEnd :
+                (clip.timeBase == 0 ? at(length) : checkedSample(endSeconds,rate));
             const auto clipStart = at(0);
             if (clipEnd > clipStart)
                 source.monitorRanges.push_back({clipStart, clipEnd});
