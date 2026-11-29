@@ -2,6 +2,7 @@
 #include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 #include "adi/material_commands.hpp"
+#include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/blob.hpp"
 #include "adi/digest.hpp"

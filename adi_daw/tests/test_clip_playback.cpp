@@ -6,6 +6,8 @@
 #include "adi/clip_commands.hpp"
 #include "adi/digest.hpp"
 #include "adi/clip_volume.hpp"
+#include "adi/clip_volume_schema_sql.hpp"
+#include "adi/freeze_fingerprint.hpp"
 #include "adi/history.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/audio/decode.hpp"
@@ -14,7 +16,6 @@
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/auto_fades.hpp"
-#include "adi/clip_volume.hpp"
 #include "adi/smooth_comp_edges.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/render/freeze_capture.hpp"
@@ -899,8 +900,8 @@ std::vector<double> renderSplitPcm(Fixture& f,Precision width,std::int32_t frame
 }
 
 void installVolumeEnvelopeTable(Store& store) {
-    store.db().exec("CREATE TABLE IF NOT EXISTS clip_volume_envelopes ("
-                    "clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE, data BLOB NOT NULL) STRICT");
+    if (!store.db().tableExists(clip_volume::kTable))
+        store.db().exec(std::string(kClipVolumeSchemaSql));
 }
 
 void volumeEnvelopePlayback() {
@@ -2255,11 +2256,16 @@ void automaticFades() {
 
     OpJournal journal(*f.store);
     History history(*f.store);
+    freeze::FingerprintSpec source;
+    source.root = 1;
+    const auto originalFingerprint = freeze::fingerprint(*f.store, source).hash;
     AutoFadeSettings project;
     project.crossfade = true;
     check(journal.commit(setAutoFades({}, project)).ok, "enable the project's playback-only crossfade");
     check(journal.commit(setAutoFades(1, AutoFadeSettings{})).ok &&
               !readAutoFades(*f.store).forTrack(1).enabled(), "an explicit Off track overrides project settings");
+    check(freeze::fingerprint(*f.store, source).hash == originalFingerprint,
+          "live Auto Fades settings leave the offline freeze fingerprint unchanged");
     check(history.undo().ok && readAutoFades(*f.store).forTrack(1) == project && history.redo().ok &&
               !readAutoFades(*f.store).forTrack(1).enabled(), "Undo and Redo keep absence distinct from an Off override");
     check(journal.commit(setAutoFades(1, {})).ok && readAutoFades(*f.store).forTrack(1) == project,

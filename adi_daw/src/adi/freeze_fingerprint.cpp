@@ -333,7 +333,8 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
     for (const auto &[identity, row] : raw) {
         (void)identity;
         const auto &value = row.value;
-        if (row.table == "clip_slots" || row.table == "clip_launch" || row.table == "scenes")
+        if (row.table == "clip_slots" || row.table == "clip_launch" || row.table == "scenes" ||
+            row.table == "auto_fade_settings")
             continue;
         if (row.table == "tracks" && !selected.contains(id(value, "id")))
             continue;
