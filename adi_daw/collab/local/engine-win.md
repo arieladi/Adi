@@ -48,7 +48,18 @@
     the child guard does what main's two closing lines did). Left.
   - `adi_link_playback_tests` (two to eleven checks, varying): **not the chain's**. The chain touches no engine
     or Link source and not the test; the test failed on slot 8's earlier check of another branch tonight.
-    Left.
+    Left. (It passed in the mode-all run below.)
+- Mode all on `39d7234a`: core and ui both **build OK**. Core: 297 of 301 passed, scan_process and link_playback
+  now pass. Failed: agent_log (not the chain's, above), `adi_warp_playback_tests` "prime warped project" (a 5 s
+  prime deadline; it passed in the first full run, the chain touches no engine source), `adi_ui_document_tests`
+  "opening yields ..." (wall-time ratio; passed alone in the filtered run; the chain's `project_document.cpp`
+  changes touch the waveform worker and Collect and Export, not the opening phases), `adi_library_tests`
+  (timeout at 120 s; passed alone). `adi_loudness_ffmpeg_tests` is skipped (no FFmpeg on the build PC), as on
+  main.
+  UI: 2 of 4 passed. `adi_ui_shell_tests` "the AI controls persist the tier and request cap read by adi-mcp" is
+  a merge fault: main's MCP-slice test read the settings file at once; the settings stack (PD-11, merge 1) saves
+  Settings rows on its half-second timer. The test now ticks the timer first, as the seat's own adapted Settings
+  tests do, and checks the save (`47b49a52`). `adi_ui_document_tests` (ui leg): "opening yields ..." again.
 
 ### Checks
 
@@ -56,9 +67,46 @@
 |---|---|---|
 | `dd2db9d5` | core | build OK; 291/301 passed, 10 failed: link_playback, ui_document, clip_playback (timeout), render_queue, project_files, scan_process, agent_log, render_job_json, salvage, library (timeout) |
 | `423fe54c` | core, filter: the ten | build OK; 7/10 passed; agent_log, scan_process, link_playback failed |
+| `39d7234a` | all | core build OK, 297/301 (agent_log, warp_playback, ui_document, library timeout; loudness_ffmpeg skipped); ui build OK, 2/4 (ui_document, ui_shell) |
 
 ### Unfinished
 
 ### For the director
 
 ## Account
+
+What this chain adds to ADI that a user would notice, one line each (engine side unless a control is named):
+
+- Preferences save half a second after the last change, retry when the file is locked and flush on quit; a
+  damaged settings file is kept aside, not overwritten (PD-11).
+- A project on a removable drive syncs every edit to disk (PD-12).
+- `adi_tool info` says when a write-ahead log was left beside a project at open (PD-05).
+- A project can be checked page by page without opening it for writing; `adi_tool salvage` recovers the
+  readable rows of a damaged, closed project into a new file (PD-13).
+- WAV export can carry Broadcast Wave v2 metadata (EX-08; no control yet).
+- Settings > File & Folder gets Live's "Create Analysis Files" switch (TM-MD-04).
+- Settings > File & Folder > Cache Folder works: decoded audio and waveform analysis go under the chosen folder
+  from the next launch (TM-MD-05).
+- Audio that only FFmpeg reads is bounded by FFprobe first and decoded as a stream (TM-MD-05).
+- The plug-in search follows Windows shortcuts to plug-in folders and files (DEV-25); a Clean scan re-probes
+  everything except plug-ins the user blocked (no control yet).
+- Export names can use `{format}`, `{rate}` and `{index}` (EX-07); presets apply by field group, user export
+  presets are kept, saved export jobs travel with the project (EX-07, EX-09).
+- Collect and Export can be cancelled inside a large file, shows copy progress and warns about a pending
+  checkpoint or media durability in the status bar (PD-02, PD-04).
+- Export, engine side (no dialog controls yet): several files from one render in WAV, FLAC, AIFF, MP3 (320 CBR),
+  Ogg Vorbis and Opus; taps before/after effects, after fader, after mixer; render at the project rate then
+  downsample; tails (fixed or until silent) and Render as Loop; gapless files cut at adjacent cycle markers;
+  three noise-shaped dithers; WAV speaker layout; stereo folded to mono; normalize to integrated, RMS, momentary
+  or short-term loudness, conditionally, with a brickwall at the ceiling; Analyze Only; a file converter; After
+  Export imports the file; a track/tap/marker render matrix and direct-stem batches (EX-02..EX-12).
+- Comp Take: a range of a take lane copied to the main lane as one Undo step (CT-04).
+- A dated ZIP backup of the project to a chosen folder, and which sync folder (OneDrive, iCloud) holds a project
+  (PD-08; no File command or status yet).
+- Not seen by a user: VST3 class IDs in the scanner packet (DF-E25 c), research probes self-tested in CI (#663),
+  media hashed once per session (TM-MD-03).
+
+Left out, and why: project-snapshot-backup and project-copy-lock-neutral (SC-157 on main already does backups
+and lock-neutral copies, a second path would duplicate it); the 15 branches the survey found already on main;
+the three the seat withdrew (midi-capture-clock, mpe-held-notes, project-check-journal-targets: the engine fixed
+DF-E45, DF-E51, DF-E54 on main). The survey is in the held log.
