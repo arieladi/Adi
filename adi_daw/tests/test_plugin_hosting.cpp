@@ -30,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -90,8 +91,12 @@ struct Fixture {
         request.project = store.get();
         request.maxFrames = 64;
         request.offline = true;
-        loader = net::makePluginServerLoader(
-            "adi-daw",
+        loader = makeLoader("adi-daw");
+    }
+
+    engine::DeviceLoader makeLoader(std::string app) {
+        return net::makePluginServerLoader(
+            std::move(app),
             [this](const net::PluginServerLocation& location, const device::DeviceIdentity& identity)
                 -> std::optional<net::PluginServerBinding> {
                 if (location.address != expected || identity.uid != ref.uid) return {};
@@ -152,10 +157,10 @@ void run() {
     if (!question) return;
     check(question->scope.projectUuid == f.store->projectUuid() && question->scope.connectionId == "private-test" &&
           question->scope.serverFingerprint == "paired-room" && question->scope.address == f.expected &&
-          question->scope.audioBytesPerBlock == 512 &&
+          question->scope.protocol == "audiogridder" && question->scope.audioBytesPerBlock == 512 &&
           question->request.capability == control::ConsentCapability::PluginHosting &&
           question->request.data.size() == 4,
-          "the question names the project, connection, server, address and per-block audio");
+          "the question names the project, connection, server, address, protocol and per-block audio");
     check(f.leases.takeQuestions().empty(), "a question is handed over once");
     {
         std::string error;
@@ -295,6 +300,40 @@ void refreshUnavailable() {
     check(control::detail::writeConsentFile(f.ledgerFile, *saved), "restore the private ledger");
     check(f.leases.refresh() == 0 && f.leases.live() == 1 && !f.stream(*standing),
           "restoring the ledger does not revive the ended lease");
+}
+
+void grantIsolation() {
+    std::puts("[a hosting grant belongs to one app and transport]");
+    Fixture f;
+    if (control::projectFileConsentBinding(*f.store).empty()) return;
+    const auto question = f.ask();
+    check(question.has_value(), "an unapproved hosting route asks for consent");
+    if (!question) return;
+
+    const control::ConsentRequest oldRequest{
+        question->request.projectUuid, {question->request.destination.connection, "tcp://127.0.0.1:55056/paired-room"},
+        question->request.capability, question->request.data, question->request.fileBinding};
+    control::ConsentLedger ledger(f.ledgerFile);
+    check(ledger.grant(oldRequest, control::ConsentTerm::UntilRevoked, f.clock.load()),
+          "seed a grant with the old app and endpoint keys");
+    check(f.ask().has_value(), "an old grant without the exact app and protocol asks again");
+
+    check(f.leases.answer(*question, control::ConsentTerm::UntilRevoked), "approve the exact requested route");
+    std::string error;
+    auto allowed = f.load(error);
+    check(allowed && allowed->loaded() && f.stream(*allowed), "the exact app and transport still stream");
+    const auto made = f.factories;
+    const auto dj = f.makeLoader("adi-dj");
+    check(!dj(f.request, error) && f.factories == made && error.find("consent") != std::string::npos,
+          "the same project, connection and endpoint in another app require new consent");
+
+    f.store->db().exec("UPDATE remote_hosts SET protocol='adps-v1' WHERE id=7");
+    check(!f.load(error) && f.factories == made && error.find("consent") != std::string::npos,
+          "the same project, connection and address on another transport require new consent");
+    const auto questions = f.leases.takeQuestions();
+    check(questions.size() == 2 && questions[0].scope.app == "adi-dj" && questions[0].scope.protocol == "audiogridder" &&
+              questions[1].scope.app == "adi-daw" && questions[1].scope.protocol == "adps-v1",
+          "the distinct applications and transports ask separate questions");
 }
 
 // The pairing store: the local user's records, owner-only, failing closed.
@@ -513,6 +552,7 @@ int main() {
     try {
         run();
         refreshUnavailable();
+        grantIsolation();
         pairings();
         owner();
     } catch (const std::exception& error) {

@@ -42,13 +42,15 @@ std::string fingerprint(const Json& value) {
 std::string scopeKey(const ConsentRequest& request) {
     const auto& destination = request.destination;
     if (request.projectUuid.empty() || request.projectUuid.size() > 128 ||
+        request.app.size() > 128 ||
         destination.connection.empty() || destination.connection.size() > 512 ||
         destination.endpoint.empty() || destination.endpoint.size() > 2048 ||
         request.fileBinding.size() > 128 ||
         (request.capability == ConsentCapability::PluginHosting && request.fileBinding.empty()))
         return {};
     return fingerprint(Json::array({
-        "ADI DAW", request.projectUuid, destination.connection, destination.endpoint, destination.externalMcp,
+        request.app.empty() ? "ADI DAW" : request.app,
+        request.projectUuid, destination.connection, destination.endpoint, destination.externalMcp,
         static_cast<int>(request.capability),
         request.capability == ConsentCapability::PluginHosting ? request.fileBinding : std::string{}}));
 }

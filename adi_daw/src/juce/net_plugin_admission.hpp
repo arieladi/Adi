@@ -36,6 +36,7 @@ struct PluginHostingScope {
     // parameter values. Live audio is a stream of at most this many bytes per
     // block. Neither project contents nor file paths enter the grant key.
     std::size_t audioBytesPerBlock = 0;
+    std::string protocol = {};
 };
 
 // The loader borrows the Store synchronously during authorization, so the

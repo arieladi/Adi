@@ -158,7 +158,9 @@ The session owner injects a granted server loader with `withRemoteDevices`.
 The project's device row selects a requested server. The loader reads the
 current endpoint and project identity, then asks the application for a
 paired destination and the AGT-03 plug-in-hosting lease. The ledger scope
-includes the application, project UUID, connection and server fingerprint.
+includes the application, project UUID, connection, exact address, transport
+protocol and server fingerprint. Hosting grants written by the earlier
+unlanded implementation require approval again.
 At issuance the authorizer borrows the open project Store to derive its
 machine-local file binding. A copy with the same project UUID needs its own
 grant. The default sharing copy gets a new UUID and disables its server

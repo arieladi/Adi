@@ -43,6 +43,8 @@ struct ConsentRequest {
     /// The trusted caller may bind a one-time approval to the exact payload.
     /// Standing approvals remain scoped by data kind.
     std::string disclosureFingerprint = {};
+    /// The sending app. Omission keeps the original ADI DAW ledger keys.
+    std::string app = {};
 };
 
 enum class ConsentDecision { Allowed, ConsentRequired, Unavailable };

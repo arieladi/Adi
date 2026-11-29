@@ -5,6 +5,8 @@
 #include "adi/control/consent_scope.hpp"
 #include "adi/store.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -19,15 +21,16 @@ namespace {
 constexpr auto kForever = std::numeric_limits<std::int64_t>::max();
 constexpr std::size_t kMaxQuestions = 32;
 
-std::string endpointText(const PluginHostingScope& scope) {
-    const auto& host = scope.address.host;
-    const bool literalV6 = host.find(':') != std::string::npos;
-    return "tcp://" + (literalV6 ? "[" + host + "]" : host) + ":" + std::to_string(scope.address.port) + "/" +
-           scope.serverFingerprint;
+std::string endpointKey(const PluginHostingScope& scope) {
+    if (scope.app.empty() || scope.protocol.empty()) return {};
+    // The tuple preserves the exact fields and their boundaries, even when a
+    // fingerprint contains punctuation or the host is an IPv6 literal.
+    return nlohmann::json::array({scope.protocol, scope.address.host, scope.address.port,
+                                  scope.serverFingerprint}).dump();
 }
 
 bool sameRequest(const control::ConsentRequest& a, const control::ConsentRequest& b) {
-    return a.projectUuid == b.projectUuid && a.destination.connection == b.destination.connection &&
+    return a.app == b.app && a.projectUuid == b.projectUuid && a.destination.connection == b.destination.connection &&
            a.destination.endpoint == b.destination.endpoint && a.fileBinding == b.fileBinding &&
            a.data.size() == b.data.size() &&
            std::equal(a.data.begin(), a.data.end(), b.data.begin(), [](const auto& x, const auto& y) {
@@ -45,9 +48,10 @@ std::int64_t systemUnixSeconds() {
 control::ConsentRequest pluginHostingRequest(const PluginHostingScope& scope, std::string fileBinding) {
     using control::ConsentData;
     control::ConsentRequest request;
+    request.app = scope.app;
     request.projectUuid = scope.projectUuid;
     request.destination.connection = scope.connectionId;
-    request.destination.endpoint = endpointText(scope);
+    request.destination.endpoint = endpointKey(scope);
     request.capability = control::ConsentCapability::PluginHosting;
     request.data.push_back({ConsentData::Audio, scope.audioBytesPerBlock});
     request.data.push_back({ConsentData::Notes, PluginHostingDisclosure::eventBytesPerBlock});

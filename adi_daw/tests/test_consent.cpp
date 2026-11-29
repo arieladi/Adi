@@ -62,6 +62,10 @@ void testScopeIsolation() {
     check(standing.decision == ConsentDecision::Allowed &&
               standing.standingUntil == std::numeric_limits<std::int64_t>::max(),
           "authorization reports that the standing grant holds until revoked");
+    auto legacyApp = request;
+    legacyApp.app = "ADI DAW";
+    check(reopened.authorize(legacyApp, kNow) == ConsentDecision::Allowed,
+          "omitting the app keeps the legacy ADI DAW ledger key");
 
     auto different = request;
     different.projectUuid = "different-project";
