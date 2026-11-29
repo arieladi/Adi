@@ -415,3 +415,50 @@ When that stack is on main (win's log says so, and origin/main contains e727360d
 
 Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
 ```
+
+## 16. For a NEW session (name it "Real-window script"): the repeatable test of the real window
+
+The director ruled on 26 November that this starts the day the hold ends, on a seat of its own
+(ADR-0257 d11). The hold ended that day. No session was ever opened for it. Open a new one and paste this.
+
+```text
+You are a new seat on ADI (repository arieladi/Adi, folder adi_daw). Read adi_daw/collab/README.md first
+(the rules for seats), then adi_daw/collab/SEATS.md (who holds what). Your job was ruled on 26 November
+and nobody has held it since: the repeatable script of the real window (ADR-0257 d11: "WTS-05, WTS-06
+and CTL-09, on a seat of their own"). Nothing of it is on main: there is no src/juce/ui_control.* and no
+adi_ui_script.
+
+Why it matters: every fault the director found in his own tests on 27 and 28 November was a thing the
+headless tests passed and the real window did not do. A script that drives the window the way a hand
+does, and can be run again after every change, is what catches those before he does.
+
+What to build, in this order. Read each row and its card in adi_daw/docs/PLAN.md before you start it;
+the cards say what is in, what is out, and the acceptance tests by name.
+1. WTS-05, UiControl: one description of the window, in process first. Input goes only through the
+   peer's handlers (click, drag, move, scroll, key, text, drop), never by calling mouseDown directly.
+   Stable ids, frames and screenshots, replies after the input applied and one frame run.
+2. WTS-06, the headless script runner: adi_ui_script runs a script file over the fake peer with no
+   display and no audio device, with its own ADI_HOME under its output folder; it writes pictures and a
+   transcript and exits 1 on a failed expectation. The window's CI workflow runs it.
+3. CTL-09, the app host and the Clients page, so the same description can later be driven from outside
+   the process. Read ADR-0239 and the rows DF-C1 to DF-C3 of docs/DEFERRED.md first: consent comes before
+   any client outside the process reads a project.
+
+Then, as the first script, the nine steps of the one usable session (ADR-0248 d2), as the two walk
+sessions walked them in the real window (ADR-0255 d1, d2; their reports are in adi_daw/collab/walk/).
+Each step is an expectation in the script.
+
+Rules that bind you:
+- Never drive the app on the director's desktop. Your tests run headless, or on a hidden desktop, with
+  their own ADI_HOME.
+- Chain seats/uiscript-chain, cut from origin/main. Log on seats/uiscript-log (file
+  adi_daw/collab/seats/uiscript.md): newest entry first; what you built, how it was proved, "PR
+  requested" per item with its head; a "For win" part for reservations (an op name, a command id, a
+  schema minor) and a "For the director" part for a real choice of his, which you first search for in
+  adi_daw/docs/DECIDED.md and the entries it names.
+- A look is never changed by you: where the script shows the window differs from an agreed sheet, say
+  so in the log.
+- Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no
+  variable named small, near, far, min or max. One push per finished item. No pull request: win lands
+  your chain.
+```
