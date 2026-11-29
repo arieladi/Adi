@@ -14,6 +14,7 @@ struct MaterialEdit {
     PreparedEdit edit;
     std::vector<std::shared_ptr<MaterialFiles>> files;
     std::optional<std::size_t> refusedImport;
+    std::optional<std::int64_t> renderedMediaId{}; // actual pool identity, including reuse
 };
 struct ImportOptions {
     std::filesystem::path source;
@@ -68,6 +69,8 @@ struct WriteFadesOptions {
     /// Authorizes flattening active Warp, Loop or pitch edits when a source-domain copy cannot retain them.
     std::optional<std::uint32_t> flattenAtSampleRate;
     std::stop_token stop;
+    /// Publish only the faded audio. Keep the clip, its source and all its editable controls.
+    bool copyOnly = false;
 };
 [[nodiscard]] MaterialEdit prepareWriteFadesIntoAudio(Store&, const WriteFadesOptions&);
 /// Publication is no-clobber, immediately before SQL commit. Failure removes

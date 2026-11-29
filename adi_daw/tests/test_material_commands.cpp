@@ -5,11 +5,13 @@
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/blob.hpp"
+#include "adi/clip_volume.hpp"
 #include "adi/digest.hpp"
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <array>
 #include <cstdio>
 #include <fstream>
 #include <stdexcept>
@@ -223,11 +225,39 @@ void writeFadesIntoLoopingAudio() {
     flatten.mediaId = 9;
     flatten.importedUtc = 100;
     flatten.flattenAtSampleRate = 48000;
-    db.exec("CREATE TABLE IF NOT EXISTS clip_volume_envelopes(clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,data BLOB NOT NULL) STRICT;"
-            "INSERT INTO clip_volume_envelopes VALUES(7,X'00');");
+    const std::array curve{clip_volume::Point{0, -12, 0}, clip_volume::Point{1023, -12, 0}};
+    if (!OpJournal(store).commit(clip_volume::set(7, curve)).ok) throw std::runtime_error("clip volume fixture failed");
     const auto blocked = clip_edit::prepareWriteFadesIntoAudio(store, flatten);
     check(!blocked.edit.ok && blocked.edit.error.find("editable volume curve") != std::string::npos,
           "flattening never bakes or silently misaligns an authored clip volume curve");
+    const auto originalWithCurve = digestProject(store).text;
+    auto copy = flatten;
+    copy.copyOnly = true;
+    copy.mediaId = 10;
+    auto derivative = clip_edit::prepareWriteFadesIntoAudio(store, copy);
+    const auto importedCopy = clip_edit::commitMaterial(store, derivative);
+    if (!importedCopy.ok) throw std::runtime_error(importedCopy.error);
+    check(importedCopy.seqs.size() == 1 && derivative.renderedMediaId == 10 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE id=7 AND loop_enabled=1 AND fade_in_ticks>0 "
+                            "AND fade_out_ticks>0 AND gain_db=-6").getInt() == 1 &&
+              db.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=7").getInt64() == 8 &&
+              clip_volume::read(store, 7) == clip_volume::Envelope(curve.begin(), curve.end()),
+          "copy-only publishes a new pool asset in one edit and keeps the original clip's loop, fades and volume points");
+    const auto copyPath = media::projectFolder(store) /
+        media::pathFromUtf8(db.execAndGet("SELECT rel_path FROM media_files WHERE id=10").getString());
+    {
+        audio::WavReader playback(copyPath);
+        std::vector<float> pcm(1536*2);
+        check(copyPath.parent_path().filename() == "audio" && playback.read(pcm.data(), 1536) == 1536 &&
+                  pcm.front() == 0 && pcm.back() == 0 && pcm[400*2] == static_cast<float>(288%31)/64.0f,
+              "the owned copy contains the loop and fades without applying clip gain or the volume curve");
+    }
+    const auto copyHead = History(store).head();
+    auto same = clip_edit::prepareWriteFadesIntoAudio(store, copy);
+    check(same.renderedMediaId == 10 && clip_edit::commitMaterial(store, same).ok && History(store).head() == copyHead,
+          "repeating an identical copy reaches the same pool asset without adding an Undo step");
+    check(History(store).undo().ok && digestProject(store).text == originalWithCurve && std::filesystem::exists(copyPath),
+          "one Undo removes the copy's media row while retaining its file and the original editable clip");
     db.exec("DELETE FROM clip_volume_envelopes WHERE clip_id=7");
     const auto restoredBefore = digestProject(store).text;
     auto rendered = clip_edit::prepareWriteFadesIntoAudio(store, flatten);

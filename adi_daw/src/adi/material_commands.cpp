@@ -517,7 +517,7 @@ MaterialEdit prepareWriteFadesIntoAudio(Store& store, const WriteFadesOptions& o
             throw std::runtime_error("choose an independent Arrangement audio clip with its own sample");
         const auto linked = std::ranges::find(model.clips, std::optional{clipId}, &rows::Clip::aliasOf);
         const auto linkedSlot = std::ranges::find(model.slotClips, std::optional{clipId}, &rows::Clip::aliasOf);
-        if (linked != model.clips.end() || linkedSlot != model.slotClips.end())
+        if (!options.copyOnly && (linked != model.clips.end() || linkedSlot != model.slotClips.end()))
             throw std::runtime_error("make the clip and its linked copies independent before writing fades");
         const auto track = std::ranges::find(model.tracks, clip->trackId, &rows::Track::id);
         if (track == model.tracks.end() || track->frozen)
@@ -546,7 +546,7 @@ MaterialEdit prepareWriteFadesIntoAudio(Store& store, const WriteFadesOptions& o
             (pitch.edits && pitch.edits->sourceHash == hash && !pitch.edits->rows.empty());
         if (flatten && !options.flattenAtSampleRate)
             throw std::runtime_error("writing these fades requires choosing to render the clip's Warp, Loop or pitch edits");
-        if (flatten && store.db().tableExists("clip_volume_envelopes")) {
+        if (flatten && !options.copyOnly && store.db().tableExists("clip_volume_envelopes")) {
             SQLite::Statement envelope(store.db(), "SELECT 1 FROM clip_volume_envelopes WHERE clip_id=?");
             envelope.bind(1, clipId);
             if (envelope.executeStep())
@@ -573,8 +573,11 @@ MaterialEdit prepareWriteFadesIntoAudio(Store& store, const WriteFadesOptions& o
         const auto imported = stageRenderedAudio(store, result, rendered, options.mediaId, options.importedUtc, stop);
         if (!imported.ok || !imported.audio)
             throw std::runtime_error(imported.error.empty() ? "cannot stage the faded audio" : imported.error);
-        PreparedEdit swap;
-        if (flatten) {
+        result.renderedMediaId = imported.mediaId;
+        const auto* filename = sqlite3_db_filename(store.db().getHandle(), "main");
+        if (!filename || *filename == '\0') throw std::runtime_error("fade render needs an open project file");
+        result.edit.sourceFile = filename;
+        if (flatten && !options.copyOnly) {
             // Captured Arrangement rows preserve the same clip id and undo all
             // source and clock changes without replaying file I/O.
             auto& db = store.db();
@@ -607,23 +610,19 @@ MaterialEdit prepareWriteFadesIntoAudio(Store& store, const WriteFadesOptions& o
                                      {"out_begin_ticks", nullptr}, {"out_end_ticks", nullptr}});
                 rows.set("clip_warp_fade_domains", clipId, std::move(*warpedFades));
             }
-            const auto* filename = sqlite3_db_filename(db.getHandle(), "main");
-            if (!filename || *filename == '\0') throw std::runtime_error("fade render needs an open project file");
-            swap.sourceFile = filename;
             OpRequest replace;
             replace.opType = "arranger.splice";
             replace.targetKind = "clip";
             replace.targetId = clipId;
             replace.payload = {{"id", clipId}, {"changes", rows.changes()}};
-            swap.requests.push_back(std::move(replace));
-            swap.ok = true;
-        } else
-            swap = prepareSetSource(store, clipId, imported.mediaId, imported.audio->frames, imported.audio->sampleRate);
-        if (!swap.ok) throw std::runtime_error(swap.error);
-        result.edit.sourceFile = std::move(swap.sourceFile);
+            result.edit.requests.push_back(std::move(replace));
+        } else if (!options.copyOnly) {
+            auto swap = prepareSetSource(store, clipId, imported.mediaId, imported.audio->frames, imported.audio->sampleRate);
+            if (!swap.ok) throw std::runtime_error(swap.error);
+            for (auto& request : swap.requests) result.edit.requests.push_back(std::move(request));
+            result.edit.requests.push_back(std::move(clear));
+        }
         result.edit.options.expectHead.emplace(expected);
-        for (auto& request : swap.requests) result.edit.requests.push_back(std::move(request));
-        if (!flatten) result.edit.requests.push_back(std::move(clear));
         for (auto& request : result.edit.requests) request.label = label;
         const auto verifyStaged = std::move(result.edit.options.beforeCommit);
         result.edit.options.beforeCommit = [verifyStaged, original, resolved, input, hash, revision = *revision, stop,
@@ -684,6 +683,30 @@ CommitResult commitMaterial(Store& store,MaterialEdit& material,Actor actor) {
         if (files->committed) refused.error = "material edit was already committed";
         else if (files->stop.stop_requested()) refused.error = "operation cancelled";
         if (!refused.error.empty()) return refused;
+    }
+    // A copy-only render can deduplicate to an existing pool entry. With no
+    // edit to journal, check the same captured inputs without making an Undo step.
+    if (prepared.ok && prepared.requests.empty() && material.renderedMediaId) {
+        auto result = commitPrepared(store, prepared, actor);
+        if (!result.ok) return result;
+        try {
+            std::optional<SQLite::Transaction> read;
+            if (sqlite3_get_autocommit(store.db().getHandle()) != 0)
+                read.emplace(store.db(), SQLite::TransactionBehavior::DEFERRED);
+            const auto currentHead = OpJournal(store).headSeq();
+            if (prepared.options.expectHead && *prepared.options.expectHead != currentHead) {
+                result.ok = false;
+                result.stale = true;
+                result.headFound = currentHead;
+                result.error = "project changed after fade rendering";
+            } else if (prepared.options.beforeCommit && !prepared.options.beforeCommit(store.db(), 0, result.error)) {
+                result.ok = false;
+            }
+        } catch (const std::exception& error) {
+            result.ok = false;
+            result.error = error.what();
+        }
+        return result;
     }
     if (!material.files.empty()) {
         const auto previous = prepared.options.beforeCommit;

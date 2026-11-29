@@ -638,9 +638,10 @@ Write Fades into Audio prepares a new owned WAV and swaps it into the clip
 in one journal transaction. The original media and authored ramps are
 available through Undo. For ordinary clips the native source geometry stays
 intact. Warp, Loop and active pitch transforms require an explicitly
-authorized derived render. A transformed clip with an authored level curve
-needs its source-frame coordinates preserved before that render can replace
-its source.
+authorized derived render. Use copy-only for a transformed clip with an
+authored level curve. The result is an owned WAV with the fades applied, and
+the original clip keeps its source and level curve. The engine returns the
+actual media-pool ID even when it reuses an identical WAV.
 
 The clip.split op and its captured inverse clip.join take {id,changes}:
 full typed before/after rows, never ambient ID allocation. One cut creates one
