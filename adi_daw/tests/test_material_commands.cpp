@@ -202,6 +202,93 @@ void writeFadesRefusals() {
     check(!missing.edit.ok && !clip_edit::commitMaterial(store, missing).ok && digestProject(store).text == before,
           "failed render preparation cannot create a media row or change fades");
 }
+
+void writeFadesIntoLoopingAudio() {
+    Project fixture;
+    auto& store = *fixture.store;
+    auto& db = store.db();
+    auto options = fixture.options();
+    options.edgeFades = true;
+    auto imported = clip_edit::prepareImportAudio(store, options, 48000);
+    if (!clip_edit::commitMaterial(store, imported).ok) throw std::runtime_error("loop fade fixture failed");
+    db.exec("UPDATE clips SET loop_enabled=1,loop_len_ticks=61500,length_ns=32000000,gain_db=-6 WHERE id=7;"
+            "UPDATE clip_playback_details SET loop_begin_ns=0,loop_end_ns=5333333 WHERE clip_id=7;"
+            "UPDATE audio_clips SET channel_mode=2 WHERE clip_id=7;");
+    const auto before = digestProject(store).text;
+    check(!clip_edit::prepareWriteFadesIntoAudio(store, 7, 9, 100).edit.ok && digestProject(store).text == before,
+          "looping audio requires explicit permission to flatten its playback");
+    clip_edit::WriteFadesOptions flatten;
+    flatten.clipId = 7;
+    flatten.mediaId = 9;
+    flatten.importedUtc = 100;
+    flatten.flattenAtSampleRate = 48000;
+    db.exec("CREATE TABLE IF NOT EXISTS clip_volume_envelopes(clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,data BLOB NOT NULL) STRICT;"
+            "INSERT INTO clip_volume_envelopes VALUES(7,X'00');");
+    const auto blocked = clip_edit::prepareWriteFadesIntoAudio(store, flatten);
+    check(!blocked.edit.ok && blocked.edit.error.find("editable volume curve") != std::string::npos,
+          "flattening never bakes or silently misaligns an authored clip volume curve");
+    db.exec("DELETE FROM clip_volume_envelopes WHERE clip_id=7");
+    const auto restoredBefore = digestProject(store).text;
+    auto rendered = clip_edit::prepareWriteFadesIntoAudio(store, flatten);
+    const auto committed = clip_edit::commitMaterial(store, rendered);
+    if (!committed.ok) throw std::runtime_error(committed.error);
+    check(committed.seqs.size() == 2 && db.execAndGet("SELECT count(*) FROM clips WHERE id=7 AND loop_enabled=0 "
+          "AND fade_in_ticks=0 AND fade_out_ticks=0 AND gain_db=-6 AND length_ns=32000000").getInt() == 1 &&
+          db.execAndGet("SELECT count(*) FROM audio_clips WHERE clip_id=7 AND media_id=9 AND src_len_frames=1536 "
+                        "AND channel_mode=2").getInt() == 1,
+          "explicit flatten expands all loop passes without applying clip gain or changing placement and channel controls");
+    const auto path = media::projectFolder(store) /
+        media::pathFromUtf8(db.execAndGet("SELECT rel_path FROM media_files WHERE id=9").getString());
+    {
+        audio::WavReader playback(path);
+        std::vector<float> pcm(1536*2);
+        check(playback.read(pcm.data(), 1536) == 1536 && pcm.front() == 0 && pcm.back() == 0 &&
+                  pcm[400*2] == pcm[656*2] && pcm[400*2+1] == pcm[656*2+1] && pcm[400*2] != pcm[400*2+1],
+              "one whole-placement fade is applied after repeating the original stereo frames");
+    }
+    check(History(store).undo().ok && digestProject(store).text == restoredBefore && std::filesystem::exists(path),
+          "one Undo brings back the exact original loop, fades and attachment");
+}
+
+void writeFadesIntoWarpedAudio() {
+    Project fixture;
+    auto& store = *fixture.store;
+    auto& db = store.db();
+    auto imported = clip_edit::prepareImportAudio(store, fixture.options(), 48000);
+    if (!clip_edit::commitMaterial(store, imported).ok) throw std::runtime_error("warped fade fixture failed");
+    db.exec("UPDATE clips SET time_base=0,pos_ticks=0,pos_ns=NULL,length_ticks=123000,length_ns=NULL,"
+            "fade_in_ticks=30000,fade_out_ticks=30000 WHERE id=7;");
+    const std::vector<audio::WarpMarker> markers{{0, 0}, {1024, 123000}};
+    const auto encoded = audio::writeWarpMap(markers, 1024);
+    if (!encoded) throw std::runtime_error("warped fade marker fixture failed");
+    SQLite::Statement warp(db, "UPDATE audio_clips SET warp_enabled=1,warp_mode=?,warp_markers=? WHERE clip_id=7");
+    warp.bind(1, audio::warpModeName(audio::WarpMode::RePitch));
+    warp.bind(2, encoded.bytes.data(), static_cast<int>(encoded.bytes.size()));
+    warp.exec();
+    const auto before = digestProject(store).text;
+    clip_edit::WriteFadesOptions flatten;
+    flatten.clipId = 7;
+    flatten.mediaId = 9;
+    flatten.importedUtc = 100;
+    flatten.flattenAtSampleRate = 48000;
+    auto rendered = clip_edit::prepareWriteFadesIntoAudio(store, flatten);
+    const auto committed = clip_edit::commitMaterial(store, rendered);
+    if (!committed.ok) throw std::runtime_error(committed.error);
+    check(db.execAndGet("SELECT count(*) FROM audio_clips WHERE clip_id=7 AND media_id=9 AND src_len_frames=512 "
+                        "AND warp_enabled=0 AND warp_markers IS NULL").getInt() == 1 &&
+              db.execAndGet("SELECT length_ticks FROM clips WHERE id=7").getInt64() == 123000,
+          "explicit Warp flatten writes only the rendered placement and removes the applied Warp map");
+    const auto path = media::projectFolder(store) /
+        media::pathFromUtf8(db.execAndGet("SELECT rel_path FROM media_files WHERE id=9").getString());
+    {
+        audio::WavReader playback(path);
+        std::vector<float> pcm(512*2);
+        check(playback.read(pcm.data(), 512) == 512 && pcm.front() == 0 && pcm.back() == 0 && pcm[512] != 0,
+              "the Re-Pitch-rendered PCM has both fades and a non-silent middle");
+    }
+    check(History(store).undo().ok && digestProject(store).text == before,
+          "Undo restores the exact editable Warp map and fades");
+}
 void batchImports() {
     Project p;
     auto &db = p.store->db();
@@ -455,4 +542,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{imports();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{imports();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

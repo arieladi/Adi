@@ -1754,6 +1754,79 @@ void writeClipFadesIntoSource(const rows::Clip& row, const rows::AudioClip& audi
     writer.close();
 }
 
+void renderClipFadesIntoAudio(const Store& store, const rows::Model& model, const rows::Clip& row,
+                              const rows::AudioClip& audioRow, const fs::path& source, const fs::path& output,
+                              std::uint32_t sampleRate, std::stop_token stop) {
+    if (audio::onAudioThread || stop.stop_requested()) throw std::runtime_error("fade render cancelled");
+    const auto sourceMedia = std::ranges::find(model.media, audioRow.mediaId, &rows::Media::id);
+    if (sourceMedia == model.media.end() || !sourceMedia->channels || *sourceMedia->channels <= 0 ||
+        *sourceMedia->channels > audio::kMaxDecodeChannels)
+        throw std::runtime_error("fade render needs the original audio's channel layout");
+    const auto channelCount = static_cast<std::uint16_t>(*sourceMedia->channels);
+    auto projection = std::make_shared<ClipProject>();
+    projection->rows.tempo = model.tempo;
+    auto audible = row;
+    audible.laneId.reset();
+    audible.gainDb = 0;
+    audible.muted = false;
+    projection->rows.clips.push_back(std::move(audible));
+    auto sourceSettings = audioRow;
+    sourceSettings.channelMode = 0;
+    projection->rows.audioClips.push_back(std::move(sourceSettings));
+    auto input = *sourceMedia;
+    input.relPath.reset();
+    projection->rows.media.push_back(std::move(input));
+    projection->hints.emplace(audioRow.mediaId, source);
+    projection->pitchEdits.clips.emplace().emplace(row.id, clip_edit::readClipPitchEdits(store, row.id));
+
+    constexpr std::int32_t blockSize = 512;
+    Transport transport;
+    ClipPlayback playback(std::move(projection), transport, sampleRate, channelCount, blockSize, nullptr, true);
+    const auto fatal = playback.fatalProblems();
+    if (!fatal.empty()) throw std::runtime_error(fatal.front());
+    const auto sources = playback.sourcesFor(row.trackId);
+    const auto ranges = playback.arrangementRanges(row.trackId);
+    if (sources.size() != 1 || ranges.size() != 1 || !playback.waitForWarp(stop))
+        throw std::runtime_error("fade render could not prepare the isolated clip playback");
+    const auto [first, last] = ranges.front();
+    if (first >= last) throw std::runtime_error("fade render needs a nonempty clip placement");
+    auto& node = *sources.front();
+    audio::WavWriter writer(output, sampleRate, channelCount, audio::WavFormat::Float32);
+    std::vector<float> planar(static_cast<std::size_t>(blockSize) * channelCount);
+    std::vector<float> pcm(planar.size());
+    std::vector<float*> outputs(channelCount);
+    for (std::size_t channel = 0; channel < channelCount; ++channel)
+        outputs[channel] = planar.data() + channel * blockSize;
+    NodeIo io;
+    io.channels = channelCount;
+    io.sampleRate = sampleRate;
+    io.out = outputs.data();
+    io.exporting = true;
+    const auto renderBlock = [&](std::int32_t frames) {
+        if (stop.stop_requested()) throw std::runtime_error("fade render cancelled");
+        io.frames = frames;
+        if (!playback.prime(std::chrono::seconds(10), stop))
+            throw std::runtime_error("fade render could not read clip playback pages");
+        node.process(io);
+        transport.advance(frames);
+        if (playback.readErrors() || playback.underrunSamples())
+            throw std::runtime_error("fade render lost original clip audio");
+    };
+    transport.locate(first);
+    transport.play();
+    for (auto delay = node.latencySamples(); delay > 0; delay -= io.frames)
+        renderBlock(std::min(blockSize, delay));
+    for (auto remaining = last - first; remaining > 0; remaining -= io.frames) {
+        const auto frames = static_cast<std::int32_t>(std::min<std::int64_t>(remaining, blockSize));
+        renderBlock(frames);
+        for (std::int32_t frame = 0; frame < frames; ++frame)
+            for (std::size_t channel = 0; channel < channelCount; ++channel)
+                pcm[static_cast<std::size_t>(frame) * channelCount + channel] = outputs[channel][frame];
+        writer.write(pcm.data(), static_cast<std::uint32_t>(frames));
+    }
+    writer.close();
+}
+
 namespace {
 class PagedLaunchWarpSource final : public LaunchWarpSource {
 public:

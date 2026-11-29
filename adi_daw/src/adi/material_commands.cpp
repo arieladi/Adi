@@ -11,6 +11,7 @@
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/clip_image.hpp"
+#include "adi/edit_rows.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/freeze_groups.hpp"
@@ -482,12 +483,17 @@ MaterialEdit prepareBounce(Store& store,const BounceOptions& options,engine::Dev
 }
 MaterialEdit prepareWriteFadesIntoAudio(Store& store, std::int64_t clipId, std::int64_t mediaId,
                                        std::int64_t importedUtc, std::stop_token stop) {
+    return prepareWriteFadesIntoAudio(store, {clipId, mediaId, importedUtc, std::nullopt, stop});
+}
+MaterialEdit prepareWriteFadesIntoAudio(Store& store, const WriteFadesOptions& options) {
     if (audio::onAudioThread) return {};
     MaterialEdit result;
     constexpr auto label = "Write Fades into Audio";
+    const auto clipId = options.clipId;
+    const auto stop = options.stop;
     try {
         if (store.readOnly()) throw std::runtime_error("project is read-only");
-        if (clipId <= 0 || mediaId <= 0 || stop.stop_requested())
+        if (clipId <= 0 || options.mediaId <= 0 || stop.stop_requested())
             throw std::runtime_error("invalid or cancelled fade render");
         std::optional<SQLite::Transaction> read;
         if (sqlite3_get_autocommit(store.db().getHandle()) != 0)
@@ -498,8 +504,6 @@ MaterialEdit prepareWriteFadesIntoAudio(Store& store, std::int64_t clipId, std::
         const auto source = std::ranges::find(model.audioClips, clipId, &rows::AudioClip::clipId);
         if (clip == model.clips.end() || clip->kind != "audio" || clip->aliasOf || source == model.audioClips.end())
             throw std::runtime_error("choose an independent Arrangement audio clip with its own sample");
-        if (source->warpEnabled || clip->loopEnabled)
-            throw std::runtime_error("writing fades into warped or looping audio requires rendering its playback first");
         const auto track = std::ranges::find(model.tracks, clip->trackId, &rows::Track::id);
         if (track == model.tracks.end() || track->frozen)
             throw std::runtime_error("unfreeze the clip's track before writing fades into audio");
@@ -512,17 +516,27 @@ MaterialEdit prepareWriteFadesIntoAudio(Store& store, std::int64_t clipId, std::
         clear.targetKind = "clip";
         clear.targetId = clipId;
         clear.payload = {{"id", clipId}};
-        if (clip->fadeInTicks != 0 || clip->fadeClockNs[0] || clip->fadeClockNs[1])
+        const auto& fadeClock = source->warpEnabled ? clip->fadeClockTicks : clip->fadeClockNs;
+        if (clip->fadeInTicks != 0 || fadeClock[0] || fadeClock[1])
             clear.payload["in"] = {{"ticks", 0}};
-        if (clip->fadeOutTicks != 0 || clip->fadeClockNs[2] || clip->fadeClockNs[3])
+        if (clip->fadeOutTicks != 0 || fadeClock[2] || fadeClock[3])
             clear.payload["out"] = {{"ticks", 0}};
         if (clear.payload.size() == 1) throw std::runtime_error("the clip has no fades to write");
 
         const auto original = media::mediaRow(store.db(), source->mediaId);
         const auto hash = original.at("hash_blake3").get<std::string>();
         const auto pitch = readClipPitchEdits(store, clipId);
-        if (pitch.blocksSource(hash) || (pitch.edits && pitch.edits->sourceHash == hash && !pitch.edits->rows.empty()))
-            throw std::runtime_error("writing these fades requires rendering the clip's pitch edits first");
+        if (pitch.blocksSource(hash)) throw std::runtime_error(pitch.error);
+        const bool flatten = source->warpEnabled || clip->loopEnabled ||
+            (pitch.edits && pitch.edits->sourceHash == hash && !pitch.edits->rows.empty());
+        if (flatten && !options.flattenAtSampleRate)
+            throw std::runtime_error("writing these fades requires choosing to render the clip's Warp, Loop or pitch edits");
+        if (flatten && store.db().tableExists("clip_volume_envelopes")) {
+            SQLite::Statement envelope(store.db(), "SELECT 1 FROM clip_volume_envelopes WHERE clip_id=?");
+            envelope.bind(1, clipId);
+            if (envelope.executeStep())
+                throw std::runtime_error("cannot flatten these fades while the clip has an editable volume curve");
+        }
         std::string error;
         const auto input = media::resolveMedia(media::projectFolder(store), original, error, stop);
         if (input.empty()) throw std::runtime_error(error.empty() ? "the original audio is unavailable" : error);
@@ -532,20 +546,68 @@ MaterialEdit prepareWriteFadesIntoAudio(Store& store, std::int64_t clipId, std::
 
         auto render = stage(media::projectFolder(store));
         const auto rendered = render->directory / "fades.wav";
-        engine::writeClipFadesIntoSource(*clip, *source, engine::TempoMap::fromRows(model.tempo), input, rendered, stop);
+        if (flatten)
+            engine::renderClipFadesIntoAudio(store, model, *clip, *source, input, rendered, *options.flattenAtSampleRate, stop);
+        else
+            engine::writeClipFadesIntoSource(*clip, *source, engine::TempoMap::fromRows(model.tempo), input, rendered, stop);
         const auto actual = media::blake3FileWithRevision(input, stop);
         if (actual.revision != revision || !actual.hash || actual.hash.hex != hash)
             throw std::runtime_error("the original audio changed during fade rendering");
 
-        const auto imported = stageRenderedAudio(store, result, rendered, mediaId, importedUtc, stop);
+        const auto imported = stageRenderedAudio(store, result, rendered, options.mediaId, options.importedUtc, stop);
         if (!imported.ok || !imported.audio)
             throw std::runtime_error(imported.error.empty() ? "cannot stage the faded audio" : imported.error);
-        auto swap = prepareSetSource(store, clipId, imported.mediaId, imported.audio->frames, imported.audio->sampleRate);
+        PreparedEdit swap;
+        if (flatten) {
+            // Captured Arrangement rows preserve the same clip id and undo all
+            // source and clock changes without replaying file I/O.
+            auto& db = store.db();
+            edit::RowEdits rows(db);
+            auto core = rows.current("clips", clipId).value();
+            core.update({{"loop_enabled", 0}, {"loop_start_ticks", 0}, {"loop_len_ticks", nullptr},
+                         {"content_offset_ticks", 0}});
+            if (clear.payload.contains("in")) core["fade_in_ticks"] = 0;
+            if (clear.payload.contains("out")) core["fade_out_ticks"] = 0;
+            rows.set("clips", clipId, std::move(core));
+            auto settings = rows.current("audio_clips", clipId).value();
+            settings.update({{"media_id", imported.mediaId}, {"src_start_frames", 0},
+                             {"src_len_frames", imported.audio->frames}, {"warp_enabled", 0},
+                             {"warp_markers", nullptr}, {"reverse", 0}, {"transpose_semis", 0.0}, {"formant_shift", 0.0}});
+            rows.set("audio_clips", clipId, std::move(settings));
+            auto clocks = rows.current("clip_playback_details", clipId);
+            if (!clocks) clocks = edit::defaultRow(db, "clip_playback_details", {{"clip_id", clipId}});
+            const auto end = edit::nanosFromSeconds(static_cast<double>(imported.audio->frames) /
+                                                    static_cast<double>(imported.audio->sampleRate));
+            clocks->update({{"content_offset_ns", 0}, {"source_end_ns", end}, {"loop_begin_ns", nullptr},
+                            {"loop_end_ns", nullptr}, {"in_begin_ns", nullptr}, {"in_end_ns", nullptr},
+                            {"out_begin_ns", nullptr}, {"out_end_ns", nullptr}});
+            rows.set("clip_playback_details", clipId, std::move(*clocks));
+            if (auto properties = rows.current("clip_properties", clipId)) {
+                (*properties)["end_marker_ticks"] = nullptr;
+                rows.set("clip_properties", clipId, std::move(*properties));
+            }
+            if (auto warpedFades = rows.current("clip_warp_fade_domains", clipId)) {
+                warpedFades->update({{"in_begin_ticks", nullptr}, {"in_end_ticks", nullptr},
+                                     {"out_begin_ticks", nullptr}, {"out_end_ticks", nullptr}});
+                rows.set("clip_warp_fade_domains", clipId, std::move(*warpedFades));
+            }
+            const auto* filename = sqlite3_db_filename(db.getHandle(), "main");
+            if (!filename || *filename == '\0') throw std::runtime_error("fade render needs an open project file");
+            swap.sourceFile = filename;
+            OpRequest replace;
+            replace.opType = "arranger.splice";
+            replace.targetKind = "clip";
+            replace.targetId = clipId;
+            replace.payload = {{"id", clipId}, {"changes", rows.changes()}};
+            swap.requests.push_back(std::move(replace));
+            swap.ok = true;
+        } else
+            swap = prepareSetSource(store, clipId, imported.mediaId, imported.audio->frames, imported.audio->sampleRate);
         if (!swap.ok) throw std::runtime_error(swap.error);
         result.edit.sourceFile = std::move(swap.sourceFile);
         result.edit.options.expectHead.emplace(expected);
         for (auto& request : swap.requests) result.edit.requests.push_back(std::move(request));
-        result.edit.requests.push_back(std::move(clear));
+        if (!flatten) result.edit.requests.push_back(std::move(clear));
         for (auto& request : result.edit.requests) request.label = label;
         const auto verifyStaged = std::move(result.edit.options.beforeCommit);
         result.edit.options.beforeCommit = [verifyStaged, original, input, hash, revision, stop, originalId = source->mediaId]

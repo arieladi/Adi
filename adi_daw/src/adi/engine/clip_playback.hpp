@@ -32,6 +32,10 @@ std::shared_ptr<const ClipProject> readClipProject(const Store&, const rows::Mod
 void writeClipFadesIntoSource(const rows::Clip&, const rows::AudioClip&, const TempoMap&,
                               const std::filesystem::path& source, const std::filesystem::path& output,
                               std::stop_token = {});
+/// Explicitly flatten one Arrangement placement through its clip playback only.
+void renderClipFadesIntoAudio(const Store&, const rows::Model&, const rows::Clip&, const rows::AudioClip&,
+                              const std::filesystem::path& source, const std::filesystem::path& output,
+                              std::uint32_t sampleRate, std::stop_token = {});
 [[nodiscard]] bool sameLaunchSource(const ClipProject&, const ClipProject&) noexcept;
 [[nodiscard]] bool launchFilesCurrent(const ClipProject&);
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject&) noexcept;

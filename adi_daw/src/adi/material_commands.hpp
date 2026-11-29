@@ -63,6 +63,13 @@ struct BounceOptions {
 /// Existing placement, trim, source transforms, channel settings and clip gain stay editable.
 [[nodiscard]] MaterialEdit prepareWriteFadesIntoAudio(Store&, std::int64_t clipId, std::int64_t mediaId,
                                                       std::int64_t importedUtc, std::stop_token = {});
+struct WriteFadesOptions {
+    std::int64_t clipId = 0, mediaId = 0, importedUtc = 0;
+    /// Authorizes flattening active Warp, Loop or pitch edits when a source-domain copy cannot retain them.
+    std::optional<std::uint32_t> flattenAtSampleRate;
+    std::stop_token stop;
+};
+[[nodiscard]] MaterialEdit prepareWriteFadesIntoAudio(Store&, const WriteFadesOptions&);
 /// Publication is no-clobber, immediately before SQL commit. Failure removes
 /// only files this attempt created; private originals survive for same-job
 /// retry after late SQL failure. Successful undo retains imported media.
