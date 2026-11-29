@@ -23281,7 +23281,6 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
           "outside the application it says where it runs");
     std::optional<ExportChoices> asked;
     root.exportAudio = [&](const ExportChoices &c) { asked = c; };
-    const juce::KeyPress exportKey('r', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0);
     root.setEnabled(false); // ownership temporarily belongs to the render progress window
     const auto transportBefore = document->mailbox().desiredPlaying();
     const bool directExport = root.command(AppCommands::ExportAudio);
