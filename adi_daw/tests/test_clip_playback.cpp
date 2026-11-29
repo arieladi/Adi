@@ -974,13 +974,21 @@ void effectiveHeldRelativeDurations() {
 void unwarpedRampDistanceAfterLead() {
     constexpr auto quarter=textproj::kPPQ;
     constexpr auto lead=std::int64_t{65536};
-    constexpr auto rampStart=quarter*lead;
+    constexpr auto leadTick=quarter*lead;
     constexpr auto width=quarter/256;
+    constexpr auto heldWidth=quarter/1024;
     constexpr std::int64_t rawSource=17;
-    struct Reading { std::uint32_t rate; int curve; double bpm; std::int64_t skip, onset, elapsed; };
+    enum class Boundary { WithinRamp, IntoRamp, OutOfRamp };
+    struct Reading {
+        std::uint32_t rate;
+        int curve;
+        double bpm;
+        std::int64_t skip, onset, elapsed;
+        Boundary boundary=Boundary::WithinRamp;
+    };
     // Evaluate the independent linear log(1+x) or the +1 Bézier integral
     // 2*atan(s)-log(1+s*s), with s=1-sqrt(1-x), from skip/width to 1.
-    // All eight time distances are two hundred-millionths below a half frame.
+    // Each elapsed duration falls 2e-8 frames below a half tie.
     constexpr std::array readings{
         Reading{44100,1,0x1.d1f64a7e87768p+6,0,0,61},
         Reading{48000,1,0x1.c75790d515bc6p+6,0,0,68},
@@ -989,17 +997,44 @@ void unwarpedRampDistanceAfterLead() {
         Reading{48000,2,0x1.2045c3ab6ffbdp+7,0,0,68},
         Reading{96000,2,0x1.215415f750bf6p+7,0,0,136},
         Reading{48000,1,0x1.4fb8dc46f6783p+7,5630,15,31},
-        Reading{48000,2,0x1.4563632bdf555p+7,5630,17,43}};
-    enum class Use { FadeIn, MusicalOffset, LiteralOffset };
+        Reading{48000,2,0x1.4563632bdf555p+7,5630,17,43},
+        // Across a seam, sum the full ramp and either a held prefix at
+        // 60 BPM or a held suffix at twice the ramp's first BPM.
+        Reading{44100,1,0x1.59c646b8f0fa5p+7,0,0,84,Boundary::IntoRamp},
+        Reading{48000,1,0x1.5d6ffe24cf485p+7,0,0,91,Boundary::IntoRamp},
+        Reading{96000,1,0x1.5b7db03ceaacap+7,0,0,183,Boundary::IntoRamp},
+        Reading{44100,2,0x1.4d431d902acf8p+7,0,0,97,Boundary::IntoRamp},
+        Reading{48000,2,0x1.5cb1ea0d0b7a7p+7,0,0,103,Boundary::IntoRamp},
+        Reading{96000,2,0x1.5b29928eef6ddp+7,0,0,207,Boundary::IntoRamp},
+        Reading{44100,1,0x1.9048e660a8aa9p+6,0,0,84,Boundary::OutOfRamp},
+        Reading{48000,1,0x1.96cc88f2e8d6fp+6,0,0,90,Boundary::OutOfRamp},
+        Reading{96000,1,0x1.95ada57bb64d8p+6,0,0,181,Boundary::OutOfRamp},
+        Reading{44100,2,0x1.ea8e13ae53285p+6,0,0,84,Boundary::OutOfRamp},
+        Reading{48000,2,0x1.e7c24fe89c26bp+6,0,0,92,Boundary::OutOfRamp},
+        Reading{96000,2,0x1.f12a33d3872c1p+6,0,0,181,Boundary::OutOfRamp}};
+    enum class Use { FadeIn, FadeOut, MusicalOffset, LiteralOffset };
     constexpr std::size_t frames=8;
     constexpr auto literalLength=24;
     constexpr std::uint32_t mediaFrames=512;
-    for(const auto& reading : readings) for(const auto use : {Use::FadeIn,Use::MusicalOffset,Use::LiteralOffset}) {
-        const auto startTick=rampStart+reading.skip;
-        const auto span=width-reading.skip;
-        const auto start=lead*reading.rate+reading.onset;
-        const bool fade=use==Use::FadeIn;
+    for(const auto& reading : readings) for(const auto use : {Use::FadeIn,Use::FadeOut,Use::MusicalOffset,Use::LiteralOffset}) {
+        const bool crossing=reading.boundary!=Boundary::WithinRamp;
+        const bool fadeIn=use==Use::FadeIn;
+        const bool fadeOut=use==Use::FadeOut;
+        if(fadeOut && !crossing)continue;
         const bool literal=use==Use::LiteralOffset;
+        const bool hasOffset=use==Use::MusicalOffset || literal;
+        // Two extra held ticks shift both endpoints by 2*rate/PPQ frames
+        // without changing the elapsed width. The shift rounds to zero at
+        // the onset and moves the absolute end safely above the half tie.
+        const auto leadShift=crossing ? 2 : 0;
+        const auto rampStart=leadTick+leadShift+(reading.boundary==Boundary::IntoRamp ? heldWidth : 0);
+        const auto beginTick=leadTick+leadShift+reading.skip;
+        const auto span=width-reading.skip+(crossing ? heldWidth : 0);
+        const auto heldFrames=((heldWidth-leadShift)*reading.rate+quarter/2)/quarter;
+        const auto startTick=beginTick-(fadeOut ? heldWidth : 0);
+        const auto start=lead*reading.rate+reading.onset-(fadeOut ? heldFrames : 0);
+        const auto end=fadeOut ? lead*reading.rate+reading.elapsed+1 :
+            literal ? start+literalLength : std::numeric_limits<std::int64_t>::max();
         const auto nanos=[&](std::int64_t frame) {
             return (frame*1'000'000'000+reading.rate/2)/reading.rate;
         };
@@ -1013,7 +1048,8 @@ void unwarpedRampDistanceAfterLead() {
         f.add(1,0,256,rawSource,mediaFrames-32);
         {
             auto& db=f.store->db();
-            db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,60,0)");
+            db.exec("UPDATE audio_clips SET warp_enabled=0 WHERE clip_id=1;"
+                    "DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,60,0)");
             SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(?,?,?,1),(?,?,0,0)");
             tempo.bind(1,rampStart);
             tempo.bind(2,reading.bpm);
@@ -1022,11 +1058,13 @@ void unwarpedRampDistanceAfterLead() {
             tempo.bind(5,2*reading.bpm);
             tempo.exec();
             SQLite::Statement clip(db,"UPDATE clips SET time_base=0,pos_ns=NULL,length_ns=NULL,pos_ticks=?,"
-                                      "length_ticks=?,fade_in_ticks=?,fade_in_curve=1,content_offset_ticks=? WHERE id=1");
+                                      "length_ticks=?,fade_in_ticks=?,fade_out_ticks=?,fade_in_curve=1,"
+                                      "fade_out_curve=1,content_offset_ticks=? WHERE id=1");
             clip.bind(1,startTick);
-            clip.bind(2,span+width);
-            clip.bind(3,fade ? span : 0);
-            clip.bind(4,fade ? 0 : use==Use::LiteralOffset ? -span : span);
+            clip.bind(2,span+(fadeOut ? heldWidth : width));
+            clip.bind(3,fadeIn ? span : 0);
+            clip.bind(4,fadeOut ? span : 0);
+            clip.bind(5,hasOffset ? (literal ? -span : span) : 0);
             clip.exec();
             if(literal) {
                 SQLite::Statement physical(db,"UPDATE clips SET time_base=1,pos_ticks=NULL,length_ticks=NULL,"
@@ -1046,42 +1084,46 @@ void unwarpedRampDistanceAfterLead() {
         f.store=Store::open(path,error);
         if(!f.store)throw std::runtime_error(toString(error));
         f.load(64,reading.rate);
-        const auto local=fade ? reading.elapsed-4 : 0;
-        f.session.transport().locate(start+local);
-        const auto heard=f.render(frames);
-        std::array<float,2*frames> expected{};
-        for(std::size_t frame=0;frame<frames;++frame) {
-            const auto progress=local+static_cast<std::int64_t>(frame);
-            const auto raw=static_cast<std::size_t>(rawSource+progress+(fade ? 0 : reading.elapsed));
-            const auto gain=fade ? std::min(1.0f,static_cast<float>(progress)/static_cast<float>(reading.elapsed)) : 1.0f;
-            expected[frame]=gain*f.media[raw*2];
-            expected[frames+frame]=gain*f.media[raw*2+1];
-        }
-        bool literalEnd=true;
-        if(literal) {
-            f.session.transport().locate(start+literalLength-4);
-            const auto tail=f.render(frames);
-            std::array<float,2*frames> wanted{};
-            for(std::size_t frame=0;frame<4;++frame) {
-                const auto raw=static_cast<std::size_t>(rawSource+reading.elapsed+literalLength-4)+frame;
-                wanted[frame]=f.media[raw*2];
-                wanted[frames+frame]=f.media[raw*2+1];
+        const auto renderAt=fadeIn ? start+reading.elapsed-4 :
+            fadeOut ? end-reading.elapsed-4 : start;
+        const auto expectedAt=[&](std::int64_t at) {
+            std::array<float,2*frames> expected{};
+            for(std::size_t frame=0;frame<frames;++frame) {
+                const auto timeline=at+static_cast<std::int64_t>(frame);
+                if(timeline>=end)continue;
+                const auto progress=timeline-start;
+                const auto raw=static_cast<std::size_t>(rawSource+progress+(hasOffset ? reading.elapsed : 0));
+                const auto fadeProgress=fadeOut ? end-1-timeline : progress;
+                const auto gain=fadeIn || fadeOut
+                    ? std::min(1.0f,static_cast<float>(fadeProgress)/static_cast<float>(reading.elapsed)) : 1.0f;
+                expected[frame]=gain*f.media[raw*2];
+                expected[frames+frame]=gain*f.media[raw*2+1];
             }
-            literalEnd=std::equal(tail.begin(),tail.end(),wanted.begin(),wanted.end());
+            return expected;
+        };
+        f.session.transport().locate(renderAt);
+        const auto heard=f.render(frames);
+        const auto expected=expectedAt(renderAt);
+        bool terminal=true;
+        if(literal || fadeOut) {
+            f.session.transport().locate(end-4);
+            const auto tail=f.render(frames);
+            const auto wanted=expectedAt(end-4);
+            terminal=std::equal(tail.begin(),tail.end(),wanted.begin(),wanted.end());
         }
-        const std::size_t at=fade ? 3u : 0u;
-        std::printf("Unwarped relative %u Hz curve %d skip %lld mode %d: local span %lld; PCM %+.8f/%+.8f expected %+.8f/%+.8f\n",
-                    static_cast<unsigned>(reading.rate),reading.curve,static_cast<long long>(reading.skip),
-                    static_cast<int>(use),static_cast<long long>(reading.elapsed),static_cast<double>(heard[at]),
-                    static_cast<double>(heard[frames+at]),static_cast<double>(expected[at]),
-                    static_cast<double>(expected[frames+at]));
+        const std::size_t at=fadeIn || fadeOut ? 3u : 0u;
+        std::printf("Unwarped relative %u Hz curve %d boundary %d skip %lld mode %d: local span %lld; "
+                    "PCM %+.8f/%+.8f expected %+.8f/%+.8f\n",
+                    static_cast<unsigned>(reading.rate),reading.curve,static_cast<int>(reading.boundary),
+                    static_cast<long long>(reading.skip),static_cast<int>(use),static_cast<long long>(reading.elapsed),
+                    static_cast<double>(heard[at]),static_cast<double>(heard[frames+at]),
+                    static_cast<double>(expected[at]),static_cast<double>(expected[frames+at]));
         check(f.session.beginRender().sampleAtTick(startTick)==start &&
                   std::equal(heard.begin(),heard.end(),expected.begin(),expected.end()) &&
-                  literalEnd && f.session.problems().empty() && f.session.clips()->underrunSamples()==0,
-              fade ? "saved unwarped fade becomes full strength at the independently integrated elapsed sample"
-                   : use==Use::MusicalOffset
-                       ? "saved unwarped musical offset starts at the independent signed stereo source frame"
-                       : "literal bounds and source offset keep their signed crop and exclusive End");
+                  terminal && f.session.problems().empty() && f.session.clips()->underrunSamples()==0,
+              fadeIn || fadeOut ? "saved unwarped fade uses the independent signed elapsed projection"
+                   : literal ? "literal bounds and source offset keep their signed crop and exclusive End"
+                             : "saved unwarped musical offset starts at the independent signed stereo source frame");
     }
 }
 
