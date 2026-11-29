@@ -13,7 +13,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 50
     env:
-      AUDIO_FILES_SOURCE: 77a93e3b6f3e77bb3ff5f6446ea823d29d5a7a21
+      AUDIO_FILES_SOURCE: 08354818e9608f07f605666e9b815343d5ee92a6
       CXXFLAGS: /bigobj
       MSYS2_ENV_CONV_EXCL: CXXFLAGS
     defaults:
@@ -33,5 +33,5 @@ jobs:
           test "$(git -C s rev-parse HEAD)" = "$AUDIO_FILES_SOURCE"
           build="C:/b/af-${GITHUB_RUN_ID}"
           cmake -S s/adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_WERROR=ON -DADI_ACCEPTANCE=ON
-          cmake --build "$build" --parallel 4 --target adi_settings_tests adi_material_commands_tests adi_collect_export_tests adi_ui_document_tests adi_media_ops_tests adi_pending_waveform_tests adi_pending_arrangement_tests adi_wav_file_tests adi_app
-          ctest --test-dir "$build" --output-on-failure --no-tests=error -R '^adi_(settings|material_commands|collect_export|ui_document|media_ops|pending_waveform|pending_arrangement|wav_file)_tests$'
+          cmake --build "$build" --parallel 4 --target adi_settings_tests adi_material_commands_tests adi_collect_export_tests adi_ui_document_tests adi_media_ops_tests adi_pending_waveform_tests adi_pending_arrangement_tests adi_wav_file_tests adi_history_stored_tests adi_app
+          ctest --test-dir "$build" --output-on-failure --no-tests=error -R '^adi_(settings|material_commands|collect_export|ui_document|media_ops|pending_waveform|pending_arrangement|wav_file|history_stored)_tests$'
