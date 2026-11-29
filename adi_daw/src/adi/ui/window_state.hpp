@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "adi/engine/transport.hpp"
+#include "adi/render/heavy_job.hpp"
 #include "adi/ui/panel_layout.hpp"
 #include <array>
 #include <atomic>
@@ -175,14 +176,20 @@ class TransportMailbox {
     // Record (MX-09) starts playback as a recording start: the saved song start or the insert marker
     // (`sample` holds the insert marker's tick), after the saved Count-In.
     enum class Command { Play, Continue, Stop, Locate, LocateMarker, Record };
+    // Only the UI producer reads or changes this gate. An already queued Stop
+    // remains visible to the driver and its acknowledgement can be awaited.
+    void holdForExport(bool hold) noexcept { exportHold_ = hold; }
+    static bool playbackBlocked() noexcept { return render::heavyJobBlocksPlayback(); }
     bool hasRoom(std::size_t count = 1) const noexcept {
-        return count <= queue_.size() &&
+        return !exportHold_ && count <= queue_.size() &&
                write_.load(std::memory_order_relaxed) - read_.load(std::memory_order_acquire) <=
                    queue_.size() - count;
     }
     bool post(Command c, std::int64_t sample = 0) noexcept {
         auto w = write_.load(std::memory_order_relaxed);
-        if (w - read_.load(std::memory_order_acquire) >= queue_.size())
+        const bool starts = c == Command::Play || c == Command::Continue || c == Command::Record;
+        if (exportHold_ || (starts && playbackBlocked()) ||
+            w - read_.load(std::memory_order_acquire) >= queue_.size())
             return false;
         queue_[w % queue_.size()] = {c, sample};
         write_.store(w + 1, std::memory_order_release);
@@ -197,6 +204,10 @@ class TransportMailbox {
     }
     template <class Record, class Ready>
     void drain(engine::Transport &transport, Record &&record, Ready &&ready) noexcept {
+        drain(transport, record, ready, []() noexcept { return true; });
+    }
+    template <class Record, class Ready, class Admit>
+    void drain(engine::Transport &transport, Record &&record, Ready &&ready, Admit &&admit) noexcept {
         auto r = read_.load(std::memory_order_relaxed);
         const auto w = write_.load(std::memory_order_acquire);
         bool pending = playPending_.load(std::memory_order_relaxed);
@@ -213,7 +224,8 @@ class TransportMailbox {
                     locate(item.sample);
             } else if (item.command == Command::Record) {
                 pending = false;
-                record(item.sample);
+                if (admit())
+                    record(item.sample);
             } else if (item.command == Command::Stop) {
                 if (transport.playing())
                     stoppedAt_ = transport.position();
@@ -233,9 +245,13 @@ class TransportMailbox {
             }
             ++r;
         }
-        if (pending && ready(transport.position())) {
-            transport.play();
-            pending = false;
+        if (pending) {
+            if (!admit()) {
+                pending = false;
+            } else if (ready(transport.position())) {
+                transport.play();
+                pending = false;
+            }
         }
         publish(transport);
         playPending_.store(pending, std::memory_order_release);
@@ -258,9 +274,12 @@ class TransportMailbox {
     // Only the UI producer calls this. The read index acknowledges the
     // applied Locate, including its revision, before a capture can use it.
     [[nodiscard]] std::optional<std::uint64_t> settledLocateRevision() const noexcept {
-        if (write_.load(std::memory_order_relaxed) != read_.load(std::memory_order_acquire))
+        if (!settled())
             return std::nullopt;
         return locateRevision_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] bool settled() const noexcept {
+        return write_.load(std::memory_order_relaxed) == read_.load(std::memory_order_acquire);
     }
     // UI producer sees the last queued intent until the driver acknowledges it.
     bool desiredPlaying() const noexcept {
@@ -292,6 +311,7 @@ class TransportMailbox {
         std::int64_t sample = 0;
     };
     std::array<Item, 16> queue_{};
+    bool exportHold_ = false;
     std::atomic<std::size_t> write_{0}, read_{0};
     std::atomic<bool> playing_{false};
     std::atomic<double> sampleRate_{0};

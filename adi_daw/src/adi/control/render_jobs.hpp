@@ -13,9 +13,11 @@
 namespace adi::control {
 
 /// One render::Queue with its members visible in the application's JobBook.
-/// The renderer still owns intake, run membership, snapshots and files.
+/// Each run captures one committed copy per source project before rendering.
+/// The renderer still owns intake, run membership and files.
 /// Use this on the render queue's owner thread. Clients use JobBook to watch
-/// and cancel concurrently.
+/// and cancel concurrently. A dedicated worker sets its background priority
+/// before it calls run. This owner-thread seam never changes thread priority.
 class TrackedRenderQueue final {
 public:
     explicit TrackedRenderQueue(JobBook& book) : book_(book) {}
@@ -23,9 +25,10 @@ public:
     TrackedRenderQueue(const TrackedRenderQueue&) = delete;
     TrackedRenderQueue& operator=(const TrackedRenderQueue&) = delete;
 
+    // Background proposals obey Stop Agent unless the caller explicitly owns ordinary work.
     [[nodiscard]] std::optional<JobInfo> enqueue(std::string owner, std::string project,
                                                   render::Job job,
-                                                  JobOwnership ownership = JobOwnership::Ordinary);
+                                                  JobOwnership ownership = JobOwnership::Agent);
     void run(engine::DeviceLoader = {}, render::Control = {});
     [[nodiscard]] std::vector<render::Entry> snapshot() const { return queue_.snapshot(); }
     [[nodiscard]] const render::RunReport& lastRun() const noexcept { return queue_.lastRun(); }
@@ -39,6 +42,7 @@ private:
     JobBook& book_;
     render::Queue queue_;
     std::unordered_map<render::JobId, Member> members_;
+    bool running_ = false;
 };
 
 }  // namespace adi::control
