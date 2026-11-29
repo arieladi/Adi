@@ -10,7 +10,7 @@ namespace adi::device {
 // is the matching line of pd/devices/OneShot.pd (test_sampler checks they
 // agree). Ids are fixed: a new parameter takes the next id, and its default is
 // the sound the Sampler had without it, because a project saved before it
-// existed opens with that default (SC-483: 25 to 53).
+// existed opens with that default (SC-483: 25 to 74).
 // Slot N is a zone over every key and velocity until its zone table says otherwise.
 inline constexpr std::string_view samplerDeclarations = R"ADI_DECL(#N canvas 0 0 600 900 12;
 #X obj 20 20 adi.param \$0 1 -36 36 -12 dB lin Volume;
@@ -66,6 +66,27 @@ inline constexpr std::string_view samplerDeclarations = R"ADI_DECL(#N canvas 0 0
 #X obj 20 1020 adi.param \$0 51 0 100 0 % lin Filter_env_end;
 #X obj 20 1040 adi.param \$0 52 0 1 1 - int Zone_fade:_constant_power;
 #X obj 20 1060 adi.param \$0 53 0 7 0 - menu Round_robin_reset Off 1/16 1/8 1/4 1/2 1_bar 2_bars 4_bars;
+#X obj 20 1080 adi.param \$0 54 -100 100 0 % lin Pitch_env_attack_slope;
+#X obj 20 1100 adi.param \$0 55 -100 100 0 % lin Pitch_env_decay_slope;
+#X obj 20 1120 adi.param \$0 56 -100 100 0 % lin Pitch_env_release_slope;
+#X obj 20 1140 adi.param \$0 57 -100 100 0 % lin Filter_env_attack_slope;
+#X obj 20 1160 adi.param \$0 58 -100 100 0 % lin Filter_env_decay_slope;
+#X obj 20 1180 adi.param \$0 59 -100 100 0 % lin Filter_env_release_slope;
+#X obj 20 1200 adi.param \$0 60 0 1 0 - int Aux_env;
+#X obj 20 1220 adi.param \$0 61 0 20000 0 ms lin Aux_env_attack;
+#X obj 20 1240 adi.param \$0 62 1 60000 600 ms lin Aux_env_decay;
+#X obj 20 1260 adi.param \$0 63 0 100 0 % lin Aux_env_sustain;
+#X obj 20 1280 adi.param \$0 64 1 60000 50 ms lin Aux_env_release;
+#X obj 20 1300 adi.param \$0 65 0 100 0 % lin Aux_env_initial;
+#X obj 20 1320 adi.param \$0 66 0 100 100 % lin Aux_env_peak;
+#X obj 20 1340 adi.param \$0 67 0 100 0 % lin Aux_env_end;
+#X obj 20 1360 adi.param \$0 68 -100 100 0 % lin Aux_env_attack_slope;
+#X obj 20 1380 adi.param \$0 69 -100 100 0 % lin Aux_env_decay_slope;
+#X obj 20 1400 adi.param \$0 70 -100 100 0 % lin Aux_env_release_slope;
+#X obj 20 1420 adi.param \$0 71 0 4 0 - menu Aux_env_destination_A Off Pitch Cutoff Volume Pan;
+#X obj 20 1440 adi.param \$0 72 -100 100 0 % lin Aux_env_amount_A;
+#X obj 20 1460 adi.param \$0 73 0 4 0 - menu Aux_env_destination_B Off Pitch Cutoff Volume Pan;
+#X obj 20 1480 adi.param \$0 74 -100 100 0 % lin Aux_env_amount_B;
 #X obj 300 20 adi.sample \$0 1 Sample_1;
 #X obj 300 40 adi.sample \$0 2 Sample_2;
 #X obj 300 60 adi.sample \$0 3 Sample_3;

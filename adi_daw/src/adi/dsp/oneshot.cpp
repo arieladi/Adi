@@ -316,6 +316,14 @@ double OneShot::Filter::run(double x, double g, double r, double d, int type) no
     const double high = x - r * v1 - v2;
     return type == 0 ? v2 : type == 1 ? high : type == 2 ? v1 : high + v2;
 }
+double OneShot::sloped(double t, double slope) noexcept {
+    if (slope == 0) {
+        return t;
+    }
+    // expm1 keeps the small slopes exact; the two minus signs cancel.
+    const double k = kSlopeCurve * slope;
+    return std::expm1(-k * t) / std::expm1(-k);
+}
 double OneShot::EnvelopeState::advance(const Envelope &e, bool released, double rate) noexcept {
     if (released && stage < 3) {
         stage = 3;
@@ -330,7 +338,8 @@ double OneShot::EnvelopeState::advance(const Envelope &e, bool released, double 
     }
     const double target = stage == 0 ? e.peak : stage == 1 ? e.sustain : e.end;
     const double ms = stage == 0 ? e.attack : stage == 1 ? e.decay : e.release;
-    level = from + (target - from) * phase;
+    const double slope = stage == 0 ? e.attackSlope : stage == 1 ? e.decaySlope : e.releaseSlope;
+    level = from + (target - from) * sloped(phase, slope);
     phase += 1 / std::max(1., rate * ms * .001);
     if (phase >= 1) {
         from = target;
@@ -522,6 +531,7 @@ void OneShot::noteOn(const engine::Event &e, const Sample &s,
     // SC-483: the envelopes start from their initial levels.
     v.pitchEnvelope.level = v.pitchEnvelope.from = travel_.pitch.initial;
     v.filterEnvelope.level = v.filterEnvelope.from = travel_.filter.initial;
+    v.auxEnvelope.level = v.auxEnvelope.from = travel_.aux.initial;
 }
 void OneShot::rememberMidiControl(MidiChannels &channels, const engine::Event &e) noexcept {
     if (e.channel >= channels.size() || !std::isfinite(e.value))
@@ -654,7 +664,8 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
         level = std::pow(10., (p[Gain] + p[Volume]) / 20.);
         classic = p[Mode] == 0;
         lfoHeard = p[LfoPitch] != 0 || p[LfoVolume] != 0 || p[LfoPan] != 0 || p[LfoFilter] != 0;
-        filterFixed = p[FilterOn] > 0 && p[LfoFilter] == 0 && !travel.filter.heard();
+        filterFixed = p[FilterOn] > 0 && p[LfoFilter] == 0 && !travel.filter.heard() &&
+                      !travel.auxReaches(AuxTo::Cutoff);
         const double hz =
             p[LfoSync] > 0 ? (io.transport ? io.transport->bpm : 120.) / 60 / p[LfoBeat] : p[LfoRate];
         lfoStep = hz / rate_;
@@ -787,11 +798,36 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                         travel.filter.heard()
                             ? travel.filter.amount * v.filterEnvelope.advance(travel.filter, released, rate_)
                             : 0.;
+                    // SC-483: the Aux envelope's two destinations (nothing
+                    // moves while it is unheard: + 0 and * 1 are exact).
+                    double auxPitch = 0, auxOctaves = 0, auxGain = 1, auxPan = 0;
+                    if (travel.aux.heard()) {
+                        const double auxLevel = v.auxEnvelope.advance(travel.aux, released, rate_);
+                        for (std::size_t route = 0; route < 2; ++route) {
+                            const double by = travel.auxBy[route];
+                            switch (static_cast<AuxTo>(travel.auxTo[route])) {
+                            case AuxTo::Pitch:
+                                auxPitch += kAuxPitch * by * auxLevel;
+                                break;
+                            case AuxTo::Cutoff:
+                                auxOctaves += kAuxOctaves * by * auxLevel;
+                                break;
+                            case AuxTo::Volume:
+                                auxGain *= by >= 0 ? 1 - by * (1 - auxLevel) : 1 + by * auxLevel;
+                                break;
+                            case AuxTo::Pan:
+                                auxPan += by * auxLevel;
+                                break;
+                            default:
+                                break;
+                            }
+                        }
+                    }
                     // SC-483: a Sampler zone's Scale times the keys from the
                     // root (a fresh Travel's 1 changes nothing).
                     const double pitch = (p[Mode] == 2 ? 0. : (v.key - rootKey_) * travel.keyScale) + p[Transpose] +
                                          p[Detune] / 100. + v.tuning + midi.bend + lfo * p[LfoPitch] * midi.modulation +
-                                         (loopCents + travel.cents + v.spreadCents) / 100. + pitchEnvelope;
+                                         (loopCents + travel.cents + v.spreadCents) / 100. + pitchEnvelope + auxPitch;
                     // exp2 only when the pitch moves (an LFO, an expression):
                     // the same pitch gives the same increment, bit for bit.
                     if (!(pitch == v.pitchSeen)) {
@@ -800,7 +836,7 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                     }
                     const double increment = v.increment;
                     double amplitude = v.gain * v.env * (1 - velocityAmount + velocityAmount * v.velocity) *
-                                       level * (1 - p[LfoVolume] / 200. * midi.modulation * (1 - lfo));
+                                       level * (1 - p[LfoVolume] / 200. * midi.modulation * (1 - lfo)) * auxGain;
                     if (!classic)
                         amplitude *= std::min(1., (v.end - v.position) / increment /
                                                       std::max(1., rate_ * p[FadeOut] * .001));
@@ -810,7 +846,7 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                     // this sample when the LFO moves the cutoff.
                     double g = gFixed, q = qFixed, r = rFixed, d = dFixed;
                     if (p[FilterOn] > 0 && !filterFixed) {
-                        coefficients(lfo, midi.modulation, filterEnvelope / 12, g, q);
+                        coefficients(lfo, midi.modulation, filterEnvelope / 12 + auxOctaves, g, q);
                         r = 1 / q;
                         d = 1 + g * (g + r);
                     }
@@ -832,7 +868,7 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                             if (p[Slope] > 0)
                                 x = v.filters[c][1].run(x, g, r, d, static_cast<int>(p[FilterType]));
                         }
-                        const double pan = lfo * p[LfoPan] * midi.modulation / 100. + v.pan;
+                        const double pan = lfo * p[LfoPan] * midi.modulation / 100. + v.pan + auxPan;
                         // sqrt(1) is exactly 1: no pan, no square root.
                         acc[c][k] += x * amplitude *
                                      (pan == 0 ? 1. : std::sqrt(std::clamp(1 + (c == 0 ? -pan : pan), 0., 2.)));

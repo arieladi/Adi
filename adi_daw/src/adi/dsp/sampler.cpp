@@ -212,12 +212,12 @@ void Sampler::initialise() {
     dial("zone_shift", "Zone shift", "st", -48, 48, 97);
     // SC-483: Live's pitch envelope (Pitch/Osc tab) and filter envelope
     // (Filter/Global tab), nine parameters each in the order of
-    // kEnvelopeParams. Off by default, and at amount 0 they move nothing.
-    const auto envelope = [&](const std::string &id, const std::string &name, double range) {
+    // kPitchEnvelope and kFilterEnvelope. Off by default, and at amount 0 they
+    // move nothing. The seven times and levels every envelope has, after its
+    // switch and amount:
+    const auto times = [&](const std::string &id, const std::string &name) {
         const auto named = [&](const char *part) { return id + "_" + part; };
         const auto label = [&](const char *part) { return name + " " + part; };
-        toggle(id.c_str(), name.c_str(), 0);
-        dial(named("amount").c_str(), label("amount").c_str(), "st", -range, range, 0, 0);
         dial(named("attack").c_str(), label("attack").c_str(), "ms", 0, 20000, 0, 0);
         dial(named("decay").c_str(), label("decay").c_str(), "ms", 1, 60000, 0, 600);
         dial(named("sustain").c_str(), label("sustain").c_str(), "%", 0, 100, 0, 0);
@@ -225,6 +225,11 @@ void Sampler::initialise() {
         dial(named("initial").c_str(), label("initial").c_str(), "%", 0, 100, 0, 0);
         dial(named("peak").c_str(), label("peak").c_str(), "%", 0, 100, 0, 100);
         dial(named("end").c_str(), label("end").c_str(), "%", 0, 100, 0, 0);
+    };
+    const auto envelope = [&](const std::string &id, const std::string &name, double range) {
+        toggle(id.c_str(), name.c_str(), 0);
+        dial((id + "_amount").c_str(), (name + " amount").c_str(), "st", -range, range, 0, 0);
+        times(id, name);
     };
     envelope("pitch_env", "Pitch env", 48);
     envelope("filter_env", "Filter env", 72);
@@ -234,6 +239,27 @@ void Sampler::initialise() {
     // SC-483: Live's Round Robin reset: the cycle starts again from its first
     // layer at each step of this grid while the song plays. Off, as before.
     menu("round_robin_reset", "Round Robin reset", static_cast<int>(kRobinResetQuarters.size()), 0);
+    // SC-483: Live's A, D and R Slope of the pitch and filter envelopes (54 to
+    // 59): 0, the straight segments they had before, by default.
+    const auto slopes = [&](const std::string &id, const std::string &name) {
+        for (const char *part : {"attack", "decay", "release"}) {
+            dial((id + "_" + part + "_slope").c_str(), (name + " " + part + " slope").c_str(), "%", -100, 100,
+                 0, 0);
+        }
+    };
+    slopes("pitch_env", "Pitch env");
+    slopes("filter_env", "Filter env");
+    // SC-483: Live's Aux envelope (60 to 74), off; its two destinations Off.
+    toggle("aux_env", "Aux env", 0);
+    times("aux_env", "Aux env");
+    slopes("aux_env", "Aux env");
+    const auto route = [&](const std::string &id, const std::string &name) {
+        menu(("aux_env_destination_" + id).c_str(), ("Aux env destination " + name).c_str(),
+             static_cast<int>(OneShot::AuxTo::Count), 0);
+        dial(("aux_env_amount_" + id).c_str(), ("Aux env amount " + name).c_str(), "%", -100, 100, 0, 0);
+    };
+    route("a", "A");
+    route("b", "B");
     for (std::size_t i = 0; i < params_.size(); ++i)
         values_[i].store(params_[i].defaultValue.normalized);
 }
@@ -632,21 +658,26 @@ std::int64_t Sampler::robinStep(const engine::TransportInfo &t, double grid, std
     const double inBar = std::max(0., at - barsOn * bar);
     return barIndex * 4096 + static_cast<std::int64_t>(std::floor(inBar / grid + 1e-9));
 }
-OneShot::Envelope Sampler::envelopeAt(const Values &initial, std::size_t first) const noexcept {
-    const auto at = [&](std::size_t k) {
-        const std::size_t i = first + k;
-        return real(params_[i], initial[i] + modulation_[i]);
-    };
+double Sampler::realAt(const Values &initial, std::size_t i) const noexcept {
+    return real(params_[i], initial[i] + modulation_[i]);
+}
+OneShot::Envelope Sampler::envelopeAt(const Values &initial, const EnvelopeParams &where) const noexcept {
+    const auto at = [&](std::size_t k) { return realAt(initial, where.times + k); };
     OneShot::Envelope e;
-    e.on = at(0) >= .5;
-    e.amount = at(1);
-    e.attack = at(2);
-    e.decay = at(3);
-    e.sustain = at(4) / 100;
-    e.release = at(5);
-    e.initial = at(6) / 100;
-    e.peak = at(7) / 100;
-    e.end = at(8) / 100;
+    e.on = realAt(initial, where.on) >= .5;
+    e.amount = where.amount == kNoParam ? 1. : realAt(initial, where.amount);
+    e.attack = at(0);
+    e.decay = at(1);
+    e.sustain = at(2) / 100;
+    e.release = at(3);
+    e.initial = at(4) / 100;
+    e.peak = at(5) / 100;
+    e.end = at(6) / 100;
+    // SC-483: the three slopes, in percent (the pitch and filter envelopes'
+    // are parameters 54 to 59, after their other nine).
+    e.attackSlope = realAt(initial, where.slopes) / 100;
+    e.decaySlope = realAt(initial, where.slopes + 1) / 100;
+    e.releaseSlope = realAt(initial, where.slopes + 2) / 100;
     return e;
 }
 void Sampler::playLayer(const engine::NodeIo &io, OneShot &engine, const Zone &z,
@@ -685,6 +716,18 @@ void Sampler::playLayer(const engine::NodeIo &io, OneShot &engine, const Zone &z
     travel.cents = real(params_[kDetune], initial[kDetune] + modulation_[kDetune]);
     travel.pitch = envelopeAt(initial, kPitchEnvelope);
     travel.filter = envelopeAt(initial, kFilterEnvelope);
+    // SC-483: the auxiliary envelope and its two destinations. Unheard unless
+    // it is on and a destination with an amount is chosen.
+    travel.aux = envelopeAt(initial, kAuxEnvelope);
+    bool auxHeard = false;
+    for (std::size_t route = 0; route < 2; ++route) {
+        const std::size_t first = kAuxRoutes + 2 * route;
+        travel.auxTo[route] = std::clamp(static_cast<int>(std::lround(realAt(initial, first))), 0,
+                                         static_cast<int>(OneShot::AuxTo::Count) - 1);
+        travel.auxBy[route] = realAt(initial, first + 1) / 100;
+        auxHeard = auxHeard || (travel.auxTo[route] != 0 && travel.auxBy[route] != 0);
+    }
+    travel.aux.on = travel.aux.on && auxHeard;
     const double spread = real(params_[kSpread], initial[kSpread] + modulation_[kSpread]);
     const double shift = real(params_[kZoneShift], initial[kZoneShift] + modulation_[kZoneShift]);
     const bool power = zonePower(initial, z);

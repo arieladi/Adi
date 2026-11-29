@@ -91,13 +91,36 @@ class OneShot final : public DeviceInstance {
     /// SC-483, Live's Sampler envelopes (pitch, filter): from `initial` to
     /// `peak` over the attack, to `sustain` over the decay, held, and from
     /// wherever it is at note-off to `end` over the release. Levels 0..1,
-    /// straight segments, times in ms. It moves its destination by `amount`
-    /// semitones at level 1; off, or at amount 0, it moves nothing.
+    /// times in ms. It moves its destination by `amount` semitones at level 1;
+    /// off, or at amount 0, it moves nothing. Each segment's slope (-1..1,
+    /// Live's A, D and R Slope) bends it: 0 is the straight line, bit for bit;
+    /// above 0 it moves fast first and slow at its end, below 0 the other way
+    /// (kSlopeCurve says how far).
     struct Envelope {
         bool on = false;
         double amount = 0, attack = 0, decay = 600, sustain = 0, release = 50, initial = 0, peak = 1, end = 0;
+        double attackSlope = 0, decaySlope = 0, releaseSlope = 0;
         [[nodiscard]] bool heard() const noexcept { return on && amount != 0; }
     };
+    /// SC-483: a segment at slope s goes (1 - exp(-k s t)) / (1 - exp(-k s))
+    /// of its way at fraction t of its time, k this. Halfway through its time
+    /// it has gone 92.4 % of its way at s = 1 and 7.6 % at s = -1 (a slope and
+    /// its opposite are the same curve turned round). ADI's law; Live's curve
+    /// is a reading owed.
+    static constexpr double kSlopeCurve = 5;
+    /// The fraction of its way a segment at `slope` has gone at fraction `t`
+    /// of its time (exactly t at slope 0).
+    [[nodiscard]] static double sloped(double t, double slope) noexcept;
+    /// SC-483, where Live's Aux envelope can go in a voice. ADI's laws, at
+    /// amount a (-1..1) and envelope level L (0..1): Pitch moves the pitch
+    /// 48 a L semitones and Cutoff the cutoff 6 a L octaves (the ranges of the
+    /// pitch and filter envelopes' amounts); Volume scales the level by
+    /// 1 - a (1 - L) above 0 and by 1 + a L below (at 100 % the level is L,
+    /// at -100 % it is 1 - L); Pan moves the pan a L (-1 left .. 1 right).
+    /// Live has 29 destinations; the others need the modulation to reach
+    /// their parameters per voice, and are not built.
+    enum class AuxTo { Off, Pitch, Cutoff, Volume, Pan, Count };
+    static constexpr double kAuxPitch = 48, kAuxOctaves = 6;
     /// SC-483, for the Sampler's layers: how a voice travels its sample beyond
     /// OneShot's own controls. Positions are fractions of the whole sample. A
     /// fresh Travel is OneShot's own behaviour, bit for bit.
@@ -124,6 +147,19 @@ class OneShot final : public DeviceInstance {
         /// The pitch envelope moves the voice's pitch, the filter envelope
         /// its cutoff, each by its amount in semitones.
         Envelope pitch{}, filter{};
+        /// The Aux envelope (its amount unused: heard when on) and its two
+        /// destinations, each an AuxTo and an amount -1..1.
+        Envelope aux{};
+        std::array<int, 2> auxTo{};
+        std::array<double, 2> auxBy{};
+        [[nodiscard]] bool auxReaches(AuxTo to) const noexcept {
+            if (!aux.on)
+                return false;
+            for (std::size_t route = 0; route < 2; ++route)
+                if (auxTo[route] == static_cast<int>(to) && auxBy[route] != 0)
+                    return true;
+            return false;
+        }
     };
     /// Audio thread, before process() (as setRootKey).
     void setTravel(const Travel &travel) noexcept { travel_ = travel; }
@@ -219,7 +255,7 @@ class OneShot final : public DeviceInstance {
         double loopEnd = 0, releaseLoop = 0, mirror = 0;
         bool backward = false, tail = false, reversed = false;
         double spreadCents = 0, pan = 0;  // SC-483: a Spread voice's own, from its ticket
-        EnvelopeState pitchEnvelope{}, filterEnvelope{};  // SC-483
+        EnvelopeState pitchEnvelope{}, filterEnvelope{}, auxEnvelope{};  // SC-483
         Filter filters[2][2];
     };
     /// What the next note-ons take, in order (a zone weight from the Sampler).

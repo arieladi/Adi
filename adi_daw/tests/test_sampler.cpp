@@ -883,6 +883,47 @@ void slotEnvelopes() {
             },
             held, 2048);
         check(std::abs(speed(down, 1000) - .5) < 1e-3, "a negative amount moves the pitch down");
+        // SC-483 round 3, Live's A, D and R Slope (row 83). Halfway through a
+        // segment of slope 100 % the level has gone 92.4 % of its way, at
+        // -100 % 7.6 % (OneShot::sloped, ADI's law).
+        const double fastHalf = device::OneShot::sloped(.5, 1), slowHalf = device::OneShot::sloped(.5, -1);
+        check(std::abs(fastHalf - .9241418) < 1e-6 && std::abs(slowHalf - (1 - fastHalf)) < 1e-12 && device::OneShot::sloped(.5, 0) == .5 &&
+                  device::OneShot::sloped(0, 1) == 0 && std::abs(device::OneShot::sloped(1, -1) - 1) < 1e-12,
+              "a slope bends a segment between the same two ends; a slope and its opposite are one curve turned round");
+        const auto shaped = [&](const char *which, double slope) {
+            return pitched(
+                [&](S &d) {
+                    set(d, "pitch_env", 1);
+                    set(d, "pitch_env_amount", 12);
+                    set(d, "pitch_env_attack", 10);
+                    set(d, "pitch_env_decay", 1);
+                    set(d, "pitch_env_sustain", 100);
+                    set(d, "pitch_env_release", 10);
+                    set(d, which, slope);
+                },
+                letGo, 3200);
+        };
+        const auto fast = shaped("pitch_env_attack_slope", 100), slow = shaped("pitch_env_attack_slope", -100);
+        check(std::abs(speed(fast, 240) - std::exp2(fastHalf)) < 1e-2 && std::abs(speed(slow, 240) - std::exp2(slowHalf)) < 1e-2,
+              "attack slope +100 %: halfway through the attack the pitch is 92 % of the way up; -100 %: 8 %");
+        check(std::abs(speed(fast, 1000) - 2) < 1e-2 && std::abs(speed(slow, 1000) - 2) < 1e-2 &&
+                  std::abs(speed(fast, 3000) - 1) < 2e-2,
+              "either slope reaches the same peak, and the release still returns to the note");
+        check(shaped("pitch_env_attack_slope", 0) == rise, "slope 0 is the straight attack, bit for bit");
+        const auto letOut = shaped("pitch_env_release_slope", 100);
+        check(std::abs(speed(letOut, 2240) - std::exp2(1 - fastHalf)) < 2e-2 && std::abs(speed(letOut, 240) - std::sqrt(2.)) < 1e-2,
+              "release slope +100 %: halfway through the release the pitch is 92 % of the way down; the attack is untouched");
+        const auto decaying = pitched(
+            [](S &d) {
+                set(d, "pitch_env", 1);
+                set(d, "pitch_env_amount", 12);
+                set(d, "pitch_env_initial", 100);
+                set(d, "pitch_env_decay", 10);   // one frame at the peak, then 480 down to Sustain 0 %
+                set(d, "pitch_env_decay_slope", -100);
+            },
+            held, 2048);
+        check(std::abs(speed(decaying, 241) - std::exp2(1 - slowHalf)) < 1e-2 && std::abs(speed(decaying, 1000) - 1) < 1e-3,
+              "decay slope -100 %: slow first, halfway through the decay still 92 % up; then at the sustain level");
     }
     {
         // A 4 kHz sine through a 24 dB low-pass at 500 Hz.
@@ -928,7 +969,133 @@ void slotEnvelopes() {
         });
         check(peak(closing, 64, 256) > .3 && peak(closing, 3000, 4096) < .01,
               "a filter envelope that decays to Sustain 0 %: bright at the attack, closed once it has decayed");
+        // SC-483 round 3: halfway through that decay (frame 480) the cutoff is
+        // three octaves up, 4 kHz; at decay slope +100 % half an octave, at
+        // -100 % five and a half.
+        const auto closingAt = [&](double slope) {
+            return filtered([slope](S &d) {
+                set(d, "filter_env", 1);
+                set(d, "filter_env_amount", 72);
+                set(d, "filter_env_initial", 100);
+                set(d, "filter_env_decay", 20);
+                set(d, "filter_env_decay_slope", slope);
+            });
+        };
+        const double straight = peak(closing, 440, 520), fastClosed = peak(closingAt(100), 440, 520),
+                     slowClosed = peak(closingAt(-100), 440, 520);
+        check(fastClosed < straight / 4 && slowClosed > straight && peak(closingAt(100), 3000, 4096) < .01 &&
+                  closingAt(0) == closing,
+              "filter decay slope +100 % closes the filter sooner, -100 % later, both to the same end; 0 is the straight decay");
     }
+}
+// SC-483 round 3, Live's Aux envelope and its two destinations (rows 90, 91).
+void slotAuxEnvelope() {
+    using S = device::Sampler;
+    const std::vector<float> level(32768, .1f);
+    const auto steady = device::OneShot::prepareSample(level, 1, 48000);
+    std::vector<float> ramp(32768);
+    for (std::size_t i = 0; i < ramp.size(); ++i) {
+        ramp[i] = static_cast<float>(i) / 32768.f;
+    }
+    const auto rising = device::OneShot::prepareSample(ramp, 1, 48000);
+    const auto held = std::array{on(0, 60)};
+    const auto render = [&](const device::OneShot::PreparedSample *sample, const std::function<void(S &)> &setUp,
+                            std::vector<float> *right = nullptr) {
+        const auto d = plainSlots();
+        set(*d, "release", 60000);
+        setUp(*d);
+        return renderSlots(*d, 2048, held, [&](int, SlotArray &slots) { slots[2] = {sample, 1}; }, right);
+    };
+    const auto speed = [](const std::vector<float> &out, std::size_t k) {
+        return (static_cast<double>(out[k + 1]) - static_cast<double>(out[k])) * 32768;
+    };
+    // Full level from the first frame, unless a test sets otherwise.
+    const auto full = [](S &d) {
+        set(d, "aux_env", 1);
+        set(d, "aux_env_initial", 100);
+        set(d, "aux_env_sustain", 100);
+    };
+    std::vector<float> plainRight, right;
+    const auto plain = render(rising.get(), [](S &) {}, &plainRight);
+    check(render(rising.get(), full, &right) == plain && right == plainRight,
+          "the Aux envelope on with no destination changes nothing");
+    check(render(rising.get(), [&](S &d) {
+              full(d);
+              set(d, "aux_env_destination_a", 1);
+          }) == plain,
+          "a destination at amount 0 changes nothing");
+    const auto up = render(rising.get(), [&](S &d) {
+        full(d);
+        set(d, "aux_env_destination_a", 1);
+        set(d, "aux_env_amount_a", 25);
+    });
+    check(std::abs(speed(up, 1000) - 2) < 1e-3, "Aux to Pitch at 25 %, full level: an octave up (48 semitones at 100 %)");
+    const auto rise = render(rising.get(), [&](S &d) {
+        set(d, "aux_env", 1);
+        set(d, "aux_env_attack", 10);
+        set(d, "aux_env_sustain", 100);
+        set(d, "aux_env_destination_b", 1);
+        set(d, "aux_env_amount_b", 25);
+        set(d, "aux_env_attack_slope", 100);
+    });
+    check(std::abs(speed(rise, 240) - std::exp2(device::OneShot::sloped(.5, 1))) < 1e-2 &&
+              std::abs(speed(rise, 1000) - 2) < 1e-2,
+          "destination B works as A does, and the Aux envelope has its own attack and slope");
+    const auto volume = [&](double amount) {
+        return render(steady.get(), [amount](S &d) {
+            set(d, "aux_env", 1);
+            set(d, "aux_env_attack", 10);  // 480 frames from 0 to full level
+            set(d, "aux_env_sustain", 100);
+            set(d, "aux_env_destination_a", 3);
+            set(d, "aux_env_amount_a", amount);
+        });
+    };
+    const auto louder = volume(100), quieter = volume(-100), half = volume(50);
+    check(std::abs(louder[120] - .025) < 1e-4 && std::abs(louder[1000] - .1) < 1e-6,
+          "Aux to Volume at 100 %: the level follows the envelope, a quarter up a quarter in");
+    check(std::abs(quieter[120] - .075) < 1e-4 && std::abs(quieter[1000]) < 1e-6,
+          "at -100 %: the envelope turned over, silent once it is at full level");
+    check(std::abs(half[120] - .1 * (1 - .5 * .75)) < 1e-4, "at 50 %: half the depth");
+    std::vector<float> panRight;
+    const auto panned = render(
+        steady.get(),
+        [&](S &d) {
+            full(d);
+            set(d, "aux_env_destination_a", 4);
+            set(d, "aux_env_amount_a", -100);
+            set(d, "aux_env_destination_b", 1);
+            set(d, "aux_env_amount_b", 25);
+        },
+        &panRight);
+    check(std::abs(panned[1000] - .1 * std::sqrt(2.)) < 1e-6 && std::abs(panRight[1000]) < 1e-6,
+          "Aux to Pan at -100 % and to Pitch at once: one envelope moves both, the voice hard left");
+    // Aux to Cutoff: the filter envelope's test, with the Aux envelope.
+    std::vector<float> sine(9600);
+    for (std::size_t i = 0; i < sine.size(); ++i) {
+        sine[i] = static_cast<float>(.5 * std::sin(2 * 3.141592653589793 * static_cast<double>(i) / 12));
+    }
+    const auto tone = device::OneShot::prepareSample(sine, 1, 48000);
+    const auto filtered = [&](double amount) {
+        return render(tone.get(), [&](S &d) {
+            set(d, "filter_on", 1);
+            set(d, "filter_type", 0);
+            set(d, "slope", 1);
+            set(d, "cutoff", 500);
+            set(d, "resonance", 0);
+            full(d);
+            set(d, "aux_env_destination_a", 2);
+            set(d, "aux_env_amount_a", amount);
+        });
+    };
+    const auto most = [](const std::vector<float> &out) {
+        double m = 0;
+        for (std::size_t k = 1024; k < out.size(); ++k) {
+            m = std::max(m, std::abs(static_cast<double>(out[k])));
+        }
+        return m;
+    };
+    check(most(filtered(0)) < .01 && most(filtered(100)) > .4,
+          "Aux to Cutoff at 100 %, full level: six octaves up, the 4 kHz tone passes the 500 Hz low-pass");
 }
 // SC-483, Round Robin: with it on, one of the layers a note matches plays it.
 // Three slots hold three steady levels, so a frame names the layer that played.
@@ -1036,33 +1203,44 @@ void slotRoundRobin() {
 void declarations() {
     const auto parsed = device::parsePdDeclarations(device::samplerDeclarations);
     device::Sampler d(device::Sampler::slotBacked);
-    check(parsed.problems.empty() && parsed.arrays.empty() && parsed.params.size() == 53 &&
+    check(parsed.problems.empty() && parsed.arrays.empty() && parsed.params.size() == 74 &&
               static_cast<int>(parsed.params.size()) == d.paramCount(),
-          "the Sampler's declarations parse: 53 parameters");
+          "the Sampler's declarations parse: 74 parameters");
     // SC-483: ids are fixed. The 24 of 28 November keep their places; what was
     // added since follows them.
-    check(parsed.params.size() == 53 && parsed.params[0].name == "Volume" && parsed.params[23].name == "Sample select" &&
+    check(parsed.params.size() == 74 && parsed.params[0].name == "Volume" && parsed.params[23].name == "Sample select" &&
               parsed.params[24].name == "Reverse" && parsed.params[24].def == 0 && parsed.params[25].def == 1,
           "Volume is still 1 and Sample select 24; Reverse is 25, off; the loop fades' law 26, constant power");
-    check(parsed.params.size() == 53 && parsed.params[26].name == "Round robin" && parsed.params[26].def == 0 &&
+    check(parsed.params.size() == 74 && parsed.params[26].name == "Round robin" && parsed.params[26].def == 0 &&
               parsed.params[27].items == std::vector<std::string>{"Forward", "Backward", "Random", "Other"} &&
               parsed.params[27].def == 0,
           "Round Robin is 27, off; its mode 28: Forward, Backward, Random, Other");
-    check(parsed.params.size() == 53 && parsed.params[28].name == "Interpolation" &&
+    check(parsed.params.size() == 74 && parsed.params[28].name == "Interpolation" &&
               parsed.params[28].items == std::vector<std::string>{"None", "Normal", "Good"} && parsed.params[28].def == 1 &&
               parsed.params[29].name == "Snap" && parsed.params[29].def == 0,
           "Interpolation is 29, Normal; Snap 30, off");
-    check(parsed.params.size() == 53 && parsed.params[30].name == "Detune" && parsed.params[31].name == "Spread" &&
+    check(parsed.params.size() == 74 && parsed.params[30].name == "Detune" && parsed.params[31].name == "Spread" &&
               parsed.params[32].name == "Zone shift" && parsed.params[30].def == 0 && parsed.params[31].def == 0 &&
               parsed.params[32].def == 0,
           "Detune is 31, Spread 32, Zone shift 33, each at 0");
-    check(parsed.params.size() == 53 && parsed.params[33].name == "Pitch env" && parsed.params[33].def == 0 &&
+    check(parsed.params.size() == 74 && parsed.params[33].name == "Pitch env" && parsed.params[33].def == 0 &&
               parsed.params[34].name == "Pitch env amount" && parsed.params[41].name == "Pitch env end" &&
               parsed.params[42].name == "Filter env" && parsed.params[42].def == 0 &&
               parsed.params[43].max == 72 && parsed.params[50].name == "Filter env end",
           "the pitch envelope is 34 to 42, the filter envelope 43 to 51, both off");
-    check(parsed.params.size() == 53 && parsed.params[51].name == "Zone fade: constant power" && parsed.params[51].def == 1,
+    check(parsed.params.size() == 74 && parsed.params[51].name == "Zone fade: constant power" && parsed.params[51].def == 1,
           "the zone fades' law is 52, constant power, as every zone's was");
+    check(parsed.params.size() == 74 && parsed.params[52].name == "Round robin reset" && parsed.params[53].name == "Pitch env attack slope" &&
+              parsed.params[55].name == "Pitch env release slope" && parsed.params[56].name == "Filter env attack slope" &&
+              parsed.params[58].name == "Filter env release slope" && parsed.params[53].min == -100 && parsed.params[58].def == 0,
+          "Round Robin reset is 53; the pitch envelope's slopes 54 to 56, the filter envelope's 57 to 59, each at 0");
+    check(parsed.params.size() == 74 && parsed.params[59].name == "Aux env" && parsed.params[59].def == 0 &&
+              parsed.params[60].name == "Aux env attack" && parsed.params[66].name == "Aux env end" &&
+              parsed.params[67].name == "Aux env attack slope" && parsed.params[69].name == "Aux env release slope" &&
+              parsed.params[70].items == std::vector<std::string>{"Off", "Pitch", "Cutoff", "Volume", "Pan"} &&
+              parsed.params[70].def == 0 && parsed.params[71].name == "Aux env amount A" && parsed.params[72].def == 0 &&
+              parsed.params[73].name == "Aux env amount B",
+          "the Aux envelope is 60 to 74, off: its times and levels, its slopes, then destination A, its amount, B, its amount");
     bool same = true;
     for (std::size_t i = 0; i < parsed.params.size(); ++i) {
         const auto &decl = parsed.params[i];
@@ -1101,6 +1279,7 @@ int main(int argc, char **argv) {
     slotQuality();
     slotPitch();
     slotEnvelopes();
+    slotAuxEnvelope();
     slotRoundRobin();
     midiControllers();
     declarations();

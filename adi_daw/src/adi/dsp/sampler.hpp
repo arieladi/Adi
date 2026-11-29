@@ -130,9 +130,9 @@ class Sampler final : public DeviceInstance {
     static constexpr std::size_t kSelect = 23, kReverse = 24, kLoopFadePower = 25, kRoundRobin = 26,
                                  kRoundRobinMode = 27, kInterpolation = 28, kSnap = 29, kDetune = 30,
                                  kSpread = 31, kZoneShift = 32;
-    /// SC-483: the first of each envelope's nine parameters (on, amount,
-    /// attack, decay, sustain, release, initial, peak, end).
-    static constexpr std::size_t kPitchEnvelope = 33, kFilterEnvelope = 42, kEnvelopeParams = 9;
+    /// SC-483: the pitch envelope's nine parameters (on, amount, attack,
+    /// decay, sustain, release, initial, peak, end) are 34 to 42, the filter
+    /// envelope's 43 to 51 (kPitchEnvelope and kFilterEnvelope, below).
     /// SC-483: the zone fades' law for every slot (Live's one switch), after
     /// the envelopes: on, constant power, as each zone's was by default.
     static constexpr std::size_t kZoneFadePower = 51;
@@ -142,11 +142,31 @@ class Sampler final : public DeviceInstance {
     /// negative bar counts). The items are ADI's; Live's list is a reading owed.
     static constexpr std::size_t kRoundRobinReset = 52;
     static constexpr std::array<double, 8> kRobinResetQuarters{0, .25, .5, 1, 2, -1, -2, -4};
-    /// Room for every parameter the Sampler has (51) and will have; a block's
+    /// SC-483, Live's A, D and R Slope: three parameters each for the pitch
+    /// envelope (54 to 56) and the filter envelope (57 to 59), -100..100 %,
+    /// 0 (the straight segments every envelope had before) by default.
+    static constexpr std::size_t kPitchSlopes = 53, kFilterSlopes = 56;
+    /// SC-483, Live's Aux envelope (rows 90, 91), parameters 60 to 74: on (60),
+    /// attack, decay, sustain, release, initial, peak, end (61 to 67), the
+    /// three slopes (68 to 70), then destination A and its amount (71, 72)
+    /// and destination B and its amount (73, 74). Off by default.
+    static constexpr std::size_t kAuxOn = 59, kAuxTimes = 60, kAuxSlopes = 67, kAuxRoutes = 70;
+    /// Where one envelope's parameters are: its switch, its amount (none for
+    /// the Aux envelope, whose amounts are its destinations'), the first of its
+    /// seven times and levels, the first of its three slopes.
+    static constexpr std::size_t kNoParam = std::numeric_limits<std::size_t>::max();
+    struct EnvelopeParams {
+        std::size_t on, amount, times, slopes;
+    };
+    static constexpr EnvelopeParams kPitchEnvelope{33, 34, 35, kPitchSlopes},
+        kFilterEnvelope{42, 43, 44, kFilterSlopes}, kAuxEnvelope{kAuxOn, kNoParam, kAuxTimes, kAuxSlopes};
+    /// Room for every parameter the Sampler has (74) and will have; a block's
     /// values are an array of this size, on the stack.
     static constexpr std::size_t kParamCapacity = 128;
     using Values = std::array<double, kParamCapacity>;
-    OneShot::Envelope envelopeAt(const Values &initial, std::size_t first) const noexcept;
+    /// Parameter i's value in its own unit, this block (its value and modulation).
+    double realAt(const Values &initial, std::size_t i) const noexcept;
+    OneShot::Envelope envelopeAt(const Values &initial, const EnvelopeParams &) const noexcept;
     /// The law the zone fades of layer z follow in this block: the
     /// instrument's switch in slot mode, the zone's own in the bank mode.
     bool zonePower(const Values &initial, const Zone &z) const noexcept;

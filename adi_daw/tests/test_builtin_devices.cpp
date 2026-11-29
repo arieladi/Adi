@@ -1177,7 +1177,8 @@ void samplerSession() {
     check(!device::makeNativePdDevice(builtinDeclarations(device::samplerUid),0,2) &&
           !device::makeNativePdDevice(builtinDeclarations(device::samplerUid),2,2),"no Pd canvas path can become the Sampler");
     auto instance=load("org.adidaw.builtin.sampler");
-    check(instance->eventFlow()==EventFlow::Consume && instance->paramCount()==53,"it consumes notes and has its 53 parameters");
+    // SC-483 round 3: 53 became 74 with the envelope slopes (54 to 59) and the Aux envelope (60 to 74).
+    check(instance->eventFlow()==EventFlow::Consume && instance->paramCount()==74,"it consumes notes and has its 74 parameters");
     const auto roles=instance->stateRoles();
     check(roles.size()==34 && roles.front()=="state" && roles[1]=="sample:1" && roles[32]=="sample:32" && roles.back()==device::samplerZonesRole,
           "32 sample roles beside its state, and its zone table (SC-483)");
