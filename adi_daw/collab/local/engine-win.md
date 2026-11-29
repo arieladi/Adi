@@ -73,6 +73,19 @@
 
 ### For the director
 
+- **Landing is his word.** Recommendation: land it once a quiet build PC gives one clean mode-all run (the
+  remaining failures are timing tests under eight sessions' load and agent_log, which fails without the chain).
+  The GCC, Clang and macOS legs have never seen this chain: they run when it is pushed.
+- The gathering's open points stand, with its recommendations (held log, "For the director"): Create Analysis
+  Files is Live's row (accept); two backup paths (SC-157's Backup folder and the seat's dated ZIP: keep the ZIP
+  only as the engine half of a later command, his ruling, Live has no such command); two AIFF writers (one,
+  main's; the seat folds its delivery onto it); job JSON version 2 cannot hold the new export options (refused,
+  not dropped; a version 3 later, which needs a register id); new open-source libraries with the export stack
+  (SoXR, libFLAC, Ogg/Vorbis/Opus, libopusenc, LAME); two sync-folder detectors (one root list, no ruling);
+  the Clean scan goes on Alt+Rescan, Live's gesture.
+- New tonight: none. Each fix of this round restores what main's or the seat's test meant; no behaviour was
+  chosen.
+
 ## Account
 
 What this chain adds to ADI that a user would notice, one line each (engine side unless a control is named):
