@@ -220,29 +220,35 @@ each push. From now on write held/server-log; add one line at the top of seats/s
 Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
 ```
 
-## 7. For "Complete ADI basics queue": the job of 29 November again, with a chain and a log
+## 7. For "Complete ADI basics queue": your three branches of 29 November have no log
 
 ```text
-On 29 November you were given "How ADI starts" and two flaky tests. That prompt named no chain and no
-log, and nothing of the job shows anywhere yet. Please work it on:
-- chain basics/start-chain, from origin/main;
-- log basics/start-log (file collab/basics/start.md), newest entry first, "PR requested" per item.
-If you already started it elsewhere, say where in the first line of that log and carry on there.
+On 29 November you were given "How ADI starts" and two flaky tests. You did the work, on three branches,
+but the prompt named no chain and no log, so nothing says what each branch does, how it was proved, or
+that it is ready. An audit the same day could not find the job at all. The branches:
+- basics/first-launch-policy (d21c780da, "Open the default song directly and defer microphone access
+  until Record");
+- basics/sc-313-deterministic-topmost (6071c9346, "Make SC-313 native window test independent of
+  activation");
+- control/agent-log-fair-lock (a7779d361, "Queue Windows agent log writers on the native file lock").
 
-The rulings (ADR-0273 d11, d12; on branch win/adr-0273 until it lands):
-1. No onboarding of any kind: no welcome screen, tour, first-session tips or tutorial text. Learning
-   material is for whoever looks for it. This answers register row SC-163 ("something on first launch
-   shows where to begin"): write in your log that SC-163 is closed by ADR-0273 d11 and builds nothing.
-2. ADI opens a new song from the user's default template; out of the box that is Live's layout.
-3. A fresh MIDI track is silent until it has an instrument (as ADR-0258 d17; already built, keep it).
-4. A first launch never waits on setup: an output is chosen at the device's own rate with a safe buffer,
-   the plug-in scan runs behind, the microphone is asked for at the first recording, and a failure is
-   said in plain words with one thing to do.
-Each with a headless test first.
-
-The two flaky tests: SC-313's window test, and adi_agent_log_tests' three checks of competing child
-writers, which fail under whole-machine load and pass alone. Make each deterministic (a fair lock or an
-explicit wait, not a longer timeout), and prove it by running the suite many times under load.
+Please:
+1. Write the log: branch basics/start-log, file adi_daw/collab/basics/start.md, newest entry first. For
+   each branch: what changed, which files and whose area they are, how it was proved (which suites, on
+   which system, how many runs for the two flaky tests), and "PR requested" with the head when it is
+   ready. Add a "For win" part for anything you need reserved, and a "For the director" part only for a
+   real choice of his, after you have looked for it in adi_daw/docs/DECIDED.md.
+2. Check the first-launch branch against the ruling it builds (ADR-0273 d11, d12, on branch
+   win/adr-0273 until it lands): no onboarding of any kind; a new song opens from the user's default
+   template, out of the box Live's layout; a fresh MIDI track is silent until it has an instrument; a
+   first launch never waits on setup (an output at the device's own rate with a safe buffer, the plug-in
+   scan behind, the microphone asked for at the first recording, a failure said in plain words with one
+   thing to do). Say in the log which of these the branch does and which are still to build. Register
+   row SC-163 ("something on first launch shows where to begin") is closed by ADR-0273 d11 and builds
+   nothing: say so.
+3. The two flaky tests must be deterministic, not slower: say in the log how many times each suite ran
+   under whole-machine load after your change, and the result.
+4. Merge origin/main into each branch before you say "PR requested" (never rebase).
 
 Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
 ```
@@ -414,4 +420,51 @@ When that stack is on main (win's log says so, and origin/main contains e727360d
 3. Run your page's suites and the export-safety suites. Say "PR requested" with the new head.
 
 Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
+```
+
+## 16. For a NEW session (name it "Real-window script"): the repeatable test of the real window
+
+The director ruled on 26 November that this starts the day the hold ends, on a seat of its own
+(ADR-0257 d11). The hold ended that day. No session was ever opened for it. Open a new one and paste this.
+
+```text
+You are a new seat on ADI (repository arieladi/Adi, folder adi_daw). Read adi_daw/collab/README.md first
+(the rules for seats), then adi_daw/collab/SEATS.md (who holds what). Your job was ruled on 26 November
+and nobody has held it since: the repeatable script of the real window (ADR-0257 d11: "WTS-05, WTS-06
+and CTL-09, on a seat of their own"). Nothing of it is on main: there is no src/juce/ui_control.* and no
+adi_ui_script.
+
+Why it matters: every fault the director found in his own tests on 27 and 28 November was a thing the
+headless tests passed and the real window did not do. A script that drives the window the way a hand
+does, and can be run again after every change, is what catches those before he does.
+
+What to build, in this order. Read each row and its card in adi_daw/docs/PLAN.md before you start it;
+the cards say what is in, what is out, and the acceptance tests by name.
+1. WTS-05, UiControl: one description of the window, in process first. Input goes only through the
+   peer's handlers (click, drag, move, scroll, key, text, drop), never by calling mouseDown directly.
+   Stable ids, frames and screenshots, replies after the input applied and one frame run.
+2. WTS-06, the headless script runner: adi_ui_script runs a script file over the fake peer with no
+   display and no audio device, with its own ADI_HOME under its output folder; it writes pictures and a
+   transcript and exits 1 on a failed expectation. The window's CI workflow runs it.
+3. CTL-09, the app host and the Clients page, so the same description can later be driven from outside
+   the process. Read ADR-0239 and the rows DF-C1 to DF-C3 of docs/DEFERRED.md first: consent comes before
+   any client outside the process reads a project.
+
+Then, as the first script, the nine steps of the one usable session (ADR-0248 d2), as the two walk
+sessions walked them in the real window (ADR-0255 d1, d2; their reports are in adi_daw/collab/walk/).
+Each step is an expectation in the script.
+
+Rules that bind you:
+- Never drive the app on the director's desktop. Your tests run headless, or on a hidden desktop, with
+  their own ADI_HOME.
+- Chain seats/uiscript-chain, cut from origin/main. Log on seats/uiscript-log (file
+  adi_daw/collab/seats/uiscript.md): newest entry first; what you built, how it was proved, "PR
+  requested" per item with its head; a "For win" part for reservations (an op name, a command id, a
+  schema minor) and a "For the director" part for a real choice of his, which you first search for in
+  adi_daw/docs/DECIDED.md and the entries it names.
+- A look is never changed by you: where the script shows the window differs from an agreed sheet, say
+  so in the log.
+- Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no
+  variable named small, near, far, min or max. One push per finished item. No pull request: win lands
+  your chain.
 ```
