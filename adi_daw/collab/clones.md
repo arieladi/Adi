@@ -17,6 +17,14 @@ Window reviews the two loaned editor entry points. The director rules landing of
 
 The clones lane will compare the saved positions and corner weights against ADI. Its pen files are `adi_shaper_panel.cpp`, `adi_shaper_panel.hpp` and `adi_shaper_panel_tests.cpp`.
 
+## 29 November 2026 — Play cyclic Pitch on the common reader
+
+`clones/shaper-pitch-editor-1129` at `61b9bb36f` adds the three-band cyclic Pitch stage, its registered controls, stage order and saved Pd parameters. Pitch and the existing Shifter now use the same two-head stereo reader. A comparison over 3,127,711 reads preserved the existing Shifter output. The device and the reference report zero latency for the cyclic mode. At 48 kHz their impulse peaks occur at frame 625. The other three reference algorithms and independent formant, density and stereo-link controls remain open.
+
+The integrated Release MSVC DSP, Pd and session gate passed 17 of 17 suites with warnings as errors. The final editor-only changes passed the editor gate. Stereo impulse and kick-and-bass comparisons include 256 and 2048 frames.
+
+PR requested — Add three-band cyclic Pitch on the Shifter reader.
+
 ## 29 November 2026 — Join the curve editor to the gathered ADI-Shaper
 
 `clones/shaper-editor-chain-1129` at `cd0aa1dd2`. The registered device opens its saved free curves and live input trace. The editor uses the gathered drawing functions for smoothing, snapping, multiplying and flipping a selection. A drag sounds immediately and commits one undo step. The headless editor and private reference pictures each use 1920 by 1080 pixels and matching kick and bass, quarter-note Volume, three weights and 43% mix. Win's exact pen readings remain pending.
