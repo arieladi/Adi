@@ -10,6 +10,18 @@ The full Linux Debug headless run passed **385 of 385** with `ctest -LE performa
 
 The same source built the full ADI app and verification targets on Windows with MSVC Debug `/WX`, JUCE and Pd. [Windows verification](https://github.com/arieladi/Adi/actions/runs/46281994064)
 
+## Phaser-Flanger
+
+**PR requested** · `basics/device-panels-chain` · [`3605e1e466`](https://github.com/arieladi/Adi/commit/3605e1e466c13dd52bb40a17f98dc7561709e89b)
+
+The main control and mode buttons sit above the response and modulation controls. The arrow opens the existing full panel.
+
+[Sheet 5](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/collab/window/design/proposals/devices-5.png)
+
+| Agreed sheet | Built panel |
+| --- | --- |
+| ![Approved phaser-flanger](device-panels/phaser-flanger-sheet.png) | ![Built phaser-flanger](device-panels/phaser-flanger.png) |
+
 ## Chorus-Ensemble
 
 **PR requested** · `basics/device-panels-chain` · [`ac2747afb3`](https://github.com/arieladi/Adi/commit/ac2747afb35c0fb0ef8f484124c6e5ea71233e59)
