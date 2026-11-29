@@ -133,12 +133,22 @@ void placement() {
           "a musical automation point lands on the integrated midpoint of the tempo ramp");
 }
 
-void savedHeldHalfFrame() {
-    constexpr std::int64_t tie = 37180, sample = 228;
-    constexpr auto rate = 44100u;
-    static_assert(2 * tie * 60 * rate == (2 * sample - 1) * kQuarter * 75);
+void savedMusicalHalfFrame() {
+    constexpr std::int64_t heldTie = 37'180, heldSample = 228;
+    constexpr std::int64_t stepTie = 5'836'688, stepSample = 22'593, stepAt = 22'050;
+    constexpr auto rate = 44'100u;
+    static_assert(2 * heldTie * 60 * rate == (2 * heldSample - 1) * kQuarter * 75);
+    static_assert(2 * (stepTie-kQuarter) * rate == (2 * (stepSample-stepAt) - 1) * kQuarter);
     constexpr auto halfDb = -6.020599913279624;
-    for (const bool ramp : {false,true}) {
+    const auto nanos = [](std::int64_t frames) { return (frames*1'000'000'000+rate/2)/rate; };
+    enum class Clock { Held, Ramp, MixedStep };
+    for (const auto clock : {Clock::Held,Clock::Ramp,Clock::MixedStep}) {
+        const auto mixed = clock == Clock::MixedStep;
+        const auto ramp = clock == Clock::Ramp;
+        const auto tie = mixed ? stepTie : heldTie;
+        const auto sample = mixed ? stepSample : heldSample;
+        const auto laterTick = mixed ? kQuarter+kQuarter/64 : 3*kQuarter;
+        const std::int64_t clipStart = mixed ? 22'300 : 0;
         for (const auto neighbor : {-1,0,1}) {
             const test::TempDirectory scratch("automation","held-half-frame");
             const auto path = scratch.path()/"half.adi";
@@ -156,8 +166,16 @@ void savedHeldHalfFrame() {
                 " VALUES(1,'track',1,'volume',0,'real',0)");
             if (ramp) store->db().exec("UPDATE tempo_map SET curve=1;"
                 "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(23063040,150,0)");
+            if (mixed) {
+                store->db().exec("DELETE FROM tempo_map;"
+                    "INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0),(5765760,60,0)");
+                SQLite::Statement clip(store->db(),"UPDATE clips SET pos_ns=?,length_ns=? WHERE id=1");
+                clip.bind(1,nanos(clipStart));
+                clip.bind(2,nanos(clipStart+512)-nanos(clipStart));
+                clip.exec();
+            }
             const auto knot = tie+neighbor;
-            if (!store->putAutomationData(1,std::nullopt,stream({pt(0,0,0),pt(knot,halfDb,0),pt(3*kQuarter,0,0)},false)))
+            if (!store->putAutomationData(1,std::nullopt,stream({pt(0,0,0),pt(knot,halfDb,0),pt(laterTick,0,0)},false)))
                 throw std::runtime_error("save the held step and later musical knot");
             std::array<float,1024> input{};
             for (std::size_t i=0; i<input.size(); i+=2) {
@@ -174,31 +192,33 @@ void savedHeldHalfFrame() {
             store = Store::open(path,error);
             if (!store) throw std::runtime_error("reopen saved half-frame automation");
             const auto expected = sample-(neighbor<0 ? 1 : 0);
-            const auto later = std::llround(rate * (ramp ? 1.6 + 1.6 * std::log1p(.5) : 2.4));
+            const auto later = mixed ? stepAt+((laterTick-kQuarter)*rate+kQuarter/2)/kQuarter
+                : std::llround(rate * (ramp ? 1.6 + 1.6 * std::log1p(.5) : 2.4));
             const auto program = compileAutomation(rows::readModel(*store),rate);
             const auto* lane = program->lane(1);
             const auto placed = lane && lane->points.size()==3 ? lane->points[1].sample : -1;
             check(lane && lane->points.size()==3 && lane->points[2].sample==later &&
                   valueAt(*lane,later-1)==halfDb && valueAt(*lane,later)==0,
-                  "the later automation boundary still follows the authored held clock or integrated ramp");
+                  "the later automation boundary preserves the authored clock");
 
             const auto render = [&] {
                 Session session;
                 session.graph().setFadeFrames(0);
                 if (!session.load(*store,{}, {2,rate,512})) throw std::runtime_error(session.error());
+                session.transport().locate(clipStart);
                 session.transport().play();
                 if (!session.clips()->prime(std::chrono::seconds(10))) throw std::runtime_error("prime half-frame source");
                 std::array<std::array<float,512>,2> pcm{};
-                std::int64_t first = 0;
-                for (const auto last : {expected-1,expected,expected+1,std::int64_t{512}}) {
-                    float* out[]{pcm[0].data()+first,pcm[1].data()+first};
-                    session.process({out,nullptr,2,0,static_cast<std::int32_t>(last-first),first});
+                auto first = clipStart;
+                for (const auto last : {expected-1,expected,expected+1,clipStart+512}) {
+                    const auto offset = first-clipStart;
+                    float* out[]{pcm[0].data()+offset,pcm[1].data()+offset};
+                    session.process({out,nullptr,2,0,static_cast<std::int32_t>(last-first),offset});
                     first = last;
                 }
                 return pcm;
             };
             const auto actual = render();
-            const auto nanos = [](std::int64_t frames) { return (frames*1'000'000'000+rate/2)/rate; };
             store->db().exec("UPDATE automation_lanes SET time_base=1 WHERE id=1");
             if (!store->putAutomationData(1,std::nullopt,
                 stream({pt(0,0,0),pt(nanos(expected),halfDb,0),pt(nanos(later),0,0)},true)))
@@ -207,12 +227,18 @@ void savedHeldHalfFrame() {
             const auto firstChange = [](const auto& left) {
                 return std::find_if(left.begin(),left.end(),[](float value) { return value != .5f; }) - left.begin();
             };
-            std::printf("Held automation ramp %d tick %lld: placed %lld/%lld, audible %td/%td\n",
-                        ramp,static_cast<long long>(knot),static_cast<long long>(placed),
-                        static_cast<long long>(expected),firstChange(actual[0]),firstChange(reference[0]));
-            check(placed==expected && actual==reference && firstChange(reference[0])>=expected &&
-                  firstChange(reference[0])<static_cast<std::ptrdiff_t>(reference[0].size()),
-                  "the reopened automation step reaches exact signed stereo at the held half-frame sample");
+            const auto actualChange = clipStart+firstChange(actual[0]);
+            const auto expectedChange = clipStart+firstChange(reference[0]);
+            std::printf("Musical automation clock %d tick %lld: placed %lld/%lld, audible %lld/%lld\n",
+                        static_cast<int>(clock),static_cast<long long>(knot),static_cast<long long>(placed),
+                        static_cast<long long>(expected),static_cast<long long>(actualChange),
+                        static_cast<long long>(expectedChange));
+            const auto localKnot = static_cast<std::size_t>(expected-clipStart);
+            const bool signedStep = !mixed || (expectedChange==expected &&
+                reference[1][localKnot-1]==-.25f && reference[1][localKnot]>-.25f && reference[1][localKnot]<0);
+            check(placed==expected && actual==reference && signedStep && expectedChange>=expected &&
+                  expectedChange<clipStart+static_cast<std::int64_t>(reference[0].size()),
+                  "the reopened automation step reaches exact signed stereo at the half-frame sample");
         }
     }
 }
@@ -695,7 +721,7 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
         placement();
-        savedHeldHalfFrame();
+        savedMusicalHalfFrame();
         evaluation();
         refusals();
         notPlayedYet();
