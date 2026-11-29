@@ -125,6 +125,38 @@ recording suites and the window suites pass on MSVC. GCC, Clang and macOS have n
   too**. So it is the build PC's load tonight (its index worker runs at background priority), not this
   stream.
 
+## Round 3 (29 November, 04:10 on)
+
+- Branch: **`local/review-recording-r3`**, made from `local/review-recording-r2` (`e9cb5d05a`). Both earlier
+  branches are still checked out in their rounds' worktrees, so round 3 commits on its own branch; it holds
+  rounds 1 and 2. Nothing new on `origin/main` (still `411b3a5ca`, merged in round 1).
+- The build PC was not quiet this round either (eight sessions); "alone" below means a filtered run.
+
+### Done (round 3)
+
+| Commit | What | Proof |
+|---|---|---|
+| `d953e51e5`, `dc9cddc3f` | **A recovered take's landing sentence with its gap, end to end** (round 2's "next" 2). New test `recoveredTakeSaysItsGaps` (`tests/test_ui_document.cpp`): a project made by the document, its track armed; the engine's recorder records on it with its free-space check holding the writer (a slow disk), so a 256-frame ring fills and three blocks become one gap of 384 frames; the take is left on disk unplaced, as a crash leaves it; the reopened document's `startTakeRecovery` lands it. The message starts "Recovered the interrupted audio recording." and says "The disk could not keep up once: 8 ms of input is silence in the take, at 0:12.0 in the song."; the placed file holds the input at its time and silence in the gap. No code change: the two halves proved in round 2 join as read. (`dc9cddc3f`: the first run refused the start because the track was not armed; the test now arms it.) | `adi_ui_document_tests` alone at `dc9cddc3f`: the new test passed and printed the sentence above |
+
+### Checks (round 3)
+
+- The three load suspects alone (core, filter), head `e9cb5d05a` (round 2's), 04:11 to 04:33:
+  **`adi_library_tests` passed** (it timed out at this head and at the base in round 2: load, settled).
+  `adi_agent_log_tests` failed again, the same three checks of its child writers ("all three child
+  writers append successfully", "competing processes lose no entries", "every appended entry has a
+  distinct chronological position"), in 5 s. It has failed on every run tonight, the base `8681358a3`
+  included (round 1), so it is not load and not this stream: three child processes appending to one
+  SQLite log (`tests/test_agent_log.cpp`, `testConcurrentProcesses`) on this build PC. Left to its own
+  stream (see "For win"). `adi_ui_document_tests` failed only "opening yields to the owner between slow
+  plug-in loads" (the known load check).
+- `adi_ui_document_tests` alone at `d953e51e5`: the new test refused its own start ("Recording target must
+  be an armed audio or MIDI track"): the test's fault, fixed in `dc9cddc3f`.
+- `adi_ui_document_tests` alone at `dc9cddc3f`, 04:50 to 05:08: the new test passed. Two failures, both
+  timing checks under load and far from recording: "opening yields to the owner between slow plug-in
+  loads" (the known one) and "first save names the active project" (a 5 s deadline for a first save that
+  copies media; the document's error is empty, so the deadline ran out, nothing refused; it passed in
+  every earlier run of this suite tonight).
+
 ## Unfinished
 
 - The gaps are said in the Status Bar only. "Shown" in d13 also suggests a mark on the clip at the gap;
@@ -146,18 +178,19 @@ recording suites and the window suites pass on MSVC. GCC, Clang and macOS have n
 
 ## Next round starts with
 
-1. On a quiet build PC: `adi_ui_document_tests`, `adi_agent_log_tests`, `adi_library_tests` alone at the
-   head, to close the load question.
-2. Optional, needs no ruling: the landing sentence for a recovered take says its gaps; a test through
-   `ProjectDocument::startTakeRecovery` would prove the words end to end (today proved in two halves:
-   `recoveredTakeKeepsItsGaps` for the gaps, `recordingGaps` shared by both landing paths, read).
-3. Otherwise the recording review's present steps are done; what is left waits on the director
-   (points 3 and 4 below) or on the window lane (parity row 29's cell, the mark on the clip).
+1. ~~Quiet-PC runs of the three suites~~ and ~~the recovered take's sentence end to end~~: done in round 3
+   (above). `adi_library_tests` is settled (load). `adi_agent_log_tests` fails everywhere tonight and
+   is not this stream's.
+2. The recording review's present steps are done. What is left waits on the director (points 3 and 4
+   below) or on the window lane (parity row 29's cell, the mark on the clip). A new round has nothing to
+   start with unless one of those moves; if it does, begin from the round-3 full check's result below.
 
 ## For win, when merging the chains
 
-- Round 2's commits are on **`local/review-recording-r2`** (it contains `local/review-recording`). Merge
-  that branch, not the round-1 one.
+- Round 3's commits are on **`local/review-recording-r3`** (it contains `-r2` and `local/review-recording`).
+  Merge that branch, not the earlier ones.
+- `adi_agent_log_tests` (three child processes writing one log) failed on every run on the build PC
+  tonight, this stream's base included: worth a look by whoever owns the agent log; not a recording matter.
 
 - The earlier log advised keeping `9c9947fbf` (`basics/test-chain-2`) and dropping this chain's
   `379ed46fc`. The second reading (`ADI-local/review-of-the-three-reviews.md`, N2) shows that breaks
