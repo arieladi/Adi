@@ -16,6 +16,7 @@ namespace adi { class Store; }
 namespace adi::audio { class ProgressiveDecoder; enum class PitchCompareSide; }
 namespace adi::engine {
 struct ClipProject;
+struct PendingArrangementClip;
 struct NoteExpressionsRead;
 struct TempoMap;
 class LaunchAudioRuntime;
@@ -27,6 +28,12 @@ struct ClipMediaSource {
 };
 // Read the media hints and immutable rows off the callback. No Store survives.
 std::shared_ptr<const ClipProject> readClipProject(const Store&, const rows::Model&, bool readSession = false);
+// Private immutable source model for one unwarped pending Arrangement placement.
+std::shared_ptr<const ClipProject> withPendingArrangement(std::shared_ptr<const ClipProject>,
+    std::shared_ptr<const PendingArrangementClip>, std::string& error);
+const PendingArrangementClip* pendingArrangement(const ClipProject&) noexcept;
+std::shared_ptr<const ClipProject> withoutPendingArrangement(const ClipProject&,
+    const PendingArrangementClip&) noexcept;
 [[nodiscard]] bool sameLaunchSource(const ClipProject&, const ClipProject&) noexcept;
 [[nodiscard]] bool launchFilesCurrent(const ClipProject&);
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject&) noexcept;

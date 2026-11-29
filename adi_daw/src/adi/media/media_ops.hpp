@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "adi/ops.hpp"
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <span>
 #include <stop_token>
+#include <vector>
 namespace adi::audio { class DecodeCache; }
 namespace adi::media {
 struct AudioInfo {
@@ -66,6 +68,13 @@ std::filesystem::path resolveMedia(const std::filesystem::path& folder,
                                   const std::filesystem::path& hint,
                                   const std::string& originalName, const std::string& hash,
                                   std::string& error, std::stop_token stop = {});
+// Off-callback, advisory paths from the recorded location directories.
+// Call after verified resolution fails. A candidate still needs a digest check.
+std::vector<std::filesystem::path> suggestMediaByNameAndSize(const std::filesystem::path& folder,
+                                  const std::filesystem::path& relative,
+                                  const std::filesystem::path& hint,
+                                  const std::string& originalName, std::uintmax_t expectedBytes,
+                                  std::stop_token stop = {});
 // Playback repeats candidate lookup across graph generations. Reuse a candidate's
 // verified digest while its native identity and revision are unchanged.
 std::filesystem::path resolvePlaybackMedia(const std::filesystem::path& folder,
