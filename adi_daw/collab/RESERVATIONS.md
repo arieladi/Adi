@@ -48,10 +48,10 @@ Next free: **ADR-0274**.
 | Prefix | Section | Who numbers in it | Last used | Next free |
 |---|---|---|---|---|
 | DF-C | Control | the control seat, through win | DF-C10 | DF-C11 |
-| DF-M | Mix View | the Mix View seat, through win | DF-M79 | DF-M80 |
-| DF-W | Window | the window lane and win | DF-W68 | DF-W69 |
-| DF-E | Engine | the engine seat, engine-win and the devices lane; the row's owner column says which | DF-E95 | DF-E96 |
-| DF-R | Repository | win | DF-R3 | DF-R4 |
+| DF-M | Mix View | the Mix View seat, through win | DF-M81 | DF-M82 |
+| DF-W | Window | the window lane and win | DF-W69 | DF-W70 |
+| DF-E | Engine | the engine seat, engine-win and the devices lane; the row's owner column says which | DF-E98 | DF-E99 |
+| DF-R | Repository | win | DF-R7 | DF-R8 |
 
 Three seats share DF-E, so each DF-E id is reserved here first.
 
