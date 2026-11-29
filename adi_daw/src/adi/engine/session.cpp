@@ -3462,6 +3462,7 @@ bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
         timing->linkFirstSlice = std::move(receipt);
         timing->linkBaseTiming = previous->gestureGeneration;
         timing->linkBaseTransport = retry.key->transportRevision;
+        timing->linkActiveRawRun = retry.key->activeRawRun;
         timing->inputSlice.resize(64);
         timing->outputSlice.resize(static_cast<std::size_t>(std::max(64, spec.channels)));
         timing->outputSlice64.resize(timing->outputSlice.size());
@@ -3697,10 +3698,27 @@ bool Session::setExternalTempoAt(const Store& store, std::optional<double> bpm, 
     return setExternalTempoAt(store, bpm, tick, publishGuard, nullptr, nullptr);
 }
 
-bool Session::canStageIdleLinkBank(const TimingView& timing) const noexcept {
-    return launchAudioDriver_ && storedLaunchProject_ && timing.launchAudio && !timing.preparedScene &&
-        !preparedScene_ && timing.timedCutSample < 0 && timing.launchAudio->hasIndependentIdleClockBank() &&
-        timing.launchAudio->mediaAt(std::numeric_limits<std::int64_t>::max()) == storedLaunchProject_;
+bool Session::canStageIdleLinkBank(const TimingView& timing,std::uint64_t* activeRawRun) const noexcept {
+    if (activeRawRun) *activeRawRun = 0;
+    const auto& audio = timing.launchAudio;
+    if (!launchAudioDriver_ || !storedLaunchProject_ || !audio || timing.preparedScene || preparedScene_ ||
+        timing.timedCutSample>=0 || audio->mediaAt(std::numeric_limits<std::int64_t>::max())!=storedLaunchProject_)
+        return false;
+    if (audio->hasIndependentIdleClockBank()) return true;
+    if (!audio->hasIndependentIdleClockBank(true)) return false;
+    const auto slots = storedLaunchProject_->view().slots;
+    const auto& slot = slots.front();
+    std::array<LaunchTrackStatus,kMaximumStoredLaunchTracks> tracks{};
+    LaunchStatusHeader status;
+    if (!readLaunchStatus(tracks,status) || !status.transportPlaying || status.incarnation!=audio->incarnation())
+        return false;
+    const auto completed = std::span(tracks).first(status.trackCount);
+    const auto active = std::ranges::find(completed,slot.track,&LaunchTrackStatus::track);
+    if (active==completed.end() || active->source!=LaunchTrackSource::Session || !active->run ||
+        active->clip!=slot.clip || active->scene!=slot.scene || active->hasLiveRegion)
+        return false;
+    if (activeRawRun) *activeRawRun = active->run;
+    return true;
 }
 
 std::optional<Session::LinkSourceRetry::Key> Session::linkSourceRetryKey(const Store& store) const {
@@ -3708,13 +3726,14 @@ std::optional<Session::LinkSourceRetry::Key> Session::linkSourceRetryKey(const S
         selectionArmedTrack_ || !monitorInputs_.empty() || sqlite3_get_autocommit(store.db().getHandle()) == 0)
         return std::nullopt;
     const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
-    if (!timing || (timing->launchAudio && !canStageIdleLinkBank(*timing))) return std::nullopt;
+    std::uint64_t activeRawRun = 0;
+    if (!timing || (timing->launchAudio && !canStageIdleLinkBank(*timing,&activeRawRun))) return std::nullopt;
     DriverClock clock;
     if (!readDriverClock(clock) || !clock.playing || clock.loopEnd != 0) return std::nullopt;
     const auto preimage = authoredPreimage(store);
     if (!preimage || !appliedSource_.sameConnection(preimage->source)) return std::nullopt;
     return LinkSourceRetry::Key{preimage->source, preimage->sequence, runtimeEpoch_, clock.revision,
-        graph_.configurationRevision(), graph_.stats().published, preimage->stamp};
+        graph_.configurationRevision(), activeRawRun, graph_.stats().published, preimage->stamp};
 }
 
 bool Session::setExternalTempoAt(const Store& store, std::optional<double> bpm, std::int64_t tick,
@@ -5359,14 +5378,18 @@ bool Session::TimingView::admitLink(const void* context, const PublishedGraph& o
         break;
     }
     if (!next->sourceReadiness(transport, io.frames)) return false;
-    if (launcher && !next->launchAudio->freezeIdleClock(*launcher, *current->launchAudio,
-                                                      current->launchBlock(io.frames), transport)) {
-        next->deferredLinkClips->releaseReadiness();
-        if (receipt.reject()) offer.noteRejection(receipt.request);
-        return false;
+    if (launcher) {
+        const auto freeze = next->launchAudio->freezeIdleClock(*launcher,*current->launchAudio,
+            current->launchBlock(io.frames),transport,next->linkActiveRawRun);
+        if (freeze != LaunchAudioRuntime::LinkFreeze::Ready) {
+            next->deferredLinkClips->releaseReadiness();
+            if (freeze == LaunchAudioRuntime::LinkFreeze::Reject && receipt.reject())
+                offer.noteRejection(receipt.request);
+            return false;
+        }
     }
     if (receipt.claim()) return true;
-    if (launcher) next->launchAudio->releaseIdleClock(*launcher);
+    if (launcher) next->launchAudio->releaseIdleClock(*launcher,next->linkActiveRawRun!=0);
     next->deferredLinkClips->releaseReadiness();
     offer.noteRejection(receipt.request);
     return false;
@@ -5542,6 +5565,13 @@ Session::RenderBlock::RenderBlock(Session& session,const PhysicalInputAdmission*
     const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
     if (timing && (!physical || !physical->refused)) timing->applyLoop();
     session_.publishDriverClock();
+}
+
+Session::RenderBlock::~RenderBlock() {
+    if (!linkReceipt_ || !graph_.valid() || linkReceipt_->state()!=LinkFirstSlice::State::Rendering) return;
+    const auto* timing = static_cast<const TimingView*>(graph_.transportState());
+    if (timing->linkActiveRawRun && timing->launchAudio && session_.launchAudioDriver_)
+        timing->launchAudio->releaseIdleClock(*session_.launchAudioDriver_,true);
 }
 
 void Session::RenderBlock::offerLink(const LinkDriverOffer& offer) noexcept {

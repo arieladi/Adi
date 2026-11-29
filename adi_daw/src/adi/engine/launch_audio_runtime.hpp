@@ -309,12 +309,13 @@ public:
                LaunchCaptureBuffer* capture = nullptr,
                std::uint32_t fixedTempoBpm = 0) noexcept;
     // Owner only. Reserve sharing for up to two saved physical RAM Triggers in one Scene.
-    [[nodiscard]] bool hasIndependentIdleClockBank() const noexcept;
+    [[nodiscard]] bool hasIndependentIdleClockBank(bool allowStreamingRaw = false) const noexcept;
     [[nodiscard]] std::shared_ptr<LaunchAudioRuntime> cloneIdleClockBank() const;
     [[nodiscard]] std::span<const std::int64_t> routedTracks() const noexcept { return tracks_; }
-    [[nodiscard]] bool freezeIdleClock(LaunchAudioDriver&, const LaunchAudioRuntime& previous,
-                                       LaunchBlock installed, const Transport&) const noexcept;
-    void releaseIdleClock(LaunchAudioDriver&) const noexcept;
+    enum class LinkFreeze : std::uint8_t { Ready, Cold, Reject };
+    [[nodiscard]] LinkFreeze freezeIdleClock(LaunchAudioDriver&, const LaunchAudioRuntime& previous,
+        LaunchBlock installed,const Transport&,std::uint64_t rawRun) noexcept;
+    void releaseIdleClock(LaunchAudioDriver&,bool streamingRaw) noexcept;
     [[nodiscard]] bool reserveTimedRawScene(LaunchAudioDriver&, const LaunchAudioRuntime& outgoing,
         LaunchBlock previous, LaunchBlock candidate, const Transport&, const TimedSceneLatency&) noexcept;
     void finish() noexcept;

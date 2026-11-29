@@ -308,6 +308,7 @@ struct Page {
     // only a filter); no seqlock over non-atomic samples, no concurrent
     // overwrite and no audio-side retry loop.
     std::atomic<int> state{0};
+    bool checkedRaw = false; // Owned with the PCM under state.
     std::atomic<std::int64_t> number{-1};
     std::unique_ptr<float[]> data;
 };
@@ -364,8 +365,20 @@ struct WavSource {
         // Page workers can read different offsets from this file. Seek and
         // read share a cursor and must run together, off the audio thread.
         const std::lock_guard lock(mutex);
+        readLocked(first,out,count);
+    }
+    [[nodiscard]] bool readCheckedRawPage(std::uint64_t first,float* out,std::uint32_t count) {
+        const std::lock_guard lock(mutex);
+        std::error_code error;
+        const auto before = wav.revision(error);
+        readLocked(first,out,count);
+        const auto after = wav.revision(error);
+        return before && before==parsedRevision && after==parsedRevision;
+    }
+private:
+    void readLocked(std::uint64_t first,float* out,std::uint32_t count) {
         wav.seek(first);
-        if (wav.read(out, count) != count) throw std::runtime_error("short WAV source read");
+        if (wav.read(out,count)!=count) throw std::runtime_error("short WAV source read");
     }
 };
 struct SourceReaders {
@@ -454,6 +467,8 @@ struct Clip {
     std::shared_ptr<audio::ProgressiveFile> progressive;
     bool reverse = false;
     bool retryWav = false;
+    static_assert(std::atomic<bool>::is_always_lock_free);
+    std::atomic<bool> checkRawPages{false};
     std::optional<audio::WarpMode> reversedUnityR3;
     std::optional<ReversedAffineR3Aperture> reversedAffineR3;
     bool preparedReverseTerminal = false;
@@ -879,6 +894,7 @@ struct Clip {
     }
 
     void fill(Page& p, std::int64_t number) {
+        p.checkedRaw = false;
         const auto sampleCount=static_cast<std::size_t>(pageFrames)*channels;
         if(!p.data) {
             p.data=std::make_unique<float[]>(sampleCount);
@@ -942,6 +958,9 @@ struct Clip {
             }};
             if (!r3Warp->render(first,static_cast<std::uint32_t>(count),p.data.get(),source))
                 throw std::runtime_error("R3 Warp rate or source is outside supported bounds");
+        } else if (checkRawPages.load(std::memory_order_acquire)) {
+            p.checkedRaw = reader->readCheckedRawPage(sourceStart+static_cast<std::uint64_t>(first),
+                p.data.get(),static_cast<std::uint32_t>(count));
         } else if (streamingWarp || rate==sourceRate) {
             readSource(static_cast<std::uint64_t>(first),p.data.get(),static_cast<std::uint32_t>(count));
             if (streamingWarp) for (std::size_t i=0; i<static_cast<std::size_t>(count)*channels; ++i)
@@ -3077,8 +3096,14 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
             }
         }
     }
+    auto follow = std::make_shared<const LaunchFollowPlayer>(data);
     if (!paged.empty()) {
-        auto reader = std::make_shared<LaunchPagedAudio>(std::move(pagedProject), paged, rate, channels, maxFrames);
+        const auto certifyStreamingRaw = !fixedProjection && paged.size()==1 && launchSlots.size()==1 &&
+            scenes.size()==1 && sceneClocks.empty() && !pagedApertures.front().aperture &&
+            launchSlots.front().nativePcmClock && launchSlots.front().mode==LaunchMode::Trigger &&
+            !launchSlots.front().fade && !follow->hasClipOrSceneActions(paged.front().clip);
+        auto reader = std::make_shared<LaunchPagedAudio>(std::move(pagedProject),paged,rate,channels,maxFrames,
+            certifyStreamingRaw);
         if (reader->prime()) {
             for (std::size_t index = 0; index < paged.size(); ++index) {
                 const auto id = paged[index].clip;
@@ -3096,7 +3121,7 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
     }
     return std::make_shared<const LaunchAudioProject>(incarnation, bpm, std::move(tracks), std::move(launchSlots),
         std::move(scenes), std::move(pcm), LaunchQuantization::Bar,
-        std::make_shared<const LaunchFollowPlayer>(data), incarnation, std::move(midiTracks), true, std::move(sceneClocks));
+        std::move(follow),incarnation,std::move(midiTracks),true,std::move(sceneClocks));
 }
 
 std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchProject(const ClipProject& original,
@@ -3210,6 +3235,14 @@ ClipPlayback::RawBacking ClipPlayback::checkRawBacking(const Node& node, const m
     std::error_code error;
     return reader->parsedRevision==*expected && reader->wav.revision(error)==*expected
         ? RawBacking::ExactNative : RawBacking::ChangedNative;
+}
+
+bool ClipPlayback::armCheckedRawPages(Node& node, const media::FileRevision& expected) noexcept {
+    if (nativeRawEnd(node)<=0) return false;
+    auto& clip = *static_cast<TrackSource&>(node).clips.front();
+    if (clip.reader->file.pinned || clip.reader->parsedRevision!=expected) return false;
+    clip.checkRawPages.store(true,std::memory_order_release);
+    return true;
 }
 
 bool ClipPlayback::nativeRawStartCovered(const Node& node,std::int64_t oldStart,std::int64_t newStart) noexcept {
@@ -3341,6 +3374,21 @@ bool ClipPlayback::reserveSource(Node& node, const Transport& transport, std::in
     }
     clip.cueAdmitted = true;
     return true;
+}
+
+ClipPlayback::RawCue ClipPlayback::reserveCheckedRawSource(Node& node,const Transport& transport,
+                                                          std::int32_t frames) noexcept {
+    auto& clip = *static_cast<TrackSource&>(node).clips.front();
+    if (clip.cueAdmitted || clip.errors.load(std::memory_order_relaxed)) return RawCue::Reject;
+    if (!reserveSource(node,transport,frames,false))
+        return clip.errors.load(std::memory_order_relaxed) ? RawCue::Reject : RawCue::Cold;
+    for (auto* page : clip.admitted) {
+        if (page && !page->checkedRaw) {
+            releaseSource(node);
+            return RawCue::Reject;
+        }
+    }
+    return RawCue::Ready;
 }
 
 void ClipPlayback::releaseSource(Node& node) noexcept {

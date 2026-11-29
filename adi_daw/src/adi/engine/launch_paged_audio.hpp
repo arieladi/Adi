@@ -31,7 +31,7 @@ struct LaunchPagedSource {
 class LaunchPagedAudio {
 public:
     LaunchPagedAudio(std::shared_ptr<const ClipProject>, std::span<const LaunchPagedSource>,
-                     std::uint32_t sampleRate, std::int32_t channels, std::int32_t maxFrames);
+                     std::uint32_t sampleRate,std::int32_t channels,std::int32_t maxFrames,bool certifyStreamingRaw);
     LaunchPagedAudio(const LaunchPagedAudio&) = delete;
     LaunchPagedAudio& operator=(const LaunchPagedAudio&) = delete;
 
@@ -66,6 +66,9 @@ public:
     /// Immutable after publication. Ordinary streaming pages cannot prove
     /// coverage because subsequent worker requests can recycle them.
     [[nodiscard]] bool retainsRange(std::int64_t clip, std::int64_t first, std::int64_t end) const noexcept;
+    [[nodiscard]] bool hasCheckedStreamingRawPages(std::int64_t clip) const noexcept;
+    [[nodiscard]] ClipPlayback::RawCue reserveCheckedRawCue(std::int64_t clip,std::int64_t frame,
+                                                           std::int32_t frames) noexcept;
     /// Driver only. Queue an idle clip's upcoming source phase while keeping
     /// its ordinary start and loop head in the same bounded worker request.
     void prefetch(std::int64_t clip, std::int64_t firstFrame) noexcept;
@@ -118,7 +121,7 @@ private:
         std::int32_t latency;
         bool primesAllPhases;
         std::optional<ClipPlayback::SampleRange> retained{};
-        bool preparedNativeRawRevision = false;
+        bool preparedNativeRawRevision = false, checksStreamingRawPages = false;
     };
     [[nodiscard]] const Entry* find(std::int64_t clip) const noexcept;
     Transport clock_;

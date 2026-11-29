@@ -274,7 +274,12 @@ public:
     bool freezeTimedScenePrefix(const LaunchBlock&, std::uint64_t token) noexcept;
     // Driver only. A proven physical one-shot in the shared bank may continue
     // for this full block. Defer ingress to the next callback.
-    [[nodiscard]] bool freezeIdleClock(const LaunchBlock&, const LaunchSlot* physicalRaw = nullptr) noexcept;
+    struct LinkRawRun {
+        std::uint64_t serial;
+        std::int64_t frame = -1;
+    };
+    [[nodiscard]] bool freezeIdleClock(const LaunchBlock&,const LaunchSlot* physicalRaw = nullptr,
+                                       LinkRawRun* = nullptr) noexcept;
     [[nodiscard]] bool idleClockFrozen(const LaunchBlock&) const noexcept;
     void releaseIdleClock() noexcept;
     void abandonSelectedScene(std::uint64_t token) noexcept;

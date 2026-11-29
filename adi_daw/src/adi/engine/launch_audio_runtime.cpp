@@ -1622,7 +1622,7 @@ void LaunchAudioRuntime::attachPairedStopEndpoints(LaunchAudioDriver& driver) no
     }
 }
 
-bool LaunchAudioRuntime::hasIndependentIdleClockBank() const noexcept {
+bool LaunchAudioRuntime::hasIndependentIdleClockBank(bool allowStreamingRaw) const noexcept {
     if (!project_->stored() || beforeClock_ || !timedRawPlan_.empty()) return false;
     const auto view = project_->view();
     if (view.slots.empty() || view.slots.size() > 2 || view.scenes.size() != 1 || tracks_.empty()) return false;
@@ -1638,13 +1638,15 @@ bool LaunchAudioRuntime::hasIndependentIdleClockBank() const noexcept {
             clip->followsTempo() || clip->legacyAperture() || clip->latencySamples() != 0) return false;
         if (!clip->usesPages()) return true;
         const auto* reader = clip->pageReader();
-        // One raw source retains every physical frame, independent of the clock.
-        return view.slots.size()==1 && reader && slot.nativePcmClock && slot.physicalStartFrame==0 &&
-            slot.physicalLoopBeginFrame==0 && slot.physicalLoopEndFrame==0 &&
-            clip->frames()==static_cast<std::uint64_t>(slot.physicalFrames) &&
-            reader->firstFrame(slot.clip)==0 && reader->nativeRawEnd(slot.clip)==slot.physicalFrames &&
-            reader->hasPreparedNativeRawRevision(slot.clip) && reader->allPhysicalPhasesPrimed(slot.clip) &&
-            reader->retainsRange(slot.clip,0,slot.physicalFrames);
+        if (view.slots.size()!=1 || !reader || !slot.nativePcmClock || slot.physicalStartFrame!=0 ||
+            slot.physicalLoopBeginFrame!=0 || slot.physicalLoopEndFrame!=0 ||
+            clip->frames()!=static_cast<std::uint64_t>(slot.physicalFrames) ||
+            reader->firstFrame(slot.clip)!=0 || reader->nativeRawEnd(slot.clip)!=slot.physicalFrames ||
+            !reader->hasPreparedNativeRawRevision(slot.clip)) return false;
+        // Streaming pages are eligible only with a pinned active run and a
+        // lease of checked PCM for the exact physical callback.
+        return (reader->allPhysicalPhasesPrimed(slot.clip) && reader->retainsRange(slot.clip,0,slot.physicalFrames)) ||
+            (allowStreamingRaw && reader->hasCheckedStreamingRawPages(slot.clip));
     });
 }
 
@@ -1654,8 +1656,9 @@ std::shared_ptr<LaunchAudioRuntime> LaunchAudioRuntime::cloneIdleClockBank() con
     return clone;
 }
 
-bool LaunchAudioRuntime::freezeIdleClock(LaunchAudioDriver& driver, const LaunchAudioRuntime& previous,
-                                         LaunchBlock installed, const Transport& transport) const noexcept {
+LaunchAudioRuntime::LinkFreeze LaunchAudioRuntime::freezeIdleClock(LaunchAudioDriver& driver,
+        const LaunchAudioRuntime& previous,LaunchBlock installed,const Transport& transport,
+        std::uint64_t rawRun) noexcept {
     if (active_ || previous.active_ || beforeClock_ || previous.beforeClock_ || !project_->stored() ||
         project_ != previous.project_ || gainRevision() != previous.gainRevision() ||
         maxFrames_ != previous.maxFrames_ || tracks_.empty() || tracks_.size() != previous.tracks_.size() ||
@@ -1665,34 +1668,60 @@ bool LaunchAudioRuntime::freezeIdleClock(LaunchAudioDriver& driver, const Launch
         driver.tailCount_ || driver.retainedCount_ || driver.retiringCount_ || driver.nativeReblockResume_ ||
         driver.sourceEditReserved() ||
         !driver.gains_.idleOnDriver())
-        return false;
+        return LinkFreeze::Reject;
     installed.sample = transport.position();
     installed.incarnation = incarnation();
     installed.followPass = driver.pass_;
     const auto slots = project_->view().slots;
     const LaunchSlot* physicalRaw = nullptr;
+    LaunchPagedAudio* streamingPages = nullptr;
     if (slots.size() == 1 && transport.streamedFrames() > 0) {
         const auto& slot = *slots.data();
         const auto* pcm = project_->clip(slot.clip);
-        const auto* reader = pcm ? pcm->pageReader() : nullptr;
+        auto* reader = pcm ? pcm->pageReader() : nullptr;
         const bool resident = pcm && pcm->hasDirectPcm() && !pcm->usesPages();
         // The owner qualified this exact bank and checked the opened WAV.
         // Its full retained window cannot be evicted during the clock cut.
         const bool retained = reader && slot.physicalStartFrame == 0 &&
             reader->hasPreparedNativeRawRevision(slot.clip) && reader->allPhysicalPhasesPrimed(slot.clip) &&
             reader->retainsRange(slot.clip,0,slot.physicalFrames);
-        if ((resident || retained) && pcm->rate() == installed.sampleRate &&
+        const bool streaming = rawRun && reader && slot.physicalStartFrame==0 &&
+            reader->hasCheckedStreamingRawPages(slot.clip);
+        if ((resident || retained || streaming) && pcm->rate() == installed.sampleRate &&
             slot.nativePcmClock && !slot.physicalLoopBeginFrame && !slot.physicalLoopEndFrame &&
             slot.physicalStartFrame >= 0 && slot.physicalFrames > 0 &&
             slot.physicalStartFrame <= std::numeric_limits<std::int64_t>::max() - slot.physicalFrames &&
-            static_cast<std::uint64_t>(slot.physicalStartFrame + slot.physicalFrames) <= pcm->frames())
+            static_cast<std::uint64_t>(slot.physicalStartFrame + slot.physicalFrames) <= pcm->frames()) {
             physicalRaw = &slot;
+            if (streaming) streamingPages = reader;
+        }
     }
-    return driver.launcher_.freezeIdleClock(installed,physicalRaw);
+    std::size_t index = 0;
+    if (rawRun) {
+        if (!streamingPages) return LinkFreeze::Reject;
+        const auto* track = std::lower_bound(tracks_.data(),tracks_.data()+tracks_.size(),physicalRaw->track);
+        if (track == tracks_.data()+tracks_.size() || *track != physicalRaw->track)
+            return LinkFreeze::Reject;
+        index = static_cast<std::size_t>(track-tracks_.data());
+        if (ranges_.data()[index].cuePages) return LinkFreeze::Reject;
+    }
+    Launcher::LinkRawRun raw{rawRun};
+    if (!driver.launcher_.freezeIdleClock(installed,physicalRaw,rawRun ? &raw : nullptr))
+        return LinkFreeze::Reject;
+    if (!streamingPages) return LinkFreeze::Ready;
+    const auto cue = streamingPages->reserveCheckedRawCue(physicalRaw->clip,raw.frame,installed.frames);
+    if (cue != ClipPlayback::RawCue::Ready) {
+        driver.launcher_.releaseIdleClock();
+        return cue == ClipPlayback::RawCue::Cold ? LinkFreeze::Cold : LinkFreeze::Reject;
+    }
+    ranges_.data()[index].cuePages = streamingPages;
+    ranges_.data()[index].cueClip = physicalRaw->clip;
+    return LinkFreeze::Ready;
 }
 
-void LaunchAudioRuntime::releaseIdleClock(LaunchAudioDriver& driver) const noexcept {
+void LaunchAudioRuntime::releaseIdleClock(LaunchAudioDriver& driver,bool streamingRaw) noexcept {
     driver.launcher_.releaseIdleClock();
+    if (streamingRaw) finish();
 }
 
 bool LaunchAudioRuntime::reserveTimedRawScene(LaunchAudioDriver& driver, const LaunchAudioRuntime& outgoing,

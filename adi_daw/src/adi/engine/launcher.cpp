@@ -1226,8 +1226,10 @@ bool Launcher::freezeTimedScenePrefix(const LaunchBlock& block, std::uint64_t to
     return true;
 }
 
-bool Launcher::freezeIdleClock(const LaunchBlock& block, const LaunchSlot* physicalRaw) noexcept {
+bool Launcher::freezeIdleClock(const LaunchBlock& block,const LaunchSlot* physicalRaw,
+                               LinkRawRun* rawRun) noexcept {
     if (!canProcessBlockRange(block)) return false;
+    if (rawRun) rawRun->frame = -1;
     for (std::size_t i = 0; i < trackCount_; ++i) {
         const auto& track = activeTracks_[i];
         if (track.user || track.back || track.gateStop || track.follow || track.repeat ||
@@ -1235,6 +1237,7 @@ bool Launcher::freezeIdleClock(const LaunchBlock& block, const LaunchSlot* physi
         const auto& run = track.run;
         if (run.arrangement && !run.clip) continue;
         if (!physicalRaw || physicalRaw->track != track.id || !run.serial ||
+            (rawRun && run.serial != rawRun->serial) ||
             run.clip != physicalRaw->clip || run.scene != physicalRaw->scene || run.arrangement || run.fade ||
             run.region || run.physicalRegion || run.nativePlacement || run.physicalCueFrame >= 0 ||
             run.legacyRawAnchorFrame >= 0 || run.carryPhysicalFollowAt >= 0 ||
@@ -1244,8 +1247,9 @@ bool Launcher::freezeIdleClock(const LaunchBlock& block, const LaunchSlot* physi
         // The saved physical lap supplies both PCM origin and source tick.
         // With no edge in this slice, the new timeline tick cannot move either.
         if (run.sourceTick != physicalExtent(*physicalRaw).tickAt(run.frames)) return false;
+        if (rawRun) rawRun->frame = run.frames;
     }
-    return freezeTimedScenePrefix(block, 0);
+    return (!rawRun || rawRun->frame >= 0) && freezeTimedScenePrefix(block, 0);
 }
 
 bool Launcher::idleClockFrozen(const LaunchBlock& block) const noexcept {

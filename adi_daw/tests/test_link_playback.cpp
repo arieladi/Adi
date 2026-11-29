@@ -2088,24 +2088,64 @@ void privateLinkSourceRetry(RetryAuthority authority) {
     }
 }
 
-enum class HeldRawLinkBacking { Resident, RetainedPages, StreamingPages };
+enum class HeldRawLinkBacking { Resident, RetainedPages, StreamingPages, ColdStreamingPages, RewrittenStreamingPages };
 enum class HeldRawLinkMutation { None, BeforePreparation, DuringRealization };
+
+struct StreamingRawPageGate {
+    std::binary_semaphore entered{0}, resume{0}, filled{0};
+    std::atomic<bool> parked{false}, released{false}, timeout{false};
+    bool fresh = false, signaled = false; // worker only
+    ClipPlayback::RequestSnapshotProbeForTest probe{
+        this,
+        [](void* raw,std::int64_t first) noexcept {
+            auto& self = *static_cast<StreamingRawPageGate*>(raw);
+            self.fresh = self.released.load() && first==1;
+        },
+        [](void* raw) noexcept {
+            auto& self = *static_cast<StreamingRawPageGate*>(raw);
+            if (self.fresh && !self.signaled) {
+                self.signaled = true;
+                self.filled.release();
+            }
+        },
+        [](void* raw,std::int64_t,std::int64_t requested) noexcept {
+            auto& self = *static_cast<StreamingRawPageGate*>(raw);
+            if (requested != 2 || self.parked.exchange(true)) return;
+            self.entered.release();
+            if (!self.resume.try_acquire_for(std::chrono::seconds(10))) self.timeout.store(true);
+        }
+    };
+    void release() noexcept {
+        if (!released.exchange(true)) resume.release();
+    }
+};
 
 void mixedActiveNativeLink(bool queueStop,HeldRawLinkBacking backing,
                            HeldRawLinkMutation mutation = HeldRawLinkMutation::None) {
-    constexpr std::int64_t change=188*blockSize, held=change+blockSize, pageFrames=8192;
+    constexpr std::int64_t pageFrames=8192;
     constexpr std::int64_t oldQuarter=24000, anchor=28000000, track=3, clipId=17, scene=10;
     const bool paged=backing!=HeldRawLinkBacking::Resident;
-    const bool streaming=backing==HeldRawLinkBacking::StreamingPages;
+    const bool cold=backing==HeldRawLinkBacking::ColdStreamingPages;
+    const bool rewrite=backing==HeldRawLinkBacking::RewrittenStreamingPages;
+    const bool streaming=cold || rewrite || backing==HeldRawLinkBacking::StreamingPages;
     const auto rawFrames=streaming ? heldRawFrames*2 : heldRawFrames;
-    // Put the exact electing slice across an actual native page boundary.
-    // Two short blocks near the Trigger keep all subsequent blocks aligned.
-    const auto launch=paged ? held-pageFrames+blockSize/2 : 144*blockSize;
+    // The retained and streaming cuts cross native page 1 and page 2
+    // respectively. Page 2 begins just beyond the saved streaming prime.
+    const std::int64_t seam=streaming ? 2*pageFrames : pageFrames;
+    const auto change=188*blockSize+(streaming ? pageFrames : 0);
+    const auto held=change+blockSize;
+    const auto launch=paged ? held-seam+blockSize/2 : 144*blockSize;
     const Content material{.loop=std::nullopt,.warpMode="complex",.signedRetrySource=true,
                            .mixedRawSlot=true,.mixedRawPaged=paged,.mixedHeldRawFrames=rawFrames};
     const bool edit=mutation!=HeldRawLinkMutation::None;
     const bool refuse=queueStop || edit;
+    StreamingRawPageGate gate;
     Project actual(Precision::Float64,120,material), reference(Precision::Float64,120,material);
+    struct ResumeWorker {
+        StreamingRawPageGate& gate;
+        ~ResumeWorker() { gate.release(); }
+    } resumeWorker{gate};
+    LaunchPagedAudio* parkedReader = nullptr;
     if (!actual.rawProbe || !reference.rawProbe || !actual.warpProbe || !reference.warpProbe)
         throw std::runtime_error("open the real signed stereo track probes");
     auto link=participant(), referenceLink=participant();
@@ -2201,9 +2241,18 @@ void mixedActiveNativeLink(bool queueStop,HeldRawLinkBacking backing,
         const auto boundary=blockSize-static_cast<std::int32_t>(sample%blockSize);
         const auto width=sample<launch ? static_cast<std::int32_t>(std::min<std::int64_t>(boundary,launch-sample)) : boundary;
         heard=renderPair(sample,sample<change ? 120. : 140.,width);
+        if (sample==0 && (cold || rewrite)) {
+            const auto initialBank=TimedSceneOverlayTestAccess::adoptedBank(actual.session);
+            const auto* initialRaw=initialBank ? initialBank->clip(clipId) : nullptr;
+            parkedReader=initialRaw ? initialRaw->pageReader() : nullptr;
+            if (!parkedReader) throw std::runtime_error("find the opened streaming raw pager");
+            parkedReader->setRequestSnapshotProbeForTest(&gate.probe);
+        }
         observeOnset(sample);
         sample+=width;
     }
+    if (parkedReader && !gate.entered.try_acquire_for(std::chrono::seconds(3)))
+        throw std::runtime_error("park the old shared reader before its real successor-page claim");
     const auto packet=heard.preparation;
     LaunchStatusHeader actualBefore, referenceBefore;
     const auto before=status(actual,&actualBefore), oldRun=status(reference,&referenceBefore);
@@ -2290,27 +2339,6 @@ void mixedActiveNativeLink(bool queueStop,HeldRawLinkBacking backing,
               actual.session.error()=="external tempo source authority changed while preparing playback",
               "the active native pager with changed backing refuses before private publication");
     }
-    if (streaming) {
-        const bool ordinary=reference.session.setExternalTempoAt(*reference.store,140,packet.boundaryTick);
-        check(!receipt && prepared==ordinary &&
-              actual.session.spec().externalTempoBpm==reference.session.spec().externalTempoBpm,
-              "a non-retained active pager keeps ordinary tempo preparation");
-        const auto referenceBpm=ordinary ? 140. : 120.;
-        const auto first=renderPair(held,140.,blockSize,referenceBpm);
-        const auto after=status(actual), oldAfter=status(reference);
-        bool exact=first.valid && output.wide==expected.wide && pairedRaw(held,rawOnset,rawOnset+extent);
-        for (auto sample=held+blockSize; sample<=held+latency+blockSize; sample+=blockSize) {
-            (void)renderPair(sample,140.,blockSize,referenceBpm);
-            exact=exact && output.wide==expected.wide && pairedRaw(sample,rawOnset,rawOnset+extent);
-        }
-        check(exact && after.run==before.run && oldAfter.run==oldRun.run &&
-              after.remainingSamples==remain-blockSize && after.remainingSamples==oldAfter.remainingSamples &&
-              heldMidi() && audit.clean() && reader->underrunSamples()==0 && actual.unchanged() && reference.unchanged(),
-              "the non-retained run matches independent ordinary PCM and phase across the page");
-        std::printf("active streaming pager ordinary: prepared %d/%d, receipt %d, exact PCM %d\n",
-                    prepared,ordinary,receipt!=nullptr,exact);
-        return;
-    }
     const auto oldGraphStillInstalled=[&] {
         return actual.session.spec().externalTempoBpm==120 && actual.session.clips()==oldClips &&
             TimedSceneOverlayTestAccess::adoptedTiming(actual.session)==adopted && actual.session.graph().stats().swaps==swaps;
@@ -2322,6 +2350,101 @@ void mixedActiveNativeLink(bool queueStop,HeldRawLinkBacking backing,
               "a 140 offer stays private or is refused before touching the installed run");
     } else {
         check(privateBefore,"the prepared active bank waits for the private Link physical slice");
+    }
+
+    if (parkedReader) {
+        const auto revisedPage=2*pageFrames;
+        // The C stream can buffer a prefix from its last read. Preserve
+        // those samples and independently observe edited bytes past it.
+        const auto revisedFrame=revisedPage+2048;
+        const auto oldMissing=reader->underrunSamples();
+        if (rewrite) {
+            // This write is after the final owner guard, with the actual page
+            // worker held before it can seek/read the successor page.
+            std::vector<float> opposite(rawFrames*2);
+            for (std::size_t frame=0; frame<rawFrames; ++frame)
+                for (std::size_t channel=0; channel<2; ++channel)
+                    opposite[frame*2+channel]=(frame<static_cast<std::size_t>(revisedFrame) ? 1.f : -1.f) *
+                        heldLinkRawSample(frame,channel);
+            changedWav=reviseLinkFixtureWav(actual,actual.directory.path()/"slot.wav",opposite,false);
+            if (!changedWav || launchFilesCurrent(*source))
+                throw std::runtime_error("rewrite the open native WAV in place and restore its mtime");
+            gate.release();
+            if (!gate.filled.try_acquire_for(std::chrono::seconds(3)))
+                throw std::runtime_error("complete the successor fill under modified backing");
+        }
+        const auto first=renderPair(held,140.);
+        const auto after=status(actual), oldAfter=status(reference);
+        const auto rawWindow=[&] {
+            for (std::size_t frame=0; frame<blockSize; ++frame) {
+                const auto physical=static_cast<std::size_t>(held-rawOnset)+frame;
+                for (std::size_t channel=0; channel<2; ++channel) {
+                    const auto sample=heldLinkRawSample(physical,channel);
+                    const auto wanted=rewrite || static_cast<std::int64_t>(physical)<revisedPage ? sample : 0.f;
+                    if (actual.rawProbe->pcm[channel][frame]!=wanted ||
+                        reference.rawProbe->pcm[channel][frame]!=sample) return false;
+                }
+            }
+            return true;
+        };
+        const bool signedWindow=rawWindow();
+        const auto missing=reader->underrunSamples()-oldMissing;
+        check(first.valid && privateBefore && oldGraphStillInstalled() && receipt &&
+              receipt->state()==(rewrite ? LinkFirstSlice::State::Rejected : LinkFirstSlice::State::Waiting) &&
+              instrument->last.bpm==120 && reference.instrument->last.bpm==120 && heldMidi() &&
+              output.wide==expected.wide && after.run==before.run && oldAfter.run==oldRun.run &&
+              after.remainingSamples==remain-blockSize && after.remainingSamples==oldAfter.remainingSamples,
+              "a missing or stale decisive page leaves the original clock, graph, run, compensated PCM and held MIDI");
+        check(signedWindow && missing==(rewrite ? 0 : blockSize/2),
+              "the old reader renders the signed predecessor and only the attributable missing frames");
+        if (cold) {
+            check(first.preparation==packet,"the genuine cold refusal retains the identical Link packet");
+            gate.release();
+            if (!gate.filled.try_acquire_for(std::chrono::seconds(3)))
+                throw std::runtime_error("complete the held streaming page with no additional render");
+            const auto next=renderPair(held+blockSize,140.);
+            check(next.valid && receipt && receipt->state()==LinkFirstSlice::State::Rendered &&
+                  actual.session.graph().stats().swaps==swaps+1 && instrument->last.bpm==140 &&
+                  pairedRaw(held+blockSize,rawOnset,rawOnset+extent) &&
+                  status(actual).run==before.run && heldMidi() &&
+                  TimedSceneOverlayTestAccess::adoptedBank(actual.session)==bank &&
+                  reader->underrunSamples()-oldMissing==blockSize/2,
+                  "the identical now-warm packet elects once with exact next signed PCM, unchanged run and shared reader");
+            if (receipt) (void)playback.prepare(*actual.store,packet,next.frame.audibleMicros);
+            check(actual.session.spec().externalTempoBpm==140,"only the first valid warm slice installs owner history");
+        } else {
+            if (receipt) (void)playback.prepare(*actual.store,packet,first.frame.audibleMicros);
+            const auto changedAt=rawOnset+revisedFrame;
+            auto sample=held+blockSize;
+            while (sample+blockSize<=changedAt) {
+                (void)renderPair(sample,120.);
+                sample+=blockSize;
+            }
+            (void)renderPair(sample,120.);
+            bool signedEdit=false, exact=true;
+            for (std::size_t frame=0; frame<blockSize; ++frame) {
+                const auto physical=sample+static_cast<std::int64_t>(frame);
+                for (std::size_t channel=0; channel<2; ++channel) {
+                    const auto prior=heldLinkRawSample(static_cast<std::size_t>(physical-rawOnset),channel);
+                    const auto current=physical>=changedAt ? -prior : prior;
+                    signedEdit=signedEdit || current!=prior;
+                    exact=exact && actual.rawProbe->pcm[channel][frame]==current &&
+                        reference.rawProbe->pcm[channel][frame]==prior;
+                }
+            }
+            check(signedEdit && exact && reader->underrunSamples()==oldMissing && heldMidi() &&
+                  oldGraphStillInstalled() && actual.session.graph().currentGraph()==graph &&
+                  TimedSceneOverlayTestAccess::adoptedBank(actual.session)==bank,
+                  "ordinary playback hears the exact edited bytes without certifying them or installing private history");
+        }
+        parkedReader->setRequestSnapshotProbeForTest(nullptr);
+        check(!gate.timeout.load() && audit.clean() && actual.unchanged() && reference.unchanged() &&
+              actual.sqlOnCallback==0 && reference.sqlOnCallback==0,
+              "the cold and authority checks complete on the worker with clean callbacks and untouched Store");
+        std::printf("streaming raw %s: prepared %d, signed prefix/suffix %d, raw misses %u, adopted bpm %.2f\n",
+                    rewrite ? "post-publication rewrite" : "cold successor",privateBefore,signedWindow,missing,
+                    actual.session.spec().externalTempoBpm.value_or(0));
+        return;
     }
 
     const auto first=renderPair(held,140.);
@@ -2410,6 +2533,7 @@ void mixedActiveNativeLink(bool queueStop,HeldRawLinkBacking backing,
                 mutation==HeldRawLinkMutation::BeforePreparation ? "early WAV replacement" :
                     mutation==HeldRawLinkMutation::DuringRealization ? "late WAV replacement" :
                     queueStop ? (paged ? "paged queued Stop" : "resident queued Stop") :
+                    streaming ? "checked streaming continuation" :
                     paged ? "retained paged continuation" : "resident continuation",
                 heard.waiting,actualBefore.trackCount,referenceBefore.trackCount,
                 privateBefore,elected,rejected,phase,
@@ -2419,6 +2543,45 @@ void mixedActiveNativeLink(bool queueStop,HeldRawLinkBacking backing,
                 static_cast<long long>(newQuarter),static_cast<long long>(oldQuarter),
                 static_cast<long long>(firstRawSilence),static_cast<long long>(queueStop ? audioEnd : -1),
                 static_cast<long long>(actualMixReturn),static_cast<long long>(referenceMixReturn));
+}
+
+void mixedDormantStreamingLink() {
+    constexpr std::int64_t change=188*blockSize, anchor=29000000;
+    const Content material{.loop=std::nullopt,.warpMode="complex",.signedRetrySource=true,
+                           .mixedRawSlot=true,.mixedRawPaged=true,.mixedHeldRawFrames=heldRawFrames*2};
+    Project actual(Precision::Float64,120,material);
+    auto link=participant();
+    LinkPlayback playback(actual.session,*link);
+    Buffer output(Precision::Float64);
+    const auto capturedAt=[&](std::int64_t sample) {
+        auto frame=captured(anchor+microsForFrames(sample),true,sample<change ? 120. : 140.);
+        const auto early=std::min(change,sample);
+        frame.beat=(static_cast<double>(early)*120.+static_cast<double>(sample-early)*140.)/(60.*rate);
+        return frame;
+    };
+    LinkPlayback::Result heard;
+    for (std::int64_t sample=0; sample<=change; sample+=blockSize) {
+        actual.prime();
+        output.io.streamTimeSamples=sample;
+        heard=render(playback,output,capturedAt(sample));
+        if (!heard.valid) throw std::runtime_error("roll the saved dormant streaming bank");
+    }
+    const auto bank=TimedSceneOverlayTestAccess::adoptedBank(actual.session);
+    const auto* clip=bank ? bank->clip(17) : nullptr;
+    const auto* reader=clip ? clip->pageReader() : nullptr;
+    std::array<LaunchTrackStatus,4> tracks{};
+    LaunchStatusHeader status;
+    check(reader && reader->nativeRawEnd(17)==static_cast<std::int64_t>(heldRawFrames*2) &&
+          !reader->allPhysicalPhasesPrimed(17) && actual.session.readLaunchStatus(tracks,status) &&
+          std::ranges::none_of(std::span(tracks).first(status.trackCount),
+                              [](const auto& track) { return track.run!=0; }),
+          "the long saved paging source is dormant and does not retain its complete PCM");
+    const auto packet=heard.preparation;
+    auto ready=packet && playback.prepare(*actual.store,packet,heard.frame.audibleMicros);
+    if (!ready && LinkPlaybackTestAccess::privateSource(playback))
+        ready=playback.prepare(*actual.store,packet,heard.frame.audibleMicros);
+    check(ready && !LinkPlaybackTestAccess::submitted(playback) && actual.session.spec().externalTempoBpm==140 &&
+          actual.unchanged(),"a dormant long pager keeps its existing ordinary external tempo path");
 }
 
 enum class MixedIngress {
@@ -4271,6 +4434,10 @@ int main(int argc, char** argv) {
             mixedActiveNativeLink(false,HeldRawLinkBacking::RetainedPages,HeldRawLinkMutation::BeforePreparation);
             mixedActiveNativeLink(false,HeldRawLinkBacking::RetainedPages,HeldRawLinkMutation::DuringRealization);
             mixedActiveNativeLink(false,HeldRawLinkBacking::StreamingPages);
+            mixedActiveNativeLink(true,HeldRawLinkBacking::StreamingPages);
+            mixedActiveNativeLink(false,HeldRawLinkBacking::ColdStreamingPages);
+            mixedActiveNativeLink(false,HeldRawLinkBacking::RewrittenStreamingPages);
+            mixedDormantStreamingLink();
             std::printf("%d checks, %d failures\n",checks,failures);
             return failures ? 1 : 0;
         }

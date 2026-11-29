@@ -75,6 +75,12 @@ public:
     /// Driver-only lookahead for an idle source. Each candidate is a physical
     /// source window. Queue pages with the same worker used by playback.
     static void prefetchSource(Node&, std::span<const Transport> candidates) noexcept;
+    /// Owner only, before the private raw source is first primed.
+    [[nodiscard]] static bool armCheckedRawPages(Node&,const media::FileRevision&) noexcept;
+    enum class RawCue : std::uint8_t { Ready, Cold, Reject };
+    /// Driver only, for a node armed by armCheckedRawPages(). Owns every
+    /// mandatory page on success until releaseSource().
+    [[nodiscard]] static RawCue reserveCheckedRawSource(Node&,const Transport&,std::int32_t frames) noexcept;
     /// Owner only. A reused raw pager keeps the original Start block warm.
     [[nodiscard]] static bool nativeRawStartCovered(const Node&, std::int64_t oldStart,
                                                      std::int64_t newStart) noexcept;

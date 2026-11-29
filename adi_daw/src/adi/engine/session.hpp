@@ -359,6 +359,7 @@ public:
     public:
         RenderBlock(const RenderBlock&) = delete;
         RenderBlock& operator=(const RenderBlock&) = delete;
+        ~RenderBlock();
         [[nodiscard]] bool valid() const noexcept { return graph_.valid(); }
         [[nodiscard]] std::uint64_t generation() const noexcept { return graph_.generation(); }
         [[nodiscard]] double sampleRate() const noexcept;
@@ -709,13 +710,14 @@ private:
     struct LinkSourceRetry {
         struct Key {
             AppliedSource source;
-            std::uint64_t sequence, epoch, transportRevision, configuration;
+            std::uint64_t sequence, epoch, transportRevision, configuration, activeRawRun;
             std::int64_t graphPublication;
             std::array<std::int64_t,4> storeRevision;
             [[nodiscard]] bool matches(const Key& other) const noexcept {
                 return source.sameConnection(other.source) && sequence == other.sequence &&
                     epoch == other.epoch && transportRevision == other.transportRevision &&
                     configuration == other.configuration && graphPublication == other.graphPublication &&
+                    activeRawRun == other.activeRawRun &&
                     storeRevision == other.storeRevision;
             }
         };
@@ -725,7 +727,7 @@ private:
     struct ExternalTempoDraft;
     bool settleDeferredLinkDraft(bool revokeWaiting,const Store* = nullptr);
     void installExternalTempoDraft(ExternalTempoDraft&,const Store*);
-    [[nodiscard]] bool canStageIdleLinkBank(const TimingView&) const noexcept;
+    [[nodiscard]] bool canStageIdleLinkBank(const TimingView&,std::uint64_t* activeRawRun = nullptr) const noexcept;
     [[nodiscard]] std::optional<LinkSourceRetry::Key> linkSourceRetryKey(const Store&) const;
     bool stageExternalTempo(const Store&, std::optional<double>, std::vector<rows::TempoEvent>&,
                             std::optional<std::int64_t> authoredResume, std::int64_t primeTick, bool followDriver,
@@ -846,7 +848,7 @@ private:
         std::shared_ptr<ClipPlayback> deferredLinkClips;
         std::optional<PausedRawRate> pausedRawRate;
         std::uint64_t pausedRawRefreshGeneration = 0;
-        std::uint64_t linkBaseTiming = 0, linkBaseTransport = 0;
+        std::uint64_t linkBaseTiming = 0, linkBaseTransport = 0, linkActiveRawRun = 0;
         [[nodiscard]] DriverOfferState driverOfferState() const noexcept override;
         [[nodiscard]] static bool admitLink(const void*,const PublishedGraph&,const PublishedGraph&,
                                             std::uint64_t physicalBlock) noexcept;

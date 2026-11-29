@@ -18,7 +18,7 @@ std::int64_t physicalWindowStart(const LaunchPagedSource& source) noexcept {
 
 LaunchPagedAudio::LaunchPagedAudio(std::shared_ptr<const ClipProject> project,
                                   std::span<const LaunchPagedSource> sources, std::uint32_t sampleRate,
-                                  std::int32_t channels, std::int32_t maxFrames)
+                                  std::int32_t channels,std::int32_t maxFrames,bool certifyStreamingRaw)
     : pages_(std::move(project), clock_, sampleRate, channels, maxFrames, nullptr, false,
              ClipPlayback::WarpPlayback::AlignedR3, ClipPlayback::Backing::CheckLaunchRaw), channels_(channels),
       blockFrames_(maxFrames), sampleRate_(sampleRate) {
@@ -44,6 +44,12 @@ LaunchPagedAudio::LaunchPagedAudio(std::shared_ptr<const ClipProject> project,
             const bool primesAll = latency > 0 && source.endFrame > 0 &&
                 source.endFrame <= ClipPlayback::readAheadFrames(sampleRate);
             sources_.push_back({source, nodes.front(), latency, primesAll});
+            if (certifyStreamingRaw && latency==0 && !source.warmPhysicalWindow && !source.legato && source.rawRevision &&
+                source.firstFrame==0 && source.loopBeginFrame==0 && source.loopEndFrame==0 &&
+                source.endFrame>3*ClipPlayback::readAheadFrames(sampleRate) &&
+                ClipPlayback::nativeRawEnd(*nodes.front())==source.endFrame)
+                sources_.back().checksStreamingRawPages =
+                    ClipPlayback::armCheckedRawPages(*nodes.front(),*source.rawRevision);
         }
     }
     std::ranges::sort(sources_, {}, [](const Entry& entry) { return entry.source.clip; });
@@ -212,6 +218,23 @@ void LaunchPagedAudio::prefetch(std::int64_t id, std::int64_t firstFrame) noexce
         next.play();
     }
     ClipPlayback::prefetchSource(*found->playback, candidates);
+}
+
+bool LaunchPagedAudio::hasCheckedStreamingRawPages(std::int64_t clip) const noexcept {
+    const auto* found = find(clip);
+    return found && found->preparedNativeRawRevision && found->checksStreamingRawPages;
+}
+
+ClipPlayback::RawCue LaunchPagedAudio::reserveCheckedRawCue(std::int64_t clip,std::int64_t frame,
+                                                            std::int32_t frames) noexcept {
+    const auto* found = find(clip);
+    if (!found || !found->preparedNativeRawRevision || !found->checksStreamingRawPages ||
+        frame<0 || frames<=0 || frames>blockFrames_ || frame>found->source.endFrame-frames)
+        return ClipPlayback::RawCue::Reject;
+    Transport next;
+    next.locate(frame);
+    next.play();
+    return ClipPlayback::reserveCheckedRawSource(*found->playback,next,frames);
 }
 
 bool LaunchPagedAudio::reserveCue(std::int64_t id, std::int64_t frame, std::int32_t frames,
