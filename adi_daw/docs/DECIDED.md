@@ -669,6 +669,14 @@ backlog; ADR-0064's six rules above apply to every item.
 
 ## Process and seats
 
+- Before a subject is called open, briefed to the panel or put to the director, the record is searched and what was found is named; a seat does the same before it writes a question for him. ADR-0274 d1. State: in work (a standing rule).
+- `docs/DECIDED.md` is the index of decisions by subject; an entry that adds a decision adds its line in the same change, and a validator check will refuse one that adds none. ADR-0274 d2. State: built (the index); deferred (DF-R5, the check).
+- A decision is not finished until a plan row, a register row or a seat's chain carries it; entries end with "Carried by", and an entry that moves a plan row changes the row in the same change. ADR-0274 d3. State: in work (a standing rule).
+- `collab/SEATS.md` says which session holds which job, chain and log; win changes it with every prompt handed out, and a prompt that gives a job names its chain and its log. ADR-0274 d4. State: built.
+- A document an entry points at is committed with the entry. ADR-0274 d5. State: in work (a standing rule).
+- A small audit each week reads the week's entries against the plan, the registers and `collab/SEATS.md`. ADR-0274 d6. State: in work (win; the director may say no).
+- No second copy of the repository or of the lead's machine is made until the director says; later, to his own cloud storage. ADR-0274 d14. State: deferred (DF-R4).
+- The seats' branches that waited for the hold's end land in win's stacks, a basics branch ahead of them; which of the seven chains gathered on 28 November land now is put to the director. ADR-0258 d20, ADR-0274 d10, d15. State: in work (win's landing).
 - The standing rule: Live's behaviour unless Live lacks the ability; additions are first-class; the director's deliberate deviations are named. ADR-0203 d1, d2, d12. State: planned (PLAN §1.1).
 - In the engine layer, ADI copies whichever DAW does it best, not Live by default. ADR-0205 d10. State: planned (PLAN §1.1).
 - The director's direct instruction overrides any plan or entry at once. ADR-0109 §3. State: in work (a standing rule).

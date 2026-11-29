@@ -21708,3 +21708,184 @@ to ADR-0257 through this entry is owed by win and is the next records work.
 | `docs/DEFERRED.md` | DF-W67, DF-W68, DF-C10 |
 | `collab/README.md` | ADR 0273 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0274 |
+
+## ADR-0274 — The audit of 29 November: what slipped after the log, the rules that keep a decision carried, and what is put to the director — `DECIDED` (2026-11-29) — **THE DIRECTOR'S ORDER OF 29 NOVEMBER; WIN'S WORKING RULES UNDER IT, HIS TO STRIKE; ADDS `docs/DECIDED.md` AND `collab/SEATS.md`; CORRECTS ADR-0255 d6 (e); ADDS TO ADR-0269 d12**
+
+**What this records.** On 29 November win gave the director's outside panel "what the agent in a song is
+for" as an open subject, and put to him a choice about generating music. He had ruled it on 26 November
+(ADR-0257 d7 to d10). His words: "before i answer i though we already discuss abut this topic in length
+and arrived at decisions ... what happened to all of that ?" Then his order: "please do the deepest sanity
+check you can to make sure what just happened will not happen again, that we are 'on it' and not
+forgetting things we decided and abilities we need to bring in that i already asked for", and "do finish
+all the checks needed make sure we are sane". This entry records the check, what it found, the rules win
+works by from now on, and what waits for his word. The rules are win's, made under his order; he strikes
+what he does not want.
+
+### The check
+
+Seventeen readers worked from one brief. Eight read every entry of this log, ADR-0001 to ADR-0272. Five
+read his own messages from 30 September to 29 November, 675 of them. One read the registers and the intake
+files, one win's own notes, one the jobs handed to seats from 27 to 29 November, and one the lead's machine
+for work that exists nowhere else. A second pass checked each finding against the record and the code. Of
+117 findings, 98 are real, 5 were wrong and 14 are not settled; 12 of the real ones were repaired the same
+day (ADR-0273 d19 to d25). The reader of the lead's machine added seven.
+
+**Nothing he ruled was found missing from this log.** What slips comes after it, in five ways:
+
+- A decision stands in this log and nowhere else: no plan row, no register row, no seat. Nothing then
+  reminds anyone of it, and it is asked again or built against. Among them: the audio-file rulings of
+  ADR-0271, a plug-in window's step of Undo (ADR-0269 d8), the declared reads (ADR-0272 d5), the device
+  named EQ (ADR-0267 d4), linked clips with Make Unique (ADR-0160), the Settings search that finds related
+  words (ADR-0203 d11).
+- `docs/PLAN.md`, `docs/FEATURES.md` and `docs/LANES.md` fell behind the entries. They still posed eleven
+  questions he had answered, still said the Mix View waits for his list of plug-ins, which he gave on
+  12 November (ADR-0236), still planned the bridge he cancelled on 11 November (ADR-0234), and cited
+  almost none of the entries from ADR-0257 on.
+- A document an entry points at was not in the repository: the Dream intake for three days, the devices'
+  agreed sheets, the ten design files ADR-0272 rests on.
+- Nothing recorded which session holds which job. Two jobs were pasted into a session whose workspace had
+  failed, one job was handed out twice, and nine finished chains had no session.
+- Win's own notes: 31 of 64 checked claims were stale.
+
+### Decisions
+
+1. **Search before saying.** Before win calls a subject open, briefs the panel, puts a choice to the
+   director or says what ADI does, win searches this log, the plan, the registers, the intake files and the
+   code, and names what it found. A brief to the panel opens with what is already decided. When he says
+   "we decided this", win answers with the entry before anything else. A seat does the same before it
+   writes a question for him in its log.
+2. **`docs/DECIDED.md` is the index of what is decided, by subject.** One line for each decision: what
+   stands now, the entry and decision that record it, and what carries it. It does not replace the
+   entries; where they disagree the entry wins and the index is corrected. An entry that adds a decision
+   adds its line in the same change. A check in the validators will refuse an entry that adds none
+   (DF-R5).
+3. **A decision is not finished until something carries it:** a plan row, a register row or a seat's
+   chain. From this entry on an entry ends with "Carried by", naming the carrier of each decision; what
+   has none yet becomes a row of `docs/DEFERRED.md` with the day it is owed. An entry that moves or
+   changes a plan row changes that row in the same change.
+4. **`collab/SEATS.md` says who holds what:** session, job, chain, log and state. Win changes it in the
+   same turn as every prompt the director pastes, and reads it before handing out a job. A prompt that
+   gives a job names its chain and its log.
+5. **A document an entry points at is committed with the entry.** Before a subject is closed win looks
+   for untracked files under `docs` and `collab` in the lead's checkout.
+6. **A small audit each week:** the week's entries against the plan, the registers and `collab/SEATS.md`,
+   by one reader. He was told of it and may say no.
+
+### The catch-up of 29 November
+
+7. **The plan and the lists are brought up to the entries** in the same change as this entry: the
+   answered questions marked, the rows he moved put in their place (take lanes, the Drum Rack, the Dream's
+   ground, Session View, the fades, the clip's volume curve), the cancelled bridge struck, the Mix View
+   opened with rows for its functions, and rows written for what was decided and unplanned. After it, the
+   lines of the index that still say "decided, nothing carries it yet" are the list to work from.
+8. **Two things the second pass would have asked him are decided, and are not asked.**
+   - *The three view states* (ADR-0047 d1; ADR-0112 d1: every track fitted, the normal view, the detailed
+     zoom). They stand. Win's reading, his to strike: Live's zoom keys and the view filters of
+     ADR-0257 d4 give them, and no further mode is built.
+   - *The note editor in a window of its own, for a second screen* (ADR-0063). It stands, as an addition to
+     Live, and takes a P2 row beside the Second Window and the Mix View's detaching.
+9. **The design files of the night of 28 November are committed** under `docs/review/night-2026-11-28/`,
+   ten files and three drafts of the same days, as the evidence behind ADR-0269 to ADR-0273. They were
+   written before he answered the choices they put; the folder's README says where a decision overturns
+   them.
+10. **Corrections.**
+    - ADR-0255 d6 (e) calls the plan's Q-A1 open. It was answered on 5 November (ADR-0213 d1: the cap
+      always holds). ADR-0269 d12 amends that answer as well as ADR-0203 d13: the cap is soft for named
+      snapshots and for branches that can be reached.
+    - ADR-0258 d20 stands: the seats' branches that waited for the hold's end land in win's stacks, a
+      `basics/*` branch ahead of them. That win held the gathered chains back on 28 November "until he
+      says" was win's own caution, not a rule of the record.
+    - His bar for a copy of a plug-in, said on 4 November of the clipper against its source and written
+      nowhere until now: "if on average we are 30% more efficient and no real bugs and spikes ... then we
+      are good". It is the pass mark where a copy is compared with its source.
+    - The quiet window he gave for the Mix View's CPU timing (ADR-0255 d3 (d), 26 to 28 November) passed
+      unused. Win runs the timing on the first night when no session builds (DF-M3).
+11. **Jobs found with no owner, and where they go.** Each has a prompt in
+    `collab/prompts/2026-11-29-audit-corrections.md`, and `collab/SEATS.md` carries its state:
+    - a plug-in window's step of Undo (ADR-0269 d8) and the declared reads (ADR-0272 d5): pasted into a
+      session whose workspace had failed; no log shows either;
+    - MIDI loop recording (ADR-0272 d4): built on `basics/midi-chain` on 28 November and handed out again
+      on 29 November as if new; the recording session takes that chain over;
+    - the take-lanes chain still makes a 4 ms fade at every new comp edge and keeps the old MIDI passes,
+      against ADR-0272 d1 and d4; it is corrected before it lands;
+    - two seats' logs still ask him what he ruled: F3 for the Session View (ADR-0101 d1, ADR-0117,
+      ADR-0203 d6, ADR-0273 d23) and the loop on Undo (ADR-0269 d9);
+    - three readings in Live 12 that seats handed back and nobody makes: the right-click menus (SC-478),
+      Mute and Solo on Undo (ADR-0269 d13), and Live's side of the Warp comparison (ADR-0273 d14).
+12. **Reservations made the same day,** in `collab/RESERVATIONS.md`: schema minor 1.29 and two op names
+    for the fade system's stored part (the tracks seat's ask); minor 1.30 for each clip's own Warp
+    settings and its origin (TM-WT-02; the clips queue's ask of 28 November); recorded with nothing
+    reserved, that take lanes and the Foundry's first step need no minor and no new op.
+
+### What exists only on the lead's machine
+
+13. **Found.** 152 local branches hold 502 commits that no remote has. 373 of them repeat published work
+    under another name; 129 match nothing published. Among those is the Mix View seat's stack of 16 to
+    19 November: presets for one function and for a channel's whole set, a gate host and a de-esser host,
+    which DF-M23 and DF-M28 described as not existing. 38 work folders held commits that were on no
+    branch; win gave each a local ref, so that a clean-up cannot lose them. Three stashes hold file
+    versions that are in no commit. The source of the director's own plug-ins is a folder in no
+    repository. Every full backup lies on the same drive as the repository. A seat publishes its own
+    unpublished branches, a few at a time; the Mix View seat is asked first.
+14. **His word on a second copy: not now.** He has no room for it; later, to his own cloud storage. Until
+    then nothing is copied anywhere. What the copy must hold is written in DF-R4.
+
+### Put to the director on 29 November, not yet answered
+
+15. Each of these is his. A row that depends on one says so until he answers; his answers take the next
+    entry.
+    - Consolidate's warp state: warped as Live's, or Warp off as his rule for renders (PLAN Q-H; the
+      engine parked audio Consolidate on it).
+    - Shift while fades are dragged on several clips: always graded by time, or a setting chooses
+      (ADR-0273 d21).
+    - The button after an export: the file shown in ADI's Browser, as his words read, or in the system's
+      folder (ADR-0273 d21).
+    - How the clip's volume curve is shown, and whether Session View's clips have it (DF-W67).
+    - One Mix View change on many channels: relative or absolute (ADR-0240 d4; DF-M81).
+    - Hybrid tracks: kept as a later addition, or dropped (ADR-0045 d1 against ADR-0255 d7 (c)).
+    - Video clips and the Video Window: P2 stands by ADR-0207 d3. It was ruled for the picture side of the
+      bridge that ADR-0234 cancelled, so he is asked whether it stays at P2 or returns to P3, his rule of
+      2 October for when he does not score to picture. P2 until he answers.
+    - Link Audio (PLAN Q-F1), and Link when ADI runs on Windows' own audio system (PLAN Q-F2).
+    - An album made of several songs (DF-W68). The agent's one sentence (DF-C10).
+    - His sentence on what ADI is, "a DAW whose entire project state is understandable and editable by
+      both humans and machines, without giving either one a hidden mutation path": into the README and
+      the plan's principles, or kept out of public text.
+    - The four chains of new work of 28 November (Session View's window, the agent's cards, the plug-in
+      server, the suite's second wave): landed behind the basics with the three gathered chains, or left
+      parked.
+    - The source of his plug-ins: a private repository of its own now, or it waits for his storage.
+    - His reference document of wishes, last rebuilt on 1 and 2 November: rebuilt, or the repository's
+      texts replace it (DF-R6).
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 | win's working rule; this entry |
+| d2 | `docs/DECIDED.md`; the check, DF-R5 |
+| d3, d5 | the form of the entries from this one on |
+| d4 | `collab/SEATS.md` |
+| d6 | win, weekly |
+| d7, d8 | `docs/PLAN.md`, `docs/FEATURES.md`, `docs/LANES.md`, `docs/SANITY-CHECK.md`, `docs/DEFERRED.md`, `docs/AWAITING.md` in the same change |
+| d9 | `docs/review/night-2026-11-28/` |
+| d10 | DF-M3; the plan's Q-A1 and HI-02 |
+| d11 | `collab/prompts/2026-11-29-audit-corrections.md`; `collab/SEATS.md` |
+| d12 | `collab/RESERVATIONS.md` |
+| d13, d14 | DF-R4; the seats' own pushes |
+| d15 | the rows named in it, each marked as waiting for his answer |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0255 d6 (e) | corrected: Q-A1 was answered on 5 November by ADR-0213 d1 (d10) |
+| ADR-0269 d12 | amends ADR-0213 d1 as well as ADR-0203 d13 (d10) |
+| ADR-0047 d1; ADR-0112 d1 | stand; read as met by Live's zoom keys and the view filters, win's reading (d8) |
+| ADR-0063 | stands; the note editor's own window takes a P2 row (d8) |
+| ADR-0258 d20 | stands; which of the seven waiting chains land now is put to him (d10, d15) |
+| ADR-0272 | the files it rests on are committed (d9) |
+| `docs/DECIDED.md`; `collab/SEATS.md` | new (d2, d4) |
+| `docs/PLAN.md` and the lists | brought up to ADR-0273 (d7) |
+| `collab/README.md` | ADR 0274 used |
+| `collab/RESERVATIONS.md` | minors 1.29 and 1.30, two op names; the next free ADR is 0275 |

@@ -43,7 +43,7 @@ The reservation table stays in `collab/README.md` ("Reserved ADR numbers"), wher
 `tools/validate_schema.py` reads it. #210, win's earlier fix that makes check 8 catch stray and missing
 rows, is kept open and folded into this work.
 
-Next free: **ADR-0274**.
+Next free: **ADR-0275**.
 
 ## Register ids (`docs/DEFERRED.md`)
 
@@ -53,7 +53,7 @@ Next free: **ADR-0274**.
 | DF-M | Mix View | the Mix View seat, through win | DF-M81 | DF-M82 |
 | DF-W | Window | the window lane and win | DF-W69 | DF-W70 |
 | DF-E | Engine | the engine seat, engine-win and the devices lane; the row's owner column says which | DF-E98 | DF-E99 |
-| DF-R | Repository | win | DF-R7 | DF-R8 |
+| DF-R | Repository | win | DF-R8 | DF-R9 |
 
 Three seats share DF-E, so each DF-E id is reserved here first.
 
