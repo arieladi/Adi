@@ -47,3 +47,18 @@ The GCC Debug build included the app, JUCE and Pd with warnings treated as error
 The final paced-driver fixture attempted all four jobs during audible playback and observed zero offline device blocks. It then verified that each completed after an acknowledged Stop. The 240-callback Debug controls and refused attempts were 15/32 for proposal, 7/5 for Freeze, 38/3 for Bounce in Place, and 0/0 for Bounce to New Track. Those pairs show scheduling variation across runs without an overlapping render. The Release overlap measurements above establish the reason for the limit.
 
 The last delivery test requested cancellation during the final destination sync. The old implementation failed three checks. The final fixture passed all 31, restoring the old bytes and timestamp and clearing staging. The document test also reproduced a fresh-state capture failure after device release and verified that Export can continue from stored state.
+
+## 29 November 2026 · Main integration
+
+Merged `origin/main` at `2c25924b5` into the chain. The merge preserves Session launch and remote-device handling, staged offline loading, the Audio Engine switch outside Export, and the landed Show File checks. The merged shortcut fixture uses a single declaration and exercises both normal and export-locked dispatch.
+
+| Work | Chain head | Evidence | State |
+|---|---|---|---|
+| Job A · Audio Export | `ee65ef2bc` | Full Linux Debug build and headless suite, including the Export and document lock checks | PR requested |
+| Job B · Background render safety | `ee65ef2bc` | Full headless suite and the paced-driver stopped-transport checks for proposals, Freeze and both Bounces | PR requested |
+
+The Linux Debug build used warnings as errors with JUCE and Pd. With `DISPLAY` unset, `ctest -LE performance` passed 382/382 in 530.19 seconds. The separate window run passed 18/18 in 61.75 seconds. The paced-driver fixture observed no offline device blocks during playback and all four jobs completed after Stop. Windows validation is with Win.
+
+Checking Export admission while a landed SC-377 audio import is between reading and committing is the next integration item. The production stem inference and Browser audition work, and in-process isolation within an individual SDK call, remain outside the verified path.
+
+The active Debug build at `/workspace/g` is about 20 GiB. It remains available for headless verification and contains test evidence. Relocating future build output to a separate data drive would free the largest portion of the system drive.
