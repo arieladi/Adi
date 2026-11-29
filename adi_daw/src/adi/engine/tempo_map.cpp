@@ -174,11 +174,48 @@ std::optional<FixedFrameParts> fixedFrameParts(std::int64_t ticks, FixedTempoRat
     // fits for every admitted rate and BPM.
     const auto whole = ticks / denominator;
     if (whole > limit / numerator) return std::nullopt;
+    static_assert(textproj::kPPQ*999*60*768000 < std::numeric_limits<std::int64_t>::max());
     const auto fraction = (ticks % denominator) * numerator;
     const auto floor = whole * numerator + fraction / denominator;
     const auto remainder = fraction % denominator;
     if (floor > limit || (floor == limit && remainder != 0)) return std::nullopt;
     return FixedFrameParts{floor,remainder,denominator};
+}
+
+struct ExactHeldPhase {
+    FixedFrameParts anchor;
+    FixedTempoRatio slope;
+    std::int64_t localScale;
+
+    [[nodiscard]] std::optional<FixedFrameParts> at(std::int64_t ticks) const noexcept {
+        const auto local = fixedFrameParts(ticks,slope,fixedSampleLimit-anchor.whole);
+        if (!local) return std::nullopt;
+        // Both scaled residues are smaller than the common denominator.
+        // Subtract before carrying so their sum never overflows.
+        const auto remainder = local->remainder * localScale;
+        const auto untilCarry = anchor.denominator - remainder;
+        const bool carry = anchor.remainder >= untilCarry;
+        const auto combined = carry ? anchor.remainder-untilCarry : anchor.remainder+remainder;
+        const auto whole = anchor.whole + local->whole + (carry ? 1 : 0);
+        if (whole > fixedSampleLimit || (whole == fixedSampleLimit && combined != 0))
+            return std::nullopt;
+        return FixedFrameParts{whole,combined,anchor.denominator};
+    }
+};
+
+std::optional<ExactHeldPhase> prepareHeldPhase(FixedFrameParts anchor, double rate, double bpm) noexcept {
+    auto ratio = fixedTempoRatio(rate,bpm);
+    if (!ratio) return std::nullopt;
+    const auto divisor = std::gcd(ratio->first,ratio->second);
+    ratio->first /= divisor;
+    ratio->second /= divisor;
+    const auto shared = std::gcd(anchor.denominator,ratio->second);
+    const auto localScale = anchor.denominator/shared;
+    if (localScale > std::numeric_limits<std::int64_t>::max()/ratio->second)
+        return std::nullopt;
+    anchor.remainder *= ratio->second/shared;
+    anchor.denominator = localScale*ratio->second;
+    return ExactHeldPhase{anchor,*ratio,localScale};
 }
 }  // namespace
 
@@ -304,7 +341,7 @@ struct WarpArrangementClock::Segment {
     double startSeconds, startFrame, endFrame;
     std::int64_t heldEndTick = -1;
     std::int64_t exactBeginSample = -1;
-    std::int64_t integralAnchorTick = 0, integralAnchorSample = -1;
+    std::optional<ExactHeldPhase> exactHeld{};
 
     [[nodiscard]] long double secondsAtTick(long double tick) const noexcept {
         if (isRamp(left, right)) return rampSeconds(left, right, tick);
@@ -353,33 +390,21 @@ WarpArrangementClock::WarpArrangementClock(const TempoMap& tempo, double sampleR
 }
 
 void WarpArrangementClock::prepareExactSampleAnchors() noexcept {
-    std::int64_t anchorTick = 0;
-    std::int64_t anchorSample = 0;
-    std::int64_t exactBegin = -1;
+    FixedFrameParts anchor{0,0,1};
+    std::int64_t nextTick = 0;
     for (auto& segment : segments_) {
-        segment.exactBeginSample = exactBegin;
-        const auto ratio = fixedTempoRatio(sampleRate_,segment.left.bpm);
-        if (anchorSample < 0 || !ratio || segment.left.posTicks < anchorTick || isRamp(segment.left,segment.right))
-            break;
-
-        segment.integralAnchorTick = anchorTick;
-        segment.integralAnchorSample = anchorSample;
-        const auto length = segment.right.posTicks - anchorTick;
-        const auto duration = fixedFrameParts(length,*ratio,fixedSampleLimit-anchorSample);
-        if (!duration)
-            break;
-
-        exactBegin = anchorSample + duration->rounded();
-        if (segment.left.bpm == segment.right.bpm)
-            continue; // A redundant point can have a fractional sample; keep the earlier exact origin.
-
-        if (duration->remainder != 0) {
-            // The closing sample is known, but the next BPM has no integral origin.
-            anchorSample = -1;
-            continue;
-        }
-        anchorTick = segment.right.posTicks;
-        anchorSample += duration->whole;
+        if (segment.left.posTicks != nextTick) break;
+        // The previous interval can prove its closing edge even if the
+        // new interval is a ramp or cannot use a bounded exact ratio.
+        if (nextTick != 0) segment.exactBeginSample = anchor.rounded();
+        if (isRamp(segment.left,segment.right)) break;
+        segment.exactHeld = prepareHeldPhase(anchor,sampleRate_,segment.left.bpm);
+        if (!segment.exactHeld) break;
+        const auto end = segment.exactHeld->at(segment.right.posTicks-nextTick);
+        if (!end) break;
+        const auto divisor = std::gcd(end->remainder,end->denominator);
+        anchor = {end->whole,end->remainder/divisor,end->denominator/divisor};
+        nextTick = segment.right.posTicks;
     }
 }
 
@@ -477,13 +502,11 @@ std::optional<std::int64_t> WarpArrangementClock::exactSampleAtTick(std::int64_t
     const auto& segment = segmentAtExactTick(tick);
     if (tick == segment.left.posTicks && segment.exactBeginSample >= 0)
         return segment.exactBeginSample;
-    if (segment.integralAnchorSample < 0) return std::nullopt;
-    const auto ratio = fixedTempoRatio(sampleRate_,segment.left.bpm);
-    if (!ratio) return std::nullopt;
-    const auto duration = fixedFrameParts(tick-segment.integralAnchorTick,*ratio,
-                                         fixedSampleLimit-segment.integralAnchorSample);
-    if (!duration) return std::nullopt;
-    return segment.integralAnchorSample+duration->rounded();
+    if (segment.exactHeld) {
+        if (const auto sample = segment.exactHeld->at(tick-segment.left.posTicks))
+            return sample->rounded();
+    }
+    return std::nullopt;
 }
 
 double WarpArrangementClock::frameAtTick(double tick) const noexcept {

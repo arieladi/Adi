@@ -2098,14 +2098,21 @@ void punchAndAudioEdgesAfterHeldTempoSteps() {
     constexpr auto quarter = textproj::kPPQ;
     constexpr std::uint32_t rate = 44100;
     constexpr std::int32_t frames = 16;
+    constexpr auto sixteenth = quarter/4;
     static_assert(2*2288LL*rate == 35*quarter);
     static_assert(2*70928LL*rate == 1085*quarter);
-    struct Case { std::int64_t afterStep; int adjacentTick; bool redundantRow = false; };
-    for (const auto& test : std::array<Case,7>{{{2288,-1},{2288,0},{2288,1},
-             {70928,-1},{70928,0},{70928,1},{2288,0,true}}}) {
+    static_assert(sixteenth*rate == 11025*quarter);
+    static_assert(4576LL*rate == 35*quarter);
+    static_assert(18304LL*rate == 140*quarter);
+    struct Case { std::int64_t tempoStep, afterStep; int adjacentTick; bool redundantRow = false; };
+    for (const auto& test : std::array<Case,13>{{
+             {quarter,2288,-1},{quarter,2288,0},{quarter,2288,1},
+             {quarter,70928,-1},{quarter,70928,0},{quarter,70928,1},{quarter,2288,0,true},
+             {sixteenth,4576,-1},{sixteenth,4576,0},{sixteenth,4576,1},
+             {sixteenth,18304,-1},{sixteenth,18304,0},{sixteenth,18304,1}}}) {
         const auto relative = test.afterStep + test.adjacentTick;
-        const auto target = quarter + relative;
-        const auto expected = rate/2 + (relative*rate + quarter/2)/quarter;
+        const auto target = test.tempoStep + relative;
+        const auto expected = ((test.tempoStep+2*relative)*rate+quarter)/(2*quarter);
         const auto begin = expected-3;
         Fixture f;
         auto& store = *f.store;
@@ -2113,7 +2120,7 @@ void punchAndAudioEdgesAfterHeldTempoSteps() {
         if (test.redundantRow) store.db().exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(1,120)");
         {
             SQLite::Statement step(store.db(),"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,60)");
-            step.bind(1,quarter);
+            step.bind(1,test.tempoStep);
             step.exec();
         }
         OpRequest brace;
@@ -2200,20 +2207,37 @@ void exactAnchorsAfterHeldTempoSteps() {
     const TempoMap held{{{0,120},{1,120},{quarter,60},{quarter+2288,70}}};
     const WarpArrangementClock heldClock(held,44100);
     check(heldClock.exactSampleAtTick(quarter+2288) == 22068 &&
-          !heldClock.exactSampleAtTick(quarter+2289),
-          "the exact prior tempo projects its closing edge without certifying a fractional anchor for the next tempo");
-    const TempoMap fractional{{{0,120},{1,60}}};
+          heldClock.exactSampleAtTick(quarter+2289) == 22068,
+          "the next held tempo keeps the prior interval's exact fractional position");
+    constexpr auto sixteenth = quarter/4;
+    const TempoMap fractional{{{0,120},{sixteenth,60},{sixteenth+2288,120}}};
     const WarpArrangementClock fractionalClock(fractional,44100);
+    check(fractionalClock.exactSampleAtTick(sixteenth) == 5513 &&
+          fractionalClock.exactSampleAtTick(sixteenth+2288) == 5530 &&
+          fractionalClock.exactSampleAtTick(sixteenth+2288+4576) == 5548,
+          "two half-sample tempo durations can reestablish an exact integral origin");
     const TempoMap decimalBpm{{{0,120},{quarter,60.5}}};
     const WarpArrangementClock decimalClock(decimalBpm,44100);
     const WarpArrangementClock unsupportedRate(held,44100.5);
-    check(!fractionalClock.exactSampleAtTick(1502) &&
-          decimalClock.exactSampleAtTick(quarter) == 22050 && !decimalClock.exactSampleAtTick(quarter+1) &&
+    check(decimalClock.exactSampleAtTick(quarter) == 22050 && !decimalClock.exactSampleAtTick(quarter+1) &&
           !unsupportedRate.exactSampleAtTick(quarter+1),
-          "fractional origins, BPM and rates retain the existing floating projection");
-    const TempoMap ramp{{{0,120,1},{quarter,60}}};
+          "fractional BPM and sample rates retain the existing floating projection");
+    TempoMap coprime;
+    std::int64_t position = 0;
+    for (const double bpm : {59.,61.,67.,71.,73.,79.,83.,89.,97.}) {
+        coprime.events.push_back({position,bpm});
+        position += quarter;
+    }
+    const WarpArrangementClock coprimeClock(coprime,44100);
+    // The anchor at bar 3 is 216130288223173212000/729345064647247
+    // samples. The next slope needs common denominator 80933963133775705096.
+    check(coprimeClock.exactSampleAtTick(8*quarter) == 296335 &&
+          !coprimeClock.exactSampleAtTick(8*quarter+1),
+          "denominator overflow keeps the closing sample and uses the fallback for the next span");
+    const TempoMap ramp{{{0,120},{sixteenth,60},{sixteenth+4576,60,1},{quarter,90}}};
     const WarpArrangementClock rampClock(ramp,44100);
-    check(!rampClock.exactSampleAtTick(quarter/2) && !rampClock.exactSampleAtTick(quarter+1),
+    check(rampClock.exactSampleAtTick(sixteenth+4576) == 5548 &&
+          !rampClock.exactSampleAtTick(sixteenth+4577) && !rampClock.exactSampleAtTick(quarter+1),
           "a real ramp ends the held arithmetic certificate, including later stepped spans");
     constexpr std::int64_t maxSample = std::int64_t{1} << 50;
     constexpr auto localQuarterFrames = 768000*60;
@@ -2225,6 +2249,13 @@ void exactAnchorsAfterHeldTempoSteps() {
           farClock.exactSampleAtTick(farTick) == 384000+totalQuarters*localQuarterFrames &&
           !farClock.exactSampleAtTick(farTick+quarter),
           "an exact local duration cannot carry an absolute sample past the PCM precision range");
+    constexpr auto fractionQuarters = (maxSample-5513)/44100;
+    constexpr auto fractionFarTick = fractionQuarters*quarter+sixteenth;
+    const TempoMap farFraction{{{0,120},{sixteenth,60}}};
+    const WarpArrangementClock farFractionClock(farFraction,44100);
+    check(farFractionClock.exactSampleAtTick(fractionFarTick) == 5513+fractionQuarters*44100 &&
+          !farFractionClock.exactSampleAtTick(fractionFarTick+quarter),
+          "the fractional carry respects the same absolute PCM precision limit");
 }
 
 }
