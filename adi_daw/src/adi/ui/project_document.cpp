@@ -3309,6 +3309,11 @@ ProjectDocument::MaterialBatchJob ProjectDocument::materialBatchJob(
     SQLite::Transaction read(store_->db(), SQLite::TransactionBehavior::DEFERRED);
     MaterialBatchJob job;
     job.project = store_->path();
+    if (const auto domain = store_->songTrashAdmissionDomain()) {
+        auto source = media::captureSongTrashJobSource(*store_);
+        if (!source) throw std::runtime_error("The song could not be bound for the import.");
+        job.boundSource.emplace(MaterialBatchJob::BoundSource{std::move(*source), *domain});
+    }
     job.rate = engineRate_ > 0 ? engineRate_ : 48000.0;
     job.batch.expectedHead = OpJournal(*store_).headSeq();
     job.batch.consecutive = !separate;
@@ -3337,6 +3342,37 @@ ProjectDocument::MaterialBatchJob ProjectDocument::materialBatchJob(
     }
     return job;
 }
+namespace {
+struct MaterialBatchRead {
+    MaterialBatchRead(const ProjectDocument::MaterialBatchJob& job, bool readOnly) {
+        if (job.boundSource) {
+            const auto& source = *job.boundSource;
+            admission = media::ProjectJobAdmission::acquire(source.song.project, source.song.identity,
+                source.domain, media::ProjectJobAdmissionMode::shared, admissionError);
+            if (!admission) return;
+            store = Store::openBound(source.song.project, source.song.identity, openError, readOnly);
+        } else {
+            store = Store::open(job.project, openError, readOnly);
+        }
+    }
+
+    std::error_code admissionError;
+    StoreError openError{};
+    std::unique_ptr<media::ProjectJobAdmission> admission;
+    std::unique_ptr<Store> store;
+};
+
+bool matchesMaterialBatchSource(const Store& store, const ProjectDocument::MaterialBatchJob& job) {
+    if (!job.boundSource) return true;
+    const auto& source = *job.boundSource;
+    const auto* lease = store.boundFileLease();
+    if (!lease || lease->path() != source.song.project || lease->identity() != source.song.identity ||
+        store.songTrashAdmissionDomain() != source.domain) return false;
+    std::error_code error;
+    return media::readFileIdentity(lease->path(), error) == source.song.identity;
+}
+} // namespace
+
 std::shared_ptr<const engine::PendingArrangementClip> ProjectDocument::capturePendingMaterial(
     const MaterialBatchJob &job, std::stop_token stop) {
     if (audio::onAudioThread || stop.stop_requested() || job.batch.imports.size() != 1 ||
@@ -3344,8 +3380,8 @@ std::shared_ptr<const engine::PendingArrangementClip> ProjectDocument::capturePe
     const auto &options = job.batch.imports.front();
     if (options.warp || options.edgeFades) return {};
     try {
-        StoreError openError{};
-        auto project = Store::open(job.project, openError, true);
+        MaterialBatchRead readSource(job, true);
+        const auto& project = readSource.store;
         if (!project) return {};
         SQLite::Transaction read(project->db(), SQLite::TransactionBehavior::DEFERRED);
         if (OpJournal(*project).headSeq() != job.batch.expectedHead) return {};
@@ -3365,7 +3401,7 @@ std::shared_ptr<const engine::PendingArrangementClip> ProjectDocument::capturePe
 bool ProjectDocument::presentPendingMaterial(const MaterialBatchJob &job,
         std::shared_ptr<const engine::PendingArrangementClip> pending) {
     if (!pending || audio::onAudioThread || exporting() || job.project != store_->path() || job.batch.imports.size() != 1 ||
-        OpJournal(*store_).headSeq() != job.batch.expectedHead) return false;
+        !matchesMaterialBatchSource(*store_, job) || OpJournal(*store_).headSeq() != job.batch.expectedHead) return false;
     const auto &options = job.batch.imports.front();
     if (options.track != pending->trackId || options.clipId != pending->clipId || options.mediaId != pending->mediaId)
         return false;
@@ -3380,11 +3416,12 @@ void ProjectDocument::clearPendingMaterial(std::shared_ptr<const engine::Pending
 }
 clip_edit::MaterialEdit ProjectDocument::prepareMaterialBatch(MaterialBatchJob job, std::stop_token stop,
         const std::shared_ptr<const engine::PendingArrangementClip> &pending) {
-    StoreError error{};
-    auto store = Store::open(job.project, error, false);
+    MaterialBatchRead readSource(job, false);
+    const auto& store = readSource.store;
     if (!store) {
         clip_edit::MaterialEdit refused;
-        refused.edit.error = "The project could not be read for the import: " + std::string(toString(error));
+        refused.edit.error = "The project could not be read for the import: " +
+            (readSource.admissionError ? readSource.admissionError.message() : std::string(toString(readSource.openError)));
         return refused;
     }
     for (auto &options : job.batch.imports) options.stop = stop;
@@ -3425,6 +3462,10 @@ bool ProjectDocument::commitMaterialBatchImpl(clip_edit::MaterialEdit &material,
             if (job.batch.imports.size() > 1)
                 error_ += " (0 files imported; " + std::to_string(untried) + " not tried.)";
         }
+        return false;
+    }
+    if (!matchesMaterialBatchSource(*store_, job)) {
+        error_ = "The project changed while the drop was being prepared: drop the files again.";
         return false;
     }
     const auto result = ops_.commitPrepared(material.edit.requests, [&](Store &store, Actor actor) {
