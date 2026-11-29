@@ -9,6 +9,7 @@
 #include "adi/engine/audio_recording.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/engine/snapshot.hpp"
+#include "adi/engine/warp_arrangement_clock.hpp"
 #include "adi/engine/recording_recovery_plan.hpp"
 #include "adi/digest.hpp"
 #include "adi/history.hpp"
@@ -2092,6 +2093,140 @@ void recoverAfterProcessExit(const std::filesystem::path& executable) {
         return fs::exists(emptyRoot) && item.directory.parent_path()==fs::canonical(emptyRoot);
     }),"startup skips an interrupted session that accepted no audio");
 }
+
+void punchAndAudioEdgesAfterHeldTempoSteps() {
+    constexpr auto quarter = textproj::kPPQ;
+    constexpr std::uint32_t rate = 44100;
+    constexpr std::int32_t frames = 16;
+    static_assert(2*2288LL*rate == 35*quarter);
+    static_assert(2*70928LL*rate == 1085*quarter);
+    struct Case { std::int64_t afterStep; int adjacentTick; bool redundantRow = false; };
+    for (const auto& test : std::array<Case,7>{{{2288,-1},{2288,0},{2288,1},
+             {70928,-1},{70928,0},{70928,1},{2288,0,true}}}) {
+        const auto relative = test.afterStep + test.adjacentTick;
+        const auto target = quarter + relative;
+        const auto expected = rate/2 + (relative*rate + quarter/2)/quarter;
+        const auto begin = expected-3;
+        Fixture f;
+        auto& store = *f.store;
+        store.db().exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+        if (test.redundantRow) store.db().exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(1,120)");
+        {
+            SQLite::Statement step(store.db(),"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,60)");
+            step.bind(1,quarter);
+            step.exec();
+        }
+        OpRequest brace;
+        brace.opType = "transport.setLoop";
+        brace.payload = {{"on",false},{"start",target},{"end",target+quarter}};
+        OpRequest punch;
+        punch.opType = "transport.setPunch";
+        punch.payload = {{"in",true},{"out",false}};
+        if (!OpJournal(store).commit(brace).ok || !OpJournal(store).commit(punch).ok)
+            throw std::runtime_error("save the punch after the tempo step");
+
+        std::array<float,frames*2> source{};
+        for (std::size_t frame = 0; frame < source.size()/2; ++frame) {
+            source[2*frame] = static_cast<float>(frame+1)/32;
+            source[2*frame+1] = -static_cast<float>(frame+1)/16;
+        }
+        const auto file = f.temporary.path()/"signed.wav";
+        {
+            audio::WavWriter writer(file,rate,2,audio::WavFormat::Float32);
+            writer.write(source.data(),frames);
+            writer.close();
+        }
+        {
+            SQLite::Statement mediaRow(store.db(),
+                "INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(1,?,'signed.wav','wav')");
+            mediaRow.bind(1,media::blake3File(file).hex);
+            mediaRow.exec();
+            SQLite::Statement clip(store.db(),
+                "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(51,21,'audio',?,?)");
+            clip.bind(1,target);
+            clip.bind(2,quarter/10);
+            clip.exec();
+        }
+        store.db().exec("INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(51,1,0,16)");
+        const auto project = store.path();
+        f.store.reset();
+        StoreError openError{};
+        f.store = Store::open(project,openError);
+        if (!f.store) throw std::runtime_error(toString(openError));
+        Session session;
+        session.graph().setFadeFrames(0);
+        if (!session.load(*f.store,{},SessionSpec{2,rate,frames}) || !session.problems().empty())
+            throw std::runtime_error("load the native clip and punch after the saved tempo step");
+        {
+            auto block = session.beginRender();
+            check(block.sampleAtTick(target) == expected,"the driver uses the independently rounded held edge after the step");
+        }
+        AudioRecordingSpec request;
+        request.workFolder = f.temporary.path();
+        request.sampleRate = rate;
+        request.maxFrames = frames;
+        request.ringFrames = 4096;
+        request.targets = {{22,{0}}};
+        std::string error;
+        if (!session.startRecording(request,error)) throw std::runtime_error(error);
+        session.transport().locate(begin);
+        session.transport().play();
+        if (!session.clips()->prime(std::chrono::seconds(5))) throw std::runtime_error("prime the signed stereo clip");
+        std::array<float,frames> left{}, right{}, input{};
+        input.fill(0.125f);
+        float* outputs[] = {left.data(),right.data()};
+        const float* inputs[] = {input.data()};
+        session.process(AudioIo{outputs,inputs,2,1,frames,0});
+        const bool heard = std::all_of(left.begin(),left.begin()+3,[](float frame) {return frame == 0;}) &&
+            std::all_of(right.begin(),right.begin()+3,[](float frame) {return frame == 0;}) &&
+            left[3] == source[0] && right[3] == source[1];
+        check(heard,"reopened signed stereo begins on that same physical sample");
+        session.recording().stop();
+        session.process(AudioIo{outputs,nullptr,2,0,1,frames});
+        auto take = finish(session.recording());
+        check(take.failure == RecordingFailure::None && take.startSample == expected && take.frames == frames-3 &&
+              take.punchWindow().in == RecordingPunchWindow::Boundary{expected,target},
+              "the captured punch receipt and complete source begin at the same held edge");
+        const std::array<recording::ClipIds,1> ids{{{71,72,"Captured step tie"}}};
+        auto edit = recording::prepareCommit(*f.store,take,ids);
+        const auto committed = recording::commit(*f.store,edit);
+        check(committed.ok && f.store->db().execAndGet("SELECT src_len_frames FROM audio_clips WHERE clip_id=71").getInt64() == frames-3,
+              "the recording materializer verifies the same edge and writes all its source frames");
+    }
+}
+
+void exactAnchorsAfterHeldTempoSteps() {
+    constexpr auto quarter = textproj::kPPQ;
+    const TempoMap held{{{0,120},{1,120},{quarter,60},{quarter+2288,70}}};
+    const WarpArrangementClock heldClock(held,44100);
+    check(heldClock.exactSampleAtTick(quarter+2288) == 22068 &&
+          !heldClock.exactSampleAtTick(quarter+2289),
+          "the exact prior tempo projects its closing edge without certifying a fractional anchor for the next tempo");
+    const TempoMap fractional{{{0,120},{1,60}}};
+    const WarpArrangementClock fractionalClock(fractional,44100);
+    const TempoMap decimalBpm{{{0,120},{quarter,60.5}}};
+    const WarpArrangementClock decimalClock(decimalBpm,44100);
+    const WarpArrangementClock unsupportedRate(held,44100.5);
+    check(!fractionalClock.exactSampleAtTick(1502) &&
+          decimalClock.exactSampleAtTick(quarter) == 22050 && !decimalClock.exactSampleAtTick(quarter+1) &&
+          !unsupportedRate.exactSampleAtTick(quarter+1),
+          "fractional origins, BPM and rates retain the existing floating projection");
+    const TempoMap ramp{{{0,120,1},{quarter,60}}};
+    const WarpArrangementClock rampClock(ramp,44100);
+    check(!rampClock.exactSampleAtTick(quarter/2) && !rampClock.exactSampleAtTick(quarter+1),
+          "a real ramp ends the held arithmetic certificate, including later stepped spans");
+    constexpr std::int64_t maxSample = std::int64_t{1} << 50;
+    constexpr auto localQuarterFrames = 768000*60;
+    constexpr auto totalQuarters = (maxSample-384000)/localQuarterFrames;
+    constexpr auto farTick = (1+totalQuarters)*quarter;
+    const TempoMap far{{{0,120},{quarter,1}}};
+    const WarpArrangementClock farClock(far,768000);
+    check(!farClock.exactSampleAtTick(-1) &&
+          farClock.exactSampleAtTick(farTick) == 384000+totalQuarters*localQuarterFrames &&
+          !farClock.exactSampleAtTick(farTick+quarter),
+          "an exact local duration cannot carry an absolute sample past the PCM precision range");
+}
+
 }
 int main(int argc,char** argv){try{
     if(argc==4) {
@@ -2129,6 +2264,8 @@ int main(int argc,char** argv){try{
     if(argc!=1 && (argc!=3 || std::string(argv[1])!="--cross-volume-work-folder"))throw std::runtime_error("usage: recording tests [--cross-volume-work-folder PATH]");
     publicationStagingOwnership();forcedCrossDevicePublication();heardPlacementAndHistory();numberedRecordingFiles();linearTakeReplacesWhatItCovers();rollbackNeverDeletesLaterWriter();lateSqlAndOwnedReuse();existingMediaAndHistoryPaths();groupDedupAndGuards();loopPublicationRefusesFlattening();
     stagedPublicationAndRefresh();stagedPublicationRefusesChangedContent();
+    punchAndAudioEdgesAfterHeldTempoSteps();
+    exactAnchorsAfterHeldTempoSteps();
     unwarpedRecordingTempoChanges();
     loopBracePreservesNeighbor();
     loopRecordingAtSlowAuthoredTempo();

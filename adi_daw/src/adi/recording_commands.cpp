@@ -288,7 +288,7 @@ std::int64_t tickAt(const engine::TempoMap& tempo,std::int64_t sample,std::uint3
 }
 bool projectsRecordingSample(const engine::WarpArrangementClock& tempo, std::int64_t tick,
                              std::int64_t sample, std::uint32_t rate) {
-    const auto held = tempo.exactPrefixSample(tick);
+    const auto held = tempo.exactSampleAtTick(tick);
     const auto projected = held ? static_cast<long double>(*held) :
         static_cast<long double>(tempo.ticksToSeconds(tick)) * rate;
     return std::isfinite(projected) && projected >= 0 && projected <= 0x1p50L && std::llround(projected) == sample;

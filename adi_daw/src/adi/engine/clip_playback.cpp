@@ -1117,7 +1117,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                 if(ticks<0 || origin>std::numeric_limits<std::int64_t>::max()-ticks) throw std::runtime_error("invalid clip duration");
                 endTicks+=ticks;
                 const auto sampleAtTick = [&](std::int64_t tick) {
-                    if (const auto held = warpClock.exactPrefixSample(tick)) return *held;
+                    if (const auto held = warpClock.exactSampleAtTick(tick)) return *held;
                     return samples(warpClock.ticksToSeconds(tick),rate);
                 };
                 clip->start=sampleAtTick(origin);
