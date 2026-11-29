@@ -156,6 +156,16 @@ recording suites and the window suites pass on MSVC. GCC, Clang and macOS have n
   loads" (the known one) and "first save names the active project" (a 5 s deadline for a first save that
   copies media; the document's error is empty, so the deadline ran out, nothing refused; it passed in
   every earlier run of this suite tonight).
+- **Head `629fb532d` (all of round 3), mode all, slot 2, 05:21 to 06:06, validators clean, both builds OK**
+  (MSVC, warnings as errors): **core 287 of 291 passed**, 4 failed; **ui 4 of 4 passed**. Every recording
+  suite passed, `recoveredTakeSaysItsGaps` included. The four, all known and none in recording code:
+  `adi_agent_log_tests` (the child writers, as on every run tonight), `adi_library_tests` (timeout at
+  120.7 s; passed alone at 04:33, so load), `adi_link_playback_tests` (two tempo-history fixture checks;
+  failed on the base before this stream), `adi_ui_document_tests` "opening yields to the owner between
+  slow plug-in loads" (the known load check; "first save" passed this time).
+
+**State after round 3:** the same as after round 2, plus the end-to-end test. Every failure left is
+outside recording and named above. GCC, Clang and macOS have not built any of this stream.
 
 ## Unfinished
 
