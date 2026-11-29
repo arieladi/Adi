@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/appdata.hpp"
 #include "adi/plugin_registry.hpp"
+#include "adi/engine/capture_scene.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/engine/launch_ops.hpp"
 #include "adi/engine/sample_preview.hpp"
@@ -2180,6 +2181,26 @@ class AdiApplication final : public juce::JUCEApplication,
             why = result.issues.empty() ? std::string("The launch was refused.")
                                         : result.issues.front().key + ": " + result.issues.front().problem;
             return false;
+        };
+        // Capture and Insert Scene: the Session realises the project's applied batches in order, so
+        // the journal's head now is the head of the graph it built exactly when its realised sequence
+        // is the project's (the preparation refuses otherwise: the engine has a change still to take).
+        root->sessionLauncher.publication = [this](std::uint64_t &sequence, std::optional<std::int64_t> &head) {
+            if (!document_)
+                return false;
+            sequence = document_->session().realisedAppliedSequence();
+            head = OpJournal(document_->store()).headSeq();
+            return true;
+        };
+        root->sessionLauncher.commitCapture = [this](Store &store, const engine::CaptureInsertedScene &prepared,
+                                                     Actor actor, std::string &handover) -> CommitResult {
+            if (!document_)
+                return engine::commitCaptureAndInsertScene(store, prepared, actor);
+            auto result = engine::commitCaptureAndInsertScene(store, document_->session(), prepared, actor);
+            if (result.durable.ok && !result.retargetQueued)
+                handover = result.retargetError.empty() ? std::string("the engine took no handover")
+                                                        : result.retargetError;
+            return result.durable;
         };
         // The control bar's Re-Enable Automation and Automation Arm (manual 25.4, 25.1; N26): the
         // session's state, through the document.

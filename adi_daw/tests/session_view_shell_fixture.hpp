@@ -12,7 +12,9 @@
 #include "ui_picture_compare.hpp"
 
 #include "../src/juce/ui_shell.hpp"
+#include "adi/applied_batches.hpp"
 #include "adi/engine/launch_ops.hpp"
+#include "adi/ops.hpp"
 
 #include <cstdio>
 #include <filesystem>
@@ -205,6 +207,47 @@ void sessionViewShellChecks(Check check, adi::ui::AppCommands &commands, const s
     check(model.slotState(0, 0) == sv::SlotState::Playing && model.transportPlaying(),
           "the launcher's status frame reaches the view each frame");
 
+    // Capture and Insert Scene (Ctrl+Shift+I): from the launcher's status and its publication, a new
+    // scene below the selected one with a copy of the playing clip; one step of Undo; the new scene
+    // selected. Without the launcher's own commit the edit lands alone.
+    {
+        root.sessionView.model.select({sv::Focus::Scene, 0, 11, 0, 11, {}});
+        const juce::KeyPress capture('i', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0);
+        check(root.keyPressed(capture) && model.sceneCount() == 3,
+              "without the launcher's publication Capture and Insert Scene is refused and changes nothing");
+        frameHeader.revision = 1; // a completed render's status
+        std::uint64_t publishedSequence = 0;
+        std::optional<std::int64_t> publishedHead;
+        root.sessionLauncher.publication = [&](std::uint64_t &sequence, std::optional<std::int64_t> &head) {
+            sequence = publishedSequence;
+            head = publishedHead;
+            return true;
+        };
+        publishedSequence = appliedSource(*store).sequence() + 1;
+        publishedHead = OpJournal(*store).headSeq();
+        const auto beforeCapture = submitter.nextUndo();
+        (void)root.keyPressed(capture);
+        root.frame();
+        check(model.sceneCount() == 3 && submitter.nextUndo().has_value() == beforeCapture.has_value(),
+              "a graph built from another state of the song refuses the capture");
+        publishedSequence = appliedSource(*store).sequence();
+        check(root.keyPressed(capture), "Ctrl+Shift+I reaches the Session View from the window");
+        root.frame();
+        const auto captured = submitter.nextUndo();
+        const auto row = model.rowOf(model.selection().scene);
+        check(model.sceneCount() == 4 && model.scene(1).id != 11 && model.scene(1).id != 12 &&
+                  model.slot(0, 1).clip != 0 && model.slot(0, 1).clip != 51 && model.slot(1, 1).clip == 0,
+              "Capture and Insert Scene puts a copy of the playing clip in a new scene below the selected one");
+        check(model.selection().focus == sv::Focus::Scene && row && *row == 1, "the new scene is selected");
+        check(captured && (!beforeCapture || captured->txnId != beforeCapture->txnId) &&
+                  captured->label == "Capture and Insert Scene",
+              "the capture is one step of Undo");
+        check(root.command(adi::ui::AppCommands::Undo), "Undo takes the capture back");
+        root.frame();
+        check(model.sceneCount() == 3 && model.slot(0, 0).clip == 51, "and the scenes are as they were");
+        frameHeader.revision = 0;
+    }
+
     // The mixer part: the Mixer View's strips under the columns, Main's under the scenes.
     const bool mixerWas = root.state().mixerView;
     if (!mixerWas)
@@ -242,6 +285,61 @@ void sessionViewShellChecks(Check check, adi::ui::AppCommands &commands, const s
         }
         check(under && columns == 2 && mains == 1,
               "the mixer strips stand under the Session View's columns, Main's under the scenes");
+
+        // A title dragged in the Session mixer reads the strips where they stand (Live moves the track,
+        // as in its Mixer): the drop places come from the placed columns, the gap between two columns
+        // the left one's, a drop line in that gap.
+        const auto keys = placed.column(0), bass = placed.column(1);
+        const auto afterKeys = root.mixerView.trackDropAt(keys.right(), false);
+        const auto beforeBass = root.mixerView.trackDropAt(bass.x + 2, false);
+        const auto afterBass = root.mixerView.trackDropAt(bass.right() - 3, false);
+        if (afterKeys.target.before != 2 || beforeBass.target.before != 2 || afterBass.target.before != 0)
+            std::fprintf(stderr, "[sessionViewShell] drops: after Keys %lld/%lld x %d, before Bass %lld/%lld x %d, after Bass %lld/%lld x %d\n",
+                         static_cast<long long>(afterKeys.target.parent), static_cast<long long>(afterKeys.target.before),
+                         afterKeys.x, static_cast<long long>(beforeBass.target.parent),
+                         static_cast<long long>(beforeBass.target.before), beforeBass.x,
+                         static_cast<long long>(afterBass.target.parent), static_cast<long long>(afterBass.target.before),
+                         afterBass.x);
+        check(afterKeys.target.parent == 0 && afterKeys.target.before == 2 && beforeBass.target.parent == 0 &&
+                  beforeBass.target.before == 2 && afterKeys.x == keys.right() + 1 && beforeBass.x == bass.x - 1,
+              "in the Session mixer the right of one column and the left of the next drop before the next track, "
+              "the line in the gap between them");
+        check(afterBass.target.parent == 0 && afterBass.target.before == 0 && afterBass.x == bass.right() + 1,
+              "past the last track's column a title drops after it");
+
+        // The drag itself: Keys' title onto Bass's right half moves Keys after Bass, one step of Undo.
+        adi::ui::MixerStrip *keysStrip = nullptr;
+        for (const auto &shown : root.mixerView.strips())
+            if (shown->isVisible() && shown->track() == 1)
+                keysStrip = shown.get();
+        check(keysStrip != nullptr, "Keys has its strip in the Session mixer");
+        if (keysStrip != nullptr) {
+            const auto left = juce::ModifierKeys::leftButtonModifier;
+            const juce::Point<float> grab{20.f, 8.f};
+            // In the strip's own coordinates: it stands at Keys' column.
+            const juce::Point<float> drop{static_cast<float>(bass.right() - 3 - keys.x), grab.y};
+            const auto now = juce::Time::getCurrentTime();
+            const auto mouse = juce::Desktop::getInstance().getMainMouseSource();
+            const juce::MouseEvent press{mouse, grab, left, 1.f, 0.f, 0.f, 0.f, 0.f, keysStrip, keysStrip, now, grab,
+                                         now, 1, false};
+            const juce::MouseEvent dragged{mouse, drop, left, 1.f, 0.f, 0.f, 0.f, 0.f, keysStrip, keysStrip, now, grab,
+                                           now, 1, true};
+            const juce::MouseEvent released{mouse, drop, {}, 1.f, 0.f, 0.f, 0.f, 0.f, keysStrip, keysStrip, now, grab,
+                                            now, 1, true};
+            const auto beforeMove = submitter.nextUndo();
+            keysStrip->mouseDown(press);
+            keysStrip->mouseDrag(dragged);
+            check(model.column(0).track == 1, "dragging a title in the Session mixer only previews the move");
+            keysStrip->mouseUp(released);
+            root.frame();
+            const auto afterMove = submitter.nextUndo();
+            check(model.columnCount() == 2 && model.column(0).track == 2 && model.column(1).track == 1 && afterMove &&
+                      (!beforeMove || afterMove->txnId != beforeMove->txnId),
+                  "releasing it on Bass's right half moves Keys after Bass, and the Session View's columns follow");
+            check(root.command(adi::ui::AppCommands::Undo), "Undo takes the move back");
+            root.frame();
+            check(model.column(0).track == 1 && model.column(1).track == 2, "and the columns are as they were");
+        }
     }
 
     // Back to the Arrangement: the arrangement and its controls are back where they were.

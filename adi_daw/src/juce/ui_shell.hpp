@@ -53,6 +53,9 @@ struct NativeSpliceKnot;
 namespace adi::controllers {
 struct Address;
 }
+namespace adi::engine {
+struct CaptureInsertedScene;
+}
 namespace adi::ui {
 class AdiRootComponent;
 class FloatingHost;
@@ -813,6 +816,15 @@ class AdiRootComponent final : public juce::Component,
         std::function<std::uint64_t()> incarnation;
         std::function<bool(std::span<engine::LaunchTrackStatus>, engine::LaunchStatusHeader &)> readStatus;
         std::function<bool(std::span<const OpRequest>, std::string &why)> dispatch;
+        // Capture and Insert Scene (Live's Create menu, Ctrl+Shift+I): the publication the launcher's graph was built
+        // from, the applied sequence it realised and the journal head that goes with it (false when
+        // there is none), and the commit that also hands the playing clips over to their copies
+        // without a retrigger (`engine::commitCaptureAndInsertScene` with the Session; `handover`
+        // says why the handover was not queued when the edit itself landed). Unset, the edit lands
+        // alone and the clips go on playing in the scene they were launched from.
+        std::function<bool(std::uint64_t &sequence, std::optional<std::int64_t> &head)> publication;
+        std::function<CommitResult(Store &, const engine::CaptureInsertedScene &, Actor, std::string &handover)>
+            commitCapture;
     };
     SessionLauncher sessionLauncher;
     session_view::MainView mainView() const noexcept { return mainView_; }
@@ -1240,6 +1252,9 @@ class AdiRootComponent final : public juce::Component,
     // Tab and F3 through the Session View's keys; true when the key switched the view.
     bool sessionViewKey(const juce::KeyPress &);
     void chooseLaunchQuantization();
+    // Capture and Insert Scene from the launcher's status as it stands: one step of Undo; false with
+    // the reason said.
+    bool captureAndInsertScene(const session_view::CaptureRequest &);
     session_view::MainView mainView_ = session_view::MainView::Arrangement;
     bool sessionAvailable_ = false;
     std::uint64_t sessionGeneration_ = ~0ull;

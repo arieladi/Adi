@@ -7,6 +7,7 @@
 // gesture outside it.
 #include "ui_shell.hpp"
 
+#include "adi/engine/capture_scene.hpp"
 #include "adi/engine/launch_store.hpp"
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
@@ -16,6 +17,8 @@
 #include <algorithm>
 #include <array>
 #include <exception>
+#include <span>
+#include <string>
 
 namespace adi::ui {
 namespace sv = session_view;
@@ -265,8 +268,8 @@ bool AdiRootComponent::submitSessionOutcome(const sv::Outcome &out) {
         if (!sessionLauncher.dispatch(out.launches, why))
             return fail(why.empty() ? std::string("The launch was refused.") : why);
     }
-    if (out.capture)
-        say("Capture and Insert Scene is not wired into the window yet.");
+    if (out.capture && !captureAndInsertScene(*out.capture))
+        return false;
     if (out.rename)
         say("Renaming in the Session View waits for its name editor.");
     if (out.recordInto)
@@ -285,6 +288,61 @@ bool AdiRootComponent::submitSessionOutcome(const sv::Outcome &out) {
     }
     if (out.view)
         return setMainView(*out.view);
+    return true;
+}
+
+bool AdiRootComponent::captureAndInsertScene(const sv::CaptureRequest &request) {
+    // Live's Capture and Insert Scene: a new scene below the selected one holding copies of the clips
+    // playing now, the playing slots handed over to the copies without a retrigger; one step of Undo.
+    if (!sessionLauncher.readStatus || !sessionLauncher.publication)
+        return fail("Capture and Insert Scene needs the audio engine, which this window has not been given.");
+    engine::LaunchStatusHeader header;
+    bool read = sessionLauncher.readStatus(sessionStatus_, header);
+    if (!read && header.trackCount > sessionStatus_.size()) {
+        sessionStatus_.resize(header.trackCount); // the tracks grew since the last frame
+        read = sessionLauncher.readStatus(sessionStatus_, header);
+    }
+    if (!read)
+        return fail("Capture and Insert Scene could not read what is playing now.");
+    engine::SceneCaptureSnapshot snapshot;
+    snapshot.header = header;
+    snapshot.tracks = std::span<const engine::LaunchTrackStatus>(
+        sessionStatus_.data(), std::min<std::size_t>(header.trackCount, sessionStatus_.size()));
+    snapshot.currentIncarnation = sessionLauncher.incarnation ? sessionLauncher.incarnation() : 0;
+    if (!sessionLauncher.publication(snapshot.publishedSequence, snapshot.publishedHead))
+        return fail("Capture and Insert Scene waits for the audio engine to take the latest change.");
+    auto prepared = engine::prepareCaptureAndInsertScene(editStore(), snapshot, request.belowScene);
+    if (!prepared.edit.ok) {
+        // The engine's reasons, in the Status Bar's words.
+        const auto &why = prepared.edit.error;
+        if (why.find("currently running") != std::string::npos)
+            return fail("Capture and Insert Scene needs clips playing in the Session View.");
+        if (why.find("differ") != std::string::npos || why.find("stale") != std::string::npos)
+            return fail("Capture and Insert Scene waits for the audio engine to take the latest change.");
+        return fail("Capture and Insert Scene: " + why);
+    }
+    if (!prepared.edit.requests.empty())
+        prepared.edit.requests.front().selBefore = session_.advisory();
+    std::string handover;
+    const auto result = submitter_.commitPrepared(prepared.edit.requests, [&](Store &store, Actor actor) {
+        if (sessionLauncher.commitCapture)
+            return sessionLauncher.commitCapture(store, prepared, actor, handover);
+        return engine::commitCaptureAndInsertScene(store, prepared, actor);
+    });
+    if (!edited(result))
+        return false;
+    // The new scene selected, as Live selects it.
+    rebuildSessionView();
+    if (sessionView.model.rowOf(prepared.scene)) {
+        sv::Selection picked;
+        picked.focus = sv::Focus::Scene;
+        picked.scene = prepared.scene;
+        picked.anchorScene = prepared.scene;
+        sessionView.model.select(picked);
+    }
+    sessionView.refresh();
+    if (!handover.empty())
+        say("The scene is captured; the playing clips stay where they were launched: " + handover);
     return true;
 }
 
