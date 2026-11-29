@@ -748,6 +748,69 @@ void clipOwnedLaneDeletion() {
         check(History(*p.store).undo().ok && digestProject(*p.store).text==before,
               "and its Undo still restores every stored row");
     }
+    // A MIDI mapping that targets the clip (MIDI Learn on a clip's own lane
+    // makes one) goes with it, as a deleted track takes its clips' mappings.
+    const auto mapping=[](std::int64_t id,std::int64_t clip) {
+        OpRequest request;request.opType="controller.bind";
+        request.payload={{"id",id},{"binding",{{"device_name","Port"},{"protocol","midi"},{"channel",1},
+            {"msg_type","cc"},{"msg_num",20},{"osc_path",nullptr},{"target_kind","clip"},{"target_id",clip},
+            {"target_param","gain"},{"mode",0},{"takeover",0},{"range_min",0.0},{"range_max",1.0},{"enabled",true}}}};
+        return request;
+    };
+    const auto mapped=[](Store& store) {
+        return store.db().execAndGet("SELECT COUNT(*) FROM controller_maps WHERE target_kind='clip' AND "
+                                     "target_id NOT IN (SELECT id FROM clips)").getInt();
+    };
+    {
+        Project p;
+        check(OpJournal(*p.store).commit(lane(504,8)).ok && OpJournal(*p.store).commit(mapping(71,8)).ok &&
+              OpJournal(*p.store).commit(mapping(72,7)).ok,"two clips get a mapping each");
+        const auto before=digestProject(*p.store).text;
+        check(OpJournal(*p.store).commit(deletion(8)).ok && mapped(*p.store)==0 && orphans(*p.store)==0 &&
+              p.store->db().execAndGet("SELECT COUNT(*) FROM controller_maps WHERE id=72").getInt()==1,
+              "Delete Clip takes the mapping that targets it, and no other");
+        const auto after=digestProject(*p.store).text;
+        check(History(*p.store).undo().ok && digestProject(*p.store).text==before,
+              "Undo of Delete Clip brings back its mapping, row for row");
+        check(History(*p.store).redo().ok && digestProject(*p.store).text==after && mapped(*p.store)==0,
+              "Redo of Delete Clip takes the mapping again, row for row");
+    }
+    {
+        Project p;
+        check(OpJournal(*p.store).commit(mapping(73,7)).ok,"a clip gets a mapping");
+        const auto split=clip_edit::prepareSplit(*p.store,7,17,{0,2882880},48000);
+        check(split.ok && clip_edit::commitPrepared(*p.store,split).ok &&
+              p.store->db().execAndGet("SELECT target_id FROM controller_maps WHERE id=73").getInt64()==7 &&
+              p.store->db().execAndGet("SELECT COUNT(*) FROM controller_maps").getInt()==1,
+              "a split keeps the mapping on the left piece and gives the right piece none");
+    }
+    {
+        // A log written before mappings were captured: Redo leaves the mapping.
+        Project p;
+        check(OpJournal(*p.store).commit(mapping(74,8)).ok,"a clip gets a mapping");
+        const auto before=digestProject(*p.store).text;
+        const auto removed=OpJournal(*p.store).commit(deletion(8));
+        check(removed.ok,"Delete Clip commits");
+        if(!removed.ok)return;
+        auto& db=p.store->db();
+        SQLite::Statement read(db,"SELECT inverse FROM ops WHERE seq=?");read.bind(1,removed.seqs.back());
+        check(read.executeStep(),"the deletion's inverse is logged");
+        const auto* bytes=static_cast<const std::byte*>(read.getColumn(0).getBlob());
+        std::string error;const std::span<const std::byte> logged(bytes,static_cast<std::size_t>(read.getColumn(0).getBytes()));
+        auto inverse=decodeFromLog(logged,error);
+        read.reset();
+        check(inverse && inverse->contains("controller_maps"),"the inverse records the clip's mapping");
+        if(!inverse)return;
+        inverse->erase("controller_maps");
+        check(History(*p.store).undo().ok,"Undo before writing the older log");
+        const auto legacy=encodePayload(*inverse);
+        SQLite::Statement replace(db,"UPDATE ops SET inverse=? WHERE seq=?");
+        replace.bind(1,legacy.data(),static_cast<int>(legacy.size()));replace.bind(2,removed.seqs.back());replace.exec();
+        check(History(*p.store).redo().ok && db.execAndGet("SELECT COUNT(*) FROM controller_maps WHERE id=74").getInt()==1,
+              "Redo of an older Delete Clip leaves the mapping its Undo cannot restore");
+        check(History(*p.store).undo().ok && digestProject(*p.store).text==before,
+              "and its Undo still restores every stored row");
+    }
 }
 
 void reusedMediaIds() {
