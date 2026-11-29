@@ -911,6 +911,7 @@ enum class NativeLegatoGesture {
     HeldOneGridOneShotInitialGap, HeldSixGridOneShotInitialGapThenEndTies,
     HeldSixFadedGridOneShotInitialGapThenEndTies, HeldSixFadedGridOneShotInitialGapWithSpill,
     HeldSixFadedGridOneShotRestartsAfterEnd, HeldSixFadedGridOneShotGapsWithOverlap, HeldSixFadedGridOneShotGapsWithSpill,
+    HeldOneFadedGridOneShotRestartsAfterEnd, HeldOneFadedGridOneShotGapsWithSpill,
     HeldTwoGridOneShotInitialGap, HeldThreeGridOneShotInitialGap, HeldFourGridOneShotInitialGap,
     HeldOneGridOneShotRestartsAfterEnd, HeldTwoGridOneShotRestartsAfterEnd,
     HeldThreeGridOneShotRestartsAfterEnd, HeldFourGridOneShotRestartsAfterEnd,
@@ -975,8 +976,11 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     const auto fadedGapSpill = gesture == NativeLegatoGesture::HeldSixFadedGridOneShotInitialGapWithSpill;
     const auto fadedInitialGap = fadedGapSpill || gesture == NativeLegatoGesture::HeldSixFadedGridOneShotInitialGapThenEndTies;
     const auto fadedBodyGapOverlap = gesture == NativeLegatoGesture::HeldSixFadedGridOneShotGapsWithOverlap;
-    const auto fadedBodyGapSpill = gesture == NativeLegatoGesture::HeldSixFadedGridOneShotGapsWithSpill;
-    const auto fadedBodyGaps = fadedBodyGapOverlap || fadedBodyGapSpill ||
+    const auto singleFadedBodyGap = gesture == NativeLegatoGesture::HeldOneFadedGridOneShotRestartsAfterEnd ||
+        gesture == NativeLegatoGesture::HeldOneFadedGridOneShotGapsWithSpill;
+    const auto fadedBodyGapSpill = gesture == NativeLegatoGesture::HeldSixFadedGridOneShotGapsWithSpill ||
+        gesture == NativeLegatoGesture::HeldOneFadedGridOneShotGapsWithSpill;
+    const auto fadedBodyGaps = singleFadedBodyGap || fadedBodyGapOverlap || fadedBodyGapSpill ||
         gesture == NativeLegatoGesture::HeldSixFadedGridOneShotRestartsAfterEnd;
     const auto fadedGridAtOneShotEnd = gridFadeSpills || fadedInitialGap || fadedBodyGaps ||
         gesture == NativeLegatoGesture::HeldSixFadedGridOneShotEndResets;
@@ -1015,7 +1019,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         (gesture >= NativeLegatoGesture::HeldOneEndReset && gesture <= NativeLegatoGesture::HeldSixEndResets);
     const auto singleEnd = gesture == NativeLegatoGesture::HeldOneEndReset || gesture == NativeLegatoGesture::HeldOneLoopEndReset;
     const auto gridBurst = gesture >= NativeLegatoGesture::HeldTwoGridResets && gesture <= NativeLegatoGesture::HeldSixGridResets;
-    const auto expectedResets = singleGridGap ? 1u : shortGapBurst
+    const auto expectedResets = singleGridGap || singleFadedBodyGap ? 1u : shortGapBurst
         ? static_cast<unsigned>(gesture)-static_cast<unsigned>(NativeLegatoGesture::HeldTwoGridOneShotInitialGap)+2 :
         shortSilentGapBurst
         ? static_cast<unsigned>(gesture)-static_cast<unsigned>(NativeLegatoGesture::HeldOneGridOneShotRestartsAfterEnd)+1 :
@@ -1037,7 +1041,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     const bool quantized = gesture == NativeLegatoGesture::HeldQuantized || afterWrap || deferred ||
         (expectedResets != 0 && !endDriven);
     constexpr std::int32_t maxFrames = 4096;
-    const auto framesPerBlock = gridFadeSpills || fadedGapSpill ? 3791 : fadedBodyGapSpill ? 4091 :
+    const auto framesPerBlock = gridFadeSpills || fadedGapSpill ? 3791 : fadedBodyGapSpill ? (singleFadedBodyGap ? 3491 : 4091) :
         beatsScheduledFade || textureScheduledFade ? 3792 : priorFade ? 3656 :
         crossTail ? 3736 : quantized || endDriven ? maxFrames : blockSize;
     constexpr std::uint32_t rate = 48'000;
@@ -2554,6 +2558,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         return;
     }
     std::printf("PASS -- %s native %.*s %s reused warm pages and a refused cue never replayed\n",
+                singleFadedBodyGap ? "one 120 BPM subdivision restart across complete one-shot Fades and silence" :
                 fadedBodyGaps ? "six subdivision restarts across complete one-shot Fades and silence" :
                 fadedGridAtOneShotEnd ? "six subdivision resets with complete Fades at the exact one-shot End" :
                 gridAfterOneShotEnd ? "six exact subdivision restarts after cropped one-shot silence" :
@@ -3276,6 +3281,8 @@ void nativeLegatoHandoff(bool noGrid, NativeFollowCase testCase, int wrapCount =
 
 int main() {
     try {
+        nativeManualLegato("re-pitch",NativeLegatoGesture::HeldOneFadedGridOneShotRestartsAfterEnd);
+        nativeManualLegato("re-pitch",NativeLegatoGesture::HeldOneFadedGridOneShotGapsWithSpill);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedGridOneShotRestartsAfterEnd);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedGridOneShotGapsWithOverlap);
         nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedGridOneShotGapsWithSpill);
