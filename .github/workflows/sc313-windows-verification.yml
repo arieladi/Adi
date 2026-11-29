@@ -15,7 +15,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 210
     env:
-      SC313_SUBJECT: d6dfa7486fcb5f7a897e4e94e96e3dc7979ec835
+      SC313_SUBJECT: 37879af24caef9a0df950207f01ab78536160c9b
       SC313_BUILD: C:/b/sc313-repeat-${{ github.run_id }}
       SC313_LOGS: C:/b/sc313-repeat-logs-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
