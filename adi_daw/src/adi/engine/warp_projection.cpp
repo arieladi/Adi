@@ -20,7 +20,8 @@ std::optional<std::int64_t> roundedSourceDistance(const WarpArrangementClock& cl
     // With no source offset, elapsed Waveform and Arrangement coordinates
     // share the same origin and the same rounded sample.
     if (origin == 0) return clock.nearestSampleAtTick(end,maxSourceFrames);
-    return clock.exactSampleDistance(origin,end);
+    if (const auto held = clock.exactSampleDistance(origin,end)) return held;
+    return clock.nearestRampSampleDistance(origin,end);
 }
 std::optional<std::int64_t> roundedSourceDistance(const TempoMap& tempo,
     std::int64_t origin, std::int64_t end, double rate) {

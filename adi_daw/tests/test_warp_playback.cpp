@@ -1333,6 +1333,118 @@ void zeroOriginBezierEndpoint() {
     }
 }
 
+void relativeWarpAfterLongLead() {
+    constexpr auto leadSeconds=std::int64_t{65536};
+    constexpr auto rampStart=q*leadSeconds;
+    constexpr auto width=q/256;
+    constexpr auto sourceFrames=128u;
+    struct Reading { std::uint32_t rate; int curve; double bpm; std::int64_t skip, onset, end; };
+    // Elapsed frames are (60*rate*width)/(PPQ*bpm) times
+    // log(1+x) for linear or (2*atan(s)-log(1+s*s)) for Bézier,
+    // subtracting the independent parameter value at skip/width.
+    // The results lie 2e-8 below the half after end.
+    constexpr std::array readings{
+        Reading{44100,1,0x1.d1f64a7e87768p+6,0,0,61},
+        Reading{48000,1,0x1.c75790d515bc6p+6,0,0,68},
+        Reading{96000,1,0x1.c9028d9b8c7aep+6,0,0,136},
+        Reading{44100,2,0x1.26fef6525f00ep+7,0,0,61},
+        Reading{48000,2,0x1.2045c3ab6ffbdp+7,0,0,68},
+        Reading{96000,2,0x1.215415f750bf6p+7,0,0,136},
+        Reading{48000,1,0x1.4fb8dc46f6783p+7,5630,15,31},
+        Reading{48000,2,0x1.4563632bdf555p+7,5630,17,43}};
+    for(const auto& reading : readings) {
+        const auto origin=rampStart+reading.skip;
+        const auto duration=width-reading.skip;
+        const auto start=leadSeconds*reading.rate+reading.onset;
+        const std::array markers{WarpMarker{0,0},WarpMarker{sourceFrames,duration}};
+        Fixture f(reading.rate);
+        std::vector<float> input(sourceFrames*2);
+        for(std::size_t i=0;i<sourceFrames;++i) {
+            input[i*2]=.375f+static_cast<float>(i%73)/1024;
+            input[i*2+1]=-.25f-static_cast<float>(i%37)/1024;
+        }
+        {
+            audio::WavWriter writer(f.temporary.path()/"source.wav",reading.rate,2,audio::WavFormat::Float32);
+            writer.write(input.data(),sourceFrames);
+            writer.close();
+        }
+        {
+            auto& db=f.store->db();
+            db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,60,0)");
+            SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(?,?,?,1),(?,?,0,0)");
+            tempo.bind(1,rampStart);
+            tempo.bind(2,reading.bpm);
+            tempo.bind(3,reading.curve);
+            tempo.bind(4,rampStart+width);
+            tempo.bind(5,2*reading.bpm);
+            tempo.exec();
+            SQLite::Statement clip(db,"UPDATE clips SET pos_ticks=?,length_ticks=? WHERE id=7");
+            clip.bind(1,origin);
+            clip.bind(2,duration+width);
+            clip.exec();
+            const auto map=audio::writeWarpMap(markers,sourceFrames);
+            if(!map)throw std::runtime_error("write long-prefix Warp map");
+            SQLite::Statement audioRow(db,"UPDATE audio_clips SET warp_mode='re-pitch',src_len_frames=?,"
+                                         "warp_markers=?,formant_shift=1 WHERE clip_id=7");
+            audioRow.bind(1,sourceFrames);
+            audioRow.bind(2,map.bytes.data(),static_cast<int>(map.bytes.size()));
+            audioRow.exec();
+            SQLite::Statement end(db,"INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(7,?)");
+            end.bind(1,duration);
+            end.exec();
+        }
+        const auto path=f.store->path();
+        if(!f.store->close())throw std::runtime_error("close long-prefix Warp project");
+        f.store.reset();
+        StoreError error{};
+        f.store=Store::open(path,error);
+        if(!f.store)throw std::runtime_error(toString(error));
+
+        const auto tempo=TempoMap::fromRows(rows::readModel(*f.store).tempo);
+        const WarpArrangementClock clock(tempo,reading.rate);
+        const auto raw=projectWarpAnchors(markers,tempo,origin,reading.rate);
+        auto indexed=projectWarpAnchors(markers,tempo,clock,origin,reading.rate);
+        const auto anchor=indexed.back().outputFrame;
+        const auto end=warpSourceSamples(clock,origin,duration,reading.rate);
+        check(raw==indexed && anchor==static_cast<std::uint64_t>(reading.end) && end==reading.end &&
+                  warpSourceSamples(tempo,origin,duration,reading.rate)==reading.end,
+              "relative Warp duration and saved anchors retain the locally integrated endpoint");
+
+        audio::WarpRenderPlan reference;
+        reference.source=f.temporary.path()/"source.wav";
+        reference.workFolder=f.temporary.path();
+        reference.sourceFrames=sourceFrames;
+        reference.outputRate=reading.rate;
+        // The endpoint is independent. Keep the ordinary earlier adaptive chord.
+        indexed.back().outputFrame=static_cast<std::uint64_t>(reading.end);
+        reference.anchors=std::move(indexed);
+        reference.mode=audio::WarpMode::RePitch;
+        reference.formantScale=std::exp2(1./12);
+        const auto prepared=audio::prepareWarp(reference);
+        if(!prepared)throw std::runtime_error(prepared.detail);
+        audio::WavReader wav(prepared.prepared->file);
+        std::array<float,8> expected{};
+        wav.seek(static_cast<std::uint64_t>(reading.end-4));
+        if(wav.read(expected.data(),4)!=4)throw std::runtime_error("read independent relative PCM tail");
+
+        SessionSpec spec{2,static_cast<double>(reading.rate),64};
+        f.session.graph().setFadeFrames(0);
+        if(!f.session.load(*f.store,{},spec))throw std::runtime_error(f.session.error());
+        f.session.transport().locate(start+reading.end-4);
+        f.session.transport().play();
+        const auto heard=f.render(8,Precision::Float32);
+        std::printf("Relative Warp %u Hz curve %d, skipped %lld: anchor %llu duration %lld expected %lld; exclusive %+.7f/%+.7f\n",
+                    static_cast<unsigned>(reading.rate),reading.curve,static_cast<long long>(reading.skip),
+                    static_cast<unsigned long long>(anchor),static_cast<long long>(end),static_cast<long long>(reading.end),
+                    heard[8],heard[9]);
+        check(f.session.beginRender().sampleAtTick(origin)==start && expected[6]>.1f && expected[7]<-.1f &&
+                  std::equal(expected.begin(),expected.end(),heard.begin()) &&
+                  std::all_of(heard.begin()+8,heard.end(),[](double x){return x==0;}) &&
+                  f.session.problems().empty() && f.session.clips()->underrunSamples()==0,
+              "reopened Warp keeps exact signed PCM before its locally integrated exclusive end");
+    }
+}
+
 void sourceRelativeHalfFrame() {
     steppedPreparedWarpProjection();
     struct Case { std::uint32_t rate; std::int64_t bpm,origin,tick,offset; };
@@ -4147,6 +4259,7 @@ int main(int argc,char** argv) {
         else if(argc==3 && std::string_view(argv[1])=="--saved-reverse-affine-cold-time")timeSavedReverseAffineAudition(argv[2]);
         else if(argc==2 && std::string_view(argv[1])=="--long-warp-speed-only")longWarpResponse();
         else if(argc==2 && std::string_view(argv[1])=="--zero-origin-bezier-only")zeroOriginBezierEndpoint();
+        else if(argc==2 && std::string_view(argv[1])=="--ramp-relative-origin-only")relativeWarpAfterLongLead();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-prepared-only")steppedPreparedWarpProjection();
         else if(argc==2 && std::string_view(argv[1])=="--source-revision-only")sameMtimeSourceInvalidatesRetainedWarp();
         else if(argc==2 && std::string_view(argv[1])=="--redundant-tempo-only")redundantTempoWarpBoundary();
@@ -4221,7 +4334,7 @@ int main(int argc,char** argv) {
         else {
             modesAndLoops();longWarpResponse();longWarpResponse(true);
             sharedBeatsOnsets();sourceRatesAndTempoBoundary();
-            redundantTempoWarpBoundary();sourceRelativeHalfFrame();zeroOriginBezierEndpoint();nativeEndAtHeldHalfFrame();
+            redundantTempoWarpBoundary();sourceRelativeHalfFrame();zeroOriginBezierEndpoint();relativeWarpAfterLongLead();nativeEndAtHeldHalfFrame();
             nativeEndAfterIntegralTempoStep(SteppedNativeEnd::Crop);
             for (const auto precision : {Precision::Float32,Precision::Float64}) {
                 nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseCrop,precision);

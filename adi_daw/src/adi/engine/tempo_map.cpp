@@ -760,6 +760,24 @@ std::optional<std::int64_t> WarpArrangementClock::exactSampleDistance(std::int64
     return whole - (difference > denominator-difference ? 1 : 0);
 }
 
+std::optional<std::int64_t> WarpArrangementClock::nearestRampSampleDistance(std::int64_t first,
+                                                                             std::int64_t last) const noexcept {
+    if (first < 0 || last < first) return std::nullopt;
+    const auto& segment = segmentAtExactTick(first);
+    if (last > segment.right.posTicks || !isRamp(segment.left,segment.right)) return std::nullopt;
+    const auto span = spanFor(segment.left,segment.right);
+    if (span.firstTick < 0 || first < span.firstTick || last > span.lastTick) return std::nullopt;
+
+    // Preserve the authored curve but remove the song's elapsed prefix before
+    // projecting either end of this window into floating point.
+    auto left = segment.left;
+    left.posTicks = first-span.firstTick;
+    left.rampSpan = TempoRampSpan{0,span.lastTick-span.firstTick,span.firstBpm,span.lastBpm};
+    const auto frames = rampSeconds(left,segment.right,static_cast<long double>(last-span.firstTick))*sampleRate_;
+    if (!(frames >= 0 && frames <= fixedSampleLimit)) return std::nullopt;
+    return static_cast<std::int64_t>(std::llround(frames));
+}
+
 double WarpArrangementClock::frameAtTick(double tick) const noexcept {
     if (tick < 0) return tick * framesPerTickAt(0);
     const auto& segment = segmentAtTick(tick);
