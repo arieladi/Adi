@@ -4591,22 +4591,23 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
         check(rows.size() == 7 && !rows[1].folderOpen, "SC-147: a click on a folder's name does not open it");
         browser.list.selectRow(1);
         check(browser.list.getSelectedRow() == 1, "SC-147: a folder is a row the keyboard can select");
-        check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)) && rows[1].folderOpen &&
-                  browser.list.getSelectedRow() == 1,
+        check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)) && rows.size() > 1 &&
+                  rows[1].folderOpen && browser.list.getSelectedRow() == 1,
               "SC-147: Right opens the selected folder");
-        check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)) && browser.list.getSelectedRow() == 2 &&
-                  rows[2].device != nullptr,
+        check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)) &&
+                  browser.list.getSelectedRow() == 2 && rows.size() > 2 && rows[2].device != nullptr,
               "SC-147: Right on an open folder steps to its first device");
-        check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && browser.list.getSelectedRow() == 1 &&
-                  rows[1].folderOpen,
+        check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) &&
+                  browser.list.getSelectedRow() == 1 && rows.size() > 1 && rows[1].folderOpen,
               "SC-147: Left on a device steps to its folder");
-        check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && !rows[1].folderOpen &&
-                  rows.size() == 7,
+        check(browser.list.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && rows.size() == 7 &&
+                  !rows[1].folderOpen,
               "SC-147: Left closes the open folder");
         model->returnKeyPressed(1);
-        const bool enterOpens = rows[1].folderOpen;
+        const bool enterOpens = rows.size() > 1 && rows[1].folderOpen;
         model->listBoxItemDoubleClicked(1, pressAt(browser.list, {60.f, 28.f}));
-        check(enterOpens && !rows[1].folderOpen, "SC-147: Enter and a double-click open and close a folder too");
+        check(enterOpens && rows.size() > 1 && !rows[1].folderOpen,
+              "SC-147: Enter and a double-click open and close a folder too");
         check(model->getNameForRow(1).endsWith(", collapsed"), "SC-147: a folder says whether it is open");
         browser.search.setText("reverb", false);
         browser.search.onTextChange();
@@ -9648,6 +9649,8 @@ void browserMissingPlace(AppCommands &commands, const std::filesystem::path &dir
     const auto kick = std::ranges::find(browser.listing().files, user / "Kick.wav", &LibraryFile::path);
     check(kick != browser.listing().files.end() && kick->size == 4 && kick->modifiedNs > 0,
           "SC-138: an indexed file carries the index's size and modified time");
+    if (goneRow < 0 || hereRow < 0 || userRow < 0)
+        return;
 
     // Drawn dim: the brightest pixel of the gone Place's name is darker than a present Place's.
     const auto brightest = [&](int row) {
@@ -9711,9 +9714,11 @@ void browserMissingPlace(AppCommands &commands, const std::filesystem::path &dir
           "SC-142: the located folder takes the gone one's place in the list");
     publish();
     const int again = rowNamed("Gone");
-    check(again == goneRow && !entry(again).missing, "SC-142: the located Place returns in its row, no longer dim");
-    browser.choose(again);
-    check(browser.shown().size() == 1 && browser.shown().front()->path == moved / "Moved.wav",
+    check(again >= 0 && again == goneRow && !entry(again).missing,
+          "SC-142: the located Place returns in its row, no longer dim");
+    if (again >= 0)
+        browser.choose(again);
+    check(again >= 0 && browser.shown().size() == 1 && browser.shown().front()->path == moved / "Moved.wav",
           "SC-142: the located Place lists the folder's files");
     const auto unchanged = relocateContentFolder(stored, moved, base / "No Such Folder");
     settings::Value both = settings::Value::array();
@@ -9921,7 +9926,7 @@ void browserColumns(const std::filesystem::path &dir) {
         check(colours.size() > 1, "SC-138: the Size column's title is drawn in its header");
     }
     const auto *folder = folderRow();
-    check(rowOf(smallSample) && rowOf(tune) && folder &&
+    check(rowOf(big) && rowOf(smallSample) && rowOf(tune) && folder &&
               browser.columnText(*rowOf(smallSample), Column::Size) == juce::File::descriptionOfSizeInBytes(10) &&
               browser.columnText(*rowOf(big), Column::Kind) == "WAV" &&
               browser.columnText(*rowOf(smallSample), Column::Kind) == "AIF" &&
@@ -9950,7 +9955,7 @@ void browserColumns(const std::filesystem::path &dir) {
     check(invoke("Date Modified") && !browser.columnShown(Column::DateModified) &&
               browser.sortColumn() == Column::Name && kept(settings::kBrowserColumnsKey).get<std::string>() == "size",
           "SC-138: hiding the sorted column returns the list to its order by name");
-    check(invoke("Show File Extensions") && !browser.showExtensions() &&
+    check(invoke("Show File Extensions") && !browser.showExtensions() && rowOf(big) &&
               browser.columnText(*rowOf(big), Column::Name) == "Big" &&
               !kept(settings::kBrowserShowExtensionsKey).get<bool>(),
           "SC-138: the extensions are hidden from the names, and that is kept");
