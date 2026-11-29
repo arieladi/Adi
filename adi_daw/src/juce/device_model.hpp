@@ -473,6 +473,12 @@ public:
     virtual bool loadState(const std::string&, const std::vector<std::uint8_t>&) {
         return false;
     }
+    /// Message thread: the project's row for this role is gone (an Undo of the
+    /// edit that created it). A device that knows what it holds for the role
+    /// with no row -- an ADI built-in's own stream, such as the Sampler's zone
+    /// table (SC-483) -- returns to that and says so. Others keep what they
+    /// hold, as before: a plug-in's chunk has no such value.
+    virtual bool resetState(const std::string&) { return false; }
 
     /// Where this device's own parameter broadcasts go (ADR-0110, ADR-0124).
     /// Set by the glue on the message thread; read by whichever thread the

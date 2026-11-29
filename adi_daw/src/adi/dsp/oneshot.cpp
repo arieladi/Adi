@@ -507,16 +507,112 @@ double OneShot::Filter::runMorph(double x, double g, double r, double d, const d
     // high, notch v2 + high (run()'s high + v2: the same sum).
     return w[0] * v2 + w[1] * v1 + w[2] * high;
 }
-double OneShot::read(const Sample &s, double position, int channel) const noexcept {
+double OneShot::sloped(double t, double slope) noexcept {
+    if (slope == 0) {
+        return t;
+    }
+    // expm1 keeps the small slopes exact; the two minus signs cancel.
+    const double k = kSlopeCurve * slope;
+    return std::expm1(-k * t) / std::expm1(-k);
+}
+double OneShot::shaped(Shape shape, double x, double drive) noexcept {
+    const double y = drive * x;
+    switch (shape) {
+    case Shape::Soft:
+        return std::tanh(y);
+    case Shape::Hard:
+        return std::clamp(y, -1., 1.);
+    case Shape::Sine:
+        return std::sin(y * pi * .5);
+    case Shape::FourBit:
+        return std::round(std::clamp(y, -1., 1.) * 8) / 8;
+    default:
+        return x;
+    }
+}
+double OneShot::EnvelopeState::advance(const Envelope &e, bool released, double rate,
+                                       double quarterStep) noexcept {
+    // SC-483, Live's Loop modes (EnvelopeLoop). With None every line below
+    // is the envelope as it was before them.
+    const bool trigger = e.loop == EnvelopeLoop::Trigger;
+    const bool held = stage < 3 || stage == 5;
+    if (released && !trigger && held) {
+        stage = 3;
+        from = level;
+        phase = 0;
+    } else if (held && (e.loop == EnvelopeLoop::Beat || e.loop == EnvelopeLoop::Sync)) {
+        const double repeat = std::max(1e-3, e.repeat);
+        if (std::isnan(next)) {
+            next = (std::floor(beat / repeat) + 1) * repeat;
+        }
+        if (beat >= next) {
+            // A repeat: back to the initial level over the loop time, then the attack.
+            next = (std::floor(beat / repeat) + 1) * repeat;
+            stage = 5;
+            from = level;
+            phase = 0;
+        }
+        beat += quarterStep;
+    }
+    if (stage == 2) {
+        if (!trigger && e.loop != EnvelopeLoop::Loop) {
+            return level = e.sustain;
+        }
+        // Trigger: on to the release; Loop: back to the initial level.
+        stage = trigger ? 3 : 5;
+        from = level = e.sustain;
+        phase = 0;
+    }
+    if (stage == 4) {
+        return level = e.end;
+    }
+    const double target = stage == 0 ? e.peak : stage == 1 ? e.sustain : stage == 5 ? e.initial : e.end;
+    const double ms = stage == 0 ? e.attack : stage == 1 ? e.decay : stage == 5 ? e.loopTime : e.release;
+    const double slope = stage == 0 ? e.attackSlope : stage == 1 ? e.decaySlope : stage == 5 ? 0. : e.releaseSlope;
+    level = from + (target - from) * sloped(phase, slope);
+    phase += 1 / std::max(1., rate * ms * .001);
+    if (phase >= 1) {
+        from = target;
+        phase = 0;
+        stage = stage == 0 ? 1 : stage == 1 ? 2 : stage == 5 ? 0 : 4;
+    }
+    return level;
+}
+void OneShot::startEnvelope(EnvelopeState &state, const Envelope &e, int frame) const noexcept {
+    state = {};
+    state.level = state.from = e.initial;
+    // Sync counts in the song's quarter notes from this note's frame (the
+    // transport is the block's start, and an event's frame counts from it:
+    // NodeIo); Beat, and Sync while the song is stopped, from the note-on.
+    if (e.loop == EnvelopeLoop::Sync && !std::isnan(songQuarters_)) {
+        state.beat = songQuarters_ + static_cast<double>(frame) * quarterStep_;
+    }
+}
+double OneShot::cubic(const Sample &s, std::size_t a, std::size_t ch, double t) noexcept {
+    // Catmull-Rom through the frames a - 1 .. a + 2, the edges repeated: it
+    // passes through every frame and draws any quadratic exactly.
+    const std::size_t last = s.frames() - 1, stride = static_cast<std::size_t>(s.channels);
+    const double before = s.data[(a > 0 ? a - 1 : 0) * stride + ch], x0 = s.data[a * stride + ch],
+                 x1 = s.data[std::min(a + 1, last) * stride + ch],
+                 x2 = s.data[std::min(a + 2, last) * stride + ch];
+    const double c1 = .5 * (x1 - before), c2 = before - 2.5 * x0 + 2 * x1 - .5 * x2,
+                 c3 = .5 * (x2 - before) + 1.5 * (x0 - x1);
+    return ((c3 * t + c2) * t + c1) * t + x0;
+}
+double OneShot::read(const Sample &s, double position, int channel, int quality) const noexcept {
     position = std::clamp(position, 0., static_cast<double>(s.frames() - 1));
     const auto a = static_cast<std::size_t>(position);
     const auto b = std::min(a + 1, s.frames() - 1);
     const auto ch = static_cast<std::size_t>(std::min(channel, s.channels - 1)),
                stride = static_cast<std::size_t>(s.channels);
     const double x = s.data[a * stride + ch];
+    if (quality == 0)
+        return x;
+    if (quality == 2)
+        return cubic(s, a, ch, position - static_cast<double>(a));
     return x + (s.data[b * stride + ch] - x) * (position - static_cast<double>(a));
 }
-void OneShot::readBoth(const Sample &s, double position, double *x) const noexcept {
+void OneShot::readBoth(const Sample &s, double position, double *x, int quality) const noexcept {
     // read() for channels 0 and 1 at one position: the same arithmetic, the
     // position's clamp and index taken once.
     position = std::clamp(position, 0., static_cast<double>(s.frames() - 1));
@@ -527,12 +623,20 @@ void OneShot::readBoth(const Sample &s, double position, double *x) const noexce
     for (int c = 0; c < 2; ++c) {
         const auto ch = static_cast<std::size_t>(std::min(c, s.channels - 1));
         const double y = s.data[a * stride + ch];
-        x[c] = y + (s.data[b * stride + ch] - y) * t;
+        if (quality == 0)
+            x[c] = y;
+        else if (quality == 2)
+            x[c] = cubic(s, a, ch, t);
+        else
+            x[c] = y + (s.data[b * stride + ch] - y) * t;
     }
 }
-void OneShot::queueNoteGain(double gain) noexcept {
-    if (noteGainCount_ == noteGains_.size() || !std::isfinite(gain)) return;
-    noteGains_[(noteGainHead_ + noteGainCount_) % noteGains_.size()] = std::max(0., gain);
+void OneShot::queueNoteGain(double gain, bool reverse, double cents, double pan, bool partner) noexcept {
+    if (noteGainCount_ == noteGains_.size() || !std::isfinite(gain) || !std::isfinite(cents) ||
+        !std::isfinite(pan))
+        return;
+    noteGains_[(noteGainHead_ + noteGainCount_) % noteGains_.size()] = {
+        std::max(0., gain), reverse, std::clamp(cents, -100., 100.), std::clamp(pan, -1., 1.), partner};
     ++noteGainCount_;
 }
 
@@ -625,9 +729,11 @@ void OneShot::noteOn(const engine::Event &e, const Sample &s,
     }
     const bool mono = mode == 1 || (mode == 2 && p[SlicePlayback] != 1) || glide == 1;
     const int count = mono ? 1 : static_cast<int>(p[Voices]);
+    // SC-483: the second voice of a Spread pair does not retrigger the first.
+    const bool partner = noteGainCount_ > 0 && noteGains_[noteGainHead_].partner;
     Voice *selected = nullptr;
     for (int i = 0; i < 32; ++i)
-        if (i >= count || (p[Retrigger] > 0 && voices_[static_cast<std::size_t>(i)].key == e.dim))
+        if (i >= count || (p[Retrigger] > 0 && !partner && voices_[static_cast<std::size_t>(i)].key == e.dim))
             voices_[static_cast<std::size_t>(i)].active = false;
     for (int i = 0; i < count; ++i)
         if (!voices_[static_cast<std::size_t>(i)].active) {
@@ -647,8 +753,12 @@ void OneShot::noteOn(const engine::Event &e, const Sample &s,
     v.age = ++age_;
     v.velocity = std::clamp(e.value, 0., 1.);
     v.gain = 1;
+    bool reverse = false;
     if (noteGainCount_ > 0) {
-        v.gain = noteGains_[noteGainHead_];
+        v.gain = noteGains_[noteGainHead_].gain;
+        reverse = noteGains_[noteGainHead_].reverse;
+        v.spreadCents = noteGains_[noteGainHead_].cents;
+        v.pan = noteGains_[noteGainHead_].pan;
         noteGainHead_ = (noteGainHead_ + 1) % noteGains_.size();
         --noteGainCount_;
     }
@@ -673,21 +783,49 @@ void OneShot::noteOn(const engine::Event &e, const Sample &s,
     v.begin = begin;
     v.end = end;
     v.loop = v.end - (v.end - v.begin) * p[LoopLength] / 100.;
+    const auto snap = [&](double x) {
+        auto it = std::lower_bound(s.zeros.begin(), s.zeros.end(), static_cast<std::size_t>(x));
+        if (it == s.zeros.end())
+            return x;
+        return static_cast<double>(*it);
+    };
     if (p[Snap] > 0) {
-        auto snap = [&](double x) {
-            auto it = std::lower_bound(s.zeros.begin(), s.zeros.end(), static_cast<std::size_t>(x));
-            if (it == s.zeros.end())
-                return x;
-            return static_cast<double>(*it);
-        };
         v.begin = snap(v.begin);
         v.loop = snap(v.loop);
         v.end = std::min(frames, snap(v.end));
     }
     v.end = std::max(v.begin + 1, v.end);
     v.loop = std::clamp(v.loop, v.begin, v.end - 1);
+    // SC-483: the Sampler's own loop points. With a fresh Travel the sustain
+    // loop ends where the region does, as it always did.
+    v.loopEnd = v.end;
+    if (travel_.loopEnd >= 0)
+        v.loopEnd = std::clamp(frames * travel_.loopEnd, v.loop + 1, v.end);
+    v.releaseLoop = std::clamp(frames * travel_.releaseLoop, v.begin, v.end - 1);
+    if (p[Snap] > 0) {
+        // The Sampler's own loop points snap as the others do (a fresh Travel
+        // has none: its loop ends at the snapped end).
+        if (travel_.loopEnd >= 0)
+            v.loopEnd = std::clamp(snap(v.loopEnd), v.loop + 1, v.end);
+        v.releaseLoop = std::clamp(snap(v.releaseLoop), v.begin, v.end - 1);
+    }
+    if (reverse) {
+        // Played from the end: position p reads the frame begin + end - 1 - p,
+        // and the sustain loop is the same stretch of the sample, entered
+        // from above. The release loop stays the last stretch the voice
+        // reaches, now the sample's first frames (Live's manual does not say).
+        v.reversed = true;
+        v.mirror = v.begin + v.end - 1;
+        const double low = v.begin + v.end - v.loopEnd, high = v.begin + v.end - v.loop;
+        v.loop = low;
+        v.loopEnd = high;
+    }
     v.position = v.begin;
     v.position2 = v.begin;
+    // SC-483: the envelopes start from their initial levels.
+    startEnvelope(v.pitchEnvelope, travel_.pitch, e.frame);
+    startEnvelope(v.filterEnvelope, travel_.filter, e.frame);
+    startEnvelope(v.auxEnvelope, travel_.aux, e.frame);
 }
 void OneShot::rememberMidiControl(MidiChannels &channels, const engine::Event &e) noexcept {
     if (e.channel >= channels.size() || !std::isfinite(e.value))
@@ -723,7 +861,7 @@ void OneShot::releaseVoice(Voice &v, const std::array<double, Count> &p) noexcep
     if (static_cast<int>(p[PitchEnvLoopMode]) != LoopTrigger || v.pitchEnv.stage == 3)
         v.pitchEnv.release(rate_ * p[PitchEnvRelease] * .001);
 }
-void OneShot::Envelope::run(double attackSamples, double decaySamples, double sustain) noexcept {
+void OneShot::ModEnvelope::run(double attackSamples, double decaySamples, double sustain) noexcept {
     // The amp envelope's arithmetic: a step, then the value is the sample's.
     if (stage == 0) {
         value = std::min(1., value + 1 / std::max(1., attackSamples));
@@ -739,11 +877,11 @@ void OneShot::Envelope::run(double attackSamples, double decaySamples, double su
         value = std::max(0., value - releaseStep);
     }
 }
-void OneShot::Envelope::release(double releaseSamples) noexcept {
+void OneShot::ModEnvelope::release(double releaseSamples) noexcept {
     stage = 3;
     releaseStep = value / std::max(1., releaseSamples);
 }
-void OneShot::Envelope::runLooped(double attackSamples, double decaySamples, double sustain,
+void OneShot::ModEnvelope::runLooped(double attackSamples, double decaySamples, double sustain,
                                   int mode, double loopSamples, double releaseSamples,
                                   double repeat, double fromNote, double fromSong) noexcept {
     // The amp envelope's Loop laws (processSample), on this envelope's level.
@@ -923,7 +1061,11 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
     int feLoop = LoopNone, peLoop = LoopNone;
     double feLoopSamples = 1, peLoopSamples = 1, feRelease = 1, peRelease = 1, feRepeat = 1,
            peRepeat = 1;
+    const Travel travel = travel_;  // SC-483: this call's, for every voice
     // The cutoff moved by `octaves`: 0 is the knob's own cutoff (exp2(0) is 1).
+    // The caller sums the LFO's, OneShot's envelope, key and velocity, and
+    // last the Sampler's filter and Aux envelopes (SC-483) into `octaves`,
+    // in the order each chain summed them alone.
     const auto coefficients = [&](double octaves, double &g, double &q) {
         const double hz = std::clamp(p[Cutoff] * std::exp2(octaves), 5., rate_ * .45);
         g = std::tan(pi * hz / rate_);
@@ -959,7 +1101,8 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
         filterKeyAmount = p[FilterKey] / 100.;
         filterVelAmount = p[FilterVel] / 100. * kFilterVelocityOctaves;
         filterFixed = p[FilterOn] > 0 && p[LfoFilter] == 0 && !filterEnvHeard &&
-                      filterKeyAmount == 0 && filterVelAmount == 0;
+                      filterKeyAmount == 0 && filterVelAmount == 0 && !travel.filter.heard() &&
+                      !travel.auxReaches(AuxTo::Cutoff);
         lfoStep = lfoHz() / rate_;
         lfoAttack = rate_ * p[LfoAttack] * .001;
         lfoKeyAmount = p[LfoKey] / 100.;
@@ -1028,22 +1171,55 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                     // in the devices log for Simpler) and ends when the release
                     // reaches zero, not at the loop's end with a click.
                     const bool looping = classic && p[LoopOn] > 0 && (v.held || v.stage == 3);
+                    // SC-483 (the Sampler's layers; a fresh Travel changes
+                    // nothing here): after note-off a voice may leave its
+                    // sustain loop for the rest of the sample.
+                    if (looping && v.stage == 3 && travel.release != 0 && !v.tail) {
+                        v.tail = true;
+                        v.backward = false;
+                        v.backward2 = false;
+                    }
+                    const bool sustainLoop = looping && !v.tail;
+                    const bool tailLoop = looping && v.tail && travel.release >= 2;
+                    // The loop the voice is in, if it is in one: from..to.
+                    const double from = sustainLoop ? v.loop : v.releaseLoop;
+                    const double to = sustainLoop ? v.loopEnd : v.end;
+                    const double fadePercent = sustainLoop ? p[Fade] : travel.releaseFade * 100;
+                    const bool turns = sustainLoop ? travel.pingPong : travel.release == 3;
+                    // One read position through the loop it is in: false when
+                    // it has run past the end with no loop to hold it (it is
+                    // left there). A fresh Travel's loop is OneShot's own.
+                    const auto travelOn = [&](double &at, bool &back) {
+                        if (back && !(sustainLoop || tailLoop))
+                            back = false;
+                        if (back) {
+                            if (at <= from) {
+                                at = std::min(from + (from - at), to);
+                                back = false;
+                            }
+                            return true;
+                        }
+                        if (at < to)
+                            return true;
+                        if (!(sustainLoop || tailLoop))
+                            return false;
+                        if (turns) {
+                            at = std::max(to - (at - to), from);
+                            back = true;
+                        } else {
+                            const double overlap = (to - from) * fadePercent / 200.;
+                            at = from + overlap + std::fmod(at - to, to - from - overlap);
+                        }
+                        return true;
+                    };
                     // SC-482 Spread: each of the note's two voices loops on
                     // its own; out of the loop, the note ends when both have.
                     const bool spreading = spreadAmount > 0;
-                    if (v.position >= v.end || (spreading && v.position2 >= v.end)) {
-                        if (looping) {
-                            const double overlap = (v.end - v.loop) * p[Fade] / 200.;
-                            if (v.position >= v.end)
-                                v.position = v.loop + overlap +
-                                             std::fmod(v.position - v.end, v.end - v.loop - overlap);
-                            if (spreading && v.position2 >= v.end)
-                                v.position2 = v.loop + overlap +
-                                              std::fmod(v.position2 - v.end, v.end - v.loop - overlap);
-                        } else if (!spreading || (v.position >= v.end && v.position2 >= v.end)) {
-                            v.active = false;
-                            break;
-                        }
+                    const bool first = travelOn(v.position, v.backward);
+                    const bool second = spreading && travelOn(v.position2, v.backward2);
+                    if (!first && !second) {
+                        v.active = false;
+                        break;
                     }
                     if (v.stage == 3) {
                         v.env = std::max(0., v.env - v.releaseStep);
@@ -1140,8 +1316,55 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                         }
                     }
                     const auto &midi = midiChannels_[v.channel];
-                    double pitch = (p[Mode] == 2 ? 0 : v.key - rootKey_) + p[Transpose] +
-                                   p[Detune] / 100. + v.tuning + midi.bend + lfo * p[LfoPitch] * midi.modulation;
+                    // SC-483: a loop's own Detune, while the voice is inside
+                    // that loop; the instrument's Detune; a Spread voice's own
+                    // (a fresh Travel and ticket add 0, which changes no pitch).
+                    const double loopCents = (sustainLoop || tailLoop) && v.position >= from
+                                                 ? (sustainLoop ? travel.loopCents : travel.releaseCents)
+                                                 : 0.;
+                    // SC-483: the pitch and filter envelopes, in semitones (0 unheard).
+                    const bool released = v.stage == 3;
+                    const double pitchEnvelope =
+                        travel.pitch.heard()
+                            ? travel.pitch.amount * v.pitchEnvelope.advance(travel.pitch, released, rate_, quarterStep_)
+                            : 0.;
+                    const double filterEnvelope =
+                        travel.filter.heard()
+                            ? travel.filter.amount * v.filterEnvelope.advance(travel.filter, released, rate_, quarterStep_)
+                            : 0.;
+                    // SC-483: the Aux envelope's two destinations (nothing
+                    // moves while it is unheard: + 0 and * 1 are exact).
+                    double auxPitch = 0, auxOctaves = 0, auxGain = 1, auxPan = 0;
+                    if (travel.aux.heard()) {
+                        const double auxLevel = v.auxEnvelope.advance(travel.aux, released, rate_, quarterStep_);
+                        for (std::size_t route = 0; route < 2; ++route) {
+                            const double by = travel.auxBy[route];
+                            switch (static_cast<AuxTo>(travel.auxTo[route])) {
+                            case AuxTo::Pitch:
+                                auxPitch += kAuxPitch * by * auxLevel;
+                                break;
+                            case AuxTo::Cutoff:
+                                auxOctaves += kAuxOctaves * by * auxLevel;
+                                break;
+                            case AuxTo::Volume:
+                                auxGain *= by >= 0 ? 1 - by * (1 - auxLevel) : 1 + by * auxLevel;
+                                break;
+                            case AuxTo::Pan:
+                                auxPan += by * auxLevel;
+                                break;
+                            default:
+                                break;
+                            }
+                        }
+                    }
+                    // SC-483: a Sampler zone's Scale times the keys from the
+                    // root (a fresh Travel's 1 changes nothing).
+                    double pitch = (p[Mode] == 2 ? 0. : (v.key - rootKey_) * travel.keyScale) + p[Transpose] +
+                                   p[Detune] / 100. + v.tuning + midi.bend + lfo * p[LfoPitch] * midi.modulation +
+                                   (loopCents + travel.cents + v.spreadCents) / 100. + pitchEnvelope + auxPitch;
+                    // SC-482: OneShot's own pitch envelope and Glide, after the
+                    // Sampler's terms (each + 0 when unheard, so either chain
+                    // alone plays its own pitch, bit for bit).
                     if (pitchEnvHeard)
                         pitch += v.pitchEnv.value * p[PitchEnvAmount];
                     if (v.glide != 0) {
@@ -1162,23 +1385,31 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                     }
                     const double increment = v.increment;
                     double amplitude = v.gain * v.env * (1 - velocityAmount + velocityAmount * v.velocity) *
-                                       level * (1 - p[LfoVolume] / 200. * midi.modulation * (1 - lfo));
+                                       level * (1 - p[LfoVolume] / 200. * midi.modulation * (1 - lfo)) * auxGain;
                     const double fadeOutSamples = std::max(1., rate_ * p[FadeOut] * .001);
                     if (!classic && !spreading)
                         amplitude *= std::min(1., (v.end - v.position) / increment / fadeOutSamples);
-                    const double fade = looping ? (v.end - v.loop) * p[Fade] / 200. : 0;
+                    // The loop's crossfade near its end (SC-483: the loop the
+                    // voice is in; OneShot's sustain loop with a fresh Travel).
+                    const double fade =
+                        (sustainLoop || tailLoop) && !turns ? (to - from) * fadePercent / 200. : 0;
+                    // SC-482 / SC-483: linear when Constant-power is off or the
+                    // Sampler's zone says so; constant power (cos, sin) else.
+                    const bool linear = linearFade || travel.linearFade;
                     // The sample under a read position, both channels, through
-                    // the loop's crossfade near its end.
+                    // the loop's crossfade (a reversed voice reads mirrored).
                     const auto source = [&](double position, double *x) {
-                        readBoth(*s, position, x);
-                        if (fade > 0 && position > v.end - fade) {
-                            const auto t = (position - (v.end - fade)) / fade;
-                            // SC-482: constant power (cos, sin) or linear.
-                            const double out = linearFade ? 1 - t : std::cos(t * pi * .5),
-                                         in = linearFade ? t : std::sin(t * pi * .5);
+                        readBoth(*s, v.reversed ? v.mirror - position : position, x, travel.interpolation);
+                        if (fade > 0 && position > to - fade) {
+                            const auto t = (position - (to - fade)) / fade;
+                            const double entering = from + position - (to - fade);
+                            const double out = linear ? 1 - t : std::cos(t * pi * .5),
+                                         in = linear ? t : std::sin(t * pi * .5);
                             for (int c = 0; c < 2; ++c)
                                 x[c] = x[c] * out +
-                                       read(*s, v.loop + position - (v.end - fade), c) * in;
+                                       read(*s, v.reversed ? v.mirror - entering : entering, c,
+                                            travel.interpolation) *
+                                           in;
                         }
                     };
                     // The filter's coefficients: the block's, or this voice's
@@ -1192,6 +1423,8 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                             octaves += (p[Mode] == 2 ? 0 : v.key - rootKey_) / 12. * filterKeyAmount;
                         if (filterVelAmount != 0)
                             octaves += v.velocity * filterVelAmount;
+                        // SC-483: the Sampler's filter and Aux envelopes (+ 0 unheard).
+                        octaves += filterEnvelope / 12 + auxOctaves;
                         if (!(octaves == v.cutoffSeen)) {
                             double q = 0;
                             v.cutoffSeen = octaves;
@@ -1228,6 +1461,9 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                     }
                     for (int c = 0; c < 2; ++c) {
                         double x = both[c];
+                        // SC-483: the Sampler's Shaper, before or after the filter.
+                        if (travel.shaper != Shape::Off && !travel.shaperAfterFilter)
+                            x = shaped(travel.shaper, x, travel.shaperDrive);
                         if (p[FilterOn] > 0 && morph) {
                             x = v.filters[c][0].runMorph(x, g, r, d, morphWeights, circuit, driveGain);
                             if (p[Slope] > 0)
@@ -1241,17 +1477,28 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                             if (p[Slope] > 0)
                                 x = v.filters[c][1].run(x, g, r, d, filterType);
                         }
-                        double pan = lfo * p[LfoPan] * midi.modulation / 100.;
+                        if (travel.shaper != Shape::Off && travel.shaperAfterFilter)
+                            x = shaped(travel.shaper, x, travel.shaperDrive);
+                        double pan = lfo * p[LfoPan] * midi.modulation / 100. + v.pan + auxPan;
                         if (p[Pan] != 0 || v.randomPan != 0)
                             pan += p[Pan] / 50. + v.randomPan;
                         // sqrt(1) is exactly 1: no pan, no square root.
                         acc[c][k] += x * amplitude *
                                      (pan == 0 ? 1. : std::sqrt(std::clamp(1 + (c == 0 ? -pan : pan), 0., 2.)));
                     }
-                    v.position += increment;
+                    if (v.backward)
+                        v.position -= increment;
+                    else
+                        v.position += increment;
                     // Without Spread the second voice rides with the first, so
                     // an amount raised mid-note splits them from where it is.
-                    v.position2 = spreading ? v.position2 + v.increment2 : v.position;
+                    if (!spreading) {
+                        v.position2 = v.position;
+                        v.backward2 = v.backward;
+                    } else if (v.backward2)
+                        v.position2 -= v.increment2;
+                    else
+                        v.position2 += v.increment2;
                     ++v.played;
                 }
             }

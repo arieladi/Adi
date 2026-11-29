@@ -4,9 +4,13 @@
 #include "adi/dsp/sampler.hpp"
 #include "adi/pd_builtins/oneshot_midi.hpp"
 #include "adi/engine/snapshot.hpp"
+#include "adi/engine/param_ops.hpp"
 #include "adi/pd_builtins/native_devices.hpp"
 #include "juce/builtin_samples.hpp"
 #include "adi/blob.hpp"
+#include "adi/media/blake3.hpp"
+#include "adi/media/media_ops.hpp"
+#include "adi/sampler_layers.hpp"
 #include <cstring>
 #include "temp_directory.hpp"
 #include "replace_operator_new.hpp"
@@ -29,7 +33,9 @@
 #include <exception>
 #include <new>
 #include <set>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -713,7 +719,10 @@ void hybridSession() {
 // and velocity, so a sample dropped into any slot plays at once, and two
 // dropped samples layer, as in Live's Sampler.
 #if ADI_WITH_PD
-double samplerPeak(const std::vector<std::int32_t>& slots,bool reload,double volumeDb=-12) {
+// SC-483: `zones` is a zone table committed as the device's "zones" state by
+// an ordinary op; `undone` takes that op back before the project is played.
+double samplerPeak(const std::vector<std::int32_t>& slots,bool reload,double volumeDb=-12,
+                   const std::vector<std::uint8_t>* zones=nullptr,bool undone=false) {
     Project project;auto& store=*project.store;auto& db=store.db();
     db.exec("INSERT INTO tracks(id,kind,name) VALUES(2,'midi','Keys')");
     const auto inserted=prepareBuiltinInsert(store,std::string(device::samplerUid),2);
@@ -741,6 +750,18 @@ double samplerPeak(const std::vector<std::int32_t>& slots,bool reload,double vol
         OpRequest volume;volume.opType="device.setParam";
         volume.payload={{"dev",inserted.deviceId},{"param","1"},{"norm",(volumeDb+36)/72}};
         check(OpJournal(store).commit(volume).ok,"the Sampler's Volume is set by an ordinary parameter op");
+    }
+    if(zones) {
+        const auto hash=media::blake3Bytes(std::as_bytes(std::span(*zones)));
+        SQLite::Statement blob(db,"INSERT OR IGNORE INTO state_blobs(hash_blake3,data,size_bytes) VALUES(?,?,?)");
+        blob.bind(1,hash.hex);blob.bind(2,zones->data(),static_cast<int>(zones->size()));
+        blob.bind(3,static_cast<std::int64_t>(zones->size()));blob.exec();
+        OpRequest shaped;shaped.opType="device.loadState";shaped.label="Edit Sampler zones";shaped.targetKind="device";shaped.targetId=inserted.deviceId;
+        shaped.payload={{"dev",inserted.deviceId},{"role",std::string(device::samplerZonesRole)},{"hash",hash.hex},{"hint","adi.sampler.zones.cbor.v1"}};
+        check(hash && OpJournal(store).commit(shaped).ok,"the zone table is stored by an ordinary state op");
+        if(undone) {
+            check(History(store).undo().ok,"one Undo takes the zone edit back");
+        }
     }
     db.exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(5,2,'midi',0,23063040)");
     {
@@ -786,9 +807,366 @@ double samplerPeak(const std::vector<std::int32_t>& slots,bool reload,double vol
                 peak=std::max(peak,v);
             }
         }
-        check(slots.empty() || (firstSound>=0 && firstSound<256),"the MIDI clip's note sounds at once");
+        check(slots.empty() || zones!=nullptr || (firstSound>=0 && firstSound<256),"the MIDI clip's note sounds at once");
     }
     return peak;
+}
+// SC-483: a Sampler slot's saved state, written by hand as the host writes it
+// (a float backup of the source at its own rate).
+std::vector<std::uint8_t> samplerSlotState(std::int32_t slot,const std::vector<float>& interleaved,int channels,double rate) {
+    auto value=emptyBuiltinSample(samplerUid,slot);
+    value["empty"]=false;value["mediaHash"]=std::string(64,static_cast<char>('a'+slot%6));
+    value["sourceRate"]=rate;value["channels"]=channels;
+    std::vector<std::uint8_t> bytes(interleaved.size()*4);
+    for(std::size_t i=0;i<interleaved.size();++i) {
+        std::uint32_t bits=0;std::memcpy(&bits,&interleaved[i],sizeof bits);
+        for(unsigned byte=0;byte<4;++byte)bytes[i*4+byte]=static_cast<std::uint8_t>((bits>>(8*byte))&255u);
+    }
+    value["source_f32le"]=Payload::binary(std::move(bytes));
+    return Payload::to_cbor(value);
+}
+// SC-483: the hosted Sampler over typed events, 64 frames a block: both channels.
+std::array<std::vector<float>,2> samplerRender(DeviceInstance& sampler,std::span<const Event> input,int count) {
+    std::array<std::vector<float>,2> heard{std::vector<float>(static_cast<std::size_t>(count)),std::vector<float>(static_cast<std::size_t>(count))};
+    std::array<std::array<float,64>,2> output{};float* out[]={output[0].data(),output[1].data()};
+    for(int at=0;at<count;at+=64) {
+        std::array<Event,16> events{};std::int32_t n=0;
+        for(auto event:input)if(event.frame>=at && event.frame<at+64 && n<16) {
+            event.frame-=at;events[static_cast<std::size_t>(n++)]=event;
+        }
+        NodeIo io;io.out=out;io.channels=2;io.frames=std::min(64,count-at);io.events={events.data(),n};
+        allocations.store(0,std::memory_order_relaxed);counting=true;
+        {audio::CallbackScope callback;sampler.process(io);}
+        counting=false;
+        check(allocations.load(std::memory_order_relaxed)==0,"the hosted Sampler allocates nothing while it plays");
+        for(std::size_t c=0;c<2;++c)std::copy_n(output[c].begin(),io.frames,heard[c].begin()+at);
+    }
+    return heard;
+}
+// SC-483: a project saved before the Sampler grew (the build of 28 November
+// 2026: parameters 1 to 24, 32 sample slots and no other state) opens and
+// sounds as it did. The state is written as that build wrote it, every
+// parameter away from its default; the probes are that build's own output.
+void samplerSavedBefore() {
+    const std::array<double,24> real{-6,3,5,80,-9,40,4,1,1,0,1,2500,60,1,2,6,0,1,.5,30,40,1.5,60,20};
+    auto author=load("org.adidaw.builtin.sampler");
+    bool set=true;
+    for(std::size_t i=0;i<real.size();++i)set=author->setParam(std::to_string(i+1),ParamValue::withReal(0,real[i])) && set;
+    auto saved=Payload::from_cbor(author->saveState("state"));
+    for(const char* part:{"params","real","units"}) {
+        auto& object=saved.at(part);
+        for(auto it=object.begin();it!=object.end();) {
+            if(std::stoi(it.key())>24)it=object.erase(it);else ++it;
+        }
+    }
+    check(set && saved.at("params").size()==24,"the state of 28 November: 24 parameters and nothing else");
+    std::vector<float> mono(9600),stereo(2*8820);
+    for(std::size_t i=0;i<9600;++i) {
+        const double t=static_cast<double>(i)/48000;
+        mono[i]=static_cast<float>(.35*std::sin(2*3.141592653589793*220*t)+.2*std::sin(2*3.141592653589793*1760*t+.3)+
+                                   .1*static_cast<double>(i%97)/97-.05);
+    }
+    for(std::size_t i=0;i<8820;++i) {
+        const double t=static_cast<double>(i)/44100;
+        stereo[2*i]=static_cast<float>(.3*std::sin(2*3.141592653589793*330*t));
+        stereo[2*i+1]=static_cast<float>(.25*std::sin(2*3.141592653589793*495*t+1));
+    }
+    auto sampler=load("org.adidaw.builtin.sampler");
+    sampler->prepare(48000,64);
+    check(sampler->loadState("state",Payload::to_cbor(saved)) && sampler->loadState("sample:3",samplerSlotState(3,mono,1,48000)) &&
+          sampler->loadState("sample:7",samplerSlotState(7,stereo,2,44100)),"that project's state and its two samples load");
+    const std::array<Event,5> played{{{0,EventType::NoteOn,0,60,1,0,.9},{300,EventType::NoteOn,0,67,2,0,.5},
+        {1500,EventType::Controller,0,0,0,1,.5},{2000,EventType::NoteOff,0,60,1,0,0},{3500,EventType::NoteOff,0,67,2,0,0}}};
+    const auto heard=samplerRender(*sampler,played,4800);
+    constexpr std::array<std::size_t,12> frames{90,250,420,800,1400,1900,2050,2600,3300,3450,3700,4500};
+    std::array<double,26> probes{};
+    for(std::size_t i=0;i<frames.size();++i)for(std::size_t c=0;c<2;++c)probes[2*i+c]=static_cast<double>(heard[c][frames[i]]);
+    for(std::size_t c=0;c<2;++c)for(const float v:heard[c])probes[24+c]+=std::abs(static_cast<double>(v));
+    std::printf("METRIC Sampler, the state of 28 November:");
+    for(const double probe:probes)std::printf(" %.9g",probe);
+    std::printf("\n");
+    // The build of 28 November's own output (commit 84528d456, its voice engine
+    // untouched), printed by this test there: left and right at the twelve
+    // frames, then the sum of each channel's magnitudes.
+    constexpr std::array<double,26> before{-0.051183261,0.0700366497,0.0803205445,0.147935227,0.363915831,0.0757773072,
+        0.205181196,-0.0187439024,0.362917006,0.0700166225,0.454627156,0.337199152,0.0149431955,-0.127875209,
+        -0.0547002591,-0.0968506336,0.173784733,0.180861965,0.0746602491,0.0105240801,-0.137863502,-0.141326934,
+        -0.00354569964,-0.0105004665,691.380065,740.780633};
+    bool same=true;
+    for(std::size_t i=0;i<probes.size();++i)same=same && std::abs(probes[i]-before[i])<=1e-6*std::max(1.,std::abs(before[i]));
+    check(same,"a project saved on 28 November opens and sounds as it did: 26 probes of its render, within 1e-6");
+}
+// SC-483: the hosted Sampler takes its zone table as the state stream "zones",
+// plays by it, saves it, and a project keeps it through reopening and Undo.
+std::vector<std::uint8_t> samplerZoneTable(std::int32_t slot,Payload zone) {
+    zone["slot"]=slot;
+    const Payload table={{"version",1},{"zones",Payload::array({std::move(zone)})}};
+    return Payload::to_cbor(table);
+}
+void samplerZones() {
+    // A ramp: a frame of the output names the position the sample was read at.
+    std::vector<float> ramp(8192);
+    for(std::size_t i=0;i<ramp.size();++i)ramp[i]=static_cast<float>(i)/8192.f;
+    const auto plain=[&] {
+        auto sampler=load("org.adidaw.builtin.sampler");
+        sampler->prepare(48000,64);
+        // Volume 0 dB, the filter off, velocity at full depth: the sample's own values.
+        check(sampler->setParam("1",ParamValue::withReal(0,0)) && sampler->setParam("9",ParamValue::withReal(0,0)) &&
+              sampler->setParam("23",ParamValue::withReal(0,100)) && sampler->loadState("sample:3",samplerSlotState(3,ramp,1,48000)),
+              "a hosted Sampler with a ramp in slot 3");
+        return sampler;
+    };
+    const std::array<Event,1> c3{{{0,EventType::NoteOn,0,60,1,0,1}}};
+    const auto first=plain();
+    const auto fresh=first->saveState(std::string(device::samplerZonesRole));
+    check(!fresh.empty() && fresh.size()<64 && Payload::from_cbor(fresh).at("zones").empty(),
+          "a Sampler nobody shaped saves a small zone table that lists no slot");
+    check(std::abs(static_cast<double>(samplerRender(*first,c3,256)[0][100])-100./8192)<1e-7,"with a fresh zone C3 plays the sample at its own pitch");
+    const auto rooted=samplerZoneTable(3,{{"root",48},{"gain",-20.0},{"pan",-1.0}});
+    const auto shaped=plain();
+    check(shaped->loadState("zones",rooted),"the hosted Sampler takes a zone table");
+    shaped->pumpMainThread();
+    const auto heard=samplerRender(*shaped,c3,256);
+    check(std::abs(static_cast<double>(heard[0][100])-.1*std::sqrt(2.)*200/8192)<1e-6 && heard[1][100]==0,
+          "root key C2, -20 dB and hard left: C3 reads an octave up, a tenth as loud, on the left only");
+    const auto saved=shaped->saveState("zones");
+    const auto listed=Payload::from_cbor(saved);
+    check(listed.at("zones").size()==1 && listed.at("zones")[0].at("slot")==3 && listed.at("zones")[0].at("root")==48,
+          "it saves the table with the shaped slot");
+    const auto copy=plain();
+    check(copy->loadState("zones",saved) && copy->saveState("zones")==saved && samplerRender(*copy,c3,256)==heard,
+          "a second Sampler given that stream plays the same, sample for sample");
+    check(!copy->loadState("zones",{1,2,3}) && !copy->loadState("zones",samplerZoneTable(40,Payload::object())) &&
+          !copy->loadState("zones",samplerZoneTable(3,{{"key",std::array{80.,20.,0.,0.}}})) && copy->saveState("zones")==saved,
+          "a table that is not one, names slot 40 or holds an invalid range is refused, and the old table stays");
+    // Reverse is an ordinary parameter of the loaded instrument, off by default.
+    const auto backward=plain();
+    check(backward->getParam("25").real==0 && backward->getParam("26").real==1 && backward->setParam("25",ParamValue::withReal(0,1)),
+          "Reverse is parameter 25 and off; the loop fades are constant-power (26)");
+    check(std::abs(static_cast<double>(samplerRender(*backward,c3,256)[0][100])-8091./8192)<1e-7,
+          "with Reverse on the hosted Sampler plays the sample from its end");
+    // In a project: the note is C3 (key 60). A zone that ends at B2 leaves it
+    // silent, through reopening; Undo brings the sound back.
+    const double one=.5*std::pow(10.,-12./20);
+    // The stream's ranges are positions (low, high, where the rise ends, where
+    // the fall begins), as Live and PLAN DEV-02 write them: no fade is
+    // {low, high, low, high}. These were fade widths before that was settled.
+    const auto below=samplerZoneTable(5,{{"key",std::array{0.,59.,0.,59.}}});
+    const auto around=samplerZoneTable(5,{{"key",std::array{60.,60.,60.,60.}}});
+    check(samplerPeak({5},true,-12,&below)==0,"a zone that ends below the note keeps the slot silent, and again after reopening");
+    check(std::abs(samplerPeak({5},true,-12,&around)-one)<2e-3,"a zone around the note plays it, and again after reopening");
+    check(std::abs(samplerPeak({5},true,-12,&below,true)-one)<2e-3,"after Undo of the zone edit the project plays the note again");
+}
+// SC-483 (the zone model spec, its test 5): the first zone edit creates the
+// project's "zones" row and its Undo removes the row. The RUNNING Sampler then
+// plays its fresh table again at once, without the project being reopened:
+// the host gives a built-in's own role its fresh value when the row goes.
+void samplerFirstZoneEditUndo() {
+    std::vector<float> ramp(8192);
+    for(std::size_t i=0;i<ramp.size();++i)ramp[i]=static_cast<float>(i)/8192.f;
+    Project project;auto& store=*project.store;auto& db=store.db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(2,'midi','Keys')");
+    const auto inserted=prepareBuiltinInsert(store,std::string(device::samplerUid),2);
+    check(inserted.ok && commitBuiltinInsert(store,inserted).ok,"a Sampler is inserted for the first-edit test");
+    auto sampler=load("org.adidaw.builtin.sampler");
+    sampler->prepare(48000,64);
+    // Volume 0 dB, Release 1 ms, the filter off, velocity at full depth.
+    check(sampler->setParam("1",ParamValue::withReal(0,0)) && sampler->setParam("6",ParamValue::withReal(0,1)) &&
+          sampler->setParam("9",ParamValue::withReal(0,0)) && sampler->setParam("23",ParamValue::withReal(0,100)) &&
+          sampler->loadState("sample:3",samplerSlotState(3,ramp,1,48000)),"the running Sampler holds a ramp in slot 3");
+    ParamOps glue;
+    check(glue.attach(inserted.deviceId,*sampler),"the parameter and state glue attaches the running Sampler");
+    // C3 held for 128 frames: each render's voice has ended before the next.
+    const std::array<Event,2> c3{{{0,EventType::NoteOn,0,60,1,0,1},{128,EventType::NoteOff,0,60,1,0,0}}};
+    const auto fresh=sampler->saveState("zones");
+    const auto before=samplerRender(*sampler,c3,512);
+    const auto zones=samplerZoneTable(3,{{"root",48}});
+    const auto hash=media::blake3Bytes(std::as_bytes(std::span(zones)));
+    {
+        SQLite::Statement blob(db,"INSERT OR IGNORE INTO state_blobs(hash_blake3,data,size_bytes) VALUES(?,?,?)");
+        blob.bind(1,hash.hex);blob.bind(2,zones.data(),static_cast<int>(zones.size()));
+        blob.bind(3,static_cast<std::int64_t>(zones.size()));blob.exec();
+    }
+    OpRequest shaped;shaped.opType="device.loadState";shaped.label="Edit Sampler zones";shaped.targetKind="device";shaped.targetId=inserted.deviceId;
+    shaped.payload={{"dev",inserted.deviceId},{"role",std::string(device::samplerZonesRole)},{"hash",hash.hex},{"hint","adi.sampler.zones.cbor.v1"}};
+    check(OpJournal(store).commit(shaped).ok && db.execAndGet("SELECT count(*) FROM plugin_state WHERE stream_role='zones'").getInt()==1,
+          "the first zone edit creates the project's zones row");
+    check(glue.appliedState(store,shaped.payload,0),"the running Sampler takes the edited table");
+    sampler->pumpMainThread();
+    const auto edited=samplerRender(*sampler,c3,512);
+    check(std::abs(static_cast<double>(before[0][100])-100./8192)<1e-7 && std::abs(static_cast<double>(edited[0][100])-200./8192)<1e-7,
+          "before the edit C3 plays the ramp at its own pitch, after it an octave up (root C2)");
+    const auto logged=OpJournal(store).recent(1);
+    check(History(store).undo().ok && db.execAndGet("SELECT count(*) FROM plugin_state WHERE stream_role='zones'").getInt()==0,
+          "Undo removes the zones row");
+    for(const auto& op:logged)if(op.opType=="device.loadState" && op.inverse)(void)glue.appliedState(store,*op.inverse,1);
+    sampler->pumpMainThread();
+    const auto undone=samplerRender(*sampler,c3,512);
+    check(sampler->saveState("zones")==fresh && undone[0]==before[0] && undone[1]==before[1],
+          "after Undo the running Sampler holds the fresh table again and plays as before the edit, without reopening");
+}
+// SC-483, the layer list (parity rows 21 to 31) as functions over the zone
+// table: first the table alone, then each edit in a project as one batch that
+// the running Sampler takes and Undo takes back.
+void samplerLayerListTable() {
+    namespace layers=adi::sampler;
+    using layers::RangeKind;
+    using P=layers::Positions;
+    auto table=layers::withLayer(layers::freshTable(),{{"slot",1},{"root",48},{"future",7}});
+    table=layers::withLayer(std::move(table),{{"slot",3},{"root",64}});
+    table=layers::withLayer(std::move(table),{{"slot",2},{"root",60}});
+    table=layers::withLayer(std::move(table),{{"slot",4},{"root",60}});
+    check(table.at("zones").size()==4 && table.at("zones")[0].at("slot")==1 && table.at("zones")[3].at("slot")==4,
+          "the table lists its layers in slot order");
+    const std::array<std::int32_t,3> three{3,1,2};
+    const auto even=layers::distributeEvenly(table,three,RangeKind::Key);
+    check(layers::rangeOf(layers::layerOf(even,3),RangeKind::Key)==P{0,41,0,41} &&
+          layers::rangeOf(layers::layerOf(even,1),RangeKind::Key)==P{42,84,42,84} &&
+          layers::rangeOf(layers::layerOf(even,2),RangeKind::Key)==P{85,127,85,127} &&
+          layers::rangeOf(layers::layerOf(even,4),RangeKind::Key)==P{0,127,0,127},
+          "Distribute Ranges Equally: three layers share 0..127 in the order selected, without fades; slot 4 is untouched");
+    check(layers::layerOf(even,1).at("future")==7 && layers::layerOf(even,1).at("root")==48,
+          "a field the edit does not touch, and one a newer build wrote, stay");
+    const auto velocity=layers::distributeEvenly(table,three,RangeKind::Velocity);
+    check(layers::rangeOf(layers::layerOf(velocity,1),RangeKind::Velocity)==P{42,84,42,84} &&
+          layers::rangeOf(layers::layerOf(velocity,1),RangeKind::Key)==P{0,127,0,127},
+          "the velocity editor distributes velocity ranges and leaves the keys");
+    const std::array<std::int32_t,4> four{1,2,3,4};
+    const auto rooted=layers::distributeAroundRoots(table,four);
+    check(layers::rangeOf(layers::layerOf(rooted,1),RangeKind::Key)==P{0,54,0,54} &&
+          layers::rangeOf(layers::layerOf(rooted,2),RangeKind::Key)==P{55,62,55,62} &&
+          layers::rangeOf(layers::layerOf(rooted,4),RangeKind::Key)==P{55,62,55,62} &&
+          layers::rangeOf(layers::layerOf(rooted,3),RangeKind::Key)==P{63,127,63,127},
+          "Distribute Around Root Key: halfway between roots C2, C3 and E3, the lower layer takes an odd gap's middle key, one root one range");
+    check(layers::matchingRange(rooted,2,RangeKind::Key,four)==std::vector<std::int32_t>{2,4} &&
+          layers::matchingRange(rooted,2,RangeKind::Velocity,four)==std::vector<std::int32_t>{1,2,3,4},
+          "Select matching: the layers whose key range is slot 2's; every velocity range is the whole one");
+    const auto named=layers::renamed(table,2,"Low Piano");
+    check(layers::layerOf(named,2).at("name").get_ref<const std::string&>()=="Low Piano" && !layers::layerOf(layers::renamed(named,2,""),2).contains("name"),
+          "a layer takes a name of its own, and an empty name gives it back its file's");
+    const auto loud=layers::normalizedGain(table,1,{.5,.25});
+    const auto balanced=layers::normalizedPan(table,1,{.5,.25});
+    check(std::abs(layers::layerOf(loud,1).at("gain").get<double>()-20*std::log10(2.))<1e-12 &&
+          std::abs(layers::layerOf(balanced,1).at("pan").get<double>()-.6)<1e-12 &&
+          layers::normalizedGain(table,1,{0,0})==table,
+          "Normalize Volume lifts a peak of 0.5 by 6.02 dB; Normalize Pan sets 0.6 for peaks 0.5 and 0.25; a silent layer keeps its gain");
+    std::vector<float> stereo{.1f,-.4f,-.3f,.2f,.05f,.05f,.9f,.9f};
+    const auto peaks=layers::samplePeaks(Payload::from_cbor(samplerSlotState(5,stereo,2,48000)));
+    const auto firstHalf=layers::samplePeaks(Payload::from_cbor(samplerSlotState(5,stereo,2,48000)),0,.5);
+    check(std::abs(peaks[0]-.9)<1e-6 && std::abs(peaks[1]-.9)<1e-6 && std::abs(firstHalf[0]-.3)<1e-6 && std::abs(firstHalf[1]-.4)<1e-6 &&
+          layers::samplePeaks(emptyBuiltinSample(samplerUid,5))==std::array<double,2>{0,0},
+          "a sample's peaks per channel, over the whole of it or between its start and end; an empty slot peaks at 0");
+}
+void samplerLayerListProject() {
+    namespace layers=adi::sampler;
+    Project project;auto& store=*project.store;auto& db=store.db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(2,'midi','Keys')");
+    const auto inserted=prepareBuiltinInsert(store,std::string(device::samplerUid),2);
+    check(inserted.ok && commitBuiltinInsert(store,inserted).ok,"a Sampler is inserted for the layer list");
+    const auto dev=inserted.deviceId;
+    auto sampler=load("org.adidaw.builtin.sampler");
+    sampler->prepare(48000,64);
+    // Volume 0 dB, Release 1 ms, the filter off, velocity at full depth.
+    check(sampler->setParam("1",ParamValue::withReal(0,0)) && sampler->setParam("6",ParamValue::withReal(0,1)) &&
+          sampler->setParam("9",ParamValue::withReal(0,0)) && sampler->setParam("23",ParamValue::withReal(0,100)),
+          "the running Sampler at Volume 0 dB");
+    ParamOps glue;
+    check(glue.attach(dev,*sampler),"the parameter and state glue attaches the running Sampler");
+    // Every device.loadState of the last committed batch, in order, reaches
+    // the running Sampler. appliedState answers whether the device CHANGED (an
+    // opener's empty sample on an empty slot does not), so it is not checked:
+    // what the Sampler holds and plays afterwards is.
+    const auto forward=[&](std::size_t count) {
+        auto logged=OpJournal(store).recent(static_cast<int>(count));
+        std::sort(logged.begin(),logged.end(),[](const auto& a,const auto& b){return a.seq<b.seq;});
+        for(const auto& op:logged)if(op.opType=="device.loadState")(void)glue.appliedState(store,op.payload,0);
+        sampler->pumpMainThread();
+        return logged.size()==count;
+    };
+    const auto backward=[&](std::size_t count) {
+        auto logged=OpJournal(store).recent(static_cast<int>(count));
+        std::sort(logged.begin(),logged.end(),[](const auto& a,const auto& b){return a.seq>b.seq;});
+        const bool undone=History(store).undo().ok;
+        for(const auto& op:logged)if(op.opType=="device.loadState" && op.inverse)(void)glue.appliedState(store,*op.inverse,1);
+        sampler->pumpMainThread();
+        return undone;
+    };
+    const auto commit=[&](const PreparedSampleAssignment& prepared) {
+        return prepared.ok && commitSampleAssignment(store,prepared).ok && forward(prepared.requests.size());
+    };
+    // Slot 1: a constant 0.5 (mono); slot 2: a constant 0.25 left, 0.125 right.
+    const auto put=[&](std::int32_t slot,std::vector<std::uint8_t> bytes) {
+        PreparedSampleAssignment prepared;prepared.ok=true;prepared.deviceId=dev;
+        prepared.sourceFile=media::pathUtf8(store.path());
+        const auto hash=media::blake3Bytes(std::as_bytes(std::span(bytes)));
+        prepared.blobs.push_back({hash.hex,std::move(bytes)});
+        OpRequest request;request.opType="device.loadState";request.label="Assign device sample";request.targetKind="device";request.targetId=dev;
+        request.payload={{"dev",dev},{"role","sample:"+std::to_string(slot)},{"hash",hash.hex},{"hint","adi.builtin.sample.cbor.v1"}};
+        prepared.requests.push_back(std::move(request));
+        return commit(prepared);
+    };
+    std::vector<float> half(4096,.5f),pair(8192);
+    for(std::size_t i=0;i<pair.size();i+=2){pair[i]=.25f;pair[i+1]=.125f;}
+    check(put(1,samplerSlotState(1,half,1,48000)) && put(2,samplerSlotState(2,pair,2,48000)),"two samples are put in slots 1 and 2");
+    const std::array<Event,2> c3{{{0,EventType::NoteOn,0,60,1,0,1},{128,EventType::NoteOff,0,60,1,0,0}}};
+    const auto both=samplerRender(*sampler,c3,512);
+    check(std::abs(static_cast<double>(both[0][100])-.75)<1e-6 && std::abs(static_cast<double>(both[1][100])-.625)<1e-6,
+          "both layers play C3: 0.5 + 0.25 on the left, 0.5 + 0.125 on the right");
+    // Row 24 through the project: slot 1 gets keys 0..63, slot 2 keys 64..127.
+    const std::array<std::int32_t,2> oneTwo{1,2};
+    const auto split=layers::distributeEvenly(layers::readZones(store,dev),oneTwo,layers::RangeKind::Key);
+    check(commit(layers::prepareZones(store,dev,split)),"Distribute Ranges Equally is one zone-table edit");
+    const auto lower=samplerRender(*sampler,c3,512);
+    check(std::abs(static_cast<double>(lower[0][100])-.5)<1e-6 && std::abs(static_cast<double>(lower[1][100])-.5)<1e-6,
+          "after it C3 (key 60) plays slot 1 alone");
+    // Row 28: Normalize Volume on slot 1 lifts its 0.5 to full scale.
+    const std::array<std::int32_t,1> one{1};
+    check(commit(layers::prepareNormalize(store,dev,one,false)),"Normalize Volume is one zone-table edit");
+    const auto normal=samplerRender(*sampler,c3,512);
+    check(std::abs(static_cast<double>(normal[0][100])-1)<1e-6 && std::abs(static_cast<double>(normal[1][100])-1)<1e-6,
+          "slot 1 now plays its 0.5 at full scale");
+    check(backward(1) && samplerRender(*sampler,c3,512)==lower,"Undo of Normalize Volume plays as before it");
+    // Row 22: Duplicate slot 2 into the lowest empty slot, 3, with its zone.
+    const std::array<std::int32_t,1> two{2};
+    const auto duplicated=layers::prepareDuplicateLayers(store,dev,two);
+    check(commit(duplicated),"Duplicate is one batch");
+    const auto copy=Payload::from_cbor(sampler->saveState("sample:3"));
+    check(copy.at("slot")==3 && copy.at("source_f32le")==layers::readSample(store,dev,2).at("source_f32le") &&
+          layers::rangeOf(layers::layerOf(layers::readZones(store,dev),3),layers::RangeKind::Key)==layers::Positions{64,127,64,127},
+          "slot 3 holds slot 2's sample and its key range 64..127, in the project and in the running Sampler");
+    const std::array<Event,2> e4{{{0,EventType::NoteOn,0,64,1,0,1},{128,EventType::NoteOff,0,64,1,0,0}}};
+    const auto doubled=samplerRender(*sampler,e4,512);
+    check(std::abs(static_cast<double>(doubled[0][100])-.5)<1e-6 && std::abs(static_cast<double>(doubled[1][100])-.25)<1e-6,
+          "E3 plays slot 2 and its copy: 0.5 left, 0.25 right");
+    check(backward(duplicated.requests.size()) && !layers::filled(layers::readSample(store,dev,3)) &&
+          !layers::filled(Payload::from_cbor(sampler->saveState("sample:3"))),
+          "Undo of Duplicate empties slot 3 in the project and in the running Sampler");
+    // Row 31: sort by key, descending: slot 2's layer (keys 64..127) moves to slot 1.
+    const auto sorted=layers::prepareSortLayers(store,dev,layers::SortBy::Key,true);
+    check(commit(sorted),"Sort is one batch");
+    check(layers::readSample(store,dev,1).at("source_f32le")==Payload::from_cbor(samplerSlotState(2,pair,2,48000)).at("source_f32le") &&
+          layers::rangeOf(layers::layerOf(layers::readZones(store,dev),1),layers::RangeKind::Key)==layers::Positions{64,127,64,127} &&
+          layers::rangeOf(layers::layerOf(layers::readZones(store,dev),2),layers::RangeKind::Key)==layers::Positions{0,63,0,63},
+          "after it slot 1 holds the upper layer, slot 2 the lower, each with its own range");
+    check(samplerRender(*sampler,c3,512)==lower,"the sorted Sampler sounds as before the sort");
+    // Row 23 and the sort by name: names of their own, ascending.
+    check(commit(layers::prepareZones(store,dev,layers::renamed(layers::renamed(layers::readZones(store,dev),1,"b upper"),2,"A lower"),
+                                      "Rename Sampler Layer")),"two layers are renamed");
+    check(commit(layers::prepareSortLayers(store,dev,layers::SortBy::Name,false)) &&
+          layers::layerOf(layers::readZones(store,dev),1).at("name").get_ref<const std::string&>()=="A lower" &&
+          layers::layerName(store,layers::readZones(store,dev),layers::readSample(store,dev,2),2)=="b upper",
+          "sorted by name, case aside, \"A lower\" comes first");
+    check(Payload::from_cbor(sampler->saveState("zones")).at("zones")[0].at("name").get_ref<const std::string&>()=="A lower",
+          "the running Sampler keeps a layer's name in its saved table");
+    // Row 21: Delete slot 1.
+    const auto deleted=layers::prepareDeleteLayers(store,dev,one);
+    check(commit(deleted) && !layers::filled(layers::readSample(store,dev,1)) &&
+          layers::layerOf(layers::readZones(store,dev),1).size()==1,"Delete empties slot 1 and gives it a fresh zone");
+    const auto upper=samplerRender(*sampler,c3,512);
+    check(upper[0][100]==0 && upper[1][100]==0,"C3 is silent: only the upper layer is left");
+    check(backward(deleted.requests.size()) && samplerRender(*sampler,c3,512)==lower,"Undo of Delete plays slot 1 again");
+    check(!layers::prepareZones(store,dev+1000,layers::freshTable()).ok && !layers::prepareDeleteLayers(store,dev,std::array<std::int32_t,1>{33}).ok,
+          "a layer edit is refused for a device the project lacks, and for slot 33");
 }
 #endif
 void samplerSession() {
@@ -799,9 +1177,12 @@ void samplerSession() {
     check(!device::makeNativePdDevice(builtinDeclarations(device::samplerUid),0,2) &&
           !device::makeNativePdDevice(builtinDeclarations(device::samplerUid),2,2),"no Pd canvas path can become the Sampler");
     auto instance=load("org.adidaw.builtin.sampler");
-    check(instance->eventFlow()==EventFlow::Consume && instance->paramCount()==24,"it consumes notes and has its 24 parameters");
+    // SC-483 round 3: 53 became 87 with the envelope slopes (54 to 59), the Aux envelope (60 to 74),
+    // the envelopes' Loop modes (75 to 83) and the Shaper (84 to 87).
+    check(instance->eventFlow()==EventFlow::Consume && instance->paramCount()==87,"it consumes notes and has its 87 parameters");
     const auto roles=instance->stateRoles();
-    check(roles.size()==33 && roles.front()=="state" && roles[1]=="sample:1" && roles.back()=="sample:32","32 sample roles beside its state");
+    check(roles.size()==34 && roles.front()=="state" && roles[1]=="sample:1" && roles[32]=="sample:32" && roles.back()==device::samplerZonesRole,
+          "32 sample roles beside its state, and its zone table (SC-483)");
     check(instance->saveState("state").size()<4096,"its parameter state holds no audio");
     const double one=.5*std::pow(10.,-12./20);   // the 0.5 sine at the default -12 dB
     const double slot5=samplerPeak({5},true);
@@ -827,6 +1208,11 @@ void samplerSession() {
     check(device::builtinSampleStateFits(8u*1024u*1024u,1) && device::builtinSampleStateFits(4u*1024u*1024u,2) &&
           !device::builtinSampleStateFits(4u*1024u*1024u+1u,2) && !device::builtinSampleStateFits(0,2),
           "a stereo sample holds at most 4M frames, a mono one 8M");
+    samplerSavedBefore();  // SC-483
+    samplerZones();        // SC-483
+    samplerFirstZoneEditUndo();  // SC-483
+    samplerLayerListTable();     // SC-483
+    samplerLayerListProject();   // SC-483
 #endif
 }
 #if ADI_WITH_PD
