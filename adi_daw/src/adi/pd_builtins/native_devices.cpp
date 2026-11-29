@@ -382,6 +382,19 @@ class OneShotNative final : public NativePdDevice {
 class SamplerNative final : public NativePdDevice {
   public:
     SamplerNative() : core_(Sampler::slotBacked) {}
+    bool setSamplerSlotKeys(std::span<const int> keys) override {
+        std::array<Sampler::Zone, Sampler::kSlots> zones{};
+        if (keys.size() > zones.size()) return false;
+        for (std::size_t slot = 0; slot < keys.size(); ++slot) {
+            const int key = keys[slot];
+            if (key < 0 || key > 127) return false;
+            zones[slot].key.low = key;
+            zones[slot].key.high = key;
+            zones[slot].root = key;
+        }
+        return core_.publishSlotZones(zones);
+    }
+    void pumpMainThread() override { core_.pumpMainThread(); }
     void prepare(double sampleRate, int maxFrames) override {
         const bool validRate = std::isfinite(sampleRate) && sampleRate > 0;
         const double rate = validRate ? sampleRate : 48000;

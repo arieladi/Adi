@@ -29,6 +29,7 @@ struct LibraryPlace {
     std::string problem{};
     std::vector<std::filesystem::path> directories{}; // relative paths, including empty folders
     bool starterDrums = false;
+    bool removable = true;
 };
 struct LibraryFile {
     enum class Kind { Audio, Midi, Project };

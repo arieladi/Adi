@@ -19,6 +19,7 @@
 #include "adi/ui/export_interruption.hpp"
 #include "adi/ui/export_destination.hpp"
 #include "adi/render/heavy_job.hpp"
+#include "adi/foundry/browser.hpp"
 #include "adi/ui/library_folder_settings.hpp"
 #include "adi/ui/starter_drums.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -649,6 +650,7 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     void startLibrary(bool rescan = false) {
         const auto file = appdata::libraryIndexFile();
+        const auto foundryRoot = foundry::defaultSessionRoot();
         const auto user = settings_->get("library.userLibrary");
         const auto added = settings_->get(kContentFolders);
         const auto background = settings_->get("library.backgroundIndexing");
@@ -683,7 +685,7 @@ class AdiApplication final : public juce::JUCEApplication,
                                                                                : path.filename()),
                                        path});
                 }
-        if (file.empty() || smokeOutput_ != juce::File{} || (folders.empty() && !libraryOwner_)) {
+        if (file.empty() || smokeOutput_ != juce::File{} || (folders.empty() && foundryRoot.empty() && !libraryOwner_)) {
             libraryReady_ = true;
             if (root_) {
                 root_->browser.setLibrarySnapshot(library_, true);
@@ -694,7 +696,7 @@ class AdiApplication final : public juce::JUCEApplication,
             return;
         }
         if (!libraryOwner_)
-            startLibraryWorker(file);
+            startLibraryWorker(file, foundryRoot);
         libraryReady_ = false;
         if (root_) {
             root_->browser.setLibrarySnapshot(library_, false);
@@ -709,9 +711,9 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         libraryOwner_->wake.notify_one();
     }
-    void startLibraryWorker(const std::filesystem::path &file) {
+    void startLibraryWorker(const std::filesystem::path &file, const std::filesystem::path &foundryRoot) {
         auto owner = libraryOwner_ = std::make_shared<LibraryOwner>();
-        libraryThread_ = std::thread([this, owner, file] {
+        libraryThread_ = std::thread([this, owner, file, foundryRoot] {
             std::unique_ptr<library::Index> index;
             bool hashing = false;
             for (;;) {
@@ -747,6 +749,7 @@ class AdiApplication final : public juce::JUCEApplication,
                             listing = scanLibrary(*index, request.folders, volumes, request.stop);
                         }
                     }
+                    foundry::scanBrowserSource(foundryRoot, request.stop).appendTo(listing);
                 } catch (const std::exception &e) {
                     listing.error = std::string("The library could not be indexed: ") + e.what();
                 }

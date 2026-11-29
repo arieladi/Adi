@@ -1666,7 +1666,7 @@ void BrowserPanel::sidebarClick(int row, const juce::MouseEvent &e) {
     juce::PopupMenu menu;
     if (place != places.end()) {
         addRevealItem(menu, place->root);
-        if (!place->userLibrary && !place->starterDrums && removeFolder) {
+        if (place->removable && !place->userLibrary && !place->starterDrums && removeFolder) {
             const SafePointer<BrowserPanel> safe(this);
             menu.addItem("Remove from Places", [safe, path = place->root] {
                 if (safe && safe->removeFolder)
