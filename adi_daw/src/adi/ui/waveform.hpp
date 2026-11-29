@@ -477,6 +477,12 @@ class ClipSourceMap {
         return *frame < start + static_cast<double>(audio_.sourceLengthFrames) ? frame : std::nullopt;
     }
 
+    std::optional<FrameSpan> loopFrames() const {
+        if (!(loopLength_ > 0.))
+            return std::nullopt;
+        return FrameSpan{loopFirstFrame_, loopLastFrame_};
+    }
+
     // The Sample Editor's source ruler is musical for Warp and physical otherwise.
     std::optional<LoopPosition> repeatedPositionAt(std::int64_t tick) const {
         if (const auto seconds = repeatedClockAt(tick))

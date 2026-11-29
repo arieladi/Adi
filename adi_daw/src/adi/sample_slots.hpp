@@ -5,6 +5,8 @@
 #include <filesystem>
 #include <span>
 namespace adi::audio {class DecodeCache;}
+namespace adi::device {class DeviceInstance;}
+namespace adi::engine {struct ClipNode; struct TempoMap;}
 namespace adi {
 struct PreparedSampleAssignment {
     bool ok=false;
@@ -20,6 +22,10 @@ struct PreparedSampleAssignment {
     std::int32_t slot,const std::filesystem::path&,double engineRate,std::int64_t importedUtc,
     audio::DecodeCache* =nullptr);
 [[nodiscard]] PreparedSampleAssignment prepareSampleClear(Store&,std::int64_t device,std::int32_t slot);
+// Assign an arrangement audio clip to OneShot with its source window and loop.
+[[nodiscard]] PreparedSampleAssignment prepareOneShotClip(Store&, std::int64_t device,
+    const device::DeviceInstance&, const engine::ClipNode&, const engine::TempoMap*, double engineRate, std::int64_t importedUtc,
+    audio::DecodeCache* = nullptr);
 // Prepare OneShot and its first sample together for a drop on a MIDI track.
 [[nodiscard]] PreparedSampleAssignment prepareSampleInstrument(Store&, std::int64_t track,
     const std::filesystem::path&, double engineRate, std::int64_t importedUtc,

@@ -1389,6 +1389,7 @@ void dropSampleInstrument(const std::filesystem::path &dir) {
           "SC-283: a late state refusal rolls back instrument replacement and media import");
     db.exec("DROP TRIGGER reject_sample_state");
     const bool loaded = document->loadSampleInstrument(midiTrack, file, 7);
+    document->tick(1);
     const auto instrument = deviceOnTrack();
     const auto hasSample = [&] {
         const auto view = document->view().current();
@@ -1426,11 +1427,47 @@ void dropSampleInstrument(const std::filesystem::path &dir) {
     };
     check(play() > .05f, "SC-283: the MIDI clip's note plays the dropped sample through the live document");
     const auto step = document->ops().nextUndo();
-    check(step && step->label == "Load Sample Instrument" && document->ops().undo().ok && document->synchronise() &&
+    const bool sampleUndo = document->ops().undo().ok && document->synchronise();
+    document->tick(2);
+    check(step && step->label == "Load Sample Instrument" && sampleUndo &&
               deviceOnTrack() == original && mediaCount() == beforeMedia && OpJournal(document->store()).headSeq() == head,
           "SC-283: one Undo restores the previous instrument and removes the sample import");
-    check(document->ops().redo().ok && document->synchronise() && deviceOnTrack() == instrument && hasSample() && play() > .05f,
+    const bool sampleRedo = document->ops().redo().ok && document->synchronise();
+    document->tick(3);
+    check(sampleRedo && deviceOnTrack() == instrument && hasSample() && play() > .05f,
           "SC-283: Redo restores the same loaded instrument and its sound");
+
+    db.exec("INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns,muted) "
+            "VALUES(2,4,'audio',1,0,5000000,1)");
+    db.exec("INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) "
+            "SELECT 2,id,128,512 FROM media_files");
+    db.exec("INSERT INTO clip_playback_details(clip_id,content_offset_ns) VALUES(2,1000000)");
+    const auto control = [&](const char* id) {
+        const auto* instance = document->session().instanceFor(instrument);
+        return instance ? instance->getParam(id).normalized : -1.;
+    };
+    const auto close = [](double actual, double expected) { return std::abs(actual - expected) < 1.e-6; };
+    check(document->assignOneShotClip(instrument, 2, 8) && close(control("2"), 176. / 1024.) &&
+              close(control("3"), 416. / 1024.) && control("5") == 0. && control("8") == 0. &&
+              mediaCount() == beforeMedia + 1 && play() > .05f,
+          "SC-482: assigning a trimmed clip reuses its media and plays its exact physical bounds");
+    const auto clipStep = document->ops().nextUndo();
+    const bool undone = document->ops().undo().ok && document->synchronise();
+    document->tick(4);
+    check(clipStep && clipStep->label == "Load Audio Clip into OneShot" && undone &&
+              control("2") == 0. && control("3") == 1. &&
+              db.execAndGet("SELECT src_start_frames FROM audio_clips WHERE clip_id=2").getInt() == 128,
+          "SC-482: one Undo restores the instrument region and the clip retains its window");
+    db.exec("UPDATE clips SET loop_enabled=1,loop_start_ticks=1,loop_len_ticks=1 WHERE id=2");
+    db.exec("UPDATE clip_playback_details SET loop_begin_ns=2000000,loop_end_ns=4000000 WHERE clip_id=2");
+    check(document->assignOneShotClip(instrument, 2, 9) && close(control("2"), 176. / 1024.) &&
+              close(control("3"), 320. / 1024.) && control("5") == 1. &&
+              close(control("6"), (100. * (320. - 224.) / (320. - 176.) - .01) / 99.99),
+          "SC-482: assigning a clip with a lead-in preserves the loop's head and end");
+    db.exec("UPDATE audio_clips SET warp_enabled=1 WHERE clip_id=2");
+    const auto beforeWarp = OpJournal(document->store()).headSeq();
+    check(!document->assignOneShotClip(instrument, 2, 10) && OpJournal(document->store()).headSeq() == beforeWarp,
+          "SC-482: a clip needing Warp leaves the current instrument and history intact");
     document->release();
 }
 
@@ -5238,9 +5275,9 @@ void waveformLoopRepeats(const std::filesystem::path &dir) {
         const auto &clip = *track->clips.front();
         const ui::ClipSourceMap map(clip, snapshot->tempo.get(), 48000);
         const auto seam = map.framesAcross(7 * beat / 4, 9 * beat / 4);
-        const auto near = [](double a, double b) { return std::abs(a - b) < .01; };
-        check(seam.repeats && near(seam.first.from, 42100) && near(seam.first.to, 48100) &&
-                  near(seam.second.from, 24100) && near(seam.second.to, 30100),
+        const auto matchesFrame = [](double actual, double expected) { return std::abs(actual - expected) < .01; };
+        check(seam.repeats && matchesFrame(seam.first.from, 42100) && matchesFrame(seam.first.to, 48100) &&
+                  matchesFrame(seam.second.from, 24100) && matchesFrame(seam.second.to, 30100),
               "the boundary pixel reads only the source tail and head it plays and marks the repeat");
         check(!map.framesAcross(3 * beat / 2, 7 * beat / 4).repeats,
               "pixels away from a loop boundary have no repeat mark");

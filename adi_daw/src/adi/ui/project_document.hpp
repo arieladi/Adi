@@ -380,6 +380,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // Drop a sample on a MIDI track: OneShot and its filled sample slot are one Undo step.
     bool loadSampleInstrument(std::int64_t track, const std::filesystem::path &file, std::int64_t nowUtc);
     bool assignSample(std::int64_t device, std::int32_t slot, const std::filesystem::path &file, std::int64_t nowUtc);
+    bool assignOneShotClip(std::int64_t device, std::int64_t clip, std::int64_t nowUtc);
     bool clearSample(std::int64_t device, std::int32_t slot);
     // The parameter glue's counters (for the tests: a sample's state reached the live device).
     const engine::ParamOps::Stats &parameterStats() const noexcept { return parameterOps_.stats(); }

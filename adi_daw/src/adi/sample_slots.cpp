@@ -8,6 +8,7 @@
 #include "adi/media/blake3.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/store.hpp"
+#include "adi/ui/waveform.hpp"
 #include "juce/builtin_samples.hpp"
 #include "juce/pd_declarations.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -164,6 +165,120 @@ OpRequest setParamRequest(std::int64_t device, const device::PdParamDecl& decl, 
                        {"real", decl.min + norm * (decl.max - decl.min)}};
     return request;
 }
+
+} // namespace
+
+PreparedSampleAssignment prepareOneShotClip(Store& store, std::int64_t deviceId, const device::DeviceInstance& instrument,
+    const engine::ClipNode& clip, const engine::TempoMap* tempo, double engineRate, std::int64_t importedUtc,
+    audio::DecodeCache* cache) {
+    PreparedSampleAssignment result;
+    result.deviceId = deviceId;
+    try {
+        if (audio::onAudioThread || store.readOnly())
+            throw std::runtime_error("Clip sample assignment needs an editable project off the audio thread");
+        if (sampleDeviceUid(store, deviceId) != sampleInstrumentUid || !clip.audio)
+            throw std::runtime_error("Load an audio clip into a OneShot instrument");
+        const auto& source = *clip.audio;
+        if (source.warpEnabled || source.reverse || source.channelMode != 0)
+            throw std::runtime_error("This clip needs Warp, reverse or channel controls on OneShot before it can be loaded");
+        const auto mediaRow = media::mediaRow(store.db(), source.mediaId);
+        const auto sourceFrames = mediaRow.at("frames").get<std::int64_t>();
+        const auto sourceRate = mediaRow.at("sample_rate").get<double>();
+        const bool usesPhysicalTime = clip.timeBase == 1;
+        const bool playableDuration = clip.posTicks >= 0 && (usesPhysicalTime ? clip.lengthNs.value_or(0) > 0 :
+            clip.lengthTicks > 0 && clip.lengthTicks <= std::numeric_limits<std::int64_t>::max() - clip.posTicks);
+        if (sourceFrames <= 0 || !(sourceRate > 0.) || !std::isfinite(source.transposeSemis) ||
+            source.sourceStartFrames < 0 || source.sourceLengthFrames <= 0 ||
+            source.sourceStartFrames > sourceFrames || source.sourceLengthFrames > sourceFrames - source.sourceStartFrames ||
+            !playableDuration)
+            throw std::runtime_error("The clip has no playable sample region");
+
+        const ui::ClipSourceMap mapping(clip, tempo, sourceRate);
+        const auto first = mapping.frameAt(clip.posTicks);
+        const auto loop = mapping.loopFrames();
+        if (!first || !std::isfinite(*first) || (clip.loopEnabled && !loop))
+            throw std::runtime_error("The clip has no playable sample region or valid loop");
+        if (loop && std::llround(*first) > std::llround(loop->from))
+            throw std::runtime_error("OneShot cannot load a clip that starts inside its loop");
+        const double firstFrame = *first;
+        const auto playbackRate = audio::pitchedSampleRate(sourceRate, source.transposeSemis);
+        double endFrame = 0.;
+        if (loop) {
+            endFrame = loop->to;
+        } else if (usesPhysicalTime) {
+            const auto sourceEnd = static_cast<double>(source.sourceStartFrames + source.sourceLengthFrames);
+            endFrame = std::min(sourceEnd, *first + static_cast<double>(*clip.lengthNs) * 1.e-9 * playbackRate);
+        } else {
+            endFrame = mapping.framesAcross(clip.posTicks, clip.posTicks + clip.lengthTicks).first.to;
+        }
+        if (clip.sourceEndNs && !loop) {
+            const auto endMarkerFrame = static_cast<double>(source.sourceStartFrames) +
+                static_cast<double>(*clip.sourceEndNs) * 1.e-9 * playbackRate;
+            endFrame = std::min(endFrame, endMarkerFrame);
+        }
+        if (!std::isfinite(endFrame) || endFrame <= firstFrame || endFrame > static_cast<double>(sourceFrames))
+            throw std::runtime_error("The clip's sample bounds are outside the file");
+        const auto start = static_cast<double>(std::llround(firstFrame));
+        const auto end = static_cast<double>(std::llround(endFrame));
+        if (start < 0 || end <= start || end > static_cast<double>(sourceFrames))
+            throw std::runtime_error("The clip's sample bounds are outside the file");
+
+        std::string reason;
+        const auto file = media::resolveMedia(media::projectFolder(store), mediaRow, reason);
+        if (file.empty())
+            throw std::runtime_error(reason.empty() ? "The clip's sample is missing" : reason);
+        result = prepareSampleAssignment(store, deviceId, sampleInstrumentSlot, file, engineRate, importedUtc, cache);
+        if (!result.ok)
+            return result;
+        if (result.mediaId != source.mediaId)
+            throw std::runtime_error("The clip's sample changed during assignment");
+        const auto declarations = device::parsePdDeclarations(builtinDeclarations(sampleInstrumentUid));
+        SQLite::Statement stored(store.db(), "SELECT 1 FROM plugin_params WHERE device_id=? AND param_id=?");
+        const auto set = [&](std::string_view name, double value) {
+            const auto& parameter = declared(declarations, name);
+            if (value < parameter.min || value > parameter.max)
+                throw std::runtime_error("The clip's " + std::string(name) + " falls outside OneShot's range");
+            const double range = parameter.max - parameter.min;
+            stored.bind(1, deviceId);
+            const auto id = std::to_string(parameter.id);
+            stored.bind(2, id);
+            // Undo delivers a previous value to the live instrument before
+            // the inverse removes a previously absent parameter row. The
+            // value may have come from the instrument's saved state stream.
+            if (!stored.executeStep()) {
+                const double previous = instrument.getParam(id).normalized;
+                if (!std::isfinite(previous) || previous < 0. || previous > 1.)
+                    throw std::runtime_error("OneShot's current control value could not be read");
+                result.requests.push_back(setParamRequest(deviceId, parameter, previous));
+            }
+            stored.reset();
+            result.requests.push_back(setParamRequest(deviceId, parameter, (value - parameter.min) / range));
+        };
+        set("Start", 100. * start / static_cast<double>(sourceFrames));
+        set("End", 100. * end / static_cast<double>(sourceFrames));
+        set("Length", 100.);
+        set("Loop", loop ? 1. : 0.);
+        set("Snap", 0.);
+        set("Start in region", 0.);
+        const double semitones = std::clamp(std::round(source.transposeSemis), -48., 48.);
+        set("Transpose", semitones);
+        set("Detune", 100. * (source.transposeSemis - semitones));
+        if (loop) {
+            set("Mode", 0.);
+            set("Loop length", 100. * (end - static_cast<double>(std::llround(loop->from))) / (end - start));
+            set("Loop fade", 0.);
+        }
+        for (auto& request : result.requests)
+            request.label = "Load Audio Clip into OneShot";
+        return result;
+    } catch (const std::exception& error) {
+        PreparedSampleAssignment refused;
+        refused.error = error.what();
+        return refused;
+    }
+}
+
+namespace {
 PreparedSampleAssignment prepareProcessed(Store& store, std::int64_t deviceId, std::int32_t slot,
                                           SampleProcess what, double rate, std::int64_t utc) {
     std::filesystem::path written;

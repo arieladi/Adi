@@ -2477,6 +2477,54 @@ bool ProjectDocument::loadSampleInstrument(std::int64_t track, const std::filesy
     feed_.publish(session_, realisedGeneration_);
     return true;
 }
+bool ProjectDocument::assignOneShotClip(std::int64_t device, std::int64_t clipId, std::int64_t nowUtc) {
+    if (!settleParameters())
+        return false;
+    if (!view_.storeCurrent(*store_))
+        view_.refresh(*store_, session_.overriddenLanes());
+    if (!synchronise())
+        return false;
+    const auto snapshot = view_.committed();
+    const engine::ClipNode* source = nullptr;
+    if (snapshot) {
+        for (const auto& track : snapshot->tracks) {
+            if (!track) continue;
+            for (const auto& clip : track->clips)
+                if (clip->id == clipId) source = clip.get();
+            for (const auto& clip : track->takeClips)
+                if (clip->id == clipId) source = clip.get();
+            if (source) break;
+        }
+    }
+    if (!source) {
+        error_ = "The clip is missing.";
+        return false;
+    }
+    const auto* instrument = session_.instanceFor(device);
+    if (!instrument || !instrument->loaded()) {
+        error_ = "The OneShot instrument is unavailable.";
+        return false;
+    }
+    auto prepared = prepareOneShotClip(*store_, device, *instrument, *source, snapshot->tempo.get(), engineRate_, nowUtc,
+                                       &audio::defaultDecodeCache());
+    if (!prepared.ok) {
+        error_ = prepared.error;
+        return false;
+    }
+    const auto result = ops_.commitPrepared(std::move(prepared), [](Store& store, PreparedSampleAssignment& assignment, Actor actor) {
+        return commitSampleAssignment(store, assignment, actor);
+    });
+    error_ = result.error;
+    if (!result.ok || !synchronise())
+        return false;
+    const auto applied = parameterOps_.retryApplied(captureNowMs());
+    if (applied.state == engine::AppliedDeliveryState::Refused || applied.state == engine::AppliedDeliveryState::Invalidated) {
+        error_ = "The clip was recorded, but could not be delivered to OneShot. " + applied.error;
+        return false;
+    }
+    feed_.publish(session_, realisedGeneration_);
+    return true;
+}
 bool ProjectDocument::assignSample(std::int64_t device, std::int32_t slot, const std::filesystem::path &file,
                                    std::int64_t nowUtc) {
     // The decode cache takes every format the browser lists (AIFF, FLAC, MP3...), not WAV alone.
