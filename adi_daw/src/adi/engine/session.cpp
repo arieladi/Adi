@@ -3360,6 +3360,20 @@ bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
             project = readClipProject(store, playback, storedLaunchIncarnation_ != 0);
             read.commit();
         }
+        const auto* launchBank = receipt && previous->launchAudio ? storedLaunchProject_.get() : nullptr;
+        const auto launchSlots = launchBank ? launchBank->view().slots : std::span<const LaunchSlot>{};
+        const auto* launchClip = launchSlots.size()==1 ? launchBank->clip(launchSlots.front().clip) : nullptr;
+        const auto* nativePages = launchClip ? launchClip->pageReader() : nullptr;
+        const auto* launchSourceImage = project.get();
+        const auto launchSourceCurrent = [&] {
+            return !nativePages || (previous->launchSource && sameLaunchSource(*previous->launchSource,*launchSourceImage) &&
+                launchFilesCurrent(*launchSourceImage) && currentNativeLaunchPageSource(*launchSourceImage,launchClip->clip(),*nativePages));
+        };
+        if (!launchSourceCurrent()) {
+            error_ = "external tempo source authority changed while preparing playback";
+            retry = {};
+            return false;
+        }
         auto clips = retry.clips;
         if (!clips) {
             clips.reset(new ClipPlayback(project, transport_, spec.sampleRate, spec.channels, spec.maxFrames,
@@ -3395,7 +3409,7 @@ bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
 
         const auto candidateCurrent = [&] {
             const auto key = linkSourceRetryKey(store);
-            return key && retry.key && key->matches(*retry.key) && clips->currentRetryBacking();
+            return key && retry.key && key->matches(*retry.key) && clips->currentRetryBacking() && launchSourceCurrent();
         };
         if (timing->linkFirstSlice) {
             timing->deferredLinkClips = clips;

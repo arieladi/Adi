@@ -21,6 +21,7 @@ struct NoteExpressionsRead;
 struct TempoMap;
 class LaunchAudioRuntime;
 class LaunchAudioProject;
+class LaunchPagedAudio;
 class LaunchWarpSource;
 struct ClipMediaSource {
     std::int64_t clipId = 0, mediaId = 0;
@@ -33,6 +34,8 @@ std::shared_ptr<const ClipProject> readClipProject(const Store&, const rows::Mod
 /// Observe saved launch file revisions again without re-reading or changing project rows.
 [[nodiscard]] std::shared_ptr<const ClipProject> refreshLaunchFileRevisions(const ClipProject&);
 [[nodiscard]] bool launchFilesCurrent(const ClipProject&);
+/// Owner-only check of the prepared native pager against the saved source observation.
+[[nodiscard]] bool currentNativeLaunchPageSource(const ClipProject&, std::int64_t clip, const LaunchPagedAudio&);
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject&) noexcept;
 bool sameStoredLaunchSources(const ClipProject&, const ClipProject&);
 /// Driver-safe saved declaration even when a candidate had no valid PCM.

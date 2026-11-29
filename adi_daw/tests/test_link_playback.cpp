@@ -2010,14 +2010,21 @@ void privateLinkSourceRetry(RetryAuthority authority) {
     }
 }
 
-enum class MixedIngress { Idle, Slots, Gain, PagedStable, PagedRewrite, DecodedStable, DecodedRewrite };
+enum class MixedIngress {
+    Idle, Slots, Gain, PagedStable, PagedRewrite, DecodedStable, DecodedRewrite,
+    PagedIdle, PagedQueued, PagedReplaced, PagedLateReplace
+};
 
 void mixedFirstLink(MixedIngress ingress, bool paired = false) {
     constexpr std::int64_t change = 188 * blockSize;
     constexpr std::int64_t start = 28000000;
     constexpr std::int64_t oldQuarter = 24000;
     const bool decoded = ingress==MixedIngress::DecodedStable || ingress==MixedIngress::DecodedRewrite;
-    const bool paged = decoded || ingress==MixedIngress::PagedStable || ingress==MixedIngress::PagedRewrite;
+    const bool pagedRefresh = decoded || ingress==MixedIngress::PagedStable || ingress==MixedIngress::PagedRewrite;
+    const bool paged = pagedRefresh || ingress==MixedIngress::PagedIdle || ingress==MixedIngress::PagedQueued ||
+        ingress==MixedIngress::PagedReplaced || ingress==MixedIngress::PagedLateReplace;
+    const bool idle = ingress==MixedIngress::Idle || ingress==MixedIngress::PagedIdle;
+    const bool queued = ingress==MixedIngress::Slots || ingress==MixedIngress::PagedQueued;
     const Content material{.loop=std::nullopt,.warpMode="complex",.signedRetrySource=true,
                            .mixedRawSlot=true,.mixedRawPair=paired,.mixedRawPaged=paged,.mixedRawDecoded=decoded};
     constexpr std::array addresses{std::pair{std::int64_t{1},std::int64_t{17}},
@@ -2109,7 +2116,7 @@ void mixedFirstLink(MixedIngress ingress, bool paired = false) {
             requests[index]={LaunchRequestKind::SlotPress,slots[index].first,10,slots[index].second,incarnation};
         return project.session.postLaunchGesture(std::span(requests).first(slots.size()));
     };
-    if (ingress==MixedIngress::Slots) {
+    if (queued) {
         check(post(actual,false) && post(reference,false) && arrangement(actual) && arrangement(reference),
               "actual preexisting slot ingress is invisible in each completed idle status row");
     } else if (ingress==MixedIngress::Gain) {
@@ -2132,7 +2139,7 @@ void mixedFirstLink(MixedIngress ingress, bool paired = false) {
                    a.clip==address.second && b.clip==address.second && a.run!=0 && b.run!=0 && a.sourceTick==b.sourceTick;
         });
     };
-    if (paged) {
+    if (pagedRefresh) {
         const bool rewrite = ingress==MixedIngress::PagedRewrite || ingress==MixedIngress::DecodedRewrite;
         const auto oldBank = TimedSceneOverlayTestAccess::adoptedBank(actual.session);
         const auto oldReferenceBank = TimedSceneOverlayTestAccess::adoptedBank(reference.session);
@@ -2232,6 +2239,103 @@ void mixedFirstLink(MixedIngress ingress, bool paired = false) {
         verifyRealtime();
         return;
     }
+    if (ingress==MixedIngress::PagedReplaced || ingress==MixedIngress::PagedLateReplace) {
+        const bool late = ingress==MixedIngress::PagedLateReplace;
+        const auto oldBank = TimedSceneOverlayTestAccess::adoptedBank(actual.session);
+        const auto oldSource = TimedSceneOverlayTestAccess::adoptedLaunchSource(actual.session);
+        if (!oldBank || !oldSource || !launchFilesCurrent(*oldSource) || !isPhysical(oldBank->clip(17)))
+            throw std::runtime_error("hold the adopted native page reader and its saved path observation");
+        const auto path = actual.directory.path()/"slot.wav";
+        std::error_code fileError;
+        const auto before = media::readFileRevision(path,fileError);
+        const auto modified = std::filesystem::last_write_time(path);
+        if (!before) throw std::runtime_error("read the installed slot file revision");
+        std::array<float,9600> pcm{};
+        for (std::size_t frame=0; frame<4800; ++frame) {
+            pcm[frame*2]=.75f;
+            pcm[frame*2+1]=-.75f;
+        }
+        const auto write = [&](const std::filesystem::path& target) {
+            audio::WavWriter writer(target,48000,2,audio::WavFormat::Float32);
+            writer.write(pcm.data(),4800);
+            writer.close();
+            std::filesystem::last_write_time(target,modified);
+        };
+#if !defined(_WIN32)
+        const auto replacement = actual.directory.path()/"slot-new.wav";
+        write(replacement);
+#endif
+        bool replaced = false;
+        const auto oldPublished = actual.session.graph().stats().published;
+        const auto replace = [&] {
+            if (replaced) return;
+            if (actual.session.graph().stats().published!=oldPublished || actual.session.graph().currentGraph()!=oldGraph)
+                throw std::runtime_error("the exact old graph must still own the slot at replacement");
+#if defined(_WIN32)
+            // The active CRT reader can deny deletion. A same-file rewrite
+            // with the original timestamps still changes the observed revision.
+            write(path);
+#else
+            std::filesystem::rename(replacement,path);
+#endif
+            const auto after = media::readFileRevision(path,fileError);
+            if (!after || before->size!=after->size || before->modified!=after->modified || *before==*after ||
+                launchFilesCurrent(*oldSource) || !actual.unchanged())
+                throw std::runtime_error("replace the saved source while leaving its Store and mtime intact");
+#if !defined(_WIN32)
+            if (before->identity==after->identity) throw std::runtime_error("capture the new actual file identity");
+#endif
+            replaced = true;
+        };
+        if (late)
+            actual.session.setSourcesFor([&](std::int64_t track) -> std::vector<Node*> {
+                if (track==1) replace();
+                return {};
+            });
+        else
+            replace();
+        const auto stamp = heard.frame.capturedMicros.value_or(heard.frame.audibleMicros);
+        bool prepared = playback.prepare(*actual.store,packet,stamp);
+        if (!replaced && !prepared && LinkPlaybackTestAccess::privateSource(playback))
+            prepared = playback.prepare(*actual.store,packet,stamp);
+        actual.session.setSourcesFor({});
+        const auto& issue = actual.session.error();
+        check(replaced && !prepared && issue=="external tempo source authority changed while preparing playback" &&
+              !LinkPlaybackTestAccess::submitted(playback) && !LinkPlaybackTestAccess::privateSource(playback),
+              "a changed file revision refuses the exact native paged Link packet");
+        const bool untouched = actual.session.spec().externalTempoBpm==120 &&
+            actual.session.graph().currentGraph()==oldGraph && actual.session.graph().stats().published==oldPublished &&
+            actual.session.clips()==oldClips && bank(actual)==savedBank && heldMidi();
+        check(untouched,"source refusal preserves the installed clock, graph, pager and held MIDI");
+        std::printf("paged Link replacement %s: replaced %d, prepared %d, old publication %d, error %s\n",
+                    late ? "during realization" : "before preparation",replaced,prepared,untouched,issue.c_str());
+        if (!untouched) {
+            verifyRealtime();
+            return;
+        }
+
+        if (!post(actual,false) || !post(reference,false)) throw std::runtime_error("post the still-installed old raw pager");
+        const auto onset = oldQuarter+oldLatency;
+        auto heardRaw = std::int64_t{-1};
+        bool exact = true;
+        for (auto sample=held; sample<=onset+blockSize; sample+=blockSize) {
+            const auto rendered = audition(sample,140.,120.);
+            if (!rendered.first.valid || !rendered.second.valid) throw std::runtime_error("render the old signed pager");
+            exact = exact && sameStereo();
+            for (std::int32_t frame=0; frame<blockSize && heardRaw<0; ++frame)
+                if (output.sample(0,frame)==-.75 && output.sample(1,frame)==.75) heardRaw=sample+frame;
+        }
+        const bool finishedHeldNote = actual.instrument==instrument && actual.instances==1 &&
+            instrument->ons()==1 && instrument->offs()==1 && instrument->active==0 &&
+            instrument->events[1].noteId==heldNote && reference.instrument->ons()==1 && reference.instrument->offs()==1;
+        check(exact && heardRaw==onset && runningTogether() && finishedHeldNote && isPhysical(bank(actual).front()) &&
+              actual.unchanged() && reference.unchanged(),
+              "the prefilled reader plays exact old signed PCM and the original note ends once on the old clock");
+        std::printf("paged replacement old onset %lld/%lld, exact stereo %d, held note finished once %d\n",
+                    static_cast<long long>(heardRaw),static_cast<long long>(onset),exact,finishedHeldNote);
+        verifyRealtime();
+        return;
+    }
     if (LinkPlaybackTestAccess::privateSource(playback))
         throw std::runtime_error("first mixed owner must have no previous candidate worker");
     bool prepared = playback.prepare(*actual.store,packet,heard.frame.audibleMicros);
@@ -2244,7 +2348,7 @@ void mixedFirstLink(MixedIngress ingress, bool paired = false) {
                                    actual.session.graph().stats().swaps==oldSwaps;
     check(prepared && ownerStillPrivate && receipt && receipt->state()==LinkFirstSlice::State::Waiting,
           "warm first mixed preparation keeps owner history private before a valid electing slice");
-    const auto intent = ingress==MixedIngress::Idle ? "idle" : ingress==MixedIngress::Slots ? "queued" : "gain";
+    const auto intent = idle ? "idle" : queued ? "queued" : "gain";
     std::printf("mixed %zu slots %s owner prepared %d, previous adopted %d, owner bpm %.9g, receipt %d\n",
                 slots.size(),intent,prepared,TimedSceneOverlayTestAccess::adoptedTiming(actual.session)==adopted,
                 ownerTempo.value_or(0.),receipt!=nullptr);
@@ -2275,7 +2379,7 @@ void mixedFirstLink(MixedIngress ingress, bool paired = false) {
         return;
     }
 
-    if (ingress==MixedIngress::Idle) {
+    if (idle) {
         if (!reference.session.setExternalTempoAt(*reference.store,140,heardControl.preparation.boundaryTick))
             throw std::runtime_error("prepare independent ordinary mixed 140 reference");
         const auto result = audition(held,140.,140.);
@@ -2310,8 +2414,8 @@ void mixedFirstLink(MixedIngress ingress, bool paired = false) {
             sawRaw(expected,sample,referenceOnsets);
         }
         check(exact && exactOnsets(onsets,referenceOnsets,quarter+oldLatency) && runningTogether() &&
-              bank(actual)==savedBank && actual.unchanged() && reference.unchanged() &&
-              actual.sqlOnCallback==0 && reference.sqlOnCallback==0,
+              bank(actual)==savedBank && (!paged || isPhysical(bank(actual).front())) &&
+              actual.unchanged() && reference.unchanged() && actual.sqlOnCallback==0 && reference.sqlOnCallback==0,
               "the reused bank plays the saved Trigger channels at the simultaneous compensated 140 onset");
         std::printf("mixed idle post-election Quarter %lld, signed onsets %lld/%lld vs 140 reference %lld/%lld\n",
                     static_cast<long long>(quarter),static_cast<long long>(onsets.front()),
@@ -2345,7 +2449,7 @@ void mixedFirstLink(MixedIngress ingress, bool paired = false) {
         sawRaw(expected,sample,referenceOnsets);
     }
     check(runningTogether() && exact && exactOnsets(onsets,referenceOnsets,oldQuarter+oldLatency) &&
-          bank(actual)==savedBank,
+          bank(actual)==savedBank && (!paged || isPhysical(bank(actual).front())),
           "exact signed Trigger channels retain the simultaneous old-clock physical onset");
     check(actual.unchanged() && reference.unchanged() && actual.sqlOnCallback==0 && reference.sqlOnCallback==0,
           "mixed Link and launch playback write no authored history or callback SQL");
@@ -2354,6 +2458,12 @@ void mixedFirstLink(MixedIngress ingress, bool paired = false) {
                 static_cast<long long>(electedQuarter),static_cast<long long>(oldQuarter),
                 static_cast<long long>(onsets.front()),static_cast<long long>(onsets.back()),
                 static_cast<long long>(referenceOnsets.front()),static_cast<long long>(referenceOnsets.back()));
+}
+
+void mixedNativePagedLinkElections() {
+    for (const auto ingress : {MixedIngress::PagedIdle,MixedIngress::PagedQueued,
+                              MixedIngress::PagedReplaced,MixedIngress::PagedLateReplace})
+        mixedFirstLink(ingress);
 }
 
 void freshLinkPrepares() {
@@ -3753,6 +3863,11 @@ int main(int argc, char** argv) {
             std::printf("%d checks, %d failures\n",checks,failures);
             return failures ? 1 : 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--mixed-link-paged-native") {
+            mixedNativePagedLinkElections();
+            std::printf("%d checks, %d failures\n",checks,failures);
+            return failures ? 1 : 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--mixed-link-two") {
             for (const auto ingress : {MixedIngress::Idle,MixedIngress::Slots,MixedIngress::Gain})
                 mixedFirstLink(ingress,true);
@@ -3821,6 +3936,7 @@ int main(int argc, char** argv) {
         transportStopSettlesDueQuarterFade();
         mixedFirstLink(MixedIngress::Idle);
         mixedFirstLink(MixedIngress::Slots);
+        mixedNativePagedLinkElections();
         mixedFirstLink(MixedIngress::PagedStable);
         mixedFirstLink(MixedIngress::PagedRewrite);
         decodedPagedRefresh();

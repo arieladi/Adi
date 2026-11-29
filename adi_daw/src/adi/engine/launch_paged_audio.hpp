@@ -47,6 +47,9 @@ public:
     /// Owner only. Normal pager reuse requires the same observed revision.
     /// Native WAVs also verify the parsed and currently opened stream.
     [[nodiscard]] bool canReuseSavedRaw(std::int64_t clip, const media::FileRevision&) const;
+    /// The owner primed this reader with an independently verified native WAV revision.
+    [[nodiscard]] bool hasPreparedNativeRawRevision(std::int64_t clip) const noexcept;
+    [[nodiscard]] bool currentNativeRawRevision(std::int64_t clip, const media::FileRevision&) const;
     /// Owner only. Both output-rate readers must have parsed the same original opened WAV.
     [[nodiscard]] bool samePausedRateBacking(std::int64_t clip,const LaunchPagedAudio& next) const;
     /// An existing decoded cache lease must not acquire a new source revision.
@@ -115,6 +118,7 @@ private:
         std::int32_t latency;
         bool primesAllPhases;
         std::optional<ClipPlayback::SampleRange> retained{};
+        bool preparedNativeRawRevision = false;
     };
     [[nodiscard]] const Entry* find(std::int64_t clip) const noexcept;
     Transport clock_;

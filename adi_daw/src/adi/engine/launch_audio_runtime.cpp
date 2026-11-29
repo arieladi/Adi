@@ -1632,10 +1632,19 @@ bool LaunchAudioRuntime::hasIndependentIdleClockBank() const noexcept {
     // The stored catalog admits at most one cell per track in a Scene.
     return std::ranges::all_of(view.slots, [&](const LaunchSlot& slot) {
         const auto* clip = project_->clip(slot.clip);
-        return clip && (!follow || !follow->hasClipOrSceneActions(slot.clip)) && slot.mode == LaunchMode::Trigger &&
-            !slot.legato && !slot.fade && slot.loopEndTick <= slot.loopStartTick && slot.physicalStartFrame >= 0 &&
-            slot.physicalFrames > 0 && !project_->isMidiTrack(slot.track) && hasTrack(slot.track) &&
-            !clip->usesPages() && !clip->followsTempo() && !clip->legacyAperture() && clip->latencySamples() == 0;
+        if (!clip || (follow && follow->hasClipOrSceneActions(slot.clip)) || slot.mode != LaunchMode::Trigger ||
+            slot.legato || slot.fade || slot.loopEndTick > slot.loopStartTick || slot.physicalStartFrame < 0 ||
+            slot.physicalFrames <= 0 || project_->isMidiTrack(slot.track) || !hasTrack(slot.track) ||
+            clip->followsTempo() || clip->legacyAperture() || clip->latencySamples() != 0) return false;
+        if (!clip->usesPages()) return true;
+        const auto* reader = clip->pageReader();
+        // One dormant raw source retains every physical frame, independent of the clock.
+        return view.slots.size()==1 && reader && slot.nativePcmClock && slot.physicalStartFrame==0 &&
+            slot.physicalLoopBeginFrame==0 && slot.physicalLoopEndFrame==0 &&
+            clip->frames()==static_cast<std::uint64_t>(slot.physicalFrames) &&
+            reader->firstFrame(slot.clip)==0 && reader->nativeRawEnd(slot.clip)==slot.physicalFrames &&
+            reader->hasPreparedNativeRawRevision(slot.clip) && reader->allPhysicalPhasesPrimed(slot.clip) &&
+            reader->retainsRange(slot.clip,0,slot.physicalFrames);
     });
 }
 

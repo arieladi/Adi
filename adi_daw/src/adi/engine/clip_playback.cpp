@@ -162,6 +162,20 @@ bool declaresAudibleLaunchClip(const ClipProject& project,std::int64_t track,std
         std::binary_search(ids,ids + project.audibleSlotClipIds.size(),clip);
 }
 
+static std::optional<media::FileRevision> savedRawRevision(const ClipProject& project, std::int64_t clip) {
+    if (!project.launchFiles) return {};
+    const auto row = std::ranges::find(project.rows.audioClips,clip,&rows::AudioClip::clipId);
+    if (row == project.rows.audioClips.end() || row->warpEnabled) return {};
+    const auto found = project.launchFiles->find(row->mediaId);
+    return found != project.launchFiles->end() ? found->second : std::nullopt;
+}
+
+bool currentNativeLaunchPageSource(const ClipProject& project, std::int64_t clip, const LaunchPagedAudio& reader) {
+    if (audio::onAudioThread) return false;
+    const auto expected = savedRawRevision(project,clip);
+    return expected && reader.hasPreparedNativeRawRevision(clip) && reader.currentNativeRawRevision(clip,*expected);
+}
+
 static bool sameStoredAudioBacking(const ClipProject& a, const ClipProject& b, std::int64_t id) {
     const auto leftAudio = std::ranges::find(a.rows.audioClips,id,&rows::AudioClip::clipId);
     const auto rightAudio = std::ranges::find(b.rows.audioClips,id,&rows::AudioClip::clipId);
@@ -2499,22 +2513,15 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
     };
     std::vector<PagedAperture> pagedApertures;
     const auto fixedFrame = [&](std::int64_t tick) { return samples(fixedClock.ticksToSeconds(tick), rate); };
-    const auto rawRevision = [&](std::int64_t clip) -> std::optional<media::FileRevision> {
-        if (!original.launchFiles) return {};
-        const auto row = std::ranges::find(original.rows.audioClips,clip,&rows::AudioClip::clipId);
-        if (row == original.rows.audioClips.end() || row->warpEnabled) return {};
-        const auto found = original.launchFiles->find(row->mediaId);
-        return found != original.launchFiles->end() ? found->second : std::nullopt;
-    };
     const auto sameRawRevision = [&](const LaunchPagedAudio& reader, std::int64_t clip) {
-        const auto expected = rawRevision(clip);
+        const auto expected = savedRawRevision(original,clip);
         return expected && reader.canReuseSavedRaw(clip,*expected);
     };
     const auto changedConvertedRaw = [&](const StoredLaunchPageReuse& from, const rows::Clip& clip) {
         const auto* old = from.bank ? from.bank->clip(clip.id) : nullptr;
         const auto* reader = old ? old->pageReader() : nullptr;
         return reader && from.source && sameStoredAudioBacking(*from.source,original,clip.id) &&
-            reader->convertedRawRevisionChanged(clip.id,rawRevision(clip.id));
+            reader->convertedRawRevisionChanged(clip.id,savedRawRevision(original,clip.id));
     };
     const auto addPreparedPages = [&](const rows::Clip& clip, const LaunchSlot& slot, std::int64_t end,
                                       bool warmPhysicalWindow = false, std::optional<std::int64_t> sourceEndNs = {},
@@ -2530,7 +2537,7 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
             pinned ? slot.physicalLoopBeginFrame : fixedFrame(slot.loopStartTick),
             pinned ? slot.physicalLoopEndFrame : fixedFrame(slot.loopEndTick),extent,
             pinned && warmPhysicalWindow, pinned || legacy.aperture.has_value(),nativeFileFrames,slot.legato,
-            rawRevision(clip.id)});
+            savedRawRevision(original,clip.id)});
         pagedApertures.push_back(std::move(legacy));
     };
     const auto sameRawSlotSource = [&](const StoredLaunchPageReuse& prior, const rows::Clip& clip) {

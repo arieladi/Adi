@@ -55,15 +55,18 @@ LaunchPagedAudio::LaunchPagedAudio(std::shared_ptr<const ClipProject> project,
 
 bool LaunchPagedAudio::prime(std::chrono::milliseconds timeout) {
     if (audio::onAudioThread) return false;
+    const auto checkNativeRevision = [](const Entry& entry) {
+        const auto& source = entry.source;
+        if (!source.rawRevision) return false;
+        const auto backing = ClipPlayback::checkRawBacking(*entry.playback,&*source.rawRevision);
+        if (backing==ClipPlayback::RawBacking::ChangedNative)
+            throw std::runtime_error("Session clips#" + std::to_string(source.clip) +
+                                     ": opened raw WAV changed during page preparation");
+        return backing==ClipPlayback::RawBacking::ExactNative;
+    };
     std::erase_if(sources_, [&](const Entry& entry) {
         const auto& source = entry.source;
-        const auto checkBacking = [&] {
-            if (source.rawRevision && ClipPlayback::checkRawBacking(*entry.playback,&*source.rawRevision) ==
-                    ClipPlayback::RawBacking::ChangedNative)
-                throw std::runtime_error("Session clips#" + std::to_string(source.clip) +
-                                         ": opened raw WAV changed during page preparation");
-        };
-        checkBacking();
+        (void)checkNativeRevision(entry);
         Transport first, loop;
         const bool looping = source.loopEndFrame > source.loopBeginFrame;
         // A small worker R3 slot can admit every phase in its unrolled
@@ -84,17 +87,17 @@ bool LaunchPagedAudio::prime(std::chrono::milliseconds timeout) {
             ? pages_.primeTrackWindow(source.sourceTrack,first,static_cast<std::int32_t>(source.endFrame - firstFrame),timeout)
             : pages_.primeTrackAt(source.sourceTrack,first,loop,timeout,
                 source.legato ? std::optional{earliest} : std::nullopt);
-        if (ready) {
-            checkBacking();
-            return false;
-        }
+        if (ready) return false;
         problems_.push_back("Session clips#" + std::to_string(source.clip) + (source.warmPhysicalWindow
             ? ": page preparation did not fill the physical source window"
             : ": page preparation did not fill the start and loop windows"));
         return true;
     });
-    for (auto& entry : sources_)
-        if (entry.source.legato || entry.source.warmPhysicalWindow) entry.retained = pages_.retainedTrackRange(entry.source.sourceTrack);
+    for (auto& entry : sources_) {
+        entry.preparedNativeRawRevision = checkNativeRevision(entry);
+        if (entry.source.legato || entry.source.warmPhysicalWindow)
+            entry.retained = pages_.retainedTrackRange(entry.source.sourceTrack);
+    }
     return !sources_.empty();
 }
 
@@ -128,15 +131,26 @@ bool LaunchPagedAudio::canReuseSavedRaw(std::int64_t clip, const media::FileRevi
     return backing==ClipPlayback::RawBacking::ExactNative || backing==ClipPlayback::RawBacking::Converted;
 }
 
+bool LaunchPagedAudio::hasPreparedNativeRawRevision(std::int64_t clip) const noexcept {
+    const auto* item = find(clip);
+    return item && item->preparedNativeRawRevision;
+}
+
+bool LaunchPagedAudio::currentNativeRawRevision(std::int64_t clip, const media::FileRevision& expected) const {
+    if (audio::onAudioThread) return false;
+    const auto* item = find(clip);
+    return item && item->source.rawRevision==expected &&
+        ClipPlayback::checkRawBacking(*item->playback,&expected)==ClipPlayback::RawBacking::ExactNative;
+}
+
 bool LaunchPagedAudio::samePausedRateBacking(std::int64_t clip,const LaunchPagedAudio& next) const {
     if (audio::onAudioThread || &next == this) return false;
     const auto* old = find(clip);
     const auto* incoming = next.find(clip);
     if (!old || !incoming || !old->source.rawRevision || old->source.rawRevision != incoming->source.rawRevision)
         return false;
-    const auto* revision = &*old->source.rawRevision;
-    return ClipPlayback::checkRawBacking(*old->playback,revision) == ClipPlayback::RawBacking::ExactNative &&
-        ClipPlayback::checkRawBacking(*incoming->playback,revision) == ClipPlayback::RawBacking::ExactNative;
+    const auto& revision = *old->source.rawRevision;
+    return currentNativeRawRevision(clip,revision) && next.currentNativeRawRevision(clip,revision);
 }
 
 bool LaunchPagedAudio::convertedRawRevisionChanged(std::int64_t clip,
