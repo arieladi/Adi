@@ -30,8 +30,16 @@
 |---|---|---|---|
 | 29 Nov 06:32 | 041f4a4b (trial) | core, filter `oneshot\|sampl\|builtin\|device_presets` | validators ok; 11 of 11. |
 | 29 Nov 06:48 | 5fb59343 (trial) | core, filter `oneshot` | 2 of 2. |
-| 29 Nov 06:57 | 5fb59343 (trial) | **all** | RESULT_ALL |
-| RESULT_R3_WHEN | 4f4f9ac5 (r3) | core, filter `oneshot` | RESULT_R3 |
+| 29 Nov 06:58 | 5fb59343 (trial) | **all** | Validators ok. Core **287 of 291**; UI **3 of 4**. Failed: `adi_agent_log_tests` (the three multi-process checks; fails on the base, round 1), `adi_library_tests` (timeout; on the base too, round 1), `adi_ui_document_tests` ("opening yields to the owner between slow plug-in loads"; fails on main 411b3a5c, round 2), `adi_warp_playback_tests` ("prime warped project") and `adi_scan_cache_tests` ("stamped admission waits for another registry writer"): the last two re-run below. `adi_link_playback_tests` passed this time. |
+| 29 Nov 07:48 | b414adf9 (trial + r3's commits) | core, filter `oneshot\|sampler_tests\|warp_playback\|scan_cache` | 4 of 5: `adi_oneshot_tests` (with `oneShotRegion` and `spreadThroughTravel`), `adi_oneshot_pd_tests`, `adi_sampler_tests`, `adi_warp_playback_tests` pass (warp's failure was load). `adi_scan_cache_tests` failed on a different check ("reliable changed stamp still retires only the typed automatic block", 307 s beside four others). |
+| 29 Nov 08:00 | **411b3a5c (the base)** | core, filter `scan_cache` | 1 of 1 (50 s alone). |
+| 29 Nov 08:09 | b414adf9 (trial) | core, filter `scan_cache` | **1 of 1** alone: its two failures were load (a different check each time, a registry-writer timing test; nothing of OneShot or the Sampler is in it). |
+| 29 Nov 08:19 | d925dbde (r3, without the Sampler) | core, filter `oneshot` | 2 of 2 (`oneShotRegion` passes on this chain alone too). |
+
+**State of the full check (round 3, the trial):** every failure left fails on the base too
+(`adi_agent_log_tests`, `adi_library_tests`, `adi_ui_document_tests`'s one check) or passed when run
+again alone (`adi_warp_playback_tests`, `adi_scan_cache_tests`). Nothing in OneShot, the Sampler,
+the sample slots or their tests fails. The trial is as clean as the base on tonight's build PC.
 
 ### What the trial is and is not
 
@@ -48,8 +56,10 @@ tests; one that touches `oneshot.cpp` again merges onto the trial with the same 
 
 ### Next (round 4)
 
-1. If the full check of the trial is clean (see Checks) and ruling 5 comes back (a): the trial is
-   what lands; merge the Sampler seat's later commits onto it the same way.
+1. The trial's full check is as clean as the base (see Checks). If ruling 5 comes back (a): the
+   trial is what lands; merge the Sampler seat's later commits onto it the same way, and the
+   trial's log commits (`local/oneshot-r3` is merged into it at b414adf9; merge it again for later
+   log commits).
    If (b): drop the trial branch; nothing on `local/oneshot-r3` depends on it.
 2. Ruling 6 (slices' own role) is still the other thing landing waits for.
 3. Without rulings: nothing on the parity list is left that is not a reading, a director's choice,
