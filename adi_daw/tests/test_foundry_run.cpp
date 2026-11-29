@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/audio/wav_file.hpp"
 #include "adi/digest.hpp"
+#include "adi/foundry/browser.hpp"
 #include "adi/foundry/kit.hpp"
 #include "adi/foundry/runner.hpp"
 #include "adi/foundry/sound_record.hpp"
@@ -207,6 +208,17 @@ int run(const fs::path& sample, const fs::path& outputRoot) {
     const auto replayDirectory = temp.path() / "independent-replay";
     require(fs::create_directory(replayDirectory), "create temporary storage for replay verification");
     const auto storage = verifyKit(result, session->directory(), replayDirectory, sample, originalUuid);
+    const auto browser = scanBrowserSource(session->directory().parent_path());
+    const auto& files = browser.files();
+    require(files.matchingFileAtPath(result.project, ui::LibraryQuery{"Foundry Kit"}),
+            "the generated template is available through the Browser index");
+    std::size_t listedSamples = 0;
+    for (const auto& file : files.listing().files) {
+        if (file.path.parent_path() != session->directory() || !file.isSample()) continue;
+        require(browser.recipeFor(file.path), "a listed session sound can open its exact recipe");
+        ++listedSamples;
+    }
+    require(listedSamples == kKitSounds, "all twelve retained sounds are listed");
     require(bytes(originalPath) == originalBytes, "the original project file is byte-for-byte unchanged");
     original = Store::open(originalPath, storeError, true);
     require(original && original->projectUuid() == originalUuid && digestProject(*original).text == originalDigest &&
