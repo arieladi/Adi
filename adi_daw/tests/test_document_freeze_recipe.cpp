@@ -39,8 +39,17 @@ void documentFreezeRecipe() {
     const auto file = fixture.store->path();
     fixture.store.reset();
     Counts counts;
+    bool alternateOutput = false;
+    const auto baseLoader = fixture.loader(counts);
+    const auto loader = [&](const engine::DeviceRequest& request, std::string& loadError) {
+        auto instance = baseLoader(request, loadError);
+        // Model a plug-in returning different audio under the same identity and recipe.
+        if (alternateOutput && request.device->id == 3)
+            static_cast<Delayed&>(*instance).index = 1;
+        return instance;
+    };
     std::string error;
-    auto document = ui::ProjectDocument::open(file, false, fixture.loader(counts), error);
+    auto document = ui::ProjectDocument::open(file, false, loader, error);
     if (!document)
         throw std::runtime_error(error);
     document->prepare(48000, 128);
@@ -48,8 +57,8 @@ void documentFreezeRecipe() {
     const auto ledger = std::make_shared<media::MediaRetirementLedger>("tests.document.freeze.recipe");
     document->configureTrackRenderRetirement(ledger);
     std::int64_t tick = 0;
-    const auto freezeTrack = [&] {
-        if (!document->freezeTrack(1))
+    const auto freezeTrack = [&](bool again = false) {
+        if (!(again ? document->freezeTrackAgain(1) : document->freezeTrack(1)))
             throw std::runtime_error(document->error());
         finishTrackRender(*document, tick, "Freeze Track complete.");
         return freeze::state(document->store().db(), 1).at("render");
@@ -96,10 +105,28 @@ void documentFreezeRecipe() {
     if (!document->unfreezeTrack(1))
         throw std::runtime_error(document->error());
 
-    document->configureFreezeRecipeReuse(false);
-    const auto fresh = freezeTrack();
-    check(counts.frames[2] > processedBeforeRedo[2] && fresh == second && verifiedTaps(fresh),
-          "bypassing recipe reuse runs DSP and commits the same verified output");
+    alternateOutput = true;
+    const auto beforeAgain = OpJournal(document->store()).headSeq();
+    const auto fresh = freezeTrack(true);
+    const auto processedAgain = counts.frames;
+    const auto againHead = OpJournal(document->store()).headSeq();
+    check(processedAgain[1] > processedBeforeRedo[1] && fresh != second && verifiedTaps(fresh),
+          "explicit Render Again skips the same recipe's kept output and runs DSP");
+    check(beforeAgain != againHead && document->ops().undo().ok && document->synchronise() &&
+          freeze::state(document->store().db(), 1).at("render").is_null() &&
+          OpJournal(document->store()).headSeq() == beforeAgain && document->ops().redo().ok &&
+          document->synchronise() && OpJournal(document->store()).headSeq() == againHead &&
+          freeze::state(document->store().db(), 1).at("render") == fresh && counts.frames == processedAgain,
+          "Render Again writes one ordinary Freeze step and Undo or Redo never runs DSP");
+    check(ownsTaps(second) && ownsTaps(fresh) && ledger->load(document->store().db()).pending.empty(),
+          "Render Again keeps both revisions available to history");
+
+    if (!document->unfreezeTrack(1))
+        throw std::runtime_error(document->error());
+    alternateOutput = false;
+    const auto regular = freezeTrack();
+    check(counts.frames == processedAgain && regular == fresh && regular != second && verifiedTaps(regular),
+          "ordinary Freeze next reuses the newly committed recipe without processing DSP");
 }
 
 void documentBounceRetirement() {

@@ -12,6 +12,8 @@ struct FreezeCaptureSpec {
     std::uint64_t documentGeneration = 0; // owner identity captured when the job starts
     bool wholeGroups = false;
     bool acknowledgeChildAudioRoutes = false;
+    // Bypass only the lookup. A successful commit can still remember this result.
+    bool bypassRecipeLookup = false;
 };
 struct FrozenStreamCapture {
     std::int64_t track = 0;

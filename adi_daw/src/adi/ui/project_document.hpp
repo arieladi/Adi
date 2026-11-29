@@ -343,6 +343,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     void configureTrackRenderRetirement(std::shared_ptr<const media::MediaRetirementLedger>);
     void configureTrackRenderDispatch(std::function<void(std::function<void()>)> post);
     bool freezeTrack(std::int64_t track);
+    // Freeze an eligible unfrozen track without reusing a prior render for this request.
+    bool freezeTrackAgain(std::int64_t track);
     bool unfreezeTrack(std::int64_t track);
     bool flattenTrack(std::int64_t track);
     bool bounceTrackToNewTrack(std::int64_t track);
@@ -537,7 +539,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     enum class TrackRenderKind { Freeze, BounceToNew, BounceInPlace };
     struct TrackRenderWork;
     bool commitMaterialBatchImpl(clip_edit::MaterialEdit &, const MaterialBatchJob &, const media::MediaRetirementLedger *);
-    bool startTrackRender(TrackRenderKind, std::int64_t track);
+    bool startTrackRender(TrackRenderKind, std::int64_t track, bool bypassFreezeRecipe = false);
     void pollTrackRender();
     void stopTrackRender();
     bool refuseDuringExport();
