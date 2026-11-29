@@ -259,8 +259,8 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
     void settleStateAcknowledgement(Attached&);
     std::size_t snapshotOne(std::int64_t id, Attached& a, std::vector<OpRequest>& out, bool save);
     void rereadParams(std::int64_t id, Attached& a);
-    static ParameterImage rebaseEditorOpening(const Attached::Editor&, const ParameterImage&,
-                                              const ParameterImage&, const SessionSpec&, const EditorClone&);
+    std::pair<ParameterImage, bool> rebaseEditorOpening(const Attached::Editor&, const ParameterImage&,
+                                                       const ParameterImage&, const SessionSpec&, const EditorClone&) const;
     [[nodiscard]] static std::string hashOf(const std::vector<std::uint8_t>& bytes);
     [[nodiscard]] static std::int32_t indexOf(const device::DeviceInstance& inst,
                                               const std::string& paramId) noexcept;
@@ -1780,9 +1780,9 @@ std::size_t ParamOps::Runtime::snapshot(std::int64_t deviceId, std::int64_t nowM
     return appended;
 }
 
-ParameterImage ParamOps::Runtime::rebaseEditorOpening(const Attached::Editor& editor, const ParameterImage& committed,
-                                                       const ParameterImage& current, const SessionSpec& spec,
-                                                       const EditorClone& makeClone) {
+std::pair<ParameterImage, bool> ParamOps::Runtime::rebaseEditorOpening(const Attached::Editor& editor,
+    const ParameterImage& committed, const ParameterImage& current, const SessionSpec& spec,
+    const EditorClone& makeClone) const {
     auto opening = editor.opening;
     std::vector<std::pair<std::string, double>> changed;
     for (const auto& [parameter, value] : committed.parameters) {
@@ -1796,44 +1796,58 @@ ParameterImage ParamOps::Runtime::rebaseEditorOpening(const Attached::Editor& ed
     // A host gesture can change the very same bytes as an opaque editor edit.
     // Replay just the authored controls on an isolated instance so a previous
     // private edit cannot be absorbed into the scalar's separate history step.
-    if (changed.empty() || opening.roles.empty() || opening.roles == current.roles)
-        return opening;
+    const bool sameRawRoles = opening.roles == current.roles;
+    if (changed.empty() || opening.roles.empty() || sameRawRoles)
+        return {std::move(opening), sameRawRoles};
     std::string error;
     auto clone = makeClone ? makeClone(current.deviceId, error) : nullptr;
     if (!clone || !clone->loaded())
         throw std::runtime_error(error.empty() ? "Could not separate the plug-in's parameter and window edits." : error);
-    for (const auto& [role, bytes] : opening.roles)
-        if (!clone->loadState(role, toU8(bytes)))
-            throw std::runtime_error("The plug-in could not restore its opening state in an isolated instance.");
     const bool needsProcess = clone->identity().format == "vst3";
     if (needsProcess) clone->prepare(spec.sampleRate, spec.maxFrames);
-    for (const auto& [parameter, value] : changed)
-        if (!clone->setParam(parameter, device::ParamValue::fromNormalized(value)))
-            throw std::runtime_error("The plug-in could not replay one of its exposed parameters.");
+    const auto channelCount = needsProcess ? static_cast<std::size_t>(spec.channels) : std::size_t{0};
+    std::vector<float> samples(channelCount);
+    std::vector<float*> outputs;
+    outputs.reserve(channelCount);
+    for (auto& sample : samples) outputs.push_back(&sample);
     // Stateful processors such as VST3 can receive a controller write on the
     // next process call. Flush it through one silent frame on the clone.
-    if (needsProcess) {
-        const auto channels = static_cast<std::size_t>(spec.channels);
-        std::vector<float> samples(channels);
-        std::vector<float*> outputs;
-        outputs.reserve(channels);
-        for (auto& sample : samples) outputs.push_back(&sample);
-        NodeIo io;
-        io.out = outputs.data();
-        io.channels = spec.channels;
-        io.frames = 1;
-        io.inputSilent = true;
-        clone->process(io);
-    }
-    for (auto& [role, bytes] : opening.roles) {
-        const auto saved = clone->saveState(role);
-        if (saved.empty())
-            throw std::runtime_error("The plug-in did not return its parameter-adjusted opening state.");
-        const auto span = std::as_bytes(std::span(saved));
-        bytes.assign(span.begin(), span.end());
+    NodeIo io;
+    io.out = outputs.data();
+    io.channels = spec.channels;
+    io.frames = 1;
+    io.inputSilent = true;
+    const auto normalize = [&](auto& roles) {
+        for (const auto& [role, bytes] : roles)
+            if (!clone->loadState(role, toU8(bytes)))
+                throw std::runtime_error("The plug-in could not restore state in an isolated instance.");
+        for (const auto& [parameter, value] : changed)
+            if (!clone->setParam(parameter, device::ParamValue::fromNormalized(value)))
+                throw std::runtime_error("The plug-in could not replay one of its exposed parameters.");
+        if (needsProcess) clone->process(io);
+        for (auto& [role, bytes] : roles) {
+            const auto saved = clone->saveState(role);
+            if (saved.empty())
+                throw std::runtime_error("The plug-in did not return its parameter-adjusted state.");
+            const auto span = std::as_bytes(std::span(saved));
+            bytes.assign(span.begin(), span.end());
+        }
+    };
+    normalize(opening.roles);
+    bool sameRoles = opening.roles == current.roles;
+    if (!sameRoles && std::ranges::all_of(changed, [&](const auto& edit) {
+            const auto observed = current.parameters.find(edit.first);
+            return observed != current.parameters.end() && std::fabs(edit.second - observed->second) <= tolerance_;
+        })) {
+        // VST3 can store the controller's double while JUCE reports a float.
+        // Normalize both through the same exposed controls before treating
+        // that representation difference as a private editor change.
+        auto closing = current.roles;
+        normalize(closing);
+        sameRoles = opening.roles == closing;
     }
     if (needsProcess) clone->release();
-    return opening;
+    return {std::move(opening), sameRoles};
 }
 
 std::vector<std::int64_t> ParamOps::Runtime::openPluginEditors() const {
@@ -1978,7 +1992,8 @@ ParamOps::SnapshotAllResult ParamOps::Runtime::snapshotAll(std::int64_t nowMs, S
                 const auto fence = attached.stateFence;
                 const auto origin = *attached.editor;
                 const auto committed = attached.committed;
-                opening = rebaseEditorOpening(origin, committed, image, session.spec(), makeClone);
+                auto [adjustedOpening, sameRoles] = rebaseEditorOpening(origin, committed, image, session.spec(), makeClone);
+                opening = std::move(adjustedOpening);
                 const auto current = devices_.find(id);
                 const auto currentMarks = fence->watermarks();
                 if (!source.alive() || !source.sameConnection(replay_->source) || source.sequence() != sequence ||
@@ -1993,8 +2008,9 @@ ParamOps::SnapshotAllResult ParamOps::Runtime::snapshotAll(std::int64_t nowMs, S
                     if (currentValue != currentParameters.end() && std::fabs(value - currentValue->second) <= tolerance_)
                         value = currentValue->second;
                 }
-                const bool changed = opening->roles != image.roles || openingParameters != currentParameters;
+                const bool changed = !sameRoles || openingParameters != currentParameters;
                 if (editorCapture == EditorCapture::Save) {
+                    if (!changed) opening->roles = image.roles;
                     result.openEditors.push_back({id, {std::move(openingParameters), std::move(opening->roles)},
                                                       {std::move(currentParameters), std::move(image.roles)}});
                     continue;

@@ -23,6 +23,9 @@ void bookmark(SQLite::Database&, std::int64_t snapshot, const Image&);
 [[nodiscard]] bool hasSnapshot(SQLite::Database&, std::int64_t snapshot);
 void activateSnapshot(SQLite::Database&, std::int64_t snapshot);
 void discardSnapshot(SQLite::Database&, std::int64_t snapshot);
+// Apply active editor state in a private stage before it is opened read-only.
+// The caller owns the transaction.
+void materialize(SQLite::Database&);
 // A fresh sharing copy promotes saved state to its new, independent baseline.
 void materializeShared(SQLite::Database&);
 // Each changed device and its exact saved record are consumed in one commit.
