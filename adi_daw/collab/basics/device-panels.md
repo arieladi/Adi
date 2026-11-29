@@ -10,6 +10,18 @@ The full Linux Debug headless run passed **385 of 385** with `ctest -LE performa
 
 The same source built the full ADI app and verification targets on Windows with MSVC Debug `/WX`, JUCE and Pd. [Windows verification](https://github.com/arieladi/Adi/actions/runs/46281994064)
 
+## Shifter
+
+**PR requested** · `basics/device-panels-chain` · [`03593c248d`](https://github.com/arieladi/Adi/commit/03593c248d0d9a12fdb623773ddb307be115e785)
+
+The primary knob follows the pitch, frequency or ring modulation mode. The lower display follows the active settings and the arrow opens the existing full panel.
+
+[Sheet 5](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/collab/window/design/proposals/devices-5.png)
+
+| Agreed sheet | Built panel |
+| --- | --- |
+| ![Approved shifter](device-panels/shifter-sheet.png) | ![Built shifter](device-panels/shifter.png) |
+
 ## Phaser-Flanger
 
 **PR requested** · `basics/device-panels-chain` · [`3605e1e466`](https://github.com/arieladi/Adi/commit/3605e1e466c13dd52bb40a17f98dc7561709e89b)
