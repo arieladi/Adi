@@ -222,7 +222,9 @@ void reverseAndCrop() {
     // SC-482: slices placed by hand. Key 36 plays from 0, 37 from the first
     // marker; on the ramp a slice's first output sample is its frame / 400.
     const auto playKey = [&](int key) {
-        SQLite::Statement row(db, "SELECT state_hash FROM plugin_state WHERE device_id=? AND stream_role='sample:1'");
+        // store->db(), not db: the project is closed and opened again below.
+        SQLite::Statement row(store->db(),
+                              "SELECT state_hash FROM plugin_state WHERE device_id=? AND stream_role='sample:1'");
         row.bind(1, device);
         if (!row.executeStep()) return -1.f;
         const auto blob = store->getStateBlob(row.getColumn(0).getString());
@@ -264,6 +266,13 @@ void reverseAndCrop() {
     const std::array<std::size_t, 1> past{400};
     check(!prepareSampleSlices(*store, device, 1, past).ok, "a marker past the sample's end refuses");
     check(History(*store).undo().ok && playKey(37) == .5f, "Undo puts the deleted marker back");
+    // The parity list's test for hand-placed slices: the project closed and
+    // opened again plays each key from the marker stored for it.
+    store.reset();
+    store = Store::open(directory.path() / "song.adi", error);
+    if (!store) throw std::runtime_error(toString(error));
+    check(playKey(36) == 0.f && playKey(37) == .5f && playKey(38) == .75f && playKey(39) == 0.f,
+          "the hand-placed slices play from their markers after the project is opened again");
     // SC-482: Normalize. The ramp's loudest sample is 399/400 (either
     // channel), so Sample gain (canvas id 17, -48..24 dB) rises to
     // -20 log10(0.9975) dB; the sample and every other control stay.
