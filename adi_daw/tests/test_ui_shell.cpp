@@ -28125,8 +28125,10 @@ void agentSettingsAvailability(const std::filesystem::path &dir) {
 
     tier->setSelectedItemIndex(0, juce::sendNotificationSync);
     requestCap->setValue(12, juce::sendNotificationSync);
+    // PD-11: Settings rows save on the settings timer, so the file is read after its deadline.
+    const auto written = settings.tick(settings::AppSettings::SaveClock::now() + std::chrono::milliseconds{500});
     const settings::AppSettings saved(appdata::App::Daw, file);
-    check(saved.get("agent.tier") == "observe" && saved.get("agent.maxOpsPerRequest") == 12,
+    check(written && written->saved && saved.get("agent.tier") == "observe" && saved.get("agent.maxOpsPerRequest") == 12,
           "the AI controls persist the tier and request cap read by adi-mcp");
 }
 void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
