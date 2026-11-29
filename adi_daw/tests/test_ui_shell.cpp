@@ -23239,7 +23239,7 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
         }
         (void)document->takeLanded();
     }
-    // CT-02: loop audio can record, while armed MIDI still needs pass placement.
+    // CT-02 and CT-03: Arrangement Record accepts armed audio and MIDI together in a loop.
     {
         OpRequest loop;
         loop.opType = "transport.setLoop";
@@ -23248,16 +23248,8 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
         root.arrangement.placeInsertMarker(textproj::kPPQ);
         block();
         frame();
-        check(!root.command(AppCommands::ArrangementRecord) && !document->recording() &&
-                  root.error().find("MIDI") != std::string::npos,
-              "SC-27: loop recording explains why it cannot start with an armed MIDI track");
-        OpRequest disarm;
-        disarm.opType = "session.setTrackArm";
-        disarm.payload = {{"id", 3}, {"armed", false}};
-        check(document->ops().submit(disarm).ok && document->synchronise(), "disarm MIDI for the loop take");
-        frame();
         check(root.command(AppCommands::ArrangementRecord) && document->recording(),
-              "SC-27: the Record command starts audio recording with Loop on");
+              "SC-27: the Record command starts with armed audio and MIDI and Loop on");
         check(root.command(AppCommands::Stop), "stop the loop take");
         block();
         check(document->settleRecording() && !document->recording() && !document->landingTake(),

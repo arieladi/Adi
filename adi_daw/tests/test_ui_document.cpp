@@ -4335,6 +4335,124 @@ void arrangementMidiAutoTiming(const std::filesystem::path &path, bool overdub) 
               "CC retains its audible or raw time, and pitch follows monitoring when the clip ends under a held note");
     }
 }
+void arrangementMidiLoopRecord(const std::filesystem::path &path, bool mixed) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true,
+        [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            if (request.ref->uid == "record.test.keys")
+                return std::make_unique<SurfaceKnobs>(0, engine::EventFlow::Consume);
+            return nullptr;
+        }, error);
+    check(doc != nullptr, "a project for MIDI loop recording");
+    if (!doc)
+        return;
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    constexpr std::int64_t beatFrames = 24000; // one beat at 120 BPM and 48 kHz
+    constexpr auto beat = textproj::kPPQ;
+    doc->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES"
+                          "(31,'clap','record.test.keys','Keys','instrument')");
+    check(set("chain.create", {{"id", 20}, {"track", 2}, {"ord", 0}, {"name", "Devices"}}) &&
+              set("device.insert", {{"id", 21}, {"chain", 20}, {"ord", 0}, {"ref", 31}, {"name", "Keys"}, {"latency", 0}}) &&
+              set("track.setRecordQuantize", {{"id", 2}, {"on", mixed}, {"grid", "1/16"}}) &&
+              set("track.setArm", {{"id", 2}, {"armed", true}}) &&
+              set("track.setMonitorMode", {{"id", 2}, {"mode", 1}}) &&
+              (!mixed || set("track.setArm", {{"id", 4}, {"armed", true}})) &&
+              set("transport.setLoop", {{"on", true}, {"start", 0}, {"end", beat}}) && doc->synchronise(),
+          "an armed instrument track, a one-beat loop and optionally an armed audio track");
+    doc->prepare(48000, 64);
+    const auto clipCount = [&] { return doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt(); };
+    const auto audioPasses = [&] {
+        return doc->store().db().execAndGet(
+            "SELECT count(*) FROM clips WHERE kind='audio' AND lane_id IS NOT NULL").getInt();
+    };
+    const auto before = clipCount();
+    if (!doc->startRecording(0, mixed ? 1 : 0, false, 0, {}, audio::WavFormat::Float32, mixed)) {
+        check(false, "Arrangement Record starts when an armed MIDI track is in the loop");
+        std::printf("loop record: %s\n", doc->error().c_str());
+        return;
+    }
+    std::array<float, 64> input{}, left{}, right{};
+    input.fill(0.25f);
+    const float *channels[]{input.data()};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io{outputs, mixed ? channels : nullptr, 2, mixed ? 1 : 0, 64, 0};
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    bool sent = true;
+    const auto play = [&](std::int64_t sample, engine::Event event) {
+        while (io.streamTimeSamples + io.frames <= sample)
+            block();
+        sent = doc->session().enqueueMidiInput(sample, event, sample) && sent;
+    };
+    using engine::EventType;
+    play(4800, {0, EventType::NoteOn, 1, 60, 1, 0, .8});
+    play(4800, {0, EventType::Controller, 1, 0, 0, 64, 1.});
+    // MIDI-only holds the first note across the wrap. Its recorded duration ends at the brace.
+    play(mixed ? 9600 : beatFrames + 64, {0, EventType::NoteOff, 1, 60, 1, 0, 0});
+    play(beatFrames + 12000, {0, EventType::NoteOn, 1, 60, 2, 0, .7});
+    play(beatFrames + 13000, {0, EventType::Controller, 1, 0, 0, 64, 0.});
+    play(beatFrames + 14000, {0, EventType::NoteExpression, 1, 0, 2, 0, 1.5});
+    play(beatFrames + 16800, {0, EventType::NoteOff, 1, 60, 2, 0, 0});
+    while (io.streamTimeSamples < 2 * beatFrames + (mixed ? 0 : 2048))
+        block();
+    const auto live = doc->liveMidiTakes();
+    check(sent && live.size() == 1 && live.front().start == 0 && live.front().end == beat &&
+              live.front().notes.size() == 2 && clipCount() == before,
+          "the pending clip draws both passes inside the loop while capture is running");
+    doc->stopRecording();
+    block();
+    doc->release();
+    check(doc->settleRecording(), "the loop capture settles");
+    const auto landed = doc->takeLanded();
+    check(landed && landed->ok && doc->liveMidiTakes().empty(), "the loop take lands");
+    if (!landed || !landed->ok) {
+        if (landed)
+            std::printf("loop record: %s\n", landed->message.c_str());
+        return;
+    }
+    const auto count = doc->store().db().execAndGet("SELECT count(*) FROM clips WHERE track_id=2 AND kind='midi'").getInt();
+    check(count == 1, "both passes land in a single MIDI clip");
+    if (count != 1)
+        return;
+    const auto clipId = doc->store().db().execAndGet("SELECT id FROM clips WHERE track_id=2 AND kind='midi'").getInt64();
+    const auto read = [&] { return engine::readClipDetails(doc->store(), clipId, true, true).clip; };
+    const auto recorded = read();
+    check(recorded && !recorded->laneId && recorded->posTicks == 0 && recorded->lengthTicks == beat &&
+              recorded->notes.size() == 2 && recorded->notes[0].key == 60 && recorded->notes[1].key == 60 &&
+              recorded->notes[0].id != recorded->notes[1].id &&
+              recorded->notes[0].startTicks == (mixed ? beat / 4 : beat / 5) &&
+              recorded->notes[1].startTicks == beat / 2 &&
+              recorded->noteExpressions.curves.size() == 1 &&
+              recorded->noteExpressions.curves.front().points.front().value == 1.5f,
+          "the main clip covers the brace and retains additive notes, their times and their expression");
+    check(mixed || (recorded && recorded->notes.size() == 2 &&
+                     recorded->notes[0].startTicks + recorded->notes[0].durationTicks == beat),
+          "a held note closes at its original pass end while a later same-key note keeps its own identity");
+    const auto pedalPoints = [&] {
+        const auto controls = controllers::readLanes(doc->store(), clipId);
+        return controls.ok && !controls.lanes.empty() ? controls.lanes.front().points.size() : std::size_t{};
+    };
+    check(pedalPoints() == 2 && audioPasses() == (mixed ? 2 : 0), "both pedal changes and any audio passes are saved");
+    check(doc->ops().undo().ok && audioPasses() == (mixed ? 1 : 0), "one Undo removes the second pass on all armed tracks");
+    const auto first = read();
+    check(first && first->notes.size() == 1 && first->notes.front().key == 60 && pedalPoints() == 1,
+          "the first pass stays in the same clip after Undo");
+    check(doc->ops().undo().ok && clipCount() == before, "one more Undo removes the first pass");
+    check(doc->ops().redo().ok && doc->ops().redo().ok && audioPasses() == (mixed ? 2 : 0),
+          "two Redos restore both passes");
+    doc.reset();
+    auto reopened = ui::ProjectDocument::open(path, false, {}, error);
+    const auto saved = reopened ? engine::readClipDetails(reopened->store(), clipId, true, true).clip : decltype(recorded){};
+    check(saved && saved->notes.size() == 2, "the additive clip survives reopening the project");
+}
 void mixedPunchKeepsMidi(const std::filesystem::path &dir, bool keepSecondAudio = false) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "mixed-punch.adi", true, {}, error);
@@ -6448,6 +6566,13 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--midi-loop-only") {
+        test::TempDirectory directory("ui_document", "midi-loop");
+        arrangementMidiLoopRecord(directory.path() / "midi-only.adi", false);
+        arrangementMidiLoopRecord(directory.path() / "mixed.adi", true);
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--recording-gap-only") {
         try {
             test::TempDirectory xrun("ui_document", "recording-gap-xrun");
@@ -6555,6 +6680,9 @@ int main(int argc, char **argv) {
         arrangementMidiRecord(quantizedRecordingDir.path() / "quantized-mixed.adi", true, true);
         arrangementMidiAutoTiming(recordDir.path() / "midi-auto.adi", false);
         arrangementMidiAutoTiming(recordDir.path() / "midi-auto-overdub.adi", true);
+        test::TempDirectory midiLoopDir("ui_document", "midi-loop");
+        arrangementMidiLoopRecord(midiLoopDir.path() / "midi-only.adi", false);
+        arrangementMidiLoopRecord(midiLoopDir.path() / "mixed.adi", true);
         test::TempDirectory punchRecoveryDir("ui_document", "mixed-punch-recovery");
         mixedPunchKeepsMidi(punchRecoveryDir.path());
         test::TempDirectory partialPunchDir("ui_document", "mixed-punch-partial");
