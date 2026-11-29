@@ -60,6 +60,12 @@
   a merge fault: main's MCP-slice test read the settings file at once; the settings stack (PD-11, merge 1) saves
   Settings rows on its half-second timer. The test now ticks the timer first, as the seat's own adapted Settings
   tests do, and checks the save (`47b49a52`). `adi_ui_document_tests` (ui leg): "opening yields ..." again.
+- Mode ui on `d43d03ce` (with `47b49a52`): build OK, **4 of 4 passed** (ui_shell and ui_document included).
+- Core filter rerun on `69f8be74` (agent_log, warp_playback, ui_document, library): warp_playback and
+  ui_document pass. agent_log fails as before (not the chain's). `adi_library_tests` timed out at its 120 s
+  limit again (103 s when it passed alone at 01:08; about 3 s on GitHub's Windows runner on 28 Nov). The chain
+  changes no library source or test; the session checking origin/main on slot 16 tonight has this test in its
+  filter too. Left as the build PC's, to be confirmed on a quiet machine.
 
 ### Checks
 
@@ -68,6 +74,23 @@
 | `dd2db9d5` | core | build OK; 291/301 passed, 10 failed: link_playback, ui_document, clip_playback (timeout), render_queue, project_files, scan_process, agent_log, render_job_json, salvage, library (timeout) |
 | `423fe54c` | core, filter: the ten | build OK; 7/10 passed; agent_log, scan_process, link_playback failed |
 | `39d7234a` | all | core build OK, 297/301 (agent_log, warp_playback, ui_document, library timeout; loudness_ffmpeg skipped); ui build OK, 2/4 (ui_document, ui_shell) |
+| `d43d03ce` | ui | build OK, 4/4 passed |
+| `69f8be74` | core, filter: agent_log, warp_playback, ui_document, library | 2/4 passed; agent_log failed (main's), library timed out (120 s) |
+
+Taken together, every core test except agent_log and library has passed on this chain at or after `39d7234a`
+(the four fixes after it touch tests and one refusal text only): the full core run on `39d7234a` (297 passed)
+plus the filtered reruns of warp_playback and ui_document. A single clean full run on a quiet build PC is still
+owed.
+
+### Unfinished
+
+- One clean mode-all run with the PC quiet (tonight's load made five timing tests fail at least once each).
+- `adi_agent_log_tests` "separate processes share one ordered timeline": fails on main's Windows CI too; whose
+  it is and its fix belong to whoever owns the agent log (not this chain).
+- `adi_library_tests` timeout on the build PC: confirm on a quiet run; if it still times out, compare with
+  origin/main on the same slot.
+- GCC, Clang and macOS have not built this chain (they run on push). The four fixes of this round use only
+  plain C++ (static_cast on every narrowing).
 
 ### Unfinished
 
