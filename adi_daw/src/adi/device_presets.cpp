@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/device_presets.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/builtin_catalog.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
@@ -136,7 +137,8 @@ Json encodePreset(const Preset &preset, const std::string &key) {
     }
     Json document{{"format", std::string(kDocument)}, {"version", 1}, {"name", preset.name}, {"deviceKey", key},
                   {"device", {{"format", preset.device.format}, {"uid", preset.device.uid},
-                              {"shellId", shellId(preset.device)}, {"name", preset.deviceName}}},
+                              {"shellId", shellId(preset.device)},
+                              {"name", builtinDisplayName(preset.device.format, preset.device.uid, preset.deviceName)}}},
                   {"parameters", std::move(parameters)}, {"state", std::move(state)}};
     if (preset.panel) {
         checkPanel(*preset.panel);
@@ -155,6 +157,8 @@ Preset decodePreset(const Json &json, const fs::path &file) {
     preset.deviceName = device.at("name").get<std::string>();
     preset.device.format = device.at("format").get<std::string>();
     preset.device.uid = device.at("uid").get<std::string>();
+    preset.name = builtinDisplayName(preset.device.format, preset.device.uid, preset.name);
+    preset.deviceName = builtinDisplayName(preset.device.format, preset.device.uid, preset.deviceName);
     const auto &shell = device.at("shellId");
     if (!shell.is_null()) {
         if (!shell.is_number_integer() ||
@@ -270,13 +274,18 @@ std::vector<Entry> list(const fs::path &library) {
     const auto presets = library / "Presets";
     if (!fs::is_directory(fs::symlink_status(presets)))
         return entries;
+    const auto eqKey = deviceKey({"internal", std::string(kBuiltinEqUid), {}});
     for (const auto &directory : fs::directory_iterator(presets)) {
         const auto key = media::pathUtf8(directory.path().filename());
         if (!hashText(key) || !fs::is_directory(directory.symlink_status()))
             continue;
         for (const auto &file : fs::directory_iterator(directory.path())) {
-            if (hasExtension(file.path()) && fs::is_regular_file(file.symlink_status()))
-                entries.push_back({key, media::pathUtf8(file.path().stem()), file.path()});
+            if (!hasExtension(file.path()) || !fs::is_regular_file(file.symlink_status()))
+                continue;
+            auto name = media::pathUtf8(file.path().stem());
+            if (key == eqKey && name == kLegacyBuiltinEqName)
+                name = kBuiltinEqName;
+            entries.push_back({key, std::move(name), file.path()});
         }
     }
     std::ranges::sort(entries, [](const auto &left, const auto &right) {

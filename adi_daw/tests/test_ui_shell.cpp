@@ -465,7 +465,7 @@ void arrangementRulerAndGrid(AppCommands &commands, const std::filesystem::path 
     }
 }
 // Live parity (ADR-0203 d5): Live 11's default set as the director's capture shows it
-// (collab/window/look-live11.md): four tracks, the fourth selected with EQ Eight and
+// (collab/window/look-live11.md): four tracks, the fourth selected with an EQ and
 // Auto Filter on it, at 1440 x 900 points. The golden is this scene; ADI_UI_PARITY
 // names a folder for a 2x render to lay beside the capture.
 void liveParity(AppCommands &commands, const std::filesystem::path &dir, bool write) {
@@ -496,7 +496,7 @@ void liveParity(AppCommands &commands, const std::filesystem::path &dir, bool wr
         double value;
     };
     const std::array<std::pair<const char *, std::vector<Knob>>, 2> devices{
-        {{"EQ Eight", {{"Freq", "10.0 Hz", 0}, {"Gain", "0.00 dB", .5}, {"Q", "0.71", .25}}},
+        {{"EQ", {{"Freq", "10.0 Hz", 0}, {"Gain", "0.00 dB", .5}, {"Q", "0.71", .25}}},
          {"Auto Filter",
           {{"Freq", "12.5 kHz", .9}, {"Res", "14 %", .14}, {"Attack", "6.00 ms", .2},
            {"Release", "200 ms", .5}, {"Amount", "0.00", 0}, {"Rate", "0.11 Hz", .1},
@@ -5272,9 +5272,9 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     // In front of the device chosen in the strip, though the browser now has the focus.
     if (!root.devices.panels.empty())
         root.devices.chose(root.devices.panels[0]->id);
-    check(browser.load(find("EQ Eight")), "EQ Eight with Utility chosen");
+    check(browser.load(find("EQ")), "DEV-36: load EQ from the Browser with Utility chosen");
     refresh();
-    check(chainOf(4) == std::vector<std::string>{"EQ Eight", "Utility"}, "goes in front of it");
+    check(chainOf(4) == std::vector<std::string>{"EQ", "Utility"}, "EQ goes in front of Utility");
     // A drag: into the chain past the last device, and onto another track's lane.
     const juce::DragAndDropTarget::SourceDetails reverb(
         BrowserPanel::deviceDescription(*findBuiltin("org.adidaw.builtin.reverb")), nullptr,
@@ -5292,7 +5292,7 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     }
     root.devices.itemDropped(reverb);
     refresh();
-    check(chainOf(4) == std::vector<std::string>{"EQ Eight", "Utility", "Reverb"}, "dropped past the last device: at the end");
+    check(chainOf(4) == std::vector<std::string>{"EQ", "Utility", "Reverb"}, "dropped past the last device: at the end");
     auto &canvas = root.arrangement.canvas;
     const juce::DragAndDropTarget::SourceDetails onLane(
         BrowserPanel::deviceDescription(*findBuiltin("org.adidaw.builtin.delay")), nullptr,
