@@ -8,6 +8,7 @@
 #include "adi/engine/automation.hpp"
 #include "adi/engine/curves.hpp"
 #include "adi/engine/session.hpp"
+#include "adi/ops.hpp"
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
 #include "temp_directory.hpp"
@@ -131,6 +132,125 @@ void placement() {
     const auto* rampLane = pr.lane(1);
     check(pr.problems().empty() && rampLane && rampLane->points.size() == 2 && rampLane->points[1].sample == 49039,
           "a musical automation point lands on the integrated midpoint of the tempo ramp");
+}
+
+void savedBezierEndpoint() {
+    constexpr auto halfDb = -6.020599913279624;
+    struct Reading { std::uint32_t rate; double bpm; std::int64_t sample; };
+    // For shape +1 and b -> 2b, the endpoint is rate * 60 * (pi/2 - log(2)) / b.
+    // The independent results are 22073.499999999998980, 24003.499999999999304,
+    // and 48001.499999999997318. Binary64 multiplication alone yields three apparent ties.
+    const std::array readings{Reading{44100,0x1.a4d2b64890dfbp+6,22073},
+                              Reading{48000,0x1.a535cd49f7b30p+6,24003},
+                              Reading{96000,0x1.a54228329711cp+6,48001}};
+    for (const auto& reading : readings) {
+        const test::TempDirectory scratch("automation","bezier-endpoint");
+        const auto path = scratch.path()/"end.adi";
+        StoreError error{};
+        auto store = Store::createEmpty(path,error);
+        if (!store) throw std::runtime_error("create Bézier endpoint fixture");
+        auto& db = store->db();
+        db.exec("DELETE FROM tempo_map;"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Track',0),(9,'master','Main',1);"
+                "INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames)"
+                " VALUES(1,'bezier-end-fixture','end.wav','wav',44100,2,256);"
+                "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain,default_value)"
+                " VALUES(1,'track',1,'volume',0,'real',0)");
+        {
+            SQLite::Statement tempo(db,"INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,?,2,1),(?,?,0,0)");
+            tempo.bind(1,reading.bpm);
+            tempo.bind(2,kQuarter);
+            tempo.bind(3,2*reading.bpm);
+            tempo.exec();
+            SQLite::Statement media(db,"UPDATE media_files SET sample_rate=? WHERE id=1");
+            media.bind(1,static_cast<int>(reading.rate));
+            media.exec();
+        }
+        const auto nanos = [&](std::int64_t frames) {
+            return (frames*1'000'000'000+reading.rate/2)/reading.rate;
+        };
+        const auto clipStart = reading.sample-64;
+        {
+            SQLite::Statement clip(db,"INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns)"
+                                      " VALUES(1,1,'audio',1,?,?)");
+            clip.bind(1,nanos(clipStart));
+            clip.bind(2,nanos(clipStart+256)-nanos(clipStart));
+            clip.exec();
+            db.exec("INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(1,1,256)");
+        }
+        const auto save = [&](std::int64_t knot, bool physical) {
+            if (!store->putAutomationData(1,std::nullopt,stream({pt(0,0,0),pt(knot,halfDb,0)},physical)))
+                throw std::runtime_error("save Bézier endpoint automation");
+        };
+        save(kQuarter,false);
+        for (const auto& request : std::array{
+                 std::pair{"cue.setOutput",Payload{{"first",2}}},
+                 std::pair{"transport.setMetronome",Payload{{"on",true}}}}) {
+            OpRequest op;
+            op.opType=request.first;
+            op.payload=request.second;
+            if (!OpJournal(*store).commit(op).ok) throw std::runtime_error("save separated Cue metronome");
+        }
+        std::array<float,512> input{};
+        for (std::size_t i=0; i<input.size(); i+=2) {
+            input[i]=.5f;
+            input[i+1]=-.25f;
+        }
+        {
+            audio::WavWriter writer(scratch.path()/"end.wav",reading.rate,2,audio::WavFormat::Float32);
+            writer.write(input.data(),256);
+            writer.close();
+        }
+        if (!store->close()) throw std::runtime_error("close saved Bézier endpoint");
+        store.reset();
+        store=Store::open(path,error);
+        if (!store) throw std::runtime_error("reopen saved Bézier endpoint");
+        const auto compiled = compileAutomation(rows::readModel(*store),reading.rate);
+        const auto* lane = compiled->lane(1);
+        const auto placed = lane && lane->points.size()==2 ? lane->points[1].sample : -1;
+        const auto render = [&] {
+            Session session;
+            session.graph().setFadeFrames(0);
+            if (!session.load(*store,{}, {2,static_cast<double>(reading.rate),128})) throw std::runtime_error(session.error());
+            const auto grid = session.beginRender().sampleAtTick(kQuarter);
+            session.transport().locate(clipStart);
+            session.transport().play();
+            if (!session.clips()->prime(std::chrono::seconds(10))) throw std::runtime_error("prime Bézier endpoint source");
+            std::array<std::array<float,128>,4> pcm{};
+            auto first = clipStart;
+            for (const auto last : {reading.sample-1,reading.sample,reading.sample+1,clipStart+128}) {
+                const auto offset = first-clipStart;
+                float* out[]{pcm[0].data()+offset,pcm[1].data()+offset,pcm[2].data()+offset,pcm[3].data()+offset};
+                session.process({out,nullptr,4,0,static_cast<std::int32_t>(last-first),offset});
+                first=last;
+            }
+            return std::pair{grid,pcm};
+        };
+        const auto [grid,actual] = render();
+        store->db().exec("UPDATE automation_lanes SET time_base=1 WHERE id=1");
+        save(nanos(reading.sample),true);
+        const auto reference = render().second;
+        const auto cue = clipStart+(std::find_if(actual[2].begin(),actual[2].end(),
+                                                [](float value) { return value!=0; })-actual[2].begin());
+        const auto audible = clipStart+(std::find_if(actual[0].begin(),actual[0].end(),
+                                                    [](float value) { return value!=.5f; })-actual[0].begin());
+        std::printf("Bézier endpoint %u Hz: grid %lld, first click waveform %lld, placed %lld, audible %lld\n",
+                    static_cast<unsigned>(reading.rate),static_cast<long long>(grid),static_cast<long long>(cue),
+                    static_cast<long long>(placed),static_cast<long long>(audible));
+        check(grid==reading.sample && cue==reading.sample+1 && actual[2]==actual[3],
+              "the rolling click triggers at the independent Bézier endpoint");
+        check(placed==reading.sample && audible==reading.sample && actual==reference &&
+                  actual[1][63]==-.25f && actual[1][64]>-.25f && actual[1][64]<0,
+              "the musical endpoint automation matches the independent physical signed PCM");
+    }
+    rows::Model tied;
+    tied.tempo = {{0,67.5,0,0}};
+    // 9/64 of a quarter at 67.5 BPM is exactly 1/8 s, or 5512.5 frames at 44.1 kHz.
+    add(tied,laneRow(1,0),{pt(0,0,0),pt(9*kQuarter/64,halfDb,0)});
+    const AutomationProgram program(tied,44100);
+    const auto* tiedLane = program.lane(1);
+    check(tiedLane && tiedLane->points.size()==2 && tiedLane->points[1].sample==5513,
+          "a genuine half frame on the floating musical clock rounds to the later sample");
 }
 
 void savedMusicalHalfFrame() {
@@ -798,12 +918,15 @@ void concurrent() {
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
-        const auto mixedOnly = argc==2 && std::string(argv[1])=="--mixed-clip-only";
-        if (mixedOnly) {
+        const auto only = argc==2 ? std::string(argv[1]) : std::string{};
+        if (only=="--mixed-clip-only") {
             clipEnvelopeMixedStepHalfFrame();
+        } else if (only=="--bezier-endpoint-only") {
+            savedBezierEndpoint();
         } else {
             placement();
             savedMusicalHalfFrame();
+            savedBezierEndpoint();
             evaluation();
             refusals();
             notPlayedYet();

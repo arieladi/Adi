@@ -4988,12 +4988,7 @@ TransportInfo Session::TimingView::at(const Transport& transport) const noexcept
 }
 
 std::int64_t Session::TimingView::sampleForTick(std::int64_t tick) const noexcept {
-    if (const auto held = tempoClock.exactSampleAtTick(tick)) return *held;
-    const long double sample = static_cast<long double>(tempoClock.ticksToSeconds(tick)) * sampleRate;
-    constexpr auto limit = std::numeric_limits<std::int64_t>::max();
-    if (!std::isfinite(sample) || sample >= static_cast<long double>(limit)) return limit;
-    if (sample <= 0) return 0;
-    return static_cast<std::int64_t>(std::llround(sample));
+    return tempoClock.nearestSampleAtTick(tick).value_or(std::numeric_limits<std::int64_t>::max());
 }
 
 LaunchBlock Session::TimingView::launchBlock(std::int32_t frames) const noexcept {

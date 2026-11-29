@@ -644,6 +644,34 @@ std::optional<std::int64_t> WarpArrangementClock::exactSampleAtTick(std::int64_t
     return exactHeldSampleAtTick(tick,false);
 }
 
+std::optional<std::int64_t> WarpArrangementClock::nearestSampleAtTick(std::int64_t tick,
+                                                                      std::int64_t limit) const noexcept {
+    if (const auto held = exactSampleAtTick(tick)) return *held <= limit ? held : std::nullopt;
+    const auto seconds = ticksToSeconds(tick);
+    const auto frame = seconds * sampleRate_;
+    constexpr double overflow = 0x1p63;
+    if (!std::isfinite(frame) || frame < 0 || frame > overflow || frame > static_cast<double>(limit))
+        return std::nullopt;
+    if (frame >= 0x1p52) {
+        // At distant transport locates even a whole frame can disappear from
+        // the product. Recover it before adding to a safe integer anchor.
+        const auto anchor = std::min(frame,0x1.fffffffffffffp62);
+        const auto residual = std::fma(seconds,sampleRate_,-anchor);
+        const auto floor = std::floor(residual);
+        const auto adjustment = static_cast<std::int64_t>(floor) + (residual - floor >= 0.5 ? 1 : 0);
+        const auto whole = static_cast<std::int64_t>(anchor);
+        if (adjustment > limit - whole) return std::nullopt;
+        return whole + adjustment;
+    }
+    auto rounded = static_cast<std::int64_t>(std::llround(frame));
+    // Only a represented half frame can have crossed the rounding boundary.
+    // A single residual recovers its side even when long double is binary64.
+    if (frame - std::floor(frame) == 0.5 && std::fma(seconds,sampleRate_,-frame) < 0)
+        --rounded;
+    if (rounded > limit) return std::nullopt;
+    return rounded;
+}
+
 std::optional<std::int64_t> WarpArrangementClock::exactCeilingSampleAtTick(std::int64_t tick) const noexcept {
     return exactHeldSampleAtTick(tick,true);
 }

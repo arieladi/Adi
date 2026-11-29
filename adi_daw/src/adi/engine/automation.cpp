@@ -17,14 +17,13 @@ namespace {
 
 // The furthest a point may lie from the project start: 2^50 samples, ADR-0155's
 // bound, about 46 years at 768 kHz.
-constexpr double kMaxSample = static_cast<double>(std::int64_t{1} << 50);
+constexpr auto kMaxSample = std::int64_t{1} << 50;
 
-/// Seconds to a session sample, or false when it is out of range.
-bool toSample(double seconds, double rate, std::int64_t& out) {
+/// Seconds to a session sample for a lane on the literal time clock.
+std::optional<std::int64_t> toSample(double seconds, double rate) {
     const double n = seconds * rate;
-    if (!std::isfinite(n) || n < 0.0 || n > kMaxSample) return false;
-    out = static_cast<std::int64_t>(std::llround(n));
-    return true;
+    if (!std::isfinite(n) || n < 0.0 || n > static_cast<double>(kMaxSample)) return std::nullopt;
+    return static_cast<std::int64_t>(std::llround(n));
 }
 
 std::string laneName(std::int64_t id) { return "automation_lanes#" + std::to_string(id); }
@@ -169,16 +168,13 @@ AutomationProgram::AutomationProgram(const rows::Model& model, double sessionRat
             previousTime = rec->time;
 
             PlacedPoint placed;
-            const auto exact = row.timeBase == 0 ? tempo->exactSampleAtTick(rec->time) : std::nullopt;
-            if (exact) placed.sample = *exact;
-            else {
-                const double seconds = row.timeBase == 0 ? tempo->ticksToSeconds(rec->time)
-                                                         : static_cast<double>(rec->time) * 1e-9;
-                if (!toSample(seconds, sessionRate, placed.sample)) {
-                    refused = at + "time outside the supported range";
-                    break;
-                }
+            const auto sample = row.timeBase == 0 ? tempo->nearestSampleAtTick(rec->time,kMaxSample)
+                                                   : toSample(static_cast<double>(rec->time) * 1e-9,sessionRate);
+            if (!sample) {
+                refused = at + "time outside the supported range";
+                break;
             }
+            placed.sample = *sample;
             placed.value = rec->value;
             placed.tension = static_cast<double>(rec->tension);
             placed.curve = rec->curve;
