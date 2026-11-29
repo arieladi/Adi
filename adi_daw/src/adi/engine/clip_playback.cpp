@@ -1305,9 +1305,14 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                         if (const auto exact = projectFixedTempoFrame(tail,rate,warpClock.bpmAt(0)))
                             fixedTerminalFrame = exact->rounded;
                     }
+                    std::optional<std::int64_t> croppedArrangementEnd;
+                    // The saved crop cuts the Arrangement placement before the processor's natural tail.
+                    if (arrangementStreaming && !row.loopEnabled && !a->reverse && spec.mode == audio::WarpMode::RePitch &&
+                        end < tail && sourceOrigin <= std::numeric_limits<std::int64_t>::max()-end)
+                        croppedArrangementEnd = warpClock.exactSampleAtTick(sourceOrigin+end);
                     clip->streamingWarp=std::make_unique<WarpClipPlayer>(warpClock,std::move(spec),
                         std::move(map.markers),clip->sourceRate,clip->channels,warpSourceOrigin,
-                        static_cast<double>(end),loopStart,loopLength,reverseSynthesis,fixedTerminalFrame);
+                        static_cast<double>(end),loopStart,loopLength,reverseSynthesis,fixedTerminalFrame,croppedArrangementEnd);
                 }
             }
             if(!std::isfinite(row.gainDb) || std::abs(row.gainDb)>120) throw std::runtime_error("invalid clip gain");
