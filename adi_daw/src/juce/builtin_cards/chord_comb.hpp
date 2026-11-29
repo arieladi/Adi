@@ -51,8 +51,8 @@ inline void curveSamples(const DevicePanelData &data, const Selection &, double 
 
     // Transfer function of the delay, fractional allpass and colour pole used
     // by Chord Comb. Evaluate the settled recurrence without running audio.
-    std::array<Resonator, baseNotes.size()> resonators;
-    for (std::size_t voice = 0; voice < resonators.size(); ++voice) {
+    std::array<Resonator, baseNotes.size()> chordVoices;
+    for (std::size_t voice = 0; voice < chordVoices.size(); ++voice) {
         const double fundamental = 440. * std::exp2(static_cast<double>(pitches[voice] - 69) / 12.);
         const double angle = 2. * std::numbers::pi * fundamental / sampleRate;
         const double period = sampleRate / fundamental / (squareWave ? 2. : 1.);
@@ -62,7 +62,7 @@ inline void curveSamples(const DevicePanelData &data, const Selection &, double 
         const double fraction = delay - frames;
         const double allpass = std::sin(angle * (1. - fraction) / 2.) / std::sin(angle * (1. + fraction) / 2.);
         const double feedback = (squareWave ? -1. : 1.) * std::pow(10., -3. * period / (sampleRate * decay));
-        resonators[voice] = {frames, allpass, feedback};
+        chordVoices[voice] = {frames, allpass, feedback};
     }
     const auto level = [&](double position) {
         const double hz = 20. * std::pow(1000., position);
@@ -70,7 +70,7 @@ inline void curveSamples(const DevicePanelData &data, const Selection &, double 
         const Complex unitDelay = std::polar(1., -angle);
         const Complex lowPass = (1. - colourPole) / (1. - colourPole * unitDelay);
         Complex sum{};
-        for (const auto &resonator : resonators) {
+        for (const auto &resonator : chordVoices) {
             const Complex fractional = (resonator.allpass + unitDelay) / (1. + resonator.allpass * unitDelay);
             const Complex loop = resonator.feedback * std::polar(1., -angle * resonator.delay) * fractional * lowPass;
             sum += (1. - std::abs(resonator.feedback)) / (1. - loop);

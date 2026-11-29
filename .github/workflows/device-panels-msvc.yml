@@ -21,7 +21,8 @@ jobs:
       run:
         shell: bash
     env:
-      DEVICE_PANELS_SOURCE: 'a10a055ffe9ffac11ad10a16c179e404aadf46a9'
+      DEVICE_PANELS_SOURCE: 'e2b80b603623a9fc9de221fcacaa7494be48634a'
+      DEVICE_PANELS_BUILD: C:/b/dp-${{ github.run_id }}-${{ github.run_attempt }}
       CXXFLAGS: /bigobj
       MSYS2_ENV_CONV_EXCL: CXXFLAGS
     steps:
@@ -31,15 +32,27 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Fetch pinned sources
         run: bash adi_daw/tools/fetch_external.sh --with-juce
-      - name: Build the app and tests with JUCE, Pd and warnings as errors
+      - name: Configure JUCE, Pd and MSVC warnings as errors
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$DEVICE_PANELS_SOURCE"
-          build="C:/b/dp-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          cmake -S adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+          cmake -S adi_daw -B "$DEVICE_PANELS_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
             -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_WERROR=ON -DADI_ACCEPTANCE=ON
-          cmake --build "$build" --parallel 2 --target \
+      - name: Compile device panel and regression sources first
+        run: |
+          set -euo pipefail
+          cmake --build "$DEVICE_PANELS_BUILD" --parallel 2 --target \
+            CMakeFiles/adi_ui_shell.dir/src/juce/ui_builtin_cards.cpp.obj \
+            CMakeFiles/adi_ui_shell_tests.dir/tests/test_ui_shell.cpp.obj \
+            CMakeFiles/adi_ui_document_tests.dir/tests/test_ui_document.cpp.obj
+      - name: Build the app and verification suites
+        run: |
+          set -euo pipefail
+          cmake --build "$DEVICE_PANELS_BUILD" --parallel 2 --target \
             adi_app adi_ui_shell_tests adi_ui_document_tests adi_builtin_devices_tests \
             adi_device_presets_tests adi_acceptance_wts01
-          env -u DISPLAY ctest --test-dir "$build" -C Debug --output-on-failure --no-tests=error --timeout 600 \
+      - name: Run peerless Device View and acceptance tests
+        run: |
+          set -euo pipefail
+          env -u DISPLAY ctest --test-dir "$DEVICE_PANELS_BUILD" -C Debug --output-on-failure --no-tests=error --timeout 600 \
             -R '^adi_(ui_(shell|document)_tests|builtin_devices_tests|device_presets_tests|acceptance_wts01)$'
