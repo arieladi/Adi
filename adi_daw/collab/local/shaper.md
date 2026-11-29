@@ -1,5 +1,46 @@
 # ADI-Shaper, local round: the log
 
+## 29 November — Gathered chain measured on all eleven stages
+
+The editor, shared-reader Pitch and routed MIDI/stereo key are on the gathered chain. The measurements below cover the saved settings used in this run. Round 3 below records the earlier state of the work.
+
+At 48 kHz each processor rendered the same 144,000 stereo frames with 256- and 2048-frame callbacks. Each stage was isolated at full wet in one full-range band. Fixed and moving curves ran at 120 BPM. The moving curve had four unequal points and three corner weights. Volume, Width, Pan, Filter, Sweep, Drive, Crush and Time used kick and bass. Pitch used independent stereo tones, Noise used silence, and Room used independent left and right impulses. Each MIDI run contained three off-grid notes. Each external-key run alternated hits between key channels, with a separate silent-key control. Values are the larger stereo RMS differences across the two block sizes, in full-scale amplitude.
+
+| Stage | Fixed | Moving | MIDI restart | Stereo key restart | Clock delay, frames ADI / model | Key delay, frames ADI / model |
+|---|---:|---:|---:|---:|---:|---:|
+| Volume | 0 | 5.37075e-09 | 0.00157554 | 0.00162483 | 0 / 0 | 672 / 672 |
+| Width | 7.90614e-09 | 7.91698e-09 | 7.91783e-09 | 7.89031e-09 | 0 / 0 | 672 / 672 |
+| Pan | 0 | 1.5105e-08 | 1.50429e-08 | 1.5064e-08 | 0 / 0 | 672 / 672 |
+| Filter | 3.20787e-08 | 6.08542e-08 | 6.59619e-08 | 6.42067e-08 | 0 / 0 | 672 / 672 |
+| Sweep | 0.000351552 | 0.000762074 | 0.0015573 | 0.00168363 | 0 / 0 | 672 / 672 |
+| Drive | 3.6188e-05 | 0.000620755 | 0.00196855 | 0.00212557 | 16 / 16 | 688 / 688 |
+| Crush | 5.64753e-08 | 2.72171e-07 | 1.83493e-07 | 8.69048e-07 | 0 / 0 | 672 / 672 |
+| Time | 0 | 0.00178448 | 0.0018596 | 0.00186917 | 0 / 0 | 672 / 672 |
+| Pitch | 2.06853e-05 | 2.41537e-05 | 2.48312e-05 | 2.49534e-05 | 0 / 0 | 672 / 672 |
+| Noise | 0.0316779 | 0.0182522 | 0.018083 | 0.0181064 | 0 / 0 | 672 / 672 |
+| Room | 0.000988373 | 0.000463777 | 0.000642822 | 0.000642779 | 0 / 0 | 672 / 672 |
+
+**Clock, notes and order.** A one-eighth Volume cycle measured 16,000 frames at 90 BPM and 11,250 at 128 BPM in both processors. A hard reset crossed half-height within one sample of the model. One stored gate opened on frames 7,301, 53,857 and 109,317 in both processors at both block sizes. Seventy of the 144,000 stereo frames exceeded 1e-5 amplitude difference around sharp edges. The ADI project test separately saved the shape, reopened the project, and played three MIDI clips through its registered device. Swapping Filter and Drive changed the output by 0.0200369 RMS in ADI and 0.0198442 in the model. Restoring the order reproduced the initial render byte for byte in both. The ADI session test did this with one journal undo.
+
+**Curves and stored shapes.** Across 34 captured curves, the largest gain RMS difference was 3.50e-6. A pair of selected points retained its relative geometry and weights through a measured move. Marquee selection preserved the curve and displayed eight handles. Exact pen placement and the editor transforms without paired gesture captures remain open. The nine held shapes, seeded in the DSP core, responded to C-sharp through A across four octaves. The maximum settled gain difference was 7.64e-6. Project recall of the current curve passed. Saving the entire nine-slot library is still open.
+
+**Time.** Stereo impulse markers measured three short spans of 240, 960 and 1920 frames. For fixed height h and span S, the measured age is max(0, ceil(S × (1 − h)) − 1). Correcting the rounding matched all 42 measured positions at both callback sizes on both channels. Fixed kick and bass changed from 0.00183762 RMS difference to identical samples. Moving Time still reads about one frame earlier on both slopes. Its interpolation remains open.
+
+**Pitch.** The cyclic mode and Shifter share the stereo reader. At unison and centered grain, both cyclic processors reported zero latency and peaked 625 frames after the impulse. The model's other three modes reported 1687, 2381 and 2861 frames. Those modes and independent formant, density and stereo-link controls remain open.
+
+**Other differences.** The fixed Noise level was 0.0384 dB below the model with ADI's independently generated signal. Its keyed-minus-silent level envelope correlated at 0.9956 or better. The generated Room had a different tail. Its largest left impulse sample arrived after 129 frames in ADI and 1124 in the model. Predelay onset matched at 13 of 16 settings and was one frame late at the other three. Fixed and moving Sweep and Drive had zero best integer lag. Fitting gain alone left a moving residual in both. Crush jitter at 40% produced 0.00681 RMS difference. The independent Width follower key agreed to within 9.74e-8 settled gain.
+
+**Device paths.** The registered device handles notes within the callback at their sample offset and accepts a separate stereo key. The editable canvas receives notes on the Pd tick and uses the graph channel count for its input routing. The stereo editable and registered routes passed their key tests. The older two-input route retained bit equality with its Pd canvas on mono and wide graphs.
+
+**Callback cost.** At 48 kHz the registered device and model processed identical stereo kick and bass with moving Filter followed by Drive. Both reported 16 frames of latency. The same warmed setup ran ten trials per processor per block size, with 2048 timed callbacks per trial and alternating processor order. The paired 192,000-frame captures differed by 0.00058839 RMS at both sizes.
+
+| Block, frames | Median µs ADI / model | Pooled p99 µs ADI / model | Worst trial p99 µs ADI / model | Deadline misses out of 20,480, ADI / model |
+|---:|---:|---:|---:|---:|
+| 256 | 73.6 / 143.5 | 134.9 / 227.2 | 147.0 / 260.2 | 2 / 3 |
+| 2048 | 589.1 / 1052.5 | 1228.4 / 1590.6 | 1976.4 / 1825.1 | 2 / 0 |
+
+The deadlines were 5.333 and 42.667 ms. Every individual trial's p99 was below its deadline. At 2048 the model had the lower worst-trial p99 and zero individual overruns. These measurements apply to this stage order, these settings and the observed system load.
+
 **This chain lands only on the director's word.** Branch `local/shaper`, local only (GitHub was closed for the
 night), started from `origin/basics/shaper-chain` at `e96e6fdaf`. The chain's own log, which holds the survey of
 the clones seat's 78 branches and the 178-row score, is `adi_daw/collab/basics/shaper.md` on
