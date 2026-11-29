@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/engine/link_playback.hpp"
 #include "adi/engine/launch_audio_runtime.hpp"
+#include "adi/engine/launch_paged_audio.hpp"
 #include "adi/engine/launcher.hpp"
 #include "adi/engine/link_first_slice.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/audio/decode.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
@@ -27,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <new>
 #include <numbers>
@@ -44,6 +47,14 @@ namespace adi::engine {
 struct TimedSceneOverlayTestAccess {
     static const GraphTransportState* adoptedTiming(const Session& session) noexcept {
         return session.graph_.adoptedTransportState();
+    }
+    static std::shared_ptr<const LaunchAudioProject> adoptedBank(const Session& session) {
+        const auto* timing = dynamic_cast<const Session::TimingView*>(session.graph_.adoptedTransportState());
+        return timing && timing->launchAudio ? timing->launchAudio->mediaAt(session.transport_.position()) : nullptr;
+    }
+    static std::shared_ptr<const ClipProject> adoptedLaunchSource(const Session& session) {
+        const auto* timing = dynamic_cast<const Session::TimingView*>(session.graph_.adoptedTransportState());
+        return timing ? timing->launchSource : nullptr;
     }
     static const LaunchAudioClip* adoptedClip(const Session& session,std::int64_t clip) noexcept {
         const auto* timing = dynamic_cast<const Session::TimingView*>(session.graph_.adoptedTransportState());
@@ -210,6 +221,8 @@ struct Content {
     bool signedRetrySource = false;
     bool mixedRawSlot = false;
     bool mixedRawPair = false;
+    bool mixedRawPaged = false;
+    bool mixedRawDecoded = false;
 };
 
 void addLandmark(std::vector<float>& pcm, std::size_t channel, std::size_t position) {
@@ -218,6 +231,25 @@ void addLandmark(std::vector<float>& pcm, std::size_t channel, std::size_t posit
         const auto frame = static_cast<std::size_t>(static_cast<std::int64_t>(position) + i);
         pcm[frame * 2 + channel] = static_cast<float>(0.45 + 0.45 * std::cos(std::numbers::pi * i / radius));
     }
+}
+
+void writeConvertedRaw(const std::filesystem::path& path, bool reversed) {
+    // 48 kHz stereo unsigned 8-bit PCM takes ClipPlayback's decode path.
+    constexpr std::array<unsigned char,44> header{
+        'R','I','F','F',0xa4,0x25,0,0,'W','A','V','E','f','m','t',' ',16,0,0,0,
+        1,0,2,0,0x80,0xbb,0,0,0,0x77,1,0,2,0,8,0,'d','a','t','a',0x80,0x25,0,0};
+    const unsigned char left = reversed ? 224 : 32;
+    const unsigned char right = reversed ? 32 : 224;
+    std::array<unsigned char,9600> pcm{};
+    for (std::size_t frame=0; frame<4800; ++frame) {
+        pcm[frame*2]=left;
+        pcm[frame*2+1]=right;
+    }
+    std::ofstream out(path,std::ios::binary|std::ios::trunc);
+    out.exceptions(std::ios::failbit|std::ios::badbit);
+    out.write(reinterpret_cast<const char*>(header.data()),static_cast<std::streamsize>(header.size()));
+    out.write(reinterpret_cast<const char*>(pcm.data()),static_cast<std::streamsize>(pcm.size()));
+    out.close();
 }
 
 std::vector<float> signedRetrySamples(bool changed = false) {
@@ -393,7 +425,9 @@ struct Project {
                 raw[frame*2+1]=content.mixedRawPair ? 0.f : .75f;
             }
             const auto rawPath=directory.path()/"slot.wav";
-            {
+            if (content.mixedRawDecoded) {
+                writeConvertedRaw(rawPath,false);
+            } else {
                 audio::WavWriter writer(rawPath,48000,2,audio::WavFormat::Float32);
                 writer.write(raw.data(),4800);
                 writer.close();
@@ -413,6 +447,7 @@ struct Project {
                 hash.bind(1,rawHash.hex);
                 hash.exec();
             }
+            if (content.mixedRawPaged) db.exec("UPDATE clip_launch SET ram_mode=0 WHERE clip_id=17");
             if (content.mixedRawPair) {
                 const auto secondPath = directory.path()/"slot-right.wav";
                 for (std::size_t frame=0; frame<4800; ++frame) {
@@ -1975,14 +2010,16 @@ void privateLinkSourceRetry(RetryAuthority authority) {
     }
 }
 
-enum class MixedIngress { Idle, Slots, Gain };
+enum class MixedIngress { Idle, Slots, Gain, PagedStable, PagedRewrite, DecodedStable, DecodedRewrite };
 
 void mixedFirstLink(MixedIngress ingress, bool paired = false) {
     constexpr std::int64_t change = 188 * blockSize;
     constexpr std::int64_t start = 28000000;
     constexpr std::int64_t oldQuarter = 24000;
+    const bool decoded = ingress==MixedIngress::DecodedStable || ingress==MixedIngress::DecodedRewrite;
+    const bool paged = decoded || ingress==MixedIngress::PagedStable || ingress==MixedIngress::PagedRewrite;
     const Content material{.loop=std::nullopt,.warpMode="complex",.signedRetrySource=true,
-                           .mixedRawSlot=true,.mixedRawPair=paired};
+                           .mixedRawSlot=true,.mixedRawPair=paired,.mixedRawPaged=paged,.mixedRawDecoded=decoded};
     constexpr std::array addresses{std::pair{std::int64_t{1},std::int64_t{17}},
                                    std::pair{std::int64_t{3},std::int64_t{18}}};
     const auto slots=std::span(addresses).first(paired ? 2u : 1u);
@@ -2035,8 +2072,13 @@ void mixedFirstLink(MixedIngress ingress, bool paired = false) {
                           paired ? TimedSceneOverlayTestAccess::adoptedClip(project.session,18) : nullptr};
     };
     const auto savedBank = bank(actual);
-    const auto isPhysical = [](const LaunchAudioClip* slot) {
-        return slot && !slot->usesPages() && !slot->followsTempo() && slot->latencySamples()==0 && slot->frames()==4800;
+    const auto isPhysical = [paged,decoded](const LaunchAudioClip* slot) {
+        if (!slot || slot->usesPages()!=paged || slot->followsTempo() || slot->legacyAperture() ||
+            slot->latencySamples()!=0 || slot->frames()!=4800) return false;
+        if (!paged) return true;
+        const auto* reader = slot->pageReader();
+        return reader && reader->firstFrame(17)==0 && reader->nativeRawEnd(17)==(decoded ? -1 : 4800) &&
+               reader->allPhysicalPhasesPrimed(17) && reader->retainsRange(17,0,4800) && reader->underrunSamples()==0;
     };
     const auto status = [](const Project& project, std::int64_t track) {
         std::array<LaunchTrackStatus,3> tracks{};
@@ -2057,7 +2099,7 @@ void mixedFirstLink(MixedIngress ingress, bool paired = false) {
     check(held==change+blockSize && oldLatency==2048 && isPhysical(savedBank.front()) &&
           (!paired || isPhysical(savedBank.back())) && sameStereo() && output.sample(0,0)>.2 && output.sample(1,0)<-.2 &&
           heldMidi() && arrangement(actual) && arrangement(reference),
-          "reopened signed Complex Arrangement and dormant resident raw Triggers share the real graph");
+          "reopened signed Complex Arrangement and dormant raw Triggers share the real graph");
     const auto post = [&](Project& project, bool scene) {
         const auto incarnation = project.session.launchIncarnation();
         if (scene) return project.session.submitLaunchGesture(std::array{LaunchRequest{
@@ -2090,6 +2132,106 @@ void mixedFirstLink(MixedIngress ingress, bool paired = false) {
                    a.clip==address.second && b.clip==address.second && a.run!=0 && b.run!=0 && a.sourceTick==b.sourceTick;
         });
     };
+    if (paged) {
+        const bool rewrite = ingress==MixedIngress::PagedRewrite || ingress==MixedIngress::DecodedRewrite;
+        const auto oldBank = TimedSceneOverlayTestAccess::adoptedBank(actual.session);
+        const auto oldReferenceBank = TimedSceneOverlayTestAccess::adoptedBank(reference.session);
+        const auto oldSource = TimedSceneOverlayTestAccess::adoptedLaunchSource(actual.session);
+        if (!oldBank || !oldReferenceBank || !isPhysical(oldBank->clip(17)) || !isPhysical(oldReferenceBank->clip(17)) ||
+            !oldSource || !launchFilesCurrent(*oldSource))
+            throw std::runtime_error("reopen both saved RAM-Off Triggers with their full PCM prefilled");
+        const auto* oldReader = oldBank->clip(17)->pageReader();
+        if (rewrite) {
+            const auto path = actual.directory.path()/"slot.wav";
+            std::error_code error;
+            const auto before = media::readFileRevision(path,error);
+            const auto oldTime = std::filesystem::last_write_time(path);
+            if (!before) throw std::runtime_error("read the original raw WAV revision");
+            std::array<float,9600> changed{};
+            for (std::size_t frame=0; frame<4800; ++frame) {
+                changed[frame*2]=.75f;
+                changed[frame*2+1]=-.75f;
+            }
+            if (decoded) {
+                writeConvertedRaw(path,true);
+            } else {
+                audio::WavWriter writer(path,48000,2,audio::WavFormat::Float32);
+                writer.write(changed.data(),4800);
+                writer.close();
+            }
+            std::filesystem::last_write_time(path,oldTime);
+            const auto after = media::readFileRevision(path,error);
+            if (!after || before->identity!=after->identity || before->size!=after->size ||
+                before->modified!=after->modified || *before==*after || !actual.unchanged())
+                throw std::runtime_error("rewrite the same WAV with restored mtime and unchanged Store");
+            check(!launchFilesCurrent(*oldSource),"the saved source stamp detects a restored-mtime WAV rewrite");
+        }
+
+        const auto acceptedTempo = actual.session.setExternalTempoAt(*actual.store,140,packet.boundaryTick);
+        if (decoded && rewrite) {
+            const auto error = actual.session.error();
+            const auto stillOld = audition(held,120.,120.);
+            check(!acceptedTempo && error.ends_with("saved converted source revision changed; relink the media") &&
+                  actual.session.graph().currentGraph()==oldGraph && bank(actual).front()==savedBank.front() &&
+                  actual.session.spec().externalTempoBpm==120 && stillOld.first.valid && stillOld.second.valid &&
+                  sameStereo() && heldMidi() && actual.unchanged(),
+                  "a rewritten saved decode refuses relabelling and keeps the exact installed graph");
+            std::printf("converted rewrite owner accepted %d, previous graph retained %d, error %s\n",
+                        acceptedTempo,actual.session.graph().currentGraph()==oldGraph,error.c_str());
+            verifyRealtime();
+            return;
+        }
+        if (!acceptedTempo ||
+            !reference.session.setExternalTempoAt(*reference.store,140,heardControl.preparation.boundaryTick))
+            throw std::runtime_error("prepare the two ordinary mixed 140 clocks");
+        const auto adoptedBlock = audition(held,140.,140.);
+        const auto refreshed = TimedSceneOverlayTestAccess::adoptedLaunchSource(actual.session);
+        const auto* refreshedClip = bank(actual).front();
+        const auto* referenceClip = bank(reference).front();
+        const bool currentStamp = refreshed && launchFilesCurrent(*refreshed);
+        const bool oldReaderReused = refreshedClip && refreshedClip->pageReader()==oldReader;
+        check(adoptedBlock.first.valid && adoptedBlock.second.valid && sameStereo() && heldMidi() &&
+              currentStamp && sameLaunchSource(*oldSource,*refreshed)!=rewrite &&
+              isPhysical(refreshedClip) && isPhysical(referenceClip) &&
+              referenceClip->pageReader()==oldReferenceBank->clip(17)->pageReader(),
+              "ordinary tempo preparation preserves held Arrangement audio and the unchanged raw pager");
+        check(oldReaderReused!=rewrite,
+              "raw page-reader identity is preserved only for the same WAV revision");
+
+        const auto quarter = [&] {
+            auto block = reference.session.beginRender();
+            return block.sampleAtTick(ppq);
+        }();
+        if (quarter<=held+blockSize || quarter>=oldQuarter || !post(actual,false) || !post(reference,false))
+            throw std::runtime_error("post both saved paged Triggers on the prepared 140 Quarter");
+        const auto onset = quarter+oldLatency;
+        std::int64_t heardFirst = -1, referenceFirst = -1;
+        bool exact = true;
+        for (auto sample=held+blockSize; sample<onset+blockSize; sample+=blockSize) {
+            const auto rendered = audition(sample,140.,140.);
+            if (!rendered.first.valid || !rendered.second.valid)
+                throw std::runtime_error("render the prepared paged Triggers past their onset");
+            for (std::int32_t frame=0; frame<blockSize; ++frame) {
+                const auto at = sample+frame;
+                const auto left = output.sample(0,frame), right = output.sample(1,frame);
+                const auto oldLeft = expected.sample(0,frame), oldRight = expected.sample(1,frame);
+                if (heardFirst<0 && (rewrite ? left>.5 && right<-.5 : left<-.5 && right>.5)) heardFirst=at;
+                if (referenceFirst<0 && oldLeft<-.5 && oldRight>.5) referenceFirst=at;
+                if (rewrite && at>=onset)
+                    exact = exact && left==.75 && right==-.75 && oldLeft==-.75 && oldRight==.75;
+                else
+                    exact = exact && left==oldLeft && right==oldRight;
+            }
+        }
+        std::printf("raw paged refresh: rewrite %d, current stamp %d, old reader reused %d, exact PCM %d, "
+                    "signed onsets %lld/%lld expected %lld\n",rewrite,currentStamp,oldReaderReused,exact,
+                    static_cast<long long>(heardFirst),static_cast<long long>(referenceFirst),static_cast<long long>(onset));
+        check(exact && heardFirst==onset && referenceFirst==onset && runningTogether() &&
+              actual.unchanged() && reference.unchanged() && isPhysical(bank(actual).front()),
+              "the saved Trigger renders exact signed native PCM at the compensated Quarter");
+        verifyRealtime();
+        return;
+    }
     if (LinkPlaybackTestAccess::privateSource(playback))
         throw std::runtime_error("first mixed owner must have no previous candidate worker");
     bool prepared = playback.prepare(*actual.store,packet,heard.frame.audibleMicros);
@@ -3583,10 +3725,34 @@ void peers() {
     }
     check(local->enable(false) && remote->enable(false), "owner closes both explicit SDK participants");
 }
+void decodedPagedRefresh() {
+    auto& cache = audio::defaultDecodeCache();
+    struct RestoreLimits {
+        audio::DecodeCache& cache;
+        audio::DecodeCacheLimits previous;
+        ~RestoreLimits() { cache.setLimits(previous); }
+    } limits{cache,cache.limits()};
+    // This fixture uses two small media files in the default Session decoder.
+    cache.setLimits({limits.previous.maxBytes,1u << 20});
+    mixedFirstLink(MixedIngress::DecodedStable);
+    mixedFirstLink(MixedIngress::DecodedRewrite);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--decoded-paged-refresh") {
+            decodedPagedRefresh();
+            std::printf("%d checks, %d failures\n",checks,failures);
+            return failures ? 1 : 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--paged-bank-refresh") {
+            mixedFirstLink(MixedIngress::PagedStable);
+            mixedFirstLink(MixedIngress::PagedRewrite);
+            std::printf("%d checks, %d failures\n",checks,failures);
+            return failures ? 1 : 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--mixed-link-two") {
             for (const auto ingress : {MixedIngress::Idle,MixedIngress::Slots,MixedIngress::Gain})
                 mixedFirstLink(ingress,true);
@@ -3655,6 +3821,9 @@ int main(int argc, char** argv) {
         transportStopSettlesDueQuarterFade();
         mixedFirstLink(MixedIngress::Idle);
         mixedFirstLink(MixedIngress::Slots);
+        mixedFirstLink(MixedIngress::PagedStable);
+        mixedFirstLink(MixedIngress::PagedRewrite);
+        decodedPagedRefresh();
         launchStop(); preparation(); latencyBoundary(); continuity(); warpedLoopFollowsPeerTempo("re-pitch");
         warpedLoopFollowsPeerTempo("complex"); delayedPageAtLinkBoundary();
         privateLinkSourceRetries(); suppliedLinkOffers(); linkCompensationRoutes(); freshLinkPrepares(); optOutAndValidation(); drift();

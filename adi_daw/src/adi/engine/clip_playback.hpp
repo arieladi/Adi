@@ -14,6 +14,7 @@
 #include <vector>
 namespace adi { class Store; }
 namespace adi::audio { class ProgressiveDecoder; enum class PitchCompareSide; }
+namespace adi::media { struct FileRevision; }
 namespace adi::engine {
 struct ClipProject;
 struct NoteExpressionsRead;
@@ -218,7 +219,10 @@ private:
     // Owner only. Reusing an immutable handle leaves the live tape driver-owned.
     [[nodiscard]] bool reuseLaunchOverlay(const Node&) noexcept;
     friend struct LaunchWarpPageBank;
-    enum class Backing { Ordinary, CheckRetry };
+    friend class LaunchPagedAudio;
+    enum class Backing { Ordinary, CheckRetry, CheckLaunchRaw };
+    enum class RawBacking { Unavailable, Converted, ExactNative, ChangedNative };
+    [[nodiscard]] static RawBacking checkRawBacking(const Node&, const media::FileRevision*);
     ClipPlayback(std::shared_ptr<const ClipProject>, Transport&, double rate, std::int32_t channels,
                  std::int32_t maxFrames, audio::ProgressiveDecoder*, bool synchronousReads, WarpPlayback, Backing);
     [[nodiscard]] bool hasRetryBackingShape() const;

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "adi/engine/clip_playback.hpp"
+#include "adi/media/publish_file.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -19,6 +20,8 @@ struct LaunchPagedSource {
     // An inferred attachment must match the opened native file before priming.
     std::optional<std::uint64_t> nativeFileFrames{};
     bool legato = false;
+    // The independently sampled saved source, also checked against the opened WAV at prime.
+    std::optional<media::FileRevision> rawRevision{};
 };
 
 /// One paged player for a published collection of unrolled slot sources. A
@@ -41,6 +44,12 @@ public:
     [[nodiscard]] bool hasClip(std::int64_t clip) const noexcept;
     [[nodiscard]] std::int64_t firstFrame(std::int64_t clip) const noexcept;
     [[nodiscard]] std::int64_t nativeRawEnd(std::int64_t clip) const noexcept; // owner only
+    /// Owner only. Normal pager reuse requires the same observed revision.
+    /// Native WAVs also verify the parsed and currently opened stream.
+    [[nodiscard]] bool canReuseSavedRaw(std::int64_t clip, const media::FileRevision&) const;
+    /// An existing decoded cache lease must not acquire a new source revision.
+    [[nodiscard]] bool convertedRawRevisionChanged(std::int64_t clip,
+                                                   const std::optional<media::FileRevision>&) const;
     [[nodiscard]] bool coversNativeStart(std::int64_t clip,std::int64_t newStart) const noexcept; // owner only
     [[nodiscard]] std::int32_t latencySamples(std::int64_t clip) const noexcept;
     /// Owner query after prime for a newly published worker-backed bank.

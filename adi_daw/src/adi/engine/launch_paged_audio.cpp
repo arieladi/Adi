@@ -20,7 +20,7 @@ LaunchPagedAudio::LaunchPagedAudio(std::shared_ptr<const ClipProject> project,
                                   std::span<const LaunchPagedSource> sources, std::uint32_t sampleRate,
                                   std::int32_t channels, std::int32_t maxFrames)
     : pages_(std::move(project), clock_, sampleRate, channels, maxFrames, nullptr, false,
-             ClipPlayback::WarpPlayback::AlignedR3), channels_(channels),
+             ClipPlayback::WarpPlayback::AlignedR3, ClipPlayback::Backing::CheckLaunchRaw), channels_(channels),
       blockFrames_(maxFrames), sampleRate_(sampleRate) {
     if (channels < 1 || channels > 64 || maxFrames < 1 || maxFrames > 4096)
         throw std::invalid_argument("invalid Session paged playback format");
@@ -57,6 +57,13 @@ bool LaunchPagedAudio::prime(std::chrono::milliseconds timeout) {
     if (audio::onAudioThread) return false;
     std::erase_if(sources_, [&](const Entry& entry) {
         const auto& source = entry.source;
+        const auto checkBacking = [&] {
+            if (source.rawRevision && ClipPlayback::checkRawBacking(*entry.playback,&*source.rawRevision) ==
+                    ClipPlayback::RawBacking::ChangedNative)
+                throw std::runtime_error("Session clips#" + std::to_string(source.clip) +
+                                         ": opened raw WAV changed during page preparation");
+        };
+        checkBacking();
         Transport first, loop;
         const bool looping = source.loopEndFrame > source.loopBeginFrame;
         // A small worker R3 slot can admit every phase in its unrolled
@@ -77,7 +84,10 @@ bool LaunchPagedAudio::prime(std::chrono::milliseconds timeout) {
             ? pages_.primeTrackWindow(source.sourceTrack,first,static_cast<std::int32_t>(source.endFrame - firstFrame),timeout)
             : pages_.primeTrackAt(source.sourceTrack,first,loop,timeout,
                 source.legato ? std::optional{earliest} : std::nullopt);
-        if (ready) return false;
+        if (ready) {
+            checkBacking();
+            return false;
+        }
         problems_.push_back("Session clips#" + std::to_string(source.clip) + (source.warmPhysicalWindow
             ? ": page preparation did not fill the physical source window"
             : ": page preparation did not fill the start and loop windows"));
@@ -108,6 +118,22 @@ std::int64_t LaunchPagedAudio::firstFrame(std::int64_t clip) const noexcept {
 std::int64_t LaunchPagedAudio::nativeRawEnd(std::int64_t clip) const noexcept {
     const auto* item = find(clip);
     return item ? std::min(item->source.endFrame,ClipPlayback::nativeRawEnd(*item->playback)) : -1;
+}
+
+bool LaunchPagedAudio::canReuseSavedRaw(std::int64_t clip, const media::FileRevision& expected) const {
+    if (audio::onAudioThread) return false;
+    const auto* item = find(clip);
+    if (!item || item->source.rawRevision!=expected) return false;
+    const auto backing = ClipPlayback::checkRawBacking(*item->playback,&expected);
+    return backing==ClipPlayback::RawBacking::ExactNative || backing==ClipPlayback::RawBacking::Converted;
+}
+
+bool LaunchPagedAudio::convertedRawRevisionChanged(std::int64_t clip,
+                                                    const std::optional<media::FileRevision>& expected) const {
+    if (audio::onAudioThread) return false;
+    const auto* item = find(clip);
+    return item && (!expected || item->source.rawRevision!=expected) &&
+        ClipPlayback::checkRawBacking(*item->playback,nullptr)==ClipPlayback::RawBacking::Converted;
 }
 
 bool LaunchPagedAudio::coversNativeStart(std::int64_t clip,std::int64_t newStart) const noexcept {

@@ -1471,7 +1471,8 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             auto& opened = readers[clip->path];
             std::optional<std::uint64_t> sourceFrames;
             const bool checkRetryBacking=backing == Backing::CheckRetry;
-            const bool checkBacking=checkRetryBacking || checkNativeOutputBacking;
+            const bool checkLaunchRaw=backing == Backing::CheckLaunchRaw && !a->warpEnabled && !pitch;
+            const bool checkBacking=checkRetryBacking || checkNativeOutputBacking || checkLaunchRaw;
             auto& nativeBacking=checkBacking ? opened.checkedNative : opened.native;
             auto& refusedBacking=checkBacking ? opened.refusedCheckedNative : opened.refusedNative;
             clip->reader=nativeBacking.lock();
@@ -2492,6 +2493,23 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
     };
     std::vector<PagedAperture> pagedApertures;
     const auto fixedFrame = [&](std::int64_t tick) { return samples(fixedClock.ticksToSeconds(tick), rate); };
+    const auto rawRevision = [&](std::int64_t clip) -> std::optional<media::FileRevision> {
+        if (!original.launchFiles) return {};
+        const auto row = std::ranges::find(original.rows.audioClips,clip,&rows::AudioClip::clipId);
+        if (row == original.rows.audioClips.end() || row->warpEnabled) return {};
+        const auto found = original.launchFiles->find(row->mediaId);
+        return found != original.launchFiles->end() ? found->second : std::nullopt;
+    };
+    const auto sameRawRevision = [&](const LaunchPagedAudio& reader, std::int64_t clip) {
+        const auto expected = rawRevision(clip);
+        return expected && reader.canReuseSavedRaw(clip,*expected);
+    };
+    const auto changedConvertedRaw = [&](const StoredLaunchPageReuse& from, const rows::Clip& clip) {
+        const auto* old = from.bank ? from.bank->clip(clip.id) : nullptr;
+        const auto* reader = old ? old->pageReader() : nullptr;
+        return reader && from.source && sameStoredAudioBacking(*from.source,original,clip.id) &&
+            reader->convertedRawRevisionChanged(clip.id,rawRevision(clip.id));
+    };
     const auto addPreparedPages = [&](const rows::Clip& clip, const LaunchSlot& slot, std::int64_t end,
                                       bool warmPhysicalWindow = false, std::optional<std::int64_t> sourceEndNs = {},
                                       PagedAperture legacy = {},
@@ -2505,7 +2523,8 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
         paged.push_back({clip.id,clip.id,first,
             pinned ? slot.physicalLoopBeginFrame : fixedFrame(slot.loopStartTick),
             pinned ? slot.physicalLoopEndFrame : fixedFrame(slot.loopEndTick),extent,
-            pinned && warmPhysicalWindow, pinned || legacy.aperture.has_value(),nativeFileFrames,slot.legato});
+            pinned && warmPhysicalWindow, pinned || legacy.aperture.has_value(),nativeFileFrames,slot.legato,
+            rawRevision(clip.id)});
         pagedApertures.push_back(std::move(legacy));
     };
     const auto sameRawSlotSource = [&](const StoredLaunchPageReuse& prior, const rows::Clip& clip) {
@@ -2523,7 +2542,8 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
         return prior && prior->pageReader() && prior->latencySamples() == 0 &&
             prior->pageReader()->matchesFormat(rate,channels,maxFrames) &&
             prior->frames() == static_cast<std::uint64_t>(endFrame) && priorSlot != slots.end() &&
-            sameRawSlotSource(from,clip) && matches(*prior,*priorSlot) ? prior : nullptr;
+            sameRawSlotSource(from,clip) && matches(*prior,*priorSlot) &&
+            sameRawRevision(*prior->pageReader(),clip.id) ? prior : nullptr;
     };
     const auto priorRawResident = [&](const rows::Clip& clip, std::int64_t frames) -> const LaunchAudioClip* {
         for (const auto& from : {adoptedRawBank,priorPinnedPages}) {
@@ -2590,6 +2610,12 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
         slot.legato = setting.legato;
         slot.fade = setting.clipFade;
         slot.nativePcmClock = clip->kind == "audio" && !warped;
+        // The saved decode cache can serve old bytes by digest alone. A raw
+        // pager must not relabel those bytes with a changed path observation.
+        if (slot.nativePcmClock && !setting.ramMode && !clip->muted &&
+            (changedConvertedRaw(priorPinnedPages,*clip) || changedConvertedRaw(adoptedRawBank,*clip)))
+            throw std::runtime_error("Session clips#" + std::to_string(clip->id) +
+                                     ": saved converted source revision changed; relink the media");
         slot.velocityAmount = static_cast<float>(setting.velocityAmount);
         if (setting.quantization != 0) slot.quantization = launch::resolveClipQuantization(setting.quantization,
             LaunchQuantization::Bar);
@@ -2735,7 +2761,7 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
                                     unchanged.contentOffsetTicks = clip->contentOffsetTicks;
                                     unchanged.endMarkerTicks = clip->endMarkerTicks;
                                 }
-                                if (unchanged == *clip) {
+                                if (unchanged == *clip && sameRawRevision(*previousAudio->pageReader(),clip->id)) {
                                     pcm.push_back(*previousAudio);
                                     continue;
                                 }
@@ -2776,7 +2802,8 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
                             // request a full head block at its reference wrap,
                             // even if the musical wrap arrives earlier.
                             if (reader->firstFrame(slot.clip) == first && loopEndFrame > std::max(first,head) &&
-                                loopEndFrame - std::min(first,head) <= ClipPlayback::readAheadFrames(rate) - maxFrames) {
+                                loopEndFrame - std::min(first,head) <= ClipPlayback::readAheadFrames(rate) - maxFrames &&
+                                sameRawRevision(*reader,clip->id)) {
                                 pcm.push_back(*old);
                                 continue;
                             }
@@ -3012,6 +3039,23 @@ std::int64_t ClipPlayback::nativeRawEnd(const Node& node, std::optional<std::uin
         clip.reverse || clip.start != 0 || clip.offset != 0 || clip.loopLength != 0 ||
         (expectedFileFrames && clip.reader->wav.frames() != *expectedFileFrames)) return -1;
     return std::min(clip.end,clip.pageSourceEnd());
+}
+
+ClipPlayback::RawBacking ClipPlayback::checkRawBacking(const Node& node, const media::FileRevision* expected) {
+    if (audio::onAudioThread) return RawBacking::Unavailable;
+    const auto* track = dynamic_cast<const TrackSource*>(&node);
+    if (!track || track->clips.size() != 1) return RawBacking::Unavailable;
+    const auto& clip = *track->clips.front();
+    const auto& reader = clip.reader;
+    if (clip.prepared || clip.r3Warp || clip.streamingWarp) return RawBacking::Unavailable;
+    if (clip.progressive || (reader && reader->file.pinned)) return RawBacking::Converted;
+    if (!expected || !reader || reader->file.path != clip.path) return RawBacking::Unavailable;
+    // The caller's expected revision belongs to the resolved project path.
+    // Compare it with the same open stream we parsed and filled pages from.
+    const std::lock_guard lock(reader->mutex);
+    std::error_code error;
+    return reader->parsedRevision==*expected && reader->wav.revision(error)==*expected
+        ? RawBacking::ExactNative : RawBacking::ChangedNative;
 }
 
 bool ClipPlayback::nativeRawStartCovered(const Node& node,std::int64_t oldStart,std::int64_t newStart) noexcept {
