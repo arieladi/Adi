@@ -471,24 +471,36 @@ void detail::checkBackgroundOutput(const Job& job, const rows::Model* model, std
                         privateBytes + work + (aiff ? wav + aiff : 0));
 }
 
-std::string offlineAdmissionError(const rows::Model& model, std::span<const Source> sources, OfflineAdmission admission) {
-    std::set<std::int64_t> hardwareMidi;
-    for (const auto& route : model.routing)
-        if (route.enabled && route.midiOutput) hardwareMidi.insert(route.srcId);
-    const bool background = admission == OfflineAdmission::Background;
-    if (hardwareMidi.empty() && (!background || std::none_of(model.tracks.begin(), model.tracks.end(), inputMonitor)))
+std::string offlineAdmissionError(const rows::Model& model, std::span<const Source> sources, OfflineAdmission) {
+    struct HardwareOutput { bool midi = false, audio = false; };
+    std::map<std::int64_t, HardwareOutput> hardwareOutputs;
+    for (const auto& route : model.routing) {
+        if (!route.enabled || route.srcKind != "track" || route.dstKind != "hw_out" || route.kind == "vca") continue;
+        auto& output = hardwareOutputs[route.srcId];
+        if (route.midiOutput) output.midi = true;
+        else output.audio = true;
+    }
+    if (hardwareOutputs.empty() && std::none_of(model.tracks.begin(), model.tracks.end(), inputMonitor))
         return {};
     const auto tracks = offlineTracks(model, sources);
     std::string error;
     for (const auto& track : model.tracks) {
         if (track.frozen || !tracks.contains(track.id)) continue;
         const bool midi = track.kind == "midi" || track.kind == "instrument";
-        const bool hardware = midi && hardwareMidi.contains(track.id) && canUnmute(model, track);
-        const bool monitoring = background && inputMonitor(track);
+        const auto output = hardwareOutputs.find(track.id);
+        const bool activeOutput = output != hardwareOutputs.end() && canUnmute(model, track);
+        const bool hardwareMidi = activeOutput && midi && output->second.midi;
+        const bool hardwareAudio = activeOutput && track.kind != "vca" && output->second.audio;
+        const bool hardware = hardwareMidi || hardwareAudio;
+        const bool monitoring = inputMonitor(track);
         if (!hardware && !monitoring) continue;
         if (!error.empty()) error.push_back('\n');
         error += track.name.empty() ? "Track #" + std::to_string(track.id) : track.name;
-        if (hardware) error += " sends MIDI to hardware and needs real-time rendering.";
+        if (hardware) {
+            error += " sends ";
+            error += hardwareMidi && hardwareAudio ? "audio and MIDI" : hardwareMidi ? "MIDI" : "audio";
+            error += " to hardware and needs real-time rendering.";
+        }
         if (monitoring) {
             if (hardware) error += " It also";
             error += midi ? " monitors live MIDI input." : " monitors live audio input.";

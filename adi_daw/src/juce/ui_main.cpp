@@ -407,6 +407,8 @@ class AdiApplication final : public juce::JUCEApplication,
                 exportDropProbe_ = juce::File(args[++i].unquoted());
             else if (a == "--export-doors-probe" && i + 1 < args.size())
                 exportDoorsProbe_ = juce::File(args[++i].unquoted());
+            else if (a == "--export-batch-probe" && i + 1 < args.size())
+                exportBatchProbe_ = juce::File(args[++i].unquoted());
             else if (a.startsWithChar('-')) {
                 setApplicationReturnValue(2);
                 quit();
@@ -807,11 +809,12 @@ class AdiApplication final : public juce::JUCEApplication,
             if (track.kind != "vca")
                 tracks.push_back({track.kind == "master" ? 0 : track.id, displayName(track.name, row.number()),
                                   std::find(selected.begin(), selected.end(), track.id) != selected.end(),
-                                  hasStemAudio(track, document_->session().model())});
+                                  hasStemAudio(track, document_->session().model()), track.midiOutput.has_value()});
         }
         meters = root_->reader().meters();
         auto page = std::make_unique<ExportPage>(exportPreferences_.open(initial, *settings_), std::move(tracks),
-                                                 std::move(meters));
+                                                 std::move(meters),
+                                                 [this](const ExportChoices &choices) { return exportAdmissionError(choices); });
         exportPage_ = page.get();
         page->onCancel = [this] {
             if (audioExport_) {
@@ -871,12 +874,17 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     std::string exportAdmissionError(const ExportChoices &c) {
         std::vector<render::Source> sources;
-        if (c.tracks == ExportTracks::One)
+        if (c.tracks == ExportTracks::One) {
             sources.push_back({c.track, engine::OfflineTap::PostFader});
-        else
-            for (const auto track : c.stemTracks)
+        } else {
+            sources.reserve(c.batchAdmissionTracks.size());
+            for (const auto track : c.batchAdmissionTracks)
                 sources.push_back({track, engine::OfflineTap::PostFader});
-        return render::offlineAdmissionError(document_->session().model(), sources);
+        }
+        auto error = render::offlineAdmissionError(document_->session().model(), sources);
+        if (error.empty() && c.tracks != ExportTracks::One && c.stemTracks.empty())
+            return kExportNoAudioTracks;
+        return error;
     }
     void reportAudioExport(const std::string &message) {
         if (exportPage_)
@@ -3616,6 +3624,125 @@ class AdiApplication final : public juce::JUCEApplication,
         stopTimer();
         quit();
     }
+    void runExportBatchProbe() {
+        int failed = 0;
+        const auto check = [&](bool ok, std::string_view test) {
+            std::fprintf(stderr, "Batch MIDI admission %s: %.*s\n", ok ? "PASS" : "FAIL",
+                         static_cast<int>(test.size()), test.data());
+            if (!ok)
+                ++failed;
+            return ok;
+        };
+        const auto finish = [&] {
+            setApplicationReturnValue(failed == 0 ? 0 : 1);
+            stopTimer();
+            quit();
+        };
+        constexpr std::int64_t outboard = 801, mutedMidi = 802, audioTrack = 803, hardwareRoute = 804;
+        const Payload hardware{{"id", hardwareRoute}, {"srcKind", "track"}, {"src", outboard},
+                               {"dstKind", "hw_out"}, {"dst", 0}, {"kind", "main"},
+                               {"midiPort", "out:fixture"}, {"midiChannel", 1}};
+        std::vector<OpRequest> setup;
+        const auto add = [&](std::string op, Payload payload) {
+            OpRequest request;
+            request.opType = std::move(op);
+            request.payload = std::move(payload);
+            setup.push_back(std::move(request));
+        };
+        add("track.create", {{"id", outboard}, {"kind", "midi"}, {"name", "Outboard Synth"}, {"index", 20}});
+        add("track.create", {{"id", mutedMidi}, {"kind", "midi"}, {"name", "Muted MIDI"}, {"index", 21}});
+        add("track.create", {{"id", audioTrack}, {"kind", "audio"}, {"name", "Independent Audio"}, {"index", 22}});
+        add("track.setMute", {{"id", mutedMidi}, {"muted", true}});
+        // The local signal cannot reach Main through the muted track. Outboard still sends to hardware.
+        add("routing.connect", {{"id", 805}, {"srcKind", "track"}, {"src", outboard}, {"dstKind", "track"},
+                                {"dst", mutedMidi}, {"kind", "main"}});
+        add("routing.connect", hardware);
+        add("clip.create", {{"id", 806}, {"track", outboard}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}});
+        add("note.insert", {{"clip", 806}, {"note", 1}, {"start", 0}, {"dur", textproj::kWhole / 2}, {"key", 60}});
+        if (!check(root_->submitEdits(std::move(setup)) && document_->synchronise(), "the fixture edits land")) {
+            std::fprintf(stderr, "%s\n", root_->error().c_str());
+            finish();
+            return;
+        }
+        root_->frame();
+        const auto *track = root_->reader().findTrack(outboard);
+        const auto named = [](const std::string &message) {
+            return message.find("Outboard Synth") != std::string::npos && message.find("hardware") != std::string::npos;
+        };
+        ExportChoices initial;
+        initial.lengthTicks = textproj::kWhole;
+        const std::array outboardSource{render::Source{outboard, engine::OfflineTap::PostFader}};
+        if (!check(track && track->midiOutput && named(render::offlineAdmissionError(document_->session().model(), outboardSource)) &&
+                      exportAdmissionError(initial).empty(), "outboard requires real time and is outside the local Main signal")) {
+            finish();
+            return;
+        }
+        const auto openPage = [&, this](std::int64_t selected, std::vector<std::int64_t> alsoSelected = {}) {
+            closeExport();
+            auto &selection = root_->arrangement.geometry.selection;
+            selection.track = selected;
+            selection.toTrack = 0;
+            selection.picked = std::move(alsoSelected);
+            openExport(initial);
+            return check(exportPage_ && exportWindow_->getPeer() == nullptr && window_->getPeer() == nullptr,
+                         "Export options are peerless");
+        };
+        const auto accept = [&, this](const ExportChoices &choices) {
+            const ExportPicker picker{installGeneration_, document_->store().path(), exportPage_};
+            acceptExportDestination(choices, exportBatchProbe_, true, picker);
+        };
+        const auto finalRefusal = [&](const ExportChoices &choices, std::string_view test) {
+            accept(choices);
+            check(!audioExport_ && !document_->exporting() && !render::currentHeavyJob() && named(root_->error()), test);
+            if (audioExport_) {
+                requestAudioExportCancel();
+                pollAudioExport();
+            }
+        };
+        if (openPage(audioTrack)) {
+            exportPage_->renderedTrack.setSelectedId(2, juce::sendNotificationSync);
+            const auto all = exportPage_->choices();
+            check(all.tracks == ExportTracks::All && !all.stemTracks.empty() &&
+                      std::find(all.stemTracks.begin(), all.stemTracks.end(), outboard) == all.stemTracks.end(),
+                  "All schedules audio stems only");
+            check(named(exportAdmissionError(all)), "All preflight names its MIDI-only hardware track");
+            finalRefusal(all, "All final admission names the hardware track");
+        }
+        if (openPage(audioTrack, {outboard})) {
+            exportPage_->renderedTrack.setSelectedId(3, juce::sendNotificationSync);
+            const auto mixed = exportPage_->choices();
+            check(mixed.tracks == ExportTracks::Selected && mixed.stemTracks == std::vector<std::int64_t>{audioTrack},
+                  "mixed selection schedules only its audio stem");
+            check(named(exportAdmissionError(mixed)), "mixed Selected preflight names its MIDI-only hardware track");
+            finalRefusal(mixed, "mixed Selected final admission names the hardware track");
+        }
+        if (openPage(outboard)) {
+            const bool enabled = exportPage_->renderedTrack.isItemEnabled(3);
+            check(enabled, "Chosen hardware-only track enables Selected Tracks Only");
+            exportPage_->renderedTrack.setSelectedId(3, juce::sendNotificationSync);
+            check(enabled && exportPage_->choices().tracks == ExportTracks::Selected && exportPage_->choices().stemTracks.empty() &&
+                      !exportPage_->exportButton.isEnabled() && std::any_of(exportPage_->refusals().begin(), exportPage_->refusals().end(), named) && !chooser_,
+                  "hardware-only Selected names the reason before any chooser or PCM job");
+        }
+        if (openPage(audioTrack)) {
+            exportPage_->renderedTrack.setSelectedId(3, juce::sendNotificationSync);
+            const auto audio = exportPage_->choices();
+            check(audio.tracks == ExportTracks::Selected && audio.stemTracks == std::vector<std::int64_t>{audioTrack} &&
+                      exportAdmissionError(audio).empty() && exportPage_->exportButton.isEnabled(),
+                  "independent audio-only Selected stays eligible");
+        }
+        if (check(root_->submitEdit("routing.disconnect", {{"id", hardwareRoute}}, "Disconnect hardware") && document_->synchronise(),
+                  "the route can be absent when the Export choices are made") && openPage(audioTrack, {outboard})) {
+            exportPage_->renderedTrack.setSelectedId(3, juce::sendNotificationSync);
+            const auto chosen = exportPage_->choices();
+            if (check(exportPage_->exportButton.isEnabled() && exportAdmissionError(chosen).empty() &&
+                          root_->submitEdit("routing.connect", hardware, "Connect hardware") && document_->synchronise(),
+                      "the route changes after choices leave the Export page"))
+                finalRefusal(chosen, "final admission rechecks a new hardware route in the original batch");
+        }
+        check(!chooser_ && !exportBatchProbe_.existsAsFile(), "the probe never opens a chooser or delivers audio");
+        finish();
+    }
     bool chooseMidiFile(bool exporting) {
         if (chooser_ || !document_ || !root_)
             return false;
@@ -4326,6 +4453,10 @@ class AdiApplication final : public juce::JUCEApplication,
             runExportDoorsProbe();
             return;
         }
+        if (exportBatchProbe_ != juce::File{}) {
+            runExportBatchProbe();
+            return;
+        }
         if (smokeOutput_ != juce::File{}) {
             // Native-window smoke: software screenshot only, never an audio device.
             if (!window_->isShowing() || window_->getPeer() == nullptr) {
@@ -4354,10 +4485,11 @@ class AdiApplication final : public juce::JUCEApplication,
         }
     }
     bool noAudio_ = false, smokeSettings_ = false;
-    juce::File smokeOutput_, exportDropProbe_, exportDoorsProbe_;
+    juce::File smokeOutput_, exportDropProbe_, exportDoorsProbe_, exportBatchProbe_;
     std::shared_ptr<QuitExportProbe> quitExportProbe_;
     bool headlessProbe() const {
-        return quitExportProbe_ || exportDropProbe_ != juce::File{} || exportDoorsProbe_ != juce::File{};
+        return quitExportProbe_ || exportDropProbe_ != juce::File{} || exportDoorsProbe_ != juce::File{} ||
+               exportBatchProbe_ != juce::File{};
     }
     bool controlTest_ = false;
     bool testLaunch() const { return smokeOutput_ != juce::File{} || controlTest_; }

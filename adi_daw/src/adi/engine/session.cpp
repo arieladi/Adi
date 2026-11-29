@@ -725,7 +725,12 @@ void Session::resolveOne(const Store& store, const rows::Device& row,
     } else {
         if (row.remoteHostId && !err.empty()) sessionProblems_.push_back(deviceRef(row) + ": " + err);
         inst->setOffline(spec_.offline || spec_.exporting);
-        restoreState(store, row, *inst);
+        try {
+            restoreState(store, row, *inst);
+        } catch (const std::bad_alloc &) {
+            if (!spec_.offline && !spec_.exporting) throw;
+            throw std::runtime_error(e.name + ": there is not enough memory to restore its plug-in state");
+        }
         ++stats_.loaded;
         syncRoute(e, *inst);
     }
