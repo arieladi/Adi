@@ -25,6 +25,7 @@ class ClockedView : public juce::Component {
 class AdiRootComponent;
 class DeviceChainStrip;
 class SharedAnalysis;
+namespace builtin_card { struct Control; struct Profile; struct View; }
 // One parameter of the DAW-drawn panel (ADR-0150, ADR-0198): its name, a control
 // shaped as the plug-in declares it, and the plug-in's own text for the value.
 class ValueEntry;
@@ -59,10 +60,18 @@ class ParameterControl final : public juce::Component, public juce::SettableTool
     controls::PrimaryMouseControl<juce::ToggleButton> toggle;
     juce::ComboBox menu;
     std::function<bool(const std::string &, engine::ParamEventKind, double)> parameterGesture;
+    void setCardControl(const builtin_card::Control *, std::uint32_t colour = 0,
+                        juce::String readout = {}, std::function<void()> choose = {});
 
   private:
     bool gesture(engine::ParamEventKind, double);
     bool setOnce(double);
+    bool layoutCardControl();
+    void paintCardControl(juce::Graphics &);
+    void refreshCardChoices();
+    void chooseCardControl();
+    struct CardControl;
+    std::shared_ptr<CardControl> cardControl_;
     DeviceChainStrip &strip;
     const panel::Record *record = nullptr;
     double defaultValue = 0;
@@ -183,6 +192,8 @@ class DevicePanelView final : public juce::Component,
     juce::String getTooltip() override;
     bool frameEqSpectrum(const std::shared_ptr<SharedAnalysis> &);
     void releaseEqSpectrum();
+    bool setBuiltinCardOpened(bool);
+    bool builtinCardOpened() const noexcept;
     void frameLimiterReduction(
         const std::function<mix::limiter::ReductionMailbox::Lease(const DevicePanelData &)>* observer);
     void releaseLimiterReduction();
@@ -358,6 +369,17 @@ class DevicePanelView final : public juce::Component,
     static constexpr int kPageHeight = 22;
     static constexpr int kCompactCardHeight = 144;
     std::unique_ptr<LimiterPreview> limiterPreview_;
+    struct BuiltinCard;
+    std::shared_ptr<BuiltinCard> builtinCard_;
+    void presentBuiltinCard();
+    const builtin_card::View *builtinCardView() const noexcept;
+    int builtinCardWidth(int height) const noexcept;
+    bool layoutBuiltinCard(bool folded);
+    bool paintBuiltinCard(juce::Graphics &);
+    void frameBuiltinCard(const std::shared_ptr<SharedAnalysis> &);
+    bool pressBuiltinGraph(juce::Point<float>);
+    bool dragBuiltinGraph(juce::Point<float>);
+    void endBuiltinGraph(bool cancel = false);
     friend class DeviceChainStrip;
 };
 class DeviceChainStrip final : public juce::Component,

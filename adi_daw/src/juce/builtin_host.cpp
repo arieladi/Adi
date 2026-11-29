@@ -64,6 +64,7 @@ public:
             descriptors_.push_back(std::move(descriptor));
         }
         current_.assign(descriptors_.size(),0.0);offset_.assign(descriptors_.size(),0.0);
+        parameterSnapshot_.reserve(descriptors_.size());
         samples_.declare(declarations_.samples);sampleBlock_.declare(declarations_.samples);
         if(info_.midi && !native_->usesTypedMidi())midi_.resize(4096);
     }
@@ -92,6 +93,29 @@ public:
         const auto position=builtin_values::positionFor(declarations_.params[index],value);
         if(!position)return false;
         store(index,static_cast<float>(*position));
+        parameterRevision_.fetch_add(1,std::memory_order_release);
+        return true;
+    }
+    bool supportsParameterPair(const ParameterPair& pair) const noexcept override {
+        return canPair(findIndex(pair[0].first),findIndex(pair[1].first));
+    }
+    bool setParameterPair(const ParameterPair& pair) override {
+        const auto first = findIndex(pair[0].first);
+        const auto second = findIndex(pair[1].first);
+        if (!canPair(first,second)) return false;
+        const auto position = [&](std::size_t index, double value) {
+            return builtin_values::positionFor(declarations_.params[index],ParamValue::fromNormalized(value));
+        };
+        const auto firstPosition = position(first,pair[0].second);
+        const auto secondPosition = position(second,pair[1].second);
+        if (!firstPosition || !secondPosition) return false;
+
+        // Message thread. An overlapping audio snapshot sees either the previous
+        // pair or the whole replacement; an in-flight publish is never waited on.
+        pairRevision_.fetch_add(1,std::memory_order_acq_rel);
+        store(first,static_cast<float>(*firstPosition));
+        store(second,static_cast<float>(*secondPosition));
+        pairRevision_.fetch_add(1,std::memory_order_release);
         parameterRevision_.fetch_add(1,std::memory_order_release);
         return true;
     }
@@ -282,12 +306,19 @@ private:
         for(std::size_t i=0;i<descriptors_.size();++i)if(descriptors_[i].id==id)return i;
         return descriptors_.size();
     }
+    bool canPair(std::size_t first, std::size_t second) const noexcept {
+        return first != second && first < descriptors_.size() && second < descriptors_.size() &&
+               descriptors_[first].shape == ParamShape::Continuous && descriptors_[second].shape == ParamShape::Continuous;
+    }
     void applyParameters(bool force=false)noexcept {
         // Writers publish their new targets before advancing the revision. A
         // change during this scan leaves another scan due on the next block.
+        forceParameterRefresh_ |= force;
         const auto revision=parameterRevision_.load(std::memory_order_acquire);
-        if(!force && revision==appliedRevision_)return;
-        appliedRevision_=revision;
+        if(!forceParameterRefresh_ && revision==appliedRevision_)return;
+        const auto pairRevision=pairRevision_.load(std::memory_order_acquire);
+        if((pairRevision & 1u)!=0)return;
+        parameterSnapshot_.clear();
         for(std::size_t i=0;i<descriptors_.size();++i) {
             // DF-E61: an edit is counted, not compared: a stored value that
             // went A to B and back to A since the last scan is still an edit,
@@ -295,12 +326,18 @@ private:
             // before the value, so an edit landing in between is applied
             // again on the next scan, never lost.
             const auto edits=edits_[i].load(std::memory_order_acquire);
-            if(force || edits!=appliedEdits_[i]) {
-                appliedEdits_[i]=edits;
-                // The stored value (the user's knob) changed: it is the value
-                // in force again until the lane's next event (DF-E50).
-                current_[i]=targets_[i].load(std::memory_order_acquire);send(i);
-            }
+            if(forceParameterRefresh_ || edits!=appliedEdits_[i])
+                parameterSnapshot_.push_back({i,edits,targets_[i].load(std::memory_order_acquire)});
+        }
+        if (pairRevision != pairRevision_.load(std::memory_order_acquire)) return;
+        appliedRevision_=revision;
+        forceParameterRefresh_=false;
+        for (const auto& change:parameterSnapshot_) {
+            appliedEdits_[change.index]=change.edits;
+            // The stored value (the user's knob) changed: it is the value
+            // in force again until the lane's next event (DF-E50).
+            current_[change.index]=change.target;
+            send(change.index);
         }
     }
     /// Message side: a new stored value. Only a change counts as an edit, so
@@ -334,6 +371,10 @@ private:
     /// or the lane's latest, and the modulation offset on it, per parameter.
     std::vector<double> current_,offset_;
     std::atomic<std::uint64_t> parameterRevision_{0};std::uint64_t appliedRevision_=0;
+    std::atomic<std::uint64_t> pairRevision_{0};
+    struct ParameterSnapshot {std::size_t index;std::uint64_t edits;float target;};
+    std::vector<ParameterSnapshot> parameterSnapshot_;
+    bool forceParameterRefresh_=false;
     ReactivationGate gate_;bool prepared_=false;double rate_=0;std::int32_t frames_=0;
     std::atomic<std::int32_t> latency_{0};std::atomic<std::uint64_t> epoch_{0};
     std::atomic<engine::ExpressionRoute> route_{engine::ExpressionRoute::MpeMidi};

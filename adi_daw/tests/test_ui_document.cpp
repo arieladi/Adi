@@ -1941,6 +1941,60 @@ void builtinDeviceControls(const std::filesystem::path &dir) {
 #endif
 }
 
+void builtinEqPairedGesture(const std::filesystem::path &dir) {
+#if ADI_WITH_PD
+    using engine::ParameterPair;
+    using engine::ParameterPairEvent;
+    constexpr auto frequency = "13", gain = "14";
+    std::string error;
+    auto document = ui::ProjectDocument::open(dir / "eq-pair.adi", true, device::withBuiltinDevices(), error);
+    const bool inserted = document && document->insertBuiltin(std::string(kBuiltinEqUid), 4, {});
+    check(inserted, "DEV-36: insert a canonical EQ for a graph gesture");
+    if (!inserted) return;
+    const auto publication = document->parameterFeed().current();
+    const auto target = std::find_if(publication->begin(), publication->end(), [](const auto &entry) {
+        return entry.uid == kBuiltinEqUid && entry.available;
+    });
+    auto *runtime = target == publication->end() ? nullptr : document->session().instanceFor(target->id);
+    check(runtime != nullptr, "DEV-36: the graph gesture has a guarded EQ runtime");
+    if (!runtime) return;
+
+    const auto originalFrequency = runtime->getParam(frequency).normalized;
+    const auto originalGain = runtime->getParam(gain).normalized;
+    const ParameterPair stepped{{{frequency, .22}, {"12", .5}}};
+    const ParameterPair invalid{{{frequency, .22}, {gain, 1.25}}};
+    const ParameterPair duplicate{{{frequency, .22}, {frequency, .4}}};
+    check(!runtime->supportsParameterPair(stepped) && !runtime->supportsParameterPair(duplicate) &&
+              !runtime->setParameterPair(stepped) && !runtime->setParameterPair(duplicate) &&
+              !runtime->setParameterPair(invalid) && runtime->getParam(frequency).normalized == originalFrequency &&
+              runtime->getParam(gain).normalized == originalGain,
+          "DEV-36: stepped, duplicate and invalid pair requests change neither EQ control");
+
+    const ParameterPair input{{{frequency, originalFrequency}, {gain, originalGain}}};
+    constexpr double draggedFrequency = .68, draggedGain = .81;
+    const ParameterPair dragged{{{frequency, draggedFrequency}, {gain, draggedGain}}};
+    std::shared_ptr<const gesture::OwnerToken> owner;
+    const auto sendGesture = [&](ParameterPairEvent event, const ParameterPair &values) {
+        return document->parameterPairGestureExpected(target->id, values, event, target->runtime, target->instance, owner);
+    };
+    const bool moved = sendGesture(ParameterPairEvent::Begin, input) && sendGesture(ParameterPairEvent::Value, dragged) &&
+                       sendGesture(ParameterPairEvent::End, dragged);
+    const auto valuesAre = [&](double expectedFrequency, double expectedGain) {
+        const auto *live = document->session().instanceFor(target->id);
+        return live && std::abs(live->getParam(frequency).normalized - expectedFrequency) < 1.e-6 &&
+               std::abs(live->getParam(gain).normalized - expectedGain) < 1.e-6;
+    };
+    check(moved && valuesAre(draggedFrequency, draggedGain), "DEV-36: dragging the EQ node takes both values");
+    if (!moved) return;
+    const auto undone = document->ops().undo();
+    document->tick(1);
+    check(undone.ok && valuesAre(originalFrequency, originalGain),
+          "DEV-36: one Undo restores both values of the EQ node");
+#else
+    (void)dir;
+#endif
+}
+
 void builtinEqNameOnReopen(const std::filesystem::path &dir) {
 #if ADI_WITH_PD
     constexpr std::int64_t audioTrack = 4;
@@ -7600,6 +7654,7 @@ int main(int argc, char **argv) {
         hotSwapLiveState(hotSwapStateDir.path());
     }
     builtinDeviceControls(temp.path());
+    builtinEqPairedGesture(temp.path());
     builtinEqNameOnReopen(temp.path());
     deviceDefaultPresets(temp.path());
     mixSurfacePublication(temp.path() / "mix-surface.adi");
