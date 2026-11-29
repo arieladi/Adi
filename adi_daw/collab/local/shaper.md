@@ -28,6 +28,13 @@ Round 2 in short:
    the further editor operations".
 4. **Scored again**: on `local/shaper`'s code the 178-row list moves 15 rows from missing to part. See "The score
    on this branch".
+5. **Checks**: every shaper suite passes (13/13); the full check (`all`) of `01e8ac2f5` passed 294/297 core and
+   3/4 window. The four failures are timing checks in suites this branch does not touch, and each is explained in
+   "Checks" (two fail on `origin/main` itself; two are the build PC's load tonight). Existing settings sound as
+   before: every existing shaper test passes unchanged.
+
+Next, in this order: the director's A, B and C; then a quiet-PC re-run of `adi_library_tests` and
+`adi_ui_document_tests`; then the Reserve items under "Unfinished".
 
 Round 1 of this branch (28-29 November, unattended), as it was written then:
 
@@ -178,7 +185,13 @@ missing, 3 out** (178). If the director answers "A a" and the Devices seat forwa
 | `411b3a5ca` (`origin/main`, checked out alone for this) | `core`, those two | Both fail on main too, with the same checks. They are the build PC's tonight (process spawning; Link tempo timing under eight sessions' load), not this branch's. |
 | `0498e529c` (this round's code) | `all` | **Core build OK; 296/297 passed**: all 13 shaper suites, `adi_shaper_wave_tests` and `adi_shaper_draw_tests` among them. The one failure is `adi_agent_log_tests` (three child writers), which fails on `origin/main` too. `adi_link_playback_tests` passed this time. Window: build OK, 4/4 passed. |
 
-Five validators pass at every head above.
+| `01e8ac2f5` (round 2's code) | `core`, `shaper` | Build OK (warnings as errors). **13/13 passed**, `adi_shaper_draw_tests` with its five new functions among them. |
+| `01e8ac2f5` | `all` | **Core build OK; 294/297 passed**: every shaper suite. Failed: `adi_agent_log_tests` and `adi_link_playback_tests` (both fail on `origin/main` too, see above), `adi_library_tests` (timeout at 120 s). Window: build OK, 3/4 passed; `adi_ui_document_tests` failed one timing check ("opening yields to the owner between slow plug-in loads"). |
+| `f50d0c89b` (the log only, on top) | `core`, `adi_library_tests` + draw | Draw passed; `adi_library_tests` timed out again. Its CMake comment says why: the index worker runs at background priority and took 137 s instead of 2 s beside busy suites; this branch touches no library file. **The build PC's load, not this branch.** |
+| `f50d0c89b` | `ui`, twice | 3/4 both times; `adi_ui_document_tests` failed the same timing check (and once the SC-430 Save As check too). The printed line: 1,586 ms wall with one owner turn of 898 ms, so one turn was held off the processor for most of a second; the check wants under a third of the wall. |
+| `0498e529c` (round 1's code, between those two runs) | `ui` | 4/4 passed. Round 2 changed no file the window suites use but `adi_shaper_draw.*` (functions nothing in them calls), so I read the three failures as load: the run times grew 203 s, 319 s, 376 s as the night went on. Re-run `adi_ui_document_tests` and `adi_library_tests` on a quiet PC before landing. |
+
+Five validators pass at every head above (run here before each full check, and by the slot).
 
 ## Unfinished
 
