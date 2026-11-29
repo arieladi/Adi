@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+name: Foundry MSVC verification
+on:
+  push:
+    branches: [verify/foundry-msvc]
+permissions:
+  contents: read
+concurrency:
+  group: foundry-msvc-verification
+  cancel-in-progress: true
+jobs:
+  foundry-msvc:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: s
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Fetch pinned dependencies
+        run: bash s/adi_daw/tools/fetch_external.sh --with-juce
+      - name: Build Foundry with MSVC warnings as errors
+        run: |
+          set -euo pipefail
+          build="C:/b/fo-${GITHUB_RUN_ID}"
+          cmake -S s/adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_WERROR=ON
+          mapfile -t tests < <(ctest --test-dir "$build" -N | sed -nE 's/.*Test +#[0-9]+: (adi_foundry_[a-z_]+_tests)$/\1/p')
+          test "${#tests[@]}" -gt 0
+          cmake --build "$build" --parallel 3 --target adi_app "${tests[@]}"
+          ctest --test-dir "$build" --output-on-failure --no-tests=error -R '^adi_foundry_.*_tests$'
