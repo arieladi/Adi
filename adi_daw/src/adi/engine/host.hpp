@@ -297,6 +297,7 @@ public:
     /// logical slices. Acquiring the next handle expires this one even when the
     /// publication did not change. Keep it on the single driver's stack; owner
     /// publication/collection is allowed throughout its lifetime.
+    using AdmitPhysicalCandidate = bool (*)(const void*,const GraphTransportState*,const GraphTransportState*) noexcept;
     class RenderBlock final {
     public:
         ~RenderBlock();
@@ -329,11 +330,17 @@ public:
     private:
         friend class GraphHost;
         explicit RenderBlock(GraphHost&) noexcept;
+        RenderBlock(GraphHost&,const void* context,AdmitPhysicalCandidate admit) noexcept;
         GraphHost& host_;
         const PublishedGraph* snapshot_ = nullptr;
         std::uint64_t serial_ = 0;
     };
     [[nodiscard]] RenderBlock beginRender() noexcept { return RenderBlock(*this); }
+    /// Driver only. The physical input predicate runs on the single pinned
+    /// pair before source readiness can reserve pages or adoption can retire it.
+    [[nodiscard]] RenderBlock beginRender(const void* context,AdmitPhysicalCandidate admit) noexcept {
+        return RenderBlock(*this,context,admit);
+    }
     // Owner cancellation claims the same publication ticket as the driver.
     [[nodiscard]] bool cancelTimedCut(const GraphTransportState&) noexcept;
     [[nodiscard]] std::uint64_t rejectedTimedCutGeneration(const GraphTransportState&) const noexcept;
@@ -358,9 +365,10 @@ private:
 
     using Pub = SnapshotPublisher<PublishedGraph>;
 
-    const PublishedGraph* acquireRender() noexcept;
+    const PublishedGraph* acquireRender(const void*,AdmitPhysicalCandidate) noexcept;
     const PublishedGraph* selectRenderGraph(const PublishedGraph*, bool timed = false,
-                                            bool carryTimedHistory = false) noexcept;
+                                            bool carryTimedHistory = false,const void* context=nullptr,
+                                            AdmitPhysicalCandidate admit=nullptr) noexcept;
     [[nodiscard]] const PublishedGraph* currentTimedCut(const RenderBlock::TimedCut&) const noexcept;
 
     void fadeIn(const AudioIo& io) noexcept;

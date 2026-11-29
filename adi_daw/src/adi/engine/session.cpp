@@ -4613,6 +4613,35 @@ TimedSceneLatency Session::TimingView::pausedMixerFormatLatency(const GraphTrans
     return timedCutLatency;
 }
 
+bool Session::TimingView::admitPhysicalCandidate(const void* object,const GraphTransportState* old,
+                                                    const GraphTransportState* next) noexcept {
+    // The direct engine entry already has the whole physical input. Do not
+    // reserve delayed pages or select this clock on a malformed callback.
+    const auto* before = dynamic_cast<const TimingView*>(old);
+    const auto* after = dynamic_cast<const TimingView*>(next);
+    if (!before || !after || before->session!=after->session || !after->session ||
+        !before->authoredPerformanceTempo || !after->authoredPerformanceTempo || !after->delayedSourceReadiness ||
+        before->tempoRevision==after->tempoRevision || before->spec.sampleRate!=after->spec.sampleRate ||
+        before->spec.channels!=after->spec.channels || before->spec.maxFrames!=after->spec.maxFrames ||
+        before->spec.precision!=after->spec.precision || before->spec.delayCompensation!=after->spec.delayCompensation)
+        return true;
+    const auto& owner = *after->session;
+    auto clock = owner.transport_;
+    if (before->preparedScene || after->preparedScene || before->timedCutSample>=0 || after->timedCutSample>=0 ||
+        owner.recording_->armedOnDriver() || owner.recordingForDevices_.load(std::memory_order_acquire) ||
+        !clock.playing() || clock.countInRemaining()!=0 || before->settings.punchIn || before->settings.punchOut ||
+        after->settings.punchIn || after->settings.punchOut || before->settings.hasLoop!=after->settings.hasLoop ||
+        before->settings.loopEnabled!=after->settings.loopEnabled ||
+        before->settings.loopStartTicks!=after->settings.loopStartTicks ||
+        before->settings.loopEndTicks!=after->settings.loopEndTicks ||
+        before->loopBegin!=after->loopBegin || before->loopEnd!=after->loopEnd || after->projectLoop(clock))
+        return true;
+    const auto& physical = *static_cast<const PhysicalInputAdmission*>(object);
+    const auto& io = physical.io;
+    physical.refused = io.frames<=0 || io.frames>after->spec.maxFrames || io.numIn<0 || io.numOut<0;
+    return !physical.refused;
+}
+
 bool Session::TimingView::readyToAdopt(const GraphTransportState* before, bool zeroDelay,
                                       std::int64_t mixerNativeTrack) const noexcept {
     const auto* previous = dynamic_cast<const TimingView*>(before);
@@ -4747,11 +4776,14 @@ void Session::primeAtTimelineSample(ClipPlayback& clips, const TimingView& timin
     (void)clips.primeAt(requested, loopHead, timeout, false);
 }
 
-Session::RenderBlock::RenderBlock(Session& session) noexcept
-    : session_(session), graph_(session.graph_.beginRender()) {
+Session::RenderBlock::RenderBlock(Session& session) noexcept : RenderBlock(session,nullptr) {}
+
+Session::RenderBlock::RenderBlock(Session& session,const PhysicalInputAdmission* physical) noexcept
+    : session_(session), graph_(physical ? session.graph_.beginRender(physical,TimingView::admitPhysicalCandidate)
+                                        : session.graph_.beginRender()) {
     session_.beginScopeRead();
     const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
-    if (timing) timing->applyLoop();
+    if (timing && (!physical || !physical->refused)) timing->applyLoop();
     session_.publishDriverClock();
 }
 
@@ -5138,7 +5170,8 @@ bool Session::RenderBlock::processSlice(const AudioIo& io, bool captureRecording
     return true;
 }
 void Session::process(const AudioIo& io) noexcept {
-    auto block = beginRender();
+    const PhysicalInputAdmission physical{io};
+    RenderBlock block(*this,&physical);
     (void)block.process(io);
 }
 

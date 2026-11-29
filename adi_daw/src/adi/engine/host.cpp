@@ -290,17 +290,18 @@ void clearOutput(const AudioIo& io) noexcept {
 }
 }
 
-const PublishedGraph* GraphHost::acquireRender() noexcept {
+const PublishedGraph* GraphHost::acquireRender(const void* context,AdmitPhysicalCandidate admit) noexcept {
     stats_.blocks.fetch_add(1, std::memory_order_relaxed);
     ++renderSerial_;
     renderActive_ = true;
     // Retain the previous publication until its history has been carried. The
     // publisher's strictly-greater reclamation rule protects both pointers.
-    return selectRenderGraph(pub_.peek());
+    return selectRenderGraph(pub_.peek(),false,false,context,admit);
 }
 
 const PublishedGraph* GraphHost::selectRenderGraph(const PublishedGraph* snap, bool timed,
-                                                  bool carryTimedHistory) noexcept {
+                                                  bool carryTimedHistory,const void* context,
+                                                  AdmitPhysicalCandidate admit) noexcept {
     if (!snap) return nullptr;
     const auto cut = snap->cut.load(std::memory_order_acquire);
     if (cut != PublishedGraph::Cut::Ordinary && cut != PublishedGraph::Cut::Committed &&
@@ -312,6 +313,7 @@ const PublishedGraph* GraphHost::selectRenderGraph(const PublishedGraph* snap, b
         bool carryMixerFormatHistory = false;
         if (!timed && previous != nullptr) {
             const auto* state = snap->transportState();
+            if (admit && !admit(context,previous->transportState(),state)) return previous;
             if (state) {
                 auto& before = previous->graph().graph();
                 auto& after = snap->graph().graph();
@@ -384,8 +386,10 @@ const PublishedGraph* GraphHost::selectRenderGraph(const PublishedGraph* snap, b
     return snap;
 }
 
-GraphHost::RenderBlock::RenderBlock(GraphHost& host) noexcept
-    : host_(host), snapshot_(host.acquireRender()), serial_(host.renderSerial_) {
+GraphHost::RenderBlock::RenderBlock(GraphHost& host) noexcept : RenderBlock(host,nullptr,nullptr) {}
+
+GraphHost::RenderBlock::RenderBlock(GraphHost& host,const void* context,AdmitPhysicalCandidate admit) noexcept
+    : host_(host), snapshot_(host.acquireRender(context,admit)), serial_(host.renderSerial_) {
     // Transport/latency queries and every logical slice must observe the same
     // physically admitted compensation plan, before any samples are rendered.
     if (snapshot_) snapshot_->graph().graph().pinPhysicalPdc(serial_);

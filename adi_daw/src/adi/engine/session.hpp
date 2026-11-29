@@ -178,6 +178,10 @@ struct OfflineSourceInfo {
 };
 
 class Session final : public BlockProcessor {
+    struct PhysicalInputAdmission {
+        const AudioIo& io;
+        mutable bool refused = false;
+    };
 public:
     /// One device row the session resolved, placeholder or not.
     struct Entry {
@@ -395,6 +399,7 @@ public:
     private:
         friend class Session;
         explicit RenderBlock(Session&) noexcept;
+        RenderBlock(Session&,const PhysicalInputAdmission*) noexcept;
         [[nodiscard]] bool admitSources(const Transport&,std::int32_t,bool,
                                         ClipPlayback::ReadinessIntent) const noexcept;
         bool processSlice(const AudioIo&, bool captureRecording, bool timedCut) noexcept;
@@ -798,6 +803,8 @@ private:
         [[nodiscard]] bool compatibleNativeClock(const TimingView&, bool zeroDelay) const noexcept;
         [[nodiscard]] bool readyToAdopt(const GraphTransportState*, bool zeroDelay,
                                         std::int64_t mixerNativeTrack) const noexcept override;
+        [[nodiscard]] static bool admitPhysicalCandidate(const void*,const GraphTransportState*,
+                                                         const GraphTransportState*) noexcept;
         [[nodiscard]] TimedSceneLatency pausedMixerFormatLatency(const GraphTransportState*) const noexcept override;
         std::int64_t timedCutSample = -1;
         std::uint64_t timedCutRevision = 0;
