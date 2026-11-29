@@ -216,7 +216,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         OpenBackup,
         ConsolidateMidi,
         AudioEngine, // SC-385: Live's audio engine off and on, Ctrl+Alt+Shift+E: frees the interface
-        LastId = AudioEngine
+        BrowserBack,    // SC-139: Live's Browser history, Ctrl+[ and Ctrl+]
+        BrowserForward,
+        LastId = BrowserForward
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -494,6 +496,7 @@ class AdiRootComponent final : public juce::Component,
     void paint(juce::Graphics &) override;
     void paintOverChildren(juce::Graphics &) override;
     void resized() override;
+    void enablementChanged() override;
     void mouseDown(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
     bool keyPressed(const juce::KeyPress &) override;
@@ -1289,8 +1292,11 @@ juce::StringArray launchArguments(const juce::String &commandLine);
 // WTS-01: a test launch (--smoke-output, --control-test): an instance of its own, never the running
 // copy's, which keeps its window out of the foreground and reports to stderr.
 bool isTestLaunch(const juce::String &commandLine);
-// The default projects folder (File & Folder's files.projectsFolder; unset, <config>/projects), made
-// when missing.
+// SC-100, ADR-0258 d7: with files.projectsFolder unset, projects live where the user can see them,
+// <documents>/ADI/Projects, beside the User Library (Windows). With no documents folder (an ADI_HOME
+// launch passes none), <config>/projects. Not made here.
+juce::File defaultProjectsFolder(const settings::AppSettings &settings, const juce::File &documents);
+// The projects folder (File & Folder's files.projectsFolder, else the default above), made when missing.
 juce::File projectsFolder(const settings::AppSettings &settings);
 // Live's New Live Set (manual 5.4.1): a new project is untitled and asks nothing; Save As names and
 // places it. Reserve an exclusive Untitled, Untitled(2), ... directory for launch or New.

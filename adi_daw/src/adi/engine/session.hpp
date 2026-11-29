@@ -248,8 +248,11 @@ public:
     /// chain but kept alive, because a graph the audio thread may still be
     /// rendering holds their nodes. Then rebuild.
     bool refresh(const Store& store);
-    /// Owner-thread audition, exclusive per track. Zero restores the main lane.
+    /// Owner-thread audition, exclusive per track in a live performance session.
+    /// Zero auditions the main lane (the comp). Selection is session-only.
     bool auditionTakeLane(const Store&, std::int64_t track, std::int64_t lane);
+    /// The live take selection for the track; empty means the main lane plays.
+    [[nodiscard]] std::optional<std::int64_t> auditionedTakeLane(std::int64_t track) const noexcept;
     /// Apply a single material edit admitted by the document's current view.
     /// Empty means the ordinary refresh path must handle the edit.
     std::optional<bool> refreshLocalEdit(const Store&, const ProjectView&);
@@ -399,6 +402,7 @@ public:
         /// Driver-only capture of performed edges and run-local source edits.
         void observeLaunchCapture(LaunchCaptureBuffer& capture) noexcept { launchCapture_ = &capture; }
         bool process(const AudioIo&, bool captureRecording = true) noexcept;
+        void processDropout(std::int64_t streamStart, std::int32_t frames, bool captureRecording = true) noexcept;
     private:
         friend class Session;
         explicit RenderBlock(Session&) noexcept;
@@ -434,6 +438,7 @@ public:
     void prepareWithGraphWorkers(double sampleRate, std::int32_t maxFrames,
                                  std::uint32_t workers, std::int32_t minimumFrames);
     void process(const AudioIo& io) noexcept override;
+    void processDropout(std::int64_t streamStart, std::int32_t frames) noexcept override;
     /// Isolated render driver. May wait for remote DSP and returns a named failure.
     [[nodiscard]] std::string renderOfflineBlock(const AudioIo&);
     void release() override;

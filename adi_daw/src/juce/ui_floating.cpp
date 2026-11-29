@@ -11,6 +11,7 @@
 #endif
 #include <algorithm>
 #include <chrono>
+#include <utility>
 namespace adi::ui {
 namespace {
 std::vector<window_place::Monitor> asPlaces(const std::vector<MonitorArea> &screens) {
@@ -89,6 +90,7 @@ struct Zoomed final : juce::Component {
 };
 // A floating window's name in `window.zoom` (N4): "floating:" and its key.
 std::string zoomKey(const std::string &key) { return "floating:" + key; }
+constexpr auto kPluginWindowPrefix = "plugin:";
 } // namespace
 struct FloatingHost::Entry {
     std::string key;
@@ -134,6 +136,8 @@ struct FloatingHost::Entry {
             return style;
         }
         bool keyPressed(const juce::KeyPress &k, juce::Component *) override {
+            if (!isEnabled())
+                return false;
             // Esc closes an owned window, when it reaches the window: a plug-in that takes the key
             // keeps it (WIN-03).
             if (e.ownedKind && k == juce::KeyPress(juce::KeyPress::escapeKey)) {
@@ -194,12 +198,40 @@ struct FloatingHost::Entry {
             }
             if (auto *analysis = dynamic_cast<AnalysisPane *>(e.component.getComponent())) analysis->suspend(minimised || e.hidden || e.closing);
         }
+        void visibilityChanged() override {
+            // TopLevelWindow would activate each restored editor, taking focus from the project.
+            if (!restoringEditorVisibility)
+                DocumentWindow::visibilityChanged();
+        }
+        void showEditor(bool visible, bool restoring = false) {
+            const bool keepMinimised = visible && std::exchange(restoreMinimised, false);
+            const auto wasRestoring = std::exchange(restoringEditorVisibility, restoring || keepMinimised);
+            const juce::Component::SafePointer<Window> safe(this);
+            setVisible(visible);
+            if (!safe)
+                return;
+            restoringEditorVisibility = wasRestoring;
+            if (keepMinimised && isVisible() && getPeer())
+                setMinimised(true);
+        }
+        void setEditorEnabled(bool enabled) {
+            if (isEnabled() == enabled)
+                return;
+            if (!enabled)
+                restoreMinimised = restoreMinimised || isMinimised();
+            const juce::Component::SafePointer<Window> safe(this);
+            setEnabled(enabled);
+            if (safe)
+                showEditor(enabled && !e.hidden && !e.byOwner && !e.closing, enabled);
+        }
         FloatingHost &h;
         Entry &e;
         std::unique_ptr<juce::TooltipWindow> tips;
         int tipDelayMs = 0;
         PlaceWatch place;
         juce::VBlankAttachment clock;
+        bool restoringEditorVisibility = false;
+        bool restoreMinimised = false;
     };
     std::unique_ptr<Window> window;
 };
@@ -214,7 +246,8 @@ FloatingHost::~FloatingHost() {
     closeAll(true);
 }
 bool FloatingHost::install(std::unique_ptr<Entry> e) {
-    if (entries_.contains(e->key) || !e->component || !alive_(e->device)) {
+    if ((e->key.starts_with(kPluginWindowPrefix) && !root_.isEnabled()) || entries_.contains(e->key) ||
+        !e->component || !alive_(e->device)) {
         auto onClose = std::move(e->onClose);
         e.reset();
         if (onClose)
@@ -257,8 +290,7 @@ bool FloatingHost::install(std::unique_ptr<Entry> e) {
             const auto start = toPlace(raw->window->getBounds().withPosition(corner));
             raw->window->setTopLeftPosition(fromPlace(window_place::cascade(start, others, toPlace(home.usable))).getTopLeft());
         }
-        if (native_ && !raw->closing)
-            raw->window->setVisible(true);
+        updateVisibility(*raw);
         save(*raw, true);
         raw->window->place.save = [this, raw] { save(*raw, true); };
         return true;
@@ -287,8 +319,7 @@ bool FloatingHost::install(std::unique_ptr<Entry> e) {
             raw->zoomed->zoom = *kept;
             raw->zoomed->resized();
         }
-    if (native_ && !raw->closing)
-        raw->window->setVisible(true);
+    updateVisibility(*raw);
     save(*raw, true);
     raw->window->place.save = [this, raw] { save(*raw, true); };
     return true;
@@ -325,7 +356,7 @@ bool FloatingHost::openView(const std::string &key, std::int64_t id,
 }
 void FloatingHost::show(const std::string &key, bool on) {
     const auto it = entries_.find(key);
-    if (it == entries_.end())
+    if (it == entries_.end() || (key.starts_with(kPluginWindowPrefix) && !root_.isEnabled()))
         return;
     auto &e = *it->second;
     e.hidden = !on;
@@ -333,15 +364,29 @@ void FloatingHost::show(const std::string &key, bool on) {
         analysis->suspend(!on || e.closing || (e.window && e.window->isMinimised()));
     if (e.component.getComponent() == &root_.mixViewPanel)
         root_.mixViewPanel.stack.suspendParameters(!on || e.closing || (e.window && e.window->isMinimised()));
-    if (native_ && e.window && !e.closing)
-        e.window->setVisible(on && !e.byOwner);
+    updateVisibility(e);
+}
+void FloatingHost::updateVisibility(Entry &e) {
+    if (!e.window || e.closing)
+        return;
+    const bool visible = !e.hidden && !e.byOwner;
+    if (e.key.starts_with(kPluginWindowPrefix))
+        e.window->showEditor(visible && root_.isEnabled());
+    else if (native_)
+        e.window->setVisible(visible);
+}
+void FloatingHost::setPluginEditorsEnabled(bool enabled) {
+    for (const auto &key : keys(kPluginWindowPrefix)) {
+        const auto it = entries_.find(key);
+        if (it != entries_.end() && it->second->window)
+            it->second->window->setEditorEnabled(enabled);
+    }
 }
 void FloatingHost::ownerMinimised(bool minimised) {
     for (auto &[key, e] : entries_)
         if (e->ownedKind && e->window) {
             e->byOwner = minimised;
-            if (native_ && !e->closing)
-                e->window->setVisible(!minimised && !e->hidden);
+            updateVisibility(*e);
         }
 }
 void FloatingHost::ownerToFront() {
@@ -372,7 +417,8 @@ bool FloatingHost::taskbarButton(const std::string &key) const {
 }
 bool FloatingHost::shown(const std::string &key) const {
     const auto it = entries_.find(key);
-    return it != entries_.end() && !it->second->hidden && !it->second->closing;
+    return it != entries_.end() && !it->second->hidden && !it->second->closing &&
+           (!key.starts_with(kPluginWindowPrefix) || root_.isEnabled());
 }
 void FloatingHost::setAlwaysOnTop(const std::string &key, bool onTop) {
     const auto it = entries_.find(key);
@@ -449,6 +495,8 @@ void FloatingHost::frame(const std::string &key) {
         requestClose(key);
         return;
     }
+    if (key.starts_with(kPluginWindowPrefix) && !root_.isEnabled())
+        return;
     SnapshotReader reader(project_.current());
     ++e.drains;
     if (e.onFrame)

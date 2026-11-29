@@ -73,6 +73,8 @@ class FloatingHost {
     // window keeps its content and its place.
     void show(const std::string &key, bool shown);
     bool shown(const std::string &key) const;
+    // The main window's edit lock hides hosted editors without changing which ones the user opened.
+    void setPluginEditorsEnabled(bool enabled);
     void setAlwaysOnTop(const std::string &key, bool onTop);
     bool alwaysOnTop(const std::string &key) const;
     // SC-313: "on top" for an owned window (a plug-in's, a device's view) means above ADI's own window,
@@ -115,6 +117,7 @@ class FloatingHost {
     struct Entry;
     bool install(std::unique_ptr<Entry>);
     void closeEntry(const std::string &key, bool remember);
+    void updateVisibility(Entry &);
     void save(Entry &, bool open);
     AdiRootComponent &root_;
     AppCommands &commands_;
