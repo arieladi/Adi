@@ -962,6 +962,11 @@ if(ADI_WITH_PD)
     add_test(NAME adi_foundry_recipe_tests COMMAND adi_foundry_recipe_tests "${ADI_FOUNDRY_SAMPLE}")
 endif()
 
+target_sources(adi_foundry PRIVATE src/adi/foundry/quality.cpp)
+add_executable(adi_foundry_quality_tests tests/test_foundry_quality.cpp)
+target_link_libraries(adi_foundry_quality_tests PRIVATE adi_foundry adi_warnings)
+add_test(NAME adi_foundry_quality_tests COMMAND adi_foundry_quality_tests)
+
 add_executable(adi_mcp tools/adi-mcp/main.cpp)
 target_link_libraries(adi_mcp PRIVATE adi_control adi_settings adi_changeset adi_core adi_warnings)
 set_target_properties(adi_mcp PROPERTIES OUTPUT_NAME adi-mcp)
