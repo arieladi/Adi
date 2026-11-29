@@ -1229,15 +1229,27 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     double localArrangementFramesPerTick = 0;
                     std::optional<std::int64_t> exactArrangementOrigin;
                     bool exactSteppedLaps = false;
-                    if (spec.mode == audio::WarpMode::RePitch && row.timeBase == 0 && sourceOrigin >= 0 &&
-                        warpClock.constantFramesPerTick() == 0) {
+                    const bool rePitch = spec.mode == audio::WarpMode::RePitch;
+                    const bool texture = spec.mode == audio::WarpMode::Texture;
+                    // Beats can consult the next slice after a crop. Certify
+                    // forward Beats and Texture only through a natural End.
+                    const bool forwardNativeOneShot = !row.loopEnabled && !reverseSynthesis && end == tail &&
+                        (spec.mode == audio::WarpMode::Beats || texture);
+                    if (row.timeBase == 0 && sourceOrigin >= 0 && warpClock.constantFramesPerTick() == 0 &&
+                        (rePitch || (forwardNativeOneShot && tail <= endTicks-sourceOrigin))) {
                         // A one-shot needs the clock only through its audible End.
                         const auto clockEnd = !row.loopEnabled && end < endTicks-sourceOrigin ?
                             sourceOrigin+end : endTicks;
                         const auto exactStart = warpClock.exactSampleAtTick(sourceOrigin);
                         if (exactStart && warpClock.exactSampleAtTick(clockEnd)) {
-                            if (warpClock.fixedBpmForInterval(sourceOrigin,clockEnd) > 0) {
-                                localArrangementFramesPerTick = warpClock.framesPerTickAt(warpSourceOrigin);
+                            const auto slope = warpClock.framesPerTickAt(warpSourceOrigin);
+                            // Texture reads grain centers on both sides of the audible window.
+                            const auto lookaround = texture ? std::ceil((std::ceil(spec.grainSeconds*rate/2) + 2) / slope) : 0;
+                            const auto margin = lookaround >= 0 && lookaround < 0x1p63 ?
+                                static_cast<std::int64_t>(lookaround) : std::numeric_limits<std::int64_t>::max();
+                            if (sourceOrigin >= margin && clockEnd <= std::numeric_limits<std::int64_t>::max()-margin &&
+                                warpClock.fixedBpmForInterval(sourceOrigin-margin,clockEnd+margin) > 0) {
+                                localArrangementFramesPerTick = slope;
                                 if (!row.loopEnabled) exactArrangementOrigin = exactStart;
                             } else {
                                 exactSteppedLaps = row.loopEnabled;
@@ -1252,15 +1264,15 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                             fixedTerminalFrame = exact->rounded;
                     }
                     std::optional<std::int64_t> exactArrangementEnd;
-                    if (!row.loopEnabled && spec.mode == audio::WarpMode::RePitch &&
+                    if (!row.loopEnabled && (rePitch || exactArrangementOrigin) &&
                         (end < tail || !fixedTerminalFrame) &&
                         sourceOrigin <= std::numeric_limits<std::int64_t>::max()-end) {
                         const auto exact = warpClock.exactSampleAtTick(sourceOrigin+end);
                         if (end < tail) {
                             exactArrangementEnd = exact;
                         } else if (exact) {
-                            // Both Re-Pitch directions use a forward processor with
-                            // its dynamic clock measured from the rounded source origin.
+                            // The streaming clock and its natural terminal share
+                            // the same rounded source origin.
                             const auto originFrame = exactArrangementOrigin ? static_cast<double>(*exactArrangementOrigin) :
                                 warpClock.frameAtTick(warpSourceOrigin);
                             if (std::isfinite(originFrame) && originFrame >= 0 && originFrame < 0x1p50) {
