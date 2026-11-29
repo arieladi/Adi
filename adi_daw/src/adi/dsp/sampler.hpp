@@ -40,6 +40,10 @@ class Sampler final : public DeviceInstance {
         /// plays at inside the sustain loop, and inside the release loop.
         double loopDetune = 0, releaseDetune = 0;
         std::vector<float> samples;
+        // A layer's name (SC-483, row 23) is the stream field "name", written
+        // by the layer list (src/adi/sampler_layers.hpp). It is not sound, so
+        // it is not a field here: the table keeps it as it keeps any field it
+        // does not read, and writes it back on save.
     };
     Sampler();
     // DEV-21, the Sampler as a built-in instrument: SLOT MODE. 32 fixed layers,

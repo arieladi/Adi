@@ -369,6 +369,7 @@ add_library(adi_core STATIC
     src/adi/controller_lanes.cpp
     src/juce/builtin_samples.cpp
     src/adi/sample_slots.cpp
+    src/adi/sampler_layers.cpp
     src/adi/automation_edits.cpp
     src/adi/automation_lanes.cpp
     src/adi/automation_edits.cpp
