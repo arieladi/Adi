@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+name: Song files after main bundle 855
+on:
+  push:
+    branches: [verify/audio-files-main-855]
+permissions:
+  contents: read
+concurrency:
+  group: audio-files-main-855-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  TEST_TARGETS: adi_app adi_settings_tests adi_recording_commands_tests adi_slot_recording_commit_tests adi_edit_plan_tests adi_edit_plan_playback_tests adi_clip_playback_tests adi_freeze_commands_tests adi_document_freeze_recipe_tests adi_document_material_admission_tests adi_document_owned_import_tests adi_ui_document_tests adi_project_replace_tests adi_collect_export_tests adi_collect_export_admission_tests adi_song_trash_tests adi_song_trash_dispatch_tests adi_media_reachability_fuzz_tests adi_pending_arrangement_tests adi_aac_import_tests
+  TEST_FILTER: '^adi_(settings|recording_commands|slot_recording_commit|edit_plan|edit_plan_playback|clip_playback|freeze_commands|document_freeze_recipe|document_material_admission|document_owned_import|ui_document|project_replace|collect_export|collect_export_admission|song_trash|song_trash_dispatch|media_reachability_fuzz|pending_arrangement|aac_import)_tests$'
+jobs:
+  full-headless:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the supported FFmpeg 6 runtime
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libavcodec60 libavutil58
+          dpkg-query -W libavcodec60 libavutil58
+      - name: Fetch pinned build dependencies
+        run: bash adi_daw/tools/fetch_external.sh --build-only
+      - name: Build all headless and acceptance tests with warnings as errors
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          build="$RUNNER_TEMP/adi-aac-linux"
+          cmake -S adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS_DEBUG=-g0 -DADI_WITH_JUCE=OFF -DADI_WITH_PD=ON -DADI_ACCEPTANCE=ON -DADI_WERROR=ON
+          cmake --build "$build" --parallel 4
+      - name: Run the complete headless set except performance tests
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/adi-aac-linux"
+          test_temp="$RUNNER_TEMP/adi-aac-linux-tmp"
+          mkdir -p "$test_temp"
+          TMPDIR="$test_temp" ctest --test-dir "$build" --output-on-failure --no-tests=error --parallel 3 -LE performance
+      - name: Confirm the AAC fixtures used the real Linux codec
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/adi-aac-linux"
+          test_temp="$RUNNER_TEMP/adi-aac-linux-tmp"
+          TMPDIR="$test_temp" ctest --test-dir "$build" --verbose --no-tests=error --timeout 300 -R '^adi_(aac_import|pending_arrangement)_tests$' | tee "$build/native-aac.log"
+          if grep -Eq 'AAC pending fixtures skipped:|native AAC unavailable' "$build/native-aac.log"; then
+            echo "::error::The AAC fixture skipped decoding even though the supported runtime was installed"
+            exit 1
+          fi
+  windows-msvc:
+    runs-on: windows-latest
+    timeout-minutes: 65
+    env:
+      CXXFLAGS: /bigobj
+      MSYS2_ENV_CONV_EXCL: CXXFLAGS
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: s
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Show test filesystem
+        shell: pwsh
+        run: Get-Volume -DriveLetter C | Select-Object DriveLetter,FileSystemType,DriveType | Format-List
+      - name: Fetch pinned dependencies
+        run: bash s/adi_daw/tools/fetch_external.sh --with-juce
+      - name: Build native publication and media tests with warnings as errors
+        run: |
+          set -euo pipefail
+          test "$(git -C s rev-parse HEAD)" = "$GITHUB_SHA"
+          git -C s rev-parse HEAD
+          build="C:/b/lease-${GITHUB_RUN_ID}"
+          read -r -a targets <<< "$TEST_TARGETS"
+          cmake -S s/adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_WERROR=ON
+          cmake --build "$build" --parallel 4 --target "${targets[@]}"
+      - name: Run native publication and media fixtures
+        run: |
+          set -euo pipefail
+          build="C:/b/lease-${GITHUB_RUN_ID}"
+          test_temp="C:/b/lease-temp-${GITHUB_RUN_ID}"
+          mkdir -p "$test_temp"
+          TEMP="$test_temp" TMP="$test_temp" ctest --test-dir "$build" --verbose --no-tests=error --timeout 300 -R "$TEST_FILTER" | tee "$build/native-tests.log"
