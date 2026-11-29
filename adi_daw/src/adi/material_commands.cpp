@@ -12,6 +12,8 @@
 #include "adi/edit_time.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/media/blake3.hpp"
+#include "adi/media/collect_export.hpp"
+#include "adi/media/history_owned_media.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/store.hpp"
@@ -23,7 +25,6 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
-#include <cctype>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -53,8 +54,13 @@ void copyImport(const fs::path& source,const fs::path& target,std::stop_token st
 }
 }
 struct MaterialFiles {
+    struct RetainedCopy {
+        std::int64_t id;
+        Payload row;
+    };
     fs::path directory,staged,target;
     std::string hash;
+    std::optional<RetainedCopy> retained;
     bool published=false,committed=false;
     std::stop_token stop;
     ~MaterialFiles() {
@@ -82,6 +88,20 @@ void paths(OpRequest& request,Store& store,const fs::path& target) {
     if(request.opType=="media.import")request.payload["row"].update(captured);
     else if(request.opType=="media.relink")request.payload["paths"]=std::move(captured);
 }
+fs::path ownedMediaPath(const fs::path& folder,const Payload& row) {
+    const auto& stored=row.at("rel_path");
+    if(!stored.is_string() || !row.at("abs_path_hint").is_null() || row.at("missing")!=0)return {};
+    const auto relative=media::pathFromUtf8(stored.get<std::string>());
+    if(relative.empty() || relative.is_absolute())return {};
+    std::error_code error;
+    const auto root=fs::canonical(folder,error);
+    if(error)return {};
+    auto physical=fs::canonical(folder/relative,error);
+    if(error || !fs::is_regular_file(physical,error))return {};
+    const auto owned=physical.lexically_relative(root);
+    if(owned.empty() || owned.is_absolute() || *owned.begin()==".." || owned==".")return {};
+    return physical;
+}
 void snapshot(Store& store,const fs::path& target) {
     SQLite::Database output(media::pathUtf8(target),SQLite::OPEN_READWRITE|SQLite::OPEN_CREATE);
     auto* backup=sqlite3_backup_init(output.getHandle(),"main",store.db().getHandle(),"main");
@@ -107,13 +127,35 @@ void snapshot(Store& store,const fs::path& target) {
 }
 }
 namespace {
-using ImportedHashes = std::map<std::string, std::int64_t>;
+struct ImportBatchState {
+    std::map<std::string, std::int64_t> hashes;
+    std::optional<media::detail::MediaNames> names;
+};
 struct ImportedPlacement {
     edit_plan::ClearInterval range;
     std::int64_t endTicks = 0;
 };
+fs::path chooseImportTarget(const ImportOptions& options, const fs::path& folder,
+                           const std::string& hash, std::optional<media::detail::MediaNames>& names) {
+    if (!names) names.emplace(media::detail::occupiedMediaNames(folder));
+    const auto filename = media::detail::portableMediaFilename(options.source,
+        media::pathUtf8(options.source.filename()), hash);
+    for (unsigned ordinal = 1; ordinal <= 10000; ++ordinal) {
+        if (options.stop.stop_requested()) throw std::runtime_error("import cancelled");
+        const auto leaf = media::detail::numberedFilename(filename, ordinal);
+        const auto [slot, inserted] = names->try_emplace(media::detail::portableFilenameKey(leaf));
+        if (inserted) return folder / leaf;
+        // A reserved or ambiguous name has no path. Never follow a link here;
+        // publication will verify the bytes again if we reuse an existing path.
+        const auto& occupied = slot->second;
+        if (occupied.empty() || !fs::is_regular_file(fs::symlink_status(occupied))) continue;
+        const auto digest = media::blake3FileWithRevision(occupied, options.stop);
+        if (digest.hash && digest.hash.hex == hash) return occupied;
+    }
+    throw std::runtime_error("too many filename collisions for " + media::pathUtf8(filename));
+}
 MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double referenceRate,
-                          const library::Index* index, ImportedHashes* hashes = nullptr,
+                          const library::Index* index, ImportBatchState* batch = nullptr,
                           ImportedPlacement* placement = nullptr) {
     // The callback refusal is a prvalue built in the caller's slot: guaranteed
     // elision, not optional NRVO, so it costs exactly one empty result.
@@ -142,6 +184,8 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
         const auto& info=*imported.audio;
         const auto capturedHash=(mediaRequest.opType=="media.import"?mediaRequest.payload.at("row").at("hash_blake3"):
             media::mediaRow(store.db(),imported.mediaId).at("hash_blake3")).get<std::string>();
+        if (!options.verifiedPendingHash.empty() && capturedHash != options.verifiedPendingHash)
+            throw std::runtime_error("source changed while its audio was pending verification");
         if(!index && options.shortSamplePolicy) index=options.shortSamplePolicy->library;
         const auto saved=index?loadSampleDefaults(store,*index,imported,mediaRequest):std::nullopt;
         std::optional<audio::AutoWarpResult> warped;
@@ -192,21 +236,35 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
         files->staged=source;files->hash=sourceHash.hex;
         auto mediaId = imported.mediaId;
         bool firstUse = true;
-        if (hashes) {
-            const auto [owner, inserted] = hashes->try_emplace(sourceHash.hex, mediaId);
+        if (batch) {
+            const auto [owner, inserted] = batch->hashes.try_emplace(sourceHash.hex, mediaId);
             mediaId = owner->second;
             firstUse = inserted;
             if (!firstUse) mediaRequest = {};
         }
-        if(options.copyIn && firstUse) {
+        if(options.copyIn && firstUse && imported.existing && mediaRequest.opType.empty()) {
+            auto row=media::mediaRow(store.db(),mediaId);
+            auto existing=ownedMediaPath(media::projectFolder(store),row);
+            if(!existing.empty()) {
+                files->retained.emplace(MaterialFiles::RetainedCopy{mediaId,std::move(row)});
+                files->staged=std::move(existing);
+            }
+        }
+        if(options.copyIn && firstUse && !imported.existing) {
+            auto historical=media::findOwnedMediaInHistory(store,sourceHash.hex,options.stop);
+            if(options.stop.stop_requested())throw std::runtime_error("import cancelled");
+            if(!historical.empty()) {
+                paths(mediaRequest,store,historical);
+                files->retained.emplace(MaterialFiles::RetainedCopy{mediaId,mediaRequest.payload.at("row")});
+                files->staged=std::move(historical);
+            }
+        }
+        if(options.copyIn && firstUse && !files->retained) {
             const auto folder=media::projectFolder(store)/"audio";
             if(fs::is_symlink(fs::symlink_status(folder)))throw std::runtime_error("audio directory must not be a symlink");
             fs::create_directories(folder);
-            auto extension=options.source.extension().string();
-            if(extension.size()>12 || !std::all_of(extension.begin(),extension.end(),[](unsigned char c){return std::isalnum(c)!=0 || c=='.';}))extension=".bin";
-            const auto hash=media::blake3File(source);
-            if(!hash)throw std::runtime_error("cannot verify copied import");
-            files->hash=hash.hex;files->target=folder/("import-"+std::to_string(imported.mediaId)+"-"+hash.hex.substr(0,16)+extension);
+            std::optional<media::detail::MediaNames> singleImportNames;
+            files->target=chooseImportTarget(options,folder,files->hash,batch ? batch->names : singleImportNames);
             if(imported.existing) {
                 mediaRequest.opType="media.relink";
                 mediaRequest.payload={{"id",imported.mediaId},{"hash",files->hash},{"paths",Payload::object()}};
@@ -353,7 +411,7 @@ MaterialEdit prepareImportAudioBatch(Store& store, const ImportBatch& batch, dou
             throw std::runtime_error("The project changed before the drop could be prepared. Drop it again.");
         material.edit.options.expectHead.emplace(batch.expectedHead);
         material.edit.requests = batch.createTracks;
-        ImportedHashes hashes;
+        ImportBatchState candidates;
         auto next = batch.imports.front().at;
         const bool replace = batch.placementPolicy && batch.placementPolicy->deleteOverlaps;
         std::vector<edit_plan::ClearInterval> covered;
@@ -364,7 +422,7 @@ MaterialEdit prepareImportAudioBatch(Store& store, const ImportBatch& batch, dou
             if (batch.placementPolicy)
                 options.arrangementPlacement.reset();
             ImportedPlacement placement;
-            auto file = prepareAudio(store, options, referenceRate, sampleDefaults, &hashes, &placement);
+            auto file = prepareAudio(store, options, referenceRate, sampleDefaults, &candidates, &placement);
             if (!file.edit.ok) {
                 material.edit.error = std::move(file.edit.error);
                 material.refusedImport = i;
@@ -477,8 +535,19 @@ MaterialEdit prepareBounce(Store& store,const BounceOptions& options,engine::Dev
     return result;
 }
 namespace {
-bool publishMaterialFile(MaterialFiles& files, std::string& error) {
+bool publishMaterialFile(MaterialFiles& files, SQLite::Database& db, std::string& error) {
     if (files.stop.stop_requested()) { error = "operation cancelled"; return false; }
+    if (files.retained) {
+        const auto row = media::mediaRow(db, files.retained->id);
+        const auto folder = media::projectFolder(db);
+        if (row == files.retained->row && ownedMediaPath(folder, row) == files.staged) {
+            const auto digest = media::blake3FileWithRevision(files.staged, files.stop);
+            if (digest.hash && digest.hash.hex == files.hash && ownedMediaPath(folder, row) == files.staged)
+                return true;
+        }
+        error = "owned media changed after import capture";
+        return false;
+    }
     const auto hash = media::blake3File(files.staged, files.stop);
     if (!hash || hash.hex != files.hash) { error = "staged media changed after capture"; return false; }
     if (files.target.empty()) return true;
@@ -524,7 +593,7 @@ CommitResult commitMaterial(Store& store,MaterialEdit& material,Actor actor) {
                                                 std::int64_t transaction, std::string& error) {
             if (previous && !previous(db, transaction, error)) return false;
             return std::all_of(files.begin(), files.end(), [&](const auto& file) {
-                return publishMaterialFile(*file, error);
+                return publishMaterialFile(*file, db, error);
             });
         };
     }

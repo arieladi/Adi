@@ -25,6 +25,7 @@
 #include "adi/engine/launch_ops.hpp"
 #include "adi/engine/launch_paged_audio.hpp"
 #include "adi/engine/midi_input_capture.hpp"
+#include "adi/engine/pending_arrangement.hpp"
 #include "adi/gesture_capture_detail.hpp"
 
 #include <algorithm>
@@ -1838,6 +1839,11 @@ bool Session::rebuild() {
         nextClips = std::make_shared<ClipPlayback>(clipProject_, transport_, spec_.sampleRate,
                                                 spec_.channels, spec_.maxFrames, spec_.progressiveDecoder,
                                                 spec_.synchronousClipReads);
+        if (const auto* pending = pendingArrangement(*clipProject_);
+            pending && !nextClips->readsNativePcm(pending->clipId)) {
+            error_ = "pending Arrangement audio could not be opened at its captured revision";
+            return false;
+        }
         prepareInputMonitors(*timing, model_, *nextClips);
         prepareLaunchAudio(*timing, model_, *nextClips);
     } catch (const std::exception& e) { error_ = e.what(); return false; }
@@ -2825,6 +2831,50 @@ bool Session::refresh(const Store& store) {
 
 bool Session::sceneClockPending() const noexcept {
     return launchAudioDriver_ && preparedScene_ && preparedScene_->token > launchAudioDriver_->performedSceneToken();
+}
+
+bool Session::replacePendingClipProject(std::shared_ptr<const ClipProject> proposed) {
+    const auto oldClips = clips_;
+    const auto oldMidi = midi_;
+    auto oldSpec = devices_.rebuildSpec();
+    auto oldProject = std::exchange(clipProject_, std::move(proposed));
+    try {
+        if (rebuild()) return true;
+    } catch (const std::exception& error) {
+        error_ = error.what();
+    }
+    clipProject_ = std::move(oldProject);
+    clips_ = oldClips;
+    midi_ = oldMidi;
+    devices_.attachHost(graph_, std::move(oldSpec));
+    return false;
+}
+
+bool Session::presentPendingArrangementClip(const Store& store,
+    std::shared_ptr<const PendingArrangementClip> pending) {
+    if (audio::onAudioThread) return false;
+    if (!pending || !loaded_ || !clipProject_ || spec_.exporting || store.readOnly() ||
+        !appliedSource_.sameConnection(adi::appliedSource(store)) ||
+        gestureHoldsExternalTempo(gestureRuntime_) || frozenGroupChildren_.contains(pending->trackId)) {
+        error_ = "pending Arrangement playback needs the current editable session";
+        return false;
+    }
+    try {
+        auto proposed = withPendingArrangement(clipProject_, std::move(pending), error_);
+        return proposed && replacePendingClipProject(std::move(proposed));
+    } catch (const std::exception& error) {
+        error_ = error.what();
+        return false;
+    }
+}
+
+bool Session::clearPendingArrangementClip(const PendingArrangementClip& pending) {
+    if (audio::onAudioThread || !clipProject_ || gestureHoldsExternalTempo(gestureRuntime_)) return false;
+    auto proposed = withoutPendingArrangement(*clipProject_, pending);
+    return proposed && replacePendingClipProject(std::move(proposed));
+}
+bool Session::ownsPendingArrangementClip(const PendingArrangementClip& pending) const noexcept {
+    return clipProject_ && pendingArrangement(*clipProject_) == &pending;
 }
 
 bool Session::auditionTakeLane(const Store& store, std::int64_t track, std::int64_t lane) {

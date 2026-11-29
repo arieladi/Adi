@@ -46,7 +46,8 @@ void imports() {
           db.execAndGet("SELECT channels FROM media_files WHERE id=8").getInt()==2 &&
           db.execAndGet("SELECT src_len_frames FROM audio_clips").getInt64()==1024,"audio attachment has complete immutable source dimensions");
     const auto path=media::projectFolder(*p.store)/media::pathFromUtf8(db.execAndGet("SELECT rel_path FROM media_files").getString());
-    check(std::filesystem::exists(path) && path.parent_path().filename()=="audio","copy-in publishes into the project media folder");
+    check(std::filesystem::exists(path) && path.parent_path().filename()=="audio" && path.filename()=="source.wav",
+          "copy-in publishes under the sample's own name in the project media folder");
     check(!clip_edit::commitMaterial(*p.store,prepared).ok && std::filesystem::exists(path),"reusing a completed material result cannot delete its committed media");
     check(db.execAndGet("SELECT fade_in_ticks+fade_out_ticks FROM clips").getInt64()==0 &&
           db.execAndGet("SELECT warp_enabled FROM audio_clips").getInt()==0,"clean import defaults to no automatic fades and Warp off");
@@ -86,10 +87,33 @@ void refusalAndRollback() {
               "same prepared material survives publication and late SQL rollback for retry");
     }
 }
+void copyInNameCollision() {
+    namespace fs = std::filesystem;
+    Project project;
+    auto options = project.options();
+    const auto mediaFolder = project.temporary.path() / "audio";
+    fs::create_directory(mediaFolder);
+    const auto collision = mediaFolder / "SOURCE.WAV";
+    {
+        std::ofstream body(collision, std::ios::binary);
+        body << "unrelated media";
+    }
+    const auto original = media::blake3File(collision).hex;
+    auto prepared = clip_edit::prepareImportAudio(*project.store, options, 48000);
+    const auto committed = clip_edit::commitMaterial(*project.store, prepared);
+    check(committed.ok && media::mediaRow(project.store->db(), 8).at("rel_path") == "audio/source (2).wav" &&
+          media::blake3File(collision).hex == original,
+          "a different file of the same portable name survives and the sample receives a clash suffix");
+}
 void externalCopyOwnership() {
     Project p;auto options=p.options();options.copyIn=false;
+    test::TempDirectory library{"material_commands","external_library"};
+    const auto source=library.path()/"source.wav";
+    std::filesystem::copy_file(options.source,source);
+    options.source=source;
     auto external=clip_edit::prepareImportAudio(*p.store,options,48000);
     check(clip_edit::commitMaterial(*p.store,external).ok,"first import references external source explicitly");
+    const auto externalRow=media::mediaRow(p.store->db(),8);
     options.copyIn=true;options.clipId=10;options.mediaId=11;
     auto owned=clip_edit::prepareImportAudio(*p.store,options,48000);
     const auto copied=clip_edit::commitMaterial(*p.store,owned);
@@ -98,7 +122,7 @@ void externalCopyOwnership() {
     check(copied.ok && playable.parent_path().filename()=="audio" &&
           p.store->db().execAndGet("SELECT count(*) FROM media_files").getInt()==1,
           "copy-in rehomes an existing valid external media identity into owned audio");
-    check(History(*p.store).undo().ok && p.store->db().execAndGet("SELECT rel_path FROM media_files WHERE id=8").getString()=="source.wav" && std::filesystem::exists(options.source),
+    check(History(*p.store).undo().ok && media::mediaRow(p.store->db(),8)==externalRow && std::filesystem::exists(options.source),
           "undo of rehoming restores the still-existing external source path");
     Project changed;auto notCopied=changed.options();notCopied.copyIn=false;
     auto captured=clip_edit::prepareImportAudio(*changed.store,notCopied,48000);
@@ -106,6 +130,121 @@ void externalCopyOwnership() {
     const auto refused=clip_edit::commitMaterial(*changed.store,captured);
     check(!refused.ok && changed.store->db().execAndGet("SELECT count(*) FROM media_files").getInt()==0 && std::filesystem::exists(notCopied.source),
           "external material changes refuse native commit without deleting that source");
+}
+void retainedCopyOwnership() {
+    namespace fs=std::filesystem;
+    Project p;
+    test::TempDirectory library{"material_commands","duplicate_library"};
+    auto options=p.options();
+    const auto incoming=library.path()/"incoming.wav";
+    fs::copy_file(options.source,incoming);
+    fs::remove(options.source);
+    options.source=incoming;
+    auto first=clip_edit::prepareImportAudio(*p.store,options,48000);
+    if(!clip_edit::commitMaterial(*p.store,first).ok)throw std::runtime_error("publish first owned import");
+    const auto folder=media::projectFolder(*p.store);
+    const auto oldPath=folder/media::pathFromUtf8(media::mediaRow(p.store->db(),8).at("rel_path").get<std::string>());
+    const auto retained=folder/"Samples/Recorded/relocated.wav";
+    fs::create_directories(retained.parent_path());
+    fs::rename(oldPath,retained);
+    if(!media::relinkMedia(*p.store,8,retained).ok)throw std::runtime_error("capture the native relocation");
+    const auto retainedRow=media::mediaRow(p.store->db(),8);
+
+    options.clipId=10;options.mediaId=11;
+    auto copy=clip_edit::prepareImportAudio(*p.store,options,48000);
+    {std::ofstream changed(incoming,std::ios::binary|std::ios::trunc);changed<<"changed after private copy";}
+    const auto copied=clip_edit::commitMaterial(*p.store,copy);
+    check(copied.ok && copied.seqs.size()==1 && media::mediaRow(p.store->db(),8)==retainedRow && fs::is_empty(folder/"audio"),
+          "copy-in keeps the relocated owned path after the incoming alias changes");
+
+    fs::remove(incoming);
+    fs::copy_file(retained,incoming);
+    clip_edit::ImportBatch batch;
+    batch.expectedHead=OpJournal(*p.store).headSeq();
+    options.clipId=12;options.mediaId=13;batch.imports.push_back(options);
+    options.clipId=14;options.mediaId=15;batch.imports.push_back(options);
+    auto batchCopy=clip_edit::prepareImportAudioBatch(*p.store,batch,48000);
+    const auto batchResult=clip_edit::commitMaterial(*p.store,batchCopy);
+    check(batchResult.ok && batchResult.seqs.size()==2 && fs::is_empty(folder/"audio") &&
+          p.store->db().execAndGet("SELECT count(*) FROM audio_clips WHERE media_id=8").getInt()==4,
+          "batch duplicates reuse the same song file and append only clip edits");
+    fs::remove(incoming);
+    History history(*p.store);
+    std::string error;
+    check(history.undo().ok && history.redo().ok && media::mediaRow(p.store->db(),8)==retainedRow &&
+          media::resolveMedia(folder,retainedRow,error)==retained,
+          "Undo and Redo keep the relocated file after the outside alias is removed");
+
+    fs::copy_file(retained,incoming);
+    options.clipId=16;options.mediaId=17;
+    auto stale=clip_edit::prepareImportAudio(*p.store,options,48000);
+    check(stale.edit.ok,"capture another import against the verified owned file");
+    const auto before=OpJournal(*p.store).headSeq();
+    {
+        std::fstream changed(retained,std::ios::binary|std::ios::in|std::ios::out);
+        changed.seekg(-1,std::ios::end);
+        char previous=0;changed.get(previous);
+        changed.seekp(-1,std::ios::end);changed.put(static_cast<char>(previous^1));
+        if(!changed)throw std::runtime_error("mutate the retained bytes at the same length");
+    }
+    const auto rejected=clip_edit::commitMaterial(*p.store,stale);
+    check(!rejected.ok && rejected.error.find("owned media changed")!=std::string::npos &&
+          OpJournal(*p.store).headSeq()==before && fs::is_empty(folder/"audio") &&
+          p.store->db().execAndGet("SELECT count(*) FROM clips WHERE id=16").getInt()==0,
+          "a change to the retained file refuses the prepared clip and leaves no journal step");
+}
+void reuseHistoryOnlyMedia() {
+    namespace fs=std::filesystem;
+    Project p;
+    test::TempDirectory library{"material_commands","history_library"};
+    auto options=p.options();
+    auto first=clip_edit::prepareImportAudio(*p.store,options,48000);
+    if(!clip_edit::commitMaterial(*p.store,first).ok)throw std::runtime_error("publish the first owned import");
+    const auto folder=media::projectFolder(*p.store);
+    const auto oldPath=folder/media::pathFromUtf8(media::mediaRow(p.store->db(),8).at("rel_path").get<std::string>());
+    const auto retained=folder/"Samples/Recorded/retained.wav";
+    fs::create_directories(retained.parent_path());
+    fs::rename(oldPath,retained);
+    if(!media::relinkMedia(*p.store,8,retained).ok)throw std::runtime_error("record the relocation in native history");
+    fs::remove(options.source);
+    History history(*p.store);
+    if(!history.undo().ok || !history.undo().ok)throw std::runtime_error("return to before the import and relink");
+    auto& db=p.store->db();
+    check(db.execAndGet("SELECT count(*) FROM media_files").getInt()==0 && fs::exists(retained),
+          "Undo leaves the relocated file reachable only through native history");
+
+    const auto incoming=library.path()/"alias.WAV";
+    fs::copy_file(retained,incoming);
+    options.source=incoming;options.clipId=10;options.mediaId=11;
+    const auto before=digestProject(*p.store).text;
+    auto reimport=clip_edit::prepareImportAudio(*p.store,options,48000);
+    check(reimport.edit.ok && digestProject(*p.store).text==before,"historical lookup does not write the project");
+    const auto copied=clip_edit::commitMaterial(*p.store,reimport);
+    check(copied.ok && copied.seqs.size()==2 && media::mediaRow(db,11).at("rel_path")=="Samples/Recorded/retained.wav" &&
+          db.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=10").getInt64()==11 && fs::is_empty(folder/"audio"),
+          "new import reuses the historical song path with a different media id and filename extension");
+    fs::remove(incoming);
+    check(history.undo().ok && history.redo().ok &&
+          media::mediaRow(db,11).at("rel_path")=="Samples/Recorded/retained.wav" && fs::exists(retained),
+          "Undo and Redo keep the new import attached to the retained file without its outside alias");
+
+    if(!history.undo().ok)throw std::runtime_error("remove the reimport's live row before recapture");
+    fs::copy_file(retained,incoming);
+    options.clipId=12;options.mediaId=13;
+    auto stale=clip_edit::prepareImportAudio(*p.store,options,48000);
+    check(stale.edit.ok,"capture again while the retained bytes are verified");
+    const auto expectedHead=OpJournal(*p.store).headSeq();
+    {
+        std::fstream changed(retained,std::ios::binary|std::ios::in|std::ios::out);
+        changed.seekg(-1,std::ios::end);
+        char previous=0;changed.get(previous);
+        changed.seekp(-1,std::ios::end);changed.put(static_cast<char>(previous^1));
+        if(!changed)throw std::runtime_error("change the retained sample at the same size");
+    }
+    const auto rejected=clip_edit::commitMaterial(*p.store,stale);
+    check(!rejected.ok && rejected.error.find("owned media changed")!=std::string::npos &&
+          OpJournal(*p.store).headSeq()==expectedHead && db.execAndGet("SELECT count(*) FROM media_files").getInt()==0,
+          "changing a history-only file after capture refuses the new row and clip atomically");
 }
 void batchImports() {
     Project p;
@@ -360,4 +499,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{imports();refusalAndRollback();externalCopyOwnership();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{imports();refusalAndRollback();copyInNameCollision();externalCopyOwnership();retainedCopyOwnership();reuseHistoryOnlyMedia();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

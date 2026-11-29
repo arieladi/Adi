@@ -2647,16 +2647,26 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto asker = juce::Component::SafePointer<AdiRootComponent>(root_);
             import_ = std::thread([this, job = std::move(job), finished = std::move(done), installed, asker, running = importing_,
                                    stop = importStop_.get_token()] {
+                const auto pending = ProjectDocument::capturePendingMaterial(job, stop);
+                if (pending) {
+                    juce::MessageManager::callAsync([this, job, pending, installed, asker, stop] {
+                        if (stop.stop_requested() || juce::JUCEApplicationBase::getInstance() != this ||
+                            installGeneration_ != installed || asker == nullptr || asker.getComponent() != root_ ||
+                            !document_) return;
+                        (void)document_->presentPendingMaterial(job, pending);
+                    });
+                }
                 auto prepared =
-                    std::make_shared<adi::clip_edit::MaterialEdit>(ProjectDocument::prepareMaterialBatch(job, stop));
+                    std::make_shared<adi::clip_edit::MaterialEdit>(ProjectDocument::prepareMaterialBatch(job, stop, pending));
                 running->store(false);
-                juce::MessageManager::callAsync([this, job, finished, installed, asker, prepared] {
+                juce::MessageManager::callAsync([this, job, finished, installed, asker, prepared, pending] {
                     if (juce::JUCEApplicationBase::getInstance() != this || installGeneration_ != installed ||
                         asker == nullptr || asker.getComponent() != root_ || !document_)
                         return;
                     const bool committed = document_->commitMaterialBatch(*prepared, job);
                     if (committed && !document_->synchronise())
                         report(document_->error());
+                    document_->clearPendingMaterial(pending);
                     const auto &first = job.batch.imports.front();
                     finished(committed ? first.clipId : 0, first.track, committed ? std::string{} : document_->error());
                 });

@@ -2044,6 +2044,15 @@ add_executable(adi_wav_file_tests tests/test_wav_file.cpp)
 target_link_libraries(adi_wav_file_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_wav_file_tests COMMAND adi_wav_file_tests)
 
+target_sources(adi_core PRIVATE src/adi/media/pending_waveform.cpp)
+add_executable(adi_pending_waveform_tests tests/test_pending_waveform.cpp)
+target_link_libraries(adi_pending_waveform_tests PRIVATE adi_core adi_warnings Threads::Threads)
+add_test(NAME adi_pending_waveform_tests COMMAND adi_pending_waveform_tests)
+
+add_executable(adi_pending_arrangement_tests tests/test_pending_arrangement.cpp)
+target_link_libraries(adi_pending_arrangement_tests PRIVATE adi_core adi_warnings Threads::Threads)
+add_test(NAME adi_pending_arrangement_tests COMMAND adi_pending_arrangement_tests)
+
 add_executable(adi_play_quantize_tests tests/test_play_quantize.cpp)
 target_link_libraries(adi_play_quantize_tests PRIVATE adi_core adi_warnings Threads::Threads)
 add_test(NAME adi_play_quantize_tests COMMAND adi_play_quantize_tests)

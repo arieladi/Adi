@@ -380,8 +380,8 @@ void archivedMedia() {
     namespace fs = std::filesystem;
     Project p;
     History history(*p.store);
-    fs::create_directories(p.folder.path() / "external");
-    const auto source = p.folder.path() / "external/asset.bin";
+    test::TempDirectory library{"history_stored", "external_library"};
+    const auto source = library.path() / "asset.bin";
     {
         std::ofstream output(source, std::ios::binary);
         output << "stored-only media bytes";
@@ -449,7 +449,8 @@ void archivedMedia() {
     const auto collected = p.store->collectAllAndSave();
     require(collected.ok, collected.error);
     fs::remove(source);
-    check(history.revertToSnapshot(named.id, 4, prepared).ok && resolves(*p.store),
+    check(history.revertToSnapshot(named.id, 4, prepared).ok && resolves(*p.store) &&
+              fs::is_regular_file(p.folder.path() / "audio/asset.bin"),
           "Collect All includes immutable saved roots and rebases their media");
     check(checkProject(*p.store).clean(),
           "relocated archived roots retain consistent hashes and metadata");

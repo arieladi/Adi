@@ -277,6 +277,29 @@ fs::path resolveMedia(const fs::path& folder, const fs::path& relative, const fs
     return resolveMediaPaths(folder, relative, hint, originalName, expectedHash, error, stop,
                              [](const fs::path& path, std::stop_token token) { return blake3File(path, token); });
 }
+std::vector<fs::path> suggestMediaByNameAndSize(const fs::path& folder, const fs::path& relative,
+                                              const fs::path& hint, const std::string& originalName,
+                                              std::uintmax_t expectedBytes, std::stop_token stop) {
+    if (audio::onAudioThread || stop.stop_requested()) return {};
+    const auto basename = pathFromUtf8(originalName).filename();
+    if (basename.empty()) return {};
+    std::string ignoredError;
+    const auto paths = mediaPaths(folder, relative, hint, originalName, ignoredError);
+    std::vector<fs::path> suggestions;
+    for (const auto& path : paths.candidates) {
+        if (stop.stop_requested()) return {};
+        if (path.empty()) continue;
+        std::error_code error;
+        const auto directory = fs::canonical(path.parent_path(), error);
+        if (error) continue;
+        const auto candidate = directory / basename;
+        if (std::find(suggestions.begin(), suggestions.end(), candidate) != suggestions.end()) continue;
+        if (fs::is_regular_file(candidate, error) && fs::file_size(candidate, error) == expectedBytes && !error)
+            suggestions.push_back(candidate);
+    }
+    if (stop.stop_requested()) return {};
+    return suggestions;
+}
 fs::path resolvePlaybackMedia(const fs::path& folder, const fs::path& relative, const fs::path& hint,
                               const std::string& originalName, const std::string& expectedHash, std::string& error) {
     static PlaybackDigests digests;
