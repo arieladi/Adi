@@ -531,7 +531,7 @@ void liveSlotStopAllOwnership() {
     const std::array targets{SlotRecordingTarget{{22, 11}, {}}};
     require(session.startSlotRecording(*project.store, format, targets, error), error.c_str());
 
-    std::int64_t stream = 700;
+    std::int64_t callbackSample = 700;
     const auto block = [&] {
         std::array<float, 64> samples{};
         float* output[]{samples.data()};
@@ -539,10 +539,10 @@ void liveSlotStopAllOwnership() {
         io.out = output;
         io.numOut = 1;
         io.frames = static_cast<std::int32_t>(samples.size());
-        io.streamTimeSamples = stream;
+        io.streamTimeSamples = callbackSample;
         auto render = session.beginRender();
         require(render.process(io, false), "render the slot stop graph with Arrangement recording off");
-        stream += io.frames;
+        callbackSample += io.frames;
     };
     block();
     const LaunchRequest stop{LaunchRequestKind::StopAll, {}, {}, {}, session.launchIncarnation()};
@@ -553,7 +553,7 @@ void liveSlotStopAllOwnership() {
     const auto first = session.pollSlotRecording();
     require(first && first->state == SlotRecordingState::Cancelled, "drain the old take before its queued stop");
     require(session.startSlotRecording(*project.store, format, targets, error), error.c_str());
-    while (stream <= 700 + 6030) block();
+    while (callbackSample <= 700 + 6030) block();
     require(session.slotRecordingState() == SlotRecordingState::Recording,
             "old Stop All at the new take's start cannot stop its newer owner");
 
@@ -563,18 +563,18 @@ void liveSlotStopAllOwnership() {
         LaunchRequest{LaunchRequestKind::StopTrack, 999, {}, {}, session.launchIncarnation()}};
     require(session.postLaunchGesture(std::span(&stale, 1)) && session.postLaunchGesture(invalidGesture),
             "queue a stale-incarnation stop and a wholly invalid batch");
-    while (stream <= 700 + 12030) block();
+    while (callbackSample <= 700 + 12030) block();
     require(session.slotRecordingState() == SlotRecordingState::Recording,
             "stale incarnation and an invalid atomic batch leave the current take recording");
     require(session.postLaunchGesture(std::span(&stop, 1)), "post Stop All for the current take");
-    while (stream <= 700 + 18030) block();
+    while (callbackSample <= 700 + 18030) block();
     const auto second = session.pollSlotRecording();
     require(second && second->state == SlotRecordingState::Complete && second->frames == 12000,
             "a Stop All for the current take finishes at its own performed grid");
 
     require(session.startSlotRecording(*project.store, format, targets, error), error.c_str());
     require(session.postLaunchGesture(std::span(&stop, 1)), "post Stop All while the next take is still armed");
-    while (stream <= 700 + 24030) block();
+    while (callbackSample <= 700 + 24030) block();
     const auto third = session.pollSlotRecording();
     require(third && third->state == SlotRecordingState::Cancelled && third->frames == 0,
             "a Stop All at its own take's starting sample cancels without recording a frame");
