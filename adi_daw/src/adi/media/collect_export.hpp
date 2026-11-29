@@ -9,6 +9,7 @@
 #include <string_view>
 namespace adi { class Store; }
 namespace adi::media {
+struct FileIdentity;
 class MediaRetirementLedger;
 namespace detail {
 std::string portableFilename(std::string name, std::string_view fallback);
@@ -62,4 +63,8 @@ FileResult collectExport(const std::filesystem::path& input,
                          const std::filesystem::path& output,
                          const ArchiveControl& control = {},
                          bool keepUndoHistory = false);
+// The caller owns the source's native job admission for this entire call.
+FileResult collectExport(const std::filesystem::path& input, const std::filesystem::path& output,
+                         const ArchiveControl& control, bool keepUndoHistory,
+                         const FileIdentity* expectedSource);
 } // namespace adi::media

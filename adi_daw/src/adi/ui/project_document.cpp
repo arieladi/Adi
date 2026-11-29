@@ -425,7 +425,6 @@ struct ProjectDocument::TrackRenderWork {
     std::jthread worker;
 };
 namespace {
-void appendSharedStorageWarning(const Store &store, std::string &warning) {
 clip_edit::MaterialPublicationObserver enrollOwnedPublication(const media::MediaRetirementLedger* retirement) {
     if (!retirement) return {};
     return [retirement](SQLite::Database& writer, const clip_edit::MaterialPublication& published) {
@@ -435,6 +434,7 @@ clip_edit::MaterialPublicationObserver enrollOwnedPublication(const media::Media
     };
 }
 
+void appendSharedStorageWarning(const Store &store, std::string &warning) {
     if (!store.synchronizedLocation())
         return;
     if (!warning.empty())
@@ -1167,18 +1167,35 @@ bool ProjectDocument::prepareCollectAndExport(const std::filesystem::path &zip, 
     if (refuseDuringExport()) return false;
     if (refuseExisting(zip, "Collect and Export", error_))
         return false;
-    if (!capturePluginState())
-        return false;
-    out.project = media::projectFolder(*store_) / store_->path().filename();
-    out.zip = zip;
-    out.stateWarning = pluginStateWarning_;
-    out.keepUndoHistory = keepUndoHistory;
-    error_.clear();
-    return true;
-}
-StoreFileResult ProjectDocument::runCollectAndExport(const ExportJob &job, const media::ArchiveControl &control) {
     try {
-        auto result = media::collectExport(job.project, job.zip, control, job.keepUndoHistory);
+        ExportJob prepared;
+        prepared.admission = store_->acquireCollectExportAdmission();
+        if (prepared.admission) {
+            const auto& file = *store_->boundFileLease();
+            prepared.project = file.path();
+            prepared.sourceIdentity = file.identity();
+        }
+        if (!capturePluginState())
+            return false;
+        if (!prepared.admission)
+            prepared.project = media::projectFolder(*store_) / store_->path().filename();
+        prepared.zip = zip;
+        prepared.stateWarning = pluginStateWarning_;
+        prepared.keepUndoHistory = keepUndoHistory;
+        out = std::move(prepared);
+        error_.clear();
+        return true;
+    } catch (const std::exception& error) {
+        error_ = error.what();
+        return false;
+    }
+}
+StoreFileResult ProjectDocument::runCollectAndExport(ExportJob &job, const media::ArchiveControl &control) {
+    auto admission = std::move(job.admission);
+    if (job.sourceIdentity && !admission) return {false, "Collect and Export job is no longer admitted", {}};
+    try {
+        auto result = media::collectExport(job.project, job.zip, control, job.keepUndoHistory,
+                                           job.sourceIdentity ? &*job.sourceIdentity : nullptr);
         appendWarning(result.warning, job.stateWarning);
         return {result.ok, result.error, result.warning};
     } catch (const std::exception &e) {
@@ -3224,6 +3241,14 @@ clip_edit::MaterialEdit ProjectDocument::prepareMaterialBatch(MaterialBatchJob j
     }
 }
 bool ProjectDocument::commitMaterialBatch(clip_edit::MaterialEdit &material, const MaterialBatchJob &job) {
+    return commitMaterialBatchImpl(material, job, store_->songTrashLedger());
+}
+bool ProjectDocument::commitMaterialBatch(clip_edit::MaterialEdit &material, const MaterialBatchJob &job,
+                                            const media::MediaRetirementLedger &retirement) {
+    return commitMaterialBatchImpl(material, job, &retirement);
+}
+bool ProjectDocument::commitMaterialBatchImpl(clip_edit::MaterialEdit &material, const MaterialBatchJob &job,
+                                                const media::MediaRetirementLedger *retirement) {
     if (!material.edit.ok) {
         error_ = material.edit.error;
         if (const auto failed = material.refusedImport; failed && *failed < job.batch.imports.size()) {
@@ -3244,14 +3269,6 @@ bool ProjectDocument::commitMaterialBatch(clip_edit::MaterialEdit &material, con
     }
     error_.clear();
     return true;
-    return commitMaterialBatchImpl(material, job, store_->songTrashLedger());
-}
-bool ProjectDocument::commitMaterialBatch(clip_edit::MaterialEdit &material, const MaterialBatchJob &job,
-                                            const media::MediaRetirementLedger &retirement) {
-    return commitMaterialBatchImpl(material, job, &retirement);
-}
-bool ProjectDocument::commitMaterialBatchImpl(clip_edit::MaterialEdit &material, const MaterialBatchJob &job,
-                                                const media::MediaRetirementLedger *retirement) {
 }
 bool ProjectDocument::deviceTargetCurrent(std::int64_t id, const engine::DeviceRuntimeToken &expected,
                                           std::uint64_t stamp) {

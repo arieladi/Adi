@@ -380,6 +380,7 @@ private:
     friend class ui::ProjectDocument;
     friend class media::MediaRetirementLedger;
     friend StoreFileResult backup::prepare(Store&, std::int64_t, backup::Job&);
+    [[nodiscard]] std::unique_ptr<media::ProjectJobAdmission> acquireCollectExportAdmission() const;
     [[nodiscard]] bool beginFileExport();
     void endFileExport() noexcept;
     bool exportInProgress_ = false;

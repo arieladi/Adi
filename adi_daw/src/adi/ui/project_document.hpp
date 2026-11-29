@@ -40,8 +40,8 @@
 namespace adi::recording { struct RecordingEdit; }
 namespace adi::engine { struct PendingArrangementClip; }
 namespace adi::engine::recording_recovery { struct LaunchTake; }
-namespace adi::ui {
 namespace adi::media { class MediaRetirementLedger; }
+namespace adi::ui {
 using media::pathFromUtf8;
 // The history's first entry in a project made by New; never undone (Live 5.4.2).
 inline constexpr const char *kNewProjectLabel = "New project";
@@ -149,13 +149,17 @@ class ProjectDocument final : public engine::BlockProcessor {
     // when it exists, and the job names the project's file. Run anywhere: `runCollectAndExport` reads
     // the file on a short read-only connection of its own (SPEC §3.8), so the app runs it on a worker
     // it owns and the window keeps working; a project replaced meanwhile does not wait for it.
+    // A configured song's job owns its native admission until the worker
+    // finishes or a queued job is discarded. The worker consumes that admission.
     struct ExportJob {
         std::filesystem::path project, zip;
         std::string stateWarning;
         bool keepUndoHistory = false;
+        std::optional<media::FileIdentity> sourceIdentity{};
+        std::unique_ptr<media::ProjectJobAdmission> admission{};
     };
     bool prepareCollectAndExport(const std::filesystem::path &zip, ExportJob &out, bool keepUndoHistory = false);
-    static StoreFileResult runCollectAndExport(const ExportJob &, const media::ArchiveControl & = {});
+    static StoreFileResult runCollectAndExport(ExportJob &, const media::ArchiveControl & = {});
     // Finish pending device edits and capture even plug-ins that never report changed state.
     // Call before closing the document or reading the file for an offline render.
     // Save, Export and Quit keep stored state for an unreadable plug-in and
@@ -470,12 +474,12 @@ class ProjectDocument final : public engine::BlockProcessor {
     static clip_edit::MaterialEdit prepareMaterialBatch(MaterialBatchJob, std::stop_token = {},
         const std::shared_ptr<const engine::PendingArrangementClip> &pending = {});
     bool commitMaterialBatch(clip_edit::MaterialEdit &, const MaterialBatchJob &);
+    bool commitMaterialBatch(clip_edit::MaterialEdit &, const MaterialBatchJob &, const media::MediaRetirementLedger &);
     // The audio clips' waveforms (N40, #404): peaks built on a worker of their own, which reads the
     // project through its own read-only store (`Store::open(path, error, true)`), never this one.
     WaveformCache &waveforms() noexcept { return waveforms_; }
 
   private:
-    bool commitMaterialBatch(clip_edit::MaterialEdit &, const MaterialBatchJob &, const media::MediaRetirementLedger &);
     SampleAssignmentResult assignSampleWithIdentity(std::int64_t device, std::int32_t slot,
                                                     const std::filesystem::path &, std::int64_t nowUtc,
                                                     std::string_view expectedHash);

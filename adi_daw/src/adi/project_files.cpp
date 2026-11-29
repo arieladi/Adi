@@ -1774,10 +1774,30 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
     }catch(const SaveCancelled&){return {false,"collection cancelled",joinedWarning(std::move(warning),files.rollback())};}
     catch(const std::exception& e){return {false,e.what(),joinedWarning(std::move(warning),files.rollback())};}
 }
+std::unique_ptr<media::ProjectJobAdmission> Store::acquireCollectExportAdmission() const {
+    const auto domain = songTrashAdmissionDomain();
+    if (!domain) return {};
+    const auto* file = boundFileLease();
+    if (!file) throw std::runtime_error("Collect and Export needs a bound native project");
+    std::error_code error;
+    auto admission = media::ProjectJobAdmission::acquire(file->path(), file->identity(), *domain,
+        media::ProjectJobAdmissionMode::shared, error);
+    if (!admission) throw fs::filesystem_error("admit Collect and Export", file->path(), error);
+    return admission;
+}
+
 StoreFileResult Store::collectAndExport(const std::filesystem::path& output, bool keepUndoHistory) const {
     if(closed_ || !db_)return {false,"project is closed",{}};
     if(!sqlite3_get_autocommit(db_->getHandle()))return {false,"finish the current transaction before exporting",{}};
-    const auto result=media::collectExport(media::projectFolder(*this)/path_.filename(),output,{},keepUndoHistory);
-    return {result.ok,result.error,result.warning};
+    try {
+        const auto admission = acquireCollectExportAdmission();
+        const auto* file = admission ? boundFileLease() : nullptr;
+        const auto project = file ? file->path() : media::projectFolder(*this) / path_.filename();
+        const auto identity = file ? std::optional{file->identity()} : std::nullopt;
+        const auto result = media::collectExport(project, output, {}, keepUndoHistory, identity ? &*identity : nullptr);
+        return {result.ok, result.error, result.warning};
+    } catch (const std::exception& error) {
+        return {false, error.what(), {}};
+    }
 }
 }

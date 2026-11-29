@@ -171,13 +171,20 @@ FileResult extractMedia(Store& store) {
 }
 FileResult collectExport(const fs::path& input, const fs::path& output,
                          const ArchiveControl& control, bool keepUndoHistory) {
+    return collectExport(input, output, control, keepUndoHistory, nullptr);
+}
+
+FileResult collectExport(const fs::path& input, const fs::path& output,
+                         const ArchiveControl& control, bool keepUndoHistory, const FileIdentity* expectedSource) {
     std::string warning;
     try {
         const auto target = fs::absolute(output);
         if (fs::exists(target) || fs::is_symlink(fs::symlink_status(target))) return {false, "output already exists: " + pathUtf8(target)};
         advanceArchive(control, {ArchivePhase::Snapshot});
         StoreError error;
-        auto source = Store::open(fs::absolute(input), error, true);
+        const auto sourcePath = fs::absolute(input);
+        auto source = expectedSource ? Store::openBound(sourcePath, *expectedSource, error, true)
+                                     : Store::open(sourcePath, error, true);
         if (!source || error != StoreError::Ok) return {false, "cannot open source: " + pathUtf8(input) + ": " + toString(error)};
         const auto originalFolder = projectFolder(*source);
         Stage stage(target.parent_path());
