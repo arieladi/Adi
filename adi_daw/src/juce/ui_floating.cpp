@@ -145,7 +145,7 @@ struct FloatingHost::Entry {
             }
             if (e.key == "Mix View" && (id == AppCommands::FocusBrowser || id == AppCommands::SearchBrowser))
                 return h.root_.mixViewPanel.focusChannelSearch();
-            return h.commands_.key(k, h.root_);
+            return h.commands_.key(k, h.root_, !e.ownedKind);
         }
         // A key held from here comes up here: the main window lets it go.
         bool keyStateChanged(bool isKeyDown, juce::Component *) override { return h.root_.keyStateChanged(isKeyDown); }
@@ -222,8 +222,12 @@ bool FloatingHost::install(std::unique_ptr<Entry> e) {
         // moves it, never sizes it.
         raw->window->setContentNonOwned(raw->component.getComponent(), true);
         raw->window->setResizable(raw->userResizable, false);
-        if (const auto kept = states_.loadFloating(key); !kept.monitor.empty())
+        if (const auto kept = states_.loadFloating(key); !kept.monitor.empty()) {
             raw->window->setTopLeftPosition(restoreFloating(kept, currentMonitors()).getTopLeft());
+            // SC-428: at its kept place but at the plug-in's own size, it could run off the screen: moved,
+            // never resized, to lie on the monitor it stands on.
+            raw->window->setBounds(fromPlace(window_place::wholly(toPlace(raw->window->getBounds()), asPlaces(currentMonitors()))));
+        }
         else if (const auto screens = currentMonitors(); !screens.empty()) {
             // Never placed: cascaded off the windows already open, from the main display's corner (WIN-03).
             auto home = screens.front();

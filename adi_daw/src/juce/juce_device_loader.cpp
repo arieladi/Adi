@@ -7,6 +7,8 @@
 #include "juce/mix_pipeline_host.hpp"
 #include "adi/mix_functions.hpp"
 #include "adi/appdata.hpp"
+#include "adi/engine/remote_devices.hpp"
+#include "juce/net_plugin_admission.hpp"
 #include "adi/scan_catalogue.hpp"
 #include "adi/scan_prune.hpp"
 #include "adi/media/media_ops.hpp"
@@ -256,6 +258,12 @@ std::shared_ptr<const DiscoveryResult> JuceDeviceLoader::discoverOwned(Discovery
         result->report.failures.push_back({"",diagnostic,state});
         failed(diagnostic,state);
     };
+    const auto noteUnreadable=[&](const scan::ScanPruneResult& reason) {
+        if(std::ranges::none_of(result->report.failures,[&](const auto& failure) {
+            return failure.state==scan::State::UnreadablePath && failure.path==reason.unreadablePath;
+        }))
+            result->report.failures.push_back({reason.unreadablePath,reason.error,scan::State::UnreadablePath});
+    };
     try {
         if(mode!=DiscoveryMode::Incremental && mode!=DiscoveryMode::CacheOnly && mode!=DiscoveryMode::Refresh) {
             failed("invalid discovery mode",scan::State::Invalid);return result;
@@ -266,6 +274,7 @@ std::shared_ptr<const DiscoveryResult> JuceDeviceLoader::discoverOwned(Discovery
         auto stagedVst3=std::make_unique<juce::KnownPluginList>();
         std::vector<ClapPluginRef> stagedClap;
         scan::ScanPruneRequest prune;
+        scan::ScanPruneResult bound;
         if(mode!=DiscoveryMode::CacheOnly) {
             ++stats_.scans;
             auto config=scanConfig_;
@@ -293,14 +302,15 @@ std::shared_ptr<const DiscoveryResult> JuceDeviceLoader::discoverOwned(Discovery
                 }
                 for(const auto& root:searchPaths->clap)
                     prune.roots.push_back({"clap",media::pathFromUtf8(root)});
-                const auto bound=scan::bindScanPruneRoots(prune);
-                if(!bound){maintenanceFailed(bound);return result;}
+                bound=scan::bindScanPruneRoots(prune);
+                if(!bound && bound.unreadablePath.empty()){maintenanceFailed(bound);return result;}
             }
             if(job) {
                 config.progress=&job->vst3Progress;
                 job->phase.store(DiscoveryPhase::Vst3,std::memory_order_relaxed);
             }
             result->report=vst3_.scan(searchPaths->vst3,*stagedVst3,config);
+            if(!bound.unreadablePath.empty())noteUnreadable(bound);
             if(!liftError.empty())
                 result->report.failures.push_back({"","the blocked plug-ins could not be tried again: "+liftError,scan::State::Unavailable});
             if(result->report.complete && !result->report.cancelled) {
@@ -364,14 +374,22 @@ std::shared_ptr<const DiscoveryResult> JuceDeviceLoader::discoverOwned(Discovery
         std::sort(snapshot->clap.begin(),snapshot->clap.end(),[](const auto& a,const auto& b) {
             return a.bundlePath==b.bundlePath?a.id<b.id:a.bundlePath<b.bundlePath;
         });
-        auto report=result->report;
-        if(mode==DiscoveryMode::Incremental) {
+        // An unreadable search subtree cannot prove any cached module is missing.
+        // Publish the modules we did validate and defer all destructive pruning.
+        const bool incompleteWalk=std::ranges::any_of(result->report.failures,[](const auto& failure) {
+            return failure.state==scan::State::UnreadablePath;
+        });
+        if(mode==DiscoveryMode::Incremental && !incompleteWalk) {
             if(job)job->phase.store(DiscoveryPhase::Reconciling,std::memory_order_relaxed);
             prune.discoveryComplete=true;
             const auto registry=scanConfig_.registry.empty()?appdata::pluginRegistryFile():scanConfig_.registry;
             const auto pruned=scan::pruneMissingScans(registry,prune);
-            if(!pruned){maintenanceFailed(pruned);return result;}
+            if(!pruned) {
+                if(pruned.unreadablePath.empty()){maintenanceFailed(pruned);return result;}
+                noteUnreadable(pruned);
+            }
         }
+        auto report=result->report;
         // Both formats, snapshot ownership and the copied report are prepared
         // before replacing either runtime catalogue. Old const snapshots live on.
         known_.swap(stagedVst3);clapCatalogue_.swap(stagedClap);
@@ -384,8 +402,11 @@ std::shared_ptr<const DiscoveryResult> JuceDeviceLoader::discoverOwned(Discovery
     return result;
 }
 
-engine::DeviceLoader JuceDeviceLoader::fn() {
-    return [this](const engine::DeviceRequest& rq, std::string& err) { return make(rq, err); };
+engine::DeviceLoader JuceDeviceLoader::fn(engine::DeviceLoader grantedRemote, Vst3ClassLookup localVst3) {
+    return engine::withRemoteDevices(
+        [this, localVst3 = std::move(localVst3)](const engine::DeviceRequest& rq, std::string& err) {
+            return make(rq, err, localVst3);
+        }, std::move(grantedRemote));
 }
 
 std::vector<std::string> JuceDeviceLoader::knownPlugins() const {
@@ -402,7 +423,7 @@ std::vector<std::string> JuceDeviceLoader::knownPlugins() const {
 }
 
 std::unique_ptr<DeviceInstance> JuceDeviceLoader::make(const engine::DeviceRequest& rq,
-                                                       std::string& err) {
+                                                       std::string& err, const Vst3ClassLookup& localVst3) {
     if(audio::onAudioThread)return nullptr;
     ++stats_.requests;
     if (rq.ref == nullptr) {
@@ -415,7 +436,7 @@ std::unique_ptr<DeviceInstance> JuceDeviceLoader::make(const engine::DeviceReque
         if(!hydrationAttempted_)(void)hydrateCatalogue(err);
         if(!hydrationError_.empty()){++stats_.failed;err=hydrationError_;return nullptr;}
     }
-    if (f == "vst3") return makeVst3(rq, err);
+    if (f == "vst3") return makeVst3(rq, err, localVst3);
     if (f == "clap") return makeClap(rq, err);
     if (f == "internal") {
         const auto* function=mix::functionForReference(f,rq.ref->uid);
@@ -450,9 +471,10 @@ std::optional<juce::PluginDescription> movedVst3(const juce::KnownPluginList& ca
 } // namespace
 
 std::unique_ptr<DeviceInstance> JuceDeviceLoader::makeVst3(const engine::DeviceRequest& rq,
-                                                           std::string& err) {
+                                                           std::string& err, const Vst3ClassLookup& localVst3) {
     const rows::PluginRef& ref = *rq.ref;
-    const auto uid = juce::String::fromUTF8(ref.uid.c_str());
+    const auto catalogueId = localVst3 && net::isVst3ClassId(ref.uid) ? localVst3(ref.uid) : std::nullopt;
+    const auto uid = juce::String::fromUTF8((catalogueId ? *catalogueId : ref.uid).c_str());
     const auto find = [&](const juce::KnownPluginList& catalog) -> std::unique_ptr<juce::PluginDescription> {
         auto candidate = catalog.getTypeForIdentifierString(uid);
         if (!candidate || candidate->createIdentifierString() == uid) return candidate;
@@ -560,7 +582,8 @@ std::unique_ptr<DeviceInstance> JuceDeviceLoader::makeVst3(const engine::DeviceR
         }
     }
     std::unique_ptr<DeviceInstance> dev =
-        vst3_.makeDevice(*found, module ? *module : *found, rq.sampleRate, rq.maxFrames, err);
+        vst3_.makeDevice(*found, module ? *module : *found, rq.sampleRate, rq.maxFrames, err,
+                         catalogueId ? std::string_view(ref.uid) : std::string_view{});
     if (dev == nullptr || !dev->loaded()) {
         // The host's placeholder is discarded: the session builds its own,
         // with the mirror and the bytes (ADR-0122 d4).

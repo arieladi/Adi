@@ -414,6 +414,8 @@ void testTheWholeLoopThroughTheJournal() {
     knobs->begin(0); knobs->value(0, 0.9); knobs->end(0);
     std::vector<OpRequest> out;
     eqi(static_cast<long long>(ops.drain(1000, out)), 2, "opener and edit");
+    const auto cutoffTouch = ops.lastTouchSequence(100);
+    check(cutoffTouch != 0 && ops.lastTouched(100) == 0, "SC-317 the live Session publishes its drained native touch");
     if (out.size() != 2) return;
 
     OpJournal j(*store);
@@ -466,6 +468,8 @@ void testTheWholeLoopThroughTheJournal() {
     std::vector<OpRequest> again;
     eqi(static_cast<long long>(ops.drain(1400, again)), 2,
         "the next edit after the undo: an opener again, then the edit");
+    check(ops.lastTouchSequence(100) > cutoffTouch && ops.lastTouched(100) == 0,
+          "SC-317 the same live Session parameter produces a new touch");
 }
 
 // ---------------------------------------------------------------------------
@@ -535,7 +539,11 @@ public:
         if (stateless) return {};
         return {"chunk"};
     }
+    [[nodiscard]] std::string_view stateCaptureIssue() const noexcept override {
+        return refuseSave && staleWhenRefused ? "remote Sampler state is stale" : "";
+    }
     [[nodiscard]] std::vector<std::uint8_t> saveState(const std::string& role) const override {
+        ++saveCalls;
         if (refuseSave) return {};
         if (stateless || role != "chunk") return {};
         std::vector<std::uint8_t> b(1 + 2 * sizeof(double));
@@ -580,6 +588,8 @@ public:
 
     bool stateless = false;
     bool refuseSave = false;
+    bool staleWhenRefused = false;
+    mutable int saveCalls = 0;
     mutable std::function<void()> afterSave;
     int sets = 0;
     int loads = 0;
@@ -784,15 +794,20 @@ void testAnUndoneChunkReseedsTheCapture() {
 
 void testTheLastTouchedParameter() {
     section("ADR-0154 -- the parameter last touched in the plug-in's window: gestures and knob turns, never echoes or presets");
-    Sampler s;
+    Sampler s, replacement;
     ParamOps ops;
     ops.attach(20, s);
     std::vector<OpRequest> out;
     eqi(ops.lastTouched(20), -1, "nothing touched yet");
     s.drag(1, 0.6);
+    check(ops.lastTouchSequence(20) == 0, "SC-317 producer events stay unpublished until the owner drains them");
     ops.drain(1000, out);
     eqi(ops.lastTouched(20), 1, "a drag of gain: gain is the temporary entry");
-    // A plug-in with no gestures: a bare value is a touch too.
+    const auto firstGain = ops.lastTouchSequence(20);
+    s.drag(1, 0.65);
+    ops.drain(1050, out);
+    check(firstGain != 0 && ops.lastTouchSequence(20) > firstGain && ops.lastTouched(20) == 1,
+          "SC-317 a repeat gesture of the same knob advances the sequence");
     s.drag(0, 0.3);
     ops.drain(1100, out);
     eqi(ops.lastTouched(20), 0, "then cutoff");
@@ -805,13 +820,67 @@ void testTheLastTouchedParameter() {
     std::vector<OpRequest> o2;
     ops2.drain(2100, o2);
     eqi(ops2.lastTouched(21), -1, "its echo is not a touch");
+    check(ops2.lastTouchSequence(21) == 0, "SC-317 an echo leaves the sequence unchanged");
+    k.value(1, 0.7);
+    ops2.drain(2120, o2);
+    const auto firstBare = ops2.lastTouchSequence(21);
+    k.value(1, 0.8);
+    ops2.drain(2140, o2);
+    const auto repeatBare = ops2.lastTouchSequence(21);
+    ops2.drain(2340, o2);
+    check(firstBare != 0 && repeatBare > firstBare && ops2.lastTouchSequence(21) == repeatBare &&
+              ops2.lastTouched(21) == 1,
+          "SC-317 repeated bare values touch the same parameter, while quiet completion is not another touch");
     // A preset moves cutoff with no gesture: absorbed, and not a touch.
     s.drag(1, 0.7);
     ops.drain(1200, out);
+    const auto beforePreset = ops.lastTouchSequence(20);
     s.pickPreset(4, 0.9);
     ops.drain(1300, out);
     eqi(ops.lastTouched(20), 1, "a preset's own broadcast does not steal the temporary entry");
+    check(ops.lastTouchSequence(20) == beforePreset, "SC-317 an absorbed preset broadcast cannot advance the touch sequence");
     eqi(ops.lastTouched(99), -1, "an unknown device has none");
+    check(ops.lastTouchSequence(99) == 0, "SC-317 an unknown device has no touch sequence");
+
+    s.drag(1, 0.8); // Leave the old instance's final callbacks in the ring.
+    ops.detach(20);
+    check(ops.lastTouched(20) == -1 && ops.lastTouchSequence(20) == 0 && ops.recentTouches(20).empty() &&
+              ops.attach(20, replacement),
+          "SC-317 detaching clears access to the old touch and allows the ID to be reused");
+    ops.drain(1400, out);
+    check(ops.lastTouched(20) == -1 && ops.lastTouchSequence(20) == 0 && ops.recentTouches(20).empty(),
+          "SC-317 an old queued callback cannot name a parameter on the replacement");
+    replacement.drag(1, 0.6);
+    ops.drain(1500, out);
+    check(ops.lastTouched(20) == 1 && ops.lastTouchSequence(20) > beforePreset && ops.recentTouches(20).size() == 1,
+          "SC-317 the replacement publishes its own fresh native touch");
+}
+
+void testNativeTouchHistory() {
+    section("SC-317 -- a drain keeps each native parameter touch in chronological order");
+    Knobs k;
+    ParamOps ops(8);
+    check(ops.attach(20, k), "attach a device with a small producer ring");
+    std::vector<OpRequest> out;
+    k.value(0, 0.6);
+    k.value(1, 0.7);
+    k.value(1, 0.8);
+    k.value(0, 0.9);
+    ops.drain(1000, out);
+    const auto initial = ops.recentTouches(20);
+    const auto lastInitial = ops.lastTouchSequence(20);
+    check(initial.size() == 3 && initial[0].index == 0 && initial[1].index == 1 && initial[2].index == 0 &&
+              initial[1].sequence == initial[0].sequence + 2 && initial[2].sequence == lastInitial,
+          "an X/Y drain keeps both parameters, compressing only adjacent repeats at their newest sequence");
+    for (int pass = 0; pass < 70; ++pass) {
+        k.value(1, 0.7);
+        k.value(0, 0.5);
+        ops.drain(1100 + pass, out);
+    }
+    const auto recent = ops.recentTouches(20);
+    check(recent.size() == 128 && recent.front().index == 1 && recent.front().sequence > lastInitial &&
+              recent.back().index == ops.lastTouched(20) && recent.back().sequence == ops.lastTouchSequence(20),
+          "the recent history keeps a bounded chronological tail even with a small capture ring");
 }
 
 void testTheStateLoopThroughTheJournal() {
@@ -1013,6 +1082,49 @@ void testReadPresetState() {
           "reading a preset does not write history, save project state or reload the instance");
 }
 
+void testSnapshotWithMissingDevice() {
+    section("SC-09 -- an unloaded plug-in keeps its saved rows without a runtime receipt");
+    const adi::test::TempDirectory scratch("param_ops", "snapshot_missing");
+    StoreError error = StoreError::Ok;
+    auto store = Store::createEmpty(scratch.path() / "p.adi", error);
+    check(store != nullptr, "create project for an unavailable plug-in");
+    if (!store) return;
+    store->db().exec(
+        "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'midi','Keys',0),(9,'master','Master',1);"
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'vst3','missing.sampler','Sampler','instrument');");
+    Session session;
+    check(session.load(*store, {}, SessionSpec{}), "load without the sampler plug-in");
+    ParamOps ops;
+    ops.attachSession(session);
+    std::vector<OpRequest> requests(3);
+    requests[0].opType = "chain.create";
+    requests[0].payload = {{"id", 10}, {"track", 1}, {"ord", 0}, {"name", "Devices"}};
+    requests[1].opType = "device.insert";
+    requests[1].payload = {{"id", 100}, {"chain", 10}, {"ord", 0}, {"ref", 1}, {"name", "Sampler"}, {"latency", 0}};
+    requests[2].opType = "device.setParam";
+    requests[2].payload = {{"dev", 100}, {"param", "cutoff"}, {"norm", 0.75}};
+    OpJournal journal(*store);
+    const auto committed = journal.commit(requests);
+    check(committed.ok && session.refresh(*store), "insert and realise a missing plug-in with saved parameters");
+    ops.attachSession(session);
+    OpRequest rename;
+    rename.opType = "track.rename";
+    rename.payload = {{"id", 1}, {"name", "After the placeholder"}};
+    check(journal.commit(rename).ok && session.refresh(*store),
+          "realise a second edit before pumping the earlier receipt");
+    ops.attachSession(session);
+    const auto captured = ops.snapshotAll(1000);
+    const auto *entry = session.entryFor(100);
+    check(entry && entry->placeholder && !ops.isAttached(100) && captured.ok() && captured.journalOps == 0 &&
+              ops.appliedDeliveryStatus().state == AppliedDeliveryState::Idle &&
+              near(store->db().execAndGet("SELECT normalized_value FROM plugin_params").getDouble(), 0.75),
+          "save acknowledges the older stored-only receipt without waiting for a plug-in or changing its values");
+    const auto bestEffort = ops.snapshotAll(1100, ParamOps::SnapshotGestures::FinishOpen,
+                                            ParamOps::SnapshotPolicy::UseStoredOnCaptureFailure);
+    check(bestEffort.ok() && bestEffort.staleDevices.empty(),
+          "best-effort save retains the existing policy for an unloaded local plug-in");
+}
+
 void testSnapshotAll() {
     section("PD-03 -- save every silent changed device before a snapshot or close");
     const adi::test::TempDirectory scratch("param_ops", "snapshot_all");
@@ -1048,7 +1160,11 @@ void testSnapshotAll() {
         return store->db().execAndGet("SELECT count(*) FROM ops WHERE op_type='device.loadState'").getInt();
     };
 
+    const auto aBeforeFirst = a->saveCalls;
+    const auto bBeforeFirst = b->saveCalls;
     const auto first = ops.snapshotAll(1000);
+    check(a->saveCalls == aBeforeFirst + 1 && b->saveCalls == bBeforeFirst + 1,
+          "acknowledging the explicit save does not request the captured bytes again");
     check(first.ok() && first.journalOps == 2 && first.stateOps == 2 && count() == 2 &&
           rowHash(100) == hashOfState(*a) && rowHash(101) == hashOfState(*b),
           "first save writes one missing state row per attached device");
@@ -1117,6 +1233,67 @@ void testSnapshotAll() {
     const auto latest = ops.snapshotAll(1900);
     check(latest.ok() && latest.stateOps == 1 && count() == 9 && rowHash(100) == hashOfState(*a),
           "the later silent edit is saved at the next explicit request");
+
+    a->changePatchSilently(23);
+    b->refuseSave = true;
+    const auto selected = ops.snapshotDeviceState(100, 2000, ParamOps::SnapshotGestures::FinishOpen);
+    check(selected.ok() && selected.stateOps == 1 && count() == 10 && rowHash(100) == hashOfState(*a),
+          "capturing one device does not read an unrelated plug-in's opaque state");
+
+    const auto lastRemoteState = rowHash(100);
+    a->changePatchSilently(30);
+    a->staleWhenRefused = true;
+    a->refuseSave = true;
+    const auto remoteRefused = ops.snapshotAll(2100);
+    check(!remoteRefused.ok() && remoteRefused.failedDevice == 100 &&
+          remoteRefused.status.message == "remote Sampler state is stale" && rowHash(100) == lastRemoteState,
+          "a strict remote capture identifies the stale device and its reported diagnostic");
+
+    b->refuseSave = false;
+    b->changePatchSilently(31);
+    using Gestures = ParamOps::SnapshotGestures;
+    using Policy = ParamOps::SnapshotPolicy;
+    const auto stale = ops.snapshotAll(2200, Gestures::FinishOpen, Policy::UseStoredOnCaptureFailure);
+    check(stale.ok() && stale.stateOps == 1 && count() == 11 && rowHash(100) == lastRemoteState &&
+          rowHash(101) == hashOfState(*b) && stale.staleDevices == std::vector<std::int64_t>{100},
+          "best-effort save keeps the remote device's old blob and records the other device");
+
+    Session reopened;
+    const auto initiallyStale = [](const DeviceRequest& request, std::string&)
+        -> std::unique_ptr<device::DeviceInstance> {
+        auto sampler = std::make_unique<Sampler>();
+        sampler->refuseSave = sampler->staleWhenRefused = request.device->id == 100;
+        return sampler;
+    };
+    ParamOps afterReopen;
+    check(reopened.load(*store, initiallyStale, SessionSpec{}) && afterReopen.attachSession(reopened) == 2,
+          "an initially stale remote device does not prevent attaching after reopening");
+    const auto reopenedSave = afterReopen.snapshotAll(2300, Gestures::FinishOpen, Policy::UseStoredOnCaptureFailure);
+    check(reopenedSave.ok() && reopenedSave.staleDevices == std::vector<std::int64_t>{100} &&
+          rowHash(100) == lastRemoteState,
+          "saving after reopening retains the stored remote state");
+
+    store->db().exec("INSERT INTO remote_hosts(id,name,host,port) VALUES(7,'Fixture','127.0.0.1',55056);"
+                     "UPDATE devices SET remote_host_id=7 WHERE id=100;");
+    Session disconnected;
+    const auto unavailable = [](const DeviceRequest& request, std::string& error)
+        -> std::unique_ptr<device::DeviceInstance> {
+        if (request.device->remoteHostId) {
+            error = "server #7 is unavailable";
+            return {};
+        }
+        return std::make_unique<Sampler>();
+    };
+    ParamOps disconnectedOps;
+    const bool opened = disconnected.load(*store, unavailable, SessionSpec{});
+    const auto* placeholder = disconnected.entryFor(100);
+    check(opened && disconnectedOps.attachSession(disconnected) == 1 && placeholder && placeholder->placeholder,
+          "opening without the server leaves an unloaded remote placeholder");
+    const auto disconnectedSave = disconnectedOps.snapshotAll(2400, Gestures::FinishOpen,
+                                                              Policy::UseStoredOnCaptureFailure);
+    check(disconnectedSave.ok() && disconnectedSave.staleDevices == std::vector<std::int64_t>{100} &&
+          rowHash(100) == lastRemoteState,
+          "a remote device unavailable on first open enters the stale receipt and keeps its saved bytes");
 }
 
 }  // namespace
@@ -1136,12 +1313,14 @@ int main() {
     testAppliedMovesTheBaselineWithoutAnEcho();
     testRowsFollowTheChunk();
     testASaveWritesTheFirstRow();
+    testSnapshotWithMissingDevice();
     testSnapshotAll();
     testReadPresetState();
     testAStatelessDeviceWritesItsMoves();
     testAnUndoneChunkReseedsTheCapture();
     testTheStateLoopThroughTheJournal();
     testTheLastTouchedParameter();
+    testNativeTouchHistory();
     std::printf("\n%s -- %d checks, %d failure(s)\n",
                 g_failures ? "FAILED" : "PASS", g_checks, g_failures);
     return g_failures ? 1 : 0;

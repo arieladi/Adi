@@ -6,6 +6,119 @@ Only the `win` agent writes to this file. Newest entry at the top.
 
 ---
 
+## 2026-11-28, noon — the director's second test: 31 rows and a queue
+
+**He tested again on his Mac** and dictated what he found: recording, notes, saving and reopening, edits, the built-in devices, automation, the analysers, export. What works he said so (it is listed at the foot of the queue). What is wrong is SC-447 to SC-477, with a note on SC-347, and one session works the functional rows from `collab/prompts/2026-11-28-directors-test-2.md`, a take with parts cut first (SC-447).
+
+**Three sheets are owed before anything of theirs is built** (ADR-0243): the built-in devices' panels, which he wants laid out as Live's (SC-455: "it should look like Ableton utility, please"); the Analysers page (SC-463 to SC-466); the Export page (SC-471). Four lists against the plan are owed too: SC-456, SC-473, SC-474, SC-477.
+
+**Asked of him:** how far a clip can be drawn out (SC-476), whether playback stops for an export (SC-470), and the two questions parked in the integrator's log (the encoders for MP3 and FLAC; backups on a timer).
+
+**He had not handed the night's pastes on,** so the integrator has not started on the review's findings and the finished rows on the edit, safety and routing branches wait for it.
+
+**His corrections the same day:** the take with parts cut happened once (SC-447 goes to the foot of the queue); Quantize also lacks Live's settings (SC-453); and he asks for a sanity check of the right-click menus against Live (SC-478: Live's side is read in Live, `collab/prompts/2026-11-28-live-readings-menus.md`). SC-454, EQ Eight opening as a hosted plug-in's empty panel, goes to the devices seat. He raised bringing his own ADI EQ in as the EQ device; win put it to him beside his ruling of 5 November (ADR-0212), which has no separate built-in EQ of his on a track.
+
+**His five answers, the same day (ADR-0266, which rides the next stack):** the two encoder libraries for MP3 and FLAC are taken in; the timed backups stay; a clip that does not loop stops at the end of its audio, as Live's; playback keeps running during an export, with a button that shows the file; EQ Eight is laid out as Live's and his own EQ comes through the Mix View as ruled. He asked for a sanity check that exporting while playing does no harm: win read the render path (a second engine on the saved project, one snapshot, its own plug-ins) and registered what is not yet proved as SC-479.
+
+**The devices' panels, three sheets the same day (SC-455).** The first laid seven devices out as Live lays its own: he took EQ Eight and Utility and said the rest could improve. He then brought pictures from his outside panel that he liked better, one of them above all: a large main knob with its value inside, the signal behind each curve, joined buttons, meters on every device. Win told him what those pictures leave out (most of each device's controls: their Reverb has five, ADI's thirty-one) and drew the look on ADI's own controls, twice: the second sheet he found "still doesn't look as good", the third is drawn to that level, a card showing the controls reached for and opening to the whole device. He also asked for one Auto Filter that cuts lows and highs at once (SC-480, an addition). The sheets are on `win/devices-sheet-1` and ride the next stack. Not agreed yet.
+
+**He agreed the third sheet** ("agreed, draw the rest of the devices") and the rest were drawn the same day: sheet 4 (EQ, which he renamed from EQ Eight since it is ADI's only EQ device; Utility, Overdrive, Redux, Echo, Hybrid Reverb), 5 (Chorus-Ensemble, Phaser-Flanger, Shifter, Resonators, Vocoder), 6 (ADI-Shaper), 7 (OneShot and Sampler), 8 (Chord Comb and Color Cab). His outside panel then said, rightly, that ADI-Shaper, OneShot and Sampler do less than the tools they are measured against. A sheet draws only what a device has, so that is not a fault of the look: it is three lists to make, feature by feature (SC-481 to SC-483, `collab/prompts/2026-11-28-device-parity-lists.md`).
+
+**Sheet 8 (Chord Comb, Color Cab):** "looks perfect to me". His panel's points on it were sorted against the code: the small missing things are SC-484, the additions are DF-W66, and two of its requests (the old colour sounding while the new one builds; no latency) are already what ADR-0192 built. **ADI-Shaper:** he doubts it matches its model ("it needs a browser, presets, and lots of templates, need to make sure it dident miss any quality or ability"); win read the model's pages and put the gaps on SC-481 and in the lists' prompt (#840).
+
+**The three lists landed the same afternoon** (#842, `docs/review/device-parity-2026-11-28.md`). ADI-Shaper: 178 features, 21 has, 24 part, 130 missing; its seven shapers measure very close to the model's, so what is there is sound and what is missing is breadth. OneShot: 89 features, 19 has, 42 missing. Sampler: 116 features, 7 has, 54 missing. Owed by win: the missing rows the plan does not carry become plan rows, and the order of ADI-Shaper's build goes to him as choices.
+
+**His answers H and I** are ADR-0267 d7 (a device's presets are the Browser's and are found at the device, with a button to the Browser) and ADR-0268 (the panel's ideas beyond Live, a goal). Both ride the next stack on `win/adr-0267`.
+
+**He tested a newer build:** hosted VST3 and CLAP plug-ins work, automation records, a held drag bends a segment, the dial follows the automation. One new finding, a folded device that does not unfold by a double-click (SC-485). He tests instruments and MIDI recording next.
+
+**Twelve streams of win's own, started the same afternoon.** The director had most of a week's allowance unused and a day to use it: "i want to grind what we can to advance adi daw as match as we can". His answers: win starts the sessions itself as a workflow ("J a"), the devices' breadth is in ("K a"), and "choose model accordantly don't use fable max for no reason". Each stream is a session of the how-to: its own chain, its own log, tests first, no pull request. They build on the second PC, each in a build place of its own, at most four building at once.
+
+| Stream | Chain | Log | What |
+|---|---|---|---|
+| browser, midi, automation, clips, export, project | `basics/<name>-chain` | `basics/<name>-log` | the open rows of those queues, grade A first; midi also turns his instrument test list into tests; export writes SC-479's proofs |
+| shaper | `basics/shaper-chain` | `basics/shaper-log` | SC-481. First a survey: the clones seat already built much of what the list calls missing, on about fifty branches that never landed (most marked for after 3 December). The stream gathers them, proves the chain and scores the list again before it builds anything. That chain lands only on the director's word |
+| sampler, oneshot | `basics/sampler-chain`, `basics/oneshot-chain` | `basics/<name>-log` | SC-483 and SC-482: sound, controls and tests, no look |
+| review-recording, review-undo, review-saving | `basics/review-<area>-chain` | `basics/review-<area>-log` | a review of what landed since 26 November; a finding counts only with a failing test, and is fixed |
+
+No stream takes a number by itself: a schema minor, an op name or a register id is asked for in its log ("Reserve: ...") and win writes it in `collab/RESERVATIONS.md`. No stream changes a look. The integrator takes the chains whose logs ask for it; win lands the bundles.
+
+**The eleventh bundle landed** (#838, `bac01d4e8`): the integrator's third chain with the review's findings, the agent chain, ADR-0266 and the first devices' sheets. Win's fixes on it were for other compilers and systems: a path taken whole as a clip's name on Windows, a drop that left the grid on macOS because Cmd is also the grid's bypass there, a header macOS needs, and two that GCC's hardened build refuses. **85 rows are marked on main** by the ids in the subjects of the code commits that landed (#822, #830, #838); a row that a retest shows only half done is opened again.
+
+**A second wave, nine more streams, the same afternoon.** The director asked for more than the basics: "audiogridder in adi and server, AI integrations.. phase 1,2,3,4", "the abltone live view", and "i want more sessions to open for opus". Win counted 536 branches of finished work that never merged, because landing was held to 3 December while the seats kept building. Five streams each gather one seat's branches into one proved chain; four advance plan rows. All are on `held/<name>-chain` with a log on `held/<name>-log`, and **none of it lands before he says so**.
+
+| Stream | What |
+|---|---|
+| held-mixview, held-devices, held-engine, held-engine-win, held-window | the seat's unmerged branches: a survey, one chain, a full check, and an account of what it adds |
+| session-window | Session View's window side under the look: the model, Live's commands and keys, tests |
+| server | DEV-27, plug-ins on another computer, from where the server seat's log stops |
+| agent | the agent's safety and the tools it lacks, from where the control seat's log stops |
+| suite-s2 | Track S, wave S2: the engine and device parts (DEV-33, MX-38, MX-39, MX-40, AU-10) |
+
+**The Session View's sheet 1** (`win/session-sheet-1`, `proposals/session-1`): his word, "session view looking good as far as i can tell from picture". Open: where the switch between Session and Arrangement sits (drawn as Live's, at the top right of the tracks, with Tab).
+
+**His rulings of the evening** are ADR-0269 (the Session View's sheet and switch, the Mix View's place in a chain, take lanes brought forward, Undo), ADR-0270 (an export stops the song; rendering in the background for jobs, Freeze and the bounces, on proof) and ADR-0271 (a song's audio files), all on `win/adr-0269` for the next stack. Three ideas of his panel are parked as DF-E93 to DF-E95.
+
+**Next free:** ADR-0272; schema minor 1.29; DF-W67, DF-R4, DF-C10, DF-E96; SC-486.
+
+---
+
+## 2026-11-28, before dawn — #830 on main: the tenth stack and the fixes for the director's own test
+
+**Landed:** #830, 25 checks green on the three systems. Two more faults showed on GitHub after the entry below and were fixed on the stack. Linux: the acceptance walk's four-bar recording was cut short, because its driver runs as fast as the engine renders and, since a new song has no returns (SC-437), outran the recorder's writer and filled its two-second ring; the driver now gives the writer a turn while a take is recorded. A device cannot do this, it calls once per block of real time. macOS: the two faults named below. #831: the entry below.
+
+**The register:** seventeen rows of the director's own test are marked on main (#830). SC-441 is not: its Loop half is fixed, its silent click was not reproduced and waits for his retest. The marks for #818, #822 and the rest of #830 are still owed.
+
+**Next free:** ADR-0266; schema minor 1.29; DF-W66, DF-R4, DF-C10, DF-E93; SC-447.
+
+---
+
+## 2026-11-28, night — the ninth stack on main; the director's own test, and its fixes stacked on the tenth (#830); the review's findings; what the window suite hid on Windows and macOS
+
+**Landed since the last entry.** #822, the ninth basics stack: `basics/integrate-1` (eight chains, about 200 commits), the gemini seat's 18 findings fixed by the integrator, and ADR-0263. Win's fixes on it: a local in the Settings folder chooser that hid a JUCE member (MSVC C4458); Save a Copy keeping a sample's relative path when Windows spells the folder two ways (seen only on GitHub's Windows, whose temporary folder is reached through a short name; reproduced on the second PC by running the suite with such a name); the Warp result published through a flag where Apple's standard library has no atomic shared pointer; the library suite run on its own. #823 to #828: reservations and the records below.
+
+**The director tested ADI himself, on macOS, on 27 November.** His findings are SC-433 to SC-445, his rulings ADR-0265 (how far Stop Agent reaches, a new song with no returns, FX channels as decided, a double-click that adds a track, no tooltip repeating the Info text), and one session works the queue `collab/prompts/2026-11-28-directors-test.md`. It finished fourteen rows the same night on `basics/test-chain`. Items 15 and 16 of that queue (DF-W64, DF-W65) are not done yet. ADR-0264 records the Tip Zone as a goal, not near work.
+
+**The tenth stack is #830** (`land/basics-1128b`): main, `basics/integrate-2` (the Browser chain through SC-137, Safety, Routing, later Clips, Tracks, MIDI and Edit tips), the Windows checker's fixes, `basics/test-chain`, and the records. #829 held the same stack without the director's-test chain and is closed as carried. What the check on the second PC and GitHub's three systems found, all fixed on the stack:
+
+- *Windows, the window suite (eleven failed checks).* A content folder was written with forward slashes, unlike the path the folder chooser hands over, and the two checks that read it disagreed with each other: it is written the way the system writes it. A colour check drew into Windows' own picture type and read a pixel while the drawing was open. The picture comparison did not black out the names in the Browser's content list, and each system draws text its own way: the mask covers them and the nine reference pictures are rewritten (each differs from its earlier reference only inside that one rectangle, checked pixel by pixel; Linux and macOS then pass against the same pictures).
+- *macOS.* A conversion Apple's compiler refuses where a replaced sample's frames are rescaled (a long double is 64 bits wide there). The Sample Editor's click that sets Start or End, made with the key that on macOS also leaves the grid, landed off the grid: for that click the key is the shortcut alone.
+- *The director's-test chain.* A shadowed local (MSVC C4456), and two headless suites, Clip Playback and Link Playback, that still held the old Loop rule; the session had run only the suites it judged affected.
+
+**The Windows checker does not run the window suites** (its desk may be in use), so the second PC and GitHub are the only places a Windows-only fault in them shows. Three rules for whoever writes window checks: every word in a compared picture is blacked out; a picture read in a check is a memory picture and its drawing is closed first; a path compared as text is written the system's way.
+
+**The review of `basics/integrate-2`.** The gemini seat found 22 faults at an earlier head. The integrator had ended its turn and nobody could hand it a paste overnight, so win set three helpers to verify each finding against the stack and fix the real ones; a usage limit cut them off partway. Their edits are parked on `win/review-fixes-wip`, never built and never reviewed, in no landing. Five findings win verified itself and fixed on the stack: hardware MIDI outputs silent, and hardware MIDI inputs missing from MIDI From, on the first project opened at launch; startup recovery comparing a take's project as text; Take Snapshot not refreshing an open Undo History; Current Project stale after Collect All and Save. **Win changed its own condition:** it had said the tenth stack waits for all 22. It does not, because the director's own fixes sit on top of that stack and the remaining findings are faults inside new features, not damage to what was on main. They are the integrator's first job after #830.
+
+**The second PC's check** now forces its checkout and compares it with the commit asked for: a run that had rewritten reference pictures left files changed, and the next check silently tested the commit before.
+
+**Recorded:** DF-W65 (a setting: the Loop switch takes the selection) and SC-446 (in a window 960 wide the Control Bar draws Key, the field beside it and MIDI on top of one another; seen in the suite's own picture, which blacks out words and so never failed on it).
+
+**Parked in the integrator's log, for the director or win.** SC-398: Export to MP3 and FLAC needs his grant for the two encoder libraries (PLAN names the grant as his). SC-157: the Safety session made backups on a timer as win's prompt asked, where ADR-0255 (e) says from the second Take Snapshot only; the timer is an addition and is his to keep or strike. SC-100: whether reopening an edited Untitled file asks for a name at its first Save; win reads Live's recovered Set and says yes. SC-277 and SC-406: format rows win owes the routing seat. SC-434: the 70 colour slots repeat the fourteen until the measured table is approved (ADR-0211 d3).
+
+**Owed by win:** the register's "on main" marks for #818 and #822 (a helper was compiling them from the sessions' own reports when the limit cut it off), and for #830 when it lands; the plan rows of DF-R2 and DF-R3.
+
+**Next free:** ADR-0266; schema minor 1.29; DF-W66, DF-R4, DF-C10, DF-E93; SC-447.
+
+---
+
+## 2026-11-27, night — the eighth stack on main; a checker on a second PC; five engine seats; collaboration ruled (ADR-0263)
+
+**Landed:** #818, the eighth basics stack: the analysers chain and ADR-0262 with the Browser's agreed sheet. #819 (eighteen speed rows marked on main), #820 (the five engine seats' queue), #821 (their reservations): prompts and the register only.
+
+**The ninth stack waits.** `land/basics-1127k` is `basics/integrate-1` (eight chains, about 200 commits) on the eighth stack, with two fixes of win's: a local in the Settings folder chooser that hid a JUCE member (MSVC C4458), and `JUCE_LOG_ASSERTIONS` on the window suite in Debug builds only. The gemini seat's review of the integrator's branch found 18 verified faults, 12 of them high, most of them where two merged chains collide; win checked four and all held, one of which (an unsigned passed as a stream size) fails the 32-bit check. The integrator is fixing all 18; the stack lands after.
+
+**A second PC checks landings now.** By the director's word, a PC of his with 24 threads and 64 GB runs win's landing check over SSH from the lead PC. The whole check from nothing took about nine and a half minutes there (headless build 2 min 39 s, 280 suites 2 min 24 s, the window build and its four suites under four minutes), against 90 minutes on the lead PC, where it also stalled twice in one day. Its build tools are on one drive and everything that grows on another, by his word; it builds Debug code without debug files because that drive writes slowly. He also lifted the two-job limit on the lead PC.
+
+**Win's own checkout was stale in one thing:** the JUCE it builds against was 9.0.2 while the project pins 9.0.5, which showed as "not a member of juce" on the integrator's branch. Brought to the pin.
+
+**Five engine seats build ahead** (`collab/prompts/2026-11-27-engine-seats.md`), by his word that tokens to spare should be used: the stretcher that follows tempo, Session View's engine, the Pitch Editor's engine, listening to the library, the plug-in server's first study. Each took its seat, pushed a first slice with every suite passing, and ended its turn; a second paste told them the first proof was the start. Reserved for them: schema minors 1.26 and 1.27, their op names, the ADIA section `PNOT`. The pitch seat's plan row (TM-PE-01) is owed with DF-R3.
+
+**Collaboration.** He put ADR-0182's design to his outside panel with a brief win gathered from the record. It confirmed the shape and found gaps. His answers are ADR-0263: Undo keeps working after sharing and sends a reversal; presence that says where each person is working, on a heartbeat that expires by itself; tempo as mine or theirs in the first version; a shared cloud folder studied beside the bucket; everything shared locked with a project key carried in the invitation; an optional helper in the owner's own account, built late; each person's own agent sharing labelled proposals; eleven refinements of the collision design. The ADI project holds nobody's data: one song, one storage, the owner's.
+
+**Next free:** ADR-0264; schema minor 1.28; DF-W62, DF-R4, DF-C10, DF-E93; SC-433.
+
+---
+
 ## 2026-11-27, evening — the seventh stack on main; the Browser's second sheet and his four choices (ADR-0262); the analysers chain
 
 **Landed:** #817, the seventh basics stack: the speed chain, two Clang 14 lines, the Mac session's fix for Apple's library, and ADR-0261 with the director's four answers (the floating search as the Mac's own search, opening on samples; Sync on from the start; in-time preview with the real-time stretcher; the agent's hidden half started now). #815 and #816, prompts only: the Browser queue rewritten with one owner, and the agent seat's queue. #814 was closed as carried by #817.

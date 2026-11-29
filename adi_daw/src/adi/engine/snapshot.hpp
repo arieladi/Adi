@@ -27,9 +27,11 @@
 #include <array>
 
 #include "adi/controller_data.hpp"
+#include "adi/midi_output_route.hpp"
 #include "adi/engine/publisher.hpp"
 #include "adi/engine/automation_snapshot.hpp"
 #include "adi/textproj.hpp"
+#include "adi/tempo_ramp.hpp"
 #include "adi/transport_settings.hpp"
 #include "adi/track_recording.hpp"
 #include "adi/cue_settings.hpp"
@@ -38,12 +40,14 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 #include "adi/return_send_tap.hpp"
 
 namespace adi {
 class Store;
+namespace rows { struct TempoEvent; }
 }
 
 namespace adi::engine {
@@ -53,6 +57,8 @@ struct TempoEvent {
     std::int64_t posTicks = 0;
     double bpm = 120.0;
     int curve = 0;
+    double tension = 0.0;
+    std::optional<TempoRampSpan> rampSpan = std::nullopt;
 
     // Compared by value so a rebuilt tempo map that happens to be identical can
     // be shared with the previous snapshot rather than replacing it.
@@ -63,11 +69,15 @@ struct TempoEvent {
 /// is almost always, since tempo edits are rare and fader moves are not.
 struct TempoMap {
     std::vector<TempoEvent> events;   // sorted by posTicks, always has one at 0
+    [[nodiscard]] static TempoMap fromRows(std::span<const rows::TempoEvent>);
 
     /// Ticks to seconds, integrating the map. Pure and allocation-free, so the
     /// audio thread may call it.
     [[nodiscard]] double ticksToSeconds(std::int64_t ticks) const noexcept;
     [[nodiscard]] std::int64_t secondsToTicks(double seconds) const noexcept;
+    /// Continuous projection for fractional positions between the stored ticks.
+    [[nodiscard]] long double secondsAtPosition(long double ticks) const noexcept;
+    [[nodiscard]] long double positionAtSeconds(long double seconds) const noexcept;
     /// Project an integer nanosecond, preserving an exact tick rounded to those bytes.
     [[nodiscard]] std::int64_t storedNanosecondsToTicks(std::int64_t nanos) const noexcept;
     [[nodiscard]] double bpmAt(std::int64_t ticks) const noexcept;
@@ -77,6 +87,8 @@ struct AudioMediaIdentity {
     std::string contentHash;
     std::optional<std::int64_t> sampleRate,channels,frames;
     bool missing=false; // stored pool flag, not a fresh filesystem probe
+    std::string originalName{};
+    std::optional<std::int64_t> bitDepth{};
     friend bool operator==(const AudioMediaIdentity&,const AudioMediaIdentity&)=default;
 };
 struct AudioClipSource {
@@ -120,6 +132,10 @@ struct ClipNode {
     std::optional<std::int64_t> color{}; // absent inherits the track colour
     std::int64_t fadeInTicks=0,fadeOutTicks=0,fadeInCurve=1,fadeOutCurve=1;
     std::optional<double> fadeInTension,fadeOutTension;
+    std::int64_t contentOffsetTicks=0;
+    bool loopEnabled=false;
+    std::int64_t loopStartTicks=0;
+    std::optional<std::int64_t> loopLengthTicks;
     std::optional<std::int64_t> contentOffsetNs,loopBeginNs,loopEndNs,sourceEndNs;
     std::array<std::optional<std::int64_t>,4> fadeClockNs{}; // in begin/end, out begin/end, unrolled source clock
     std::array<std::optional<std::int64_t>,4> fadeClockTicks{}; // retained Warp source musical domain
@@ -131,6 +147,13 @@ struct ClipNode {
     std::optional<std::int64_t> posNs,lengthNs;
     std::optional<std::int64_t> laneId{}; // null belongs to the main arrangement row
     std::shared_ptr<const MidiClipPreview> midiPreview{};
+};
+
+struct TakeLaneNode {
+    std::int64_t id = 0;
+    std::string name;
+    bool muted = false;
+    friend bool operator==(const TakeLaneNode&, const TakeLaneNode&) = default;
 };
 
 struct TrackNode {
@@ -157,8 +180,12 @@ struct TrackNode {
     std::optional<ReturnSendTap> returnSendTap{};
     bool recordArmed = false;
     std::int64_t monitorMode = 0;
+    // The enabled track-to-track main edge; absent follows the parent or Main.
+    std::optional<std::int64_t> audioOutput;
+    std::optional<rows::MidiOutput> midiOutput;
     std::optional<std::string> inputRef;
     std::vector<std::shared_ptr<const ClipNode>> takeClips; // same ordering; each node names its lane
+    std::vector<TakeLaneNode> takeLanes; // visible order, including empty lanes
 };
 
 /// A routing row with kind='send', including disabled rows. Destinations can

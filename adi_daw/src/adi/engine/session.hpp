@@ -50,6 +50,7 @@
 #include "adi/engine/live_midi_input.hpp"
 #include "adi/engine/input_gain.hpp"
 #include "adi/engine/snapshot.hpp"
+#include "adi/engine/warp_arrangement_clock.hpp"
 #include "adi/engine/clip_playback.hpp"
 #include "adi/engine/midi_clips.hpp"
 #include "adi/engine/mixer.hpp"
@@ -86,7 +87,23 @@ namespace adi::audio { class ProgressiveDecoder; }
 namespace adi::engine {
 
 class AudioInputRecorder;
+class LaunchAudioClip;
+class LaunchAudioProject;
+class LaunchAudioRuntime;
+class LaunchAudioDriver;
 struct AudioRecordingSpec;
+struct LaunchBlock;
+struct LaunchClipGainEdit;
+struct LaunchClipRegionEdit;
+struct LaunchClipSourceEdit;
+struct LaunchRequest;
+struct LaunchSceneTransition;
+struct LaunchStatusHeader;
+struct LaunchTrackStatus;
+struct LaunchTempoBank;
+struct LaunchTransition;
+class LaunchCaptureBuffer;
+struct PreparedSceneLaunch;
 class MidiInputCapture;
 struct RecordingTarget;
 
@@ -116,6 +133,9 @@ struct SessionSpec {
     bool offline = false;
     /// An offline driver prepares clip pages itself between process calls.
     bool synchronousClipReads = false;
+    /// Owner-prepared fixed-tempo Session audio. Each Session owns its driver
+    /// state. Isolated renders bypass this optional performance input.
+    std::shared_ptr<const LaunchAudioProject> launchAudio = {};
 };
 
 /// What a loader is asked for: the row, the identity it names, and the format
@@ -128,6 +148,8 @@ struct DeviceRequest {
     std::int32_t maxFrames = 512;
     std::int32_t channels = 2; ///< explicit prepared main-bus width, including offline loads
     bool exporting = false; ///< known before prepare, so the first block uses the intended bank
+    bool offline = false; ///< an isolated render requires the device at its authored location
+    const Store* project = nullptr; ///< owner-only, valid for the synchronous loader call
 };
 
 /// Turns a request into a live instance, or returns null with `error` set.
@@ -174,6 +196,7 @@ public:
         /// Identity used to resolve this instance, independent of newer rows
         /// reusing the same device ID. Runtime receipts must match this too.
         std::optional<std::int64_t> resolvedPluginRef;
+        std::optional<std::int64_t> resolvedRemoteHost;
         std::string resolvedFormat, resolvedUid;
         std::shared_ptr<const void> runtimeIdentity;
         std::uint8_t route = 0;        ///< the RouteChoice last asked of the instance (ADR-0149)
@@ -221,6 +244,8 @@ public:
     /// chain but kept alive, because a graph the audio thread may still be
     /// rendering holds their nodes. Then rebuild.
     bool refresh(const Store& store);
+    /// Owner-thread audition, exclusive per track. Zero restores the main lane.
+    bool auditionTakeLane(const Store&, std::int64_t track, std::int64_t lane);
     /// Apply a single material edit admitted by the document's current view.
     /// Empty means the ordinary refresh path must handle the edit.
     std::optional<bool> refreshLocalEdit(const Store&, const ProjectView&);
@@ -262,6 +287,12 @@ public:
     /// reenableAutomation resumes it. True for an absent/already-overridden
     /// lane too; false if rebuilding the requested binding failed (error()).
     bool overrideDeviceAutomation(std::int64_t deviceId, const std::string& paramId);
+    /// Host bypass is automatable for loaded audio effects. The message
+    /// thread reads the published state and falls back to the stored bit
+    /// until an active binding has been sampled by the graph.
+    [[nodiscard]] bool deviceActivatorAvailable(std::int64_t deviceId) const noexcept;
+    [[nodiscard]] std::optional<bool> deviceActivatorPlaying(std::int64_t deviceId) const noexcept;
+    bool overrideDeviceActivator(std::int64_t deviceId);
 
     // Document-owner recording policy. Queue matching gate changes to each
     // recorder's producer separately; these methods never touch its SPSC ring.
@@ -271,6 +302,13 @@ public:
     /// SC-333: a take is being recorded, so the transport a hosted plug-in is handed says it records
     /// while it plays. Set by the document as its recording starts and ends; read on the audio thread.
     void setRecordingForDevices(bool on) noexcept { recordingForDevices_.store(on, std::memory_order_release); }
+    struct DriverClock {
+        std::int64_t sample = 0, streamedFrames = 0, loopBegin = 0, loopEnd = 0;
+        std::uint64_t revision = 0;
+        bool playing = false;
+    };
+    bool readDriverClock(DriverClock&) const noexcept; // bounded owner observation
+
     [[nodiscard]] bool automationArmed() const noexcept { return automationArmed_; }
     [[nodiscard]] bool automationRecording() const noexcept { return automationRecording_; }
     [[nodiscard]] const std::set<std::int64_t>& writingAutomationLanes() const noexcept { return writingAutomation_; }
@@ -341,6 +379,21 @@ public:
         /// default start policy. Offline sessions ignore saved performance state.
         bool startPlayback(std::int64_t insertMarkerTick, bool recording = false) noexcept;
         [[nodiscard]] CountInPosition countInPosition() const noexcept;
+        /// Driver-only observer, valid within this pinned callback. Receives
+        /// performed edges in per-track order with a logical slice offset and
+        /// absolute stream sample. The observer must be safe on the callback.
+        void observeLaunchTransitions(void* context,
+            void (*observe)(void*, const LaunchTransition&, std::int64_t) noexcept) noexcept {
+            launchObserverContext_ = context;
+            launchObserver_ = observe;
+        }
+        void observeSceneLaunches(void* context,
+            void (*observe)(void*, const LaunchSceneTransition&, std::int64_t) noexcept) noexcept {
+            sceneObserverContext_ = context;
+            sceneObserver_ = observe;
+        }
+        /// Driver-only capture of performed edges and run-local source edits.
+        void observeLaunchCapture(LaunchCaptureBuffer& capture) noexcept { launchCapture_ = &capture; }
         bool process(const AudioIo&, bool captureRecording = true) noexcept;
     private:
         friend class Session;
@@ -349,6 +402,11 @@ public:
         audio::CallbackScope callback_;
         Session& session_;
         GraphHost::RenderBlock graph_;
+        void* launchObserverContext_ = nullptr;
+        void (*launchObserver_)(void*, const LaunchTransition&, std::int64_t) noexcept = nullptr;
+        void* sceneObserverContext_ = nullptr;
+        void (*sceneObserver_)(void*, const LaunchSceneTransition&, std::int64_t) noexcept = nullptr;
+        LaunchCaptureBuffer* launchCapture_ = nullptr;
     };
     [[nodiscard]] RenderBlock beginRender() noexcept { return RenderBlock(*this); }
 
@@ -362,12 +420,18 @@ public:
     /// future. Up to 4096 boundaries are retained in memory, never in the file.
     bool setExternalTempoAt(const Store&, std::optional<double> bpm, std::int64_t tick,
                             const std::function<bool()>& publishGuard = {});
+    /// Owner-only committed launch at a future Global grid boundary. Stages
+    /// the scene and its private meter/tempo on one prepared graph. The
+    /// committed boundary cannot be canceled by an ordinary launch gesture.
+    bool prepareSceneLaunch(const Store&, std::int64_t scene, std::int64_t boundaryTick, float velocity = 1.0f);
 
     void prepare(double sampleRate, std::int32_t maxFrames) override;
     /// Configure device-owned workers as part of the same graph preparation as the device format.
     void prepareWithGraphWorkers(double sampleRate, std::int32_t maxFrames,
                                  std::uint32_t workers, std::int32_t minimumFrames);
     void process(const AudioIo& io) noexcept override;
+    /// Isolated render driver. May wait for remote DSP and returns a named failure.
+    [[nodiscard]] std::string renderOfflineBlock(const AudioIo&);
     void release() override;
 
     /// Track input from one serialized MIDI producer. Submit in ascending
@@ -377,15 +441,31 @@ public:
     /// expression event may use ID zero.
     /// Returns false for invalid events or a full queue. Rebind the producer
     /// when the driver restarts its sample clock.
-    bool enqueueMidiInput(std::int64_t streamSample, const Event&, std::int64_t inputSample = -1) noexcept;
+    bool enqueueMidiInput(std::int64_t streamSample, const Event&, std::int64_t inputSample = -1,
+                          std::uint64_t port = 0) noexcept;
     /// Discard queued events and release held live notes on the next callback.
     /// Call when the producer disconnects or replaces its port configuration.
     void resetMidiInput() noexcept;
     /// Owner only. Start a new capture with the listed armed MIDI tracks.
-    bool startMidiInputCapture(std::span<const std::int64_t> tracks, std::string& error);
+    bool startMidiInputCapture(std::span<const std::int64_t> tracks, std::string& error, bool overdub = false);
+    struct MidiRecordMonitor {
+        std::int32_t instrumentArrival = 0;
+        std::vector<MidiMonitorRange> blockedRanges;
+    };
+    /// Owner only. Timing and Auto suppression from the published live input route.
+    [[nodiscard]] std::optional<MidiRecordMonitor> midiRecordMonitor(std::int64_t track) const;
     [[nodiscard]] MidiInputCapture& midiInputCapture() noexcept { return *midiInputCapture_; }
     // With the audio callback detached, finish without waiting for another slice.
     void finishMidiInputCapture() noexcept;
+
+    [[nodiscard]] bool midiHistoryAvailable() const noexcept;
+    bool readMidiHistories(std::vector<MidiMemorySnapshot>&, std::string& error) const;
+    void consumeMidiHistories(std::span<const MidiMemorySnapshot>) noexcept;
+
+    // Owner only. Note Editor audition bypasses Track monitoring and capture.
+    bool previewMidiNote(std::int64_t track, int key, int velocity, bool held) noexcept;
+    void stopMidiPreview() noexcept;
+    [[nodiscard]] std::array<std::uint64_t, 2> midiKeysSounding(std::int64_t track) const noexcept;
 
     /// Owner only. Configures the next graph and rebuilds when loaded; the
     /// prior graph stays live on failure. Zero workers restores serial.
@@ -409,7 +489,7 @@ public:
 
     [[nodiscard]] bool loaded() const noexcept { return loaded_; }
     [[nodiscard]] const rows::Model& model() const noexcept { return model_; }
-    bool validateDeviceKey(const rows::Model& candidate,std::string& error); // owner, no SDK prepare
+    bool validateRouting(const rows::Model& candidate,std::string& error); // owner, no SDK prepare
     /// Owner-side runtime notifications for this loaded Store connection.
     /// No Store/SQLite pointer survives in the revocable source token.
     [[nodiscard]] const AppliedSource& appliedNotifications() const noexcept { return appliedSource_; }
@@ -439,6 +519,10 @@ public:
     [[nodiscard]] const std::vector<std::string>& problems() const noexcept {
         return problems_;
     }
+    /// Problems that invalidate export before staging. Missing clips play
+    /// silently and unavailable local plug-ins are bypassed. An enabled
+    /// server device must be ready even for a range made of leading silence.
+    [[nodiscard]] std::vector<std::string> exportBlockingProblems();
 
     /// ADR-0174: the group summing this graph plays. Message thread.
     [[nodiscard]] const GroupSumming& summing() const noexcept { return summing_; }
@@ -446,6 +530,9 @@ public:
     [[nodiscard]] const MixerStrips& strips() const noexcept { return strips_; }
     /// Ephemeral monitoring choice for the live stereo device pair.
     void setMainAudition(MainAudition mode) noexcept { cueMonitor_.setMainAudition(mode); }
+    // The application owns the single player. Attach before starting the
+    // driver, and keep it alive until the driver has stopped.
+    void setSamplePreview(SamplePreview *player) noexcept { cueMonitor_.setSamplePreview(player); }
     /// Main's post-output live LUFS/true peak. Independent relaxed scalar reads;
     /// requestReset is an off-thread command consumed at the next callback.
     [[nodiscard]] const MainLoudness& mainLoudness() const noexcept { return mainLoudness_; }
@@ -485,15 +572,45 @@ public:
 
     // Driver thread only, commands between callbacks; see transport.hpp.
     [[nodiscard]] Transport& transport() noexcept { return transport_; }
+    /// Single owner to driver. Launches are consumed while transport rolls.
+    [[nodiscard]] bool postLaunchGesture(std::span<const LaunchRequest>) noexcept;
+    /// Owner-only launch admission including clock preparation for one scene.
+    [[nodiscard]] bool submitLaunchGesture(std::span<const LaunchRequest>);
+    /// Single owner to driver. A prepared multiplier changes the addressed active audio run.
+    [[nodiscard]] bool postLaunchClipGainEdit(const LaunchClipGainEdit&) noexcept;
+    /// Schedule a run's start/end and loop against already prepared material.
+    [[nodiscard]] bool postLaunchClipRegionEdit(const LaunchClipRegionEdit&) noexcept;
+    /// Owner only. Replace this run's PCM on the Clip Update Rate grid.
+    [[nodiscard]] bool postLaunchClipSourceEdit(const LaunchClipSourceEdit&,
+                                               std::unique_ptr<LaunchAudioClip>&) noexcept;
+    [[nodiscard]] bool launchSourceEditReserved() const noexcept;
+    /// An owner may stamp a launch op with this published project identity.
+    [[nodiscard]] std::uint64_t launchIncarnation() const noexcept;
+    [[nodiscard]] bool readLaunchStatus(std::span<LaunchTrackStatus>, LaunchStatusHeader&) const noexcept;
     /// Owner-thread recording control. Channels address the driver's current
     /// AudioIo inputs; per-device channel configuration remains the adapter's.
     // Owner only: copy a publishable Arrangement loop and its clock into the recorder request.
     bool configureArrangementLoopRecording(AudioRecordingSpec&, std::string& error) const;
+    /// The published recording start is at or beyond Loop End. An active
+    /// roll passes its driver position; a stopped start uses the song start
+    /// override or insert marker, like RenderBlock::startPlayback.
+    [[nodiscard]] bool recordingStartsAfterLoop(std::int64_t insertTick,
+                                                std::optional<std::int64_t> playingSample) const noexcept;
     bool startRecording(const AudioRecordingSpec&,std::string& error);
     [[nodiscard]] AudioInputRecorder& recording() noexcept;
+    // Selection arming is a live session choice. Explicit arms stay in the project.
+    bool setSelectionArmedTrack(std::int64_t track);
+    [[nodiscard]] bool recordArmed(const rows::Track& track) const noexcept {
+        return track.recordArmed || (selectionArmedTrack_ != 0 && track.id == selectionArmedTrack_);
+    }
     // Message/offline driver inspection. Pointer valid until the next rebuild.
     [[nodiscard]] ClipPlayback* clips() noexcept { if(auto* value=gestureClips(gestureRuntime_))return value;return clips_.get(); }
     [[nodiscard]] MidiClips* midiClips() noexcept { if(auto* value=gestureMidi(gestureRuntime_))return value;return midi_.get(); }
+    [[nodiscard]] bool clipPlaybackUnavailable(std::int64_t clipId) noexcept {
+        const auto* playback = clips();
+        const auto* midi = midiClips();
+        return (playback && playback->clipUnavailable(clipId)) || (midi && midi->clipUnavailable(clipId));
+    }
 
     [[nodiscard]] device::DeviceHost& devices() noexcept { return devices_; }
     [[nodiscard]] GraphHost& graph() noexcept { return graph_; }
@@ -520,23 +637,39 @@ public:
     [[nodiscard]] Node* tapFor(std::int64_t trackId, Tap tap);
 
 private:
+    struct LaunchAudit;
+    void observeLaunchAudits(bool readOnly);
+    bool cancelPreparedScene(const Store&, std::int64_t);
     friend struct GestureRuntime;
     friend std::shared_ptr<const GestureControls> nativeGestureControls(Session&);
     friend class gesture::EnginePresentation;
     struct TimingView;
     struct PendingLoad;
     bool prepareLoad(const Store&, DeviceLoader, SessionSpec, bool staged);
+    [[nodiscard]] std::string offlineRemoteIssue();
     bool checkLoadRevision(const Store&);
     SourceFn playbackSources(ClipPlayback*, MidiClips*, std::shared_ptr<const TimingView>);
     struct InputMonitors;
     void attach(std::shared_ptr<const TimingView>);
     void prepareInputMonitors(TimingView&, const rows::Model&, ClipPlayback&);
+    [[nodiscard]] bool sceneTempoBanksFit(const TempoMap&) const noexcept;
+    std::vector<LaunchTempoBank> prepareSceneTempoBanks(const TimingView&, const rows::Model&);
+    void prepareLaunchAudio(TimingView&, const rows::Model&, ClipPlayback&);
+    [[nodiscard]] bool sceneClockPending() const noexcept;
+    bool applyPerformedTempoAt(const Store&, std::optional<double>, std::int64_t,
+                               const std::function<bool()>& publishGuard);
     bool readPlayback(const Store &);
     // The tempo this Session plays a model at: performed history (with its
     // authored resume), else the external tempo, else the model's map.
     [[nodiscard]] std::vector<rows::TempoEvent> playbackTempo(const rows::Model&) const;
+    [[nodiscard]] const std::vector<rows::TimeSignature>& playbackSignatures(const rows::Model&) const noexcept;
     // Every node a track's events reach, which is MIDI's controller route identity.
-    [[nodiscard]] DeviceChainFn eventPathFor(const rows::Model&);
+    [[nodiscard]] DeviceChainFn eventPathFor(const rows::Model&, const TimingView&);
+    [[nodiscard]] std::vector<Node*> graphTrackChain(std::int64_t, const TimingView&);
+    [[nodiscard]] const device::DeviceInstance* resolvedAutomationDevice(
+        std::int64_t id, const rows::Model&, bool requireAudioEffect = false) const noexcept;
+    [[nodiscard]] std::shared_ptr<DeviceAutomationBinding> bindResolvedDeviceAutomation(
+        std::shared_ptr<const AutomationProgram>, const std::set<std::int64_t>& suspended, const rows::Model&);
     bool parkedDevice(const rows::Device &) const;
     void resolveNewRows(const Store& store);
     void resolveOne(const Store& store, const rows::Device& row,
@@ -555,9 +688,21 @@ private:
     // raw pointers to device nodes, and the devices must still exist while
     // it is freed. (Nothing dereferences them today; the order is the rule.)
     Transport transport_;
+    std::unique_ptr<LaunchAudioDriver> launchAudioDriver_;
+    std::shared_ptr<LaunchAudit> launchAudit_;
     std::unique_ptr<LiveMidiInput> midiInput_;
     std::unique_ptr<MidiInputCapture> midiInputCapture_;
     std::map<std::size_t, std::shared_ptr<LiveMidiInput::Voices>> midiInputVoices_;
+    struct MidiHardwareNode;
+    std::uint64_t midiHardwareNodeSerial_ = 0; // owner, identifies a prepared output node
+    const MidiHardwareSink* midiHardwareSink_ = nullptr; // driver, during graph processing
+    std::int64_t midiHardwareStreamSample_ = 0;
+    std::uint64_t midiHardwareRouting_ = 0;
+    std::map<std::int64_t, std::shared_ptr<LiveMidiInput::History>> midiHistories_;
+    std::int64_t lastMidiHistoryId_ = 0; // owner only
+    // Device nodes persist across graph swaps and Undo. Their audition voices
+    // retain any pending releases even if the device temporarily leaves the graph.
+    std::map<const Node*, LiveMidiInput::PreviewVoice> midiPreviewVoices_;
     std::map<std::int64_t, std::array<std::int32_t, 2>> monitorInputs_;
     std::unique_ptr<AudioInputRecorder> recording_;
     // Borrowed from the recorder for one rendered slice. Graph workers join
@@ -584,9 +729,25 @@ private:
         std::vector<rows::TimeSignature> signatures;
         std::vector<std::pair<std::int64_t, std::int64_t>> deviceClockChanges; ///< sample, tick
         std::vector<LiveMidiInput::Route> midiInputRoutes;
+        std::map<std::int64_t, std::shared_ptr<MidiHardwareNode>> midiHardware;
+        std::uint64_t midiHardwareRouting = 0;
+        std::optional<WarpArrangementClock> playQuantizeClock;
+        std::vector<std::shared_ptr<LiveMidiInput::History>> midiHistories;
+        std::vector<LiveMidiInput::PreviewRoute> midiPreviewRoutes;
         std::shared_ptr<const StripLaneBindings> stripLanes;
         ClipPlayback::Readiness sourceReadiness;
+        ClipPlayback::Readiness delayedSourceReadiness;
+        std::uint64_t tempoRevision=0;
+        bool authoredPerformanceTempo=false;
+        bool protectExternalSessionAudio=false;
+        bool protectCompatiblePinnedPages = false;
+        bool preparedPinnedRestart = false;
+        mutable std::optional<std::uint64_t> comparedPausedTempo;
+        mutable bool matchesComparedPausedTempo = false;
         std::shared_ptr<InputMonitors> inputMonitors;
+        std::shared_ptr<LaunchAudioRuntime> launchAudio;
+        std::shared_ptr<const ClipProject> launchSource;
+        std::shared_ptr<const PreparedSceneLaunch> preparedScene;
         double sampleRate = 48000.0;
         double lastTickSeconds = 0.0;
         SessionSpec spec;
@@ -594,32 +755,67 @@ private:
         void setBraceSamples(std::int64_t begin, std::int64_t end) noexcept;
         void prepareDeviceClockChanges();
         void applyLoop() const noexcept;
+        [[nodiscard]] bool projectLoop(Transport&) const noexcept;
+        [[nodiscard]] bool readyToAdopt(const GraphTransportState*) const noexcept override;
+        void collectRetiredSources() const noexcept override;
+        [[nodiscard]] bool samePausedTempo(const TimingView&) const noexcept;
         [[nodiscard]] TransportInfo at(const Transport& transport) const noexcept;
         [[nodiscard]] double quartersAt(std::int64_t sample) const noexcept;
         [[nodiscard]] DeviceTransport deviceAt(std::int64_t sample) const noexcept;
         [[nodiscard]] const TransportInfo* beginBlock()const noexcept override;
         [[nodiscard]] Node* inputMonitorSource(std::int64_t track) const noexcept;
+        [[nodiscard]] LaunchBlock launchBlock(std::int32_t frames) const noexcept;
     };
+    void prepareSourceReadiness(TimingView&, const ClipPlayback&);
+    void prepareMidiHardware(TimingView&, const rows::Model&, const TimingView* previous);
     void prepareMidiInput(TimingView&, const rows::Model&, const MidiClips&);
+    void prepareMidiPreview(TimingView&, const rows::Model&);
+    [[nodiscard]] const LiveMidiInput::PreviewRoute* midiPreviewRoute(std::int64_t track) const noexcept;
+    void clearMidiPreviewDevice() noexcept;
     MainLoudness mainLoudness_;
     CueSettings cueSettings_;
     CueMonitor cueMonitor_;
     TransportSettings transportSettings_; // message thread, copied into TimingView
+    std::uint64_t storedLaunchIncarnation_ = 0;
+    std::shared_ptr<const ClipProject> storedLaunchSource_;
+    std::shared_ptr<const LaunchAudioProject> storedLaunchProject_;
+    std::vector<TempoEvent> storedLaunchTempo_;
+    std::optional<double> storedLaunchPreparedBpm_;
+    std::vector<std::int64_t> storedLaunchWarmWarpClips_;
+    std::vector<std::string> launchProblems_;
+    std::uint32_t storedLaunchRate_ = 0;
+    std::uint16_t storedLaunchChannels_ = 0;
+    std::int32_t storedLaunchBlockFrames_ = 0;
     std::vector<rows::TempoEvent> performedTempo_; // owner-only performance history
+    std::vector<rows::TimeSignature> performedSignatures_;
+    std::shared_ptr<const PreparedSceneLaunch> preparedScene_;
+    std::uint64_t preparedSceneToken_ = 0;
+    struct SceneTempoBanks {
+        // Phase-continuous scenes retain a prepared outgoing bank. For
+        // ordinary resident audio, retain the authored sequence of clocks.
+        std::shared_ptr<const LaunchAudioProject> before;
+        std::int64_t tick;
+        double bpm;
+        std::vector<std::int64_t> warmWarpClips;
+        std::vector<TempoEvent> periods;
+    };
+    std::optional<SceneTempoBanks> sceneTempoBanks_;
+    struct SceneClockRollback {
+        std::vector<rows::TempoEvent> tempo;
+        std::vector<rows::TimeSignature> signatures;
+        std::optional<SceneTempoBanks> banks;
+        std::optional<double> externalBpm;
+        std::optional<std::int64_t> authoredResume;
+    };
+    std::optional<SceneClockRollback> sceneClockRollback_;
     std::optional<std::int64_t> authoredResumeAt_; // future authored map resumes here
     std::optional<std::int64_t> primeExternalAt_; // owner-only candidate readiness anchor
     bool primeExternalFollowDriver_ = false;
     const std::function<bool()>* externalPublishGuard_ = nullptr; // synchronous owner call only
-    struct DriverClock {
-        std::int64_t sample = 0;
-        std::uint64_t revision = 0;
-        bool playing = false;
-    };
     void publishDriverClock() noexcept; // single audio driver only
-    bool readDriverClock(DriverClock&) const noexcept; // bounded owner observation
     void primeWhilePlaying(ClipPlayback&, const TimingView&); // owner, an unpublished candidate only; stopped too (B12)
     std::atomic<std::uint64_t> driverClockSequence_{0}, driverRevision_{0};
-    std::atomic<std::int64_t> driverSample_{0};
+    std::atomic<std::int64_t> driverSample_{0}, driverStreamed_{0}, driverLoopBegin_{0}, driverLoopEnd_{0};
     std::atomic<bool> driverPlaying_{false};
     std::atomic<bool> recordingForDevices_{false}; // SC-333
     bool loopApplied_=false,loopOn_=false;
@@ -629,6 +825,15 @@ private:
     std::int64_t clickLastSample_=-2,clickLastBeat_=-1;
     bool clickWasPlaying_=false;
     double clickPhase_=0,clickEnvelope_=0,clickFrequency_=880;
+    struct ClickCaptureEdge {
+        std::int64_t streamFrame;
+        bool capturing;
+    };
+    // Keep recent capture edges on the undelayed stream clock. The audio
+    // callback reads them back on the same compensated clock as the click.
+    std::array<ClickCaptureEdge, 64> clickCaptureEdges_{};
+    std::size_t clickCaptureEdgeCount_ = 0;
+    std::uint64_t clickCaptureRevision_ = 0;
     double countInBeatSamples_ = 24000;
     std::int64_t countInBeatsPerBar_ = 4;
     std::int32_t countInBars_ = 0, countInDivisionsPerBeat_ = 4;
@@ -641,9 +846,13 @@ private:
     std::int64_t countInTailTotal_ = 0, countInTailLag_ = 0;
     [[nodiscard]] std::int64_t countInLag(std::int32_t latency) const noexcept;
     [[nodiscard]] bool countInTailActive() const noexcept;
-    double countInClick(std::int64_t heard, double rate, double decay) noexcept;
+    void triggerClick(bool accent, MetronomeSound sound) noexcept;
+    double nextClickSample(double rate, double decay, MetronomeSound sound) noexcept;
+    double countInClick(std::int64_t heard, double rate, double decay, MetronomeSound sound) noexcept;
     void renderCountIn(const TimingView &, const AudioIo &) noexcept;
-    void renderMetronome(const TimingView&,const AudioIo&) noexcept;
+    void noteClickCapture(bool capturing) noexcept;
+    [[nodiscard]] bool recordingClickPending() const noexcept;
+    void renderMetronome(const TimingView&, const AudioIo&, bool rollingClick) noexcept;
     std::shared_ptr<const ClipProject> clipProject_;
     // Published graphs retain their own old source generations until reclamation.
     std::shared_ptr<ClipPlayback> clips_;
@@ -665,6 +874,7 @@ private:
     // each device's node before the graph that plays them is published.
     std::shared_ptr<DeviceAutomationBinding> deviceAutomation_;
     std::vector<std::string> deviceSourceProblems_;
+    std::vector<std::string> placeholderAutomationProblems_;
     void bindDeviceSources();
     std::set<std::int64_t> overridden_;   ///< ADR-0162: lane ids
     std::set<std::int64_t> writingAutomation_;
@@ -677,6 +887,7 @@ private:
     AppliedSource appliedSource_;
     void observeKeyRoutes();
     void refreshProblems();
+    [[nodiscard]] std::vector<std::string> collectProblems(bool includeUnavailable);
     std::uint64_t appliedSequence_ = 0;
     std::shared_ptr<const void> lifetime_ = std::make_shared<const int>(0);
     std::shared_ptr<SessionEndpoint> endpoint_;
@@ -684,6 +895,7 @@ private:
     bool prepareFormat(double sampleRate, std::int32_t maxFrames, bool workerPolicyChanged);
     std::uint64_t runtimeEpoch_ = 0;
     rows::Model playbackModel_;
+    std::map<std::int64_t, std::int64_t> auditionedTakeLanes_;
     std::set<std::int64_t> frozenGroupChildren_;
     struct FrozenMediaFile {
         std::string row;
@@ -696,6 +908,7 @@ private:
     DeviceLoader loader_;
     SourceFn sources_;
     SessionSpec spec_;
+    std::int64_t selectionArmedTrack_ = 0;
     Stats stats_;
     std::vector<Entry> entries_;
     std::unordered_map<std::int64_t, std::size_t> byId_;   ///< device id -> entries_

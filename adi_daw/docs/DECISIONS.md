@@ -7772,6 +7772,14 @@ position or a slot reference, never both, and `clips.track_id` stays `NOT NULL`.
 The launch settings are columns on `clips`, nullable, present only on slot
 clips.
 
+**Amended by TM-SV-02, 27 November 2026.** The reserved Session format 1.26
+introduces the `scenes`, `clip_slots` and `clip_launch` side tables. A slot
+clip keeps its track, has zero timeline origin and has no take lane.
+The slot reference establishes its ownership. Arrangement readers exclude
+those clips. The `org.adidaw.session` essential extension marks a project
+when it contains occupied slots. Older supported readers need to check that
+marker before they enumerate Arrangement clips.
+
 ### 3. Tuning systems (closes ADR-0103's open item)
 
 **Relational child tables, for the agent's sake.** `tuning_systems` (id, name,
@@ -20853,3 +20861,381 @@ ADR-0261 d6 stands under them.
 | `docs/DEFERRED.md` | DF-W61: the sheet is drawn; what waits is the building |
 | `collab/README.md` | ADR 0262 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0263 |
+
+## ADR-0263 — Working together at different times: Undo that reverses, presence that says where, tempo as mine or theirs, a shared folder studied beside the bucket, shared files locked with a project key, an optional helper in the owner's own account, each person's own agent, and eleven refinements of the collision design — `DECIDED` (2026-11-27) — **DIRECTOR'S WORD ON EIGHT CHOICES AND ELEVEN ADDITIONS, AFTER AN OUTSIDE PANEL READ ADR-0182 IN TWO ROUNDS; ANSWERS Q-N; AMENDS ADR-0182 d5 AND d9; ADDS TO CO-01 TO CO-05 AND RE-02; P2, NOTHING BUILT NOW**
+
+**What this records.** The director put ADI's collaboration design to his outside panel: working on one
+song at different times, as Excel and Word allow, with notes as Word's comments (ADR-0182, ADR-0203 d17).
+Win gave the panel the decided design and eight open questions, and read its answers against the
+record. The panel confirmed the shape: nothing is applied without the user's Apply, no live cursors,
+ghosts that never play, no blending of clips or notes. It found real gaps, which are the additions below.
+Win put four choices to him. His words: "agreed on the rest", and for Undo he chose (a). He then asked whether
+a bucket is not already a central place, and whether a helper in the cloud could assist. Win corrected its
+own answer on presence, and a second round went to the panel. Four more choices followed; his words:
+"yes to all four", and, of ADI holding anyone's data: "oh no i wont hold data for anyone else that for sure".
+
+### Decisions
+
+1. **Undo keeps working after work is shared (his A; answers Q-N's first half).** Ctrl+Z on something
+   already uploaded sends its reversal as a new batch, leaving out whatever someone else has since built
+   on, and says that it did. Older shared work is reverted batch by batch from the History window, with a
+   preview. Nothing reaches a collaborator without their own Apply (ADR-0182 d5), so a reversal is one
+   more incoming change and rewrites nobody's song.
+2. **Presence says where, on a heartbeat (his B, revised the same day; answers Q-N's second half).**
+   - A bucket is a central place, only a passive one: it runs no rules and pushes nothing, but it stamps
+     every file with one clock. So a person's place can ride on the heartbeat and expire by itself.
+   - While someone works, their ADI renews about once a minute who they are and where (the track and the
+     bars). It starts when they arm a track or select a range and ends when they stop. It fades after
+     three minutes without renewal and is gone after ten.
+   - Drawn as a quiet band over that track and those bars with the person's initial, dimmer as it goes
+     stale. It never locks anything: two people in one place are handled by the collision design.
+   - It is renewed from the window's own loop, so a frozen ADI stops renewing. It is never an op and never
+     in the project's history. ADI never says "offline", which it cannot know: it says when someone was
+     last seen.
+   - No live cursors in the first version.
+3. **Tempo offers mine or theirs in the first version (his T; narrows ADR-0182 d9).** The other person's
+   tempo is still kept as a ghost, so both are kept. Combine is not offered for tempo: a blended tempo
+   moves every bar, every warped clip and every automation point after it.
+4. **A shared cloud folder is studied beside the bucket (his F; adds to ADR-0182 d2 and d3).** The reason
+   consumer drives were excluded is that they copy a live database mid-write. Finished batch files and
+   media that never change do not have that fault, and most musicians already have such a folder. The
+   builder of CO-01 works out whether changes can be ordered safely with no atomic claim on a bucket, and
+   reports. The live `.adi` still never lives in a synced folder.
+5. **Rights are what the storage enforces.** ADI shows no role it cannot keep. Comment-only is a place
+   in the storage that the person may write remarks to and nothing else.
+6. **A batch is one piece.** A collaborator's batch is applied, rejected or put off whole, never picked
+   apart: its edits depend on each other. (An agent's proposal is the same, ADR-0261 d7.)
+7. **Eleven refinements of the collision design (ADR-0182 d5, d9).**
+   - A tolerance for "different", per kind of value: curves that differ by less make no collision.
+   - A ghost records what it collided with. If the local curve in that region changes afterwards, the
+     region is measured again and marked as changed since.
+   - The shared starting point is shown with mine and theirs.
+   - Mine, theirs and the blend are heard at the same playhead. Letting go of the slider starts the
+     preview; Keep commits. (ADR-0182 d9 committed on release.)
+   - A region can be split at a bar line, so that parts of it take different weights.
+   - The other author is told what became of their version (kept, dropped, blended at a weight) in the
+     next summary they see.
+   - A count of waiting batches, and a prompt when the user exports or edits what a waiting batch
+     touches.
+   - The blend is taken on the scale the control uses: decibels for a level, pitch for a frequency.
+   - A collaborator's device arrives switched off beside the local one, so that nothing unchosen sounds.
+   - A missing effect is bypassed and a missing instrument is silent, each as a placeholder that keeps
+     its state, as Live's.
+   - Comments from people without ADI: a bounce goes out, comments with times come back as a file, and
+     ADI brings them in as remarks on the timeline. Later, with RE-02.
+8. **One song, one storage, one owner; ADI holds nothing for anybody.** Whoever starts a song and shares it
+   uses their own storage: a shared folder, a bucket, or their own cloud account. The people they invite
+   need none of their own: their ADI reads and writes the owner's storage for that song. The ADI project
+   runs no service and holds no user's data (ADR-0182 d2, his word again).
+9. **What is shared is locked with a project key before it leaves the computer.** Batches, media and
+   remarks are encrypted; the folder, the bucket and the helper hold only what they cannot read. ADI makes
+   the key when sharing is switched on and carries it inside the invitation; the user never types it.
+   Each person's own copy of the song is whole on their own disk, so a lost key loses nothing local.
+10. **An optional helper, in the owner's own account, built late.** It is an addition and not a third
+    level of setup: the folder and the bucket are the two levels. Its jobs, in this order: invitations
+    whose rights are enforced and can be taken back; a notice that something arrived, carrying no
+    content; a check that the setup works. Not its jobs: ordering changes, live presence, a page for
+    reviewers in the first version, an agent. It never holds the project key. Switched off or deleted,
+    nothing is lost and everything still works.
+11. **Agents in a shared song.** Each person's own agent, on their own machine or another of their own,
+    with their own key. Its proposals can be shared into everyone's waiting queue, labelled with whose
+    agent it is, which model, and the remark it answers; a person applies them, as any batch (d6). Two
+    proposals for one remark are shown together. Each collaborator's consent is recorded separately
+    (AGT-03): paying for an agent gives it no right to another person's material. Words only by default;
+    audio goes to a model only for a named task that is agreed. A warning that two people are in one
+    place needs no model. No agent service run by the ADI project.
+12. **Not taken:** a separate suggesting mode (the waiting queue already makes every incoming edit a
+    proposal); a role system drawn in the window; a web page for reviewers in the first version.
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0182 d5 | Undo after an Apply is no longer open (d1); batches are whole (d6); a device arrives switched off (d7) |
+| ADR-0182 d9 | no Combine for tempo in the first version (d3); Keep commits, not the slider's release; the tolerance, the stale ghost, the base, the bar-line split, the scale of the blend (d7) |
+| ADR-0182 d2, d3 | a shared folder for finished batches and media is studied (d4) |
+| PLAN Q-N | answered: Undo (d1) and presence (d2) |
+| CO-01, CO-05 | the ordering without an atomic claim, and storage rights (d4, d5) |
+| CO-02 | as d1 |
+| CO-03 | d3, d6 and d7 |
+| CO-04 | as d2: presence with the place, expiring by itself |
+| CO-05; XC-40 | everything shared is encrypted with a project key (d9); one storage per song, the owner's (d8); the optional helper (d10) |
+| AGT-03, AGT-05 | consent per collaborator; shared proposals labelled with agent, model and remark (d11) |
+| RE-02 | comments brought in from a file (d7); a remark in place of a claim (d2) |
+| `collab/README.md` | ADR 0263 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0264 |
+
+## ADR-0264 — The Tip Zone, a goal: techniques taught in ADI's own terms, written by anyone, read by agents, with links to videos at a saved moment — `DECIDED (direction)` (2026-11-27) — **DIRECTOR'S WORD; A GOAL, NOT NEAR WORK; AN ADDITION; NOTHING BUILT NOW**
+
+**What this records.** The director's outside panel sketched a "Tip Zone": cards made from producers'
+tutorial videos. Its members could not agree on what the videos contain, since none of them can watch
+one. Win proposed another shape and he took it: "i like the way you describe what the tip zone should be,
+its a goal but not a mission". He added four things of his own, which are decisions 3 to 6.
+
+### Decisions
+
+1. **A goal, not near work.** It is in the project and waits behind the basics, the agent's side of the
+   window and the Browser's sheet. No seat starts it.
+2. **A tip teaches a technique, not a video.** Its words are written for ADI and ADI's own devices, with
+   the steps. Its proof is in ADI: a tip carries a small example that makes the sound when the steps are
+   followed. ADI makes no claim about what any video says.
+3. **Anyone can write tips, and others can use them.** His words: "i will be happy if others could also
+   help with that making their own tips that others including agents could use including building their
+   modular devices like in the grid". A tip is a file, as a preset is (ADR-0258 d18). It can carry what
+   it teaches: a preset, a device built in the Grid, a small example song.
+4. **Agents read tips.** A tip is something an agent can find and use, and "try this in my song" is a
+   proposal the user hears and applies or drops, like any other (ADR-0261 d7).
+5. **Videos are "see also".** A tip may link to a video, opened at a saved moment for one technique or
+   from its start for a whole method. His words: "maybe we can have a youtube tip menu where we just send
+   them to see a video from a saved point of time , or the entire video". A tip can be only such a link.
+   The link opens in the user's browser; ADI shows no one else's picture or logo.
+6. **A place where the agents learn what he likes.** His words: "maybe its also a zone for our agents to
+   learn what we like". The tips a user keeps, writes and uses are a readable record of taste, beside the
+   learning companion of ADR-0254 d7: local, readable, and the user's to switch off.
+
+**Win's readings, his to strike.** Tips travel as files, shared however their authors like; the ADI
+project holds nobody's tips on a service of its own (ADR-0263 d8). A collection that ships with ADI is
+reviewed as code is. A producer's name appears inside the shipped program only as a plain "see also", and
+only after that person was asked.
+
+**What is not settled here.** Where the Tip Zone sits in the window (its sheet comes first, ADR-0243 d1);
+the tip file's format; how a shared collection is gathered and checked; what an agent may learn from a
+tip without being told to.
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0254 d7; AGT-11 | tips are one more readable source of what the user likes (d6) |
+| ADR-0258 d18 | a tip is a file, as a preset is (d3) |
+| `docs/DEFERRED.md` | DF-W62 holds the goal |
+| `collab/README.md` | ADR 0264 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0265; DF-W63 |
+
+## ADR-0265 — After his own test: how far Stop Agent reaches, a new song with no returns, FX channels as decided, and a double-click that adds a track — `DECIDED` (2026-11-28) — **DIRECTOR'S WORD AFTER WORKING IN ADI HIMSELF ON 27 NOVEMBER; ANSWERS THE AGENT SEAT'S TWO QUESTIONS; ADDS TO ADR-0259 d1**
+
+**What this records.** On 27 November the director worked in ADI himself, on main after the ninth stack.
+What he found is registered as SC-433 to SC-445 and given to one session
+(`collab/prompts/2026-11-28-directors-test.md`). Four of his words are rulings and are recorded here, with
+his answers to the two questions the agent seat put to him about Stop Agent: "A a, B a".
+
+### Decisions
+
+1. **Stop Agent stops every hand that writes as an agent does (his A).** ADI's own agent, and any outside
+   program that makes its changes through agent changesets. Ordinary scripts and control surfaces keep
+   working under their own grants.
+2. **Stop Agent does not end a job the user started that has no agent in it (his B).** A render or an
+   export finishes and keeps its own Cancel. ADR-0259 d1 stands for a run an agent takes part in.
+3. **A new song has no return tracks.** His words: "i don't want them at all in the default preset, screen
+   should be clean", confirmed the next day. This departs from Live's own new Set, by his word (SC-437).
+4. **FX channels stay as decided.** Inside a group and at the top level, both (ADR-0245 d9). His words:
+   "keep as today more options usually more better". The rule that keeps them from drifting in heavy
+   songs is ADR-0245's, unchanged.
+5. **A double-click on the empty area under the tracks adds a track, an addition.** The first time it
+   asks which kind, a MIDI track, an audio track or an FX channel, and it remembers the answer, as ADI's
+   other remembered choices do. A setting changes it later (DF-W64).
+6. **Loop is as Live's, and he confirmed how it behaves:** the Loop switch plays the brace where it lies,
+   and Ctrl/Cmd+L moves the brace to what is selected. What was wrong is that playback started outside
+   the brace was pulled into it (SC-445).
+7. **The Info box is the one place for its text.** No tooltip repeats it (SC-433; narrows ADR-0203 d5's
+   tooltips). His words: "showing info in the info box is great but what is that".
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0259 d1; DF-C8 | Stop Agent's reach (d1, d2) |
+| ADR-0203 d5 | no tooltip carries the Info text (d7) |
+| ADR-0245 d9 | stands: a return inside a group or at the top level (d4) |
+| `docs/SANITY-CHECK.md` | SC-433 to SC-445 |
+| `docs/DEFERRED.md` | DF-W63 (a fade editor), DF-W64 (the double-click that adds a track) |
+| `collab/README.md` | ADR 0265 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0266; DF-W65 |
+
+## ADR-0266 — After his second test: the encoders, backups on a timer, a clip ends with its audio, an export does not stop the song, and the EQ on a track — `DECIDED` (2026-11-28) — **DIRECTOR'S FIVE ANSWERS OF 28 NOVEMBER; GRANTS THE TWO LIBRARIES OF PLAN EX1; ADDS TO ADR-0255 (e); CONFIRMS ADR-0212 AND ADR-0243 FOR THE EQ**
+
+**What this records.** On 28 November the director worked in ADI a second time, on macOS, and dictated
+what he found: SC-447 to SC-478, worked from `collab/prompts/2026-11-28-directors-test-2.md`. Win put five
+choices to him, two of them parked by the integrator and three from his own test. His reply: "A a, B a,
+C a, D a (and also give bouton to open in explorer.. ), E a."
+
+### Decisions
+
+1. **The two encoder libraries are taken in (his A).** libFLAC and LAME, pinned and built into ADI, for
+   Export to FLAC and MP3 (PLAN EX1 and EX-04, whose grant was his; SC-398).
+2. **Backups on a timer stay (his B).** A copy of a named project is made when it opens and every ten
+   minutes while it is open, beside the copy from the second Take Snapshot on that ADR-0255 (e) rules;
+   the newest ten are kept. An addition: ADI saves all the time, and someone who never takes a snapshot
+   would otherwise have no copy (SC-157).
+3. **A clip that does not loop stops at the end of its audio (his C).** As Live's. A looped clip can be
+   drawn out and repeats (SC-476, SC-448).
+4. **An export does not stop the song (his D).** Playback keeps running while ADI exports, an addition.
+   When the export is done ADI says so and names the file, with a button that shows it in Explorer or
+   Finder (SC-470). His condition, in his words: "pretty crazy it can export and also keep playing just
+   please make an sanity check this isn't crippling our daw since no daw i no of can do that". That check
+   is SC-479. What win read the same day: the export is a second engine that renders the saved project
+   on a worker, from one snapshot and with plug-ins of its own, so the playing engine is not touched, and
+   the acceptance walk proves the exported file equal to the live play. What is not yet proved is listed
+   in SC-479 and is checked before this is called safe.
+5. **The EQ on a track is Live's EQ Eight, laid out as Live's (his E).** His own EQ is not a second EQ
+   device on a track: it comes through the Mix View's built-in feature, with a window of its own that
+   opens from a track, as ADR-0212 and ADR-0243 rule. As a plug-in it loads on any track like any other.
+   The built-in devices' panels are settled from a sheet first (SC-455).
+
+### His corrections the same day, recorded with them
+
+6. **The take with parts cut was seen once.** "It only happened once, and I recorded a few other times
+   and it was just fine. So don't break yourself over this." One bounded attempt to reproduce it; one
+   thing holds either way, a take never loses audio silently (SC-447).
+7. **The right-click menus are checked against Live's.** "Please make a sanity check on this, because
+   also basic stuff from Ableton." Live's menus are read in Live itself, thirty places, and each gap
+   becomes a row (SC-478).
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0255 (e) | the timed copies stay beside the copy at Take Snapshot (d2) |
+| ADR-0212; ADR-0243 | stand: no second EQ device of his on a track (d5) |
+| PLAN EX1, EX-04 | the grant for libFLAC and LAME is given (d1) |
+| `docs/SANITY-CHECK.md` | SC-447 to SC-479; notes on SC-157, SC-347, SC-398 |
+| `collab/README.md` | ADR 0266 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0267 |
+
+## ADR-0267 — The built-in devices' look, the name EQ, one Auto Filter for lows and highs, and where a device's presets are found — `DECIDED` (2026-11-28) — **DIRECTOR'S WORD ON EIGHT SHEETS OF 28 NOVEMBER; ADDS TO ADR-0243, ADR-0261 AND ADR-0266 d5**
+
+**What this records.** In his second test the director found the built-in devices' panels poor (SC-454,
+SC-455). ADR-0243 settles a look from pictures before it is built, so win drew the devices on eight
+sheets the same day (`collab/window/design/proposals/devices-1` to `devices-8`), and he answered each.
+He also showed the sheets to his outside panel and brought its answers back; win sorted those against
+the code before recording anything.
+
+### Decisions
+
+1. **The devices' look is the third sheet's.** The first sheet laid seven devices out as Live lays its
+   own ("F a": agreed as the guide). He then brought pictures he liked better, and asked "chance we are
+   taking it to the gemini level desing ?". The third sheet is drawn to that level on ADI's own controls,
+   and his word for it is "agreed, draw the rest of the devices". What it fixes:
+   - a card shows the controls that are reached for, and an arrow opens the whole device;
+   - the main control is large, with its value inside it;
+   - the signal is drawn behind a curve, where a device has a curve;
+   - a short list of choices is a row of joined buttons, a long one a menu;
+   - every card has its meter;
+   - orange is the device's own controls and what is on, blue is a modulator and a picture of the signal,
+     and a band editor uses the band's colour.
+2. **Every control a device has stays.** The pictures he liked show a few controls for each device;
+   ADI's devices have many more (its Hybrid Reverb has thirty-one). The opened view holds all of them. A
+   sheet draws only what a device has today.
+3. **The other sheets.** Sheet 4 (EQ, Utility, Overdrive, Redux, Echo opened, Hybrid Reverb), 5
+   (Chorus-Ensemble, Phaser-Flanger, Shifter, Resonators, Vocoder), 6 (ADI-Shaper), 7 (OneShot and
+   Sampler) and 8 (Chord Comb and Color Cab) follow the third. His word for sheet 8: "looks perfect to
+   me". Still to draw: OneShot in its Slice mode, and the opened views of Phaser-Flanger, Shifter and
+   Vocoder. What is built from a sheet is shown to him against it.
+4. **The EQ device is named EQ.** His words: "for the EQ8 we can just call it EQ from now since its our
+   only one (except the more advanced build in the mixview.. )". It stays Live's eight-band equaliser,
+   laid out as Live's (ADR-0266 d5); only the name changes.
+5. **Multiband Dynamics keeps the strip across its top** where the two band edges are dragged ("G a").
+   An addition he asked for: Live gives two number boxes there.
+6. **One Auto Filter cuts the lows and the highs at once.** His words: "in Ableton autofitted i always
+   put two so i can control low and hi cutoff at the same time on 2 different parameters, can we make it
+   so our autofilter can handle this already with one instance ?". A choice "Low + High" beside the
+   filter's kinds, with a cutoff for each, each automated on its own. An addition (SC-480).
+7. **A device's presets are found at the device, and they are the Browser's.** Win asked whether presets
+   and templates live in ADI's Browser or in a browser inside the device. His answer: "In ADI's Browser
+   but have a button in the device to bring you to the browser in the relevant place, also shaper is a
+   heavy tool and so we might do want a floating \ in device browser .. or if we can think of a floating
+   preset browser leaving in all devices \ relating it in a very user friendly way into the existing
+   regular browser like you wanted but again if im in shaper and want now something for it i shouldn't go
+   look for preset in other places". So:
+   - **one store:** a preset is a file in the library, as ADR-0258 d18 rules, and the Browser shows it.
+     No device keeps a store of its own;
+   - **found at the device:** every device's card carries its preset's name and a way to open, at the
+     device, a floating list of that device's presets. Nobody leaves a device to look for its presets;
+   - **a button to the Browser:** from the card or from that list, one button shows the same place in
+     the Browser.
+
+   **Win's readings, his to strike.** The floating list is the floating search of ADR-0261, opened already
+   narrowed to that device, so there is one list to learn and not two. The card also has previous and
+   next. For a heavy device, ADI-Shaper first, the list has a part for whole presets and a part for the
+   shapes of the shaper that is open. Its sheet comes before it is built (ADR-0243 d1).
+8. **Three devices are measured against their models before more is drawn or built.** His panel said,
+   rightly, that ADI-Shaper, OneShot and Sampler do less than the tools they are measured against. His
+   word on ADI-Shaper: "it needs a browser, presets, and lots of templates , need to make sure it dident
+   miss any quality or ability". One list for each device, feature by feature (SC-481, grade A; SC-482;
+   SC-483). ADI's presets, shapes and templates are made for ADI; none of a model's own are taken.
+9. **Chord Comb and Color Cab keep their layout.** The small things missing are SC-484; what his panel
+   proposed beyond them waits for his ruling, one addition at a time (DF-W66).
+
+**What is not settled here.** The sheet of the floating preset list and of the card's preset row; what a
+template is beside a preset; which of ADI-Shaper's missing parts are built and in what order, which the
+list of SC-481 decides.
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0243 | the devices' panels are settled: sheets 3 to 8 (d1, d3) |
+| ADR-0266 d5 | the device is named EQ (d4) |
+| ADR-0261 | the floating search also opens from a device, narrowed to its presets (d7, win's reading) |
+| ADR-0258 d18 | stands: a preset is a file; no device keeps a store of its own (d7) |
+| `docs/SANITY-CHECK.md` | SC-454, SC-455, SC-480 to SC-484 |
+| `docs/DEFERRED.md` | DF-W66 |
+| `collab/window/design/README.md` | the devices' sheets are listed |
+| `collab/README.md` | ADR 0267 used |
+
+## ADR-0268 — Instruments built from the material at hand, a goal: what his panel proposed beyond Live, and the rules that already bind it — `DECIDED (direction)` (2026-11-28) — **DIRECTOR'S WORD ("I = A"); A GOAL, NOT NEAR WORK; ADDS TO ADR-0261 AND ADR-0264**
+
+**What this records.** While the devices' sheets were drawn (ADR-0267), the director's outside panel went
+past matching Live: make it much faster to turn sounds into instruments that can be played and edited.
+Its members did not agree on the order, and two of the facts they argued from were wrong. Win checked the
+facts, sorted the ideas, and asked whether to record them as a goal, like the Tip Zone (ADR-0264), with
+no seat starting them, or to leave them in the conversation. His answer: record them.
+
+### Decisions
+
+1. **A goal, not near work.** It waits behind the basics (ADR-0257) and behind the three lists of
+   ADR-0267 d8. No seat starts it, and nothing here is a promise of a feature.
+2. **Its first step is already in the plan.** A sample dropped on a MIDI track becomes an instrument that
+   plays it (SC-474). The step after it is a preview before anything is kept, then what Sampler lacks
+   (SC-483), then a kit made from separated stems. That order is the one the panel's members came
+   nearest to agreeing on.
+3. **What the goal holds.** Each is an idea to weigh when its turn comes, and none is decided:
+   - an instrument built from a folder of samples, a recording, a clip or stems, with the proposed
+     slices, keys and loop points shown before they are kept and a sign of how sure each one is;
+   - sounds found by what they measure, from an index kept on the user's own computer (the Browser's
+     filters by measured properties, ADR-0261, are its beginning);
+   - a check of a sample or a loop for clicks at the loop point, jumps in tuning, clipping and levels
+     that do not match, each fix heard on its own before it is taken;
+   - other playable forms of one sound (a kit of slices, a tuned instrument), and the recipe that made a
+     result saved with it, so one part can be made again without the rest;
+   - a quick way to keep, set aside or pass over each of many proposed sounds.
+4. **Rules that already bind it.** They are not new, and the panel's proposals are read under them:
+   - whatever an agent proposes is heard and then applied or dropped by the user, and applying is one
+     step of Undo (ADR-0261 d7);
+   - one request may carry up to 6000 operations (ADR-0203 d20). A member of the panel argued from a
+     limit of 256; the record and the code say 6000, so large changes are not split for that reason;
+   - a change that was prepared against an older state of the project is refused, never quietly remade;
+   - analysis done by ordinary signal processing is recorded as that, and only a model's work is
+     recorded as a model's;
+   - lining up the phase of layers is offered, with the correlation shown, and never promised;
+   - the stem separator runs on the user's computer, away from the playing engine; ADI makes no audio
+     with a service of its own and holds nobody's files (ADR-0263 d8);
+   - nothing the user made or was given is kept or deleted unless the user asks.
+5. **The Undo History already has branches** as an addition to Live's (they are shown in its list). The
+   panel's "branching for variants" is read against what exists before anything is added to it.
+
+**What is not settled here.** How a sample's root key is found, since no pitch tracker is chosen, so that
+is not promised; whether starting playback makes an open proposal stale, which is not tested; what
+becomes of proposed sounds nobody kept; the director's idea of generating into several hundred channels,
+which has no entry of its own; where any of this sits in the window (its sheet first, ADR-0243 d1).
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0261 | the filters by measured properties are named as the beginning of d3's second idea |
+| ADR-0264 | a second goal recorded in the same way; neither is near work |
+| ADR-0203 d20 | stands: 6000 operations for one request (d4) |
+| `docs/SANITY-CHECK.md` | SC-474 and SC-483 are the goal's first steps and stay in their queues |
+| `collab/README.md` | ADR 0268 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0269 |

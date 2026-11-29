@@ -32,8 +32,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -44,6 +46,17 @@ namespace adi::engine {
 /// ADR-0054's floor in samples: sessionRate / 500, at least 1.
 [[nodiscard]] std::int32_t automationInterval(double sampleRate) noexcept;
 
+/// Copied from a resolved host descriptor before publication. A stepped
+/// menu with an unknown count holds values without snapping to a lattice.
+struct DeviceParameterSteps {
+    bool stepped = false;
+    std::int32_t count = 0;
+};
+using DeviceAutomationSteps = std::function<std::optional<DeviceParameterSteps>(
+    std::int64_t device, std::uint32_t parameter)>;
+enum class DeviceActivatorTarget { Available, WaitingForPlugin, Unsupported };
+using DeviceActivatorResolver = std::function<DeviceActivatorTarget(std::int64_t device)>;
+
 /// One device's lanes, emitted as ParamValue events addressed to its node.
 class DeviceAutomation final : public EventSource {
 public:
@@ -51,7 +64,13 @@ public:
         : transport_(transport), interval_(interval > 0 ? interval : 1) {}
 
     /// Message thread, before the graph that plays it is published.
-    void add(const AutomationLaneProgram& lane, std::uint32_t paramId);
+    void add(const AutomationLaneProgram& lane, std::uint32_t paramId, DeviceParameterSteps steps = {});
+    void addActivator(const AutomationLaneProgram& lane) noexcept { activator_ = &lane; }
+    bool selectBypassForBlock(bool manualBypass, std::int32_t arrival) noexcept override;
+    /// Audio observation for this binding. Empty until a graph renders it.
+    [[nodiscard]] std::optional<bool> playingEnabled() const noexcept;
+    /// Last normalized value accepted by the graph's event list for this lane.
+    [[nodiscard]] std::optional<double> playingValue(std::int64_t laneId) const noexcept;
 
     void emit(EventList& out, std::int32_t frames) noexcept override;
     void emitAtInput(EventList& out, std::int32_t frames, std::int32_t arrival) noexcept override;
@@ -65,6 +84,8 @@ private:
     struct Lane {
         const AutomationLaneProgram* program = nullptr;
         std::uint32_t paramId = 0;
+        DeviceParameterSteps steps;
+        std::atomic<double>* playing = nullptr;
         double last = 0.0;       ///< audio thread
         bool sent = false;       ///< audio thread: nothing sent yet, so the first value goes (the chase)
     };
@@ -74,7 +95,11 @@ private:
     const Transport& transport_;
     std::int32_t interval_;
     std::vector<Lane> lanes_;
+    const AutomationLaneProgram* activator_ = nullptr;
+    bool bypassForBlock_ = false;
+    std::atomic<int> playingEnabled_{-1};
     std::atomic<std::uint64_t> dropped_{0};
+    std::map<std::int64_t, std::atomic<double>> playingValues_; ///< owner lookup, audio writes stable slots
 };
 
 /// One compiled program's device lanes, bound per device. Immutable once built;
@@ -86,13 +111,17 @@ struct DeviceAutomationBinding {
     /// a change to that parameter would override (ADR-0162).
     std::map<std::pair<std::int64_t, std::string>, std::int64_t> laneFor;
     std::vector<std::string> problems;
+    std::vector<std::string> waitingForPlugins;
 };
 
 /// Bind a program's device lanes. A lane in `overridden` is known but not
 /// bound. Named, never dropped: a lane that is not normalized, a param_ref that
 /// is not a plug-in parameter id, and a second lane for one parameter.
+/// Resolvers run only on the owner. An empty parameter result keeps a lane
+/// without sending its events. A placeholder Activator waits for its plug-in.
 [[nodiscard]] std::shared_ptr<DeviceAutomationBinding> bindDeviceAutomation(
     std::shared_ptr<const AutomationProgram> program, const std::set<std::int64_t>& overridden,
-    const Transport& transport, double sampleRate);
+    const Transport& transport, double sampleRate, const DeviceAutomationSteps& steps = {},
+    const DeviceActivatorResolver& activatorTarget = {});
 
 }  // namespace adi::engine

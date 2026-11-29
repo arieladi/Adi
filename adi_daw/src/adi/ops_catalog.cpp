@@ -16,6 +16,11 @@
 
 #include "adi/split_pan_ops.hpp"
 #include "adi/device_key_routes.hpp"
+#include "adi/clip_commands.hpp"
+#include "adi/engine/launch_ops.hpp"
+#include "adi/engine/timeline_clip_sql.hpp"
+#include "adi/session_ops.hpp"
+#include "adi/session_performance_capture.hpp"
 #include "adi/clip_image.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/clip_edit_ops.hpp"
@@ -41,6 +46,7 @@
 #include "adi/track_recording.hpp"
 #include "adi/return_send_tap.hpp"
 #include "adi/clip_property_ops.hpp"
+#include "adi/pitch_edit_store.hpp"
 #include "adi/summing_flavors.hpp"
 #include "adi/track_image.hpp"
 #include "adi/tuning_ops.hpp"
@@ -51,6 +57,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <set>
 #include <optional>
@@ -133,6 +140,8 @@ constexpr ScalarSpec kScalars[] = {
      FieldType::Bool, EngineImpact::Snapshot, false},
     {"clip.setGain", "Set a clip's gain", "clips", "id", "gain_db", "gain",
      FieldType::Real, EngineImpact::Snapshot, true},
+    {"audioClip.setTranspose", "Set an audio clip's pitch", "audio_clips", "clip_id", "transpose_semis", "semitones",
+     FieldType::Real, EngineImpact::Snapshot, true},
     {"clip.setColor", "Recolour a clip", "clips", "id", "color", "color",
      FieldType::Int, EngineImpact::None, false},
 
@@ -208,6 +217,10 @@ bool scalarApply(OpContext& c, const Payload& p, std::string& err) {
                 if (track.executeStep() && otherMainOutput(c.db, track.getColumn(0).getInt64(), id))
                     throw std::runtime_error("track already has an enabled main output");
             }
+        }
+        if constexpr (std::string_view(S.op) == "audioClip.setTranspose") {
+            if (!c.replay && !(std::abs(p.at("semitones").get<double>()) <= 48.))
+                throw std::runtime_error("clip pitch must be between -48 and 48 semitones");
         }
         SQLite::Statement st(c.db, std::string("UPDATE ") + S.table + " SET " + S.col +
                                        " = ? WHERE " + S.idCol + " = ?");
@@ -421,9 +434,7 @@ bool trackRoleInverse(OpContext& c,const Payload& p,Payload& inverse,std::string
 }
 
 std::int64_t newTrackMonitorMode(const Payload& p) {
-    const auto& kind=p.at("kind").get_ref<const std::string&>();
-    if (kind == "audio") return kNewAudioTrackMonitorMode;
-    return kind == "midi" || kind == "instrument" ? 2 : 0;
+    return initialTrackMonitorMode(p.at("kind").get_ref<const std::string&>());
 }
 std::int64_t trackCreationMonitorMode(const OpContext& context,const Payload& p) {
     if (!context.replay) return newTrackMonitorMode(p);
@@ -579,6 +590,13 @@ bool clipCreateInverse(OpContext&, const Payload& p, Payload& inv, std::string& 
 bool clipDeleteApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         auto image=clip_edit::captureDeleted(c,detail::signedInteger(p.at("id")));
+        if (const auto slot = image.find("session_slot"); slot != image.end()) {
+            if (image.contains("session_launch"))
+                (void)detail::eraseRowKey(c.db, "clip_launch", {{"clip_id", p.at("id")}});
+            const Payload key{{"track_id", slot->at("track_id")}, {"scene_id", slot->at("scene_id")}};
+            (*slot)["clip_id"] = nullptr;
+            detail::updateRowKey(c.db, "clip_slots", *slot, key);
+        }
         edit::RowEdits deletion(c.db);clip_edit::deleteImage(deletion,image);
         return edit::applyRows(c,{{"changes",deletion.changes()}},err);
     } catch (const std::exception& e) { err = e.what(); return false; }
@@ -626,24 +644,23 @@ Payload captureClipPlacement(SQLite::Database& db, std::int64_t id) {
     if (!st.executeStep()) throw std::runtime_error("no such clip");
     return detail::captureQueryRow(st);
 }
-bool legacyClipPlacement(const OpContext& c) {
-    if (!c.replay) return false;
-    if (!c.replay->hasInverse || c.replay->asInverse) return true;
+std::optional<Payload> replayedClipPlacement(const OpContext& c) {
+    if (!c.replay || !c.replay->hasInverse || c.replay->asInverse) return std::nullopt;
     std::string error;
-    const auto inverse = decodeFromLog(c.replay->inverse, error);
+    auto inverse = decodeFromLog(c.replay->inverse, error);
     if (!inverse) throw std::runtime_error("cannot decode clip placement inverse: " + error);
-    return !inverse->contains("_placement");
+    return inverse;
 }
-// A resize journalled before fades were clamped recorded a placement image
-// without fade columns, so its Undo could not restore them. Its Redo keeps the
-// row effects that build recorded, as the legacy placement guard above does.
-bool placementClampsFades(const OpContext& c) {
-    if (!c.replay) return true;
-    std::string error;
-    const auto inverse = decodeFromLog(c.replay->inverse, error);
-    if (!inverse) throw std::runtime_error("cannot decode clip placement inverse: " + error);
-    const auto placement = inverse->find("_placement");
-    return placement != inverse->end() && placement->is_object() && placement->contains("fade_in_ticks");
+std::optional<std::int64_t> captureResizeEnd(OpContext& c, const Payload& request, const Payload& before,
+                                             const edit::TimeMap& time) {
+    const bool linear = before.at("time_base") == 1;
+    const auto start = detail::signedInteger(request.at("pos"));
+    const auto position = detail::signedInteger(before.at(linear ? "pos_ns" : "pos_ticks"));
+    if (start != (linear ? time.ticks(position) : position)) return std::nullopt;
+    const auto limit = clip_edit::audioResizeLimit(c.store, detail::signedInteger(request.at("id")), time);
+    if (!limit) return std::nullopt;
+    const auto end = edit::addTime(start, detail::signedInteger(request.at("length")));
+    return std::min(linear ? time.nanos(end) : end, limit->value);
 }
 bool clipPlacementApply(OpContext& c, const Payload& p, std::string& err, bool move) {
     try {
@@ -667,7 +684,8 @@ bool clipPlacementApply(OpContext& c, const Payload& p, std::string& err, bool m
             if (laneOwner.executeStep())
                 throw std::runtime_error("detach a take-lane clip before moving it to another track");
         }
-        if (legacyClipPlacement(c)) {
+        const auto recorded = replayedClipPlacement(c);
+        if (c.replay && (!recorded || !recorded->contains("_placement"))) {
             // Old logs deliberately reproduce the row effects they recorded.
             values["pos_ticks"] = start;
             values[move ? "track_id" : "length_ticks"] = p.at(move ? "track" : "length");
@@ -677,8 +695,8 @@ bool clipPlacementApply(OpContext& c, const Payload& p, std::string& err, bool m
         const auto before = captureClipPlacement(c.db, id);
         const bool linear = before.at("time_base") == 1;
         std::optional<edit::TimeMap> time;
-        if (linear) time.emplace(c.db);
-        const auto position = time ? time->nanos(start) : start;
+        if (linear || (!move && !c.replay)) time.emplace(c.db);
+        auto position = linear ? time->nanos(start) : start;
         const auto* lengthKey = linear ? "length_ns" : "length_ticks";
         values[linear ? "pos_ns" : "pos_ticks"] = position;
         if (move) {
@@ -689,12 +707,21 @@ bool clipPlacementApply(OpContext& c, const Payload& p, std::string& err, bool m
         } else {
             const auto ticks = detail::signedInteger(p.at("length"));
             if (ticks < 0) throw std::runtime_error("clip length must be nonnegative");
-            const auto end = edit::addTime(start, ticks);
-            values[lengthKey] = time ? time->nanos(end) - position : ticks;
-            if (placementClampsFades(c)) {
-                // Fades are stored in ticks. Fit both inside the new visible
-                // span, measured as the Warp freeze and end resize measure it.
-                const auto span = time ? time->ticks(time->nanos(end)) - time->ticks(position) : ticks;
+            const auto endTick = edit::addTime(start, ticks);
+            auto end = linear ? time->nanos(endTick) : endTick;
+            std::optional<std::int64_t> capturedEnd;
+            if (!c.replay) capturedEnd = captureResizeEnd(c, p, before, *time);
+            else if (recorded->contains("_resize_end")) capturedEnd = detail::signedInteger(recorded->at("_resize_end"));
+            if (capturedEnd) {
+                // Keep the precise start of a linear clip while its right edge moves.
+                position = detail::signedInteger(before.at(linear ? "pos_ns" : "pos_ticks"));
+                values[linear ? "pos_ns" : "pos_ticks"] = position;
+                end = std::max(position, *capturedEnd);
+            }
+            values[lengthKey] = end - position;
+            // A legacy inverse without the fade columns cannot restore them on Undo.
+            if (!recorded || recorded->at("_placement").contains("fade_in_ticks")) {
+                const auto span = linear ? time->ticks(end) - time->ticks(position) : end - position;
                 if (span < 0) throw std::runtime_error("clip resize has an invalid musical span");
                 for (const char* fade : {"fade_in_ticks", "fade_out_ticks"}) {
                     const auto value = detail::signedInteger(before.at(fade));
@@ -720,6 +747,15 @@ bool clipPlacementInverse(OpContext& c, const Payload& p, Payload& inv, std::str
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
+bool clipResizeInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
+    if (!clipPlacementInverse(c, p, inv, err)) return false;
+    try {
+        // Redo uses the exact new endpoint even if the source goes offline later.
+        if (const auto end = captureResizeEnd(c, p, inv.at("_placement"), edit::TimeMap(c.db)))
+            inv["_resize_end"] = *end;
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
 
 // The five historical note entry points delegate to the checked full-stride
 // note-diff kernel. Their descriptor names and inverse pairs below remain stable
@@ -727,8 +763,76 @@ bool clipPlacementInverse(OpContext& c, const Payload& p, Payload& inv, std::str
 
 // --- tempo and signature ------------------------------------------------------
 
+// A musical Arrangement start follows the tempo map, while Warp-off material
+// retains its authored duration. The source window can extend beyond a trim.
+Payload captureUnwarpedTempoLengths(SQLite::Database& db, const Payload& p, bool insert) {
+    SQLite::Statement clips(db, "SELECT c.id,c.pos_ticks,c.length_ticks FROM clips c "
+        "JOIN audio_clips a ON a.clip_id=c.id "
+        "WHERE c.time_base=0 AND c.loop_enabled=0 AND a.warp_enabled=0 "
+        "AND c.pos_ticks>=0 AND c.length_ticks>0" + engine::excludeSlotClips(db, "c.id") + " ORDER BY c.id");
+    Payload lengths = Payload::array();
+    if (!clips.executeStep()) return lengths;
+
+    engine::TempoMap before, after;
+    const auto position = detail::signedInteger(p.at("pos"));
+    SQLite::Statement points(db, "SELECT pos_ticks,bpm,curve FROM tempo_map ORDER BY pos_ticks,id");
+    while (points.executeStep()) {
+        const engine::TempoEvent event{points.getColumn(0).getInt64(),points.getColumn(1).getDouble(),
+                                       points.getColumn(2).getInt()};
+        before.events.push_back(event);
+        if (event.posTicks != position) after.events.push_back(event);
+    }
+    if (insert) {
+        const auto at = std::ranges::lower_bound(after.events, position, {}, &engine::TempoEvent::posTicks);
+        after.events.insert(at, engine::TempoEvent{position, p.at("bpm").get<double>(), p.value("curve", 0)});
+    }
+    for (auto* map : {&before, &after})
+        if (map->events.empty() || map->events.front().posTicks > 0)
+            map->events.insert(map->events.begin(), {0,120,0});
+
+    do {
+        const auto start = clips.getColumn(1).getInt64();
+        const auto oldLength = clips.getColumn(2).getInt64();
+        const double duration = before.ticksToSeconds(edit::addTime(start, oldLength)) - before.ticksToSeconds(start);
+        const double target = after.ticksToSeconds(start) + duration;
+        if (!std::isfinite(target)) throw std::runtime_error("unwarped clip duration exceeds the tempo map");
+        auto end = after.secondsToTicks(target);
+        if (end < std::numeric_limits<std::int64_t>::max() &&
+            target - after.ticksToSeconds(end) > after.ticksToSeconds(end + 1) - target)
+            ++end;
+        const auto newLength = std::max<std::int64_t>(1, end - start);
+        if (newLength != oldLength)
+            lengths.push_back({{"id", clips.getColumn(0).getInt64()}, {"before", oldLength}, {"after", newLength}});
+    } while (clips.executeStep());
+    return lengths;
+}
+
+Payload unwarpedTempoLengths(OpContext& c, const Payload& p, bool insert) {
+    if (!c.replay) return captureUnwarpedTempoLengths(c.db, p, insert);
+    if (c.replay->asInverse) return p.value("_unwarpedLengths", Payload::array());
+    if (!c.replay->hasInverse) return Payload::array();
+    std::string error;
+    const auto inverse = decodeFromLog(c.replay->inverse, error);
+    if (!inverse) throw std::runtime_error("cannot decode recorded tempo inverse: " + error);
+    // A historical tempo op did not change any clip rows.
+    return inverse->value("_unwarpedLengths", Payload::array());
+}
+
+void applyUnwarpedTempoLengths(OpContext& c, const Payload& lengths) {
+    if (lengths.empty()) return;
+    const char* key = c.replay && c.replay->asInverse ? "before" : "after";
+    SQLite::Statement update(c.db, "UPDATE clips SET length_ticks=? WHERE id=?");
+    for (const auto& length : lengths) {
+        update.bind(1, detail::signedInteger(length.at(key)));
+        update.bind(2, detail::signedInteger(length.at("id")));
+        if (update.exec() != 1) throw std::runtime_error("unwarped clip is missing from tempo edit");
+        update.reset();
+    }
+}
+
 bool tempoInsertApply(OpContext& c, const Payload& p, std::string& err) {
     try {
+        const auto unwarped = unwarpedTempoLengths(c, p, true);
         const bool explicitId = p.contains("id");
         const bool explicitTension = p.contains("tension");
         std::string columns = "pos_ticks,bpm,curve", slots = "?,?,?";
@@ -742,20 +846,25 @@ bool tempoInsertApply(OpContext& c, const Payload& p, std::string& err) {
         if (explicitId) st.bind(++parameter, p.at("id").get<std::int64_t>());
         if (explicitTension) st.bind(++parameter, p.at("tension").get<double>());
         st.exec();
+        applyUnwarpedTempoLengths(c, unwarped);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
-bool tempoInsertInverse(OpContext&, const Payload& p, Payload& inv, std::string& err) {
-    if (!p.contains("pos")) { err = "tempo event needs a position"; return false; }
-    inv = Payload::object();
-    inv["pos"] = p.at("pos");
-    return true;
+bool tempoInsertInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
+    try {
+        inv = {{"pos", p.at("pos")}};
+        if (auto unwarped = captureUnwarpedTempoLengths(c.db, p, true); !unwarped.empty())
+            inv["_unwarpedLengths"] = std::move(unwarped);
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
 }
 bool tempoRemoveApply(OpContext& c, const Payload& p, std::string& err) {
     try {
+        const auto unwarped = unwarpedTempoLengths(c, p, false);
         SQLite::Statement st(c.db, "DELETE FROM tempo_map WHERE pos_ticks = ?");
         st.bind(1, p.at("pos").get<std::int64_t>());
         if (st.exec() == 0) { err = "no tempo event at that position"; return false; }
+        applyUnwarpedTempoLengths(c, unwarped);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -770,6 +879,8 @@ bool tempoRemoveInverse(OpContext& c, const Payload& p, Payload& inv, std::strin
         inv["curve"] = st.getColumn(1).getInt64();
         inv["id"] = st.getColumn(2).getInt64();
         inv["tension"] = st.getColumn(3).getDouble();
+        if (auto unwarped = captureUnwarpedTempoLengths(c.db, p, false); !unwarped.empty())
+            inv["_unwarpedLengths"] = std::move(unwarped);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -827,6 +938,19 @@ std::optional<Payload> recordedRoutingInverse(const OpContext& c, std::string_vi
 
 bool routingConnectApply(OpContext& c, const Payload& p, std::string& err) {
     try {
+        const bool midiOutput = p.contains("midiPort") || p.contains("midiChannel");
+        if (midiOutput) {
+            if (p.at("kind") != "main" || p.at("srcKind") != "track" || p.at("dstKind") != "hw_out" ||
+                p.at("dst") != 0 || p.contains("row"))
+                throw std::runtime_error("a MIDI hardware output needs a track-to-hardware route");
+            const auto port = p.at("midiPort").get<std::string>();
+            const auto channel = detail::signedInteger(p.at("midiChannel"));
+            if (!port.starts_with("out:") || port.size() <= 4 || port.size() > 4096 || channel < 1 || channel > 16)
+                throw std::runtime_error("a MIDI output needs a port and a channel from 1 to 16");
+            SQLite::Statement track(c.db, "SELECT 1 FROM tracks WHERE id=? AND kind IN ('midi','instrument')");
+            track.bind(1, p.at("src").get<std::int64_t>());
+            if (!track.executeStep()) throw std::runtime_error("track cannot route MIDI to hardware");
+        }
         const bool newTrackMain = !c.replay && p.at("kind") == "main" &&
                                   p.at("srcKind") == "track" && p.at("dstKind") == "track";
         if (!c.replay && p.at("kind") == "send" && p.at("srcKind") == "track")
@@ -885,8 +1009,8 @@ bool routingConnectApply(OpContext& c, const Payload& p, std::string& err) {
             if(const auto choice=explicitReturnSendTap(c.db,p.at("dst").get<std::int64_t>()))pre=*choice;
 
         SQLite::Statement st(c.db,
-            "INSERT INTO routing(id, src_kind, src_id, dst_kind, dst_id, kind, pre_fader) "
-            "VALUES (?,?,?,?,?,?,?)");
+            "INSERT INTO routing(id, src_kind, src_id, dst_kind, dst_id, kind, pre_fader, channel_map) "
+            "VALUES (?,?,?,?,?,?,?,?)");
         st.bind(1, p.at("id").get<std::int64_t>());
         st.bind(2, p.at("srcKind").get<std::string>());
         st.bind(3, p.at("src").get<std::int64_t>());
@@ -894,6 +1018,12 @@ bool routingConnectApply(OpContext& c, const Payload& p, std::string& err) {
         st.bind(5, p.at("dst").get<std::int64_t>());
         st.bind(6, p.at("kind").get<std::string>());
         st.bind(7,pre?1:0);
+        if (midiOutput) {
+            const auto mapping = encodePayload({{"midiPort", p.at("midiPort")}, {"midiChannel", p.at("midiChannel")}});
+            st.bind(8, mapping.data(), static_cast<int>(mapping.size()));
+        } else {
+            st.bind(8);
+        }
         st.exec();
         if(p.at("kind")=="sidechain" && p.at("dstKind")=="device")
             writeRoutingKeyTap(c.db,p.at("id").get<std::int64_t>(),p.value("keyTap",Payload{}));
@@ -1079,6 +1209,27 @@ bool transportSetting(OpContext& c,const Payload& p,std::string& error,bool loop
         set.bind(1,loop?"transport.loop":"transport.metronome");set.bind(2,value.dump());set.exec();return true;
     }catch(const std::exception& e){error=e.what();return false;}
 }
+bool transportMetronomeOptions(OpContext &c, const Payload &p, std::string &error) {
+    if (p.empty()) {
+        error = "Choose a metronome option to change";
+        return false;
+    }
+    const auto options = readTransportSettings(c.store).metronomeOptions;
+    const auto sound = p.value("sound", static_cast<std::int64_t>(options.sound));
+    if (sound < 0 || sound > static_cast<std::int64_t>(MetronomeSound::Bell)) {
+        error = "Choose a supported metronome sound";
+        return false;
+    }
+    const Payload value{{"recordingOnly", p.value("recordingOnly", options.recordingOnly)},
+                        {"eighthNotes", p.value("eighthNotes", options.eighthNotes)},
+                        {"sound", sound}};
+    SQLite::Statement set(
+        c.store.db(),
+        "INSERT OR REPLACE INTO session_state(key,value) VALUES('transport.metronomeOptions',?)");
+    set.bind(1, value.dump());
+    set.exec();
+    return true;
+}
 bool transportCountIn(OpContext &c, const Payload &p, std::string &error) {
     const auto bars = p.at("bars").get<std::int64_t>();
     if (bars != 0 && bars != 1 && bars != 2 && bars != 4) {
@@ -1111,6 +1262,26 @@ bool transportSongStart(OpContext &c, const Payload &p, std::string &error) {
         c.store.db(),
         "INSERT OR REPLACE INTO session_state(key,value) VALUES('transport.songStart',?)");
     set.bind(1, p.at("start").dump());
+    set.exec();
+    return true;
+}
+bool transportLaunchQuantization(OpContext& c, const Payload& p, std::string& error) {
+    const auto& code = p.at("code");
+    if (!code.is_number_integer() || code < 0 ||
+        code > static_cast<std::int32_t>(LaunchQuantization::ThirtySecond)) {
+        error = "launch quantization needs a code between 0 and 13";
+        return false;
+    }
+    SQLite::Statement set(c.db,
+        "INSERT OR REPLACE INTO session_state(key,value) VALUES('transport.launchQuantization',?)");
+    set.bind(1, code.dump());
+    set.exec();
+    return true;
+}
+bool sessionFollowActions(OpContext& c, const Payload& p, std::string&) {
+    SQLite::Statement set(c.db, "INSERT OR REPLACE INTO session_state(key,value) "
+                                "VALUES('session.followActionsEnabled',?)");
+    set.bind(1, p.at("on").dump());
     set.exec();
     return true;
 }
@@ -1201,7 +1372,9 @@ constexpr Field kFRouting[] = {
      "main: the output; send: to a return; sidechain: a key; vca; cue", kRoutingKinds},
     {"row", FieldType::Object, false, "a captured row, as undo restores it"},
     {"sendTapRow", FieldType::Object, false, "a captured individual send tap restored by undo"},
-    {"keyTap", FieldType::Text, false, "device key source tap: pre_fx, post_fx or post_mixer"}};
+    {"keyTap", FieldType::Text, false, "device key source tap: pre_fx, post_fx or post_mixer"},
+    {"midiPort", FieldType::Text, false, "MIDI output identifier from Settings"},
+    {"midiChannel", FieldType::Int, false, "MIDI hardware output channel, 1 through 16"}};
 constexpr Field kFChainCreate[] = {{"id", FieldType::Int, true},
                                    {"track", FieldType::Int, false},
                                    {"device", FieldType::Int, false},
@@ -1281,7 +1454,11 @@ constexpr Field kFRemarkResolve[] = {{"id", FieldType::Int, true},
                                      {"resolved", FieldType::Bool, true}};
 constexpr Field kFTransportSeek[] = {{"pos", FieldType::Int, true}};
 constexpr Field kFTransportFlag[] = {{"on", FieldType::Bool, true}};
+constexpr Field kFMetronomeOptions[] = {{"recordingOnly", FieldType::Bool, false},
+                                        {"eighthNotes", FieldType::Bool, false},
+                                        {"sound", FieldType::Int, false}};
 constexpr Field kFTransportCountIn[] = {{"bars", FieldType::Int, true}};
+constexpr Field kFTransportQuantization[] = {{"code", FieldType::Int, true}};
 constexpr Field kFTransportPunch[] = {{"in", FieldType::Bool, true}, {"out", FieldType::Bool, true}};
 constexpr Field kFTransportSongStart[] = {{"on", FieldType::Bool, true},
                                           {"start", FieldType::Int, false}};
@@ -2292,7 +2469,7 @@ const OpDescriptor kHandWritten[] = {
     {"clip.move", "Move a clip in time, and optionally to another track", Scope::Edit, EngineImpact::Snapshot,
      kFClipMove, false, false, clipMoveApply, clipPlacementInverse, ""},
     {"clip.resize", "Change a clip's start and length", Scope::Edit, EngineImpact::Snapshot, kFClipResize,
-     false, false, clipResizeApply, clipPlacementInverse, ""},
+     false, false, clipResizeApply, clipResizeInverse, ""},
 
     {"note.insert", "Add a note to a clip", Scope::Edit, EngineImpact::Snapshot, kFNoteFull, false, false,
      notes::noteInsertApply, notes::noteInsertInverse, "note.delete"},
@@ -2378,6 +2555,8 @@ const OpDescriptor kHandWritten[] = {
      kFCueTrack,false,true,cueTrackApply,nullptr,""},
     {"cue.setReference", "Select and audition the exclusive reference", Scope::Transport, EngineImpact::GraphRebuild,
      kFCueReference,false,true,cueReferenceApply,nullptr,""},
+    {"mixer.setMainOutput", "Select the stereo Main Out pair", Scope::Transport, EngineImpact::Snapshot,
+     kFCueFirst,false,true,mainOutputApply,nullptr,""},
     {"mixer.setSoloInPlace", "Keep a soloed track's returns audible", Scope::Transport, EngineImpact::GraphRebuild,
      kFTransportFlag,false,true,soloInPlaceApply,nullptr,""},
 
@@ -2398,6 +2577,10 @@ const OpDescriptor kHandWritten[] = {
      kFTransportLoop, false, true, transportLoop, nullptr, ""},
     {"transport.setCountIn", "Set the recording count-in", Scope::Transport, EngineImpact::Snapshot,
      kFTransportCountIn, false, true, transportCountIn, nullptr, ""},
+    {"transport.setLaunchQuantization", "Set Global Quantization", Scope::Transport, EngineImpact::Snapshot,
+     kFTransportQuantization, false, true, transportLaunchQuantization, nullptr, ""},
+    {"session.setFollowActionsEnabled", "Enable Session Follow Actions", Scope::Session, EngineImpact::Snapshot,
+     kFTransportFlag, false, true, sessionFollowActions, nullptr, ""},
     {"transport.setPunch", "Set the recording punch points", Scope::Transport, EngineImpact::Snapshot,
      kFTransportPunch, false, true, transportPunch, nullptr, ""},
     {"transport.setSongStart", "Set or clear the song start", Scope::Transport, EngineImpact::Snapshot,
@@ -2408,6 +2591,8 @@ const OpDescriptor kHandWritten[] = {
     {"transport.setMetronome", "Toggle the metronome", Scope::Transport,
      EngineImpact::Snapshot, kFTransportFlag, false, true,
      transportMetronome, nullptr, ""},
+    {"transport.setMetronomeOptions", "Set how the metronome clicks", Scope::Transport, EngineImpact::Snapshot,
+     kFMetronomeOptions, false, true, transportMetronomeOptions, nullptr, ""},
 };
 
 }  // namespace
@@ -2426,12 +2611,19 @@ std::span<const OpDescriptor> builtinOps() {
         appendScalars(v, std::make_index_sequence<kScalarCount>{});
         const auto split=splitPanOps();v.insert(v.end(),split.begin(),split.end());
         const auto editing=clipEditOps();v.insert(v.end(),editing.begin(),editing.end());
+        const auto pitchEdits=pitchEditStoreOps();v.insert(v.end(),pitchEdits.begin(),pitchEdits.end());
         const auto takeLanes=takeLaneOps();v.insert(v.end(),takeLanes.begin(),takeLanes.end());
         const auto builtins=builtinReferenceOps();v.insert(v.end(),builtins.begin(),builtins.end());
         const auto recording=trackRecordingOps();
         v.insert(v.end(),recording.begin(),recording.end());
         const auto taps=returnSendTapOps();v.insert(v.end(),taps.begin(),taps.end());
         const auto keys=deviceKeyRouteOps();v.insert(v.end(),keys.begin(),keys.end());
+        const auto launch = engine::launchOperationDescriptors();
+        v.insert(v.end(), launch.begin(), launch.end());
+        const auto session = sessionEditOps();
+        v.insert(v.end(), session.begin(), session.end());
+        const auto performance = sessionPerformanceOps();
+        v.insert(v.end(), performance.begin(), performance.end());
         const auto automation = automation::descriptors();
         v.insert(v.end(), automation.begin(), automation.end());
         const auto lanes = automation::laneDescriptors();

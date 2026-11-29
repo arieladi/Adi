@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/render/freeze_capture.hpp"
 #include "adi/engine/timeline_clips.hpp"
+#include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/freeze_fingerprint.hpp"
 #include "adi/freeze_groups.hpp"
@@ -98,7 +99,8 @@ void backup(Store &source, const fs::path &path, const std::set<std::int64_t> &s
     SQLite::Statement unrelated(copy, "SELECT id FROM tracks WHERE frozen=0 "
                                        "AND id NOT IN (SELECT id FROM freeze_tracks)");
     SQLite::Statement mute(copy, "UPDATE clips SET muted=1 WHERE track_id=? "
-                                  "AND kind='audio' AND lane_id IS NULL AND muted=0");
+                                  "AND kind='audio' AND lane_id IS NULL AND muted=0" +
+                                  engine::excludeSlotClips(copy, "clips.id"));
     while (unrelated.executeStep()) {
         const auto id=unrelated.getColumn(0).getInt64();
         if (inactive.contains(id))
@@ -108,19 +110,27 @@ void backup(Store &source, const fs::path &path, const std::set<std::int64_t> &s
         mute.reset();
     }
     const auto folder = media::projectFolder(source);
-    SQLite::Statement files(copy,
-                            "SELECT id,rel_path,abs_path_hint FROM media_files WHERE rel_path IS NOT NULL");
+    SQLite::Statement files(copy, "SELECT id,rel_path,abs_path_hint,orig_name,hash_blake3 "
+                                  "FROM media_files WHERE rel_path IS NOT NULL");
     while (files.executeStep()) {
-        const auto original = folder / media::pathFromUtf8(files.getColumn(1).getString());
-        // Keep the source project's fallback, rather than rebasing relative
-        // media against the private backup's staging directory.
-        std::error_code inspection;
-        const auto chosen = fs::exists(original, inspection) || files.getColumn(2).isNull()
-                                ? original
-                                : media::pathFromUtf8(files.getColumn(2).getString());
+        const auto id = files.getColumn(0).getInt64();
+        const auto relative = media::pathFromUtf8(files.getColumn(1).getString());
+        const auto original = folder / relative;
+        // Resolve both paths against the source project before pinning the file
+        // in the private backup.
+        auto chosen = original;
+        if (!files.getColumn(2).isNull()) {
+            const auto hint = media::pathFromUtf8(files.getColumn(2).getString());
+            if (original.lexically_normal() != hint.lexically_normal()) {
+                std::string error;
+                const auto verified = media::resolveMedia(folder, relative, hint,
+                    files.getColumn(3).getString(), files.getColumn(4).getString(), error, stop);
+                if (!verified.empty()) chosen = verified;
+            }
+        }
         SQLite::Statement update(copy, "UPDATE media_files SET rel_path=NULL,abs_path_hint=? WHERE id=?");
         update.bind(1, media::pathUtf8(fs::absolute(chosen)));
-        update.bind(2, files.getColumn(0).getInt64());
+        update.bind(2, id);
         update.exec();
     }
     // Pin the selected audio assets and existing caches into the private generation before
@@ -129,7 +139,8 @@ void backup(Store &source, const fs::path &path, const std::set<std::int64_t> &s
     SQLite::Statement clips(copy, "SELECT a.media_id,c.track_id FROM audio_clips a JOIN clips c ON "
                                   "c.id=a.clip_id JOIN tracks t ON t.id=c.track_id "
                                   "JOIN freeze_tracks s ON s.id=c.track_id "
-                                  "WHERE t.frozen=0 AND c.kind='audio' AND c.lane_id IS NULL AND c.muted=0");
+                                  "WHERE t.frozen=0 AND c.kind='audio' AND c.lane_id IS NULL AND c.muted=0" +
+                                  engine::excludeSlotClips(copy, "c.id"));
     while (clips.executeStep())
         if (!inactive.contains(clips.getColumn(1).getInt64()))
             assets.insert(clips.getColumn(0).getInt64());
@@ -427,7 +438,8 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
                 static_cast<std::int32_t>((std::min)(static_cast<std::int64_t>(block), lastFrame - at));
             engine::AudioIo io;
             io.frames = frames;
-            session.process(io);
+            if (auto blockError = session.renderOfflineBlock(io); !blockError.empty())
+                throw std::runtime_error(blockError);
             if (session.clips()->readErrors() || session.clips()->underrunSamples())
                 throw std::runtime_error("freeze clip read failed or underrun");
             for (auto &sink : sinks) {

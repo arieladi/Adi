@@ -8,7 +8,9 @@
 // everything 1.0 really had, comments in its DDL included, and the upgraded
 // file must then match a fresh one object for object.
 
+#include "adi/media/media_ops.hpp"
 #include "temp_directory.hpp"
+#include "session_schema_fixture.hpp"
 
 #include "adi/check.hpp"
 #include "adi/history.hpp"
@@ -28,8 +30,13 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <tuple>
 #include <vector>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #ifndef ADI_SCHEMA_HISTORY_DIR
 #error "ADI_SCHEMA_HISTORY_DIR must name docs/format/history"
@@ -102,7 +109,7 @@ std::string describeDiff(const std::set<Object>& a, const std::set<Object>& b) {
 }
 
 int userVersion(const fs::path& p) {
-    SQLite::Database db(p.string(), SQLite::OPEN_READONLY);
+    SQLite::Database db(media::pathUtf8(p), SQLite::OPEN_READONLY);
     return db.execAndGet("PRAGMA user_version").getInt();
 }
 
@@ -111,7 +118,7 @@ fs::path buildOld(const fs::path& dir, int minor, bool embeddedMedia = false) {
     const auto p = dir / ("v1_" + std::to_string(minor) + ".adi");
     const auto ddl = readFile(fs::path(ADI_SCHEMA_HISTORY_DIR) /
                               ("schema-1." + std::to_string(minor) + ".sql"));
-    SQLite::Database db(p.string(), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+    SQLite::Database db(media::pathUtf8(p), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
     db.exec("PRAGMA page_size = 4096");
     db.exec(ddl);
     db.exec("INSERT INTO project(id, name) VALUES (1, 'Old Song')");
@@ -152,6 +159,7 @@ void testUpgradeEachMinor() {
         adi::test::TempDirectory temp("migrate", ("up" + std::to_string(minor)).c_str());
         const auto p = buildOld(temp.path(), minor);
         const auto fresh = freshObjects(temp.path());
+        fs::path backupPath;
         check(userVersion(p) == 1000 + minor, v + ": the fixture really is " + v);
 
         StoreError e = StoreError::Ok;
@@ -160,6 +168,18 @@ void testUpgradeEachMinor() {
             check(s != nullptr && e == StoreError::Ok, v + ": opens for writing");
             if (!s) continue;
             check(s->upgradedFromMinor() == minor, v + ": reports what it upgraded from");
+            backupPath = s->upgradeBackupPath();
+            std::error_code pathError;
+            check(!backupPath.empty() && fs::equivalent(backupPath.parent_path(), p.parent_path(), pathError) &&
+                      fs::is_regular_file(backupPath),
+                  v + ": reports a safety copy beside the source");
+            if (!backupPath.empty() && fs::is_regular_file(backupPath)) {
+                SQLite::Database original(media::pathUtf8(backupPath), SQLite::OPEN_READONLY);
+                check(original.execAndGet("PRAGMA user_version").getInt() == 1000 + minor &&
+                          original.execAndGet("SELECT name FROM tracks WHERE id=1").getString() == "Keys" &&
+                          original.execAndGet("PRAGMA quick_check").getString() == "ok",
+                      v + ": the copy holds the original version and data");
+            }
             check(s->schemaMinor() == kSchemaMinor, v + ": now reports the current minor");
             check(s->db().execAndGet("SELECT count(*) FROM clip_warp_fade_domains").getInt() == 0,
                   v + ": migration creates no retained Warp fades for existing clips");
@@ -187,8 +207,9 @@ void testUpgradeEachMinor() {
         }
         {
             auto s = Store::open(p, e);
-            check(s && !s->upgradedFromMinor().has_value(),
-                  v + ": the next open has nothing to upgrade");
+            check(s && !s->upgradedFromMinor().has_value() && s->upgradeBackupPath().empty() &&
+                      !backupPath.empty() && fs::is_regular_file(backupPath),
+                  v + ": the next open leaves the original safety copy in place");
         }
     }
 }
@@ -238,6 +259,10 @@ void testReadOnlyNeverWrites() {
     }
     check(readFile(p) == before, "the file's bytes are identical afterwards");
     check(userVersion(p) == 1001, "user_version is still 1001");
+    auto upgraded = Store::open(p, e);
+    check(upgraded && upgraded->upgradedFromMinor() == 1 &&
+              !upgraded->db().execAndGet("SELECT value FROM adi_meta WHERE key='project_uuid'").getString().empty(),
+          "the first writable open both upgrades and assigns the project's id");
 }
 
 void testNewerMinorUntouched() {
@@ -273,14 +298,14 @@ void testFailureLeavesTheOldFile() {
     {
         // A third-party writer already used the name 1.3 needs. The 1.2 step
         // succeeds, the 1.3 step fails, and the 1.2 step must not survive it.
-        SQLite::Database db(p.string(), SQLite::OPEN_READWRITE);
+        SQLite::Database db(media::pathUtf8(p), SQLite::OPEN_READWRITE);
         db.exec("CREATE TABLE history_snapshots(theirs TEXT) STRICT");
         db.exec("INSERT INTO history_snapshots VALUES ('keep me')");
     }
     StoreError e = StoreError::Ok;
     auto s = Store::open(p, e);
     check(s == nullptr && e == StoreError::MigrationFailed, "the open fails, and says why");
-    SQLite::Database db(p.string(), SQLite::OPEN_READONLY);
+    SQLite::Database db(media::pathUtf8(p), SQLite::OPEN_READONLY);
     check(db.execAndGet("PRAGMA user_version").getInt() == 1001, "user_version is still 1001");
     check(db.execAndGet("SELECT COUNT(*) FROM sqlite_master WHERE name = 'remarks'").getInt() == 0,
           "the 1.2 step's table was rolled back, not left half-upgraded");
@@ -295,7 +320,7 @@ void testProjectDefaultMigration() {
     adi::test::TempDirectory temp("migrate", "project-default");
     const auto p = buildOld(temp.path(), 8);
     {
-        SQLite::Database db(p.string(), SQLite::OPEN_READWRITE);
+        SQLite::Database db(media::pathUtf8(p), SQLite::OPEN_READWRITE);
         db.exec("UPDATE project SET sample_rate=96000, ppq=123456, length_ticks=700, "
                 "timecode_origin_ns=800, frame_rate_num=30000,frame_rate_den=1001,"
                 "render_bit_depth=16,author='Author',notes='Notes';"
@@ -327,7 +352,7 @@ void testProjectMigrationRefusesDataLoss() {
         adi::test::TempDirectory temp("migrate", foreignKey ? "project-fk" : "project-column");
         const auto p = buildOld(temp.path(), 8);
         {
-            SQLite::Database db(p.string(), SQLite::OPEN_READWRITE);
+            SQLite::Database db(media::pathUtf8(p), SQLite::OPEN_READWRITE);
             if (foreignKey) db.exec("CREATE TABLE project_child(id INTEGER REFERENCES PrOjEcT(id) ON DELETE CASCADE);"
                                     "INSERT INTO project_child VALUES(1)");
             else db.exec("ALTER TABLE project ADD COLUMN custom TEXT DEFAULT 'keep me'");
@@ -339,6 +364,43 @@ void testProjectMigrationRefusesDataLoss() {
               "an unsafe extension causes an unchanged-file failure instead of data loss");
     }
 }
+
+void testUpgradeCopiesCommittedWal() {
+    section("the safety copy includes a change committed to the WAL");
+    adi::test::TempDirectory temp("migrate", "upgrade-wal");
+    const auto p = buildOld(temp.path(), 8);
+    SQLite::Database prior(media::pathUtf8(p), SQLite::OPEN_READWRITE);
+    check(prior.execAndGet("PRAGMA journal_mode=WAL").getString() == "wal", "the old writer enters WAL mode");
+    prior.exec("PRAGMA wal_autocheckpoint=0");
+    prior.exec("UPDATE tracks SET name='Uncheckpointed Keys' WHERE id=1");
+    StoreError error{};
+    const auto upgraded = Store::open(p, error);
+    check(upgraded && error == StoreError::Ok && !upgraded->upgradeBackupPath().empty(),
+          "writable open migrates after publishing the safety copy");
+    if (!upgraded || upgraded->upgradeBackupPath().empty())
+        return;
+    SQLite::Database original(media::pathUtf8(upgraded->upgradeBackupPath()), SQLite::OPEN_READONLY);
+    check(original.execAndGet("PRAGMA user_version").getInt() == 1008 &&
+              original.execAndGet("SELECT name FROM tracks WHERE id=1").getString() == "Uncheckpointed Keys" &&
+              original.execAndGet("PRAGMA journal_mode").getString() == "delete",
+          "a standalone old-format copy keeps committed data from the WAL");
+}
+
+#ifndef _WIN32
+void testUpgradeRequiresSafetyCopy() {
+    if (geteuid() == 0) return; // Root can write to the fixture regardless of the mode.
+    section("an unwritable directory prevents upgrading the source");
+    adi::test::TempDirectory temp("migrate", "upgrade-protected");
+    const auto p = buildOld(temp.path(), 8);
+    const auto before = readFile(p);
+    fs::permissions(temp.path(), fs::perms::owner_write, fs::perm_options::remove);
+    StoreError error{};
+    const auto result = Store::open(p, error);
+    fs::permissions(temp.path(), fs::perms::owner_write, fs::perm_options::add);
+    check(!result && error == StoreError::MigrationBackupFailed, "open explains why it cannot make a safety copy");
+    check(readFile(p) == before, "the original project stays byte-for-byte unchanged");
+}
+#endif
 
 // --- how it runs -------------------------------------------------------------------
 
@@ -362,7 +424,7 @@ void testOrder() {
 
     adi::test::TempDirectory temp("migrate", "order");
     const auto p = buildOld(temp.path(), 0);
-    SQLite::Database db(p.string(), SQLite::OPEN_READWRITE);
+    SQLite::Database db(media::pathUtf8(p), SQLite::OPEN_READWRITE);
     g_trace.clear();
     sqlite3_trace_v2(db.getHandle(), SQLITE_TRACE_STMT, traceStatement, nullptr);
     std::string err;
@@ -377,7 +439,7 @@ void testOrder() {
     long lastCreate = -1;
     for (std::size_t i = 0; i < g_trace.size(); ++i)
         if (g_trace[i].rfind("CREATE", 0) == 0) lastCreate = static_cast<long>(i);
-    const long version = at("PRAGMA user_version");
+    const long version = at("PRAGMA user_version =");
     const long meta = at("UPDATE adi_meta");
     check(version > lastCreate && version > meta && lastCreate >= 0,
           "user_version is set after every CREATE and the adi_meta update (at " +
@@ -386,6 +448,119 @@ void testOrder() {
               at("TABLE remarks") < at("TABLE history_snapshots"),
           "the minors' objects are created in minor order");
     check(!migrateToCurrent(db, kSchemaMinor, err), "there is nothing to upgrade at the current minor");
+}
+
+void testReservedSessionSchema() {
+    section("reserved Session 1.26 additive objects");
+    adi::test::TempDirectory temp("migrate", "session");
+    const auto file = temp.path() / "session.adi";
+    StoreError error = StoreError::Ok;
+    auto project = Store::createEmpty(file, error);
+    check(project && error == StoreError::Ok, "base project created for pending Session migration");
+    if (!project)
+        return;
+    auto& db = project->db();
+    db.exec("INSERT INTO tracks(id,kind) VALUES(10,'midi'),(20,'audio');"
+            "INSERT INTO lanes(id,track_id) VALUES(1,10);"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) "
+            "VALUES(1,10,'midi',0,500),(2,10,'midi',20,500),(3,10,'midi',0,500);"
+            "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(10,20,'audio',1,0,2000);");
+    const auto before = objectsOf(db);
+    adi::test::applySessionSchema(db, fs::path(ADI_SCHEMA_HISTORY_DIR).parent_path() /
+                                       "schema-session-1.26.sql");
+    const auto after = objectsOf(db);
+    check(std::includes(after.begin(), after.end(), before.begin(), before.end()),
+          "Session objects do not rewrite an existing SQLite definition");
+    check(db.execAndGet("PRAGMA user_version").getInt() == kUserVersion &&
+          db.execAndGet("SELECT count(*) FROM clips").getInt() == 4,
+          "staged migration preserves version bookkeeping and old clips");
+    check(db.execAndGet("SELECT count(*) FROM scenes").getInt() == 0 &&
+          db.execAndGet("SELECT count(*) FROM clip_slots").getInt() == 0 &&
+          db.execAndGet("SELECT count(*) FROM clip_launch").getInt() == 0,
+          "old arrangement upgrades with an empty Session");
+
+    db.exec("INSERT INTO scenes(id,ord,name,tempo_bpm,signature_numerator,signature_denominator) "
+            "VALUES(1,0,'first',128.25,7,8),(2,1,'second',140,4,4),(3,2,'third',120,4,4);"
+            "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(10,1,1),(20,2,10);"
+            "INSERT INTO clip_slots(track_id,scene_id,has_stop) VALUES(10,2,0),(10,3,1);"
+            "INSERT INTO clip_launch(clip_id,launch_mode,launch_quant,follow_a,follow_a_scene_id) "
+            "VALUES(1,3,14,9,3);");
+    check(db.execAndGet("SELECT tempo_bpm FROM scenes WHERE id=1 AND tempo_enabled=0 "
+                        "AND signature_enabled=0 AND signature_numerator=7 AND signature_denominator=8")
+                   .getDouble() == 128.25,
+          "stored dormant tempo and signature keep their authored values");
+    check(db.execAndGet("SELECT sum(has_stop) FROM clip_slots").getInt() == 3 &&
+          db.execAndGet("SELECT count(*) FROM clip_slots WHERE clip_id IS NULL").getInt() == 2,
+          "sparse empty cells and their Stop overrides coexist");
+
+    const auto denied = [&](const char* sql) {
+        try {
+            SQLite::Transaction transaction(db);
+            db.exec(sql);
+            transaction.commit();
+        } catch (const SQLite::Exception&) {
+            return true;
+        }
+        return false;
+    };
+    check(denied("UPDATE clip_slots SET clip_id=1 WHERE scene_id=2 AND track_id=10"),
+          "one clip cannot occupy two cells");
+    check(denied("UPDATE clip_slots SET clip_id=2 WHERE scene_id=2 AND track_id=10"),
+          "nonzero arrangement clip cannot appear in a slot");
+    check(denied("INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(20,3,3)"),
+          "slot rejects another track's clip");
+    check(denied("UPDATE clips SET pos_ticks=1 WHERE id=1") &&
+          denied("UPDATE clips SET track_id=20 WHERE id=1") &&
+          denied("UPDATE clips SET lane_id=1 WHERE id=1") &&
+          denied("UPDATE clips SET pos_ticks=1 WHERE id=10"),
+          "owned clip cannot change its track, lane or zero origin");
+    check(denied("INSERT INTO clip_launch(clip_id) VALUES(3)") &&
+          denied("UPDATE clip_launch SET launch_quant=15 WHERE clip_id=1"),
+          "launch row requires slot ownership and valid quantization");
+    check(denied("DELETE FROM scenes WHERE id=3") &&
+          denied("UPDATE scenes SET follow_a=9 WHERE id=2"),
+          "a Jump keeps its stable target identity until explicitly changed");
+
+    {
+        SQLite::Transaction transaction(db);
+        db.exec("INSERT INTO clip_launch(clip_id) VALUES(90);"
+                "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(20,4,90);"
+                "INSERT INTO clips(id,track_id,kind,pos_ticks) VALUES(90,20,'midi',0);"
+                "INSERT INTO scenes(id,ord) VALUES(4,3);");
+        transaction.commit();
+    }
+    check(db.execAndGet("SELECT count(*) FROM clip_launch WHERE clip_id=90").getInt() == 1,
+          "alphabetical history ingest can restore settings before slots, clips and scenes");
+    check(denied("INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(20,3,91);"
+                 "INSERT INTO clips(id,track_id,kind,pos_ticks) VALUES(91,20,'midi',5);"),
+          "reverse-order history ingest still validates a slotted clip's origin");
+    check(SQLite::Statement(db, "PRAGMA foreign_key_check").executeStep() == false,
+          "Session foreign keys are clean");
+
+    adi::test::seedSessionMarker(db);
+    const auto outdated = project->essentialExtensionProblem(1023);
+    check(outdated.find("org.adidaw.session/clip_slots") != std::string::npos &&
+          outdated.find("minimum reader 1.26") != std::string::npos,
+          "protected reader names the Session marker and required minor");
+    check(project->essentialExtensionProblem(kSessionSchemaUserVersion).empty(),
+          "1.26 reader recognizes the Session marker");
+    db.exec("INSERT INTO extensions(ns,key,criticality) VALUES('example.addon','metadata','advisory')");
+    check(project->essentialExtensionProblem(kSessionSchemaUserVersion).empty(),
+          "advisory rows do not block playback");
+    db.exec("INSERT INTO extensions(ns,key,criticality,min_reader) "
+            "VALUES('example.addon','performance','essential',1020)");
+    check(project->essentialExtensionProblem(kSessionSchemaUserVersion).find("example.addon/performance") !=
+              std::string::npos,
+          "unknown essential data stays unknown even when its minimum version is older");
+    check(project->close(), "Session fixture closes");
+    project = Store::open(file, error, true);
+    check(project && error == StoreError::Ok &&
+          project->lastError().find("example.addon/performance") != std::string::npos,
+          "open leaves the project readable and records the warning");
+    if (!project)
+        return;
+    check(project->db().execAndGet("SELECT count(*) FROM extensions").getInt() == 3,
+          "open preserves essential and advisory rows");
 }
 
 int runAll() {
@@ -397,7 +572,12 @@ int runAll() {
     testFailureLeavesTheOldFile();
     testProjectDefaultMigration();
     testProjectMigrationRefusesDataLoss();
+    testUpgradeCopiesCommittedWal();
+#ifndef _WIN32
+    testUpgradeRequiresSafetyCopy();
+#endif
     testOrder();
+    testReservedSessionSchema();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
     return g_failures ? 1 : 0;
