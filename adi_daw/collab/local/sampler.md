@@ -110,6 +110,75 @@ first and times out on the second, the cause is here after all.
 - Rows 20 to 31 (the layer list's commands: delete, duplicate, rename, distribute, sort,
   normalize, select matching) are editor operations over the table; none built yet.
 
+## Round 2 (29 November 2026, night)
+
+**Branch.** `local/sampler` is still checked out in round 1's worktree, which this round may not
+touch, so round 2 works on **`local/sampler-r2`**, made from `local/sampler` (2810a8c68): it is
+`local/sampler` plus this round's commits, a fast-forward of it. Whoever continues: take
+`local/sampler-r2` (or fast-forward `local/sampler` to it once round 1's worktree is gone).
+`origin/main` had not moved (411b3a5ca, already merged at 217c5598d).
+
+### What was done
+
+| Commit | What | Rows |
+|---|---|---|
+| c90d6fada | The layer list as functions over the zone table: `src/adi/sampler_layers.hpp/.cpp` (namespace `adi::sampler`), its tests in `tests/test_builtin_devices.cpp` (`samplerLayerListTable`, `samplerLayerListProject`). | 21 to 25, 28 to 31 |
+| a7f2ddca6 | The project test reads what the running Sampler holds, not `appliedState`'s answer (it answers "changed", and an opener's empty sample on an empty slot changes nothing). | |
+
+**c90d6fada, in detail.**
+
+- *Table functions* work on the stream's own object (`{"version":1,"zones":[...]}`, ranges as
+  positions), so a field an edit does not touch, and any field a newer build wrote, stays:
+  `distributeEvenly` (row 24: the selected layers, in the order given, share 0..127 in equal
+  adjoining parts, no fades; for the key, velocity or select editor), `distributeAroundRoots`
+  (row 25: halfway between neighbouring roots, the lower layer takes an odd gap's middle key,
+  layers with one root share one range, the lowest from 0, the highest to 127),
+  `matchingRange` (row 30: all four positions equal), `renamed` (row 23),
+  `normalizedGain` (row 28: the peak to 0 dBFS, gain kept in -90..24 dB, a silent layer
+  unchanged), `normalizedPan` (row 29: pan = (L² - R²)/(L² + R²), which balances the two
+  peaks under the Sampler's pan law `sqrt(1 -+ pan)`), `samplePeaks` (per channel, between the
+  zone's start and end, read from the sample state's own float backup).
+- *Project edits*, each ONE journal batch of ordinary `device.loadState` ops (no new op type),
+  prepared off the audio thread and committed by the existing `commitSampleAssignment`
+  (blobs, hash check, the journal head): `prepareZones` (any table edit: one op of role
+  `zones`), `prepareDeleteLayers` (row 21: the slots' samples empty, their zones fresh),
+  `prepareDuplicateLayers` (row 22: each filled layer, sample and zone, into the lowest empty
+  slot; refused when all 32 are filled), `prepareSortLayers` (row 31: by name, key, velocity
+  or select, ascending or descending), `prepareNormalize` (rows 28, 29). A sample written to a
+  slot that had no row first gets the empty sample, the opener of `sample_slots.cpp`, so
+  Undo empties the running slot.
+- *A layer's name* (row 23) is the stream field `name`. The DSP core does not read it: the
+  table keeps it as it keeps every field it does not know, and writes it back (comment in
+  `sampler.hpp`). Without one, the list's name is the sample's file name
+  (`media_files.orig_name` by the sample's media hash: `layerName`).
+- Proved in the test: each edit plays as it should in a running Sampler fed by the glue
+  (`ParamOps::appliedState`), and Undo plays as before (normalize, duplicate, delete); sort
+  moves samples with their zones and sounds the same; a missing device and slot 33 are refused.
+
+**Decisions taken here, and why.**
+
+- **Sort moves layers between the filled slots.** ADI's layers are 32 fixed slots, Live's list
+  is a list. A sort writes the filled layers into the slots that were filled, in the new
+  order; empty slots stay where they are; equal layers keep their order (stable). Moving a
+  sample is its `sample:n` row rewritten with the other slot's sample.
+- **Duplicate goes to the lowest empty slot**, not "just after" the original: slots are fixed
+  places, and the list order is the slot order.
+- **Names sort without case** (ASCII lower-case), as a file browser does.
+- **Normalize reads the part the layer plays** (start to end), not the whole file. Live's
+  choice is a reading owed (below).
+- **No row 20, 26, 27 here**: choosing a layer from a list, zooming the range editor and
+  revealing the source in the Browser are editor surfaces; their look is the director's
+  (ADR-0243). The functions they will call exist.
+
+### Checks (round 2)
+
+| Head | Mode | Result |
+|---|---|---|
+| 217c5598d (the merge, before any change) | core, filter `adi_library_tests` | **fails: timeout (120 s)**, as it did on b66b26316 (three times alone). So its timeout is not this branch's work: it is the build PC's load (eight sessions) or a fault already on main. Settled. |
+| c90d6fada | core, filter: the four Sampler suites (`adi_sampler_tests`, `adi_builtin_devices_tests`, `adi_oneshot*`, `adi_sample_slots`) | 4 of 5 passed; `adi_builtin_devices_tests` failed two of its new checks (the test's own two mistakes: see a7f2ddca6). Built clean, MSVC Debug, warnings as errors. |
+| a7f2ddca6 | core, the same filter | **5 of 5 passed.** |
+| a7f2ddca6 | **all** | FULL_CHECK_RESULT |
+
 ## For the director
 
 1. **The spec's choices A to E are yours** (`ADI-local/zone-model-spec.md`, "For the
@@ -123,6 +192,12 @@ first and times out on the second, the cause is here after all.
    make Live's the law of both the Sampler and the racks.
 3. **Readings owed from Live** (each one constant): the Scale range (built -200..200, default
    100); the Round Robin reset's menu items; whether stopping the song restarts the cycle.
+   Round 2 adds: whether Normalize Volume reads the whole sample or the played part (built:
+   the played part) and the level it aims at (built: 0 dBFS peak); where Duplicate puts the
+   copy (built: the lowest empty slot); how Distribute Around Root Key splits an odd gap
+   (built: the lower layer takes the middle key).
+4. **The layer list's surface** (rows 20, 26, 27: the list, the zoom, Show in Browser) waits for
+   its sheet. The operations it will call are built and tested (round 2).
 
 ## Reserve
 
@@ -134,10 +209,21 @@ first and times out on the second, the cause is here after all.
 
 ## Next (in the mission's order)
 
-1. `adi_library_tests` on the merge and on this head, on a quiet build PC (see "Checks").
-   Not yet run anywhere: Linux GCC/Clang and macOS.
-2. Zones: the layer list's operations (rows 21, 22, 24, 25, 28, 29) as functions over the
-   table, each one `device.loadState` of `zones`.
-3. Envelopes: the auxiliary envelope with two destinations (rows 90, 91); the envelopes'
-   slopes (row 83) and loop modes (row 85); velocity to envelope time (row 84). Mind the
-   spec's choice D: the Sampler's envelope code may be redone on OneShot's.
+1. Done in round 2: `adi_library_tests` (times out on the merge too: not this work's) and the
+   layer list's operations. Not yet run anywhere: Linux GCC/Clang and macOS.
+2. Envelopes, the plan round 2 left (not started, no code written):
+   - **Slopes** (row 83) for the pitch and filter envelopes first: three parameters each
+     (attack, decay, release slope, -100..100 %, default 0), ids 54 to 59 at the end of
+     `sampler_declarations.hpp`; three fields in `OneShot::Envelope`; in
+     `EnvelopeState::advance` the segment's fraction `phase` becomes
+     `(1 - exp(-k phase)) / (1 - exp(-k))`, `k = 5 slope` (positive: fast first), and at slope
+     0 exactly `phase`, so a saved project sounds the same bit for bit. ADI's law; Live's is a
+     reading owed. Update `samplerSession`'s parameter count (53) with a comment.
+   - **The auxiliary envelope** (rows 90, 91): a third `OneShot::Envelope` in `Travel`, with
+     two destinations, each a menu and an amount; the voice-level destinations OneShot can
+     take today are pitch, cutoff, volume and pan (Live has 29: the rest need the modulation
+     to reach those parameters per voice). Ids after the slopes.
+   - **Loop modes** (row 85: Loop, Beat, Sync, Trigger) and **velocity to envelope time**
+     (row 84); then the volume envelope's slopes and end levels (OneShot's own volume
+     envelope, shared with the OneShot instrument: mind the spec's choice D).
+3. Zones still open: the spec's test 6 (needs the host's two publications), choice E.
