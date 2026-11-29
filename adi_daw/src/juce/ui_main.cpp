@@ -2314,10 +2314,10 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
                                  std::chrono::system_clock::now().time_since_epoch())
                                  .count();
-            const auto file = pathFromUtf8(path);
+            const auto samplePath = pathFromUtf8(path);
             if (isColorCabDevice(device))
-                return startColorCabEdit(device, [&] { return document_->sampleEditJob(device, slot, file, now); });
-            const bool ok = document_->assignSample(device, slot, file, now);
+                return startColorCabEdit(device, [&] { return document_->sampleEditJob(device, slot, samplePath, now); });
+            const bool ok = document_->assignSample(device, slot, samplePath, now);
             if (!ok && root_)
                 root_->say(document_->error());
             return ok;
