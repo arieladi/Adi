@@ -16,8 +16,10 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <limits>
 #include <span>
 #include <utility>
+#include <vector>
 namespace adi::ui {
 namespace {
 // The meter's ballistics, the window's (UI-ARCHITECTURE §9: the engine writes {peak, rms} per
@@ -1647,9 +1649,9 @@ void MixerStrip::mouseDrag(const juce::MouseEvent &e) {
             if (!drag.moving)
                 focusIfShowing(panel_);
             drag.moving = true;
-            // Strips another view places (the Session View's) reckon no drop yet: the drop places are
-            // the Mixer View's side-by-side columns (the session window log, Unfinished 3).
-            if (panel_.getLocalBounds().contains(at) && !panel_.placement)
+            // Side by side or where another view (the Session View) stands the strips: the drop reads
+            // the strips' places either way.
+            if (panel_.getLocalBounds().contains(at))
                 panel_.previewTrackDrop(panel_.trackDropAt(at.x, drag.movingReturn));
             else
                 panel_.previewTrackDrop(std::nullopt);
@@ -1669,7 +1671,7 @@ void MixerStrip::mouseUp(const juce::MouseEvent &e) {
             return;
         if (drag->moving) {
             const auto at = e.getEventRelativeTo(&panel_).getPosition();
-            if (panel_.getLocalBounds().contains(at) && !panel_.placement)
+            if (panel_.getLocalBounds().contains(at))
                 panel_.root.moveTracks(drag->source, panel_.trackDropAt(at.x, drag->movingReturn).target);
         } else if (drag->selectOnRelease) {
             selectTitle(drag->source);
@@ -2383,39 +2385,72 @@ MixerPanel::TitleDrop MixerPanel::trackDropAt(int x, bool movingReturn) const {
     const auto &geometry = root.arrangement.geometry;
     const auto rows = geometry.rows(root.reader());
     const auto foot = geometry.footStart(rows);
-    auto at = rows.size();
-    int left = -scrollX_, column = left, footX = left, mainX = left;
+    // Where each row's strip stands. Side by side (the Mixer View's), the columns touch and a drop
+    // line falls on their seam. Placed by another view (the Session View's columns, TM-SV-05), each
+    // strip is where `placement` says, a row it does not place has none, and the gap between two
+    // columns belongs to the column on its left; a drop line fills the gap.
+    struct Span {
+        int left = 0, width = 0, before = 0, after = 0;
+        bool shown = false;
+    };
+    constexpr int kPlacedGap = 2; // the sheet's: columns every 104, 102 drawn
+    const bool placed = static_cast<bool>(placement);
+    std::vector<Span> spans(rows.size());
+    int column = -scrollX_, footX = column, mainX = column, lastRight = std::numeric_limits<int>::min();
     for (std::size_t i = 0; i < rows.size(); ++i) {
         const auto &place = rows[i].place;
+        auto &span = spans[i];
+        if (placed) {
+            if (const auto box = placement(place.id)) {
+                span = {box->getX(), box->getWidth(), box->getX() - 1, box->getRight() + 1, true};
+                if (i < foot)
+                    lastRight = std::max(lastRight, span.after);
+            }
+            if (place.main && span.shown)
+                mainX = span.before;
+            continue;
+        }
         if (i == foot)
             footX = column;
         if (place.main)
             mainX = column;
         if (!geometry.inView(place.id))
             continue;
-        if (x >= column && x < column + kStripWidth) {
-            at = i;
-            left = column;
-        }
+        span = {column, kStripWidth, column, column + kStripWidth, true};
         column += kStripWidth;
     }
-    if (foot == rows.size())
+    if (placed)
+        footX = lastRight == std::numeric_limits<int>::min() ? 0 : lastRight;
+    else if (foot == rows.size())
         footX = mainX = column;
+    auto at = rows.size();
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto &span = spans[i];
+        if (span.shown && x >= span.left && x < span.left + span.width + (placed ? kPlacedGap : 0)) {
+            at = i;
+            break;
+        }
+    }
+    const Span hit = at < rows.size() ? spans[at] : Span{};
+    const int left = hit.left, width = std::max(1, hit.width);
 
     if (movingReturn) {
         if (at == rows.size() || rows[at].place.main)
             return {{0, 0}, mainX};
         const auto &place = rows[at].place;
         if (place.ret) {
-            if ((x - left) * 2 < kStripWidth)
-                return {{place.parent, place.id}, left};
+            if ((x - left) * 2 < width)
+                return {{place.parent, place.id}, hit.before};
             const auto next = at + 1;
             const auto before = next < rows.size() && rows[next].place.ret && rows[next].place.parent == place.parent
                                     ? rows[next].place.id : 0;
-            return {{place.parent, before}, left + kStripWidth};
+            return {{place.parent, before}, hit.after};
         }
-        if (const auto group = place.group ? place.id : place.parent)
-            return {{group, 0}, left, place.group};
+        if (const auto group = place.group ? place.id : place.parent) {
+            if (place.group)
+                return {{group, 0}, left, true, width};
+            return {{group, 0}, hit.before};
+        }
         const auto before = foot < rows.size() && rows[foot].place.ret ? rows[foot].place.id : 0;
         return {{0, before}, footX};
     }
@@ -2426,24 +2461,24 @@ MixerPanel::TitleDrop MixerPanel::trackDropAt(int x, bool movingReturn) const {
     const auto &place = rows[at].place;
     const int across = x - left;
     if (place.ret)
-        return {{place.parent, 0}, left};
-    if (across * (place.group ? 4 : 2) < kStripWidth)
-        return {{place.parent, place.id}, left};
+        return {{place.parent, 0}, hit.before};
+    if (across * (place.group ? 4 : 2) < width)
+        return {{place.parent, place.id}, hit.before};
     if (place.group) {
         const auto next = at + 1;
         const bool open = root.state().foldedGroups.count(place.id) == 0;
         const bool holds = next < foot && rows[next].place.parent == place.id && !rows[next].place.ret;
         if (open && holds)
-            return {{place.id, rows[next].place.id}, left + kStripWidth};
-        if (across * 4 < kStripWidth * 3)
-            return {{place.id, 0}, left, true};
+            return {{place.id, rows[next].place.id}, hit.after};
+        if (across * 4 < width * 3)
+            return {{place.id, 0}, left, true, width};
     }
     // Past this track and its children, before its next sibling if there is one.
     auto next = at + 1;
-    int right = left + kStripWidth;
+    int right = hit.after;
     while (next < foot && rows[next].place.depth > place.depth) {
-        if (geometry.inView(rows[next].place.id))
-            right += kStripWidth;
+        if (spans[next].shown)
+            right = std::max(right, spans[next].after);
         ++next;
     }
     const auto before = next < foot && rows[next].place.parent == place.parent ? rows[next].place.id : 0;
@@ -2598,7 +2633,7 @@ void MixerPanel::paintOverChildren(juce::Graphics &g) {
         if (trackDrop_) {
             g.setColour(look::accent);
             if (trackDrop_->intoGroup)
-                g.drawRect(trackDrop_->x, 0, kStripWidth, MixerStrip::kTitleHeight, 2);
+                g.drawRect(trackDrop_->x, 0, trackDrop_->width, MixerStrip::kTitleHeight, 2);
             else {
                 const int x = std::clamp(trackDrop_->x - 1, 0, std::max(0, getWidth() - 2));
                 g.fillRect(x, 0, 2, getHeight());

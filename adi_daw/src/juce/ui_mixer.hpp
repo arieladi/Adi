@@ -452,14 +452,18 @@ class MixerPanel final : public juce::Component {
     // Lays the strips out again after the view that places them moved (a scroll, a new layout).
     void placeAgain() { placeColumns(); }
 
-  private:
-    friend class MixerStrip;
     struct TitleDrop {
         TrackDrop target;
         int x;
         bool intoGroup = false;
+        int width = kStripWidth; // the group's title outlined, for a drop into it
     };
+    // Where a title dragged to `x` (this panel's) would move a track: the Mixer View's columns side
+    // by side, or the strips `placement` stands (the Session View's). For the checks too.
     TitleDrop trackDropAt(int x, bool movingReturn) const;
+
+  private:
+    friend class MixerStrip;
     void previewTrackDrop(std::optional<TitleDrop> drop);
     void place();
     void placeColumns();
