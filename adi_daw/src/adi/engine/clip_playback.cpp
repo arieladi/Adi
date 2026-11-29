@@ -460,23 +460,28 @@ struct Clip {
     bool installReverseTerminal(const audio::ReverseTerminalSpan& span,const audio::ReverseTerminalPcm& rendered) {
         const auto width = static_cast<std::size_t>(span.pageFrames);
         const auto head = static_cast<std::size_t>(span.first % span.pageFrames);
-        const auto firstCount = width - head;
-        const auto lastCount = static_cast<std::size_t>(span.frames) - firstCount;
-        std::array<std::unique_ptr<float[]>,2> next{
-            std::make_unique<float[]>(2*width),std::make_unique<float[]>(2*width)};
+        const auto count = static_cast<std::size_t>(span.frames);
+        const auto firstCount = std::min(count,width-head);
+        const auto lastCount = count-firstCount;
+        std::array<std::unique_ptr<float[]>,2> next{std::make_unique<float[]>(2*width),{}};
         std::copy_n(rendered.data(),2*firstCount,next.front().get()+2*head);
-        std::copy_n(rendered.data()+2*firstCount,2*lastCount,next.back().get());
+        std::size_t pageCount=1;
+        if (lastCount!=0) {
+            next.back()=std::make_unique<float[]>(2*width);
+            std::copy_n(rendered.data()+2*firstCount,2*lastCount,next.back().get());
+            ++pageCount;
+        }
         // No ordinary state has changed. The real checked reader still
         // matches the worker's bound revision at the owner source cut.
         if (!reader || !reader->currentRetryBacking()) return false;
         const auto firstPage = static_cast<std::int64_t>(span.first/span.pageFrames);
-        for (std::size_t index = 0; index < next.size(); ++index) {
+        for (std::size_t index = 0; index < pageCount; ++index) {
             auto& page = pages[index];
             page.data = std::move(next[index]);
             page.number.store(firstPage+static_cast<std::int64_t>(index),std::memory_order_relaxed);
             page.state.store(2,std::memory_order_release);
         }
-        allocatedPages = next.size();
+        allocatedPages = pageCount;
         pageFrames = span.pageFrames;
         length = static_cast<std::int64_t>(span.outputFrames);
         preparedReverseTerminal = true;
@@ -2943,8 +2948,11 @@ std::uint32_t ClipPlayback::underrunSamples() const noexcept { std::uint32_t n=0
 std::uint32_t ClipPlayback::readErrors() const noexcept { std::uint32_t n=0;for(const auto& c:impl_->clips)n+=c->errors.load();return n; }
 std::uint64_t ClipPlayback::pageBytesCeiling() const noexcept {
     std::uint64_t bytes = 0;
-    for (const auto& clip : impl_->clips)
-        bytes += clip->pageCapacity() * static_cast<std::uint64_t>(clip->pageFrames) * clip->channels * sizeof(float);
+    for (const auto& clip : impl_->clips) {
+        // A sealed terminal has no page writer and its buffers are fixed.
+        const auto pages = clip->preparedReverseTerminal ? clip->allocatedPages : clip->pageCapacity();
+        bytes += pages * static_cast<std::uint64_t>(clip->pageFrames) * clip->channels * sizeof(float);
+    }
     return bytes;
 }
 

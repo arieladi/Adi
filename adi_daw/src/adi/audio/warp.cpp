@@ -418,11 +418,13 @@ bool exactReverseTerminal(const ReverseTerminalSpan& span) noexcept {
     const bool unity=span.outputFrames==span.sourceFrames;
     const bool affine=span.sourceFrames<=maxFrames && span.sourceFrames%4==0 && span.outputFrames==span.sourceFrames/4*5 &&
         span.frames<=1259 && std::fegetround()==FE_TONEAREST;
-    return (span.mode == WarpMode::Complex || span.mode == WarpMode::ComplexPro) && shape &&
+    const bool terminal = (span.mode == WarpMode::Complex || span.mode == WarpMode::ComplexPro) && shape &&
         span.pageFrames == shape->pageFrames && validUnityR3Source(span.sourceStart,span.sourceFrames,2,*shape) &&
         (unity || affine) && span.outputFrames<=maxFrames && span.first<span.outputFrames &&
-        span.frames>0 && span.frames<=kReverseTerminalFrames && span.frames==span.outputFrames-span.first &&
-        (span.outputFrames-1)/span.pageFrames-span.first/span.pageFrames==1;
+        span.frames>0 && span.frames<=kReverseTerminalFrames && span.frames==span.outputFrames-span.first;
+    if (!terminal) return false;
+    const auto pageDistance=(span.outputFrames-1)/span.pageFrames-span.first/span.pageFrames;
+    return pageDistance==1 || (pageDistance==0 && unity && span.mode==WarpMode::Complex);
 }
 }
 

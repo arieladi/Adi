@@ -1055,8 +1055,9 @@ struct SavedWindow {
 
     SavedWindow(std::uint32_t sampleRate,audio::WarpMode mode,
                 UnityMarkerShape shape=UnityMarkerShape::Endpoints,int channelMode=0,bool changedDiscarded=false,
-                bool signedTerminal=false,bool fiveFour=false)
-        : rate(sampleRate),pageFrames((8192u*rate+47999u)/48000u),windowFrames((signedTerminal ? 4u : 8u)*pageFrames+(fiveFour ? 28u : 37u)),
+                bool signedTerminal=false,bool fiveFour=false,std::uint32_t terminalPageTail=0)
+        : rate(sampleRate),pageFrames((8192u*rate+47999u)/48000u),
+          windowFrames((signedTerminal ? 4u : 8u)*pageFrames+(terminalPageTail != 0 ? terminalPageTail : (fiveFour ? 28u : 37u))),
           renderedFrames(fiveFour ? windowFrames/4*5 : windowFrames) {
         const auto song = directory.path()/"unity.adi";
         StoreError error{};
@@ -2715,10 +2716,11 @@ enum class TerminalOwnerChange { Unchanged, ScheduledStop, ReplaceBacking, Empty
 
 constexpr std::uint32_t terminalVisibleLimit=4096, terminalFiveFourLimit=1259;
 
-void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change,std::uint32_t visible=77,bool fiveFour=false) {
+void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change,std::uint32_t visible=77,
+                              bool fiveFour=false,std::uint32_t terminalPageTail=0) {
     constexpr std::int32_t grant=512;
     constexpr auto silent=[](const StereoFrame& frame) { return frame==StereoFrame{}; };
-    SavedWindow saved(96000,mode,UnityMarkerShape::Endpoints,0,false,true,fiveFour);
+    SavedWindow saved(96000,mode,UnityMarkerShape::Endpoints,0,false,true,fiveFour,terminalPageTail);
     const auto limit = fiveFour ? terminalFiveFourLimit : terminalVisibleLimit;
     const auto first = placementFrame + saved.renderedFrames - visible;
     const std::array<std::int64_t,1> tracks{1};
@@ -2786,11 +2788,15 @@ void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change,st
     const auto captured=std::max(static_cast<std::uint32_t>(grant),visible+2);
     std::vector<StereoFrame> reference(captured);
     render(ordinary,Precision::Float32,reference,grant);
-    requireUnity(reference[1].left!=0 && reference[1].right!=0 && reference[visible].left!=0 &&
+    requireUnity(silent(reference[0]) && reference[1].left!=0 && reference[1].right!=0 && reference[visible].left!=0 &&
                  reference[visible].right!=0 &&
                  std::ranges::all_of(std::span(reference).subspan(visible+1),silent),
                  "the independent stereo reference has signed first and last frames and exclusive End");
-    if (visible==limit) {
+    if (terminalPageTail) {
+        const auto crop=saved.renderedFrames-visible;
+        requireUnity(crop%saved.pageFrames==117 && crop/saved.pageFrames==(saved.renderedFrames-1)/saved.pageFrames,
+                     "the whole saved terminal crop fits inside one existing page");
+    } else if (visible==limit) {
         const auto seam=1+visible-(saved.renderedFrames%saved.pageFrames);
         requireUnity(seam>1 && seam<visible && (seam-1)/grant==seam/grant && !silent(reference[seam-1]) &&
                      !silent(reference[seam]) && (fiveFour || captured%grant==2),
@@ -2880,7 +2886,10 @@ void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change,st
     } else {
         requireUnity(actual.graph().currentGraph()!=incumbent && actual.clips()!=priorClips &&
                      actual.graph().stats().published==publications+1 && !isPrepared(*actual.clips()),
-                     "a later matching owner tick publishes the complete native pair once");
+                     "a later matching owner tick publishes the complete native terminal once");
+        if (terminalPageTail)
+            requireUnity(actual.clips()->pageBytesCeiling()==saved.pageFrames*2*sizeof(float),
+                         "the adopted one-page terminal owns just one stereo page buffer");
         actual.clips()->stallForTest(true);
     }
     std::span<StereoFrame> audible=output;
@@ -2906,6 +2915,15 @@ void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change,st
           "audible signed terminal PCM and exclusive End match the independent full render");
     check(actual.midiClips()==midi && midi->sourcesFor(2)==noteSources && after.held && after.onsets==held.onsets &&
           actual.launchIncarnation()==incarnation,"the owner cut retains the live MIDI note and launcher identity");
+    if (terminalPageTail) {
+        const auto probe=visible/2;
+        actual.transport().locate(first+probe);
+        std::array<StereoFrame,3> replay{};
+        render(actual,Precision::Float32,replay,3);
+        requireUnity(bitEqual(replay,std::span(reference).subspan(probe+1,replay.size())) &&
+                     !silent(reference[probe+1+replay.size()]),
+                     "a physical seek replays the interior with more signed PCM still ahead of Stop");
+    }
     actual.transport().play(false);
     render(actual,Precision::Float32,approach,grant,false);
     check(std::ranges::all_of(approach,silent),"Stop silences the retained source on the following callback");
@@ -2922,6 +2940,9 @@ void reverseTerminalOwnerTicks() {
     reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,terminalFiveFourLimit,true);
     reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,terminalFiveFourLimit,true);
     reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,terminalFiveFourLimit+1,true);
+    constexpr auto onePageTail=terminalVisibleLimit+117;
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,terminalVisibleLimit,false,onePageTail);
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::ReplaceBacking,terminalVisibleLimit,false,onePageTail);
 }
 }
 
