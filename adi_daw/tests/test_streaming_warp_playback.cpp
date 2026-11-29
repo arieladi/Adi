@@ -9,11 +9,13 @@
 #include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/audio/warp_render_cache.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/engine/launcher.hpp"
 #include "adi/engine/midi_clips.hpp"
 #include "adi/engine/session.hpp"
+#include "adi/engine/warp_arrangement_clock.hpp"
 #include "adi/engine/warp_clip_player.hpp"
 #include "adi/engine/warp_projection.hpp"
 #include "adi/media/blake3.hpp"
@@ -2710,18 +2712,49 @@ struct TerminalLatencyNode final : Node {
 
 enum class TerminalOwnerChange { Unchanged, ScheduledStop, ReplaceBacking, EmptyBacking, AddExternalSource };
 
-void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change) {
-    constexpr std::uint32_t visible=77;
+constexpr std::uint32_t terminalVisibleLimit=4096;
+
+void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change,std::uint32_t visible=77) {
     constexpr std::int32_t grant=512;
     constexpr auto silent=[](const StereoFrame& frame) { return frame==StereoFrame{}; };
     SavedWindow saved(96000,mode,UnityMarkerShape::Endpoints,0,false,true);
     const auto first = placementFrame + saved.windowFrames - visible;
     const std::array<std::int64_t,1> tracks{1};
-    const auto scope=edit_plan::materialScope(tracks,edit_plan::PlacementClock::Ticks,{0,saved.tick(first+4096)});
+    const auto scope=edit_plan::materialScope(tracks,edit_plan::PlacementClock::Ticks,
+        {0,saved.tick(placementFrame+saved.windowFrames+4096)});
     edit_plan::Options options;
     options.policy.automationFollowsClips=false;
     const auto trim=edit_plan::prepareTrim(*saved.store,scope,{7,{0,saved.tick(first)}},options);
-    requireUnity(trim.ok && clip_edit::commitPrepared(*saved.store,trim).ok,"save a real 77-frame terminal Trim");
+    requireUnity(trim.ok && clip_edit::commitPrepared(*saved.store,trim).ok,"save the real reverse terminal Trim");
+    const bool beyondLimit=visible>terminalVisibleLimit;
+    if (beyondLimit) {
+        SQLite::Statement row(saved.store->db(),
+            "SELECT c.content_offset_ticks,c.length_ticks,a.src_start_frames,a.src_len_frames,a.warp_markers "
+            "FROM clips c JOIN audio_clips a ON c.id=a.clip_id WHERE c.id=7");
+        requireUnity(row.executeStep(),"read the exact saved over-limit crop and original source");
+        const auto offset=projectFixedTempoFrame(row.getColumn(0).getInt64(),96000,120);
+        const auto length=projectFixedTempoFrame(row.getColumn(1).getInt64(),96000,120);
+        const auto savedSourceFrames=row.getColumn(3).getInt64();
+        requireUnity(savedSourceFrames==saved.windowFrames,"the over-limit Trim retains the original WAV range");
+        const auto packed=row.getColumn(4);
+        const auto map=audio::readWarpMap({static_cast<const std::byte*>(packed.getBlob()),
+                                         static_cast<std::size_t>(packed.getBytes())},saved.windowFrames);
+        requireUnity(offset && length && length->rounded==terminalVisibleLimit+1 && map && map.markers.size()==2 &&
+                     map.markers.front()==WarpMarker{0,0} &&
+                     map.markers.back()==WarpMarker{savedSourceFrames,saved.tick(saved.windowFrames)},
+                     "the persisted crop and unity endpoints differ from the admitted range by one frame");
+        audio::WarpRenderPlan selector;
+        selector.mode=mode;
+        selector.outputRate=96000;
+        selector.sourceStart=static_cast<std::uint64_t>(row.getColumn(2).getInt64());
+        selector.sourceFrames=saved.windowFrames;
+        selector.anchors={{0,0},{saved.windowFrames,saved.windowFrames}};
+        const auto crop=static_cast<std::uint64_t>(offset->rounded);
+        const auto count=static_cast<std::uint64_t>(length->rounded);
+        requireUnity(!audio::reverseTerminalSpan(selector,96000,2,crop,count) &&
+                     audio::reverseTerminalSpan(selector,96000,2,crop+1,count-1).has_value(),
+                     "the saved 4,097-frame aperture refuses while its one-frame-smaller twin qualifies");
+    }
     {
         auto& db=saved.store->db();
         if (change==TerminalOwnerChange::ScheduledStop) test::applySessionSchema(db);
@@ -2734,7 +2767,7 @@ void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change) {
         clip.exec();
     }
     NoteRecord note{};
-    note.dur_ticks=saved.tick(4096);
+    note.dur_ticks=saved.tick(std::max(4096u,visible+2048));
     note.note_id=42; note.key=60; note.channel=1; note.vel_on=100; note.vel_off=40; note.probability=10000;
     requireUnity(saved.store->putEventStream(8,"notes",writeStream<NoteRecord>(FourCC::Notes,std::array{note})),
                  "save an Arrangement MIDI note that is held across the source exchange");
@@ -2748,12 +2781,19 @@ void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change) {
                  "open an independent ordinary full Warp reader");
     ordinary.transport().locate(first-1);
     ordinary.transport().play();
-    std::array<StereoFrame,grant> reference{};
+    const auto captured=std::max(static_cast<std::uint32_t>(grant),visible+2);
+    std::vector<StereoFrame> reference(captured);
     render(ordinary,Precision::Float32,reference,grant);
     requireUnity(reference[1].left!=0 && reference[1].right!=0 && reference[visible].left!=0 &&
                  reference[visible].right!=0 &&
                  std::ranges::all_of(std::span(reference).subspan(visible+1),silent),
                  "the independent stereo reference has signed first and last frames and exclusive End");
+    if (visible==terminalVisibleLimit) {
+        const auto seam=1+visible-(saved.windowFrames%saved.pageFrames);
+        requireUnity(seam>1 && seam<visible && (seam-1)/grant==seam/grant && !silent(reference[seam-1]) &&
+                     !silent(reference[seam]) && captured%grant==2,
+                     "one physical callback crosses both pages and a two-frame slice observes last PCM and exclusive End");
+    }
 
     const auto raw=saved.directory.path()/"stereo.wav";
     const auto replacement=saved.directory.path()/"replacement.wav";
@@ -2803,26 +2843,32 @@ void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change) {
     const auto publications=actual.graph().stats().published;
     actual.transport().locate(first-grant-1);
     actual.transport().play();
-    std::array<StereoFrame,grant> output{};
-    render(actual,Precision::Float32,output,grant);
+    std::vector<StereoFrame> output(captured);
+    const auto approach=std::span(output).first(grant);
+    render(actual,Precision::Float32,approach,grant);
     const auto held=midi->noteActivity(2);
     requireUnity((incarnation!=0)==(change==TerminalOwnerChange::ScheduledStop),
                  "a default blank scene has a launch runtime while a project without scenes does not");
     requireUnity(noteSources.size()==1,"the saved Arrangement MIDI track realizes one source");
     requireUnity(held.held && held.onsets==1,"the adopted ordinary graph holds one Arrangement note");
-    requireUnity(std::ranges::all_of(output,silent),"the approach before the terminal region is silent");
+    requireUnity(std::ranges::all_of(approach,silent),"the approach before the terminal region is silent");
 
     const bool refused = change==TerminalOwnerChange::ReplaceBacking || change==TerminalOwnerChange::EmptyBacking ||
                          change==TerminalOwnerChange::AddExternalSource;
     armed=refused;
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
     std::int64_t now=1;
-    while (attempts==0 && actual.graph().currentGraph()==incumbent && std::chrono::steady_clock::now()<deadline) {
+    while (!beyondLimit && attempts==0 && actual.graph().currentGraph()==incumbent &&
+           std::chrono::steady_clock::now()<deadline) {
         (void)actual.tick(now++);
         if (attempts==0 && actual.graph().currentGraph()==incumbent)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    if (refused) {
+    if (beyondLimit) {
+        (void)actual.tick(now);
+        requireUnity(actual.graph().currentGraph()==incumbent && actual.clips()==priorClips && isPrepared(*actual.clips()),
+                     "the real over-limit crop keeps its ready ordinary Warp graph at the owner cut");
+    } else if (refused) {
         requireUnity(attempts==1 && actual.graph().currentGraph()==incumbent && actual.clips()==priorClips &&
                      actual.graph().stats().published==publications && isPrepared(*actual.clips()) && external.preparations==0,
                      "refuse changed backing or external latency during actual realization and keep the ordinary graph");
@@ -2859,8 +2905,8 @@ void reverseTerminalOwnerTick(audio::WarpMode mode,TerminalOwnerChange change) {
     check(actual.midiClips()==midi && midi->sourcesFor(2)==noteSources && after.held && after.onsets==held.onsets &&
           actual.launchIncarnation()==incarnation,"the owner cut retains the live MIDI note and launcher identity");
     actual.transport().play(false);
-    render(actual,Precision::Float32,output,grant,false);
-    check(std::ranges::all_of(output,silent),"Stop silences the retained source on the following callback");
+    render(actual,Precision::Float32,approach,grant,false);
+    check(std::ranges::all_of(approach,silent),"Stop silences the retained source on the following callback");
 }
 
 void reverseTerminalOwnerTicks() {
@@ -2869,6 +2915,8 @@ void reverseTerminalOwnerTicks() {
     reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::ReplaceBacking);
     reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::EmptyBacking);
     reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::AddExternalSource);
+    reverseTerminalOwnerTick(audio::WarpMode::ComplexPro,TerminalOwnerChange::Unchanged,terminalVisibleLimit);
+    reverseTerminalOwnerTick(audio::WarpMode::Complex,TerminalOwnerChange::Unchanged,terminalVisibleLimit+1);
 }
 }
 

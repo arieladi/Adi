@@ -12,7 +12,9 @@ class AnalysisCache;
 
 namespace adi::audio {
 
-inline constexpr std::uint32_t kReverseTerminalFrames = 77;
+// The natural terminal maps to the forward start. Its visible frames and
+// one 4,096-frame R3 history window fit two vendor input blocks.
+inline constexpr std::uint32_t kReverseTerminalFrames = 4096;
 
 struct ReverseTerminalSpan {
     std::uint64_t sourceStart, sourceFrames, first;
