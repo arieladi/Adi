@@ -62,7 +62,16 @@ rounds 1 and 2 whole and origin/main (`411b3a5ca`); nothing needed merging. Whoe
 - **`adi_replay_tests` and `adi_warp_playback_tests` alone** at `a7ace28cc`, slot 1, 08:11 to 08:19:
   build OK, **2 of 2 passed**: the replay test with the transport varied, and warp playback (so its
   "prime warped project" failures tonight were the load).
-- **Full check (mode all) at the round's head**: see the next line when it finishes.
+- **Full check (mode all) at `7fd920951`** (the round's whole code: every commit above), slot 1, 08:19 to
+  08:41. Validators ok. Core: build OK with warnings as errors, **294 of 295 passed**; the one that
+  failed is `adi_undo_declared_reads_tests`, **as intended, with exactly its fifteen lines** (the time
+  edits, Freeze and Freeze Group after Arm, the drag guard; the W3 lines pass). Everything else passed,
+  `adi_library_tests`, `adi_ui_document_tests`, `adi_warp_playback_tests`, `adi_link_playback_tests` and
+  `adi_agent_log_tests` included, and the three walk parts. UI: build OK, **4 of 4 passed**. The head
+  after it (`cae07e236` and this log) changes only a comment in the failing suite and this file.
+
+**Where the proof stands at the end of round 3.** Clean but for the one suite that fails on purpose
+(U1): the time edits wait on d9 (W6), Freeze on W12, the drag guard on W4.
 
 ### What the widened walk proves, and what it does not
 
