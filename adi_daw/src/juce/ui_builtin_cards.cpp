@@ -9,6 +9,7 @@
 #include "builtin_cards/redux.hpp"
 #include "builtin_cards/echo.hpp"
 #include "builtin_cards/hybrid_reverb.hpp"
+#include "builtin_cards/chorus_ensemble.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -44,7 +45,7 @@ std::string_view numericId(int index) noexcept {
         ? std::string_view(digits[static_cast<std::size_t>(index)].data()) : std::string_view();
 }
 const Profile *profileFor(std::string_view uid) noexcept {
-    static constexpr std::array profiles{&eq, &utility, &overdrive, &redux, &echo, &hybridReverb};
+    static constexpr std::array profiles{&eq, &utility, &overdrive, &redux, &echo, &hybridReverb, &chorusEnsemble};
     const auto found = std::find_if(profiles.begin(), profiles.end(), [&](const auto *item) { return item->uid == uid; });
     return found != profiles.end() ? *found : nullptr;
 }
