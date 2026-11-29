@@ -329,6 +329,23 @@ bool unpinnedNativeOneShot(const LaunchAudioProject& media, const LaunchSlot& sl
     return pcm && pcm->hasDirectPcm();
 }
 
+const LaunchSlot* residentLinearRePitchTrigger(const LaunchAudioProject& bank) noexcept {
+    const auto view=bank.view();
+    if (!bank.stored() || view.scenes.size()!=1 || view.slots.size()!=1) return nullptr;
+    const auto* sceneClock=bank.sceneClock(view.scenes.front());
+    if (sceneClock && (sceneClock->bpm || sceneClock->signature)) return nullptr;
+    const auto& slot=view.slots.front();
+    const auto* follow=bank.followPlayer();
+    const auto* pcm=bank.clip(slot.clip);
+    const auto* player=pcm && !pcm->usesPages() && pcm->latencySamples()==0 ? pcm->warpPlayer() : nullptr;
+    if (slot.mode!=LaunchMode::Trigger || slot.legato || slot.fade || slot.startTick!=0 || slot.nativePcmClock ||
+        slot.loopEndTick>slot.loopStartTick || bank.isMidiTrack(slot.track) ||
+        (follow && follow->hasClipOrSceneActions(slot.clip)) || !player || !player->hasConstantClock())
+        return nullptr;
+    const auto extent=player->linearRePitchExtent(slot.endTick);
+    return extent && extent->tick==slot.endTick && player->sourceEndsAt(slot.endTick) ? &slot : nullptr;
+}
+
 bool sameNativeOneShotWindow(const LaunchAudioProject& before, const LaunchSlot& oldSlot,
                              const LaunchAudioProject& after, const LaunchSlot* newSlot) noexcept {
     if (!newSlot || newSlot->clip != oldSlot.clip || !unpinnedNativeOneShot(before,oldSlot) ||
@@ -3766,6 +3783,30 @@ bool Session::applyPerformedTempoAt(const Store& store, std::optional<double> bp
     if (gestureHoldsExternalTempo(gestureRuntime_)) {
         error_ = "external tempo waits for the active gesture";
         return false;
+    }
+    const auto* audible = dynamic_cast<const TimingView*>(graph_.adoptedTransportState());
+    const auto* protectedSlot = receipt && bpm && audible && audible->session==this && audible->launchAudio &&
+        audible->timedCutSample<0 && audible->launchAudio->tempoBankCount()==0 && *bpm!=audible->tempoClock.bpmAt(0)
+        ? residentLinearRePitchTrigger(*audible->launchAudio->mediaAt(std::numeric_limits<std::int64_t>::max()))
+        : nullptr;
+    if (protectedSlot) {
+        DriverClock before, after;
+        std::array<LaunchTrackStatus,kMaximumStoredLaunchTracks> tracks{};
+        LaunchStatusHeader status;
+        const bool current = readDriverClock(before) && before.playing && readLaunchStatus(tracks,status) &&
+            readDriverClock(after) && before.revision==after.revision && before.sample==after.sample &&
+            status.transportPlaying && status.endSample==after.sample &&
+            status.incarnation==audible->launchAudio->incarnation() &&
+            graph_.isAnnouncedCurrent(*audible,receipt->request.generation);
+        if (current && std::ranges::any_of(std::span(tracks).first(status.trackCount),
+            [&](const LaunchTrackStatus& track) {
+                return track.source==LaunchTrackSource::Session && track.track==protectedSlot->track &&
+                    track.clip==protectedSlot->clip && track.scene==protectedSlot->scene && track.run!=0;
+            })) {
+            if (retry) *retry = {};
+            error_ = "captured tempo waits for the exact active resident Re-Pitch phase";
+            return false;
+        }
     }
     const auto split = std::lower_bound(playbackModel_.tempo.begin(), playbackModel_.tempo.end(), tick,
         [](const auto& event, auto at) { return event.posTicks < at; });

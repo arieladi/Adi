@@ -3,11 +3,13 @@
 #include "adi/engine/launch_audio_runtime.hpp"
 #include "adi/engine/launch_paged_audio.hpp"
 #include "adi/engine/launcher.hpp"
+#include "adi/engine/warp_clip_player.hpp"
 #include "adi/engine/link_first_slice.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/decode.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/warp.hpp"
+#include "adi/audio/streaming_warp.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
@@ -260,6 +262,7 @@ struct Content {
     bool mixedRawPair = false;
     bool mixedRawPaged = false;
     bool mixedRawDecoded = false;
+    bool mixedHeldRePitch = false;
     std::size_t mixedHeldRawFrames = 0, mixedHeldPeerFrames = 0;
 };
 
@@ -559,6 +562,21 @@ struct Project {
                 update("UPDATE clips SET length_ns=? WHERE id=18",ns);
                 update("UPDATE audio_clips SET src_len_frames=? WHERE clip_id=18",frames);
                 update("UPDATE clip_playback_details SET source_end_ns=? WHERE clip_id=18",ns);
+            }
+            if (content.mixedHeldRePitch) {
+                // Exact unity in the authored 120 BPM clock with a native reader.
+                const auto endTick=static_cast<std::int64_t>(rawFrames)*ppq/24000;
+                const auto map=audio::writeWarpMap(std::array{WarpMarker{0,0},WarpMarker{static_cast<std::int64_t>(rawFrames),endTick}},rawFrames);
+                if (!map) throw std::runtime_error("encode the saved two-marker native Re-Pitch slot");
+                db.exec("DELETE FROM clip_playback_details WHERE clip_id=17");
+                SQLite::Statement slot(db,"UPDATE clips SET time_base=0,pos_ns=NULL,length_ns=NULL,pos_ticks=0,"
+                                          "length_ticks=? WHERE id=17");
+                slot.bind(1,endTick);
+                slot.exec();
+                SQLite::Statement warp(db,"UPDATE audio_clips SET warp_enabled=1,warp_mode='re-pitch',warp_markers=? "
+                                          "WHERE clip_id=17");
+                warp.bind(1,map.bytes.data(),static_cast<int>(map.bytes.size()));
+                warp.exec();
             }
             if (content.mixedRawPair) {
                 const auto secondPath = directory.path()/"slot-right.wav";
@@ -2800,6 +2818,157 @@ void mixedActiveResidentPairLink(PairLinkCase arm) {
                 static_cast<long long>(peerEnd),exact);
 }
 
+void residentRePitchLinkFallback(bool dormant) {
+    constexpr std::int64_t launch=144*blockSize, change=188*blockSize, cut=change+blockSize;
+    constexpr std::int64_t anchor=31000000, clip=17, track=3;
+    constexpr std::int64_t endTick=static_cast<std::int64_t>(heldRawFrames)*ppq/24000;
+    constexpr double oldStep=static_cast<double>(ppq)/24000.;
+    const Content material{.loop=std::nullopt,.warpMode="complex",.signedRetrySource=true,.mixedRawSlot=true,
+                           .mixedHeldRePitch=true,.mixedHeldRawFrames=heldRawFrames};
+    Project project(Precision::Float64,120,material);
+    if (!project.rawProbe) throw std::runtime_error("open the actual native Re-Pitch route");
+    auto link=participant();
+    LinkPlayback playback(project.session,*link);
+    Buffer output(Precision::Float64);
+    const auto capturedAt=[&](std::int64_t sample,double bpm) {
+        auto frame=captured(anchor+microsForFrames(sample),true,bpm);
+        const auto early=std::min(change,sample);
+        frame.beat=(static_cast<double>(early)*120.+static_cast<double>(sample-early)*bpm)/(60.*rate);
+        return frame;
+    };
+    audio::WarpRenderPlan plan;
+    plan.mode=audio::WarpMode::RePitch;
+    plan.outputRate=48000;
+    plan.sourceFrames=heldRawFrames;
+    constexpr std::array markers{WarpMarker{0,0},WarpMarker{heldRawFrames,endTick}};
+    const audio::StreamingWarp kernel(plan,markers,48000,2);
+    const audio::WarpStreamInput input{nullptr,[](void*,std::int64_t frame,std::uint16_t channel) noexcept {
+        return frame>=0 && static_cast<std::size_t>(frame)<heldRawFrames
+            ? heldLinkRawSample(static_cast<std::size_t>(frame),channel) : 0.f;
+    }};
+    struct Projection { double phase,step; };
+    const auto expectedError=[&](const Projection& projection) {
+        const audio::WarpStreamClock clock{&projection,[](const void* raw,double frame) noexcept {
+            const auto& p=*static_cast<const Projection*>(raw);
+            return p.phase+frame*p.step;
+        },[](const void* raw,double tick) noexcept {
+            const auto& p=*static_cast<const Projection*>(raw);
+            return (tick-p.phase)/p.step;
+        }};
+        double error=0;
+        for (std::int32_t frame=0; frame<blockSize; ++frame) {
+            std::array<float,2> predicted{};
+            if (!kernel.renderFrame(frame,input,clock,predicted))
+                throw std::runtime_error("the analytic Re-Pitch rate is unsupported");
+            for (std::size_t channel=0; channel<2; ++channel)
+                error=std::max(error,std::abs(static_cast<double>(predicted[channel])-
+                    project.rawProbe->pcm[channel][static_cast<std::size_t>(frame)]));
+        }
+        return error;
+    };
+    const auto status=[&] {
+        std::array<LaunchTrackStatus,5> rows{};
+        LaunchStatusHeader header;
+        if (!project.session.readLaunchStatus(rows,header))
+            throw std::runtime_error("read the completed Re-Pitch run");
+        const auto view=std::span(rows).first(header.trackCount);
+        const auto row=std::ranges::find(view,track,&LaunchTrackStatus::track);
+        if (row==view.end()) throw std::runtime_error("find the active Re-Pitch track");
+        return *row;
+    };
+
+    const auto post=[&](LaunchRequestKind kind) {
+        const auto start=kind==LaunchRequestKind::SlotPress;
+        const std::array request{LaunchRequest{kind,track,start ? std::optional<std::int64_t>{10} : std::nullopt,
+            start ? std::optional{clip} : std::nullopt,project.session.launchIncarnation()}};
+        if (!project.session.postLaunchGesture(request)) throw std::runtime_error("post Session Trigger or Stop Track");
+    };
+    const Audit audit;
+    LinkPlayback::Result gathered;
+    for (std::int64_t sample=0; sample<=change; sample+=blockSize) {
+        if (!dormant && sample==launch) post(LaunchRequestKind::SlotPress);
+        if (!dormant && sample==change-2*blockSize) post(LaunchRequestKind::StopTrack);
+        project.prime();
+        output.io.streamTimeSamples=sample;
+        gathered=render(playback,output,capturedAt(sample,sample<change ? 120. : 140.));
+        if (!gathered.valid) throw std::runtime_error("roll the real 120 clock until a 140 preparation is captured");
+    }
+    const auto packet=gathered.preparation;
+    const auto before=status();
+    const auto bank=TimedSceneOverlayTestAccess::adoptedBank(project.session);
+    const auto* pcm=bank ? bank->clip(clip) : nullptr;
+    const auto* player=pcm ? pcm->warpPlayer() : nullptr;
+    const auto extent=player ? player->linearRePitchExtent(endTick) : std::optional<WarpMarker>{};
+    const auto installedBpm=project.instrument->last.bpm;
+    const auto oldError=dormant ? 0. : expectedError({static_cast<double>(change-launch)*oldStep,oldStep});
+    const bool active=dormant ? before.run==0 : before.clip==clip && before.run!=0;
+    if (!packet || packet.tempo!=140 || !player || !extent || pcm->usesPages() ||
+        extent->sourceFrame!=heldRawFrames || extent->tick!=endTick || !active ||
+        !project.instrument->active || installedBpm!=120 || oldError>1e-7 ||
+        (!dormant && (before.queued.action!=LaunchQueuedAction::Stop || before.queued.tick!=ppq)))
+        throw std::runtime_error("establish warmed signed linear Re-Pitch geometry, phase and held MIDI");
+
+    const auto* timing=TimedSceneOverlayTestAccess::adoptedTiming(project.session);
+    const auto* graph=project.session.graph().currentGraph();
+    const auto* clips=project.session.clips();
+    const auto stats=project.session.graph().stats();
+    const auto prepared=playback.prepare(*project.store,packet,gathered.frame.audibleMicros);
+    const auto* receipt=LinkPlaybackTestAccess::submitted(playback);
+    if (dormant) {
+        const auto stillDormant=status();
+        check(prepared && !receipt && project.session.spec().externalTempoBpm==140 &&
+              project.session.graph().stats().published==stats.published+1 && stillDormant.run==0,
+              "an idle saved resident Re-Pitch clip still permits ordinary external tempo preparation");
+        output.io.streamTimeSamples=cut;
+        const auto selected=render(playback,output,capturedAt(cut,140.));
+        check(selected.valid && project.instrument->last.bpm==140 && status().run==0 && audit.clean() &&
+              project.unchanged(),"the original idle behavior selects the prepared clock on the next physical slice");
+        return;
+    }
+    constexpr std::int64_t oldStop=24000;
+    const auto unchanged=[&] {
+        const auto now=project.session.graph().stats();
+        return project.session.spec().externalTempoBpm==120 && project.session.graph().currentGraph()==graph &&
+            project.session.clips()==clips && TimedSceneOverlayTestAccess::adoptedTiming(project.session)==timing &&
+            TimedSceneOverlayTestAccess::adoptedBank(project.session)==bank &&
+            stats.published==now.published && stats.swaps==now.swaps;
+    };
+    check(!prepared && !receipt && unchanged() &&
+          project.session.error()=="captured tempo waits for the exact active resident Re-Pitch phase",
+          "the original captured packet refuses before a new owner clock or replacement source is published");
+    auto maxDelta=0.;
+    std::int64_t firstRawSilence=-1;
+    bool valid=true, fixed120=true, heldRun=true;
+    auto* const instrument=project.instrument;
+    const auto note=instrument->active;
+    for (auto sample=cut; sample<=oldStop+2048+blockSize; sample+=blockSize) {
+        project.prime();
+        output.io.streamTimeSamples=sample;
+        const auto result=render(playback,output,capturedAt(sample,140.));
+        valid=valid && result.valid;
+        fixed120=fixed120 && instrument->last.bpm==120;
+        if (sample==cut)
+            heldRun=instrument==project.instrument && instrument->ons()==1 && instrument->offs()==0 &&
+                instrument->active==note && status().run==before.run && status().queued==before.queued;
+        if (sample<oldStop)
+            maxDelta=std::max(maxDelta,expectedError({static_cast<double>(sample-launch)*oldStep,oldStep}));
+        for (std::int32_t frame=0; frame<blockSize; ++frame) {
+            const auto i=static_cast<std::size_t>(frame);
+            const auto left=project.rawProbe->pcm[0][i], right=project.rawProbe->pcm[1][i];
+            if (firstRawSilence<0 && left==0. && right==0.) firstRawSilence=sample+frame;
+            if (sample>=oldStop) maxDelta=std::max({maxDelta,std::abs(left),std::abs(right)});
+        }
+    }
+    check(valid && fixed120 && heldRun && unchanged() && maxDelta<=1e-7,
+          "every signed Re-Pitch sample and held MIDI follow the exact old clock through refusal");
+    const auto ended=status();
+    check(firstRawSilence==oldStop && ended.run==0 && ended.queued.action==LaunchQueuedAction::None &&
+          audit.clean() && project.unchanged() && !project.sqlOnCallback,
+          "the queued Stop wins at its original Quarter and the source remains silent afterwards");
+    std::printf("active resident Re-Pitch refusal: owner prepared %d old clock %d signed max delta %.12g"
+                " physical Stop %lld\n",prepared,fixed120,maxDelta,static_cast<long long>(firstRawSilence));
+}
+
 enum class MixedIngress {
     Idle, Slots, Gain, PagedStable, PagedRewrite, DecodedStable, DecodedRewrite,
     PagedIdle, PagedQueued, PagedReplaced, PagedLateReplace
@@ -4642,6 +4811,12 @@ void decodedPagedRefresh() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc==2 && std::string_view(argv[1])=="--mixed-link-resident-repitch-refusal") {
+            residentRePitchLinkFallback(false);
+            residentRePitchLinkFallback(true);
+            std::printf("%d checks, %d failures\n",checks,failures);
+            return failures ? 1 : 0;
+        }
         if (argc==2 && std::string_view(argv[1])=="--mixed-link-active-resident-pair") {
             for (const auto arm : {PairLinkCase::Continue,PairLinkCase::QueuedStop,PairLinkCase::NaturalEnd})
                 mixedActiveResidentPairLink(arm);
