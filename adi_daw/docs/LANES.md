@@ -80,8 +80,9 @@ Standing prompt: `collab/prompts/2026-11-01-engine-lane.md` (the Codex seat's is
 2. **ADR-0209's engine part, ruled 1 November (§10):** at P1, with the needs above, `tracks.role`
    with `reference` and its op, and the exclusive reference route on the cue path (N23); at P2,
    after the first-window gate, the other roles, the Quick Kick's routing half (a compensated
-   sidechain from the chosen tap, Pre FX by default; what the button engages waits for the
-   director's list), multi-track tap subscription batching.
+   sidechain from the chosen tap, Pre FX by default; ~~what the button engages waits for the
+   director's list~~ his list came on 12 November (ADR-0236 d1), and a function keyed from the kick is
+   enabled and routed in the Mix View, ADR-0237 d3), multi-track tap subscription batching.
 3. **M0, now** (`docs/PLAN.md` §2): the NI Stems refusal (EX-10: a job with normalization is
    refused until the after-AAC check exists); #456 re-pinned to `Link-4.1.1` inside the same
    stack, Link Audio off (XC-31); held notes keyed by the stored note identity (XC-25); the rebases
@@ -189,7 +190,8 @@ Standing prompt: `collab/prompts/2026-11-01-window-lane.md` (resumed through
    checklists, `collab/window/parity-7.6-mixer.md` row 11 and `collab/window/parity-mix-view.md`
    row 6, say that the slot drawings (the two slots on every mixer row, STACK's dormant slots, the
    sidechain-slot and ADI-L drawers, the pinned slot's ADI-Q / RMSC curve, `CascadeTab`'s ADI-L
-   state) stay as drawn and off, unremoved, until his list; that STACK's rows are his Q-B answer
+   state) stay as drawn and off, unremoved, ~~until his list~~ (his list came on 12 November, ADR-0236 d1;
+   the Mix View seat removes them, DF-M26); that STACK's rows are his Q-B answer
    above; and that nothing of the unified feature is designed or hosted there.
 3. **The Settings window's pages** in Live's ten tab names and order, then ADI's own (ADR-0203
    d11, Master Reference Part V); then the window parts of phase C (the worklist's E1 to E6: split
@@ -246,7 +248,7 @@ own lanes. ~~The ArtCraft bridge~~ is cancelled (ADR-0234).
    design starts then (the ruling of 5 November).~~ His list came in on 12 November; the Mix View seat
    builds the unified feature from their source (ADR-0236 d1, d3).
 2. **Reading the references** in `adi_daw/reference/` (the DAWs: Ardour, Zrythm, Tracktion, Helio,
-   magda; SoundCraft and FilmCraft for ADR-0206; the DSP references of the plug-in line): each a
+   magda; ~~SoundCraft and FilmCraft for ADR-0206~~, cancelled by ADR-0234; the DSP references of the plug-in line): each a
    short report in `collab/clones.md` naming what ADI should copy (behaviour) and what it already
    does better; the drone's summaries in its private missions folder are the starting point.
 3. **Withdrawn (ADR-0234).** ~~**The FilmCraft contribution**~~ (the stale-waveform PR 1, `collab/prompts/2026-10-25-codex-filmcraft-pr1-waveforms.md`), on the director's own Linux box for the Linux gate, so no new machine is needed.
