@@ -71,18 +71,66 @@ block, fixed in the chain at `379ed46fc`, and a cycle the driver skips, which AD
 **State:** every failure left at this head is outside recording and named above with its reason. The
 recording suites and the window suites pass on MSVC. GCC, Clang and macOS have not built it.
 
+## Round 2 (29 November, 01:25 on)
+
+- Branch: **`local/review-recording-r2`**, made from `local/review-recording` (`f9f3524cf`). The round-1
+  branch is still checked out in round 1's worktree, which this session may not touch, so round 2 commits on
+  its own branch; it holds all of round 1. `origin/main` (`411b3a5ca`) is already merged in.
+
+### Done
+
+| Commit | What | Proof |
+|---|---|---|
+| `7f45375f0` | **Parity row 29 (Count-In with a linear take).** New test `linearTakeStartsAfterTheCountIn` (`tests/test_audio_recording.cpp`): a real Session, a 7-frame Count-In from the song's start, linear, Punch-Out at 33 and Punch-In at 19 or off; one 71-frame callback across all of it, and the same input in blocks 5, 5, 61 (the Count-In's end inside a callback). Nothing is accepted while the Count-In runs; the take starts at 0 (or at Punch-In), ends at Punch-Out with the transport playing on; the WAV is exactly the input from the Count-In's end (or Punch-In) to Punch-Out. Tagged `[P:recording#29]`. No code change: the engine already did this. | `adi_audio_recording_tests` in the next full check |
+| `b387ebc9a` | **A recovered take still says its gaps (ADR-0271 d13, d14).** The writer notes the take's gaps in `gaps.json` beside the take (replaced as gaps appear or grow, at most every 250 ms, and once when the take ends; at most 2048 gaps). `fromInterrupted` reads it, keeps the gaps the recovered audio reaches, and the landing message names them as for a live take ("Recovered the interrupted audio recording. … The disk could not keep up once …"). The note is advisory (the silence is in the audio either way): a damaged note refuses only itself and the recovery adds "Where the disk could not keep up in this take is not known (…)". `openInactive`'s file check accepts `gaps.json`. Files: `recording_recovery_plan.cpp`, `.hpp`, `audio_recording.cpp`. | `adi_recording_commands_tests`: `recoveredTakeKeepsItsGaps` (the writer held by its free-space check while a 256-frame ring fills: one gap of 384 frames at 768; the take left on disk as a crash leaves it; recovery Ready with the same gap and the audio before, after and silence in it; a damaged note: still Ready, no gaps, the warning) |
+| `74ebf1b8d` | **R3's GCC risk** (second reading of the reviews): the loop commit's heard extent as plain values instead of dereferenced optionals filled in a loop (`-Wmaybe-uninitialized` under `-Werror`). Same values. File: `recording_commands.cpp`. | the loop-take tests in `adi_recording_commands_tests` |
+| `a1a8d2e37` | **SC-447, the cut take: a dropped driver cycle is said.** ADI cannot see a cycle the driver drops (its stream clock counts only frames handed over). The document now reads the device's dropout count when a take starts and when it lands (`ProjectDocument::deviceDropoutCount`); when it rose, the landed take adds "The audio device reported 2 dropouts while recording, so parts of the take may be missing." (singular for one). The app gives it `AudioDeviceManager::getXRunCount()` (the driver's under- and overruns plus callbacks that overran their time). A device that cannot count (-1), a MIDI-only take and a cancelled take add nothing. It reports; it does not move audio in time (see "For the director" 4). Files: `project_document.cpp`, `.hpp`, `src/juce/ui_main.cpp` (one line, the window lane's file). | `adi_ui_document_tests`: `dropoutsWhileRecordingAreSaid` (2, 1, none, uncounted) |
+
+### Checks (round 2)
+
+- `adi_library_tests` alone at `f9f3524cf` (01:26) and at the base `8681358a3` (01:38): timeout at 120 s
+  both times (see below).
+- Head `b387ebc9a` (the Count-In test and the gaps note; not yet `74ebf1b8d`, `a1a8d2e37`), mode all,
+  slot 2, 01:47 to 02:44, both builds OK (MSVC, warnings as errors): **core 287 of 291 passed**, 4 failed:
+  `adi_library_tests` (timeout, the base too), `adi_warp_playback_tests` ("prime warped project", passed
+  alone in round 1), `adi_agent_log_tests` (competing child writers, passed alone in round 1),
+  `adi_link_playback_tests` (fails on the base). **ui 4 of 4 passed.** Every recording suite passed,
+  `linearTakeStartsAfterTheCountIn` and `recoveredTakeKeepsItsGaps` included, and this time
+  `adi_ui_document_tests` passed whole.
+
+### Read and found right (no change)
+
+- **A half-written file.** `stageTake` takes only an attachable take (finalized: the whole write loop and
+  every close succeeded) and checks the staged copy's hash and its frames against the take before
+  attaching. A take whose writer failed (`Io`) is not attachable; its WAV stays in the take folder with a
+  header that was never patched. That folder is what crash recovery reads: `inspectWave` takes the frames
+  from the file's length (a partial last frame dropped, `trailingBytes`), refuses any header the recorder
+  did not write, and `copyRepaired` writes a corrected RIFF/RF64 header onto a private copy, flushes it,
+  re-reads it with the strict WAV reader and checks the original did not change meanwhile. The original is
+  never written. `publishStagedTake` publishes with atomic renames only and rolls back what it published.
+- **The adi_library_tests timeout** (round 1's open question): at the head (`f9f3524cf`) alone, 01:26,
+  timeout at 120 s; at the base `8681358a3` (none of this stream's code) alone, 01:38, **timeout at 120 s
+  too**. So it is the build PC's load tonight (its index worker runs at background priority), not this
+  stream.
+
 ## Unfinished
 
 - The gaps are said in the Status Bar only. "Shown" in d13 also suggests a mark on the clip at the gap;
   that needs a place in the project to keep it (a column or table) and a look: Reserve: a schema minor
   for recorded gaps on an audio clip (or its media), and the director's picture before a mark is drawn.
-- A take recovered after a crash does not know its gaps (they are silence in the file, but not in
-  `take.json`). Reserve nothing: it can go into the recovery plan's start note later, without a schema
-  change of the project.
+- ~~A take recovered after a crash does not know its gaps~~: done in round 2 (`b387ebc9a`), in a note of
+  its own (`gaps.json`, its own "schema": 1), not in `start.json`, which is immutable once written. It is a
+  private file of the take folder, not the project's schema, so nothing was reserved.
 - A real write failure (a disk that fails before the free-space check sees it) is still `Io` and the take
   is not attachable (`keepPrefixAfterPartialDiskFailure` keeps the WAV for manual recovery). Not changed.
-- Not read this round: `recording_recovery_wave.cpp` (`inspectWave`, `copyRepaired`), `stageTake` /
-  `publishStagedTake` for a half-written file; punch and Count-In with a linear take (parity row 29).
+- ~~Not read: `recording_recovery_wave.cpp`, `stageTake` / `publishStagedTake`; parity row 29~~: read and
+  tested in round 2 (above).
+- Parity row 29's cell (the window lane's sheet, `collab/window/parity-recording.md`) still says "no check
+  that a linear take starts after the Count-In". There is one now (`[P:recording#29]`). The row stays
+  "partial" for DF-E6 (b); the window lane may drop that clause. Not edited here: not this stream's file.
+- Background jobs (`ADI-local/background-jobs-and-two-checks.md`, points 1 and 3): Record can start during
+  an export and an export during a take. That is the export/background-jobs stream's (its gate is one flag
+  in the document); not built here.
 
 ## For win, when merging the chains
 
@@ -107,3 +155,12 @@ recording suites and the window suites pass on MSVC. GCC, Clang and macOS have n
 3. **A mark on the clip where a gap is** needs a picture from you first and a place in the project file
    (Reserve above). Recommendation: a thin hatched band on the clip's waveform at each gap, as a later
    row.
+4. **A cycle the driver drops (your cut take, SC-447)** is now *said* when the take lands ("The audio
+   device reported 2 dropouts while recording, so parts of the take may be missing."), from the driver's
+   own count. ADI still cannot say *where* or *how long*, and the later audio is early by what was lost.
+   The next step would be to read the driver's clock each callback and, at a jump, write the lost length as
+   silence (as for a slow disk), so later audio keeps its time. Its risk: a jittery driver clock (WASAPI)
+   would insert silence where nothing was lost. Recommendation: keep the sentence now; measure the driver
+   clock on your devices before building the silence (a measurement round, not a ruling).
+5. (Round 1's line "a cycle the driver skips, which ADI cannot see: see 'For the director' 2" meant this
+   point, 4.)
