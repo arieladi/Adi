@@ -12,6 +12,9 @@ jobs:
   foundry-msvc:
     runs-on: windows-2022
     timeout-minutes: 45
+    env:
+      FOUNDRY_SOURCE: 786c86ec7e18aeef5f71b40e879ac7d10177757f
+      MSYS2_ARG_CONV_EXCL: '-DCMAKE_CXX_FLAGS='
     defaults:
       run:
         shell: bash
@@ -19,16 +22,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: s
-          fetch-depth: 2
+          ref: ${{ env.FOUNDRY_SOURCE }}
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Fetch pinned dependencies
         run: bash s/adi_daw/tools/fetch_external.sh --with-juce
       - name: Build and run Foundry headless tests with MSVC warnings as errors
         run: |
           set -euo pipefail
-          git -C s diff --exit-code HEAD^2 HEAD -- adi_daw
+          test "$(git -C s rev-parse HEAD)" = "$FOUNDRY_SOURCE"
           build="C:/b/fo-${GITHUB_RUN_ID}"
-          cmake -S s/adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_WERROR=ON -DADI_ACCEPTANCE=ON
+          cmake -S s/adi_daw -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_WITH_PD=ON -DADI_WERROR=ON -DADI_ACCEPTANCE=ON -DCMAKE_CXX_FLAGS=/bigobj
           tests=(adi_foundry_session_tests adi_foundry_walk_tests adi_foundry_wave_tests adi_foundry_render_tests
                  adi_foundry_recipe_tests adi_foundry_quality_tests adi_foundry_kit_tests adi_foundry_run_tests
                  adi_foundry_browser_tests adi_foundry_journal_tests)
