@@ -169,8 +169,8 @@ AutomationProgram::AutomationProgram(const rows::Model& model, double sessionRat
             previousTime = rec->time;
 
             PlacedPoint placed;
-            const auto held = row.timeBase == 0 ? tempo->exactPrefixSample(rec->time) : std::nullopt;
-            if (held) placed.sample = *held;
+            const auto exact = row.timeBase == 0 ? tempo->exactSampleAtTick(rec->time) : std::nullopt;
+            if (exact) placed.sample = *exact;
             else {
                 const double seconds = row.timeBase == 0 ? tempo->ticksToSeconds(rec->time)
                                                          : static_cast<double>(rec->time) * 1e-9;
