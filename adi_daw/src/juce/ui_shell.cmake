@@ -174,6 +174,10 @@ if(ADI_WITH_JUCE)
             COMMAND /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription"
                 "$<TARGET_BUNDLE_CONTENT_DIR:adi_app>/Info.plist")
     endif()
+    if(WIN32)
+        # SC-388: a sample at a path over 260 characters imports (where Windows allows long paths).
+        target_sources(adi_app PRIVATE src/juce/long_paths.manifest)
+    endif()
     if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # The build tree works without an install. Only the installer decides where to stage the kit.
         add_custom_target(adi_starter_drums
@@ -193,6 +197,9 @@ if(ADI_WITH_JUCE)
     add_test(NAME adi_ui_quit_export_tests
         COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:adi_app>" "-DFIXTURE=$<TARGET_FILE:adi_ui_document_tests>"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_quit_export_probe.cmake")
+    add_test(NAME adi_ui_export_drop_tests
+        COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:adi_app>" "-DFIXTURE=$<TARGET_FILE:adi_ui_document_tests>"
+                -DPROBE_AUDIO_DROP=ON -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_quit_export_probe.cmake")
     if(_adi_proc_incs)
         target_include_directories(adi_app SYSTEM PRIVATE ${_adi_proc_incs})
     endif()

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/bounce_commands.hpp"
 #include "adi/edit_time.hpp"
+#include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/freeze_commands.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/row_ids.hpp"
@@ -91,8 +92,6 @@ TrackBounce prepareBounceToNewTrack(Store &store, const TrackBounceOptions &opti
                                     engine::DeviceLoader loader, render::Control control) {
     TrackBounce result;
     try {
-        if (store.readOnly())
-            throw std::runtime_error("bounce project is read-only");
         if (options.sourceTrack <= 0 || options.newTrack <= 0 || options.clipId <= 0 ||
             options.mediaId <= 0 || options.sourceTrack == options.newTrack)
             throw std::invalid_argument(
@@ -187,7 +186,9 @@ TrackBounce prepareBounceToNewTrack(Store &store, const TrackBounceOptions &opti
                     const auto end = edit::nanosFromSeconds(static_cast<double>(options.job.endSample) / rate);
                     edit::TimeMap time(store.db());
                     SQLite::Statement clips(store.db(), "SELECT id,time_base,pos_ticks,length_ticks,pos_ns,length_ns FROM clips "
-                                                       "WHERE track_id=? AND lane_id IS NULL AND muted=0 ORDER BY id");
+                                                       "WHERE track_id=? AND lane_id IS NULL AND muted=0" +
+                                                       engine::excludeSlotClips(store.db(), "clips.id") +
+                                                       " ORDER BY id");
                     clips.bind(1, options.sourceTrack);
                     while (clips.executeStep()) {
                         const bool absolute = clips.getColumn(1).getInt() != 0;
@@ -241,7 +242,7 @@ TrackBounce prepareBounceInPlace(Store &store, const InPlaceBounceOptions &optio
     TrackBounce result;
     try {
         const auto rate = options.job.session.sampleRate;
-        if (store.readOnly() || options.sourceTrack <= 0 || options.clipId <= 0 || options.mediaId <= 0 ||
+        if (options.sourceTrack <= 0 || options.clipId <= 0 || options.mediaId <= 0 ||
             options.job.beginSample != 0 || options.job.endSample <= 0 ||
             options.job.endSample > (std::int64_t{1} << 50) || !std::isfinite(rate) || rate < 8000 ||
             rate > 768000 || std::floor(rate) != rate)
@@ -283,7 +284,7 @@ TrackBounce prepareBounceInPlace(Store &store, const InPlaceBounceOptions &optio
             SQLite::Statement clips(
                 store.db(),
                 "SELECT time_base,pos_ticks,length_ticks,pos_ns,length_ns FROM clips "
-                "WHERE track_id=? AND lane_id IS NULL");
+                "WHERE track_id=? AND lane_id IS NULL" + engine::excludeSlotClips(store.db(), "clips.id"));
             clips.bind(1, options.sourceTrack);
             while (clips.executeStep()) {
                 const auto base = clips.getColumn(0).getInt();
@@ -315,6 +316,8 @@ TrackBounce prepareBounceInPlace(Store &store, const InPlaceBounceOptions &optio
                 add(devicesAfterBounce, "mixer.setInputGain", {{"id", options.sourceTrack}, {"db", 0.0}});
             if (track.getColumn(4).getInt() != 0)
                 add(devicesAfterBounce, "track.setArm", {{"id", options.sourceTrack}, {"armed", false}});
+            add(devicesAfterBounce, "session.clearTrackArmOverrides",
+                {{"id", options.sourceTrack}, {"armed", false}});
             capture.commit();
         }
         BounceOptions bounce;

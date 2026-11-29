@@ -562,6 +562,33 @@ void historyBranches() {
     auto final=Store::open(third,error);
     check(final && History(*final).undo().ok && resolves(*final),"unlink's captured media row resolves after two relocations");
 }
+void pendingRedoCopy() {
+    Fixture f;
+    auto &source = *f.store;
+    fs::copy_file(f.folder / "audio/tone.wav", f.folder / "pending.wav");
+    check(media::relinkMedia(source, 10, "pending.wav").ok && History(source).undo().ok,
+          "the recorded relink is pending while the current song still uses the old path");
+    const auto target = f.target("pending-redo");
+    const auto saved = source.saveCopy(target, StoreFileCollision::Fail, StoreCopyPolicy::shareWithUndo);
+    check(saved.ok, "a history-preserving copy relocates and retains the pending checkpoint");
+    if (!saved.ok) return;
+    StoreError error{};
+    auto copy = Store::open(target, error);
+    if (!copy) { check(false, "the pending copy reopens"); return; }
+    copy->db().exec("UPDATE project SET notes='Changed in the copied song while undone'");
+    OpRequest rename;
+    rename.opType = "project.setName";
+    rename.payload = {{"name", "Fork"}};
+    const auto forked = OpJournal(*copy).commit(rename);
+    check(forked.ok && forked.keptRedoBranch, "forking the reopened copy names the pending state");
+    constexpr auto prepared = History::StoredRestore::SessionReloadPrepared;
+    if (forked.ok && forked.keptRedoBranch) {
+        check(History(*copy).restoreKeptRedo(*forked.keptRedoBranch, prepared).ok && resolves(*copy) &&
+                  media::mediaRow(copy->db(), 10).at("rel_path").get<std::string>().ends_with("pending.wav") &&
+                  copy->db().execAndGet("SELECT notes FROM project WHERE id=1").getString().empty(),
+              "the copied kept state restores its relocated WAV and the original project rows");
+    }
+}
 void symlinkedDestination() {
     // SQLite resolves the symlinks in a path it opens and projectFolder() reads that
     // spelling: macOS's temporary folder /var/... opens as /private/var/... A copy
@@ -735,5 +762,5 @@ void stagedFileSaves() {
     check(closed.empty(), "worker folds the old writable project after releasing the writer gate");
 }
 }
-int main(){try{projectBackups();backupFolderSpelling();automaticProjectBackups();copiesAndSwitches();sessionCopies();sharedCopyPrivacy();namedSaveAsKeepsMediaReferences();refusalsAndMissingMedia();readOnlySource();historyBranches();symlinkedDestination();checkpointRelocation();unknownMajorAndReaders();stagedFileSaves();}catch(const std::exception& e){check(false,e.what());}
+int main(){try{projectBackups();backupFolderSpelling();automaticProjectBackups();copiesAndSwitches();sessionCopies();sharedCopyPrivacy();namedSaveAsKeepsMediaReferences();refusalsAndMissingMedia();readOnlySource();historyBranches();pendingRedoCopy();symlinkedDestination();checkpointRelocation();unknownMajorAndReaders();stagedFileSaves();}catch(const std::exception& e){check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}

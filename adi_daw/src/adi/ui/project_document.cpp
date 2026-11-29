@@ -6,6 +6,7 @@
 #include "adi/controller_data.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/engine/midi_input_capture.hpp"
+#include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/freeze_commands.hpp"
 #include "adi/gesture_navigation_detail.hpp"
 #include "adi/media/collect_export.hpp"
@@ -17,6 +18,8 @@
 #include "adi/row_ids.hpp"
 #include "adi/device_key_routes.hpp"
 #include "adi/recording_commands.hpp"
+#include "adi/render/background_budget.hpp"
+#include "adi/render/heavy_job.hpp"
 #include "adi/render/host_dispatch.hpp"
 #include "adi/automation_splice_store.hpp"
 #include "adi/clip_image.hpp"
@@ -334,10 +337,14 @@ struct ProjectDocument::TrackRenderWork {
     using Result = std::variant<std::string, freeze::FreezeEdit, clip_edit::TrackBounce>;
     AppliedSource source;
     std::uint64_t generation = 0;
+    std::int64_t dataVersion = 0;
     std::optional<std::int64_t> head;
     std::string label;
+    std::shared_ptr<render::HeavyJobLease> lease;
     std::shared_ptr<render::HostDispatch> host = std::make_shared<render::HostDispatch>();
     std::future<Result> completion;
+    std::optional<Result> ready;
+    bool cancelledForSaveAs = false;
     std::jthread worker;
 };
 namespace {
@@ -370,7 +377,7 @@ long double trackRenderLength(Store &store, const engine::TrackNode &track, doub
         )
         SELECT time_base,pos_ticks,length_ticks,pos_ns,length_ns FROM clips
             WHERE lane_id IS NULL AND track_id IN subtree
-    )sql");
+    )sql" + engine::excludeSlotClips(store.db(), "clips.id"));
     ends.bind(1, track.id);
     long double end = 0;
     while (ends.executeStep()) {
@@ -593,6 +600,10 @@ std::unique_ptr<ProjectDocument::OpenJob> ProjectDocument::startOpen(const std::
 ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRestoreTarget target,
                                                                        std::int64_t nowUtc) {
     HistoryReload out;
+    if (refuseDuringExport()) {
+        out.error = error_;
+        return out;
+    }
     if (!deviceStopped_.load(std::memory_order_acquire)) {
         out.error = "Stop the audio device before restoring a stored version.";
         return out;
@@ -608,9 +619,23 @@ ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRes
     History history(*store_);
     const auto priorHead = history.head();
     constexpr auto prepared = History::StoredRestore::SessionReloadPrepared;
-    const auto *snapshot = std::get_if<HistorySnapshotTarget>(&target);
-    const auto result = snapshot ? history.revertToSnapshot(snapshot->id, nowUtc, prepared)
-                                 : history.moveTo(std::get<HistoryHeadTarget>(target).seq, nowUtc, prepared);
+    History::Result result;
+    if (const auto *snapshot = std::get_if<HistorySnapshotTarget>(&target)) {
+        result = history.revertToSnapshot(snapshot->id, nowUtc, prepared);
+    } else if (const auto *head = std::get_if<HistoryHeadTarget>(&target)) {
+        result = history.moveTo(head->seq, nowUtc, prepared);
+    } else if (const auto *kept = std::get_if<HistoryKeptRedoTarget>(&target)) {
+        result = history.restoreKeptRedo(kept->id, prepared);
+    } else {
+        const auto step = std::get<HistoryStepTarget>(target);
+        const bool undo = step.direction == HistoryDirection::Undo;
+        const auto next = undo ? history.nextUndo() : history.nextRedo();
+        if (!next || next->txnId != step.txnId) {
+            out.error = "The history changed before the step could be restored.";
+            return out;
+        }
+        result = undo ? history.undo(prepared) : history.redo(prepared);
+    }
     if (!result.ok) {
         out.error = result.error;
         return out;
@@ -761,6 +786,7 @@ std::string ProjectDocument::snapshotName(std::int64_t nowUtc, int utcOffsetMinu
 }
 bool ProjectDocument::saveAs(const std::filesystem::path &path, bool firstSave, StoreFileCollision collision,
                              const media::FileIdentity *expectedTarget) {
+    if (refuseDuringExport()) return false;
     warning_.clear();
     // The unconfirmed path checks before stopping a recording. The store also checks when publishing.
     std::error_code ignored;
@@ -851,6 +877,7 @@ bool refuseExisting(const std::filesystem::path &path, const char *what, std::st
 }
 } // namespace
 bool ProjectDocument::saveCopy(const std::filesystem::path &path, bool keepUndoHistory) {
+    if (refuseDuringExport()) return false;
     warning_.clear();
     if (refuseExisting(path, "Save a Copy", error_))
         return false;
@@ -870,6 +897,7 @@ bool ProjectDocument::saveCopy(const std::filesystem::path &path, bool keepUndoH
 
 bool ProjectDocument::startSave(const std::filesystem::path &path, SaveKind kind, StoreFileCollision collision,
                                 const media::FileIdentity *expectedTarget, bool keepUndoHistory) {
+    if (refuseDuringExport()) return false;
     if (saveJob_) return false;
     warning_.clear();
     const bool switching = kind != SaveKind::copy;
@@ -925,7 +953,8 @@ void ProjectDocument::advanceSave() {
         // switching files. The next ticks service its host calls and cancellation.
         if (switching && trackRender_ && !job.stop.stop_requested() &&
             (job.phase == Phase::waitingForRecording || job.phase == Phase::copying)) {
-            trackRender_->worker.request_stop();
+            trackRender_->cancelledForSaveAs = true;
+            cancelTrackRender();
             return;
         }
         if (job.phase == Phase::waitingForRecording) {
@@ -1025,6 +1054,7 @@ void ProjectDocument::advanceSave() {
 }
 
 bool ProjectDocument::collectAllAndSave() {
+    if (refuseDuringExport()) return false;
     warning_.clear();
     if (!capturePluginState())
         return false;
@@ -1048,6 +1078,7 @@ bool ProjectDocument::collectAllAndSave() {
     return true;
 }
 bool ProjectDocument::prepareCollectAndExport(const std::filesystem::path &zip, ExportJob &out, bool keepUndoHistory) {
+    if (refuseDuringExport()) return false;
     if (refuseExisting(zip, "Collect and Export", error_))
         return false;
     if (!capturePluginState())
@@ -1103,7 +1134,7 @@ bool ProjectDocument::synchronise() {
     return true;
 }
 void ProjectDocument::updateDailyHistory(bool closing) {
-    if (!dailyHistoryClock_ || store_->readOnly())
+    if (exporting() || !dailyHistoryClock_ || store_->readOnly())
         return;
     const auto source = appliedSource(*store_);
     const auto sequence = source.sequence();
@@ -1132,7 +1163,7 @@ std::span<const ExternalAudioInput> ProjectDocument::externalAudioInputs() const
     return {};
 }
 std::size_t ProjectDocument::wakeMissingPlugins() {
-    if (!store_)
+    if (!store_ || exporting())
         return 0;
     const std::size_t woke = session_.retryPlaceholders(*store_);
     if (woke == 0)
@@ -1200,6 +1231,7 @@ void ProjectDocument::followOverrides() {
         realisedGeneration_ = view_.generation();
 }
 bool ProjectDocument::reenableAutomation() {
+    if (refuseDuringExport()) return false;
     const bool ok = session_.reenableAutomation();
     const std::string refusal = ok ? std::string{} : session_.error();
     // The session reads nothing overridden now, whether or not its rebuild went through: the
@@ -1211,6 +1243,7 @@ bool ProjectDocument::reenableAutomation() {
     return ok;
 }
 bool ProjectDocument::setDelayCompensation(bool on) {
+    if (refuseDuringExport()) return false;
     if (session_.setDelayCompensation(on)) {
         error_.clear();
         return true;
@@ -1219,6 +1252,7 @@ bool ProjectDocument::setDelayCompensation(bool on) {
     return false;
 }
 bool ProjectDocument::reenableAutomation(std::int64_t laneId) {
+    if (refuseDuringExport()) return false;
     const bool ok = session_.reenableAutomation(laneId);
     const std::string refusal =
         ok ? std::string{} : (session_.error().empty() ? std::string("That automation is not overridden.") : session_.error());
@@ -1228,6 +1262,7 @@ bool ProjectDocument::reenableAutomation(std::int64_t laneId) {
     return ok;
 }
 void ProjectDocument::setAutomationArmed(bool armed) {
+    if (refuseDuringExport()) return;
     if (!armed) closeAutomationWrites();
     session_.setAutomationWriteState(armed, recording_);
 }
@@ -1260,20 +1295,86 @@ bool ProjectDocument::drainParameterEdits(int gestureLimit, std::int64_t quietDe
     return true;
 }
 bool ProjectDocument::settleParameters() {
+    if (refuseDuringExport()) return false;
     // ParamOps closes an unbracketed value after 150 ms with no input.
     constexpr std::int64_t kQuietMs = 150;
     return drainParameterEdits(256, kQuietMs);
 }
 void ProjectDocument::pollParameterEdits() {
+    if (exporting()) return;
     // Configure can follow several completed native gestures from one window update.
     drainParameterEdits(256);
     feed_.publish(session_, realisedGeneration_);
 }
 bool ProjectDocument::capturePluginState(std::optional<std::int64_t> deviceId) {
+    if (refuseDuringExport()) return false;
     return capturePluginStateImpl(deviceId, !deviceId);
 }
 bool ProjectDocument::requirePluginState() {
+    if (refuseDuringExport()) return false;
     return capturePluginStateImpl({}, false);
+}
+bool ProjectDocument::refuseDuringExport() {
+    if (!exporting()) return false;
+    error_ = kExportEditRefusal;
+    return true;
+}
+bool ProjectDocument::beginExport() {
+    if (refuseDuringExport()) return false;
+    if (recording_ || landing_) {
+        error_ = "Finish the current recording before exporting.";
+        return false;
+    }
+    if (saveJob_ && !saveJob_->terminal()) {
+        error_ = "Wait for the project save before exporting.";
+        return false;
+    }
+    if (trackRender_) {
+        error_ = "Wait for the track render before exporting.";
+        return false;
+    }
+    if ((mixerDrag_ && !endMixerDrag()) || !closeAutomationWrites())
+        return false;
+    if (mailbox_.desiredPlaying() && !mailbox_.post(TransportMailbox::Command::Stop)) {
+        error_ = "The transport command queue is full. Try exporting again.";
+        return false;
+    }
+    mailbox_.holdForExport(true);
+    store_->exportInProgress_ = true;
+    error_.clear();
+    return true;
+}
+bool ProjectDocument::exportReady() const noexcept {
+    return exporting() && (deviceStopped_.load(std::memory_order_acquire) ||
+                           (mailbox_.settled() && !mailbox_.playing()));
+}
+bool ProjectDocument::captureExportState() {
+    if (!exportReady() || store_->exportCaptureActive_) {
+        error_ = "Wait for playback to stop before capturing the export.";
+        return false;
+    }
+    struct Permission {
+        bool &active;
+        ~Permission() { active = false; }
+    } permission{store_->exportCaptureActive_};
+    permission.active = true;
+    try {
+        if (capturePluginStateImpl({}, true))
+            return true;
+    } catch (const std::exception &failure) {
+        error_ = failure.what();
+    }
+    // A detached or unavailable live device can prevent a fresh capture.
+    // The native project still supplies the last stored state for offline load.
+    auto warning = std::string("Used stored plug-in state for the export.");
+    appendWarning(warning, error_);
+    appendWarning(pluginStateWarning_, warning);
+    error_.clear();
+    return true;
+}
+void ProjectDocument::endExport() noexcept {
+    store_->exportInProgress_ = false;
+    mailbox_.holdForExport(false);
 }
 bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceId, bool bestEffort) {
     pluginStateWarning_.clear();
@@ -1387,6 +1488,7 @@ bool ProjectDocument::markStalePluginStates(std::span<const std::int64_t> stale,
     }
 }
 void ProjectDocument::tick(std::int64_t milliseconds) {
+    if (exporting()) return;
     const bool synced = synchronise();
     session_.tick(milliseconds);
     advanceAutomationWrites();
@@ -1498,6 +1600,7 @@ mix::limiter::ReductionMailbox::Lease ProjectDocument::observeLimiterReduction(
     return lease;
 }
 bool ProjectDocument::autoGainStage(bool lufs) {
+    if (refuseDuringExport()) return false;
     engine::GainStageOptions options;
     options.measure =
         lufs ? engine::GainStageMeasure::IntegratedLufs : engine::GainStageMeasure::GatedRms;
@@ -1531,6 +1634,7 @@ bool ProjectDocument::unfreezeTrack(std::int64_t track) {
 }
 
 bool ProjectDocument::flattenTrack(std::int64_t track) {
+    if (refuseDuringExport()) return false;
     if (recording_ || landing_) {
         error_ = "Stop recording before flattening a track.";
         return false;
@@ -1554,12 +1658,11 @@ bool ProjectDocument::bounceTrackToNewTrack(std::int64_t track) {
 }
 
 bool ProjectDocument::bounceTrackInPlace(std::int64_t track) {
-    const auto snapshot = view_.committed();
-    const auto *node = snapshot ? snapshot->findTrack(track) : nullptr;
-    return node && node->frozen ? flattenTrack(track) : startTrackRender(TrackRenderKind::BounceInPlace, track);
+    return startTrackRender(TrackRenderKind::BounceInPlace, track);
 }
 
 bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track) {
+    if (refuseDuringExport()) return false;
     try {
         if (trackRender_)
             throw std::runtime_error("A track is already rendering.");
@@ -1567,6 +1670,23 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
             throw std::runtime_error("The project is read-only.");
         if (recording_ || landing_)
             throw std::runtime_error("Stop recording before rendering a track.");
+        if (mixerDrag_ || !mixerWrites_.empty() || !parameterWrites_.empty() || !nativeWrites_.empty())
+            throw std::runtime_error("Finish the current edit before rendering a track.");
+        if (!deviceStopped_.load(std::memory_order_acquire) && (mailbox_.playing() || mailbox_.desiredPlaying()))
+            throw std::runtime_error("Stop playback before rendering a track.");
+        const char *label = kind == TrackRenderKind::Freeze ? "Freeze Track"
+                            : kind == TrackRenderKind::BounceToNew ? "Bounce to New Track" : "Bounce Track in Place";
+        auto lease = render::tryStartHeavyJob(label, render::HeavyJobPlayback::stoppedOnly);
+        if (!lease)
+            throw std::runtime_error(render::currentHeavyJob()
+                ? "Wait for the running render to finish before starting another."
+                : "Stop playback and recording before rendering a track.");
+        if (kind == TrackRenderKind::BounceInPlace) {
+            const auto current = view_.committed();
+            const auto *trackNode = current ? current->findTrack(track) : nullptr;
+            if (trackNode && trackNode->frozen)
+                return flattenTrack(track);
+        }
         if (!requirePluginState())
             return false;
         const auto snapshot = view_.committed();
@@ -1578,21 +1698,25 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
 
         auto work = std::make_unique<TrackRenderWork>();
         work->source = appliedSource(*store_);
-        work->generation = work->source.sequence();
-        work->label = kind == TrackRenderKind::Freeze ? "Freeze Track"
-                    : kind == TrackRenderKind::BounceToNew ? "Bounce to New Track" : "Bounce Track in Place";
+        work->generation = work->source.editSequence();
+        work->label = label;
+        work->lease = std::move(lease);
         render::Job job;
         job.project = store_->path();
         job.session.sampleRate = engineRate_;
         job.session.maxFrames = std::clamp(engineFrames_, 1, 4096);
+        job.session.precision = session_.graph().precision();
+        job.session.delayCompensation = session_.graph().delayCompensation();
         job.encoding.format = audio::WavFormat::Float32;
 
         render::FreezeCaptureSpec freezeSpec;
         clip_edit::TrackBounceOptions newTrack;
         clip_edit::InPlaceBounceOptions inPlace;
         std::int64_t mediaId = 0;
+        std::shared_ptr<const render::PinnedProject> pinned;
         {
             SQLite::Transaction read(store_->db(), SQLite::TransactionBehavior::DEFERRED);
+            work->dataVersion = store_->db().execAndGet("PRAGMA main.data_version").getInt64();
             work->head = OpJournal(*store_).headSeq();
             const auto frames = std::ceil(trackRenderLength(*store_, *node, freezeTailSeconds_) *
                                           job.session.sampleRate);
@@ -1625,23 +1749,32 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
                 inPlace.documentGeneration = work->generation;
                 inPlace.replaceDevices = true;
             }
+            pinned = render::PinnedProject::capture(*store_);
             read.commit();
         }
         const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
                              std::chrono::system_clock::now().time_since_epoch()).count();
         std::packaged_task<TrackRenderWork::Result(std::stop_token)> prepare(
-            [kind, path = std::move(job.project), head = work->head, host = work->host,
-             post = postTrackRenderHost_,
+            [kind, path = std::move(job.project), head = work->head, host = work->host, lease = work->lease,
+             pinned = std::move(pinned), post = postTrackRenderHost_,
              loader = renderLoader_, freezeSpec = std::move(freezeSpec), newTrack = std::move(newTrack),
              inPlace = std::move(inPlace), mediaId, now](std::stop_token stop) mutable -> TrackRenderWork::Result {
+                std::stop_callback stopWork(stop, [&] { lease->requestStop(); });
+                if (!render::lowerCurrentWorkerPriority())
+                    return "Could not lower the background render's priority.";
                 StoreError problem{};
-                auto reader = Store::open(path, problem, false);
-                if (!reader || reader->readOnly())
+                // A writable Store checkpoints on close, changing the owner's
+                // data_version even though render preparation only reads rows.
+                auto reader = Store::open(path, problem, true);
+                if (!reader || problem != StoreError::Ok)
                     return "The project could not be opened for rendering: " + std::string(toString(problem));
                 if (OpJournal(*reader).headSeq() != head)
                     return "The project changed before rendering could start.";
                 render::Control control;
-                control.stop = stop;
+                control.stop = lease->stopToken();
+                control.heavyJob = lease;
+                control.offlineAdmission = render::OfflineAdmission::Background;
+                control.pinnedProject = std::move(pinned);
                 control.onHost = [host, post](std::function<void()> action) {
                     host->invoke(std::move(action), [&] {
                         if (post)
@@ -1675,29 +1808,41 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track)
 void ProjectDocument::pollTrackRender() {
     if (!trackRender_)
         return;
-    trackRender_->host->service();
-    if (trackRender_->completion.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
-        return;
-    auto work = std::move(trackRender_);
-    if (work->worker.get_stop_token().stop_requested()) {
-        trackRenderStatus_ = "Track render cancelled for Save As.";
-        return;
-    }
+    auto &work = *trackRender_;
+    const auto finish = [&](std::string message) {
+        trackRenderStatus_ = std::move(message);
+        trackRender_.reset();
+    };
     try {
-        auto prepared = work->completion.get();
-        const auto source = appliedSource(*store_);
-        if (!source.sameConnection(work->source) || source.sequence() != work->generation ||
-            OpJournal(*store_).headSeq() != work->head || recording_ || landing_) {
-            trackRenderStatus_ = work->label + " stopped because the project changed.";
+        if (!work.ready) {
+            work.host->service();
+            if (work.completion.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                return;
+            work.ready.emplace(work.completion.get());
+        }
+        if (work.lease->stopToken().stop_requested()) {
+            finish(work.cancelledForSaveAs ? "Track render cancelled for Save As." : work.label + " cancelled.");
             return;
         }
-        std::string failure;
+        const auto source = appliedSource(*store_);
+        if (!source.sameConnection(work.source) || source.editSequence() != work.generation ||
+            OpJournal(*store_).headSeq() != work.head || recording_ || landing_ ||
+            store_->db().execAndGet("PRAGMA main.data_version").getInt64() != work.dataVersion) {
+            finish(work.label + " stopped because the project changed.");
+            return;
+        }
+        auto &prepared = *work.ready;
         if (const auto *message = std::get_if<std::string>(&prepared)) {
-            failure = *message;
-        } else if (auto *freezeEdit = std::get_if<freeze::FreezeEdit>(&prepared)) {
+            finish(work.label + " failed. " + *message);
+            return;
+        }
+        auto *freezeEdit = std::get_if<freeze::FreezeEdit>(&prepared);
+        work.lease->setStage(render::HeavyJobPhase::finalizing);
+        std::string failure;
+        if (freezeEdit) {
             if (freezeEdit->ready())
                 failure = ops_.commitPrepared([&](Store &s, Actor) {
-                    return freeze::commitFreeze(s, *freezeEdit, work->generation);
+                    return freeze::commitFreeze(s, *freezeEdit, work.generation);
                 }).error;
             else
                 failure = freezeEdit->error();
@@ -1705,23 +1850,30 @@ void ProjectDocument::pollTrackRender() {
             auto &bounce = std::get<clip_edit::TrackBounce>(prepared);
             if (bounce.ready())
                 failure = ops_.commitPrepared([&](Store &s, Actor actor) {
-                    return clip_edit::commitTrackBounce(s, bounce, work->generation, actor);
+                    return clip_edit::commitTrackBounce(s, bounce, work.generation, actor);
                 }).error;
             else
                 failure = bounce.error();
         }
         if (failure.empty() && !synchronise())
             failure = error_;
-        trackRenderStatus_ = failure.empty() ? work->label + " complete." : work->label + " failed. " + failure;
+        finish(failure.empty() ? work.label + " complete." : work.label + " failed. " + failure);
     } catch (const std::exception &e) {
-        trackRenderStatus_ = work->label + " failed. " + e.what();
+        finish(work.label + " failed. " + e.what());
     }
 }
 
+void ProjectDocument::cancelTrackRender() noexcept {
+    if (trackRender_) {
+        trackRender_->lease->requestStop();
+        trackRender_->worker.request_stop();
+    }
+}
 void ProjectDocument::stopTrackRender() {
     if (trackRender_) {
-        trackRender_->worker.request_stop();
-        trackRender_->host->wait(trackRender_->completion);
+        cancelTrackRender();
+        if (trackRender_->completion.valid())
+            trackRender_->host->wait(trackRender_->completion);
         trackRender_.reset();
     }
 }
@@ -2131,7 +2283,15 @@ std::int64_t ProjectDocument::hotSwapPlugin(const DevicePanelData &target, const
 
 bool ProjectDocument::hotSwapSample(const DevicePanelData &target, std::int32_t slot,
                                     const std::filesystem::path &file, std::int64_t nowUtc) {
-    return hotSwapTarget(target).has_value() && assignSample(target.id, slot, file, nowUtc);
+    return hotSwapIndexedSample(target, slot, file, nowUtc, {}) == SampleAssignmentResult::Applied;
+}
+
+ProjectDocument::SampleAssignmentResult ProjectDocument::hotSwapIndexedSample(
+    const DevicePanelData &target, std::int32_t slot, const std::filesystem::path &file,
+    std::int64_t nowUtc, std::string_view expectedHash) {
+    if (audio::onAudioThread || !hotSwapTarget(target))
+        return SampleAssignmentResult::Failed;
+    return assignSampleWithIdentity(target.id, slot, file, nowUtc, expectedHash);
 }
 
 std::int64_t ProjectDocument::hotSwapPreset(const DevicePanelData &target, preset::Preset presetValue,
@@ -2474,16 +2634,26 @@ bool ProjectDocument::loadSampleInstrument(std::int64_t track, const std::filesy
     // state when it creates the runtime, before that runtime can play a note.
     if (!result.ok || !synchronise())
         return false;
+    // The receipt was enqueued before this runtime existed. Acknowledge it
+    // against the insertion's realised sequence before another edit advances it.
+    (void)parameterOps_.retryApplied(captureNowMs());
     feed_.publish(session_, realisedGeneration_);
     return true;
 }
 bool ProjectDocument::assignSample(std::int64_t device, std::int32_t slot, const std::filesystem::path &file,
                                    std::int64_t nowUtc) {
+    return assignSampleWithIdentity(device, slot, file, nowUtc, {}) == SampleAssignmentResult::Applied;
+}
+
+ProjectDocument::SampleAssignmentResult ProjectDocument::assignSampleWithIdentity(
+    std::int64_t device, std::int32_t slot, const std::filesystem::path &file, std::int64_t nowUtc,
+    std::string_view expectedHash) {
     // The decode cache takes every format the browser lists (AIFF, FLAC, MP3...), not WAV alone.
-    auto prepared = prepareSampleAssignment(*store_, device, slot, file, engineRate_, nowUtc, &audio::defaultDecodeCache());
+    auto prepared = prepareSampleAssignment(*store_, device, slot, file, engineRate_, nowUtc,
+                                            &audio::defaultDecodeCache(), expectedHash);
     if (!prepared.ok) {
         error_ = prepared.error.empty() ? "The sample could not be prepared." : prepared.error;
-        return false;
+        return prepared.sourceChanged ? SampleAssignmentResult::SourceChanged : SampleAssignmentResult::Failed;
     }
     const auto states = loadStates(prepared);
     const auto result = ops_.commitPrepared(std::move(prepared), [](Store &s, PreparedSampleAssignment &p, Actor actor) {
@@ -2491,13 +2661,13 @@ bool ProjectDocument::assignSample(std::int64_t device, std::int32_t slot, const
     });
     error_ = result.error;
     if (!result.ok)
-        return false;
+        return SampleAssignmentResult::Failed;
     for (const auto &state : states)
         parameterOps_.appliedState(*store_, state, captureNowMs());
     if (!synchronise())
-        return false;
+        return SampleAssignmentResult::Failed;
     feed_.publish(session_, realisedGeneration_);
-    return true;
+    return SampleAssignmentResult::Applied;
 }
 bool ProjectDocument::clearSample(std::int64_t device, std::int32_t slot) {
     auto prepared = prepareSampleClear(*store_, device, slot);
@@ -2649,43 +2819,65 @@ bool ProjectDocument::relinkMediaFile(std::int64_t mediaId, const std::filesyste
     error_ = "Sample relinked. Playback could not refresh: " + error_;
     return false;
 }
-bool ProjectDocument::prepareImport(const std::string &utf8Path, std::int64_t nowUtc, AudioImport &out,
-                                    const std::filesystem::path &defaultsIndex) {
-    // A new pool row takes the next id; a file already in the pool keeps its own (the capture
-    // reuses it by content).
-    // Past what files captured before it in the same drop took (AudioImport::firstFreeId).
-    // One `RowIds` for the prepared row (DF-E16), past what the drop's earlier files took.
-    RowIds rows(store_->db());
+namespace {
+bool prepareDroppedAudio(Store &store, const std::string &utf8Path, std::int64_t nowUtc, AudioImport &out,
+                         std::string &why, const std::filesystem::path &defaultsIndex, std::stop_token stop = {}) {
+    // Reserve past earlier files in the same drop. A file already in the pool keeps its id.
+    RowIds rows(store.db());
     if (out.firstFreeId > 1)
         rows.reserve("media_files", out.firstFreeId - 1);
-    const auto id = rows.next("media_files");
     OpRequest captured;
-    const auto result = media::prepareImport(*store_, pathFromUtf8(utf8Path), id, nowUtc, captured);
+    const auto result = media::prepareImport(store, pathFromUtf8(utf8Path), rows.next("media_files"), nowUtc,
+                                             captured, nullptr, stop);
+    if (stop.stop_requested()) {
+        why = "Cancelled.";
+        return false;
+    }
     if (!result.ok) {
-        error_ = result.error.empty() ? "The file could not be read." : result.error;
+        why = result.error.empty() ? "The file could not be read." : result.error;
         return false;
     }
     if (!result.audio || result.audio->frames <= 0 || result.audio->sampleRate <= 0) {
-        error_ = "That file holds no audio ADI can play.";
+        why = "That file holds no audio ADI can play.";
         return false;
     }
     out.savedDefaults.reset();
     try {
         if (auto index = openSampleDefaults(defaultsIndex)) {
-            if (auto saved = clip_edit::loadSampleDefaults(*store_, *index, result, captured))
+            if (auto saved = clip_edit::loadSampleDefaults(store, *index, result, captured))
                 out.savedDefaults = std::make_shared<library::SampleSettings>(std::move(*saved));
         }
     } catch (const std::exception &e) {
-        error_ = utf8Path + " was not imported: " + e.what();
+        why = utf8Path + " was not imported: " + e.what();
         return false;
     }
     out.mediaId = result.mediaId;
     out.sampleRate = result.audio->sampleRate;
     out.frames = result.audio->frames;
     out.media = std::move(captured);
-    error_.clear();
+    why.clear();
     return true;
 }
+} // namespace
+
+bool ProjectDocument::prepareImport(const std::string &utf8Path, std::int64_t nowUtc, AudioImport &out,
+                                    const std::filesystem::path &defaultsIndex) {
+    return prepareDroppedAudio(*store_, utf8Path, nowUtc, out, error_, defaultsIndex);
+}
+
+bool ProjectDocument::captureImport(const std::filesystem::path &project, const std::string &utf8Path,
+                                    std::int64_t nowUtc, AudioImport &out, std::string &why, std::stop_token stop,
+                                    const std::filesystem::path &defaultsIndex) {
+    // The worker owns its connection (SPEC 3.8). Media capture requires a writable store.
+    StoreError error{};
+    auto store = Store::open(project, error, false);
+    if (!store) {
+        why = "The project could not be read for the import: " + std::string(toString(error));
+        return false;
+    }
+    return prepareDroppedAudio(*store, utf8Path, nowUtc, out, why, defaultsIndex, stop);
+}
+
 bool ProjectDocument::saveSampleDefaults(std::int64_t clip, const std::filesystem::path &defaultsIndex) {
     auto index = library::Index::open(defaultsIndex, error_, false);
     if (!index) {
@@ -2733,6 +2925,7 @@ clip_edit::MaterialEdit ProjectDocument::prepareMaterial(const MaterialJob &job,
     options.warp = job.choices.warp;
     options.edgeFades = job.choices.edgeFades;
     options.warpMode = job.choices.mode;
+    options.shortSamplePolicy = job.shortSamplePolicy;
     options.stop = stop;
     options.arrangementPlacement = job.placementPolicy;
     try {
@@ -2865,6 +3058,7 @@ bool ProjectDocument::deviceTargetCurrent(std::int64_t id, const engine::DeviceR
 bool ProjectDocument::parameterGestureExpected(std::int64_t id, const std::string &param,
                                              engine::ParamEventKind kind, double value,
                                              const engine::DeviceRuntimeToken &expected, std::uint64_t stamp) {
+    if (refuseDuringExport()) return false;
     const bool current = deviceTargetCurrent(id, expected, stamp);
     const auto publication = feed_.current();
     const bool available = std::any_of(publication->begin(), publication->end(), [&](const auto &d) {
@@ -2903,6 +3097,7 @@ bool ProjectDocument::parameterGestureExpected(std::int64_t id, const std::strin
 }
 bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param,
                                        engine::ParamEventKind kind, double normalized) {
+    if (refuseDuringExport()) return false;
     // A drag in the strip is an edit and goes through the capture, so a first touch emits its
     // opener and undo lands on a value (ADR-0124 d4, ADR-0181 d5). The engine's window producer
     // (`ParamOps::uiEvent`, N7, #390) sets the plug-in now and appends the gesture on End. Before
@@ -3008,6 +3203,7 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
                                                    engine::ParameterPairEvent event,
                                                    const engine::DeviceRuntimeToken &expected, std::uint64_t stamp,
                                                    std::shared_ptr<const gesture::OwnerToken> &owner) {
+    if (refuseDuringExport()) return false;
     using Event = engine::ParameterPairEvent;
     std::vector<OpRequest> requests;
     const auto now = captureNowMs();
@@ -3093,14 +3289,36 @@ void ProjectDocument::prepare(double rate, std::int32_t frames) {
         session_.prepareWithGraphWorkers(rate, frames, graphWorkerCount_(frames), graphWorkerMinimumFrames_);
     else
         session_.prepare(rate, frames);
+    // SC-384: the engine refuses a format outside 44.1 to 768 kHz or above 4096 frames (ADR-0157), and the
+    // reason stayed inside the session while the window showed nothing. It is said in plain words.
+    std::string problem;
+    const auto hz = static_cast<long long>(std::llround(rate));
+    if (!(rate >= 44100.0) || rate > 768000.0)
+        problem = "ADI cannot run at " + std::to_string(hz) + " Hz: it needs 44.1 kHz to 768 kHz. Choose another "
+                  "sample rate in Settings > Audio.";
+    else if (frames > 4096)
+        problem = "ADI cannot run with a buffer of " + std::to_string(frames) + " samples: 4096 at most. Choose a "
+                  "smaller Buffer Size in Settings > Audio.";
+    {
+        const std::lock_guard lock(formatMutex_);
+        if (problem != formatProblem_) {
+            formatProblem_ = problem;
+            formatPending_ = problem;
+        }
+    }
     mailbox_.setSampleRate(rate);
     refreshLimiterReductionSources();
     analysis_->refreshSources(true);
+}
+std::optional<std::string> ProjectDocument::takeFormatProblem() {
+    const std::lock_guard lock(formatMutex_);
+    return std::exchange(formatPending_, std::nullopt);
 }
 void ProjectDocument::release() {
     session_.release(); // stops a running capture; the timer lands what it holds
     externalInputMeter_->clear();
     mailbox_.publish(session_.transport(), {});
+    playbackActivity_.release();
     deviceStopped_.store(true, std::memory_order_release);
 }
 bool ProjectDocument::landTakeHere() {
@@ -3359,6 +3577,7 @@ bool ProjectDocument::commitParameterAutomation(std::int64_t id,const std::strin
 
 bool ProjectDocument::beginMixerDrag(const gesture::RelativeScalarSelection &selection, std::optional<double> coordinate,
                                      const std::string &label) {
+    if (refuseDuringExport()) return false;
     if (mixerDrag_)
         endMixerDrag();
     const bool realised = realisedGeneration_ == view_.generation() && view_.storeCurrent(*store_);
@@ -3473,16 +3692,23 @@ void ProjectDocument::process(const engine::AudioIo &io) noexcept {
     // One render handle for the callback, so a Record start (`startPlayback`, which applies the saved
     // song start and Count-In) and the block it starts in read the same graph.
     auto block = session_.beginRender();
-    mailbox_.drain(session_.transport(), [&block, this](std::int64_t insertTick) noexcept {
+    auto &transport = session_.transport();
+    const auto rolling = [&transport] { return transport.playing() || transport.countInRemaining() > 0; };
+    const auto admit = [this]() noexcept { return playbackActivity_.tryAcquire(); };
+    if (rolling() && !admit())
+        transport.play(false);
+    mailbox_.drain(transport, [&block, &transport](std::int64_t insertTick) noexcept {
         if (!block.startPlayback(insertTick, true))
-            session_.transport().play(true);
+            transport.play(true);
     }, [&block, &io](std::int64_t sample) noexcept {
         // Keep the first audible block at the held playhead. A source that
         // has already failed is silent and cannot hold otherwise valid clips.
         return block.sourcesReadyAt(sample, io.frames, true);
-    });
+    }, admit);
     (void)block.process(io, captureReady_.load(std::memory_order_acquire));
-    mailbox_.publish(session_.transport(), block.countInPosition());
+    mailbox_.publish(transport, block.countInPosition());
+    if (!rolling())
+        playbackActivity_.release();
 }
 RecordStates ProjectDocument::recordStates() const {
     RecordStates out;
@@ -3493,10 +3719,19 @@ RecordStates ProjectDocument::recordStates() const {
 bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t inputs, bool playing,
                                      std::int64_t deviceLatencySamples, const std::string &recordFolder,
                                      audio::WavFormat format, bool overdub) {
+    if (refuseDuringExport()) return false;
     if (recording_ || landing_) {
         error_ = recording_ ? "Recording is already running." : "The last take is still being saved.";
         return false;
     }
+    if (!recordingActivity_.tryAcquire()) {
+        error_ = "Wait for the background render before recording.";
+        return false;
+    }
+    struct ReleaseUnused {
+        ProjectDocument &doc;
+        ~ReleaseUnused() { if (!doc.recording_ && !doc.landing_) doc.recordingActivity_.release(); }
+    } releaseUnused{*this};
     const auto current = view_.current();
     if (!current) {
         error_ = "Recording needs an open project.";
@@ -3665,6 +3900,8 @@ void ProjectDocument::stopRecording() {
         session_.midiInputCapture().stop();
     landing_ = recordingAudio_ || static_cast<bool>(midiRecording_);
     recording_ = false;
+    if (!landing_)
+        recordingActivity_.release();
     session_.setAutomationWriteState(automationArmed(), false);
     session_.setRecordingForDevices(false);
 }
@@ -3677,8 +3914,13 @@ std::span<const LiveMidiTake> ProjectDocument::liveMidiTakes() const noexcept {
     return midi->preview;
 }
 bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::LaunchTake &take) {
+    if (refuseDuringExport()) return false;
     if (recording_ || landing_ || store_->readOnly()) {
         error_ = store_->readOnly() ? "Project is read-only." : "Finish the current recording first.";
+        return false;
+    }
+    if (!recordingActivity_.tryAcquire()) {
+        error_ = "Wait for the background render before recovering a recording.";
         return false;
     }
     const auto project = store_->path();
@@ -3697,11 +3939,16 @@ bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::Launch
         error_.clear();
         return true;
     } catch (const std::exception &failure) {
+        recordingActivity_.release();
         error_ = failure.what();
         return false;
     }
 }
 void ProjectDocument::pollRecording(bool deviceStopped) {
+    struct ReleaseSettled {
+        ProjectDocument &doc;
+        ~ReleaseSettled() { if (!doc.recording_ && !doc.landing_) doc.recordingActivity_.release(); }
+    } releaseSettled{*this};
     if (!recording_ && !landing_)
         return;
     if (takePublication_) {
@@ -4031,7 +4278,8 @@ void ProjectDocument::landTake() {
                                    "JOIN clips c ON c.track_id=p.track_id AND c.lane_id IS NULL "
                                    "AND c.pos_ticks=p.pos_ticks AND c.length_ticks=p.length_ticks "
                                    "JOIN audio_clips a ON a.clip_id=c.id AND a.media_id=pa.media_id "
-                                   "AND a.src_start_frames=pa.src_start_frames WHERE p.id=?");
+                                   "AND a.src_start_frames=pa.src_start_frames WHERE p.id=?" +
+                                   engine::excludeSlotClips(store_->db(), "c.id"));
             for (const auto id : lastPassClips) {
                 main.bind(1, id);
                 if (main.executeStep())
