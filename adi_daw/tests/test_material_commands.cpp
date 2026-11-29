@@ -259,7 +259,7 @@ void writeFadesIntoWarpedAudio() {
     if (!clip_edit::commitMaterial(store, imported).ok) throw std::runtime_error("warped fade fixture failed");
     db.exec("UPDATE clips SET time_base=0,pos_ticks=0,pos_ns=NULL,length_ticks=123000,length_ns=NULL,"
             "fade_in_ticks=30000,fade_out_ticks=30000 WHERE id=7;");
-    const std::vector<audio::WarpMarker> markers{{0, 0}, {1024, 123000}};
+    const std::vector<WarpMarker> markers{{0, 0}, {1024, 123000}};
     const auto encoded = audio::writeWarpMap(markers, 1024);
     if (!encoded) throw std::runtime_error("warped fade marker fixture failed");
     SQLite::Statement warp(db, "UPDATE audio_clips SET warp_enabled=1,warp_mode=?,warp_markers=? WHERE clip_id=7");
