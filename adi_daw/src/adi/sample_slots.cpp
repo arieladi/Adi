@@ -3,11 +3,15 @@
 #include "adi/row_ids.hpp"
 #include "adi/audio/decode.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/audio/warp.hpp"
+#include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/engine/clip_details.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/store.hpp"
+#include "adi/textproj.hpp"
 #include "adi/ui/waveform.hpp"
 #include "juce/builtin_samples.hpp"
 #include "juce/pd_declarations.hpp"
@@ -200,21 +204,31 @@ PreparedSampleAssignment prepareOneShotClip(Store& store, std::int64_t deviceId,
         if (sampleDeviceUid(store, deviceId) != sampleInstrumentUid || !clip.audio)
             throw std::runtime_error("Load an audio clip into a OneShot instrument");
         const auto& source = *clip.audio;
-        if (source.warpEnabled || source.reverse || source.channelMode != 0)
-            throw std::runtime_error("This clip needs Warp, reverse or channel controls on OneShot before it can be loaded");
+        if (source.reverse || source.channelMode != 0)
+            throw std::runtime_error("This clip needs reverse or channel controls on OneShot before it can be loaded");
         const auto mediaRow = media::mediaRow(store.db(), source.mediaId);
         const auto sourceFrames = mediaRow.at("frames").get<std::int64_t>();
         const auto sourceRate = mediaRow.at("sample_rate").get<double>();
         const bool usesPhysicalTime = clip.timeBase == 1;
         const bool playableDuration = clip.posTicks >= 0 && (usesPhysicalTime ? clip.lengthNs.value_or(0) > 0 :
             clip.lengthTicks > 0 && clip.lengthTicks <= std::numeric_limits<std::int64_t>::max() - clip.posTicks);
-        if (sourceFrames <= 0 || !(sourceRate > 0.) || !std::isfinite(source.transposeSemis) ||
+        if (sourceFrames <= 0 || !(sourceRate > 0.) || !std::isfinite(sourceRate) || !std::isfinite(source.transposeSemis) ||
             source.sourceStartFrames < 0 || source.sourceLengthFrames <= 0 ||
             source.sourceStartFrames > sourceFrames || source.sourceLengthFrames > sourceFrames - source.sourceStartFrames ||
             !playableDuration)
             throw std::runtime_error("The clip has no playable sample region");
 
-        const ui::ClipSourceMap mapping(clip, tempo, sourceRate);
+        std::vector<WarpMarker> warpMarkers;
+        if (source.warpEnabled) {
+            if (audio::parseWarpMode(source.warpMode) != audio::WarpMode::RePitch || !source.warpMarkers ||
+                usesPhysicalTime)
+                throw std::runtime_error("OneShot can load musical Re-Pitch clips with two Warp endpoints");
+            auto map = audio::readWarpMap(*source.warpMarkers, static_cast<std::uint64_t>(source.sourceLengthFrames));
+            if (!map || map.futureLayout || map.markers.size() != 2)
+                throw std::runtime_error("OneShot needs a valid two-endpoint Re-Pitch Warp map");
+            warpMarkers = std::move(map.markers);
+        }
+        const ui::ClipSourceMap mapping(clip, tempo, sourceRate, std::span<const WarpMarker>{warpMarkers});
         const auto first = mapping.frameAt(clip.posTicks);
         const auto loop = mapping.loopFrames();
         if (!first || !std::isfinite(*first) || (clip.loopEnabled && !loop))
@@ -232,7 +246,19 @@ PreparedSampleAssignment prepareOneShotClip(Store& store, std::int64_t deviceId,
         } else {
             endFrame = mapping.framesAcross(clip.posTicks, clip.posTicks + clip.lengthTicks).first.to;
         }
-        if (clip.sourceEndNs && !loop) {
+        if (!loop && !warpMarkers.empty()) {
+            const auto details = engine::readClipDetails(store, clip.id, false);
+            if (!details.clip)
+                throw std::runtime_error("The clip's musical bounds could not be read");
+            if (details.clip->endMarkerLocal && details.clip->endMarkerTicks) {
+                const auto sourceEndTick = *details.clip->endMarkerTicks;
+                if (sourceEndTick <= clip.contentOffsetTicks)
+                    throw std::runtime_error("The clip's musical End precedes its Start");
+                const auto endMarker = static_cast<double>(source.sourceStartFrames) +
+                    ui::warpedWaveformFrame(warpMarkers, static_cast<double>(sourceEndTick), false);
+                endFrame = std::min(endFrame, endMarker);
+            }
+        } else if (clip.sourceEndNs && !loop) {
             const auto endMarkerFrame = static_cast<double>(source.sourceStartFrames) +
                 static_cast<double>(*clip.sourceEndNs) * 1.e-9 * playbackRate;
             endFrame = std::min(endFrame, endMarkerFrame);
@@ -281,6 +307,21 @@ PreparedSampleAssignment prepareOneShotClip(Store& store, std::int64_t deviceId,
         set("Loop", loop ? 1. : 0.);
         set("Snap", 0.);
         set("Start in region", 0.);
+        set("Warp mode", warpMarkers.empty() ? 0. : 1.);
+        if (!warpMarkers.empty()) {
+            // OneShot's slot is the whole file. Scale the two endpoint
+            // markers' beat span to that file and trim via Start and End.
+            const auto warpBeats = static_cast<double>(warpMarkers.back().tick) * static_cast<double>(sourceFrames) /
+                (static_cast<double>(source.sourceLengthFrames) * static_cast<double>(textproj::kPPQ));
+            constexpr auto fit = "Warp as (0 = Sample tempo)";
+            if (warpBeats <= declared(declarations, fit).max) {
+                set(fit, warpBeats);
+            } else {
+                set(fit, 0.);
+                set("Sample tempo", audio::sourceTempoBpm(warpMarkers, sourceRate));
+            }
+            set("Warp duration", 1.);
+        }
         const double semitones = std::clamp(std::round(source.transposeSemis), -48., 48.);
         set("Transpose", semitones);
         set("Detune", 100. * (source.transposeSemis - semitones));

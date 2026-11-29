@@ -3,11 +3,13 @@
 #include "adi/sample_slots.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/history.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/store.hpp"
+#include "adi/textproj.hpp"
 #include "juce/builtin_host.hpp"
 #include "juce/builtin_samples.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -146,6 +148,144 @@ double storedParam(Store& store, std::int64_t device, const char* id) {
     row.bind(1, device);
     row.bind(2, id);
     return row.executeStep() ? row.getColumn(0).getDouble() : -1;
+}
+void rePitchClipAssignment() {
+    test::TempDirectory directory{"sample_slots", "re-pitch"};
+    StoreError error{};
+    auto store = Store::create(directory.path() / "song.adi", error);
+    if (!store) throw std::runtime_error(toString(error));
+    auto& db = store->db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(1,'midi','Keys'),(2,'audio','Source'),(9,'master','Main')");
+    const auto file = directory.path() / "Affine.wav";
+    constexpr std::int64_t fileFrames = 48000;
+    constexpr auto quarter = textproj::kPPQ;
+    {
+        std::vector<float> ramp(static_cast<std::size_t>(fileFrames));
+        for (std::size_t frame = 0; frame < ramp.size(); ++frame)
+            ramp[frame] = static_cast<float>(frame) / 64000.f;
+        audio::WavWriter writer(file, 48000, 1, audio::WavFormat::Float32);
+        writer.write(ramp.data(), static_cast<std::uint32_t>(ramp.size()));
+        writer.close();
+    }
+    const auto initial = prepareSampleInstrument(*store, 1, file, 48000, 7);
+    if (!commitSampleAssignment(*store, initial).ok) throw std::runtime_error("OneShot fixture could not load the ramp");
+    const auto device = initial.deviceId;
+
+    ClipNode clip;
+    clip.id = 7;
+    clip.posTicks = 2 * quarter;
+    clip.lengthTicks = 2 * quarter;
+    clip.contentOffsetTicks = quarter / 2;
+    clip.audio.emplace();
+    clip.audio->mediaId = initial.mediaId;
+    clip.audio->sourceStartFrames = 6000;
+    clip.audio->sourceLengthFrames = 24000;
+    clip.audio->warpEnabled = true;
+    clip.audio->warpMode = "re-pitch";
+    const std::array markers{WarpMarker{0, 0}, WarpMarker{24000, 2 * quarter}};
+    clip.audio->warpMarkers = audio::writeWarpMap(markers, 24000).bytes;
+    SQLite::Statement clipRow(db, "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks,content_offset_ticks) "
+                                  "VALUES(7,2,'audio',?,?,?)");
+    clipRow.bind(1, clip.posTicks);
+    clipRow.bind(2, clip.lengthTicks);
+    clipRow.bind(3, clip.contentOffsetTicks);
+    clipRow.exec();
+    SQLite::Statement audioRow(db, "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames,"
+                                   "warp_enabled,warp_mode,warp_markers) VALUES(7,?,6000,24000,1,'re-pitch',?)");
+    audioRow.bind(1, initial.mediaId);
+    audioRow.bind(2, clip.audio->warpMarkers->data(), static_cast<int>(clip.audio->warpMarkers->size()));
+    audioRow.exec();
+    SQLite::Statement endMarker(db, "INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(7,?)");
+    endMarker.bind(1, 3 * quarter / 2);
+    endMarker.exec();
+
+    auto instrument = load("org.adidaw.builtin.oneshot");
+    const auto prepared = prepareOneShotClip(*store, device, *instrument, clip, nullptr, 48000, 8);
+    if (!prepared.ok) std::printf("Re-Pitch assignment: %s\n", prepared.error.c_str());
+    check(commitSampleAssignment(*store, prepared).ok && History(*store).nextUndo()->label == "Load Audio Clip into OneShot",
+          "two Re-Pitch endpoints and the source bounds transfer as one Undo step");
+    check(storedParam(*store, device, "81") == 1. && storedParam(*store, device, "82") == 4. / 256. &&
+              storedParam(*store, device, "83") == .5 &&
+              storedParam(*store, device, "2") == .25 && storedParam(*store, device, "3") == .5,
+          "a two-beat source window maps to the whole-file four-beat fit and explicit End");
+
+    const auto renderAt = [&](double bpm, int key) {
+        auto player = load("org.adidaw.builtin.oneshot");
+        player->prepare(48000, 64);
+        SQLite::Statement state(db, "SELECT state_hash FROM plugin_state WHERE stream_role='sample:1' AND device_id=?");
+        state.bind(1, device);
+        if (!state.executeStep()) throw std::runtime_error("missing OneShot sample state");
+        const auto blob = store->getStateBlob(state.getColumn(0).getString());
+        if (!blob) throw std::runtime_error("missing OneShot sample blob");
+        std::vector<std::uint8_t> bytes;
+        for (const auto byte : *blob) bytes.push_back(static_cast<std::uint8_t>(byte));
+        check(player->loadState("sample:1", bytes), "restore the imported Re-Pitch sample");
+        SQLite::Statement parameters(db, "SELECT param_id,normalized_value FROM plugin_params WHERE device_id=?");
+        parameters.bind(1, device);
+        while (parameters.executeStep())
+            check(player->setParam(parameters.getColumn(0).getString(),
+                      ParamValue::fromNormalized(parameters.getColumn(1).getDouble())),
+                  "restore each imported OneShot control");
+        player->setParam("18", ParamValue::fromNormalized(.5));
+        player->setParam("27", ParamValue::fromNormalized(0.));
+        std::array<float, 64> left{}, right{};
+        float* out[]{left.data(), right.data()};
+        const Event note{0, EventType::NoteOn, 0, static_cast<std::uint16_t>(key), 1, 0, 1};
+        TransportInfo transport;
+        transport.bpm = bpm;
+        NodeIo io{};
+        io.out = out; io.channels = 2; io.frames = 64; io.transport = &transport; io.events = {&note, 1};
+        std::vector<float> rendered(24064);
+        for (std::size_t at = 0; at < rendered.size(); at += left.size()) {
+            player->process(io);
+            std::copy(left.begin(), left.end(), rendered.begin() + static_cast<std::ptrdiff_t>(at));
+            io.events = {};
+        }
+        return rendered;
+    };
+    const auto normal = renderAt(120., 60);
+    const auto twiceTempo = renderAt(240., 72);
+    check(std::abs(normal[400] - 12200.f / 64000.f) < 1e-6f &&
+              std::abs(twiceTempo[400] - 12400.f / 64000.f) < 1e-6f &&
+              normal[23999] > 0.f && normal[24000] == 0.f &&
+              twiceTempo[11999] > 0.f && twiceTempo[12000] == 0.f,
+          "the trimmed one-quarter passage plays at the note clock's tempo and pitch follows Re-Pitch rate");
+
+    auto unsupported = clip;
+    unsupported.audio->warpMode = "beats";
+    auto nonAffine = clip;
+    const std::array interior{WarpMarker{0, 0}, WarpMarker{9000, quarter}, WarpMarker{24000, 2 * quarter}};
+    nonAffine.audio->warpMarkers = audio::writeWarpMap(interior, 24000).bytes;
+    auto mismatched = clip;
+    const std::array shortMap{WarpMarker{0, 0}, WarpMarker{22000, 2 * quarter}};
+    mismatched.audio->warpMarkers = audio::writeWarpMap(shortMap, 22000).bytes;
+    const auto head = OpJournal(*store).headSeq();
+    check(!prepareOneShotClip(*store, device, *instrument, unsupported, nullptr, 48000, 9).ok &&
+              !prepareOneShotClip(*store, device, *instrument, nonAffine, nullptr, 48000, 9).ok &&
+              !prepareOneShotClip(*store, device, *instrument, mismatched, nullptr, 48000, 9).ok &&
+              OpJournal(*store).headSeq() == head,
+          "other Warp modes, non-affine maps and mismatched source coverage refuse without changing the device");
+    auto looped = clip;
+    looped.loopEnabled = true;
+    looped.loopStartTicks = 3 * quarter / 4;
+    looped.loopLengthTicks = 3 * quarter / 4;
+    const auto loopPlan = prepareOneShotClip(*store, device, *instrument, looped, nullptr, 48000, 9);
+    check(loopPlan.ok && std::any_of(loopPlan.requests.begin(), loopPlan.requests.end(), [](const auto& request) {
+              return request.opType == "device.setParam" && request.payload.at("param") == "6" &&
+                     std::abs(request.payload.at("real").template get<double>() - 75.) < 1e-9;
+          }), "Re-Pitch preserves the loop's separate start inside the clip window");
+
+    auto unwarped = clip;
+    unwarped.audio->warpEnabled = false;
+    unwarped.contentOffsetTicks = 0;
+    unwarped.lengthTicks = quarter;
+    const auto plain = prepareOneShotClip(*store, device, *instrument, unwarped, nullptr, 48000, 10);
+    check(commitSampleAssignment(*store, plain).ok && storedParam(*store, device, "81") == 0. &&
+              History(*store).undo().ok && storedParam(*store, device, "81") == 1. &&
+              renderAt(120., 60) == normal,
+          "loading an unwarped clip switches Warp off and one Undo restores the prior warped sound");
+    check(History(*store).undo().ok && storedParam(*store, device, "81") == -1.,
+          "one Undo removes the imported map controls from the original device state");
 }
 // SC-482: Simpler's Reverse and Crop make a changed copy of OneShot's sample, a
 // new file beside the original, each one Undo step.
@@ -406,6 +546,7 @@ void callbackRefusal() {
 int main(){try{
 #if ADI_WITH_PD
 assignmentAndPlayback();
+rePitchClipAssignment();
 reverseAndCrop();
 #endif
 callbackRefusal();}catch(const std::exception& exception){countAllocations=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
