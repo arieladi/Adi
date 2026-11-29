@@ -213,6 +213,11 @@ int main() {
         auto store = Store::createEmpty(tmp.path() / "alignment.adi", error);
         if (!store) throw std::runtime_error(toString(error));
         arrange(*store);
+        const auto saved = tmp.path() / "saved-alignment.adi";
+        if (const auto result = store->saveAs(saved); !result.ok) throw std::runtime_error(result.error);
+        store.reset();
+        store = Store::open(saved,error);
+        if (!store) throw std::runtime_error(toString(error));
         for (const auto precision : {Precision::Float32, Precision::Float64})
             for (const bool readAhead : {true, false})
                 runAlignment(*store, precision, readAhead);
