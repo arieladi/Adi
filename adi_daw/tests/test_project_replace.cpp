@@ -355,6 +355,44 @@ void processes(){
 }
 #endif
 #if defined(__linux__)
+void completedRemovalReleasesLease() {
+    test::TempDirectory temp{"project_replace", "removed_lease"};
+    const auto source = temp.path() / "payload";
+    write(source, "disposable payload");
+    std::error_code error;
+    const auto revision = media::readFileRevision(source, error);
+    const auto lease = media::ProjectFileLease::openExclusive(source, error);
+    check(revision && lease, "hold exclusive lease for a verified removal");
+    if (!revision || !lease) return;
+
+    const auto owner = fs::path("/tmp") /
+        ("adi-project-leases-" + std::to_string(static_cast<std::uint64_t>(::getuid())));
+    const auto& identity = lease->identity();
+    const auto sidecar = owner /
+        (std::to_string(identity.volume) + "-" + std::to_string(identity.file) + ".lock");
+    const int probe = ::open(sidecar.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    check(probe >= 0, "open the same native lock without creating another file");
+    if (probe < 0) return;
+    const bool wasHeld = ::flock(probe, LOCK_EX | LOCK_NB) != 0;
+    check(wasHeld, "the lock remains exclusive before the guarded removal");
+    if (!wasHeld) (void)::flock(probe, LOCK_UN);
+    const auto refused = lease->removeExclusive(*revision, error, [] {
+        return std::make_error_code(std::errc::operation_canceled);
+    });
+    check(!refused && fs::exists(source), "a failed validation keeps the named file");
+    const bool vetoHeld = ::flock(probe, LOCK_EX | LOCK_NB) != 0;
+    check(vetoHeld, "a failed validation keeps the native lease");
+    if (!vetoHeld) (void)::flock(probe, LOCK_UN);
+    check(lease->removeExclusive(*revision, error, {}) && !fs::exists(source),
+          "guarded removal unlinks the original file");
+
+    // Observe the reclaimed inode's lock before the caller destroys lease.
+    // Directly probing the lock makes this deterministic on filesystems that
+    // do not immediately recycle the removed inode number.
+    const bool released = ::flock(probe, LOCK_EX | LOCK_NB) == 0;
+    check(released, "successful removal releases the deleted inode's lease immediately");
+    (void)::close(probe);
+}
 // DF-E12 (c)'s probe: replaceFile's syncDirectory hook is a plain function, so its state is here.
 fs::path createDuringSyncPath;
 bool createDuringSyncOpened=false;
@@ -444,6 +482,7 @@ executable=fs::absolute(argv[0]);try{stores();discardKeepsUnownedSidecars();miss
 processes();
 #endif
 #if defined(__linux__)
+completedRemovalReleasesLease();
 recycledInodes();
 #endif
 }catch(const std::exception& error){check(false,error.what());}std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}

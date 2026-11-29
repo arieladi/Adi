@@ -917,7 +917,12 @@ bool ProjectFileLease::removeExclusive(const FileRevision& expected, std::error_
         impl_->file=invalidFile;
         return true;
 #else
-        return fs::remove(impl_->path,error);
+        if (!fs::remove(impl_->path, error)) return false;
+        // The unlinked inode can already have been recycled before the
+        // caller finishes its directory sync or destroys the lease.
+        closeNative(impl_->file);
+        impl_->file = invalidFile;
+        return true;
 #endif
     }catch(const fs::filesystem_error& exception){error=exception.code();return false;}
     catch(...){error=std::make_error_code(std::errc::io_error);return false;}

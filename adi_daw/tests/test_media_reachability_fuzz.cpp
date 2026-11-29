@@ -85,8 +85,15 @@ struct Song {
         }
         const auto receipt = media::publishFile(staging, path, {}, media::PublishPolicy::AtomicOnly);
         const auto stamp = media::blake3FileWithRevision(path, {});
-        require(receipt.status == media::PublishStatus::published && stamp.hash && stamp.revision.has_value(),
-                "publish a distinct owned audio revision");
+        if (receipt.status != media::PublishStatus::published || !stamp.hash || !stamp.revision) {
+            std::error_code revisionError;
+            const auto rawRevision = media::readFileRevision(path, revisionError);
+            throw std::runtime_error("publish a distinct owned audio revision " + std::to_string(id) +
+                ": status=" + std::to_string(static_cast<int>(receipt.status)) +
+                " hash error=" + std::to_string(static_cast<int>(stamp.hash.error)) +
+                " raw change time=" + (rawRevision ? std::to_string(rawRevision->changed[0]) + "." +
+                    std::to_string(rawRevision->changed[1]) : revisionError.message()) + ": " + receipt.error);
+        }
         assets.push_back({id, {{relative, stamp.hash.hex}, *stamp.revision}});
         {
             SQLite::Transaction publish(db());
