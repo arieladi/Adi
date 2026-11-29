@@ -187,6 +187,7 @@ struct Content {
     bool fractional = false;
     std::optional<int> interiorCurve = {};
     bool transportStopSlot = false;
+    bool stopFadedPair = false;
     std::optional<LaunchQuantization> stopTriggerGrid{};
     bool signedRetrySource = false;
 };
@@ -235,6 +236,13 @@ struct Project {
         {
             audio::WavWriter writer(directory.path() / "source.wav", 48000, 2, audio::WavFormat::Float32);
             writer.write(samples.data(), 48000); writer.close();
+        }
+        if (content.stopFadedPair) {
+            auto peer=signedRetrySamples();
+            for (auto& sample : peer) sample *= -.5f;
+            audio::WavWriter writer(directory.path()/"peer.wav",48000,2,audio::WavFormat::Float32);
+            writer.write(peer.data(),48000);
+            writer.close();
         }
         auto& db = store->db();
         db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES"
@@ -321,6 +329,25 @@ struct Project {
                 SQLite::Statement saved(db,"INSERT OR REPLACE INTO session_state(key,value) VALUES('transport.launchQuantization',?)");
                 saved.bind(1,std::to_string(static_cast<int>(LaunchQuantization::Quarter)));
                 saved.exec();
+            }
+            if (content.stopFadedPair) {
+                db.exec("UPDATE clips SET muted=1 WHERE id=8;"
+                        "UPDATE clip_launch SET clip_fade=1 WHERE clip_id=17;"
+                        "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(3,'audio','Independent native peer',3);"
+                        "INSERT INTO scenes(id,ord,name) VALUES(12,3,'Saved stop cells');"
+                        "INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames) "
+                        "VALUES(3,'peer','peer.wav','wav',48000,2,48000);"
+                        "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(19,3,'audio',0,11531520);"
+                        "INSERT INTO audio_clips(clip_id,media_id,src_len_frames,warp_enabled,warp_mode,warp_markers) "
+                        "SELECT 19,3,src_len_frames,warp_enabled,warp_mode,warp_markers FROM audio_clips WHERE clip_id=17;"
+                        "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(3,10,19);"
+                        "INSERT INTO clip_slots(track_id,scene_id,clip_id,has_stop) VALUES(1,12,NULL,1),(3,12,NULL,1);"
+                        "INSERT INTO clip_launch(clip_id,ram_mode,launch_quant,clip_fade) VALUES(19,0,1,1)");
+                const auto peerHash=media::blake3File(directory.path()/"peer.wav");
+                if (!peerHash) throw std::runtime_error("hash the independent native peer");
+                SQLite::Statement savedPeer(db,"UPDATE media_files SET hash_blake3=? WHERE id=3");
+                savedPeer.bind(1,peerHash.hex);
+                savedPeer.exec();
             }
             if (content.stopTriggerGrid) {
                 db.exec("UPDATE clips SET muted=1 WHERE id=8;"
@@ -627,6 +654,187 @@ void transportStopKeepsUnheardTrigger() {
         check(later.heldClip==17 && later.heldRun!=0 && later.heldAction==LaunchQueuedAction::None &&
               later.resumeClip==18 && later.resumeRun!=later.heldRun && later.resumeStart==23983 && later.resumed==immediate.resumed,
               "a genuinely later Trigger while held can still start transport on its own");
+    }
+}
+
+constexpr std::size_t fadeWindow = 5*blockSize;
+constexpr std::int64_t dueSample = 24000, startSample = dueSample-8*blockSize;
+
+enum class CutCase { Zero, Interior, Rolling, Relocated };
+struct CutTrace {
+    std::array<LaunchTrackStatus,2> held{};
+    std::array<LaunchTransition,2> stops{};
+    std::array<std::array<double,fadeWindow>,2> pcm{};
+    std::size_t stopCount=0;
+};
+
+CutTrace dueStopFade(Precision width,CutCase cut,LaunchRequestKind kind,bool local) {
+    Content config;
+    config.transportStopSlot=true;
+    config.stopFadedPair=true;
+    Project fixture(width,120,config);
+    auto link=participant();
+    LinkPlayback playback(fixture.session,*link);
+    Buffer buffer(width);
+    const auto incarnation=fixture.session.launchIncarnation();
+    check(incarnation && fixture.session.graph().currentGraph()->latencySamples()==stopGraphDelay,
+          "the persisted native pair renders through the actual compensated graph");
+    const std::array starts{LaunchRequest{LaunchRequestKind::SlotPress,1,10,17,incarnation},
+                            LaunchRequest{LaunchRequestKind::SlotPress,3,10,19,incarnation}};
+    check(playback.setLaunchTick((startSample*ppq+12000)/24000) && fixture.session.postLaunchGesture(starts),
+          "queue both saved native Fades on the shared clock");
+    constexpr std::int64_t timestamp=12000000, physicalDelay=23;
+    std::int64_t stream=0;
+    const auto frameAt = [&](bool plays) {
+        auto frame=captured(timestamp+microsForFrames(stream+stopGraphDelay+physicalDelay),plays);
+        frame.beat=static_cast<double>(startSample+stream)/24000.0;
+        return frame;
+    };
+    const auto linkRender = [&](std::int32_t frames,const LinkFrame& frame,const LinkCommand& command = {}) {
+        buffer.io.frames=frames;
+        buffer.io.streamTimeSamples=stream;
+        const auto result=render(playback,buffer,frame,command);
+        stream+=frames;
+        return result;
+    };
+    bool blocksReady=true;
+    const bool split=cut==CutCase::Interior || cut==CutCase::Relocated;
+    for (int settled=0; settled<8; ++settled) {
+        const auto count=split && settled==7 ? blockSize-1 : blockSize;
+        const auto previous=stream;
+        const auto result=linkRender(count,frameAt(true));
+        blocksReady=blocksReady && result.valid && (settled!=0 || result.started) && !result.waiting &&
+            fixture.session.transport().position()==startSample+previous+count;
+    }
+    check(blocksReady && buffer.sample(0,blockSize-2)>.12 && buffer.sample(1,blockSize-2)<-.12,
+          "both signed sources contribute stable compensated PCM before the quarter cut");
+    const auto* first=TimedSceneOverlayTestAccess::adoptedClip(fixture.session,17);
+    const auto* second=TimedSceneOverlayTestAccess::adoptedClip(fixture.session,19);
+    check(first && second && first->warpPageReader() && second->warpPageReader() &&
+          first->warpPageReader()!=second->warpPageReader(),"both saved native sources have independent actual page readers");
+    const auto status = [&] {
+        std::array<LaunchTrackStatus,8> available{};
+        std::array<LaunchTrackStatus,2> result{};
+        LaunchStatusHeader header{};
+        check(fixture.session.readLaunchStatus(available,header),"read actual adopted run status and queue");
+        for (std::size_t index=0; index<result.size(); ++index) {
+            const auto id=starts[index].track;
+            const auto found=std::ranges::find(available,id.value(),&LaunchTrackStatus::track);
+            if (found!=available.end()) result[index]=*found;
+        }
+        return result;
+    };
+    const auto before=status();
+    check(before[0].clip==17 && before[1].clip==19 && before[0].run && before[1].run &&
+          before[0].run!=before[1].run,"two independent actual native runs have matured past Fade In");
+    const auto track=kind==LaunchRequestKind::StopTrack ? std::optional<std::int64_t>{1} : std::nullopt;
+    const auto scene=kind==LaunchRequestKind::ScenePress ? std::optional<std::int64_t>{12} : std::nullopt;
+    check(fixture.session.postLaunchGesture(std::array{LaunchRequest{kind,track,scene,{},incarnation}}),
+          "queue the saved Quarter clip Stop");
+    Audit audit;
+    CutTrace trace;
+    if (cut==CutCase::Relocated) {
+        const auto prior=linkRender(1,frameAt(true));
+        check(prior.valid && !prior.stopped && fixture.session.transport().position()==dueSample,
+              "the rolling prefix admits the request without rendering its due sample");
+        fixture.session.transport().play(false);
+        fixture.session.transport().locate(dueSample);
+        buffer.io.frames=blockSize-1;
+        buffer.io.streamTimeSamples=stream;
+        { audio::CallbackScope callback; fixture.session.process(buffer.io); }
+        stream+=buffer.io.frames;
+        trace.held=status();
+        fixture.session.transport().play();
+    } else if (cut!=CutCase::Rolling) {
+        auto frame=frameAt(false);
+        frame.transportChangeMicros=timestamp+microsForFrames(dueSample-startSample+stopGraphDelay+physicalDelay);
+        LinkCommand command;
+        if (local) command.transport=LinkTransport::Stop;
+        const auto received=linkRender(cut==CutCase::Interior ? blockSize : blockSize-1,frame,command);
+        check(received.valid && received.stopped && received.stopOffset==(cut==CutCase::Interior ? 1 : 0) &&
+              fixture.session.transport().position()==dueSample && !fixture.session.transport().playing(),
+              "both physical partitions really hold the same due sample");
+        trace.held=status();
+        fixture.session.transport().play();
+    }
+    for (std::size_t at=0; at<fadeWindow; at+=blockSize) {
+        buffer.io.frames=blockSize;
+        buffer.io.streamTimeSamples=stream;
+        {
+            audio::CallbackScope callback;
+            auto rendered=fixture.session.beginRender();
+            rendered.observeLaunchTransitions(&trace,[](void* context,const LaunchTransition& event,std::int64_t) noexcept {
+                auto& result=*static_cast<CutTrace*>(context);
+                if (event.newClip==0 && event.oldClip && result.stopCount<result.stops.size())
+                    result.stops[result.stopCount++]=event;
+            });
+            (void)rendered.process(buffer.io);
+        }
+        stream+=blockSize;
+        for (int channel=0; channel<2; ++channel)
+            for (int frame=0; frame<blockSize; ++frame)
+                trace.pcm[static_cast<std::size_t>(channel)][at+static_cast<std::size_t>(frame)]=buffer.sample(channel,frame);
+    }
+    const bool all=kind!=LaunchRequestKind::StopTrack;
+    const auto final=status();
+    check(fixture.session.transport().position()==dueSample+static_cast<std::int64_t>(fadeWindow) && final[0].clip==0 &&
+          final[1].clip==(all ? 0 : 19) && (all || final[1].run==before[1].run),
+          "the explicit motion never resurrects a stopped run and preserves the continuing peer");
+    check(audit.clean() && fixture.sqlOnCallback==0 && fixture.unchanged(),
+          "Stop and explicit motion preserve the realtime budget and saved records");
+    return trace;
+}
+
+void transportStopSettlesDueQuarterFade() {
+    constexpr std::size_t fadeFrames=192, first=stopGraphDelay, last=first+fadeFrames;
+    for (const auto width : {Precision::Float32,Precision::Float64}) {
+        for (const auto kind : {LaunchRequestKind::StopTrack,LaunchRequestKind::StopAll}) {
+            const bool all=kind==LaunchRequestKind::StopAll;
+            const auto rolling=dueStopFade(width,CutCase::Rolling,kind,true);
+            check(rolling.stopCount==(all ? 2u : 1u) && rolling.pcm[0][first]>.12 && rolling.pcm[1][first]<-.12,
+                  "an ordinary rolling manual Stop emits the actual signed Fade after compensation");
+            for (std::size_t index=0; index<rolling.stopCount; ++index)
+                check(rolling.stops[index].oldFade && rolling.stops[index].oldRun!=0 && rolling.stops[index].sample==dueSample,
+                      "the running Fade belongs to the original clip and exact Quarter sample");
+            for (const auto local : {false,true}) {
+                const auto zero=dueStopFade(width,CutCase::Zero,kind,local);
+                const auto prefix=dueStopFade(width,CutCase::Interior,kind,local);
+                for (const auto* held : {&zero,&prefix}) {
+                    check(held->held[0].clip==0 && held->held[0].run==0 &&
+                          held->held[1].clip==(all ? 0 : 19) && (held->held[1].run==0)==all &&
+                          held->held[0].queued.action==LaunchQueuedAction::None &&
+                          held->held[1].queued.action==LaunchQueuedAction::None && held->stopCount==0,
+                          "the caused due Stop settles on the hold and cannot start another Fade on explicit Play");
+                }
+                check(zero.held[1].run==prefix.held[1].run && zero.pcm==prefix.pcm,
+                      "identical physical hold and resume give identical signed compensated PCM across the cut");
+                const auto differs = [&](std::size_t frame) {
+                    return zero.pcm[0][frame]!=rolling.pcm[0][frame] || zero.pcm[1][frame]!=rolling.pcm[1][frame];
+                };
+                bool fadeMatchesWidth=true;
+                for (std::size_t frame=first; frame<fadeWindow; ++frame)
+                    fadeMatchesWidth=fadeMatchesWidth && differs(frame)==(frame<last);
+                check(fadeMatchesWidth,"only the running reference produces the complete 192-frame outgoing Fade");
+                if (all) {
+                    const auto silent=[](double value) { return value==0; };
+                    check(std::ranges::all_of(std::span(zero.pcm[0]).subspan(first),silent) &&
+                          std::ranges::all_of(std::span(zero.pcm[1]).subspan(first),silent),
+                          "Stop All resumes silence after compensation");
+                } else {
+                    check(zero.pcm[0][first]<-.12 && zero.pcm[1][first]>.12,
+                          "Stop Track leaves only the independently signed continuing peer");
+                }
+            }
+        }
+    }
+    const auto relocated=dueStopFade(Precision::Float64,CutCase::Relocated,LaunchRequestKind::StopAll,true);
+    const auto scene=dueStopFade(Precision::Float64,CutCase::Interior,LaunchRequestKind::ScenePress,true);
+    for (const auto* control : {&relocated,&scene}) {
+        check(control->held[0].clip==17 && control->held[1].clip==19 &&
+              control->held[0].queued.action==LaunchQueuedAction::Stop && control->held[0].queued.tick==ppq &&
+              control->held[1].queued.action==LaunchQueuedAction::Stop && control->held[1].queued.tick==ppq &&
+              control->stopCount==2 && control->stops[0].sample==dueSample && control->stops[1].sample==dueSample,
+              "a same-coordinate locate and saved Scene Stop retain their existing resume authority");
     }
 }
 
@@ -2284,6 +2492,7 @@ int main(int argc, char** argv) {
         }
         transportStopPriority();
         transportStopKeepsUnheardTrigger();
+        transportStopSettlesDueQuarterFade();
         launchStop(); preparation(); latencyBoundary(); continuity(); warpedLoopFollowsPeerTempo("re-pitch");
         warpedLoopFollowsPeerTempo("complex"); delayedPageAtLinkBoundary();
         privateLinkSourceRetries(); optOutAndValidation(); drift();

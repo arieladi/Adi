@@ -268,7 +268,7 @@ public:
     /// launch asks the caller to roll the clock; process() then runs it. Fresh
     /// stops and Back to Arrangement can settle even while the clock is held.
     [[nodiscard]] bool admitWhileStopped(const LaunchBlock&, const LaunchView&, LaunchSink = {},
-                                        bool transportJustStopped = false) noexcept;
+                                        bool transportJustStopped = false, bool atRollingBoundary = false) noexcept;
     /// Driver only. Mark the last completed render state as stopped when the
     /// caller can no longer provide a LaunchView and held transport position.
     void suspendStatus() noexcept;

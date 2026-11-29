@@ -1111,7 +1111,7 @@ void Launcher::drain(const LaunchBlock& block, const LaunchView& view, std::int6
 }
 
 bool Launcher::admitWhileStopped(const LaunchBlock& block, const LaunchView& view, LaunchSink sink,
-                                 bool transportJustStopped) noexcept {
+                                 bool transportJustStopped, bool atRollingBoundary) noexcept {
     timedPrefix_.reset();
     if (!block.tickAtSample || !block.sampleAtTick || block.sample < 0 || view.tracks.size() > tracks_.size())
         return false;
@@ -1137,17 +1137,20 @@ bool Launcher::admitWhileStopped(const LaunchBlock& block, const LaunchView& vie
     }
     for (auto& track : active) {
         for (auto* request : {&track.back,&track.user,&track.gateStop}) {
-            if (!fresh(*request)) continue;
-            const auto pending = **request;
+            if (!*request) continue;
+            const auto& candidate = **request;
+            if (transportJustStopped && request == &track.user && candidate.action == Action::Stop &&
+                candidate.clip == 0 && !candidate.sceneGesture && candidate.grid != LaunchQuantization::None) {
+                // A rolling prefix can drain the Stop and end just before
+                // its due sample. Treat that exact held boundary as due.
+                const auto due = block.sampleAtTick(block.clock,candidate.tick);
+                if (due > block.sample || (!fresh(*request) &&
+                    (!atRollingBoundary || due != block.sample || candidate.earliestSample > block.sample))) continue;
+            } else if (!fresh(*request)) continue;
             // The unheard slot command can run on explicit resume or be
             // replaced by a later gesture after the clock has been held.
-            if (request == &track.user && holdSlotStart(pending)) continue;
-            // At the rolling-to-held cut, retain the future manual grid just
-            // as a rolling prefix would. Later gestures can stop a held run.
-            if (transportJustStopped && request == &track.user && pending.action == Action::Stop &&
-                pending.clip == 0 && !pending.sceneGesture && pending.grid != LaunchQuantization::None &&
-                block.sampleAtTick(block.clock,pending.tick) > block.sample)
-                continue;
+            if (request == &track.user && holdSlotStart(candidate)) continue;
+            const auto pending = candidate;
             request->reset();
             transition(track,block,view,sink,pending,0,now);
         }

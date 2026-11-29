@@ -1252,8 +1252,12 @@ void LaunchAudioRuntime::startIfQueued(LaunchAudioDriver& driver, LaunchBlock bl
     sink.retargeted = [](void* state, const LaunchSlot& previous, const LaunchSlot& next, std::uint64_t run) noexcept {
         static_cast<LaunchAudioDriver*>(state)->retargetPinnedRun(previous,next,run);
     };
+    // The stop itself advances one revision. Any intervening locate or
+    // edit owns a different boundary even if it lands on the same sample.
+    const bool atRollingBoundary = driver.wasPlaying_ && driver.nextTimelineSample_ == block.sample &&
+        transport.revision() == driver.transportRevision_ + 1;
     if ((block.preparedScene && block.preparedScene->token > driver.performedSceneToken()) ||
-        driver.launcher_.admitWhileStopped(block,view,sink,driver.wasPlaying_)) transport.play();
+        driver.launcher_.admitWhileStopped(block,view,sink,driver.wasPlaying_,atRollingBoundary)) transport.play();
     driver.finishRanges();
 }
 
