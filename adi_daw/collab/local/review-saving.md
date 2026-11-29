@@ -147,6 +147,27 @@ Owed still: one `all` run where both pass, on an idle PC or in CI.
 
 Validators (schema, ops, pd, ci, parity) passed at `769f3566f`.
 
+## Round 3
+
+**Branch.** Round 3 works on `local/review-saving-r3`, made from `local/review-saving-r2` at `6e24ab142`
+(round 2's worktree still holds `local/review-saving-r2`, so git refuses to switch to it here; the same
+reason as round 2's new name). `local/review-saving-r3` holds rounds 1 to 3: take it as the chain's local
+head. `origin/main` is still `411b3a5ca`, merged in round 1. `local/review-saving-n9-proof` is not landed.
+
+### What was done
+
+| Commit | What |
+|---|---|
+| `deb9d0db5` | `adi_agent_log_tests`: a failing child writer now prints which append failed and how long it took, and the parent prints each failing child's status, exit code and OS error. Diagnostics only, so the next failure on the build PC says whether it is the lock wait (`lockFile` in `src/adi/control/agent_log.cpp` gives up after 1 s) or the write itself. |
+| `69c310c69` | **Test fix:** "opening yields to the owner between slow plug-in loads" (`tests/test_ui_document.cpp`, core and window suites) compared the longest owner turn with a third of the wall time. In the full check at `6e24ab142` it printed "1220.17 ms wall, 473.95 ms longest owner turn, 22 turns, 20 loader calls": 22 turns for 20 loads, so every load had its own turn, and the longest turn was the opening or the graph (the turns that are not loads), which under the PC's load ran over 407 ms. The test was wrong in what it measured: the claim is that the owner gets its turn back between two loads. It now counts that: no turn makes more than one loader call. The times are still printed; a comment says why. |
+
+### Checks
+
+| When | Head | Mode | Result |
+|---|---|---|---|
+| 07:33 to 08:11 | `6e24ab142` (round 2's end) | all | Validators passed; both builds passed. Core: **288 of 291 passed**, 3 failed: `adi_agent_log_tests` (the three child-writer lines, 2.76 s), `adi_ui_document_tests` (only "opening yields...", see `69c310c69`), `adi_warp_playback_tests` ("prime warped project"). Window: 3 of 4, `adi_ui_document_tests` failed only "opening yields...". |
+| 08:11 to 08:22 | `69c310c69` | core, filter the three failed suites | **3 of 3 passed** (`adi_warp_playback_tests` alone: load; `adi_agent_log_tests` passed in 0.74 s, so no diagnostics yet). |
+
 ## Unfinished
 
 - One full check (`all`) on a quiet build PC, to see every suite pass in one run (see "State of the proof
