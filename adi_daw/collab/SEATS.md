@@ -1,0 +1,89 @@
+# Who holds what
+
+**Win keeps this file (ADR-0274 d4).** It says which session holds which job, on which chain, with
+which log. Win changes it in the same turn as every prompt the director pastes into a session, and reads
+it before handing out a job, so that a job is not given twice and a job nobody took is seen. A seat that
+finds its own row wrong says so in its log under "For win".
+
+First built on 29 November 2026 from the audit of that day and the seats' logs as published then. A
+session is named as the director names it where his name for it is known; otherwise by its role. "Last
+entry" is the newest date written in the session's own log. Where the record does not say which session
+writes a log, the row says so: that mapping was recorded nowhere before this file, and it had already
+slipped. The prompts named below are in `collab/prompts/2026-11-29-audit-corrections.md`; a prompt is in force only once the
+director has pasted it.
+
+States: **working** (a job in hand, log written in the last day or two) · **finished, waiting to land** (work
+pushed, "PR requested" or held for the lead's landing) · **idle** (nothing in hand) · **no owner** (a chain
+or job nobody continues).
+
+## 1. Sessions and chains
+
+| Session | Tool | Present job | Chain | Log | Last entry | State |
+|---|---|---|---|---|---|---|
+| win, the lead | Claude | Keeps the record; ADR-0273 and ADR-0274 written on its branch, to land; lands the waiting chains one stack at a time (ADR-0258 d20), the basics first; the plan brought up to the decisions (29 Nov) | lands `held/engine-win-chain`, `held/devices-chain`, `basics/review-undo-chain`, `basics/review-recording-chain`, `basics/review-saving-chain` | `win.md` | 29 Nov | working |
+| Edit Adi | Codex | The fade system and the clip's volume curve, engine side (ADR-0272 d1, ADR-0273 d1 to d9); its Undo items (loop positions, kept Redo, the soft cap) landed in #850; its schema minor (1.29) and two op names were reserved on 29 Nov | `basics/tracks-chain` | `basics/tracks-log` | 29 Nov | working |
+| Handle basics recording queue | Codex | Take lanes CT-01 to CT-05 (pushed, not landed); gaps written into a take (29 Nov); given MIDI loop recording on 29 Nov without being told it is already built | `basics/takes-chain`, `basics/recording-chain` | `basics/takes-log`, `basics/recording-log` | 29 Nov | working; the takes chain still builds an overturned rule (prompt 1) |
+| Fix ADI speed queue | Codex | Export safety: background jobs, the seven stops and the follow-ups to #849 (ADR-0270) | `basics/export-safety-chain` (earlier `basics/speed-chain`) | `basics/export-safety-log`, `basics/speed-log` | 29 Nov | working |
+| Complete ADI basics queue | not recorded | Given "How ADI starts" (ADR-0273 d11, d12) and two flaky tests (SC-313, the agent log's lock) on 29 Nov; the prompt named no chain and no log | none named | none named | no entry | no trace of the job yet |
+| Build a PD ShaperBox 3 | Codex | ADI-Shaper's breadth (ADR-0272 d9): notes and a stereo key routed to every stage, the cyclic Pitch stage, the curve editor joined. The 29 Nov entries of `clones/log` match this job; that this session writes them is inferred, not recorded | `clones/shaper-routed-chain-1129`, `clones/shaper-pitch-editor-1129`, `clones/shaper-editor-chain-1129` | `clones/log` | 29 Nov | finished, waiting to land (three items "PR requested") |
+| Work device parity lists prompt | Codex | OneShot and Sampler up to Live's Simpler and Sampler: re-score, then build (ADR-0272 d9) | `basics/oneshot-chain`, `basics/sampler-chain`, `basics/oneshot-sampler-chain` | `basics/parity-log`; `basics/oneshot-log`, `basics/sampler-log` | 29 Nov | working |
+| Follow ADI agent chain | Codex | The Foundry, step D1 (ADR-0257 d7 to d10), since 29 Nov; asks the lead for the Foundry's plan row and command ids. Stood down from the agent work on 28 Nov | not yet named in its log | `basics/foundry-log` | 29 Nov | working (no item yet) |
+| server seat | Codex | Stood down on 28 Nov; given nothing since. Its work continues on the lead's held chain | `seats/server-chain` | `seats/server-log` | 28 Nov | idle |
+| Session View (session engine seat) | Codex | Session View's storage at the next schema minor, 1.24 (ADR-0272 d8) | `seats/session-chain` | `seats/session-log` | 29 Nov | working |
+| stretcher seat | Codex | The Warp rulings of 29 Nov (ADR-0273 d13, d14) and ADI's side of the comparison with Live | `seats/stretcher-chain` | `seats/stretcher-log` | 29 Nov | working; the Live side has no owner |
+| pitch seat | Codex | Audio pitch editing engine; last asked for a retest. Was offered as a fallback for ADR-0269 d8 on 28 Nov, very probably never pasted | `seats/pitch-chain` | `seats/pitch-log` | 28 Nov | idle |
+| library seat | Codex | Library engine rows; its Windows fix landed in #846 | `seats/library-chain` | `seats/library-log` | 28 Nov | idle |
+| Adi Engine Lane | Codex | Given ADR-0269 d8 (28 Nov) and the declared reads (29 Nov); its workspace failed on 28 Nov and neither job shows in any log | `engine/*` | `engine/log` | 22 Nov | idle (both jobs unconfirmed) |
+| The Claude window seat | Claude | The Export page from its three agreed sheets: sheet 1 whole, then sheet 2 without the command line | `basics/export-page-chain` | `basics/export-page-log` (lane log `window/log`, last 25 Nov) | 29 Nov | working |
+| window-fn seat | Claude | Window commands, keys and wiring; last worked the lead's list of 25 Nov; its unlanded work is gathered on `held/window-chain` | `window-fn/*` | `window-fn/log` | 25 Nov | idle |
+| Mix View seat | Codex | The Mix View functions (ADR-0236, ADR-0237); its unlanded work is gathered on `held/mixview-chain` | `mixview/*` | `mixview/log` | 25 Nov | idle |
+| devices lane | Codex | Live's devices; its finished work (25 Live effects) is gathered on `held/devices-chain` for the lead to land | `devices/*` | `devices/log` | 25 Nov | idle |
+| engine-win seat | not recorded | Its gathered work lands after one full check (ADR-0272 d9, his "I a") | `held/engine-win-chain` | `engine-win/log` (its own entries not in the published copy) | not found | finished, waiting to land (by the lead) |
+| Fix built-in device panels | not recorded | SC-484 and SC-485 | `basics/device-chain` | `basics/device-log` | 28 Nov | finished, waiting to land |
+| Implement ADI basics look queue | not recorded | The director's test queues of 27 and 28 Nov | `basics/test-chain` | `basics/test-log`, `basics/look-log` | 28 Nov | finished (landed in #830 and #846) |
+| integrator | Codex | Landing bundles integrate-1 to integrate-4 | `basics/integrate-4` | `basics/integrate-log` | 28 Nov | finished (landed in #846) |
+| Windows checker | not recorded | Builds each moved chain with MSVC, warnings as errors, before the lead's landing check | `wincheck/<branch>` | `basics/wincheck-log` | 28 Nov | working (standing) |
+| libc++ checker | not recorded | Builds each moved chain with Clang and libc++ | `libcxx/<branch>` | `basics/libcxx-log` | 29 Nov | working (standing) |
+| Mac session | not recorded | macOS builds for the director's own tests; no build was asked for the evening of 29 Nov | none | `basics/mac-log` | 27 Nov | idle |
+| Gemini | Gemini | Permanent verification seat (ADR-0252): reviews before landing; its review of #849 (29 Nov) reached the lead but is not on its log | `gemini/*` | `gemini/log` | 28 Nov | working |
+| The Ableton session | Claude | Readings in Live 12; three readings handed back by seats have nobody to make them (section 2) | none | `basics/live-readings-log` | 27 Nov | idle |
+| Browser session | not recorded | The Browser queue; its first queue landed in #830, later rounds on 28 Nov | `basics/browser-chain` | `basics/browser-log` | 28 Nov | idle (landing of the last round not checked) |
+| (session not recorded) | not recorded | Automation queue: nothing left to build without the director's answers | `basics/automation-chain` | `basics/automation-log` | 28 Nov | finished, waiting to land |
+| (session not recorded) | not recorded | Clips queue: nothing left to build without the director's answers | `basics/clips-chain` | `basics/clips-log` | 28 Nov | finished, waiting to land |
+| (session not recorded) | not recorded | Arrangement edit queue (its items reached main through #822) | `basics/edit-*` | `basics/edit-log` | 28 Nov | idle |
+| (session not recorded) | not recorded | Routing queue | `basics/routing-*` | `basics/routing-log` | 28 Nov | idle |
+| (session not recorded) | not recorded | Safety queue | `basics/safety-*` | `basics/safety-log` | 28 Nov | idle |
+| (session not recorded) | not recorded | Plug-ins queue, on a Windows walker | `basics/plugins-chain` | `basics/plugins-log` | 27 Nov | idle |
+| (session not recorded) | not recorded | Analysers queue | `basics/analysers-chain` | `basics/analysers-log` | 27 Nov | idle |
+| (session not recorded) | not recorded | Export queue of 28 Nov, overturned by ADR-0270 and ADR-0272 ("not pursued") | `basics/export-chain` | `basics/export-log` | 28 Nov | idle (closed) |
+| (the lead's 28 Nov stream) | Claude | ADI-Shaper's earlier branches, gathered; ADI-Shaper takes the clones seat's curve editor and then the pitch stage (ADR-0272 d9); new work went to the clones branches above | `basics/shaper-chain` | `basics/shaper-log` | 28 Nov | finished, waiting to land |
+| none | — | MIDI: loop recording (SC-27, MIDI part), Legato, Fold, Chase MIDI Notes, Edit on a time selection, all "PR requested" | `basics/midi-chain` | `basics/midi-log` | 28 Nov | no owner |
+| none | — | Project: projects under Documents (SC-100), Restore Defaults asks first (SC-162) | `basics/project-chain` | `basics/project-log` | 28 Nov | no owner |
+| none | — | Session View, the window side (held); asks the director a question already ruled | `held/session-window-chain` | `held/session-window-log` | 28 Nov | no owner |
+| none | — | The AI side: proposal cards, the AI label, agent tools (held); items 8 and 9 still need their window check | `held/agent-chain` | `held/agent-log` | 28 Nov | no owner |
+| none | — | Plug-ins on another computer (DEV-27, held); round 2's check pending | `held/server-chain` | `held/server-log` | 28 Nov | no owner |
+| none | — | Track S, wave S2 (the Throw, Duck, preview through the track), held | `held/suite-s2-chain` | `held/suite-s2-log` | 28 Nov | no owner |
+| none | — | The engine seat's unlanded work, gathered; lands in win's stacks behind the basics (ADR-0258 d20) | `held/engine-chain` | `held/held-engine-log` | 28 Nov | no owner |
+| none | — | The Mix View seat's unlanded work, gathered; lands in win's stacks behind the basics (ADR-0258 d20). It was gathered from the published branches only: about seventy of the seat's local branches of 16 to 22 Nov were never published (prompt 13) | `held/mixview-chain` | `held/held-mixview-log` | 28 Nov | no owner |
+| none | — | The window lane's unlanded work, gathered; lands in win's stacks behind the basics (ADR-0258 d20) | `held/window-chain` | `held/held-window-log` | 28 Nov | no owner |
+
+## 2. Jobs with no owner, and chains nobody continues
+
+| Job or chain | What it is | What should happen |
+|---|---|---|
+| Undo of a hosted plug-in's own window (ADR-0269 d8) | Pasted to the Adi Engine Lane on 28 Nov when its workspace failed; the fallback to the pitch seat was very probably never pasted. No log, plan or register row carries it | Name one seat for it, and add a register row so it cannot drop again (prompt 4) |
+| Undo's declared reads (ADR-0272 d5, ADR-0269 d10) | Pasted on 29 Nov; the director's reply named a "device lane"; no log shows it. The failing tests are on `basics/review-undo-chain` | Ask the likely session whether it holds the job; name the branch in the prompt; add a register row (prompt 5) |
+| MIDI loop recording (ADR-0272 d4) | Built on `basics/midi-chain` on 28 Nov, "PR requested", not on main; re-given on 29 Nov to the recording queue as if new | The recording session takes over `basics/midi-chain` and does not build it again (prompt 2) |
+| How ADI starts, and two flaky tests (ADR-0273 d11, d12; SC-313; the agent log's lock) | Pasted on 29 Nov to "Complete ADI basics queue" with no chain or log named; no trace | Repeat the job with a chain and log name; close SC-163's "needs the director's word" line, which ADR-0273 d11 answers (prompt 7) |
+| Live's right-click menus, thirty places (SC-478) | A reading in Live 12, meant for the Ableton session; no confirmation | One prompt to the Ableton session with all three readings, or rows in AWAITING (prompt 9) |
+| Are Mute and Solo Undo steps in Live 12 (R47, ADR-0269 d13) | The tracks seat wrote the steps and handed it back | As above |
+| The Warp comparison's Live side (ADR-0273 d14) | The stretcher seat prepared ADI's renders and needs Live 12's; nobody is named to make them | As above |
+| The real-window script (ADR-0257 d11; SC-P5) | Was to start on a seat of its own the day the hold ended (26 Nov); never started | Name a seat, or put the start date to the director |
+| `held/agent-chain` | Published by the lead's own session on 28 Nov; the Codex seat that owned the agent work was stood down for it and has since been given the Foundry | Hand it back to "Follow ADI agent chain", or name another seat; the director chooses whether it comes before or after Foundry D1 (prompt 6a) |
+| `held/server-chain` | Published by the lead's own session on 28 Nov; the Codex server seat was stood down for it and given nothing since | Hand it back to the server seat (prompt 6b) |
+| `held/session-window-chain` | The Session View window, held; its log asks the director whether F3 opens the Session View, which is ruled | Strike the question (prompt 3); then name a window seat for it or put its landing to the director |
+| `basics/midi-chain` | See MIDI loop recording above | Taken over by the recording session, or put in the lead's next landing stack |
+| `basics/project-chain` | SC-100 (Documents) and SC-162, proved on Windows, not landed | Put it in the lead's next landing stack, or name a session |
+| `held/suite-s2-chain` | Track S, wave S2, built ahead of its wave | Put to the director on 29 Nov with the other chains of new work |
+| `held/engine-chain`, `held/mixview-chain`, `held/window-chain` | The three seats' branches that waited for the hold's end, gathered on 28 Nov. ADR-0258 d20 says such branches land in win's stacks, a basics branch ahead of them; win had held them back on 28 Nov as a caution of its own | Win lands them one at a time, each after a full check. Whether the four chains of new work (Session View's window, the agent, the plug-in server, the suite's second wave) land with them or stay parked was put to the director on 29 Nov |
+| `basics/automation-chain`, `basics/clips-chain` | Nothing left to build without answers. The clips queue waited on format reservations: TM-WT-02's minor is reserved (1.30); the others are listed in `collab/RESERVATIONS.md`. Both logs hold readings owed in Live and a few small questions | Not orphans: the readings go to the Ableton session, the questions to the director in win's next round |
