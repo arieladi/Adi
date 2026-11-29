@@ -1537,6 +1537,60 @@ void reversedUnityOneFrameKeepsPrepared() {
     std::printf("reversed Complex with one nonunity interior frame: exact prepared fallback\n");
 }
 
+struct TonesPageHold {
+    explicit TonesPageHold(std::int64_t page):blocked(page){}
+    std::atomic<std::int64_t> blocked, waiting{-1};
+    std::atomic<bool> attached{false};
+    std::atomic<std::uint64_t> claims{0};
+    ClipPlayback::RequestSnapshotProbeForTest probe{this,
+        [](void* context,std::int64_t) noexcept { static_cast<TonesPageHold*>(context)->attached.store(true); },nullptr,
+        [](void* context,std::int64_t,std::int64_t page) noexcept {
+            auto& test = *static_cast<TonesPageHold*>(context);
+            if (page != test.blocked.load()) return;
+            test.waiting.store(page);
+            test.blocked.wait(page);
+        },
+        [](void* context,std::int64_t,std::int64_t page,bool claimed) noexcept {
+            if (claimed && page >= 0 && page < 64)
+                static_cast<TonesPageHold*>(context)->claims.fetch_or(std::uint64_t{1}<<page);
+        }};
+    void blockAt(std::int64_t page) noexcept { blocked.store(page); blocked.notify_all(); }
+    void unblock() noexcept { blockAt(-1); }
+};
+
+struct ReleaseTonesPageWorker {
+    TonesPageHold& hold;
+    ~ReleaseTonesPageWorker(){ hold.unblock(); }
+};
+
+template<class Predicate>
+void waitForTonesPages(const Predicate& ready) {
+    const auto end = std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while (!ready()) {
+        if (std::chrono::steady_clock::now()>=end) throw std::runtime_error("reverse Tones worker rendezvous");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+bool reverseTonesSourcesReady(Session& session,std::int64_t at,std::int32_t frames) {
+    auto block = session.beginRender();
+    return block.sourcesReadyAt(at,frames,false);
+}
+
+void renderTonesCallback(Session& session,ui::TransportMailbox& mailbox,std::span<StereoFrame> output) {
+    std::array<float,maxFrames> left{},right{};
+    float* channels[]{left.data(),right.data()};
+    const auto frames = static_cast<std::int32_t>(output.size());
+    {
+        auto block = session.beginRender();
+        mailbox.drain(session.transport(),[](std::int64_t) noexcept {},[&](std::int64_t from) noexcept {
+            return block.sourcesReadyAt(from,frames,true);
+        });
+        (void)block.process(AudioIo{channels,nullptr,2,0,frames,0});
+    }
+    for (std::size_t i=0;i<output.size();++i) output[i]={left[i],right[i]};
+}
+
 void reversedTonesKeepsColdSuccessorReady() {
     SavedWindow source(96000,audio::WarpMode::Tones);
     constexpr std::int32_t callbackFrames = 257, preceding = 3*callbackFrames;
@@ -1556,77 +1610,34 @@ void reversedTonesKeepsColdSuccessorReady() {
                  std::ranges::all_of(pcm.last(silenceFrames),silent),
                  "independently prepared stereo reaches the naturally short final slot and its exclusive End");
 
-    struct PageHold {
-        const std::int64_t successor;
-        std::atomic<bool> attached{false}, held{true}, waiting{false};
-        std::atomic<std::uint64_t> claims{0};
-        ClipPlayback::RequestSnapshotProbeForTest probe{this,
-            [](void* context,std::int64_t) noexcept { static_cast<PageHold*>(context)->attached.store(true); },nullptr,
-            [](void* context,std::int64_t,std::int64_t page) noexcept {
-                auto& test = *static_cast<PageHold*>(context);
-                if (page != test.successor || !test.held.load()) return;
-                test.waiting.store(true);
-                test.held.wait(true);
-            },
-            [](void* context,std::int64_t,std::int64_t page,bool claimed) noexcept {
-                if (claimed && page >= 0 && page < 64)
-                    static_cast<PageHold*>(context)->claims.fetch_or(std::uint64_t{1}<<page);
-            }};
-        void unblock() noexcept { held.store(false); held.notify_all(); }
-    };
-    const auto wait = [](const auto& ready) {
-        const auto end = std::chrono::steady_clock::now()+std::chrono::seconds(10);
-        while (!ready()) {
-            if (std::chrono::steady_clock::now()>=end) throw std::runtime_error("reverse Tones worker rendezvous");
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-    };
-    const auto ready = [](Session& session) {
-        auto block = session.beginRender();
-        return block.sourcesReadyAt(session.transport().position(),callbackFrames,false);
-    };
-    const auto callback = [](Session& session,ui::TransportMailbox& mailbox,std::span<StereoFrame> output) {
-        std::array<float,callbackFrames> left{},right{};
-        float* channels[]{left.data(),right.data()};
-        const auto frames = static_cast<std::int32_t>(output.size());
-        {
-            auto block = session.beginRender();
-            mailbox.drain(session.transport(),[](std::int64_t) noexcept {},[&](std::int64_t from) noexcept {
-                return block.sourcesReadyAt(from,frames,true);
-            });
-            (void)block.process(AudioIo{channels,nullptr,2,0,frames,0});
-        }
-        for (std::size_t i=0;i<output.size();++i) output[i]={left[i],right[i]};
-    };
-
-    PageHold hold{lastPage};
+    TonesPageHold hold{lastPage};
     Session playback;
-    struct ReleaseWorker { PageHold& hold; ~ReleaseWorker(){ hold.unblock(); } } release{hold};
+    ReleaseTonesPageWorker release{hold};
     source.load(playback,false,resume);
     playback.transport().play(false);
     playback.clips()->setRequestSnapshotProbeForTest(&hold.probe);
-    wait([&] { return hold.attached.load(); });
+    waitForTonesPages([&] { return hold.attached.load(); });
     ui::TransportMailbox mailbox;
     requireUnity(mailbox.post(ui::TransportMailbox::Command::Play),"post cold Arrangement Play before the last seam");
     std::array<StereoFrame,callbackFrames> shortBlock{};
-    callback(playback,mailbox,shortBlock);
-    wait([&] { return hold.waiting.load(); });
-    requireUnity(hold.claims.load()==firstBit && !ready(playback),
+    renderTonesCallback(playback,mailbox,shortBlock);
+    waitForTonesPages([&] { return hold.waiting.load()==lastPage; });
+    requireUnity(hold.claims.load()==firstBit && !reverseTonesSourcesReady(playback,playback.transport().position(),callbackFrames),
                  "short cold Play requires the actual successor while its page claim is held");
     playback.transport().loop(resume-1,static_cast<std::int64_t>(seam)+static_cast<std::int64_t>(finalFrames));
-    requireUnity(ready(playback),"a transport loop retains its ordinary current-page admission");
+    requireUnity(reverseTonesSourcesReady(playback,playback.transport().position(),callbackFrames),"a transport loop retains its ordinary current-page admission");
     playback.transport().loop(0,0,false);
-    callback(playback,mailbox,shortBlock);
+    renderTonesCallback(playback,mailbox,shortBlock);
     requireUnity(!playback.transport().playing() && playback.transport().position()==resume &&
                  std::ranges::all_of(shortBlock,silent) && !playback.clips()->underrunSamples(),
                  "blocked successor holds Play silently at the exact resume sample");
     hold.unblock();
-    wait([&] { return ready(playback); });
+    waitForTonesPages([&] { return reverseTonesSourcesReady(playback,playback.transport().position(),callbackFrames); });
     std::vector<StereoFrame> heard(expected.size());
     auto actual = std::span(heard);
     while (!actual.empty()) {
         const auto count = std::min(actual.size(),static_cast<std::size_t>(callbackFrames));
-        callback(playback,mailbox,actual.first(count));
+        renderTonesCallback(playback,mailbox,actual.first(count));
         actual = actual.subspan(count);
     }
     requireUnity(bitEqual(heard,pcm) && hold.claims.load()==(firstBit|lastBit) &&
@@ -1634,19 +1645,110 @@ void reversedTonesKeepsColdSuccessorReady() {
                  !playback.clips()->underrunSamples(),
                  "ungated rolling callbacks use the two leased pages and match prepared stereo through exclusive End");
 
-    PageHold terminal{-1};
+    TonesPageHold terminal{-1};
     Session tail;
     source.load(tail,false,seam);
     tail.transport().play(false);
     tail.clips()->setRequestSnapshotProbeForTest(&terminal.probe);
-    wait([&] { return terminal.attached.load() && ready(tail); });
+    waitForTonesPages([&] { return terminal.attached.load() && reverseTonesSourcesReady(tail,tail.transport().position(),callbackFrames); });
     ui::TransportMailbox tailMailbox;
     requireUnity(tailMailbox.post(ui::TransportMailbox::Command::Play),"post cold Play directly on the final physical slot");
     std::array<StereoFrame,finalFrames+silenceFrames> tailPcm{};
-    callback(tail,tailMailbox,tailPcm);
+    renderTonesCallback(tail,tailMailbox,tailPcm);
     requireUnity(bitEqual(tailPcm,pcm.subspan(preceding)) && terminal.claims.load()==lastBit &&
                  !tail.clips()->readErrors() && !tail.clips()->underrunSamples(),
                  "cold natural End requests only its real 37-frame terminal page");
+}
+
+void reversedTonesKeepsExactWrapReady() {
+    using Command = ui::TransportMailbox::Command;
+    SavedWindow source(96000,audio::WarpMode::Tones);
+    const auto head = placementFrame+2*source.pageFrames+17;
+    const auto end = placementFrame+8*source.pageFrames;
+    constexpr std::int32_t frames = 257;
+    constexpr std::uint32_t afterWrap = 64;
+    const auto resume = end-static_cast<std::uint32_t>(frames);
+    constexpr std::uint64_t tailBit = 1u<<7, headBit = 1u<<2, followingBit = 1u<<3, ownerExtraBit = 1u<<4;
+    const auto silent = [](const StereoFrame& sample){return sample==StereoFrame{};};
+    OpRequest edit;
+    edit.opType="transport.setLoop";
+    edit.payload={{"on",true},{"start",source.tick(head)},{"end",source.tick(end)}};
+    requireUnity(OpJournal(*source.store).commit(edit).ok,"save the real nonadjacent transport loop");
+    const auto saved=source.directory.path()/"loop-reopened.adi";
+    requireUnity(source.store->saveAs(saved).ok,"Save As keeps the loop and native stereo source");
+    StoreError problem{};
+    source.store.reset();
+    source.store=Store::open(saved,problem);
+    requireUnity(static_cast<bool>(source.store),"reopen the saved reverse Tones loop");
+    const auto checkLoop = [&](Session& session) {
+        auto block = session.beginRender();
+        requireUnity(block.loopBeginTick()==source.tick(head) && block.loopEndTick()==source.tick(end) &&
+                     session.transport().loopBegin()==head && session.transport().loopEnd()==end,
+                     "the reopened loop projects its exact Start and exclusive End");
+    };
+    Session reference;
+    source.load(reference,true,resume);
+    checkLoop(reference);
+    const auto expected=compensatedPlayback(reference,frames+afterWrap,frames);
+    const auto pcm=std::span<const StereoFrame>(expected);
+    Session atEnd;
+    source.load(atEnd,true,end);
+    checkLoop(atEnd);
+    const auto excluded=compensatedPlayback(atEnd,1,1);
+    requireUnity(!silent(pcm[frames]) && !bitEqual(pcm.subspan(frames,1),excluded),
+                 "the actual head sample is audible and differs from the excluded physical sample at End");
+
+    TonesPageHold hold{2};
+    Session playback;
+    ReleaseTonesPageWorker release{hold};
+    source.load(playback,false,resume);
+    playback.transport().play(false);
+    playback.clips()->setRequestSnapshotProbeForTest(&hold.probe);
+    checkLoop(playback);
+    waitForTonesPages([&]{return hold.attached.load();});
+    ui::TransportMailbox mailbox;
+    requireUnity(mailbox.post(Command::Play),"queue cold Arrangement Play before the exact saved wrap");
+    std::array<StereoFrame,frames> before{};
+    renderTonesCallback(playback,mailbox,before);
+    requireUnity(std::ranges::all_of(before,silent) && !playback.transport().playing(),"the actual initial cold callback stays parked");
+    waitForTonesPages([&]{return hold.waiting.load()==2;});
+    requireUnity(hold.claims.load()==tailBit &&
+                 !reverseTonesSourcesReady(playback,resume,frames+1),
+                 "an in-block wrap already requires the real nonadjacent page after the original page publishes");
+    requireUnity(reverseTonesSourcesReady(playback,end-3*frames,frames),
+                 "ordinary read-ahead leaves an unrelated later wrap optional");
+    auto target=playback.transport();
+    target.play();
+    auto alternate=target;
+    alternate.locate(head);
+    requireUnity(!playback.clips()->primeAt(target,alternate,std::chrono::milliseconds(0),false),
+                 "owner target plus loop-head priming refuses the truly held head");
+    renderTonesCallback(playback,mailbox,before);
+    requireUnity(!playback.transport().playing() && playback.transport().position()==resume &&
+                 std::ranges::all_of(before,silent) && !playback.clips()->underrunSamples(),
+                 "the short callback ending at the wrap waits while the actual head claim is held");
+
+    hold.blockAt(3);
+    waitForTonesPages([&]{return hold.waiting.load()==3;});
+    requireUnity(hold.claims.load()==(tailBit|headBit) && reverseTonesSourcesReady(playback,resume,frames),
+                 "pages 7 and 2 suffice while ordinary read-ahead page 3 is still held");
+    renderTonesCallback(playback,mailbox,before);
+    std::array<StereoFrame,afterWrap> after{};
+    renderTonesCallback(playback,mailbox,after);
+    requireUnity(bitEqual(before,pcm.first(frames)) && bitEqual(after,pcm.subspan(frames)) &&
+                 playback.transport().position()==head+afterWrap && !playback.clips()->readErrors() &&
+                 playback.clips()->problems().empty() && !playback.clips()->underrunSamples(),
+                 "real rolling wraps exactly to the signed prepared head and skips the exclusive End sample");
+    requireUnity(mailbox.post(Command::Stop) && mailbox.post(Command::Locate,head+19) && mailbox.post(Command::Play),
+                 "queue a genuine stopped seek into the nonadjacent loop head");
+    std::array<StereoFrame,17> sought{};
+    renderTonesCallback(playback,mailbox,sought);
+    requireUnity(bitEqual(sought,pcm.subspan(frames+19,sought.size())) && playback.transport().position()==head+36,
+                 "stopped seek matches the independently prepared head while unrelated read-ahead is still held");
+    hold.unblock();
+    requireUnity(playback.clips()->primeAt(target,alternate,std::chrono::seconds(10),false) &&
+                 hold.claims.load()==(tailBit|headBit|followingBit|ownerExtraBit),
+                 "actual owner target/head mask reaches pages 7, 2, 3 and 4 and skips the unreachable physical page 8");
 }
 
 void reversedComplexModesKeepPreparedAt96k() {
@@ -1698,6 +1800,7 @@ int main() {
         reversedUnityOneFrameKeepsPrepared();
         reversedUnityPreparedParity(96000,audio::WarpMode::Tones);
         reversedTonesKeepsColdSuccessorReady();
+        reversedTonesKeepsExactWrapReady();
         reversedComplexModesKeepPreparedAt96k();
         steadyTempo("texture", 120.0);
         // Real-time and offline R3 use different spectral histories around
