@@ -1308,7 +1308,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     }
                     std::optional<std::int64_t> croppedArrangementEnd;
                     // The saved crop cuts the Arrangement placement before the processor's natural tail.
-                    if (arrangementStreaming && !row.loopEnabled && !a->reverse && spec.mode == audio::WarpMode::RePitch &&
+                    if (arrangementStreaming && !row.loopEnabled && spec.mode == audio::WarpMode::RePitch &&
                         end < tail && sourceOrigin <= std::numeric_limits<std::int64_t>::max()-end)
                         croppedArrangementEnd = warpClock.exactSampleAtTick(sourceOrigin+end);
                     clip->streamingWarp=std::make_unique<WarpClipPlayer>(warpClock,std::move(spec),
