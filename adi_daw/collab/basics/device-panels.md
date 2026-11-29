@@ -10,6 +10,18 @@ The full Linux Debug headless run passed **385 of 385** with `ctest -LE performa
 
 The same source built the full ADI app and verification targets on Windows with MSVC Debug `/WX`, JUCE and Pd. [Windows verification](https://github.com/arieladi/Adi/actions/runs/46281994064)
 
+## Vocoder
+
+**PR requested** · `basics/device-panels-chain` · [`b38ac41a2a`](https://github.com/arieladi/Adi/commit/b38ac41a2a9d19fb2b55131ea520a9f7386bfbb2)
+
+The compact panel groups carrier, levels and filter-bank controls. Its graph edits the actual band gains using handles, with the measured output in blue behind them. The arrow opens the existing full panel.
+
+[Sheet 5](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/collab/window/design/proposals/devices-5.png)
+
+| Agreed sheet | Built panel |
+| --- | --- |
+| ![Approved vocoder](device-panels/vocoder-sheet.png) | ![Built vocoder](device-panels/vocoder.png) |
+
 ## Resonators
 
 **PR requested** · `basics/device-panels-chain` · [`5a5818b6f5`](https://github.com/arieladi/Adi/commit/5a5818b6f50653505587e11c279a0b197e3d8da7)
