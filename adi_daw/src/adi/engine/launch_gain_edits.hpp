@@ -45,6 +45,8 @@ public:
                const void* retainedContext = nullptr, RetainedRevision retainedRevision = nullptr) noexcept;
     [[nodiscard]] LaunchClipGainRange range(const LaunchBlock&, const LaunchSection&) noexcept;
     [[nodiscard]] float currentMultiplier(std::int64_t track, std::uint64_t run) noexcept;
+    [[nodiscard]] bool hasSettledMultiplier(std::int64_t track, std::int64_t clip,
+                                           std::uint64_t run, float expected) noexcept;
     void retargetRun(std::int64_t track, std::int64_t previousClip, std::int64_t clip, std::uint64_t run) noexcept;
 
 private:

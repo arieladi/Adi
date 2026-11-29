@@ -2206,7 +2206,8 @@ void LaunchAudioRuntime::fadeOut(LaunchAudioDriver& driver, const LaunchAudioPro
         const auto* rendered = trackRanges(edge.track);
         if (rendered && observed.clip == pcm && observed.reader == pcm->warpPageReader() &&
             observed.run == edge.oldRun && observed.end.frame == edge.sample && observed.end.anchorTick == edge.oldClockAnchorTick &&
-            observed.end.anchorSourceTick == edge.oldClockAnchorSourceTick && hasCarriedFadeCapacity(driver,*rendered))
+            observed.end.anchorSourceTick == edge.oldClockAnchorSourceTick && hasCarriedFadeCapacity(driver,*rendered) &&
+            driver.gains_.hasSettledMultiplier(edge.track,edge.oldClip,edge.oldRun,observed.multiplier))
             tail.heldEndpoint = observed.value;
     }
     if (addTail(tail, offset, frames - offset) && driver.tailCount_ < driver.tails_.size()) {
@@ -2282,19 +2283,20 @@ void LaunchAudioRuntime::add(LaunchAudioDriver& driver, const LaunchAudioProject
         ranges.items.data()[ranges.size++] = {offset, frames, pcm, firstSource,
             velocity, fadeElapsed, warp, sourceEnd, exact};
         if (stopCaptureBpm_ && offset+frames == stopCaptureFrames_ && !exact && pcm && section.run &&
-            fadeElapsed >= 0 && velocity == 1.0f && pcm->stereoOutput() && pcm->latencySamples() == 0) {
+            fadeElapsed >= 0 && gain.before == gain.after && pcm->stereoOutput() && pcm->latencySamples() == 0) {
             if (const auto* reader = pcm->warpPageReader(); reader &&
                 reader->player().sourceEndsAt(section.endSourceTick) &&
                 (reader->player().isRePitch() || reader->player().isBeats() || reader->player().isTexture()) &&
                 fadeElapsed >= launchFadeFrames(pcm->rate())-(frames-1) &&
                 reader->player().matchesUnrolledClock(stopCaptureBpm_,pcm->rate()) &&
-                nativeCueClockStable(block,media.followPlayer(),driver.performedSceneToken(),pcm->clip())) {
+                nativeCueClockStable(block,media.followPlayer(),driver.performedSceneToken(),pcm->clip()) &&
+                driver.gains_.hasSettledMultiplier(section.track,section.clip,section.run,multiplier)) {
                 const auto placement = reader->player().launchAt(static_cast<double>(warp.anchorTick),
                                                                   static_cast<double>(warp.anchorSourceTick));
                 if (placement && first >= 0 && first <= placement.endFrame &&
                     placement.endFrame-first == frames)
                     stopEndpointToObserve_ = StopEndpoint{&driver,pcm,reader,section.run,
-                        {placement.endFrame,warp.anchorTick,warp.anchorSourceTick},stopCaptureBpm_,
+                        {placement.endFrame,warp.anchorTick,warp.anchorSourceTick},stopCaptureBpm_,multiplier,
                         stopCaptureRevision_, stopCaptureStreamEnd_};
             }
         }
@@ -2362,7 +2364,9 @@ void LaunchAudioRuntime::overlay(std::int64_t track, const NodeIo& node, std::sp
     io.out = node.out;
     io.out64 = node.out64;
     const auto* stopCandidate = stopEndpointToObserve_ && node.blockOffset == 0 && io.numOut == 2 &&
-        io.frames == stopCaptureFrames_ && ranges.tailCount == 0 ? &*stopEndpointToObserve_ : nullptr;
+        io.frames == stopCaptureFrames_ && ranges.tailCount == 0 &&
+        ((io.out && io.out[0] && io.out[1]) || (io.out64 && io.out64[0] && io.out64[1])) ?
+        &*stopEndpointToObserve_ : nullptr;
     auto* replace = replaces.size() >= static_cast<std::size_t>(io.frames) ? replaces.data() : nullptr;
     const auto* stop = ranges.items.data() + ranges.size;
     const auto* range = std::upper_bound(ranges.items.data(), stop, node.blockOffset,
@@ -2383,27 +2387,23 @@ void LaunchAudioRuntime::overlay(std::int64_t track, const NodeIo& node, std::sp
             warp.anchorTick == stopCandidate->end.anchorTick && warp.anchorSourceTick == stopCandidate->end.anchorSourceTick &&
             warp.frame >= 0 && warp.frame <= stopCandidate->end.frame &&
             stopCandidate->end.frame-warp.frame == finish-start;
-        const auto* reader = canObserve ? stopCandidate->reader : nullptr;
-        const auto missedBefore = reader ? reader->underrunSamples() : 0;
-        if (reader) observedStopEndpoint_.reset();
+        if (canObserve) {
+            const auto* reader = stopCandidate->reader;
+            const auto missedBefore = reader->underrunSamples();
+            std::optional<std::array<float,2>> unweighted;
+            observedStopEndpoint_.reset();
+            if (range->pcm->renderWarp(io,start,finish-start,warp,range->velocity,fadeElapsed,false,nullptr,&unweighted)) {
+                if (unweighted && !reader->readErrors() && reader->underrunSamples() == missedBefore &&
+                    std::isfinite((*unweighted)[0]) && std::isfinite((*unweighted)[1])) {
+                    observedStopEndpoint_ = stopEndpointToObserve_;
+                    observedStopEndpoint_->value = *unweighted;
+                }
+                continue;
+            }
+        }
         renderLaunchAudio(io, start, finish - start, available ? range->pcm : nullptr,
                           available ? range->sourceFrame + advance : 0, range->velocity, fadeElapsed, warp,
                           range->sourceEndFrame);
-        if (reader && !reader->readErrors() && reader->underrunSamples() == missedBefore) {
-            const auto last = finish-1;
-            const auto narrow = io.out && io.out[0] && io.out[1];
-            const auto wide = io.out64 && io.out64[0] && io.out64[1];
-            if (narrow || wide) {
-                // At settled Fade and unit velocity these ordinary writes
-                // are exactly the stereo values before outgoing Fade gain.
-                const auto value = narrow ? std::array{io.out[0][last],io.out[1][last]}
-                    : std::array{static_cast<float>(io.out64[0][last]),static_cast<float>(io.out64[1][last])};
-                if (std::isfinite(value[0]) && std::isfinite(value[1])) {
-                    observedStopEndpoint_ = stopEndpointToObserve_;
-                    observedStopEndpoint_->value = value;
-                }
-            }
-        }
     }
     for (std::size_t index = 0; index < ranges.tailCount; ++index) {
         const auto& tail = ranges.tails.data()[index];

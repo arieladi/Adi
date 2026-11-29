@@ -138,4 +138,10 @@ float LaunchClipGainEdits::currentMultiplier(std::int64_t trackId, std::uint64_t
     const auto* track = findTrack(trackId);
     return track && track->run == run ? track->multiplier : 1.0f;
 }
+bool LaunchClipGainEdits::hasSettledMultiplier(std::int64_t trackId, std::int64_t clip,
+                                              std::uint64_t run, float expected) noexcept {
+    const auto* track = findTrack(trackId);
+    return track && track->clip == clip && track->run == run && !track->pending &&
+        track->multiplier == expected;
+}
 } // namespace adi::engine

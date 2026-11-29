@@ -229,12 +229,19 @@ bool LaunchAudioClip::reserveWarpCue(LaunchWarpPosition position, std::int32_t f
 bool LaunchAudioClip::renderWarp(const AudioIo& io, std::int32_t offset, std::int32_t count,
                                  LaunchWarpPosition position, double gain, std::int64_t fadeElapsed,
                                  bool tail) const noexcept {
-    return renderWarp(io,offset,count,position,gain,fadeElapsed,tail,nullptr);
+    return renderWarp(io,offset,count,position,gain,fadeElapsed,tail,nullptr,nullptr);
 }
 
 bool LaunchAudioClip::renderWarp(const AudioIo& io, std::int32_t offset, std::int32_t count,
                                  LaunchWarpPosition position, double gain, std::int64_t fadeElapsed,
                                  bool tail, const LaunchPcmPlacement* exact) const noexcept {
+    return renderWarp(io,offset,count,position,gain,fadeElapsed,tail,exact,nullptr);
+}
+
+bool LaunchAudioClip::renderWarp(const AudioIo& io, std::int32_t offset, std::int32_t count,
+                                 LaunchWarpPosition position, double gain, std::int64_t fadeElapsed,
+                                 bool tail, const LaunchPcmPlacement* exact,
+                                 std::optional<std::array<float,2>>* terminal) const noexcept {
     if (!followsTempo()) return false;
     auto* pages = pagedWarp_.get();
     const auto& player = pages ? pages->player() : warp_->player;
@@ -298,6 +305,23 @@ bool LaunchAudioClip::renderWarp(const AudioIo& io, std::int32_t offset, std::in
         }
     }
     if (pages && placement) pages->finish();
+    if (terminal && pages && placement && !tail && !exact && io.numOut == 2 && count > 0 &&
+        position.frame >= placement.firstFrame && position.frame <= placement.endFrame &&
+        placement.endFrame-position.frame == count) {
+        // The ordinary loop still owns its last decoded frame. Mirror its
+        // stereo channel selection and authored gain before launch gain.
+        auto left = source[0], right = source[1];
+        if (channelMode == 3) {
+            double folded = 0.0;
+            for (std::uint16_t ch = 0; ch < sourceChannels; ++ch) folded += source[ch];
+            left = right = static_cast<float>(folded/sourceChannels);
+        } else if (channelMode == 1 || sourceChannels == 1) {
+            right = left;
+        } else if (channelMode == 2) {
+            left = right;
+        }
+        *terminal = std::array{left*sourceGain,right*sourceGain};
+    }
     return true;
 }
 

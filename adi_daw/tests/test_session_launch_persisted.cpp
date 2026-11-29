@@ -966,7 +966,8 @@ void injectedBankCarryCapacity() {
 }
 
 enum class ExplicitEndStop {
-    None, AfterWarmBody, WideOnlyBody, SplitStop, BeforeEnd, ColdLastRead, NonUnitGain, StopAll, StreamGap, ChangedRun
+    None, AfterWarmBody, WideOnlyBody, SplitStop, BeforeEnd, ColdLastRead, NonUnitGain, StopAll, StreamGap, ChangedRun,
+    SettledHalf, SettledFiveEighthsWide, PendingGain, PendingGainResident, SplitBody, ActiveLaunchFade
 };
 
 struct NativeContinuation {
@@ -992,6 +993,12 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     const auto nativeLongCarry = nativeEndpointMode && nativeSpillFrames > 1 && nativeSpillFrames < 192;
     const auto coldSavedBody = nativeContinuation.coldSavedBody;
     const auto endStop = nativeContinuation.explicitEndStop;
+    const auto activeRampStop = endStop == ExplicitEndStop::ActiveLaunchFade;
+    const auto pendingGain = endStop == ExplicitEndStop::PendingGain || endStop == ExplicitEndStop::PendingGainResident;
+    const auto residentPendingGain = endStop == ExplicitEndStop::PendingGainResident;
+    const auto splitBody = endStop == ExplicitEndStop::SplitBody;
+    const auto settledWide = endStop == ExplicitEndStop::SettledFiveEighthsWide;
+    const auto settledGain = endStop == ExplicitEndStop::SettledHalf || settledWide || pendingGain || splitBody;
     const auto nativeEndpointCarry = nativeEndpointMode && gridCarriesFade && peer == CarriedFadePeer::None &&
         (nativeSpillFrames == 1 || nativeLongCarry);
     const auto beatsCarried = mode == "beats" && nativeEndpointCarry;
@@ -1307,6 +1314,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
             db.exec("INSERT INTO clip_playback_details(clip_id,content_offset_ns,source_end_ns,loop_begin_ns,loop_end_ns)"
                     "VALUES(101,0,4000000000,0,833333)");
         }
+        if (settledGain || activeRampStop) db.exec("UPDATE clips SET gain_db=-3.25 WHERE id=106");
         if (repeat) db.exec("UPDATE clip_launch SET launch_mode=3 WHERE clip_id=106");
         if (expectedResets != 0) {
             SQLite::Statement tempo(db,"UPDATE tempo_map SET bpm=? WHERE pos_ticks=0");
@@ -1399,7 +1407,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         };
         const auto coldSavedSuffix = singleGridGap || firstGapEndTie || shortGapBurst || midBodyFade;
         const auto endpointPage = textureScheduledFade ? 22 : 21;
-        const auto gapPage = coldSavedSuffix ? 21 : firstGapOnly ? 20 :
+        const auto gapPage = activeRampStop ? 22 : coldSavedSuffix ? 21 : firstGapOnly ? 20 :
             coldEndpoint || crossTail || croppedGridOneShot ? endpointPage : deferred ? 6 : startPage;
         const auto evictedPage = holdUnusedTail ? (singleGridGap ? 23 : 5) : coldLoopBegin ? loopBeginPage : gapPage;
         Probe state{repeat && !immediateDeferred,forecastOrder ? (gridLoopHold ? 4 : 2) : evictedPage,
@@ -1713,12 +1721,12 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
             std::array<LaunchTransition,24> edges{};
             std::array<LaunchTransition,3> peerEdges{};
             std::size_t count = 0, peerCount = 0;
-            std::int32_t heldTailFrames = 0;
+            std::int32_t heldTailFrames = 0, observedStopFrames = 0;
             bool leasedWarpCue = false, peerLeasedWarpCue = false;
         } output;
         auto global = LaunchQuantization::None;
         std::int64_t streamBias = 0;
-        bool wideOnlyBody = false;
+        bool wideOnlyBody = false, splitOrdinaryBody = false, inspectStop = false;
         const auto render = [&](std::int32_t frames) {
             LaunchBlock block;
             block.frames = frames;
@@ -1734,7 +1742,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
             double* channels64[]{output.left64.data(),output.right64.data()};
             NodeIo io;
             io.out = wideOnlyBody ? nullptr : channels;
-            io.out64 = crossTail ? channels64 : nullptr;
+            io.out64 = crossTail || activeRampStop ? channels64 : nullptr;
             io.channels = 2;
             io.frames = frames;
             io.sampleRate = rate;
@@ -1757,7 +1765,15 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                     if (twoTracks)
                         output.peerLeasedWarpCue = LaunchAudioCarryTestAccess::lastTrackLeasedWarpCue(*rendering);
                 }
-                rendering->overlay(1,io);
+                if (inspectStop)
+                    output.observedStopFrames += LaunchAudioCarryTestAccess::heldTailFrames(*rendering);
+                if (splitOrdinaryBody) {
+                    io.frames = frames-1;
+                    rendering->overlay(1,io);
+                    io.blockOffset = frames-1;
+                    io.frames = 1;
+                    rendering->overlay(1,io);
+                } else rendering->overlay(1,io);
                 if (twoTracks) {
                     std::fill_n(output.peerL.data(),frames,0.0f);
                     std::fill_n(output.peerR.data(),frames,0.0f);
@@ -1930,6 +1946,104 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                 rendering = peerReplacement ? peerReplacement.get() : oldRuntime.get();
             through(due);
             rendering = &runtime;
+        }
+        if (activeRampStop) {
+            constexpr std::int32_t rampFrames = 192;
+            constexpr std::int32_t gainLead = 18;
+            constexpr float liveGain = .5f;
+            const auto body = static_cast<std::int32_t>(inheritedFramesAtCut);
+            require(body == 150 && body < rampFrames && state.heldPage == 22 &&
+                    transport.position() == due && !twoTracks,
+                    "use the actual short inherited source before its incoming Fade settles");
+            {
+                const audio::CallbackScope scope;
+                target->prefetchWarp(cue,{},body);
+            }
+            require(wait([&] {return windowReady(cue,body);}),"prime the exact short inherited ordinary body");
+            render(1);
+            require(output.count > 0 && output.edges[output.count-1].newClip == targetId &&
+                    output.edges[output.count-1].sample == due &&
+                    driver.readStatus(rows,status) && rows[0].clip == targetId,
+                    "the real incoming launch consumes the inherited short crop");
+            const auto rampRun = rows[0].run;
+            require(runtime.postGainEdit(driver,{1,targetId,incarnation,rampRun,liveGain,ClipUpdateRate::None}),
+                    "apply the live multiplier before the terminal callback");
+            const LaunchRequest release{LaunchRequestKind::SlotRelease,1,targetScene,targetId,incarnation};
+            require(driver.post(std::array{release}),"release the held short run before its exact End");
+            render(gainLead-1);
+            std::array<float,blockSize> left{},right{};
+            std::array<double,blockSize> left64{},right64{};
+            float* channels[]{left.data(),right.data()};
+            double* channels64[]{left64.data(),right64.data()};
+            AudioIo oracle{channels,nullptr,2,0,blockSize,0};
+            oracle.out64=channels64;
+            auto current = cue;
+            current.frame += gainLead;
+            const auto remaining = body-gainLead;
+            renderLaunchAudio(oracle,0,remaining,reference,0,liveGain,gainLead,current);
+            render(remaining);
+            const auto matches = [&](std::int32_t count) {
+                const auto narrow = static_cast<std::size_t>(count)*sizeof(float), wide = static_cast<std::size_t>(count)*sizeof(double);
+                return std::memcmp(output.left.data(),left.data(),narrow)==0 &&
+                    std::memcmp(output.right.data(),right.data(),narrow)==0 &&
+                    std::memcmp(output.left64.data(),left64.data(),wide)==0 &&
+                    std::memcmp(output.right64.data(),right64.data(),wide)==0;
+            };
+            const auto deadline = due+body;
+            const auto count = output.count;
+            require(matches(remaining) && transport.position() == deadline && pages.underrunSamples()==0 &&
+                    driver.readStatus(rows,status) && rows[0].run == rampRun,
+                    "the actual ordinary endpoint matches the resident incoming Fade in both widths");
+            auto endpoint = cue;
+            endpoint.frame = deadline-1;
+            const auto where = pages.player().launchAt(static_cast<double>(cue.anchorTick),static_cast<double>(cue.anchorSourceTick));
+            bool usesHeld = false;
+            pages.player().sourceRanges(where,endpoint.frame,endpoint.frame,[&](audio::WarpSourceRange range) {
+                usesHeld |= range.first <= (state.heldPage+1)*8192-1 && range.last > state.heldPage*8192;
+            });
+            require(where.endFrame == deadline && usesHeld && windowReady(endpoint,1),
+                    "the real exact End is still under the incoming ramp and owns its identified page");
+            state.evicted.store(false,std::memory_order_relaxed);
+            const auto denseTick = ticksForFrames(500);
+            {
+                const audio::CallbackScope scope;
+                target->prefetchWarp({500,denseTick,denseTick},{},500);
+            }
+            require(wait([&] {return state.evicted.load(std::memory_order_acquire);}) && !windowReady(endpoint,1),
+                    "independent reader traffic evicts that actual ramp endpoint page");
+            state.armed.store(true,std::memory_order_release);
+            {
+                const audio::CallbackScope scope;
+                target->prefetchWarp(endpoint,{},1);
+            }
+            require(wait([&] {return state.held.load(std::memory_order_acquire);}) && !windowReady(endpoint,1),
+                    "park the worker before the real ramp endpoint refills");
+            left.fill(0.f); right.fill(0.f); left64.fill(0.); right64.fill(0.);
+            current.frame = deadline;
+            constexpr auto stopFrames = rampFrames+23;
+            mixLaunchAudioTail(oracle,0,stopFrames,*reference,0,liveGain,0,body,current);
+            require(left[0]>0 && right[0]<0 && left64[0]>0 && right64[0]<0,
+                    "the actual resident outgoing Fade is independently signed");
+            global = LaunchQuantization::None;
+            require(driver.post(std::array{LaunchRequest{LaunchRequestKind::StopTrack,1,{},{},incarnation}}),
+                    "post the exact End Stop while the previous incoming Fade was still active");
+            inspectStop = true;
+            render(stopFrames);
+            const auto silent = [](const auto& channel) {
+                return std::ranges::all_of(std::span(channel).first(stopFrames),[](auto value) {return value==0;});
+            };
+            require(output.count == count+1 && output.edges[count].sample == deadline &&
+                    output.edges[count].oldRun == rampRun && output.edges[count].newClip == 0 &&
+                    output.observedStopFrames == 0 && pages.underrunSamples() == rampFrames &&
+                    silent(output.left) && silent(output.right) && silent(output.left64) && silent(output.right64),
+                    "the exact Stop never uses terminal PCM from the active incoming ramp");
+            state.resume.store(true,std::memory_order_release);
+            require(wait([&] {return windowReady(endpoint,1);}),"rewarm the true ramp endpoint independently");
+            render(stopFrames);
+            require(output.count == count+1 && silent(output.left) && silent(output.right) &&
+                    silent(output.left64) && silent(output.right64) && allocations == 0 && audio::callbackFileIo == 0,
+                    "refill cannot replay the stopped short run");
+            return false;
         }
         if (peerReplacement)
             require(output.peerCount == 2 && output.peerEdges[1].oldFade && output.peerEdges[1].newClip == 0 &&
@@ -2578,16 +2692,29 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                     const auto playbackEnd = endStop == ExplicitEndStop::ColdLastRead ? realEnd-1 : deadline;
                     auto livePlacement = runStart;
                     livePlacement.frame = transport.position();
-                    const auto played = static_cast<std::int32_t>(playbackEnd-livePlacement.frame);
-                    require(windowReady(livePlacement,played),"the ordinary outgoing body is readable before eviction");
-                    const auto liveGain = endStop == ExplicitEndStop::NonUnitGain ? .5f : 1.f;
+                    const auto liveGain = settledWide ? .625f : settledGain || endStop == ExplicitEndStop::NonUnitGain ? .5f : 1.f;
                     if (liveGain != 1.f)
                         require(runtime.postGainEdit(driver,{1,targetId,incarnation,runAtEnd,liveGain,ClipUpdateRate::None}),
                                 "apply a real non-unit live gain to the terminal ordinary range");
+                    if (settledGain) {
+                        constexpr std::int32_t gainLead = 19;
+                        require(windowReady(livePlacement,gainLead),"the earlier gain application is resident");
+                        clearOracle();
+                        renderLaunchAudio(oracle,0,gainLead,reference,0,liveGain,-1,livePlacement);
+                        render(gainLead);
+                        require(exactOutput(gainLead) && output.count == beforeStop &&
+                                driver.readStatus(rows,status) && rows[0].run == runAtEnd,
+                                "the actual live gain is already applied before the terminal callback");
+                        livePlacement.frame = transport.position();
+                    }
+                    const auto played = static_cast<std::int32_t>(playbackEnd-livePlacement.frame);
+                    require(windowReady(livePlacement,played),"the ordinary outgoing body is readable before eviction");
                     clearOracle();
                     renderLaunchAudio(oracle,0,played,reference,0,liveGain,-1,livePlacement);
-                    wideOnlyBody = endStop == ExplicitEndStop::WideOnlyBody;
+                    wideOnlyBody = endStop == ExplicitEndStop::WideOnlyBody || settledWide;
+                    splitOrdinaryBody = splitBody;
                     render(played);
+                    splitOrdinaryBody = false;
                     const auto playedBytes64 = static_cast<std::size_t>(played)*sizeof(double);
                     const auto exactBody = wideOnlyBody ?
                         std::memcmp(output.left64.data(),expectedLeft64.data(),playedBytes64) == 0 &&
@@ -2637,15 +2764,19 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                                 driver.readStatus(rows,status) && rows[0].run == runAtEnd,
                                 "the different run plays its independent ordinary body before the Stop");
                     }
-                    makeEndpointCold();
+                    if (!residentPendingGain) makeEndpointCold();
                     if (coldLast) {
                         const auto lastBodyMisses = pages.underrunSamples();
                         render(1);
                         require(pages.underrunSamples() == lastBodyMisses+1 && output.left[0] == 0 && output.right[0] == 0,
                                 "the last ordinary sample was genuinely unavailable");
                     }
-                    require(transport.position() == deadline && !windowReady(terminal,1),
-                            "the endpoint is already cold when the independent Stop is posted");
+                    require(transport.position() == deadline && windowReady(terminal,1) == residentPendingGain,
+                            "the actual endpoint residency is known when the independent Stop is posted");
+                    if (pendingGain)
+                        require(runtime.postGainEdit(driver,{1,targetId,incarnation,runAtEnd,.875f,ClipUpdateRate::None}),
+                                "a different gain edit arrives after the last observation and before Stop");
+                    inspectStop = settledGain;
                     const auto kind = endStop == ExplicitEndStop::StopAll
                         ? LaunchRequestKind::StopAll : LaunchRequestKind::StopTrack;
                     const auto request = kind == LaunchRequestKind::StopAll
@@ -2678,7 +2809,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                     const auto stopTailMisses = pages.underrunSamples()-missesBefore;
                     clearOracle();
                     mixLaunchAudioTail(oracle,0,stopFrames,*reference,0,liveGain,0,deadline-runStart.frame,tailPlacement);
-                    if (!coldLast && endStop != ExplicitEndStop::NonUnitGain) {
+                    if (!coldLast && liveGain == 1.f) {
                         bool heldMatches = true;
                         for (std::int32_t frame=0;frame<fadeFrames;++frame) {
                             const auto index=static_cast<std::size_t>(frame);
@@ -2696,7 +2827,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                     require(output.count == beforeStop+1 && stopEdge.sample == deadline && stopEdge.offset == 0 &&
                             stopEdge.oldClip == targetId && stopEdge.oldRun == runAtEnd && stopEdge.newClip == 0 &&
                             driver.readStatus(rows,status) && rows[0].queued.action == LaunchQueuedAction::None &&
-                            rows[0].clip == 0 && !windowReady(terminal,1),
+                            rows[0].clip == 0 && windowReady(terminal,1) == residentPendingGain,
                             "the user Stop owns its exact deadline independently of endpoint availability");
                     const auto silenceAfterFade = [&](const auto& channel) {
                         return std::ranges::all_of(std::span(channel).subspan(fadeFrames,stopFrames-fadeFrames),
@@ -2705,8 +2836,13 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                     require(silenceAfterFade(output.left) && silenceAfterFade(output.right) &&
                             silenceAfterFade(output.left64) && silenceAfterFade(output.right64),
                             "both render widths are silent after the configured Fade while the worker is still parked");
+                    const auto carriedGainExpected = endStop == ExplicitEndStop::SettledHalf || settledWide;
                     const auto exactExpected = endStop == ExplicitEndStop::AfterWarmBody ||
-                        endStop == ExplicitEndStop::WideOnlyBody || endStop == ExplicitEndStop::SplitStop;
+                        endStop == ExplicitEndStop::WideOnlyBody || endStop == ExplicitEndStop::SplitStop ||
+                        residentPendingGain || carriedGainExpected;
+                    if (settledGain)
+                        require(output.observedStopFrames == (carriedGainExpected ? fadeFrames : 0),
+                                "only the settled whole-callback gain may use the observed endpoint");
                     require(exactExpected ? exactStopPcm && stopTailMisses==0 :
                             !exactStopPcm && stopTailMisses==static_cast<std::uint32_t>(fadeFrames),
                             "only the actual already-rendered exact End makes this cold Stop Fade exact");
@@ -3013,6 +3149,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
         return;
     }
     const auto leasedWarmCue = run(Attempt::Warm);
+    if (activeRampStop) return;
     run(Attempt::ColdStart);
     if (checkedGridWindow) require(leasedWarmCue,"the warm exact grid used the bounded native cue reservation");
     if (midBodyFadeWithoutGap) {
@@ -4317,11 +4454,23 @@ void explicitStoppedNativeEnd() {
     std::puts("PASS -- explicit native End Stop uses only the observed Re-Pitch, Beats and Texture endpoint");
 }
 
+void settledGainStoppedNativeEnd() {
+    constexpr auto endTie = NativeLegatoGesture::HeldSixFadedGridOneShotEndResetsAcrossCut;
+    for (const auto mode : {"re-pitch","beats","texture"})
+        for (const auto control : {ExplicitEndStop::SettledHalf,ExplicitEndStop::SettledFiveEighthsWide,
+                                   ExplicitEndStop::PendingGain,ExplicitEndStop::PendingGainResident,ExplicitEndStop::SplitBody})
+            nativeManualLegato(mode,endTie,false,CarriedFadePeer::None,1,{.explicitEndStop=control});
+    nativeManualLegato("re-pitch",NativeLegatoGesture::HeldSixFadedGridOneShotInitialGapThenEndTies,
+                       false,CarriedFadePeer::None,1,{.explicitEndStop=ExplicitEndStop::ActiveLaunchFade});
+    std::puts("PASS -- exact native End Stop preserves settled live clip gain");
+}
+
 } // namespace
 
 int main() {
     try {
         explicitStoppedNativeEnd();
+        settledGainStoppedNativeEnd();
         pairedCarriedRePitch(PairedCarryCase::Exact);
         pairedCarriedRePitch(PairedCarryCase::ExistingTail);
         pairedCarriedRePitch(PairedCarryCase::ColdPeer);

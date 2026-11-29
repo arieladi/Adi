@@ -121,6 +121,10 @@ public:
                     bool tail = false) const noexcept;
     bool renderWarp(const AudioIo&,std::int32_t offset,std::int32_t frames,LaunchWarpPosition,
                     double gain,std::int64_t fadeElapsed,bool tail,const LaunchPcmPlacement*) const noexcept;
+    // Observe paged, ordinary stereo at its placed End before any launch gain.
+    bool renderWarp(const AudioIo&,std::int32_t offset,std::int32_t frames,LaunchWarpPosition,
+                    double gain,std::int64_t fadeElapsed,bool tail,const LaunchPcmPlacement*,
+                    std::optional<std::array<float,2>>* terminal) const noexcept;
 
 private:
     struct Warp;

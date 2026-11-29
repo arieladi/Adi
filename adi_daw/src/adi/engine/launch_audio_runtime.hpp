@@ -318,7 +318,8 @@ private:
         const LaunchWarpSource* reader;
         std::uint64_t run;
         LaunchWarpPosition end;
-        std::uint64_t bpm;
+        std::uint32_t bpm;
+        float multiplier;
         std::uint64_t transportRevision;
         std::int64_t streamEnd;
         std::array<float,2> value{};
