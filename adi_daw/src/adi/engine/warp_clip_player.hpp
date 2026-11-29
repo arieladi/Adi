@@ -92,10 +92,18 @@ public:
         return renderPlacedFrame(placement,frame,input,output,false);
     }
 
+    [[nodiscard]] bool hasVariableForwardNativeLaps() const noexcept {
+        const auto* player = get();
+        const auto phaseRate = usesExactArrangementSamples() ? arrangementFramesPerTick_ : framesPerTick_;
+        return player && loopLength_ > 0 && reverseEndTick_ == 0 && phaseRate == 0 &&
+            (player->mode() == audio::WarpMode::Beats || player->mode() == audio::WarpMode::Texture);
+    }
+
     template<class Add>
-    void sourceRanges(std::int64_t first, std::int64_t last, Add&& add,
-                      std::int64_t residentSourceFrames = 0) const noexcept {
-        placedSourceRanges(arrangement_,first,last,add,usesExactArrangementSamples(),residentSourceFrames);
+    bool sourceRanges(std::int64_t first, std::int64_t last, Add&& add,
+                      std::int64_t residentSourceFrames = 0, bool requireEveryLap = false) const noexcept {
+        return placedSourceRanges(arrangement_,first,last,add,usesExactArrangementSamples(),
+                                  residentSourceFrames,requireEveryLap);
     }
 
     template<class Add>
@@ -116,13 +124,14 @@ private:
     }
 
     template<class Add>
-    void placedSourceRanges(Placement placement, std::int64_t first, std::int64_t last, Add& add,
-                            bool exactClock, std::int64_t residentSourceFrames = 0) const noexcept {
+    bool placedSourceRanges(Placement placement, std::int64_t first, std::int64_t last, Add& add,
+                            bool exactClock, std::int64_t residentSourceFrames = 0,
+                            bool requireEveryLap = false) const noexcept {
         const auto* player = get();
-        if (!placement) return;
+        if (!placement) return true;
         first = std::max(first, placement.firstFrame);
         last = std::min(last, placement.endFrame - 1);
-        if (!player || first > last) return;
+        if (!player || first > last) return true;
         const auto firstLap = lapAt(placement,first,exactClock);
         const auto lastLap = lapAt(placement,last,exactClock);
         const auto range = [&](std::int64_t from, std::int64_t to, double lap) {
@@ -134,20 +143,21 @@ private:
         };
         if (firstLap == lastLap) {
             range(first, last, firstLap);
-            return;
+            return true;
         }
 
         const auto middleLaps = lastLap-firstLap-1;
         const auto phaseRate = exactClock ? arrangementFramesPerTick_ : framesPerTick_;
         const auto mode = player->mode();
-        const bool variableNativeLap = middleLaps > 1 && residentSourceFrames > 0 && phaseRate == 0 &&
+        const bool variableNativeLap = middleLaps > 1 && (residentSourceFrames > 0 || requireEveryLap) && phaseRate == 0 &&
             reverseEndTick_ == 0 && (mode == audio::WarpMode::Beats || mode == audio::WarpMode::Texture);
         constexpr int maxMiddleLaps = 6;
         if (variableNativeLap && (middleLaps > maxMiddleLaps || lastLap >= 0x1p53)) {
+            if (residentSourceFrames <= 0) return false;
             // The whole source aperture fits the existing page allowance.
             // Reserving it takes bounded work even for sub-sample laps.
             add(audio::WarpSourceRange{0,residentSourceFrames});
-            return;
+            return true;
         }
 
         range(first,lapBoundary(placement,firstLap+1,exactClock)-1,firstLap);
@@ -161,6 +171,7 @@ private:
                 range(lapBoundary(placement,lap,exactClock),lapBoundary(placement,lap+1,exactClock)-1,lap);
             }
         }
+        return true;
     }
 
     struct ClockView {
