@@ -10,9 +10,12 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <SQLiteCpp/Backup.h>
 #include <sqlite3.h>
+#include <utf8proc.h>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <algorithm>
@@ -27,6 +30,37 @@ std::string detail::portableFilename(std::string name, std::string_view fallback
     if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" ||
         (stem.size() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem[3] >= '1' && stem[3] <= '9')) name = "_" + name;
     return name;
+}
+std::string detail::portableFilenameKey(const fs::path& filename) {
+    const auto name = pathUtf8(filename);
+    // Reserve aliases on platforms that fold case or normalize filenames.
+    utf8proc_uint8_t* data = nullptr;
+    const auto flags = static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE | UTF8PROC_CASEFOLD);
+    const auto size = utf8proc_map(reinterpret_cast<const utf8proc_uint8_t*>(name.data()),
+                                  static_cast<utf8proc_ssize_t>(name.size()), &data, flags);
+    const std::unique_ptr<utf8proc_uint8_t, decltype(&std::free)> owned(data, &std::free);
+    return size < 0 ? name : std::string(reinterpret_cast<const char*>(data), static_cast<std::size_t>(size));
+}
+fs::path detail::portableMediaFilename(const fs::path& source, const std::string& original,
+                                       const std::string& hash) {
+    auto extension = pathUtf8(source.extension());
+    if (extension.empty() || extension.size() > 16 ||
+        extension.find_first_not_of(".abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != std::string::npos)
+        extension = ".bin";
+    return pathFromUtf8(portableFilename(original, "Sample-" + hash.substr(0, 8) + extension));
+}
+fs::path detail::numberedFilename(const fs::path& filename, unsigned ordinal) {
+    if (ordinal == 1) return filename;
+    return pathFromUtf8(pathUtf8(filename.stem()) + " (" + std::to_string(ordinal) + ")" +
+                        pathUtf8(filename.extension()));
+}
+detail::MediaNames detail::occupiedMediaNames(const fs::path& directory) {
+    MediaNames names;
+    for (const auto& item : fs::directory_iterator(directory)) {
+        const auto [entry, inserted] = names.try_emplace(portableFilenameKey(item.path().filename()), item.path());
+        if (!inserted) entry->second.clear(); // leave an existing ambiguity alone
+    }
+    return names;
 }
 namespace {
 struct ArchiveCancelled {};

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "blake3.hpp"
+#include <istream>
 #include <array>
 #include <filesystem>
 #include <functional>
@@ -49,6 +50,13 @@ struct FileRevisionDigest {
 /// Read the digest and its cacheable revision through the same open file.
 /// Symlinks and storage without a reliable revision still produce an uncached digest.
 [[nodiscard]] FileRevisionDigest blake3FileWithRevision(const std::filesystem::path&, std::stop_token) noexcept;
+/// Hash only the expected revision. A missing, changed or unprovable revision yields no digest.
+[[nodiscard]] FileRevisionDigest blake3FileAtRevision(const std::filesystem::path&, const FileRevision&,
+                                                     std::stop_token) noexcept;
+/// Off-callback, binary and seekable. The open handle itself must match the
+/// expected revision. The caller owns the stream. Later edits are still possible.
+[[nodiscard]] std::unique_ptr<std::istream> openReadStreamAtRevision(const std::filesystem::path&,
+                                                                    const FileRevision&, std::error_code&);
 // Roll back one exposed publication only when a Windows DELETE handle proves
 // its expected identity. The handle denies concurrent opens/rename/delete and
 // never follows a final reparse point. Missing paths are already clean.

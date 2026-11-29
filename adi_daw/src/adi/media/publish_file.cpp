@@ -13,7 +13,9 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <streambuf>
 #include <string_view>
+#include <utility>
 #include <vector>
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -311,6 +313,15 @@ struct NativeOwner {
     NativeFile value=invalidFile;
     ~NativeOwner(){closeNative(value);}
 };
+NativeFile openForRead(const fs::path& path, [[maybe_unused]] bool sequential = false) noexcept {
+#if defined(_WIN32)
+    return CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       nullptr, OPEN_EXISTING,
+                       FILE_FLAG_OPEN_REPARSE_POINT | (sequential ? FILE_FLAG_SEQUENTIAL_SCAN : 0U), nullptr);
+#else
+    return ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+#endif
+}
 std::optional<FileRevision> revisionOf(NativeFile file, std::error_code& error) noexcept {
 #if defined(_WIN32)
     return windowsRevisionOf(file, error);
@@ -362,6 +373,57 @@ std::ptrdiff_t readDigestChunk(void* context, std::span<char> buffer) noexcept {
     return bytes;
 #endif
 }
+class NativeReadBuffer final : public std::streambuf {
+public:
+    explicit NativeReadBuffer(NativeOwner& file) : file_{std::exchange(file.value, invalidFile)} {}
+
+private:
+    int_type underflow() override {
+        if (gptr() != egptr()) return traits_type::to_int_type(*gptr());
+        const auto bytes = readDigestChunk(&file_.value, buffer_);
+        if (bytes <= 0) return traits_type::eof();
+        setg(buffer_.data(), buffer_.data(), buffer_.data() + bytes);
+        return traits_type::to_int_type(*gptr());
+    }
+    pos_type seekoff(off_type distance, std::ios::seekdir direction, std::ios::openmode mode) override {
+        const auto failed = pos_type(off_type(-1));
+        if (mode != std::ios::in) return failed;
+        if (direction == std::ios::cur && gptr()) {
+            const auto unread = static_cast<off_type>(egptr() - gptr());
+            if (distance < std::numeric_limits<off_type>::min() + unread) return failed;
+            distance -= unread;
+        }
+#if defined(_WIN32)
+        const DWORD origin = direction == std::ios::beg ? FILE_BEGIN :
+                             direction == std::ios::cur ? FILE_CURRENT : FILE_END;
+        if (!std::in_range<LONGLONG>(distance)) return failed;
+        LARGE_INTEGER delta{}, moved{};
+        delta.QuadPart = static_cast<LONGLONG>(distance);
+        if (!SetFilePointerEx(file_.value, delta, &moved, origin)) return failed;
+        const auto target = moved.QuadPart;
+#else
+        const int origin = direction == std::ios::beg ? SEEK_SET : direction == std::ios::cur ? SEEK_CUR : SEEK_END;
+        if (!std::in_range<off_t>(distance)) return failed;
+        const auto target = ::lseek(file_.value, static_cast<off_t>(distance), origin);
+#endif
+        if (target < 0 || !std::in_range<off_type>(target)) return failed;
+        setg(buffer_.data(), buffer_.data(), buffer_.data());
+        return pos_type(static_cast<off_type>(target));
+    }
+    pos_type seekpos(pos_type position, std::ios::openmode mode) override {
+        return seekoff(static_cast<off_type>(position), std::ios::beg, mode);
+    }
+
+    NativeOwner file_;
+    std::array<char, 4096> buffer_;
+};
+class NativeReadStream final : public std::istream {
+public:
+    explicit NativeReadStream(NativeOwner& file) : std::istream(nullptr), buffer_(file) { rdbuf(&buffer_); }
+
+private:
+    NativeReadBuffer buffer_;
+};
 std::error_code syncStaged(const fs::path& path) noexcept {
     NativeOwner file;
 #if defined(_WIN32)
@@ -512,20 +574,41 @@ std::optional<FileRevision> readFileRevision(const fs::path& path,std::error_cod
     return statRevision(info, error);
 #endif
 }
-FileRevisionDigest blake3FileWithRevision(const fs::path& path, std::stop_token stop) noexcept {
+std::unique_ptr<std::istream> openReadStreamAtRevision(const fs::path& path, const FileRevision& expected,
+                                                      std::error_code& error) {
+    if (audio::onAudioThread) {
+        error = std::make_error_code(std::errc::operation_not_permitted);
+        return {};
+    }
+    NativeOwner file{openForRead(path)};
+    if (file.value == invalidFile) {
+        error = nativeError();
+        return {};
+    }
+    const auto opened = revisionOf(file.value, error);
+    if (!opened) return {};
+    if (*opened != expected || readFileRevision(path, error) != expected) {
+        error = std::make_error_code(std::errc::state_not_recoverable);
+        return {};
+    }
+    if (!cacheableRevision(file.value, *opened)) {
+        error = std::make_error_code(std::errc::not_supported);
+        return {};
+    }
+    return std::make_unique<NativeReadStream>(file);
+}
+
+namespace {
+FileRevisionDigest hashWithRevision(const fs::path& path, std::stop_token stop,
+                                    const FileRevision* expected) noexcept {
     if (audio::onAudioThread) return {{{}, HashError::open}, std::nullopt};
     if (stop.stop_requested()) return {{{}, HashError::cancelled}, std::nullopt};
     std::error_code error;
     const auto initial = readFileRevision(path, error);
+    if (expected && initial != *expected) return {{{}, HashError::read}, std::nullopt};
     if (!initial) return {blake3File(path, stop), std::nullopt};
 
-    NativeOwner file;
-#if defined(_WIN32)
-    file.value = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                             nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-#else
-    file.value = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-#endif
+    NativeOwner file{openForRead(path, true)};
     if (file.value == invalidFile) return {{{}, HashError::open}, std::nullopt};
     const auto before = revisionOf(file.value, error);
     if (before != initial) return {{{}, HashError::read}, std::nullopt};
@@ -534,7 +617,17 @@ FileRevisionDigest blake3FileWithRevision(const fs::path& path, std::stop_token 
     const bool cacheable = cacheableRevision(file.value, *before);
     if (revisionOf(file.value, error) != before || readFileRevision(path, error) != before)
         return {{{}, HashError::read}, std::nullopt};
+    if (expected && stop.stop_requested()) return {{{}, HashError::cancelled}, std::nullopt};
+    if (expected && !cacheable) return {{{}, HashError::read}, std::nullopt};
     return {std::move(digest), cacheable ? before : std::nullopt};
+}
+} // namespace
+FileRevisionDigest blake3FileWithRevision(const fs::path& path, std::stop_token stop) noexcept {
+    return hashWithRevision(path, stop, nullptr);
+}
+FileRevisionDigest blake3FileAtRevision(const fs::path& path, const FileRevision& expected,
+                                        std::stop_token stop) noexcept {
+    return hashWithRevision(path, stop, &expected);
 }
 struct ProjectFileLease::Impl {
     NativeFile file=invalidFile;

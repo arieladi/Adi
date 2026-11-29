@@ -4574,7 +4574,8 @@ bool AdiRootComponent::dropPlain(const std::vector<std::pair<std::string, std::s
                 unique.push_back(path);
         const auto generation = view_.generation();
         const auto safe = juce::Component::SafePointer<AdiRootComponent>(this);
-        const bool started = captureAudio(unique, [safe, files, track, pos, separate, unique, generation](
+        const bool started = captureAudio(unique, {files.size() == 1 ? track : 0, pos},
+                                          [safe, files, track, pos, separate, unique, generation](
                                                       std::vector<CapturedFile> captured, const std::string &why) {
             if (!safe)
                 return;
@@ -4698,6 +4699,13 @@ bool AdiRootComponent::landPlainDrop(const std::vector<std::pair<std::string, st
                                    &commands_.recordingDefaults(), &submitter_.store(), editRate());
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
+    const auto submitPlain = [&] {
+        if (!edit.commitOptions.beforeCommit) return submitEdits(std::move(edit.ops));
+        edit.ops.front().selBefore = session_.advisory();
+        return edited(submitter_.commitPrepared(edit.ops, [&](Store &store, Actor) {
+            return OpJournal(store).commit(edit.ops, edit.commitOptions);
+        }));
+    };
     if (track != 0) {
         const edit_plan::Options options{editRate(), edit_plan::capturePolicy(commandSettings())};
         auto cleared = clip_edit::prepareAudioDropReplacement(submitter_.store(), track,
@@ -4709,12 +4717,14 @@ bool AdiRootComponent::landPlainDrop(const std::vector<std::pair<std::string, st
                 request.label = edit.ops.front().label;
             cleared.requests.insert(cleared.requests.end(), std::make_move_iterator(edit.ops.begin()),
                                     std::make_move_iterator(edit.ops.end()));
+            if (edit.commitOptions.beforeCommit)
+                cleared.options.beforeCommit = std::move(edit.commitOptions.beforeCommit);
             if (!commitEdit(std::move(cleared)))
                 return false;
-        } else if (!submitEdits(std::move(edit.ops))) {
+        } else if (!submitPlain()) {
             return false;
         }
-    } else if (!submitEdits(std::move(edit.ops))) {
+    } else if (!submitPlain()) {
         return false;
     }
     // The first clip selected, as a click on it selects it: its track, and its time.

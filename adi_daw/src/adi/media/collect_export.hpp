@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -10,6 +11,12 @@ namespace adi { class Store; }
 namespace adi::media {
 namespace detail {
 std::string portableFilename(std::string name, std::string_view fallback);
+std::string portableFilenameKey(const std::filesystem::path& filename);
+std::filesystem::path portableMediaFilename(const std::filesystem::path& source,
+                                            const std::string& original, const std::string& hash);
+std::filesystem::path numberedFilename(const std::filesystem::path& filename, unsigned ordinal);
+using MediaNames = std::map<std::string, std::filesystem::path>;
+MediaNames occupiedMediaNames(const std::filesystem::path& directory);
 }
 struct FileResult {
     bool ok = false;

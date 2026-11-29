@@ -38,6 +38,7 @@
 #include <span>
 #include <utility>
 namespace adi::recording { struct RecordingEdit; }
+namespace adi::engine { struct PendingArrangementClip; }
 namespace adi::engine::recording_recovery { struct LaunchTake; }
 namespace adi::ui {
 using media::pathFromUtf8;
@@ -416,6 +417,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     static bool captureImport(const std::filesystem::path &project, const std::string &utf8Path, std::int64_t nowUtc,
                               AudioImport &out, std::string &why, std::stop_token stop = {},
                               const std::filesystem::path &defaultsIndex = {});
+    static bool captureImport(const std::filesystem::path &project, const std::string &utf8Path, std::int64_t nowUtc,
+                              AudioImport &out, std::string &why, std::stop_token stop,
+                              const std::filesystem::path &defaultsIndex,
+                              const std::shared_ptr<const engine::PendingArrangementClip> &pending);
     [[nodiscard]] std::filesystem::path projectPath() const { return store_->path(); }
     // An explicit Library write, available even for a read-only project.
     bool saveSampleDefaults(std::int64_t clip, const std::filesystem::path &defaultsIndex);
@@ -457,7 +462,12 @@ class ProjectDocument final : public engine::BlockProcessor {
     MaterialBatchJob materialBatchJob(const std::vector<std::pair<std::string, std::string>> &files,
                                       std::int64_t track, std::int64_t atTicks, bool separate, const ImportChoices &,
                                       const RecordingDefaults &, std::int64_t nowUtc) const;
-    static clip_edit::MaterialEdit prepareMaterialBatch(MaterialBatchJob, std::stop_token = {});
+    static std::shared_ptr<const engine::PendingArrangementClip> capturePendingMaterial(
+        const MaterialBatchJob &, std::stop_token = {});
+    bool presentPendingMaterial(const MaterialBatchJob &, std::shared_ptr<const engine::PendingArrangementClip>);
+    void clearPendingMaterial(std::shared_ptr<const engine::PendingArrangementClip>);
+    static clip_edit::MaterialEdit prepareMaterialBatch(MaterialBatchJob, std::stop_token = {},
+        const std::shared_ptr<const engine::PendingArrangementClip> &pending = {});
     bool commitMaterialBatch(clip_edit::MaterialEdit &, const MaterialBatchJob &);
     // The audio clips' waveforms (N40, #404): peaks built on a worker of their own, which reads the
     // project through its own read-only store (`Store::open(path, error, true)`), never this one.
@@ -619,6 +629,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // Where the document's file is now, for the waveform worker: Save As moves it.
     std::shared_ptr<WaveformSource> waveformSource_;
     WaveformCache waveforms_;
+    std::shared_ptr<const engine::PendingArrangementClip> pendingMaterialClear_;
     struct ReductionSource {
         engine::DeviceRuntimeToken expected;
         std::weak_ptr<mix::limiter::ReductionMailbox> mailbox;

@@ -599,8 +599,11 @@ class AdiRootComponent final : public juce::Component,
         std::optional<AudioImport> import;
         std::string why;
     };
+    struct CapturePlacement {
+        std::int64_t track = 0, atTicks = 0; // a single file on an existing Arrangement track
+    };
     using CaptureDone = std::function<void(std::vector<CapturedFile> captured, const std::string &why)>;
-    std::function<bool(std::vector<std::string> utf8Paths, CaptureDone done)> captureAudio;
+    std::function<bool(std::vector<std::string> utf8Paths, CapturePlacement, CaptureDone done)> captureAudio;
     std::function<void()> cancelCapture;
     // Whether a plain drop's files are still being read (Esc cancels).
     bool capturing() const noexcept { return capturing_; }
