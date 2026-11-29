@@ -17,7 +17,7 @@ namespace adi::audio {
 inline constexpr std::uint32_t kReverseTerminalFrames = 4096;
 
 struct ReverseTerminalSpan {
-    std::uint64_t sourceStart, sourceFrames, first;
+    std::uint64_t sourceStart, sourceFrames, outputFrames, first;
     std::uint32_t frames, pageFrames;
     WarpMode mode;
     friend bool operator==(const ReverseTerminalSpan&, const ReverseTerminalSpan&) = default;

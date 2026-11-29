@@ -527,7 +527,7 @@ struct Clip {
         }
         allocatedPages = next.size();
         pageFrames = span.pageFrames;
-        length = static_cast<std::int64_t>(span.sourceFrames);
+        length = static_cast<std::int64_t>(span.outputFrames);
         preparedReverseTerminal = true;
         // The sealed pages are the snapshot. Do not keep a raw stream open
         // for the whole generation, especially on Windows replacement.
