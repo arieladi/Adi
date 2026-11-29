@@ -1427,10 +1427,29 @@ bool Session::rebuild() {
     timing->prepareDeviceClockChanges();
     std::shared_ptr<ClipPlayback> nextClips;
     std::shared_ptr<MidiClips> nextMidi;
+    const auto* retry = timing->settings.loopEnabled ? nullptr : activeLinkSourceRetry_;
+    const auto retryStillCurrent = [&] {
+        if (!retry) return false;
+        const auto current = linkSourceRetryKey(retry->store);
+        return current && retry->key.matches(*current);
+    };
+    bool reused = false;
     try {
-        nextClips = std::make_shared<ClipPlayback>(clipProject_, transport_, spec_.sampleRate,
-                                                spec_.channels, spec_.maxFrames, spec_.progressiveDecoder,
-                                                spec_.synchronousClipReads);
+        if (retry && retry->retry.clips && retryStillCurrent() && retry->retry.clips->currentRetryBacking()) {
+            nextClips = std::move(retry->retry.clips);
+            reused = true;
+        }
+        if (activeLinkSourceRetry_) activeLinkSourceRetry_->retry = {};
+        if (!nextClips && retry) {
+            nextClips.reset(new ClipPlayback(clipProject_, transport_, spec_.sampleRate,
+                                            spec_.channels, spec_.maxFrames, spec_.progressiveDecoder,
+                                            spec_.synchronousClipReads, ClipPlayback::Backing::CheckRetry));
+        }
+        if (!nextClips)
+            nextClips = std::make_shared<ClipPlayback>(clipProject_, transport_, spec_.sampleRate,
+                spec_.channels, spec_.maxFrames, spec_.progressiveDecoder, spec_.synchronousClipReads);
+        if (retry && (reused || retry->probeForTest))
+            nextClips->setRequestSnapshotProbeForTest(retry->probeForTest);
         prepareInputMonitors(*timing, model_, *nextClips);
     } catch (const std::exception& e) { error_ = e.what(); return false; }
     // ADR-0164: the automation this graph plays, bound to strips, less every
@@ -1483,16 +1502,23 @@ bool Session::rebuild() {
             ready = prime(requestedAt(after), std::chrono::milliseconds(0));
         }
         if (!ready) {
+            if (retryStillCurrent() && externalPublishGuard_ && *externalPublishGuard_ &&
+                (*externalPublishGuard_)() && nextClips->currentRetryBacking()) {
+                retry->retry.key = retry->key;
+                retry->retry.clips = std::move(nextClips);
+            }
             error_ = "external tempo source pages could not catch the current driver position";
             return false;
         }
     } else {
         primeWhilePlaying(*nextClips, *timing);
     }
-    if (externalPublishGuard_ && *externalPublishGuard_ && !(*externalPublishGuard_)()) {
+    if ((reused && (!retryStillCurrent() || !nextClips->currentRetryBacking())) ||
+        (externalPublishGuard_ && *externalPublishGuard_ && !(*externalPublishGuard_)())) {
         error_ = "external tempo preparation became stale";
         return false;
     }
+    if (retry && retry->probeForTest) nextClips->setRequestSnapshotProbeForTest(nullptr);
     prepareSourceReadiness(*timing, *nextClips);
     clips_ = std::move(nextClips);
     auto suspended = overridden_;
@@ -2385,6 +2411,29 @@ bool Session::setExternalTempo(const Store& store, std::optional<double> bpm,
 
 bool Session::setExternalTempoAt(const Store& store, std::optional<double> bpm, std::int64_t tick,
                                  const std::function<bool()>& publishGuard) {
+    return setExternalTempoAt(store, bpm, tick, publishGuard, nullptr, nullptr);
+}
+
+std::optional<Session::LinkSourceRetry::Key> Session::linkSourceRetryKey(const Store& store) const {
+    if (spec_.offline || spec_.exporting || spec_.synchronousClipReads || !live_ ||
+        selectionArmedTrack_ || !monitorInputs_.empty() || sqlite3_get_autocommit(store.db().getHandle()) == 0)
+        return std::nullopt;
+    DriverClock clock;
+    if (!readDriverClock(clock) || !clock.playing || clock.loopEnd != 0) return std::nullopt;
+    try {
+        auto source = adi::appliedSource(store);
+        if (!appliedSource_.sameConnection(source)) return std::nullopt;
+        auto& db = const_cast<SQLite::Database&>(store.db());
+        return LinkSourceRetry::Key{source, source.sequence(), runtimeEpoch_, clock.revision,
+            graph_.configurationRevision(), graph_.stats().published,
+            {sqlite3_total_changes64(db.getHandle()), db.execAndGet("PRAGMA data_version").getInt64(),
+             db.execAndGet("PRAGMA main.schema_version").getInt64(), db.execAndGet("PRAGMA temp.schema_version").getInt64()}};
+    } catch (const std::exception&) { return std::nullopt; }
+}
+
+bool Session::setExternalTempoAt(const Store& store, std::optional<double> bpm, std::int64_t tick,
+                                 const std::function<bool()>& publishGuard, LinkSourceRetry* retry,
+                                 const ClipPlayback::RequestSnapshotProbeForTest* probeForTest) {
     if (audio::onAudioThread) return false;
     if (!loaded_ || !spec_.performanceState || tick < 0 ||
         (bpm && (!std::isfinite(*bpm) || *bpm < 20 || *bpm > 999))) {
@@ -2430,10 +2479,16 @@ bool Session::setExternalTempoAt(const Store& store, std::optional<double> bpm, 
     primeExternalAt_ = tick;
     primeExternalFollowDriver_ = true;
     externalPublishGuard_ = &publishGuard;
+    const auto key = retry ? linkSourceRetryKey(store) : std::nullopt;
+    if (retry && (!key || !retry->key || !key->matches(*retry->key))) *retry = {};
+    std::optional<ActiveLinkSourceRetry> active;
+    if (retry && key) active.emplace(store, *retry, *key, probeForTest);
+    activeLinkSourceRetry_ = active ? &*active : nullptr;
     bool ok = false;
     try { ok = refresh(store); }
     catch (const std::exception& failure) { error_ = failure.what(); }
     catch (...) { error_ = "external tempo preparation failed"; }
+    activeLinkSourceRetry_ = nullptr;
     externalPublishGuard_ = nullptr;
     primeExternalAt_.reset();
     if (!ok) {

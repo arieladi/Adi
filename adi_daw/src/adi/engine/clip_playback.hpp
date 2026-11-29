@@ -121,6 +121,11 @@ public:
     // Initial construction problems remain in problems().
     std::vector<std::string> decodeProblems() const;
 private:
+    friend class Session;
+    enum class Backing { Ordinary, CheckRetry };
+    ClipPlayback(std::shared_ptr<const ClipProject>, Transport&, double rate, std::int32_t channels,
+                 std::int32_t maxFrames, audio::ProgressiveDecoder*, bool synchronousReads, Backing);
+    [[nodiscard]] bool currentRetryBacking() const;
     bool primeTargets(const Transport&,const Transport*,std::chrono::milliseconds,bool waitForPendingWarp,
                       std::stop_token stop = {});
     struct Impl;

@@ -23,6 +23,7 @@ public:
         bool reset=false;
         CaptureClock captureClock=CaptureClock::Supplied;
         [[nodiscard]] explicit operator bool()const noexcept{return serial!=0;}
+        friend bool operator==(const Preparation&, const Preparation&) = default;
     };
     struct Result {
         LinkFrame frame;
@@ -45,6 +46,7 @@ public:
     // SDK packets must also remain current on the Link clock through publication.
     [[nodiscard]] bool prepare(const Store&,const Preparation&,std::int64_t nowMicros);
 private:
+    friend struct LinkPlaybackTestAccess;
     [[nodiscard]] Result consume(Session::RenderBlock&,const AudioIo&,const LinkFrame&,
                                  double quantum,const LinkCommand&,CaptureClock)noexcept;
     Session& session_;
@@ -58,5 +60,9 @@ private:
     std::optional<std::int64_t> repairTick_;
     std::uint64_t expectedRevision_=0,lastGeneration_=0;
     double beatOffset_=0,performedBeat_=0,endBeat_=0,pendingLinkTempo_=0;
+    Preparation retryPacket_;
+    Session::LinkSourceRetry retrySource_;
+    // Test context outlives this owner and its unpublished source worker.
+    const ClipPlayback::RequestSnapshotProbeForTest* retryProbeForTest_ = nullptr;
 };
 } // namespace adi::engine
