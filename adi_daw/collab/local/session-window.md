@@ -1,9 +1,11 @@
-# Session View, the window side: local rounds 1 and 2 (night of 28 to 29 November)
+# Session View, the window side: local rounds 1 to 3 (night of 28 to 29 November)
 
 Round 1: local branch `local/session-window`, made from `origin/held/session-window-chain` (`a3549f134`).
 Round 2: local branch `local/session-window-r2`, made from `local/session-window` (`9888bbecc`), because
-round 1's branch stays checked out in round 1's worktree. GitHub was closed: nothing pushed, every commit
-stays on these local branches. The held chain's own log is
+round 1's branch stays checked out in round 1's worktree. Round 3: local branch `local/session-window-r3`,
+made from `local/session-window-r2` (`b70e3a0b3`), for the same reason (round 1's branch is checked out
+elsewhere; the round 3 prompt named `local/session-window`, which holds round 1 only: the newest work is
+always on the highest `-rN`). GitHub was closed: nothing pushed, every commit stays on these local branches. The held chain's own log is
 `origin/held/session-window-log:adi_daw/collab/held/session-window.md`; read it first, this file continues it.
 
 Mission: make the chain certain (merge `origin/main`, a full check, fix what fails), then build the view
@@ -14,7 +16,8 @@ repository).
 
 ## How to continue
 
-- `git switch local/session-window-r2` in a worktree of this repository (it holds round 1 too). Build
+- `git switch local/session-window-r3` in a worktree of this repository (it holds rounds 1 and 2 too;
+  if it is checked out elsewhere, make `local/session-window-r4` from it). Build
   place: slot 7, `slot.sh local 7 <core|ui|all> [filter]` from the build tools (the mission prompt names
   them), then `slot.sh wait 7`.
 - Quick turns: core `adi_session_view_tests` (the layout); the window checks run inside
