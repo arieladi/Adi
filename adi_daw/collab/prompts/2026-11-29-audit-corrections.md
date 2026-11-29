@@ -6,10 +6,9 @@ knows nothing of the audit. A prompt is in force only once he has pasted it; `co
 were. ADR-0273 and ADR-0274 are on the branch `win/adr-0273` until they land; every other entry named is
 in `adi_daw/docs/DECISIONS.md` on main.
 
-Prompts 1 and 2 go to the same session. Prompt 6a holds one choice of the director's, marked before its
-block. Prompts 6a and 6b wait for his answer on the chains of new work, prompt 10 for his answer on the
-button after an export, and the second point of prompt 8 for his answer on Shift (all asked on
-29 November, ADR-0274 d18).
+Prompts 1 and 2 go to the same session. The director answered the audit's choices the same evening (ADR-0275, ADR-0276): prompts 6a, 6b, 8 and 10
+are written to his answers and wait for nothing. Prompt 6a keeps one choice of his, marked before
+its block. Prompt 15 waits for the stack `land/basics-1129d` to be on main.
 
 ---
 
@@ -220,29 +219,35 @@ each push. From now on write held/server-log; add one line at the top of seats/s
 Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
 ```
 
-## 7. For "Complete ADI basics queue": the job of 29 November again, with a chain and a log
+## 7. For "Complete ADI basics queue": your three branches of 29 November have no log
 
 ```text
-On 29 November you were given "How ADI starts" and two flaky tests. That prompt named no chain and no
-log, and nothing of the job shows anywhere yet. Please work it on:
-- chain basics/start-chain, from origin/main;
-- log basics/start-log (file collab/basics/start.md), newest entry first, "PR requested" per item.
-If you already started it elsewhere, say where in the first line of that log and carry on there.
+On 29 November you were given "How ADI starts" and two flaky tests. You did the work, on three branches,
+but the prompt named no chain and no log, so nothing says what each branch does, how it was proved, or
+that it is ready. An audit the same day could not find the job at all. The branches:
+- basics/first-launch-policy (d21c780da, "Open the default song directly and defer microphone access
+  until Record");
+- basics/sc-313-deterministic-topmost (6071c9346, "Make SC-313 native window test independent of
+  activation");
+- control/agent-log-fair-lock (a7779d361, "Queue Windows agent log writers on the native file lock").
 
-The rulings (ADR-0273 d11, d12; on branch win/adr-0273 until it lands):
-1. No onboarding of any kind: no welcome screen, tour, first-session tips or tutorial text. Learning
-   material is for whoever looks for it. This answers register row SC-163 ("something on first launch
-   shows where to begin"): write in your log that SC-163 is closed by ADR-0273 d11 and builds nothing.
-2. ADI opens a new song from the user's default template; out of the box that is Live's layout.
-3. A fresh MIDI track is silent until it has an instrument (as ADR-0258 d17; already built, keep it).
-4. A first launch never waits on setup: an output is chosen at the device's own rate with a safe buffer,
-   the plug-in scan runs behind, the microphone is asked for at the first recording, and a failure is
-   said in plain words with one thing to do.
-Each with a headless test first.
-
-The two flaky tests: SC-313's window test, and adi_agent_log_tests' three checks of competing child
-writers, which fail under whole-machine load and pass alone. Make each deterministic (a fair lock or an
-explicit wait, not a longer timeout), and prove it by running the suite many times under load.
+Please:
+1. Write the log: branch basics/start-log, file adi_daw/collab/basics/start.md, newest entry first. For
+   each branch: what changed, which files and whose area they are, how it was proved (which suites, on
+   which system, how many runs for the two flaky tests), and "PR requested" with the head when it is
+   ready. Add a "For win" part for anything you need reserved, and a "For the director" part only for a
+   real choice of his, after you have looked for it in adi_daw/docs/DECIDED.md.
+2. Check the first-launch branch against the ruling it builds (ADR-0273 d11, d12, on branch
+   win/adr-0273 until it lands): no onboarding of any kind; a new song opens from the user's default
+   template, out of the box Live's layout; a fresh MIDI track is silent until it has an instrument; a
+   first launch never waits on setup (an output at the device's own rate with a safe buffer, the plug-in
+   scan behind, the microphone asked for at the first recording, a failure said in plain words with one
+   thing to do). Say in the log which of these the branch does and which are still to build. Register
+   row SC-163 ("something on first launch shows where to begin") is closed by ADR-0273 d11 and builds
+   nothing: say so.
+3. The two flaky tests must be deterministic, not slower: say in the log how many times each suite ran
+   under whole-machine load after your change, and the result.
+4. Merge origin/main into each branch before you say "PR requested" (never rebase).
 
 Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
 ```
@@ -259,11 +264,11 @@ fade sheets.
    "applied while playing" and "written into the audio" (a fade is always applied while playing; writing
    is a separate command that keeps the original, d4), and a setting that changes what Shift does. The
    redrawn sheets come with #850. Follow ADR-0273.
-2. Shift is not confirmed (ADR-0273 d21). He answered that Shift always means graded by the clips' place
-   in time, then asked "what we decided in the end?" and gave no letter after the explanation. Build the
-   plain drag (the same fade on every selected clip), the right-click ready fades and Set Fades first.
-   Build graded Shift behind one function so it can be changed in one place, and do not land it before
-   win says the director confirmed it.
+2. Shift is settled (ADR-0276 d2, his answer of 29 November): a plain drag gives every selected clip
+   the same fade. What Shift does is a setting. Out of the box it means graded by the clips' place in
+   time; the setting can give Shift one of the other relations instead (the same share of each clip,
+   to the pointer, to the next clip). All relations stay in the menu whatever the setting says. Ask
+   win, under "For win" in your log, for the setting's name before you add it to the registry.
 3. Some rules in your prompt were the lead's readings of his panel, not his letters (ADR-0273 d20): the
    count of clips shown while dragging with Escape to cancel, the message where no audio lies beyond an
    edge, and the badge on a clip with an edited curve. Build them, but keep each separable, and mark them
@@ -299,19 +304,20 @@ Say in the log which of the four are done, and hand each result to the seat name
 the register row SC-478, the stretcher seat for the renders). One push per finished reading.
 ```
 
-## 10. For the Claude window seat (the Export page): "Show in folder" is not confirmed
+## 10. For the Claude window seat (the Export page): the button after an export shows the file in ADI's Browser
 
 ```text
-One note on the Export page you are building (basics/export-page-chain). "One Show in folder, in the
-Status Bar's line" is the lead's reading of the director's words, not confirmed (ADR-0273 d21). His
-words were: "if there is shown in browser i think we then don't need the shown in folder no need twice
-the same". He may have meant showing the exported file in ADI's own Browser. He was asked and has not
-answered that point.
+One change on the Export page you are building (basics/export-page-chain). The director answered on
+29 November (ADR-0275 d3, which amends ADR-0273 d10): after an export, the one button shows the file in
+ADI's own Browser. There is no "Show in folder" button. His words of 28 November read that way from the
+start: "if there is shown in browser i think we then don't need the shown in folder no need twice the
+same".
 
-Keep the one button in the Status Bar as you built it, but put its action behind one function so that it
-can become "Show in Browser" without touching the page. Write in your log, under "For the director", the
-one question: "After an export, should the button show the file in the system's folder, or in ADI's
-Browser?". Everything else in sheet 1 and sheet 2 stands (ADR-0273 d10).
+What to do: the button in the Status Bar's line becomes "Show in Browser". It opens ADI's Browser at the
+exported file's folder with the file selected (several files: the folder, with the first selected). The
+Done state's note on the page says the same. The system's folder is reached from the Browser's own
+right-click, as Live's Browser offers it; if ADI's Browser lacks that command, say so in your log under
+"For win" and do not build it here. Everything else in sheets 1 and 2 stands.
 
 Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
 ```
@@ -412,6 +418,122 @@ When that stack is on main (win's log says so, and origin/main contains e727360d
    only after the cancellation and rollback checks. Read basics/export-safety-log, items 1 to 3, for
    what each must still do, and keep its tests passing beside yours.
 3. Run your page's suites and the export-safety suites. Say "PR requested" with the new head.
+
+Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
+```
+
+## 16. For a NEW session (name it "Real-window script"): the repeatable test of the real window
+
+The director ruled on 26 November that this starts the day the hold ends, on a seat of its own
+(ADR-0257 d11). The hold ended that day. No session was ever opened for it. Open a new one and paste this.
+
+```text
+You are a new seat on ADI (repository arieladi/Adi, folder adi_daw). Read adi_daw/collab/README.md first
+(the rules for seats), then adi_daw/collab/SEATS.md (who holds what). Your job was ruled on 26 November
+and nobody has held it since: the repeatable script of the real window (ADR-0257 d11: "WTS-05, WTS-06
+and CTL-09, on a seat of their own"). Nothing of it is on main: there is no src/juce/ui_control.* and no
+adi_ui_script.
+
+Why it matters: every fault the director found in his own tests on 27 and 28 November was a thing the
+headless tests passed and the real window did not do. A script that drives the window the way a hand
+does, and can be run again after every change, is what catches those before he does.
+
+What to build, in this order. Read each row and its card in adi_daw/docs/PLAN.md before you start it;
+the cards say what is in, what is out, and the acceptance tests by name.
+1. WTS-05, UiControl: one description of the window, in process first. Input goes only through the
+   peer's handlers (click, drag, move, scroll, key, text, drop), never by calling mouseDown directly.
+   Stable ids, frames and screenshots, replies after the input applied and one frame run.
+2. WTS-06, the headless script runner: adi_ui_script runs a script file over the fake peer with no
+   display and no audio device, with its own ADI_HOME under its output folder; it writes pictures and a
+   transcript and exits 1 on a failed expectation. The window's CI workflow runs it.
+3. CTL-09, the app host and the Clients page, so the same description can later be driven from outside
+   the process. Read ADR-0239 and the rows DF-C1 to DF-C3 of docs/DEFERRED.md first: consent comes before
+   any client outside the process reads a project.
+
+Then, as the first script, the nine steps of the one usable session (ADR-0248 d2), as the two walk
+sessions walked them in the real window (ADR-0255 d1, d2; their reports are in adi_daw/collab/walk/).
+Each step is an expectation in the script.
+
+Rules that bind you:
+- Never drive the app on the director's desktop. Your tests run headless, or on a hidden desktop, with
+  their own ADI_HOME.
+- Chain seats/uiscript-chain, cut from origin/main. Log on seats/uiscript-log (file
+  adi_daw/collab/seats/uiscript.md): newest entry first; what you built, how it was proved, "PR
+  requested" per item with its head; a "For win" part for reservations (an op name, a command id, a
+  schema minor) and a "For the director" part for a real choice of his, which you first search for in
+  adi_daw/docs/DECIDED.md and the entries it names.
+- A look is never changed by you: where the script shows the window differs from an agreed sheet, say
+  so in the log.
+- Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no
+  variable named small, near, far, min or max. One push per finished item. No pull request: win lands
+  your chain.
+```
+
+## 17. For the library seat: a song's audio files, the rulings of 28 November that nobody builds
+
+```text
+A new job for you. On 28 November the director ruled how ADI keeps a song's audio files (ADR-0271, with
+ADR-0272 d2 and d3). The audit of 29 November found that no session builds any of it, and that main still
+does not copy an imported file into the song. You hold the media and library engine, so it is yours.
+
+Read first, in this order: ADR-0271 whole and ADR-0272 d2, d3 in adi_daw/docs/DECISIONS.md; the plan rows
+PD-16, PD-17, PD-18, PD-02, TM-FC-03, TM-FC-06 and HI-05 with their cards in adi_daw/docs/PLAN.md; and
+adi_daw/docs/review/night-2026-11-28/audio-files-gap-list.md, which sets each rule against the code with
+file and line. These are on main once pull request 853 has merged; until then read them on the branch
+land/basics-1129d.
+
+Build, one item per commit, each with a failing test first:
+1. Imports are copied into the song's folder by default, with an explicit "use in place"; a file used in
+   place is named in every check before a song is moved. The setting files.copyImportedMedia keeps
+   "never" as a choice; its default changes (PD-17; ADR-0271 d2, ADR-0272 d2).
+2. One copy of a file for each song, by its hash; a hash is pending or verified, and only a verified one
+   finds a moved file; a match by name and size may be offered and is never applied by itself (PD-18;
+   ADR-0271 d3, d11).
+3. A file the song no longer refers to goes to a trash folder inside the song, its size shown, and is
+   removed only when the user empties it; a purge by age exists as a setting, off by default (PD-16;
+   ADR-0271 d1, d8).
+4. One rule for Undo and for removing files: a file is kept while the present state, a snapshot, a
+   reachable branch of the history or a running job refers to it (HI-05; ADR-0271 d8, d9).
+5. Frozen and bounced audio are kept files, never evicted; only what can always be made again may be
+   evicted (TM-FC-06; ADR-0271 d4).
+The song package that carries what Undo needs (PD-02; ADR-0271 d6, ADR-0272 d3) comes after these.
+
+Chain seats/library-chain as before, or a new chain seats/audio-files-chain if that is cleaner; say which
+at the top of seats/library-log. "PR requested" per item with its head. A setting's name, an op name or a
+schema minor is asked for under "For win" before you use it. A real choice of the director's goes under
+"For the director" only after you have looked for it in adi_daw/docs/DECIDED.md and the entries it names.
+
+Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
+```
+
+## 18. For "Fix built-in device panels": the built-in devices' panels from the agreed sheets, and the name EQ
+
+```text
+A new job for you. On 28 November the director agreed the look of the built-in devices' panels and said
+"agreed, draw the rest of the devices" (ADR-0267 d1 to d4). The sheets are drawn. Nobody builds the
+panels from them, and the code still calls the equaliser "EQ Eight" though he renamed it EQ.
+
+Read first: ADR-0267 whole, and ADR-0243 (a look is built only from an agreed sheet) in
+adi_daw/docs/DECISIONS.md; the plan row DEV-36 and its card in adi_daw/docs/PLAN.md; the sheets
+devices-3 to devices-8 under adi_daw/collab/window/design/proposals (the third sheet is the agreed look;
+sheets 2 and 3 reach main with pull request 853, until then they are on the branch land/basics-1129d).
+If a sheet you need is not there, say which in your log under "For win" and go on with the others.
+
+Build, one device per commit, each checked against its sheet with a picture of the built panel beside
+the sheet in your log:
+1. The name: the device is EQ everywhere a user sees it (ADR-0267 d4). Saved songs that say the old name
+   still open; say in the log how.
+2. The panels, in the sheets' order: EQ and Utility first (sheet 4), then the others of sheets 4 to 8.
+   What the look is: a card shows the controls one reaches for, an arrow opens the whole device, the
+   main control is large with its value inside, the signal is drawn behind a curve, every card has its
+   meter. Every control that exists today stays reachable (ADR-0267 d3). Change no sound.
+3. Not yours yet: the floating preset list at the device (ADR-0267 d7), whose sheet is still owed; and
+   OneShot's Slice mode and the three opened device views, which are not drawn.
+
+Chain basics/device-panels-chain from origin/main; log basics/device-panels-log (file
+adi_daw/collab/basics/device-panels.md), newest entry first, "PR requested" per device with its head.
+Your earlier chain basics/device-chain (SC-484, SC-485) no longer fits main; another session brings it
+up, so do not build on it.
 
 Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
 ```
