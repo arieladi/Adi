@@ -48,6 +48,11 @@ struct LaunchAudioCarryTestAccess {
     static bool firstTrackLeasedWarpCue(const LaunchAudioRuntime& runtime) noexcept {
         return runtime.ranges_.front().warpCuePages != nullptr;
     }
+    static std::int32_t heldTailFrames(const LaunchAudioRuntime& runtime) noexcept {
+        const auto& ranges = runtime.ranges_.front();
+        return ranges.carriedFade && ranges.tailCount == 1 && ranges.carriedFade->rangeIndex == 0
+            ? ranges.tails.front().range.frames : 0;
+    }
     static bool lastTrackLeasedWarpCue(const LaunchAudioRuntime& runtime) noexcept {
         return runtime.ranges_.back().warpCuePages != nullptr;
     }
@@ -972,7 +977,9 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     const auto gridCarryPairedBank = gesture == NativeLegatoGesture::HeldSixFadedGridOneShotEndResetsWithPairedBank;
     const auto gridFadeSpills = gridCarriesFade || gridCarryPriorTail || gridCarryPairedBank;
     const auto nativeEndpointMode = mode == "beats" || mode == "texture";
-    const auto nativeEndpointCarry = nativeEndpointMode && gridCarriesFade && nativeSpillFrames == 1;
+    const auto textureTwoFrame = mode == "texture" && nativeSpillFrames == 2;
+    const auto nativeEndpointCarry = nativeEndpointMode && gridCarriesFade && peer == CarriedFadePeer::None &&
+        (nativeSpillFrames == 1 || textureTwoFrame);
     const auto beatsCarried = mode == "beats" && nativeEndpointCarry;
     const auto textureCarried = mode == "texture" && nativeEndpointCarry;
     const auto otherNativeFadeSpill = nativeEndpointMode && gridCarriesFade && !nativeEndpointCarry;
@@ -1075,7 +1082,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
     const bool quantized = gesture == NativeLegatoGesture::HeldQuantized || afterWrap || deferred ||
         (expectedResets != 0 && !endDriven);
     constexpr std::int32_t maxFrames = 4096;
-    const auto framesPerBlock = nativeEndpointMode && gridCarriesFade ? 3792-nativeSpillFrames :
+    const auto framesPerBlock = nativeEndpointMode && (gridCarriesFade || gridCarryPriorTail) ? 3792-nativeSpillFrames :
         gridFadeSpills || fadedGapSpill || midBodyFadeSpill ? 3791 : fadedBodyGapSpill ? (singleFadedBodyGap ? 3491 : 4091) :
         beatsScheduledFade || textureScheduledFade ? 3792 : priorFade ? 3656 :
         crossTail ? 3736 : quantized || endDriven ? maxFrames : blockSize;
@@ -1659,7 +1666,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
 
         const std::vector<std::int64_t> tracks = twoTracks ? std::vector<std::int64_t>{1,peerTrack}
                                                             : std::vector<std::int64_t>{1};
-        LaunchAudioDriver driver(twoTracks ? tracks.size() : crossTail ? kMaximumStoredLaunchTracks : 1);
+        LaunchAudioDriver driver(twoTracks ? tracks.size() : crossTail && !textureTwoFrame ? kMaximumStoredLaunchTracks : 1);
         const auto pairedBank = gridCarryPairedBank ? prepare(false) : nullptr;
         if (gridCarryPairedBank)
             require(pairedBank && pairedBank->stored() && pairedBank->clip(targetId) &&
@@ -1687,6 +1694,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
             std::array<LaunchTransition,24> edges{};
             std::array<LaunchTransition,3> peerEdges{};
             std::size_t count = 0, peerCount = 0;
+            std::int32_t heldTailFrames = 0;
             bool leasedWarpCue = false, peerLeasedWarpCue = false;
         } output;
         auto global = LaunchQuantization::None;
@@ -1720,6 +1728,8 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                             current.peerEdges[current.peerCount++] = edge;
                         }
                     },nullptr,nullptr,nullptr,exactRepeatWindow ? static_cast<std::uint32_t>(bpm) : 0u);
+                if (textureTwoFrame && textureCarried && transport.position() == 6190)
+                    output.heldTailFrames = LaunchAudioCarryTestAccess::heldTailFrames(*rendering);
                 if (checkedGridWindow && transport.position() == due) {
                     output.leasedWarpCue = LaunchAudioCarryTestAccess::firstTrackLeasedWarpCue(*rendering);
                     if (twoTracks)
@@ -2268,7 +2278,7 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                 const auto sample = transport.position();
                 const auto age = sample-activeStart.frame;
                 const auto suffix = static_cast<std::int32_t>(fadeFrames-age);
-                const auto carriedFrames = gridCarriesFade ? 1 : 96;
+                const auto carriedFrames = gridCarriesFade ? (nativeEndpointMode ? nativeSpillFrames : 1) : 96;
                 require(age == fadeFrames-carriedFrames && suffix == carriedFrames,
                         "the final natural Fade crosses the callback by the expected number of frames");
                 const auto before = output.count;
@@ -2296,8 +2306,9 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                 }
                 if (nativeEndpointCarry) {
                     const auto oldReads = readsAt(endpoint), continuationReads = readsAt(continuation);
-                    require(due == 2400 && framesPerBlock == 3791 && activeStart.frame == 6000 &&
-                            endpoint.frame == 5999 && sample == 6191 && state.heldPage == (textureCarried ? 22 : 21) &&
+                    require(due == 2400 && framesPerBlock == 3792-nativeSpillFrames && activeStart.frame == 6000 &&
+                            endpoint.frame == 5999 && sample == 6192-nativeSpillFrames &&
+                            state.heldPage == (textureCarried ? 22 : 21) &&
                             usesHeldPage(oldReads) && !usesHeldPage(continuationReads),
                             "the old natural endpoint requires a different raw page from the current body");
                     if (textureCarried) {
@@ -2307,6 +2318,13 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                             saved.frame += restartOffset-1;
                             require(readsAt(saved) == oldReads,
                                     "every exact saved Texture End repeats the ordered grain taps");
+                        }
+                        for (std::int32_t frame = 0; frame < suffix; ++frame) {
+                            auto bodyFrame = continuation;
+                            bodyFrame.frame += frame;
+                            const auto input = readsAt(bodyFrame);
+                            require(input.count >= 8 && !usesHeldPage(input),
+                                    "each actual continuation frame has multiple grain taps outside old page 22");
                         }
                     }
                 }
@@ -2328,22 +2346,22 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                 if (textureCarried) {
                     // The conservative Texture range can include a page that
                     // the actual continuation's grain taps do not use.
-                    std::array<float,2> now{}, expectedBody{};
-                    std::array<double,2> nowWide{}, expectedBodyWide{};
-                    float* nowChannels[]{now.data(),now.data()+1};
-                    float* refChannels[]{expectedBody.data(),expectedBody.data()+1};
-                    double* nowWideChannels[]{nowWide.data(),nowWide.data()+1};
-                    double* refWideChannels[]{expectedBodyWide.data(),expectedBodyWide.data()+1};
-                    AudioIo live{nowChannels,nullptr,2,0,1,0}, resident{refChannels,nullptr,2,0,1,0};
+                    std::array<std::array<float,2>,2> now{}, expectedBody{};
+                    std::array<std::array<double,2>,2> nowWide{}, expectedBodyWide{};
+                    float* nowChannels[]{now[0].data(),now[1].data()};
+                    float* refChannels[]{expectedBody[0].data(),expectedBody[1].data()};
+                    double* nowWideChannels[]{nowWide[0].data(),nowWide[1].data()};
+                    double* refWideChannels[]{expectedBodyWide[0].data(),expectedBodyWide[1].data()};
+                    AudioIo live{nowChannels,nullptr,2,0,suffix,0}, resident{refChannels,nullptr,2,0,suffix,0};
                     live.out64=nowWideChannels;
                     resident.out64=refWideChannels;
                     const auto beforeRead=pages.underrunSamples();
                     bool readBody=false;
                     {
                         const audio::CallbackScope scope;
-                        readBody=target->renderWarp(live,0,1,continuation,1.0,-1);
+                        readBody=target->renderWarp(live,0,suffix,continuation,1.0,-1);
                     }
-                    renderLaunchAudio(resident,0,1,reference,0,1.0f,-1,continuation);
+                    renderLaunchAudio(resident,0,suffix,reference,0,1.0f,-1,continuation);
                     require(readBody && now==expectedBody && nowWide==expectedBodyWide &&
                             beforeRead==0 && pages.underrunSamples()==beforeRead && !windowReady(endpoint,1),
                             "the actual Texture body reads bit-exactly in both widths while old page 22 remains cold");
@@ -2360,6 +2378,8 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                 const auto bytes32=static_cast<std::size_t>(suffix)*sizeof(float);
                 const auto bytes64=static_cast<std::size_t>(suffix)*sizeof(double);
                 render(suffix);
+                const auto dryLeft = std::array{expectedLeft64[0],expectedLeft64[1]};
+                const auto dryRight = std::array{expectedRight64[0],expectedRight64[1]};
                 const auto dryOnly = std::memcmp(output.left.data(),expectedLeft.data(),bytes32) == 0 &&
                     std::memcmp(output.right.data(),expectedRight.data(),bytes32) == 0 &&
                     std::memcmp(output.left64.data(),expectedLeft64.data(),bytes64) == 0 &&
@@ -2377,6 +2397,14 @@ void nativeManualLegato(std::string_view mode, NativeLegatoGesture gesture = Nat
                 if (nativeEndpointCarry)
                     require(output.leasedWarpCue && output.left64[0] > 0 && output.right64[0] < 0,
                             "the held endpoint uses an actual bounded cue and opposite-signed stereo");
+                if (textureTwoFrame && textureCarried) {
+                    require(output.heldTailFrames == 2 && !windowReady(endpoint,1),
+                            "one held tail range serves both frames while the actual page stays absent");
+                    for (std::size_t frame = 0; frame < 2; ++frame) {
+                        require(output.left64[frame] > dryLeft[frame] && output.right64[frame] < dryRight[frame],
+                                "each physical overlap adds the signed old endpoint with its own Fade weight");
+                    }
+                }
                 if (peerStop) {
                     const auto silent = [suffix](const auto& buffer) {
                         return std::ranges::all_of(std::span{buffer}.first(static_cast<std::size_t>(suffix)),
@@ -3969,9 +3997,16 @@ int main() {
             nativeManualLegato(mode,NativeLegatoGesture::HeldSixFadedGridOneShotEndResets);
             nativeManualLegato(mode,NativeLegatoGesture::HeldSixFadedGridOneShotEndResetsAcrossCut);
         }
-        for (const auto mode : {"beats","texture"})
-            nativeManualLegato(mode,NativeLegatoGesture::HeldSixFadedGridOneShotEndResetsAcrossCut,
-                                false,CarriedFadePeer::None,2);
+        nativeManualLegato("texture",NativeLegatoGesture::HeldSixFadedGridOneShotEndResetsAcrossCut,
+                            false,CarriedFadePeer::None,2);
+        nativeManualLegato("texture",NativeLegatoGesture::HeldSixFadedGridOneShotEndResetsWithPriorTail,
+                            false,CarriedFadePeer::None,2);
+        nativeManualLegato("texture",NativeLegatoGesture::HeldSixFadedGridOneShotEndResetsAcrossCut,
+                            false,CarriedFadePeer::Stop,2);
+        nativeManualLegato("texture",NativeLegatoGesture::HeldSixFadedGridOneShotEndResetsAcrossCut,
+                            false,CarriedFadePeer::None,3);
+        nativeManualLegato("beats",NativeLegatoGesture::HeldSixFadedGridOneShotEndResetsAcrossCut,
+                            false,CarriedFadePeer::None,2);
         for (const auto gesture : {NativeLegatoGesture::HeldOneGridOneShotInitialGapThenEndTies,
                                    NativeLegatoGesture::HeldTwoGridOneShotInitialGapThenEndTies,
                                    NativeLegatoGesture::HeldThreeGridOneShotInitialGapThenEndTies,

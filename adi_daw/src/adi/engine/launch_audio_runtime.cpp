@@ -497,12 +497,14 @@ NativeCueWraps nativeCueRepeatWithIntegralPeriod(const LaunchBlock& block, const
             const auto lastReset = next-period;
             const auto lastFade = repeatedFadedGaps ? lastReset+(saved.endFrame-first) : lastReset;
             const auto spills = end-lastFade < fadeFrames;
-            // Admit a one-frame Beats or Texture spill only when both
-            // placements are the same integral body on this fixed reader clock.
+            // A cropped Texture End can hold up to two frames of its
+            // ordinary Fade. Beats keeps the one-frame bound.
+            const auto heldFrames = fadeFrames-(end-lastFade);
             const auto exactNativeEndpointSpill = !spills || !scheduled ||
                 (!pages.player().isBeats() && !pages.player().isTexture()) ||
                 (gridAtEnd && !oneShotGap && !looping &&
-                end-lastFade == fadeFrames-1 && position.anchorSourceTick == restart.sourceTick &&
+                (heldFrames == 1 || (heldFrames == 2 && pages.player().isTexture())) &&
+                position.anchorSourceTick == restart.sourceTick &&
                 position.anchorTick % tickUnits == 0 &&
                 position.anchorTick/tickUnits <= exactCueFrameLimit/frameUnits &&
                 position.frame == position.anchorTick/tickUnits*frameUnits &&
