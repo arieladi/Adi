@@ -51,6 +51,7 @@ look follows the agreed sheet only (ADR-0262, `collab/window/design/proposals/br
 | Item | Chain head | Proof | State |
 |---|---|---|---|
 | 8. Browser label and cards | `758ba17d0` | Merged `origin/main` and passed the full Linux Debug Werror `adi_ui_shell_tests` with no display (5,861 checks). The regressions failed on the lead’s implementation where the connected AI label disappeared after readiness dropped and the card button geometry allocated. Both pass after the fix. An outside-only proposal still shows review temporarily and falls back to All after its last card goes. The exact merged baseline’s [native Windows job](https://github.com/arieladi/Adi/actions/runs/46276820800) is tracked separately from the corrected head. | Ready for landing. |
+| 9. Window feed and review | `0f43ff03f` | Linux Debug Werror linked the app. The AppControl, MCP, projection and agent-log suites passed. The real built Node helper also passed AppControl’s readiness, freshness, Apply, Reject and Stop cases. The pane now takes one readiness result and shows its reason when asking is unavailable. Two actual current proposals with identical request text received distinct transactions and independent Undo/Redo in the live AppControl review path, as ADR-0273 d16 requires. The helper still limits a run to one proposal. | Ready for landing. |
 
 ## Next, in this order
 
