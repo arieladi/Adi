@@ -1,5 +1,22 @@
 # Real-window script seat
 
+## 29 November 2026 — Main sync and offline export
+
+Merged `ad3fcbebd` into the chain and kept the existing export probes and script launcher
+on their separate startup paths. The new offline export check caught the reopened
+OneShot track monitoring MIDI. The walk now clicks Monitor Off and checks the undo label
+before opening Export. With Pd enabled and DISPLAY unset, AT-13 and the full nine-step
+walk passed. The walk produced 11 PNGs and a 576,000-frame stereo WAV at 48 kHz.
+Removing the Monitor Off gesture failed the expectation and exited 1.
+
+On the first window run, all 29 Linux tests passed. The Windows MSVC `/WX` build and both
+new UI fixtures passed. The broader Windows shell suite stopped at the existing SC-313
+plug-in topmost fixture. This sync incorporates Win’s deterministic replacement. It also
+includes the Clang portability correction below. [First window run](https://github.com/arieladi/Adi/actions/runs/46281475720)
+
+**PR requested** — the landing head `a0c5dc28bd187a488d1216ec07573694773b6634` on
+`seats/uiscript-chain`.
+
 ## 29 November 2026 — Clang build correction
 
 The macOS window job on `303e8b669` rejected the look-and-feel getter as a `typeid` operand
@@ -96,8 +113,8 @@ handle. The assertions do not change the dispatch results.
   needed. UiControl's `ui.*` names and component IDs are local to the window.
 - The existing three-leg window workflow includes the AT-13 runner test. For the full walk on
   those legs, enable Pd in the workflow’s configure step. The Pd-enabled shell suite already
-  includes `adi_ui_script_session_tests` through its CTest fixture. MSVC and macOS verification
-  remain pending.
+  includes `adi_ui_script_session_tests` through its CTest fixture. The current landing head
+  still needs its Windows and macOS workflow results.
 - CTL-09 uses the existing control setting keys and changes the listener only for one-client
   disconnect. The catalogue’s paired-surface visual streams still have their own backlog row.
 
