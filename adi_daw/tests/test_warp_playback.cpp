@@ -630,22 +630,29 @@ void nativeEndAtHeldHalfFrame() {
         }
     }
 }
-void nativeCropAfterIntegralTempoStep(bool reversedCrop = false, Precision width = Precision::Float32) {
-    constexpr std::uint32_t rate = 44100, frames = 217, cropSourceFrame = 70;
+enum class SteppedNativeEnd { Crop, ReverseCrop, ReverseNatural, ReverseNaturalAcrossStep };
+
+void nativeEndAfterIntegralTempoStep(SteppedNativeEnd kind, Precision width = Precision::Float32) {
+    constexpr std::uint32_t rate = 44100, trimmedSourceFrames = 217, cropSourceFrame = 70;
     constexpr std::int64_t step = 137280, stepFrame = 525, tie = 6292;
     constexpr std::int64_t denominator = q * 55;
     static_assert(step * 60 * rate == stepFrame * q * 120);
     static_assert(tie * 60 * rate * 2 == 105 * denominator);
+    const bool crossesStep = kind == SteppedNativeEnd::ReverseNaturalAcrossStep;
+    const bool natural = kind == SteppedNativeEnd::ReverseNatural || crossesStep;
+    const auto origin = crossesStep ? 0 : step;
+    const std::uint32_t signalFrames = crossesStep ? 768 : natural ? cropSourceFrame : trimmedSourceFrames;
     for (const int delta : {-1,0,1}) {
-        const auto localEnd = tie + delta;
-        const auto end = stepFrame + (localEnd * 60 * rate + denominator/2) / denominator;
-        const auto render = [&](bool cropped) {
-            const bool reverse = reversedCrop && cropped;
+        const auto localEnd = step-origin+tie+delta;
+        const auto end = stepFrame + ((tie+delta) * 60 * rate + denominator/2) / denominator;
+        const auto render = [&](bool tested) {
+            const bool reverse = tested && kind != SteppedNativeEnd::Crop;
+            const auto frames = natural && !reverse ? 2*signalFrames : signalFrames;
             Fixture f(rate);
             {
-                std::array<float,frames * 2> stereo{};
-                for (std::uint32_t frame = 0; frame < frames; ++frame) {
-                    const auto position = reverse ? frames-1-frame : frame;
+                std::vector<float> stereo(frames * 2,0.0f);
+                for (std::uint32_t frame = 0; frame < signalFrames; ++frame) {
+                    const auto position = reverse ? signalFrames-1-frame : frame;
                     stereo[frame*2] = .32f + static_cast<float>((position*11)%61)/1024;
                     stereo[frame*2+1] = -.24f - static_cast<float>((position*13)%53)/1024;
                 }
@@ -655,10 +662,15 @@ void nativeCropAfterIntegralTempoStep(bool reversedCrop = false, Precision width
             }
             {
                 auto& db = f.store->db();
-                db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),(137280,55);"
-                        "UPDATE clips SET pos_ticks=137280 WHERE id=7");
-                const auto middle = reverse ? WarpMarker{frames-cropSourceFrame,q/8} : WarpMarker{cropSourceFrame,localEnd};
-                const auto markers = std::array{WarpMarker{0,0},middle,WarpMarker{frames,localEnd+q/8}};
+                db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120),(137280,55)");
+                SQLite::Statement position(db,"UPDATE clips SET pos_ticks=? WHERE id=7");
+                position.bind(1,origin);
+                position.exec();
+                const auto middle = natural ? WarpMarker{signalFrames,localEnd} :
+                    reverse ? WarpMarker{frames-cropSourceFrame,q/8} : WarpMarker{cropSourceFrame,localEnd};
+                std::vector<WarpMarker> markers{{0,0},middle};
+                if (!natural) markers.push_back({frames,localEnd+q/8});
+                else if (!reverse) markers.push_back({frames,2*localEnd});
                 const auto map = audio::writeWarpMap(markers,frames);
                 if (!map) throw std::runtime_error("write stepped native Re-Pitch source markers");
                 SQLite::Statement media(db,"UPDATE audio_clips SET warp_mode='re-pitch',src_len_frames=?,"
@@ -667,7 +679,7 @@ void nativeCropAfterIntegralTempoStep(bool reversedCrop = false, Precision width
                 media.bind(2,map.bytes.data(),static_cast<int>(map.bytes.size()));
                 media.bind(3,reverse ? 1 : 0);
                 media.exec();
-                if (cropped) {
+                if (tested && !natural) {
                     SQLite::Statement crop(db,"INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(7,?)");
                     crop.bind(1,localEnd);
                     crop.exec();
@@ -684,8 +696,8 @@ void nativeCropAfterIntegralTempoStep(bool reversedCrop = false, Precision width
                 if (!session.load(*f.store,{},spec)) throw std::runtime_error(session.error());
             };
             load(f.session);
-            check(f.session.beginRender().sampleAtTick(step+localEnd)==end,
-                  "the Arrangement clock owns the independently calculated cropped End");
+            check(f.session.beginRender().sampleAtTick(origin+localEnd)==end,
+                  "the Arrangement clock owns the independently calculated stepped End");
             f.session.transport().play();
             const auto allocations = callbackAllocations.load();
             const auto reads = audio::callbackFileIo.load();
@@ -694,7 +706,7 @@ void nativeCropAfterIntegralTempoStep(bool reversedCrop = false, Precision width
             check(f.session.graph().renderedLatency()==0 && f.session.problems().empty() &&
                       !f.session.clips()->underrunSamples(),
                   "the saved stepped Re-Pitch has no processor delay or source faults");
-            if (cropped) {
+            if (tested) {
                 bool seeksMatch = true;
                 for (const int seek : {-1,0,1}) {
                     Session cold;
@@ -702,7 +714,7 @@ void nativeCropAfterIntegralTempoStep(bool reversedCrop = false, Precision width
                     cold.transport().locate(end+seek);
                     cold.transport().play();
                     if (!cold.clips()->prime(std::chrono::seconds(5)))
-                        throw std::runtime_error("prime the cold saved crop boundary");
+                        throw std::runtime_error("prime the cold saved End boundary");
                     std::array<float,seekFrames> left{},right{};
                     std::array<double,seekFrames> left64{},right64{};
                     float* out[]{left.data(),right.data()};
@@ -719,22 +731,23 @@ void nativeCropAfterIntegralTempoStep(bool reversedCrop = false, Precision width
                     }
                     seeksMatch = seeksMatch && cold.problems().empty() && !cold.clips()->underrunSamples();
                 }
-                check(seeksMatch,"cold seeks before, at, and after the stepped native crop agree with rolling stereo");
+                check(seeksMatch,"cold seeks before, at, and after the stepped native End agree with rolling stereo");
             }
             check(callbackAllocations.load()==allocations && audio::callbackFileIo.load()==reads,
-                  "cropped Re-Pitch allocates and reads only away from the callback");
+                  "stepped Re-Pitch allocates and reads only away from the callback");
             return pcm;
         };
         auto reference = render(false);
         const auto result = render(true);
         const auto sample = static_cast<std::size_t>(end)*2;
-        check(reference[sample-2]>.15 && reference[sample-1]<-.15 &&
-                  reference[sample]>.15 && reference[sample+1]<-.15,
-              "the uncropped reference source has signed stereo on both sides of the authored crop");
-        std::printf("Stepped native crop reverse %d, delta %d, exclusive %lld: last %.7f/%.7f, reference %.7f/%.7f\n",
-                    reversedCrop,delta,static_cast<long long>(end),result[sample-2],result[sample-1],reference[sample-2],reference[sample-1]);
+        const auto minimum = natural ? .05 : .15;
+        check(reference[sample-2]>minimum && reference[sample-1]<-minimum &&
+                  (natural || (reference[sample]>.15 && reference[sample+1]<-.15)),
+              "the independent reference has signed stereo on the final frame");
+        std::printf("Stepped native End kind %d, delta %d, exclusive %lld: last %.7f/%.7f, reference %.7f/%.7f\n",
+                    static_cast<int>(kind),delta,static_cast<long long>(end),result[sample-2],result[sample-1],reference[sample-2],reference[sample-1]);
         std::fill(reference.begin()+static_cast<std::ptrdiff_t>(sample),reference.end(),0.0);
-        check(result==reference,"the saved native crop retains matching signed stereo through the exact exclusive End");
+        check(result==reference,"the saved native route retains matching signed stereo through the exact exclusive End");
     }
 }
 
@@ -1400,10 +1413,16 @@ int main(int argc,char** argv) {
         else if(argc==2 && std::string_view(argv[1])=="--stepped-prepared-only")steppedPreparedWarpProjection();
         else if(argc==2 && std::string_view(argv[1])=="--redundant-tempo-only")redundantTempoWarpBoundary();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-native-end-only")nativeEndAtHeldHalfFrame();
-        else if(argc==2 && std::string_view(argv[1])=="--stepped-native-crop-only")nativeCropAfterIntegralTempoStep();
+        else if(argc==2 && std::string_view(argv[1])=="--stepped-native-crop-only")nativeEndAfterIntegralTempoStep(SteppedNativeEnd::Crop);
         else if(argc==2 && std::string_view(argv[1])=="--reverse-stepped-crop") {
-            nativeCropAfterIntegralTempoStep(true);
-            nativeCropAfterIntegralTempoStep(true,Precision::Float64);
+            nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseCrop);
+            nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseCrop,Precision::Float64);
+        }
+        else if(argc==2 && std::string_view(argv[1])=="--reverse-stepped-natural") {
+            nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNatural);
+            nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNatural,Precision::Float64);
+            nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNaturalAcrossStep);
+            nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNaturalAcrossStep,Precision::Float64);
         }
         else if(argc==2 && std::string_view(argv[1])=="--fixed-reverse-end-only")reverseNativeEndAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-native-wrap-only")nativeWrapAtHeldHalfFrame();
@@ -1415,7 +1434,7 @@ int main(int argc,char** argv) {
             r3EndAtHeldHalfFrame(true,q);
         }
         else {
-            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();redundantTempoWarpBoundary();sourceRelativeHalfFrame();nativeEndAtHeldHalfFrame();nativeCropAfterIntegralTempoStep();nativeCropAfterIntegralTempoStep(true);nativeCropAfterIntegralTempoStep(true,Precision::Float64);reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();steadyR3OriginAtHeldHalfFrame();r3OriginAfterIntegralTempoStep();r3EndAtHeldHalfFrame();r3EndAtHeldHalfFrame(true);r3EndAtHeldHalfFrame(true,8082);r3EndAtHeldHalfFrame(true,q);rampProjection();modelAndRefusals();workerFailure();
+            modesAndLoops();longWarpResponse();longWarpResponse(true);sourceRatesAndTempoBoundary();redundantTempoWarpBoundary();sourceRelativeHalfFrame();nativeEndAtHeldHalfFrame();nativeEndAfterIntegralTempoStep(SteppedNativeEnd::Crop);nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseCrop);nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseCrop,Precision::Float64);nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNatural);nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNatural,Precision::Float64);nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNaturalAcrossStep);nativeEndAfterIntegralTempoStep(SteppedNativeEnd::ReverseNaturalAcrossStep,Precision::Float64);reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();steadyR3OriginAtHeldHalfFrame();r3OriginAfterIntegralTempoStep();r3EndAtHeldHalfFrame();r3EndAtHeldHalfFrame(true);r3EndAtHeldHalfFrame(true,8082);r3EndAtHeldHalfFrame(true,q);rampProjection();modelAndRefusals();workerFailure();
             replacementSourceInvalidatesWarp();
             unwarpedPitch();compressedPitchAndRecordingWarp();
             trimmedMusicalOffset();trimAtWarpMarker();extendWarpWithStalePhysicalPin();warpedEditsKeepHeardFades();
