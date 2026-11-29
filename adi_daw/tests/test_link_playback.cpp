@@ -5,11 +5,13 @@
 #include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/media/blake3.hpp"
+#include "adi/media/publish_file.hpp"
 #include "adi/digest.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include "temp_directory.hpp"
+#include "juce/device_core.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <algorithm>
@@ -19,10 +21,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <numbers>
 #include <optional>
+#include <semaphore>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -30,6 +34,17 @@
 #ifdef ADI_TEST_LINK_WRAP_LOCKS
 #include <pthread.h>
 #endif
+
+namespace adi::engine {
+struct LinkPlaybackTestAccess {
+    static void setRetryProbe(LinkPlayback& link, const ClipPlayback::RequestSnapshotProbeForTest* probe) {
+        link.retryProbeForTest_ = probe;
+    }
+    static ClipPlayback* privateSource(const LinkPlayback& link) {
+        return link.retrySource_.clips.get();
+    }
+};
+}
 
 namespace { std::atomic<unsigned> allocations{0}, frees{0}, locks{0}; }
 #ifdef ADI_TEST_LINK_WRAP_LOCKS
@@ -156,6 +171,7 @@ struct Content {
     std::string_view warpMode = "re-pitch";
     bool fractional = false;
     std::optional<int> interiorCurve = {};
+    bool signedRetrySource = false;
 };
 
 void addLandmark(std::vector<float>& pcm, std::size_t channel, std::size_t position) {
@@ -164,6 +180,17 @@ void addLandmark(std::vector<float>& pcm, std::size_t channel, std::size_t posit
         const auto frame = static_cast<std::size_t>(static_cast<std::int64_t>(position) + i);
         pcm[frame * 2 + channel] = static_cast<float>(0.45 + 0.45 * std::cos(std::numbers::pi * i / radius));
     }
+}
+
+std::vector<float> signedRetrySamples(bool changed = false) {
+    std::vector<float> pcm(96000);
+    const auto difference = changed ? .23 : 0.;
+    for (std::size_t i = 0; i < 48000; ++i) {
+        const auto frame = static_cast<double>(i);
+        pcm[i * 2] = static_cast<float>(.36 + difference + .04 * std::sin(frame * .031));
+        pcm[i * 2 + 1] = static_cast<float>(-.39 - difference + .04 * std::cos(frame * .019));
+    }
+    return pcm;
 }
 
 struct Project {
@@ -182,6 +209,8 @@ struct Project {
         if (content.warpLandmarks) {
             addLandmark(samples, 0, 6000);
             addLandmark(samples, 0, 18000);
+        } else if (content.signedRetrySource) {
+            samples = signedRetrySamples();
         } else {
             for (std::size_t i = 0; i < 48000; ++i)
                 samples[i * 2] = content.ramp ? .125f + static_cast<float>(i) / 192000.f : .25f;
@@ -233,6 +262,8 @@ struct Project {
                     "(2,'link-warp-dry','dry.wav','wav',48000,2,48000);"
                     "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(10,3,'audio',0,23063040);"
                     "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(10,2,48000)");
+        }
+        if (content.warpLandmarks || content.signedRetrySource) {
             SQLite::Statement warpMode(db, "UPDATE audio_clips SET warp_mode=? WHERE clip_id=7");
             warpMode.bind(1, std::string(content.warpMode));
             warpMode.exec();
@@ -648,6 +679,233 @@ void delayedPageAtLinkBoundary() {
     std::printf("delayed page: %llu missing, reference nonzero %lld, max delta %.12f\n",
                 static_cast<unsigned long long>(actual.underruns),static_cast<long long>(nonzero),
                 std::abs(actual.pcm[0]-reference.pcm[0]));
+}
+
+enum class RetryAuthority { Same, Expired, Superseded, Store, Format, Rewrite, Replace };
+
+struct ColdRetryPage {
+    std::binary_semaphore resume{0}, finished{0};
+    std::atomic<unsigned> firstPageClaims{0};
+    std::atomic<bool> parked{false}, timeLimit{false}, signalFinish{false};
+    ClipPlayback::RequestSnapshotProbeForTest probe{
+        this, nullptr,
+        [](void* context) noexcept {
+            auto& page = *static_cast<ColdRetryPage*>(context);
+            if (page.signalFinish.exchange(false)) page.finished.release();
+        },
+        [](void* context, std::int64_t, std::int64_t requested) noexcept {
+            auto& page = *static_cast<ColdRetryPage*>(context);
+            if (requested != 2 || page.parked.exchange(true)) return;
+            if (!page.resume.try_acquire_for(std::chrono::seconds(10))) page.timeLimit.store(true);
+            page.signalFinish.store(true);
+        },
+        [](void* context, std::int64_t, std::int64_t requested, bool claimed) noexcept {
+            auto& page = *static_cast<ColdRetryPage*>(context);
+            if (requested == 1 && claimed) ++page.firstPageClaims;
+        }
+    };
+};
+
+std::weak_ptr<void> retrySourceLifetime(ClipPlayback* clips) {
+    if (!clips) return {};
+    const auto sources = clips->sourcesFor(1);
+    return sources.size() == 1 ? sources.front()->sourceLifetime() : std::weak_ptr<void>{};
+}
+
+bool sameRetrySource(const std::weak_ptr<void>& a, const std::weak_ptr<void>& b) {
+    return !a.owner_before(b) && !b.owner_before(a);
+}
+
+bool changeRetryWav(const Project& project, bool replaceFile) {
+    const auto path = project.directory.path() / "source.wav";
+    std::error_code error;
+    const auto before = media::readFileRevision(path, error);
+    if (!before) return false;
+    const auto modified = std::filesystem::last_write_time(path);
+    const auto target = replaceFile ? project.directory.path() / "replacement.wav" : path;
+    const auto pcm = signedRetrySamples(true);
+    audio::WavWriter writer(target, 48000, 2, audio::WavFormat::Float32);
+    writer.write(pcm.data(), 48000);
+    writer.close();
+    std::filesystem::last_write_time(target, modified);
+    if (replaceFile) std::filesystem::rename(target, path);
+    const auto after = media::readFileRevision(path, error);
+    return after && before->size == after->size && before->modified == after->modified &&
+           (before->identity != after->identity) == replaceFile && *before != *after && project.unchanged();
+}
+
+bool renameRetryTrack(Project& project) {
+    OpRequest op;
+    op.opType = "track.rename";
+    op.payload = {{"id", 1}, {"name", "Current authored Warp"}};
+    return OpJournal(*project.store).commit(op).ok && project.session.refresh(*project.store);
+}
+
+void privateLinkSourceRetry(RetryAuthority authority) {
+    ColdRetryPage cold;
+    const Content content{.loop=std::nullopt,.warpMode="complex",.signedRetrySource=true};
+    Project project(Precision::Float64,120,content), reference(Precision::Float64,120,content);
+    auto link = participant(), referenceLink = participant();
+    LinkPlayback playback(project.session,*link), referencePlayback(reference.session,*referenceLink);
+    Buffer buffer(Precision::Float64), expected(Precision::Float64);
+    const auto sameStereo = [&] {
+        return std::memcmp(buffer.wide.data(),expected.wide.data(),sizeof(buffer.wide)) == 0 &&
+               buffer.sample(0,0) > .2 && buffer.sample(1,0) < -.2;
+    };
+    device::DeviceCore driver, referenceDriver;
+    if (authority == RetryAuthority::Format &&
+        (!driver.open(project.session,rate,blockSize,blockSize).opened ||
+         !referenceDriver.open(reference.session,rate,blockSize,blockSize).opened))
+        throw std::runtime_error("initial real Link device grant");
+    constexpr auto change = 188 * blockSize;
+    constexpr auto start = std::int64_t{28000000};
+    LinkPlayback::Result result, referenceResult;
+    for (int offset = 0; offset <= change; offset += blockSize) {
+        project.prime();
+        reference.prime();
+        auto frame = captured(start+microsForFrames(offset),true,offset < change ? 120 : 140);
+        frame.beat = static_cast<double>(offset)*120/(60*rate);
+        result = render(playback,buffer,frame);
+        referenceResult = render(referencePlayback,expected,frame);
+    }
+    const auto packet = result.preparation;
+    if (!packet || packet.tempo != 140 || !referenceResult.preparation)
+        throw std::runtime_error("capture a real performed Link retry packet");
+    const auto* graph = project.session.graph().currentGraph();
+    auto* clips = project.session.clips();
+    auto* instrument = project.instrument;
+    const auto held = project.session.transport().position();
+    const auto heldNote = instrument->active;
+    const auto heldMidi = [&] {
+        return heldNote && project.instrument == instrument && project.instances == 1 &&
+               instrument->active == heldNote && instrument->ons() == 1 && instrument->offs() == 0;
+    };
+    const auto media = clips->externalSources();
+    Session::DriverClock before{}, after{};
+    check(graph->latencySamples() == 2048 && media.size() == 1 && media.front().clipId == 7 &&
+          media.front().path == project.directory.path()/"source.wav" && sameStereo() && heldMidi() &&
+          project.session.readDriverClock(before) && before.sample == held && before.playing,
+          "Link retry starts from real compensated forward Complex WAV stereo and a held note");
+
+    // The real worker finishes page one before reaching this gate on the
+    // lookahead page. Every normal owner wait sees the same cold aperture.
+    LinkPlaybackTestAccess::setRetryProbe(playback,&cold.probe);
+    const auto stamp = result.frame.audibleMicros;
+    const bool ready = playback.prepare(*project.store,packet,stamp);
+    const auto privateWorker = retrySourceLifetime(LinkPlaybackTestAccess::privateSource(playback));
+    const auto parked = cold.parked.load() && !cold.timeLimit.load();
+    cold.resume.release();
+    const auto workerFinished = !parked || cold.finished.try_acquire_for(std::chrono::seconds(10));
+    check(!ready && parked && workerFinished && cold.firstPageClaims.load() == 1 && !privateWorker.expired(),
+          "the real owner times out once and retains its completed page and still-parked private worker");
+    if (ready || !parked || !workerFinished || privateWorker.expired()) return;
+    check(project.session.readDriverClock(after) && before.sample == after.sample &&
+          before.revision == after.revision && before.streamedFrames == after.streamedFrames &&
+          project.session.graph().currentGraph() == graph && project.session.clips() == clips &&
+          project.session.spec().externalTempoBpm == 120 && heldMidi() && project.unchanged(),
+          "a cold retry keeps the installed source, position, performed tempo, MIDI and authored Store");
+
+    const auto wantedTempo = authority == RetryAuthority::Superseded ? 160. : 140.;
+    auto nextPacket = packet;
+    auto nextReferencePacket = referenceResult.preparation;
+    auto ownerTime = stamp;
+    auto pcmSample = held;
+    std::int64_t boundary = change;
+    const auto replacedBacking = authority == RetryAuthority::Rewrite || authority == RetryAuthority::Replace;
+    if (authority != RetryAuthority::Same) {
+        if (authority == RetryAuthority::Store)
+            check(renameRetryTrack(project) && renameRetryTrack(reference),
+                  "the ordinary journal and Session refresh apply the authored change");
+        if (authority == RetryAuthority::Format) {
+            const auto width = blockSize * 2;
+            check(driver.changeBlockSize(rate,width,width).opened &&
+                  referenceDriver.changeBlockSize(rate,width,width).opened &&
+                  project.session.deviceFormatReady(rate,width),
+                  "the ordinary DeviceCore accepts a wider grant while the private worker is cached");
+        }
+        if (replacedBacking)
+            check(changeRetryWav(project,authority == RetryAuthority::Replace),
+                  "the direct WAV changes with the original byte count, mtime and saved Store");
+        if (authority == RetryAuthority::Expired) {
+            check(!playback.prepare(*project.store,packet,packet.capturedMicros+2000001) &&
+                  privateWorker.expired() && cold.firstPageClaims.load() == 1,
+                  "expired owner packet destroys the private worker without new source work");
+        }
+        const auto oldTempo = authority == RetryAuthority::Expired ? 120. : wantedTempo;
+        auto frame = captured(start+microsForFrames(held),true,oldTempo);
+        frame.beat = static_cast<double>(held)*120/(60*rate);
+        project.prime();
+        reference.prime();
+        const auto next = render(playback,buffer,frame);
+        const auto nextReference = render(referencePlayback,expected,frame);
+        check(next.valid && nextReference.valid && sameStereo() && heldMidi() &&
+              project.session.spec().externalTempoBpm == 120,
+              "the next physical callback still matches the old signed stereo and held MIDI");
+        if (authority == RetryAuthority::Expired) return;
+        if (!next.preparation || !nextReference.preparation)
+            throw std::runtime_error("capture the next admissible Link retry packet");
+        nextPacket = next.preparation;
+        nextReferencePacket = nextReference.preparation;
+        ownerTime = frame.audibleMicros;
+        pcmSample += blockSize;
+        if (authority == RetryAuthority::Superseded) {
+            boundary = held;
+            check(nextPacket.serial != packet.serial && nextPacket.tempo == 160 &&
+                  !playback.prepare(*project.store,packet,ownerTime) &&
+                  privateWorker.expired() && cold.firstPageClaims.load() == 1,
+                  "actual newer Link capture discards the old 140 draft before fresh 160 work");
+        } else {
+            check(nextPacket.serial == packet.serial,
+                  "the same still-valid Link serial is offered after independent authority changed");
+        }
+        if (replacedBacking && !changeRetryWav(reference,authority == RetryAuthority::Replace))
+            throw std::runtime_error("change the independent direct-WAV control");
+    }
+
+    const bool admitted = playback.prepare(*project.store,nextPacket,ownerTime);
+    LinkPlaybackTestAccess::setRetryProbe(playback,nullptr);
+    const auto adoptedWorker = retrySourceLifetime(project.session.clips());
+    if (authority == RetryAuthority::Same) {
+        check(admitted && sameRetrySource(privateWorker,adoptedWorker) && cold.firstPageClaims.load() == 1,
+              "the identical packet adopts its original source worker without reclaiming the completed page");
+    } else {
+        check(admitted && !sameRetrySource(privateWorker,adoptedWorker) && privateWorker.expired() &&
+              cold.firstPageClaims.load() == 2,
+              "invalidation disposes the old worker and fresh preparation completes page one on a new worker");
+    }
+    if (!admitted || !referencePlayback.prepare(*reference.store,nextReferencePacket,ownerTime))
+        throw std::runtime_error("admit the Link retry and its independent reference");
+    auto frame = captured(start+microsForFrames(pcmSample),true,wantedTempo);
+    frame.beat = (static_cast<double>(boundary)*120+static_cast<double>(pcmSample-boundary)*wantedTempo)/(60*rate);
+    const auto rendered = render(playback,buffer,frame);
+    const auto renderedReference = render(referencePlayback,expected,frame);
+    check(rendered.valid && renderedReference.valid && sameStereo() && heldMidi() &&
+          (!replacedBacking || (buffer.sample(0,0) > .5 && buffer.sample(1,0) < -.35)) &&
+          project.session.spec().externalTempoBpm == wantedTempo && project.session.clips()->underrunSamples() == 0,
+          "first physical adoption matches independent signed stereo, selected backing and uninterrupted MIDI");
+
+    if (authority == RetryAuthority::Same) {
+        project.session.prepare(rate,blockSize*2);
+        project.prime();
+        frame = captured(start+microsForFrames(pcmSample+blockSize),true,wantedTempo);
+        frame.beat = (static_cast<double>(boundary)*120+
+                      static_cast<double>(pcmSample+blockSize-boundary)*wantedTempo)/(60*rate);
+        const auto later = render(playback,buffer,frame);
+        (void)project.session.graph().collect();
+        check(later.valid && project.session.deviceFormatReady(rate,blockSize*2) && adoptedWorker.expired() && heldMidi(),
+              "later normal graph adoption and collection releases the used worker with its Link owner still live");
+    }
+}
+
+void privateLinkSourceRetries() {
+    for (const auto authority : {RetryAuthority::Same, RetryAuthority::Expired, RetryAuthority::Superseded,
+                                 RetryAuthority::Store, RetryAuthority::Format, RetryAuthority::Rewrite})
+        privateLinkSourceRetry(authority);
+#ifndef _WIN32
+    // The Windows CRT reader permits other reads and writes, but its open
+    // handle denies deleting/replacing the path. The in-place case runs there.
+    privateLinkSourceRetry(RetryAuthority::Replace);
+#endif
 }
 
 void optOutAndValidation() {
@@ -1516,8 +1774,14 @@ void peers() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--retry-worker") {
+            privateLinkSourceRetries();
+            std::printf("%d checks, %d failures\n", checks, failures);
+            return failures ? 1 : 0;
+        }
         launchStop(); preparation(); latencyBoundary(); continuity(); warpedLoopFollowsPeerTempo("re-pitch");
-        warpedLoopFollowsPeerTempo("complex"); delayedPageAtLinkBoundary(); optOutAndValidation(); drift();
+        warpedLoopFollowsPeerTempo("complex"); delayedPageAtLinkBoundary();
+        privateLinkSourceRetries(); optOutAndValidation(); drift();
         pendingLaunchUpdates(); restartClearsPerformedHistory(); cancelPendingIntent();
         captureTimeAdmission(); sdkCaptureExpiry(); slowOwnerAndLoops(); repeatedLocalPlay(); localPlayCancelsPendingPeerStop();
         distantLaunchReadiness();

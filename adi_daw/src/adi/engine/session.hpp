@@ -637,6 +637,7 @@ private:
     void observeLaunchAudits(bool readOnly);
     bool cancelPreparedScene(const Store&, std::int64_t);
     friend struct GestureRuntime;
+    friend class LinkPlayback;
     friend struct TimedSceneOverlayTestAccess;
     friend std::shared_ptr<const GestureControls> nativeGestureControls(Session&);
     friend class gesture::EnginePresentation;
@@ -650,9 +651,30 @@ private:
     void prepareInputMonitors(TimingView&, const rows::Model&, ClipPlayback&);
     void prepareLaunchAudio(TimingView&, const rows::Model&, ClipPlayback&);
     [[nodiscard]] bool sceneClockPending() const noexcept;
-    bool applyPerformedTempoAt(const Store&, std::optional<double>, std::int64_t,
-                               const std::function<bool()>& publishGuard);
     bool readPlayback(const Store &);
+    struct LinkSourceRetry {
+        struct Key {
+            AppliedSource source;
+            std::uint64_t sequence, epoch, transportRevision, configuration;
+            std::int64_t graphPublication;
+            std::array<std::int64_t,4> storeRevision;
+            [[nodiscard]] bool matches(const Key& other) const noexcept {
+                return source.sameConnection(other.source) && sequence == other.sequence &&
+                    epoch == other.epoch && transportRevision == other.transportRevision &&
+                    configuration == other.configuration && graphPublication == other.graphPublication &&
+                    storeRevision == other.storeRevision;
+            }
+        };
+        std::optional<Key> key;
+        std::shared_ptr<ClipPlayback> clips;
+    };
+    [[nodiscard]] std::optional<LinkSourceRetry::Key> linkSourceRetryKey(const Store&) const;
+    bool setExternalTempoAt(const Store&, std::optional<double> bpm, std::int64_t tick,
+                            const std::function<bool()>& publishGuard, LinkSourceRetry*,
+                            const ClipPlayback::RequestSnapshotProbeForTest*);
+    bool applyPerformedTempoAt(const Store&, std::optional<double>, std::int64_t,
+                               const std::function<bool()>& publishGuard, LinkSourceRetry* = nullptr,
+                               const ClipPlayback::RequestSnapshotProbeForTest* = nullptr);
     // The tempo this Session plays a model at: performed history (with its
     // authored resume), else the external tempo, else the model's map.
     [[nodiscard]] std::vector<rows::TempoEvent> playbackTempo(const rows::Model&) const;
@@ -958,6 +980,13 @@ private:
         std::uint64_t locateRevision;
     };
     std::optional<RejectedRateChange> rejectedStoppedRate_;
+    struct ActiveLinkSourceRetry {
+        const Store& store;
+        LinkSourceRetry& retry;
+        const LinkSourceRetry::Key& key;
+        const ClipPlayback::RequestSnapshotProbeForTest* probeForTest;
+    };
+    const ActiveLinkSourceRetry* activeLinkSourceRetry_ = nullptr;
 };
 
 }  // namespace adi::engine

@@ -193,6 +193,10 @@ private:
     // Owner only. Reusing an immutable handle leaves the live tape driver-owned.
     [[nodiscard]] bool reuseLaunchOverlay(const Node&) noexcept;
     friend struct LaunchWarpPageBank;
+    enum class Backing { Ordinary, CheckRetry };
+    ClipPlayback(std::shared_ptr<const ClipProject>, Transport&, double rate, std::int32_t channels,
+                 std::int32_t maxFrames, audio::ProgressiveDecoder*, bool synchronousReads, WarpPlayback, Backing);
+    [[nodiscard]] bool currentRetryBacking() const;
     bool primeTargets(const Transport&,const Transport*,std::chrono::milliseconds,bool waitForPendingWarp,
                       std::stop_token stop = {}, std::optional<std::int64_t> track = {},
                       std::int32_t windowFrames = 0);

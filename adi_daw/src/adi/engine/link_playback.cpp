@@ -234,19 +234,28 @@ LinkPlayback::Result LinkPlayback::consume(Session::RenderBlock& block,const Aud
     return result;
 }
 bool LinkPlayback::prepare(const Store& store,const Preparation& packet,std::int64_t nowMicros) {
-    if(audio::onAudioThread || !packet || nowMicros<-clockLimit || nowMicros>clockLimit ||
+    if(audio::onAudioThread)return false;
+    if(packet != retryPacket_) retrySource_ = {};
+    retryPacket_ = packet;
+    if(!packet || nowMicros<-clockLimit || nowMicros>clockLimit ||
        packet.capturedMicros<-clockLimit || packet.capturedMicros>clockLimit || nowMicros<packet.capturedMicros ||
        nowMicros-packet.capturedMicros>maximumAge || requested_.load(std::memory_order_acquire)!=packet.serial ||
-       prepared_.load(std::memory_order_acquire)==packet.serial)return false;
+       prepared_.load(std::memory_order_acquire)==packet.serial) {
+        retrySource_ = {};
+        return false;
+    }
     const auto guard=[&] {
         if(requested_.load(std::memory_order_acquire)!=packet.serial)return false;
         if(packet.captureClock!=CaptureClock::Link)return true;
         const auto now=link_.clockMicros();
         return now>=packet.capturedMicros && now-packet.capturedMicros<=maximumAge;
     };
-    if(packet.captureClock==CaptureClock::Link && !guard())return false;
+    if(packet.captureClock==CaptureClock::Link && !guard()) {
+        retrySource_ = {};
+        return false;
+    }
     const bool ok=packet.reset?session_.setExternalTempo(store,packet.tempo,guard,packet.boundaryTick):
-        session_.setExternalTempoAt(store,packet.tempo,packet.boundaryTick,guard);
+        session_.setExternalTempoAt(store,packet.tempo,packet.boundaryTick,guard,&retrySource_,retryProbeForTest_);
     if(ok)prepared_.store(packet.serial,std::memory_order_release);
     return ok;
 }

@@ -19,6 +19,7 @@
 #include "adi/audio/progressive_decode.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/media/publish_file.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/store.hpp"
@@ -197,6 +198,7 @@ struct PageCacheStorage {
 };
 struct PrefixPending {};
 struct WavSource {
+    struct CheckRevision {};
     struct File {
         fs::path path;
         bool pinned;
@@ -209,10 +211,19 @@ struct WavSource {
     // Destroy the stream before releasing the decode cache pin. Windows
     // cannot evict the file while the stream is open.
     File file;
+    std::optional<media::FileRevision> parsedRevision;
     audio::WavReader wav;
     std::mutex mutex;
 
     explicit WavSource(const fs::path& path, bool decode = false) : file(path, decode), wav(file.path) {}
+    WavSource(const fs::path& path, CheckRevision) : file(path, false), wav(file.path, parsedRevision) {}
+    [[nodiscard]] bool currentRetryBacking() {
+        if (!parsedRevision) return false;
+        std::error_code error;
+        const std::unique_lock lock(mutex, std::try_to_lock);
+        return lock.owns_lock() && wav.revision(error) == parsedRevision &&
+            media::readFileRevision(file.path, error) == parsedRevision && wav.revision(error) == parsedRevision;
+    }
     void read(std::uint64_t first, float* out, std::uint32_t count) {
         // Page workers can read different offsets from this file. Seek and
         // read share a cursor and must run together, off the audio thread.
@@ -277,6 +288,7 @@ struct Clip {
     std::int32_t playbackDelay = 0;
     std::shared_ptr<audio::ProgressiveFile> progressive;
     bool reverse = false;
+    bool retryWav = false;
     std::optional<audio::WarpMode> reversedUnityR3;
     std::optional<ReversedAffineR3Aperture> reversedAffineR3;
     bool monitorInputOnly = false;
@@ -1068,6 +1080,11 @@ struct ClipPlayback::Impl {
 ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport& transport,
                            double rate,std::int32_t channels,std::int32_t maxFrames, audio::ProgressiveDecoder* decoder,
                            bool synchronousReads, WarpPlayback warpPlayback)
+    : ClipPlayback(std::move(project), transport, rate, channels, maxFrames, decoder, synchronousReads,
+                   warpPlayback, Backing::Ordinary) {}
+ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport& transport,
+                           double rate,std::int32_t channels,std::int32_t maxFrames, audio::ProgressiveDecoder* decoder,
+                           bool synchronousReads, WarpPlayback warpPlayback, Backing backing)
     :impl_(std::make_shared<Impl>(transport,maxFrames,channels,synchronousReads)) {
     if(!project) return;
     if(!std::isfinite(rate) || rate<44100 || rate>768000 || rate!=std::floor(rate) || channels<1 || channels>64 || maxFrames<1 || maxFrames>4096)
@@ -1169,7 +1186,9 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             clip->reader = opened.native.lock();
             if (!clip->reader && !opened.refusedNative) {
                 try {
-                    clip->reader = std::make_shared<WavSource>(clip->path);
+                    clip->reader = backing == Backing::CheckRetry
+                        ? std::make_shared<WavSource>(clip->path, WavSource::CheckRevision{})
+                        : std::make_shared<WavSource>(clip->path);
                     opened.native = clip->reader;
                 } catch (const std::exception&) { opened.refusedNative = true; }
             }
@@ -1573,6 +1592,9 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                 }
             }
             if(!std::isfinite(row.gainDb) || std::abs(row.gainDb)>120) throw std::runtime_error("invalid clip gain");
+            clip->retryWav = backing == Backing::CheckRetry && clip->reader && !clip->reverse &&
+                !row.loopEnabled && !relocatedSources.contains(source->id) &&
+                (!warpMode || (*warpMode == audio::WarpMode::Complex && clip->r3Warp));
             clip->gain=static_cast<float>(std::pow(10.0,row.gainDb/20)); clip->gainWide=std::pow(10.0,row.gainDb/20); clip->mode=static_cast<int>(a->channelMode); clip->track=row.trackId;
             auto track=std::find_if(impl_->tracks.begin(),impl_->tracks.end(),[&](const auto& x){return x->track==row.trackId;});
             if(track==impl_->tracks.end()) { impl_->tracks.push_back(std::make_unique<TrackSource>(transport,maxFrames,channels,row.trackId)); track=impl_->tracks.end()-1; }
@@ -2801,6 +2823,16 @@ void ClipPlayback::appendExportBlockingProblems(std::vector<std::string>& out) c
 std::span<const ClipMediaSource> ClipPlayback::externalSources() const noexcept {
     if(audio::onAudioThread)return {};
     return impl_->externalSources;
+}
+bool ClipPlayback::currentRetryBacking() const {
+    if (audio::onAudioThread || !fatalProblems().empty() || !impl_->unavailableMedia.empty()) return false;
+    bool complex = false;
+    for (const auto& clip : impl_->clips) {
+        if (!clip->retryWav || clip->errors.load(std::memory_order_relaxed) ||
+            !clip->reader->currentRetryBacking()) return false;
+        complex |= clip->r3Warp != nullptr;
+    }
+    return complex;
 }
 void ClipPlayback::stallForTest(bool v) noexcept { impl_->stalled.store(v,std::memory_order_release); }
 void ClipPlayback::setRequestSnapshotProbeForTest(const RequestSnapshotProbeForTest* probe) noexcept {
