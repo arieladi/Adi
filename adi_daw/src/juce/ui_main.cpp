@@ -2393,13 +2393,23 @@ class AdiApplication final : public juce::JUCEApplication,
             presetChooser_ = std::make_unique<juce::FileChooser>("Load Preset File", juce::File(), pattern);
             const auto installed = installGeneration_;
             presetChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                                        [this, target, installed, pluginOf](const juce::FileChooser &chooser) {
+                                        [this, target, installed](const juce::FileChooser &chooser) {
                 const auto presetFile = chooser.getResult();
-                if (presetFile == juce::File() || installGeneration_ != installed)
+                auto *presetDocument = document_.get();
+                if (presetFile == juce::File() || installGeneration_ != installed || !presetDocument)
                     return;
-                auto *plugin = pluginOf(target);
+                const bool targetCurrent = presetDocument->deviceTargetCurrent(target.id, target.runtime, target.instance);
+                if (installGeneration_ != installed || document_.get() != presetDocument)
+                    return;
+                if (!targetCurrent) {
+                    if (root_)
+                        root_->say("That device changed. Open its menu again.");
+                    return;
+                }
+                auto *plugin = presetDocument->session().resolveDevice(target.runtime);
                 std::string why;
-                if (plugin == nullptr || !plugin->loadPresetFile(presetFile.getFullPathName().toStdString(), why)) {
+                if (plugin == nullptr || !plugin->loaded() ||
+                    !plugin->loadPresetFile(presetFile.getFullPathName().toStdString(), why)) {
                     if (root_)
                         root_->say(why.empty() ? std::string("The preset file was not loaded.") : why);
                 } else if (root_) {

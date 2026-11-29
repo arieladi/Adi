@@ -2279,6 +2279,10 @@ void mixSurfacePublication(const std::filesystem::path &file) {
         const auto restoredRuntime = panelOf(3)->runtime;
         check(restoredStamp != firstStamp && restoredRuntime.sameInstance(firstRuntime),
               "Mix View: undo remints the surface stamp even when the engine deliberately retains the runtime");
+        check(!document->deviceTargetCurrent(3, firstRuntime, firstStamp) &&
+                  document->deviceTargetCurrent(3, restoredRuntime, restoredStamp) &&
+                  document->session().resolveDevice(restoredRuntime) == knobs,
+              "SC-329: the preset chooser gate rejects the stale stamp and resolves the restored target");
         const auto setsBeforeStale = knobs->controls.sets;
         const auto opsBeforeStale = opCount();
         const auto valueBeforeStale = knobs->getParam("gain").normalized;
