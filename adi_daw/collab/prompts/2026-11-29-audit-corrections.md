@@ -41,32 +41,37 @@ ADR-0273 d5. Then say "PR requested" again with the new head.
 Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
 ```
 
-## 2. For "Handle basics recording queue": MIDI loop recording already exists; take that branch over
+## 2. For "Handle basics recording queue": MIDI loop recording was built twice; make it one
 
 ```text
-On 29 November you were asked to build MIDI loop recording ("Today ADI refuses it"). It is already
-built, on a branch no session owns: basics/midi-chain, log basics/midi-log. Please take that chain over
-instead of building it again.
+Today you built MIDI loop recording on basics/recording-chain (6e9e6c87d, "SC-27 CT-03 Add Arrangement
+MIDI loop passes to one clip"). It had been built the night before on a branch no session owns:
+basics/midi-chain, log basics/midi-log. Nobody told you. The two must become one before either lands.
 
-What is there (see basics/midi-log, rows marked "PR requested"):
-- SC-27, MIDI part, at 705287f6: Arrangement Record with the Loop on no longer refuses an armed MIDI
-  track; passes run on one clock; with Arrangement Overdub on every pass folds in and adds notes, erasing
-  none; with Overdub off each pass goes to its own take lane.
-- SC-27, expression, at a5454760: with Overdub off, a loop take keeps per-note expression (MPE) in each
-  take lane and on the main lane.
-- Also on the same chain: SC-236 (Legato to the selection end), SC-237 (Fold to Notes kept), SC-232
-  (Chase MIDI Notes switch), SC-233 (Cut, Copy, Delete, Duplicate on a time selection).
+What is on basics/midi-chain (rows marked "PR requested" in basics/midi-log):
+- SC-27, MIDI part, at 705287f6 and 7b3bec60: Arrangement Record with the Loop on records armed MIDI
+  tracks; with Arrangement Overdub ON every pass folds in and adds notes; with Overdub OFF each pass goes
+  to its own take lane.
+- SC-27, expression, at a5454760: with Overdub off, a loop take keeps per-note expression in each take
+  lane and on the main lane.
+- Four items that are not loop recording: SC-236 (Legato to the selection end), SC-237 (Fold to Notes
+  kept), SC-232 (Chase MIDI Notes switch), SC-233 (Cut, Copy, Delete, Duplicate on a time selection).
 
-The ruling is ADR-0272 d4: MIDI is recorded in a loop as Live does, each pass adding its notes.
+The difference between the two: yours adds notes into the clip with either Overdub position; the other
+uses take lanes when Overdub is off. The ruling is ADR-0272 d4: "MIDI is recorded in a loop as Live does.
+Each pass adds its notes into the clip." What Live 12 does with Overdub off is being read in Live (the
+Ableton session). Until that reading comes, yours stands as built.
 
 What to do:
-1. Merge current origin/main into basics/midi-chain and resolve conflicts with your take-lanes work
-   (basics/takes-chain), so that audio and MIDI loop recording share one take-lane model.
-2. Run the recording, document and take-lane suites, and check SC-27's MIDI part against Live 12's
-   manual (loop recording, Overdub on and off). Fix what fails, one commit per fix.
-3. From now on you own basics/midi-chain and write basics/midi-log; say so at the top of that log, and
-   in your own log say that the MIDI loop job of 29 November is done on that chain, not rebuilt.
-4. Say "PR requested" with the new head when it passes.
+1. Merge basics/midi-chain into basics/recording-chain. Where its SC-27 commits and your CT-03 collide,
+   keep yours, and bring over its tests for per-note expression and for held notes where they pass
+   against your code. Keep its four other items whole.
+2. Put the Overdub-off behaviour behind one named place in the code, so the Live reading can change it
+   in one commit.
+3. Run the recording, document, take-lane and MIDI editing suites. One commit per fix.
+4. From now on you own basics/midi-chain's items: say so at the top of basics/midi-log, and in your own
+   log say which of its commits you took and which you left, with the reason.
+5. Say "PR requested" with the new head when it passes.
 
 Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
 ```
@@ -90,10 +95,8 @@ is ruled, three times:
 What to do:
 1. In your own log, record that question A is answered by ADR-0101 d1, ADR-0117 section 1, ADR-0203 d6
    and ADR-0273 d23, so that nobody asks it again.
-2. If you are the session that continues held/session-window-chain, strike question A from
-   held/session-window-log in a new commit, with that citation, and add F3, Tab, the detached window and
-   the MixConsole view to the log's list of what the picture must settle. If you are not, leave that log
-   alone and say in your own log, under "For win", that its question A should be struck.
+2. Win struck question A in held/session-window-log itself on 29 November (f8043088d); that log was
+   written by one of win's own sessions. Leave it alone.
 3. Nothing else changes in your storage work (schema minor 1.24, ADR-0272 d8).
 
 Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
@@ -271,11 +274,11 @@ Write in your log that you read these, then carry on.
 Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
 ```
 
-## 9. For the Ableton session (the Claude session with Live 12 open): three readings nobody holds
+## 9. For the Ableton session (the Claude session with Live 12 open): four readings nobody holds
 
 ```text
-Three readings in Live 12 were asked for by seats and handed back; nobody holds them. Please take all
-three, in this order, and write the results in basics/live-readings-log as a new dated section, in the
+Four readings in Live 12 are owed and nobody holds them. Please take all
+four, in this order, and write the results in basics/live-readings-log as a new dated section, in the
 record format of ADR-0220. Never drive ADI on the director's desktop; only Live.
 
 1. R47: are Mute, Solo and Arm Undo steps in Live 12 (ADR-0269 d13)? The tracks seat wrote the exact
@@ -286,8 +289,13 @@ record format of ADR-0220. Never drive ADI on the director's desktop; only Live.
 3. The Warp comparison's Live side (ADR-0273 d14): the stretcher seat prepared ADI's renders and needs
    the same files rendered by Live 12, mode by mode, Re-Pitch first. Its log (seats/stretcher-log, "Still
    unbuilt", first line) and the benchmark it names say which files and settings.
+4. MIDI loop recording in the Arrangement (ADR-0272 d4). Loop on, one MIDI track armed, record three
+   passes, playing different notes in each. Do it twice: with MIDI Arrangement Overdub on, and with it
+   off. For each: are all passes' notes in one clip, or is each pass in its own take lane, and what
+   plays after Stop? Two sessions built this differently; the result goes to the recording session
+   (basics/recording-log).
 
-Say in the log which of the three are done, and hand each result to the seat named (tracks log for R47,
+Say in the log which of the four are done, and hand each result to the seat named (tracks log for R47,
 the register row SC-478, the stretcher seat for the renders). One push per finished reading.
 ```
 
@@ -308,26 +316,12 @@ Browser?". Everything else in sheet 1 and sheet 2 stands (ADR-0273 d10).
 Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
 ```
 
-## 11. For the session that holds the review of Undo (basics/review-undo-chain): question F1 is ruled
+## 11. Done by win, nothing to paste: the review of Undo's question F1
 
-```text
-Your log (basics/review-undo-log, "For the director", item 1) asks him "F1 keep" or "F1 loop is an Undo
-step", and recommends keeping the loop brace outside Undo. Do not put this to him: it was ruled on 28
-November, the other way. ADR-0269 d9: the loop's and the punch's positions, and the locators, are
-undoable; switching the loop or the punch on and off stays outside Undo, like Play. ADR-0269 d10
-answers the fault you found (a time edit read the loop, the switch changed it with no step, Undo refused
-for good): no undoable operation may read a value outside the journal, and every operation declares
-what it reads (ADR-0272 d5). The loop positions are being made undoable on basics/tracks-chain; the
-declared reads are another session's job, starting from the failing tests on your chain.
-
-What to do: strike item 1 under "For the director" in a new commit, with that citation; if your chain
-holds code that keeps the brace outside Undo, mark it in the log as to be replaced by the tracks chain's
-work, and do not land it on its own. Item 2 (Arm and Solo, SC-280): Arm is ruled by ADR-0272 d6 (never
-an Undo step; Freeze un-arms inside its own step); Solo and Mute wait for a reading in Live 12. Say so
-under item 2.
-
-Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
-```
+The log `basics/review-undo-log` asked the director whether the loop is an Undo step. It was ruled on
+28 November (ADR-0269 d9). That log was written by one of win's own sessions, which has ended, so win
+struck the question itself on 29 November (6cb48b022) and noted that Arm is ruled (ADR-0272 d6) and
+that Mute and Solo wait for the reading of Live 12.
 
 ## 12. For Gemini: one review is missing from your log
 
@@ -370,4 +364,54 @@ Please:
    load".
 
 Nothing else changes in your work. Do not clean or remove any work folder until step 4 is written.
+```
+
+## 14. For "Integrate ADI basics chains" (the integrator): four finished chains that no longer fit main
+
+```text
+Four basics chains are finished, proved and marked "PR requested", but main has moved under them (the
+stacks #846 to #850 and the one win is landing now), and each now collides with main. Nobody owns them.
+Please bring each one up to main, one chain at a time, in this order:
+
+1. basics/device-chain (SC-484, SC-485; log basics/device-log). Collides in project_document.cpp/.hpp,
+   ui_devices.cpp, ui_shell.cpp and test_ui_shell.cpp.
+2. basics/browser-chain (SC-138, SC-139, SC-142, SC-145, SC-146, SC-147; log basics/browser-log).
+   Collides in ui_shell.cpp/.hpp, test_ui_shell.cpp and the three keymap fixtures.
+3. basics/plugins-chain (SC-329; log basics/plugins-log). Collides in ui_main.cpp.
+4. basics/test-chain-2 (SC-447, SC-450; log basics/test-log). Collides in project_document.cpp,
+   device_bridge.hpp, device_core.cpp/.hpp, ui_main.cpp, ui_shell.hpp, test_audio_recording.cpp and
+   test_ui_shell.cpp.
+
+For each: merge origin/main into the chain (never rebase, never force-push); resolve so that both sides'
+behaviour and both sides' tests stay; read the chain's own log first, so you know what each item must
+still do; run the suites the log names, then the whole headless run. Write what you resolved, file by
+file, in basics/integrate-log, and add one line to the chain's own log. Say "PR requested" with the new
+head. If a collision cannot be resolved without choosing between two behaviours, do not choose: write
+the two in basics/integrate-log under "For win" and go on to the next chain.
+
+Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished chain.
+```
+
+## 15. For the Claude window seat (the Export page): the export-safety follow-ups land first; merge them
+
+```text
+Your chain (basics/export-page-chain, sheet 1 at c99f49a94) and the export-safety follow-ups
+(basics/export-safety-chain: 2b99a171c "Close the remaining edit and save doors during Export",
+e446bcd2a "Name real-time tracks and plug-in restore failures before rendering", e727360df "Settle
+Export delivery only after cancellation and rollback checks") both changed the Export page's code, and
+they collide in eleven places: export_choices.hpp (1), ui_export.cpp (2), ui_export.hpp (2) and
+ui_main.cpp (6). Win lands the safety follow-ups first, in the stack land/basics-1129d, because your
+page is the larger rewrite and you know it.
+
+When that stack is on main (win's log says so, and origin/main contains e727360df):
+1. Merge origin/main into basics/export-page-chain. Never rebase.
+2. Keep your page as sheet 1 draws it. Carry the safety work into it: the admission check that the page
+   is given (AdmissionCheck, exportRefusals taking the admission's message, exportAdmissionError in
+   ui_main.cpp), the refusal that names a real-time track or a plug-in that cannot be restored before
+   the render starts, the doors closed to edits and saves while an export runs, and delivery settled
+   only after the cancellation and rollback checks. Read basics/export-safety-log, items 1 to 3, for
+   what each must still do, and keep its tests passing beside yours.
+3. Run your page's suites and the export-safety suites. Say "PR requested" with the new head.
+
+Must also build with MSVC, warnings as errors: no local that hides another local or a parameter; no variable named small, near, far, min or max. One push per finished item.
 ```
