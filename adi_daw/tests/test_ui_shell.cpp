@@ -149,6 +149,20 @@ juce::Colour renderedPixel(juce::Component &component, juce::Point<int> at) {
     }
     return image.getPixelAt(at.x, at.y);
 }
+void maskBrowserHeadingText(const BrowserPanel &browser, juce::Graphics &g) {
+    if (!browser.isVisible())
+        return;
+    const auto iconGutter = browser.list.getLocalBounds().withWidth(22);
+    const auto position = browser.getPosition() + browser.list.getPosition();
+    const auto &rows = browser.rows();
+    for (std::size_t index = 0; index < rows.size(); ++index) {
+        const auto &item = rows[index];
+        if (item.heading.isNotEmpty() && !item.folds()) {
+            const auto bounds = browser.list.getRowPosition(static_cast<int>(index), true);
+            g.fillRect(bounds.getIntersection(iconGutter) + position);
+        }
+    }
+}
 juce::Rectangle<int> maskRootText(AdiRootComponent &root, juce::Image &image) {
     // Narrow transport fields can now cross the gap between the original text masks.
     const juce::Rectangle<int> maskGap(198, 5, 30, 34);
@@ -240,6 +254,8 @@ juce::Rectangle<int> maskRootText(AdiRootComponent &root, juce::Image &image) {
             g.fillRect(root.browser.contentArea().withHeight(19) + at);
             // The names in the content list are words as well; each row's icon, left of them, stays.
             g.fillRect(root.browser.contentArea().withTrimmedTop(19).withTrimmedLeft(22) + at);
+            // Plain headings and empty-search notices have no icon and their words start in the gutter.
+            maskBrowserHeadingText(root.browser, g);
         }
         g.fillRect(area.getX(), area.getBottom() - ArrangementView::kTimeRulerHeight, area.getWidth(),
                    ArrangementView::kTimeRulerHeight);
@@ -321,10 +337,11 @@ void reference(AdiRootComponent &root, const char *name, bool write) {
     check(expected.isValid(), "reference exists");
     if (!expected.isValid())
         return;
-    if (!compactBarMask.isEmpty()) {
+    {
         juce::Graphics mask(expected);
         mask.setColour(juce::Colours::black);
         mask.fillRect(compactBarMask);
+        maskBrowserHeadingText(root.browser, mask);
     }
     bool equal =
         expected.getWidth() == image.getWidth() && expected.getHeight() == image.getHeight();
