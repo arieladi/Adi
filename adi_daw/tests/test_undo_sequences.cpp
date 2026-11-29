@@ -35,7 +35,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <cstddef>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -308,6 +310,214 @@ void sessionLayerStaysOutside() {
     for (const auto& who : net.touched()) std::printf("        touched: %s\n", who.c_str());
 }
 
+// --- a seeded walk (the declared-reads inventory's W9, a first cut) --------------
+//
+// The same oracle as the mixed sequence, on random input: edits, step-free
+// controls, history moves (Undo, Redo, a move to any point the walk made, on
+// any branch) and reopens, drawn from a fixed seed. Every head the walk makes
+// is remembered with its rows; every later visit must find them; no history
+// move may refuse; the controls must stay as set. An edit that refuses (a
+// tempo change or a locator where one already is, a clip that is not there in
+// this branch) is allowed, but it must change nothing. On the first failure the
+// walk prints its last ten actions and stops.
+
+struct Random {
+    std::uint64_t state;
+    std::uint64_t next() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return state;
+    }
+    int below(int n) { return static_cast<int>(next() % static_cast<std::uint64_t>(n)); }
+    bool coin() { return (next() & 1u) != 0; }
+};
+
+std::vector<std::int64_t> rowIds(Store& store, const char* sql) {
+    std::vector<std::int64_t> out;
+    SQLite::Statement q(store.db(), sql);
+    while (q.executeStep()) out.push_back(q.getColumn(0).getInt64());
+    return out;
+}
+
+void seededWalk(std::uint64_t seed, int steps) {
+    Song song;
+    Random dice{seed * 0x9E3779B97F4A7C15ull + 1};
+    std::map<std::int64_t, std::string> rows;  // head -> every stored project row there
+    std::vector<std::string> recent;
+    bool failed = false;
+    int step = 0;
+    std::int64_t nextId = 100;
+    int edits = 0, refused = 0, moves = 0, reopens = 0;
+    const auto verify = [&](bool ok, const std::string& what) {
+        check(ok, "seed " + std::to_string(seed) + " step " + std::to_string(step) + ": " + what);
+        if (ok || failed) return;
+        failed = true;
+        std::printf("        the last actions:\n");
+        const auto from = recent.size() > 10 ? recent.size() - 10 : std::size_t{0};
+        for (auto i = from; i < recent.size(); ++i) std::printf("          %s\n", recent[i].c_str());
+    };
+    const auto logStep = [&](const std::string& what) { recent.push_back(std::to_string(step) + " " + what); };
+    auto expected = controls(*song.store);
+    auto expectedLoop = loopSwitch(*song.store);
+    const auto settled = [&](const std::string& what) {
+        verify(controls(*song.store) == expected, what + " leaves the step-free controls as set");
+        verify(loopSwitch(*song.store) == expectedLoop, what + " leaves the Loop switch as set");
+    };
+    const auto atKnownHead = [&](const std::string& what) {
+        const auto found = rows.find(headKey(*song.store));
+        verify(found != rows.end(), what + " lands on a head the walk made");
+        verify(found != rows.end() && found->second == digestProject(*song.store).text,
+               what + " finds every stored project row of that head");
+    };
+    const auto position = [&] { return static_cast<std::int64_t>(1 + dice.below(6)) * kBar; };
+    const auto commitOp = [&](const char* type, Payload payload) {
+        return OpJournal(*song.store).commit(request(type, std::move(payload)));
+    };
+    const auto pick = [&](const std::vector<std::int64_t>& from) {
+        return from[static_cast<std::size_t>(dice.below(static_cast<int>(from.size())))];
+    };
+
+    check(commitOp("transport.setLoop", {{"on", true}, {"start", kBar}, {"end", 3 * kBar}}).ok, "the walk's loop");
+    expected = controls(*song.store);
+    expectedLoop = loopSwitch(*song.store);
+    rows[headKey(*song.store)] = digestProject(*song.store).text;
+
+    for (step = 0; step < steps && !failed; ++step) {
+        const int kind = dice.below(10);
+        if (kind < 4) {
+            // An edit.
+            const auto head = headKey(*song.store);
+            const auto before = digestProject(*song.store).text;
+            const auto clips = rowIds(*song.store, "SELECT id FROM clips ORDER BY id");
+            const std::int64_t track = dice.coin() ? 21 : 22;
+            const int which = dice.below(11);
+            std::string what;
+            CommitResult done;
+            if (which == 0) {
+                what = "mute";
+                done = commitOp("track.setMute", {{"id", track}, {"muted", dice.coin()}});
+            } else if (which == 1) {
+                what = "volume";
+                done = commitOp("mixer.setVolume", {{"id", track}, {"db", -static_cast<double>(dice.below(24))}});
+            } else if (which == 2) {
+                what = "pan";
+                done = commitOp("mixer.setPan", {{"id", track}, {"pan", static_cast<double>(dice.below(9) - 4) / 4.0}});
+            } else if (which == 3) {
+                what = "rename";
+                done = commitOp("track.rename", {{"id", track}, {"name", "Name " + std::to_string(step)}});
+            } else if (which == 4) {
+                what = "a tempo change";
+                done = commitOp("project.insertTempoEvent",
+                                {{"pos", position()}, {"bpm", static_cast<double>(60 + dice.below(100))}});
+            } else if (which == 5) {
+                what = "a locator";
+                done = commitOp("marker.create", {{"id", nextId++}, {"pos", position()}, {"name", "Mark"}});
+            } else if (which == 6) {
+                what = "a MIDI clip";
+                done = commitOp("clip.create", {{"id", nextId++}, {"track", 22}, {"kind", "midi"}, {"name", "Riff"},
+                                                {"pos", position()}, {"length", kBar}});
+            } else if (which == 7 && !clips.empty()) {
+                what = "clip gain";
+                done = commitOp("clip.setGain", {{"id", pick(clips)}, {"gain", -static_cast<double>(dice.below(12))}});
+            } else if (which == 8) {
+                what = "Insert Silence";
+                const auto prepared = clip_edit::prepareInsertSilence(*song.store, position(), kBar, 48000);
+                if (prepared.ok) done = clip_edit::commitPrepared(*song.store, prepared);
+            } else if (which == 9) {
+                what = "Delete Time";
+                const auto start = position();
+                const auto prepared = clip_edit::prepareDeleteTime(*song.store, start, start + kBar, 48000);
+                if (prepared.ok) done = clip_edit::commitPrepared(*song.store, prepared);
+            } else if (!clips.empty()) {
+                what = "Delete Clip";
+                done = commitOp("clip.delete", {{"id", pick(clips)}});
+            } else {
+                logStep("(no clip to edit)");
+                continue;
+            }
+            logStep(what + (done.ok ? "" : " (refused)"));
+            if (done.ok) {
+                ++edits;
+                const auto now = headKey(*song.store);
+                if (now == head)
+                    verify(digestProject(*song.store).text == before, what + " with no step changes no row");
+                rows[now] = digestProject(*song.store).text;
+                verify(loopSwitch(*song.store) == expectedLoop, what + " leaves the Loop switch as set");
+                expected = controls(*song.store);
+            } else {
+                ++refused;
+                verify(headKey(*song.store) == head && digestProject(*song.store).text == before,
+                       "a refused " + what + " changes nothing");
+            }
+        } else if (kind < 7) {
+            // A control with no step.
+            const auto head = headKey(*song.store);
+            const auto before = digestProject(*song.store).text;
+            const bool on = dice.coin();
+            const int which = dice.below(8);
+            const char* type = "";
+            Payload payload;
+            if (which == 0) { type = "transport.setLoop"; payload = {{"on", on}}; }
+            else if (which == 1) {
+                type = "transport.setLoop";
+                const auto start = position();
+                payload = {{"on", on}, {"start", start}, {"end", start + kBar}};
+            }
+            else if (which == 2) { type = "transport.setMetronome"; payload = {{"on", on}}; }
+            else if (which == 3) { type = "transport.setMetronomeOptions"; payload = {{"eighthNotes", on}}; }
+            else if (which == 4) { type = "transport.setCountIn"; payload = {{"bars", on ? 2 : 1}}; }
+            else if (which == 5) { type = "transport.setPunch"; payload = {{"in", on}, {"out", dice.coin()}}; }
+            else if (which == 6) { type = "transport.setSongStart"; payload = {{"on", true}, {"start", position()}}; }
+            else { type = "transport.seek"; payload = {{"pos", position()}}; }
+            logStep(type + std::string(" ") + payload.dump());
+            const auto done = commitOp(type, payload);
+            verify(done.ok, std::string(type) + " goes through: " + done.error);
+            verify(headKey(*song.store) == head && digestProject(*song.store).text == before,
+                   std::string(type) + " makes no Undo step and changes no project row");
+            expected = controls(*song.store);
+            expectedLoop = loopSwitch(*song.store);
+        } else if (kind < 9) {
+            // A history move.
+            const int which = dice.below(3);
+            History::Result moved;
+            std::string what;
+            if (which == 0) {
+                if (!History(*song.store).canUndo()) { logStep("(nothing to undo)"); continue; }
+                what = "Undo";
+                moved = History(*song.store).undo();
+            } else if (which == 1) {
+                if (!History(*song.store).canRedo()) { logStep("(nothing to redo)"); continue; }
+                what = "Redo";
+                moved = History(*song.store).redo();
+            } else {
+                auto target = rows.begin();
+                std::advance(target, dice.below(static_cast<int>(rows.size())));
+                what = "a move to " + std::to_string(target->first);
+                moved = History(*song.store).moveTo(target->first < 0 ? std::nullopt
+                                                                      : std::optional<std::int64_t>(target->first));
+            }
+            logStep(what);
+            ++moves;
+            verify(moved.ok, what + " goes through: " + moved.error);
+            atKnownHead(what);
+            settled(what);
+        } else {
+            // Close and open the song.
+            logStep("reopen");
+            ++reopens;
+            const auto head = headKey(*song.store);
+            const auto before = digestProject(*song.store).text;
+            song.reopen();
+            verify(headKey(*song.store) == head && digestProject(*song.store).text == before,
+                   "a reopen keeps the head and every stored project row");
+            settled("a reopen");
+        }
+    }
+    std::printf("  seed %llu: %d steps, %d edits, %d refused, %d history moves, %d reopens\n",
+                static_cast<unsigned long long>(seed), step, edits, refused, moves, reopens);
+}
+
 }  // namespace
 
 int main() {
@@ -316,6 +526,7 @@ int main() {
         std::printf("adi_undo_sequence_tests -- ADR-0269: before, Undo, Redo, step-free controls, reopen\n");
         for (const int reopenAt : {-1, 0, 3, 7, 12, 20}) mixedSequence(reopenAt);
         sessionLayerStaysOutside();
+        for (std::uint64_t seed = 1; seed <= 8; ++seed) seededWalk(seed, 150);
     } catch (const std::exception& e) {
         std::printf("FAILED -- exception escaped: %s\n", e.what());
         return 1;
