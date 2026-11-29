@@ -84,6 +84,8 @@ owed.
 
 ### Unfinished
 
+- At the end of round 1 a mode-all run was started on slot 8 on the commit that adds this line. Next session:
+  `bash /d/adibuild-tools/slot.sh wait 8` and read it before starting another.
 - One clean mode-all run with the PC quiet (tonight's load made five timing tests fail at least once each).
 - `adi_agent_log_tests` "separate processes share one ordered timeline": fails on main's Windows CI too; whose
   it is and its fix belong to whoever owns the agent log (not this chain).
