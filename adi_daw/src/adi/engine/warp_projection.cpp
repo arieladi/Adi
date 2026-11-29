@@ -14,22 +14,35 @@ double seconds(const auto& tempo,std::int64_t ticks) noexcept {
     return ticks<0?static_cast<double>(ticks)/textproj::kPPQ*60/tempo.bpmAt(0):tempo.ticksToSeconds(ticks);
 }
 constexpr std::int64_t maxSourceFrames = std::int64_t{1} << 50;
+std::optional<std::int64_t> exactSourceDistance(const WarpArrangementClock& clock,
+    std::int64_t origin, std::int64_t end, double rate) noexcept {
+    return clock.sampleRate() == rate ? clock.exactSampleDistance(origin,end) : std::nullopt;
+}
+std::optional<std::int64_t> exactSourceDistance(const TempoMap& tempo,
+    std::int64_t origin, std::int64_t end, double rate) {
+    if (tempo.events.empty()) return std::nullopt;
+    return WarpArrangementClock(tempo,rate).exactSampleDistance(origin,end);
+}
 TempoFrameProjection warpClockFrame(const auto& tempo, std::int64_t origin, std::int64_t tick, double rate,
                            const auto& fallbackFrame) {
     if(tick<0 || origin>std::numeric_limits<std::int64_t>::max()-tick || !std::isfinite(rate) || rate<=0)
         throw std::runtime_error("warp source clock is outside its supported range");
     const auto end = origin + tick;
+    std::optional<std::int64_t> exact;
     if (rate >= 1 && rate <= 768000 && rate == std::trunc(rate)) {
         const auto bpm = tempo.fixedBpmForInterval(origin, end);
         if (bpm >= 1 && bpm < 1000 && bpm == std::trunc(bpm)) {
             if (const auto frame = projectFixedTempoFrame(tick,rate,bpm)) return *frame;
             throw std::runtime_error("warp source clock exceeds sample precision");
         }
+        if (origin >= 0) exact = exactSourceDistance(tempo,origin,end,rate);
     }
     const auto value = fallbackFrame(end);
     if(!std::isfinite(value) || value<0 || value>static_cast<double>(maxSourceFrames))
         throw std::runtime_error("warp source clock exceeds sample precision");
-    return {value, std::llround(value)};
+    // Only the integral anchor changes. Adaptive ramp subdivision still uses
+    // the continuous projection for its chord error.
+    return {value, exact ? *exact : std::llround(value)};
 }
 std::int64_t sourceSamples(const auto& tempo, std::int64_t origin, std::int64_t tick, double rate) {
     const auto fallbackFrame = [&](std::int64_t end) {

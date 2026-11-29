@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <new>
 #include <numbers>
@@ -360,7 +361,134 @@ void redundantTempoWarpBoundary() {
         check(true,"genuine unrepresentable tempo boundaries still fail explicitly");
     }
 }
+void steppedPreparedWarpProjection() {
+    constexpr std::uint32_t rate = 44'100, sourceFrames = 1500;
+    constexpr std::int64_t origin = q, stepTick = 137'280, tie = 143'572;
+    constexpr std::int64_t denominator = q*120*55;
+    constexpr std::int64_t stepFrame = 525, start = rate/2;
+    const auto numerator = [](std::int64_t tick, std::uint32_t sampleRate) {
+        return (stepTick*55+(tick-stepTick)*120)*60*sampleRate;
+    };
+    const auto project = [&](std::int64_t tick, std::uint32_t sampleRate) {
+        return (numerator(tick,sampleRate)+denominator/2)/denominator;
+    };
+    check(numerator(tie,rate)%denominator==denominator/2 && project(tie,rate)==578,
+          "the independent source interval across a real tempo step is exactly 577.5 frames");
+    const TempoMap tempo{{{0,120,0},{origin+stepTick,55,0}}};
+    const WarpArrangementClock clock(tempo,rate);
+    for (const auto delta : {-1,0,1}) {
+        const auto tick=tie+delta, last=tick+q/32;
+        const auto expected=project(tick,rate);
+        const auto stepSource=(800*stepTick+tick/2)/tick;
+        const std::array inserting{WarpMarker{0,0},WarpMarker{800,tick},WarpMarker{sourceFrames,last}};
+        const std::vector<audio::WarpAnchor> inserted{{0,0},{static_cast<std::uint64_t>(stepSource),stepFrame},
+            {800,static_cast<std::uint64_t>(expected)},{sourceFrames,static_cast<std::uint64_t>(project(last,rate))}};
+        check(projectWarpAnchors(inserting,tempo,origin,rate)==inserted &&
+                  projectWarpAnchors(inserting,tempo,clock,origin,rate)==inserted,
+              "prepared Warp keeps exact mixed-step and user anchors on the relative clock");
+        check(warpSourceSamples(tempo,origin,tick,rate)==expected &&
+                  warpSourceSamples(clock,origin,tick,rate)==expected,
+              "indexed and legacy Warp source clocks round the certified mixed step");
+
+        for (const auto precision : {Precision::Float32,Precision::Float64}) {
+            Fixture f(rate);
+            std::vector<float> pcm(static_cast<std::size_t>(sourceFrames)*2);
+            for (std::size_t sample=0;sample<sourceFrames;++sample) {
+                pcm[sample*2]=0.32f+static_cast<float>(sample%43)/1024;
+                pcm[sample*2+1]=-0.30f-static_cast<float>(sample%29)/1024;
+            }
+            {
+                audio::WavWriter writer(f.temporary.path()/"source.wav",rate,2,audio::WavFormat::Float32);
+                writer.write(pcm.data(),sourceFrames);writer.close();
+            }
+            {
+                auto& db=f.store->db();
+                db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+                SQLite::Statement row(db,"INSERT INTO tempo_map(pos_ticks,bpm) VALUES(?,55)");
+                row.bind(1,origin+stepTick);row.exec();
+                SQLite::Statement clip(db,"UPDATE clips SET pos_ticks=?,length_ticks=? WHERE id=7");
+                clip.bind(1,origin);clip.bind(2,last);clip.exec();
+                const auto map=audio::writeWarpMap(inserting,sourceFrames);
+                if (!map) throw std::runtime_error("write prepared step Warp map");
+                SQLite::Statement audio(db,"UPDATE audio_clips SET warp_mode='re-pitch',formant_shift=1,src_len_frames=?,warp_markers=?");
+                audio.bind(1,sourceFrames);
+                audio.bind(2,map.bytes.data(),static_cast<int>(map.bytes.size()));audio.exec();
+                SQLite::Statement end(db,"INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(7,?)");
+                end.bind(1,tick);end.exec();
+            }
+            audio::WarpRenderPlan reference;
+            reference.source=f.temporary.path()/"source.wav";
+            reference.workFolder=f.temporary.path();
+            reference.sourceFrames=sourceFrames;
+            reference.outputRate=rate;
+            reference.anchors=inserted;
+            reference.mode=audio::WarpMode::RePitch;
+            reference.formantScale=std::exp2(1./12);
+            const auto prepared=audio::prepareWarp(reference);
+            if (!prepared) throw std::runtime_error(prepared.detail);
+            audio::WavReader reader(prepared.prepared->file);
+            std::array<float,8> expectedTail{};
+            reader.seek(static_cast<std::uint64_t>(expected-4));
+            if (reader.read(expectedTail.data(),4)!=4)throw std::runtime_error("read independent prepared Warp tail");
+            StoreError error{};
+            f.store.reset();
+            f.store=Store::open(f.temporary.path()/"song.adi",error);
+            if (!f.store)throw std::runtime_error(toString(error));
+            SessionSpec spec{2,rate,64};
+            spec.precision=precision;
+            f.session.graph().setFadeFrames(0);
+            if (!f.session.load(*f.store,{},spec))throw std::runtime_error(f.session.error());
+            f.session.transport().locate(start+expected-4);
+            f.session.transport().play();
+            const auto heard=f.render(8,precision);
+            check(expectedTail[6]>.1f && expectedTail[7]<-.1f &&
+                      std::equal(expectedTail.begin(),expectedTail.end(),heard.begin(),[](float sample,double output){
+                          return std::abs(sample-output)<1e-7;
+                      }) && std::all_of(heard.begin()+8,heard.end(),[](double sample){return sample==0;}) &&
+                      f.session.clips()->underrunSamples()==0 && f.session.problems().empty(),
+                  "reopened prepared Re-Pitch matches independently anchored stereo before its exclusive mixed-step End");
+        }
+    }
+    const std::array markers{WarpMarker{0,0},WarpMarker{800,tie}};
+    check(warpSourceSamples(clock,origin,tie,48000)==project(tie,48000) &&
+              projectWarpAnchors(markers,tempo,clock,origin,48000).back().outputFrame==
+                  static_cast<std::uint64_t>(project(tie,48000)),
+          "a differently rated index preserves source and anchor projection at the requested output rate");
+    const TempoMap pickup{{{0,120,0},{q,60,0}}};
+    const WarpArrangementClock pickupClock(pickup,rate);
+    check(warpSourceSamples(pickup,-q,3*q,rate)==88200 && warpSourceSamples(pickupClock,-q,3*q,rate)==88200 &&
+              warpSourceSamples(TempoMap{},0,q,rate)==0,
+          "trimmed negative and empty legacy source clocks retain their existing projection");
+    const std::array rampMarkers{WarpMarker{0,0},WarpMarker{12000,q}};
+    for (const bool bezier : {false,true}) {
+        const TempoMap ramp{{{0,120,bezier ? 2 : 1,bezier ? 1. : 0.},{q,60,0}}};
+        const WarpArrangementClock rampClock(ramp,rate);
+        const auto integrated = [&](double fraction) {
+            if (!bezier) return -static_cast<double>(rate)*std::log1p(-fraction/2);
+            // Tension +1 follows tick fraction 2s-s² and tempo 120-60s².
+            const auto fractionAtParameter=1-std::sqrt(1-fraction), root=std::sqrt(2.);
+            return 2*rate*(std::atanh(fractionAtParameter/root)/root+
+                std::log1p(-fractionAtParameter*fractionAtParameter/2)/2);
+        };
+        const auto midpoint=static_cast<std::uint64_t>(std::llround(integrated(.5)));
+        const auto end=static_cast<std::uint64_t>(std::llround(integrated(1)));
+        const auto anchors=projectWarpAnchors(rampMarkers,ramp,rampClock,0,rate);
+        check(!rampClock.exactSampleDistance(0,q) && anchors.size()>3 &&
+                  anchors.back()==audio::WarpAnchor{12000,end} &&
+                  std::ranges::find(anchors,audio::WarpAnchor{6000,midpoint})!=anchors.end(),
+              "active linear and Bézier ramps retain adaptive anchors on their independently integrated positions");
+    }
+    const auto refuses = [&](std::int64_t sourceOrigin,std::int64_t tick) {
+        try { (void)warpSourceSamples(clock,sourceOrigin,tick,rate);return false; }
+        catch (const std::runtime_error&) { return true; }
+    };
+    check(refuses(origin,-1) && refuses(std::numeric_limits<std::int64_t>::max()-1,2) &&
+              refuses(origin,std::int64_t{1}<<61),
+          "prepared projection still refuses negative ticks, signed overflow and excessive sample distance");
+}
+
 void sourceRelativeHalfFrame() {
+    steppedPreparedWarpProjection();
     struct Case { std::uint32_t rate; std::int64_t bpm,origin,tick,offset; };
     const std::array cases{
         Case{48000,120,233*2*q,46129083,0},
@@ -1269,6 +1397,7 @@ int main(int argc,char** argv) {
         if(setenv("ADI_HOME",home.path().c_str(),1)!=0)throw std::runtime_error("set Warp playback app data");
 #endif
         if(argc==2 && std::string_view(argv[1])=="--long-warp-speed-only")longWarpResponse();
+        else if(argc==2 && std::string_view(argv[1])=="--stepped-prepared-only")steppedPreparedWarpProjection();
         else if(argc==2 && std::string_view(argv[1])=="--redundant-tempo-only")redundantTempoWarpBoundary();
         else if(argc==2 && std::string_view(argv[1])=="--fixed-native-end-only")nativeEndAtHeldHalfFrame();
         else if(argc==2 && std::string_view(argv[1])=="--stepped-native-crop-only")nativeCropAfterIntegralTempoStep();
