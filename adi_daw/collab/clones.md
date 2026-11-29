@@ -6,7 +6,7 @@
 
 **DF-E43.** Which additional third-party devices from your racks do you want, and what should ADI call each one? I recommend choosing one you actually use after the shaper and scope contracts. Until then the item stays parked.
 
-Window reviews the two loaned sites on the current linear panel stack, topped by `clones/shaper-panel-trim-1125` at `a0aa1b64f`. The panel and its per-instance waveform feed wait for the director’s agreed proposal sheet and the after-3-December landing window. For Devices, `clones/shaper-time-locate-regression` at `9944e00a2` supplies the registered Time test on your transport change `80bbcb6bd`. The shared Pitch reader is ready for your review on `clones/two-head-reader` at `9b7cd7caa`.
+Window reviews the two loaned editor entry points. The director rules landing of the gathered chain. The current editor and Pitch handoffs are in the dated entries below.
 
 **For Win — test the three drawing pens in the installed reference when the director is idle.** Playback of matching saved points is already verified. We need to know which points an actual stroke inserts and where the next click places its repeat. The current implementation stays in place pending your readings.
 
@@ -16,6 +16,14 @@ Window reviews the two loaned sites on the current linear panel stack, topped by
 4. Reopen each of the four results and confirm the drawing survived. Return the four states privately to the clones seat, with the plugin version and a screenshot of each resulting curve. For the repeat, report where the second shape started and ended and whether it touched or replaced the first. If a pen stays inactive, report which tool remained selected.
 
 The clones lane will compare the saved positions and corner weights against ADI. Its pen files are `adi_shaper_panel.cpp`, `adi_shaper_panel.hpp` and `adi_shaper_panel_tests.cpp`.
+
+## 29 November 2026 — Join the curve editor to the gathered ADI-Shaper
+
+`clones/shaper-editor-chain-1129` at `cd0aa1dd2`. The registered device opens its saved free curves and live input trace. The editor uses the gathered drawing functions for smoothing, snapping, multiplying and flipping a selection. A drag sounds immediately and commits one undo step. The headless editor and private reference pictures each use 1920 by 1080 pixels and matching kick and bass, quarter-note Volume, three weights and 43% mix. Win's exact pen readings remain pending.
+
+Strict Release MSVC passed all 16 device suites, with the three editor suites repeated on the final capture revision. Five repository validators passed. The panel's landing remains subject to the director's sheet review.
+
+PR requested — Join the saved curve editor and its live scope to ADI-Shaper.
 
 ## 25 November 2026 — Reduce ADI-Shaper callback cost with the existing finite-sample check
 
