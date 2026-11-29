@@ -461,7 +461,8 @@ constexpr std::uint64_t affineReverseSourceBudget = 8192;
 
 bool canRenderReversedAffineR3Prefix(const WarpRenderPlan& plan,std::uint32_t sourceRate,
                                      std::uint16_t channels,std::uint64_t first,std::uint64_t count) noexcept {
-    if (sourceRate != 48000 || plan.outputRate != 48000 || channels != 2 || plan.mode != WarpMode::Complex ||
+    if ((sourceRate != 44100 && sourceRate != 48000) || plan.outputRate != sourceRate ||
+        channels != 2 || plan.mode != WarpMode::Complex ||
         plan.transposeSemis != 0 || plan.formantScale != 1 || plan.sourceFrames <= affineReverseSourceBudget ||
         plan.sourceFrames > maxFrames || plan.sourceFrames%4 != 0 ||
         plan.sourceStart > std::numeric_limits<std::uint64_t>::max()-plan.sourceFrames ||
