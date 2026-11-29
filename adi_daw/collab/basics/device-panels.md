@@ -10,6 +10,19 @@ The full Linux Debug headless run passed **385 of 385** with `ctest -LE performa
 
 The same source built the full ADI app and verification targets on Windows with MSVC Debug `/WX`, JUCE and Pd. [Windows verification](https://github.com/arieladi/Adi/actions/runs/46281994064)
 
+## ADI-Shaper
+
+**PR requested** · `basics/device-panels-chain` · [`a0393141f7`](https://github.com/arieladi/Adi/commit/a0393141f75d135275f69c3f3a6b12b24bab4fd9)
+
+The face shows the active shape over the signal. The opened panel groups all seven stages, three bands and the actual contour point controls. The crossover values are editable in fields.
+
+[Sheet 6](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/collab/window/design/proposals/devices-6.png)
+
+| Agreed sheet | Built panel |
+| --- | --- |
+| ![Approved shaper](device-panels/shaper-sheet.png) | ![Built shaper](device-panels/shaper.png) |
+| ![Approved shaper-opened](device-panels/shaper-opened-sheet.png) | ![Built shaper-opened](device-panels/shaper-opened.png) |
+
 ## Vocoder
 
 **PR requested** · `basics/device-panels-chain` · [`b38ac41a2a`](https://github.com/arieladi/Adi/commit/b38ac41a2a9d19fb2b55131ea520a9f7386bfbb2)
