@@ -911,7 +911,9 @@ private:
     std::shared_ptr<const void> lifetime_ = std::make_shared<const int>(0);
     std::shared_ptr<SessionEndpoint> endpoint_;
     std::vector<std::shared_ptr<SessionRuntimeClient>> runtimeClients_;
-    bool prepareFormat(double sampleRate, std::int32_t maxFrames, bool workerPolicyChanged);
+    bool prepareFormat(double sampleRate, std::int32_t maxFrames, bool workerPolicyChanged,
+                       std::optional<std::int32_t> serialFallback = {});
+    void primeAtTimelineSample(ClipPlayback&, const TimingView&, std::int64_t sample);
     void publishDeviceFormat(double sampleRate, std::int32_t maxFrames) noexcept;
     void publishPreparedDeviceFormat() noexcept;
     std::uint64_t runtimeEpoch_ = 0;
@@ -943,6 +945,19 @@ private:
     bool live_ = false;      ///< a graph is prepared and published for a device
     std::atomic<std::uint64_t> deviceFormatSequence_{0}, deviceFormatRate_{0};
     std::atomic<std::int32_t> deviceFormatFrames_{0};
+    // Quiescent device prepare owns the live Transport until it returns.
+    double installedCursorRate_ = 0.0;
+    struct StoppedRateChange {
+        double originRate;
+        std::int64_t origin;
+        std::uint64_t revision, locateRevision;
+    };
+    std::optional<StoppedRateChange> stoppedRateChange_;
+    struct RejectedRateChange {
+        double requestedRate, cursorRate;
+        std::uint64_t locateRevision;
+    };
+    std::optional<RejectedRateChange> rejectedStoppedRate_;
 };
 
 }  // namespace adi::engine

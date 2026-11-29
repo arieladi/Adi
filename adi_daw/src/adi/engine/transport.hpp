@@ -44,6 +44,9 @@ public:
       return countInTotal_ - countInLeft_;
   }
     void locate(std::int64_t sample) noexcept;
+    /// A device grant changed frame units while the cursor was held.
+    /// This resets sample history without recording an explicit locate.
+    void rebaseStoppedPosition(std::int64_t sample) noexcept;
     void loop(std::int64_t begin, std::int64_t end, bool enabled = true) noexcept;
     /// Driver-only clock projection of the same authored loop. Preserve play
     /// revision and elapsed stream history; shortened bounds can cause a real
@@ -69,10 +72,12 @@ public:
     [[nodiscard]] std::int64_t contiguousFrames(std::int64_t offset, std::int64_t count) const noexcept;
     void advance(std::int32_t frames) noexcept;
     [[nodiscard]] std::uint64_t revision() const noexcept { return revision_; }
+    [[nodiscard]] std::uint64_t lastLocateRevision() const noexcept { return lastLocateRevision_; }
     /// Timeline frames advanced since this run started (play, locate, loop or
     /// the end of a count-in); saturates rather than wrapping.
     [[nodiscard]] std::int64_t streamedFrames() const noexcept { return streamed_; }
 private:
+    void setPosition(std::int64_t sample) noexcept;
     [[nodiscard]] std::int64_t sampleBehind(std::int64_t behind) const noexcept;
     std::int64_t position_ = 0, begin_ = 0, end_ = 0;
     std::uint64_t revision_ = 0;
@@ -81,5 +86,6 @@ private:
     std::int64_t firstWrap_ = -1; ///< stream offset of this run's first wrap
     std::int64_t retimedLeadInWrap_ = -1; ///< first wrap after a newly projected lead-in
     std::int64_t countInTotal_ = 0, countInLeft_ = 0;
+    std::uint64_t lastLocateRevision_ = 0;
 };
 }
