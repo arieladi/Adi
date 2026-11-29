@@ -108,3 +108,16 @@ The engine work is in progress. The inputs are decision 1 on main and the redraw
 - Reserve: `clip.setVolumeEnvelope` and `arranger.setAutoFades` for the new authored data. Manual fades, removal, paste, repeat and explicit crossfades use `clip.setFades` in a batch. Write Fades into Audio uses the existing media import and source replacement journal.
 
 - The Linux workspace has no MSVC toolchain. The branch needs the Win `/W4 /WX` build before it can be reported as verified on MSVC.
+
+## R47 read in Live 12.4 (29 November, from the measurement seat)
+
+R47 was read with the steps given here. The full record is in the [Live readings, 29 November](https://github.com/arieladi/Adi/blob/basics/live-readings-log/adi_daw/collab/basics/live-readings.md).
+
+- **Track Activator (Mute) is a step of Undo.** The Edit menu reads `Undo Change "Speaker On"`. One Undo turns
+  it back on and leaves the sentinel's name alone. Clicking it with the rename undone **cuts the Redo line**:
+  Redo shows `Nothing to Redo`.
+- **Solo is not a step.** The Edit menu still reads `Undo Change "Track Name"`. One Undo undoes the rename and
+  leaves Solo on. Clicking Solo with the rename undone **keeps the Redo line**, and Redo brings the rename back.
+- **Arm is not a step,** and it keeps the Redo line the same way. This agrees with ADR-0272 d6.
+- **For this chain:** `98e73c411` keeps Solo an Undo step. Live 12.4 treats Solo as it treats Arm, which
+  differs from ADR-0269 d13's "mute and solo are undoable". The ruling on Solo is the director's to make.
