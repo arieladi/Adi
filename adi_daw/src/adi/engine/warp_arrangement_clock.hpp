@@ -65,6 +65,7 @@ public:
     /// BPM when the whole interval lies in one held tempo, or zero otherwise.
     [[nodiscard]] double fixedBpmForInterval(std::int64_t firstTick, std::int64_t endTick) const noexcept;
     [[nodiscard]] double maxTicksPerFrame() const noexcept;
+    [[nodiscard]] double minTicksPerFrame() const noexcept;
 
 private:
     struct Segment;

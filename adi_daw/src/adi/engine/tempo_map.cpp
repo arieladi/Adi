@@ -791,4 +791,8 @@ double WarpArrangementClock::maxTicksPerFrame() const noexcept {
     return maximumBpm_ * ticksPerQuarter / (sampleRate_ * 60);
 }
 
+double WarpArrangementClock::minTicksPerFrame() const noexcept {
+    return minimumBpm_ * ticksPerQuarter / (sampleRate_ * 60);
+}
+
 }  // namespace adi::engine
