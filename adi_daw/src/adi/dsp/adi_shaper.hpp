@@ -78,9 +78,14 @@ class AdiShaper {
                  DriveLowRounded = 927, DriveMidRounded, DriveHighRounded,
                  DriveLowPower, DriveMidPower, DriveHighPower,
                  DriveLowFold, DriveMidFold, DriveHighFold,
+                 DetectorInput = 936, WidthKeyLow, WidthKeyMid, WidthKeyHigh,
+                 RestartFirst, RestartLast = RestartFirst + 3 * static_cast<int>(stageSlots) - 1,
                  // The free curves' point pool: two words per point (AdiShaperWaveBank).
                  WaveFirst = AdiShaperWaveBank::firstId - 1, WaveLast = AdiShaperWaveBank::lastId - 1,
                  VolumeLowTrim, VolumeMidTrim, VolumeHighTrim, WidthLowTrim, WidthMidTrim, WidthHighTrim, Count };
+    static constexpr Param restartParam(Stage stage, int band) noexcept {
+        return static_cast<Param>(RestartFirst + 3 * static_cast<int>(stage) + band);
+    }
     using StageRanks = std::array<std::uint8_t, stageSlots>;
     enum class Band { Low, Mid, High };
     static constexpr double trimLimitDb(Stage stage) noexcept { return stage == Stage::Width ? 12.0 : 24.0; }
@@ -159,6 +164,7 @@ class AdiShaper {
             || (id >= PanLowDelayBlend && id <= PanHighDelayBlend)
             || (id >= PanLowTransfer && id <= PanHighGainLaw)
             || (id >= DriveLowRounded && id <= DriveHighFold)
+            || (id >= DetectorInput && id <= RestartLast)
             || (id >= WaveFirst && id <= WidthHighTrim);
     }
     // The free curve of a stage's band: lane 0 is the primary contour, lane 1
@@ -252,7 +258,7 @@ class AdiShaper {
         int type = 0;
         bool hertz = false, active = false, followWidth = false;
         // Restart by note: a synced band counts its cycles from the note's song position.
-        bool notes = false, anchored = false;
+        bool notes = false, audioRestart = false, anchored = false;
         double anchor = 0.0;
         std::array<Gain, 8> heldGains{};
     };
@@ -371,7 +377,10 @@ class AdiShaper {
     };
     void refreshFreeCurves() noexcept;
     void writeWaveWords(const std::array<int, 2 * AdiShaperWaveBank::slots>& words) noexcept;
-    void restartNoteBands() noexcept;
+    enum class RestartSource { Clock, Midi, Audio };
+    void setRestartSource(Stage stage, Band band, RestartSource source) noexcept;
+    void restartBands(RestartSource source) noexcept;
+    bool detectorKey_ = false;
     [[nodiscard]] static double songCycles(const CurveBand& band, double quarterNotes) noexcept;
     std::unique_ptr<FreeCurves> free_;
     bool waveNotes_ = false, notePending_ = false;

@@ -3,6 +3,8 @@
 #include "adi/engine/session.hpp"
 #include "adi/engine/param_ops.hpp"
 #include "adi/ops.hpp"
+#include "adi/blob.hpp"
+#include "adi/history.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include "juce/builtin_host.hpp"
@@ -193,6 +195,170 @@ void reopenedStages(std::unique_ptr<Store>& store, const std::filesystem::path& 
         throw std::runtime_error("restoring the reverse stage order made no audible difference");
 }
 
+// A carrier with a reproducible stereo spectrum keeps the filter/drive order
+// audible and lets the gate test identify the exact first sample of each note.
+class Carrier final : public Node {
+  public:
+    void process(const NodeIo& io) noexcept override {
+        for (int i = 0; i < io.frames; ++i, ++frame_) {
+            io.out[0][io.blockOffset + i] = level(frame_);
+            io.out[1][io.blockOffset + i] = -.5f * level(frame_);
+        }
+    }
+    static float level(int frame) noexcept { return frame % 19 < 10 ? .5f : .25f; }
+  private:
+    int frame_ = 0;
+};
+
+using Settings = std::vector<std::pair<int, double>>;
+
+void saveSettings(Store& store, const Settings& settings) {
+    Session writer;
+    if (!writer.load(store, device::withBuiltinDevices(), {})) throw std::runtime_error(writer.error());
+    ParamOps capture;
+    if (capture.attachSession(writer) != 1) throw std::runtime_error("cannot attach the registered shaper");
+    auto* instance = writer.instanceFor(1);
+    for (const auto& [id, value] : settings)
+        if (!instance->setParam(std::to_string(id), device::ParamValue::fromNormalized(value)))
+            throw std::runtime_error("cannot program shaper parameter " + std::to_string(id));
+    std::vector<OpRequest> requests;
+    if (!capture.snapshot(1, 1000, requests)) throw std::runtime_error("expected a changed shaper state");
+    const auto saved = OpJournal(store).commit(requests);
+    if (!saved.ok) throw std::runtime_error(saved.error);
+}
+
+std::array<std::vector<float>, 2> captureProject(Store& store, int frames, int blockSize) {
+    Carrier carrier;
+    Session reader;
+    reader.graph().setFadeFrames(0);
+    reader.setSourcesFor([&](std::int64_t track) {
+        return track == 1 ? std::vector<Node*>{&carrier} : std::vector<Node*>{};
+    });
+    SessionSpec spec;
+    spec.sampleRate = sampleRate;
+    spec.maxFrames = blockSize;
+    if (!reader.load(store, device::withBuiltinDevices(), spec)) throw std::runtime_error(reader.error());
+    reader.transport().play();
+    std::array<std::vector<float>, 2> result;
+    for (auto& lane : result) lane.resize(static_cast<std::size_t>(frames));
+    for (int start = 0; start < frames;) {
+        float* output[]{result[0].data() + start, result[1].data() + start};
+        AudioIo io;
+        io.out = output;
+        io.numOut = 2;
+        io.frames = std::min(blockSize, frames - start);
+        io.streamTimeSamples = start;
+        reader.process(io);
+        start += io.frames;
+    }
+    return result;
+}
+
+void clipGateAndOrder(const std::filesystem::path& file) {
+    StoreError error{};
+    auto store = Store::createEmpty(file, error);
+    if (!store) throw std::runtime_error(toString(error));
+    auto& db = store->db();
+    db.exec("UPDATE project SET sample_rate=48000;"
+            "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'midi','Signal',0),(9,'master','Main',1);"
+            "INSERT INTO mixer_strip(track_id) VALUES(1),(9);"
+            "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'internal','org.adidaw.builtin.adi-shaper','ADI-Shaper','effect');"
+            "INSERT INTO device_chains(id,track_id) VALUES(1,1);"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'ADI-Shaper');"
+            "DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0)");
+    constexpr std::array starts{137, 3137, 6137};
+    for (int clip = 0; clip < 3; ++clip) {
+        SQLite::Statement insert(db, "INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks) "
+                                     "VALUES(?,1,'midi',0,?,?)");
+        insert.bind(1, clip + 1);
+        insert.bind(2, static_cast<std::int64_t>(clip) * textproj::kPPQ / 8);
+        insert.bind(3, textproj::kPPQ / 8);
+        insert.exec();
+        NoteRecord note{};
+        note.note_id = static_cast<std::uint64_t>(clip + 1);
+        note.start_ticks = std::llround(137. * textproj::kPPQ / 24000.);
+        note.dur_ticks = textproj::kPPQ / 64;
+        note.key = static_cast<std::uint8_t>(60 + clip);
+        note.vel_on = 100;
+        note.probability = 10000;
+        const std::array notes{note};
+        if (!store->putEventStream(clip + 1, "notes", writeStream<NoteRecord>(FourCC::Notes, notes)))
+            throw std::runtime_error("could not save a clip's notes");
+    }
+
+    // A linear rise and fall over one eighth. At 48 kHz the complete cycle
+    // takes exactly 16,000 frames at 90 BPM and 11,250 at 128 BPM.
+    Settings pump{{20, 1. / 3.}, {22, 1.}};
+    for (int vertex = 0; vertex < 8; ++vertex)
+        pump.emplace_back(23 + vertex, 1. - std::abs(1. - vertex / 4.));
+    saveSettings(*store, pump);
+    for (const int tempo : {90, 128}) {
+        db.exec("UPDATE tempo_map SET bpm=" + std::to_string(tempo));
+        const int period = sampleRate * 30 / tempo;
+        for (const int blockSize : {256, 2048}) {
+            const auto signal = captureProject(*store, 2 * period, blockSize);
+            for (int frame = 0; frame < 2 * period; ++frame) {
+                const double gain = 1. - std::abs(1. - 2. * (frame % period) / period);
+                const double expected = Carrier::level(frame) * gain;
+                const auto index = static_cast<std::size_t>(frame);
+                if (std::abs(signal[0][index] - expected) > 2.e-5 ||
+                    std::abs(signal[1][index] + .5 * expected) > 2.e-5)
+                    throw std::runtime_error("eighth-note pump at " + std::to_string(tempo) +
+                        " BPM diverged at frame " + std::to_string(frame));
+            }
+        }
+    }
+    db.exec("UPDATE tempo_map SET bpm=120");
+
+    using Bank = dsp::AdiShaperWaveBank;
+    const int curve = dsp::AdiShaper::waveCurve(dsp::AdiShaper::Stage::Volume, dsp::AdiShaper::Band::Mid);
+    const std::array points{Bank::Point{0, 1, 0, Bank::Shape::Hold}, Bank::Point{.5f, 0, 0, Bank::Shape::Hold}};
+    Settings gate{{20, 0.}, {755, 1.}, {942, 1.}};
+    for (std::size_t index = 0; index < points.size(); ++index) {
+        const int addressId = Bank::firstId + 2 * static_cast<int>(index);
+        gate.emplace_back(addressId, static_cast<double>(Bank::address(curve, points[index])) / Bank::wordMax);
+        gate.emplace_back(addressId + 1, static_cast<double>(Bank::value(points[index])) / Bank::wordMax);
+    }
+    saveSettings(*store, gate);
+    store.reset();
+    store = Store::open(file, error);
+    if (!store) throw std::runtime_error(toString(error));
+    for (int blockSize : {256, 2048}) {
+        const auto heard = captureProject(*store, 7000, blockSize);
+        for (int frame = 0; frame < 7000; ++frame) {
+            const bool open = std::any_of(starts.begin(), starts.end(), [frame](int onset) {
+                return frame >= onset && frame < onset + 376;
+            });
+            for (std::size_t channel = 0; channel < heard.size(); ++channel) {
+                const float wanted = open ? Carrier::level(frame) * (channel == 0 ? 1.f : -.5f) : 0.f;
+                if (std::abs(heard[channel][static_cast<std::size_t>(frame)] - wanted) > 1.e-6f)
+                    throw std::runtime_error("reopened MIDI clip gate at frame " + std::to_string(frame) +
+                        " block " + std::to_string(blockSize) + " got " +
+                        std::to_string(heard[channel][static_cast<std::size_t>(frame)]) + " expected " + std::to_string(wanted));
+            }
+        }
+    }
+    // Clear the gate for the serial-order witness. Save the two ranks with
+    // the effect so undoing the next, single journal edit restores that order.
+    Settings serial{{755, 0.}, {2049, 0.}, {2051, 0.}, {134, 1.}, {287, 1.}, {309, .5}};
+    for (int i = 0; i < 8; ++i) {
+        serial.emplace_back(170 + i, .45);
+        serial.emplace_back(315 + i, .85);
+    }
+    saveSettings(*store, serial);
+    const auto forward = captureProject(*store, 8192, 256);
+    OpRequest move;
+    move.opType = "device.setParam";
+    move.payload = {{"dev", 1}, {"param", "721"}, {"norm", 0.}, {"real", 0.}};
+    const auto moved = OpJournal(*store).commit(move);
+    if (!moved.ok) throw std::runtime_error(moved.error);
+    const auto reverse = captureProject(*store, 8192, 256);
+    if (forward == reverse) throw std::runtime_error("Drive before Filter must change the rendered signal");
+    const auto undone = History(*store).undo();
+    if (!undone.ok || captureProject(*store, 8192, 256) != forward)
+        throw std::runtime_error("one journal undo must restore the Filter-Drive render sample for sample");
+}
+
 } // namespace
 
 int main() {
@@ -218,6 +384,7 @@ int main() {
         for (const int size : {256, 2048}) {
             for (const bool compensate : {true, false}) render(*store, size, compensate);
         }
+        clipGateAndOrder(temp.path() / "clips.adi");
         reopenedStages(store, temp.path() / "gate.adi");
         std::puts("ADI-Shaper Session beat gate passed at both block sizes with compensation on and off.");
         return 0;

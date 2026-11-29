@@ -71,6 +71,9 @@ public:
     engine::EventFlow eventFlow()const noexcept override{
         return info_.instrument?engine::EventFlow::Consume:engine::EventFlow::Through;
     }
+    std::int32_t sidechainInputChannels() const noexcept override {
+        return std::max(0, info_.inputs - 2);
+    }
     bool wantsDeviceTransport()const noexcept override{return info_.usesTransportPosition;}
     dsp::AdiShaperScope* shaperScope() noexcept override { return native_->shaperScope(); }
     std::uint64_t shaperParameterRevision() const noexcept override {

@@ -86,8 +86,14 @@ void AdiShaperAudioTrigger::detector(int profile, bool smoothing) noexcept {
     timing();
 }
 
+void AdiShaperAudioTrigger::useStageDetector(bool enabled) noexcept {
+    if (stageDetector_ == enabled) return;
+    stageDetector_ = enabled;
+    timing();
+}
+
 void AdiShaperAudioTrigger::timing() noexcept {
-    bool audioActive = false;
+    bool audioActive = stageDetector_;
     notesActive_ = false;
     for (std::size_t i = 0; i < modes_.size(); ++i) {
         if (modes_[i] == Sync) continue;
@@ -110,8 +116,8 @@ void AdiShaperAudioTrigger::level() noexcept {
     onsetLevel_ = detail_ > 0 ? std::max({threshold_, .1f, .05f / detail_}) : std::numeric_limits<float>::infinity();
 }
 
-bool AdiShaperAudioTrigger::tick(float& left, float& right) noexcept {
-    const float amplitude = std::max(std::abs(left), std::abs(right));
+bool AdiShaperAudioTrigger::tick(float& left, float& right, float detectLeft, float detectRight) noexcept {
+    const float amplitude = std::max(std::abs(detectLeft), std::abs(detectRight));
     const float previous = peak_;
     peak_ = std::max(amplitude, release_ * peak_);
     if (hold_ > 0) --hold_;

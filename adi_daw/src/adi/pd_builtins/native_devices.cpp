@@ -39,6 +39,7 @@ extern "C" {
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 namespace adi::device {
@@ -277,10 +278,33 @@ template <class Core> class NativeDevice final : public NativePdDevice {
         if constexpr (requires { core_.tempo(bpm); }) core_.tempo(static_cast<float>(bpm));
     }
     bool usesTransportPosition() const noexcept override { return position_ != nullptr; }
+    bool usesTypedMidi() const noexcept override { return std::is_same_v<Core, dsp::AdiShaper>; }
     void midi(const engine::MpeOut& message) noexcept override { midiMessage(core_, message); }
     void process(const engine::NodeIo& io, const PdTransport* fallback) noexcept override {
         if (io.frames <= 0 || io.blockOffset < 0 || capacity_ == 0) return;
         if (position_) position_(core_, io, fallback);
+        if constexpr (std::is_same_v<Core, dsp::AdiShaper>) {
+            // Notes carry offsets in the original host block, including when
+            // automation has already split it. Sync the transport once above.
+            auto piece = io;
+            const auto end = io.blockOffset + io.frames;
+            for (const auto& event : io.events) {
+                if (event.type != engine::EventType::NoteOn || event.dim > 127 ||
+                    !std::isfinite(event.value) || event.value <= 0 || event.frame >= end) continue;
+                const auto frame = std::max(piece.blockOffset, event.frame);
+                piece.frames = frame - piece.blockOffset;
+                if (piece.frames) processAudio(piece);
+                piece.blockOffset = frame;
+                core_.noteOn(event.dim, static_cast<int>(std::max(1L, std::lround(std::min(event.value, 1.) * 127.))));
+            }
+            piece.frames = end - piece.blockOffset;
+            if (piece.frames) processAudio(piece);
+        } else {
+            processAudio(io);
+        }
+    }
+  private:
+    void processAudio(const engine::NodeIo& io) noexcept {
         const auto frames = static_cast<std::size_t>(io.frames);
         const auto offset = static_cast<std::size_t>(io.blockOffset);
         const int channels = std::max(0, io.channels);
@@ -301,7 +325,10 @@ template <class Core> class NativeDevice final : public NativePdDevice {
                 if (source) std::copy_n(source + offset + done, count, target);
                 else std::fill_n(target, count, 0.0f);
             }
-            if constexpr (requires { core_.process(buffers_[0].data(), buffers_[1].data(),
+            if constexpr (std::is_same_v<Core, dsp::AdiShaper>) {
+                core_.process(buffers_[0].data(), buffers_[1].data(), buffers_[4].data(), buffers_[5].data(),
+                              count, {buffers_[2].data(), buffers_[3].data()});
+            } else if constexpr (requires { core_.process(buffers_[0].data(), buffers_[1].data(),
                                                    buffers_[4].data(), buffers_[5].data(),
                                                    count, buffers_[2].data(), buffers_[3].data()); }) {
                 core_.process(buffers_[0].data(), buffers_[1].data(), buffers_[4].data(),
@@ -494,6 +521,7 @@ std::unique_ptr<NativePdDevice> makeNativePdDevice(std::string_view patchText, i
         // Instruments: no audio in (DEV-21).
         if (sameCanvas(patchText, canonical::oneShot)) return createOneShot(patchText);
     } else if (inChannels == 4) {
+        if (sameCanvas(patchText, canonical::adiShaper)) return create<dsp::AdiShaper>(patchText, 4, syncShaper);
         if (sameCanvas(patchText, canonical::autoFilter)) return create<dsp::AutoFilter>(patchText, 4);
         if (sameCanvas(patchText, canonical::multibandDynamics))
             return create<dsp::MultibandDynamics>(patchText, 4);
