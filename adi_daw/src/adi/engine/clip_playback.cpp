@@ -2938,10 +2938,10 @@ ClipPlayback::Readiness ClipPlayback::readiness(ReadinessScope scope) const {
             // A cold 96 kHz reverse Tones start can reach another slot
             // before its worker finishes. At an exact block-end wrap, use
             // the actual loop head instead of its physical neighbor.
-            const bool canLeaseTonesHead = !delayedOnly && clip->rate == 96000 &&
-                clip->reversedUnityR3 == audio::WarpMode::Tones && clip->playbackDelay == 0 &&
-                required.front() >= 0 && required[1] < 0;
-            if (canLeaseTonesHead && clip->loopLength == 0) {
+            const bool canLeaseTonesHead = clip->rate == 96000 &&
+                clip->reversedUnityR3 == audio::WarpMode::Tones && required.front() >= 0 && required[1] < 0;
+            const bool coldTonesStart = canLeaseTonesHead && !delayedOnly && clip->playbackDelay == 0;
+            if (coldTonesStart && clip->loopLength == 0) {
                 if (!target.looping()) {
                     const auto requested=clip->wanted(target,frames);
                     if (requested[1] == required.front()+1) required[1]=requested[1];
@@ -2954,7 +2954,7 @@ ClipPlayback::Readiness ClipPlayback::readiness(ReadinessScope scope) const {
                         if (std::find(requested.begin(),requested.end(),head)!=requested.end()) required[1]=head;
                     }
                 }
-            } else if (canLeaseTonesHead && clip->loopLength > 0 && !target.looping() &&
+            } else if (coldTonesStart && clip->loopLength > 0 && !target.looping() &&
                 clip->sourceAt(target.sampleAt(frames-1)) == clip->loopBegin+clip->loopLength-1 &&
                 clip->sourceAt(target.sampleAt(frames)) == clip->loopBegin) {
                 // The clip source clock also fences the visible Trim End.
@@ -2965,13 +2965,18 @@ ClipPlayback::Readiness ClipPlayback::readiness(ReadinessScope scope) const {
                     if (!complete) { releaseAll(); return false; }
                     if (std::find(requested.begin(),requested.end(),head)!=requested.end()) required[1]=head;
                 }
-            } else if (canLeaseTonesHead && clip->loopLength > 0 && target.looping()) {
-                const auto lastTime = target.sampleAt(frames-1);
-                const auto nextTime = target.sampleAt(frames);
+            } else if ((coldTonesStart && clip->loopLength > 0 && target.looping()) ||
+                       (canLeaseTonesHead && delayedOnly && clip->playbackDelay > 0 &&
+                        delayLeadIn(target,clip->playbackDelay) < frames)) {
+                // A tempo adoption sees the running delay history. The
+                // unshifted driver may already be past this audible wrap.
+                const auto lastTime = playbackSample(target,frames-1,clip->playbackDelay);
+                const auto nextTime = playbackSample(target,frames,clip->playbackDelay);
                 const auto nextSource = clip->sourceAt(nextTime);
                 if (nextSource >= 0) {
-                    const bool transportWrap = lastTime == target.loopEnd()-1 && nextTime == target.loopBegin();
-                    const bool clipWrap = nextSource == clip->loopBegin &&
+                    const bool transportWrap = target.looping() &&
+                        lastTime == target.loopEnd()-1 && nextTime == target.loopBegin();
+                    const bool clipWrap = clip->loopLength > 0 && nextSource == clip->loopBegin &&
                         clip->sourceAt(lastTime) == clip->loopBegin+clip->loopLength-1;
                     if (transportWrap || clipWrap) {
                         // At a tie the actual transport sample chooses the
