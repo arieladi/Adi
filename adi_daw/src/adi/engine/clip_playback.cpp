@@ -71,6 +71,11 @@ constexpr std::size_t slots = 8;
 constexpr std::size_t nativeLoopSlots = 10;
 constexpr std::size_t nativeLoopCacheBudget = 2*1024*1024;
 using RequestedPages = std::array<std::int64_t,nativeLoopSlots>;
+// Absolute Arrangement time is bounded to 2^50 frames, so neither raw
+// nor normal Arrangement page numbers reach this generation-local key.
+constexpr auto nativeOutputPage = std::numeric_limits<std::int64_t>::max();
+constexpr auto nativeOutputFrames = std::int64_t{4096};
+constexpr auto nativeOutputRawPages = std::uint64_t{16};
 static_assert(std::atomic<std::int64_t>::is_always_lock_free);
 static_assert(std::atomic<bool>::is_always_lock_free);
 // Clip and sample arithmetic is checked off-thread; leave generous headroom
@@ -152,10 +157,21 @@ struct WavSource {
     WavSource(const fs::path& path, CheckRevision) : file(path, false), wav(file.path, parsedRevision) {}
     [[nodiscard]] bool currentRetryBacking() {
         if (!parsedRevision) return false;
+        const std::unique_lock lock(mutex,std::try_to_lock);
+        return lock.owns_lock() && matchesParsedRevision();
+    }
+    // These observations share the WAV cursor lock with the worker read.
+    [[nodiscard]] bool matchesParsedRevision() noexcept {
+        if (!parsedRevision) return false;
         std::error_code error;
-        const std::unique_lock lock(mutex, std::try_to_lock);
-        return lock.owns_lock() && wav.revision(error) == parsedRevision &&
-            media::readFileRevision(file.path, error) == parsedRevision && wav.revision(error) == parsedRevision;
+        return wav.revision(error)==parsedRevision && media::readFileRevision(file.path,error)==parsedRevision &&
+            wav.revision(error)==parsedRevision;
+    }
+    [[nodiscard]] bool readNativeOutput(std::uint64_t first,float* out,std::uint32_t count) {
+        const std::lock_guard lock(mutex);
+        if (!matchesParsedRevision()) return false;
+        wav.seek(first);
+        return wav.read(out,count)==count && matchesParsedRevision();
     }
     void read(std::uint64_t first, float* out, std::uint32_t count) {
         // Page workers can read different offsets from this file. Seek and
@@ -167,9 +183,11 @@ struct WavSource {
 };
 struct SourceReaders {
     std::weak_ptr<WavSource> native;
+    std::weak_ptr<WavSource> checkedNative;
     std::weak_ptr<WavSource> decoded;
     std::optional<audio::PcmStreamInfo> compressedInfo;
     bool refusedNative = false;
+    bool refusedCheckedNative = false;
 };
 struct WarpSource {
     // The task retains the prepared file. Close the shared WAV reader before
@@ -196,6 +214,10 @@ struct ReversedAffineR3Aperture {
     std::int64_t first, count, successorPage;
     // Worker-owned and fixed for this clip generation once rendered.
     std::vector<float> sharedPcm;
+};
+struct NativeOutputAperture {
+    std::int64_t first;
+    std::int64_t end;
 };
 struct Clip {
     std::int64_t clipId = 0, mediaId = 0;
@@ -242,6 +264,10 @@ struct Clip {
     // or supersedes it. No callback allocation or shared ownership operation.
     std::span<Page*> admitted{ordinaryCache.admitted};
     bool planSparseSegments = false; // audio consumer only
+    // Set once before publication. The paired source is the same parsed
+    // native WAV and the processor is the placement clock of this generation.
+    std::optional<NativeOutputAperture> nativeOutput;
+    std::atomic<bool> nativeOutputUnavailable{false};
     std::span<std::atomic<std::int64_t>> requests{ordinaryCache.requests};
     std::atomic<std::uint32_t> requestSeq{0}, underruns{0}, errors{0};
     std::atomic<bool> invalidWarpRate{false};
@@ -316,25 +342,30 @@ struct Clip {
     [[nodiscard]] bool needsCompleteNativeWindows() const noexcept {
         return pageCapacity()>slots || sparseNativePagePlan();
     }
+    [[nodiscard]] bool canUseNativeOutput() const noexcept {
+        return nativeOutput && !nativeOutputUnavailable.load(std::memory_order_acquire);
+    }
     RequestedPages wanted(const Transport& t, std::int32_t frames,bool lookAhead=true,
-                          bool* completeWindow=nullptr) const noexcept {
+                          bool* completeWindow=nullptr,bool allowNativeOutput=true,
+                          bool* unavailableOutput=nullptr) const noexcept {
         RequestedPages out; out.fill(-1);
         if (completeWindow) *completeWindow = true;
+        if (unavailableOutput) *unavailableOutput = false;
         if (monitorInputOnly || !t.playing()) return out;
         std::size_t used = 0;
-        bool complete = true, mandatory = true;
+        bool complete = true, rawOverflow = false, mandatory = true;
         const auto sourceEnd = pageSourceEnd();
         const bool sparse = sparseNativePagePlan();
         const auto capacity=pageCapacity();
         auto pageLimit=capacity;
         auto sourceRange = [&](std::int64_t from, std::int64_t count) {
             // sourceAt never reads at or past the effective source End.
-            if(!complete || from<0 || from>=sourceEnd || count<=0) return;
+            if(!complete || rawOverflow || from<0 || from>=sourceEnd || count<=0) return;
             const auto last=std::min(sourceEnd,from+count)-1;
             for(auto p=from/pageFrames;p<=last/pageFrames;++p) {
                 if (used==pageLimit && (!mandatory || !sparse)) break;
                 if (std::find(out.data(),out.data()+used,p)!=out.data()+used) continue;
-                if (used==pageLimit) { complete=false; break; }
+                if (used==pageLimit) { rawOverflow=true; break; }
                 out[used++]=p;
             }
         };
@@ -380,9 +411,17 @@ struct Clip {
         // Mandatory current-block pages first, then two scaled pages: at least
         // 16384/48000 seconds of lead at every session rate.
         horizon(frames);
-        if (!complete) {
-            if (completeWindow) *completeWindow = false;
+        if (!complete || rawOverflow) {
             out.fill(-1);
+            // A known raw capacity excess can use the immutable output
+            // aperture. An unproved source range cannot select it.
+            if (complete && rawOverflow && allowNativeOutput && canUseNativeOutput())
+                out.front()=nativeOutputPage;
+            else {
+                if (completeWindow) *completeWindow = false;
+                if (unavailableOutput && complete && rawOverflow && allowNativeOutput && nativeOutput)
+                    *unavailableOutput=nativeOutputUnavailable.load(std::memory_order_acquire);
+            }
             return out;
         }
         mandatory = false;
@@ -422,6 +461,13 @@ struct Clip {
     }
     void release(Page* page) noexcept {
         if(std::find(admitted.begin(),admitted.end(),page)==admitted.end())page->state.store(2,std::memory_order_release);
+    }
+    [[nodiscard]] Page* leasedNativeOutput() const noexcept {
+        if (nativeOutput)
+            for (auto* page : admitted)
+                if (page && page->number.load(std::memory_order_relaxed)==nativeOutputPage)
+                    return page;
+        return nullptr;
     }
     Page* acquire(std::int64_t number) noexcept {
         for(auto* page:admitted)if(page && page->number.load(std::memory_order_relaxed)==number)return page;
@@ -539,8 +585,33 @@ struct Clip {
         }
     }
 
+    void fillNativeOutput(Page& p) {
+        // Temporary source storage belongs to the existing page worker.
+        // Its release does not wait for the callback to return this slot.
+        const auto rawFrames=static_cast<std::uint32_t>(sourceLength);
+        std::vector<float> pcm(static_cast<std::size_t>(rawFrames)*channels);
+        if (!reader->readNativeOutput(sourceStart,pcm.data(),rawFrames))
+            throw std::runtime_error("native output source revision changed");
+        struct Source {
+            const float* samples;
+            std::uint32_t frames;
+            std::uint16_t channels;
+        } source{pcm.data(),rawFrames,channels};
+        const audio::WarpStreamInput input{&source,[](void* context,std::int64_t frame,std::uint16_t channel) noexcept {
+            const auto& raw=*static_cast<Source*>(context);
+            if (frame<0 || frame>=raw.frames || channel>=raw.channels) return 0.0f;
+            return raw.samples[static_cast<std::size_t>(frame)*raw.channels+channel];
+        }};
+        WarpClipPlayer::RenderCursor cursor;
+        for (auto frame=nativeOutput->first;frame<nativeOutput->end;++frame) {
+            auto* dst=p.data.get()+static_cast<std::size_t>(frame-nativeOutput->first)*channels;
+            if (!streamingWarp->renderFrame(cursor,frame,input,{dst,channels}))
+                throw std::runtime_error("native output aperture rendering failed");
+        }
+        p.number=nativeOutputPage;
+    }
+
     void fill(Page& p, std::int64_t number) {
-        const auto first=number*pageFrames;
         const auto sampleCount=static_cast<std::size_t>(pageFrames)*channels;
         if(!p.data) {
             p.data=std::make_unique<float[]>(sampleCount);
@@ -548,6 +619,11 @@ struct Clip {
         } else {
             std::fill_n(p.data.get(),sampleCount,0.0f);
         }
+        if (number==nativeOutputPage) {
+            fillNativeOutput(p);
+            return;
+        }
+        const auto first=number*pageFrames;
         const auto count=std::min(pageFrames,pageSourceEnd()-first);
         if (reversedAffineR3 || reversedUnityR3) {
             const audio::WarpPcmReader source{this,[](void* context,std::uint64_t frame,float* output,
@@ -723,7 +799,8 @@ struct Clip {
         releaseAfter={};
         bool worked=false;
         for(const auto number:w) {
-            if(number<0) continue;
+            if(number<0 || (number==nativeOutputPage && nativeOutputUnavailable.load(std::memory_order_acquire)))
+                continue;
             bool found=false;
             for(auto& p:pages) {
                 const int state=p.state.load(std::memory_order_acquire);
@@ -754,7 +831,17 @@ struct Clip {
                 }
                 try { fill(p,number); }
                 catch(const PrefixPending&) { p.number=-1;p.state.store(0,std::memory_order_release);break; }
-                catch(...) { failed=true;errors.fetch_add(1,std::memory_order_relaxed); p.number=-1; }
+                catch(...) {
+                    p.number=-1;
+                    if (number==nativeOutputPage) {
+                        // The raw reader remains usable when only the optional
+                        // output aperture could not be allocated or certified.
+                        nativeOutputUnavailable.store(true,std::memory_order_release);
+                    } else {
+                        failed=true;
+                        errors.fetch_add(1,std::memory_order_relaxed);
+                    }
+                }
                 p.state.store(p.number>=0?2:0,std::memory_order_release);
                 if(interleave)return true;
                 worked=true; break;
@@ -844,35 +931,45 @@ public:
         // Raw indices avoid MSVC Debug vector-iterator ownership locks.
         for(std::size_t clipIndex=0;clipIndex<clips.size();++clipIndex) {
             auto* clip=clips[clipIndex];
+            auto* nativeOutput=clip->leasedNativeOutput();
             if(io.blockOffset==0){
                 bool complete;
-                const auto required=clip->wanted(transport,maxFrames,false,&complete);
-                clip->planSparseSegments = !complete;
-                if (complete) {
+                const auto required=clip->wanted(transport,maxFrames,false,&complete,false);
+                clip->planSparseSegments = !complete || nativeOutput;
+                if (complete && !nativeOutput) {
                     clip->trimAdmission(required);
                     clip->request(clip->wanted(transport,maxFrames));
                     for(const auto number:required)if(number>=0)(void)clip->reserve(number);
                 }
             }
-            if (clip->planSparseSegments) {
-                // A larger configured grant can fail while this physical segment fits.
-                // Keep the explicitly admitted block leases across its segments.
+            bool useNativeOutput=nativeOutput;
+            if (clip->planSparseSegments && !nativeOutput) {
+                // A larger grant can fail while this physical segment fits.
                 auto segment=transport;
                 segment.advance(io.blockOffset);
-                bool complete;
-                const auto required=clip->wanted(segment,io.frames,false,&complete);
-                if (!complete) continue;
-                bool resident=true;
-                for (const auto number:required) if (number>=0 && !clip->reserve(number)) resident=false;
-                if (!resident) {
+                bool complete,unavailable;
+                const auto required=clip->wanted(segment,io.frames,false,&complete,true,&unavailable);
+                if (!complete && !unavailable) continue;
+                useNativeOutput=unavailable || required.front()==nativeOutputPage;
+                if (useNativeOutput && !unavailable) {
                     clip->trimAdmission(required);
-                    clip->request(clip->wanted(segment,io.frames));
-                    for (const auto number:required) if (number>=0) (void)clip->reserve(number);
+                    clip->request(required);
+                    nativeOutput=clip->acquire(nativeOutputPage);
+                } else if (!useNativeOutput) {
+                    bool resident=true;
+                    for (const auto number:required) if (number>=0 && !clip->reserve(number)) resident=false;
+                    if (!resident) {
+                        clip->trimAdmission(required);
+                        clip->request(clip->wanted(segment,io.frames));
+                        for (const auto number:required) if (number>=0) (void)clip->reserve(number);
+                    }
                 }
             }
             if(clip->warpPending() ||
-               (!intersects(*clip, firstSample, firstFrames) && !intersects(*clip, wrappedSample, wrappedFrames)))
+               (!intersects(*clip, firstSample, firstFrames) && !intersects(*clip, wrappedSample, wrappedFrames))) {
+                if (nativeOutput) clip->release(nativeOutput);
                 continue;
+            }
             Page* page=nullptr; std::int64_t number=-1; std::uint32_t missing=0;
             Clip::StreamReader streamReader{*clip};
             const auto streamInput=streamReader.input();
@@ -881,7 +978,11 @@ public:
             for(std::int32_t i=offset-io.blockOffset;i<io.frames;++i) {
                 const auto time=playbackSample(transport,io.blockOffset+i,playbackDelay);
                 const float* sample = nullptr;
-                if (clip->streamingWarp) {
+                if (useNativeOutput) {
+                    if (time < clip->nativeOutput->first || time >= clip->nativeOutput->end) continue;
+                    if (!nativeOutput) { ++missing; continue; }
+                    sample=nativeOutput->data.get()+static_cast<std::size_t>(time-clip->nativeOutput->first)*clip->channels;
+                } else if (clip->streamingWarp) {
                     if (time < clip->start || time >= clip->end) continue;
                     streamReader.missing = false;
                     if (!clip->streamingWarp->renderFrame(warpCursor,time,streamInput,
@@ -916,6 +1017,7 @@ public:
                 }
             }
             if(page) clip->release(page);
+            if(nativeOutput) clip->release(nativeOutput);
             if(missing) clip->underruns.fetch_add(missing,std::memory_order_relaxed);
         }
         if(sum) for(std::int32_t c=0;c<io.channels;++c) for(std::int32_t i=0;i<io.frames;++i)
@@ -1046,17 +1148,32 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             // Reuse the open stream for each source within this generation.
             // Plain compressed clips consume progressive prefixes. For Warp,
             // gather only dimensions here and let its worker decode/render.
+            clip->pageFrames=static_cast<std::int64_t>(std::ceil(8192.0*rate/48000.0));
+            const bool checkNativeOutputBacking=!impl_->synchronousReads && nativeWarp &&
+                row.loopEnabled && row.timeBase==0 && !a->reverse &&
+                *warpMode!=audio::WarpMode::RePitch && rate<=48000 &&
+                warpClock.constantFramesPerTick()==0 &&
+                a->srcLenFrames>static_cast<std::int64_t>(slots)*clip->pageFrames &&
+                a->srcLenFrames<=static_cast<std::int64_t>(nativeOutputRawPages)*clip->pageFrames;
             auto& opened = readers[clip->path];
             std::optional<std::uint64_t> sourceFrames;
-            clip->reader = opened.native.lock();
-            if (!clip->reader && !opened.refusedNative) {
+            const bool checkRetryBacking=backing == Backing::CheckRetry;
+            const bool checkBacking=checkRetryBacking || checkNativeOutputBacking;
+            auto& nativeBacking=checkBacking ? opened.checkedNative : opened.native;
+            auto& refusedBacking=checkBacking ? opened.refusedCheckedNative : opened.refusedNative;
+            clip->reader=nativeBacking.lock();
+            if (!clip->reader && !checkBacking) clip->reader=opened.checkedNative.lock();
+            if (!clip->reader && !refusedBacking) {
                 try {
-                    clip->reader = backing == Backing::CheckRetry
-                        ? std::make_shared<WavSource>(clip->path, WavSource::CheckRevision{})
-                        : std::make_shared<WavSource>(clip->path);
-                    opened.native = clip->reader;
-                } catch (const std::exception&) { opened.refusedNative = true; }
+                    clip->reader=checkBacking ? std::make_shared<WavSource>(clip->path,WavSource::CheckRevision{})
+                                             : std::make_shared<WavSource>(clip->path);
+                    nativeBacking=clip->reader;
+                } catch (const std::exception&) { refusedBacking=true; }
             }
+            // A failed optional checked reopen does not invalidate an
+            // existing ordinary reader. A retry still requires its stamp.
+            if (!clip->reader && checkNativeOutputBacking && !checkRetryBacking)
+                clip->reader=opened.native.lock();
             if (!clip->reader) {
                 std::error_code inspectError;
                 if (!fs::exists(clip->path, inspectError) && !inspectError)
@@ -1096,7 +1213,6 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             if(clip->channels>64 || clip->sourceRate<1 || clip->sourceRate>768000)throw std::runtime_error("source format outside supported bounds");
             if(a->srcStartFrames<0 || a->srcLenFrames<=0)
                 throw std::runtime_error("source window outside audio");
-            clip->pageFrames=static_cast<std::int64_t>(std::ceil(8192.0*rate/48000.0));
             clip->sourceStart=static_cast<std::uint64_t>(a->srcStartFrames); clip->sourceLength=static_cast<std::uint64_t>(a->srcLenFrames);
             if(sourceFrames && (clip->sourceStart>*sourceFrames || clip->sourceLength>*sourceFrames-clip->sourceStart))
                 throw std::runtime_error("source window outside audio");
@@ -1460,7 +1576,15 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
             if(track==impl_->tracks.end()) { impl_->tracks.push_back(std::make_unique<TrackSource>(transport,maxFrames,channels,row.trackId)); track=impl_->tracks.end()-1; }
             if (clip->r3Warp)
                 (*track)->playbackDelay=std::max((*track)->playbackDelay,clip->r3Warp->latencySamples());
-            if (nativeLoopCacheEligible) clip->allocateNativeLoopCache(nativeLoopCacheRemaining);
+            if (nativeLoopCacheEligible) {
+                clip->allocateNativeLoopCache(nativeLoopCacheRemaining);
+                const auto rawPages=1+(clip->sourceLength-1)/static_cast<std::uint64_t>(clip->pageFrames);
+                const auto visible=clip->end-clip->start;
+                if (!impl_->synchronousReads && clip->reader->parsedRevision &&
+                    rawPages>clip->pageCapacity() && rawPages<=nativeOutputRawPages &&
+                    visible>0 && visible<=std::min(clip->pageFrames,nativeOutputFrames))
+                    clip->nativeOutput=NativeOutputAperture{clip->start,clip->end};
+            }
             (*track)->clips.push_back(clip.get()); impl_->clips.push_back(std::move(clip));
         } catch(const MissingClipMedia& e) {
             impl_->unavailableClips.insert(row.id);
@@ -1822,11 +1946,21 @@ bool ClipPlayback::primeTargets(const Transport& snapshot,const Transport* alter
         if (alternate) {
             const auto additional=clip.wanted(other,impl_->maxFrames,lookAhead,&complete);
             if (!complete) return false;
+            if (pages.front()==nativeOutputPage || additional.front()==nativeOutputPage) {
+                pages.fill(-1);
+                pages.front()=nativeOutputPage;
+                return true;
+            }
             const auto end=pages.data()+clip.pageCapacity();
             for (const auto number:additional) {
                 if(number<0 || std::find(pages.data(),end,number)!=end)continue;
                 const auto empty=std::find(pages.data(),end,-1);
-                if(empty==end)return false;
+                if (empty==end) {
+                    if (!clip.canUseNativeOutput()) return false;
+                    pages.fill(-1);
+                    pages.front()=nativeOutputPage;
+                    return true;
+                }
                 *empty=number;
             }
         }

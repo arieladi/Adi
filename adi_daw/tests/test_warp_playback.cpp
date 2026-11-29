@@ -2080,14 +2080,14 @@ void nativeLongMiddleLapPaging() {
     }
 }
 
-void savedSparseNativePageUnion(int spreadPages, audio::WarpMode mode = audio::WarpMode::Beats) {
+void savedSparseNativePageUnion(int spreadPages, audio::WarpMode mode = audio::WarpMode::Beats,
+                                int sourcePages=12, int completeLaps=4) {
     const bool spread=spreadPages>0;
     constexpr bool secondStep=true;
-    constexpr int completeLaps=4;
     constexpr std::uint32_t rate=44100;
     constexpr std::int64_t common=1320;
     constexpr std::int64_t pageFrames=(8192*std::int64_t{rate}+47999)/48000;
-    constexpr auto sourceFrames=static_cast<std::uint32_t>(12*pageFrames);
+    const auto sourceFrames=static_cast<std::uint32_t>(sourcePages*pageFrames);
     const auto divisor=completeLaps>4 ? 3 : 1;
     const std::int64_t lapTicks=137280/divisor, step=329472/divisor, next=7*lapTicks/2;
     const auto clipEnd=completeLaps*lapTicks+lapTicks/10;
@@ -2141,6 +2141,12 @@ void savedSparseNativePageUnion(int spreadPages, audio::WarpMode mode = audio::W
     edit.opType="transport.setLoop";
     edit.payload={{"on",true},{"start",0},{"end",braceEnd}};
     if (!OpJournal(*f.store).commit(edit).ok) throw std::runtime_error("set the saved project Loop brace");
+    if (spreadPages==12 && sourcePages==12) {
+        auto& db=f.store->db();
+        db.exec("INSERT INTO tracks(id,kind,name) VALUES(2,'audio','Earlier reader');"
+                "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(6,2,'audio',11531520,1441440);"
+                "INSERT INTO audio_clips(clip_id,media_id,src_len_frames,warp_enabled) VALUES(6,1,7527,0)");
+    }
     const auto saved=f.temporary.path()/"saved.adi";
     if (!f.store->saveAs(saved).ok) throw std::runtime_error("save the middle-lap guard");
     f.store.reset();
@@ -2226,6 +2232,26 @@ void savedSparseNativePageUnion(int spreadPages, audio::WarpMode mode = audio::W
               "the native callback uses zero delay, file I/O and allocation");
         return static_cast<std::int64_t>(difference);
     };
+    if (completeLaps>8) {
+        ReversePageAudit pages;
+        Session cold;
+        load(cold,4096);
+        cold.clips()->setRequestSnapshotProbeForTest(&pages.probe);
+        if (!cold.clips()->waitForWarp()) throw std::runtime_error("finish the unproved lap control");
+        bool admitted=false;
+        for (int attempt=0;attempt<25 && !admitted;++attempt) {
+            admitted=reverseSourcesReady(cold,0,audition);
+            if (!admitted) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        check(!admitted && pages.pages.load()==0 && !cold.clips()->readErrors(),
+              "an unproved whole-lap bound cannot publish an output request");
+        waitForReverseSources(cold,0,16);
+        const auto shortRun=hear(cold,0,16);
+        check(shortRun==16 && !(pages.pages.load()&(std::uint64_t{1}<<63)) &&
+                  !cold.clips()->underrunSamples(),
+              "a proven subset of the same unproved range continues on raw pages");
+        return;
+    }
     if (!spread) {
         for (const auto seek : {static_cast<std::int64_t>(audition)-64,wrap(4)-3}) {
             ReversePageAudit pages;
@@ -2288,6 +2314,170 @@ void savedSparseNativePageUnion(int spreadPages, audio::WarpMode mode = audio::W
     cold.transport().locate(seek);
     cold.clips()->setRequestSnapshotProbeForTest(&pages.probe);
     if (!cold.clips()->waitForWarp()) throw std::runtime_error("finish oversized Beats onset preparation");
+    if (spreadPages==12 && sourcePages==12) {
+        const auto& model=cold.model();
+        const auto plain=std::ranges::find(model.clips,6,&rows::Clip::id);
+        const auto loop=std::ranges::find(model.clips,7,&rows::Clip::id);
+        check(plain!=model.clips.end() && loop!=model.clips.end() && plain<loop &&
+                  cold.clips()->problems().empty(),
+              "the reopened ordinary placement opens this same WAV before the native loop");
+        constexpr auto outputPage=std::numeric_limits<std::int64_t>::max();
+        constexpr auto outputBit=std::uint64_t{1}<<63;
+        auto requested=cold.transport();requested.loop(0,audition);requested.play();
+        auto alternate=requested;alternate.locate(0);
+        struct ReleaseOutputWorker {
+            ReversePageAudit& pages;
+            ~ReleaseOutputWorker() { pages.release(); }
+        } release{pages};
+        pages.blockedPage=outputPage;
+        pages.hold.store(true,std::memory_order_release);
+        const bool before=cold.clips()->primeAt(requested,alternate,std::chrono::milliseconds(0));
+        waitForReversePageWorker([&] { return pages.waitingPage.load(std::memory_order_acquire)==outputPage; });
+        const auto held=!reverseSourcesReady(cold,seek,audition);
+        check(!before && held && pages.pages.load()==0 && !cold.transport().playing() &&
+                  cold.transport().position()==seek && !cold.clips()->readErrors(),
+              "the complete owner and driver plans wait for a genuinely cold worker output");
+        pages.release();
+        const bool primed=cold.clips()->primeAt(requested,alternate,std::chrono::seconds(5));
+        waitForReverseSources(cold,seek,audition);
+        const auto selected=pages.pages.load();
+        const auto difference=hear(cold,seek,audition);
+        std::printf("overflow owned wrap: required %#llx/%#llx worker tag %#llx signed exact %d misses %u errors %u\n",
+                    static_cast<unsigned long long>(tail),static_cast<unsigned long long>(head),
+                    static_cast<unsigned long long>(selected),difference==audition,
+                    cold.clips()->underrunSamples(),cold.clips()->readErrors());
+        check(primed && selected==outputBit && std::popcount(head|tail)==12 && difference==audition &&
+                  !cold.clips()->underrunSamples() && !cold.clips()->readErrors(),
+              "one worker-rendered output page preserves the exact twelve-raw-page wrapped callback");
+
+        const auto nodes=cold.clips()->sourcesFor(1);
+        if (nodes.size()!=1) throw std::runtime_error("find the native output source node");
+        cold.transport().play(false);
+        cold.transport().locate(seek);
+        waitForReverseSources(cold,seek,audition);
+        cold.transport().play();
+        std::array<float,525> splitLeft{}, splitRight{};
+        float* splitOutputs[]{splitLeft.data(),splitRight.data()};
+        NodeIo split;
+        split.out=splitOutputs;split.channels=2;split.sampleRate=rate;
+        split.frames=static_cast<std::int32_t>(first);
+        const auto splitAllocations=callbackAllocations.load(),splitReads=audio::callbackFileIo.load();
+        {
+            audio::CallbackScope scope;
+            nodes.front()->process(split);
+            split.blockOffset=split.frames;
+            split.frames=audition-split.frames;
+            nodes.front()->process(split);
+        }
+        bool splitMatches=true;
+        for (std::size_t i=0;i<splitLeft.size();++i) {
+            const auto at=static_cast<std::size_t>((seek+static_cast<std::int64_t>(i))%audition);
+            splitMatches=splitMatches && splitLeft[i]==truth[at*2] && splitRight[i]==truth[at*2+1];
+        }
+        check(splitMatches && !cold.clips()->underrunSamples() &&
+                  callbackAllocations.load()==splitAllocations && audio::callbackFileIo.load()==splitReads,
+              "two real node segments retain the single output lease across the physical wrap");
+
+        // A fitting smaller request still uses raw paging on the same source.
+        ReversePageAudit narrowPages;
+        Session narrowSession;
+        load(narrowSession,audition);
+        narrowSession.transport().locate(seek);
+        narrowSession.clips()->setRequestSnapshotProbeForTest(&narrowPages.probe);
+        waitForReverseSources(narrowSession,seek,static_cast<std::int32_t>(first));
+        const auto narrowOutput=hear(narrowSession,seek,static_cast<std::int32_t>(first));
+        check(narrowOutput==first && !(narrowPages.pages.load()&outputBit) &&
+                  (narrowPages.pages.load()&tail)==tail && !narrowSession.clips()->underrunSamples(),
+              "the same eligible aperture retains resident raw pages when its mandatory union fits");
+
+        ReversePageAudit rollingPages;
+        Session rolling;
+        ReleaseOutputWorker releaseRolling{rollingPages};
+        load(rolling,audition);
+        rolling.transport().locate(seek);
+        rollingPages.blockedPage=outputPage;
+        rollingPages.hold.store(true,std::memory_order_release);
+        rolling.clips()->setRequestSnapshotProbeForTest(&rollingPages.probe);
+        if (!rolling.clips()->waitForWarp()) throw std::runtime_error("finish rolling Beats preparation");
+        check(!rolling.clips()->primeAt(requested,std::chrono::milliseconds(0)),
+              "a genuinely cold rolling output remains pending before playback");
+        waitForReversePageWorker([&] { return rollingPages.waitingPage.load(std::memory_order_acquire)==outputPage; });
+        rolling.transport().play();
+        const auto allocations=callbackAllocations.load(), reads=audio::callbackFileIo.load();
+        std::array<float,525> left{},right{};
+        float* out[]{left.data(),right.data()};
+        {audio::CallbackScope scope;rolling.process(AudioIo{out,nullptr,2,0,audition,0});}
+        check(rolling.clips()->underrunSamples()==static_cast<std::uint32_t>(audition) &&
+                  !rolling.clips()->readErrors() && callbackAllocations.load()==allocations &&
+                  audio::callbackFileIo.load()==reads && rolling.transport().position()==seek &&
+                  rolling.transport().streamedFrames()==audition &&
+                  std::ranges::all_of(left,[](float x) { return x==0; }) &&
+                  std::ranges::all_of(right,[](float x) { return x==0; }),
+              "advancing before output publication counts only the genuinely missing physical samples");
+        rollingPages.release();
+        waitForReverseSources(rolling,seek,audition);
+        const auto recovered=hear(rolling,seek,audition);
+        std::printf("overflow rolling wrap: cold misses %u recovered exact %d claims %#llx\n",
+                    rolling.clips()->underrunSamples(),recovered==audition,
+                    static_cast<unsigned long long>(rollingPages.pages.load()));
+        check(recovered==audition && rolling.clips()->underrunSamples()==static_cast<std::uint32_t>(audition) &&
+                  !rolling.clips()->readErrors(),
+              "output publication resumes exact signed playback without new underruns");
+
+        struct FailedOutputPageAudit final : ReversePageAudit {
+            std::atomic<bool> serviced{false};
+            FailedOutputPageAudit() {
+                probe.afterService=[](void* context) noexcept {
+                    auto& audit=static_cast<FailedOutputPageAudit&>(*static_cast<ReversePageAudit*>(context));
+                    if ((audit.pages.load(std::memory_order_acquire)&(std::uint64_t{1}<<63))!=0)
+                        audit.serviced.store(true,std::memory_order_release);
+                };
+            }
+        } rejectedPages;
+        Session rejected;
+        ReleaseOutputWorker releaseRejected{rejectedPages};
+        load(rejected,audition);
+        rejected.transport().locate(seek);
+        if (!rejected.clips()->waitForWarp()) throw std::runtime_error("finish the failure control onset preparation");
+        rejectedPages.blockedPage=outputPage;
+        rejectedPages.hold.store(true,std::memory_order_release);
+        rejected.clips()->setRequestSnapshotProbeForTest(&rejectedPages.probe);
+        check(!rejected.clips()->primeAt(requested,std::chrono::milliseconds(0)),
+              "the optional output worker is pending before the source revision changes");
+        waitForReversePageWorker([&] {
+            return rejectedPages.waitingPage.load(std::memory_order_acquire)==outputPage;
+        });
+        const auto path=f.temporary.path()/"source.wav";
+        const auto timestamp=std::filesystem::last_write_time(path);
+        std::filesystem::last_write_time(path,timestamp+std::chrono::seconds(7));
+        rejectedPages.release();
+        waitForReversePageWorker([&] { return rejectedPages.serviced.load(std::memory_order_acquire); });
+        check(!reverseSourcesReady(rejected,seek,audition) && !rejected.clips()->readErrors() &&
+                  !rejected.transport().playing() && rejected.transport().position()==seek,
+              "changed media metadata retires the optional output without reporting source corruption");
+        rejected.transport().play();
+        std::array<float,525> failedLeft{},failedRight{};
+        float* failedOutput[]{failedLeft.data(),failedRight.data()};
+        const auto failedAllocations=callbackAllocations.load(),failedReads=audio::callbackFileIo.load();
+        {
+            audio::CallbackScope scope;
+            rejected.process(AudioIo{failedOutput,nullptr,2,0,audition,0});
+        }
+        check(rejected.clips()->underrunSamples()==static_cast<std::uint32_t>(audition) &&
+                  !rejected.clips()->readErrors() && rejected.transport().streamedFrames()==audition &&
+                  callbackAllocations.load()==failedAllocations && audio::callbackFileIo.load()==failedReads &&
+                  std::ranges::all_of(failedLeft,[](float sample) { return sample==0; }) &&
+                  std::ranges::all_of(failedRight,[](float sample) { return sample==0; }),
+              "an active over-capacity block counts all missing output after optional production fails");
+        rejected.transport().play(false);
+        rejected.transport().locate(seek);
+        waitForReverseSources(rejected,seek,static_cast<std::int32_t>(first));
+        const auto afterRejection=hear(rejected,seek,static_cast<std::int32_t>(first));
+        check(afterRejection==first && rejected.clips()->underrunSamples()==static_cast<std::uint32_t>(audition) &&
+                  !rejected.clips()->readErrors(),
+              "the same opened raw reader continues exact narrower playback after optional output failure");
+        return;
+    }
     if (spreadPages==10) {
         // Hold the tenth raw page at the worker boundary. The exact
         // request must remain parked until the last required page exists.
@@ -3499,6 +3689,8 @@ int main(int argc,char** argv) {
             savedSparseNativePageUnion(8);
             savedSparseNativePageUnion(10);
             savedSparseNativePageUnion(12);
+            savedSparseNativePageUnion(12,audio::WarpMode::Beats,17);
+            savedSparseNativePageUnion(0,audio::WarpMode::Beats,12,11);
             savedNativeTextureTenPages();
         }
         else if(argc==2 && std::string_view(argv[1])=="--long-native-page-proof")nativeLongMiddleLapPaging();
@@ -3559,6 +3751,8 @@ int main(int argc,char** argv) {
             savedSparseNativePageUnion(8);
             savedSparseNativePageUnion(10);
             savedSparseNativePageUnion(12);
+            savedSparseNativePageUnion(12,audio::WarpMode::Beats,17);
+            savedSparseNativePageUnion(0,audio::WarpMode::Beats,12,11);
             savedNativeTextureTenPages();
             reverseNativeEndAtHeldHalfFrame();nativeWrapAtHeldHalfFrame();
             steppedNativeWarpLoops();
