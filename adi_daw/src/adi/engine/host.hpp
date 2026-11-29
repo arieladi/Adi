@@ -70,7 +70,7 @@ public:
     [[nodiscard]] virtual std::uint64_t restoredTimedGeneration() const noexcept { return 0; }
     // An ordinary paused format change can ask the host to prove the Mixer
     // route before transporting the retained native run to the new width.
-    [[nodiscard]] virtual TimedSceneLatency pausedMixerWidthLatency(const GraphTransportState*) const noexcept { return {}; }
+    [[nodiscard]] virtual TimedSceneLatency pausedMixerFormatLatency(const GraphTransportState*) const noexcept { return {}; }
 };
 class PublishedGraph final : public Sequenced {
 public:

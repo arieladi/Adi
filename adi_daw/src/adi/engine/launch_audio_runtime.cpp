@@ -962,7 +962,7 @@ bool LaunchAudioDriver::adoptPinnedRuns(const LaunchAudioRuntime* after,const Tr
     }
     nativeReblockResume_.reset();
     finishRanges();
-    const auto* ordinary = nativeReblockFrames > 0 ? nullptr : after;
+    const auto* ordinary = nativeReblockFrames > 0 && mixerNativeTrack == 0 ? nullptr : after;
     std::size_t retained = 0;
     for (std::size_t index = 0; index < retainedCount_; ++index) {
         auto& entry = retained_.data()[index];

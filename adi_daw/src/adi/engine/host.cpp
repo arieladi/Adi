@@ -288,7 +288,7 @@ const PublishedGraph* GraphHost::selectRenderGraph(const PublishedGraph* snap, b
     const bool adopting = snap->seq != lastSeq_;
     if (adopting) {
         const auto* previous = lastSnap_.load(std::memory_order_relaxed);
-        bool carryMixerWidthHistory = false;
+        bool carryMixerFormatHistory = false;
         if (!timed && previous != nullptr) {
             const auto* state = snap->transportState();
             if (state) {
@@ -305,12 +305,12 @@ const PublishedGraph* GraphHost::selectRenderGraph(const PublishedGraph* snap, b
                         after.pinPhysicalPdc(renderSerial_);
                         zeroDelay = after.latencySamples() == 0 &&
                             after.pdcSequence_.load(std::memory_order_acquire) == after.pdcApplied_;
-                    } else if (widthChange && fadeFrames() == 0 && keepHistory()) {
-                        const auto mixer = state->pausedMixerWidthLatency(previous->transportState());
+                    } else if (fadeFrames() == 0 && keepHistory()) {
+                        const auto mixer = state->pausedMixerFormatLatency(previous->transportState());
                         if (mixer.origin == TimedSceneLatency::Origin::Mixer) {
                             after.pinPhysicalPdc(renderSerial_);
-                            carryMixerWidthHistory = matchedTimedCompensation(previous->graph(),snap->graph(),mixer,true);
-                            if (carryMixerWidthHistory) mixerNativeTrack = mixer.track;
+                            carryMixerFormatHistory = matchedTimedCompensation(previous->graph(),snap->graph(),mixer,widthChange);
+                            if (carryMixerFormatHistory) mixerNativeTrack = mixer.track;
                         }
                     }
                 }
@@ -322,7 +322,7 @@ const PublishedGraph* GraphHost::selectRenderGraph(const PublishedGraph* snap, b
         // retire even when ring-history carry has deliberately been disabled.
         if (previous != nullptr)
             (void)snap->graph().graph().adoptEventHistory(previous->graph().graph());
-        if (previous != nullptr && (carryTimedHistory || carryMixerWidthHistory || keepHistory()))
+        if (previous != nullptr && (carryTimedHistory || carryMixerFormatHistory || keepHistory()))
             stats_.historyCarried.fetch_add(handover(*previous, *snap), std::memory_order_relaxed);
 
         // ADR-0203 d3: a feedback loop in play again after time out of it
@@ -342,7 +342,7 @@ const PublishedGraph* GraphHost::selectRenderGraph(const PublishedGraph* snap, b
         // and ramping the opening milliseconds of every session is an artefact
         // rather than the absence of one -- there is nothing to fade FROM.
         if (lastSeq_ != 0) {
-            const auto frames = carryMixerWidthHistory ? 0 : fadeFrames();
+            const auto frames = carryMixerFormatHistory ? 0 : fadeFrames();
             fadeLength_ = frames;
             fadeRemaining_ = frames;
         }
@@ -414,6 +414,8 @@ bool GraphHost::matchedTimedCompensation(const RealizedGraph& old, const Realize
     const bool newWide = next.graph().precision() == Precision::Float64;
     if (convertMixerWidth && (latency.origin != TimedSceneLatency::Origin::Mixer || latency.track <= 0 ||
         oldWide == newWide)) return false;
+    const bool mixerFormatChange = convertMixerWidth ||
+        (latency.origin == TimedSceneLatency::Origin::Mixer && old.graph().maxFrames_ > next.graph().maxFrames_);
     const auto sameHistoryStorage = [&](const DelayLine& a,const DelayLine& b) {
         return convertMixerWidth ? a.wide() == oldWide && b.wide() == newWide : a.wide() == b.wide();
     };
@@ -421,7 +423,7 @@ bool GraphHost::matchedTimedCompensation(const RealizedGraph& old, const Realize
     if (!old.loopReaders().empty() || !next.loopReaders().empty() ||
         old.planEdges().size() != routes || next.planEdges().size() != routes ||
         old.chainEdges().size() != next.chainEdges().size() ||
-        ((overlay || convertMixerWidth) && old.chainEdges().size() > Graph::kMaximumTimedOverlayChainEdges) ||
+        ((overlay || mixerFormatChange) && old.chainEdges().size() > Graph::kMaximumTimedOverlayChainEdges) ||
         (threeMixer && old.chainEdges().size() > Graph::kMaximumTimedThreeMixerChainEdges) ||
         (fourMixer && old.chainEdges().size() > Graph::kMaximumTimedFourMixerChainEdges)) return false;
     const auto master = old.planEdges().data()[0].key.toTrack;
@@ -436,7 +438,7 @@ bool GraphHost::matchedTimedCompensation(const RealizedGraph& old, const Realize
         const auto* oldLine = old.graph().edgeLine(a.from, a.to, a.bus);
         const auto* newLine = next.graph().edgeLine(b.from, b.to, b.bus);
         if (!oldLine || !newLine || oldLine->delay() != newLine->delay()) return false;
-        if ((overlay || threeMixer || fourMixer || convertMixerWidth) &&
+        if ((overlay || threeMixer || fourMixer || mixerFormatChange) &&
             (a.key.fromTrack == latency.track) != (oldLine->delay() == 0)) return false;
         if (oldLine->delay() == 0) continue;
         if (dryCount == expectedDry || !sameHistoryStorage(*oldLine,*newLine)) return false;

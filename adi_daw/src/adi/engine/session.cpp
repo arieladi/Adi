@@ -1323,6 +1323,7 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
     auto timedRawPreviousGeneration = std::uint64_t{0};
     const auto* prior = dynamic_cast<const TimingView*>(graph_.currentTransportState());
     bool sameBankSources = false;
+    bool mixerShrink = false;
     if (!project && clipProject_ && storedLaunchIncarnation_ != 0) {
         const auto rate = static_cast<std::uint32_t>(timing.sampleRate);
         const auto channels = static_cast<std::uint16_t>(timing.spec.channels);
@@ -1358,18 +1359,36 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
         const bool priorCompatible = hasCompatibleFormat(prior);
         const bool adoptedCompatible = hasCompatibleFormat(adopted);
         timing.protectCompatiblePinnedPages = priorCompatible || adoptedCompatible;
-        sameBankSources = priorCompatible &&
-            sameStoredLaunchSources(*prior->launchSource,*clipProject_);
-        if (adoptedCompatible && adopted->spec.precision != timing.spec.precision &&
+        const bool sameCachedBank = storedLaunchSource_ == clipProject_ && rate == storedLaunchRate_ &&
+            channels == storedLaunchChannels_ && storedLaunchTempo_ == timing.tempo.events &&
+            storedLaunchPreparedBpm_ == preparedBpm && std::ranges::equal(storedLaunchWarmWarpClips_,warmWarpClips);
+        // Both opened banks already served the larger callbacks. Reuse the actual
+        // banks on the identical authored clock so their retained runs and gain
+        // revision remain tied to those original readers.
+        mixerShrink = !pendingScene && sameCachedBank && beforeClock && prior && prior == adopted &&
+            prior->launchAudio && prior->launchSource == clipProject_ && storedLaunchProject_ &&
+            prior->launchAudio->mediaAt(clockSample-1) == beforeClock &&
+            prior->launchAudio->mediaAt(std::numeric_limits<std::int64_t>::max()) == storedLaunchProject_ &&
+            prior->sampleRate == timing.sampleRate && prior->spec.channels == timing.spec.channels &&
+            prior->spec.precision == timing.spec.precision && prior->spec.delayCompensation == timing.spec.delayCompensation &&
+            prior->tempo.events == timing.tempo.events && timing.spec.maxFrames > 0 &&
+            timing.spec.maxFrames < prior->spec.maxFrames && timing.spec.maxFrames <= storedLaunchBlockFrames_ &&
+            prior->timedCutLatency.origin == TimedSceneLatency::Origin::Mixer && graph_.keepHistory() &&
+            graph_.fadeFrames() == 0 &&
+            timedNativeContinuationTrack(model,timing.sampleRate,prior->timedCutLatency,graph_.renderedLatency());
+        sameBankSources = priorCompatible && sameStoredLaunchSources(*prior->launchSource,*clipProject_);
+        if (mixerShrink) {
+            timing.mixerFormatSourceGeneration = adopted->gestureGeneration;
+        } else if (adoptedCompatible && adopted->spec.precision != timing.spec.precision &&
             adopted->timedCutLatency.origin == TimedSceneLatency::Origin::Mixer &&
             timedNativeContinuationTrack(model,timing.sampleRate,adopted->timedCutLatency,graph_.renderedLatency()) &&
             ((adopted == prior && sameBankSources) || sameStoredLaunchSources(*adopted->launchSource,*clipProject_))) {
-            timing.mixerWidthSourceGeneration = adopted->gestureGeneration;
+            timing.mixerFormatSourceGeneration = adopted->gestureGeneration;
             // The current same-width graph may adopt while the owner prepares this width.
             if (priorCompatible && prior != adopted && prior->timedCutSample < 0 && !prior->protectExternalSessionAudio &&
                 prior->launchSource == clipProject_ && adopted->launchSource == clipProject_ &&
                 prior->compatibleNativeClock(*adopted,false) && prior->timedCutLatency == adopted->timedCutLatency)
-                timing.mixerWidthPendingGeneration = prior->gestureGeneration;
+                timing.mixerFormatPendingGeneration = prior->gestureGeneration;
         }
         const bool preparedHandover = beforeClock && sceneClockPending() && preparedScene_->tempoBpm > 0 &&
             sceneTempoBanks_->tick == preparedScene_->tick;
@@ -1410,9 +1429,7 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
         // saved sources as the publication that admitted the scene.
         if (verifyBanks && !sameBankSources)
             throw std::runtime_error("a pinned Session Legato scene needs unchanged saved source audio and gain");
-        if (storedLaunchSource_ != clipProject_ || rate != storedLaunchRate_ || channels != storedLaunchChannels_ ||
-            storedLaunchBlockFrames_ != timing.spec.maxFrames || storedLaunchTempo_ != timing.tempo.events ||
-            storedLaunchPreparedBpm_ != preparedBpm || !std::ranges::equal(storedLaunchWarmWarpClips_,warmWarpClips)) {
+        if (!sameCachedBank || (storedLaunchBlockFrames_ != timing.spec.maxFrames && !mixerShrink)) {
             auto diagnostics = model.slotProblems;
             const bool hasPriorBank = (storedLaunchProject_ && storedLaunchProject_->incarnation() == storedLaunchIncarnation_) ||
                 (prior && prior->launchAudio && prior->launchAudio->incarnation() == storedLaunchIncarnation_);
@@ -1550,6 +1567,7 @@ void Session::prepareLaunchAudio(TimingView& timing, const rows::Model& model, C
         throw std::runtime_error(pairCutError);
     timing.launchAudio = std::make_shared<LaunchAudioRuntime>(project, tracks, timing.spec.maxFrames, beforeClock,
                                                             clockSample, gainRevision, launchAudioDriver_.get(), timedRaw);
+    if (mixerShrink) storedLaunchBlockFrames_ = timing.spec.maxFrames;
     if (timedScenePending) {
         if (!timing.launchAudio->hasScene(preparedScene_->scene))
             throw std::runtime_error("a committed Session scene must remain available until launch");
@@ -4184,15 +4202,22 @@ bool Session::TimingView::compatibleNativeClock(const TimingView& previous, bool
         (previous.spec.precision == spec.precision || zeroDelay);
 }
 
-TimedSceneLatency Session::TimingView::pausedMixerWidthLatency(const GraphTransportState* before) const noexcept {
+TimedSceneLatency Session::TimingView::pausedMixerFormatLatency(const GraphTransportState* before) const noexcept {
     const auto* previous = dynamic_cast<const TimingView*>(before);
     auto* driver = session->launchAudioDriver_.get();
-    if (!previous || previous->session != session || !driver || !launchAudio || !mixerWidthSourceGeneration ||
+    if (!previous || previous->session != session || !driver || !launchAudio || !mixerFormatSourceGeneration ||
         previous->gestureGeneration == 0 ||
-        (previous->gestureGeneration != mixerWidthSourceGeneration &&
-         previous->gestureGeneration != mixerWidthPendingGeneration) || previous->spec.precision == spec.precision ||
-        timedCutLatency.origin != TimedSceneLatency::Origin::Mixer || timedCutLatency != previous->timedCutLatency ||
-        !compatibleNativeClock(*previous,true)) return {};
+        (previous->gestureGeneration != mixerFormatSourceGeneration &&
+         previous->gestureGeneration != mixerFormatPendingGeneration) ||
+        timedCutLatency.origin != TimedSceneLatency::Origin::Mixer || timedCutLatency != previous->timedCutLatency) return {};
+    const bool changedWidth = previous->spec.precision != spec.precision;
+    const bool smaller = !changedWidth && previous->sampleRate == sampleRate &&
+        previous->spec.channels == spec.channels && previous->spec.delayCompensation == spec.delayCompensation &&
+        previous->tempoRevision == tempoRevision && spec.maxFrames > 0 && spec.maxFrames < previous->spec.maxFrames &&
+        previous->launchAudio && previous->launchAudio->mediaAt(session->transport_.position()) ==
+            launchAudio->mediaAt(session->transport_.position()) &&
+        previous->launchAudio->gainRevision() == launchAudio->gainRevision();
+    if (!smaller && (!changedWidth || !compatibleNativeClock(*previous,true))) return {};
     const auto resolved = driver->performedSceneToken();
     if ((preparedScene && preparedScene->token > resolved) ||
         (previous->preparedScene && previous->preparedScene->token > resolved) ||
@@ -4236,7 +4261,7 @@ bool Session::TimingView::readyToAdopt(const GraphTransportState* before, bool z
     }
     if (driver) {
         const auto resolved = driver->performedSceneToken();
-        const bool nativeReblock = zeroDelay && spec.maxFrames > 0 &&
+        const bool nativeReblock = (zeroDelay || mixerNativeTrack > 0) && spec.maxFrames > 0 &&
             spec.maxFrames < previous->spec.maxFrames && sampleRate == previous->sampleRate &&
             spec.channels == previous->spec.channels && spec.precision == previous->spec.precision &&
             spec.delayCompensation == previous->spec.delayCompensation && tempoRevision == previous->tempoRevision &&
