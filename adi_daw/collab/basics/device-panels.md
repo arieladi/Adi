@@ -1,0 +1,24 @@
+# Built-in device panels
+
+DEV-36 follows ADR-0267 and ADR-0243. The images show parts of the approved sheets and the corresponding Device View panels captured headlessly from the Debug app components. The sheets use illustrative settings. The captures use factory settings and generated audio through the normal document, device feed and analysis paths.
+
+[Agreed look, sheet 3](https://github.com/arieladi/Adi/blob/ab9e4aabd/adi_daw/collab/window/design/proposals/devices-3.png)
+
+The chain started at `origin/main` `17faaa0ea`. A merge check against `ad3fcbebd` after #853 landed was clean.
+
+The full Linux Debug headless run passed **385 of 385** with `ctest -LE performance --parallel 2`. The five-job run hit a Link Warp preparation deadline. Link passed by itself and in the full two-job rerun.
+
+The same source built the full ADI app and verification targets on Windows with MSVC Debug `/WX`, JUCE and Pd. [Windows verification](https://github.com/arieladi/Adi/actions/runs/46281994064)
+
+## EQ name
+
+**PR requested** · `basics/device-panels-chain` · [`70d76a2711`](https://github.com/arieladi/Adi/commit/70d76a271172bfb019e8f41d486e144d9ab86125)
+
+The built-in is named EQ in the Browser, Device View and newly written history. Old songs and presets still resolve `org.adidaw.builtin.eq-eight`. Only the legacy default name is interpreted as EQ on read. Device IDs, settings, saved rows and custom names keep their existing meaning.
+
+## For win
+
+- Sheet 4 shows the whole Echo. The compact Echo card and its arrow need a drawing.
+- The other views ADR-0267 lists as still to draw are OneShot Slice and the opened Phaser-Flanger, Shifter and Vocoder. The floating preset list also needs its sheet.
+
+The Device View and its shell fixture are Window seat files. The native control gesture, the Color Cab display metadata and the EQ compatibility test also touch the device host, engine snapshot and document test.
