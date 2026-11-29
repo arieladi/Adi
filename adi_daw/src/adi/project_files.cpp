@@ -333,6 +333,9 @@ Payload prepareSharedCopy(SQLite::Database& db, StoreCopyPolicy policy, std::sto
         }
         db.exec("DELETE FROM session_state WHERE key='devices.reported_latency';"
                 "DELETE FROM adi_meta WHERE key GLOB 'history.daily.*';"
+                "DELETE FROM adi_meta WHERE key GLOB 'history.kept_redo.*';"
+                "DELETE FROM adi_meta WHERE key GLOB 'history.pending_redo.*';"
+                "DELETE FROM adi_meta WHERE key GLOB 'history.dropped_branch.*' OR key GLOB 'history.undo.boundary.*';"
                 "DELETE FROM history_origin_root; DELETE FROM history_roots;"
                 "DELETE FROM history_checkpoint_content; DELETE FROM history_checkpoint;"
                 "DELETE FROM history_state_manifests; DELETE FROM history_state_rows;"

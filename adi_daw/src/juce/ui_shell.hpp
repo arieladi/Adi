@@ -1090,8 +1090,8 @@ class AdiRootComponent final : public juce::Component,
     bool setMetronomeSound(MetronomeSound sound);
     bool setCountIn(int bars);
     bool togglePunch(bool start);
-    // Live's Arrangement Loop (manual 6.6), `transport.setLoop` outside undo and saved with the
-    // project (#383, N19), from the CURRENT cell (ADR-0201). The control bar's switch; the brace over
+    // Live's Arrangement Loop (manual 6.6). The switches stay outside Undo, while brace changes
+    // enter history (ADR-0269 d9). Both read the CURRENT cell (ADR-0201). The control bar's switch; the brace over
     // `range`, the switch as it is; Loop Selection (Ctrl/Cmd+L): the brace to the time selection or
     // the selected clips' span and the loop on, or the loop toggled where the brace is already there
     // or nothing is selected; the brace's keys while it is selected (manual 6.6, §42.8); the Loop
@@ -1181,8 +1181,8 @@ class AdiRootComponent final : public juce::Component,
     bool beginArrangementRecording(std::int64_t takeStart, bool rolling);
     void setRecordPending(bool pending);
     bool deleteTrack();
-    // A transport edit (the metronome, the loop): outside undo, so no step and no Follow paused; the
-    // session re-reads the project after it (afterEdit), so the engine clicks and loops as it says.
+    // Transport edits leave Follow running and re-read the session after commit (afterEdit).
+    // The registry gives the shared brace an Undo step and keeps the performance switches outside it.
     bool submitTransport(LoopEdit edit);
     // After a submit: a refusal to the Status Bar; an edit pauses Follow and repaints.
     bool edited(const SubmitResult &);

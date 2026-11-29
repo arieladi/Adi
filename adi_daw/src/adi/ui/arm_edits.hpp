@@ -58,7 +58,7 @@ inline TrackEdit armTracks(const SnapshotTracks &tracks, const RecordStates &sta
                                     : k->id == clicked;
         const bool armed = recordState(states, k->id).armed;
         if (acted ? armed != on : on && exclusive && !add && armed)
-            edit.ops.push_back(op("track.setArm", {{"id", k->id}, {"armed", acted && on}}, label));
+            edit.ops.push_back(op("session.setTrackArm", {{"id", k->id}, {"armed", acted && on}}, label));
     }
     return edit;
 }
