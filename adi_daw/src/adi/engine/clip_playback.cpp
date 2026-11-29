@@ -1669,11 +1669,17 @@ ClipPlayback::Readiness ClipPlayback::readiness(ReadinessScope scope) const {
     const bool delayedOnly = scope == ReadinessScope::Delayed;
     if (delayedOnly && (impl_->synchronousReads || std::none_of(impl_->clips.begin(),impl_->clips.end(),
         [](const auto& clip) { return clip->playbackDelay > 0 && !clip->monitorInputOnly; }))) return {};
-    return {[held=impl_,delayedOnly](const Transport& snapshot,std::int32_t frames,bool allowFailedSources) noexcept {
+    return {[held=impl_,delayedOnly](const Transport& snapshot,std::int32_t frames,
+                                    bool allowFailedSources,ReadinessIntent intent) noexcept {
         if(frames<1 || frames>held->maxFrames)return false;
         // One producer, the audio driver. This fixed target is shared by the
         // admission check and the source immediately rendered after it.
         const Transport target=snapshot;
+        // A pending Play may be retried in a shorter physical callback.
+        // Keep the same bounded first-audible window for that device grant.
+        const auto runway=held->maxFrames;
+        const bool localRunway=intent==ReadinessIntent::LocalPlay && !delayedOnly &&
+            target.playing() && target.streamedFrames()==0 && runway<=257 && !target.looping();
         // No checked vector iterators on the callback (MSVC Debug can lock
         // their shared proxy). Source generations have a fixed clip count.
         const auto included = [delayedOnly](const Clip& clip) { return !delayedOnly || clip.playbackDelay > 0; };
@@ -1765,6 +1771,24 @@ ClipPlayback::Readiness ClipPlayback::readiness(ReadinessScope scope) const {
                             if (std::find(requested.begin(),requested.end(),head)!=requested.end()) required[1]=head;
                         }
                     }
+                }
+            }
+            if (localRunway && clip->rate==96000 && clip->reversedUnityR3==audio::WarpMode::Tones &&
+                clip->loopLength>0 && required.front()<0 && clip->playbackDelay>=runway &&
+                clip->playbackDelay<32768-runway &&
+                clip->sourceAt(target.sampleAt(0))>=0 &&
+                clip->sourceAt(target.sampleAt(runway-1))==clip->loopBegin+clip->loopLength-1 &&
+                clip->sourceAt(target.sampleAt(runway))==clip->loopBegin) {
+                // Keep the silent track delay in the render. Lease only the
+                // single first-audible page and the real next authored head.
+                const auto audible=clip->wanted(target,clip->playbackDelay+runway+1,false,&complete);
+                const auto tail=(clip->loopBegin+clip->loopLength-1)/clip->pageFrames;
+                const auto head=clip->loopBegin/clip->pageFrames;
+                if (complete && audible[0]==tail && audible[1]==head && audible[2]<0) {
+                    const auto requested=clip->wanted(target,frames);
+                    if (std::find(requested.begin(),requested.end(),tail)!=requested.end() &&
+                        std::find(requested.begin(),requested.end(),head)!=requested.end())
+                        required=audible;
                 }
             }
             for(const auto number:required) {
