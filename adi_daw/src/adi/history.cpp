@@ -328,6 +328,101 @@ void civilFromDays(std::int64_t z, std::int64_t& y, int& m, int& d) {
 
 }  // namespace
 
+namespace {
+std::set<std::int64_t> retainedOperations(SQLite::Database& db, std::optional<std::int64_t> opening,
+                                          std::stop_token stop) {
+    if (sqlite3_get_autocommit(db.getHandle()) != 0)
+        throw std::runtime_error("history reachability requires a pinned transaction");
+    const auto checkStop = [stop] {
+        if (stop.stop_requested()) throw std::runtime_error("history reachability cancelled");
+    };
+    checkStop();
+    const auto tableExists = [&db](const char* name) {
+        SQLite::Statement table(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
+        table.bind(1, name);
+        return table.executeStep();
+    };
+    const auto readPoint = [](const SQLite::Column& column) -> std::optional<std::int64_t> {
+        if (column.isNull()) return {};
+        return column.getInt64();
+    };
+    std::set<std::optional<std::int64_t>> points;
+    {
+        SQLite::Statement branch(db, "SELECT head_seq FROM op_branches WHERE is_current=1");
+        if (!branch.executeStep()) throw std::runtime_error("history has no current branch");
+        const auto current = readPoint(branch.getColumn(0));
+        if (branch.executeStep()) throw std::runtime_error("history has multiple current branches");
+        points.insert(current);
+        points.insert(tipOf(db, current));
+    }
+    {
+        SQLite::Statement branches(db, "SELECT head_seq FROM op_branches b WHERE is_current=0 "
+                                      "AND NOT EXISTS(SELECT 1 FROM adi_meta WHERE "
+                                      "key='history.dropped_branch.' || b.id)");
+        while (branches.executeStep()) {
+            checkStop();
+            points.insert(readPoint(branches.getColumn(0)));
+        }
+    }
+    if (tableExists("history_snapshots")) {
+        SQLite::Statement snapshots(db, "SELECT op_seq FROM history_snapshots");
+        while (snapshots.executeStep()) {
+            checkStop();
+            points.insert(readPoint(snapshots.getColumn(0)));
+        }
+    }
+    if (opening) points.insert(opening);
+    if (tableExists("history_origin_root")) {
+        if (const auto origin = history_detail::originRoot(db)) points.insert(origin);
+    }
+    {
+        // Compaction names these legacy/unclaimed lines as branches. Keep them
+        // before they acquire a name, while honoring an explicit dropped tip.
+        SQLite::Statement tips(db, "SELECT o.seq FROM ops o WHERE o.tags<>'ephemeral' AND "
+                                   "o.op_type<>'history.root' AND NOT EXISTS(SELECT 1 FROM ops c "
+                                   "WHERE c.parent_seq=o.seq AND c.tags<>'ephemeral' AND "
+                                   "c.op_type<>'history.root') AND NOT EXISTS(SELECT 1 FROM adi_meta "
+                                   "WHERE key GLOB 'history.dropped_branch.*' AND value=CAST(o.seq AS TEXT))");
+        while (tips.executeStep()) {
+            checkStop();
+            points.insert(tips.getColumn(0).getInt64());
+        }
+    }
+
+    std::set<std::int64_t> retained;
+    SQLite::Statement parent(db, "SELECT parent_seq,op_type,tags FROM ops WHERE seq=?");
+    for (auto point : points) {
+        std::set<std::int64_t> ancestry;
+        while (point && !retained.contains(*point)) {
+            checkStop();
+            if (!ancestry.insert(*point).second) throw std::runtime_error("history ancestry loops");
+            parent.reset();
+            parent.bind(1, *point);
+            if (!parent.executeStep()) throw std::runtime_error("history point is missing");
+            const auto next = readPoint(parent.getColumn(0));
+            if (parent.getColumn(2).getString() == "ephemeral")
+                throw std::runtime_error("history point refers to an ephemeral operation");
+            if (parent.getColumn(1).getString() == "history.root" &&
+                (next || !history_detail::storedRootHash(db, *point)))
+                throw std::runtime_error("history baseline is invalid");
+            point = next;
+        }
+        retained.merge(ancestry);
+    }
+    return retained;
+}
+
+} // namespace
+
+std::set<std::int64_t> history_detail::retainedHistoryOperations(SQLite::Database& db, std::stop_token stop) {
+    return retainedOperations(db, std::nullopt, stop);
+}
+
+std::set<std::int64_t> history_detail::retainedHistoryOperations(Store& store, std::stop_token stop) {
+    const auto opening = store.openingHistory();
+    return retainedOperations(store.db(), opening ? opening->seq : std::nullopt, stop);
+}
+
 History::History(Store& s) : store_(s), journal_(s) {}
 
 std::optional<std::int64_t> History::head() const { return journal_.headSeq(); }

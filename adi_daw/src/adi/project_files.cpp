@@ -275,7 +275,8 @@ using PathTransform=std::function<bool(Payload&,const std::string&,const std::st
 // Visit both sides of every captured media op, even on inactive branches.
 // Callers own the SQL transaction when writing; a read-only pass gathers files.
 void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,std::stop_token stop = {},
-                bool includeFacts = false,const PathTransform* current = nullptr,bool includeHistory = true) {
+                bool includeFacts = false,const PathTransform* current = nullptr,bool includeHistory = true,
+                const std::set<std::int64_t>* selected = nullptr) {
     {
         const auto& present=current?*current:transform;
         SQLite::Statement rows(db,"SELECT id,rel_path,abs_path_hint,orig_name,hash_blake3,missing,"
@@ -324,10 +325,11 @@ void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,s
             }
         }
         return changed;
-    },write);
+    },write,selected);
     SQLite::Statement rows(db,"SELECT seq,payload,inverse FROM ops WHERE op_type IN ('media.import','media.unlink','media.relink')");
     while(rows.executeStep()) {
         checkSaveCancellation(stop);
+        if (selected && !selected->contains(rows.getColumn(0).getInt64())) continue;
         for(int column=1;column<=2;++column) {
             const auto bytes=rows.getColumn(column);
             if(bytes.isNull())continue;
@@ -346,6 +348,14 @@ void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,s
             if(encoded.size()>static_cast<std::size_t>(std::numeric_limits<int>::max()))throw std::runtime_error("captured media history too large");
             update.bind(1,encoded.data(),static_cast<int>(encoded.size()));update.bind(2,rows.getColumn(0).getInt64());update.exec();
         }
+    }
+}
+std::set<std::int64_t> packageHistory(SQLite::Database& db, std::stop_token stop) {
+    try {
+        return history_detail::retainedHistoryOperations(db, stop);
+    } catch (...) {
+        checkSaveCancellation(stop);
+        throw;
     }
 }
 using CollectionBytes = std::optional<std::uintmax_t>;
@@ -416,9 +426,10 @@ media::PackageSizeEstimate measurePackageMedia(SQLite::Database& db, const fs::p
     const PathTransform present = [&](Payload& paths, const std::string& name, const std::string& hash) {
         return gather(paths, name, hash, true);
     };
+    const auto eligible = history ? packageHistory(db, stop) : std::set<std::int64_t>{};
     visitPaths(db, [&](Payload& paths, const std::string& name, const std::string& hash) {
         return gather(paths, name, hash, false);
-    }, false, stop, false, &present, history);
+    }, false, stop, false, &present, history, &eligible);
 
     for (const auto& [hash, sources] : mediaPaths) {
         const auto measure = [&](const std::set<PathKey>& choices, const std::set<PathKey>& tried) -> CollectionBytes {
@@ -1593,6 +1604,8 @@ namespace adi {
 std::vector<media::detail::StagedAudioMember> media::detail::stagedPackageAudio(Store& store, std::stop_token stop) {
     std::map<std::string, StagedAudioMember> members;
     try {
+        SQLite::Transaction read(store.db(), SQLite::TransactionBehavior::DEFERRED);
+        const auto eligible = packageHistory(store.db(), stop);
         visitPaths(store.db(), [&](const Payload& paths, const std::string&, const std::string& hash) {
             const auto& recordedPath = paths.at("rel_path");
             if (!recordedPath.is_string() || !paths.at("abs_path_hint").is_null())
@@ -1618,7 +1631,8 @@ std::vector<media::detail::StagedAudioMember> media::detail::stagedPackageAudio(
                 }
             }
             return false;
-        }, false, stop, true);
+        }, false, stop, true, nullptr, true, &eligible);
+        read.commit();
     } catch (const SaveCancelled&) { return {}; }
     std::vector<StagedAudioMember> result;
     result.reserve(members.size());
@@ -1686,13 +1700,15 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
             SQLite::Database& db;bool committed=false;
             ~Transaction(){if(!committed)try{db.exec("ROLLBACK");}catch(...) {}}
         } transaction{*db_};
+        const auto eligible = control.reachableHistoryOnly ? std::optional{packageHistory(*db_, control.stop)}
+                                                           : std::nullopt;
         std::map<std::string,std::vector<Payload>> candidates;
         visitPaths(*db_,[&](Payload& paths,const std::string& original,const std::string& hash){
             if(hash.size()!=64 || hash.find_first_not_of("0123456789abcdef")!=std::string::npos)
                 throw std::runtime_error("invalid media hash in pool or history");
             auto row=paths;row["orig_name"]=original;row["hash_blake3"]=hash;
             candidates[hash].push_back(std::move(row));return false;
-        },false,control.stop);
+        },false,control.stop,false,nullptr,true,eligible ? &*eligible : nullptr);
         const auto folder=media::projectFolder(*this),audio=folder/"audio";
         const auto physicalFolder=fs::canonical(folder);
         const auto originalFolder=fs::weakly_canonical(control.originalFolder.empty()?folder:control.originalFolder);
@@ -1853,7 +1869,7 @@ StoreFileResult Store::collectAllAndSave(const media::CollectionControl& control
             paths["rel_path"]=locations.at(hash);paths["abs_path_hint"]=nullptr;paths["missing"]=0;
             if(paths.contains("embedded"))paths["embedded"]=0;
             return paths!=before;
-        },true);
+        },true,control.stop,false,nullptr,true,eligible ? &*eligible : nullptr);
         db_->exec("COMMIT");transaction.committed=true;files.committed=true;
         const auto status=sqlite3_wal_checkpoint_v2(db_->getHandle(),nullptr,SQLITE_CHECKPOINT_PASSIVE,nullptr,nullptr);
         if (status!=SQLITE_OK) warning=joinedWarning(std::move(warning),"collection saved; WAL checkpoint is pending");

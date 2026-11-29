@@ -55,6 +55,7 @@ struct CollectionControl {
     std::stop_token stop;
     std::function<void(std::string_view)> preflight;
     std::function<void(CollectionEstimate)> sizePreflight{};
+    bool reachableHistoryOnly = false;
 };
 
 enum class ArchivePhase { Snapshot, CollectMedia, WriteArchive, Publish };

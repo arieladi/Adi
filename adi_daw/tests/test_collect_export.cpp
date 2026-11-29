@@ -4,22 +4,33 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/media/zip_writer.hpp"
+#include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/freeze_commands.hpp"
+#include "adi/freeze_state.hpp"
+#include "adi/material_commands.hpp"
+#include "adi/recording_commands.hpp"
 #include "adi/store.hpp"
 #include "adi/digest.hpp"
 #include "adi/check.hpp"
 #include "adi/history.hpp"
+#include "adi/history_compaction.hpp"
 #include "adi/ui/project_document.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <miniz.h>
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <optional>
+#include <set>
+#include <span>
+#include <thread>
 namespace {
 using namespace adi;
 namespace fs = std::filesystem;
@@ -647,6 +658,274 @@ void movingPackageDefaultsToUndo() {
           present->db().execAndGet("SELECT COUNT(*) FROM media_files").getInt() == 0,
           "the explicit present-only package omits history and history-only media");
 }
+class PackageGain final : public device::DeviceInstance {
+  public:
+    const device::DeviceIdentity& identity() const noexcept override { return identity_; }
+    bool loaded() const noexcept override { return true; }
+    void process(const engine::NodeIo& io) noexcept override {
+        for (int channel = 0; channel < io.channels; ++channel)
+            for (int frame = 0; frame < io.frames; ++frame) {
+                const auto index = io.blockOffset + frame;
+                io.out[channel][index] = io.in[channel][index] * 0.5f;
+            }
+    }
+
+  private:
+    const device::DeviceIdentity identity_{"vst3", "fixture.package.gain", "Unavailable Package Gain", "", "1.4.0"};
+};
+
+void recordPackageTake(Store& store) {
+    engine::AudioRecordingSpec spec;
+    spec.workFolder = media::projectFolder(store);
+    spec.sampleRate = 48000;
+    spec.maxFrames = 256;
+    spec.ringFrames = 4096;
+    spec.targets = {{21, {0}}};
+    std::string error;
+    engine::AudioInputRecorder recorder;
+    if (!recording::configureRecovery(store, spec, error) || !recorder.start(spec, error))
+        throw std::runtime_error(error);
+    engine::Transport transport;
+    transport.locate(0);
+    transport.play();
+    std::array<float, 256> signal{};
+    for (std::size_t frame = 0; frame < signal.size(); ++frame)
+        signal[frame] = 0.25f + static_cast<float>(frame % 16u) / 128.0f;
+    const float* inputs[]{signal.data()};
+    engine::AudioIo io;
+    io.in = inputs;
+    io.numIn = 1;
+    io.frames = static_cast<std::int32_t>(signal.size());
+    std::span<const std::int64_t> accepted;
+    {
+        audio::CallbackScope mark;
+        accepted = recorder.capture(io, transport);
+    }
+    if (accepted.size() != 1u || accepted.front() != 21)
+        throw std::runtime_error("package fixture did not capture the physical input");
+    recorder.stop();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::optional<engine::AudioRecordingResult> take;
+    while (!(take = recorder.poll(true)) && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (!take || !take->hasAttachableAudio() || take->frames != signal.size())
+        throw std::runtime_error("package fixture did not finalize the native recording");
+    const auto staged = recording::stageTake(*take, media::projectFolder(store));
+    if (!staged.ok) throw std::runtime_error(staged.error);
+    const std::array ids{recording::ClipIds{101, 201, "Native take", "Record and Freeze"}};
+    auto edit = recording::prepareStagedCommit(store, staged, ids);
+    if (!edit.ok) throw std::runtime_error(edit.error);
+    if (!recording::publishStagedTake(edit)) throw std::runtime_error("could not publish the native take");
+    const auto committed = recording::commit(store, edit);
+    if (!committed.ok) throw std::runtime_error(committed.error);
+    const auto cleanup = recording::cleanupStagedTake(edit);
+    if (!cleanup.empty()) throw std::runtime_error(cleanup);
+}
+
+void movingPackageReopensFrozenRecording() {
+    Fixture song;
+    song.store->db().exec(
+        "UPDATE project SET sample_rate=48000;"
+        "INSERT INTO tracks(id,kind,name,index_in_parent,record_armed) "
+        "VALUES(21,'audio','Record and Freeze',0,1),(22,'audio','Outside',1,0),(29,'master','Main',2,0);"
+        "INSERT INTO mixer_strip(track_id) VALUES(21),(22),(29);"
+        "INSERT INTO plugin_refs(id,format,uid,name,version,subtype) "
+        "VALUES(1,'vst3','fixture.package.gain','Unavailable Package Gain','1.4.0','effect');"
+        "INSERT INTO device_chains(id,track_id) VALUES(1,21);"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'Unavailable Package Gain');");
+    recordPackageTake(*song.store);
+    const auto take = media::mediaRow(song.store->db(), 201);
+    const auto takeRel = media::pathFromUtf8(take.at("rel_path").get<std::string>());
+    check(takeRel.parent_path() == fs::path("Samples") / "Recorded" && take.at("channels") == 1 &&
+          take.at("frames") == 256, "native physical input is published as a managed mono recording");
+
+    test::TempDirectory outside{"collect_export", "clean-machine-source"};
+    const auto outsidePath = outside.path() / "outside.wav";
+    {
+        audio::WavWriter writer(outsidePath, 48000, 1, audio::WavFormat::Pcm16);
+        const std::array<float, 8> signal{-0.25f, 0.0f, -0.125f, 0.0f};
+        writer.write(signal.data(), static_cast<std::uint32_t>(signal.size()));
+        writer.close();
+    }
+    clip_edit::ImportOptions import;
+    import.source = outsidePath;
+    import.track = 22;
+    import.clipId = 102;
+    import.mediaId = 202;
+    import.at = {1, 1000000000};
+    auto edit = clip_edit::prepareImportAudio(*song.store, import, 48000);
+    const auto imported = clip_edit::commitMaterial(*song.store, edit);
+    if (!imported.ok) throw std::runtime_error(imported.error);
+    const auto linked = media::mediaRow(song.store->db(), 202);
+    std::string resolutionError;
+    check(fs::equivalent(media::resolveMedia(song.temp.path(), linked, resolutionError), outsidePath),
+          "outside clip uses its original WAV in place before packaging");
+
+    constexpr std::uint32_t freezeFrames = 1024, blockFrames = 64;
+    render::FreezeCaptureSpec capture;
+    capture.tracks = {21};
+    capture.endSample = freezeFrames;
+    capture.session = {2, 48000, blockFrames};
+    int loaderCalls = 0;
+    const engine::DeviceLoader installed = [&](const engine::DeviceRequest& request, std::string& error)
+        -> std::unique_ptr<device::DeviceInstance> {
+        ++loaderCalls;
+        auto device = std::make_unique<PackageGain>();
+        if (request.ref && request.ref->uid == device->identity().uid) return device;
+        error = "unexpected package fixture plug-in";
+        return {};
+    };
+    const auto captured = render::captureFreezeAudio(*song.store, capture, installed);
+    if (!captured.ready()) throw std::runtime_error(captured.error());
+    auto freezeEdit = freeze::prepareFreeze(*song.store, captured, 0, 300);
+    if (!freezeEdit.ready()) throw std::runtime_error(freezeEdit.error());
+    const auto frozen = freeze::commitFreeze(*song.store, freezeEdit, 0);
+    if (!frozen.ok) throw std::runtime_error(frozen.error);
+    const auto renders = freeze::renders(song.store->db());
+    if (renders.size() != 1u) throw std::runtime_error("missing kept Freeze render");
+    const auto& render = renders.front();
+    const auto dryId = render.at("pre_media_id").get<std::int64_t>();
+    const auto wetId = render.at("post_media_id").get<std::int64_t>();
+    const auto dry = media::mediaRow(song.store->db(), dryId);
+    const auto wet = media::mediaRow(song.store->db(), wetId);
+    std::array<float, freezeFrames * 2u> expected{};
+    std::array<float, freezeFrames * 2u> unaffected{};
+    {
+        audio::WavReader dryReader(media::resolveMedia(song.temp.path(), dry, resolutionError));
+        audio::WavReader wetReader(media::resolveMedia(song.temp.path(), wet, resolutionError));
+        check(loaderCalls > 0 && wetReader.channels() == 2 && dryReader.channels() == 2 &&
+              wetReader.frames() == freezeFrames && dryReader.frames() == freezeFrames &&
+              wetReader.read(expected.data(), freezeFrames) == freezeFrames &&
+              dryReader.read(unaffected.data(), freezeFrames) == freezeFrames && expected != unaffected &&
+              std::any_of(expected.begin(), expected.end(), [](float sample) { return sample != 0.0f; }),
+              "native Freeze keeps a non-silent wet render changed by the specified plug-in");
+    }
+    std::set<std::string> expectedAudio;
+    for (const auto& row : {take, linked, dry, wet})
+        expectedAudio.insert(row.at("hash_blake3").get<std::string>());
+    check(expectedAudio.size() == 4u, "recording, outside clip and both kept Freeze WAVs have distinct content");
+
+    test::TempDirectory destination{"collect_export", "clean-machine-destination"};
+    const auto zip = destination.path() / "moved.zip";
+    const auto packaged = media::packageSong(song.store->path(), zip);
+    if (!packaged.ok) throw std::runtime_error(packaged.error);
+    const auto sourceDb = song.store->path();
+    song.store.reset();
+    fs::rename(sourceDb, fs::path(sourceDb).replace_extension(".offline"));
+    fs::rename(outsidePath, fs::path(outsidePath).replace_extension(".offline"));
+    for (const auto& row : {take, dry, wet}) {
+        const auto path = song.temp.path() / media::pathFromUtf8(row.at("rel_path").get<std::string>());
+        fs::rename(path, fs::path(path).replace_extension(".offline"));
+    }
+    const auto unpacked = destination.path() / "unpacked";
+    fs::create_directory(unpacked);
+    ZipReader archive(zip);
+    if (!archive.extract(unpacked)) throw std::runtime_error("could not unpack the moved song");
+    check(mz_zip_reader_get_num_files(&archive.zip) == 6u,
+          "the clean copy carries one song, four native audio files and its manifest");
+
+    const auto manifest = Payload::parse(read(unpacked / "manifest.json"));
+    check(manifest.at("project") == "song.adi" && manifest.at("includesUndo") == true,
+          "clean package keeps the default Undo scope");
+    bool exact = true;
+    std::set<std::string> unpackedAudio;
+    for (const auto& entry : manifest.at("files")) {
+        const auto name = entry.at("path").get<std::string>();
+        const auto path = unpacked / media::pathFromUtf8(name);
+        const auto hash = media::blake3File(path);
+        exact &= hash && entry.at("blake3") == hash.hex && entry.at("bytes") == fs::file_size(path);
+        if (name == "song.adi") continue;
+        const audio::WavReader wave(path);
+        exact &= entry.at("sampleRate") == wave.sampleRate() && entry.at("channels") == wave.channels() &&
+                 entry.at("frames") == wave.frames();
+        unpackedAudio.insert(hash.hex);
+    }
+    check(exact && manifest.at("files").size() == 5u && unpackedAudio == expectedAudio,
+          "every extracted manifest member has matching bytes and all four audio files retain their native facts");
+    const Payload plugin{{"id", "fixture.package.gain"}, {"name", "Unavailable Package Gain"},
+                         {"format", "vst3"}, {"version", "1.4.0"}};
+    const auto plugins = manifest.value("plugins", Payload::object());
+    check(plugins.value("current", Payload::array()) == Payload::array({plugin}) &&
+          plugins.value("retainedOnly", Payload(nullptr)) == Payload::array(),
+          "the manifest names the unavailable plug-in with its exact identity and saved version");
+
+    const auto unpackedProject = unpacked / "song.adi";
+    StoreError storeError{};
+    auto opened = Store::open(unpackedProject, storeError, true);
+    if (!opened) throw std::runtime_error(toString(storeError));
+    check(checkProject(*opened, true).clean() &&
+          cli("check " + quote(unpackedProject), destination.path() / "check.log") == 0,
+          "both headless check entry points accept the clean copy with original media unavailable");
+
+    engine::Session session;
+    session.graph().setFadeFrames(0);
+    if (!session.load(*opened, {}, capture.session)) throw std::runtime_error(session.error());
+    check(session.problems().empty(), "the clean machine needs no plug-in loader for the frozen track");
+    session.transport().locate(0);
+    session.transport().play();
+    const auto wetTap = session.offlineTapOutput(21, engine::Tap::PostFx);
+    if (!wetTap || !session.clips()) throw std::runtime_error("missing clean playback endpoint");
+    std::array<float, blockFrames> left{}, right{};
+    float* outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = static_cast<std::int32_t>(blockFrames);
+    bool heard = true;
+    for (std::size_t first = 0; first < freezeFrames; first += blockFrames) {
+        if (!session.clips()->prime()) throw std::runtime_error("could not prime the frozen track");
+        io.streamTimeSamples = static_cast<std::int64_t>(first);
+        {
+            audio::CallbackScope mark;
+            session.process(io);
+        }
+        heard &= session.graph().currentGraph()->copyNodeOutput(wetTap->node, io);
+        for (std::size_t frame = 0; frame < blockFrames; ++frame)
+            heard &= left[frame] == expected[(first + frame) * 2u] &&
+                     right[frame] == expected[(first + frame) * 2u + 1u];
+    }
+    check(heard, "clean headless playback hears all kept wet Freeze samples unchanged");
+}
+
+void movingPackageIgnoresExpiredSnapshot() {
+    Fixture song;
+    test::TempDirectory library{"collect_export", "expired_point"};
+    const auto obsolete = library.path() / "expired.bin";
+    song.addAt(obsolete, "used only by a deleted archived snapshot", 21);
+    History history(*song.store);
+    const auto point = history.takeSnapshot("Obsolete source", 1, 0);
+    check(point.ok, "package fixture stores a named snapshot with the old media");
+    OpRequest unlink;
+    unlink.opType = "media.unlink";
+    unlink.payload = {{"id", 21}};
+    check(OpJournal(*song.store).commit(unlink).ok, "the old audio leaves the live pool");
+    for (int edit = 0; edit < 6; ++edit) {
+        OpRequest rename;
+        rename.opType = "project.setName";
+        rename.payload = {{"name", "Edit " + std::to_string(edit)}};
+        if (!OpJournal(*song.store).commit(rename).ok) throw std::runtime_error("cannot advance package fixture");
+    }
+    UndoRetentionPolicy budget;
+    budget.maxTransactions = 2;
+    check(history.setUndoRetentionPolicy(budget).ok, "compaction archives the old named snapshot");
+    const auto timeline = history.readTimeline();
+    const auto stored = std::find_if(timeline.snapshots.begin(), timeline.snapshots.end(),
+                                     [&](const auto& saved) { return saved.id == point.id; });
+    check(stored != timeline.snapshots.end() && stored->storedStateHash.has_value(),
+          "the expired sample exists only in an archived history image");
+    check(history.removeSnapshot(point.id).ok, "the old image loses its last reachable anchor");
+    fs::remove(obsolete);
+    std::optional<media::PackageSizeEstimate> sizes;
+    media::ArchiveControl control;
+    control.packagePreflight = [&](auto measured) { sizes = measured; };
+    const auto target = song.temp.path() / "reachable.zip";
+    const auto result = media::packageSong(song.store->path(), target, control);
+    check(result.ok && sizes && sizes->presentOnly.allAvailable && sizes->withUndo.allAvailable &&
+          sizes->withUndo.files == 0u && result.warning.find("expired.bin") == std::string::npos,
+          "Undo package excludes audio reachable only by a physically retained expired checkpoint");
+    if (!result.ok) std::printf("expired snapshot package error: %s\n", result.error.c_str());
+}
+
 void movingPackageVerifiesManifest() {
     using media::ArchivePhase;
     Fixture song;
@@ -1059,7 +1338,9 @@ int main() {
         moveReportsOutsideHistoryForOwnedBytes(); collectionCancellation(); collectActiveAndHistory();
         collectKeepsOwnedMedia(); collectReusesOwnedHistoryLocation(); collectRevalidatesOwnedMedia();
         collectionRefusals(); collectRelink();
-        exportHistory(); movingPackageDefaultsToUndo(); movingPackageVerifiesManifest(); linkedOutputFolder();
+        exportHistory(); movingPackageDefaultsToUndo(); movingPackageIgnoresExpiredSnapshot();
+        movingPackageVerifiesManifest(); movingPackageReopensFrozenRecording();
+        linkedOutputFolder();
         dualPackageSizeAndPinnedSource(); legacyPackageSizeBeforeExtraction(); extraction(false); extraction(true); resolution(); rollbackAndCli();
         replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning();
     }

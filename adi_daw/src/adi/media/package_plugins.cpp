@@ -147,15 +147,19 @@ const Payload& namedTable(const Payload& state, std::string_view name) {
 
 std::size_t column(const Payload& table, std::string_view name) {
     const auto& columns = table.at("columns");
-    const auto it = std::find(columns.begin(), columns.end(), name);
+    const auto it = std::find_if(columns.begin(), columns.end(), [&](const auto& entry) {
+        return entry.is_string() && entry.template get_ref<const std::string&>() == name;
+    });
     if (it == columns.end()) throw InventoryError("retained state lacks a plug-in column");
     return static_cast<std::size_t>(it - columns.begin());
 }
 
 const Payload& cell(const Payload& row, std::size_t index, std::string_view type, bool nullable = false) {
     const auto& value = row.at(index);
-    if (!value.is_array() || value.size() != 2 ||
-        (value.at(0) != type && !(nullable && value.at(0) == "null" && value.at(1).is_null())))
+    if (!value.is_array() || value.size() != 2 || !value.at(0).is_string())
+        throw InventoryError("invalid plug-in cell in retained state");
+    const auto& tag = value.at(0).get_ref<const std::string&>();
+    if (tag != type && !(nullable && tag == "null" && value.at(1).is_null()))
         throw InventoryError("invalid plug-in cell in retained state");
     return value.at(1);
 }

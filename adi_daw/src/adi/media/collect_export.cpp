@@ -297,7 +297,9 @@ FileResult collectArchive(const fs::path& input, const fs::path& output,
         if (!copy || copy->readOnly()) throw std::runtime_error("cannot open snapshot for relocation");
         const auto extraction = extractMedia(*copy);
         if (!extraction.ok) throw std::runtime_error(extraction.error);
-        auto collected=copy->collectAllAndSave({originalFolder, control.stop, control.mediaPreflight});
+        CollectionControl collection{originalFolder, control.stop, control.mediaPreflight};
+        collection.reachableHistoryOnly = package;
+        auto collected=copy->collectAllAndSave(collection);
         warning=std::move(collected.warning);
         if (control.stop.stop_requested()) throw ArchiveCancelled{};
         if(!collected.ok)throw std::runtime_error(collected.error);
