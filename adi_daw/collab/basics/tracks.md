@@ -1,8 +1,12 @@
 # Basics tracks
 
-**Newest branch** `basics/tracks-chain` at `8223816c64063bb32cd48e2dd7e3353148eccd5a`. **PR requested** for the ADR-0269 implementation. [Tracks chain](https://github.com/arieladi/Adi/tree/basics/tracks-chain)
+**Newest branch** `basics/tracks-chain` at `43ca06c4f45adf684b03bb2b73b522586823099d`. **PR requested** after Export Safety #849. [Tracks chain](https://github.com/arieladi/Adi/tree/basics/tracks-chain)
 
-Linux Debug with warnings as errors passed all 379 non-performance tests with both display variables unset. The separate real-time acceptance test passed. The merge of `origin/main` at `2c25924b5` preserved the verified Git tree exactly.
+Merged `origin/main` at `be815bcd4753d0d2a3e54d769548be9f7524d39c` after #849 landed. All three document-test conflict resolutions retain both sets of checks. The lifecycle test refuses cached Bounce while playing, acknowledges Stop, undoes Freeze once, and checks manual Arm across Freeze Redo and Undo. It clears the temporary Arm before the later Bounce cases. The manual Arm and Export gate fixtures still run separately.
+
+The exact merge built in Linux Clang 20 Debug with libc++, Pd, JUCE and warnings as errors. All 381 non-performance tests passed with `ctest -LE performance` and both display variables unset. The run included the UI document, shell and window-state suites.
+
+Before the Export Safety merge, `8223816c64063bb32cd48e2dd7e3353148eccd5a` passed all 379 non-performance tests and the separate real-time acceptance test. That merge of `origin/main` at `2c25924b5` preserved the verified Git tree exactly.
 
 | SC | Branch and head | What changed | How it was proved | State |
 |---|---|---|---|---|
