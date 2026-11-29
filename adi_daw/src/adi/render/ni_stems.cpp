@@ -3,6 +3,9 @@
 #include "adi/audio/stem_manifest.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/render/background_budget.hpp"
+#include "adi/render/disk_admission.hpp"
+#include "adi/render/heavy_job.hpp"
 #include "adi/render/queue.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/Backup.h>
@@ -48,19 +51,12 @@ struct Stage {
     Stage(const Stage&) = delete;
     Stage& operator=(const Stage&) = delete;
 };
-fs::path captureProject(const Job &job, const Stage &stage) {
+fs::path captureProject(Store& source, const Stage &stage) {
     StoreError error{};
-    auto source = Store::open(job.project, error, true);
-    if (!source || source->readOnly() == false)
-        throw std::runtime_error("cannot read NI Stems project");
-    SQLite::Transaction read(source->db(), SQLite::TransactionBehavior::DEFERRED);
-    // Force a read snapshot before Backup; WAL edits after this revision cannot
-    // change the database state between separately rendered stem sources.
-    (void)source->db().execAndGet("SELECT COUNT(*) FROM project").getInt64();
     const auto path = stage.path / "snapshot.adi";
     {
         SQLite::Database copy(media::pathUtf8(path), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
-        SQLite::Backup backup(copy, source->db());
+        SQLite::Backup backup(copy, source.db());
         if (backup.executeStep() != SQLITE_DONE)
             throw std::runtime_error("NI project snapshot is busy or incomplete");
     }
@@ -75,7 +71,7 @@ fs::path captureProject(const Job &job, const Stage &stage) {
         const auto id = rows.getColumn(0).getInt64();
         std::string why;
         const auto resolved =
-            media::resolveMedia(media::projectFolder(*source), media::mediaRow(source->db(), id), why);
+            media::resolveMedia(media::projectFolder(source), media::mediaRow(source.db(), id), why);
         if (resolved.empty())
             throw std::runtime_error("NI snapshot media: " + why);
         SQLite::Statement set(copy->db(), "UPDATE media_files SET rel_path=NULL,abs_path_hint=? WHERE id=?");
@@ -84,7 +80,6 @@ fs::path captureProject(const Job &job, const Stage &stage) {
         set.exec();
     }
     rewrite.commit();
-    read.commit();
     return path;
 }
 } // namespace
@@ -112,20 +107,48 @@ void validateNiStems(const Job &job) {
 Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobId id, std::uint64_t counter) {
     Result result;
     try {
+        const bool background = control.offlineAdmission == OfflineAdmission::Background;
+        BackgroundBudget budget;
+        const auto service = [&] {
+            tick(control);
+            if (background) budget.yieldIfNeeded();
+        };
         if (!job.niStems)
             throw std::invalid_argument("NI Stems options are required");
         // Apply the ordinary queue's complete job validation as well.
         Queue validation;
         (void)validation.add(job);
         validateNiStems(job);
+        if (background) detail::checkBackgroundOutput(job);
         tick(control);
-        if (!audio::aacCodecAvailable())
+        if (!audio::aacEncoderAvailable())
             throw std::runtime_error("NI Stems AAC codec is unavailable or cannot verify sample alignment on this system");
+        std::unique_ptr<Store> source;
+        std::optional<SQLite::Transaction> revision;
+        if (!control.pinnedProject || (background && job.regionId)) {
+            StoreError error{};
+            source = Store::open(control.pinnedProject ? control.pinnedProject->path() : job.project, error, true);
+            if (!source || !source->readOnly()) throw std::runtime_error("cannot read NI Stems project");
+            // Hold the same revision for region admission and the private backup.
+            revision.emplace(source->db(), SQLite::TransactionBehavior::DEFERRED);
+            (void)source->db().execAndGet("SELECT COUNT(*) FROM project").getInt64();
+            if (background) {
+                const auto privateBytes = control.pinnedProject ? 0 : detail::backgroundImageBytes(*source);
+                if (job.regionId) {
+                    const auto model = rows::readModel(*source);
+                    detail::checkBackgroundOutput(job, &model, privateBytes);
+                } else {
+                    detail::checkBackgroundOutput(job, nullptr, privateBytes);
+                }
+            }
+        }
         Stage stage(job.directory, result);
-        const auto project = captureProject(job, stage);
+        if (!control.pinnedProject) job.project = captureProject(*source, stage);
+        if (revision) revision->commit();
+        revision.reset();
+        source.reset();
         const auto ni = *job.niStems;
         const auto collision = job.collision;
-        job.project = project;
         job.directory = stage.path;
         job.niStems.reset();
         job.collision = Collision::Fail; // private intermediates never inherit delivery renumbering
@@ -133,6 +156,7 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
         job.encoding.dither = audio::WavDither::None;
         Control renderControl = control;
         renderControl.publicationHooks = {}; // internal WAVs are private staging outputs
+        renderControl.revisionCurrent = {};
         renderControl.wavProgress = {};
         renderControl.progress = [&](JobId current, std::uint64_t done, std::uint64_t total) {
             if (total > 999990ULL * 1024)
@@ -149,8 +173,10 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
             });
         if (rendered.state == JobState::Cancelled)
             throw Cancelled{};
-        if (rendered.state != JobState::Completed)
+        if (rendered.state != JobState::Completed) {
+            result.admissionError = std::move(rendered.admissionError);
             throw std::runtime_error(rendered.error);
+        }
         if (!rendered.snapshot)
             throw std::runtime_error("NI Main render has no captured project snapshot");
         detail::retainIntermediateMedia(result, rendered);
@@ -159,9 +185,9 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
         std::vector<audio::AacTrack> tracks;
         std::vector<audio::StemLabel> labels;
         auto encode = [&](const fs::path &wave, unsigned ordinal) {
-            tick(control);
+            service();
             tracks.push_back(audio::encodeAac(wave, stage.path / ("aac-" + std::to_string(ordinal)),
-                                              ni.bitRate, [&] { tick(control); }));
+                                              ni.bitRate, service));
             if (control.progress)
                 control.progress(id, (ordinal + 1) * result.framesWritten, 5 * result.framesWritten);
         };
@@ -178,8 +204,10 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
                 rendered = renderWav(job, loader, renderControl, id, counter);
                 if (rendered.state == JobState::Cancelled)
                     throw Cancelled{};
-                if (rendered.state != JobState::Completed)
+                if (rendered.state != JobState::Completed) {
+                    result.admissionError = std::move(rendered.admissionError);
                     throw std::runtime_error(rendered.error);
+                }
                 if (rendered.framesWritten != result.framesWritten)
                     throw std::runtime_error("NI Stems render ranges diverged");
                 if (!rendered.snapshot || rendered.snapshot->journalHead != result.snapshot->journalHead ||
@@ -200,7 +228,7 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
                                          audio::WavFormat::Float32);
                 std::array<float, 8192> zeros{};
                 for (std::uint64_t done = 0; done < result.framesWritten;) {
-                    tick(control);
+                    service();
                     const auto n = static_cast<std::uint32_t>(
                         (std::min)(result.framesWritten - done, std::uint64_t{4096}));
                     silence.write(zeros.data(), n);
@@ -212,12 +240,16 @@ Result renderNiStems(Job job, engine::DeviceLoader loader, Control control, JobI
             encode(wave, index + 1);
         }
         const auto output = stage.path / "final.stem.mp4";
-        tick(control);
-        audio::writeAacMovie(output, tracks, audio::makeStemManifest(labels), [&] { tick(control); });
-        tick(control);
-        detail::publishVerifiedOutput(output, result, control, "NI Stems destination already exists");
+        if (control.heavyJob) control.heavyJob->setStage(HeavyJobPhase::finalizing);
+        service();
+        audio::writeAacMovie(output, tracks, audio::makeStemManifest(labels), service);
+        service();
+        detail::publishVerifiedOutput(output, result, control, "NI Stems destination already exists", id);
     } catch (const Cancelled &) {
         result.state = JobState::Cancelled;
+    } catch (const detail::BackgroundDiskRefusal& error) {
+        result.state = JobState::Failed;
+        result.error = result.admissionError = error.what();
     } catch (const std::exception &error) {
         result.state = JobState::Failed;
         result.error = error.what();

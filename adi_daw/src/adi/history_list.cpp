@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/history.hpp"
+#include "adi/history_content.hpp"
 #include "adi/history_roots.hpp"
 #include "adi/store.hpp"
 
@@ -52,7 +53,8 @@ History::Timeline History::readTimeline() const {
             if (!ops.getColumn(2).isNull()) parent = ops.getColumn(2).getInt64();
             std::optional<std::string> hash;
             if (!ops.getColumn(9).isNull()) hash = ops.getColumn(9).getString();
-            const bool root = ops.getColumn(7).getString() == "history.root";
+            const auto opType = ops.getColumn(7).getString();
+            const bool root = opType == "history.root";
             if (root != hash.has_value())
                 throw std::runtime_error("history baseline mapping mismatch");
             if (root) {
@@ -80,6 +82,7 @@ History::Timeline History::readTimeline() const {
             if (entry.step.opCount == std::numeric_limits<int>::max())
                 throw std::runtime_error("history transaction has too many ops");
             ++entry.step.opCount; entry.step.lastSeq = seq;
+            entry.step.sessionReloadRequired = entry.step.sessionReloadRequired || opType == "history.restoreState";
         }
         std::size_t rootCount = 0;
         // Validate every retained node once. Ordinary parents are older and
@@ -127,13 +130,15 @@ History::Timeline History::readTimeline() const {
         // Read directly, without the legacy convenience readers' empty-on-error
         // contract: a broken metadata table must not look like empty history.
         SQLite::Statement branchesQuery(db,
-            "SELECT id,name,head_seq,is_current,created_utc FROM op_branches ORDER BY id");
+            "SELECT id,name,head_seq,is_current,created_utc FROM op_branches b WHERE NOT EXISTS("
+            "SELECT 1 FROM adi_meta WHERE key='history.dropped_branch.' || b.id) ORDER BY id");
         while (branchesQuery.executeStep()) {
             Branch branch;
             branch.id = branchesQuery.getColumn(0).getInt64(); branch.name = branchesQuery.getColumn(1).getString();
             if (!branchesQuery.getColumn(2).isNull()) branch.headSeq = branchesQuery.getColumn(2).getInt64();
             branch.isCurrent = branchesQuery.getColumn(3).getInt64() != 0;
             branch.createdUtc = branchesQuery.getColumn(4).getInt64();
+            branch.keptRedoStateHash = history_detail::keptRedoStateHash(db, branch.id);
             if (branch.isCurrent) {
                 if (result.currentBranchId) throw std::runtime_error("history has multiple current branches");
                 result.currentBranchId = branch.id; result.headSeq = branch.headSeq;
@@ -210,12 +215,15 @@ History::Timeline History::readTimeline() const {
         // Exact-base branches/snapshots stay in their metadata lists.
         result.steps.reserve(steps.size());
         for (auto& [txn, step] : steps) {
-            if (stored || result.baseSeq == 0 || step.step.lastSeq != result.baseSeq)
+            if (stored || result.baseSeq == 0 || step.step.lastSeq != result.baseSeq) {
+                if (step.applied) ++result.undoSteps;
                 result.steps.push_back(std::move(step));
+            }
         }
         std::sort(result.steps.begin(), result.steps.end(), [](const TimelineStep& a, const TimelineStep& b) {
             return a.step.lastSeq > b.step.lastSeq; // monotonic journal order, not wall-clock timestamps
         });
+        result.retention = history_detail::undoRetentionStatus(db, result.baseSeq);
         transaction.commit();
     } catch (const std::exception& e) {
         result = Timeline{};
