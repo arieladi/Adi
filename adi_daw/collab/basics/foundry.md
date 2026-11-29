@@ -50,7 +50,7 @@ The counts exclude OneShot's one sample slot and Sampler's thirty-two sample slo
 
 At `786c86ec7` the Linux Debug Werror build succeeded for the native app. All 35 focused tests passed, including the ten Foundry suites and all 19 window suites with no display. All three acceptance suites and the six repository validators also passed. Foundry's eleven source and ten test translation units passed an additional `-Wshadow` syntax check. A fresh extraction of the kit resolved all twelve project-relative media files and passed SQLite integrity checking.
 
-Native MSVC `/WX` verification for this exact source has started on the [Windows-only job](https://github.com/arieladi/Adi/actions/runs/46265909951).
+The [first native MSVC run](https://github.com/arieladi/Adi/actions/runs/46265909951) stopped at C1128 in the landing stack's `src/adi/ui/project_document.cpp`. That Debug object exceeded COFF's section limit. The [exact-commit retry](https://github.com/arieladi/Adi/actions/runs/46267650860) sets `/bigobj` for the Windows verification build and keeps `/WX` enabled.
 
 ## Landing with the Sampler zones
 
