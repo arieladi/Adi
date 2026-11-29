@@ -171,6 +171,45 @@ void filterPeakPd(const std::string& directory, bool crossed) {
     check(latency.latencySamples() == 0, "peak processing adds zero latency");
 }
 
+// The unison grain is audibly delayed even though its host latency is zero.
+void pitchImpulsePd(const std::string& directory, bool crossed, int blockSize) {
+    using Engine = adi::device::LibPdEngine;
+    Engine effect(directory, "ADI-Shaper.pd", 2, 2, Engine::Execution::Automatic, Engine::BlockMode::WholeBlocks);
+    effect.addSearchPath(ADI_PD_PATCH_DIR);
+    adi::device::PdLatencyReceiver latency;
+    std::string error;
+    check(effect.open(latency, error) && effect.isNative() != crossed, "open the requested Pitch signal path");
+    effect.prepare(48000, blockSize);
+    effect.bindParameters(adi::device::parsePdDeclarations(adi::builtinCanvas(uid)));
+    check(effect.sendParameter(464, 1), "enable the cyclic Pitch stage");
+    for (int id = 506; id <= 513; ++id)
+        check(effect.sendParameter(id, 12.5f), "set the full band's grain to the reference position");
+
+    constexpr std::size_t frames = 2048;
+    std::array<std::array<float, frames>, 2> source{}, result{};
+    source[0][3] = .5f;
+    source[1][101] = .25f;
+    for (std::size_t offset = 0; offset < frames; offset += static_cast<std::size_t>(blockSize)) {
+        const float* inputs[]{source[0].data() + offset, source[1].data() + offset};
+        float* outputs[]{result[crossed ? 1 : 0].data() + offset, result[crossed ? 0 : 1].data() + offset};
+        adi::engine::NodeIo io;
+        io.channels = 2;
+        io.frames = blockSize;
+        io.in = inputs;
+        io.out = outputs;
+        effect.process(io);
+    }
+    for (std::size_t channel = 0; channel < result.size(); ++channel) {
+        const auto& output = result[channel];
+        const auto crest = std::max_element(output.begin(), output.end());
+        const auto click = channel == 0 ? 3 : 101;
+        check(crest - output.begin() == click + 68, "the registered grain peak is 68 frames after each stereo marker");
+        const float expected = channel == 0 ? .44547f : .222735f;
+        check(std::abs(*crest - expected) < .002f, "registered Pitch has the measured unison crest");
+    }
+    check(effect.adapterLatencySamples() == 0 && latency.latencySamples() == 0, "Pitch reports zero host latency");
+}
+
 void stereoFilterPd(const std::string& directory, bool crossed) {
     using Engine = adi::device::LibPdEngine;
     using Shaper = adi::dsp::AdiShaper;
@@ -2307,6 +2346,10 @@ int main() try {
     combinedStageState(editedDir);
     filterPeakPd(ADI_SHAPER_PATCH_DIR, false);
     filterPeakPd(editedDir, true);
+    for (const int blockSize : {256, 2048}) {
+        pitchImpulsePd(ADI_SHAPER_PATCH_DIR, false, blockSize);
+        pitchImpulsePd(editedDir, true, blockSize);
+    }
     stereoFilterPd(ADI_SHAPER_PATCH_DIR, false);
     stereoFilterPd(editedDir, true);
     steepFilterPd(ADI_SHAPER_PATCH_DIR, false);

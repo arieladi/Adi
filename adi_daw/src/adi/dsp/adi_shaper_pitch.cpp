@@ -26,7 +26,8 @@ double window(double x) noexcept
 
 float normalize(float x) noexcept
 {
-    return x >= 0.0f && x <= 1.0f ? x : std::isfinite(x) ? std::clamp(x, 0.0f, 1.0f) : 0.5f;
+    if (x >= 0.0f && x <= 1.0f) return x;
+    return std::isfinite(x) ? std::clamp(x, 0.0f, 1.0f) : 0.5f;
 }
 
 } // namespace
