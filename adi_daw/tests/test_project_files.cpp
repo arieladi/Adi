@@ -8,6 +8,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/applied_batches.hpp"
+#include "adi/engine/launch_store.hpp"
 #include "adi/engine/session.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -22,6 +23,7 @@
 #include <stop_token>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 #include <cstdio>
 #include <fstream>
@@ -512,6 +514,73 @@ void namedSaveAsKeepsMediaReferences() {
     check(!local.empty() && !relative.empty() && *relative.begin() != "..",
           "the collected variation still resolves its own copy after the original project moves");
 }
+
+void sessionSongSurvivesSaveAs() {
+    using namespace engine::launch;
+    Fixture fixture;
+    auto& song = *fixture.store;
+    const auto sceneId = 11;
+    const auto clipId = 5;
+    const SlotKey slotKey{1, sceneId};
+    const auto edit = [](const char* opType, Payload payload) {
+        OpRequest request;
+        request.opType = opType;
+        request.payload = std::move(payload);
+        return request;
+    };
+    const std::vector<OpRequest> edits{
+        edit("scene.create", {{"id", sceneId}, {"ord", 0}, {"name", "Verse"}}),
+        edit("scene.setTempo", {{"id", sceneId}, {"bpm", 137.5}}),
+        edit("scene.setEnabled", {{"id", sceneId}, {"tempo", true}}),
+        edit("session.setSlotClip", {{"track", 1}, {"scene", sceneId}, {"clip", clipId}}),
+        edit("session.setStopButton", {{"track", 1}, {"scene", sceneId}, {"on", false}}),
+        edit("session.setLaunchMode", {{"clip", clipId}, {"mode", 2}}),
+        edit("session.setLaunchQuant", {{"clip", clipId}, {"quant", 14}}),
+    };
+    const auto authored = OpJournal(song).commit(edits);
+    check(authored.ok, "a normal on-disk project journals a scene, slotted audio and launch settings");
+    if (!authored.ok) return;
+
+    const auto target = fixture.target("session-save-as");
+    const auto saved = song.saveAs(target);
+    check(saved.ok && song.path() == target && fs::exists(fixture.source),
+          "Save As adopts the edited Session song and keeps the original file");
+    if (!saved.ok) return;
+    const auto collected = song.collectAllAndSave();
+    check(collected.ok, "Collect All and Save collects the audio owned by a Session slot");
+    if (!collected.ok) return;
+    fixture.store.reset();
+    fs::rename(fixture.folder, fixture.temp.path() / "original-away");
+
+    StoreError error{};
+    auto reopened = Store::open(target, error);
+    check(reopened && error == StoreError::Ok && resolves(*reopened),
+          "the collected Session song reopens without the original source folder");
+    if (!reopened) return;
+
+    const auto matchesAuthored = [&] {
+        const auto model = rows::readModel(*reopened);
+        const auto launches = readLaunchData(*reopened, model);
+        const auto* scene = launches.findScene(sceneId);
+        const auto settings = launches.settings(clipId);
+        return model.clips.empty() && model.slotClips.size() == 1 && model.slotClips.front().id == clipId &&
+            scene && scene->name == "Verse" && scene->tempoEnabled && scene->tempoBpm == 137.5 &&
+            launches.slot(slotKey) == Slot{slotKey, clipId, false} && settings &&
+            settings->mode == engine::LaunchMode::Toggle && settings->quantization == 14;
+    };
+    check(matchesAuthored() && reopened->db().execAndGet(
+            "SELECT min_reader FROM extensions WHERE ns='org.adidaw.session' AND key='clip_slots' "
+            "AND criticality='essential'").getInt() == kSessionSchemaUserVersion,
+          "reopen restores Session rows, announces the reader requirement and isolates Arrangement clips");
+    History history(*reopened);
+    const auto restored = history.undo();
+    const auto model = rows::readModel(*reopened);
+    check(restored.ok && model.slotClips.empty() && model.clips.size() == 1 && resolves(*reopened),
+          "one Undo restores the original Arrangement placement and keeps collected audio");
+    check(history.redo().ok && matchesAuthored() && resolves(*reopened),
+          "one Redo restores the scene, slot and exact launch settings");
+}
+
 void refusalsAndMissingMedia() {
     Fixture f;const auto target=f.target("pending");
     {
@@ -735,5 +804,5 @@ void stagedFileSaves() {
     check(closed.empty(), "worker folds the old writable project after releasing the writer gate");
 }
 }
-int main(){try{projectBackups();backupFolderSpelling();automaticProjectBackups();copiesAndSwitches();sessionCopies();sharedCopyPrivacy();namedSaveAsKeepsMediaReferences();refusalsAndMissingMedia();readOnlySource();historyBranches();symlinkedDestination();checkpointRelocation();unknownMajorAndReaders();stagedFileSaves();}catch(const std::exception& e){check(false,e.what());}
+int main(){try{projectBackups();backupFolderSpelling();automaticProjectBackups();copiesAndSwitches();sessionCopies();sharedCopyPrivacy();namedSaveAsKeepsMediaReferences();sessionSongSurvivesSaveAs();refusalsAndMissingMedia();readOnlySource();historyBranches();symlinkedDestination();checkpointRelocation();unknownMajorAndReaders();stagedFileSaves();}catch(const std::exception& e){check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}
