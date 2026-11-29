@@ -89,7 +89,16 @@ public:
     /// lock failure occurs before consuming s or changing the publication.
     /// After exchange only nonthrowing stores into reserved storage remain.
     void publishPrepared(std::unique_ptr<T>& s) {
-        if (!s) return;
+        (void)publishPreparedIf(s, [] { return true; });
+    }
+
+    /// The owner predicate runs after retirement preflight. Return without
+    /// consuming a ready snapshot when its admission is no longer current.
+    // The final predicate runs under the retirement lock after allocation.
+    // It must not re-enter publication or collection on this host.
+    template<class Admit>
+    bool publishPreparedIf(std::unique_ptr<T>& s, Admit&& admit) {
+        if (!s) return false;
         std::lock_guard lock(retiredMutex_);
         T* previous = current_.load(std::memory_order_relaxed);
         if (previous != nullptr) {
@@ -97,6 +106,7 @@ public:
                 throw std::length_error("snapshot retirement capacity exhausted");
             retired_.reserve(retired_.size() + 1);
         }
+        if (!admit()) return false;
         s->seq = ++nextSeq_;
         T* raw = s.release();
 
@@ -106,6 +116,7 @@ public:
         T* old = current_.exchange(raw, std::memory_order_release);
 
         if (old) retired_.push_back(old);
+        return true;
     }
 
     /// Frees every retired snapshot the audio thread has demonstrably moved

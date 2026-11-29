@@ -259,6 +259,7 @@ struct Session::PendingLoad {
     const Store* store = nullptr;
     std::thread::id owner;
     std::optional<gesture::detail::StoreWriteStamp> stamp;
+    std::optional<AuthoredPreimage> preimage;
     std::uint64_t sequence = 0;
     std::vector<std::size_t> deviceRows;
     std::size_t next = 0;
@@ -1398,7 +1399,64 @@ std::shared_ptr<DeviceAutomationBinding> Session::bindResolvedDeviceAutomation(
         }, [&](std::int64_t id) { return resolvedAutomationDevice(id, model, true) != nullptr; });
 }
 
+bool Session::primeExternalSources(ClipPlayback& clips, const TimingView& timing,
+                                   std::int64_t primeTick, bool followDriver) {
+    // Warp construction and automation compilation can take much longer
+    // than a physical callback. Prime at a freshly published driver sample,
+    // not the older packet boundary. Never copy/read the live Transport on
+    // the owner. Only this unpublished candidate has a request producer.
+    std::optional<DriverClock> origin;
+    bool ready = false;
+    const auto requestedAt = [&](const DriverClock& clock) {
+        const bool following = clock.playing && followDriver;
+        const auto sample = following ? clock.sample : timing.sampleForTick(primeTick);
+        // On a continuous unlooped run, preserve enough driver history
+        // for the source delay. A bare locate starts a new pipeline and
+        // asks for pages later than the samples this graph will render.
+        const auto elapsed = following && clock.loopEnd == 0 && !timing.settings.loopEnabled
+            ? static_cast<std::int32_t>(std::min({clock.streamedFrames, sample,
+                static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max())}))
+            : 0;
+        Transport requested;
+        requested.locate(sample - elapsed);
+        if (timing.settings.hasLoop)
+            requested.loop(timing.loopBegin, timing.loopEnd, timing.settings.loopEnabled);
+        requested.play();
+        requested.advance(elapsed);
+        return requested;
+    };
+    const auto prime = [&](const Transport& requested, std::chrono::milliseconds timeout) {
+        if (!timing.settings.hasLoop || !timing.settings.loopEnabled)
+            return clips.primeAt(requested, timeout);
+        Transport loopHead = requested;
+        loopHead.locate(timing.loopBegin);
+        // One request protects the union until the candidate is published;
+        // two separate requests would let the worker evict the loop head.
+        return clips.primeAt(requested, loopHead, timeout);
+    };
+    for (unsigned attempt = 0; attempt < 8 && !ready; ++attempt) {
+        DriverClock before;
+        if (!readDriverClock(before)) continue;
+        if (!origin) origin = before;
+        if (before.revision != origin->revision || before.playing != origin->playing) break;
+        if (!prime(requestedAt(before), std::chrono::milliseconds(100))) continue;
+        DriverClock after;
+        if (!readDriverClock(after)) continue;
+        if (after.revision != origin->revision || after.playing != origin->playing) break;
+        ready = prime(requestedAt(after), std::chrono::milliseconds(0));
+    }
+    if (!ready) {
+        error_ = "external tempo source pages could not catch the current driver position";
+        return false;
+    }
+    return true;
+}
+
 bool Session::rebuild() {
+    return rebuildWithPreimage(std::nullopt);
+}
+
+bool Session::rebuildWithPreimage(std::optional<AuthoredPreimage> preimage) {
     if (const auto preview = rebuildGestureRuntime(gestureRuntime_)) {
         if (*preview) publishPreparedDeviceFormat();
         return *preview;
@@ -1416,6 +1474,7 @@ bool Session::rebuild() {
     const auto gestureGeneration=timing->gestureGeneration;
     timing->spec = spec_;
     timing->settings=spec_.performanceState ? transportSettings_ : TransportSettings{};
+    timing->authoredPreimage = std::move(preimage);
     timing->inputSlice.resize(64);
     timing->outputSlice.resize(static_cast<std::size_t>(std::max(64, spec_.channels)));
     timing->outputSlice64.resize(timing->outputSlice.size());
@@ -1457,57 +1516,12 @@ bool Session::rebuild() {
     const std::shared_ptr<const AutomationProgram> program =
         compileAutomation(playbackModel_, spec_.sampleRate);
     if (primeExternalAt_) {
-        // Warp construction and automation compilation can take much longer
-        // than a physical callback. Prime at a freshly published driver sample,
-        // not the older packet boundary. Never copy/read the live Transport on
-        // the owner. Only this unpublished candidate has a request producer.
-        std::optional<DriverClock> origin;
-        bool ready = false;
-        const auto requestedAt = [&](const DriverClock& clock) {
-            const bool following = clock.playing && primeExternalFollowDriver_;
-            const auto sample = following ? clock.sample : loopSample(*primeExternalAt_);
-            // On a continuous unlooped run, preserve enough driver history
-            // for the source delay. A bare locate starts a new pipeline and
-            // asks for pages later than the samples this graph will render.
-            const auto elapsed = following && clock.loopEnd == 0 && !timing->settings.loopEnabled
-                ? static_cast<std::int32_t>(std::min({clock.streamedFrames, sample,
-                    static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max())}))
-                : 0;
-            Transport requested;
-            requested.locate(sample - elapsed);
-            if (timing->settings.hasLoop)
-                requested.loop(timing->loopBegin, timing->loopEnd, timing->settings.loopEnabled);
-            requested.play();
-            requested.advance(elapsed);
-            return requested;
-        };
-        const auto prime = [&](const Transport& requested, std::chrono::milliseconds timeout) {
-            if (!timing->settings.hasLoop || !timing->settings.loopEnabled)
-                return nextClips->primeAt(requested, timeout);
-            Transport loopHead = requested;
-            loopHead.locate(timing->loopBegin);
-            // One request protects the union until the candidate is published;
-            // two separate requests would let the worker evict the loop head.
-            return nextClips->primeAt(requested, loopHead, timeout);
-        };
-        for (unsigned attempt = 0; attempt < 8 && !ready; ++attempt) {
-            DriverClock before;
-            if (!readDriverClock(before)) continue;
-            if (!origin) origin = before;
-            if (before.revision != origin->revision || before.playing != origin->playing) break;
-            if (!prime(requestedAt(before), std::chrono::milliseconds(100))) continue;
-            DriverClock after;
-            if (!readDriverClock(after)) continue;
-            if (after.revision != origin->revision || after.playing != origin->playing) break;
-            ready = prime(requestedAt(after), std::chrono::milliseconds(0));
-        }
-        if (!ready) {
+        if (!primeExternalSources(*nextClips, *timing, *primeExternalAt_, primeExternalFollowDriver_)) {
             if (retryStillCurrent() && externalPublishGuard_ && *externalPublishGuard_ &&
                 (*externalPublishGuard_)() && nextClips->currentRetryBacking()) {
                 retry->retry.key = retry->key;
                 retry->retry.clips = std::move(nextClips);
             }
-            error_ = "external tempo source pages could not catch the current driver position";
             return false;
         }
     } else {
@@ -1675,6 +1689,15 @@ std::vector<rows::TempoEvent> Session::playbackTempo(const rows::Model& model) c
     }
     return result;
 }
+std::optional<Session::AuthoredPreimage> Session::authoredPreimage(const Store& store) {
+    if (sqlite3_get_autocommit(store.db().getHandle()) == 0) return {};
+    const auto stamp = gesture::detail::storeWriteStamp(store);
+    if (!stamp) return {};
+    auto source = adi::appliedSource(store);
+    const auto sequence = source.sequence();
+    return AuthoredPreimage{std::move(source), sequence, *stamp};
+}
+
 bool Session::readPlayback(const Store &store) {
     try {
         auto& db = const_cast<SQLite::Database&>(store.db());
@@ -2012,6 +2035,7 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
     graph_.setDelayCompensation(spec_.delayCompensation);
     stats_ = Stats{};
     recordingProject_ = recordingIdentity(store);
+    auto preimage = authoredPreimage(store);
     if (!readPlayback(store))
         return false;
     if (revision && (gesture::detail::storeWriteStamp(store) != revision || appliedSource_.sequence() != sequence)) {
@@ -2022,6 +2046,7 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
     pending->store = &store;
     pending->owner = std::this_thread::get_id();
     pending->stamp = revision;
+    pending->preimage = std::move(preimage);
     pending->sequence = sequence;
     pending->deviceRows.reserve(model_.devices.size());
     for (std::size_t index = 0; index < model_.devices.size(); ++index)
@@ -2092,7 +2117,7 @@ bool Session::finishLoad(const Store& store) {
         // Initial device preparation uses the saved sidechain/routing flags.
         syncFlags();
         loaded_ = true;
-        if (!rebuild()) {
+        if (!rebuildWithPreimage(pending.preimage)) {
             pending.failed = true;
             return false;
         }
@@ -2286,6 +2311,7 @@ bool Session::refresh(const Store& store) {
     const std::map<std::pair<std::int64_t, std::string>, double> paramsBefore = paramValues(model_);
     std::map<std::int64_t, double> sendsBefore;
     for (const auto& route : model_.routing) if (route.kind == "send") sendsBefore[route.id] = route.gainDb;
+    auto preimage = authoredPreimage(store);
     if (!readPlayback(store))
         return false;
     // ADR-0162: an automated strip value that changed is overridden. Compared
@@ -2333,7 +2359,7 @@ bool Session::refresh(const Store& store) {
     resolveNewRows(store);
     retireDepartedRows();
     syncFlags();
-    const bool rebuilt = rebuild();
+    const bool rebuilt = rebuildWithPreimage(std::move(preimage));
     if (rebuilt) appliedSequence_ = appliedSource_.sequence();
     return rebuilt;
 }
@@ -2367,6 +2393,186 @@ bool Session::auditionTakeLane(const Store& store, std::int64_t track, std::int6
     else
         auditionedTakeLanes_.erase(track);
     playbackModel_.auditionedTakeLanes = auditionedTakeLanes_;
+    return false;
+}
+
+bool Session::stageExternalTempo(const Store& store, std::optional<double> bpm,
+                                 std::vector<rows::TempoEvent> history, std::optional<std::int64_t> authoredResume,
+                                 std::int64_t primeTick, bool followDriver, const std::function<bool()>& publishGuard,
+                                 LinkSourceRetry& retry, const ClipPlayback::RequestSnapshotProbeForTest* probeForTest) {
+    error_.clear();
+    try {
+        auto rebuild = devices_.rebuildSpec();
+        const auto previous = std::dynamic_pointer_cast<const TimingView>(rebuild.transportState);
+        const auto samePreimage = [&] {
+            if (!previous || !previous->authoredPreimage || graph_.currentTransportState() != previous.get())
+                return false;
+            const auto& expected = *previous->authoredPreimage;
+            const auto current = authoredPreimage(store);
+            return current && appliedSequence_ == expected.sequence && current->sequence == expected.sequence &&
+                   current->source.sameConnection(expected.source) && appliedSource_.sameConnection(expected.source) &&
+                   current->stamp == expected.stamp;
+        };
+        if (!frozenSources_.empty() || !frozenGroupChildren_.empty() || gestureClips(gestureRuntime_) ||
+            !samePreimage()) {
+            error_ = "external tempo requires the current authored Arrangement generation";
+            return false;
+        }
+
+        auto spec = spec_;
+        spec.externalTempoBpm = bpm;
+        auto playback = playbackModel_;
+        if (!history.empty()) playback.tempo = history;
+        else if (bpm) playback.tempo = {rows::TempoEvent{0, *bpm, 0, 0}};
+        else playback.tempo = model_.tempo;
+
+        std::shared_ptr<const ClipProject> project;
+        {
+            SQLite::Transaction read(const_cast<SQLite::Database&>(store.db()), SQLite::TransactionBehavior::DEFERRED);
+            project = readClipProject(store, playback);
+            read.commit();
+        }
+        auto timing = std::make_shared<TimingView>(TempoMap::fromRows(playback.tempo), spec.sampleRate);
+        timing->session = this;
+        timing->spec = spec;
+        timing->settings = previous->settings;
+        timing->gestureAudio = gestureAudio_;
+        timing->gestureGeneration = gestureAudio_->reserveGeneration();
+        timing->authoredPreimage = previous->authoredPreimage;
+        timing->inputSlice.resize(64);
+        timing->outputSlice.resize(static_cast<std::size_t>(std::max(64, spec.channels)));
+        timing->outputSlice64.resize(timing->outputSlice.size());
+        timing->setBraceSamples(timing->sampleForTick(transportSettings_.loopStartTicks),
+                                timing->sampleForTick(transportSettings_.loopEndTicks));
+        timing->signatures = model_.signatures;
+        timing->prepareDeviceClockChanges();
+
+        const auto candidateCurrent = [&] {
+            const auto key = linkSourceRetryKey(store);
+            return key && retry.key && key->matches(*retry.key) && retry.clips && retry.clips->currentRetryBacking();
+        };
+        auto clips = retry.clips;
+        clips->setRequestSnapshotProbeForTest(probeForTest);
+        prepareInputMonitors(*timing, model_, *clips);
+        timing->midiHardware = previous->midiHardware;
+        timing->midiHardwareRouting = previous->midiHardwareRouting;
+        auto midiState = stageMidiClipState(*midiState_);
+        auto midi = std::make_shared<MidiClips>(playback, transport_, spec.sampleRate, midiState,
+                                               eventPathFor(model_, *timing), clipNoteExpressions(*project),
+                                               spec.performanceState && !spec.exporting);
+        timing->midiHistories = previous->midiHistories;
+        // Routes contain callback-owned graph slot caches. Copy only the
+        // immutable owner bindings and reproject the Auto monitor ranges.
+        timing->midiInputRoutes.reserve(previous->midiInputRoutes.size());
+        for (const auto& old : previous->midiInputRoutes) {
+            LiveMidiInput::Route route;
+            route.node = old.node;
+            route.voices = old.voices;
+            route.monitorTrack = old.monitorTrack;
+            route.processes = old.processes;
+            route.filter = old.filter;
+            route.playGrid = old.playGrid;
+            route.playForgiveness = old.playForgiveness;
+            const auto track = std::find_if(model_.tracks.begin(), model_.tracks.end(),
+                [&](const auto& row) { return row.id == route.monitorTrack; });
+            if (track != model_.tracks.end() && track->monitorMode == 2 &&
+                (track->kind == "midi" || track->kind == "instrument")) {
+                const auto blocked = midi->monitorRanges(track->id);
+                route.blockedRanges.assign(blocked.begin(), blocked.end());
+                if (!blocked.empty()) route.authoredPitchChase = midi->pitchChaseFor(track->id);
+            }
+            timing->midiInputRoutes.push_back(std::move(route));
+        }
+        timing->midiPreviewRoutes.reserve(previous->midiPreviewRoutes.size());
+        for (const auto& old : previous->midiPreviewRoutes)
+            timing->midiPreviewRoutes.push_back({old.node, old.voice, old.track});
+
+        const auto program = compileAutomation(playback, spec.sampleRate);
+        auto suspended = overridden_;
+        suspended.insert(writingAutomation_.begin(), writingAutomation_.end());
+        auto strips = bindStripAutomation(program, suspended);
+        auto deviceAutomation = bindResolvedDeviceAutomation(program, suspended, model_);
+        timing->generationControls = nativeGestureControls(*this, strips);
+        timing->stripLanes = std::shared_ptr<const StripLaneBindings>(
+            timing->generationControls, timing->generationControls->laneBindings());
+        if (!primeExternalSources(*clips, *timing, primeTick, followDriver)) {
+            if (!samePreimage() || !candidateCurrent() || !publishGuard()) retry = {};
+            return false;
+        }
+        if (probeForTest) clips->setRequestSnapshotProbeForTest(nullptr);
+        timing->sourceReadiness = clips->readiness();
+        timing->tempoRevision = previous->tempo.events == timing->tempo.events
+            ? previous->tempoRevision : timing->gestureGeneration;
+
+        rebuild.transportState = timing;
+        rebuild.devicesFor = [this, timing](std::int64_t track) { return graphTrackChain(track, *timing); };
+        rebuild.sourcesFor = playbackSources(clips.get(), midi.get(), timing);
+        rebuild.eventSourceFor = [this, binding = deviceAutomation](const Node& node) -> std::optional<EventSourceBinding> {
+            for (const auto& entry : entries_) {
+                if (&devices_.nodeAt(entry.hostIndex) != &node) continue;
+                const auto source = binding->byDevice.find(entry.deviceId);
+                if (entry.retired || source == binding->byDevice.end()) return EventSourceBinding{};
+                return EventSourceBinding{source->second.get(), binding};
+            }
+            return std::nullopt;
+        };
+        const auto rebuildPolicy = rebuild.nodePreparation;
+        rebuild.nodePreparation = NodePreparePolicy::PreservePrepared;
+        auto ready = devices_.prepareCandidate(model_, rebuild);
+        rebuild.nodePreparation = rebuildPolicy;
+        if (!ready.ok()) {
+            error_ = std::move(ready.error);
+            return false;
+        }
+        bool changed = false, sourceChanged = false, stale = false;
+        const auto admit = [&] {
+            changed = !samePreimage();
+            if (changed) return false;
+            sourceChanged = !candidateCurrent();
+            if (sourceChanged) return false;
+            stale = !publishGuard();
+            return !stale;
+        };
+        if (!graph_.publishCandidate(*ready.graph, admit, error_)) {
+            retry = {};
+            if (changed) error_ = "authored Arrangement changed while preparing an external tempo";
+            if (sourceChanged) error_ = "external tempo source authority changed while preparing playback";
+            if (stale) error_ = "external tempo preparation became stale";
+            return false;
+        }
+
+        // All candidate owners are already retained by the published graph or
+        // this stack until these moves finish.
+        spec_ = spec;
+        performedTempo_ = std::move(history);
+        authoredResumeAt_ = authoredResume;
+        playbackModel_ = std::move(playback);
+        clipProject_ = std::move(project);
+        clips_ = std::move(clips);
+        retry = {};
+        midi_ = std::move(midi);
+        midiState_ = std::move(midiState);
+        stripAutomation_ = std::move(strips);
+        deviceAutomation_ = std::move(deviceAutomation);
+        devices_.attachHost(graph_, std::move(rebuild));
+        gestureAudio_->publishedGeneration(timing->gestureGeneration);
+        ++stats_.rebuilds;
+        collectMidiClipVersions(*midiState_);
+        try {
+            (void)refreshGestureRuntime(gestureRuntime_, store);
+            presentationPending_ = !cueMonitor_.publish(cueSettings_, spec.sampleRate, spec.maxFrames,
+                                                        spec.channels, spec.performanceState, graph_.currentGraph());
+            attachTaps();
+            refreshProblems();
+        } catch (...) {
+            presentationPending_ = true;
+        }
+        return true;
+    } catch (const std::exception& failure) {
+        error_ = failure.what();
+    } catch (...) {
+        error_ = "external tempo preparation failed";
+    }
     return false;
 }
 
@@ -2420,15 +2626,10 @@ std::optional<Session::LinkSourceRetry::Key> Session::linkSourceRetryKey(const S
         return std::nullopt;
     DriverClock clock;
     if (!readDriverClock(clock) || !clock.playing || clock.loopEnd != 0) return std::nullopt;
-    try {
-        auto source = adi::appliedSource(store);
-        if (!appliedSource_.sameConnection(source)) return std::nullopt;
-        auto& db = const_cast<SQLite::Database&>(store.db());
-        return LinkSourceRetry::Key{source, source.sequence(), runtimeEpoch_, clock.revision,
-            graph_.configurationRevision(), graph_.stats().published,
-            {sqlite3_total_changes64(db.getHandle()), db.execAndGet("PRAGMA data_version").getInt64(),
-             db.execAndGet("PRAGMA main.schema_version").getInt64(), db.execAndGet("PRAGMA temp.schema_version").getInt64()}};
-    } catch (const std::exception&) { return std::nullopt; }
+    const auto preimage = authoredPreimage(store);
+    if (!preimage || !appliedSource_.sameConnection(preimage->source)) return std::nullopt;
+    return LinkSourceRetry::Key{preimage->source, preimage->sequence, runtimeEpoch_, clock.revision,
+        graph_.configurationRevision(), graph_.stats().published, preimage->stamp};
 }
 
 bool Session::setExternalTempoAt(const Store& store, std::optional<double> bpm, std::int64_t tick,
@@ -2467,6 +2668,19 @@ bool Session::setExternalTempoAt(const Store& store, std::optional<double> bpm, 
     if (candidate.size() > 4096) {
         error_ = "performed tempo history exceeds 4096 boundaries";
         return false;
+    }
+    if (retry && retry->clips && retry->key && publishGuard) {
+        const auto current = linkSourceRetryKey(store);
+        const auto* selected = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+        const auto mark = authoredPreimage(store);
+        if (current && current->matches(*retry->key) && selected && selected->authoredPreimage && mark &&
+            mark->source.sameConnection(selected->authoredPreimage->source) &&
+            mark->sequence == selected->authoredPreimage->sequence && mark->stamp == selected->authoredPreimage->stamp &&
+            !gestureClips(gestureRuntime_) && !selected->settings.loopEnabled && retry->clips->currentRetryBacking()) {
+            return stageExternalTempo(store, bpm, std::move(candidate), bpm ? std::nullopt : std::optional{tick},
+                                     tick, true, publishGuard, *retry, probeForTest);
+        }
+        *retry = {};
     }
     auto previousPlayback = playbackModel_;
     auto previousProject = clipProject_;

@@ -701,6 +701,21 @@ struct MidiClipState {
     std::uint64_t generation=0,trackIdentity=0,controllerIdentity=0,routeIdentity=0;
 };
 std::shared_ptr<MidiClipState> makeMidiClipState(){return std::make_shared<MidiClipState>();}
+std::shared_ptr<MidiClipState> stageMidiClipState(const MidiClipState& installed) {
+    return std::make_shared<MidiClipState>(installed);
+}
+void collectMidiClipVersions(MidiClipState& state) noexcept {
+    for (auto& [id, track] : state.tracks) {
+        (void)id;
+        if (!track.audio) continue;
+        const auto rendered = track.audio->renderedControllerGeneration.load(std::memory_order_acquire);
+        std::erase_if(track.controllers, [rendered](const auto& version) {
+            return version.use_count() == 1 && version->generation != rendered;
+        });
+        std::erase_if(track.routes, [](const auto& route) { return route.use_count() == 1; });
+    }
+}
+
 struct MidiClips::Impl {
     std::map<std::int64_t,std::shared_ptr<Source>> tracks;
     std::vector<std::string> problems;

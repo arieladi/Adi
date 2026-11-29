@@ -22,6 +22,9 @@ struct MidiNoteActivity {
     bool held = false;
 };
 std::shared_ptr<MidiClipState> makeMidiClipState();
+// Copy only owner registries. Published readers keep their shared TrackState.
+std::shared_ptr<MidiClipState> stageMidiClipState(const MidiClipState&);
+void collectMidiClipVersions(MidiClipState&) noexcept;
 class MidiClips {
 public:
     // Owner-only ordered union of actual event paths, ending each path at its
