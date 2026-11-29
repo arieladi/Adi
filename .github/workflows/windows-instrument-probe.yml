@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The regular Windows jobs split Pd and /WX across two configurations.
+# The instrument chain needs both together without running the full CI matrix.
+name: Windows instrument probe
+
+on:
+  push:
+    branches: [basics/oneshot-sampler-chain]
+    paths:
+      - 'adi_daw/**'
+      - '!adi_daw/collab/**'
+      - '!adi_daw/docs/review/**'
+      - '.github/workflows/windows-instrument-probe.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: instrument-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-instruments:
+    name: Windows instruments / MSVC /WX
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      ADI_INSTRUMENT_BUILD: C:/b/adi-instruments-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Fetch pinned sources
+        run: bash adi_daw/tools/fetch_external.sh --build-only
+      - name: Build OneShot and Sampler with Pd and warnings as errors
+        run: |
+          cmake -S adi_daw -B "$ADI_INSTRUMENT_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DADI_WITH_PD=ON -DADI_WERROR=ON -DADI_ACCEPTANCE=ON
+          cmake --build "$ADI_INSTRUMENT_BUILD" --parallel 2 --target \
+            adi_oneshot_tests adi_oneshot_pd_tests adi_sampler_tests adi_sample_slots_tests \
+            adi_builtin_devices_tests adi_builtin_realtime_tests adi_device_presets_tests \
+            adi_pd_native_devices_tests adi_ui_document_tests adi_acceptance_wts01
+      - name: Run the instrument, project and real-time tests
+        run: |
+          ctest --test-dir "$ADI_INSTRUMENT_BUILD" --output-on-failure --no-tests=error --timeout 600 \
+            -R '^adi_((oneshot(_pd)?|sampler|sample_slots|builtin_(devices|realtime)|device_presets|pd_native_devices|ui_document)_tests|acceptance_wts01)$'
