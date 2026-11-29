@@ -163,15 +163,19 @@ constexpr std::uint32_t reverseSourceStart = 263, reverseSourceFrames = 32768;
 constexpr std::int64_t reverseOutputFrames = 40960, reverseOrigin = 1379, reversePageFrames = 8192;
 constexpr std::int32_t reverseBlockFrames = 257;
 
+struct ReverseRatio { std::uint32_t output, source; };
+constexpr ReverseRatio reverseFiveToFour{5,4}, reverseSixToFive{6,5}, reverseFourToFive{4,5};
+
 struct SavedReverseAudition {
     test::TempDirectory files{"warp_playback","saved_reverse"};
     std::unique_ptr<Store> store;
     const std::int64_t begin, end;
     const std::uint32_t rate;
     SavedReverseAudition(std::int64_t offset, std::int64_t duration, std::uint32_t sourceLength, int channelMode = 0,
-                         bool changedDiscarded = false, std::uint32_t sampleRate = 48000)
+                         bool changedDiscarded = false, std::uint32_t sampleRate = 48000,
+                         ReverseRatio ratio = reverseFiveToFour)
         : begin(reverseOrigin+offset), end(begin+duration), rate(sampleRate) {
-        const auto rendered = static_cast<std::int64_t>(sourceLength/4u*5u);
+        const auto rendered = static_cast<std::int64_t>(sourceLength/ratio.source*ratio.output);
         const auto wav = files.path()/"source.wav";
         std::vector<float> stereo(static_cast<std::size_t>(reverseSourceStart+sourceLength)*2,.8125f);
         for (std::uint32_t frame=0; frame<sourceLength; ++frame) {
@@ -351,19 +355,43 @@ std::vector<ReverseStereo> renderReverseAudition(Session& session, std::int32_t 
 }
 
 void savedReverseAffineAudition() {
+    for (const auto rate : {44100u,48000u}) for (const auto ratio : {reverseSixToFive,reverseFourToFive}) {
+        audio::WarpRenderPlan plan;
+        plan.outputRate = rate;
+        plan.sourceFrames = 8195;
+        plan.mode = audio::WarpMode::Complex;
+        const auto end = plan.sourceFrames/ratio.source*ratio.output;
+        plan.anchors = {{0,0},{plan.sourceFrames,end}};
+        const auto accepts = [&](std::uint32_t sourceRate) {
+            return audio::canRenderReversedAffineR3Prefix(plan,sourceRate,2,plan.anchors.back().outputFrame-2048,2048);
+        };
+        check(accepts(rate) && !accepts(rate==44100 ? 48000u : 44100u),
+              "the smallest exact source is admissible only at matching input and output rates");
+        ++plan.anchors.back().outputFrame;
+        check(!accepts(rate),"a saved endpoint one frame off an exact ratio is refused");
+        plan.sourceFrames = 8196;
+        plan.anchors.back() = {plan.sourceFrames,end};
+        check(!accepts(rate),"a fractional five-frame source group cannot enter the exact ratio route");
+    }
     struct Case {
         std::int64_t offset, duration;
         bool bounded;
         std::uint32_t sourceLength = reverseSourceFrames;
         std::uint32_t rate = 48000;
+        ReverseRatio ratio = reverseFiveToFour;
     };
     const auto silent = [](const ReverseStereo& sample) { return sample[0]==0 && sample[1]==0; };
     for (const auto& c : {Case{40897,63,true},Case{38912,192,true},Case{40585,257,true},
                         Case{39900,512,true},Case{38912,2048,true},Case{38911,192,false},
                         Case{39201,2049,false,33000},Case{0,reverseOutputFrames,false},
                         Case{40585,257,true,32768,44100},Case{38912,2048,true,32768,44100},
-                        Case{35951,2049,false,30400,44100}}) {
-        SavedReverseAudition fixture(c.offset,c.duration,c.sourceLength,0,false,c.rate);
+                        Case{35951,2049,false,30400,44100},
+                        Case{38908,2048,true,34130,44100,reverseSixToFive},
+                        Case{38908,2048,true,34130,48000,reverseSixToFive},
+                        Case{38752,2048,true,51000,44100,reverseFourToFive},
+                        Case{38752,2048,true,51000,48000,reverseFourToFive},
+                        Case{35951,2049,false,47500,44100,reverseFourToFive}}) {
+        SavedReverseAudition fixture(c.offset,c.duration,c.sourceLength,0,false,c.rate,c.ratio);
         const auto pageFrames = fixture.pageFrames();
         const auto first = fixture.begin-8;
         const bool fullCrop = c.duration<pageFrames;
@@ -465,6 +493,7 @@ void savedReverseAffineSeam() {
         std::uint32_t sourceFrames;
         int channelMode;
         std::uint32_t rate = 48000;
+        ReverseRatio ratio = reverseFiveToFour;
     };
     constexpr auto firstPage = std::uint64_t{1}<<4;
     constexpr auto secondPage = std::uint64_t{1}<<5;
@@ -477,8 +506,13 @@ void savedReverseAffineSeam() {
                           Case{39202,2048,33000,0},Case{40950,50,32800,0},
                           Case{40920,80,33584,1},Case{40920,80,33584,2},
                           Case{37507,257,30400,0,44100},Case{37235,512,30400,0,44100},
-                          Case{35952,2048,30400,0,44100}}) {
-        SavedReverseAudition fixture(c.offset,c.count,c.sourceFrames,c.channelMode,false,c.rate);
+                          Case{35952,2048,30400,0,44100},
+                          Case{37500,257,31665,0,44100,reverseSixToFive},
+                          Case{35950,2048,31665,0,44100,reverseSixToFive},
+                          Case{39232,2048,34400,0,48000,reverseSixToFive},
+                          Case{35952,2048,47500,0,44100,reverseFourToFive},
+                          Case{39152,2048,51500,0,48000,reverseFourToFive}}) {
+        SavedReverseAudition fixture(c.offset,c.count,c.sourceFrames,c.channelMode,false,c.rate,c.ratio);
         const auto seam = reverseOrigin+fixture.pageFrames()*5;
         Session reference;
         fixture.load(reference,fixture.begin,true);
