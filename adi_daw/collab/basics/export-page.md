@@ -1,0 +1,31 @@
+# The Export page, from its three sheets
+
+29 November 2026. The window seat builds the Export page from the three agreed sheets
+(`collab/window/design/proposals/export-1`, `export-2`, `export-3`), by ADR-0270 and ADR-0272. The order is the
+director's: sheet 1 whole first, with one "Show in folder" only, in the Status Bar line. Then sheet 2's four
+columns and presets, without the command line. Sheet 3 and the command line wait for the engine. The work
+started when #849 (the export seat's engine side: an export stops the song and blocks editing) merged.
+
+Chain: `basics/export-page-chain`. This log: `basics/export-page-log`.
+
+| SC | Branch and head | What changed | How it was proved | State |
+|---|---|---|---|---|
+| SC-471, SC-470, SC-469 | `basics/export-page-chain` @ `e2c3e7a59` (the item: `c99f49a94`, then `land/basics-1129c` merged) | **Sheet 1, whole.** The Export page in its three states. **Set up:** What (Source; Range as Loop, Selection or Whole song; start and length; the tail; Render as Loop), File (WAV, AIFF, FLAC or MP3; the rate marked "(the project's)"; 16, 24 or 32 float; dither; a mono file too), Level (Off, Live's Normalize, or a LUFS target under a true-peak ceiling), Where (the file, and Choose...). "Before it starts" lists what keeps Export back (a choice the renderer cannot take; a track through a hardware MIDI output) and what the file will leave out (a plug-in that could not be loaded, bypassed as in playback: ADR-0270 d2). A line gives the length, time and size. Cancel and Export. **Running:** the page dimmed under the file's name, the bar, "Bar N of M", the percent with the time left, and Cancel. **Done:** the tick, "Norway.wav is written", its length, rate, depth, size and level, and Close only. **The one Show in folder** is the Status Bar's button on the line naming the file (renamed from "Show File", 98 wide as the sheet draws it). Export writes the file the page shows and asks before replacing one. A cancelled export closes the page. A failure before rendering keeps Set up with the problem listed. A file picked with Choose... is kept for the song when the page reopens. The default file follows the song after Save As. A shaped dither no longer blocks Export at 32-bit float, where no dither is applied. `render::unavailableForExport` (the engine seat's `render/queue.cpp`) names the unavailable plug-ins by the render's own filter. | `adi_ui_shell_tests` in Debug with no display (`env -u DISPLAY`): every row, its order and the sheet's measures; Range, File, Level and Where; "Before it starts"; the summary line; Running and Done; the Status Bar's one button; the ranges from the window; the written file's figures from a real render. CI's 27 UI suites, Debug, no display: all pass. `adi_ui_quit_export_tests` and `adi_ui_export_drop_tests`: pass. `adi_render_queue_tests` (a new check of `unavailableForExport`) and the other render and export suites: pass. `ctest -L acceptance`: `adi_acceptance_wts01_vst3` passes; `adi_acceptance_wts01` fails only check 6b ("Utility is not available through this built-in loader"), exactly as it does on main without this change, in a build with `ADI_WITH_PD=OFF` (the UI job's setting). A three-way review (correctness, fidelity to the sheet, tests and CI) ran before the commit; its 15 confirmed findings are fixed or listed below. | PR requested |
+
+Files of other seats touched: `src/adi/render/queue.cpp` and `queue.hpp` (engine: the shared filter for unavailable plug-ins), `src/adi/ui/export_choices.hpp` (export).
+
+## For the director
+
+Each is built as recommended, with the choice in one named place, unless you say otherwise.
+
+1. **The tail of reverbs and delays.** The sheet draws it on. The renderer stops at the range's end and cannot render a tail yet. The switch is on the page, starts off (as Live renders: no tail outside Render as Loop), and says why Export waits if it is turned on. *Recommendation: keep it off until the engine renders tails, then default it on as the sheet draws.*
+2. **A track through a hardware MIDI output keeps Export back.** The sheet draws Export lit beside that line. The engine refuses such an export (ADR-0270 d2: "it refuses or warns, by name"), so the page does not offer a button that would fail. *Recommendation: as built.*
+3. **The wording of that line** is the engine's ("Keys sends MIDI to hardware and needs real-time rendering."), not the sheet's ("'Keys' plays through a hardware MIDI output and cannot be exported."). *Recommendation: take the sheet's words in the engine's foreground message when the export seat next touches it.*
+4. **Loudness targets.** Live 12 has none. The page offers Off, Peak at 0 dB (Live's Normalize), and -14, -16 and -23 LUFS (streaming, podcasts, EBU R128), plus a target set in Settings. `kExportLoudnessTargets`. *Recommendation: as built.*
+5. **The level on Done.** The renderer measures only when a target is set, so the line appears only then. The peak it measures is true peak, so the unit is dBTP where the sheet says dBFS. *Recommendation: ask the engine for a measure-only pass on every export, so the line always shows, as the sheet draws.*
+6. **Dither at 32-bit float** is greyed, as Live greys it; the sheet does not say.
+7. **The page's height** is 700, to its content. The sheet draws it 870 tall below its title, mostly empty. Its title is the window's own title bar ("Export Audio"), not a strip drawn on the page. *Recommendation: as built.*
+8. **The default folder** is the song's folder, or the render folder set in Settings, as before. The sheet's example shows an "Exports" folder inside the song. *Recommendation: as built; an "Exports" folder would be a new Settings default.*
+9. **Sizes before the export** are estimates: PCM exactly, MP3 at 320 kbps, FLAC at about 60 % of PCM.
+10. **Done's note** reads "The Status Bar keeps this line, with Show in folder." in place of the sheet's drawing of that line with its own button, so the page shows no second Show in folder.
+11. **Live's choices the sheet leaves out** are no longer on the page: Include Return and Main Effects (sheet 2's "Each track as it reaches the mix" takes its place), Create Analysis File, Export Video, and Encode PCM and Encode MP3 (folded into the File type). They stay off.
