@@ -13,7 +13,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 45
     env:
-      HI07_SOURCE: f961c39201fab2395f0f4486bd2f78af6752f593
+      HI07_SOURCE: 3ba4912ba669e0fbe11130fd99d02f7daec4b7ac
       CXXFLAGS: /bigobj
       MSYS2_ENV_CONV_EXCL: CXXFLAGS
     defaults:
