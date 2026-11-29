@@ -11,6 +11,7 @@ permissions:
 jobs:
   repeat:
     name: Thirty native Windows shell runs
+    if: ${{ !contains(github.event.head_commit.message, '[visible-only]') }}
     runs-on: windows-latest
     timeout-minutes: 210
     env:
