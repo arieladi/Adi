@@ -312,20 +312,16 @@ template <class Core> class NativeDevice final : public NativePdDevice {
             const auto count = std::min(capacity_, frames - done);
             // Pack first, then scatter after processing: missing channels are
             // silence and aliased input/output planes cannot clobber a source.
-            // The existing Pd contract maps adc channels beyond io.channels
-            // to the sidechain bus (which has io.channels planes too).
+            // The registered four-input shaper has two stereo buses. A
+            // two-input canvas keeps Pd's legacy main/key boundary on mono
+            // graphs. Other canvases also keep the graph's channel boundary.
+            const int mainInputs = std::is_same_v<Core, dsp::AdiShaper> && inputs_ == 4 ? 2 : channels;
             for (int channel = 0; channel < inputs_; ++channel) {
                 const float* source = nullptr;
-                if constexpr (std::is_same_v<Core, dsp::AdiShaper>) {
-                    // The registered device has two stereo buses. A narrow or
-                    // surround graph cannot move main audio into a key inlet.
-                    const auto* bus = channel < 2 ? io.in : io.sidechain;
-                    const int plane = channel % 2;
-                    if (bus && plane < channels) source = bus[plane];
-                } else if (channel < channels) {
-                    if (io.in) source = io.in[channel];
-                } else if (io.sidechain && channel - channels < channels) {
-                    source = io.sidechain[channel - channels];
+                if (channel < mainInputs) {
+                    if (io.in && channel < channels) source = io.in[channel];
+                } else if (io.sidechain && channel - mainInputs < channels) {
+                    source = io.sidechain[channel - mainInputs];
                 }
                 auto* target = buffers_[static_cast<std::size_t>(channel)].data();
                 if (source) std::copy_n(source + offset + done, count, target);
