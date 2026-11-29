@@ -64,17 +64,6 @@ std::optional<std::int64_t> releaseAtLine(long double line, long double gridTick
 
 constexpr long double projectGridScale = static_cast<long double>(textproj::kPPQ) / playQuantizePpq;
 
-template <class FrameAt>
-std::optional<std::int64_t> releaseOnProjectClock(long double phase, double gridTicks, std::int64_t eventSample,
-                                                std::int64_t forgivenessSamples, FrameAt frameAt) noexcept {
-    const auto grid = gridTicks * projectGridScale;
-    return releaseAtLine(std::floor(phase/grid),grid,eventSample,forgivenessSamples,
-        [&](long double tick) {
-            if (tick >= static_cast<long double>(std::numeric_limits<std::int64_t>::max()))
-                return std::optional<std::int64_t>{};
-            return ceilingSample(frameAt(tick), std::numeric_limits<double>::epsilon());
-        });
-}
 }
 std::optional<std::int64_t> playQuantizeRelease(std::int64_t eventSample,
     std::span<const PlayTempoPoint> tempo, std::uint32_t sampleRate,
@@ -104,8 +93,16 @@ std::optional<std::int64_t> playQuantizeReleaseOnTempoMap(std::int64_t eventSamp
         sampleRate == 0 || tempo.events.empty() || tempo.events.front().posTicks != 0)
         return std::nullopt;
     const auto phase = tempo.positionAtSeconds(static_cast<long double>(eventSample) / sampleRate);
-    return releaseOnProjectClock(phase, gridTicks, eventSample, forgivenessSamples,
-        [&](long double tick) { return tempo.secondsAtPosition(tick) * sampleRate; });
+    const auto grid = gridTicks * projectGridScale;
+    return releaseAtLine(std::floor(phase/grid),grid,eventSample,forgivenessSamples,
+        [&](long double tick) -> std::optional<std::int64_t> {
+            if (tick >= static_cast<long double>(std::numeric_limits<std::int64_t>::max())) return std::nullopt;
+            if (tick >= 0 && tick == std::trunc(tick)) {
+                if (const auto ramp = tempo.rampCeilingSampleAtTick(static_cast<std::int64_t>(tick),sampleRate))
+                    return ramp;
+            }
+            return ceilingSample(tempo.secondsAtPosition(tick)*sampleRate,std::numeric_limits<double>::epsilon());
+        });
 }
 
 std::optional<std::int64_t> playQuantizeReleaseOnClock(std::int64_t eventSample,
@@ -114,21 +111,21 @@ std::optional<std::int64_t> playQuantizeReleaseOnClock(std::int64_t eventSample,
     const auto phase = clock.tickAtFrame(static_cast<double>(eventSample));
     const auto grid = gridTicks * projectGridScale;
     auto line = std::floor(phase/grid);
-    const auto exactAt = [&](long double tick) -> std::optional<std::int64_t> {
+    const auto gridAt = [&](long double tick) -> std::optional<std::int64_t> {
         if (tick < 0 || tick >= static_cast<long double>(std::numeric_limits<std::int64_t>::max()) ||
             tick != std::trunc(tick))
             return std::nullopt;
-        return clock.exactCeilingSampleAtTick(static_cast<std::int64_t>(tick));
+        return clock.firstSampleAtTick(static_cast<std::int64_t>(tick));
     };
 
-    // A held clock may prove that the next line already owns this sample.
-    if (const auto next = exactAt((line+1)*grid); next && *next <= eventSample)
+    // The prepared clock may prove that the next line already owns this sample.
+    if (const auto next = gridAt((line+1)*grid); next && *next <= eventSample)
         ++line;
     return releaseAtLine(line,grid,eventSample,forgivenessSamples,
         [&](long double tick) {
             if (tick >= static_cast<long double>(std::numeric_limits<std::int64_t>::max()))
                 return std::optional<std::int64_t>{};
-            if (const auto exact = exactAt(tick)) return exact;
+            if (const auto first = gridAt(tick)) return first;
             return ceilingSample(clock.frameAtTick(static_cast<double>(tick)),std::numeric_limits<double>::epsilon());
         });
 }
