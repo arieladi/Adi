@@ -403,6 +403,45 @@ void fallingTempoRampEndpoint() {
     }});
 }
 
+void hostedStronglyFallingRamp() {
+    struct Probe { double rate; std::int64_t sample; double quarters, bpm; };
+    // Solve x=s^2, BPM=low+(120-low)*(1-s)^2 at each physical
+    // sample against its independent parametric clock integral.
+    constexpr std::array probes{
+        Probe{44100,32902775686,.00017343767336122678128,6.82842707323210e-18},
+        Probe{44100,65805551372,.00017343767340600819572,1.99999999573194e-18},
+        Probe{44100,98708327058,.00017343767342455726499,1.17157287472974e-18},
+        Probe{48000,35812544964,.00017343767336122678128,6.82842707335999e-18},
+        Probe{48000,71625089928,.00017343767340600819572,1.99999999576297e-18},
+        Probe{48000,107437634893,.00017343767342455726499,1.17157287473039e-18},
+        Probe{96000,71625089928,.00017343767336122678128,6.82842707335999e-18},
+        Probe{96000,143250179857,.00017343767340600819572,1.99999999574104e-18},
+        Probe{96000,214875269786,.00017343767342455726499,1.17157287473039e-18}
+    };
+    for (const auto& probe : probes) {
+        Fixture f;
+        f.store->db().exec("DELETE FROM tempo_map;"
+            "INSERT INTO tempo_map(pos_ticks,bpm,curve,tension) VALUES(0,120,2,-1),(1000,1e-18,0,0)");
+        StoreError error{};
+        f.store.reset();
+        f.store=Store::open(f.dir.path()/"transport.adi",error);
+        if (!f.store) throw std::runtime_error("reopen the strongly falling tempo ramp");
+        f.capture.wantsClock = true;
+        f.load(32,probe.rate);
+        f.session.transport().play();
+        f.session.transport().locate(probe.sample);
+        f.render(1);
+        if (!f.capture.deviceClock) throw std::runtime_error("hosted strongly falling tempo clock is absent");
+        const auto& clock = *f.capture.deviceClock;
+        std::printf("Hosted %.0f Hz sample %lld: phase %.18g / %.18g BPM %.12g / %.12g\n",
+                    probe.rate,static_cast<long long>(probe.sample),clock.quarterNotes,probe.quarters,clock.bpm,probe.bpm);
+        check(clock.sample==probe.sample && std::abs(clock.quarterNotes-probe.quarters)<3e-18,
+              "near a strongly falling Bézier End, the hosted musical phase follows the parametric integral");
+        check(std::abs(clock.bpm/probe.bpm-1)<.001,
+              "near a strongly falling Bézier End, the hosted tempo retains positive fractional BPM");
+    }
+}
+
 void concurrentEdits() {
     Fixture f;
     f.store->db().exec("DELETE FROM tempo_map; DELETE FROM time_signature_map;"
@@ -438,12 +477,16 @@ void concurrentEdits() {
 
 int main(int argc,char** argv) {
     try {
-        if (argc==2 && std::string_view(argv[1])=="--falling-ramp-only") {
+        if (argc==2 && std::string_view(argv[1])=="--strongly-falling-bpm") {
+            hostedStronglyFallingRamp();
+            std::printf("%d checks, %d failures\n",checks,failures);
+            return failures == 0 ? 0 : 1;
+        } else if (argc==2 && std::string_view(argv[1])=="--falling-ramp-only") {
             fallingTempoRampEndpoint();
             std::printf("%d checks, %d failures\n",checks,failures);
             return failures == 0 ? 0 : 1;
         }
-        boundaries(); defaultsAndBlocks(); nullableAndSegments(); hostedRampSamplePosition(); fallingTempoRampEndpoint(); concurrentEdits();
+        boundaries(); defaultsAndBlocks(); nullableAndSegments(); hostedRampSamplePosition(); fallingTempoRampEndpoint(); hostedStronglyFallingRamp(); concurrentEdits();
         check(allocations.load() == 0, "zero allocations in Session::process including live edits");
         check(audio::callbackFileIo.load() == 0, "zero file I/O in Session::process");
     } catch (const std::exception& e) {
